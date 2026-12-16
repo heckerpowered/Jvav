@@ -1,0 +1,3 @@
+var counter = next()
+
+fun other(): int { return counter + sum(3) }

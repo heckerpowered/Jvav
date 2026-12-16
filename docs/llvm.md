@@ -2,7 +2,7 @@
 
 ## 命令行
 
-CMake 默认从 `llvm-config --cmakedir` 和包搜索路径查找 LLVM。可以用 `LLVM_DIR` 指定包含 `LLVMConfig.cmake` 的目录。未发现 LLVM 或设置 `MAMBA_ENABLE_LLVM=OFF` 时仍可构建前端和语言服务器，此时请求生成代码会报错。
+CMake 默认从 `llvm-config --cmakedir` 和包搜索路径查找 LLVM。可以用 `LLVM_DIR` 指定包含 `LLVMConfig.cmake` 的目录。未发现 LLVM 或设置 `MAMBA_ENABLE_LLVM=OFF` 时仍可构建前端和语言服务器，此时请求生成 LLVM IR 或本机目标文件会报错。[JVM 和 .NET 后端](managed.md)可独立使用。
 
 | 命令 | 行为 |
 | --- | --- |

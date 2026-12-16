@@ -1,0 +1,33 @@
+var counter = 10
+var greeting = "Hi 🐍"
+
+fun next(): int { return counter += 1 }
+fun current(): int { return counter }
+fun reset() { counter = 0 }
+fun test(a: bool, b: bool): bool { return a && next() > 0 || b }
+
+fun sum(n: int): int {
+    var result = 0
+    while n > 0 {
+        result += n
+        n -= 1
+    }
+    return result
+}
+
+fun scale(d: double, n: int): double {
+    var x = d * n + 2
+    return x /= 2
+}
+
+fun ordered(a: double, b: double): bool { return a <= b || a >= b }
+fun different(a: double, b: double): bool { return a != b }
+
+fun factorial(n: int): int {
+    if n < 2 { return 1 }
+    return n * factorial(n - 1)
+}
+
+fun label(name: string): string { return greeting + name }
+fun same(name: string): bool { return name == "abc" }
+fun bits(n: int): int { return (~n & 7) ^ 1 }

@@ -8,7 +8,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 include(FetchContent)
 
-set(BOOST_INCLUDE_LIBRARIES json nowide)
+set(BOOST_INCLUDE_LIBRARIES json nowide uuid)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 FetchContent_Declare(

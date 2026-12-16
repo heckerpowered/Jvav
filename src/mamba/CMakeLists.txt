@@ -39,8 +39,16 @@ add_library(mamba STATIC ${SOURCES} ${HEADERS} src/language_pack.cpp)
 target_include_directories(mamba PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(mamba PRIVATE Threads::Threads mamba_messages mamba_fast_io)
 
+add_library(mamba_managed STATIC
+    src/managed/lowering.cpp
+    src/managed/jvm.cpp
+    src/managed/cil.cpp
+    src/managed/assembly.cpp
+)
+target_link_libraries(mamba_managed PUBLIC mamba PRIVATE mamba_messages Boost::nowide Boost::uuid)
+
 add_executable(project src/main.cpp src/diagnostic_printer.cpp)
-target_link_libraries(project PRIVATE mamba mamba_messages mamba_fast_io Boost::nowide)
+target_link_libraries(project PRIVATE mamba mamba_managed mamba_messages mamba_fast_io Boost::nowide)
 
 option(MAMBA_ENABLE_LLVM "Build the native LLVM backend when LLVM is available" ON)
 if(MAMBA_ENABLE_LLVM)
@@ -68,6 +76,6 @@ if(MAMBA_ENABLE_LLVM)
         target_link_libraries(project PRIVATE mamba_llvm)
         target_compile_definitions(project PRIVATE MAMBA_HAS_LLVM=1)
     else()
-        message(STATUS "LLVM not found. Building the front end only. Set LLVM_DIR to enable code generation.")
+        message(STATUS "LLVM not found. Set LLVM_DIR to enable native code generation.")
     endif()
 endif()

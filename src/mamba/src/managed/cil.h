@@ -1,0 +1,15 @@
+#pragma once
+
+#include "binary.h"
+#include "module.h"
+
+namespace mamba::managed::cil {
+    using bytes = binary<std::endian::little>;
+
+    // Row numbers in the MemberRef table. The instruction operand includes
+    // the table tag, whereas metadata references use coded indices.
+    enum class string_method : std::uint32_t { concat = 1, equal, unequal };
+
+    void compressed(bytes& out, std::size_t value);
+    bytes encode(const method& body, bytes& user_strings);
+} // namespace mamba::managed::cil
