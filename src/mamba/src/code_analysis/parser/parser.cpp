@@ -1,5 +1,7 @@
 #include <mamba/code_analysis/parser/parser.h>
 
+#include <messages.h>
+
 #include "parse_members.h"
 #include "parse_task.h"
 
@@ -90,7 +92,7 @@ namespace mamba::detail {
 
             token_read take() { return { *this, current }; }
 
-            token_read expect(token_kind expected, std::string_view message) {
+            token_read expect(token_kind expected, message_id<0> message) {
                 if (current.kind == expected) {
                     return take();
                 }
@@ -98,7 +100,7 @@ namespace mamba::detail {
                 return { *this, { expected, current.offset, 0 } };
             }
 
-            void report(std::string_view message) {
+            void report(message_id<0> message) {
                 if (has_lexical_error(current.kind)) {
                     return;
                 }
@@ -108,7 +110,7 @@ namespace mamba::detail {
                 if (!diagnostics.empty() && diagnostics.back().span.offset == current.offset) {
                     return;
                 }
-                diagnostics.push_back({ span_of(current), message });
+                diagnostics.push_back({ span_of(current), output.language(message) });
             }
 
             node_id add(std::size_t start, syntax_value value) {
@@ -126,14 +128,14 @@ namespace mamba::detail {
 
             external_declaration read_abi() {
                 if (current.kind != string_literal) {
-                    report("extern 后需要带双引号的 ABI 名称");
+                    report(msg::expected_abi);
                     return { { current.offset, 0 }, external_abi::invalid };
                 }
                 std::string scratch;
                 const auto name = current.string_value(source, scratch);
                 if (name.empty() || name == "C") return { span_of(current), external_abi::c };
                 if (name == "system") return { span_of(current), external_abi::system };
-                report("不支持的外部 ABI，可使用 \"\"、\"C\" 或 \"system\"");
+                report(msg::unsupported_abi);
                 return { span_of(current), external_abi::invalid };
             }
 
@@ -167,7 +169,7 @@ namespace mamba::detail {
                 if (current.kind == pure_keyword) {
                     const auto modifier = co_await take();
                     if (current.kind != function_keyword) {
-                        report("pure 后需要 fun 和函数定义");
+                        report(msg::expected_pure_function);
                         continue;
                     }
                     publish_member(unit, co_await parse_function(std::nullopt, span_of(modifier)));
@@ -194,7 +196,7 @@ namespace mamba::detail {
                     continue;
                 }
                 if (current.kind != open_brace) {
-                    report("ABI 名称后需要 fun 或 '{'");
+                    report(msg::expected_external_header);
                     continue;
                 }
 
@@ -207,7 +209,7 @@ namespace mamba::detail {
                     }
                     publish_member(unit, co_await parse_function(external));
                 }
-                co_await expect(close_brace, "extern 块中需要函数声明或 '}'");
+                co_await expect(close_brace, msg::expected_external_end);
             }
             previous_end = source.size();
             co_return add(0, std::move(unit));
@@ -215,31 +217,31 @@ namespace mamba::detail {
 
         parse_task parser::parse_function(std::optional<external_declaration> external, std::optional<source_span> purity) {
             const auto keyword = co_await take();
-            const auto name = co_await expect(identifier, "需要函数名");
-            co_await expect(open_parenthesis, "函数名后需要 '('");
+            const auto name = co_await expect(identifier, msg::expected_function_name);
+            co_await expect(open_parenthesis, msg::expected_parameters);
 
             std::vector<parameter> parameters;
             while (current.kind != close_parenthesis && current.kind != end_of_file) {
-                const auto parameter_name = co_await expect(identifier, "需要参数名");
-                co_await expect(colon, "参数名后需要 ':'");
-                const auto type = co_await expect(identifier, "需要参数类型");
+                const auto parameter_name = co_await expect(identifier, msg::expected_parameter_name);
+                co_await expect(colon, msg::expected_parameter_colon);
+                const auto type = co_await expect(identifier, msg::expected_parameter_type);
                 parameters.push_back({ span_of(parameter_name), span_of(type) });
                 if (current.kind != comma) {
                     break;
                 }
                 co_await take();
             }
-            co_await expect(close_parenthesis, "参数列表后需要 ')'");
+            co_await expect(close_parenthesis, msg::expected_parameters_end);
 
             std::optional<source_span> return_type;
             if (current.kind == colon) {
                 co_await take();
-                return_type = span_of(co_await expect(identifier, "需要返回类型"));
+                return_type = span_of(co_await expect(identifier, msg::expected_result_type));
             }
             if (external && current.kind != open_brace) {
                 co_return add(keyword.offset, function_declaration{ span_of(name), std::move(parameters), return_type, *external });
             }
-            if (external) report("外部函数声明不能包含函数体");
+            if (external) report(msg::external_body);
             const auto body = co_await parse_block();
             const auto start = purity ? purity->offset : keyword.offset;
             co_return add(start, function_declaration{ span_of(name), std::move(parameters), return_type, body, purity.has_value() });
@@ -247,14 +249,14 @@ namespace mamba::detail {
 
         parse_task parser::parse_variable() {
             const auto keyword = co_await take();
-            const auto name = co_await expect(identifier, "需要变量名");
+            const auto name = co_await expect(identifier, msg::expected_variable_name);
             std::optional<source_span> type;
             if (current.kind == colon) {
                 co_await take();
-                type = span_of(co_await expect(identifier, "需要变量类型"));
+                type = span_of(co_await expect(identifier, msg::expected_variable_type));
             }
 
-            co_await expect(equals, "变量声明需要 '='");
+            co_await expect(equals, msg::expected_initializer);
             const auto initializer = co_await parse_expression();
             co_return add(keyword.offset, variable_declaration{ keyword.kind, span_of(name), type, initializer });
         }
@@ -278,7 +280,7 @@ namespace mamba::detail {
         }
 
         parse_task parser::parse_block() {
-            const auto opening = co_await expect(open_brace, "需要 '{'");
+            const auto opening = co_await expect(open_brace, msg::expected_block);
             block_statement block;
             // A new function is a recovery point for a missing closing brace.
             while (current.kind != close_brace && current.kind != end_of_file &&
@@ -289,7 +291,7 @@ namespace mamba::detail {
                     co_await take();
                 }
             }
-            co_await expect(close_brace, "语句块末尾需要 '}'");
+            co_await expect(close_brace, msg::expected_block_end);
             co_return add(opening.offset, std::move(block));
         }
 
@@ -315,20 +317,20 @@ namespace mamba::detail {
         parse_task parser::parse_do_while() {
             const auto keyword = co_await take();
             const auto body = co_await parse_statement();
-            co_await expect(while_keyword, "do 语句后需要 while");
+            co_await expect(while_keyword, msg::expected_while);
             const auto condition = co_await parse_expression();
             co_return add(keyword.offset, do_while_statement{ body, condition });
         }
 
         parse_task parser::parse_for() {
             const auto keyword = co_await take();
-            co_await expect(open_parenthesis, "for 后需要 '('");
+            co_await expect(open_parenthesis, msg::expected_for_header);
             const auto initializer = co_await parse_statement();
-            co_await expect(colon, "for 初始化语句后需要 ':'");
+            co_await expect(colon, msg::expected_for_condition);
             const auto condition = co_await parse_expression();
-            co_await expect(colon, "for 条件后需要 ':'");
+            co_await expect(colon, msg::expected_for_update);
             const auto update = co_await parse_expression();
-            co_await expect(close_parenthesis, "for 更新表达式后需要 ')'");
+            co_await expect(close_parenthesis, msg::expected_for_end);
             const auto body = co_await parse_statement();
             co_return add(keyword.offset, for_statement{ initializer, condition, update, body });
         }
@@ -419,7 +421,7 @@ namespace mamba::detail {
                 // Assignment groups right to left. Only a bare name can be its target.
                 if (level == assignment) {
                     if (!std::holds_alternative<name_expression>(output.tree[left].value)) {
-                        report("赋值左侧需要标识符");
+                        report(msg::expected_target);
                     }
                     const auto operation = co_await take();
                     const auto value = co_await parse_expression(assignment);
@@ -440,7 +442,7 @@ namespace mamba::detail {
                 case open_parenthesis: {
                     co_await take();
                     const auto expression = co_await parse_expression();
-                    co_await expect(close_parenthesis, "表达式后需要 ')'");
+                    co_await expect(close_parenthesis, msg::expected_expression_end);
                     co_return add(start, parenthesized_expression{ expression });
                 }
                 case true_keyword:
@@ -467,7 +469,7 @@ namespace mamba::detail {
                         co_await take();
                     } else {
                         // Leave delimiters for the enclosing rule to consume.
-                        report("需要表达式");
+                        report(msg::expected_expression);
                     }
                     co_return add(start, error_expression{});
             }
@@ -488,16 +490,17 @@ namespace mamba::detail {
                 }
                 co_await take();
             }
-            co_await expect(close_parenthesis, "实参列表后需要 ')'");
+            co_await expect(close_parenthesis, msg::expected_arguments_end);
             co_return add(name.offset, call_expression{ span_of(name), std::move(arguments) });
         }
     } // namespace
 
     std::vector<parse_result> parse_members(
-        std::span<const std::string_view> sources, lexer_options options, const member_consumer& on_member) {
+        std::span<const std::string_view> sources, lexer_options options, const member_consumer& on_member, const language_pack& language) {
         std::vector<parse_result> results(sources.size());
         std::deque<parser> parsers;
         for (std::size_t index = 0; index < sources.size(); ++index) {
+            results[index].language = language;
             parsers.emplace_back(index, sources[index], results[index], on_member);
         }
 
@@ -514,6 +517,10 @@ namespace mamba::detail {
 
 namespace mamba {
     std::vector<parse_result> parse_sources(std::span<const std::string_view> sources, lexer_options options) {
-        return detail::parse_members(sources, options, {});
+        return parse_sources(sources, options, {});
+    }
+
+    std::vector<parse_result> parse_sources(std::span<const std::string_view> sources, lexer_options options, const language_pack& language) {
+        return detail::parse_members(sources, options, {}, language);
     }
 } // namespace mamba

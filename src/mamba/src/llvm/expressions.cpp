@@ -1,4 +1,5 @@
 #include "emitter.h"
+#include <messages.h>
 
 #include <llvm/ADT/SmallVector.h>
 
@@ -55,7 +56,7 @@ namespace mamba::codegen {
                 default: break;
             }
         }
-        throw std::logic_error("无法生成表达式");
+        throw std::logic_error(file.syntax.language(msg::emit_expression));
     }
 
     llvm::Value* function_emitter::emit_constant(const constant_value& value) {
@@ -137,7 +138,7 @@ namespace mamba::codegen {
             case less_equals:    return real ? builder.CreateFCmpOLE(left, right) : builder.CreateICmpSLE(left, right);
             case greater:        return real ? builder.CreateFCmpOGT(left, right) : builder.CreateICmpSGT(left, right);
             case greater_equals: return real ? builder.CreateFCmpOGE(left, right) : builder.CreateICmpSGE(left, right);
-            default: throw std::logic_error("无法生成二元运算");
+            default: throw std::logic_error(file.syntax.language(msg::emit_binary));
         }
     }
 

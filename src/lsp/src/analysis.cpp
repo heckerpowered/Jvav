@@ -52,7 +52,7 @@ namespace jvav {
         };
     }
 
-    analysis::analysis(const documents& inputs) {
+    analysis::analysis(const documents& inputs, const mamba::language_pack& language) {
         std::vector<std::string_view> sources;
         for (const auto& [uri, input] : inputs) {
             const std::string_view text = input.editor ? input.editor->text : input.saved.value();
@@ -69,7 +69,7 @@ namespace jvav {
         }
 
         if (sources.empty()) return;
-        context = analyze_sources(sources);
+        context = analyze_sources(sources, {}, language);
         for (std::size_t i = 0; i < files.size(); ++i) {
             auto& names = files[i].names;
             const auto& unit = context.files[i];

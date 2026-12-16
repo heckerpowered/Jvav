@@ -1,19 +1,21 @@
 #include "semantics.h"
+#include <messages.h>
 
 #include "operators.h"
 
 #include <algorithm>
 #include <limits>
 #include <utility>
+#include <variant>
 
 namespace mamba::detail {
     namespace {
         using enum type_symbol;
         using enum value_category;
 
-        std::string spelling(type_symbol type) {
+        std::string_view spelling(type_symbol type) {
             for (const auto& builtin : builtin_types) {
-                if (builtin.type == type) return std::string(builtin.name);
+                if (builtin.type == type) return builtin.name;
             }
             return "<error>";
         }
@@ -24,7 +26,7 @@ namespace mamba::detail {
         class semantic_binder {
         public:
             semantic_binder(file_semantics& target, std::span<const syntax_node> nodes) :
-                context(target.context), file(target.file), source(target.source), nodes(nodes),
+                context(target.context), file(target.file), language(file.syntax.language), source(target.source), nodes(nodes),
                 remaining_concat_bytes(target.remaining_concat_bytes) {}
 
             void bind(member_range member) {
@@ -51,6 +53,7 @@ namespace mamba::detail {
         private:
             const compilation_context& context;
             compilation_unit_result& file;
+            const language_pack& language;
             std::string_view source;
             std::span<const syntax_node> nodes;
             std::size_t& remaining_concat_bytes;
@@ -65,18 +68,27 @@ namespace mamba::detail {
             }
 
             void report_invalid_operator(source_span span, type_symbol left, std::optional<type_symbol> right = std::nullopt) {
-                auto message = "运算符 '" + std::string(span.text(source)) + "' 不适用于 " + spelling(left);
-                if (right) message += " 和 " + spelling(*right);
+                auto message = right ? language(msg::binary_operator, span.text(source), spelling(left), spelling(*right))
+                                     : language(msg::unary_operator, span.text(source), spelling(left));
                 file.binding_diagnostics.push_back({ span, std::move(message) });
             }
 
-            bool require_type(node_id node, type_symbol expected, std::string_view role) {
+            struct argument_position {
+                std::size_t number;
+            };
+
+            bool require_type(node_id node, type_symbol expected, std::variant<message_id<0>, argument_position> role) {
                 auto& value = expression(node);
                 if (value.type == error || expected == error) return false;
 
                 const auto conversion = conversion_to(value.type, expected);
                 if (!conversion) {
-                    report(node, std::string(role) + "需要 " + spelling(expected) + "，实际为 " + spelling(value.type));
+                    if (const auto* argument = std::get_if<argument_position>(&role)) {
+                        report(node, language(msg::argument_type, std::to_string(argument->number), spelling(expected), spelling(value.type)));
+                    } else {
+                        const auto description = language(std::get<message_id<0>>(role));
+                        report(node, language(msg::type_mismatch, description, spelling(expected), spelling(value.type)));
+                    }
                     return false;
                 }
                 value.conversion = *conversion;
@@ -87,13 +99,13 @@ namespace mamba::detail {
                 if (const auto* variable = std::get_if<variable_declaration>(&statement)) {
                     check_variable(node, *variable);
                 } else if (const auto* branch = std::get_if<if_statement>(&statement)) {
-                    require_type(branch->condition, boolean, "if 条件");
+                    require_type(branch->condition, boolean, msg::if_condition);
                 } else if (const auto* loop = std::get_if<while_statement>(&statement)) {
-                    require_type(loop->condition, boolean, "while 条件");
+                    require_type(loop->condition, boolean, msg::while_condition);
                 } else if (const auto* loop = std::get_if<do_while_statement>(&statement)) {
-                    require_type(loop->condition, boolean, "do while 条件");
+                    require_type(loop->condition, boolean, msg::do_condition);
                 } else if (const auto* loop = std::get_if<for_statement>(&statement)) {
-                    require_type(loop->condition, boolean, "for 条件");
+                    require_type(loop->condition, boolean, msg::for_condition);
                 } else if (const auto* jump = std::get_if<return_statement>(&statement)) {
                     check_return(node, *jump);
                 }
@@ -108,26 +120,26 @@ namespace mamba::detail {
                     variable.type = expression(declaration.initializer).type;
                 }
                 if (*variable.type == void_type) {
-                    report(node, "变量不能具有 void 类型");
+                    report(node, language(msg::void_variable));
                     variable.type = error;
                     return;
                 }
-                require_type(declaration.initializer, *variable.type, "初始化表达式");
+                require_type(declaration.initializer, *variable.type, msg::initializer);
             }
 
             void check_return(node_id node, const return_statement& jump) {
                 if (!return_type) {
-                    report(node, "return 只能出现在函数中");
+                    report(node, language(msg::outside_function));
                     return;
                 }
                 if (*return_type == error) return;
 
                 if (*return_type == void_type) {
-                    if (jump.expression) report(node, "void 函数不能返回值");
+                    if (jump.expression) report(node, language(msg::void_return));
                 } else if (!jump.expression) {
-                    report(node, "需要返回 " + spelling(*return_type) + " 类型的值");
+                    report(node, language(msg::missing_result, spelling(*return_type)));
                 } else {
-                    require_type(*jump.expression, *return_type, "返回值");
+                    require_type(*jump.expression, *return_type, msg::return_value);
                 }
             }
 
@@ -157,7 +169,7 @@ namespace mamba::detail {
                             return { integer, prvalue }; // Fold the signed value at the unary node.
                         }
                     }
-                    report(node, "整数字面量超出 int 范围");
+                    report(node, language(msg::integer_range));
                     return {};
                 }
                 if (const auto* value = std::get_if<bool>(&literal.value)) {
@@ -199,7 +211,7 @@ namespace mamba::detail {
                 const auto count = std::min(call.arguments.size(), function.parameters.size());
                 for (std::size_t i = 0; i < count; ++i) {
                     const auto& parameter = std::get<parameter_symbol>(context[function.parameters[i]].value);
-                    require_type(call.arguments[i], parameter.type, "第 " + std::to_string(i + 1) + " 个实参");
+                    require_type(call.arguments[i], parameter.type, argument_position{ i + 1 });
                 }
                 return { function.return_type, prvalue };
             }
@@ -233,8 +245,8 @@ namespace mamba::detail {
                     report_invalid_operator(binary.operator_span, left.type, right.type);
                     return {};
                 }
-                require_type(binary.left, operation->operand_type, "左操作数");
-                require_type(binary.right, operation->operand_type, "右操作数");
+                require_type(binary.left, operation->operand_type, msg::left_operand);
+                require_type(binary.right, operation->operand_type, msg::right_operand);
                 auto constant = fold_binary(binary.operation, left.converted_constant(), right.converted_constant(),
                                             remaining_concat_bytes);
                 return { operation->result_type, prvalue, std::move(constant), operation };
@@ -248,7 +260,7 @@ namespace mamba::detail {
                 const auto& target = context[*id];
                 const auto* variable = std::get_if<variable_symbol>(&target.value);
                 if (variable && variable->read_only) {
-                    report(assignment.target, "不能修改只读变量 '" + target.name + "'");
+                    report(assignment.target, language(msg::readonly_variable, target.name));
                     return {};
                 }
 
@@ -257,7 +269,7 @@ namespace mamba::detail {
                 if (destination == error || source_type == error) return {};
 
                 if (assignment.operation == token_kind::equals) {
-                    if (!require_type(assignment.value, destination, "赋值表达式")) return {};
+                    if (!require_type(assignment.value, destination, msg::assignment)) return {};
                     return { destination, lvalue };
                 }
 
@@ -267,7 +279,7 @@ namespace mamba::detail {
                     report_invalid_operator(assignment.operator_span, destination, source_type);
                     return {};
                 }
-                require_type(assignment.value, operation->operand_type, "右操作数");
+                require_type(assignment.value, operation->operand_type, msg::right_operand);
                 return { destination, lvalue, {}, operation };
             }
         };

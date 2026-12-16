@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cstdlib>
 #include <iostream>
 #include <stdexcept>
 
@@ -54,6 +55,25 @@ namespace jvav {
             return std::string(std::string_view(value.as_string()));
         }
 
+        mamba::language_pack diagnostic_language(const json::object& request) {
+            auto language = mamba::language_pack::from_environment();
+            if (const auto* params = request.if_contains("params"); params && params->is_object()) {
+                const auto* locale = params->as_object().if_contains("locale");
+                if (locale && locale->is_string()) {
+                    language = mamba::language_pack::for_locale(string_from(*locale)).value_or(language);
+                }
+            }
+            const auto* path = std::getenv("MAMBA_LANGUAGE_PACK");
+            if (path && *path) {
+                try {
+                    return language.load(path);
+                } catch (const std::exception& error) {
+                    std::cerr << "lsp: " << error.what() << '\n';
+                }
+            }
+            return language;
+        }
+
         class server {
         public:
             int run() {
@@ -95,12 +115,14 @@ namespace jvav {
         private:
             enum class phase { starting, running, shutdown };
             phase state = phase::starting;
+            mamba::language_pack language;
             documents inputs;
             std::optional<analysis> snapshot;
 
             void request(const json::value& id, std::string_view name, const json::object& message) {
                 json::value result;
                 if (state == phase::starting && name == "initialize") {
+                    language = diagnostic_language(message);
                     result = json::object{ { "capabilities", analysis::capabilities() } };
                     state = phase::running;
                 } else if (state == phase::starting) {
@@ -131,7 +153,7 @@ namespace jvav {
 
                 // Functions are shared, so a change can invalidate diagnostics
                 // and bindings in every other open document.
-                snapshot.emplace(inputs);
+                snapshot.emplace(inputs, language);
                 std::size_t index = 0;
                 for (const auto& [uri, input] : inputs) {
                     if (input.editor) publish(uri, snapshot->diagnostics(index), input.editor->version);

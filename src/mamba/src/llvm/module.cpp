@@ -1,4 +1,5 @@
 #include "emitter.h"
+#include <messages.h>
 
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
@@ -46,7 +47,7 @@ namespace mamba::codegen {
                 const auto id = file.symbol_for(node).value();
                 const auto& symbol = file.symbols[id.index];
                 const auto type = std::get<variable_symbol>(symbol.value).type.value();
-                auto* storage = llvm_type(module.getContext(), type);
+                auto* storage = llvm_type(module.getContext(), type, file.syntax.language);
                 auto* global = new llvm::GlobalVariable(module, storage, false, llvm::GlobalValue::InternalLinkage,
                                                         llvm::Constant::getNullValue(storage), ".global." + symbol.name);
                 globals.emplace(id.index, global);
@@ -135,7 +136,7 @@ namespace mamba::codegen {
                 llvm::MemoryBufferRef buffer({ bytes.data(), bytes.size() }, "jvav");
                 auto part = llvm::parseBitcodeFile(buffer, module.getContext());
                 if (!part) throw std::runtime_error(llvm::toString(part.takeError()));
-                if (linker.linkInModule(std::move(*part))) throw std::runtime_error("无法合并 LLVM 模块");
+                if (linker.linkInModule(std::move(*part))) throw std::runtime_error(compilation.files.front().syntax.language(msg::link_failed));
                 pending.pop_front();
             }
         }

@@ -1,28 +1,32 @@
 #include <mamba/mamba.h>
 #include <mamba/code_generation/llvm.h>
-
-#include <boost/iostreams/device/mapped_file.hpp>
+#include <messages.h>
 
 #include <algorithm>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
-#include <fstream>
-#include <iostream>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include <fast_io.h>
+
 namespace {
+    namespace msg = mamba::msg;
+    using fast_io::io::perrln;
+    using fast_io::mnp::os_c_str;
+    using fast_io::mnp::strvw;
+
     struct options {
         std::vector<const char*> sources;
         std::optional<mamba::llvm_output> format;
         std::filesystem::path output;
     };
 
-    options parse_options(int argc, char* argv[]) {
+    options parse_options(int argc, char* argv[], mamba::language_pack& language) {
         options result;
         bool positional = false;
         for (int i = 1; i < argc; ++i) {
@@ -31,25 +35,36 @@ namespace {
                 result.sources.push_back(argv[i]);
             } else if (argument == "--") {
                 positional = true;
+            } else if (argument == "--locale" || argument == "--language-pack") {
+                if (++i == argc || !*argv[i]) throw std::invalid_argument(language(msg::missing_language, argument));
+                if (argument == "--language-pack") {
+                    language = language.load(argv[i]);
+                } else if (std::string_view(argv[i]) == "auto") {
+                    language = mamba::language_pack::from_environment();
+                } else {
+                    const auto selected = mamba::language_pack::for_locale(argv[i]);
+                    if (!selected) throw std::invalid_argument(language(msg::unknown_locale, argv[i]));
+                    language = *selected;
+                }
             } else if (argument == "--emit-llvm" || argument == "-c") {
-                if (result.format) throw std::invalid_argument("choose one output format");
+                if (result.format) throw std::invalid_argument(language(msg::choose_format));
                 result.format = argument == "-c" ? mamba::llvm_output::object : mamba::llvm_output::ir;
             } else if (argument == "-o") {
-                if (!result.output.empty()) throw std::invalid_argument("multiple output paths");
-                if (++i == argc || !*argv[i]) throw std::invalid_argument("missing path after -o");
+                if (!result.output.empty()) throw std::invalid_argument(language(msg::multiple_outputs));
+                if (++i == argc || !*argv[i]) throw std::invalid_argument(language(msg::missing_output));
                 result.output = argv[i];
             } else {
-                throw std::invalid_argument("unknown option " + std::string(argument));
+                throw std::invalid_argument(language(msg::unknown_option, argument));
             }
         }
 
-        if (result.sources.empty()) throw std::invalid_argument("no input files");
+        if (result.sources.empty()) throw std::invalid_argument(language(msg::no_inputs));
         if (!result.format) {
-            if (!result.output.empty()) throw std::invalid_argument("-o requires --emit-llvm or -c");
+            if (!result.output.empty()) throw std::invalid_argument(language(msg::output_format));
             return result;
         }
 #ifndef MAMBA_HAS_LLVM
-        throw std::runtime_error("LLVM backend unavailable in this build");
+        throw std::runtime_error(language(msg::no_backend));
 #endif
         if (result.output.empty()) {
             result.output = std::filesystem::path(result.sources.front()).filename();
@@ -58,7 +73,7 @@ namespace {
         if (result.output != "-" && std::filesystem::exists(result.output)) {
             for (const auto* source : result.sources) {
                 if (std::filesystem::equivalent(source, result.output)) {
-                    throw std::invalid_argument("output would overwrite an input file");
+                    throw std::invalid_argument(language(msg::overwrite_input));
                 }
             }
         }
@@ -67,30 +82,25 @@ namespace {
 
     struct input_file {
         const char* path;
-        boost::iostreams::mapped_file_source mapping;
-        std::optional<std::string> error_message;
+        fast_io::native_file_loader mapping;
+        std::optional<fast_io::error> read_error;
 
         std::string_view open() {
             try {
-                // A zero-length file cannot be mapped. Still check read access.
-                if (std::filesystem::file_size(path) == 0) {
-                    std::ifstream empty;
-                    empty.exceptions(std::ios::failbit | std::ios::badbit);
-                    empty.open(path, std::ios::binary);
-                    return {};
-                }
-                mapping.open(path);
+                mapping = fast_io::native_file_loader(os_c_str(path));
+                if (mapping.empty()) return {};
                 return { mapping.data(), mapping.size() };
-            } catch (const std::exception& error) {
-                error_message = error.what();
+            } catch (fast_io::error error) {
+                read_error = error;
                 return {};
             }
         }
     };
 
     bool report(const input_file& input, const mamba::compilation_unit_result& result) {
-        if (input.error_message) {
-            std::cerr << input.path << ": error: " << *input.error_message << '\n';
+        const auto& language = result.syntax.language;
+        if (input.read_error) {
+            perrln(os_c_str(input.path), ": ", os_c_str(language(msg::error)), ": ", os_c_str(language(msg::read_failed)), " (", *input.read_error, ")");
             return false;
         }
 
@@ -98,44 +108,51 @@ namespace {
         const auto& starts = result.syntax.lexical.line_starts;
         bool success = true;
         for (const auto& [span, description, severity] : diagnostics) {
-            const auto offset = span.offset;
-            const auto next = std::upper_bound(starts.begin(), starts.end(), offset);
+            const auto next = std::upper_bound(starts.begin(), starts.end(), span.offset);
             const auto line = next - starts.begin();
-            const auto column = offset - *(next - 1) + 1;
+            const auto column = span.offset - *(next - 1) + 1;
             const bool error = severity == mamba::diagnostic_severity::error;
             if (error) success = false;
-            std::cerr << input.path << ':' << line << ':' << column
-                      << (error ? ": error: " : ": warning: ") << description << '\n';
+            const auto label = language(error ? msg::error : msg::warning);
+            perrln(os_c_str(input.path), ":", line, ":", column, ": ", os_c_str(label), ": ", strvw(description));
         }
         return success;
+    }
+
+    int compile(const options& arguments, const mamba::language_pack& language) {
+        std::vector<input_file> inputs(arguments.sources.size());
+        std::vector<std::string_view> sources;
+        sources.reserve(inputs.size());
+        for (std::size_t i = 0; i < inputs.size(); ++i) {
+            inputs[i].path = arguments.sources[i];
+            sources.push_back(inputs[i].open());
+        }
+
+        const auto compilation = mamba::analyze_sources(sources, {}, language);
+        bool success = true;
+        for (std::size_t i = 0; i < compilation.files.size(); ++i) {
+            if (!report(inputs[i], compilation.files[i])) success = false;
+        }
+        if (!success) return EXIT_FAILURE;
+#ifdef MAMBA_HAS_LLVM
+        if (arguments.format) {
+            mamba::emit_llvm(compilation, *arguments.format, arguments.output.string());
+        }
+#endif
+        return EXIT_SUCCESS;
     }
 } // namespace
 
 int main(int argc, char* argv[]) try {
-    const auto arguments = parse_options(argc, argv);
-    std::vector<input_file> inputs(arguments.sources.size());
-    std::vector<std::string_view> sources;
-    sources.reserve(inputs.size());
-    for (std::size_t i = 0; i < inputs.size(); ++i) {
-        inputs[i].path = arguments.sources[i];
-        sources.push_back(inputs[i].open());
+    auto language = mamba::language_pack::from_environment();
+    try {
+        const auto arguments = parse_options(argc, argv, language);
+        return compile(arguments, language);
+    } catch (const std::exception& error) {
+        perrln("mamba: ", os_c_str(language(msg::error)), ": ", os_c_str(error.what()));
+        return EXIT_FAILURE;
     }
-
-    const auto compilation = mamba::analyze_sources(sources);
-    bool success = true;
-    for (std::size_t i = 0; i < compilation.files.size(); ++i) {
-        if (!report(inputs[i], compilation.files[i])) {
-            success = false;
-        }
-    }
-    if (!success) return EXIT_FAILURE;
-#ifdef MAMBA_HAS_LLVM
-    if (arguments.format) {
-        mamba::emit_llvm(compilation, *arguments.format, arguments.output.string());
-    }
-#endif
-    return EXIT_SUCCESS;
-} catch (const std::exception& error) {
-    std::cerr << "mamba: error: " << error.what() << '\n';
+} catch (fast_io::error) {
+    // No further diagnostic can be written if stderr itself has failed.
     return EXIT_FAILURE;
 }

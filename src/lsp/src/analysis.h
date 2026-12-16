@@ -23,7 +23,7 @@ namespace jvav {
     // are local to this snapshot and must never cross a reanalysis.
     class analysis {
     public:
-        explicit analysis(const documents& inputs);
+        explicit analysis(const documents& inputs, const mamba::language_pack& language);
 
         static json::object capabilities();
         json::array diagnostics(std::size_t index) const;

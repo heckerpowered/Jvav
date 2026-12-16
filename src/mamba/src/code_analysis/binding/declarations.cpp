@@ -1,4 +1,5 @@
 #include <mamba/code_analysis/compilation.h>
+#include <messages.h>
 
 #include "../flow/lowering.h"
 #include "../parser/parse_members.h"
@@ -44,14 +45,14 @@ namespace mamba::detail {
         };
 
         void report_duplicate(compilation_unit_result& file, const symbol& declaration) {
-            file.binding_diagnostics.push_back({ declaration.name_span, "重复声明 '" + declaration.name + "'" });
+            file.binding_diagnostics.push_back({ declaration.name_span, file.syntax.language(msg::duplicate_declaration, declaration.name) });
         }
 
         void bind_call(compilation_unit_result& file, node_id node, const call_expression& call,
                        symbol_id target, const symbol& declaration) {
             const auto* function = std::get_if<function_symbol>(&declaration.value);
             if (!function) {
-                file.binding_diagnostics.push_back({ call.name, "'" + declaration.name + "' 不是函数" });
+                file.binding_diagnostics.push_back({ call.name, file.syntax.language(msg::not_function, declaration.name) });
                 return;
             }
             file.bindings.emplace(node.index, target);
@@ -60,8 +61,7 @@ namespace mamba::detail {
             const auto actual = call.arguments.size();
             if (actual != expected) {
                 file.binding_diagnostics.push_back({
-                    call.name, "函数 '" + declaration.name + "' 需要 " + std::to_string(expected) +
-                        " 个参数，实际传入 " + std::to_string(actual) + " 个"
+                    call.name, file.syntax.language(msg::argument_count, declaration.name, std::to_string(expected), std::to_string(actual))
                 });
             }
         }
@@ -102,7 +102,7 @@ namespace mamba::detail {
                 const auto spelling = name.text(source);
                 const auto type = lookup_type(spelling);
                 if (type == type_symbol::error) {
-                    output.binding_diagnostics.push_back({ name, "未知类型 '" + std::string(spelling) + "'" });
+                    output.binding_diagnostics.push_back({ name, output.syntax.language(msg::unknown_type, spelling) });
                 }
                 return type;
             }
@@ -116,7 +116,7 @@ namespace mamba::detail {
             type_symbol bind_signature_type(source_span name, const function_declaration& function) {
                 const auto type = bind_type(name);
                 if (function.external() && type == type_symbol::string) {
-                    output.binding_diagnostics.push_back({ name, "外部函数不能直接传递或返回 Jvav string" });
+                    output.binding_diagnostics.push_back({ name, output.syntax.language(msg::external_string) });
                     return type_symbol::error;
                 }
                 return type;
@@ -133,7 +133,7 @@ namespace mamba::detail {
                 output.bindings.emplace(node.index, id);
                 const auto name = function.name.text(source);
                 if (function.external() && name.starts_with("jvav_rt_")) {
-                    output.binding_diagnostics.push_back({ function.name, "外部符号前缀 jvav_rt_ 已由运行库使用" });
+                    output.binding_diagnostics.push_back({ function.name, output.syntax.language(msg::reserved_prefix) });
                 }
                 const bool declared = file.globals.declare(name, id);
                 if (declared) {
@@ -158,7 +158,7 @@ namespace mamba::detail {
                 for (const auto& parameter : declaration.parameters) {
                     auto type = bind_signature_type(parameter.type, declaration);
                     if (type == type_symbol::void_type) {
-                        output.binding_diagnostics.push_back({ parameter.type, "参数不能具有 void 类型" });
+                        output.binding_diagnostics.push_back({ parameter.type, output.syntax.language(msg::void_parameter) });
                         type = type_symbol::error;
                     }
                     const auto parameter_id = add_symbol(parameter.name, parameter_symbol{ function, type });
@@ -248,7 +248,7 @@ namespace mamba::detail {
                         output.loop_targets.emplace(node.index, *enclosing_loop);
                     } else {
                         const auto span = nodes[node.index].span;
-                        output.binding_diagnostics.push_back({ span, std::string(span.text(source)) + " 只能出现在循环体中" });
+                        output.binding_diagnostics.push_back({ span, output.syntax.language(msg::outside_loop, span.text(source)) });
                     }
                 } else if (const auto* jump = std::get_if<return_statement>(&statement)) {
                     if (jump->expression) {
@@ -274,12 +274,12 @@ namespace mamba::detail {
                 const auto name = span.text(source);
                 const auto id = enclosing.lookup(name);
                 if (!id) {
-                    output.binding_diagnostics.push_back({ span, "未声明的标识符 '" + std::string(name) + "'" });
+                    output.binding_diagnostics.push_back({ span, output.syntax.language(msg::undeclared_name, name) });
                     return;
                 }
                 const auto& declaration = output.symbols[id->index];
                 if (std::holds_alternative<function_symbol>(declaration.value)) {
-                    output.binding_diagnostics.push_back({ span, "'" + declaration.name + "' 不是变量或参数" });
+                    output.binding_diagnostics.push_back({ span, output.syntax.language(msg::not_variable, declaration.name) });
                     return;
                 }
                 if (const auto* variable = std::get_if<variable_symbol>(&declaration.value)) {
@@ -351,7 +351,7 @@ namespace mamba::detail {
                 if (target) {
                     bind_call(file, node, call, *target, context[*target]);
                 } else {
-                    file.binding_diagnostics.push_back({ call.name, "未声明的函数 '" + std::string(name) + "'" });
+                    file.binding_diagnostics.push_back({ call.name, file.syntax.language(msg::undeclared_function, name) });
                 }
             }
         }
@@ -360,12 +360,18 @@ namespace mamba::detail {
 
 namespace mamba {
     compilation_context analyze_sources(std::span<const std::string_view> sources, lexer_options options) {
+        return analyze_sources(sources, options, {});
+    }
+
+    compilation_context analyze_sources(std::span<const std::string_view> sources, lexer_options options, const language_pack& language) {
         compilation_context context;
         context.files.resize(sources.size());
         std::vector<detail::file_effects> effects(sources.size());
         std::vector<detail::file_binding> bindings;
         bindings.reserve(sources.size());
         for (std::size_t index = 0; index < sources.size(); ++index) {
+            // Binding can report an error before the parser publishes the completed file.
+            context.files[index].syntax.language = language;
             bindings.emplace_back(detail::file_semantics{ context, context.files[index], sources[index] }, effects[index]);
         }
 
@@ -373,7 +379,7 @@ namespace mamba {
             detail::member_binder binder(index, nodes, bindings[index]);
             binder.bind(member);
         };
-        auto syntax = detail::parse_members(sources, options, bind_member);
+        auto syntax = detail::parse_members(sources, options, bind_member, language);
 
         detail::publish_functions(context, bindings);
         for (std::size_t index = 0; index < sources.size(); ++index) {

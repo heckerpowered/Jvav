@@ -1,3 +1,30 @@
+FetchContent_Declare(fast_io
+    URL https://github.com/cppfastio/fast_io/archive/4775a7dc41be07046e773eb042389096ce6664d2.tar.gz
+    DOWNLOAD_EXTRACT_TIMESTAMP ON
+    SOURCE_SUBDIR include
+)
+FetchContent_MakeAvailable(fast_io)
+add_library(mamba_fast_io INTERFACE)
+target_include_directories(mamba_fast_io SYSTEM INTERFACE "${fast_io_SOURCE_DIR}/include")
+
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+set(language_dir "${CMAKE_CURRENT_BINARY_DIR}/languages")
+set(language_compiler "${CMAKE_CURRENT_SOURCE_DIR}/tools/compile_languages.py")
+set(catalogs "${CMAKE_CURRENT_SOURCE_DIR}/locales/en.json" "${CMAKE_CURRENT_SOURCE_DIR}/locales/zh-CN.json")
+set(language_resources
+    "${language_dir}/messages.h" "${language_dir}/builtin_packs.inc"
+    "${language_dir}/en.mlang" "${language_dir}/zh-CN.mlang"
+)
+add_custom_command(OUTPUT ${language_resources}
+    COMMAND Python3::Interpreter "${language_compiler}" --output "${language_dir}" --embed ${catalogs}
+    DEPENDS "${language_compiler}" ${catalogs}
+    VERBATIM
+)
+add_custom_target(mamba_languages DEPENDS ${language_resources})
+add_library(mamba_messages INTERFACE)
+add_dependencies(mamba_messages mamba_languages)
+target_include_directories(mamba_messages INTERFACE "${language_dir}")
+
 file(GLOB_RECURSE SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/code_analysis/*.cpp"
 )
@@ -8,12 +35,12 @@ file(GLOB_RECURSE HEADERS CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/code_analysis/*.h"
 )
 
-add_library(mamba STATIC ${SOURCES} ${HEADERS})
+add_library(mamba STATIC ${SOURCES} ${HEADERS} src/language_pack.cpp)
 target_include_directories(mamba PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_link_libraries(mamba PRIVATE Threads::Threads)
+target_link_libraries(mamba PRIVATE Threads::Threads mamba_messages mamba_fast_io)
 
 add_executable(project src/main.cpp)
-target_link_libraries(project PRIVATE mamba Boost::iostreams)
+target_link_libraries(project PRIVATE mamba mamba_messages mamba_fast_io)
 
 option(MAMBA_ENABLE_LLVM "Build the native LLVM backend when LLVM is available" ON)
 if(MAMBA_ENABLE_LLVM)
@@ -31,7 +58,7 @@ if(MAMBA_ENABLE_LLVM)
             src/llvm/expressions.cpp
         )
         target_include_directories(mamba_llvm SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
-        target_link_libraries(mamba_llvm PUBLIC mamba)
+        target_link_libraries(mamba_llvm PUBLIC mamba PRIVATE mamba_messages)
         if(TARGET LLVM)
             target_link_libraries(mamba_llvm PRIVATE LLVM)
         else()

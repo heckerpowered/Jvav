@@ -7,7 +7,7 @@
 
 namespace mamba::codegen {
     void emit_module(llvm::Module& module, const compilation_context& compilation);
-    llvm::Type* llvm_type(llvm::LLVMContext& context, type_symbol type);
+    llvm::Type* llvm_type(llvm::LLVMContext& context, type_symbol type, const language_pack& language);
     llvm::Function& declare_function(llvm::Module& module, const compilation_context& compilation, symbol_id id);
 
     // Global addresses live for the module. A function owns its local slots.

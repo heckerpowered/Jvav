@@ -137,7 +137,7 @@ Parser 将需要保留的种类、文件内区间和字面量值写入语法树�
 
 同一文件的 `consume(file_index, cursor)` 串行调用，可以切换工作线程。不同文件的回调可并行。Parser 按文件保留解析上下文，不能保留游标引用。回调内先检查 `cursor.peek()`，需要前瞻时再检查 `cursor.peek(1)`。缺少输入时返回，调度器在下一片就绪后重新调用。每次返回最多留下一个等待前瞻的 Token，最后一片必须消费到 EOF。违约或回调抛异常时，调度器停止派发新任务，等待工作线程退出后向调用方传播异常。
 
-命令行依次打开输入文件的只读映射后调用 [`analyze_sources`](../src/mamba/include/mamba/code_analysis/compilation.h)。空文件无需映射。读取失败或出现词法、语法、绑定错误时返回非零退出码。诊断按文件输入顺序、源码位置合并，行号和字节列从 1 开始。默认只执行前端分析，生成 IR 和目标文件的选项见 [LLVM 后端](llvm.md)。只需要语法树时可直接调用 [`parse_sources`](../src/mamba/include/mamba/code_analysis/parser/parser.h)。
+命令行通过 fast_io 映射各个输入文件，将映射作为只读视图传给 [`analyze_sources`](../src/mamba/include/mamba/code_analysis/compilation.h)。空文件无需映射。读取失败或出现词法、语法、绑定错误时返回非零退出码。诊断按文件输入顺序、源码位置合并，行号和字节列从 1 开始。诊断语言由[语言包](diagnostics.md)决定。默认只执行前端分析，生成 IR 和目标文件的选项见 [LLVM 后端](llvm.md)。只需要语法树时可直接调用 [`parse_sources`](../src/mamba/include/mamba/code_analysis/parser/parser.h)。
 
 每个文件有一个[递归下降 Parser](../src/mamba/src/code_analysis/parser/parser.cpp)。分片用尽时，正在读取下一个 Token 的语法规则挂起，回调返回并释放当前分片。下一片到达后从原位置恢复。纯空白片不会结束表达式，只有文件末尾产生 EOF。不同文件可同时解析，同一文件的语法规则按源码顺序执行。
 

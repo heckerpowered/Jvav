@@ -1,4 +1,5 @@
 #include "purity.h"
+#include <messages.h>
 
 #include <algorithm>
 #include <deque>
@@ -125,12 +126,13 @@ namespace mamba::detail {
             }
 
             std::string explain(const effect_site& first) {
+                const auto& language = context.files[first.function.file_index].syntax.language;
                 auto path = context[first.function].name;
                 auto* site = &first;
                 while (site->kind == effect_kind::call) {
                     const auto& callee = context[site->target];
                     if (context.function_syntax(site->target).external()) {
-                        return "无法证明 pure 函数的纯度，" + path + " 调用了缺少效果契约的外部函数 '" + callee.name + "'";
+                        return language(msg::pure_external, path, callee.name);
                     }
                     path += " -> " + callee.name;
                     site = summary(site->target).cause;
@@ -138,12 +140,12 @@ namespace mamba::detail {
 
                 const auto& global = context[site->target];
                 if (site->kind == effect_kind::write_global) {
-                    return "pure 函数不能修改全局变量，" + path + " 写入了 '" + global.name + "'";
+                    return language(msg::pure_write, path, global.name);
                 }
                 if (std::get<variable_symbol>(global.value).read_only) {
-                    return "无法证明 pure 函数的纯度，" + path + " 读取了无法折叠为常量的全局 let '" + global.name + "'";
+                    return language(msg::pure_let, path, global.name);
                 }
-                return "pure 函数不能读取可变全局变量，" + path + " 读取了 '" + global.name + "'";
+                return language(msg::pure_read, path, global.name);
             }
         };
     } // namespace

@@ -96,4 +96,5 @@ namespace mamba {
     // Functions participate in compilation-wide lookup. Variables are file-local.
     [[nodiscard]] compilation_context analyze_sources(
         std::span<const std::string_view> sources, lexer_options options = {});
+    [[nodiscard]] compilation_context analyze_sources(std::span<const std::string_view> sources, lexer_options options, const language_pack& language);
 } // namespace mamba

@@ -1,4 +1,5 @@
 #include "lowering.h"
+#include <messages.h>
 
 #include <utility>
 
@@ -82,7 +83,7 @@ namespace mamba::detail {
 
                     const auto span = nodes[boundary.statement.index].span;
                     if (span.length == 0) continue;
-                    file.binding_diagnostics.push_back({ span, "不可达的代码", diagnostic_severity::warning });
+                    file.binding_diagnostics.push_back({ span, file.syntax.language(msg::unreachable), diagnostic_severity::warning });
                 }
             }
 
@@ -259,7 +260,7 @@ namespace mamba::detail {
         const auto& symbol = file.symbols[id->index];
         const auto result = std::get<function_symbol>(symbol.value).return_type;
         if (result != type_symbol::void_type && result != type_symbol::error && graph.can_fall_through()) {
-            file.binding_diagnostics.push_back({ function.name, "函数 '" + symbol.name + "' 并非所有路径都返回值" });
+            file.binding_diagnostics.push_back({ function.name, file.syntax.language(msg::missing_return, symbol.name) });
         }
         file.control_flow.emplace(declaration.index, std::move(graph));
     }

@@ -1,4 +1,5 @@
 #include "emitter.h"
+#include <messages.h>
 
 #include <llvm/IR/Attributes.h>
 #include <llvm/IR/CallingConv.h>
@@ -26,16 +27,16 @@ namespace mamba::codegen {
         }
     } // namespace
 
-    llvm::Type* llvm_type(llvm::LLVMContext& context, type_symbol type) {
+    llvm::Type* llvm_type(llvm::LLVMContext& context, type_symbol type, const language_pack& language) {
         switch (type) {
             case type_symbol::integer:   return llvm::Type::getInt32Ty(context);
             case type_symbol::boolean:   return llvm::Type::getInt1Ty(context);
             case type_symbol::real:      return llvm::Type::getDoubleTy(context);
             case type_symbol::string:    return llvm::PointerType::getUnqual(context);
             case type_symbol::void_type: return llvm::Type::getVoidTy(context);
-            case type_symbol::error:     throw std::logic_error("无法为错误类型生成 LLVM IR");
+            case type_symbol::error:     throw std::logic_error(language(msg::invalid_type));
         }
-        throw std::logic_error("未知类型");
+        throw std::logic_error(language(msg::unrecognized_type));
     }
 
     llvm::Function& declare_function(llvm::Module& module, const compilation_context& compilation, symbol_id id) {
@@ -46,14 +47,15 @@ namespace mamba::codegen {
         if (auto* existing = module.getFunction(linkage_name)) return *existing;
 
         const auto& signature = std::get<function_symbol>(symbol.value);
+        const auto& language = compilation.files[id.file_index].syntax.language;
         auto& context = module.getContext();
         std::vector<llvm::Type*> parameters;
         for (const auto parameter : signature.parameters) {
             const auto type = std::get<parameter_symbol>(compilation[parameter].value).type;
-            parameters.push_back(llvm_type(context, type));
+            parameters.push_back(llvm_type(context, type, language));
         }
 
-        auto* result = llvm_type(context, signature.return_type);
+        auto* result = llvm_type(context, signature.return_type, language);
         auto* type = llvm::FunctionType::get(result, parameters, false);
         auto* function = llvm::Function::Create(type, llvm::GlobalValue::ExternalLinkage, linkage_name, module);
         if (const auto* external = compilation.function_syntax(id).external()) {
@@ -108,7 +110,7 @@ namespace mamba::codegen {
     }
 
     void function_emitter::allocate_local(symbol_id id, type_symbol type) {
-        auto* storage_type = llvm_type(module.getContext(), type);
+        auto* storage_type = llvm_type(module.getContext(), type, file.syntax.language);
         auto* slot = builder.CreateAlloca(storage_type, nullptr, compilation[id].name + ".addr");
         locals.emplace(id.index, slot);
         if (type == type_symbol::string) {
@@ -161,7 +163,7 @@ namespace mamba::codegen {
     }
 
     llvm::Value* function_emitter::load(symbol_id id, type_symbol type) {
-        auto* value = builder.CreateLoad(llvm_type(module.getContext(), type), address(id), compilation[id].name);
+        auto* value = builder.CreateLoad(llvm_type(module.getContext(), type, file.syntax.language), address(id), compilation[id].name);
         if (type == type_symbol::string) retain(value);
         return value;
     }
