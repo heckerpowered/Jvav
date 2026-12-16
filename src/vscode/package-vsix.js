@@ -22,7 +22,7 @@ function notices(inputs) {
 }
 
 async function pack() {
-    const executable = process.platform === 'win32' ? 'jvav-lsp.exe' : 'jvav-lsp';
+    const executable = process.platform === 'win32' ? 'lsp.exe' : 'lsp';
     const server = process.argv[2] || path.resolve('../../build/vsix', executable);
     const bundle = await esbuild.build({
         entryPoints: ['extension.js'],

@@ -30,7 +30,7 @@ if(NOT DEFINED CMAKE_ARCHIVE_OUTPUT_DIRECTORY)
 endif()
 
 add_subdirectory(src/mamba)
-add_subdirectory(src/jvav-lsp)
+add_subdirectory(src/lsp)
 
 if(TARGET mamba_llvm)
     # Generated programs link the runtime separately from the compiler.

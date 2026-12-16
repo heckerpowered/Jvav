@@ -26,7 +26,7 @@ let answer = sum(10)
 
 ```sh
 cmake -S . -B build/vsix -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build/vsix --target jvav-lsp
+cmake --build build/vsix --target lsp
 cd src/vscode
 pnpm install --frozen-lockfile --ignore-scripts
 pnpm run package
@@ -36,4 +36,4 @@ pnpm run package
 
 ## 独立语言服务器
 
-`jvav-lsp` 通过标准输入输出使用 LSP，文档同步方式为全文同步，位置单位为 UTF-16。其他客户端可以直接使用打开的文档。VS Code 额外发送 `jvav/workspaceFiles` 通知来同步尚未打开的源码，参数为 `{ reset: boolean, files: { uri: string, text?: string }[] }`。设置 `reset` 会替换磁盘文件列表，省略 `text` 会移除对应的磁盘版本。
+`lsp` 通过标准输入输出使用 LSP，文档同步方式为全文同步，位置单位为 UTF-16。其他客户端可以直接使用打开的文档。VS Code 额外发送 `jvav/workspaceFiles` 通知来同步尚未打开的源码，参数为 `{ reset: boolean, files: { uri: string, text?: string }[] }`。设置 `reset` 会替换磁盘文件列表，省略 `text` 会移除对应的磁盘版本。

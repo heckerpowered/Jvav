@@ -4,7 +4,7 @@ const { LanguageClient, State } = require('vscode-languageclient/node');
 let client;
 
 async function activate(context) {
-    const executable = process.platform === 'win32' ? 'jvav-lsp.exe' : 'jvav-lsp';
+    const executable = process.platform === 'win32' ? 'lsp.exe' : 'lsp';
     client = new LanguageClient('jvav', 'Jvav', {
         command: context.asAbsolutePath('dist/' + executable)
     }, {

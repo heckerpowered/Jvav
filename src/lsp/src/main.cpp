@@ -198,6 +198,6 @@ int main() try {
     std::cin.tie(nullptr);
     return jvav::server{}.run();
 } catch (const std::exception& error) {
-    std::cerr << "jvav-lsp: " << error.what() << '\n';
+    std::cerr << "lsp: " << error.what() << '\n';
     return 1;
 }
