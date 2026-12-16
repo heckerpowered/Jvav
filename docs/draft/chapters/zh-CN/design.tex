@@ -1,0 +1,364 @@
+\topic{效应与纯度}
+\lead{纯度约束计算能观察的输入和能产生的效应。算法由程序作者选择。}
+
+\begin{draftclause}{纯计算}{effect.pure}
+
+\pnum 纯计算仅依赖其声明的输入。对于相同的输入，在所用操作的规则范围内，纯计算必须产生相同的结果。
+
+\pnum 纯计算必须保持外部可观察状态不变，不得执行外部输入或输出。
+
+\begin{lstlisting}[language=Jvav]
+pure fun fare(distance: int, rate: int): int {
+    if distance <= 0 { return 0 }
+    return distance * rate
+}
+\end{lstlisting}
+
+\example{假定乘积在 \code{int} 的表示范围内。查询可变的费率表会引入隐式依赖。将费率传给 \code{fare} 使这项依赖显式化。}
+\end{draftclause}
+
+\begin{draftclause}{效应传播}{effect.general}
+
+\pnum 调用的效应包括为完成该调用而执行的操作所产生的效应，其中包括访问属性、获取隐式上下文实参以及请求延迟计算的结果。
+
+\pnum 丢弃调用结果不会消除调用的效应。调用约定本身不能作为纯度的证据。
+\end{draftclause}
+
+\begin{draftclause}{局部修改与控制流}{effect.local}
+
+\pnum 纯函数能包含分支和循环。局部修改、内存分配、临时资源、效应推断及 \code{transition fun} 的规则尚未确定，见 \issue{O08}。
+\end{draftclause}
+
+\begin{draftclause}{纯度的证据}{effect.analysis}
+
+\pnum 无法证明函数为纯，不足以断定该函数具有效应。
+
+\begin{drafttable}{P{.29\linewidth}Y}
+\textbf{结论} & \textbf{证据} \\\midrule
+已证明为纯 & \code{fare} 仅依赖其实参和纯操作。 \\
+已知具有效应 & \code{getchar} 读取外部输入。 \\
+证据不足 & 外部函数没有可信的效应契约。 \\
+\end{drafttable}
+
+\note{\textbf{分析方法。}编译器能将读、写和调用的摘要传播给调用方。对于相互递归的一组函数，可重复这一步骤，直至摘要不再变化。}
+\end{draftclause}
+
+\clearpage
+\begingroup
+\def\currentpart{现行子集}
+{\color{blueink}\meta{\currentpart}\hfill\meta{\draftsection}\par}
+{\sffamily\bfseries\fontsize{28}{32}\selectfont Mamba 的纯度检查\par}
+\lead{纯度是计算的性质。纯函数能使用私有存储，也能调用普通辅助函数。}
+
+\begin{draftclause}{检查范围}{effect.checking}
+
+\pnum 对每个 \code{pure} 定义，Mamba 检查所有可达操作，并跨文件追踪调用。被调用的函数无需另行声明为纯函数。
+
+\pnum 若所有可达操作和调用均满足限制，则允许递归。若无法证明纯度，诊断会指出导致证明失败的操作及其调用路径。
+
+\begin{lstlisting}[language=Jvav]
+fun square(x: int): int {
+    return x * x
+}
+
+pure fun sumSquares(limit: int): int {
+    var total = 0
+    for (var i = 0 : i < limit : i += 1) {
+        total += square(i)
+    }
+    return total
+}
+\end{lstlisting}
+
+\example{假定算术结果在 \code{int} 的表示范围内。每次调用都有各自的 \code{total} 和 \code{i} 绑定。辅助函数 \code{square} 仅使用其实参。计算结果仅依赖 \code{limit}。}
+\end{draftclause}
+
+\begin{draftclause}{局部绑定与文件作用域绑定}{effect.private}
+
+\pnum 纯函数可以对自身可写的局部变量和形参重新赋值。对顶层 \code{var} 的任何可达读写操作均违反纯度要求。
+
+\pnum 仅当顶层 \code{let} 的值能折叠为常量时，才允许将它用作输入。
+\end{draftclause}
+
+\begin{draftclause}{分析的局限}{effect.boundary}
+
+\pnum 可达的外部调用缺少可信的效应契约，因而使纯度无法得到证明。
+
+\pnum 分析排除不可达的基本块和已折叠为常量的表达式。分析不保证计算终止。
+
+\example{在 \code{false \&\& probe()} 中，对 \code{probe} 的调用不产生效应。}
+
+\pnum 可变引用和外部效应的规则尚未确定，见 \issue{O08} 和 \issue{O22}。
+\end{draftclause}
+\clearpage
+\endgroup
+
+\topic{访问与生存期}
+\lead{绑定决定名字能否重新赋值。访问路径限定对所指对象的操作。}
+
+\begin{draftclause}{访问路径}{types.access}
+
+\pnum 以下拟议写法区分值和对已有对象的访问。
+
+\begin{drafttable}{P{.21\linewidth}YY}
+\textbf{写法} & \textbf{含义} & \textbf{限制} \\\midrule
+\code{T} & 类型为 \code{T} 的值。 & 值的表示方式不赋予额外的访问权限。 \\
+\code{view T} & 对对象的只读借用。 & 借用不得超出允许的生存期。 \\
+\code{mut T} & 允许修改对象的路径。 & 生存期、别名和效应限制仍然适用。 \\
+\end{drafttable}
+\end{draftclause}
+
+\begin{draftclause}{视图的生存期}{access.view}
+
+\pnum 保留视图的计算必须遵守借用的生存期限制，即使计算发生在调用返回之后也如此。
+
+\pnum 视图无需单独复制其指称的对象。若另一条路径允许修改该对象，则仅凭视图无法保证连续多次读取能观察到相同的值。
+
+\example{函数借用文档以测量其宽度。若返回宽度，借用可随调用结束。若返回仍需读取该文档的延迟计算，则该计算会保留借用。}
+
+\pnum 别名、临时对象的生存期和再借用的规则尚未确定，见 \issue{O09}。
+\end{draftclause}
+
+\begin{draftclause}{访问限制}{access.mut}
+
+\pnum 在生存期允许的情况下，可变路径能提供只读视图。接收方不能仅凭该视图取得写权限。
+
+\pnum 获准修改对象既不意味着独占该对象的所有权，也不意味着操作已同步。
+\end{draftclause}
+
+\begin{draftclause}{修饰符组合}{types}
+
+\pnum 在拟议设计中，\code{view mut T} 非良构，因为两个修饰符施加的访问要求互不相容。名为 \code{View} 的类型没有特殊地位。
+
+\pnum 访问修饰符与状态转移、延迟求值和上下文形参可以如何组合，尚未确定，见 \issue{O10}。
+\end{draftclause}
+
+\topic{状态转移}
+\lead{状态转移描述对特定对象的更新。调用方能计算并保存一次转移，待日后再应用。}
+
+\begin{draftclause}{指定的根对象}{trans.input}
+
+\pnum \emph{根对象}提供状态转移的输入状态。计算转移时，为根对象的选定分量指定替换值，根对象本身保持不变。
+
+\pnum 暂定写法对输入和结果均使用 \code{transition T}。如何在静态分析时区分二者，以及如何将根对象绑定到调用，尚未确定，见 \issue{O11}。
+
+\begin{lstlisting}[language=Jvav]
+pure fun move(p: transition Point, dt: int): transition Point {
+    let next = p.velocity + p.acceleration * dt
+    return {
+        position = p.position + next * dt
+        velocity = next
+    }
+}
+\end{lstlisting}
+
+\example{假定四个标量字段相互独立，算术运算精确，根对象有效。函数 \code{move} 先计算新速度，再用它计算新位置。显示颜色与运动无关。}
+\end{draftclause}
+
+\begin{draftclause}{读集与写集}{trans.dependencies}
+
+\pnum \emph{读集}由计算时读取其输入值的分量组成。\emph{写集}由结果中指定了替换值的分量组成。
+
+\example{当 \code{dt = 1} 且输入如下表所示时，\code{next} 的值为 5。在应用转移之前，位置和速度均保持其输入值。}
+
+\begin{drafttable}{P{.26\linewidth}P{.16\linewidth}YY}
+\textbf{分量} & \textbf{读取值} & \textbf{替换值} & \textbf{应用后} \\\midrule
+位置 & 10 & 15 & 15 \\
+速度 & 3 & 5 & 5 \\
+加速度 & 2 & 未指定 & 2 \\
+颜色 & 未读取 & 未指定 & 不变 \\
+\end{drafttable}
+\end{draftclause}
+
+\begin{draftclause}{应用与权限}{trans.apply}
+
+\pnum 调用方必须有权修改与转移相容的目标。计算或传递转移不赋予该权限。
+
+\example{\code{transition(point) = move(point, 1)} 将结果应用于 \code{point}。}
+\end{draftclause}
+
+\topic{状态转移的输入状态}
+\lead{通过转移的根对象进行的所有读取都观察到同一逻辑状态。因此，交换两个字段无需显式引入临时变量。}
+
+\begin{draftclause}{输入状态}{trans.old}
+
+\pnum 状态转移的\emph{输入状态}是计算该转移所依据的指定根对象的逻辑状态。
+
+\pnum 通过根对象进行的每次读取均观察到输入状态。为一个分量指定替换值不会改变后续读取所能取得的值。
+
+\begin{lstlisting}[language=Jvav]
+pure fun swap(pair: transition Pair): transition Pair {
+    return {
+        a = pair.b
+        b = pair.a
+    }
+}
+\end{lstlisting}
+
+\example{对于输入 $(2,7)$，第一项替换为 \code{a} 指定值 7。第二项替换读取 \code{a} 的原值 2。将转移应用于输入状态得到 $(7,2)$。若在读取 \code{a} 前先存入 7，就会得到 $(7,7)$，违反输入状态规则。}
+\end{draftclause}
+
+\begin{draftclause}{稀疏更新}{trans.result}
+
+\pnum 设 $S_0$ 为有效根对象的输入状态，$W$ 为根据 $S_0$ 计算出的从字段到替换值的有限映射。成功地将转移应用于 $S_0$ 后，所得状态 $S_1$ 对每个独立字段 $p$ 满足下式。
+\[
+ S_1[p] =
+ \left\{\begin{array}{ll}
+ W[p] & p \in \operatorname{dom}(W),\\[2pt]
+ S_0[p] & p \notin \operatorname{dom}(W).
+ \end{array}\right.
+\]
+
+\pnum 省略的分量保留其输入值。空映射保持所有字段的值不变。空映射对版本元数据的影响尚未确定，见 \issue{O15}。
+
+\note{嵌套路径、引用、设值器和别名还需进一步规定（\issue{O14}、\issue{O15}）。}
+\end{draftclause}
+
+\begin{draftclause}{原地执行}{trans.fusion}
+
+\pnum 在保持规定行为的前提下，实现可以原地计算并应用转移。输入状态无需单独的物理副本。
+
+\example{对于 \code{swap}，实现能在写入任一替换值前将两个值都载入寄存器。仅凭这一操作顺序不能保证另一线程同时观察到两次写入。可见性问题尚未确定，见 \issue{O20}。}
+\end{draftclause}
+
+\topic{状态转移的组合}
+\lead{保存转移即保留计算结果。其有效性可能取决于目标的身份和历史。}
+
+\begin{draftclause}{计算与应用}{trans.timing}
+
+\pnum 保存的转移包含根据先前输入状态计算得到的替换值。应用该转移不会重新计算这些值。延迟转移将计算推迟到请求结果时进行（\clause{defer.transition}）。
+
+\begin{drafttable}{P{.25\linewidth}YY}
+\textbf{形式} & \textbf{初始操作} & \textbf{后续操作} \\\midrule
+保存转移 & 计算并保存结果。 & 尝试应用已保存的结果。 \\
+立即应用 & 在一次操作中计算并应用结果。 & 不隐含后续的求值请求。 \\
+延迟转移 & 建立延迟计算。 & 请求结果，若有效则应用。 \\
+\end{drafttable}
+\end{draftclause}
+
+\begin{draftclause}{目标的有效性}{trans.validity}
+
+\pnum 根对象的\emph{沿革}由其身份和相关历史组成。仅凭字段值相等，无法确定两个根对象具有相同的沿革。
+
+\pnum 哪些写入使转移失效、如何验证转移以及尝试应用过期转移会产生什么结果，尚未确定，见 \issue{O12}。
+
+\example{在位置为 10 时计算的转移将新位置指定为 15。随后的操作将点移至 30。从位置 30 重新计算将使用不同的输入。已保存的结果是否仍然有效，则是另一个问题。}
+\end{draftclause}
+
+\begin{draftclause}{合并与顺序组合}{trans.composition}
+
+\pnum \emph{合并}将基于同一输入的结果组合起来。在\emph{顺序组合}中，每一步的输出状态都是下一步的输入状态。如何解决冲突尚未确定，见 \issue{O13}。
+
+\example{设 $A$ 将输入加一，$B$ 将输入加倍。从同一输入 10 出发，$A$ 和 $B$ 为同一字段提出了互相冲突的值 11 和 20。先应用 $A$ 再计算 $B$ 得到 $10 \rightarrow 11 \rightarrow 22$。在得到 11 后应用先前保存的值 20，无法产生这一序列。}
+
+\note{\textbf{术语。}\emph{merge} 和 \emph{then} 分别指合并和顺序组合，不指定具体的库调用。\emph{commit} 指应用转移。部分失败、回滚、重入和可见性尚待讨论，见 \issue{O15} 和 \issue{O20}。}
+\end{draftclause}
+
+\topic{延迟求值}
+\lead{创建延迟计算与请求其结果是两个不同的事件。二者发生的时机决定程序何时能观察到效应。}
+
+\begin{draftclause}{创建与请求}{defer.general}
+
+\pnum \emph{创建}建立一项延迟计算。\emph{请求}要求取得其结果。哪些工作在创建时完成，哪些留待请求时执行，以及何种操作触发请求，尚未确定，见 \issue{O17}。
+
+\pnum 效应归属于执行相应操作的事件。纯函数发出请求时，必须将该请求产生的全部效应计入自身的效应。
+
+\begin{lstlisting}[language=Jvav]
+let result: defer int = defer combine(first(), second())
+\end{lstlisting}
+
+\example{假设 \code{first()} 从流中读取数据。按下列两种拟议规则，程序消耗输入的时机不同。}
+
+\begin{drafttable}{P{.24\linewidth}YY}
+\textbf{拟议规则} & \textbf{创建时} & \textbf{请求时} \\\midrule
+捕获实参 & 对实参求值并保留所得的值。 & 用保留的值调用 \code{combine}。 \\
+延迟整个表达式 & 保留所需的环境。 & 对实参求值并调用 \code{combine}。 \\
+\end{drafttable}
+\end{draftclause}
+
+\begin{draftclause}{重复请求}{defer.demand}
+
+\pnum 按早期提案，首次请求启动求值，后续请求复用成功求得的结果。是否采用该策略尚未确定，见 \issue{O16}。
+
+\pnum 重复请求策略必须处理递归请求、失败、取消和并发访问。失败后重试时，尚待执行的操作可能与首次尝试时不同。
+\end{draftclause}
+
+\begin{draftclause}{延迟转移}{defer.transition}
+
+\pnum 延迟转移只能在借用的生存期内保留该借用。在哪些事件中选择根对象、确定输入状态和验证结果，尚未确定，见 \issue{O18}。
+
+\example{对于 \code{defer transition Point}，若点在创建与请求之间移动，则创建时读取位置和请求时读取位置可能得到不同的结果。}
+\end{draftclause}
+
+\topic{上下文形参}
+\lead{上下文形参在函数接口中声明一项依赖。调用环境能隐式提供其值。}
+
+\begin{draftclause}{上下文实参}{context.general}
+
+\pnum \emph{提供方}为上下文形参提供有类型的实参。所提供的值是调用的输入，与显式实参以相同的方式影响结果。
+
+\begin{lstlisting}[language=Jvav]
+pure fun quote(units: int, rates: context Rates): int {
+    return units * rates.unitPrice
+}
+\end{lstlisting}
+
+\example{假定价目表不可变、单价为整数且运算不溢出。购买三件商品时，单价为 4 得到总价 12，单价为 5 得到总价 15。价目表是每次调用的输入，因此这两次调用都可能满足纯度要求。}
+
+\begin{drafttable}{P{.28\linewidth}Y}
+\textbf{操作} & \textbf{必须保留的依赖} \\\midrule
+内联调用 & 所提供的单价，以及取得单价所需的全部依赖。 \\
+缓存结果 & 相关单价和商品数量。 \\
+保留计算 & 提供方的生存期及其值的绑定时机。 \\
+\end{drafttable}
+\end{draftclause}
+
+\begin{draftclause}{解析与访问}{context.capability}
+
+\pnum 上下文解析必须保留适用于显式实参的访问限制和效应限制。解析本身不赋予额外的访问权限。
+
+\example{为 \code{rates} 确定提供方并不赋予 \code{quote} 修改价目表或读取无关时钟的权限。}
+\end{draftclause}
+
+\begin{draftclause}{绑定时机}{context.retained}
+
+\pnum 提供方的查找、歧义处理、覆盖规则和被保留的上下文实参的绑定时机尚未确定，见 \issue{O19}。
+
+\example{周一创建一项延迟报价计算。周二，价格在首次请求前发生变动。周一捕获价目表和周二解析提供方可能得到不同的报价。}
+\end{draftclause}
+
+\topic{值的表示}
+\lead{普通形参的类型决定它所表示的值。实现选择在调用时如何表示该值。}
+
+\begin{draftclause}{分量选择}{repr.general}
+
+\pnum 若函数仅使用聚合值的一个独立分量，实现可以只传递该分量。实现必须保留提供该实参的表达式的可观察行为。
+
+\begin{lstlisting}[language=Jvav]
+pure fun horizontal(v: Vector): int {
+    return v.x
+}
+
+let distance = horizontal(makeVector())
+\end{lstlisting}
+
+\example{假定 \code{Vector} 的各字段相互独立。调用 \code{horizontal} 只需要 \code{x} 的值。若 \code{makeVector()} 会记录一个事件，即使实现省略了临时向量，该事件也必须发生。}
+\end{draftclause}
+
+\begin{draftclause}{省略}{repr.elision}
+
+\pnum 值能以寄存器、栈中的存储位置或一项计算来表示。表示方式的选择对调用方和被调用方均透明。早期的形参写法 \code{expression T} 已从设计中移除。
+
+\pnum 仅当实现保留规定的效应、失败、终止行为、数值结果和生存期时，才可以省略未使用分量的计算。仅凭纯度不足以证明可以省略计算（\issue{O24}）。
+
+\example{允许省略向量的内存分配，并不因此允许改变浮点运算的顺序。}
+\end{draftclause}
+
+\begin{draftclause}{接口处的表示}{implementation}
+
+\pnum 外部接口可能要求特定的实参表示。实现可以在调用处将值具体化，在其他位置保留不同的表示。
+
+\pnum 对于状态转移，实现还必须保留根对象的身份、对输入状态的所有读取、指定的替换值和应用转移的时机。
+
+\note{\textbf{并行性。}按 \clause{intro.translation}，翻译任务能交叠执行。程序操作的并发执行还需单独考虑依赖、别名、效应和可见性（\issue{O20}）。}
+\end{draftclause}

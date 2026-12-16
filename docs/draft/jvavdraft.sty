@@ -16,6 +16,16 @@
 \hypersetup{pdftitle={Jvav Language Specification — Working Draft J0001R1},
   pdfauthor={Jvav},pdfsubject={Revision 1, 16 December 2026},
   colorlinks=true,linkcolor=blueink,urlcolor=blueink,bookmarksopen=true,bookmarksdepth=1}
+\newcommand{\drafttitle}{Language Specification}
+\newcommand{\draftsubject}{Programming language}
+\newcommand{\draftstatus}{Working draft}
+\newcommand{\draftrevision}{Revision 1}
+\newcommand{\draftdate}{16 December 2026}
+\newcommand{\draftcontents}{Contents}
+\newcommand{\draftsection}{Section \twodigits{\value{section}}}
+\newcommand{\draftexample}{Example}
+\newcommand{\draftstop}{.}
+\newcommand{\draftheadingfont}{\displayfont}
 \newlength{\bodyinset}
 \setlength{\bodyinset}{2mm}
 \newcommand{\bodyspacing}{\setlength{\parindent}{0pt}\setlength{\parskip}{5.5pt}}
@@ -35,9 +45,9 @@
   \addtocontents{toc}{\protect\groupname{#1}}}
 \pagestyle{fancy}
 \fancyhf{}
-\fancyhead[L]{\color{ink}\sffamily\bfseries Jvav\quad\color{slate}\mdseries Language Specification}
-\fancyhead[R]{\hyperref[contents]{\meta{Contents}}\quad{\color{slate}\sffamily / \quad J0001R1}}
-\fancyfoot[L]{\color{slate}\meta{Working draft}\quad\sffamily 16 December 2026}
+\fancyhead[L]{\color{ink}\sffamily\bfseries Jvav\quad\color{slate}\mdseries \drafttitle}
+\fancyhead[R]{\hyperref[contents]{\meta{\draftcontents}}\quad{\color{slate}\sffamily / \quad J0001R1}}
+\fancyfoot[L]{\color{slate}\meta{\draftstatus}\quad\sffamily \draftdate}
 \fancyfoot[R]{\sffamily\color{slate}\currentpart\quad\color{blueink}\bfseries\thepage}
 \renewcommand{\headrule}{\color{rulegray}\hrule width\headwidth height0.5pt}
 \renewcommand{\footrulewidth}{0pt}
@@ -46,8 +56,8 @@
   \clearpage\refstepcounter{section}\label{topic:\thesection}%
   \addtocontents{toc}{\protect\rowlink{\thesection}{#1}}%
   \pdfbookmark[1]{\thesection\space #1}{sectionpage.\thesection}%
-  {\color{blueink}\meta{\currentpart}\hfill\meta{Section \twodigits{\value{section}}}\par}%
-  \vspace{1pt}{\displayfont\fontsize{30}{33}\selectfont #1\par}\vspace{1pt}}
+  {\color{blueink}\meta{\currentpart}\hfill\meta{\draftsection}\par}%
+  \vspace{1pt}{\draftheadingfont\fontsize{30}{33}\selectfont #1\par}\vspace{1pt}}
 \newcommand{\lead}[1]{{\sffamily\color{slate}\fontsize{14}{17}\selectfont
   \RaggedRight\advance\leftskip by \bodyinset #1\par}\vspace{2pt}}
 % Only prose carries a number. The marker occupies the margin and leaves the text measure intact.
@@ -67,12 +77,12 @@
   \begin{minipage}[t]{\dimexpr\linewidth-\bodyinset\relax}%
   \bodyspacing\ignorespaces
 }{\end{minipage}\par}
-\newcommand{\example}[1]{\par{\sffamily\bfseries\small\color{slate}Example}\enspace #1\par}
+\newcommand{\example}[1]{\par{\sffamily\bfseries\small\color{slate}\draftexample}\enspace #1\par}
 \newcommand{\note}[1]{\par\addvspace{8pt}\begingroup
   \setlength{\fboxsep}{10pt}\colorbox{mist}{\parbox{\dimexpr\linewidth-20pt}{\sffamily\color{ink}\RaggedRight #1}}\par\endgroup}
 \newcommand{\question}[3]{\par\addvspace{9pt}\phantomsection\label{issue:#1}%
   \hangindent=36pt\hangafter=1\makebox[36pt][l]{\color{blueink}\ttfamily\bfseries #1}%
-  {\sffamily\bfseries #2.}\enspace #3\par}
+  {\sffamily\bfseries #2\draftstop}\enspace #3\par}
 \newcolumntype{Y}{>{\RaggedRight\arraybackslash}X}
 \newcolumntype{P}[1]{>{\RaggedRight\arraybackslash}p{#1}}
 \newenvironment{drafttable}[1]{\par\begingroup\sffamily\fontsize{10.5}{13.2}\selectfont
@@ -88,12 +98,12 @@
   xleftmargin=9pt,xrightmargin=9pt,aboveskip=13pt,belowskip=12pt,upquote=true}
 \newcommand{\cover}{%
   \pagestyle{empty}\color{ink}
-  \pdfbookmark[0]{Jvav Language Specification}{cover}
-  {\color{blueink}\meta{Programming language}\hfill\meta{J0001R1}\par}
+  \pdfbookmark[0]{Jvav \drafttitle}{cover}
+  {\color{blueink}\meta{\draftsubject}\hfill\meta{J0001R1}\par}
   \vspace{24mm}
   {\displayfont\fontsize{100}{104}\selectfont\addfontfeatures{LetterSpace=-4}Jvav\par}
-  {\sffamily\fontsize{29}{33}\selectfont Language Specification\par}
-  \vspace{5mm}{\sffamily\fontsize{17}{21}\selectfont\color{blueink}Working draft\par}
+  {\sffamily\fontsize{29}{33}\selectfont \drafttitle\par}
+  \vspace{5mm}{\sffamily\fontsize{17}{21}\selectfont\color{blueink}\draftstatus\par}
   \begin{tikzpicture}[remember picture,overlay,x=1mm,y=1mm]
     \begin{scope}[shift={(current page.south west)}]
       \clip (0,38) rectangle (210,170);
@@ -109,15 +119,15 @@
     \end{scope}
   \end{tikzpicture}
   \vfill\textcolor{rulegray}{\hrulefill}\par
-  \meta{Revision 1}\hfill{\sffamily 16 December 2026}\clearpage}
+  \meta{\draftrevision}\hfill{\sffamily \draftdate}\clearpage}
 \newcommand{\rowlink}[2]{%
   \noindent\hyperref[topic:#1]{\makebox[26pt][l]{\texttt{\twodigits{#1}}}\textcolor{ink}{#2}%
   \hfill\pageref*{topic:#1}}\par}
 \newcommand{\groupname}[1]{\par\vspace{10pt}{\color{blueink}\meta{#1}\par}\vspace{3pt}}
 \newcommand{\contentspage}{%
-  \pdfbookmark[0]{Contents}{contentspage}\phantomsection\label{contents}
-  {\meta{J0001R1}\hfill\meta{Working draft}\par}
-  \vspace{9mm}{\displayfont\fontsize{34}{38}\selectfont Contents\par}
+  \pdfbookmark[0]{\draftcontents}{contentspage}\phantomsection\label{contents}
+  {\meta{J0001R1}\hfill\meta{\draftstatus}\par}
+  \vspace{9mm}{\draftheadingfont\fontsize{34}{38}\selectfont \draftcontents\par}
   \begingroup\sffamily\fontsize{12}{16.2}\selectfont\parskip=1pt
   \@starttoc{toc}
   \endgroup\clearpage\pagestyle{fancy}}

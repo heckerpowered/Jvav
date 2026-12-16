@@ -1,0 +1,37 @@
+% !TeX program = xelatex
+% From docs/draft, run latexmk -xelatex J0001R1-zh-CN.tex with a full TeX Live installation.
+\documentclass[11pt,a4paper]{article}
+\usepackage{lmodern}
+\usepackage{xeCJK}
+\usepackage{jvavdraft}
+\setCJKmainfont{FandolSong-Regular.otf}[BoldFont=FandolSong-Bold.otf,ItalicFont=FandolKai-Regular.otf]
+\setCJKsansfont{FandolHei-Regular.otf}[BoldFont=FandolHei-Bold.otf]
+\setCJKmonofont{FandolFang-Regular.otf}
+
+
+\renewcommand{\drafttitle}{语言规范}
+\renewcommand{\draftsubject}{程序设计语言}
+\renewcommand{\draftstatus}{工作草案 · 简体中文版}
+\renewcommand{\draftrevision}{第 1 次修订}
+\renewcommand{\draftdate}{2026 年 12 月 16 日}
+\renewcommand{\draftcontents}{目录}
+\renewcommand{\draftsection}{第 \twodigits{\value{section}} 节}
+\renewcommand{\draftexample}{示例}
+\renewcommand{\draftstop}{。}
+\renewcommand{\draftheadingfont}{\sffamily\bfseries}
+\hypersetup{pdftitle={Jvav 语言规范 — 工作草案 J0001R1（简体中文版）},
+  pdfsubject={第 1 次修订，2026 年 12 月 16 日},pdflang={zh-CN}}
+
+\begin{document}
+\cover
+\contentspage
+\linespread{1.16}\selectfont
+\partnameforpages{阅读指南}
+\input{chapters/zh-CN/profile}
+\partnameforpages{语言设计}
+\input{chapters/zh-CN/design}
+\partnameforpages{文法}
+\input{chapters/zh-CN/grammar}
+\partnameforpages{决策记录}
+\input{chapters/zh-CN/record}
+\end{document}

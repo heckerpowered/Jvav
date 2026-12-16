@@ -1,0 +1,80 @@
+\topic{声明文法}
+\lead{引号内的字符串表示词法单元。方括号括起可选项，花括号表示重复，竖线分隔各备选项。}
+
+\begin{draftclause}{编译单元与声明}{grammar}
+
+\pnum 编译单元包含顶层声明、语句和分隔符。符号 \code{name} 表示标识符。
+
+\begin{lstlisting}
+unit       = { function | external | statement | ";" }
+function   = [ "pure" ] header block
+external   = "extern" string ( header | "{" { header | ";" } "}" )
+header     = "fun" name "(" [ parameters ] ")" [ typeClause ]
+parameters = parameter { "," parameter } [ "," ]
+parameter  = name typeClause
+typeClause = ":" name
+binding    = ( "let" | "var" ) name [ typeClause ] "=" expression
+\end{lstlisting}
+
+\pnum 函数定义和外部声明位于文件作用域。函数定义必须有函数体。外部声明中的字符串必须指明受支持的调用约定（\clause{platform.ffi}）。
+\end{draftclause}
+
+\begin{draftclause}{语句}{grammar.statement}
+
+\begin{lstlisting}
+block      = "{" { statement } "}"
+statement  = block | binding | expression | selection | iteration
+           | "break" | "continue" | "return" [ expression ]
+selection  = "if" expression statement [ "else" statement ]
+iteration  = "while" expression statement
+           | "do" statement "while" expression
+           | "for" "(" statement ":" expression ":" expression ")"
+             statement
+\end{lstlisting}
+
+\pnum 每个表达式延伸至文法所允许的最远位置。\code{else} 按 \clause{stmt.selection} 的规定与最近的尚未匹配的 \code{if} 结合。
+
+\pnum 若 \code{return} 后紧接换行、右花括号、分号或输入终点，则该语句不带操作数（\clause{lex.syntax}）。
+
+\note{\textbf{静态限制。}顶层的 \code{break} 符合语句的产生式，但因不在循环内而非良构（\clause{stmt.jump}）。}
+\end{draftclause}
+
+\topic{表达式文法}
+\lead{产生式决定运算符如何结合。所得表达式的求值规则见 \clause{expr.eval} 和 \clause{expr.assign}。}
+
+\begin{draftclause}{表达式与实参}{grammar.expression}
+
+\pnum 符号 \code{integer}、\code{string} 和 \code{name} 表示第 \ref{topic:3} 至 \ref{topic:4} 节定义的词法单元。非空的实参列表或形参列表末尾可以有一个逗号。空列表中不得有逗号。
+
+\begin{lstlisting}
+expression  = assignment
+assignment  = name assignOp assignment | disjunction
+assignOp    = "=" | "+=" | "-=" | "*=" | "/=" | "&=" | "|=" | "^="
+disjunction = conjunction { ( "|" | "||" | "^" ) conjunction }
+conjunction = comparison { ( "&" | "&&" ) comparison }
+comparison  = sum { compareOp sum }
+compareOp   = "==" | "!=" | "<" | "<=" | ">" | ">="
+sum         = product { ( "+" | "-" ) product }
+product     = unary { ( "*" | "/" ) unary }
+unary       = ( "+" | "-" | "!" | "~" ) unary | primary
+primary     = integer | string | "true" | "false"
+            | name [ "(" [ arguments ] ")" ]
+            | "(" expression ")"
+arguments   = expression { "," expression } [ "," ]
+\end{lstlisting}
+
+\pnum 调用的产生式涵盖直接调用。语言设计部分中的成员访问和状态转移结果采用暂定写法，不属于本文法。
+\end{draftclause}
+
+\begin{draftclause}{分组}{expr}
+
+\pnum 同一优先级的二元运算符重复出现时，操作数从左向右分组。赋值在右侧递归。仅凭分组无法确定求值顺序（\issue{O07}）。
+
+\begin{drafttable}{P{.27\linewidth}Y}
+\textbf{表达式} & \textbf{分组及其影响} \\\midrule
+\code{a - b - c} & \code{(a - b) - c}。第一次减法所得的差是第二次减法的左操作数。 \\
+\code{x = y = 1} & \code{x = (y = 1)}。内层赋值提供赋给 \code{x} 的值。 \\
+\code{p || q \&\& r} & \code{p || (q \&\& r)}。若 \code{p} 为真，则不对合取表达式求值。 \\
+\code{a < b < c} & \code{(a < b) < c}。第一次比较得到布尔值，因而第二次比较非良构。 \\
+\end{drafttable}
+\end{draftclause}
