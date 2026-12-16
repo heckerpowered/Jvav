@@ -1,0 +1,18 @@
+% !TeX program = xelatex
+% From docs/draft, run latexmk -xelatex J0001R1.tex with a full TeX Live installation.
+\RequirePackage{fix-cm}
+\documentclass[11pt,a4paper]{article}
+\usepackage{jvavdraft}
+
+\begin{document}
+\cover
+\contentspage
+\partnameforpages{Reading guide}
+\input{chapters/profile}
+\partnameforpages{Language design}
+\input{chapters/design}
+\partnameforpages{Grammar}
+\input{chapters/grammar}
+\partnameforpages{Decision record}
+\input{chapters/record}
+\end{document}

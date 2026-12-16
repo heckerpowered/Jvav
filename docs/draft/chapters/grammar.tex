@@ -1,0 +1,70 @@
+\topic{Declaration grammar}
+\lead{These productions describe the current profile. Quoted terminals stand for source tokens. Brackets mark optional material, braces mark repetition and a vertical bar separates alternatives.}
+
+\ruleheading{Files and declarations}{grammar}
+
+\begin{lstlisting}
+unit       = { function | external | statement | ";" }
+function   = header block
+external   = "extern" string ( header | "{" { header | ";" } "}" )
+header     = "fun" name "(" [ parameters ] ")" [ typeClause ]
+parameters = parameter { "," parameter } [ "," ]
+parameter  = name typeClause
+typeClause = ":" name
+binding    = ( "let" | "var" ) name [ typeClause ] "=" expression
+\end{lstlisting}
+
+Here \code{name} means an identifier. The external string must decode to a supported convention in §\ref{topic:9}. A function definition requires a body. An external header has none. Both declarations belong at file scope.
+
+\ruleheading{Statements}{grammar.statement}
+
+\begin{lstlisting}
+block      = "{" { statement } "}"
+statement  = block | binding | expression | selection | iteration
+           | "break" | "continue" | "return" [ expression ]
+selection  = "if" expression statement [ "else" statement ]
+iteration  = "while" expression statement
+           | "do" statement "while" expression
+           | "for" "(" statement ":" expression ":" expression ")"
+             statement
+\end{lstlisting}
+
+The parser consumes the longest expression allowed at each position. An \code{else} binds to the nearest unmatched \code{if}. The optional return expression starts on the keyword’s line. A closing brace, semicolon or end of file immediately after \code{return} leaves it without an operand.
+
+\note{\textbf{Reading the grammar.} These productions describe structure. The scope, type and control-flow rules still apply. For example, the grammar admits a top-level \code{break}, which fails the enclosing-loop requirement.}
+
+\topic{Expression grammar}
+\lead{The productions below encode precedence directly. Each repeated binary tail folds to the left. Recursion on the right of assignment makes a chain group from the right.}
+
+\ruleheading{Expressions and arguments}{grammar.expression}
+
+\begin{lstlisting}
+expression  = assignment
+assignment  = name assignOp assignment | disjunction
+assignOp    = "=" | "+=" | "-=" | "*=" | "/=" | "&=" | "|=" | "^="
+disjunction = conjunction { ( "|" | "||" | "^" ) conjunction }
+conjunction = comparison { ( "&" | "&&" ) comparison }
+comparison  = sum { compareOp sum }
+compareOp   = "==" | "!=" | "<" | "<=" | ">" | ">="
+sum         = product { ( "+" | "-" ) product }
+product     = unary { ( "*" | "/" ) unary }
+unary       = ( "+" | "-" | "!" | "~" ) unary | primary
+primary     = integer | string | "true" | "false"
+            | name [ "(" [ arguments ] ")" ]
+            | "(" expression ")"
+arguments   = expression { "," expression } [ "," ]
+\end{lstlisting}
+
+The lexical rules in §§\ref{topic:3}–\ref{topic:4} supply \code{integer}, \code{string} and \code{name}. A trailing comma may follow the last argument or parameter of a nonempty list. An empty list contains no comma.
+
+\ruleheading{Consequences of grouping}{expr}
+
+\begin{drafttable}{P{.27\linewidth}Y}
+\textbf{Source} & \textbf{Interpretation} \\\midrule
+\code{a - b - c} & Subtract \code{b} from \code{a}, then subtract \code{c} from the result. \\
+\code{x = y = 1} & Assign to \code{y}, then assign the resulting value to \code{x}. \\
+\code{p || q \&\& r} & If \code{p} is true, skip the entire conjunction. \\
+\code{a < b < c} & The first comparison gives a Boolean. The second ordering operation rejects that operand. \\
+\end{drafttable}
+
+These productions cover direct calls. The member expressions and transition result clauses in the design chapters use separate working notation.

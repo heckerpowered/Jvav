@@ -1,0 +1,102 @@
+\ProvidesPackage{jvavdraft}[2026/12/16 Jvav working draft]
+\RequirePackage[margin=25mm,top=23mm,bottom=24mm,headheight=16pt,headsep=17pt,footskip=32pt]{geometry}
+\RequirePackage{amsmath,fontspec,booktabs,tabularx,ragged2e,fancyhdr,tikz,listings,hyperref,bookmark}
+\setmainfont{SourceSerifPro}[Extension=.otf,UprightFont=*-Regular,ItalicFont=*-RegularIt,BoldFont=*-Semibold,BoldItalicFont=*-SemiboldIt]
+\setsansfont{SourceSansPro}[Extension=.otf,UprightFont=*-Regular,ItalicFont=*-RegularIt,BoldFont=*-Semibold,BoldItalicFont=*-SemiboldIt]
+\setmonofont{SourceCodePro}[Extension=.otf,UprightFont=*-Regular,BoldFont=*-Semibold,Scale=0.88,Ligatures=NoCommon]
+\newfontfamily\displayfont{SourceSansPro-Bold.otf}
+\definecolor{ink}{HTML}{161D30}
+\definecolor{slate}{HTML}{52617A}
+\definecolor{blueink}{HTML}{234AC3}
+\definecolor{cobalt}{HTML}{3159D9}
+\definecolor{sea}{HTML}{00675D}
+\definecolor{mist}{HTML}{F1F5FB}
+\definecolor{rulegray}{HTML}{CAD4E3}
+\hypersetup{pdftitle={Jvav Language Specification — Working Draft J0001R1},
+  pdfauthor={Jvav},pdfsubject={Revision 1, 16 December 2026},
+  colorlinks=true,linkcolor=blueink,urlcolor=blueink,bookmarksopen=true,bookmarksdepth=1}
+\setlength\parindent{0pt}
+\setlength\parskip{5.5pt}
+\linespread{1.09}
+\setlength\emergencystretch{1.6em}
+\raggedbottom
+\newcommand{\meta}[1]{{\sffamily\bfseries\fontsize{9.3}{11}\selectfont\addfontfeatures{LetterSpace=7}\MakeUppercase{#1}}}
+\newcommand{\code}[1]{\leavevmode{\ttfamily\color{blueink}#1}}
+\newcommand{\issue}[1]{\hyperref[issue:#1]{\textsf{#1}}}
+\newcommand{\clause}[1]{\hyperref[clause:#1]{\texttt{[#1]}}}
+\newcommand{\partnameforpages}[1]{%
+  \clearpage\def\currentpart{#1}%
+  \addtocontents{toc}{\protect\groupname{#1}}}
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\color{ink}\sffamily\bfseries Jvav\quad\color{slate}\mdseries Language Specification}
+\fancyhead[R]{\hyperref[contents]{\meta{Contents}}\quad{\color{slate}\sffamily / \quad J0001R1}}
+\fancyfoot[L]{\color{slate}\meta{Working draft}\quad\sffamily 16 December 2026}
+\fancyfoot[R]{\sffamily\color{slate}\currentpart\quad\color{blueink}\bfseries\thepage}
+\renewcommand{\headrule}{\color{rulegray}\hrule width\headwidth height0.5pt}
+\renewcommand{\footrulewidth}{0pt}
+\newcommand{\twodigits}[1]{\ifnum#1<10 0\fi\number#1}
+\newcommand{\topic}[1]{%
+  \clearpage\refstepcounter{section}\label{topic:\thesection}%
+  \addtocontents{toc}{\protect\rowlink{\thesection}{#1}}%
+  \pdfbookmark[1]{\thesection\space #1}{sectionpage.\thesection}%
+  {\color{blueink}\meta{\currentpart}\hfill\meta{Section \twodigits{\value{section}}}\par}%
+  \vspace{1pt}{\displayfont\fontsize{30}{33}\selectfont #1\par}\vspace{1pt}}
+\newcommand{\lead}[1]{{\sffamily\color{slate}\fontsize{14}{17}\selectfont\RaggedRight #1\par}\vspace{2pt}}
+\newcommand{\ruleheading}[2]{%
+  \par\addvspace{11pt}\refstepcounter{subsection}\label{clause:#2}%
+  {\sffamily\bfseries\fontsize{14.5}{17}\selectfont\textcolor{blueink}{\thesubsection}\enspace #1%
+   \hfill{\normalfont\ttfamily\small\color{slate}[#2]}\par}\nopagebreak}
+\newcommand{\note}[1]{\par\addvspace{8pt}\begingroup
+  \setlength{\fboxsep}{10pt}\colorbox{mist}{\parbox{\dimexpr\linewidth-20pt}{\sffamily\color{ink}\RaggedRight #1}}\par\endgroup}
+\newcommand{\question}[3]{\par\addvspace{9pt}\phantomsection\label{issue:#1}%
+  \hangindent=36pt\hangafter=1\makebox[36pt][l]{\color{blueink}\ttfamily\bfseries #1}%
+  {\sffamily\bfseries #2.}\enspace #3\par}
+\newcolumntype{Y}{>{\RaggedRight\arraybackslash}X}
+\newcolumntype{P}[1]{>{\RaggedRight\arraybackslash}p{#1}}
+\newenvironment{drafttable}[1]{\par\begingroup\sffamily\fontsize{10.5}{13.2}\selectfont
+  \renewcommand{\arraystretch}{1.28}\setlength\tabcolsep{6pt}%
+  \tabularx{\linewidth}{@{}#1@{}}\toprule}{\bottomrule\endtabularx\endgroup\par}
+\lstdefinelanguage{Jvav}{
+  morekeywords={fun,extern,if,else,return,let,var,while,for,do,break,continue,pure,mut,view,defer,context,transition,true,false},
+  morekeywords=[2]{int,double,bool,string,void},morestring=[b]",sensitive=true}
+\lstset{basicstyle=\ttfamily\fontsize{10}{13.1}\selectfont\color{ink},
+  keywordstyle=\color{blueink}\bfseries,keywordstyle=[2]\color{sea},
+  stringstyle=\color{sea},showstringspaces=false,keepspaces=true,columns=fullflexible,
+  backgroundcolor=\color{mist},frame=single,rulecolor=\color{mist},framesep=8pt,
+  xleftmargin=9pt,xrightmargin=9pt,aboveskip=13pt,belowskip=12pt,upquote=true}
+\newcommand{\cover}{%
+  \pagestyle{empty}\color{ink}
+  \pdfbookmark[0]{Jvav Language Specification}{cover}
+  {\color{blueink}\meta{Programming language}\hfill\meta{J0001R1}\par}
+  \vspace{24mm}
+  {\displayfont\fontsize{100}{104}\selectfont\addfontfeatures{LetterSpace=-4}Jvav\par}
+  {\sffamily\fontsize{29}{33}\selectfont Language Specification\par}
+  \vspace{5mm}{\sffamily\fontsize{17}{21}\selectfont\color{blueink}Working draft\par}
+  \begin{tikzpicture}[remember picture,overlay,x=1mm,y=1mm]
+    \begin{scope}[shift={(current page.south west)}]
+      \clip (0,38) rectangle (210,170);
+      \foreach \i in {0,...,42}{
+        \pgfmathsetmacro{\shade}{100-1.6*\i}
+        \draw[cobalt!\shade!white,line width=1.05pt]
+          (-10,{154-1.17*\i}) -- ({48+0.86*\i},{154-1.17*\i})
+          .. controls ({96+0.66*\i},{154-1.17*\i}) and ({75+0.88*\i},{47+0.92*\i}) ..
+          ({118+0.62*\i},{47+0.92*\i})
+          .. controls ({161+0.44*\i},{47+0.92*\i}) and ({148+0.65*\i},{154-1.17*\i}) ..
+          ({198+0.7*\i},{154-1.17*\i}) -- (250,{154-1.17*\i});
+      }
+    \end{scope}
+  \end{tikzpicture}
+  \vfill\textcolor{rulegray}{\hrulefill}\par
+  \meta{Revision 1}\hfill{\sffamily 16 December 2026}\clearpage}
+\newcommand{\rowlink}[2]{%
+  \noindent\hyperref[topic:#1]{\makebox[26pt][l]{\texttt{\twodigits{#1}}}\textcolor{ink}{#2}%
+  \hfill\pageref*{topic:#1}}\par}
+\newcommand{\groupname}[1]{\par\vspace{10pt}{\color{blueink}\meta{#1}\par}\vspace{3pt}}
+\newcommand{\contentspage}{%
+  \pdfbookmark[0]{Contents}{contentspage}\phantomsection\label{contents}
+  {\meta{J0001R1}\hfill\meta{Working draft}\par}
+  \vspace{9mm}{\displayfont\fontsize{34}{38}\selectfont Contents\par}
+  \begingroup\sffamily\fontsize{12}{16.2}\selectfont\parskip=1pt
+  \@starttoc{toc}
+  \endgroup\clearpage\pagestyle{fancy}}
