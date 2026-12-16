@@ -1,4 +1,4 @@
-#include "operators.h"
+#include <code_analysis/binding/operators.h>
 
 namespace mamba::detail {
     using enum token_kind;

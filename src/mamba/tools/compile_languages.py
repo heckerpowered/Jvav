@@ -77,7 +77,7 @@ def main():
     if not args.embed:
         return
 
-    declarations = ["#pragma once", "#include <mamba/language_pack.h>", "", "namespace mamba::msg {"]
+    declarations = ["#pragma once", "#include <language_pack.h>", "", "namespace mamba::msg {"]
     offset = 0
     for name, arity in schema.items():
         declarations.append(f"    inline constexpr message_id<{arity}> {name}{{{offset}}};")

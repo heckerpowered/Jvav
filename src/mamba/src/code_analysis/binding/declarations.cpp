@@ -1,8 +1,8 @@
-#include <mamba/code_analysis/compilation.h>
+#include <code_analysis/compilation.h>
 #include <messages.h>
 
-#include "../parser/parse_members.h"
-#include "file_binding.h"
+#include <code_analysis/parser/parse_members.h>
+#include <code_analysis/binding/file_binding.h>
 
 #include <algorithm>
 #include <utility>

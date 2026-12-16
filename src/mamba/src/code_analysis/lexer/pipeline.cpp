@@ -1,6 +1,6 @@
-#include <mamba/code_analysis/lexer/pipeline.h>
+#include <code_analysis/lexer/pipeline.h>
 
-#include "scan.h"
+#include <code_analysis/lexer/scan.h>
 
 #include <algorithm>
 #include <condition_variable>

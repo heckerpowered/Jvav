@@ -1,4 +1,4 @@
-#include "purity.h"
+#include <code_analysis/binding/purity.h>
 #include <messages.h>
 
 #include <algorithm>

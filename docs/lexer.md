@@ -133,15 +133,15 @@ Parser 将需要保留的种类、文件内区间和字面量值写入语法树�
 
 ## 7. 接入方式
 
-[词法核心](../src/mamba/include/mamba/code_analysis/lexer/lexer.h)提供同步的 `lex(source_chunk)`。[流水线](../src/mamba/include/mamba/code_analysis/lexer/pipeline.h)提供 `lex_sources(sources, consume, options)`，借用一组只读文件视图，返回与输入顺序一致的行索引和诊断。调用方在函数返回前保持所有源码存储有效且内容不变。
+[词法核心](../src/mamba/include/code_analysis/lexer/lexer.h)提供同步的 `lex(source_chunk)`。[流水线](../src/mamba/include/code_analysis/lexer/pipeline.h)提供 `lex_sources(sources, consume, options)`，借用一组只读文件视图，返回与输入顺序一致的行索引和诊断。调用方在函数返回前保持所有源码存储有效且内容不变。
 
 同一文件的 `consume(file_index, cursor)` 串行调用，可以切换工作线程。不同文件的回调可并行。Parser 按文件保留解析上下文，不能保留游标引用。回调内先检查 `cursor.peek()`，需要前瞻时再检查 `cursor.peek(1)`。缺少输入时返回，调度器在下一片就绪后重新调用。每次返回最多留下一个等待前瞻的 Token，最后一片必须消费到 EOF。违约或回调抛异常时，调度器停止派发新任务，等待工作线程退出后向调用方传播异常。
 
-命令行通过 fast_io 映射各个输入文件，将映射作为只读视图传给 [`analyze_sources`](../src/mamba/include/mamba/code_analysis/compilation.h)。空文件无需映射。读取失败或出现词法、语法、绑定错误时返回非零退出码。诊断按文件输入顺序、源码位置合并，行号和字节列从 1 开始。诊断语言由[语言包](diagnostics.md)决定。默认只执行前端分析，生成 IR 和目标文件的选项见 [LLVM 后端](llvm.md)。只需要语法树时可直接调用 [`parse_sources`](../src/mamba/include/mamba/code_analysis/parser/parser.h)。
+命令行通过 fast_io 映射各个输入文件，将映射作为只读视图传给 [`analyze_sources`](../src/mamba/include/code_analysis/compilation.h)。空文件无需映射。读取失败或出现词法、语法、绑定错误时返回非零退出码。诊断按文件输入顺序、源码位置合并，行号和字节列从 1 开始。诊断语言由[语言包](diagnostics.md)决定。默认只执行前端分析，生成 IR 和目标文件的选项见 [LLVM 后端](llvm.md)。只需要语法树时可直接调用 [`parse_sources`](../src/mamba/include/code_analysis/parser/parser.h)。
 
 每个文件有一个[递归下降 Parser](../src/mamba/src/code_analysis/parser/parser.cpp)。分片用尽时，正在读取下一个 Token 的语法规则挂起，回调返回并释放当前分片。下一片到达后从原位置恢复。纯空白片不会结束表达式，只有文件末尾产生 EOF。不同文件可同时解析，同一文件的语法规则按源码顺序执行。
 
-[`syntax_tree`](../src/mamba/include/mamba/code_analysis/parser/syntax_tree.h) 用文件内节点索引连接父子节点。标识符和无转义的字符串保存原文件字节区间，带转义的字符串保存解码结果。需要还原原始拼写时，调用方应保留同一份源码。发生语法错误时，缺失的 Token 用零长度区间表示，缺失或无效的表达式保留错误节点。
+[`syntax_tree`](../src/mamba/include/code_analysis/parser/syntax_tree.h) 用文件内节点索引连接父子节点。标识符和无转义的字符串保存原文件字节区间，带转义的字符串保存解码结果。需要还原原始拼写时，调用方应保留同一份源码。发生语法错误时，缺失的 Token 用零长度区间表示，缺失或无效的表达式保留错误节点。
 
 语法以旧 Mamba 实现为准。`for` 头部使用 `for (初始化 : 条件 : 更新)`，赋值右结合，其他二元运算左结合。`return` 的操作数必须在同一行开始。Parser 直接检查关键字与下一个 Token 之间的原文字节，换行位于分片边界时也适用。
 
@@ -157,7 +157,7 @@ Parser 完成一个顶层成员后，在同一个工作线程中调用[声明绑
 
 顶层变量留在本文件，初始化表达式先于新变量绑定。查找从当前作用域向外进行。嵌套块再次声明可见的外层变量会产生诊断。`for` 初始化语句里的变量对条件、更新和循环体可见，离开循环后失效。
 
-[`compilation_context`](../src/mamba/include/mamba/code_analysis/compilation.h) 持有每个文件的语法树、符号和诊断。用 `files[i].symbol_for(node)` 从当前文件的声明或引用节点取得 `symbol_id`，再用 `context[id]` 读取目标符号。跨文件引用的目标文件由 ID 指定。`loop_targets` 把有效的 `break` 和 `continue` 节点下标映射到最近一层循环的节点 ID。
+[`compilation_context`](../src/mamba/include/code_analysis/compilation.h) 持有每个文件的语法树、符号和诊断。用 `files[i].symbol_for(node)` 从当前文件的声明或引用节点取得 `symbol_id`，再用 `context[id]` 读取目标符号。跨文件引用的目标文件由 ID 指定。`loop_targets` 把有效的 `break` 和 `continue` 节点下标映射到最近一层循环的节点 ID。
 
 ## 9. 语义绑定
 
@@ -165,7 +165,7 @@ Parser 完成一个顶层成员后，在同一个工作线程中调用[声明绑
 
 名称绑定完成后，不依赖未解析调用的成员立即进入语义绑定。含有未解析调用的成员，以及引用了这些成员中待推导变量的成员，按源码顺序暂存。同文件最后一个待解析调用找到签名时，先处理暂存的成员，再绑定新函数的函数体。若仍有跨文件调用，则在所有文件的函数签名汇总后按文件处理剩余成员。
 
-`files[i].expression_for(node)` 返回该节点的[表达式信息](../src/mamba/include/mamba/code_analysis/binding/expressions.h)。`type`、`category` 和 `constant` 描述原表达式，`converted_type()` 和 `converted_constant()` 给出父节点使用的类型和值。例如 `let x: double = 1 + 2` 中，加法的结果是 `int` 常量 3，初始化 `x` 时才转换为 `double`。变量、参数、字符串字面量和赋值表达式是左值，括号保留内部表达式的值类别。赋值还需要检查目标是否可写。
+`files[i].expression_for(node)` 返回该节点的[表达式信息](../src/mamba/include/code_analysis/binding/expressions.h)。`type`、`category` 和 `constant` 描述原表达式，`converted_type()` 和 `converted_constant()` 给出父节点使用的类型和值。例如 `let x: double = 1 + 2` 中，加法的结果是 `int` 常量 3，初始化 `x` 时才转换为 `double`。变量、参数、字符串字面量和赋值表达式是左值，括号保留内部表达式的值类别。赋值还需要检查目标是否可写。
 
 [运算符绑定](../src/mamba/src/code_analysis/binding/operators.cpp)记录操作数类型和结果类型。当前沿用旧版的 32 位有符号 `int`，隐式转换暂只支持同类型和 `int` 提升到 `double`。初始化、赋值、实参和返回值使用相同的转换规则。分支和循环条件要求 `bool`。此阶段检查每条 `return` 的返回值，所有路径是否返回留到控制流分析。
 
@@ -175,7 +175,7 @@ Parser 完成一个顶层成员后，在同一个工作线程中调用[声明绑
 
 每个函数完成语义绑定后，当前工作线程直接[构建控制流图](../src/mamba/src/code_analysis/flow/lowering.cpp)。不依赖其他文件的函数可以在 Parser 读取下一个成员前完成这一步。需要跨文件签名的函数在补完绑定时处理。文件的顶层语句按源码顺序组成另一张图，在该文件所有待处理成员绑定完成后构建。
 
-用 `files[i].flow_for(declaration)` 取得函数的[控制流图](../src/mamba/include/mamba/code_analysis/control_flow.h)。传入语法树的根节点可以取得顶层语句的图，文件只有函数声明时返回空指针。块编号只在所属图中有效。块内的操作按执行顺序引用变量声明或表达式，块末尾的终结指令决定下一步。
+用 `files[i].flow_for(declaration)` 取得函数的[控制流图](../src/mamba/include/code_analysis/control_flow.h)。传入语法树的根节点可以取得顶层语句的图，文件只有函数声明时返回空指针。块编号只在所属图中有效。块内的操作按执行顺序引用变量声明或表达式，块末尾的终结指令决定下一步。
 
 | 语句 | 首次进入 | 正常完成循环体或执行 `continue` | 执行 `break` |
 | --- | --- | --- | --- |

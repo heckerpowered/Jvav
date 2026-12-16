@@ -1,4 +1,4 @@
-#include <mamba/code_analysis/lexer/pipeline.h>
+#include <code_analysis/lexer/pipeline.h>
 
 #include <stdexcept>
 

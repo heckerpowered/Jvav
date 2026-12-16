@@ -1,9 +1,9 @@
-#include <mamba/code_analysis/parser/parser.h>
+#include <code_analysis/parser/parser.h>
 
 #include <messages.h>
 
-#include "parse_members.h"
-#include "parse_task.h"
+#include <code_analysis/parser/parse_members.h>
+#include <code_analysis/parser/parse_task.h>
 
 #include <deque>
 #include <utility>

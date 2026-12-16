@@ -38,12 +38,12 @@ Java 将 `MathLib.class` 放在类路径根目录，C# 项目引用 `MathLib.dll
 
 ## 生成过程
 
-C++ 调用方链接 `mamba_managed` 并包含 [code_generation/managed.h](../src/mamba/include/mamba/code_generation/managed.h)。`emit_managed` 返回完整二进制内容，可能包含零字节。命令行先写同目录临时文件，关闭成功后再替换目标文件。
+C++ 调用方链接 `mamba_managed` 并包含 [code_generation/managed.h](../src/mamba/include/code_generation/managed.h)。`emit_managed` 返回完整二进制内容，可能包含零字节。命令行先写同目录临时文件，关闭成功后再替换目标文件。
 
-[公共生成阶段](../src/mamba/src/managed/lowering.cpp)从绑定结果和可达基本块产生带类型的栈指令。局部变量和参数先用逻辑下标表示。每条分支引用方法内的标签。文件初始化器与用户函数共用这一过程。
+[公共生成阶段](../src/mamba/src/code_generation/managed/lowering.cpp)从绑定结果和可达基本块产生带类型的栈指令。局部变量和参数先用逻辑下标表示。每条分支引用方法内的标签。文件初始化器与用户函数共用这一过程。
 
-- [JVM](../src/mamba/src/managed/jvm.cpp) 分配局部变量槽，生成常量池、方法描述符和 Code 属性。采用 class 文件版本 49.0，由 JVM 推导栈类型。单个方法的字节码最多 65535 字节，静态方法的参数最多占 255 个槽，`double` 占两个槽。参见 [JVMS 第 4 章](https://docs.oracle.com/javase/specs/jvms/se21/html/jvms-4.html)。
-- [.NET](../src/mamba/src/managed/assembly.cpp) 将 [CIL 方法体](../src/mamba/src/managed/cil.cpp)、CLI 元数据和各个堆写入 IL-only 的 PE32 DLL。使用两字节表索引，当前最多支持 65534 个方法和 65534 个字段。参见 [ECMA-335 第二、三部分](https://ecma-international.org/publications-and-standards/standards/ecma-335/) 和 [PE 格式](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format)。
+- [JVM](../src/mamba/src/code_generation/managed/jvm.cpp) 分配局部变量槽，生成常量池、方法描述符和 Code 属性。采用 class 文件版本 49.0，由 JVM 推导栈类型。单个方法的字节码最多 65535 字节，静态方法的参数最多占 255 个槽，`double` 占两个槽。参见 [JVMS 第 4 章](https://docs.oracle.com/javase/specs/jvms/se21/html/jvms-4.html)。
+- [.NET](../src/mamba/src/code_generation/managed/assembly.cpp) 将 [CIL 方法体](../src/mamba/src/code_generation/managed/cil.cpp)、CLI 元数据和各个堆写入 IL-only 的 PE32 DLL。使用两字节表索引，当前最多支持 65534 个方法和 65534 个字段。参见 [ECMA-335 第二、三部分](https://ecma-international.org/publications-and-standards/standards/ecma-335/) 和 [PE 格式](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format)。
 
 ## 使用宿主工具链验证
 

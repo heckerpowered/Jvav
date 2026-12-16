@@ -1,7 +1,7 @@
-#include "semantics.h"
+#include <code_analysis/binding/semantics.h>
 #include <messages.h>
 
-#include "operators.h"
+#include <code_analysis/binding/operators.h>
 
 #include <algorithm>
 #include <limits>

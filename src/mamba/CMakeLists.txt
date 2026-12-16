@@ -32,7 +32,6 @@ file(GLOB_RECURSE SOURCES CONFIGURE_DEPENDS
 file(GLOB_RECURSE HEADERS CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/include/*.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/include/*.hpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/code_analysis/*.h"
 )
 
 add_library(mamba STATIC ${SOURCES} ${HEADERS} src/language_pack.cpp)
@@ -40,10 +39,10 @@ target_include_directories(mamba PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(mamba PRIVATE Threads::Threads mamba_messages mamba_fast_io)
 
 add_library(mamba_managed STATIC
-    src/managed/lowering.cpp
-    src/managed/jvm.cpp
-    src/managed/cil.cpp
-    src/managed/assembly.cpp
+    src/code_generation/managed/lowering.cpp
+    src/code_generation/managed/jvm.cpp
+    src/code_generation/managed/cil.cpp
+    src/code_generation/managed/assembly.cpp
 )
 target_link_libraries(mamba_managed PUBLIC mamba PRIVATE mamba_messages Boost::nowide Boost::uuid)
 
@@ -60,10 +59,10 @@ if(MAMBA_ENABLE_LLVM)
     find_package(LLVM CONFIG QUIET HINTS "${LLVM_CONFIG_HINT}")
     if(LLVM_FOUND)
         add_library(mamba_llvm STATIC
-            src/llvm/backend.cpp
-            src/llvm/module.cpp
-            src/llvm/function.cpp
-            src/llvm/expressions.cpp
+            src/code_generation/llvm/backend.cpp
+            src/code_generation/llvm/module.cpp
+            src/code_generation/llvm/function.cpp
+            src/code_generation/llvm/expressions.cpp
         )
         target_include_directories(mamba_llvm SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
         target_link_libraries(mamba_llvm PUBLIC mamba PRIVATE mamba_messages)

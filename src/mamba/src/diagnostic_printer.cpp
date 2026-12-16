@@ -1,4 +1,4 @@
-#include "diagnostic_printer.h"
+#include <diagnostic_printer.h>
 #include <messages.h>
 
 #include <algorithm>

@@ -58,13 +58,13 @@ extern "C" {
 
 ## 从控制流图到模块
 
-调用方链接 `mamba_llvm` 并包含 [llvm.h](../src/mamba/include/mamba/code_generation/llvm.h)。[`emit_llvm`](../src/mamba/src/llvm/backend.cpp) 读取完整的 `compilation_context`。存在前端错误时停止，警告允许继续。LLVM 模块校验在写出之前执行。
+调用方链接 `mamba_llvm` 并包含 [llvm.h](../src/mamba/include/code_generation/llvm.h)。[`emit_llvm`](../src/mamba/src/code_generation/llvm/backend.cpp) 读取完整的 `compilation_context`。存在前端错误时停止，警告允许继续。LLVM 模块校验在写出之前执行。
 
-当前后端在前端分析返回后启动。单文件直接生成目标模块。多文件使用 [LLVM 线程池](../src/mamba/src/llvm/module.cpp)，每个任务拥有独立的 `LLVMContext` 和模块。工作线程交付 bitcode，合并线程按输入顺序读取并链接，最多保留与线程池并发度相同数量的在途任务。后续文件可以在前面的模块合并时继续生成。最终模块的校验和输出串行执行。
+当前后端在前端分析返回后启动。单文件直接生成目标模块。多文件使用 [LLVM 线程池](../src/mamba/src/code_generation/llvm/module.cpp)，每个任务拥有独立的 `LLVMContext` 和模块。工作线程交付 bitcode，合并线程按输入顺序读取并链接，最多保留与线程池并发度相同数量的在途任务。后续文件可以在前面的模块合并时继续生成。最终模块的校验和输出串行执行。
 
-[函数生成](../src/mamba/src/llvm/function.cpp)按符号 ID 查找参数、局部变量和文件内全局变量。参数和局部变量在入口分配存储，变量初始化在原控制流位置执行。只生成可达基本块。文件内顶层语句放进独立初始化函数，合并后的模块用一个构造函数按输入顺序调用它们。
+[函数生成](../src/mamba/src/code_generation/llvm/function.cpp)按符号 ID 查找参数、局部变量和文件内全局变量。参数和局部变量在入口分配存储，变量初始化在原控制流位置执行。只生成可达基本块。文件内顶层语句放进独立初始化函数，合并后的模块用一个构造函数按输入顺序调用它们。
 
-[表达式生成](../src/mamba/src/llvm/expressions.cpp)沿用绑定时决定的运算符和转换。整数、布尔值和浮点值分别使用 `i32`、`i1` 和 `double`。整数除法沿用旧版的 `sdiv`，当前没有为除零或最小负数除以负一增加运行时检查。控制流条件中的短路已由前端拆分，值表达式里的 `&&` 和 `||` 用分支和 `phi` 合并结果。
+[表达式生成](../src/mamba/src/code_generation/llvm/expressions.cpp)沿用绑定时决定的运算符和转换。整数、布尔值和浮点值分别使用 `i32`、`i1` 和 `double`。整数除法沿用旧版的 `sdiv`，当前没有为除零或最小负数除以负一增加运行时检查。控制流条件中的短路已由前端拆分，值表达式里的 `&&` 和 `||` 用分支和 `phi` 合并结果。
 
 ## 字符串所有权
 

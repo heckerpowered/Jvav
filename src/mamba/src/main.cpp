@@ -1,9 +1,9 @@
-#include <mamba/mamba.h>
-#include <mamba/code_generation/llvm.h>
-#include <mamba/code_generation/managed.h>
+#include <mamba.h>
+#include <code_generation/llvm.h>
+#include <code_generation/managed.h>
 #include <messages.h>
 
-#include "diagnostic_printer.h"
+#include <diagnostic_printer.h>
 
 #include <algorithm>
 #include <clocale>

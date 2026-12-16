@@ -1,4 +1,4 @@
-#include "lowering.h"
+#include <code_analysis/flow/lowering.h>
 #include <messages.h>
 
 #include <utility>

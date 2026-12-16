@@ -1,6 +1,6 @@
-#include <mamba/code_analysis/lexer/lexer.h>
+#include <code_analysis/lexer/lexer.h>
 
-#include "scan.h"
+#include <code_analysis/lexer/scan.h>
 
 #include <array>
 #include <charconv>
