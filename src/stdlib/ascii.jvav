@@ -1,0 +1,52 @@
+fun std_ascii_is_digit(code: int): bool {
+    return code >= 0x30 && code <= 0x39
+}
+
+fun std_ascii_is_upper(code: int): bool {
+    return code >= 0x41 && code <= 0x5A
+}
+
+fun std_ascii_is_lower(code: int): bool {
+    return code >= 0x61 && code <= 0x7A
+}
+
+fun std_ascii_is_alpha(code: int): bool {
+    return std_ascii_is_upper(code) || std_ascii_is_lower(code)
+}
+
+fun std_ascii_is_alnum(code: int): bool {
+    return std_ascii_is_alpha(code) || std_ascii_is_digit(code)
+}
+
+fun std_ascii_is_space(code: int): bool {
+    return code == 0x20 || (code >= 0x09 && code <= 0x0D)
+}
+
+fun std_ascii_to_lower(code: int): int {
+    if std_ascii_is_upper(code) {
+        return code + 0x20
+    }
+    return code
+}
+
+fun std_ascii_to_upper(code: int): int {
+    if std_ascii_is_lower(code) {
+        return code - 0x20
+    }
+    return code
+}
+
+fun std_ascii_hex_value(code: int): int {
+    if std_ascii_is_digit(code) {
+        return code - 0x30
+    }
+    let upper = std_ascii_to_upper(code)
+    if upper >= 0x41 && upper <= 0x46 {
+        return upper - 0x41 + 10
+    }
+    return -1
+}
+
+fun std_ascii_is_hex_digit(code: int): bool {
+    return std_ascii_hex_value(code) >= 0
+}

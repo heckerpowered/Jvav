@@ -1,0 +1,48 @@
+{
+    "name": "Jvav",
+    "scopeName": "source.jvav",
+    "patterns": [
+        {
+            "name": "string.quoted.double.jvav",
+            "begin": "\"",
+            "end": "\"|$",
+            "patterns": [
+                { "name": "constant.character.escape.jvav", "match": "\\\\[^\\r\\n]" },
+                { "name": "invalid.illegal.escape.jvav", "match": "\\\\$" }
+            ]
+        },
+        {
+            "match": "\\b(fun)\\s+([A-Za-z_][A-Za-z_0-9]*)",
+            "captures": {
+                "1": { "name": "storage.type.function.jvav" },
+                "2": { "name": "entity.name.function.jvav" }
+            }
+        },
+        {
+            "match": "\\b(let|var)\\s+([A-Za-z_][A-Za-z_0-9]*)",
+            "captures": {
+                "1": { "name": "storage.type.jvav" },
+                "2": { "name": "variable.other.readwrite.jvav" }
+            }
+        },
+        { "name": "storage.type.jvav", "match": "\\b(?:fun|var|let)\\b" },
+        { "name": "storage.modifier.jvav", "match": "\\b(?:mut|pure|const|extern)\\b" },
+        { "name": "keyword.control.jvav", "match": "\\b(?:if|else|for|while|do|break|continue|return)\\b" },
+        { "name": "constant.language.boolean.jvav", "match": "\\b(?:true|false)\\b" },
+        { "name": "entity.name.function.call.jvav", "match": "\\b[A-Za-z_][A-Za-z_0-9]*(?=\\s*\\()" },
+        { "name": "storage.type.primitive.jvav", "match": "\\b(?:bool|double|int|string|void)\\b" },
+        { "name": "variable.parameter.jvav", "match": "\\b[A-Za-z_][A-Za-z_0-9]*(?=\\s*:\\s*(?:int|bool|string|double|void)\\b)" },
+        { "name": "variable.other.readwrite.jvav", "match": "\\b[A-Za-z_][A-Za-z_0-9]*" },
+        { "name": "constant.numeric.hex.jvav", "match": "0[xX][0-9a-fA-F]+" },
+        { "name": "constant.numeric.binary.jvav", "match": "0[bB][01]+(?![0-9])" },
+        { "name": "constant.numeric.octal.jvav", "match": "0[0-7]+(?![0-9])" },
+        { "name": "invalid.illegal.numeric.jvav", "match": "0(?:[bB][0-9]*|[xX]|[0-7][0-9]+)" },
+        { "name": "constant.numeric.decimal.jvav", "match": "[0-9]+" },
+        { "name": "keyword.operator.jvav", "match": "&&|\\|\\||[+*/^&|=!<>-]=?|~" },
+        { "name": "punctuation.section.block.begin.jvav", "match": "\\{" },
+        { "name": "punctuation.section.block.end.jvav", "match": "\\}" },
+        { "name": "punctuation.section.group.begin.jvav", "match": "\\(" },
+        { "name": "punctuation.section.group.end.jvav", "match": "\\)" },
+        { "name": "punctuation.separator.jvav", "match": "[:,;.]" }
+    ]
+}

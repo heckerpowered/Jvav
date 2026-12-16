@@ -1,0 +1,43 @@
+fun std_int_min(left: int, right: int): int {
+    if left < right {
+        return left
+    }
+    return right
+}
+
+fun std_int_max(left: int, right: int): int {
+    if left > right {
+        return left
+    }
+    return right
+}
+
+fun std_int_sign(value: int): int {
+    if value < 0 {
+        return -1
+    }
+    if value > 0 {
+        return 1
+    }
+    return 0
+}
+
+fun std_int_saturating_add(left: int, right: int): int {
+    if right > 0 && left > 2147483647 - right {
+        return 2147483647
+    }
+    if right < 0 && left < -2147483648 - right {
+        return -2147483648
+    }
+    return left + right
+}
+
+fun std_int_saturating_sub(left: int, right: int): int {
+    if right > 0 && left < -2147483648 + right {
+        return -2147483648
+    }
+    if right < 0 && left > 2147483647 + right {
+        return 2147483647
+    }
+    return left - right
+}

@@ -1,0 +1,39 @@
+{
+    "name": "jvav",
+    "displayName": "Jvav",
+    "description": "Jvav syntax highlighting and language support powered by Mamba.",
+    "publisher": "jvav",
+    "version": "0.1.0",
+    "engines": { "vscode": "^1.85.0" },
+    "categories": ["Programming Languages"],
+    "main": "./dist/extension.js",
+    "files": ["dist/**", "syntaxes/**", "language-configuration.json", "README.md"],
+    "contributes": {
+        "configurationDefaults": {
+            "[jvav]": { "editor.semanticHighlighting.enabled": true }
+        },
+        "languages": [
+            {
+                "id": "jvav",
+                "aliases": ["Jvav", "jvav"],
+                "extensions": [".jvav"],
+                "configuration": "./language-configuration.json"
+            }
+        ],
+        "grammars": [
+            {
+                "language": "jvav",
+                "scopeName": "source.jvav",
+                "path": "./syntaxes/jvav.tmLanguage.json"
+            }
+        ]
+    },
+    "scripts": {
+        "package": "node package-vsix.js"
+    },
+    "devDependencies": {
+        "@vscode/vsce": "3.6.2",
+        "esbuild": "0.25.12",
+        "vscode-languageclient": "9.0.1"
+    }
+}

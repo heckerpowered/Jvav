@@ -1,0 +1,385 @@
+#include <mamba/code_analysis/compilation.h>
+
+#include "../flow/lowering.h"
+#include "../parser/parse_members.h"
+#include "scope.h"
+#include "semantics.h"
+
+#include <algorithm>
+#include <utility>
+
+namespace mamba::detail {
+    namespace {
+        // One writer per file. A completed member can refer to earlier globals,
+        // itself, or a function whose declaration has not arrived yet.
+        struct file_binding {
+            explicit file_binding(file_semantics semantics) : semantics(semantics) {}
+
+            file_semantics semantics;
+            scope globals;
+            std::vector<symbol_id> functions;
+            std::unordered_map<std::string_view, std::vector<node_id>> pending_calls;
+            std::size_t next_member_start = 0;
+            std::vector<member_range> deferred_members;
+
+            void analyze_member(std::span<const syntax_node> nodes, member_range member) {
+                const auto* function = std::get_if<function_declaration>(&nodes[member.root.index].value);
+                if (function && function->external()) return;
+
+                semantics.bind(nodes, member);
+                if (function) lower_function(semantics.file, nodes, member.root);
+            }
+
+            void bind_deferred_members(std::span<const syntax_node> nodes) {
+                for (const auto member : deferred_members) {
+                    analyze_member(nodes, member);
+                }
+                deferred_members.clear();
+            }
+        };
+
+        void report_duplicate(compilation_unit_result& file, const symbol& declaration) {
+            file.binding_diagnostics.push_back({ declaration.name_span, "重复声明 '" + declaration.name + "'" });
+        }
+
+        void bind_call(compilation_unit_result& file, node_id node, const call_expression& call,
+                       symbol_id target, const symbol& declaration) {
+            const auto* function = std::get_if<function_symbol>(&declaration.value);
+            if (!function) {
+                file.binding_diagnostics.push_back({ call.name, "'" + declaration.name + "' 不是函数" });
+                return;
+            }
+            file.bindings.emplace(node.index, target);
+
+            const auto expected = function->parameters.size();
+            const auto actual = call.arguments.size();
+            if (actual != expected) {
+                file.binding_diagnostics.push_back({
+                    call.name, "函数 '" + declaration.name + "' 需要 " + std::to_string(expected) +
+                        " 个参数，实际传入 " + std::to_string(actual) + " 个"
+                });
+            }
+        }
+
+        class member_binder {
+        public:
+            member_binder(std::size_t file_index, std::span<const syntax_node> nodes, file_binding& file) :
+                file_index(file_index), source(file.semantics.source), nodes(nodes), output(file.semantics.file), file(file) {}
+
+            void bind(node_id member) {
+                if (const auto* function = std::get_if<function_declaration>(&nodes[member.index].value)) {
+                    bind_function(member, *function);
+                } else {
+                    bind_statement(member, file.globals);
+                }
+
+                const member_range range{ file.next_member_start, member };
+                file.next_member_start = member.index + 1;
+                if (depends_on_pending_call) {
+                    file.deferred_members.push_back(range);
+                    return;
+                }
+                file.analyze_member(nodes, range);
+            }
+
+        private:
+            std::size_t file_index;
+            std::string_view source;
+            std::span<const syntax_node> nodes;
+            compilation_unit_result& output;
+            file_binding& file;
+            bool depends_on_pending_call = false;
+
+            type_symbol bind_type(source_span name) {
+                if (name.length == 0) {
+                    return type_symbol::error; // The parser already diagnosed the missing type.
+                }
+                const auto spelling = name.text(source);
+                const auto type = lookup_type(spelling);
+                if (type == type_symbol::error) {
+                    output.binding_diagnostics.push_back({ name, "未知类型 '" + std::string(spelling) + "'" });
+                }
+                return type;
+            }
+
+            symbol_id add_symbol(source_span name, auto value) {
+                const symbol_id id{ file_index, output.symbols.size() };
+                output.symbols.push_back({ std::string(name.text(source)), name, std::move(value) });
+                return id;
+            }
+
+            type_symbol bind_signature_type(source_span name, const function_declaration& function) {
+                const auto type = bind_type(name);
+                if (function.external() && type == type_symbol::string) {
+                    output.binding_diagnostics.push_back({ name, "外部函数不能直接传递或返回 Jvav string" });
+                    return type_symbol::error;
+                }
+                return type;
+            }
+
+            void bind_function(node_id node, const function_declaration& function) {
+                if (function.name.length == 0) {
+                    return;
+                }
+                const auto return_type = function.return_type
+                    ? bind_signature_type(*function.return_type, function)
+                    : type_symbol::void_type;
+                const auto id = add_symbol(function.name, function_symbol{ node, return_type, {} });
+                output.bindings.emplace(node.index, id);
+                const auto name = function.name.text(source);
+                if (function.external() && name.starts_with("jvav_rt_")) {
+                    output.binding_diagnostics.push_back({ function.name, "外部符号前缀 jvav_rt_ 已由运行库使用" });
+                }
+                const bool declared = file.globals.declare(name, id);
+                if (declared) {
+                    file.functions.push_back(id);
+                } else {
+                    report_duplicate(output, output.symbols[id.index]);
+                }
+
+                scope parameters(&file.globals);
+                auto signature = bind_parameters(id, function, parameters);
+                // Parameter declarations can reallocate the symbol vector.
+                std::get<function_symbol>(output.symbols[id.index].value).parameters = std::move(signature);
+                if (declared) {
+                    resolve_forward_calls(name, id);
+                }
+                if (const auto* body = function.body()) bind_statement(*body, parameters);
+            }
+
+            std::vector<symbol_id> bind_parameters(symbol_id function, const function_declaration& declaration, scope& local) {
+                std::vector<symbol_id> signature;
+                signature.reserve(declaration.parameters.size());
+                for (const auto& parameter : declaration.parameters) {
+                    auto type = bind_signature_type(parameter.type, declaration);
+                    if (type == type_symbol::void_type) {
+                        output.binding_diagnostics.push_back({ parameter.type, "参数不能具有 void 类型" });
+                        type = type_symbol::error;
+                    }
+                    const auto parameter_id = add_symbol(parameter.name, parameter_symbol{ function, type });
+                    signature.push_back(parameter_id);
+                    if (parameter.name.length != 0 && !local.declare(parameter.name.text(source), parameter_id)) {
+                        report_duplicate(output, output.symbols[parameter_id.index]);
+                    }
+                }
+                return signature;
+            }
+
+            void resolve_forward_calls(std::string_view name, symbol_id target) {
+                const auto pending = file.pending_calls.find(name);
+                if (pending == file.pending_calls.end()) {
+                    return;
+                }
+                for (const auto node : pending->second) {
+                    const auto& call = std::get<call_expression>(nodes[node.index].value);
+                    bind_call(output, node, call, target, output.symbols[target.index]);
+                }
+                file.pending_calls.erase(pending);
+                // The new body may refer to globals initialized by these calls.
+                // Finish their types before scanning the body for dependencies.
+                if (file.pending_calls.empty()) {
+                    file.bind_deferred_members(nodes);
+                }
+            }
+
+            void bind_variable(node_id node, const variable_declaration& variable, scope& enclosing) {
+                // The initializer sees the enclosing scope, not the new variable.
+                bind_expression(variable.initializer, enclosing);
+                if (variable.name.length == 0) {
+                    return;
+                }
+
+                std::optional<type_symbol> type;
+                if (variable.type) {
+                    type = bind_type(*variable.type);
+                }
+
+                const bool read_only = variable.keyword == token_kind::let_keyword;
+                const auto id = add_symbol(variable.name, variable_symbol{ node, read_only, type });
+                output.bindings.emplace(node.index, id);
+
+                // Legacy Mamba diagnoses a second visible variable, even in a nested block.
+                const auto name = variable.name.text(source);
+                const auto previous = enclosing.lookup(name);
+                const bool hides_variable = previous && std::holds_alternative<variable_symbol>(output.symbols[previous->index].value);
+                if (hides_variable) {
+                    report_duplicate(output, output.symbols[id.index]);
+                    return;
+                }
+                if (!enclosing.declare(name, id)) {
+                    report_duplicate(output, output.symbols[id.index]);
+                }
+            }
+
+            void bind_statement(node_id node, scope& enclosing, std::optional<node_id> enclosing_loop = std::nullopt) {
+                const auto& statement = nodes[node.index].value;
+                if (const auto* block = std::get_if<block_statement>(&statement)) {
+                    scope local(&enclosing);
+                    for (const auto child : block->statements) {
+                        bind_statement(child, local, enclosing_loop);
+                    }
+                } else if (const auto* variable = std::get_if<variable_declaration>(&statement)) {
+                    bind_variable(node, *variable, enclosing);
+                } else if (const auto* branch = std::get_if<if_statement>(&statement)) {
+                    bind_expression(branch->condition, enclosing);
+                    bind_body(branch->then_branch, enclosing, enclosing_loop);
+                    if (branch->else_branch) {
+                        bind_body(*branch->else_branch, enclosing, enclosing_loop);
+                    }
+                } else if (const auto* loop = std::get_if<while_statement>(&statement)) {
+                    bind_expression(loop->condition, enclosing);
+                    bind_body(loop->body, enclosing, node);
+                } else if (const auto* loop = std::get_if<do_while_statement>(&statement)) {
+                    bind_body(loop->body, enclosing, node);
+                    bind_expression(loop->condition, enclosing);
+                } else if (const auto* loop = std::get_if<for_statement>(&statement)) {
+                    scope local(&enclosing);
+                    bind_statement(loop->initializer, local, enclosing_loop);
+                    bind_expression(loop->condition, local);
+                    bind_expression(loop->update, local);
+                    bind_body(loop->body, local, node);
+                } else if (std::holds_alternative<break_statement>(statement) || std::holds_alternative<continue_statement>(statement)) {
+                    if (enclosing_loop) {
+                        output.loop_targets.emplace(node.index, *enclosing_loop);
+                    } else {
+                        const auto span = nodes[node.index].span;
+                        output.binding_diagnostics.push_back({ span, std::string(span.text(source)) + " 只能出现在循环体中" });
+                    }
+                } else if (const auto* jump = std::get_if<return_statement>(&statement)) {
+                    if (jump->expression) {
+                        bind_expression(*jump->expression, enclosing);
+                    }
+                } else if (const auto* expression = std::get_if<expression_statement>(&statement)) {
+                    bind_expression(expression->expression, enclosing);
+                }
+            }
+
+            void bind_body(node_id body, scope& enclosing, std::optional<node_id> enclosing_loop) {
+                // A braced body establishes its own scope in bind_statement.
+                if (std::holds_alternative<block_statement>(nodes[body.index].value)) {
+                    bind_statement(body, enclosing, enclosing_loop);
+                } else {
+                    scope local(&enclosing);
+                    bind_statement(body, local, enclosing_loop);
+                }
+            }
+
+            void bind_name(node_id node, const scope& enclosing) {
+                const auto span = nodes[node.index].span;
+                const auto name = span.text(source);
+                const auto id = enclosing.lookup(name);
+                if (!id) {
+                    output.binding_diagnostics.push_back({ span, "未声明的标识符 '" + std::string(name) + "'" });
+                    return;
+                }
+                const auto& declaration = output.symbols[id->index];
+                if (std::holds_alternative<function_symbol>(declaration.value)) {
+                    output.binding_diagnostics.push_back({ span, "'" + declaration.name + "' 不是变量或参数" });
+                    return;
+                }
+                if (const auto* variable = std::get_if<variable_symbol>(&declaration.value)) {
+                    const auto declared_at = variable->declaration.index;
+                    if (declared_at < file.next_member_start) {
+                        const auto& global = std::get<variable_declaration>(nodes[declared_at].value);
+                        if (!output.expression_for(global.initializer)) {
+                            depends_on_pending_call = true;
+                        }
+                    }
+                }
+                output.bindings.emplace(node.index, *id);
+            }
+
+            void bind_expression(node_id root, const scope& enclosing) {
+                // Expressions introduce no scopes. Use a work list so a long
+                // left-associative chain cannot exhaust the native call stack.
+                std::vector<node_id> pending{ root };
+                while (!pending.empty()) {
+                    const auto node = pending.back();
+                    pending.pop_back();
+                    const auto& expression = nodes[node.index].value;
+                    if (std::holds_alternative<name_expression>(expression)) {
+                        bind_name(node, enclosing);
+                    } else if (const auto* call = std::get_if<call_expression>(&expression)) {
+                        const auto name = call->name.text(source);
+                        const auto target = enclosing.lookup(name);
+                        if (target) {
+                            bind_call(output, node, *call, *target, output.symbols[target->index]);
+                        } else {
+                            file.pending_calls[name].push_back(node);
+                            depends_on_pending_call = true;
+                        }
+                        pending.insert(pending.end(), call->arguments.rbegin(), call->arguments.rend());
+                    } else if (const auto* group = std::get_if<parenthesized_expression>(&expression)) {
+                        pending.push_back(group->expression);
+                    } else if (const auto* unary = std::get_if<unary_expression>(&expression)) {
+                        pending.push_back(unary->operand);
+                    } else if (const auto* binary = std::get_if<binary_expression>(&expression)) {
+                        pending.push_back(binary->right);
+                        pending.push_back(binary->left);
+                    } else if (const auto* assignment = std::get_if<assignment_expression>(&expression)) {
+                        pending.push_back(assignment->value);
+                        pending.push_back(assignment->target);
+                    }
+                }
+            }
+        };
+    } // namespace
+
+    // Publish only after file-local writes have stopped. Input order determines
+    // the first declaration even when workers finish in a different order.
+    void publish_functions(compilation_context& context, const std::vector<file_binding>& files) {
+        for (const auto& file : files) {
+            for (const auto id : file.functions) {
+                const auto& declaration = context[id];
+                if (!context.functions.emplace(declaration.name, id).second) {
+                    report_duplicate(context.files[id.file_index], declaration);
+                }
+            }
+        }
+    }
+
+    void resolve_external_calls(const compilation_context& context, compilation_unit_result& file, const file_binding& bindings) {
+        for (const auto& [name, calls] : bindings.pending_calls) {
+            const auto target = context.find_function(name);
+            for (const auto node : calls) {
+                const auto& call = std::get<call_expression>(file.syntax.tree[node].value);
+                if (target) {
+                    bind_call(file, node, call, *target, context[*target]);
+                } else {
+                    file.binding_diagnostics.push_back({ call.name, "未声明的函数 '" + std::string(name) + "'" });
+                }
+            }
+        }
+    }
+} // namespace mamba::detail
+
+namespace mamba {
+    compilation_context analyze_sources(std::span<const std::string_view> sources, lexer_options options) {
+        compilation_context context;
+        context.files.resize(sources.size());
+        std::vector<detail::file_binding> bindings;
+        bindings.reserve(sources.size());
+        for (std::size_t index = 0; index < sources.size(); ++index) {
+            bindings.emplace_back(detail::file_semantics{ context, context.files[index], sources[index] });
+        }
+
+        auto bind_member = [&](std::size_t index, node_id member, std::span<const syntax_node> nodes) {
+            detail::member_binder binder(index, nodes, bindings[index]);
+            binder.bind(member);
+        };
+        auto syntax = detail::parse_members(sources, options, bind_member);
+
+        detail::publish_functions(context, bindings);
+        for (std::size_t index = 0; index < sources.size(); ++index) {
+            auto& file = context.files[index];
+            file.syntax = std::move(syntax[index]);
+            detail::resolve_external_calls(context, file, bindings[index]);
+            bindings[index].bind_deferred_members(file.syntax.tree.nodes);
+            detail::lower_top_level(file);
+            std::ranges::stable_sort(file.binding_diagnostics, {}, [](const auto& diagnostic) {
+                return diagnostic.span.offset;
+            });
+        }
+        return context;
+    }
+} // namespace mamba
