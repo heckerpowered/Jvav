@@ -138,7 +138,7 @@ namespace mamba::detail {
             }
 
             parse_task parse_compilation_unit();
-            parse_task parse_function(std::optional<external_declaration> external = std::nullopt);
+            parse_task parse_function(std::optional<external_declaration> external = std::nullopt, std::optional<source_span> purity = std::nullopt);
             parse_task parse_variable();
 
             parse_task parse_statement();
@@ -164,6 +164,15 @@ namespace mamba::detail {
                     continue;
                 }
 
+                if (current.kind == pure_keyword) {
+                    const auto modifier = co_await take();
+                    if (current.kind != function_keyword) {
+                        report("pure 后需要 fun 和函数定义");
+                        continue;
+                    }
+                    publish_member(unit, co_await parse_function(std::nullopt, span_of(modifier)));
+                    continue;
+                }
                 if (current.kind == function_keyword) {
                     publish_member(unit, co_await parse_function());
                     continue;
@@ -204,7 +213,7 @@ namespace mamba::detail {
             co_return add(0, std::move(unit));
         }
 
-        parse_task parser::parse_function(std::optional<external_declaration> external) {
+        parse_task parser::parse_function(std::optional<external_declaration> external, std::optional<source_span> purity) {
             const auto keyword = co_await take();
             const auto name = co_await expect(identifier, "需要函数名");
             co_await expect(open_parenthesis, "函数名后需要 '('");
@@ -232,7 +241,8 @@ namespace mamba::detail {
             }
             if (external) report("外部函数声明不能包含函数体");
             const auto body = co_await parse_block();
-            co_return add(keyword.offset, function_declaration{ span_of(name), std::move(parameters), return_type, body });
+            const auto start = purity ? purity->offset : keyword.offset;
+            co_return add(start, function_declaration{ span_of(name), std::move(parameters), return_type, body, purity.has_value() });
         }
 
         parse_task parser::parse_variable() {
@@ -272,7 +282,7 @@ namespace mamba::detail {
             block_statement block;
             // A new function is a recovery point for a missing closing brace.
             while (current.kind != close_brace && current.kind != end_of_file &&
-                   current.kind != function_keyword && current.kind != extern_keyword) {
+                   current.kind != function_keyword && current.kind != pure_keyword && current.kind != extern_keyword) {
                 const auto start = current.offset;
                 block.statements.push_back(co_await parse_statement());
                 if (current.offset == start) {

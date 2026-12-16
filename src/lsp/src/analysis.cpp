@@ -160,10 +160,13 @@ namespace jvav {
         const auto& item = context[id];
         if (const auto* fun = std::get_if<function_symbol>(&item.value)) {
             std::string result;
-            if (const auto* external = context.function_syntax(id).external()) {
+            const auto& declaration = context.function_syntax(id);
+            if (const auto* external = declaration.external()) {
                 result = "extern ";
                 result += external->abi_name.text(files[id.file_index].text);
                 result += ' ';
+            } else if (declaration.declared_pure) {
+                result = "pure ";
             }
             result += "fun " + item.name + "(";
             for (const auto parameter : fun->parameters) {
@@ -255,7 +258,7 @@ namespace jvav {
             }
         }
 
-        for (const auto keyword : { "fun", "extern", "let", "var", "if", "else", "while", "do", "for", "break",
+        for (const auto keyword : { "fun", "pure", "extern", "let", "var", "if", "else", "while", "do", "for", "break",
                                     "continue", "return", "true", "false" }) {
             result.push_back(json::object{ { "label", keyword }, { "kind", 14 } });
         }

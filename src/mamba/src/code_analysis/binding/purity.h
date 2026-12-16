@@ -1,0 +1,25 @@
+#pragma once
+
+#include "semantics.h"
+
+namespace mamba::detail {
+    enum class effect_kind { read_global, write_global, call };
+
+    struct effect_site {
+        symbol_id function;
+        symbol_id target;
+        source_span span;
+        effect_kind kind;
+    };
+
+    // Each file records its own sites while lowering. Cross-file targets are
+    // symbol IDs because the defining file may still be growing its symbol table.
+    struct file_effects {
+        std::vector<symbol_id> contracts;
+        std::vector<effect_site> sites;
+
+        void collect(const compilation_unit_result& file, std::span<const syntax_node> nodes, member_range member);
+    };
+
+    void check_purity(compilation_context& context, std::span<const file_effects> files);
+} // namespace mamba::detail

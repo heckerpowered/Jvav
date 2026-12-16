@@ -2,6 +2,7 @@
 
 #include "../flow/lowering.h"
 #include "../parser/parse_members.h"
+#include "purity.h"
 #include "scope.h"
 #include "semantics.h"
 
@@ -13,9 +14,10 @@ namespace mamba::detail {
         // One writer per file. A completed member can refer to earlier globals,
         // itself, or a function whose declaration has not arrived yet.
         struct file_binding {
-            explicit file_binding(file_semantics semantics) : semantics(semantics) {}
+            file_binding(file_semantics semantics, file_effects& effects) : semantics(semantics), effects(effects) {}
 
             file_semantics semantics;
+            file_effects& effects;
             scope globals;
             std::vector<symbol_id> functions;
             std::unordered_map<std::string_view, std::vector<node_id>> pending_calls;
@@ -27,7 +29,10 @@ namespace mamba::detail {
                 if (function && function->external()) return;
 
                 semantics.bind(nodes, member);
-                if (function) lower_function(semantics.file, nodes, member.root);
+                if (!function) return;
+
+                lower_function(semantics.file, nodes, member.root);
+                effects.collect(semantics.file, nodes, member);
             }
 
             void bind_deferred_members(std::span<const syntax_node> nodes) {
@@ -357,10 +362,11 @@ namespace mamba {
     compilation_context analyze_sources(std::span<const std::string_view> sources, lexer_options options) {
         compilation_context context;
         context.files.resize(sources.size());
+        std::vector<detail::file_effects> effects(sources.size());
         std::vector<detail::file_binding> bindings;
         bindings.reserve(sources.size());
         for (std::size_t index = 0; index < sources.size(); ++index) {
-            bindings.emplace_back(detail::file_semantics{ context, context.files[index], sources[index] });
+            bindings.emplace_back(detail::file_semantics{ context, context.files[index], sources[index] }, effects[index]);
         }
 
         auto bind_member = [&](std::size_t index, node_id member, std::span<const syntax_node> nodes) {
@@ -376,6 +382,10 @@ namespace mamba {
             detail::resolve_external_calls(context, file, bindings[index]);
             bindings[index].bind_deferred_members(file.syntax.tree.nodes);
             detail::lower_top_level(file);
+        }
+
+        detail::check_purity(context, effects);
+        for (auto& file : context.files) {
             std::ranges::stable_sort(file.binding_diagnostics, {}, [](const auto& diagnostic) {
                 return diagnostic.span.offset;
             });

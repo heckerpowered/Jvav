@@ -45,6 +45,8 @@ namespace mamba {
         std::vector<parameter> parameters;
         std::optional<source_span> return_type;
         std::variant<node_id, external_declaration> implementation;
+        // A source-level promise. Inferred purity of helpers does not change their declarations.
+        bool declared_pure = false;
 
         [[nodiscard]] const node_id* body() const { return std::get_if<node_id>(&implementation); }
         [[nodiscard]] const external_declaration* external() const {

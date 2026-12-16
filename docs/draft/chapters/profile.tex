@@ -72,7 +72,7 @@ false     for       fun         if      let      mut
 pure      return    true        var     while
 \end{lstlisting}
 
-The lexer reserves \code{const}, \code{mut} and \code{pure}. The current grammar assigns them no declaration form. The type names \code{int} and \code{bool} are identifiers. So are \code{view}, \code{transition}, \code{context} and \code{defer} in this profile.
+The keyword \code{pure} can precede \code{fun} in a definition. The lexer reserves \code{const} and \code{mut} for future use. The type names \code{int} and \code{bool} are identifiers. So are \code{view}, \code{transition}, \code{context} and \code{defer} in this profile.
 
 \ruleheading{Spacing and punctuation}{lex}
 
@@ -149,12 +149,12 @@ An explicit type constrains the initializer. Without it, the initializer gives t
 The initializer sees the enclosing scope before the new name is introduced. Lookup starts in the innermost scope and moves outward. A second declaration in the same scope fails. A nested variable declaration also fails when it would hide another visible variable. Two sibling blocks may each declare their own \code{area}.
 
 \topic{Functions and calls}
-\lead{A function names a computation. Its parameter list fixes the number, order and types of its inputs. Omitting the result type declares a function with no result.}
+\lead{Parameters fix the number, order and types of inputs. Omitting the result type declares a function with no result.}
 
 \ruleheading{Parameters and results}{expr.call}
 
 \begin{lstlisting}[language=Jvav]
-fun twice(value: int): int {
+pure fun twice(value: int): int {
     return value + value
 }
 
@@ -168,15 +168,19 @@ let fraction = ratio(1, 2)
 
 Both arguments to \code{ratio} widen before division. The result is one half. In \code{ratio(1 / 2, 1)} the first division uses integers, so the first argument has already become zero when it widens.
 
-A parameter requires a type and a name unique in its parameter list. An assignment to a scalar parameter updates that call’s local binding. It leaves the caller’s variable unchanged. A function with a result must have no reachable path that falls through the end of its body.
+Each parameter needs a type and a distinct name. Assigning to a scalar parameter changes only the local binding. A value-returning function must have no reachable fallthrough.
 
 \ruleheading{Resolving a call}{expr.name}
 
-Calls use a bare function name and positional arguments. A visible local binding with the same name can prevent a call from resolving to a function. An unresolved function name may resolve later in the file or in another compilation unit. Direct and mutual recursion follow the same lookup rules.
+Calls use a bare name and positional arguments. A local binding can hide a function. A name can resolve later in the file or in another unit, including in mutually recursive calls.
 
-The argument count must match. Each argument must convert to its parameter type. A call to a function returning \code{void} can stand alone as a statement. A function name alone cannot serve as an ordinary value.
+Each parameter requires one convertible argument. A \code{void} call can stand alone. A function name alone cannot serve as an ordinary value.
 
-\note{\textbf{One input, two uses.} If \code{readSample()} has a required external effect, \code{twice(readSample())} performs that effect once. Both uses of \code{value} see the same input. Section~\ref{topic:18} explains what a compiler may do with its representation.}
+\ruleheading{Pure functions}{expr.pure}
+
+Mamba checks every \code{pure fun} definition, following calls to ordinary helpers across files. See \clause{effect.checking}.
+
+\note{\textbf{One input, two uses.} In \code{twice(readSample())}, the caller reads one sample. Both uses of \code{value} see that input. The call site can have effects even when \code{twice} is pure.}
 
 \topic{Operators and evaluation}
 \lead{Grouping determines which values an operator combines. Short-circuiting determines whether the second operand runs at all.}

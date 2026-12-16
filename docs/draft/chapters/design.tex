@@ -34,13 +34,13 @@ Insufficient evidence & An external call has only an ABI declaration and no trus
 \end{drafttable}
 
 \clearpage
-{\color{blueink}\meta{Design proposal}\hfill\meta{Section 11}\par}
+{\color{blueink}\meta{Current profile}\hfill\meta{Section 11}\par}
 {\displayfont\fontsize{28}{32}\selectfont Checking a pure function\par}
 \lead{A caller should be able to rely on a declared guarantee. The author should be free to choose an algorithm that uses private working storage.}
 
 \ruleheading{A checked contract}{effect.checking}
 
-This proposal for \issue{O08} makes \code{pure} a checked promise. The compiler infers effects for ordinary functions with visible bodies, including helpers without an annotation. At a declared boundary it must establish the promise or reject the definition. A change to a helper that breaks a caller’s promise should identify the call path to that change.
+Mamba checks each \code{pure} definition. It follows reachable calls across files, including calls to unannotated helpers. A recursive cycle can pass if every operation in the cycle and every call leaving it satisfies the contract. A failure identifies a path to the offending operation.
 
 \begin{lstlisting}[language=Jvav]
 fun square(x: int): int {
@@ -60,11 +60,11 @@ For inputs where the arithmetic is defined, the only input is \code{limit}. Each
 
 \ruleheading{Which writes are private?}{effect.private}
 
-The check follows the storage being changed. A fresh scratch buffer confined to one call can qualify. A local name for a caller’s buffer still refers to the caller’s storage. Writing through that name would violate the contract. Reads of mutable globals and external input likewise introduce undeclared dependencies.
+Local variables and parameter bindings belong to one invocation. Reassigning them is permitted. A reachable read or write of a top-level \code{var} fails the check. A top-level \code{let} can be used when its value folds to a constant. Pass other runtime inputs explicitly.
 
 \ruleheading{When proof stops}{effect.boundary}
 
-For a separately compiled function the checker can use a verified summary. A foreign declaration alone supplies no proof. Where an effect remains unknown, report the call and the missing evidence. A caller can often take the sample outside the pure function and pass its value in. The trusted boundary for foreign summaries remains open under \issue{O22}.
+External declarations carry no trusted effect information. A reachable call to one prevents proof. The checker skips unreachable blocks and folded subexpressions, including a skipped operand of \code{false \&\& probe()}. It makes no termination guarantee. The wider rules for mutable references and foreign effects remain open under \issue{O08} and \issue{O22}.
 
 \topic{Access and lifetime}
 \lead{A binding may stay fixed while the object it names changes. To reason about such code, ask which operations the receiving function can perform through its input.}

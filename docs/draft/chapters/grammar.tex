@@ -5,7 +5,7 @@
 
 \begin{lstlisting}
 unit       = { function | external | statement | ";" }
-function   = header block
+function   = [ "pure" ] header block
 external   = "extern" string ( header | "{" { header | ";" } "}" )
 header     = "fun" name "(" [ parameters ] ")" [ typeClause ]
 parameters = parameter { "," parameter } [ "," ]
