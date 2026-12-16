@@ -1,49 +1,14 @@
 #include <mamba/code_analysis/compilation.h>
 #include <messages.h>
 
-#include "../flow/lowering.h"
 #include "../parser/parse_members.h"
-#include "purity.h"
-#include "scope.h"
-#include "semantics.h"
+#include "file_binding.h"
 
 #include <algorithm>
 #include <utility>
 
 namespace mamba::detail {
     namespace {
-        // One writer per file. A completed member can refer to earlier globals,
-        // itself, or a function whose declaration has not arrived yet.
-        struct file_binding {
-            file_binding(file_semantics semantics, file_effects& effects) : semantics(semantics), effects(effects) {}
-
-            file_semantics semantics;
-            file_effects& effects;
-            scope globals;
-            std::vector<symbol_id> functions;
-            std::unordered_map<std::string_view, std::vector<node_id>> pending_calls;
-            std::size_t next_member_start = 0;
-            std::vector<member_range> deferred_members;
-
-            void analyze_member(std::span<const syntax_node> nodes, member_range member) {
-                const auto* function = std::get_if<function_declaration>(&nodes[member.root.index].value);
-                if (function && function->external()) return;
-
-                semantics.bind(nodes, member);
-                if (!function) return;
-
-                lower_function(semantics.file, nodes, member.root);
-                effects.collect(semantics.file, nodes, member);
-            }
-
-            void bind_deferred_members(std::span<const syntax_node> nodes) {
-                for (const auto member : deferred_members) {
-                    analyze_member(nodes, member);
-                }
-                deferred_members.clear();
-            }
-        };
-
         void report_duplicate(compilation_unit_result& file, const symbol& declaration) {
             file.binding_diagnostics.push_back({ declaration.name_span, file.syntax.language(msg::duplicate_declaration, declaration.name) });
         }
@@ -330,21 +295,25 @@ namespace mamba::detail {
         };
     } // namespace
 
-    // Publish only after file-local writes have stopped. Input order determines
-    // the first declaration even when workers finish in a different order.
-    void publish_functions(compilation_context& context, const std::vector<file_binding>& files) {
-        for (const auto& file : files) {
-            for (const auto id : file.functions) {
-                const auto& declaration = context[id];
-                if (!context.functions.emplace(declaration.name, id).second) {
-                    report_duplicate(context.files[id.file_index], declaration);
-                }
+    void file_binding::bind_member(std::size_t index, node_id member, std::span<const syntax_node> nodes) {
+        member_binder(index, nodes, *this).bind(member);
+    }
+
+    // Input order determines the first declaration, regardless of worker order.
+    void publish_functions(compilation_context& context, std::span<const symbol_id> functions, bool diagnose_duplicates) {
+        for (const auto id : functions) {
+            const auto& declaration = context[id];
+            const bool inserted = context.functions.emplace(declaration.name, id).second;
+            if (!inserted && diagnose_duplicates) {
+                report_duplicate(context.files[id.file_index], declaration);
             }
         }
     }
 
-    void resolve_external_calls(const compilation_context& context, compilation_unit_result& file, const file_binding& bindings) {
-        for (const auto& [name, calls] : bindings.pending_calls) {
+    void file_binding::finish() {
+        const auto& context = semantics.context;
+        auto& file = semantics.file;
+        for (const auto& [name, calls] : pending_calls) {
             const auto target = context.find_function(name);
             for (const auto node : calls) {
                 const auto& call = std::get<call_expression>(file.syntax.tree[node].value);
@@ -355,6 +324,8 @@ namespace mamba::detail {
                 }
             }
         }
+        bind_deferred_members(file.syntax.tree.nodes);
+        lower_top_level(file);
     }
 } // namespace mamba::detail
 
@@ -376,18 +347,15 @@ namespace mamba {
         }
 
         auto bind_member = [&](std::size_t index, node_id member, std::span<const syntax_node> nodes) {
-            detail::member_binder binder(index, nodes, bindings[index]);
-            binder.bind(member);
+            bindings[index].bind_member(index, member, nodes);
         };
         auto syntax = detail::parse_members(sources, options, bind_member, language);
 
-        detail::publish_functions(context, bindings);
+        for (const auto& file : bindings) detail::publish_functions(context, file.functions);
         for (std::size_t index = 0; index < sources.size(); ++index) {
             auto& file = context.files[index];
             file.syntax = std::move(syntax[index]);
-            detail::resolve_external_calls(context, file, bindings[index]);
-            bindings[index].bind_deferred_members(file.syntax.tree.nodes);
-            detail::lower_top_level(file);
+            bindings[index].finish();
         }
 
         detail::check_purity(context, effects);

@@ -151,13 +151,23 @@ namespace jvav {
                     return;
                 }
 
-                // Functions are shared, so a change can invalidate diagnostics
-                // and bindings in every other open document.
-                snapshot.emplace(inputs, language);
+                if (!snapshot) snapshot.emplace(language);
+                try {
+                    snapshot->update(inputs);
+                } catch (...) {
+                    snapshot.reset();
+                    throw;
+                }
+
                 std::size_t index = 0;
-                for (const auto& [uri, input] : inputs) {
-                    if (input.editor) publish(uri, snapshot->diagnostics(index), input.editor->version);
-                    ++index;
+                for (auto& [uri, input] : inputs) {
+                    const auto current = index++;
+                    if (!input.editor) continue;
+                    auto& editor = *input.editor;
+                    auto diagnostics = snapshot->diagnostics(current);
+                    if (editor.published && *editor.published == diagnostics) continue;
+                    publish(uri, diagnostics, editor.version);
+                    editor.published = std::move(diagnostics);
                 }
             }
 
@@ -165,7 +175,6 @@ namespace jvav {
                 const auto& item = params.at("textDocument");
                 const auto uri = string_from(item.at("uri"));
                 if (name == "textDocument/didClose") {
-                    snapshot.reset();
                     if (auto it = inputs.find(uri); it != inputs.end()) {
                         it->second.editor.reset();
                         if (!it->second.saved) inputs.erase(it);
@@ -185,20 +194,18 @@ namespace jvav {
                     if (changes.empty() || changes.back().as_object().contains("range")) return;
                     text = string_from(changes.back().at("text"));
                 }
-                snapshot.reset();
-                inputs[uri].editor = buffer{ std::move(text), version };
+                inputs[uri].editor = buffer{ std::make_shared<const std::string>(std::move(text)), version, std::nullopt };
             }
 
             // VS Code reads workspace files through its filesystem provider.
             // A disk update must never overwrite an unsaved editor buffer.
             void update_saved_files(const json::value& params) {
-                std::map<std::string, std::optional<std::string>> changes;
+                std::map<std::string, source_text> changes;
                 for (const auto& file : params.at("files").as_array()) {
                     auto& text = changes[string_from(file.at("uri"))];
-                    if (const auto* value = file.as_object().if_contains("text")) text = string_from(*value);
+                    if (const auto* value = file.as_object().if_contains("text")) text = std::make_shared<const std::string>(string_from(*value));
                 }
                 const bool reset = params.at("reset").as_bool();
-                snapshot.reset();
                 if (reset) {
                     for (auto& [uri, input] : inputs) input.saved.reset();
                 }

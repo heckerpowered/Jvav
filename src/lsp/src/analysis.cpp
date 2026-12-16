@@ -52,42 +52,65 @@ namespace jvav {
         };
     }
 
-    analysis::analysis(const documents& inputs, const mamba::language_pack& language) {
-        std::vector<std::string_view> sources;
-        for (const auto& [uri, input] : inputs) {
-            const std::string_view text = input.editor ? input.editor->text : input.saved.value();
-            sources.push_back(text);
-            auto& source = files.emplace_back(file{ uri, text, {}, {} });
+    analysis::analysis(const mamba::language_pack& language) : compilation(language), context(compilation.result()) {}
 
-            // JSON guarantees valid UTF-8. Count the bytes that contribute no
-            // UTF-16 unit. A four-byte sequence contributes two units.
-            for (std::size_t i = 1; i < text.size(); ++i) {
-                if (continuation(text[i]) && static_cast<unsigned char>(text[i - 1]) < 0xf0) {
+    void analysis::update(const documents& inputs) {
+        std::vector<source_revision> revisions;
+        std::vector<file> next;
+        next.reserve(inputs.size());
+        revisions.reserve(inputs.size());
+        bool changed = inputs.size() != files.size();
+
+        // Both lists are in URI order. Editor and disk snapshots can share
+        // identical bytes even when opening or closing replaces the buffer.
+        std::size_t old = 0;
+        for (const auto& [uri, input] : inputs) {
+            const auto& text = input.editor ? input.editor->text : input.saved;
+            while (old < files.size() && files[old].uri < uri) ++old;
+            if (old < files.size() && files[old].uri == uri) {
+                const auto index = old++;
+                auto& prior = files[index];
+                if (prior.text == text || *prior.text == *text) {
+                    prior.text = text;
+                    revisions.push_back({ *text, index });
+                    next.push_back(std::move(prior));
+                    continue;
+                }
+            }
+
+            changed = true;
+            revisions.push_back({ *text, std::nullopt });
+            auto& source = next.emplace_back(file{ uri, text, {}, {} });
+            // A four-byte UTF-8 sequence contributes two UTF-16 units.
+            for (std::size_t i = 1; i < text->size(); ++i) {
+                if (continuation((*text)[i]) && static_cast<unsigned char>((*text)[i - 1]) < 0xf0) {
                     source.extra_bytes.push_back(i);
                 }
             }
         }
+        files = std::move(next);
+        if (!changed) return;
+        for (const auto i : compilation.update(revisions)) index_names(i);
+    }
 
-        if (sources.empty()) return;
-        context = analyze_sources(sources, {}, language);
-        for (std::size_t i = 0; i < files.size(); ++i) {
-            auto& names = files[i].names;
-            const auto& unit = context.files[i];
-            // Parameters have symbols but no declaration nodes.
-            for (std::size_t j = 0; j < unit.symbols.size(); ++j) {
-                const auto span = unit.symbols[j].name_span;
-                if (span.length) names.push_back({ span, { i, j }, true });
-            }
-            for (const auto& [node, target] : unit.bindings) {
-                const auto& syntax = unit.syntax.tree.nodes[node];
-                if (const auto* call = std::get_if<call_expression>(&syntax.value)) {
-                    names.push_back({ call->name, target, false });
-                } else if (std::holds_alternative<name_expression>(syntax.value)) {
-                    names.push_back({ syntax.span, target, false });
-                }
-            }
-            std::ranges::sort(names, {}, [](const auto& name) { return name.span.offset; });
+    void analysis::index_names(std::size_t i) {
+        auto& names = files[i].names;
+        names.clear();
+        const auto& unit = context.files[i];
+        // Parameters have symbols but no declaration nodes.
+        for (std::size_t j = 0; j < unit.symbols.size(); ++j) {
+            const auto span = unit.symbols[j].name_span;
+            if (span.length) names.push_back({ span, { i, j }, true });
         }
+        for (const auto& [node, target] : unit.bindings) {
+            const auto& syntax = unit.syntax.tree.nodes[node];
+            if (const auto* call = std::get_if<call_expression>(&syntax.value)) {
+                names.push_back({ call->name, target, false });
+            } else if (std::holds_alternative<name_expression>(syntax.value)) {
+                names.push_back({ syntax.span, target, false });
+            }
+        }
+        std::ranges::sort(names, {}, [](const auto& name) { return name.span.offset; });
     }
 
     std::size_t analysis::file::utf16_offset(std::size_t byte) const {
@@ -96,21 +119,21 @@ namespace jvav {
     }
 
     std::size_t analysis::byte_offset(std::size_t index, const json::value& position) const {
-        const auto& source = files[index];
+        const auto& text = *files[index].text;
         const auto& starts = context.files[index].syntax.lexical.line_starts;
         const auto line = position.at("line").to_number<std::size_t>();
         const auto column = position.at("character").to_number<std::size_t>();
-        if (line >= starts.size()) return source.text.size();
+        if (line >= starts.size()) return text.size();
         auto byte = starts[line];
-        const auto end = line + 1 < starts.size() ? starts[line + 1] : source.text.size();
+        const auto end = line + 1 < starts.size() ? starts[line + 1] : text.size();
         auto remaining = column;
-        while (byte < end && remaining && source.text[byte] != '\r' && source.text[byte] != '\n') {
-            const auto units = static_cast<unsigned char>(source.text[byte]) >= 0xf0 ? 2u : 1u;
+        while (byte < end && remaining && text[byte] != '\r' && text[byte] != '\n') {
+            const auto units = static_cast<unsigned char>(text[byte]) >= 0xf0 ? 2u : 1u;
             if (remaining < units) break;
             remaining -= units;
             do {
                 ++byte;
-            } while (byte < end && continuation(source.text[byte]));
+            } while (byte < end && continuation(text[byte]));
         }
         return byte;
     }
@@ -133,7 +156,7 @@ namespace jvav {
 
     json::array analysis::diagnostics(std::size_t index) const {
         json::array result;
-        const auto text = files[index].text;
+        const std::string_view text = *files[index].text;
         for (auto [span, message, severity] : diagnostics_for(context.files[index])) {
             // The compiler reports each invalid byte. Underline each Unicode
             // character just once, including both halves of a surrogate pair.
@@ -163,7 +186,7 @@ namespace jvav {
             const auto& declaration = context.function_syntax(id);
             if (const auto* external = declaration.external()) {
                 result = "extern ";
-                result += external->abi_name.text(files[id.file_index].text);
+                result += external->abi_name.text(*files[id.file_index].text);
                 result += ' ';
             } else if (declaration.declared_pure) {
                 result = "pure ";
@@ -231,7 +254,7 @@ namespace jvav {
     json::array analysis::completions(std::size_t index, std::size_t byte) const {
         const auto& unit = context.files[index];
         const auto& tree = unit.syntax.tree;
-        const auto text = files[index].text;
+        const std::string_view text = *files[index].text;
         json::array result;
 
         // Reuse the lexer for the current line so escaped quotes behave the

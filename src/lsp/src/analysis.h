@@ -4,26 +4,30 @@
 
 #include <boost/json.hpp>
 
+#include <memory>
+
 namespace jvav {
     namespace json = boost::json;
 
+    using source_text = std::shared_ptr<const std::string>;
+
     struct buffer {
-        std::string text;
+        source_text text;
         std::int64_t version;
+        std::optional<json::array> published;
     };
 
     struct document {
-        std::optional<std::string> saved;
+        source_text saved;
         std::optional<buffer> editor;
     };
 
     using documents = std::map<std::string, document, std::less<>>;
 
-    // Borrows the documents until the next edit. File indices and symbol IDs
-    // are local to this snapshot and must never cross a reanalysis.
     class analysis {
     public:
-        explicit analysis(const documents& inputs, const mamba::language_pack& language);
+        explicit analysis(const mamba::language_pack& language);
+        void update(const documents& inputs);
 
         static json::object capabilities();
         json::array diagnostics(std::size_t index) const;
@@ -37,8 +41,8 @@ namespace jvav {
         };
 
         struct file {
-            std::string_view uri;
-            std::string_view text;
+            std::string uri;
+            source_text text;
             std::vector<std::size_t> extra_bytes;
             std::vector<occurrence> names;
 
@@ -47,7 +51,10 @@ namespace jvav {
         };
 
         std::vector<file> files;
-        mamba::compilation_context context;
+        mamba::incremental_compilation compilation;
+        const mamba::compilation_context& context;
+
+        void index_names(std::size_t i);
 
         std::size_t byte_offset(std::size_t index, const json::value& position) const;
         json::object range(std::size_t index, mamba::source_span span) const;
