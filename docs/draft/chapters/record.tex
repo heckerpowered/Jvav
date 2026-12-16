@@ -3,17 +3,17 @@
 
 \begin{draftclause}{Text and meaning}{open}
 
-\question{O01}{Source text}{Which encodings, identifier characters, normalization rules and comment forms should portable programs use? Retain backslash quoting when defining invalid sequences and token recovery.}
+\question{O01}{Source text}{Which encodings and comment forms are portable? Specify which characters may appear in a name and how names are normalized. Retain backslash quoting when defining invalid sequences and token recovery.}
 \question{O02}{Surface grammar}{Decide the long-term roles of \code{let} and \code{val}, separators and line breaks. Reconcile three-part and collection loops. Define how a transition result is distinguished from an ordinary block.}
 \question{O03}{Numerics}{Which type widths and literal forms are portable? Define integer overflow, division by zero, the minimum integer divided by negative one, floating rounding and exceptional values.}
-\question{O04}{Objects and ownership}{Define identity, storage duration, transfer, copying, destruction and observable resource operations. Which of these can an implementation safely elide?}
+\question{O04}{Objects and ownership}{What gives an object its identity? Define storage duration, transfer, copying and destruction. Which resource operations can a program observe, and which may an implementation omit?}
 \end{draftclause}
 
 \begin{draftclause}{Program structure}{open.program}
 
 \question{O05}{Assembly and lookup}{Specify imports, modules, visibility, duplicate names, startup order and entry points. What happens when initialization reaches another file’s state before its initializer runs?}
-\question{O06}{Declarations}{Define inference, named arguments, defaults, members, overload selection, callable values and iteration protocols. Decide which parameter assignments and value categories to retain.}
-\question{O07}{Sequencing}{When two arguments perform effects, which runs first? Give corresponding rules for receivers, operators, assignment targets and transition application.}
+\question{O06}{Declarations}{How should inference, named arguments and defaults affect overload selection? Define members, callable values and iteration protocols. Decide which parameter assignments and value categories to retain.}
+\question{O07}{Sequencing}{When two arguments have side effects, which one runs first? Specify when to evaluate receivers, operands and assignment targets. How does evaluation proceed when applying a transition?}
 \question{O08}{Effects}{Define purity defaults, effect inference and the role of \code{transition fun}. Decide how local mutation, allocation, deferred demand and indirect calls interact with purity.}
 \end{draftclause}
 
@@ -22,7 +22,7 @@
 
 \begin{draftclause}{Authority and identity}{open.access}
 
-\question{O09}{Borrowing}{Define borrow regions, reborrowing, temporary lifetimes and alias restrictions. When can a mutable path coexist with a live view? Include indirect retention through closures and delayed work.}
+\question{O09}{Borrowing}{How long does a borrow last? Define reborrowing, temporary lifetimes and alias rules. When can a mutable path coexist with a live view? Include borrows held by closures and delayed work.}
 \question{O10}{Modifier combinations}{Specify order, normalization and where each form may occur. Which combinations are valid for fields, parameters, results, generics and callable types?}
 \question{O11}{Rooted inputs and results}{How does an object become the input to a transition calculation? Distinguish the input from the resulting change. Define nested calls and the selection of a root when several are possible.}
 \question{O12}{Validity and replay}{Which updates invalidate a saved change? Consider changes to a field that was read, a field only written, an unrelated field and the reuse of a storage location. Define the outcome of a stale attempt.}
@@ -41,18 +41,18 @@
 
 \begin{draftclause}{Dependencies over time}{open.dependencies}
 
-\question{O17}{Capture and demand}{Which operations in \code{defer combine(first(), second())} occur at creation? Define what triggers evaluation, how nested deferral behaves and which borrows may be retained.}
+\question{O17}{Capture and demand}{In \code{defer combine(first(), second())}, which calls run at creation? Define what triggers evaluation, how nested deferral works and which borrows the result may retain.}
 \question{O18}{Deferred transitions}{At which events are the root, its state and its lineage selected? Explain how the answer interacts with demand, caching, replay and intervening mutations.}
-\question{O19}{Context resolution}{Specify provider scope, priority, missing and ambiguous dependencies, overrides and indirect calls. Decide whether mutation-capable contexts exist and how their authority is expressed.}
-\question{O20}{Concurrency}{Define synchronization, memory ordering, data races and visibility across commits. Which facts justify parallel evaluation of loop iterations or transitions?}
+\question{O19}{Context resolution}{Where can a provider be used, and which provider takes priority? Cover missing and ambiguous dependencies, overrides and indirect calls. Can a context grant write access? If so, how is that authority declared?}
+\question{O20}{Concurrency}{When may a compiler run loop iterations or transitions in parallel? Define how threads synchronize, how to order memory operations, what counts as a data race and when a commit becomes visible.}
 \end{draftclause}
 
 \begin{draftclause}{Language boundaries}{open.platform}
 
-\question{O21}{Advanced facilities}{Define classes, dispatch, generics, operators and typed compile-time transformation. A transformation needs rules for staging, generated names, hygiene and effects.}
-\question{O22}{Libraries and interoperability}{Specify supported platform profiles, error transfer, foreign effects, pointer lifetimes and resource ownership. The current direct-call convention leaves function-type compatibility open.}
+\question{O21}{Advanced facilities}{Define classes, dispatch, generics and operators. How do typed transformations work at compile time? Specify the stages, generated names, hygiene and effects.}
+\question{O22}{Libraries and interoperability}{Which platform profiles are supported? Specify how errors cross the boundary, which effects foreign calls may have, how long pointers stay valid and who owns each resource. The direct-call convention leaves function type compatibility open.}
 \question{O23}{Diagnostics and conformance}{Define required diagnostics, limits, extension handling and evidence for support claims. Distinguish errors in the program from features unavailable in a particular implementation.}
-\question{O24}{Failure and termination}{Which traps, failures, resource limits and forms of nontermination can a program observe? The answer constrains elimination, duplication and reordering even for pure work.}
+\question{O24}{Failure and termination}{Which failures and traps can a program observe? How do resource limits and nontermination affect what a program can observe? The answers constrain when a compiler may omit, repeat or reorder pure work.}
 \end{draftclause}
 
 \topic{Revision record}
@@ -60,9 +60,9 @@
 
 \begin{draftclause}{Changes in this revision}{sources.revision}
 
-The current profile records file-local variables, cross-file calls, operators, line-sensitive returns and the colon-separated loop header. It adopts backslash quoting from Jvav 24. The foreign interface covers single declarations and blocks. Its quoted convention stays on the declaration.
+\pnum The profile describes variables local to a file, calls across files, operator rules, the line rule for returns and the colon separators in a loop header. It keeps backslash quoting from Jvav 24. A foreign declaration names its calling convention in quotes and may cover one function or a block.
 
-The design retains rooted changes, sparse updates, explicit application, non-escaping views, representation transparency, deferral and context dependencies. Sections 21–23 retain the earlier issue numbers. No issue is closed solely by observing the compiler.
+\pnum The design retains rooted changes, sparse updates, explicit application, non-escaping views, representation transparency, deferral and context dependencies. Sections 21–23 retain the earlier issue numbers. No issue is closed solely by observing the compiler.
 \end{draftclause}
 
 \begin{draftclause}{Source record}{sources}
@@ -79,5 +79,5 @@ Current project & The source trees for Mamba, the runtime and the standard libra
 
 \begin{draftclause}{References}{references}
 
-This document incorporates no external standard by reference. The native profile uses LLVM. The JVM and .NET remain possible targets in the design record. A backend’s storage model cannot settle a pending language rule.
+\pnum This document incorporates no external standard by reference. The native profile uses LLVM. The JVM and .NET remain possible targets in the design record. A backend’s storage model cannot settle a pending language rule.
 \end{draftclause}

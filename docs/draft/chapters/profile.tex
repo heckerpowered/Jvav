@@ -1,9 +1,9 @@
 \topic{Reading the draft}
-\lead{A function can describe a change without making it. That distinction matters whenever a caller wants to preview a result, save a decision or apply it to existing state.}
+\lead{A function can describe a change without making it. The caller can preview the result, save the decision or apply it right away.}
 
 \begin{draftclause}{A small example}{scope}
 
-A counter holds 10. An ordinary expression can compute 11. An assignment can store 11. A transition can describe the change to this particular counter and leave it at 10 until a caller applies the change. The difference lies in what the caller receives and when the counter changes.
+\pnum A counter holds 10. An expression can compute 11. An assignment can store 11. A transition can describe the same update to this particular counter. The counter stays at 10 until the caller applies the change.
 
 \begin{drafttable}{P{.14\linewidth}P{.20\linewidth}Y}
 \textbf{Section} & \textbf{Status} & \textbf{How to read it} \\\midrule
@@ -16,14 +16,16 @@ A counter holds 10. An ordinary expression can compute 11. An assignment can sto
 
 \begin{draftclause}{Requirements and examples}{intro.compliance}
 
-In the design sections, \textbf{must} states a requirement and \textbf{may} grants permission. Examples illustrate a rule under the assumptions given. A pending decision has no portable answer yet. It grants no license to treat a program as having undefined behavior.
+\pnum In the design sections, \textbf{must} states a requirement and \textbf{may} grants permission. Examples illustrate a rule under the assumptions given. A pending decision has no portable answer yet. It grants no license to treat a program as having undefined behavior.
 
-The current profile gives authors a concrete spelling to use today. It leaves room for later language decisions. For example, the profile uses \code{let}. The earlier spelling \code{val} remains a question for the wider language.
+\pnum The current profile gives authors a concrete spelling to use today. It leaves room for later language decisions. For example, the profile uses \code{let}. The earlier spelling \code{val} remains a question for the wider language.
 \end{draftclause}
 
 \begin{draftclause}{Citing this revision}{intro}
 
-Use a bracketed label such as \clause{trans.old} to identify a rule, and an issue number such as \issue{O12} to discuss what remains open. The revision number identifies a document. It carries no language release or conformance claim.
+\pnum A citation such as \clause{trans.old} names a clause. Append a paragraph number to be more precise. For example, \hyperref[par:basic.scope:2]{\texttt{[basic.scope]/2}} points to the second paragraph of \clause{basic.scope}. Numbering restarts in each clause. An identifier such as \issue{O12} refers to an open question.
+
+\pnum The revision number identifies this document. It makes no claim about a language release or compiler conformance.
 \end{draftclause}
 
 \partnameforpages{Current profile}
@@ -32,9 +34,9 @@ Use a bracketed label such as \clause{trans.old} to identify a rule, and an issu
 
 \begin{draftclause}{Names across files}{basic.scope}
 
-A source file is a compilation unit. Its outermost scope contains its top-level declarations. A function definition or external declaration contributes one name to the compilation. A second function with that name is an error, even if its parameters differ.
+\pnum A source file is a compilation unit. Its outermost scope contains its top-level declarations. A function definition or external declaration contributes one name to the compilation. A second function with that name is an error, even if its parameters differ.
 
-In \code{main.jvav}, the caller needs only the name and arguments.
+\pnum In \code{main.jvav}, the caller needs only the name and arguments.
 
 \begin{lstlisting}[language=Jvav]
 fun main(): int {
@@ -42,7 +44,7 @@ fun main(): int {
 }
 \end{lstlisting}
 
-In \code{scale.jvav}, the function can read the earlier file-local binding.
+\pnum In \code{scale.jvav}, the function can read the earlier file-local binding.
 
 \begin{lstlisting}[language=Jvav]
 let factor = 3
@@ -52,17 +54,17 @@ fun scale(value: int): int {
 }
 \end{lstlisting}
 
-Both input orders allow the call. The invocation returns 21 after initialization. A direct reference to \code{factor} in \code{main.jvav} would require a separate declaration visible there.
+\pnum Both input orders allow the call. The invocation returns 21 after initialization. A direct reference to \code{factor} in \code{main.jvav} would require a separate declaration visible there.
 \end{draftclause}
 
 \begin{draftclause}{Initialization}{basic}
 
-The native profile runs top-level statements in source order within each file and in input order across files. Function definitions contribute no startup action. A call to a later function does not force early execution of that function’s file initializer.
+\pnum The native profile runs top-level statements in source order within each file and in input order across files. Function definitions contribute no startup action. A call to a later function does not force early execution of that function’s file initializer.
 \end{draftclause}
 
 \begin{draftclause}{Translation}{intro.translation}
 
-Files may be scanned and parsed concurrently. A consumer can start parsing a file as its tokens arrive and bind a completed declaration while the next one is still being parsed. Unresolved calls can wait for other files. Worker completion order must preserve the program’s specified lookup and initialization behavior.
+\pnum Files may be scanned and parsed concurrently. A consumer can start parsing a file as its tokens arrive and bind a completed declaration while the next one is still being parsed. Unresolved calls can wait for other files. Worker completion order must preserve the program’s specified lookup and initialization behavior.
 \end{draftclause}
 
 \topic{Tokens and boundaries}
@@ -70,7 +72,7 @@ Files may be scanned and parsed concurrently. A consumer can start parsing a fil
 
 \begin{draftclause}{Identifiers and keywords}{lex.source}
 
-An identifier begins with an ASCII letter or underscore. Later bytes may also be decimal digits. Case matters. The lexer reads the entire identifier before comparing it with a keyword, so \code{returning} is one identifier.
+\pnum An identifier begins with an ASCII letter or underscore. Later bytes may also be decimal digits. Case matters. The lexer reads the entire identifier before comparing it with a keyword, so \code{returning} is one identifier.
 
 \begin{lstlisting}
 break     const     continue    do      else     extern
@@ -78,19 +80,19 @@ false     for       fun         if      let      mut
 pure      return    true        var     while
 \end{lstlisting}
 
-The keyword \code{pure} can precede \code{fun} in a definition. The lexer reserves \code{const} and \code{mut} for future use. The type names \code{int} and \code{bool} are identifiers. So are \code{view}, \code{transition}, \code{context} and \code{defer} in this profile.
+\pnum The keyword \code{pure} can precede \code{fun} in a definition. The lexer reserves \code{const} and \code{mut} for future use. The type names \code{int} and \code{bool} are identifiers. So are \code{view}, \code{transition}, \code{context} and \code{defer} in this profile.
 \end{draftclause}
 
 \begin{draftclause}{Spacing and punctuation}{lex}
 
-Spaces and horizontal tabs separate tokens. CR, LF and CRLF mark physical line breaks, with CRLF counting once. The file length determines the end of input. An embedded zero byte cannot end the file early.
+\pnum Spaces and horizontal tabs separate tokens. CR, LF and CRLF mark physical line breaks, with CRLF counting once. The file length determines the end of input. An embedded zero byte cannot end the file early.
 
-The lexer prefers a recognized two-byte operator. For example, \code{===} gives \code{==} followed by \code{=}. The current scanner has no comment syntax. Two adjacent slash characters yield two division tokens.
+\pnum The lexer prefers a recognized two-byte operator. For example, \code{===} gives \code{==} followed by \code{=}. The current scanner has no comment syntax. Two adjacent slash characters yield two division tokens.
 \end{draftclause}
 
 \begin{draftclause}{Where a statement ends}{lex.syntax}
 
-The grammar usually determines where a statement ends. A line break alone does not prevent a following operator from continuing an expression. Semicolons may separate top-level members and declarations in an external block. They have no general role as statement terminators inside function bodies.
+\pnum The grammar usually determines where a statement ends. A line break alone does not prevent a following operator from continuing an expression. Semicolons may separate top-level members and declarations in an external block. They have no general role as statement terminators inside function bodies.
 
 \note{\textbf{Return has a line rule.} The first token of a return operand must be on the same physical line as \code{return}. Once the expression has begun, it may continue on another line. See §\ref{topic:8}.}
 \end{draftclause}
@@ -108,14 +110,14 @@ Decimal & Other sequences of decimal digits & \code{42} \\
 Hexadecimal & \code{0x} or \code{0X} followed by hex digits & \code{0x2A} \\
 \end{drafttable}
 
-A lone \code{0} is valid. The second digit selects the base in \code{08} and \code{078}. The first is decimal 8. The second starts in octal and fails at 8. A prefix without digits and the binary spelling \code{0b102} are both malformed.
+\pnum A lone \code{0} is valid. The second digit selects the base in \code{08} and \code{078}. The first is decimal 8. The second starts in octal and fails at 8. A prefix without digits and the binary spelling \code{0b102} are both malformed.
 
-The lexer collects an unsigned magnitude up to $2^{64}-1$. Type checking applies the narrower \code{int} range. The magnitude 2147483648 is permitted as the direct operand of unary minus, giving \code{-2147483648}. Decimal points and exponents have no floating literal production in this profile.
+\pnum The lexer collects an unsigned magnitude up to $2^{64}-1$. Type checking applies the narrower \code{int} range. The magnitude 2147483648 is permitted as the direct operand of unary minus, giving \code{-2147483648}. Decimal points and exponents have no floating literal production in this profile.
 \end{draftclause}
 
 \begin{draftclause}{Quoting a byte}{lex.string}
 
-A backslash copies the following non-line-break byte literally and drops the backslash itself. Scanning resumes after that byte. The first unquoted double quote closes the literal.
+\pnum A backslash copies the following non-line-break byte literally and drops the backslash itself. Scanning resumes after that byte. The first unquoted double quote closes the literal.
 
 \begin{drafttable}{P{.24\linewidth}Y}
 \textbf{Source} & \textbf{Result} \\\midrule
@@ -125,7 +127,7 @@ A backslash copies the following non-line-break byte literally and drops the bac
 \code{"a""b"} & Two separate string tokens. \\
 \end{drafttable}
 
-A physical line break or the end of input before the closing quote makes the literal unterminated. A trailing backslash cannot continue the string onto the next line.
+\pnum The closing quote must appear before the end of the line or file. A backslash at the end of a line cannot extend the literal onto the next line.
 \end{draftclause}
 
 \topic{Bindings and types}
@@ -140,7 +142,7 @@ area += width
 let estimate: double = area
 \end{lstlisting}
 
-The inferred type of \code{width} is \code{int}. The assignment changes \code{area} from 36 to 42. The last declaration converts 42 to a \code{double}. Assigning a second value to \code{width} would be an error.
+\pnum The inferred type of \code{width} is \code{int}. The assignment changes \code{area} from 36 to 42. The last declaration converts 42 to a \code{double}. Assigning a second value to \code{width} would be an error.
 
 \begin{drafttable}{P{.18\linewidth}Y}
 \textbf{Type} & \textbf{Values and uses} \\\midrule
@@ -154,12 +156,12 @@ The inferred type of \code{width} is \code{int}. The assignment changes \code{ar
 
 \begin{draftclause}{Conversion}{types.general}
 
-An explicit type constrains the initializer. Without it, the initializer gives the variable its type. The profile permits identity conversion and widening from \code{int} to \code{double}. The same conversion rule applies to assignment, argument passing and return. An integer cannot stand in for a Boolean.
+\pnum An explicit type constrains the initializer. Without it, the initializer gives the variable its type. The profile permits identity conversion and widening from \code{int} to \code{double}. The same conversion rule applies to assignment, argument passing and return. An integer cannot stand in for a Boolean.
 \end{draftclause}
 
 \begin{draftclause}{Visibility}{stmt.block}
 
-The initializer sees the enclosing scope before the new name is introduced. Lookup starts in the innermost scope and moves outward. A second declaration in the same scope fails. A nested variable declaration also fails when it would hide another visible variable. Two sibling blocks may each declare their own \code{area}.
+\pnum The initializer sees the enclosing scope before the new name is introduced. Lookup starts in the innermost scope and moves outward. A second declaration in the same scope fails. A nested variable declaration also fails when it would hide another visible variable. Two sibling blocks may each declare their own \code{area}.
 \end{draftclause}
 
 \topic{Functions and calls}
@@ -180,21 +182,21 @@ let answer = twice(21)
 let fraction = ratio(1, 2)
 \end{lstlisting}
 
-Both arguments to \code{ratio} widen before division. The result is one half. In \code{ratio(1 / 2, 1)} the first division uses integers, so the first argument has already become zero when it widens.
+\pnum Both arguments to \code{ratio} widen before division. The result is one half. In \code{ratio(1 / 2, 1)} the first division uses integers, so the first argument has already become zero when it widens.
 
-Each parameter needs a type and a distinct name. Assigning to a scalar parameter changes only the local binding. A value-returning function must have no reachable fallthrough.
+\pnum Each parameter needs a type and a distinct name. Assigning to a scalar parameter changes only the local binding. A value-returning function must have no reachable fallthrough.
 \end{draftclause}
 
 \begin{draftclause}{Resolving a call}{expr.name}
 
-Calls use a bare name and positional arguments. A local binding can hide a function. A name can resolve later in the file or in another unit, including in mutually recursive calls.
+\pnum Calls use a bare name and positional arguments. A local binding can hide a function. A name can resolve later in the file or in another unit, including in mutually recursive calls.
 
-Each parameter requires one convertible argument. A \code{void} call can stand alone. A function name alone cannot serve as an ordinary value.
+\pnum Each parameter requires one convertible argument. A \code{void} call can stand alone. A function name alone cannot serve as an ordinary value.
 \end{draftclause}
 
 \begin{draftclause}{Pure functions}{expr.pure}
 
-Mamba checks every \code{pure fun} definition, following calls to ordinary helpers across files. See \clause{effect.checking}.
+\pnum Mamba checks every \code{pure fun} definition, following calls to ordinary helpers across files. See \clause{effect.checking}.
 
 \note{\textbf{One input, two uses.} In \code{twice(readSample())}, the caller reads one sample. Both uses of \code{value} see that input. The call site can have effects even when \code{twice} is pure.}
 \end{draftclause}
@@ -204,7 +206,7 @@ Mamba checks every \code{pure fun} definition, following calls to ordinary helpe
 
 \begin{draftclause}{Precedence}{expr.general}
 
-Read the rows from tightest to loosest. Prefix operators nest from the right. Assignment groups from the right. All other binary operators group from the left within a row.
+\pnum Read the rows from tightest to loosest. Prefix operators nest from the right. Assignment groups from the right. All other binary operators group from the left within a row.
 
 \begin{drafttable}{P{.19\linewidth}P{.285\linewidth}Y}
 \textbf{Level} & \textbf{Operators} & \textbf{Operand rule} \\\midrule
@@ -220,22 +222,22 @@ Assignment & \code{=  +=  -=  *=  /=  \&=  |=  \textasciicircum{}=} & A writable
 
 \begin{draftclause}{Operand types}{expr.eval}
 
-For mixed numeric operands, the integer widens to \code{double} before the operation. A comparison produces \code{bool}. Eager Boolean operators evaluate both operands. With \code{a \&\& b}, a false \code{a} skips \code{b}. With \code{a || b}, a true \code{a} skips \code{b}. Both operands still undergo type checking.
+\pnum If one operand is an \code{int} and the other is a \code{double}, the integer widens to \code{double} first. Comparisons yield \code{bool}. Eager Boolean operators evaluate both operands. The operator \code{\&\&} skips the right operand when the left is false. The operator \code{||} skips it when the left is true. Both operands still undergo type checking.
 \end{draftclause}
 
 \begin{draftclause}{Assignment}{expr.assign}
 
-In \code{a = b = 3} the inner assignment yields the stored value for the outer one. A compound assignment combines the prior value and the right operand. The result must already have the destination type. An \code{int} cannot absorb a \code{double} result through \code{+=}.
+\pnum In \code{a = b = 3} the inner assignment yields the stored value for the outer one. A compound assignment combines the prior value and the right operand. The result must already have the destination type. An \code{int} cannot absorb a \code{double} result through \code{+=}.
 
-Parentheses preserve the enclosed value and category. The target grammar nevertheless requires a bare name, so \code{(a) = 3} fails. General sequencing and exceptional arithmetic remain open under \issue{O07} and \issue{O03}.
+\pnum Parentheses preserve the enclosed value and category. The target grammar nevertheless requires a bare name, so \code{(a) = 3} fails. General sequencing and exceptional arithmetic remain open under \issue{O07} and \issue{O03}.
 \end{draftclause}
 
 \topic{Statements and jumps}
-\lead{A block groups statements in braces and gives them a local scope. An unbraced branch or loop body also has a scope. The loop body enters a fresh scope on each iteration.}
+\lead{Braces group statements in a local scope. A branch or loop body has its own scope even without braces. Each iteration enters a fresh scope.}
 
 \begin{draftclause}{Choosing a branch}{stmt.selection}
 
-An \code{if} evaluates its Boolean condition and executes the selected body. A false condition with no \code{else} skips the body. An \code{else} attaches to the nearest eligible \code{if}. Braces make the association explicit.
+\pnum An \code{if} evaluates its Boolean condition and executes the selected body. A false condition with no \code{else} skips the body. An \code{else} attaches to the nearest eligible \code{if}. Braces make the association explicit.
 \end{draftclause}
 
 \begin{draftclause}{Repeating a body}{stmt.iteration}
@@ -251,7 +253,7 @@ fun sumExcept(limit: int, skip: int): int {
 }
 \end{lstlisting}
 
-The initializer runs once. Its binding is visible in the condition, the update and the body. In \code{sumExcept(5, 2)} the loop adds 0, 1, 3 and 4. The skipped iteration still increments \code{i}. The function returns 8.
+\pnum The initializer runs once. Its binding is visible in the condition, the update and the body. In \code{sumExcept(5, 2)} the loop adds 0, 1, 3 and 4. The skipped iteration still increments \code{i}. The function returns 8.
 
 \begin{drafttable}{P{.18\linewidth}YP{.38\linewidth}}
 \textbf{Loop} & \textbf{First action} & \textbf{Destination of \code{continue}} \\\midrule
@@ -263,7 +265,7 @@ The initializer runs once. Its binding is visible in the condition, the update a
 
 \begin{draftclause}{Leaving a construct}{stmt.jump}
 
-A \code{break} exits the innermost loop immediately, skipping any pending update. Both loop jumps require an enclosing loop. A \code{return} requires a function. A function returning \code{void} accepts a bare return or normal fallthrough. A value-returning function requires an operand on each return, beginning on that keyword’s line.
+\pnum A \code{break} exits the innermost loop immediately, skipping any pending update. Both loop jumps require an enclosing loop. A \code{return} requires a function. A function returning \code{void} accepts a bare return or normal fallthrough. A value-returning function requires an operand on each return, beginning on that keyword’s line.
 \end{draftclause}
 
 \topic{Foreign functions}
@@ -285,7 +287,7 @@ fun main(): int {
 }
 \end{lstlisting}
 
-This program copies one input byte to output. A negative result from either operation takes the failure path. A program that needs only the output function can instead declare \code{extern "" fun putchar(character: int): int}.
+\pnum This program copies one input byte to output. A negative result from either operation takes the failure path. A program that needs only the output function can instead declare \code{extern "" fun putchar(character: int): int}.
 
 \begin{drafttable}{P{.32\linewidth}Y}
 \textbf{Quoted name} & \textbf{Native profile} \\\midrule
@@ -296,11 +298,11 @@ This program copies one input byte to output. A negative result from either oper
 
 \begin{draftclause}{A declaration’s obligations}{platform.abi}
 
-Quotes are required. An external function has no body. A block shares the convention across its declarations and introduces no scope. The convention belongs to the declaration and its generated calls. It introduces no overload distinction or new function type.
+\pnum Quotes are required. An external function has no body. A block shares the convention across its declarations and introduces no scope. The convention belongs to the declaration and its generated calls. It introduces no overload distinction or new function type.
 
-Use fixed parameters of type \code{int}, \code{double} or \code{bool}. For C, match a signed 32-bit integer, a double or \code{\_Bool} respectively. Results may also be \code{void}. Pointers, variable arguments and Jvav \code{string} handles fall outside this interface. The prefix \code{jvav\_rt\_} is reserved for runtime symbols.
+\pnum Use fixed parameters of type \code{int}, \code{double} or \code{bool}. For C, match a signed 32-bit integer, a double or \code{\_Bool} respectively. Results may also be \code{void}. Pointers, variable arguments and Jvav \code{string} handles fall outside this interface. The prefix \code{jvav\_rt\_} is reserved for runtime symbols.
 
-The author must match the foreign declaration and arrange linkage. The compiler checks calls against the written declaration. It cannot infer the true signature or effects from a linked symbol.
+\pnum The author must match the foreign declaration and arrange linkage. The compiler checks calls against the written declaration. It cannot infer the true signature or effects from a linked symbol.
 \end{draftclause}
 
 \topic{Library and runtime}
@@ -308,7 +310,7 @@ The author must match the foreign declaration and arrange linkage. The compiler 
 
 \begin{draftclause}{Decimal formatting}{platform.library}
 
-The standard library formats a signed integer by keeping the remaining magnitude nonpositive. Its smallest integer has no positive counterpart in \code{int}. Working on the negative side lets the same loop handle that endpoint and zero.
+\pnum The smallest \code{int} has no positive counterpart. To handle that value and zero in the same loop, the standard library keeps the number at or below zero as it extracts each decimal digit.
 
 \begin{lstlisting}[language=Jvav]
 var remaining = -42
@@ -321,7 +323,7 @@ do {
 } while remaining != 0
 \end{lstlisting}
 
-The first quotient is \ensuremath{-}4, so the first digit is 2. The next quotient is zero, giving 4. Prepending the digits produces \code{"42"}. The full function adds the sign for a negative input.
+\pnum The first quotient is \ensuremath{-}4, so the first digit is 2. The next quotient is zero, giving 4. Prepending the digits produces \code{"42"}. The full function adds the sign for a negative input.
 \end{draftclause}
 
 \begin{draftclause}{Boundaries in the native profile}{platform}
@@ -333,7 +335,7 @@ The first quotient is \ensuremath{-}4, so the first digit is 2. The next quotien
 \code{src/mamba} & Name lookup, type checking, control flow and native code generation. \\
 \end{drafttable}
 
-Include the required library source files in the compilation. String operations need the string runtime at link time. Integer-only code can use the integer library independently. The native driver emits IR or a relocatable object. The program supplies its entry point and the host linker resolves its dependencies.
+\pnum Include the required library source files in the compilation. String operations need the string runtime at link time. Integer-only code can use the integer library independently. The native driver emits IR or a relocatable object. The program supplies its entry point and the host linker resolves its dependencies.
 
 \note{\textbf{Scope.} These are the current library files. The portable library surface, ownership across foreign calls and error conventions remain open under \issue{O22}.}
 \end{draftclause}

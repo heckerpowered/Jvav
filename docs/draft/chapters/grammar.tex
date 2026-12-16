@@ -14,7 +14,7 @@ typeClause = ":" name
 binding    = ( "let" | "var" ) name [ typeClause ] "=" expression
 \end{lstlisting}
 
-Here \code{name} means an identifier. The external string must decode to a supported convention in §\ref{topic:9}. A function definition requires a body. An external header has none. Both declarations belong at file scope.
+\pnum Here \code{name} means an identifier. The external string must decode to a supported convention in §\ref{topic:9}. A function definition requires a body. An external header has none. Both declarations belong at file scope.
 \end{draftclause}
 
 \begin{draftclause}{Statements}{grammar.statement}
@@ -30,9 +30,9 @@ iteration  = "while" expression statement
              statement
 \end{lstlisting}
 
-The parser consumes the longest expression allowed at each position. An \code{else} binds to the nearest unmatched \code{if}. The optional return expression starts on the keyword’s line. A closing brace, semicolon or end of file immediately after \code{return} leaves it without an operand.
+\pnum The parser consumes the longest expression allowed at each position. An \code{else} binds to the nearest unmatched \code{if}. The optional return expression starts on the keyword’s line. A closing brace, semicolon or end of file immediately after \code{return} leaves it without an operand.
 
-\note{\textbf{Reading the grammar.} These productions describe structure. The scope, type and control-flow rules still apply. For example, the grammar admits a top-level \code{break}, which fails the enclosing-loop requirement.}
+\note{\textbf{Reading the grammar.} These rules describe syntax. Scope, types and control flow impose further limits. For example, a top-level \code{break} fits the grammar but has no enclosing loop.}
 \end{draftclause}
 
 \topic{Expression grammar}
@@ -57,7 +57,7 @@ primary     = integer | string | "true" | "false"
 arguments   = expression { "," expression } [ "," ]
 \end{lstlisting}
 
-The lexical rules in §§\ref{topic:3}–\ref{topic:4} supply \code{integer}, \code{string} and \code{name}. A trailing comma may follow the last argument or parameter of a nonempty list. An empty list contains no comma.
+\pnum The lexical rules in §§\ref{topic:3}–\ref{topic:4} supply \code{integer}, \code{string} and \code{name}. A trailing comma may follow the last argument or parameter of a nonempty list. An empty list contains no comma.
 \end{draftclause}
 
 \begin{draftclause}{Consequences of grouping}{expr}
@@ -70,5 +70,5 @@ The lexical rules in §§\ref{topic:3}–\ref{topic:4} supply \code{integer}, \c
 \code{a < b < c} & The first comparison gives a Boolean. The second ordering operation rejects that operand. \\
 \end{drafttable}
 
-These productions cover direct calls. The member expressions and transition result clauses in the design chapters use separate working notation.
+\pnum These productions cover direct calls. The member expressions and transition result clauses in the design chapters use separate working notation.
 \end{draftclause}
