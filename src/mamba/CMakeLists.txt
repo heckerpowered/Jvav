@@ -39,8 +39,8 @@ add_library(mamba STATIC ${SOURCES} ${HEADERS} src/language_pack.cpp)
 target_include_directories(mamba PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(mamba PRIVATE Threads::Threads mamba_messages mamba_fast_io)
 
-add_executable(project src/main.cpp)
-target_link_libraries(project PRIVATE mamba mamba_messages mamba_fast_io)
+add_executable(project src/main.cpp src/diagnostic_printer.cpp)
+target_link_libraries(project PRIVATE mamba mamba_messages mamba_fast_io Boost::nowide)
 
 option(MAMBA_ENABLE_LLVM "Build the native LLVM backend when LLVM is available" ON)
 if(MAMBA_ENABLE_LLVM)

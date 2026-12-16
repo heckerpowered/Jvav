@@ -2,7 +2,9 @@
 #include <mamba/code_generation/llvm.h>
 #include <messages.h>
 
-#include <algorithm>
+#include "diagnostic_printer.h"
+
+#include <clocale>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
@@ -18,7 +20,6 @@ namespace {
     namespace msg = mamba::msg;
     using fast_io::io::perrln;
     using fast_io::mnp::os_c_str;
-    using fast_io::mnp::strvw;
 
     struct options {
         std::vector<const char*> sources;
@@ -97,28 +98,6 @@ namespace {
         }
     };
 
-    bool report(const input_file& input, const mamba::compilation_unit_result& result) {
-        const auto& language = result.syntax.language;
-        if (input.read_error) {
-            perrln(os_c_str(input.path), ": ", os_c_str(language(msg::error)), ": ", os_c_str(language(msg::read_failed)), " (", *input.read_error, ")");
-            return false;
-        }
-
-        const auto diagnostics = mamba::diagnostics_for(result);
-        const auto& starts = result.syntax.lexical.line_starts;
-        bool success = true;
-        for (const auto& [span, description, severity] : diagnostics) {
-            const auto next = std::upper_bound(starts.begin(), starts.end(), span.offset);
-            const auto line = next - starts.begin();
-            const auto column = span.offset - *(next - 1) + 1;
-            const bool error = severity == mamba::diagnostic_severity::error;
-            if (error) success = false;
-            const auto label = language(error ? msg::error : msg::warning);
-            perrln(os_c_str(input.path), ":", line, ":", column, ": ", os_c_str(label), ": ", strvw(description));
-        }
-        return success;
-    }
-
     int compile(const options& arguments, const mamba::language_pack& language) {
         std::vector<input_file> inputs(arguments.sources.size());
         std::vector<std::string_view> sources;
@@ -131,7 +110,13 @@ namespace {
         const auto compilation = mamba::analyze_sources(sources, {}, language);
         bool success = true;
         for (std::size_t i = 0; i < compilation.files.size(); ++i) {
-            if (!report(inputs[i], compilation.files[i])) success = false;
+            const auto& input = inputs[i];
+            if (input.read_error) {
+                perrln(os_c_str(input.path), ": ", os_c_str(language(msg::error)), ": ", os_c_str(language(msg::read_failed)), " (", *input.read_error, ")");
+                success = false;
+            } else if (!print_diagnostics(input.path, sources[i], compilation.files[i])) {
+                success = false;
+            }
         }
         if (!success) return EXIT_FAILURE;
 #ifdef MAMBA_HAS_LLVM
@@ -144,6 +129,7 @@ namespace {
 } // namespace
 
 int main(int argc, char* argv[]) try {
+    std::setlocale(LC_CTYPE, "");
     auto language = mamba::language_pack::from_environment();
     try {
         const auto arguments = parse_options(argc, argv, language);
