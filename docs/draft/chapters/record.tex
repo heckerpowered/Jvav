@@ -1,64 +1,71 @@
 \topic{Language questions}
 \lead{All 24 issue identifiers from J0001 remain open. A profile can answer a practical question for a compiler user while the corresponding portable rule still needs a decision.}
 
-\ruleheading{Text and meaning}{open}
+\begin{draftclause}{Text and meaning}{open}
 
 \question{O01}{Source text}{Which encodings, identifier characters, normalization rules and comment forms should portable programs use? Retain backslash quoting when defining invalid sequences and token recovery.}
 \question{O02}{Surface grammar}{Decide the long-term roles of \code{let} and \code{val}, separators and line breaks. Reconcile three-part and collection loops. Define how a transition result is distinguished from an ordinary block.}
 \question{O03}{Numerics}{Which type widths and literal forms are portable? Define integer overflow, division by zero, the minimum integer divided by negative one, floating rounding and exceptional values.}
 \question{O04}{Objects and ownership}{Define identity, storage duration, transfer, copying, destruction and observable resource operations. Which of these can an implementation safely elide?}
+\end{draftclause}
 
-\ruleheading{Program structure}{open.program}
+\begin{draftclause}{Program structure}{open.program}
 
 \question{O05}{Assembly and lookup}{Specify imports, modules, visibility, duplicate names, startup order and entry points. What happens when initialization reaches another file’s state before its initializer runs?}
 \question{O06}{Declarations}{Define inference, named arguments, defaults, members, overload selection, callable values and iteration protocols. Decide which parameter assignments and value categories to retain.}
 \question{O07}{Sequencing}{When two arguments perform effects, which runs first? Give corresponding rules for receivers, operators, assignment targets and transition application.}
 \question{O08}{Effects}{Define purity defaults, effect inference and the role of \code{transition fun}. Decide how local mutation, allocation, deferred demand and indirect calls interact with purity.}
+\end{draftclause}
 
 \topic{State and lifetime questions}
 \lead{A program can have all the right types and still apply a change to the wrong object, retain an expired borrow or use an obsolete assumption.}
 
-\ruleheading{Authority and identity}{open.access}
+\begin{draftclause}{Authority and identity}{open.access}
 
 \question{O09}{Borrowing}{Define borrow regions, reborrowing, temporary lifetimes and alias restrictions. When can a mutable path coexist with a live view? Include indirect retention through closures and delayed work.}
 \question{O10}{Modifier combinations}{Specify order, normalization and where each form may occur. Which combinations are valid for fields, parameters, results, generics and callable types?}
 \question{O11}{Rooted inputs and results}{How does an object become the input to a transition calculation? Distinguish the input from the resulting change. Define nested calls and the selection of a root when several are possible.}
 \question{O12}{Validity and replay}{Which updates invalidate a saved change? Consider changes to a field that was read, a field only written, an unrelated field and the reuse of a storage location. Define the outcome of a stale attempt.}
+\end{draftclause}
 
-\ruleheading{Applying changes}{open.application}
+\begin{draftclause}{Applying changes}{open.application}
 
 \question{O13}{Composition}{Specify common-state merge and sequential advancement separately. How should overlapping proposals be resolved? What restrictions apply to a conflict resolver?}
 \question{O14}{Root extent}{Define the treatment of nested fields, referenced objects, collections, dynamic indices and aliases. Determine when two distinct paths designate one component.}
 \question{O15}{Failure and visibility}{When can validation fail? Specify partial updates, recovery, callbacks, setters and reentry. Decide whether an empty change advances version metadata.}
 \question{O16}{Deferred lifecycle}{Decide whether demand memoizes a result. Specify failure caching or retry, repeated and recursive demand, copying, cancellation and publication to other threads.}
+\end{draftclause}
 
 \topic{Boundary questions}
 \lead{These questions arise when work crosses a scope, a time boundary, an execution thread or a platform interface.}
 
-\ruleheading{Dependencies over time}{open.dependencies}
+\begin{draftclause}{Dependencies over time}{open.dependencies}
 
 \question{O17}{Capture and demand}{Which operations in \code{defer combine(first(), second())} occur at creation? Define what triggers evaluation, how nested deferral behaves and which borrows may be retained.}
 \question{O18}{Deferred transitions}{At which events are the root, its state and its lineage selected? Explain how the answer interacts with demand, caching, replay and intervening mutations.}
 \question{O19}{Context resolution}{Specify provider scope, priority, missing and ambiguous dependencies, overrides and indirect calls. Decide whether mutation-capable contexts exist and how their authority is expressed.}
 \question{O20}{Concurrency}{Define synchronization, memory ordering, data races and visibility across commits. Which facts justify parallel evaluation of loop iterations or transitions?}
+\end{draftclause}
 
-\ruleheading{Language boundaries}{open.platform}
+\begin{draftclause}{Language boundaries}{open.platform}
 
 \question{O21}{Advanced facilities}{Define classes, dispatch, generics, operators and typed compile-time transformation. A transformation needs rules for staging, generated names, hygiene and effects.}
 \question{O22}{Libraries and interoperability}{Specify supported platform profiles, error transfer, foreign effects, pointer lifetimes and resource ownership. The current direct-call convention leaves function-type compatibility open.}
 \question{O23}{Diagnostics and conformance}{Define required diagnostics, limits, extension handling and evidence for support claims. Distinguish errors in the program from features unavailable in a particular implementation.}
 \question{O24}{Failure and termination}{Which traps, failures, resource limits and forms of nontermination can a program observe? The answer constrains elimination, duplication and reordering even for pure work.}
+\end{draftclause}
 
 \topic{Revision record}
 \lead{J0001R1 revises the English working draft of 21 September 2026. It separates the compiler’s current source forms from the longer-term semantic design.}
 
-\ruleheading{Changes in this revision}{sources.revision}
+\begin{draftclause}{Changes in this revision}{sources.revision}
 
 The current profile records file-local variables, cross-file calls, operators, line-sensitive returns and the colon-separated loop header. It adopts backslash quoting from Jvav 24. The foreign interface covers single declarations and blocks. Its quoted convention stays on the declaration.
 
 The design retains rooted changes, sparse updates, explicit application, non-escaping views, representation transparency, deferral and context dependencies. Sections 21–23 retain the earlier issue numbers. No issue is closed solely by observing the compiler.
+\end{draftclause}
 
-\ruleheading{Source record}{sources}
+\begin{draftclause}{Source record}{sources}
 
 \begin{drafttable}{P{.28\linewidth}Y}
 \textbf{Source} & \textbf{Contribution} \\\midrule
@@ -68,7 +75,9 @@ J0001, revision 0 & The numbered draft supplies the semantic design and issue re
 Jvav design site & The member classifications \code{pure}, \code{const}, \code{mut} and \code{auto} illustrate proposals for receiver access and effects. Their complete rules remain open. \\
 Current project & The source trees for Mamba, the runtime and the standard library supply the profile. The examples illustrate rules without claiming execution results. \\
 \end{drafttable}
+\end{draftclause}
 
-\ruleheading{References}{references}
+\begin{draftclause}{References}{references}
 
 This document incorporates no external standard by reference. The native profile uses LLVM. The JVM and .NET remain possible targets in the design record. A backend’s storage model cannot settle a pending language rule.
+\end{draftclause}

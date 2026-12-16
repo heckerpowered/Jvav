@@ -1,7 +1,7 @@
 \topic{Declaration grammar}
 \lead{These productions describe the current profile. Quoted terminals stand for source tokens. Brackets mark optional material, braces mark repetition and a vertical bar separates alternatives.}
 
-\ruleheading{Files and declarations}{grammar}
+\begin{draftclause}{Files and declarations}{grammar}
 
 \begin{lstlisting}
 unit       = { function | external | statement | ";" }
@@ -15,8 +15,9 @@ binding    = ( "let" | "var" ) name [ typeClause ] "=" expression
 \end{lstlisting}
 
 Here \code{name} means an identifier. The external string must decode to a supported convention in §\ref{topic:9}. A function definition requires a body. An external header has none. Both declarations belong at file scope.
+\end{draftclause}
 
-\ruleheading{Statements}{grammar.statement}
+\begin{draftclause}{Statements}{grammar.statement}
 
 \begin{lstlisting}
 block      = "{" { statement } "}"
@@ -32,11 +33,12 @@ iteration  = "while" expression statement
 The parser consumes the longest expression allowed at each position. An \code{else} binds to the nearest unmatched \code{if}. The optional return expression starts on the keyword’s line. A closing brace, semicolon or end of file immediately after \code{return} leaves it without an operand.
 
 \note{\textbf{Reading the grammar.} These productions describe structure. The scope, type and control-flow rules still apply. For example, the grammar admits a top-level \code{break}, which fails the enclosing-loop requirement.}
+\end{draftclause}
 
 \topic{Expression grammar}
 \lead{The productions below encode precedence directly. Each repeated binary tail folds to the left. Recursion on the right of assignment makes a chain group from the right.}
 
-\ruleheading{Expressions and arguments}{grammar.expression}
+\begin{draftclause}{Expressions and arguments}{grammar.expression}
 
 \begin{lstlisting}
 expression  = assignment
@@ -56,8 +58,9 @@ arguments   = expression { "," expression } [ "," ]
 \end{lstlisting}
 
 The lexical rules in §§\ref{topic:3}–\ref{topic:4} supply \code{integer}, \code{string} and \code{name}. A trailing comma may follow the last argument or parameter of a nonempty list. An empty list contains no comma.
+\end{draftclause}
 
-\ruleheading{Consequences of grouping}{expr}
+\begin{draftclause}{Consequences of grouping}{expr}
 
 \begin{drafttable}{P{.27\linewidth}Y}
 \textbf{Source} & \textbf{Interpretation} \\\midrule
@@ -68,3 +71,4 @@ The lexical rules in §§\ref{topic:3}–\ref{topic:4} supply \code{integer}, \c
 \end{drafttable}
 
 These productions cover direct calls. The member expressions and transition result clauses in the design chapters use separate working notation.
+\end{draftclause}

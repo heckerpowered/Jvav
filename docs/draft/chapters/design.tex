@@ -1,7 +1,7 @@
 \topic{Effects and purity}
 \lead{What may a function observe, and what may it change? The design answers those questions separately from how an algorithm spells its control flow.}
 
-\ruleheading{Declared inputs}{effect.pure}
+\begin{draftclause}{Declared inputs}{effect.pure}
 
 A pure computation must derive its result from its declared dependencies. Given the same semantic inputs, its result must be deterministic within the rules of the operations it uses. It must leave externally observable state unchanged and perform no external I/O.
 
@@ -13,16 +13,19 @@ pure fun fare(distance: int, rate: int): int {
 \end{lstlisting}
 
 Assume the product fits in \code{int}. Looking up a live tariff in a mutable global table inside \code{fare} would hide a dependency. Reading the tariff at the boundary and passing the rate to \code{fare} makes the calculation reproducible. A new rate legitimately gives a new result.
+\end{draftclause}
 
-\ruleheading{Following a call}{effect.general}
+\begin{draftclause}{Following a call}{effect.general}
 
 A call through a property, an implicitly supplied context or a delayed computation still carries the effects of the work it performs. An external declaration specifies a calling convention. It supplies no evidence of purity. A call that reads input remains an observation even if its result is discarded.
+\end{draftclause}
 
-\ruleheading{Local work}{effect.local}
+\begin{draftclause}{Local work}{effect.local}
 
 A branch or a loop can express a pure calculation. The rules for local mutation, allocation, temporary resources, effect inference and the working form \code{transition fun} remain open under \issue{O08}.
+\end{draftclause}
 
-\ruleheading{What a compiler can prove}{effect.analysis}
+\begin{draftclause}{What a compiler can prove}{effect.analysis}
 
 An implementation can summarize each function's reads, writes and calls, then propagate those facts to callers. For mutually recursive functions, it can analyze the group together until the summaries stop changing. This is one possible analysis under \issue{O08}.
 
@@ -32,13 +35,14 @@ Purity established & \code{fare} uses only its arguments and pure operations. \\
 Known effect & A call to \code{getchar} observes external input. \\
 Insufficient evidence & An external call has only an ABI declaration and no trusted effect contract. \\
 \end{drafttable}
+\end{draftclause}
 
 \clearpage
 {\color{blueink}\meta{Current profile}\hfill\meta{Section 11}\par}
 {\displayfont\fontsize{28}{32}\selectfont Checking a pure function\par}
 \lead{A caller should be able to rely on a declared guarantee. The author should be free to choose an algorithm that uses private working storage.}
 
-\ruleheading{A checked contract}{effect.checking}
+\begin{draftclause}{A checked contract}{effect.checking}
 
 Mamba checks each \code{pure} definition. It follows reachable calls across files, including calls to unannotated helpers. A recursive cycle can pass if every operation in the cycle and every call leaving it satisfies the contract. A failure identifies a path to the offending operation.
 
@@ -57,19 +61,22 @@ pure fun sumSquares(limit: int): int {
 \end{lstlisting}
 
 For inputs where the arithmetic is defined, the only input is \code{limit}. Each invocation owns \code{total} and \code{i}. Neither binding escapes. The helper uses only its parameter. These facts suffice for the effect check. A separate annotation on \code{square} would add no proof.
+\end{draftclause}
 
-\ruleheading{Which writes are private?}{effect.private}
+\begin{draftclause}{Which writes are private?}{effect.private}
 
 Local variables and parameter bindings belong to one invocation. Reassigning them is permitted. A reachable read or write of a top-level \code{var} fails the check. A top-level \code{let} can be used when its value folds to a constant. Pass other runtime inputs explicitly.
+\end{draftclause}
 
-\ruleheading{When proof stops}{effect.boundary}
+\begin{draftclause}{When proof stops}{effect.boundary}
 
 External declarations carry no trusted effect information. A reachable call to one prevents proof. The checker skips unreachable blocks and folded subexpressions, including a skipped operand of \code{false \&\& probe()}. It makes no termination guarantee. The wider rules for mutable references and foreign effects remain open under \issue{O08} and \issue{O22}.
+\end{draftclause}
 
 \topic{Access and lifetime}
 \lead{A binding may stay fixed while the object it names changes. To reason about such code, ask which operations the receiving function can perform through its input.}
 
-\ruleheading{Access paths}{types.access}
+\begin{draftclause}{Access paths}{types.access}
 
 \begin{drafttable}{P{.21\linewidth}YY}
 \textbf{Form} & \textbf{What the recipient receives} & \textbf{Limit} \\\midrule
@@ -77,25 +84,29 @@ External declarations carry no trusted effect information. A reachable call to o
 \code{view T} & A read-only borrow of an existing object. & The borrow cannot outlive its permitted region. \\
 \code{mut T} & Authority to modify an existing object. & Effects, lifetime and alias rules still apply. \\
 \end{drafttable}
+\end{draftclause}
 
-\ruleheading{Retaining a view}{access.view}
+\begin{draftclause}{Retaining a view}{access.view}
 
 Suppose a layout operation borrows a document to measure its width. Returning the numeric width can end the borrow with the call. Returning a delayed calculation that still reads the document retains access. If that access outlives the permitted region, the second operation violates the borrow.
 
 A view requires no independent copy of the referent. It alone provides no snapshot guarantee when another path can modify the object. The rules for live aliases, temporary lifetimes and reborrowing remain open under \issue{O09}.
+\end{draftclause}
 
-\ruleheading{Weakening authority}{access.mut}
+\begin{draftclause}{Weakening authority}{access.mut}
 
 Where lifetimes allow, a mutable path can supply a read-only view. The recipient cannot reconstruct write access from that view alone. Mutation authority by itself promises neither exclusive ownership nor synchronization.
+\end{draftclause}
 
-\ruleheading{Combining modifiers}{types}
+\begin{draftclause}{Combining modifiers}{types}
 
 The combination \code{view mut T} is invalid because it asks for incompatible access through one path. State changes, demand and context provision describe other dimensions. Each combination still needs a rule. An ordinary type named \code{View} acquires no special behavior from its spelling.
+\end{draftclause}
 
 \topic{Describing a change}
 \lead{A transition specifies replacement values for selected parts of a particular object. Its caller decides whether to apply them.}
 
-\ruleheading{The designated root}{trans.input}
+\begin{draftclause}{The designated root}{trans.input}
 
 Consider a moving point with four scalar fields. Position, velocity and acceleration describe its motion. A fourth field stores a display color. Assume simple fields, exact arithmetic and a valid root throughout the example.
 
@@ -110,8 +121,9 @@ pure fun move(p: transition Point, dt: int): transition Point {
 \end{lstlisting}
 
 The parameter identifies the root whose old state the calculation reads. The result describes changes relative to that root. Both roles use the working spelling \code{transition Point}. Distinguishing them statically and binding a particular point to the call remain open under \issue{O11}.
+\end{draftclause}
 
-\ruleheading{Read and write sets}{trans.dependencies}
+\begin{draftclause}{Read and write sets}{trans.dependencies}
 
 For \code{dt = 1}, position 10, velocity 3 and acceleration 2, the local \code{next} is 5. Before application the point still has position 10 and velocity 3.
 
@@ -122,15 +134,17 @@ Velocity & 3 & 5 & 5 \\
 Acceleration & 2 & Omitted & 2 \\
 Color & Unused & Omitted & Unchanged \\
 \end{drafttable}
+\end{draftclause}
 
-\ruleheading{Authority}{trans.apply}
+\begin{draftclause}{Authority}{trans.apply}
 
 The working spelling \code{transition(point) = move(point, 1)} applies the computed change here. The caller must have mutation authority over a compatible target. Computing or passing the result grants no such authority. An implementation may combine the arithmetic and stores while preserving this boundary.
+\end{draftclause}
 
 \topic{Reading the old state}
 \lead{All reads through the root in one transition see its logical input state. Writing down a replacement for a field leaves that input unchanged.}
 
-\ruleheading{A swap}{trans.old}
+\begin{draftclause}{A swap}{trans.old}
 
 \begin{lstlisting}[language=Jvav]
 pure fun swap(pair: transition Pair): transition Pair {
@@ -142,8 +156,9 @@ pure fun swap(pair: transition Pair): transition Pair {
 \end{lstlisting}
 
 Start with \code{a = 2} and \code{b = 7}. The first clause proposes 7 for \code{a}. The second reads the original 2. A valid application gives the pair $(7,2)$. A lowering that stores 7 in \code{a} and then reads it to compute \code{b} gives $(7,7)$ and violates the rule.
+\end{draftclause}
 
-\ruleheading{Sparse results}{trans.result}
+\begin{draftclause}{Sparse results}{trans.result}
 
 Let $S_0$ be the input state of a valid root, $p$ an independent field and $W$ the finite map of replacement values computed from that state. A successful application to that state produces
 \[
@@ -155,15 +170,17 @@ Let $S_0$ be the input state of a valid root, $p$ an independent field and $W$ t
 \]
 
 Omitting a component preserves its old value. An empty map changes no field value. Whether the application changes version metadata is a separate question. Nested paths, references, setters and aliasing require additional rules.
+\end{draftclause}
 
-\ruleheading{In-place execution}{trans.fusion}
+\begin{draftclause}{In-place execution}{trans.fusion}
 
 For this pair a compiler can load both old fields, keep them in registers and then store the two replacements. This satisfies the read rule without allocating a snapshot. It does not imply that another thread sees the two stores together. Visibility remains open under \issue{O20}.
+\end{draftclause}
 
 \topic{Time and composition}
 \lead{A saved change carries a decision already made. The time of that decision determines which values later work can observe.}
 
-\ruleheading{Three timelines}{trans.timing}
+\begin{draftclause}{Three timelines}{trans.timing}
 
 \begin{drafttable}{P{.25\linewidth}YY}
 \textbf{Form} & \textbf{Now} & \textbf{Later} \\\midrule
@@ -171,25 +188,28 @@ Saved transition & Compute and retain a change. & Attempt to apply that change. 
 Immediate application & Compute and apply within one command. & No later demand is implied. \\
 Deferred transition & Establish delayed work. & Demand the work, then apply a valid result. \\
 \end{drafttable}
+\end{draftclause}
 
-\ruleheading{A changed target}{trans.validity}
+\begin{draftclause}{A changed target}{trans.validity}
 
 Suppose a point starts at position 10 and a saved movement proposes 15. Another operation moves the point to 30. Applying the saved movement now raises a validity question. Silently rerunning the calculation with 30 would substitute a different computation.
 
 A root’s identity and relevant history form its lineage. Equal contents alone cannot prove that two roots share a lineage. Which intervening writes matter, how validation works and what a stale attempt does remain open under \issue{O12}.
+\end{draftclause}
 
-\ruleheading{Merge and sequence}{trans.composition}
+\begin{draftclause}{Merge and sequence}{trans.composition}
 
 Start from 10. Let $A$ add one and $B$ double its input. If both computations read 10, their proposed replacements are 11 and 20. They conflict on one field. A merge needs a conflict policy. The draft chooses none.
 
 If $B$ instead reads the state produced by $A$, the sequence is $10 \rightarrow 11 \rightarrow 22$. Storing a previously computed 20 after 11 cannot produce that sequence. The words \emph{merge} and \emph{then} describe these alternatives without defining library calls.
 
 \note{\textbf{Commit means application.} Partial failure, rollback, callback reentry and visibility to other threads still require rules. A caller cannot infer transactional guarantees from this term.}
+\end{draftclause}
 
 \topic{Deferred evaluation}
 \lead{A deferred computation separates creation from demand. Both events can matter to a caller even when the eventual result is a single integer.}
 
-\ruleheading{The delayed region}{defer.general}
+\begin{draftclause}{The delayed region}{defer.general}
 
 \begin{lstlisting}[language=Jvav]
 let result: defer int = defer combine(first(), second())
@@ -204,19 +224,22 @@ Delay the expression & Retain the required environment. & Evaluate the arguments
 \end{drafttable}
 
 The capture boundary and the operation that requests a result remain open under \issue{O17}. Effects belong to the event that performs them. A pure caller must account for any effects that demand would cause.
+\end{draftclause}
 
-\ruleheading{Repeated demand}{defer.demand}
+\begin{draftclause}{Repeated demand}{defer.demand}
 
 The earlier design favors evaluating on first demand and reusing a successful result. The choice remains pending. A complete rule must address recursive demand, failures, cancellation and concurrent access. A failed attempt might leave different work outstanding from a computation that has never run.
+\end{draftclause}
 
-\ruleheading{A deferred change}{defer.transition}
+\begin{draftclause}{A deferred change}{defer.transition}
 
 For \code{defer transition Point}, the design must say when the point is selected, when its state is read and when validity is checked. Binding before a move and binding at demand can produce different results. The lifetime of a captured borrow still limits its use. See \issue{O18}.
+\end{draftclause}
 
 \topic{Context dependencies}
 \lead{A context parameter makes a dependency visible in a function’s interface even when the calling environment supplies it implicitly.}
 
-\ruleheading{A pricing rule}{context.general}
+\begin{draftclause}{A pricing rule}{context.general}
 
 \begin{lstlisting}[language=Jvav]
 pure fun quote(units: int, rates: context Rates): int {
@@ -232,19 +255,22 @@ Inline the call & Preserve the supplied rate and any dependencies used to obtain
 Cache a quote & Account for the relevant rate as well as the number of units. \\
 Retain the calculation & Account for the provider’s lifetime and the moment its value is bound. \\
 \end{drafttable}
+\end{draftclause}
 
-\ruleheading{Provision and access}{context.capability}
+\begin{draftclause}{Provision and access}{context.capability}
 
 A provider supplies a typed dependency. Resolution must preserve the access and effect restrictions that would apply to an explicit argument. Finding a provider cannot grant a pure function permission to modify a price table or read an unrelated clock.
+\end{draftclause}
 
-\ruleheading{Changing providers}{context.retained}
+\begin{draftclause}{Changing providers}{context.retained}
 
 Imagine a quote prepared under Monday’s rates and demanded after a tariff change on Tuesday. A captured Monday table and a fresh Tuesday lookup can disagree. The choice is observable. Provider lookup, ambiguity, overrides and the binding time for retained work remain open under \issue{O19}.
+\end{draftclause}
 
 \topic{Value representation}
 \lead{An ordinary parameter denotes the value promised by its type. A compiler can choose how to carry that value through a call.}
 
-\ruleheading{Projecting a component}{repr.general}
+\begin{draftclause}{Projecting a component}{repr.general}
 
 \begin{lstlisting}[language=Jvav]
 pure fun horizontal(v: Vector): int {
@@ -255,15 +281,18 @@ let distance = horizontal(makeVector())
 \end{lstlisting}
 
 Assume an ordinary aggregate with independent fields. If only the horizontal component is needed, the compiler may transmit that component directly. It must still preserve any required observations made by \code{makeVector()}. In particular, if the producer logs an event, the log entry must survive elimination of the temporary.
+\end{draftclause}
 
-\ruleheading{What can disappear}{repr.elision}
+\begin{draftclause}{What can disappear}{repr.elision}
 
 A register, a stack slot and a graph of computations can carry the same semantic input. The caller and callee cannot inspect which representation was chosen through a special parameter type. The former \code{expression T} form remains retired.
 
 A compiler may omit work on unused components only when it preserves required effects, failures, termination, numerical behavior and lifetimes. Purity alone proves too little. Eliminating a vector allocation, for instance, gives no independent permission to change the order of floating-point operations.
+\end{draftclause}
 
-\ruleheading{Crossing a boundary}{implementation}
+\begin{draftclause}{Crossing a boundary}{implementation}
 
 A foreign call can require a concrete argument representation. An optimizer can materialize a value there and keep it abstract elsewhere. For transitions it must additionally preserve root identity, old-state reads, the supplied fields and the application boundary.
 
 \note{\textbf{Two kinds of parallelism.} Compiler workers can process different files at the same time. Running two program operations concurrently requires a separate argument about their dependencies, aliasing, effects and visibility.}
+\end{draftclause}
