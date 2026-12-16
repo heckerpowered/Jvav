@@ -1,16 +1,16 @@
 \topic{如何阅读本草案}
-\lead{本修订版介绍 Jvav 的现有实现和拟议的语言语义。各部分分别说明其中规则的适用范围。}
+\lead{本草案规定 Jvav 程序的语法与行为，并另列设计提案和未决问题。}
 
 \begin{draftclause}{范围}{scope}
 
-\pnum \emph{现行子集}描述 Mamba 和 Jvav 标准库支持的源码形式及其行为。\emph{语言设计}规定拟议特性应满足的要求。相关示例采用暂定写法。
+\pnum 语言规则规定程序满足哪些条件才是良构的，以及程序如何执行。设计提案采用暂定写法说明对这些规则的扩展。
 
 \begin{drafttable}{P{.14\linewidth}P{.24\linewidth}Y}
 \textbf{节次} & \textbf{部分} & \textbf{内容} \\\midrule
-02–10 & 现行子集 & 翻译、执行和库支持。 \\
-11–18 & 语言设计 & 拟议语义。其中第 \ref{clause:effect.checking} 至 \ref{clause:effect.boundary} 条描述现行子集的纯度检查。 \\
-19–20 & 文法 & 现行子集的语法。 \\
-21–24 & 决策记录 & 未决问题、资料来源和修订历史。 \\
+02–11 & 语言规则 & 声明、表达式、执行、标准库设施与纯度。 \\
+12–18 & 设计提案 & 访问、状态转移、延迟求值、上下文形参与值。 \\
+19–20 & 语法 & 声明、语句和表达式的产生式。 \\
+21–24 & 决策记录 & 未决问题与本次修订的变更。 \\
 \end{drafttable}
 
 \example{计数器的值为 10。赋值可以把 11 写入计数器。按拟议设计，状态转移可以描述同一项更新。在调用方应用该转移之前，计数器的值仍为 10。}
@@ -20,11 +20,9 @@
 
 \pnum 陈述句用于定义术语或描述行为。\textbf{必须}和\textbf{不得}表示要求，\textbf{可以}表示许可，\textbf{能}和\textbf{可能}表示能力或可能性。
 
-\pnum 若某一构造违反适用的语法或静态语义规则，则该构造\emph{非良构}。诊断要求见未决问题 \issue{O23}。
+\pnum 违反语法规则或静态语义规则的构造是\emph{非良构}的。诊断要求见未决问题 \issue{O23}。
 
-\pnum 注和示例用于阐释规则。未决问题记录有待作出的决定。问题尚未解决，既不意味着实现可以自行选择行为，也不意味着行为未定义。
-
-\example{现行子集使用 \code{let}。早期写法 \code{val} 的地位尚未确定（\issue{O02}）。}
+\pnum 注和示例用于阐释规则。未决问题列出有待讨论的事项。
 \end{draftclause}
 
 \begin{draftclause}{引用本修订版}{intro}
@@ -32,99 +30,98 @@
 \pnum 方括号内为条款标识符，其后的数字为段落号。每条的段落从 1 开始编号。
 
 \example{\hyperref[par:basic.scope:2]{\texttt{[basic.scope]/2}} 指 \clause{basic.scope} 的第 2 段。\issue{O12} 指一项未决问题。}
-
-\pnum 修订号仅标识本文档，不表示语言已发布，也不声明任何实现符合本规范。
 \end{draftclause}
 
-\partnameforpages{现行子集}
+\partnameforpages{语言规则}
 \topic{程序与文件}
-\lead{源文件按序输入。函数能跨文件调用。顶层变量具有文件作用域。}
+\lead{一次编译接收一组有序的源文件。声明的可见性决定哪些文件能使用它引入的名字。}
 
-\begin{draftclause}{文件作用域与函数名}{basic.scope}
+\begin{draftclause}{全局声明}{basic.scope}
 
-\pnum 一个源文件构成一个编译单元。其最外层作用域包含该文件的顶层声明。顶层变量仅在声明它的文件中可见。
+\pnum 一个源文件构成一个编译单元。文件最外层的变量声明、函数定义和外部声明统称为\emph{全局声明}。
 
-\pnum 在同一次编译的所有文件中，每个函数名必须唯一。此规则适用于函数定义和外部声明，即使它们的形参类型不同。
+\pnum 全局声明默认为 \code{public}。公开的名字在同一次编译的所有文件中可见。声明为 \code{private} 的名字仅在声明它的文件中可见。
 
-\example{\code{main.jvav} 中的调用指向 \code{scale.jvav} 中定义的函数。}
+\pnum 可见性修饰符 \code{public} 或 \code{private} 写在声明最前面。若有 \code{pure}，则修饰符写在它之前。只有全局声明可以带可见性修饰符。
 
-\begin{lstlisting}[language=Jvav]
-fun main(): int {
-    return scale(7)
-}
-\end{lstlisting}
+\pnum 同一文件中的全局名字必须互不相同。公开的名字在同一次编译中也必须唯一。不同文件可以各自声明同名的私有名字。
 
-下面声明的 \code{factor} 仅在 \code{scale.jvav} 中可见。
+\example{两个文件都能使用 \code{scale} 和 \code{unit}。只有 \code{scale.jvav} 能使用 \code{factor}。}
 
 \begin{lstlisting}[language=Jvav]
-let factor = 3
+// scale.jvav
+private let factor = 3
+let unit = 7
+public fun scale(value: int): int { return value * factor }
 
-fun scale(value: int): int {
-    return value * factor
-}
+// main.jvav
+fun main(): int { return scale(unit) }
 \end{lstlisting}
 
-无论先输入哪个文件，该调用都合法。初始化完成后，\code{scale(7)} 返回 21。
+初始化完成后，\code{main()} 返回 21。
 \end{draftclause}
 
 \begin{draftclause}{初始化顺序}{basic}
 
-\pnum 在原生目标上，顶层语句按文件输入顺序执行，同一文件内的语句按源码顺序执行。函数定义不执行初始化。
+\pnum 顶层语句按文件输入顺序执行，同一文件内的语句按源码顺序执行。函数定义不执行初始化。
 
 \pnum 调用后续文件中定义的函数不会触发该文件顶层语句的执行。在变量初始化前访问它的行为尚未确定（\issue{O05}）。
 \end{draftclause}
 
 \begin{draftclause}{并发翻译}{intro.translation}
 
-\pnum 实现可以并发翻译多个文件。任务完成的先后不得改变名字查找的结果或初始化顺序。
-
-\note{\textbf{流水线。}语法分析能与词法分析并行进行。声明一旦完整，绑定即可开始。调用的绑定可能需要等待另一文件中的声明。}
+\pnum 文件可以并发翻译。翻译的先后不得改变名字查找的结果或初始化顺序。
 \end{draftclause}
 
 \topic{词法结构}
-\lead{源码字节决定词法单元。物理换行能将 \code{return} 与后续语句分开。}
+\lead{注释分隔词法单元。换行影响 \code{return} 语句是否带有操作数。}
 
 \begin{draftclause}{标识符与关键字}{lex.source}
 
-\pnum 标识符以 ASCII 字母或下划线开头。其后的每个字节均为 ASCII 字母、下划线或十进制数字。标识符区分大小写。
-
-\pnum 仅当标识符的完整拼写与下列某一项相同时，该标识符才是关键字。
+\pnum 标识符以 ASCII 字母或下划线开头，后续字符为 ASCII 字母、数字或下划线。标识符区分大小写。仅当完整拼写与下列某一项相同时，它才是关键字。
 
 \begin{lstlisting}
-break     const     continue    do      else     extern
-false     for       fun         if      let      mut
-pure      return    true        var     while
+break    const     continue    do       else     extern    false
+for      fun       if          let      mut      private   public
+pure     return    true        var      while
 \end{lstlisting}
 
-\pnum 关键字 \code{const} 和 \code{mut} 保留供将来使用。关键字 \code{pure} 可修饰函数定义（\clause{expr.pure}）。
-
-\example{\code{returning} 构成单个标识符。在现行子集中，\code{int}、\code{bool}、\code{view}、\code{transition}、\code{context} 和 \code{defer} 也都是标识符。}
+\pnum 关键字 \code{const} 和 \code{mut} 保留供将来使用。
 \end{draftclause}
 
 \begin{draftclause}{词法单元的边界}{lex}
 
-\pnum 空格和水平制表符分隔词法单元。CR、LF 和 CRLF 各计作一次换行。输入的终点由文件长度决定，即使文件中含有零字节也如此。
+\pnum 空格和水平制表符分隔词法单元。CR、LF 和 CRLF 各计作一次换行。输入在文件末尾结束，即使文件中含有零字节也如此。
 
-\pnum 若相邻两个字节组成双字节运算符，则二者构成单个词法单元。现行子集未定义注释语法。
+\pnum 在词法单元的起始位置，注释起始符优先于除法运算符。其他情况下，取能构成词法单元的最长序列。
+\end{draftclause}
 
-\example{\code{===} 依次构成 \code{==} 和 \code{=}。\code{//} 构成两个除法运算符。}
+\begin{draftclause}{注释}{lex.comment}
+
+\pnum 行注释以 \code{//} 开始，至下一次换行或输入终点为止，以先到者为准。
+
+\pnum 块注释以 \code{/*} 开始，以其后第一个 \code{*/} 结束。块注释不嵌套。未闭合的块注释非良构。
+
+\pnum 注释分隔词法单元，并保留其中的物理换行。字符串字面量中的注释定界符是普通的字符串内容。
+
+\example{\code{let/**/x} 含有两个词法单元。字符串 \code{"a//b"} 含有四个字节。}
 \end{draftclause}
 
 \begin{draftclause}{语句的边界}{lex.syntax}
 
-\pnum 运算符前的换行本身不会终止表达式。分号可以分隔顶层成员或外部声明块中的声明，但不能终止函数体内的语句。
+\pnum 运算符可以在下一行接续表达式。分号可以分隔顶层成员或外部声明块中的函数头，但不能终止函数体内的语句。
 
 \pnum 若 \code{return} 语句带有操作数，则操作数的首个词法单元必须与 \code{return} 位于同一物理行。表达式的其余部分可延续至后续各行。
 
-\note{\textbf{返回语句。}紧接在 \code{return} 之后的换行使该语句不带操作数。这样的返回是否合法取决于所在函数的返回类型（\clause{stmt.jump}）。}
+\example{\code{return /* unit */ 1} 返回 1。若该注释内含有换行，则 \code{return} 不带操作数。}
 \end{draftclause}
 
 \topic{字面量}
-\lead{整数字面量以四种进制之一表示一个非负数值。字符串字面量表示字节序列。关键字 \code{true} 和 \code{false} 分别表示两个布尔值。}
+\lead{数值字面量分为整数和浮点数。\code{true} 和 \code{false} 表示布尔值。}
 
 \begin{draftclause}{整数字面量}{lex.literal}
 
-\pnum 整数字面量开头的字节决定其进制。每一位都必须是该进制下的合法数字。二进制或十六进制前缀后必须至少有一位数字。
+\pnum 起始字节决定进制。各位数字必须符合该进制。二进制和十六进制前缀后至少有一位数字。
 
 \begin{drafttable}{P{.20\linewidth}YP{.26\linewidth}}
 \textbf{进制} & \textbf{起始字节} & \textbf{表示 42 的字面量} \\\midrule
@@ -134,16 +131,24 @@ pure      return    true        var     while
 十六进制 & \code{0x} 或 \code{0X} & \code{0x2A} \\
 \end{drafttable}
 
-\example{\code{0} 表示零。\code{08} 是十进制字面量。\code{078} 的前两位确定其为八进制，因而数字 \code{8} 使该字面量非良构。同理，\code{0b102} 含有二进制中不允许的数字，亦为非良构。}
+\example{\code{08} 是十进制字面量。八进制字面量 \code{078} 和二进制字面量 \code{0b102} 均非良构。}
+\pnum 数值必须在 \code{int} 范围内，但 2147483648 可以直接作为一元负号的操作数，得到 \code{-2147483648}。
+\end{draftclause}
 
-\pnum 词法分析阶段，Mamba 接受的数值上限为 $2^{64}-1$。表达式中的数值必须在 \code{int} 的表示范围内。唯一的例外是 2147483648 可以直接作为一元负号的操作数，所得的值为 \code{-2147483648}。
+\begin{draftclause}{浮点字面量}{lex.float}
 
-\pnum 现行子集没有浮点字面量。
+\pnum 浮点字面量的类型为 \code{double}。它采用十进制，含有小数点或指数，或两者兼有。有效数部分至少含一位数字。
+
+\pnum 指数由 \code{e} 或 \code{E}、可选的正负号和至少一位数字组成。有效数乘以 10 的相应次幂即为字面量的精确值。
+
+\pnum 精确值舍入到最近的 binary64 值，恰好居中时取尾数为偶数的值。溢出的字面量非良构。
+
+\example{\code{.5}、\code{0.50} 和 \code{5e-1} 表示同一个值。\code{-2.} 中的负号是一元运算符。}
 \end{draftclause}
 
 \begin{draftclause}{字符串字面量}{lex.string}
 
-\pnum 字符串字面量以双引号开始，至第一个未经转义的双引号结束。两个定界符必须位于同一物理行。
+\pnum 字符串字面量以双引号开始，至同一物理行内第一个未经转义的双引号结束。
 
 \pnum 反斜杠转义紧随其后的一个字节。该字节的值原样计入字符串，反斜杠本身不计入。反斜杠不能转义换行或输入终点。
 
@@ -177,7 +182,7 @@ let estimate: double = area
 \begin{drafttable}{P{.18\linewidth}Y}
 \textbf{类型} & \textbf{值与限制} \\\midrule
 \code{int} & 32 位有符号整数，取值范围为 −2147483648 至 2147483647，含两端。 \\
-\code{double} & 浮点值，在原生目标上用 LLVM 的 \code{double} 表示。 \\
+\code{double} & 双精度二进制浮点值，采用 binary64 格式。 \\
 \code{bool} & 取值为 \code{true} 或 \code{false}。条件必须具有此类型。 \\
 \code{string} & 不可变的字节序列。判等时比较长度和内容。 \\
 \code{void} & 表示无结果。变量和形参不能具有此类型。 \\
@@ -193,9 +198,9 @@ let estimate: double = area
 
 \begin{draftclause}{名字查找}{stmt.block}
 
-\pnum 每个块引入一个作用域。名字查找从最内层作用域逐层向外进行。变量声明在初始化式之后引入变量名。
+\pnum 每个块引入一个作用域。名字查找从最内层作用域逐层向外，直到所在文件，再查找其他文件中的公开名字（\clause{basic.scope}）。在声明变量的文件内，变量名从初始化式之后起可见。
 
-\pnum 若在同一作用域内两次声明同一名字，则程序非良构。变量声明不得隐藏外层作用域中可见的变量。
+\pnum 在同一作用域内两次声明同一名字的程序非良构。局部变量不得隐藏外层作用域中可见的变量。
 
 \example{两个同级的块可以各自声明名为 \code{area} 的变量。一个块中的声明在另一个块中不可见。}
 \end{draftclause}
@@ -227,7 +232,7 @@ let fraction = ratio(1, 2)
 
 \begin{draftclause}{直接调用}{expr.name}
 
-\pnum 调用中的名字必须指称函数。局部绑定可能隐藏函数。同一文件中位于调用之后的声明或其他文件中的声明均能用于解析调用，包括相互递归的调用。
+\pnum 调用中的名字必须指称函数。局部绑定可能隐藏函数。函数可以在同一文件内先调用后声明，也可以通过其他文件中的公开声明调用。允许相互递归。
 
 \pnum 调用按声明顺序为每个形参提供一个实参。每个实参必须能转换为相应形参的类型。
 
@@ -236,9 +241,9 @@ let fraction = ratio(1, 2)
 
 \begin{draftclause}{纯度声明}{expr.pure}
 
-\pnum 在纯函数定义中，关键字 \code{pure} 位于 \code{fun} 之前。Mamba 按 \clause{effect.checking} 检查每个这样的定义。纯度保证涵盖函数体的执行。
+\pnum 说明符 \code{pure} 位于 \code{fun} 之前。若函数不满足 \clause{effect.pure} 的要求，则标有 \code{pure} 的定义非良构。
 
-\example{在 \code{twice(readSample())} 中，调用方读取一个样本。\code{value} 的两次使用均指称该样本。即使 \code{twice} 是纯函数，实参求值仍可能产生效应。}
+\example{在 \code{twice(readSample())} 中，调用方读取一个样本。\code{value} 的两次使用均指称该样本。即使 \code{twice} 是纯函数，实参求值仍可能产生副作用。}
 \end{draftclause}
 
 \topic{运算符与求值}
@@ -327,12 +332,12 @@ fun sumExcept(limit: int, skip: int): int {
 
 \begin{draftclause}{外部声明}{platform.ffi}
 
-\pnum 外部声明由 \code{extern}、引号括起的调用约定名和一个函数头或一组置于块中的函数头组成。外部函数没有函数体。
+\pnum 在可选的可见性修饰符之后，\code{extern} 引入以引号括起的调用约定名和一个函数头或一组置于块中的函数头。外部函数在本次编译中没有函数体。
 
-\pnum 外部声明块不引入作用域。块内所有函数使用同一调用约定。
+\pnum 外部声明块不引入作用域。块的调用约定和可见性适用于块内的每个函数。
 
 \begin{drafttable}{P{.32\linewidth}Y}
-\textbf{约定名} & \textbf{原生目标上的调用约定} \\\midrule
+\textbf{约定名} & \textbf{调用约定} \\\midrule
 \code{""} 或 \code{"C"} & 目标平台的 C 调用约定。 \\
 \code{"system"} & 在 32 位 x86 Windows 上为 \code{stdcall}，在其他目标平台上为 C 调用约定。 \\
 \end{drafttable}
@@ -356,48 +361,44 @@ fun main(): int {
 
 \begin{draftclause}{签名与链接}{platform.abi}
 
-\pnum 调用约定适用于声明及对该函数的调用，不引入重载或函数类型。前缀 \code{jvav\_rt\_} 保留给运行时符号。
+\pnum 调用采用声明指定的调用约定。可见性只影响 Jvav 中的名字查找，不改变调用约定。
 
 \pnum 形参数量固定，类型为 \code{int}、\code{double} 或 \code{bool}。返回类型还可以是 \code{void}。不得使用指针、可变参数或字符串。
 
 \pnum 声明必须与链接时的定义相匹配。在 C 中，相应的类型依次为 32 位有符号整数、\code{double} 和 \code{\_Bool}。
 
-\pnum Mamba 依据声明检查调用。仅凭符号名无法确定外部函数的签名或效应。
+\pnum 外部函数调用遵循 \clause{expr.name} 的实参和返回值规则。
 \end{draftclause}
 
-\topic{标准库与运行时}
-\lead{用 Jvav 编写的库函数能相互调用、使用内建操作或调用外部函数。}
+\topic{标准库}
+\lead{标准库提供字符编码值和整数的常用操作，包括将整数转换为十进制文本。}
 
 \begin{draftclause}{十进制格式化}{platform.library}
 
-\pnum 十进制格式化函数接受 \code{int} 的全部取值。它从非正数中逐位提取数字，从而无需将最小可表示整数转换为对应的正数。
+\pnum 对于任一 \code{int} 值，\code{std\_int\_to\_string} 返回由 ASCII 字节组成的十进制表示。当且仅当实参为负数时，数字前带有负号。
 
-\begin{lstlisting}[language=Jvav]
-var remaining = -42
-var digits = ""
-do {
-    let quotient = remaining / 10
-    let digit = quotient * 10 - remaining
-    digits = std_decimal_digit_text(digit) + digits
-    remaining = quotient
-} while remaining != 0
-\end{lstlisting}
+\pnum 零表示为 \code{"0"}。其他结果的首位数字均非零。
 
-\example{输入 \code{-42} 时，第一次除法得到 \code{-4}，提取的第一位为 2。下一次除法得到零，提取的下一位为 4。每次将数字插入串首，得到 \code{"42"}，最后再加上符号。输入为零时，循环只生成一位数字。}
+\begin{drafttable}{P{.59\linewidth}Y}
+\textbf{调用} & \textbf{结果} \\\midrule
+\code{std\_int\_to\_string(-2147483648)} & \code{"-2147483648"} \\
+\code{std\_int\_to\_string(0)} & \code{"0"} \\
+\code{std\_int\_to\_string(42)} & \code{"42"} \\
+\end{drafttable}
 \end{draftclause}
 
-\begin{draftclause}{编译与链接}{platform}
+\begin{draftclause}{饱和算术}{platform}
 
-\pnum 编译输入包括程序所用库函数的源文件。原生编译驱动程序生成 LLVM IR 或可重定位目标文件。程序提供入口点。宿主系统的链接器解析外部引用。
+\pnum \code{std\_int\_saturating\_add} 和 \code{std\_int\_saturating\_sub} 分别返回两个实参的数学和与数学差，结果限制在 \code{int} 的取值范围内。若结果超出范围，则取较近的端点值。
 
-\pnum 字符串操作在链接时需要字符串运行时。仅使用整数库的程序可以不链接该运行时。
+\example{\code{std\_int\_saturating\_add(2147483640, 10)} 返回 \code{2147483647}。}
+\end{draftclause}
 
-\begin{drafttable}{P{.25\linewidth}Y}
-\textbf{模块} & \textbf{职责} \\\midrule
-\code{src/stdlib} & ASCII 字符判定、整数运算和格式化。按惯例，库中的名字以 \code{std\_} 开头。 \\
-\code{src/runtime} & 字符串的存储、生存期管理、拼接和判等。 \\
-\code{src/mamba} & 名字查找、类型检查、控制流和原生代码生成。 \\
-\end{drafttable}
+\begin{draftclause}{ASCII 数字}{library.ascii}
 
-\note{\textbf{可移植性。}可移植的库接口、跨外部调用的所有权及错误处理仍待确定，见 \issue{O22}。}
+\pnum 当且仅当编码值在 \code{0x30} 至 \code{0x39} 之间（含两端）时，\code{std\_ascii\_is\_digit} 返回 \code{true}。
+
+\pnum 对于 ASCII 十六进制数字，\code{std\_ascii\_hex\_value} 返回 0 至 15 之间的对应数值。大小写字母对应的数值相同。对于其他输入，函数返回 \code{-1}。
+
+\example{编码值 \code{0x41} 和 \code{0x61} 分别表示大写和小写的字母 A，二者对应的数值均为 10。}
 \end{draftclause}

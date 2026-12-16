@@ -1,4 +1,4 @@
-\topic{Declaration grammar}
+\topic{Declaration syntax}
 \lead{Quoted strings denote tokens. Brackets enclose optional elements, braces denote repetition and a vertical bar separates alternatives.}
 
 \begin{draftclause}{Compilation units and declarations}{grammar}
@@ -6,7 +6,9 @@
 \pnum A compilation unit contains top-level declarations, statements and separators. The symbol \code{name} denotes an identifier.
 
 \begin{lstlisting}
-unit       = { function | external | statement | ";" }
+unit       = { global | action | ";" }
+global     = [ visibility ] ( binding | function | external )
+visibility = "public" | "private"
 function   = [ "pure" ] header block
 external   = "extern" string ( header | "{" { header | ";" } "}" )
 header     = "fun" name "(" [ parameters ] ")" [ typeClause ]
@@ -16,14 +18,15 @@ typeClause = ":" name
 binding    = ( "let" | "var" ) name [ typeClause ] "=" expression
 \end{lstlisting}
 
-\pnum Function definitions and external declarations occur at file scope. A definition requires a body. The external string must name a supported convention (\clause{platform.ffi}).
+\pnum Global declarations are public by default (\clause{basic.scope}). The convention named in an external declaration must satisfy \clause{platform.ffi}.
 \end{draftclause}
 
 \begin{draftclause}{Statements}{grammar.statement}
 
 \begin{lstlisting}
 block      = "{" { statement } "}"
-statement  = block | binding | expression | selection | iteration
+statement  = binding | action
+action     = block | expression | selection | iteration
            | "break" | "continue" | "return" [ expression ]
 selection  = "if" expression statement [ "else" statement ]
 iteration  = "while" expression statement
@@ -32,19 +35,18 @@ iteration  = "while" expression statement
              statement
 \end{lstlisting}
 
-\pnum Each expression extends as far as the grammar permits. An \code{else} binds to the nearest unmatched \code{if} as specified in \clause{stmt.selection}.
+\pnum Each expression extends as far as the syntax permits. An \code{else} binds to the nearest unmatched \code{if} (\clause{stmt.selection}).
 
 \pnum A line break, closing brace, semicolon or end of input immediately after \code{return} leaves the statement without an operand (\clause{lex.syntax}).
 
-\note{\textbf{Static restrictions.} A top-level \code{break} matches the production for a statement. It is ill-formed because it has no enclosing loop (\clause{stmt.jump}).}
 \end{draftclause}
 
-\topic{Expression grammar}
-\lead{The productions determine how operators group. The rules for evaluating the resulting expressions appear in \clause{expr.eval} and \clause{expr.assign}.}
+\topic{Expression syntax}
+\lead{The productions determine grouping. Evaluation follows \clause{expr.eval} and \clause{expr.assign}.}
 
 \begin{draftclause}{Expressions and arguments}{grammar.expression}
 
-\pnum The symbols \code{integer}, \code{string} and \code{name} denote tokens defined in §§\ref{topic:3}–\ref{topic:4}. A nonempty argument or parameter list permits a single trailing comma. An empty list permits none.
+\pnum The lexical rules are in §§\ref{topic:3}–\ref{topic:4}. The symbol \code{digits} denotes one or more decimal digits. Only nonempty lists may end in a comma.
 
 \begin{lstlisting}
 expression  = assignment
@@ -57,24 +59,25 @@ compareOp   = "==" | "!=" | "<" | "<=" | ">" | ">="
 sum         = product { ( "+" | "-" ) product }
 product     = unary { ( "*" | "/" ) unary }
 unary       = ( "+" | "-" | "!" | "~" ) unary | primary
-primary     = integer | string | "true" | "false"
+primary     = integer | floating | string | "true" | "false"
             | name [ "(" [ arguments ] ")" ]
             | "(" expression ")"
 arguments   = expression { "," expression } [ "," ]
+floating    = ( digits "." [ digits ] | "." digits ) [ exponent ]
+            | digits exponent
+exponent    = ( "e" | "E" ) [ "+" | "-" ] digits
 \end{lstlisting}
-
-\pnum The call production covers direct calls. Member access and transition results in the design sections use working notation outside this grammar.
 \end{draftclause}
 
 \begin{draftclause}{Grouping}{expr}
 
-\pnum Repetition within a binary operator level groups operands from left to right. Assignment recurs on the right. Grouping alone does not determine the order of evaluation (\issue{O07}).
+\pnum Binary operators at one level group to the left, except for assignment, which groups to the right. Evaluation order is a separate rule (\issue{O07}).
 
 \begin{drafttable}{P{.27\linewidth}Y}
 \textbf{Expression} & \textbf{Grouping and consequences} \\\midrule
-\code{a - b - c} & \code{(a - b) - c}. The first difference is the left operand of the second subtraction. \\
-\code{x = y = 1} & \code{x = (y = 1)}. The inner assignment supplies the value assigned to \code{x}. \\
-\code{p || q \&\& r} & \code{p || (q \&\& r)}. If \code{p} is true, the conjunction is never evaluated. \\
-\code{a < b < c} & \code{(a < b) < c}. The second comparison is ill-formed because the first yields a Boolean value. \\
+\code{a - b - c} & \code{(a - b) - c}. The first difference is used on the left. \\
+\code{x = y = 1} & \code{x = (y = 1)}. Both variables receive 1. \\
+\code{p || q \&\& r} & \code{p || (q \&\& r)}. A true \code{p} skips both \code{q} and \code{r}. \\
+\code{a < b < c} & \code{(a < b) < c}. A Boolean cannot be ordered. \\
 \end{drafttable}
 \end{draftclause}

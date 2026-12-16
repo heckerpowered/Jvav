@@ -1,11 +1,11 @@
-\topic{Effects and purity}
-\lead{Purity constrains the inputs a computation can observe and the effects it can produce. It leaves the choice of algorithm to the author.}
+\topic{Side effects and purity}
+\lead{A pure function computes a result from its arguments and constants. It may use local variables, loops and recursion.}
 
-\begin{draftclause}{Pure computations}{effect.pure}
+\begin{draftclause}{Pure functions}{effect.pure}
 
-\pnum A pure computation depends only on its declared inputs. For the same inputs, it must yield the same result within the rules of the operations it uses.
+\pnum A function is \emph{pure} if and only if its body and every function reachable through calls in that body satisfy the rules of this section. Every other function is \emph{impure}.
 
-\pnum A pure computation must leave externally observable state unchanged. It must not perform external input or output.
+\pnum A pure function may depend only on its arguments and constants (\clause{effect.private}). Whenever it returns for the same argument values, it must return the same result. It must have no externally observable side effects.
 
 \begin{lstlisting}[language=Jvav]
 pure fun fare(distance: int, rate: int): int {
@@ -17,44 +17,35 @@ pure fun fare(distance: int, rate: int): int {
 \example{Assume the product fits in \code{int}. A lookup in a mutable tariff table would introduce a hidden dependency. Passing the rate to \code{fare} makes that dependency explicit.}
 \end{draftclause}
 
-\begin{draftclause}{Effect propagation}{effect.general}
+\begin{draftclause}{Side effects of a call}{effect.general}
 
-\pnum The effects of a call include those of work performed on its behalf, including property access, implicit context arguments and demand for deferred results.
+\pnum Modifying state visible outside the invocation and performing external input or output are side effects. Discarding a result preserves the side effects of evaluating the expression.
 
-\pnum Discarding the result of a call preserves its effects. A calling convention alone gives no evidence of purity.
+\pnum Argument evaluation belongs to the caller. The purity of the function being called applies to the execution of its body (\clause{expr.pure}).
 \end{draftclause}
 
-\begin{draftclause}{Local mutation and control flow}{effect.local}
+\begin{draftclause}{Local mutation}{effect.local}
 
-\pnum A pure function can contain branches and loops. Rules for local mutation, allocation, temporary resources, effect inference and \code{transition fun} remain open under \issue{O08}.
+\pnum A pure function may assign to its own writable local variables and parameters. Each invocation has its own bindings, including each recursive invocation.
 \end{draftclause}
 
-\begin{draftclause}{Evidence of purity}{effect.analysis}
+\begin{draftclause}{Reachability}{effect.analysis}
 
-\pnum A lack of evidence for purity does not establish that a function has an effect.
+\pnum Only operations that can be evaluated contribute to purity. The rules for control flow and short-circuit evaluation determine which operations a branch or expression executes.
 
-\begin{drafttable}{P{.29\linewidth}Y}
-\textbf{Conclusion} & \textbf{Evidence} \\\midrule
-Purity established & \code{fare} depends only on its arguments and pure operations. \\
-Known effect & \code{getchar} reads external input. \\
-Insufficient evidence & A foreign function has no trusted effect contract. \\
-\end{drafttable}
-
-\note{\textbf{Analysis.} A compiler can propagate summaries of reads, writes and calls to callers. For recursive groups, it can repeat this step until the summaries stabilize.}
+\example{If \code{probe} is an impure function returning \code{bool}, the expression \code{false \&\& probe()} is pure. Its right operand is never evaluated.}
 \end{draftclause}
 
 \clearpage
-\begingroup
-\def\currentpart{Current profile}
-{\color{blueink}\meta{\currentpart}\hfill\meta{Section \twodigits{\value{section}}}\par}
-{\displayfont\fontsize{28}{32}\selectfont Purity checking in Mamba\par}
-\lead{Purity is a property of the computation. A pure function can use private working storage and call ordinary helper functions.}
+{\color{blueink}\meta{\currentpart}\hfill\meta{\draftsection}\par}
+{\draftheadingfont\fontsize{28}{32}\selectfont Purity across calls\par}
+\lead{A pure function may call a pure helper in another file, even when the helper omits the \code{pure} specifier.}
 
-\begin{draftclause}{Scope of the check}{effect.checking}
+\begin{draftclause}{Calls and recursion}{effect.checking}
 
-\pnum For each \code{pure} definition, Mamba checks all reachable operations and follows calls across files. A callee requires no separate purity declaration.
+\pnum A reachable call to an impure function makes the caller impure. This rule applies across file boundaries and to calls within a group of mutually recursive functions.
 
-\pnum Recursion is permitted if all reachable operations and calls satisfy the restrictions. A diagnostic identifies a path to the operation that prevents proof.
+\pnum Recursion is permitted. A pure function need not terminate.
 
 \begin{lstlisting}[language=Jvav]
 fun square(x: int): int {
@@ -73,25 +64,21 @@ pure fun sumSquares(limit: int): int {
 \example{Assume the arithmetic fits in \code{int}. Each invocation has private bindings for \code{total} and \code{i}. The helper \code{square} uses only its argument. The result depends only on \code{limit}.}
 \end{draftclause}
 
-\begin{draftclause}{Local and file scope bindings}{effect.private}
+\begin{draftclause}{Global bindings}{effect.private}
 
-\pnum A pure function may reassign its own writable local variables and parameters. A reachable read or write of a top-level \code{var} violates the purity requirement.
+\pnum A pure function must not read or write a global \code{var}. It may read a global \code{let} only if its initializer is a constant expression. These rules apply equally to public and private declarations.
 
-\pnum A top-level \code{let} is permitted as an input only if its value folds to a constant.
+\pnum For this purpose, a constant expression consists of literals, references to previously defined constants, parentheses and built-in unary or binary operations on such expressions. Each evaluated operation must yield a defined value.
 \end{draftclause}
 
-\begin{draftclause}{Limits of the analysis}{effect.boundary}
+\begin{draftclause}{External functions}{effect.boundary}
 
-\pnum A reachable external call prevents proof because it lacks a trusted effect contract.
+\pnum A function declared with \code{extern} is impure.
 
-\pnum The analysis excludes unreachable blocks and expressions folded to constants. It gives no guarantee of termination.
-
-\example{The call to \code{probe} in \code{false \&\& probe()} contributes no effects.}
-
-\pnum Rules for mutable references and foreign effects remain open under \issue{O08} and \issue{O22}.
+\example{A function that reads a byte by calling \code{getchar()} is impure, even if it discards the byte.}
 \end{draftclause}
-\clearpage
-\endgroup
+
+\partnameforpages{Proposals}
 
 \topic{Access and lifetime}
 \lead{A binding determines whether a name can be reassigned. An access path determines which operations are permitted on the object it designates.}
@@ -104,7 +91,7 @@ pure fun sumSquares(limit: int): int {
 \textbf{Form} & \textbf{Meaning} & \textbf{Restriction} \\\midrule
 \code{T} & A value of type \code{T}. & Its representation grants no additional access. \\
 \code{view T} & A read-only borrow of an object. & The borrow must remain within its permitted lifetime. \\
-\code{mut T} & A path that permits modification of an object. & Lifetime, aliasing and effect restrictions still apply. \\
+\code{mut T} & A path that permits modification of an object. & Rules for lifetimes, aliases and side effects apply. \\
 \end{drafttable}
 \end{draftclause}
 
@@ -209,16 +196,16 @@ pure fun swap(pair: transition Pair): transition Pair {
  \end{array}\right.
 \]
 
-\pnum An omitted component retains its input value. An empty map preserves all field values. Its effect on version metadata remains open under \issue{O15}.
+\pnum An omitted component retains its input value. An empty map preserves all field values. Whether it advances the version is open under \issue{O15}.
 
 \note{Nested paths, references, setters and aliases require further rules (\issue{O14}, \issue{O15}).}
 \end{draftclause}
 
-\begin{draftclause}{In-place execution}{trans.fusion}
+\begin{draftclause}{Immediate application}{trans.fusion}
 
-\pnum An implementation may compute and apply a transition in place if it preserves the specified behavior. The input state requires no separate physical copy.
+\pnum Computing and immediately applying a transition must give the same result as computing all replacements from the input state and then applying them.
 
-\example{For \code{swap}, an implementation can load both values into registers before storing either replacement. This sequence alone gives no guarantee that another thread observes both stores together. Visibility remains open under \issue{O20}.}
+\example{Both reads in \code{swap} use the original pair, even when the caller applies the result immediately. Visibility to other threads is a separate question (\issue{O20}).}
 \end{draftclause}
 
 \topic{Transition composition}
@@ -255,13 +242,13 @@ Deferred transition & Establish a deferred computation. & Request the result and
 \end{draftclause}
 
 \topic{Deferred evaluation}
-\lead{Creating a deferred computation and requesting its result are distinct events. Their timing determines when a program can observe an effect.}
+\lead{Creating a deferred computation and requesting its result are distinct events. Their timing determines when a program can observe a side effect.}
 
 \begin{draftclause}{Creation and demand}{defer.general}
 
 \pnum \emph{Creation} establishes a deferred computation. A \emph{demand} requests its result. The boundary between work performed at creation and work performed on demand remains open under \issue{O17}, as does the operation that triggers demand.
 
-\pnum An effect belongs to the event that performs the corresponding operation. A pure caller must account for any effects of a demand it makes.
+\pnum A side effect occurs at the event that performs the operation. The side effects of a demand are part of the computation that makes the demand.
 
 \begin{lstlisting}[language=Jvav]
 let result: defer int = defer combine(first(), second())
@@ -315,7 +302,7 @@ Retaining a computation & The lifetime of the provider and the time at which its
 
 \begin{draftclause}{Resolution and access}{context.capability}
 
-\pnum Context resolution must preserve the access and effect restrictions that apply to an explicit argument. Resolution alone grants no additional access.
+\pnum Context arguments are subject to the same access restrictions and rules for side effects as explicit arguments.
 
 \example{Resolving a provider for \code{rates} gives \code{quote} no permission to modify the price table or consult an unrelated clock.}
 \end{draftclause}
@@ -328,11 +315,11 @@ Retaining a computation & The lifetime of the provider and the time at which its
 \end{draftclause}
 
 \topic{Value representation}
-\lead{The type of an ordinary parameter determines the value it denotes. The implementation chooses how to represent that value at a call.}
+\lead{The type of an ordinary parameter determines the value it denotes. The caller and callee observe the same value in every permitted representation.}
 
 \begin{draftclause}{Component selection}{repr.general}
 
-\pnum If a function uses only one independent component of an aggregate, the implementation may pass that component alone. It must preserve the observable behavior of the expression that supplies the argument.
+\pnum When a function uses only one independent component of an aggregate, that component may be passed alone. Evaluation of the argument must preserve its observable behavior.
 
 \begin{lstlisting}[language=Jvav]
 pure fun horizontal(v: Vector): int {
@@ -342,23 +329,19 @@ pure fun horizontal(v: Vector): int {
 let distance = horizontal(makeVector())
 \end{lstlisting}
 
-\example{Assume that \code{Vector} has independent fields. The call to \code{horizontal} requires only the value of \code{x}. If \code{makeVector()} records an event, the event must still occur even when the implementation omits the temporary vector.}
+\example{Assume that \code{Vector} has independent fields. The call to \code{horizontal} requires only \code{x}. If \code{makeVector()} records an event, that event must still occur.}
 \end{draftclause}
 
 \begin{draftclause}{Elision}{repr.elision}
 
-\pnum A value can be represented by a register, a stack location or a computation. The choice of representation is transparent to the caller and the callee. The former parameter notation \code{expression T} is no longer part of the design.
+\pnum A computation for an unused component may be omitted only if doing so preserves the required side effects, failures, termination behavior, numerical results and lifetimes (\issue{O24}).
 
-\pnum An implementation may omit computations for unused components only if it preserves the required effects, failures, termination behavior, numerical results and lifetimes. Purity alone does not justify elision (\issue{O24}).
-
-\example{Permission to omit a vector allocation gives no independent permission to reorder floating-point operations.}
+\example{Suppose the expression for an unused field performs an input operation. Evaluating the argument must still consume that input.}
 \end{draftclause}
 
 \begin{draftclause}{Representation at interfaces}{implementation}
 
-\pnum A foreign interface can require a specific argument representation. An implementation may materialize the value at the call while retaining a different representation elsewhere.
+\pnum The value passed across a foreign interface must have the representation required by that interface.
 
-\pnum For a transition, the implementation must also preserve the identity of the root, all reads of the input state, the specified replacements and the point of application.
-
-\note{\textbf{Parallelism.} Translation tasks can overlap under \clause{intro.translation}. Concurrent execution of program operations requires separate consideration of dependencies, aliasing, effects and visibility (\issue{O20}).}
+\pnum Every representation of a transition must preserve the identity of the root, all reads of the input state, the specified replacements and the point of application.
 \end{draftclause}

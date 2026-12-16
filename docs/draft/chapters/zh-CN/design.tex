@@ -1,11 +1,11 @@
-\topic{效应与纯度}
-\lead{纯度约束计算能观察的输入和能产生的效应。算法由程序作者选择。}
+\topic{副作用与纯度}
+\lead{纯函数根据实参和常量计算结果。纯函数可以使用局部变量、循环和递归。}
 
-\begin{draftclause}{纯计算}{effect.pure}
+\begin{draftclause}{纯函数}{effect.pure}
 
-\pnum 纯计算仅依赖其声明的输入。对于相同的输入，在所用操作的规则范围内，纯计算必须产生相同的结果。
+\pnum 若函数体中所有可达操作及其直接或间接调用的函数均满足本节规则，则该函数为\emph{纯函数}。其余函数均为\emph{非纯函数}。
 
-\pnum 纯计算必须保持外部可观察状态不变，不得执行外部输入或输出。
+\pnum 纯函数只能依赖实参和常量（\clause{effect.private}）。对于相同的实参值，纯函数每次返回的结果必须相同。纯函数不得产生外部可观察的副作用。
 
 \begin{lstlisting}[language=Jvav]
 pure fun fare(distance: int, rate: int): int {
@@ -17,44 +17,35 @@ pure fun fare(distance: int, rate: int): int {
 \example{假定乘积在 \code{int} 的表示范围内。查询可变的费率表会引入隐式依赖。将费率传给 \code{fare} 使这项依赖显式化。}
 \end{draftclause}
 
-\begin{draftclause}{效应传播}{effect.general}
+\begin{draftclause}{调用的副作用}{effect.general}
 
-\pnum 调用的效应包括为完成该调用而执行的操作所产生的效应，其中包括访问属性、获取隐式上下文实参以及请求延迟计算的结果。
+\pnum 修改本次调用之外可见的状态、执行外部输入或输出，均属于副作用。丢弃表达式的结果不消除求值产生的副作用。
 
-\pnum 丢弃调用结果不会消除调用的效应。调用约定本身不能作为纯度的证据。
+\pnum 实参求值属于调用方。被调用函数的纯度约束其函数体的执行（\clause{expr.pure}）。
 \end{draftclause}
 
-\begin{draftclause}{局部修改与控制流}{effect.local}
+\begin{draftclause}{局部修改}{effect.local}
 
-\pnum 纯函数能包含分支和循环。局部修改、内存分配、临时资源、效应推断及 \code{transition fun} 的规则尚未确定，见 \issue{O08}。
+\pnum 纯函数可以对自身可写的局部变量和形参赋值。每次调用都有独立的绑定，递归调用也如此。
 \end{draftclause}
 
-\begin{draftclause}{纯度的证据}{effect.analysis}
+\begin{draftclause}{可达性}{effect.analysis}
 
-\pnum 无法证明函数为纯，不足以断定该函数具有效应。
+\pnum 只有可能执行的操作才影响纯度。控制流和短路求值规则决定分支或表达式执行哪些操作。
 
-\begin{drafttable}{P{.29\linewidth}Y}
-\textbf{结论} & \textbf{证据} \\\midrule
-已证明为纯 & \code{fare} 仅依赖其实参和纯操作。 \\
-已知具有效应 & \code{getchar} 读取外部输入。 \\
-证据不足 & 外部函数没有可信的效应契约。 \\
-\end{drafttable}
-
-\note{\textbf{分析方法。}编译器能将读、写和调用的摘要传播给调用方。对于相互递归的一组函数，可重复这一步骤，直至摘要不再变化。}
+\example{设 \code{probe} 是返回 \code{bool} 的非纯函数。表达式 \code{false \&\& probe()} 是纯的，因为右操作数永远不会求值。}
 \end{draftclause}
 
 \clearpage
-\begingroup
-\def\currentpart{现行子集}
 {\color{blueink}\meta{\currentpart}\hfill\meta{\draftsection}\par}
-{\sffamily\bfseries\fontsize{28}{32}\selectfont Mamba 的纯度检查\par}
-\lead{纯度是计算的性质。纯函数能使用私有存储，也能调用普通辅助函数。}
+{\draftheadingfont\fontsize{28}{32}\selectfont 跨函数调用的纯度\par}
+\lead{纯函数可以调用其他文件中定义的纯函数，即使后者省略了 \code{pure} 说明符。}
 
-\begin{draftclause}{检查范围}{effect.checking}
+\begin{draftclause}{调用与递归}{effect.checking}
 
-\pnum 对每个 \code{pure} 定义，Mamba 检查所有可达操作，并跨文件追踪调用。被调用的函数无需另行声明为纯函数。
+\pnum 若对非纯函数的调用可达，则调用方也是非纯函数。这一规则同样适用于跨文件调用和相互递归的函数之间的调用。
 
-\pnum 若所有可达操作和调用均满足限制，则允许递归。若无法证明纯度，诊断会指出导致证明失败的操作及其调用路径。
+\pnum 纯函数可以递归调用。终止性不属于纯度要求。
 
 \begin{lstlisting}[language=Jvav]
 fun square(x: int): int {
@@ -73,25 +64,21 @@ pure fun sumSquares(limit: int): int {
 \example{假定算术结果在 \code{int} 的表示范围内。每次调用都有各自的 \code{total} 和 \code{i} 绑定。辅助函数 \code{square} 仅使用其实参。计算结果仅依赖 \code{limit}。}
 \end{draftclause}
 
-\begin{draftclause}{局部绑定与文件作用域绑定}{effect.private}
+\begin{draftclause}{全局绑定}{effect.private}
 
-\pnum 纯函数可以对自身可写的局部变量和形参重新赋值。对顶层 \code{var} 的任何可达读写操作均违反纯度要求。
+\pnum 纯函数不得读写全局 \code{var}。仅当全局 \code{let} 的初始化式是常量表达式时，纯函数才可以读取它。公开声明和私有声明均遵循这些规则。
 
-\pnum 仅当顶层 \code{let} 的值能折叠为常量时，才允许将它用作输入。
+\pnum 此处的常量表达式由字面量、对先前定义的常量的引用、圆括号和作用于这些表达式的内建一元或二元运算组成。每个参与求值的操作都必须产生有定义的值。
 \end{draftclause}
 
-\begin{draftclause}{分析的局限}{effect.boundary}
+\begin{draftclause}{外部函数}{effect.boundary}
 
-\pnum 可达的外部调用缺少可信的效应契约，因而使纯度无法得到证明。
+\pnum 用 \code{extern} 声明的函数是非纯函数。
 
-\pnum 分析排除不可达的基本块和已折叠为常量的表达式。分析不保证计算终止。
-
-\example{在 \code{false \&\& probe()} 中，对 \code{probe} 的调用不产生效应。}
-
-\pnum 可变引用和外部效应的规则尚未确定，见 \issue{O08} 和 \issue{O22}。
+\example{调用 \code{getchar()} 读取一个字节的函数是非纯函数，即使它随后丢弃该字节。}
 \end{draftclause}
-\clearpage
-\endgroup
+
+\partnameforpages{设计提案}
 
 \topic{访问与生存期}
 \lead{绑定决定名字能否重新赋值。访问路径限定对所指对象的操作。}
@@ -104,7 +91,7 @@ pure fun sumSquares(limit: int): int {
 \textbf{写法} & \textbf{含义} & \textbf{限制} \\\midrule
 \code{T} & 类型为 \code{T} 的值。 & 值的表示方式不赋予额外的访问权限。 \\
 \code{view T} & 对对象的只读借用。 & 借用不得超出允许的生存期。 \\
-\code{mut T} & 允许修改对象的路径。 & 生存期、别名和效应限制仍然适用。 \\
+\code{mut T} & 允许修改对象的路径。 & 遵循生存期、别名和副作用的相关规则。 \\
 \end{drafttable}
 \end{draftclause}
 
@@ -209,16 +196,16 @@ pure fun swap(pair: transition Pair): transition Pair {
  \end{array}\right.
 \]
 
-\pnum 省略的分量保留其输入值。空映射保持所有字段的值不变。空映射对版本元数据的影响尚未确定，见 \issue{O15}。
+\pnum 省略的分量保留其输入值。空映射保持所有字段的值不变。是否推进版本号见 \issue{O15}。
 
 \note{嵌套路径、引用、设值器和别名还需进一步规定（\issue{O14}、\issue{O15}）。}
 \end{draftclause}
 
-\begin{draftclause}{原地执行}{trans.fusion}
+\begin{draftclause}{立即应用}{trans.fusion}
 
-\pnum 在保持规定行为的前提下，实现可以原地计算并应用转移。输入状态无需单独的物理副本。
+\pnum 计算并立即应用转移，必须与先根据输入状态计算全部替换值、再应用这些替换值产生相同的结果。
 
-\example{对于 \code{swap}，实现能在写入任一替换值前将两个值都载入寄存器。仅凭这一操作顺序不能保证另一线程同时观察到两次写入。可见性问题尚未确定，见 \issue{O20}。}
+\example{即使调用方立即应用结果，\code{swap} 的两次读取也都使用原来的值对。其他线程能观察到哪些更新见 \issue{O20}。}
 \end{draftclause}
 
 \topic{状态转移的组合}
@@ -255,13 +242,13 @@ pure fun swap(pair: transition Pair): transition Pair {
 \end{draftclause}
 
 \topic{延迟求值}
-\lead{创建延迟计算与请求其结果是两个不同的事件。二者发生的时机决定程序何时能观察到效应。}
+\lead{创建延迟计算与请求其结果是两个不同的事件。二者发生的时机决定程序何时能观察到副作用。}
 
 \begin{draftclause}{创建与请求}{defer.general}
 
 \pnum \emph{创建}建立一项延迟计算。\emph{请求}要求取得其结果。哪些工作在创建时完成，哪些留待请求时执行，以及何种操作触发请求，尚未确定，见 \issue{O17}。
 
-\pnum 效应归属于执行相应操作的事件。纯函数发出请求时，必须将该请求产生的全部效应计入自身的效应。
+\pnum 副作用发生在执行相应操作的事件中。请求结果所产生的副作用计入发出请求的计算。
 
 \begin{lstlisting}[language=Jvav]
 let result: defer int = defer combine(first(), second())
@@ -315,7 +302,7 @@ pure fun quote(units: int, rates: context Rates): int {
 
 \begin{draftclause}{解析与访问}{context.capability}
 
-\pnum 上下文解析必须保留适用于显式实参的访问限制和效应限制。解析本身不赋予额外的访问权限。
+\pnum 上下文实参与显式实参遵循相同的访问限制和副作用规则。
 
 \example{为 \code{rates} 确定提供方并不赋予 \code{quote} 修改价目表或读取无关时钟的权限。}
 \end{draftclause}
@@ -328,11 +315,11 @@ pure fun quote(units: int, rates: context Rates): int {
 \end{draftclause}
 
 \topic{值的表示}
-\lead{普通形参的类型决定它所表示的值。实现选择在调用时如何表示该值。}
+\lead{普通形参的类型决定它所表示的值。无论采用哪种允许的表示方式，调用方和被调用方观察到的值都相同。}
 
 \begin{draftclause}{分量选择}{repr.general}
 
-\pnum 若函数仅使用聚合值的一个独立分量，实现可以只传递该分量。实现必须保留提供该实参的表达式的可观察行为。
+\pnum 若函数仅使用聚合值的一个独立分量，则可以只传递该分量。实参求值的可观察行为必须保持不变。
 
 \begin{lstlisting}[language=Jvav]
 pure fun horizontal(v: Vector): int {
@@ -342,23 +329,19 @@ pure fun horizontal(v: Vector): int {
 let distance = horizontal(makeVector())
 \end{lstlisting}
 
-\example{假定 \code{Vector} 的各字段相互独立。调用 \code{horizontal} 只需要 \code{x} 的值。若 \code{makeVector()} 会记录一个事件，即使实现省略了临时向量，该事件也必须发生。}
+\example{假定 \code{Vector} 的各字段相互独立。调用 \code{horizontal} 只需要 \code{x} 的值。若 \code{makeVector()} 会记录一个事件，则该事件仍必须发生。}
 \end{draftclause}
 
 \begin{draftclause}{省略}{repr.elision}
 
-\pnum 值能以寄存器、栈中的存储位置或一项计算来表示。表示方式的选择对调用方和被调用方均透明。早期的形参写法 \code{expression T} 已从设计中移除。
+\pnum 仅当省略未使用分量的计算能保留规定的副作用、失败、终止行为、数值结果和生存期时，才可以省略该计算（\issue{O24}）。
 
-\pnum 仅当实现保留规定的效应、失败、终止行为、数值结果和生存期时，才可以省略未使用分量的计算。仅凭纯度不足以证明可以省略计算（\issue{O24}）。
-
-\example{允许省略向量的内存分配，并不因此允许改变浮点运算的顺序。}
+\example{若未使用字段的初始化式执行输入操作，则实参求值仍必须消耗该输入。}
 \end{draftclause}
 
 \begin{draftclause}{接口处的表示}{implementation}
 
-\pnum 外部接口可能要求特定的实参表示。实现可以在调用处将值具体化，在其他位置保留不同的表示。
+\pnum 通过外部接口传递的值必须采用该接口规定的表示方式。
 
-\pnum 对于状态转移，实现还必须保留根对象的身份、对输入状态的所有读取、指定的替换值和应用转移的时机。
-
-\note{\textbf{并行性。}按 \clause{intro.translation}，翻译任务能交叠执行。程序操作的并发执行还需单独考虑依赖、别名、效应和可见性（\issue{O20}）。}
+\pnum 状态转移的任何表示都必须保留根对象的身份、对输入状态的所有读取、指定的替换值和应用转移的时机。
 \end{draftclause}

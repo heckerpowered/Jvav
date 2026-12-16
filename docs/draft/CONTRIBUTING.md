@@ -1,6 +1,6 @@
 # Editing the Jvav language specification
 
-Write for someone who needs to settle a question about a program. A reader should be able to cite the paragraph that answers it and tell whether the answer describes the current profile or a proposed design.
+Write for someone who needs to settle a question about a program. A reader should be able to cite the paragraph that answers it and tell whether it states a language rule or describes a proposal.
 
 The [reading guide](chapters/profile.tex) explains how to interpret the draft. Keep conventions that affect the meaning of a clause there. This guide covers editorial choices.
 
@@ -8,10 +8,10 @@ The [reading guide](chapters/profile.tex) explains how to interpret the draft. K
 
 | Part | What belongs there |
 | --- | --- |
-| [Current profile](chapters/profile.tex) | Behavior of the current compiler and library. Name Mamba when a claim depends on its implementation. |
-| [Language design](chapters/design.tex) | Semantic requirements and explicitly identified proposals. Mark working notation as such. |
-| [Grammar](chapters/grammar.tex) | Productions for the current profile and references to the rules that constrain them. |
-| [Decision record](chapters/record.tex) | Open questions, alternatives, sources and revision history. |
+| [Language rules](chapters/profile.tex) | Source forms, observable behavior and library contracts. Section 11 in [design.tex](chapters/design.tex) defines purity. |
+| [Proposals](chapters/design.tex) | Sections 12–18 describe proposed semantics. Mark working notation as such. |
+| [Syntax](chapters/grammar.tex) | Productions for the language and references to the rules that constrain them. |
+| [Decision record](chapters/record.tex) | Open questions and revision history. |
 
 An editorial change preserves the set of programs and behaviors a rule permits. If two plausible readings give different answers, describe the distinction and cite the relevant issue. Leaving a question open does not, by itself, grant an implementation permission to choose a behavior or declare the behavior undefined.
 
@@ -20,7 +20,7 @@ An editorial change preserves the set of programs and behaviors a rule permits. 
 1. **Name the subject.** Prefer a heading readers can look up, such as *Integer literals* or *Local mutation*. A short lead can explain why the subject matters.
 2. **Define the terms first.** Use the same term for the same concept throughout. A binding can remain fixed while the object it denotes changes. Keep that distinction explicit.
 3. **Give each numbered paragraph one principal rule.** Keep its conditions and exceptions close to it. Start a new paragraph when a reader might need to cite a separate requirement.
-4. **Describe observable behavior.** State what a program can observe. Put possible implementation techniques in a note unless the technique itself is required.
+4. **Describe observable behavior.** State what a program can observe. Keep compiler internals, backend choices and build instructions in project documentation. Define purity in terms of permitted operations and their side effects.
 5. **Illustrate the rule.** State any assumptions the example relies on. A reader who skips the lead, notes and examples should still have the complete rule.
 
 ## Choose precise verbs
@@ -32,10 +32,14 @@ Use direct English and the present tense. Expressions are evaluated, statements 
 | Definition or fact | Simple present | A source file is a compilation unit. |
 | Requirement or prohibition | *must*, *must not* | The first token of a return operand must appear on the same line as `return`. |
 | Permission | *may* | An implementation may parse files concurrently. |
-| Capability or possibility | *can* | A call can have effects even when the called function is pure. |
+| Capability or possibility | *can* | Argument evaluation can have side effects even when the called function is pure. |
 | Advice | *should* | An example should state its assumptions. |
 
 Reserve advice for explanatory material. Avoid *shall* and indirect introductions such as “is said to be”.
+
+## Keep the editions in sync
+
+Update the [Simplified Chinese edition](chapters/zh-CN/) with the English text. Keep clause identifiers, numbered paragraphs, issue identifiers, code examples and productions aligned. Translate *side effect* as 副作用 and *syntax* as 语法.
 
 ## Make the rule easy to cite
 

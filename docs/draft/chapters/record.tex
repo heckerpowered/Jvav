@@ -1,20 +1,20 @@
 \topic{Open language issues}
-\lead{All 24 issues from J0001 remain open. An implementation choice in the current profile can illustrate a possible answer to a language question.}
+\lead{The following questions concern extensions to the language and cases for which this revision leaves the behavior open.}
 
 \begin{draftclause}{Source text and values}{open}
 
-\question{O01}{Source text}{Which encodings and comment forms are portable? Which characters can appear in an identifier and how are names normalized? With backslash quoting, which byte sequences are invalid and how does token recognition resume?}
-\question{O02}{Syntax}{What roles do \code{let}, \code{val}, separators and line breaks have in the language? How do three-part loops and collection loops coexist? What distinguishes a transition result from a block?}
-\question{O03}{Numeric types}{Which widths and literal forms are portable? What are the effects of integer overflow, division by zero and division of the minimum integer by negative one? Which rules govern rounding and exceptional floating-point values?}
+\question{O01}{Source text}{Which source encodings are permitted? How should identifiers beyond ASCII be normalized? Which bytes may appear in strings or comments?}
+\question{O02}{Syntax}{Should the language also accept \code{val}? Where else may separators be used? How do collection loops coexist with three-part loops? What distinguishes a transition result from a block?}
+\question{O03}{Numeric types}{What happens on integer overflow, division by zero or division of the minimum integer by negative one? How do floating-point operations round their results and handle exceptional values?}
 \question{O04}{Object identity and ownership}{What determines object identity and storage duration? How do transfer, copying and destruction affect resources? Which operations can a program observe and which may an implementation omit?}
 \end{draftclause}
 
 \begin{draftclause}{Program structure}{open.program}
 
-\question{O05}{Modules and initialization}{How do imports and modules affect visibility and duplicate names? What determines the entry point and initialization order? What happens if an initializer reads a variable in another file before its initialization?}
+\question{O05}{Modules and initialization}{How do imports expose public names across modules? What determines the entry point? What happens when a variable is read before its initializer executes?}
 \question{O06}{Declarations}{How do defaults, named arguments and type inference affect the choice of an overload? Which rules apply to members, callable values and iteration protocols? Which parameter assignments and value categories are retained?}
-\question{O07}{Evaluation order}{In what order are receivers, arguments, operands and assignment targets evaluated? Which effects of one argument are visible to another? How are computation and application of a transition sequenced?}
-\question{O08}{Effects}{Which effects are implicit and which can be inferred? What does \code{transition fun} declare? Under what conditions are local mutation, allocation, demand for a deferred result and indirect calls compatible with purity?}
+\question{O07}{Evaluation order}{In what order are receivers, arguments, operands and assignment targets evaluated? Which side effects of one argument are visible to another? How are computation and application of a transition sequenced?}
+\question{O08}{Side effects}{How does \code{transition fun} constrain a call? How do allocation, mutable borrows, indirect calls and demand for deferred results affect a function’s purity?}
 \end{draftclause}
 
 \topic{State and lifetime issues}
@@ -33,11 +33,11 @@
 \question{O13}{Composition}{How do the rules for merging results from a shared input differ from those for a sequence of transitions? Which replacements conflict? What operations may a conflict resolver perform?}
 \question{O14}{Extent of a root}{Which nested fields, referenced objects and collection elements belong to a root? When do two paths with aliases or dynamic indices designate the same component?}
 \question{O15}{Application failure}{When can validation fail? Which partial updates are visible and what recovery is possible? Can a setter or callback reenter application? Does applying an empty transition advance version metadata?}
-\question{O16}{Deferred results}{Does repeated demand reuse a result, retain a failure or retry the computation? What are the effects of recursive demand, copying and cancellation? When is the result visible to other threads?}
+\question{O16}{Deferred results}{Does repeated demand reuse a result, retain a failure or retry the computation? How do recursive demand, copying and cancellation affect the result? When is it visible to other threads?}
 \end{draftclause}
 
 \topic{Interfaces and execution}
-\lead{These issues concern the point at which a dependency is bound, the visibility of effects across threads and the guarantees that extend across an interface.}
+\lead{These issues concern the binding of dependencies, visibility of side effects across threads and guarantees at interfaces.}
 
 \begin{draftclause}{Dependencies and concurrency}{open.dependencies}
 
@@ -49,37 +49,32 @@
 
 \begin{draftclause}{Language and platform interfaces}{open.platform}
 
-\question{O21}{Language facilities}{Which rules govern classes, dispatch, generics and operators? At what stages do typed transformations run during compilation? How are generated names, hygiene and effects handled?}
-\question{O22}{Libraries and foreign calls}{Which platform profiles are supported? How are errors and effects communicated across an interface? What determines pointer lifetime, resource ownership and compatibility of function types beyond direct calls?}
-\question{O23}{Diagnostics and conformance}{Which violations require diagnostics? How do program errors differ from unsupported features? Which limits, extension rules and forms of evidence apply to a conformance claim?}
-\question{O24}{Failure and termination}{Which failures and traps are observable? How do resource limits and nontermination affect program behavior? When do these rules allow a compiler to omit, repeat or reorder a pure computation?}
+\question{O21}{Language facilities}{Which rules govern classes, dispatch, generics and operators? When do typed transformations take place? How are generated names, hygiene and side effects handled?}
+\question{O22}{Libraries and foreign calls}{How are errors and side effects communicated across an interface? What determines pointer lifetime, resource ownership and compatibility of function types beyond direct calls?}
+\question{O23}{Diagnostics and conformance}{Which violations require diagnostics? How are program errors distinguished from unsupported features? What limits and extension rules apply to a conformance claim?}
+\question{O24}{Failure and termination}{Which failures and traps are observable? How do resource limits and nontermination affect behavior? When may a pure computation be omitted, repeated or reordered?}
 \end{draftclause}
 
 \topic{Revision history}
-\lead{J0001R1 revises the English working draft dated 21 September 2026. It records the current profile separately from the proposed language design.}
+\lead{J0001R1 revises the working draft of 21 September 2026. The following changes affect how programs are written and interpreted.}
 
-\begin{draftclause}{Changes in this revision}{sources.revision}
+\begin{draftclause}{Declarations and expressions}{sources.revision}
 
-\pnum The current profile describes file scope, calls between files, operators, the line restriction on \code{return} and the colon separators in a \code{for} header. String literals retain the backslash quoting rule of Jvav 24.
+\pnum Global declarations are public by default. The modifier \code{private} limits the visibility of a variable or function to its declaring file (\clause{basic.scope}).
 
-\pnum An external declaration specifies a calling convention in quotes for one function or a block of functions. The account of purity checking describes the analysis performed by Mamba.
+\pnum Line and block comments separate tokens. Physical line breaks inside comments count when determining whether a \code{return} statement has an operand (\clause{lex.comment}, \clause{lex.syntax}).
 
-\pnum The design retains transitions with a designated root, sparse updates, explicit application, lifetime restrictions on views, representation transparency, deferred evaluation and context parameters. Sections 21–23 retain the issue identifiers from J0001.
+\pnum Decimal floating-point literals have type \code{double} and may include an exponent (\clause{lex.float}).
 \end{draftclause}
 
-\begin{draftclause}{Sources}{sources}
+\begin{draftclause}{Functions}{revision.functions}
 
-\begin{drafttable}{P{.28\linewidth}Y}
-\textbf{Source} & \textbf{Contribution to this revision} \\\midrule
-Jvav 24 & The English draft provides the syntax for integer literals, quoting and control flow. The current profile follows Mamba where the draft gives conflicting accounts of bindings. \\
-Jvav 25 & The Chinese draft explores value categories and \code{widen}. Its proposals for references and objects remain under consideration. \\
-J0001, revision 0 & The earlier draft provides the semantic design and issue register. It identifies Design Draft 0.2 as its primary source. \\
-Jvav design site & The member classifications \code{pure}, \code{const}, \code{mut} and \code{auto} illustrate proposed rules for receiver access and effects. \\
-Project sources & Mamba, the runtime and the standard library supply the current profile. Examples illustrate the rules without claiming execution results. \\
-\end{drafttable}
+\pnum An external declaration specifies a calling convention for one function or a block of functions (\clause{platform.ffi}).
+
+\pnum The purity rules cover local mutation, access to global bindings and calls across files. A definition marked \code{pure} must satisfy these rules (\clause{effect.pure}).
 \end{draftclause}
 
-\begin{draftclause}{External references}{references}
+\begin{draftclause}{Proposals}{revision.proposals}
 
-\pnum This revision incorporates no external standard by reference. The native profile uses LLVM. The JVM and .NET remain possible targets. A target’s storage model alone cannot determine the resolution of an open issue.
+\pnum Sections \ref{topic:12}–\ref{topic:18} describe access paths, transitions with a designated root, deferred evaluation, context parameters and value representation. Sections \ref{topic:21}–\ref{topic:23} retain the issue identifiers from J0001.
 \end{draftclause}

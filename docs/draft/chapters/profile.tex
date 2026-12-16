@@ -1,16 +1,16 @@
 \topic{Reading the draft}
-\lead{This revision describes the current Jvav implementation and the proposed semantics of the language. Each part identifies the status of its rules.}
+\lead{This draft specifies the syntax and behavior of Jvav programs. Separate sections describe proposals and record open questions.}
 
 \begin{draftclause}{Scope}{scope}
 
-\pnum The \emph{current profile} describes the source forms and behavior supported by Mamba and the Jvav library. The \emph{language design} specifies requirements for proposed features. Examples of those features use working notation.
+\pnum The language rules define which programs are well-formed and how they behave. The proposals use provisional notation to illustrate extensions to these rules.
 
 \begin{drafttable}{P{.14\linewidth}P{.24\linewidth}Y}
 \textbf{Sections} & \textbf{Part} & \textbf{Scope} \\\midrule
-02–10 & Current profile & Translation, execution and library support. \\
-11–18 & Language design & Proposed semantics. Clauses \ref{clause:effect.checking}–\ref{clause:effect.boundary} describe purity checking in the current profile. \\
-19–20 & Grammar & Syntax of the current profile. \\
-21–24 & Decision record & Open issues, sources and revision history. \\
+02–11 & Language rules & Declarations, expressions, execution, library facilities and purity. \\
+12–18 & Proposals & Access, transitions, deferred evaluation, context parameters and values. \\
+19–20 & Syntax & Productions for declarations, statements and expressions. \\
+21–24 & Decision record & Open questions and changes in this revision. \\
 \end{drafttable}
 
 \example{A counter holds 10. An assignment can store 11 in the counter. In the proposed design, a transition can specify the same update while leaving the counter at 10 until the caller applies the transition.}
@@ -20,11 +20,9 @@
 
 \pnum A statement in the present tense defines a term or describes behavior. The words \textbf{must} and \textbf{must not} express requirements. The word \textbf{may} grants permission. The word \textbf{can} expresses capability or possibility.
 
-\pnum A construct is \emph{ill-formed} if it violates a syntactic or static semantic rule of the applicable profile. Requirements for diagnostics remain open under \issue{O23}.
+\pnum A construct that violates a syntactic or static semantic rule is \emph{ill-formed}. Requirements for diagnostics remain open under \issue{O23}.
 
-\pnum Notes and examples illustrate the rules. An open issue records a pending decision. It neither grants an implementation a choice of behavior nor implies undefined behavior.
-
-\example{The profile uses \code{let}. The status of the earlier spelling \code{val} remains open (\issue{O02}).}
+\pnum Notes and examples illustrate the rules. An open issue identifies a question reserved for a later decision.
 \end{draftclause}
 
 \begin{draftclause}{References to this revision}{intro}
@@ -32,95 +30,94 @@
 \pnum A bracketed label identifies a clause. A number following the label identifies a paragraph within that clause. Paragraph numbering starts at 1 in each clause.
 
 \example{The citation \hyperref[par:basic.scope:2]{\texttt{[basic.scope]/2}} refers to the second paragraph of \clause{basic.scope}. The identifier \issue{O12} refers to an open issue.}
-
-\pnum The revision number identifies this document. It implies neither a language release nor a claim of implementation conformance.
 \end{draftclause}
 
-\partnameforpages{Current profile}
+\partnameforpages{Language rules}
 \topic{Programs and files}
-\lead{A compilation takes an ordered sequence of source files. Functions can be called across files. Top-level variables have file scope.}
+\lead{A compilation consists of an ordered sequence of source files. A declaration’s visibility determines which files can use its name.}
 
-\begin{draftclause}{File scope and function names}{basic.scope}
+\begin{draftclause}{Global declarations}{basic.scope}
 
-\pnum A source file is a compilation unit. Its outermost scope contains its top-level declarations. A top-level variable is visible only in the file that declares it.
+\pnum A source file is a compilation unit. A variable declaration, function definition or external declaration at its outermost level is a \emph{global declaration}.
 
-\pnum Each function name must be unique across all files in a compilation. This rule applies to definitions and external declarations, even if their parameter types differ.
+\pnum A global declaration is \code{public} by default. A public name is visible in every file of the compilation. A name declared \code{private} is visible only in the declaring file.
 
-\example{The call in \code{main.jvav} refers to the function defined in \code{scale.jvav}.}
+\pnum The optional modifier \code{public} or \code{private} precedes the declaration, including any \code{pure} specifier. Only global declarations may carry a visibility modifier.
 
-\begin{lstlisting}[language=Jvav]
-fun main(): int {
-    return scale(7)
-}
-\end{lstlisting}
+\pnum Global names must be unique within a file. Public names must also be unique across the compilation. Two files may each declare a private name with the same spelling.
 
-Only \code{scale.jvav} has access to the following declaration of \code{factor}.
+\example{The two files share \code{scale} and \code{unit}. Only \code{scale.jvav} can name \code{factor}.}
 
 \begin{lstlisting}[language=Jvav]
-let factor = 3
+// scale.jvav
+private let factor = 3
+let unit = 7
+public fun scale(value: int): int { return value * factor }
 
-fun scale(value: int): int {
-    return value * factor
-}
+// main.jvav
+fun main(): int { return scale(unit) }
 \end{lstlisting}
 
-Either input order permits the call. After initialization, \code{scale(7)} returns 21.
+After initialization, \code{main()} returns 21.
 \end{draftclause}
 
 \begin{draftclause}{Initialization order}{basic}
 
-\pnum The native profile executes top-level statements in file input order and, within each file, in source order. A function definition performs no initialization.
+\pnum Top-level statements execute in file input order and, within each file, in source order. A function definition performs no initialization.
 
 \pnum A call to a function defined in a later file does not initiate execution of that file’s top-level statements. Access to a variable before its initialization is an open issue (\issue{O05}).
 \end{draftclause}
 
 \begin{draftclause}{Concurrent translation}{intro.translation}
 
-\pnum An implementation may translate files concurrently. The order of task completion must preserve name lookup and initialization order.
-
-\note{\textbf{Pipelining.} Parsing can overlap tokenization, and binding can begin as soon as a declaration is complete. A call can await a declaration in another file.}
+\pnum Files may be translated concurrently. Translation order must preserve the results of name lookup and the order of initialization.
 \end{draftclause}
 
 \topic{Lexical structure}
-\lead{The bytes of a source file determine its tokens. A physical line break can separate a \code{return} from the statement that follows it.}
+\lead{Comments separate tokens. A line break can leave \code{return} without an operand.}
 
 \begin{draftclause}{Identifiers and keywords}{lex.source}
 
-\pnum An identifier starts with an ASCII letter or an underscore. Each subsequent byte is an ASCII letter, an underscore or a decimal digit. Identifiers are case-sensitive.
-
-\pnum An identifier is a keyword only if its entire spelling matches an entry in this list.
+\pnum An identifier starts with an ASCII letter or underscore. Subsequent characters are ASCII letters, digits or underscores. An identifier is a keyword if it matches an entry below exactly.
 
 \begin{lstlisting}
-break     const     continue    do      else     extern
-false     for       fun         if      let      mut
-pure      return    true        var     while
+break    const     continue    do       else     extern    false
+for      fun       if          let      mut      private   public
+pure     return    true        var      while
 \end{lstlisting}
 
-\pnum The keywords \code{const} and \code{mut} are reserved for future use. The keyword \code{pure} can qualify a function definition (\clause{expr.pure}).
-
-\example{The spelling \code{returning} forms a single identifier. The names \code{int}, \code{bool}, \code{view}, \code{transition}, \code{context} and \code{defer} are also identifiers in this profile.}
+\pnum Identifiers are case-sensitive. The keywords \code{const} and \code{mut} are reserved.
 \end{draftclause}
 
 \begin{draftclause}{Token boundaries}{lex}
 
-\pnum Spaces and horizontal tabs separate tokens. CR, LF and CRLF each count as one line break. The file length determines the end of input, even in the presence of a zero byte.
+\pnum Spaces and horizontal tabs separate tokens. CR, LF and CRLF each count as one line break. Input ends at the end of the file, even if it contains a zero byte.
 
-\pnum If two adjacent bytes form a two-byte operator, they constitute a single token. The current profile defines no comment syntax.
+\pnum At a token boundary, a comment opener takes precedence over division. Otherwise the longest sequence forming a token is taken.
+\end{draftclause}
 
-\example{The sequence \code{===} consists of \code{==} followed by \code{=}. The sequence \code{//} consists of two division operators.}
+\begin{draftclause}{Comments}{lex.comment}
+
+\pnum A line comment begins with \code{//} and extends to the next line break or the end of input, whichever comes first.
+
+\pnum A block comment begins with \code{/*} and ends at the first subsequent \code{*/}. Block comments do not nest. An unterminated block comment is ill-formed.
+
+\pnum A comment separates tokens and preserves physical line breaks. Comment delimiters inside a string literal are ordinary string contents.
+
+\example{\code{let/**/x} contains two tokens. The string \code{"a//b"} contains four bytes.}
 \end{draftclause}
 
 \begin{draftclause}{Statement boundaries}{lex.syntax}
 
-\pnum A line break before an operator does not by itself terminate an expression. A semicolon may separate top-level members or declarations in an external block. It cannot terminate a statement within a function body.
+\pnum An operator can continue an expression on the next line. Semicolons may separate top-level members and headers in an external block. They cannot end statements in a function body.
 
 \pnum If a \code{return} statement has an operand, its first token must appear on the same physical line as \code{return}. The rest of the expression can extend over subsequent lines.
 
-\note{\textbf{Return statements.} A line break immediately after \code{return} leaves the statement without an operand. Whether such a return is valid depends on the result type of the enclosing function (\clause{stmt.jump}).}
+\example{\code{return /* unit */ 1} returns 1. A line break inside the comment would leave \code{return} without an operand.}
 \end{draftclause}
 
 \topic{Literals}
-\lead{An integer literal specifies a magnitude in one of four bases. A string literal denotes a sequence of bytes. The keywords \code{true} and \code{false} denote the two Boolean values.}
+\lead{Numeric literals have type \code{int} or \code{double}. The keywords \code{true} and \code{false} denote the two Boolean values.}
 
 \begin{draftclause}{Integer literals}{lex.literal}
 
@@ -134,11 +131,19 @@ Decimal & Any other decimal digit sequence & \code{42} \\
 Hexadecimal & \code{0x} or \code{0X} & \code{0x2A} \\
 \end{drafttable}
 
-\example{The literal \code{0} denotes zero. The literal \code{08} is decimal. In \code{078}, the first two digits select base eight, so the digit \code{8} makes the literal ill-formed. The literal \code{0b102} is ill-formed for the same reason in base two.}
+\example{\code{08} is decimal. The octal literal \code{078} and the binary literal \code{0b102} are ill-formed.}
+\pnum The magnitude must fit in \code{int}. The sole exception is 2147483648 as the direct operand of unary minus, yielding \code{-2147483648}.
+\end{draftclause}
 
-\pnum Mamba accepts magnitudes up to $2^{64}-1$ during lexical analysis. In an expression the magnitude must fit in \code{int}, with one exception. The magnitude 2147483648 is permitted as the direct operand of unary minus. The resulting value is \code{-2147483648}.
+\begin{draftclause}{Floating-point literals}{lex.float}
 
-\pnum The current profile has no floating-point literals.
+\pnum A floating-point literal has type \code{double}. It contains a decimal point, an exponent or both. Its significand contains at least one decimal digit. A leading zero leaves the base unchanged.
+
+\pnum An exponent consists of \code{e} or \code{E}, an optional sign and one or more decimal digits. It scales the significand by the indicated power of ten.
+
+\pnum The exact value rounds to the nearest binary64 value, with ties to even. A literal that overflows is ill-formed.
+
+\example{\code{.5}, \code{0.50} and \code{5e-1} denote the same value. In \code{-2.}, the minus sign is a unary operator.}
 \end{draftclause}
 
 \begin{draftclause}{String literals}{lex.string}
@@ -177,7 +182,7 @@ let estimate: double = area
 \begin{drafttable}{P{.18\linewidth}Y}
 \textbf{Type} & \textbf{Values and restrictions} \\\midrule
 \code{int} & Signed 32-bit integer in the range −2147483648 to 2147483647, inclusive. \\
-\code{double} & Floating-point value represented by LLVM \code{double} on the native target. \\
+\code{double} & A binary64 floating-point value. \\
 \code{bool} & Either \code{true} or \code{false}. A condition must have this type. \\
 \code{string} & Immutable byte sequence. Equality compares length and contents. \\
 \code{void} & Absence of a result. A variable or parameter cannot have this type. \\
@@ -193,9 +198,9 @@ let estimate: double = area
 
 \begin{draftclause}{Name lookup}{stmt.block}
 
-\pnum Each block introduces a scope. Name lookup proceeds from the innermost scope outwards. A variable declaration introduces its name after its initializer.
+\pnum Each block introduces a scope. Lookup proceeds from the innermost scope to the enclosing file, then to public names in other files (\clause{basic.scope}). A variable enters scope in its own file after its initializer.
 
-\pnum Two declarations of the same name in one scope are ill-formed. A variable declaration must not hide a visible variable in an enclosing scope.
+\pnum Two declarations of the same name in one scope are ill-formed. A local variable must not hide a visible variable in an enclosing scope.
 
 \example{Two sibling blocks can each declare a variable named \code{area}. Neither declaration is visible in the other block.}
 \end{draftclause}
@@ -227,7 +232,7 @@ let fraction = ratio(1, 2)
 
 \begin{draftclause}{Direct calls}{expr.name}
 
-\pnum The name in a call must denote a function. A local binding can hide a function. A later declaration in the same file or a declaration in another file can resolve a call, including a mutually recursive call.
+\pnum A call must name a function. A local binding can hide a function. A function may be called before its declaration in the same file or through a public declaration in another file. Mutual recursion is permitted.
 
 \pnum A call supplies one argument per parameter in declaration order. Each argument must be convertible to the type of the corresponding parameter.
 
@@ -236,9 +241,9 @@ let fraction = ratio(1, 2)
 
 \begin{draftclause}{Purity declarations}{expr.pure}
 
-\pnum The keyword \code{pure} precedes \code{fun} in a pure function definition. Mamba checks each such definition under \clause{effect.checking}. The guarantee covers execution of the function body.
+\pnum The specifier \code{pure} precedes \code{fun}. A definition marked \code{pure} is ill-formed if the function fails to satisfy \clause{effect.pure}.
 
-\example{In \code{twice(readSample())}, the caller reads one sample. Both uses of \code{value} denote that sample. Evaluating the argument can have effects even though \code{twice} is pure.}
+\example{In \code{twice(readSample())}, the caller reads one sample. Both uses of \code{value} denote that sample. Evaluating the argument can have side effects even though \code{twice} is pure.}
 \end{draftclause}
 
 \topic{Operators and evaluation}
@@ -327,12 +332,12 @@ fun sumExcept(limit: int, skip: int): int {
 
 \begin{draftclause}{External declarations}{platform.ffi}
 
-\pnum An external declaration consists of \code{extern}, a quoted convention name and a function header or block of headers. An external function has no body.
+\pnum After any visibility modifier, \code{extern} introduces a quoted calling convention and a function header or block of headers. An external function has no body in the compilation.
 
-\pnum An external block introduces no scope. All its functions share the same convention.
+\pnum An external block introduces no scope. Its convention and visibility apply to each function in the block.
 
 \begin{drafttable}{P{.32\linewidth}Y}
-\textbf{Convention name} & \textbf{Calling convention in the native profile} \\\midrule
+\textbf{Convention name} & \textbf{Calling convention} \\\midrule
 \code{""} or \code{"C"} & The C calling convention of the target. \\
 \code{"system"} & On 32-bit x86 Windows, \code{stdcall}. On other targets, the C convention. \\
 \end{drafttable}
@@ -356,48 +361,44 @@ fun main(): int {
 
 \begin{draftclause}{Signature and linkage}{platform.abi}
 
-\pnum The convention applies to the declaration and its calls. It creates no overload or function type. The prefix \code{jvav\_rt\_} is reserved for runtime symbols.
+\pnum A call uses the calling convention of its declaration. Visibility controls name lookup in Jvav and leaves the calling convention unchanged.
 
 \pnum Parameters are fixed in number and have type \code{int}, \code{double} or \code{bool}. The result may also be \code{void}. Pointers, variadic parameters and strings are excluded.
 
 \pnum The declaration must match the linked definition. In C the corresponding types are a signed 32-bit integer, \code{double} and \code{\_Bool}, respectively.
 
-\pnum Mamba checks calls against the declaration. A symbol name alone cannot establish the signature or effects of a foreign function.
+\pnum Calls to external functions follow the argument and result rules of \clause{expr.name}.
 \end{draftclause}
 
-\topic{Library and runtime}
-\lead{Library functions written in Jvav can call one another, use built-in operations or invoke foreign functions.}
+\topic{Standard library}
+\lead{The standard library provides operations on character codes and integers, including conversion to decimal text.}
 
 \begin{draftclause}{Decimal formatting}{platform.library}
 
-\pnum The decimal formatter accepts the full range of \code{int}. It extracts digits from a nonpositive value so that the smallest representable integer never requires a positive counterpart.
+\pnum For every \code{int} value, \code{std\_int\_to\_string} returns its decimal representation as a string of ASCII bytes. A minus sign precedes the digits exactly when the argument is negative.
 
-\begin{lstlisting}[language=Jvav]
-var remaining = -42
-var digits = ""
-do {
-    let quotient = remaining / 10
-    let digit = quotient * 10 - remaining
-    digits = std_decimal_digit_text(digit) + digits
-    remaining = quotient
-} while remaining != 0
-\end{lstlisting}
+\pnum Zero has the representation \code{"0"}. The first digit of any other result is nonzero.
 
-\example{For the input \code{-42}, the first division yields \code{-4} and the first digit is 2. The next division yields zero and the next digit is 4. Prepending the digits produces \code{"42"}. The formatter then adds the sign. For zero, the loop produces a single digit.}
+\begin{drafttable}{P{.59\linewidth}Y}
+\textbf{Call} & \textbf{Result} \\\midrule
+\code{std\_int\_to\_string(-2147483648)} & \code{"-2147483648"} \\
+\code{std\_int\_to\_string(0)} & \code{"0"} \\
+\code{std\_int\_to\_string(42)} & \code{"42"} \\
+\end{drafttable}
 \end{draftclause}
 
-\begin{draftclause}{Compilation and linkage}{platform}
+\begin{draftclause}{Saturating arithmetic}{platform}
 
-\pnum A compilation includes the source files for the library functions it uses. The native driver emits LLVM IR or a relocatable object file. The program supplies its entry point. The host linker resolves external references.
+\pnum The function \code{std\_int\_saturating\_add} returns the sum of its arguments. The function \code{std\_int\_saturating\_sub} returns their difference. If the mathematical result falls outside the range of \code{int}, the function returns the nearer endpoint.
 
-\pnum String operations require the string runtime at link time. A program that uses only the integer library can link without that runtime.
+\example{\code{std\_int\_saturating\_add(2147483640, 10)} returns \code{2147483647}.}
+\end{draftclause}
 
-\begin{drafttable}{P{.25\linewidth}Y}
-\textbf{Module} & \textbf{Responsibility} \\\midrule
-\code{src/stdlib} & ASCII predicates, integer operations and formatting. Library names use the prefix \code{std\_} by convention. \\
-\code{src/runtime} & Storage, lifetime management, concatenation and equality for strings. \\
-\code{src/mamba} & Name lookup, type checking, control flow and native code generation. \\
-\end{drafttable}
+\begin{draftclause}{ASCII digits}{library.ascii}
 
-\note{\textbf{Portability.} The portable library interface, ownership across foreign calls and error handling remain open under \issue{O22}.}
+\pnum The function \code{std\_ascii\_is\_digit} returns \code{true} exactly for codes from \code{0x30} through \code{0x39}.
+
+\pnum For an ASCII hexadecimal digit, \code{std\_ascii\_hex\_value} returns its value from 0 through 15. Uppercase and lowercase letters have the same value. For any other input the function returns \code{-1}.
+
+\example{The codes \code{0x41} and \code{0x61} both denote the digit with value 10.}
 \end{draftclause}
