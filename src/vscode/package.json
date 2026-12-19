@@ -9,8 +9,7 @@
     "main": "./dist/extension.js",
     "files": [
         "dist/extension.js",
-        "dist/lsp",
-        "dist/lsp.exe",
+        "dist/{lsp,lsp.exe}",
         "dist/terminateProcess.sh",
         "dist/ThirdPartyNotices.txt",
         "syntaxes/**",

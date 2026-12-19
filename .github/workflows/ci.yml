@@ -46,7 +46,7 @@ jobs:
           brew install llvm@20
           llvm="$(brew --prefix llvm@20)"
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER="$llvm/bin/clang" -DCMAKE_CXX_COMPILER="$llvm/bin/clang++" \
+            -DCMAKE_OSX_SYSROOT="$(xcrun --sdk macosx --show-sdk-path)" \
             -DLLVM_DIR="$llvm/lib/cmake/llvm" -DMAMBA_LINK_LLVM_STATIC=ON
 
       - name: Configure Windows
@@ -64,7 +64,7 @@ jobs:
           tar.exe -xf $archive -C $llvm --strip-components 1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:CXXFLAGS = "/utf-8 /DNOMINMAX /bigobj"
-          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -T ClangCL `
+          cmake -S . -B build -A x64 -T ClangCL `
             "-DLLVM_DIR=$llvm/lib/cmake/llvm" -DMAMBA_LINK_LLVM_STATIC=ON
 
       # The runtime target exists only when CMake found the native backend.
@@ -115,10 +115,21 @@ jobs:
           compression-level: 0
           overwrite: true
 
+  # The main branch ruleset requires a single check named Compile.
+  compile:
+    name: Compile
+    needs: build
+    if: always()
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Require all platforms to succeed
+        run: test "${{ needs.build.result }}" = success
+
   release:
     name: Publish GitHub Release
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.deleted
-    needs: build
+    needs: compile
     runs-on: ubuntu-24.04
     permissions:
       contents: write
