@@ -287,7 +287,17 @@ Use constant bounds and advance a local counter by one in either direction. The 
 
 The compiler traces local values through initializers, assignments and compound assignments. It considers every write in the function, including writes in later loop iterations. A local used as an index or shift count must stay public throughout the function. Use a separate local if an earlier value was secret or its address was borrowed by a call. Runtime scalar parameters and call results are treated as secret. Span addresses and lengths are public.
 
-The compiler rejects division, remainder, short-circuit evaluation, secret indices and shift counts, unrestricted branches, pointer operations and calls to unchecked functions outside the bundled primitives. Code that computes arguments before entering the function or branches on its result needs separate review.
+Integer division and remainder, including `/=` and `%=`, require proof that the divisor is nonzero. A constant divisor such as `7` needs no precondition. A runtime divisor can remain secret. The caller must establish the precondition before calling this function.
+
+```jvav
+constant_time fun quotient(a: int, d: int): int
+    requires d != 0
+{
+    return a / d
+}
+```
+
+The compiler rejects short-circuit evaluation, secret indices and shift counts, unrestricted branches, pointer operations and calls to unchecked functions outside the bundled primitives. Code that computes arguments before entering the function or branches on its result needs separate review.
 
 This restriction targets data-dependent control flow and memory access. Actual timing also depends on the generated instructions, processor and execution environment. Review the final machine code and target timing guarantees before relying on these operations for secrets.
 
