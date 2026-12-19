@@ -1,0 +1,270 @@
+namespace std.intrinsic.aarch64
+
+instruction(aarch64) mov(out dst: general32, in src: general32) {
+    emit<uint32>(0x2a0003e0 | (src.encoding << 16) | dst.encoding)
+}
+
+instruction(aarch64) mov(out dst: general64, in src: general64) {
+    emit<uint32>(0xaa0003e0 | (src.encoding << 16) | dst.encoding)
+}
+
+instruction(aarch64) movz(out dst: general32, in value: uint16) {
+    emit<uint32>(0x52800000 | (value << 5) | dst.encoding)
+}
+
+instruction(aarch64) movz(out dst: general64, in value: uint16) {
+    emit<uint32>(0xd2800000 | (value << 5) | dst.encoding)
+}
+
+instruction(aarch64) movk(inout dst: general32, in value: uint16, in part: ubitint(1)) {
+    emit<uint32>(0x72800000 | (part << 21) | (value << 5) | dst.encoding)
+}
+
+instruction(aarch64) movk(inout dst: general64, in value: uint16, in part: ubitint(2)) {
+    emit<uint32>(0xf2800000 | (part << 21) | (value << 5) | dst.encoding)
+}
+
+instruction(aarch64) truncate(out dst: general32, in src: general64) {
+    emit<uint32>(0x2a0003e0 | (src.encoding << 16) | dst.encoding)
+}
+
+instruction(aarch64) sxtw(out dst: general64, in src: general32) {
+    emit<uint32>(0x93407c00 | (src.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) uxtw(out dst: general64, in src: general32) {
+    emit<uint32>(0xd3407c00 | (src.encoding << 5) | dst.encoding)
+}
+
+/** Slots are eight bytes apart. A word access scales its offset by four bytes. */
+instruction(aarch64) ldr(out dst: general32, in slot: stack_slot) {
+    read(x16)
+    emit<uint32>(0xb9400000 | (slot << 11) | (x16.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) ldr(out dst: general64, in slot: stack_slot) {
+    read(x16)
+    emit<uint32>(0xf9400000 | (slot << 10) | (x16.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) str(out slot: stack_slot, in src: general32) {
+    read(x16)
+    emit<uint32>(0xb9000000 | (slot << 11) | (x16.encoding << 5) | src.encoding)
+}
+
+instruction(aarch64) str(out slot: stack_slot, in src: general64) {
+    read(x16)
+    emit<uint32>(0xf9000000 | (slot << 10) | (x16.encoding << 5) | src.encoding)
+}
+
+instruction(aarch64) ret() {
+    read(x30)
+    emit<uint32>(0xd65f0000 | (x30.encoding << 5))
+}
+
+instruction(aarch64) add(out dst: address32, in lhs: address32, in value: ubitint(12)) {
+    emit<uint32>(0x11000000 | (value << 10) | (lhs.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) add(out dst: address64, in lhs: address64, in value: ubitint(12)) {
+    emit<uint32>(0x91000000 | (value << 10) | (lhs.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) add(out dst: address32, in lhs: address32, in value: ubitint(12), in shift: uint8) {
+    assert(shift == 12)
+    emit<uint32>(0x11400000 | ((uint32)value << 10) | (lhs.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) add(out dst: address64, in lhs: address64, in value: ubitint(12), in shift: uint8) {
+    assert(shift == 12)
+    emit<uint32>(0x91400000 | ((uint32)value << 10) | (lhs.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) add(out dst: general32, in lhs: general32, in rhs: general32, in shift: ubitint(6)) {
+    assert(shift < 32)
+    emit<uint32>(0x0b000000 | (rhs.encoding << 16) | ((uint32)shift << 10) | (lhs.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) add(out dst: general64, in lhs: general64, in rhs: general64, in shift: ubitint(6)) {
+    emit<uint32>(0x8b000000 | (rhs.encoding << 16) | (shift << 10) | (lhs.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) sub(out dst: address32, in lhs: address32, in value: ubitint(12)) {
+    emit<uint32>(0x51000000 | (value << 10) | (lhs.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) sub(out dst: address64, in lhs: address64, in value: ubitint(12)) {
+    emit<uint32>(0xd1000000 | (value << 10) | (lhs.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) madd(out dst: general32, in lhs: general32, in rhs: general32, in addend: general32) {
+    emit<uint32>(0x1b000000 | (rhs.encoding << 16) | (addend.encoding << 10) | (lhs.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) madd(out dst: general64, in lhs: general64, in rhs: general64, in addend: general64) {
+    emit<uint32>(0x9b000000 | (rhs.encoding << 16) | (addend.encoding << 10) | (lhs.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) msub(out dst: general32, in lhs: general32, in rhs: general32, in minuend: general32) {
+    emit<uint32>(0x1b008000 | (rhs.encoding << 16) | (minuend.encoding << 10) | (lhs.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) msub(out dst: general64, in lhs: general64, in rhs: general64, in minuend: general64) {
+    emit<uint32>(0x9b008000 | (rhs.encoding << 16) | (minuend.encoding << 10) | (lhs.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) lsl(out dst: general32, in src: general32, in shift: ubitint(6)) {
+    assert(shift < 32)
+    val rotate = (uint32)(-(ubitint(5))shift)
+    val end = (uint32)(31 - shift)
+    emit<uint32>(0x53000000 | (rotate << 16) | (end << 10) | (src.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) lsl(out dst: general64, in src: general64, in shift: ubitint(6)) {
+    val rotate = (uint32)(-shift)
+    val end = (uint32)(63 - shift)
+    emit<uint32>(0xd3400000 | (rotate << 16) | (end << 10) | (src.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) add(out dst: general32, in lhs: general32, in rhs: general32) {
+    emit<uint32>(0x0b000000 | (rhs.encoding << 16) | (lhs.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) add(out dst: general64, in lhs: general64, in rhs: general64) {
+    emit<uint32>(0x8b000000 | (rhs.encoding << 16) | (lhs.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) sub(out dst: general32, in lhs: general32, in rhs: general32) {
+    emit<uint32>(0x4b000000 | (rhs.encoding << 16) | (lhs.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) sub(out dst: general64, in lhs: general64, in rhs: general64) {
+    emit<uint32>(0xcb000000 | (rhs.encoding << 16) | (lhs.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) mul(out dst: general32, in lhs: general32, in rhs: general32) {
+    emit<uint32>(0x1b007c00 | (rhs.encoding << 16) | (lhs.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) mul(out dst: general64, in lhs: general64, in rhs: general64) {
+    emit<uint32>(0x9b007c00 | (rhs.encoding << 16) | (lhs.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) and(out dst: general32, in lhs: general32, in rhs: general32) {
+    emit<uint32>(0x0a000000 | (rhs.encoding << 16) | (lhs.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) and(out dst: general64, in lhs: general64, in rhs: general64) {
+    emit<uint32>(0x8a000000 | (rhs.encoding << 16) | (lhs.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) orr(out dst: general32, in lhs: general32, in rhs: general32) {
+    emit<uint32>(0x2a000000 | (rhs.encoding << 16) | (lhs.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) orr(out dst: general64, in lhs: general64, in rhs: general64) {
+    emit<uint32>(0xaa000000 | (rhs.encoding << 16) | (lhs.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) eor(out dst: general32, in lhs: general32, in rhs: general32) {
+    emit<uint32>(0x4a000000 | (rhs.encoding << 16) | (lhs.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) eor(out dst: general64, in lhs: general64, in rhs: general64) {
+    emit<uint32>(0xca000000 | (rhs.encoding << 16) | (lhs.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) lsl(out dst: general32, in lhs: general32, in rhs: general32) {
+    emit<uint32>(0x1ac02000 | (rhs.encoding << 16) | (lhs.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) lsl(out dst: general64, in lhs: general64, in rhs: general64) {
+    emit<uint32>(0x9ac02000 | (rhs.encoding << 16) | (lhs.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) lsr(out dst: general32, in lhs: general32, in rhs: general32) {
+    emit<uint32>(0x1ac02400 | (rhs.encoding << 16) | (lhs.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) lsr(out dst: general64, in lhs: general64, in rhs: general64) {
+    emit<uint32>(0x9ac02400 | (rhs.encoding << 16) | (lhs.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) asr(out dst: general32, in lhs: general32, in rhs: general32) {
+    emit<uint32>(0x1ac02800 | (rhs.encoding << 16) | (lhs.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) asr(out dst: general64, in lhs: general64, in rhs: general64) {
+    emit<uint32>(0x9ac02800 | (rhs.encoding << 16) | (lhs.encoding << 5) | dst.encoding)
+}
+
+// The hardware quotient for a zero divisor is zero. Jvav arithmetic traps first.
+instruction(aarch64) require_nonzero(in divisor: general32) {
+    emit<uint32>(0x35000040 | divisor.encoding) // cbnz divisor, .+8
+    emit<uint32>(0xd4200040) // brk #2
+}
+
+instruction(aarch64) require_nonzero(in divisor: general64) {
+    emit<uint32>(0xb5000040 | divisor.encoding) // cbnz divisor, .+8
+    emit<uint32>(0xd4200040) // brk #2
+}
+
+instruction(aarch64) sdiv(out dst: general32, in lhs: general32, in rhs: general32) {
+    emit<uint32>(0x1ac00c00 | (rhs.encoding << 16) | (lhs.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) sdiv(out dst: general64, in lhs: general64, in rhs: general64) {
+    emit<uint32>(0x9ac00c00 | (rhs.encoding << 16) | (lhs.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) udiv(out dst: general32, in lhs: general32, in rhs: general32) {
+    emit<uint32>(0x1ac00800 | (rhs.encoding << 16) | (lhs.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) udiv(out dst: general64, in lhs: general64, in rhs: general64) {
+    emit<uint32>(0x9ac00800 | (rhs.encoding << 16) | (lhs.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) cmp_zero(in value: general32) {
+    invalidate(nzcv)
+    emit<uint32>(0x7100001f | (value.encoding << 5))
+}
+
+instruction(aarch64) cmp(in lhs: general32, in rhs: general32) {
+    invalidate(nzcv)
+    emit<uint32>(0x6b00001f | (rhs.encoding << 16) | (lhs.encoding << 5))
+}
+
+instruction(aarch64) cmp(in lhs: general64, in rhs: general64) {
+    invalidate(nzcv)
+    emit<uint32>(0xeb00001f | (rhs.encoding << 16) | (lhs.encoding << 5))
+}
+
+instruction(aarch64) cmp(in lhs: address32, in value: ubitint(12)) {
+    invalidate(nzcv)
+    emit<uint32>(0x7100001f | ((uint32)value << 10) | (lhs.encoding << 5))
+}
+
+instruction(aarch64) cmp(in lhs: address64, in value: ubitint(12)) {
+    invalidate(nzcv)
+    emit<uint32>(0xf100001f | ((uint32)value << 10) | (lhs.encoding << 5))
+}
+
+instruction(aarch64) cset(out dst: general32, in condition: ubitint(4)) {
+    read(nzcv)
+    assert(condition < 14)
+    // CSET is CSINC with the inverse condition and two zero registers.
+    emit<uint32>(0x1a9f07e0 | (((uint32)condition ^ 1) << 12) | dst.encoding)
+}
+
+instruction(aarch64) csel(out dst: general32, in yes: general32, in no: general32, in condition: ubitint(4)) {
+    read(nzcv)
+    assert(condition < 14)
+    emit<uint32>(0x1a800000 | (no.encoding << 16) | ((uint32)condition << 12) | (yes.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) csel(out dst: general64, in yes: general64, in no: general64, in condition: ubitint(4)) {
+    read(nzcv)
+    assert(condition < 14)
+    emit<uint32>(0x9a800000 | (no.encoding << 16) | ((uint32)condition << 12) | (yes.encoding << 5) | dst.encoding)
+}

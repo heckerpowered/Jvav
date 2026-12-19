@@ -1,0 +1,2 @@
+// Import this namespace for MSIL instruction statements from instructions.tsv.
+namespace std.intrinsic.msil

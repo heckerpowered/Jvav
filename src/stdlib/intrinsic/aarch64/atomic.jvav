@@ -1,0 +1,37 @@
+namespace std.intrinsic.aarch64
+
+instruction(aarch64) ldxr(out dst: general64, in base: address64) {
+    memory_read(base, 8, 8)
+    emit<uint32>(0xc85f7c00 | (base.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) stxr(early out status: general32, in value: general64, in base: address64) {
+    memory_write(base, 8, 8)
+    emit<uint32>(0xc8007c00 | (status.encoding << 16) | (base.encoding << 5) | value.encoding)
+}
+
+/** Compare and exchange two adjacent 64-bit words. The expected pair receives the old contents. */
+instruction(aarch64) casp(inout expected_low: general64, inout expected_high: general64, in new_low: general64, in new_high: general64, in base: address64) {
+    memory_read(base, 16, 16)
+    memory_write(base, 16, 16)
+    consecutive(expected_low, expected_high, 2)
+    consecutive(new_low, new_high, 2)
+    distinct(expected_low, base)
+    distinct(expected_high, base)
+    assert(target.supports(cpu_feature.lse))
+    emit<uint32>(0x48207c00 | (expected_low.encoding << 16) | (base.encoding << 5) | new_low.encoding)
+}
+
+/** Return the previous value with acquire and release ordering. */
+instruction(aarch64) fetch_add_acquire_release(early out previous: general64, in base: general64, in amount: general64, temporary sum: allocatable64, temporary status: allocatable32) {
+    memory_read(base, 8, 8)
+    memory_write(base, 8, 8)
+    if (target.supports(cpu_feature.lse)) emit<uint32>(0xf8e00000 | (amount.encoding << 16) | (base.encoding << 5) | previous.encoding)
+    else {
+        // The retry edge spans LDAXR, ADD and STLXR. No spill can split the reservation.
+        emit<uint32>(0xc85ffc00 | (base.encoding << 5) | previous.encoding)
+        emit<uint32>(0x8b000000 | (amount.encoding << 16) | (previous.encoding << 5) | sum.encoding)
+        emit<uint32>(0xc800fc00 | (status.encoding << 16) | (base.encoding << 5) | sum.encoding)
+        emit<uint32>(0x35ffffa0 | status.encoding)
+    }
+}

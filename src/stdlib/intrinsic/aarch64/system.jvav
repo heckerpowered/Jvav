@@ -1,0 +1,35 @@
+namespace std.intrinsic.aarch64
+
+instruction(aarch64) nop() { emit<uint32>(0xd503201f) }
+instruction(aarch64) yield() { emit<uint32>(0xd503203f) }
+instruction(aarch64) wfe() { emit<uint32>(0xd503205f) }
+instruction(aarch64) wfi() { emit<uint32>(0xd503207f) }
+instruction(aarch64) sev() { emit<uint32>(0xd503209f) }
+instruction(aarch64) sevl() { emit<uint32>(0xd50320bf) }
+
+instruction(aarch64) dmb(in domain: ubitint(4)) {
+    emit<uint32>(0xd50330bf | ((uint32)domain << 8))
+}
+
+instruction(aarch64) dsb(in domain: ubitint(4)) {
+    emit<uint32>(0xd503309f | ((uint32)domain << 8))
+}
+
+instruction(aarch64) brk(in number: uint16) {
+    emit<uint32>(0xd4200000 | ((uint32)number << 5))
+}
+
+/** Synchronize the instruction stream on the executing processor. */
+instruction(aarch64) isb() {
+    emit<uint32>(0xd5033fdf)
+}
+
+/** Order loads and stores in the inner shareable domain. */
+instruction(aarch64) dmb_inner_shareable() {
+    emit<uint32>(0xd5033bbf)
+}
+
+/** Read the counter frequency in Hz when the execution environment permits access to CNTFRQ_EL0. */
+instruction(aarch64) counter_frequency(out frequency: general64) {
+    emit<uint32>(0xd53be000 | frequency.encoding)
+}

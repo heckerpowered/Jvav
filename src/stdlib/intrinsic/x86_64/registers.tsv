@@ -1,0 +1,20 @@
+names	first	last	role
+rax rbx rcx rdx rsi rdi rbp rsp	-	-	64-bit general-purpose register
+eax ebx ecx edx esi edi ebp esp	-	-	32-bit general-purpose register
+ax bx cx dx si di bp sp	-	-	16-bit general-purpose register
+al bl cl dl ah bh ch dh sil dil bpl spl	-	-	8-bit general-purpose register
+r{}	8	31	64-bit general-purpose register
+r{}d	8	31	32-bit general-purpose register
+r{}w	8	31	16-bit general-purpose register
+r{}b	8	31	8-bit general-purpose register
+rip eip	-	-	Instruction pointer
+cs ss ds es fs gs	-	-	Segment register
+st	-	-	x87 floating-point stack
+mm{}	0	7	MMX register
+xmm{}	0	31	128-bit vector register
+ymm{}	0	31	256-bit vector register
+zmm{}	0	31	512-bit vector register
+k{}	0	7	AVX-512 mask register
+tmm{}	0	7	AMX tile register
+cr{}	0	15	Control register
+dr{}	0	15	Debug register

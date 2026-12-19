@@ -1,0 +1,493 @@
+namespace std.intrinsic.aarch64
+
+import std.intrinsic
+
+/** Integer operations for a raw machine image. The loader passes the frame in x16. */
+architecture aarch64 : register_architecture {
+    address_space program: uint32
+    address_space data: uint8
+    address_space stack: uint64
+
+    register x0: uint64 = 0
+    register x1: uint64 = 1
+    register x2: uint64 = 2
+    register x3: uint64 = 3
+    register x4: uint64 = 4
+    register x5: uint64 = 5
+    register x6: uint64 = 6
+    register x7: uint64 = 7
+    register x8: uint64 = 8
+    register x9: uint64 = 9
+    register x10: uint64 = 10
+    register x11: uint64 = 11
+    register x12: uint64 = 12
+    register x13: uint64 = 13
+    register x14: uint64 = 14
+    register x15: uint64 = 15
+    register x16: uint64 = 16
+    register x17: uint64 = 17
+    register x18: uint64 = 18
+    register x19: uint64 = 19
+    register x20: uint64 = 20
+    register x21: uint64 = 21
+    register x22: uint64 = 22
+    register x23: uint64 = 23
+    register x24: uint64 = 24
+    register x25: uint64 = 25
+    register x26: uint64 = 26
+    register x27: uint64 = 27
+    register x28: uint64 = 28
+    register x29: uint64 = 29
+    register x30: uint64 = 30
+    register sp: uint64 = 31
+    register xzr: uint64 = 31
+    register nzcv: ubitint(4)
+
+    register(write_mode.zero_extending) w0 = x0[0..<32]
+    register(write_mode.zero_extending) w1 = x1[0..<32]
+    register(write_mode.zero_extending) w2 = x2[0..<32]
+    register(write_mode.zero_extending) w3 = x3[0..<32]
+    register(write_mode.zero_extending) w4 = x4[0..<32]
+    register(write_mode.zero_extending) w5 = x5[0..<32]
+    register(write_mode.zero_extending) w6 = x6[0..<32]
+    register(write_mode.zero_extending) w7 = x7[0..<32]
+    register(write_mode.zero_extending) w8 = x8[0..<32]
+    register(write_mode.zero_extending) w9 = x9[0..<32]
+    register(write_mode.zero_extending) w10 = x10[0..<32]
+    register(write_mode.zero_extending) w11 = x11[0..<32]
+    register(write_mode.zero_extending) w12 = x12[0..<32]
+    register(write_mode.zero_extending) w13 = x13[0..<32]
+    register(write_mode.zero_extending) w14 = x14[0..<32]
+    register(write_mode.zero_extending) w15 = x15[0..<32]
+
+    register(write_mode.zero_extending) w16 = x16[0..<32]
+    register(write_mode.zero_extending) w17 = x17[0..<32]
+    register(write_mode.zero_extending) w18 = x18[0..<32]
+    register(write_mode.zero_extending) w19 = x19[0..<32]
+    register(write_mode.zero_extending) w20 = x20[0..<32]
+    register(write_mode.zero_extending) w21 = x21[0..<32]
+    register(write_mode.zero_extending) w22 = x22[0..<32]
+    register(write_mode.zero_extending) w23 = x23[0..<32]
+    register(write_mode.zero_extending) w24 = x24[0..<32]
+    register(write_mode.zero_extending) w25 = x25[0..<32]
+    register(write_mode.zero_extending) w26 = x26[0..<32]
+    register(write_mode.zero_extending) w27 = x27[0..<32]
+    register(write_mode.zero_extending) w28 = x28[0..<32]
+    register(write_mode.zero_extending) w29 = x29[0..<32]
+    register(write_mode.zero_extending) w30 = x30[0..<32]
+    register(write_mode.zero_extending) wsp = sp[0..<32]
+    register(write_mode.zero_extending) wzr = xzr[0..<32]
+
+    // The low 128 bits of Zn are Vn. Dn names its low 64 bits.
+    register z0: scalable(128) = 0
+    register v0 = z0[0..<128]
+    register d0 = v0[0..<64]
+    register z1: scalable(128) = 1
+    register v1 = z1[0..<128]
+    register d1 = v1[0..<64]
+    register z2: scalable(128) = 2
+    register v2 = z2[0..<128]
+    register d2 = v2[0..<64]
+    register z3: scalable(128) = 3
+    register v3 = z3[0..<128]
+    register d3 = v3[0..<64]
+    register z4: scalable(128) = 4
+    register v4 = z4[0..<128]
+    register d4 = v4[0..<64]
+    register z5: scalable(128) = 5
+    register v5 = z5[0..<128]
+    register d5 = v5[0..<64]
+    register z6: scalable(128) = 6
+    register v6 = z6[0..<128]
+    register d6 = v6[0..<64]
+    register z7: scalable(128) = 7
+    register v7 = z7[0..<128]
+    register d7 = v7[0..<64]
+    register z8: scalable(128) = 8
+    register v8 = z8[0..<128]
+    register d8 = v8[0..<64]
+    register z9: scalable(128) = 9
+    register v9 = z9[0..<128]
+    register d9 = v9[0..<64]
+    register z10: scalable(128) = 10
+    register v10 = z10[0..<128]
+    register d10 = v10[0..<64]
+    register z11: scalable(128) = 11
+    register v11 = z11[0..<128]
+    register d11 = v11[0..<64]
+    register z12: scalable(128) = 12
+    register v12 = z12[0..<128]
+    register d12 = v12[0..<64]
+    register z13: scalable(128) = 13
+    register v13 = z13[0..<128]
+    register d13 = v13[0..<64]
+    register z14: scalable(128) = 14
+    register v14 = z14[0..<128]
+    register d14 = v14[0..<64]
+    register z15: scalable(128) = 15
+    register v15 = z15[0..<128]
+    register d15 = v15[0..<64]
+    register z16: scalable(128) = 16
+    register v16 = z16[0..<128]
+    register d16 = v16[0..<64]
+    register z17: scalable(128) = 17
+    register v17 = z17[0..<128]
+    register d17 = v17[0..<64]
+    register z18: scalable(128) = 18
+    register v18 = z18[0..<128]
+    register d18 = v18[0..<64]
+    register z19: scalable(128) = 19
+    register v19 = z19[0..<128]
+    register d19 = v19[0..<64]
+    register z20: scalable(128) = 20
+    register v20 = z20[0..<128]
+    register d20 = v20[0..<64]
+    register z21: scalable(128) = 21
+    register v21 = z21[0..<128]
+    register d21 = v21[0..<64]
+    register z22: scalable(128) = 22
+    register v22 = z22[0..<128]
+    register d22 = v22[0..<64]
+    register z23: scalable(128) = 23
+    register v23 = z23[0..<128]
+    register d23 = v23[0..<64]
+    register z24: scalable(128) = 24
+    register v24 = z24[0..<128]
+    register d24 = v24[0..<64]
+    register z25: scalable(128) = 25
+    register v25 = z25[0..<128]
+    register d25 = v25[0..<64]
+    register z26: scalable(128) = 26
+    register v26 = z26[0..<128]
+    register d26 = v26[0..<64]
+    register z27: scalable(128) = 27
+    register v27 = z27[0..<128]
+    register d27 = v27[0..<64]
+    register z28: scalable(128) = 28
+    register v28 = z28[0..<128]
+    register d28 = v28[0..<64]
+    register z29: scalable(128) = 29
+    register v29 = z29[0..<128]
+    register d29 = v29[0..<64]
+    register z30: scalable(128) = 30
+    register v30 = z30[0..<128]
+    register d30 = v30[0..<64]
+    register z31: scalable(128) = 31
+    register v31 = z31[0..<128]
+    register d31 = v31[0..<64]
+
+    register p0: scalable(16) = 0
+    register p1: scalable(16) = 1
+    register p2: scalable(16) = 2
+    register p3: scalable(16) = 3
+    register p4: scalable(16) = 4
+    register p5: scalable(16) = 5
+    register p6: scalable(16) = 6
+    register p7: scalable(16) = 7
+    register p8: scalable(16) = 8
+    register p9: scalable(16) = 9
+    register p10: scalable(16) = 10
+    register p11: scalable(16) = 11
+    register p12: scalable(16) = 12
+    register p13: scalable(16) = 13
+    register p14: scalable(16) = 14
+    register p15: scalable(16) = 15
+    register za: matrix(128) = 0
+    register streaming_mode: ubitint(1)
+
+    // The copy hooks select the registers available to the allocator.
+    // Explicit instructions can also name reserved and callee-saved registers.
+    val allocatable32 = { w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, w15 }
+    val allocatable64 = { x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15 }
+
+    // Encoding 31 denotes either the zero register or the stack pointer.
+    // The operand's register array selects its meaning.
+    val general32 = {
+        w0, w1, w2, w3, w4, w5, w6, w7,
+        w8, w9, w10, w11, w12, w13, w14, w15,
+        w16, w17, w18, w19, w20, w21, w22, w23,
+        w24, w25, w26, w27, w28, w29, w30, wzr
+    }
+    val general64 = {
+        x0, x1, x2, x3, x4, x5, x6, x7,
+        x8, x9, x10, x11, x12, x13, x14, x15,
+        x16, x17, x18, x19, x20, x21, x22, x23,
+        x24, x25, x26, x27, x28, x29, x30, xzr
+    }
+
+    val address32 = {
+        w0, w1, w2, w3, w4, w5, w6, w7,
+        w8, w9, w10, w11, w12, w13, w14, w15,
+        w16, w17, w18, w19, w20, w21, w22, w23,
+        w24, w25, w26, w27, w28, w29, w30, wsp
+    }
+    val address64 = {
+        x0, x1, x2, x3, x4, x5, x6, x7,
+        x8, x9, x10, x11, x12, x13, x14, x15,
+        x16, x17, x18, x19, x20, x21, x22, x23,
+        x24, x25, x26, x27, x28, x29, x30, sp
+    }
+
+    // Scratch registers are caller-saved. Avoid V8..V15 across the native ABI.
+    val scalar64 = { d16, d17, d18, d19, d20, d21, d22, d23 }
+    val vector128 = { v16, v17, v18, v19, v20, v21, v22, v23 }
+    val scalable_vector = { z16, z17, z18, z19, z20, z21, z22, z23 }
+    val predicate = { p0, p1, p2, p3 }
+    val matrix_accumulator = { za }
+    val matrix_row = { w12, w13, w14, w15 }
+
+    struct memory_operand {
+        val base: general64
+        val index: general64
+        val scale: uint8
+        val displacement: int32
+    }
+
+    fun indexed_address(address: memory_operand): uint32 {
+        assert(address.displacement == 0)
+        assert(address.scale == 4 || address.scale == 8)
+        return (address.index.encoding << 16) | (address.base.encoding << 5)
+    }
+
+    override fun copy(destination: allocatable32, source: allocatable32) { mov(destination, source) }
+    override fun copy(destination: allocatable64, source: allocatable64) { mov(destination, source) }
+    override fun load(destination: allocatable32, slot: stack_slot) { ldr(destination, slot) }
+    override fun load(destination: allocatable64, slot: stack_slot) { ldr(destination, slot) }
+    override fun store(slot: stack_slot, source: allocatable32) { str(slot, source) }
+    override fun store(slot: stack_slot, source: allocatable64) { str(slot, source) }
+    override fun finish() { ret() }
+
+    // The fence order follows the ordinal of memory_order. A relaxed fence
+    // has already been elided when the order is a constant.
+    fun fence(order: uint32) {
+        assert(order >= 1 && order <= 4)
+        if (order == 1) emit<uint32>(0xd50339bf) // dmb ishld
+        else emit<uint32>(0xd5033bbf) // dmb ish
+    }
+
+    fun dynamic_fence(order: general32) {
+        emit<uint32>(0x340000c0 | order.encoding) // cbz order, .+24
+        emit<uint32>(0x7100041f | (order.encoding << 5)) // cmp order, #1
+        emit<uint32>(0x54000061) // b.ne .+12
+        emit<uint32>(0xd50339bf) // dmb ishld
+        emit<uint32>(0x14000002) // b .+8
+        emit<uint32>(0xd5033bbf) // dmb ish
+    }
+
+    // Each element occupies one eight-byte frame slot. The unsigned check
+    // rejects negative indices too, before x17 forms the element address.
+    fun load_element(destination: uint32, index: uint32, first: uint32, count: uint32, bits: uint32) {
+        assert(first < 256 && count <= 256 - first)
+        assert(bits == 32 || bits == 64)
+        emit<uint32>(0x7100001f | (count << 10) | (index << 5)) // cmp wIndex, #count
+        emit<uint32>(0x54000043) // b.lo .+8
+        emit<uint32>(0xd4200020) // brk #1
+        emit<uint32>(0x8b204e11 | (index << 16)) // add x17, x16, wIndex, uxtw #3
+        val address = first << 10
+        if (bits == 32) emit<uint32>(0xb9400220 | (address << 1) | destination)
+        else emit<uint32>(0xf9400220 | address | destination)
+    }
+
+    // A label displacement counts bytes from the current instruction.
+    fun jump(displacement: uint32) {
+        val offset = (int32)displacement
+        assert(offset % 4 == 0 && offset >= -134217728 && offset < 134217728)
+        emit<uint32>(0x14000000 | (uint32)displacement[2..<28])
+    }
+
+    fun jump_if_zero(condition: general32, displacement: uint32) {
+        val offset = (int32)displacement
+        assert(offset % 4 == 0 && offset >= -1048576 && offset < 1048576)
+        emit<uint32>(0x34000000 | ((uint32)displacement[2..<21] << 5) | condition.encoding)
+    }
+
+    override fun materialize(destination: allocatable32, value: uint32) {
+        movz(destination, value[0..<16])
+        val high = value[16..<32]
+        if (high != 0) movk(destination, high, 1)
+    }
+
+    override fun materialize(destination: allocatable64, value: uint64) {
+        movz(destination, value[0..<16])
+        for (var i = 1: i < 4: i += 1) {
+            val part = (uint16)(value >> (i * 16))
+            if (part != 0) movk(destination, part, (ubitint(2))i)
+        }
+    }
+
+    override fun convert(destination: operand, source: operand) {
+        if (destination.bit_width < source.bit_width) truncate(destination, source)
+        else if (source.is_signed) sxtw(destination, source)
+        else uxtw(destination, source)
+    }
+
+    override fun add(destination: operand, left: operand, right: operand) {
+        if (right.is_constant) {
+            val value = right.constant
+            if (value <= 4095) {
+                add(destination, left, (ubitint(12))value)
+                return
+            }
+            if (value <= 0xfff000 && (value & 0xfff) == 0) {
+                add(destination, left, (ubitint(12))(value >> 12), 12)
+                return
+            }
+        }
+        if (right.operation == operation.shift_left && right.right.is_constant) {
+            add(destination, left, right.left, (ubitint(6))right.right.constant)
+            return
+        }
+        if (right.operation == operation.multiply) {
+            madd(destination, right.left, right.right, left)
+            return
+        }
+        add(destination, left, right)
+    }
+
+    override fun subtract(destination: operand, left: operand, right: operand) {
+        if (right.is_constant && right.constant <= 4095) {
+            sub(destination, left, (ubitint(12))right.constant)
+            return
+        }
+        if (right.operation == operation.multiply) {
+            msub(destination, right.left, right.right, left)
+            return
+        }
+        sub(destination, left, right)
+    }
+
+    override fun multiply(destination: operand, left: operand, right: operand) { mul(destination, left, right) }
+
+    override fun divide(destination: operand, left: operand, right: operand) {
+        if (!right.is_constant || right.constant == 0) require_nonzero(right)
+        if (left.is_signed) sdiv(destination, left, right) else udiv(destination, left, right)
+    }
+
+    override fun remainder(destination: operand, left: operand, right: operand) {
+        divide(destination, left, right)
+        msub(destination, destination, right, left)
+    }
+
+    override fun bit_and(destination: operand, left: operand, right: operand) { and(destination, left, right) }
+    override fun bit_or(destination: operand, left: operand, right: operand) { orr(destination, left, right) }
+    override fun bit_xor(destination: operand, left: operand, right: operand) { eor(destination, left, right) }
+
+    override fun shift_left(destination: operand, left: operand, right: operand) {
+        if (right.is_constant) {
+            lsl(destination, left, (ubitint(6))right.constant)
+            return
+        }
+        lsl(destination, left, right)
+    }
+
+    override fun shift_right(destination: operand, left: operand, right: operand) { asr(destination, left, right) }
+    override fun shift_right_logical(destination: operand, left: operand, right: operand) { lsr(destination, left, right) }
+
+    override fun to_floating(destination: operand, source: operand) {
+        if (source.is_signed) scvtf(destination, source) else ucvtf(destination, source)
+    }
+
+    override fun floating_add(destination: operand, left: operand, right: operand) { fadd(destination, left, right) }
+    override fun floating_subtract(destination: operand, left: operand, right: operand) { fsub(destination, left, right) }
+    override fun floating_multiply(destination: operand, left: operand, right: operand) { fmul(destination, left, right) }
+    override fun floating_divide(destination: operand, left: operand, right: operand) { fdiv(destination, left, right) }
+
+    // Keep a comparison in NZCV when the two alternatives are already available.
+    override fun select(destination: operand, condition: operand, yes: operand, no: operand) {
+        val kind = condition.operation
+        if (integer_comparison(kind) || floating_comparison(kind)) {
+            val code = compare(kind, condition.left, condition.right)
+            csel(destination, yes, no, code)
+        } else {
+            cmp_zero(condition)
+            csel(destination, yes, no, 1)
+        }
+    }
+
+    fun integer_comparison(kind: operation): bool {
+        if (kind == operation.equal || kind == operation.not_equal) return true
+        if (kind == operation.less || kind == operation.less_equal) return true
+        return kind == operation.greater || kind == operation.greater_equal
+    }
+
+    fun floating_comparison(kind: operation): bool {
+        if (kind == operation.floating_equal || kind == operation.floating_not_equal) return true
+        if (kind == operation.floating_less || kind == operation.floating_less_equal) return true
+        return kind == operation.floating_greater || kind == operation.floating_greater_equal
+    }
+
+    // CSET and CSEL consume the same condition. FCMP sets NZCV to 0011
+    // for unordered inputs, so only != may accept that outcome.
+    fun compare(kind: operation, left: operand, right: operand): ubitint(4) {
+        if (floating_comparison(kind)) {
+            fcmp(left, right)
+            if (kind == operation.floating_equal) return 0
+            if (kind == operation.floating_not_equal) return 1
+            if (kind == operation.floating_less) return 4
+            if (kind == operation.floating_less_equal) return 9
+            if (kind == operation.floating_greater) return 12
+            return 10
+        }
+        cmp(left, right)
+        if (kind == operation.equal) return 0
+        if (kind == operation.not_equal) return 1
+        if (left.is_signed) {
+            if (kind == operation.less) return 11
+            if (kind == operation.less_equal) return 13
+            if (kind == operation.greater) return 12
+            return 10
+        }
+        if (kind == operation.less) return 3
+        if (kind == operation.less_equal) return 9
+        if (kind == operation.greater) return 8
+        return 2
+    }
+
+    override fun equal(destination: operand, left: operand, right: operand) {
+        cset(destination, compare(operation.equal, left, right))
+    }
+
+    override fun not_equal(destination: operand, left: operand, right: operand) {
+        cset(destination, compare(operation.not_equal, left, right))
+    }
+
+    override fun less(destination: operand, left: operand, right: operand) {
+        cset(destination, compare(operation.less, left, right))
+    }
+
+    override fun less_equal(destination: operand, left: operand, right: operand) {
+        cset(destination, compare(operation.less_equal, left, right))
+    }
+
+    override fun greater(destination: operand, left: operand, right: operand) {
+        cset(destination, compare(operation.greater, left, right))
+    }
+
+    override fun greater_equal(destination: operand, left: operand, right: operand) {
+        cset(destination, compare(operation.greater_equal, left, right))
+    }
+
+    override fun floating_equal(destination: operand, left: operand, right: operand) {
+        cset(destination, compare(operation.floating_equal, left, right))
+    }
+
+    override fun floating_not_equal(destination: operand, left: operand, right: operand) {
+        cset(destination, compare(operation.floating_not_equal, left, right))
+    }
+
+    override fun floating_less(destination: operand, left: operand, right: operand) {
+        cset(destination, compare(operation.floating_less, left, right))
+    }
+
+    override fun floating_less_equal(destination: operand, left: operand, right: operand) {
+        cset(destination, compare(operation.floating_less_equal, left, right))
+    }
+
+    override fun floating_greater(destination: operand, left: operand, right: operand) {
+        cset(destination, compare(operation.floating_greater, left, right))
+    }
+
+    override fun floating_greater_equal(destination: operand, left: operand, right: operand) {
+        cset(destination, compare(operation.floating_greater_equal, left, right))
+    }
+}

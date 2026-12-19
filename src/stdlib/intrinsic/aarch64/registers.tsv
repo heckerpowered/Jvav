@@ -1,0 +1,14 @@
+names	first	last	role
+x{}	0	30	64-bit general-purpose register
+w{}	0	30	32-bit general-purpose register
+sp wsp	-	-	Stack pointer
+xzr wzr	-	-	Zero register
+fp	-	-	Frame pointer (x29)
+lr	-	-	Link register (x30)
+b{} h{} s{} d{} q{} v{}	0	31	Floating-point or SIMD register
+z{}	0	31	SVE vector register
+p{}	0	15	SVE predicate register
+pn{}	8	15	Predicate-as-counter register
+ffr	-	-	SVE first-fault register
+za za{}h za{}v	0	15	SME matrix accumulator
+zt0	-	-	SME2 lookup table register

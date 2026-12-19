@@ -1,0 +1,239 @@
+namespace std.intrinsic.aarch64
+
+/** AAPCS64 for fixed arguments with integer and floating-point register classes. */
+architecture aarch64_native : aarch64 {
+    fun object_format(): uint32 { return 1 }       // ELF64
+    fun machine_id(): uint32 { return 183 }        // EM_AARCH64
+    fun call_relocation(): uint32 { return 283 }   // R_AARCH64_CALL26
+    fun page_relocation(): uint32 { return 275 }   // R_AARCH64_ADR_PREL_PG_HI21
+    fun offset_relocation(): uint32 { return 277 } // R_AARCH64_ADD_ABS_LO12_NC
+    fun external_page_relocation(): uint32 { return 311 }   // R_AARCH64_ADR_GOT_PAGE
+    fun external_offset_relocation(): uint32 { return 312 } // R_AARCH64_LD64_GOT_LO12_NC
+    fun initializer_relocation(): uint32 { return 257 } // R_AARCH64_ABS64
+
+    // The linker fills in the page displacement and the offset within that page.
+    fun address_page(destination: uint32) {
+        emit<uint32>(0x90000000 | destination) // adrp xD, page
+    }
+
+    fun address_offset(destination: uint32) {
+        emit<uint32>(0x91000000 | (destination << 5) | destination) // add xD, xD, #offset
+    }
+
+    // ELF and Mach-O fetch the address of an import through the GOT.
+    fun external_address_offset(destination: uint32) {
+        load_scalar(destination, destination, 0, 64, 0)
+    }
+
+    // The integer and floating-point argument registers have independent cursors.
+    fun argument_register_count(floating: uint32): uint32 {
+        assert(floating <= 1)
+        return 8
+    }
+
+    fun argument_size(bits: uint32): uint32 {
+        assert(bits == 32 || bits == 64)
+        return 8
+    }
+
+    fun argument_alignment(bits: uint32): uint32 { return argument_size(bits) }
+    fun stack_alignment(): uint32 { return 16 }
+
+    // Reserve the 16-byte frame record and keep the complete frame strictly
+    // below the Windows stack probe threshold of 4096 bytes.
+    fun frame_capacity(): uint32 { return 4096 - 16 - stack_alignment() }
+
+    // Outgoing arguments start at SP, eight-byte slots at x16, the frame
+    // record at x29 and the caller's stacked arguments at x29 + 16.
+    fun begin_frame(slots: uint32, outgoing_bytes: uint32) {
+        assert(slots <= 256)
+        val slot_bytes = ((slots + 1) / 2) * 16
+        assert(outgoing_bytes <= frame_capacity() - slot_bytes)
+        val frame_bytes = slot_bytes + outgoing_bytes
+        emit<uint32>(0xa9bf7bfd) // stp x29, x30, [sp, #-16]!
+        emit<uint32>(0x910003fd) // mov x29, sp
+        if (frame_bytes != 0) emit<uint32>(0xd10003ff | (frame_bytes << 10))
+        resume_frame(outgoing_bytes)
+    }
+
+    // A call or linker veneer may overwrite both x16 and x17.
+    fun resume_frame(outgoing_bytes: uint32) {
+        assert(outgoing_bytes <= frame_capacity() && outgoing_bytes % stack_alignment() == 0)
+        emit<uint32>(0x910003f0 | (outgoing_bytes << 10)) // add x16, sp, #outgoing_bytes
+    }
+
+    fun end_frame() {
+        emit<uint32>(0x910003bf) // mov sp, x29
+        emit<uint32>(0xa8c17bfd) // ldp x29, x30, [sp], #16
+        ret()
+    }
+
+    fun frame_address(destination: uint32, slot: stack_slot) {
+        assert(slot < 256)
+        emit<uint32>(0x91000000 | ((slot * 8) << 10) | (x16.encoding << 5) | destination)
+    }
+
+    fun zero_slots(first: stack_slot, slots: uint32) {
+        assert(first < 256 && slots > 0 && slots <= 256 - first)
+        for (var slot = first: slot < first + slots: slot += 1) {
+            store_scalar(xzr.encoding, x16.encoding, slot * 8, 64, 0)
+        }
+    }
+
+    // SBFM and UBFM extract the low bits and extend them to a full W register.
+    fun extend_integer(destination: uint32, source: uint32, bits: uint32, is_signed: uint32) {
+        assert(bits > 0 && bits < 32 && is_signed <= 1)
+        val fields = ((bits - 1) << 10) | (source << 5) | destination
+        if (is_signed == 1) emit<uint32>(0x13000000 | fields)
+        else emit<uint32>(0x53000000 | fields)
+    }
+
+    // STR and LDR share the scaled unsigned offset, base and register fields.
+    fun store_encoding(value: uint32, base: uint32, byte_offset: uint32, bits: uint32, floating: uint32): uint32 {
+        assert(bits == 8 || bits == 16 || bits == 32 || bits == 64)
+        assert(floating == 0 || (floating == 1 && bits == 64))
+        val scale = bits / 8
+        assert(byte_offset % scale == 0 && byte_offset / scale <= 4095)
+        val fields = ((byte_offset / scale) << 10) | (base << 5) | value
+        if (floating == 1) return 0xfd000000 | fields
+        if (bits == 8) return 0x39000000 | fields
+        if (bits == 16) return 0x79000000 | fields
+        if (bits == 32) return 0xb9000000 | fields
+        return 0xf9000000 | fields
+    }
+
+    fun store_scalar(value: uint32, base: uint32, byte_offset: uint32, bits: uint32, floating: uint32) {
+        emit<uint32>(store_encoding(value, base, byte_offset, bits, floating))
+    }
+
+    fun load_scalar(value: uint32, base: uint32, byte_offset: uint32, bits: uint32, floating: uint32) {
+        emit<uint32>(0x00400000 | store_encoding(value, base, byte_offset, bits, floating))
+    }
+
+    fun memory_load(destination: uint32, address: uint32, bits: uint32, is_signed: uint32) {
+        assert(is_signed <= 1)
+        if (bits < 32 && is_signed == 1) {
+            emit<uint32>(0x00c00000 | store_encoding(destination, address, 0, bits, 0)) // ldrsb or ldrsh into W
+        } else {
+            load_scalar(destination, address, 0, bits, 0)
+        }
+    }
+
+    fun memory_store(address: uint32, value: uint32, bits: uint32) {
+        store_scalar(value, address, 0, bits, 0)
+    }
+
+    // Keep the reservation and retry in a single sequence. Both inputs must
+    // survive LDAXR, and the reserved w17 holds the status from STXR.
+    fun atomic_exchange_acquire(destination: uint32, address: uint32, value: uint32) {
+        assert(destination != address && destination != value)
+        assert(destination < 16 && address < 16 && value < 16)
+        emit<uint32>(0x885ffc00 | (address << 5) | destination) // ldaxr
+        emit<uint32>(0x88007c00 | (w17.encoding << 16) | (address << 5) | value) // stxr
+        emit<uint32>(0x35ffffc0 | w17.encoding) // cbnz w17, .-8
+    }
+
+    fun atomic_store_release(address: uint32, value: uint32) {
+        emit<uint32>(0x889ffc00 | (address << 5) | value) // stlr
+    }
+
+    fun trap() { emit<uint32>(0xd4200060) } // brk #3
+
+    fun in_argument_register(position: uint32, bits: uint32, stack_offset: uint32, floating: uint32): bool {
+        assert(floating == 0 || bits == 64)
+        if (position < argument_register_count(floating)) return true
+        assert(stack_offset < frame_capacity() && stack_offset % argument_alignment(bits) == 0)
+        return false
+    }
+
+    fun receive_parameter(slot: stack_slot, position: uint32, bits: uint32, stack_offset: uint32, floating: uint32) {
+        assert(slot < 256)
+        if (in_argument_register(position, bits, stack_offset, floating)) {
+            store_scalar(position, x16.encoding, slot * 8, bits, floating)
+            return
+        }
+        // The incoming SP is x29 + 16. Copy stacked bits through w17 or x17.
+        load_scalar(17, 29, stack_offset + 16, bits, 0)
+        store_scalar(17, x16.encoding, slot * 8, bits, 0)
+    }
+
+    fun pass_argument(slot: stack_slot, position: uint32, bits: uint32, stack_offset: uint32, floating: uint32) {
+        assert(slot < 256)
+        if (in_argument_register(position, bits, stack_offset, floating)) {
+            load_scalar(position, x16.encoding, slot * 8, bits, floating)
+            return
+        }
+        load_scalar(17, x16.encoding, slot * 8, bits, 0)
+        store_scalar(17, 31, stack_offset, bits, 0) // [sp, #stack_offset]
+    }
+
+    fun invoke() { emit<uint32>(0x94000000) } // bl with a zero addend
+
+    // Stacked arguments also use x17. Load the saved target last.
+    fun invoke_indirect(slot: stack_slot) {
+        assert(slot < 256)
+        load_scalar(17, x16.encoding, slot * 8, 64, 0)
+        emit<uint32>(0xb5000051) // cbnz x17, +8
+        trap()
+        emit<uint32>(0xd63f0220) // blr x17
+    }
+
+    fun call_result(slot: stack_slot, bits: uint32, floating: uint32) {
+        receive_parameter(slot, 0, bits, 0, floating)
+    }
+
+    fun return_value(slot: stack_slot, bits: uint32, floating: uint32) {
+        pass_argument(slot, 0, bits, 0, floating)
+    }
+}
+
+architecture aarch64_linux : aarch64_native {
+    fun syscall3(number: stack_slot, first: stack_slot, second: stack_slot, third: stack_slot) {
+        pass_argument(first, 0, 64, 0, 0)
+        pass_argument(second, 1, 64, 0, 0)
+        pass_argument(third, 2, 64, 0, 0)
+        load_scalar(8, x16.encoding, number * 8, 64, 0)
+        emit<uint32>(0xd4000001) // svc #0
+    }
+}
+
+architecture aarch64_darwin : aarch64_native {
+    override fun object_format(): uint32 { return 0 }             // Mach-O 64
+    override fun machine_id(): uint32 { return 0x0100000c }       // CPU_TYPE_ARM64
+    override fun call_relocation(): uint32 { return 2 }           // ARM64_RELOC_BRANCH26
+    override fun page_relocation(): uint32 { return 3 }           // ARM64_RELOC_PAGE21
+    override fun offset_relocation(): uint32 { return 4 }         // ARM64_RELOC_PAGEOFF12
+    override fun external_page_relocation(): uint32 { return 5 }   // ARM64_RELOC_GOT_LOAD_PAGE21
+    override fun external_offset_relocation(): uint32 { return 6 } // ARM64_RELOC_GOT_LOAD_PAGEOFF12
+    override fun initializer_relocation(): uint32 { return 0 }    // ARM64_RELOC_UNSIGNED
+
+    fun syscall3(number: stack_slot, first: stack_slot, second: stack_slot, third: stack_slot) {
+        pass_argument(first, 0, 64, 0, 0)
+        pass_argument(second, 1, 64, 0, 0)
+        pass_argument(third, 2, 64, 0, 0)
+        // Load the number last. It replaces the frame base until resume_frame.
+        load_scalar(x16.encoding, x16.encoding, number * 8, 64, 0)
+        emit<uint32>(0xd4001001) // svc #0x80
+        emit<uint32>(0xda803400) // cneg x0, x0, cs (return -errno on failure)
+    }
+
+    // Darwin packs consecutive 32-bit stack arguments into four bytes each.
+    override fun argument_size(bits: uint32): uint32 {
+        assert(bits == 32 || bits == 64)
+        return bits / 8
+    }
+}
+
+architecture aarch64_windows : aarch64_native {
+    override fun object_format(): uint32 { return 2 }         // COFF
+    override fun machine_id(): uint32 { return 0xaa64 }       // IMAGE_FILE_MACHINE_ARM64
+    override fun call_relocation(): uint32 { return 3 }       // IMAGE_REL_ARM64_BRANCH26
+    override fun page_relocation(): uint32 { return 4 }       // IMAGE_REL_ARM64_PAGEBASE_REL21
+    override fun offset_relocation(): uint32 { return 6 }     // IMAGE_REL_ARM64_PAGEOFFSET_12A
+    override fun initializer_relocation(): uint32 { return 14 } // IMAGE_REL_ARM64_ADDR64
+
+    // The COFF linker supplies a callable symbol for an imported function.
+    override fun external_page_relocation(): uint32 { return page_relocation() }
+    override fun external_offset_relocation(): uint32 { return offset_relocation() }
+    override fun external_address_offset(destination: uint32) { address_offset(destination) }
+}

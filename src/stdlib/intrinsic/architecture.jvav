@@ -1,0 +1,105 @@
+namespace std.intrinsic
+
+/** Describes a write through a register slice into its immediate parent. */
+enum write_mode {
+    /** Keep all bits outside the slice unchanged. This is the default. */
+    preserving,
+
+    /** Clear the parent bits above the slice. */
+    zero_extending,
+
+    /** Copy the most significant bit of the result into each higher bit. */
+    sign_extending,
+
+    /** Leave the parent bits above the slice without a defined value. */
+    undefined_upper
+}
+
+/** The binary operation that produced an operand, if one is available. */
+enum operation {
+    none,
+    add,
+    add_carry,
+    subtract,
+    subtract_borrow,
+    multiply,
+    bit_and,
+    bit_or,
+    bit_xor,
+    shift_left,
+    shift_right,
+    shift_right_logical,
+    divide,
+    remainder,
+    equal,
+    not_equal,
+    less,
+    less_equal,
+    greater,
+    greater_equal,
+    floating_add,
+    floating_subtract,
+    floating_multiply,
+    floating_divide,
+    floating_equal,
+    floating_not_equal,
+    floating_less,
+    floating_less_equal,
+    floating_greater,
+    floating_greater_equal
+}
+
+architecture architecture {
+    fun finish()
+}
+
+architecture register_architecture : architecture {
+    fun copy(destination: register[], source: register[])
+    fun load(destination: register[], slot: stack_slot)
+    fun store(slot: stack_slot, source: register[])
+    fun materialize(destination: register[], value: data_type)
+
+    /** Convert a component to the destination width, extending according to the source signedness. */
+    fun convert(destination: operand, source: operand)
+    fun to_floating(destination: operand, source: operand)
+    fun select(destination: operand, condition: operand, yes: operand, no: operand)
+
+    /** A target supplies the arithmetic operations its programs use. */
+    fun add(destination: operand, left: operand, right: operand)
+    fun add_carry(destination: operand, left: operand, right: operand)
+    fun subtract(destination: operand, left: operand, right: operand)
+    fun subtract_borrow(destination: operand, left: operand, right: operand)
+    fun multiply(destination: operand, left: operand, right: operand)
+    fun divide(destination: operand, left: operand, right: operand)
+    fun remainder(destination: operand, left: operand, right: operand)
+    fun bit_and(destination: operand, left: operand, right: operand)
+    fun bit_or(destination: operand, left: operand, right: operand)
+    fun bit_xor(destination: operand, left: operand, right: operand)
+    fun shift_left(destination: operand, left: operand, right: operand)
+    fun shift_right(destination: operand, left: operand, right: operand)
+    fun shift_right_logical(destination: operand, left: operand, right: operand)
+
+    fun equal(destination: operand, left: operand, right: operand)
+    fun not_equal(destination: operand, left: operand, right: operand)
+    fun less(destination: operand, left: operand, right: operand)
+    fun less_equal(destination: operand, left: operand, right: operand)
+    fun greater(destination: operand, left: operand, right: operand)
+    fun greater_equal(destination: operand, left: operand, right: operand)
+
+    fun floating_add(destination: operand, left: operand, right: operand)
+    fun floating_subtract(destination: operand, left: operand, right: operand)
+    fun floating_multiply(destination: operand, left: operand, right: operand)
+    fun floating_divide(destination: operand, left: operand, right: operand)
+    fun floating_equal(destination: operand, left: operand, right: operand)
+    fun floating_not_equal(destination: operand, left: operand, right: operand)
+    fun floating_less(destination: operand, left: operand, right: operand)
+    fun floating_less_equal(destination: operand, left: operand, right: operand)
+    fun floating_greater(destination: operand, left: operand, right: operand)
+    fun floating_greater_equal(destination: operand, left: operand, right: operand)
+}
+
+architecture stack_architecture : architecture {
+    fun load(slot: local_slot)
+    fun store(slot: local_slot)
+    fun materialize(value: uint32)
+}

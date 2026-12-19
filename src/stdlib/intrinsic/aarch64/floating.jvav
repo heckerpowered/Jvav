@@ -1,0 +1,58 @@
+namespace std.intrinsic.aarch64
+
+// A frame holds the IEEE 754 payload. Move it into the FP register bank
+// for the computation, then return the exact bits to the integer bank.
+instruction(aarch64) fcmp(in lhs: general64, in rhs: general64, temporary left: scalar64, temporary right: scalar64) {
+    invalidate(nzcv)
+    emit<uint32>(0x9e670000 | (lhs.encoding << 5) | left.encoding)
+    emit<uint32>(0x9e670000 | (rhs.encoding << 5) | right.encoding)
+    emit<uint32>(0x1e602000 | (right.encoding << 16) | (left.encoding << 5))
+}
+
+instruction(aarch64) fadd(out dst: general64, in lhs: general64, in rhs: general64, temporary left: scalar64, temporary right: scalar64) {
+    emit<uint32>(0x9e670000 | (lhs.encoding << 5) | left.encoding)
+    emit<uint32>(0x9e670000 | (rhs.encoding << 5) | right.encoding)
+    emit<uint32>(0x1e602800 | (right.encoding << 16) | (left.encoding << 5) | left.encoding)
+    emit<uint32>(0x9e660000 | (left.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) fsub(out dst: general64, in lhs: general64, in rhs: general64, temporary left: scalar64, temporary right: scalar64) {
+    emit<uint32>(0x9e670000 | (lhs.encoding << 5) | left.encoding)
+    emit<uint32>(0x9e670000 | (rhs.encoding << 5) | right.encoding)
+    emit<uint32>(0x1e603800 | (right.encoding << 16) | (left.encoding << 5) | left.encoding)
+    emit<uint32>(0x9e660000 | (left.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) fmul(out dst: general64, in lhs: general64, in rhs: general64, temporary left: scalar64, temporary right: scalar64) {
+    emit<uint32>(0x9e670000 | (lhs.encoding << 5) | left.encoding)
+    emit<uint32>(0x9e670000 | (rhs.encoding << 5) | right.encoding)
+    emit<uint32>(0x1e600800 | (right.encoding << 16) | (left.encoding << 5) | left.encoding)
+    emit<uint32>(0x9e660000 | (left.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) fdiv(out dst: general64, in lhs: general64, in rhs: general64, temporary left: scalar64, temporary right: scalar64) {
+    emit<uint32>(0x9e670000 | (lhs.encoding << 5) | left.encoding)
+    emit<uint32>(0x9e670000 | (rhs.encoding << 5) | right.encoding)
+    emit<uint32>(0x1e601800 | (right.encoding << 16) | (left.encoding << 5) | left.encoding)
+    emit<uint32>(0x9e660000 | (left.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) scvtf(out dst: general64, in src: general32, temporary converted: scalar64) {
+    emit<uint32>(0x1e620000 | (src.encoding << 5) | converted.encoding)
+    emit<uint32>(0x9e660000 | (converted.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) scvtf(out dst: general64, in src: general64, temporary converted: scalar64) {
+    emit<uint32>(0x9e620000 | (src.encoding << 5) | converted.encoding)
+    emit<uint32>(0x9e660000 | (converted.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) ucvtf(out dst: general64, in src: general32, temporary converted: scalar64) {
+    emit<uint32>(0x1e630000 | (src.encoding << 5) | converted.encoding)
+    emit<uint32>(0x9e660000 | (converted.encoding << 5) | dst.encoding)
+}
+
+instruction(aarch64) ucvtf(out dst: general64, in src: general64, temporary converted: scalar64) {
+    emit<uint32>(0x9e630000 | (src.encoding << 5) | converted.encoding)
+    emit<uint32>(0x9e660000 | (converted.encoding << 5) | dst.encoding)
+}

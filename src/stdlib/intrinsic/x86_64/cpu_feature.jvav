@@ -1,0 +1,23 @@
+namespace std.intrinsic.x86_64
+
+/** Optional x86-64 extensions enabled for the translation target. */
+enum cpu_feature {
+    sse3,
+    ssse3,
+    sse4_1,
+    sse4_2,
+    avx,
+    avx2,
+    avx512f,
+    avx512bw,
+    avx512vl,
+    fma,
+    bmi,
+    bmi2,
+    popcnt,
+    aes,
+    /** Intel Virtual Machine Extensions. */
+    vmx,
+    /** AMD Secure Virtual Machine. */
+    svm
+}

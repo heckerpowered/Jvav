@@ -1,0 +1,80 @@
+namespace std.intrinsic.stack32
+
+architecture stack32 : stack_architecture {
+    address_space program: uint8
+    address_space data: uint32
+    operand_stack = 64
+    local_slots = 256
+
+    override fun load(slot: local_slot) { load_local(slot) }
+    override fun store(slot: local_slot) { store_local(slot) }
+    override fun materialize(value: uint32) { constant(value) }
+
+    fun add() { add() }
+    fun subtract() { sub() }
+    fun bit_and() { and() }
+    fun bit_or() { or() }
+    fun bit_xor() { xor() }
+    override fun finish() { ret() }
+}
+
+instruction(stack32) load_local(in slot: local_slot) {
+    emit<uint8>(0x01)
+    emit<uint8>(slot)
+    push(uint32)
+}
+
+instruction(stack32) store_local(out slot: local_slot) {
+    pop(uint32)
+    emit<uint8>(0x02)
+    emit<uint8>(slot)
+}
+
+instruction(stack32) constant(in value: uint32) {
+    emit<uint8>(0x03)
+    emit<uint8>(value[0..<8])
+    emit<uint8>(value[8..<16])
+    emit<uint8>(value[16..<24])
+    emit<uint8>(value[24..<32])
+    push(uint32)
+}
+
+instruction(stack32) add() {
+    pop(uint32)
+    pop(uint32)
+    emit<uint8>(0x10)
+    push(uint32)
+}
+
+instruction(stack32) sub() {
+    pop(uint32)
+    pop(uint32)
+    emit<uint8>(0x11)
+    push(uint32)
+}
+
+instruction(stack32) and() {
+    pop(uint32)
+    pop(uint32)
+    emit<uint8>(0x12)
+    push(uint32)
+}
+
+instruction(stack32) or() {
+    pop(uint32)
+    pop(uint32)
+    emit<uint8>(0x13)
+    push(uint32)
+}
+
+instruction(stack32) xor() {
+    pop(uint32)
+    pop(uint32)
+    emit<uint8>(0x14)
+    push(uint32)
+}
+
+instruction(stack32) ret() {
+    pop(uint32)
+    emit<uint8>(0xff)
+}

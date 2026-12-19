@@ -2,6 +2,19 @@ namespace std.intrinsic
 
 import std.atomic
 
+/**
+ * Applies the memory order selected by `order` at the point of the call.
+ * This is the instruction interface used by `atomic_thread_fence` in
+ * `std.atomic`. Both functions provide the same synchronization guarantees.
+ *
+ * An acquire fence orders earlier reads before later accesses. A release
+ * fence orders earlier accesses before later writes. A sequentially
+ * consistent fence combines both guarantees and participates in the
+ * total order of sequentially consistent fences across threads.
+ *
+ * The argument is evaluated once, including when the selected order is
+ * `memory_order.relaxed` and the call emits no fence.
+ */
 forceinline fun thread_fence(order: memory_order) {
     __fence(order)
 }

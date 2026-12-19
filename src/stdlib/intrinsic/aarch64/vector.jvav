@@ -1,0 +1,84 @@
+namespace std.intrinsic.aarch64
+
+/** Add four 32-bit lanes modulo 2^32. Each byte address must cover 16 accessible bytes. */
+instruction(aarch64) neon_add_uint32(in destination: general64, in left: general64, in right: general64, temporary a: vector128, temporary b: vector128) {
+    memory_read(left, 16)
+    memory_read(right, 16)
+    memory_write(destination, 16)
+    assert(target.supports(cpu_feature.neon))
+    emit<uint32>(0x3dc00000 | (left.encoding << 5) | a.encoding)
+    emit<uint32>(0x3dc00000 | (right.encoding << 5) | b.encoding)
+    emit<uint32>(0x4ea08400 | (b.encoding << 16) | (a.encoding << 5) | a.encoding)
+    emit<uint32>(0x3d800000 | (destination.encoding << 5) | a.encoding)
+}
+
+/** Return the number of bytes in a vector at the current SVE vector length. */
+instruction(aarch64) cntb(out bytes: general64) {
+    assert(target.supports(cpu_feature.sve))
+    emit<uint32>(0x0420e3e0 | bytes.encoding)
+}
+
+/** Each address must cover one current vector length. All 32-bit lanes are active. */
+instruction(aarch64) sve_add_uint32(in destination: general64, in left: general64, in right: general64, temporary a: scalable_vector, temporary b: scalable_vector, temporary active: predicate) {
+    memory_read(left, scalable(16))
+    memory_read(right, scalable(16))
+    memory_write(destination, scalable(16))
+    assert(target.supports(cpu_feature.sve))
+    val mask = active.encoding << 10
+    emit<uint32>(0x2598e3e0 | active.encoding)
+    emit<uint32>(0xa540a000 | mask | (left.encoding << 5) | a.encoding)
+    emit<uint32>(0xa540a000 | mask | (right.encoding << 5) | b.encoding)
+    emit<uint32>(0x04a00000 | (b.encoding << 16) | (a.encoding << 5) | a.encoding)
+    emit<uint32>(0xe540e000 | mask | (destination.encoding << 5) | a.encoding)
+}
+
+/** Read the streaming vector length in bytes without entering streaming mode. */
+instruction(aarch64) rdsvl(out bytes: general64) {
+    assert(target.supports(cpu_feature.sme))
+    emit<uint32>(0x04bf5820 | bytes.encoding)
+}
+
+/** Clear a private ZA matrix without changing streaming mode. Requires inactive ZA at entry. */
+instruction(aarch64) clear_streaming_matrix(temporary accumulator: matrix_accumulator) {
+    assert(target.supports(cpu_feature.sme))
+    assert(accumulator.encoding == 0)
+    emit<uint32>(0xd503457f) // smstart za
+    emit<uint32>(0xc00800ff) // zero {za}
+    emit<uint32>(0xd503447f) // smstop za
+}
+
+/**
+ * Store one row of the single-precision outer product of two streaming vectors.
+ * Each address covers one streaming vector. The row index wraps at the number
+ * of 32-bit lanes. Enter with streaming mode and ZA inactive and 64 bytes of
+ * stack space available below a 16-byte aligned SP.
+ */
+instruction(aarch64) sme_outer_product_row(in destination: general64, in left: general64, in right: general64, in row: matrix_row, temporary a: scalable_vector, temporary b: scalable_vector, temporary active: predicate, temporary accumulator: matrix_accumulator) {
+    memory_read(left, scalable(16))
+    memory_read(right, scalable(16))
+    memory_write(destination, scalable(16))
+    invalidate(streaming_mode)
+    assert(target.supports(cpu_feature.sme))
+    assert(accumulator.encoding == 0)
+    assert(row.encoding >= 12 && row.encoding <= 15)
+    val mask = active.encoding << 10
+    val slice = (row.encoding - 12) << 13
+
+    // Changing streaming mode clears the vector bank. Preserve D8 through D15.
+    emit<uint32>(0x6dbc27e8) // stp d8, d9, [sp, #-64]!
+    emit<uint32>(0x6d012fea) // stp d10, d11, [sp, #16]
+    emit<uint32>(0x6d0237ec) // stp d12, d13, [sp, #32]
+    emit<uint32>(0x6d033fee) // stp d14, d15, [sp, #48]
+    emit<uint32>(0xd503477f) // smstart
+    emit<uint32>(0xc00800ff) // zero {za}
+    emit<uint32>(0x2598e3e0 | active.encoding)
+    emit<uint32>(0xa540a000 | mask | (left.encoding << 5) | a.encoding)
+    emit<uint32>(0xa540a000 | mask | (right.encoding << 5) | b.encoding)
+    emit<uint32>(0x80800000 | (b.encoding << 16) | (mask << 3) | mask | (a.encoding << 5)) // fmopa
+    emit<uint32>(0xe0bf0000 | slice | mask | (destination.encoding << 5)) // st1w
+    emit<uint32>(0xd503467f) // smstop
+    emit<uint32>(0x6d412fea) // ldp d10, d11, [sp, #16]
+    emit<uint32>(0x6d4237ec) // ldp d12, d13, [sp, #32]
+    emit<uint32>(0x6d433fee) // ldp d14, d15, [sp, #48]
+    emit<uint32>(0x6cc427e8) // ldp d8, d9, [sp], #64
+}

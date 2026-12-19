@@ -1,0 +1,2 @@
+// Import this namespace for JVM instruction statements from instructions.tsv.
+namespace std.intrinsic.jvm

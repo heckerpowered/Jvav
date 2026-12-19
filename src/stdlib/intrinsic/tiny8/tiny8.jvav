@@ -1,0 +1,112 @@
+namespace std.intrinsic.tiny8
+
+architecture tiny8 : register_architecture {
+    address_space program: ubitint(14)
+    address_space data: uint8
+
+    register r0: uint8 = 0
+    register r1: uint8 = 1
+    register r2: uint8 = 2
+    register r3: uint8 = 3
+    val general: register[] = { r0, r1, r2, r3 }
+
+    register sp: uint16
+    register pc: uint16
+    register flags: uint8
+    register carry = flags[0..<1]
+
+    override fun copy(destination: general, source: general) { mov(destination, source) }
+    override fun store(slot: stack_slot, source: general) { save(slot, source) }
+    override fun load(destination: general, slot: stack_slot) { restore(destination, slot) }
+    override fun materialize(destination: general, value: uint8) { immediate(destination, value) }
+    override fun finish() { ret() }
+
+    override fun add(destination: operand, left: operand, right: operand) {
+        copy(destination, left)
+        add(destination, right)
+    }
+
+    override fun add_carry(destination: operand, left: operand, right: operand) {
+        copy(destination, left)
+        adc(destination, right)
+    }
+
+    override fun subtract(destination: operand, left: operand, right: operand) {
+        copy(destination, left)
+        sub(destination, right)
+    }
+
+    override fun subtract_borrow(destination: operand, left: operand, right: operand) {
+        copy(destination, left)
+        sbc(destination, right)
+    }
+
+    override fun bit_and(destination: operand, left: operand, right: operand) {
+        copy(destination, left)
+        and(destination, right)
+    }
+
+    override fun bit_or(destination: operand, left: operand, right: operand) {
+        copy(destination, left)
+        or(destination, right)
+    }
+
+    override fun bit_xor(destination: operand, left: operand, right: operand) {
+        copy(destination, left)
+        xor(destination, right)
+    }
+}
+
+instruction(tiny8) mov(out destination: general, in source: general) {
+    emit<ubitint(14)>(0x0400 | (destination.encoding << 2) | source.encoding)
+}
+
+instruction(tiny8) save(out slot: stack_slot, in source: general) {
+    emit<ubitint(14)>(0x0800 | (source.encoding << 8) | slot)
+}
+
+instruction(tiny8) restore(out destination: general, in slot: stack_slot) {
+    emit<ubitint(14)>(0x0c00 | (destination.encoding << 8) | slot)
+}
+
+instruction(tiny8) immediate(out destination: general, in value: uint8) {
+    emit<ubitint(14)>(0x1000 | (destination.encoding << 8) | value)
+}
+
+instruction(tiny8) add(inout destination: general, in source: general) {
+    emit<ubitint(14)>(0x1400 | (destination.encoding << 2) | source.encoding)
+    invalidate(carry)
+}
+
+instruction(tiny8) adc(inout destination: general, in source: general) {
+    read(carry)
+    emit<ubitint(14)>(0x1800 | (destination.encoding << 2) | source.encoding)
+    invalidate(carry)
+}
+
+instruction(tiny8) sub(inout destination: general, in source: general) {
+    emit<ubitint(14)>(0x1c00 | (destination.encoding << 2) | source.encoding)
+    invalidate(carry)
+}
+
+instruction(tiny8) sbc(inout destination: general, in source: general) {
+    read(carry)
+    emit<ubitint(14)>(0x2000 | (destination.encoding << 2) | source.encoding)
+    invalidate(carry)
+}
+
+instruction(tiny8) and(inout destination: general, in source: general) {
+    emit<ubitint(14)>(0x2400 | (destination.encoding << 2) | source.encoding)
+}
+
+instruction(tiny8) or(inout destination: general, in source: general) {
+    emit<ubitint(14)>(0x2800 | (destination.encoding << 2) | source.encoding)
+}
+
+instruction(tiny8) xor(inout destination: general, in source: general) {
+    emit<ubitint(14)>(0x2c00 | (destination.encoding << 2) | source.encoding)
+}
+
+instruction(tiny8) ret() {
+    emit<ubitint(14)>(0x3c00)
+}

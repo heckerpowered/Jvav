@@ -1,0 +1,23 @@
+namespace std.intrinsic.aarch64
+
+/** Optional AArch64 extensions enabled for the translation target. */
+enum cpu_feature {
+    /** Advanced SIMD. */
+    neon,
+    /** Scalable Vector Extension. */
+    sve,
+    sve2,
+    /** Scalable Matrix Extension. */
+    sme,
+    sme2,
+    /** Large System Extensions for atomic operations. */
+    lse,
+    /** Common Short Sequence Compression. */
+    cssc,
+    crc32,
+    dot_product,
+    fp16,
+    bf16,
+    aes,
+    sha2
+}

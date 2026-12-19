@@ -1,0 +1,13 @@
+target	mnemonics	reason
+aarch64	b.cond bc.cond	condition
+x86_64	ccmpcc cfcmovcc cmovcc cmpccxadd ctestcc jcc setcc setzucc	condition
+x86_64	pushfd popfd	long_mode
+jvm	jsr jsr_w ret ret_w	subroutine
+jvm	freturn	float_return
+jvm	new getfield putfield invokevirtual invokespecial invokeinterface	instance
+jvm	invokedynamic	bootstrap
+msil	callvirt newobj ldvirtftn ldfld ldflda stfld constrained.	instance
+msil	endfinally endfilter rethrow	handler
+msil	arglist	varargs
+msil	localloc cpblk initblk	unmanaged
+msil	no.	unchecked

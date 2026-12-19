@@ -1,0 +1,36 @@
+namespace std.intrinsic.aarch64
+
+instruction(aarch64) ret(in address: general64) {
+    emit<uint32>(0xd65f0000 | (address.encoding << 5))
+}
+
+instruction(aarch64) br(in address: general64) {
+    emit<uint32>(0xd61f0000 | (address.encoding << 5))
+}
+
+// A branch displacement is the signed distance from the current instruction,
+// measured in 32-bit words. Each field holds its two's complement bit pattern.
+instruction(aarch64) b(in distance: ubitint(26)) {
+    emit<uint32>(0x14000000 | (uint32)distance)
+}
+
+instruction(aarch64) b_cond(in condition: ubitint(4), in distance: ubitint(19)) {
+    read(nzcv)
+    emit<uint32>(0x54000000 | ((uint32)distance << 5) | (uint32)condition)
+}
+
+instruction(aarch64) cbz(in value: general32, in distance: ubitint(19)) {
+    emit<uint32>(0x34000000 | ((uint32)distance << 5) | value.encoding)
+}
+
+instruction(aarch64) cbz(in value: general64, in distance: ubitint(19)) {
+    emit<uint32>(0xb4000000 | ((uint32)distance << 5) | value.encoding)
+}
+
+instruction(aarch64) cbnz(in value: general32, in distance: ubitint(19)) {
+    emit<uint32>(0x35000000 | ((uint32)distance << 5) | value.encoding)
+}
+
+instruction(aarch64) cbnz(in value: general64, in distance: ubitint(19)) {
+    emit<uint32>(0xb5000000 | ((uint32)distance << 5) | value.encoding)
+}
