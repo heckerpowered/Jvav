@@ -98,18 +98,21 @@ jobs:
             -o "$TOOLCHAIN/licenses/llvm.txt"
 
           if [[ "$RUNNER_OS" == Windows ]]; then
+            archive="$TOOLCHAIN.zip"
             cp build/Release/project.exe "$TOOLCHAIN/bin/mamba.exe"
             cp build/Release/lsp.exe "$TOOLCHAIN/bin/"
             cp build/Release/mamba_runtime.lib "$TOOLCHAIN/lib/"
-            cmake -E tar cf "dist/$TOOLCHAIN.zip" --format=zip "$TOOLCHAIN"
+            cmake -E tar cf "dist/$archive" --format=zip "$TOOLCHAIN"
             echo "LSP=../../$TOOLCHAIN/bin/lsp.exe" >> "$GITHUB_ENV"
           else
+            archive="$TOOLCHAIN.tar.gz"
             cp build/project "$TOOLCHAIN/bin/mamba"
             cp build/lsp "$TOOLCHAIN/bin/"
             cp build/libmamba_runtime.a "$TOOLCHAIN/lib/"
-            tar -czf "dist/$TOOLCHAIN.tar.gz" "$TOOLCHAIN"
+            tar -czf "dist/$archive" "$TOOLCHAIN"
             echo "LSP=../../$TOOLCHAIN/bin/lsp" >> "$GITHUB_ENV"
           fi
+          echo "TOOLCHAIN_ARCHIVE=$archive" >> "$GITHUB_ENV"
 
       - uses: actions/setup-node@v6
         with:
@@ -124,12 +127,22 @@ jobs:
           pnpm run package "$LSP"
           cp *.vsix "../../dist/$VSIX"
 
-      - uses: actions/upload-artifact@v7
+      - name: Upload Mamba toolchain
+        uses: actions/upload-artifact@v7
         with:
-          name: jvav-${{ matrix.platform }}
-          path: dist/
+          name: ${{ env.TOOLCHAIN_ARCHIVE }}
+          path: dist/${{ env.TOOLCHAIN_ARCHIVE }}
+          archive: false
           if-no-files-found: error
-          compression-level: 0
+          overwrite: true
+
+      - name: Upload VS Code extension
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.VSIX }}
+          path: dist/${{ env.VSIX }}
+          archive: false
+          if-no-files-found: error
           overwrite: true
 
   # The main branch ruleset requires a single check named Compile.
@@ -157,10 +170,11 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           pattern: jvav-*
           merge-multiple: true
+          skip-decompress: true
           path: dist
 
       - name: Write release notes
