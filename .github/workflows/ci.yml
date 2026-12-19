@@ -46,6 +46,7 @@ jobs:
           brew install llvm@20
           llvm="$(brew --prefix llvm@20)"
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER="$llvm/bin/clang" -DCMAKE_CXX_COMPILER="$llvm/bin/clang++" \
             -DCMAKE_OSX_SYSROOT="$(xcrun --sdk macosx --show-sdk-path)" \
             -DLLVM_DIR="$llvm/lib/cmake/llvm" -DMAMBA_LINK_LLVM_STATIC=ON
 
@@ -63,8 +64,18 @@ jobs:
           New-Item -ItemType Directory -Path $llvm
           tar.exe -xf $archive -C $llvm --strip-components 1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # LLVM 20 exports the absolute DIA SDK path from its VS 2019 build host.
+          $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
+          $dia = & $vswhere -latest -products * -find "DIA SDK\lib\amd64\diaguids.lib"
+          if (!$dia) { throw "Visual Studio DIA SDK not found" }
+          $exports = "$llvm/lib/cmake/llvm/LLVMExports.cmake"
+          $targets = Get-Content -Raw $exports
+          $targets -replace 'C:[^";\r\n]*diaguids\.lib', $dia.Replace('\', '/') | Set-Content $exports
+
           $env:CXXFLAGS = "/utf-8 /DNOMINMAX /bigobj"
           cmake -S . -B build -A x64 -T ClangCL `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
             "-DLLVM_DIR=$llvm/lib/cmake/llvm" -DMAMBA_LINK_LLVM_STATIC=ON
 
       # The runtime target exists only when CMake found the native backend.
