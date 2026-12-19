@@ -1,0 +1,77 @@
+namespace std.crypto.x25519
+
+import std.crypto
+import std.crypto.field25519
+import std.memory
+
+// RFC 7748 §5. The two projective points differ by the input point.
+// A change in the scalar bit exchanges their roles for the next step.
+private constant_time noalloc fun ladder(scalar: span<view uint8>, u: field_element): field_element {
+    val a24 = field_element(121665, 0, 0, 0, 0)
+    var x2 = one()
+    var z2 = zero()
+    var x3 = u
+    var z3 = one()
+    var previous = false
+
+    for (var t = 254 : t >= 0 : t -= 1) {
+        // Clamp while reading. Bit 255 is skipped, bit 254 is set, and
+        // bits 0..2 are clear. No writable copy of the scalar is needed.
+        val byte_value = scalar[(usize)(t >> 3)]
+        val input_bit = ((byte_value >> (t & 7)) & 1) != 0
+        val bit = (t == 254) | ((t >= 3) & input_bit)
+        val exchange = previous != bit
+        constant_time_swap(exchange, x2, x3)
+        constant_time_swap(exchange, z2, z3)
+        previous = bit
+
+        val a = add(x2, z2)
+        val aa = square(a)
+        val b = sub(x2, z2)
+        val bb = square(b)
+        val e = sub(aa, bb)
+        val da = mul(sub(x3, z3), a)
+        val cb = mul(add(x3, z3), b)
+        x3 = square(add(da, cb))
+        z3 = mul(u, square(sub(da, cb)))
+        x2 = mul(aa, bb)
+        z2 = mul(e, add(aa, mul(a24, e)))
+    }
+
+    constant_time_swap(previous, x2, x3)
+    constant_time_swap(previous, z2, z3)
+    return mul(x2, invert(z2))
+}
+
+/**
+ * Writes the raw RFC 7748 result, including an all-zero result. Each span
+ * supplies its first 32 bytes. Short spans trap and dst may be partly written.
+ * The scalar is clamped on read. The u-coordinate is little-endian.
+ */
+constant_time noalloc fun x25519(dst: span<uint8>, scalar: span<view uint8>, u: span<view uint8>) {
+    val result = ladder(scalar, from_bytes(u))
+    to_bytes(dst, result)
+}
+
+/**
+ * Derives the public key using the base point u = 9. Supply 32 bytes of
+ * cryptographically random private key material. Short spans trap.
+ */
+constant_time noalloc fun x25519_public_key(dst: span<uint8>, private_key: span<view uint8>) {
+    val base = field_element(9, 0, 0, 0, 0)
+    to_bytes(dst, ladder(private_key, base))
+}
+
+/**
+ * Writes 32 bytes and returns false if they are all zero. Abort the
+ * exchange on false. On success, feed the result to the protocol's key
+ * derivation function. Each span must hold at least 32 bytes or it traps.
+ */
+constant_time noalloc nodiscard fun x25519_shared_secret(dst: span<uint8>, private_key: span<view uint8>, peer_public_key: span<view uint8>): bool {
+    x25519(dst, private_key, peer_public_key)
+    var combined: uint8 = 0
+    for (var i: usize = 0 : i < 32 : i += 1) {
+        combined |= dst[i]
+    }
+    return combined != 0
+}

@@ -1,0 +1,181 @@
+namespace std.crypto.field25519
+
+import std.memory
+
+/**
+ * Represents sum(limb_i * 2^(51*i)) modulo 2^255 - 19, least significant
+ * limb first. Arithmetic accepts all uint64 limb values and returns the
+ * unique representative below the modulus with each limb below 2^51.
+ */
+struct field_element {
+    val limb0: uint64
+    val limb1: uint64
+    val limb2: uint64
+    val limb3: uint64
+    val limb4: uint64
+}
+
+constant_time noalloc fun zero(): field_element = field_element(0, 0, 0, 0, 0)
+constant_time noalloc fun one(): field_element = field_element(1, 0, 0, 0, 0)
+
+// Each carry out of bit 254 contributes 19 at bit zero.
+private constant_time noalloc fun times_19(x: uint64): uint64 = (x << 4) + (x << 1) + x
+
+// Keep the top carry so the caller can decide whether to subtract the modulus.
+private constant_time noalloc fun propagate(x: field_element, extra: uint64): field_element {
+    val mask = ((uint64)1 << 51) - 1
+    val a = x.limb0 + extra
+    val b = x.limb1 + (a >> 51)
+    val c = x.limb2 + (b >> 51)
+    val d = x.limb3 + (c >> 51)
+    val e = x.limb4 + (d >> 51)
+    return field_element(a & mask, b & mask, c & mask, d & mask, e)
+}
+
+/** Canonicalizes even a manually constructed value with overflowing limbs. */
+constant_time noalloc fun reduce(x: field_element): field_element {
+    val mask = ((uint64)1 << 51) - 1
+    // Split before adding. Each upper part has at most 13 bits, so the
+    // folded value is below twice the modulus even for five maximal limbs.
+    val folded = field_element(
+        (x.limb0 & mask) + times_19(x.limb4 >> 51),
+        (x.limb1 & mask) + (x.limb0 >> 51),
+        (x.limb2 & mask) + (x.limb1 >> 51),
+        (x.limb3 & mask) + (x.limb2 >> 51),
+        (x.limb4 & mask) + (x.limb3 >> 51))
+    // Adding 19 crosses 2^255 exactly when folded is at least the modulus.
+    val trial = propagate(folded, 19)
+    val result = propagate(folded, times_19(trial.limb4 >> 51))
+    return field_element(result.limb0, result.limb1, result.limb2, result.limb3, result.limb4 & mask)
+}
+
+constant_time noalloc fun add(left: field_element, right: field_element): field_element {
+    val a = reduce(left)
+    val b = reduce(right)
+    return reduce(field_element(a.limb0 + b.limb0, a.limb1 + b.limb1, a.limb2 + b.limb2,
+                                a.limb3 + b.limb3, a.limb4 + b.limb4))
+}
+
+constant_time noalloc fun sub(left: field_element, right: field_element): field_element {
+    val a = reduce(left)
+    val b = reduce(right)
+    // Add twice the modulus before subtracting to avoid unsigned underflow.
+    val radix = (uint64)1 << 51
+    val low = (radix - 19) << 1
+    val high = (radix - 1) << 1
+    return reduce(field_element(a.limb0 + low - b.limb0, a.limb1 + high - b.limb1,
+                                a.limb2 + high - b.limb2, a.limb3 + high - b.limb3,
+                                a.limb4 + high - b.limb4))
+}
+
+// Split each 51-bit limb at bit 26. An odd digit starts one bit higher
+// than half a limb, so an odd-by-odd product needs one extra left shift.
+private constant_time noalloc fun multiply_reduced(a: field_element, b: field_element): field_element {
+    val mask = ((uint64)1 << 26) - 1
+    val x: uint64[10] = {
+        a.limb0 & mask, a.limb0 >> 26, a.limb1 & mask, a.limb1 >> 26,
+        a.limb2 & mask, a.limb2 >> 26, a.limb3 & mask, a.limb3 >> 26,
+        a.limb4 & mask, a.limb4 >> 26
+    }
+    val y: uint64[10] = {
+        b.limb0 & mask, b.limb0 >> 26, b.limb1 & mask, b.limb1 >> 26,
+        b.limb2 & mask, b.limb2 >> 26, b.limb3 & mask, b.limb3 >> 26,
+        b.limb4 & mask, b.limb4 >> 26
+    }
+    var c: uint64[19] = {}
+    for (var i: usize = 0 : i < 10 : i += 1) {
+        for (var j: usize = 0 : j < 10 : j += 1) {
+            c[i + j] += (x[i] * y[j]) << (i & j & 1)
+        }
+    }
+
+    // Columns 10..18 start 255 bits above columns 0..8. After folding,
+    // each column has at most ten terms below 19 * 2^52, leaving room
+    // in uint64 for the incoming carry.
+    for (var k = 0 : k < 9 : k += 1) {
+        c[k] += times_19(c[k + 10])
+        val carry = c[k] >> (26 - (k & 1))
+        c[k] -= carry << (26 - (k & 1))
+        c[k + 1] += carry
+    }
+    val top = c[9] >> 25
+    c[9] -= top << 25
+    return reduce(field_element(
+        (c[0] | (c[1] << 26)) + times_19(top),
+        c[2] | (c[3] << 26), c[4] | (c[5] << 26),
+        c[6] | (c[7] << 26), c[8] | (c[9] << 26)))
+}
+
+constant_time noalloc fun mul(left: field_element, right: field_element): field_element =
+    multiply_reduced(reduce(left), reduce(right))
+
+constant_time noalloc fun square(value: field_element): field_element {
+    val x = reduce(value)
+    return multiply_reduced(x, x)
+}
+
+// The exponentiation chain supplies the repetition count at instantiation.
+private constant_time noalloc fun square_n<N: int>(x: field_element): field_element {
+    var result = x
+    for (var i = 0 : i < N : i += 1) {
+        result = multiply_reduced(result, result)
+    }
+    return result
+}
+
+/** Returns x^(p-2) modulo p. Zero maps to zero, as in RFC 7748. */
+constant_time noalloc fun invert(value: field_element): field_element {
+    val x = reduce(value)
+    val x2 = multiply_reduced(x, x)
+    val x9 = multiply_reduced(square_n<2>(x2), x)
+    val x11 = multiply_reduced(x9, x2)
+    // Each pN below is x^(2^N - 1).
+    val p5 = multiply_reduced(multiply_reduced(x11, x11), x9)
+    val p10 = multiply_reduced(square_n<5>(p5), p5)
+    val p20 = multiply_reduced(square_n<10>(p10), p10)
+    val p40 = multiply_reduced(square_n<20>(p20), p20)
+    val p50 = multiply_reduced(square_n<10>(p40), p10)
+    val p100 = multiply_reduced(square_n<50>(p50), p50)
+    val p200 = multiply_reduced(square_n<100>(p100), p100)
+    val p250 = multiply_reduced(square_n<50>(p200), p50)
+    return multiply_reduced(square_n<5>(p250), x11)
+}
+
+/**
+ * Reads the first 32 bytes as an X25519 u-coordinate in little-endian
+ * order. Ignores bit 255 and reduces noncanonical inputs. Short spans trap.
+ */
+constant_time noalloc fun from_bytes(src: span<view uint8>): field_element {
+    var w0: uint64 = 0
+    var w1: uint64 = 0
+    var w2: uint64 = 0
+    var w3: uint64 = 0
+    for (var i: usize = 0 : i < 8 : i += 1) {
+        w0 |= (uint64)src[i] << (i << 3)
+        w1 |= (uint64)src[i + 8] << (i << 3)
+        w2 |= (uint64)src[i + 16] << (i << 3)
+        w3 |= (uint64)src[i + 24] << (i << 3)
+    }
+    val mask = ((uint64)1 << 51) - 1
+    return reduce(field_element(w0 & mask, ((w0 >> 51) | (w1 << 13)) & mask,
+                                ((w1 >> 38) | (w2 << 26)) & mask,
+                                ((w2 >> 25) | (w3 << 39)) & mask, (w3 >> 12) & mask))
+}
+
+/**
+ * Writes the canonical 32-byte little-endian encoding at the start of dst.
+ * A short span traps and may have been partially written.
+ */
+constant_time noalloc fun to_bytes(dst: span<uint8>, value: field_element) {
+    val x = reduce(value)
+    val w0 = x.limb0 | (x.limb1 << 51)
+    val w1 = (x.limb1 >> 13) | (x.limb2 << 38)
+    val w2 = (x.limb2 >> 26) | (x.limb3 << 25)
+    val w3 = (x.limb3 >> 39) | (x.limb4 << 12)
+    for (var i: usize = 0 : i < 8 : i += 1) {
+        dst[i] = (uint8)(w0 >> (i << 3))
+        dst[i + 8] = (uint8)(w1 >> (i << 3))
+        dst[i + 16] = (uint8)(w2 >> (i << 3))
+        dst[i + 24] = (uint8)(w3 >> (i << 3))
+    }
+}

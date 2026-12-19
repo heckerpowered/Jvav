@@ -1,0 +1,17 @@
+import std.crypto.x25519
+import std.memory
+
+unsafe fun run_x25519(dst: uint8*, k: const uint8*, u: const uint8*, op: int): int {
+    unsafe {
+        val out = span<uint8>(dst, 32)
+        val scalar = span<view uint8>(k, 32)
+        if (op == 1) {
+            x25519_public_key(out, scalar)
+            return 1
+        }
+        val peer = span<view uint8>(u, 32)
+        if (op == 2) return (int)x25519_shared_secret(out, scalar, peer)
+        x25519(out, scalar, peer)
+        return 1
+    }
+}

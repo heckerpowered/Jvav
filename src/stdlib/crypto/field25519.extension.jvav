@@ -1,0 +1,21 @@
+namespace std.crypto
+
+import std.crypto.field25519
+
+/** Selects all five limbs without changing their representation. */
+constant_time noalloc fun constant_time_select<field_element>(condition: bool, when_true: field_element, when_false: field_element): field_element {
+    return field_element(
+        constant_time_select(condition, when_true.limb0, when_false.limb0),
+        constant_time_select(condition, when_true.limb1, when_false.limb1),
+        constant_time_select(condition, when_true.limb2, when_false.limb2),
+        constant_time_select(condition, when_true.limb3, when_false.limb3),
+        constant_time_select(condition, when_true.limb4, when_false.limb4))
+}
+
+/** Reads and writes both disjoint locations for either value of condition. */
+constant_time noalloc fun constant_time_swap<field_element>(condition: bool, left: mut field_element, right: mut field_element) {
+    val a = left
+    val b = right
+    left = constant_time_select(condition, b, a)
+    right = constant_time_select(condition, a, b)
+}
