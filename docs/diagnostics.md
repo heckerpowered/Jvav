@@ -4,7 +4,7 @@ Mamba includes English and Simplified Chinese diagnostics. The command-line comp
 
 ## Selecting a language
 
-Use `--locale` to select a built-in language or `--language-pack` to load a [custom translation](#creating-a-language-pack). Run these examples from a source checkout after [building the compiler](../CONTRIBUTING.md#build-from-source). In an extracted toolchain, replace `build/project` with `bin/project`.
+Use `--locale` to select a built-in language or `--language-pack` to load a [custom translation](#creating-a-language-pack). Run these examples from a source checkout after [building the compiler](../CONTRIBUTING.md#build-from-source). In an extracted toolchain, replace `build/project` with `bin/mamba`.
 
 ```sh
 build/project --locale zh-CN main.jvav

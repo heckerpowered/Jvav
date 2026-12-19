@@ -71,4 +71,6 @@ Create a branch for your change and open a pull request against `main`. Keep unr
 
 When a change affects a documented command, example or language rule, update the corresponding guide. For changes to the specification, keep the English and Simplified Chinese editions aligned.
 
-[CI](https://github.com/heckerpowered/Jvav/actions/workflows/ci.yml) builds the toolchain and VS Code extension on Linux x64, macOS arm64 and Windows x64. The `Compile` check summarizes the platform builds. Branch and pull request builds provide workflow artifacts. Successful pushes to `main` publish development builds tagged `main-<first 12 characters of the commit SHA>`.
+[CI](https://github.com/heckerpowered/Jvav/actions/workflows/ci.yml) builds the toolchain and VS Code extension on Linux x64, macOS arm64 and Windows x64. The `Compile` check summarizes the platform builds. Branch and pull request builds provide workflow artifacts.
+
+Successful pushes to `main` publish development builds titled `Jvav 0.1.N` and tagged `v0.1.N`. The patch number `N` is the CI run number, shared with the bundled VSIX. Reruns keep the same number. Other branches and pull requests also use run numbers, so releases can skip numbers. Write commit subjects in English for the changelog shown on the release page.

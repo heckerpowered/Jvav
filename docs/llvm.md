@@ -4,7 +4,7 @@ Use the LLVM backend to inspect a program's intermediate representation or compi
 
 ## Build requirements
 
-The examples use a [source build](../CONTRIBUTING.md#build-from-source). In an extracted toolchain, use `bin/project` for the compiler and look in `lib/` for the runtime.
+The examples use a [source build](../CONTRIBUTING.md#build-from-source). In an extracted toolchain, use `bin/mamba` for the compiler and look in `lib/` for the runtime.
 
 By default, CMake looks for LLVM using `llvm-config --cmakedir` and its package search paths. Set `LLVM_DIR` to the directory containing `LLVMConfig.cmake` to select a specific installation. If CMake cannot find LLVM or you set `MAMBA_ENABLE_LLVM=OFF`, you can still build the front end and language server. Requests for LLVM IR or native object files then produce an error. The [JVM and .NET backends](managed.md) work independently of LLVM.
 

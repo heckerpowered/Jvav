@@ -38,6 +38,8 @@ async function pack() {
     fs.copyFileSync('node_modules/vscode-languageclient/lib/node/terminateProcess.sh', 'dist/terminateProcess.sh');
     await vsce.createVSIX({
         target: process.platform + '-' + process.arch,
+        version: process.env.JVAV_VERSION,
+        updatePackageJson: false,
         dependencies: false,
         skipLicense: true,
         allowMissingRepository: true

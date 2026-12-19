@@ -17,11 +17,11 @@ Choose a development build from [GitHub Releases](https://github.com/heckerpower
 
 | Platform | Toolchain | VS Code extension |
 | --- | --- | --- |
-| Linux x64 | `jvav-linux-x64.tar.gz` | `jvav-linux-x64.vsix` |
-| macOS Apple Silicon | `jvav-darwin-arm64.tar.gz` | `jvav-darwin-arm64.vsix` |
-| Windows x64 | `jvav-win32-x64.zip` | `jvav-win32-x64.vsix` |
+| Linux x64 | `jvav-toolchain-linux-x64.tar.gz` | `jvav-vscode-linux-x64.vsix` |
+| macOS Apple Silicon | `jvav-toolchain-macos-arm64.tar.gz` | `jvav-vscode-macos-arm64.vsix` |
+| Windows x64 | `jvav-toolchain-windows-x64.zip` | `jvav-vscode-windows-x64.vsix` |
 
-Extract the toolchain archive and open a terminal in the extracted directory. The compiler is `bin/project` (`bin\project.exe` on Windows). The [VS Code extension](src/vscode/README.md) bundles its own language server and can be installed separately.
+Extract the toolchain archive and open a terminal in the extracted directory. The compiler is `bin/mamba` (`bin\mamba.exe` on Windows). The [VS Code extension](src/vscode/README.md) bundles its own language server and can be installed separately.
 
 ### Compile a Jvav file
 
@@ -40,9 +40,9 @@ pure fun sum(n: int): int {
 Run the first command to check the source. The next two commands produce libraries for Java and C#.
 
 ```sh
-bin/project MathLib.jvav
-bin/project --emit-jvm MathLib.jvav -o MathLib.class
-bin/project --emit-msil MathLib.jvav -o MathLib.dll
+bin/mamba MathLib.jvav
+bin/mamba --emit-jvm MathLib.jvav -o MathLib.class
+bin/mamba --emit-msil MathLib.jvav -o MathLib.dll
 ```
 
 With the class on the Java class path or the DLL referenced by a C# project, `MathLib.sum(10)` returns `55`. See the [managed backend guide](docs/managed.md) for calling conventions and examples in both languages.

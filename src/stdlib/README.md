@@ -15,7 +15,7 @@ fun add(left: int, right: int): int {
 From the root of an extracted toolchain, compile the example and the integer library together.
 
 ```sh
-bin/project --emit-jvm MathLib.jvav stdlib/integer.jvav -o MathLib.class
+bin/mamba --emit-jvm MathLib.jvav stdlib/integer.jvav -o MathLib.class
 ```
 
 From a source checkout, use `build/project` and `src/stdlib/integer.jvav` instead. The [managed backend guide](https://github.com/heckerpowered/Jvav/blob/main/docs/managed.md) explains how to call the generated methods from Java or C#.

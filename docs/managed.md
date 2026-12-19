@@ -4,7 +4,7 @@ Mamba compiles a set of source files into one JVM class or one .NET assembly con
 
 ## Building a class library
 
-The commands below use a [source build](../CONTRIBUTING.md#build-from-source). In an extracted toolchain, use `bin/project` in place of `build/project`.
+The commands below use a [source build](../CONTRIBUTING.md#build-from-source). In an extracted toolchain, use `bin/mamba` in place of `build/project`.
 
 Save this function in `MathLib.jvav`.
 

@@ -9,12 +9,16 @@ on:
 permissions:
   contents: read
 
+env:
+  JVAV_VERSION: 0.1.${{ github.run_number }}
+
 jobs:
   build:
     name: Build ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
     env:
-      PACKAGE: jvav-${{ matrix.platform }}
+      TOOLCHAIN: jvav-toolchain-${{ matrix.platform }}
+      VSIX: jvav-vscode-${{ matrix.platform }}.vsix
     strategy:
       fail-fast: false
       matrix:
@@ -22,9 +26,9 @@ jobs:
           - runner: ubuntu-24.04
             platform: linux-x64
           - runner: macos-15
-            platform: darwin-arm64
+            platform: macos-arm64
           - runner: windows-2025
-            platform: win32-x64
+            platform: windows-x64
 
     steps:
       - uses: actions/checkout@v6
@@ -85,24 +89,26 @@ jobs:
       - name: Package toolchain
         shell: bash
         run: |
-          mkdir -p "$PACKAGE"/{bin,lib,licenses} dist
-          cp -R src/stdlib "$PACKAGE/"
-          cp LICENSE "$PACKAGE/"
-          cp build/_deps/boost-src/LICENSE_1_0.txt "$PACKAGE/licenses/boost.txt"
-          cp build/_deps/fast_io-src/license.txt "$PACKAGE/licenses/fast_io.txt"
+          mkdir -p "$TOOLCHAIN"/{bin,lib,licenses} dist
+          cp -R src/stdlib "$TOOLCHAIN/"
+          cp LICENSE "$TOOLCHAIN/"
+          cp build/_deps/boost-src/LICENSE_1_0.txt "$TOOLCHAIN/licenses/boost.txt"
+          cp build/_deps/fast_io-src/license.txt "$TOOLCHAIN/licenses/fast_io.txt"
           curl -fsSL --retry 3 https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-20.1.8/llvm/LICENSE.TXT \
-            -o "$PACKAGE/licenses/llvm.txt"
+            -o "$TOOLCHAIN/licenses/llvm.txt"
 
           if [[ "$RUNNER_OS" == Windows ]]; then
-            cp build/Release/{project,lsp}.exe "$PACKAGE/bin/"
-            cp build/Release/mamba_runtime.lib "$PACKAGE/lib/"
-            cmake -E tar cf "dist/$PACKAGE.zip" --format=zip "$PACKAGE"
-            echo "LSP=../../$PACKAGE/bin/lsp.exe" >> "$GITHUB_ENV"
+            cp build/Release/project.exe "$TOOLCHAIN/bin/mamba.exe"
+            cp build/Release/lsp.exe "$TOOLCHAIN/bin/"
+            cp build/Release/mamba_runtime.lib "$TOOLCHAIN/lib/"
+            cmake -E tar cf "dist/$TOOLCHAIN.zip" --format=zip "$TOOLCHAIN"
+            echo "LSP=../../$TOOLCHAIN/bin/lsp.exe" >> "$GITHUB_ENV"
           else
-            cp build/{project,lsp} "$PACKAGE/bin/"
-            cp build/libmamba_runtime.a "$PACKAGE/lib/"
-            tar -czf "dist/$PACKAGE.tar.gz" "$PACKAGE"
-            echo "LSP=../../$PACKAGE/bin/lsp" >> "$GITHUB_ENV"
+            cp build/project "$TOOLCHAIN/bin/mamba"
+            cp build/lsp "$TOOLCHAIN/bin/"
+            cp build/libmamba_runtime.a "$TOOLCHAIN/lib/"
+            tar -czf "dist/$TOOLCHAIN.tar.gz" "$TOOLCHAIN"
+            echo "LSP=../../$TOOLCHAIN/bin/lsp" >> "$GITHUB_ENV"
           fi
 
       - uses: actions/setup-node@v6
@@ -116,11 +122,11 @@ jobs:
           npm install --global pnpm@10
           pnpm install --frozen-lockfile --ignore-scripts
           pnpm run package "$LSP"
-          cp *.vsix "../../dist/$PACKAGE.vsix"
+          cp *.vsix "../../dist/$VSIX"
 
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ env.PACKAGE }}
+          name: jvav-${{ matrix.platform }}
           path: dist/
           if-no-files-found: error
           compression-level: 0
@@ -144,13 +150,43 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
-    concurrency: release-${{ github.sha }}
+    concurrency: release-${{ github.run_number }}
     steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
       - uses: actions/download-artifact@v7
         with:
           pattern: jvav-*
           merge-multiple: true
           path: dist
+
+      - name: Write release notes
+        run: |
+          # Include the original main-<sha> tags in the first versioned changelog.
+          repo="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          if previous=$(git describe --tags --abbrev=0 --first-parent \
+              --match 'v[0-9]*' --match 'main-*' HEAD^ 2>/dev/null); then
+            changes=("$previous..HEAD")
+            compare="$repo/compare/$previous...v$JVAV_VERSION"
+          else
+            changes=(-1 HEAD)
+            compare="$repo/commits/v$JVAV_VERSION"
+          fi
+          {
+            echo "## What's changed"
+            echo
+            git log --reverse --format="- %s ([%h]($repo/commit/%H))" "${changes[@]}"
+            echo
+            echo "[Full changelog]($compare)"
+            echo
+            echo "## Downloads"
+            echo
+            echo '- **jvav-toolchain** includes the Mamba compiler (`bin/mamba` or `bin/mamba.exe`), language server, runtime and standard library.'
+            echo '- **jvav-vscode** installs the VS Code extension with its own language server.'
+          } > "$RUNNER_TEMP/release.md"
 
       - name: Publish this commit's packages
         working-directory: dist
@@ -158,10 +194,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          tag="main-${GITHUB_SHA:0:12}"
+          tag="v$JVAV_VERSION"
           # Partial reruns can outlive artifacts from the original build.
-          assets=(jvav-{linux-x64,darwin-arm64}.tar.gz jvav-win32-x64.zip
-                  jvav-{linux-x64,darwin-arm64,win32-x64}.vsix)
+          assets=(jvav-toolchain-{linux-x64,macos-arm64}.tar.gz jvav-toolchain-windows-x64.zip
+                  jvav-vscode-{linux-x64,macos-arm64,windows-x64}.vsix)
           sha256sum "${assets[@]}" > SHA256SUMS
 
           if draft=$(gh release view "$tag" --json isDraft --jq .isDraft); then
@@ -171,9 +207,8 @@ jobs:
             fi
           else
             gh release create "$tag" --draft --target "$GITHUB_SHA" \
-              --title "Jvav $tag" --generate-notes
+              --title "Jvav $JVAV_VERSION" --notes-file "$RUNNER_TEMP/release.md"
           fi
-
           gh release upload "$tag" "${assets[@]}" SHA256SUMS --clobber
 
           # A slow build of an older commit must not replace the latest main build.

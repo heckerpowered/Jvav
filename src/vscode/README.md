@@ -4,7 +4,7 @@ Edit `.jvav` files with syntax highlighting, diagnostics, completion and navigat
 
 ## Install
 
-1. Download the `.vsix` for your platform from [GitHub Releases](https://github.com/heckerpowered/Jvav/releases). Choose `linux-x64` for Linux x64, `darwin-arm64` for Apple Silicon or `win32-x64` for Windows x64.
+1. Download `jvav-vscode-<platform>.vsix` from [GitHub Releases](https://github.com/heckerpowered/Jvav/releases). Choose `linux-x64` for Linux x64, `macos-arm64` for Apple Silicon or `windows-x64` for Windows x64.
 2. In VS Code 1.85 or later, open the **Extensions** view, select **… → Install from VSIX…** and choose the downloaded file.
 3. Open a `.jvav` file or select **Jvav** as the language mode for an untitled document. To associate another file extension with Jvav, map its filename pattern to `jvav` in `files.associations`.
 
