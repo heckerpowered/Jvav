@@ -85,7 +85,7 @@ pure fun sumSquares(limit: int): int {
 
 \begin{draftclause}{Access paths}{types.access}
 
-\pnum The proposed forms distinguish a value from access to an existing object.
+\pnum The table lists the proposed forms of access. For ordinary parameters without an access modifier, see \clause{access.param}.
 
 \begin{drafttable}{P{.21\linewidth}YY}
 \textbf{Form} & \textbf{Meaning} & \textbf{Restriction} \\\midrule
@@ -120,6 +120,87 @@ pure fun sumSquares(limit: int): int {
 \pnum The permitted combinations of access modifiers with transitions, deferred evaluation and context parameters remain open under \issue{O10}.
 \end{draftclause}
 
+\clearpage
+{\color{blueink}\meta{\currentpart}\hfill\meta{\draftsection}\par}
+{\draftheadingfont\fontsize{28}{32}\selectfont Parameter access\par}
+\lead{A function can read each argument. The declaration identifies the arguments it can modify.}
+
+\begin{draftclause}{Read-only parameters}{access.param}
+
+\pnum In the proposed rules for ordinary parameters, \code{x: T} and \code{x: view T} declare the same read-only access. This default applies to scalars as well as objects of class type.
+
+\pnum Assignment to a read-only parameter, including compound assignment, is ill-formed. The function must not modify the object through that parameter or pass it on as a mutable argument.
+
+\begin{lstlisting}[language=Jvav]
+fun next(value: int): int {
+    var local = value
+    local += 1
+    return local
+}
+\end{lstlisting}
+
+\example{Both \code{value = 0} and \code{value += 1} are ill-formed in \code{next}, even if the caller supplies a variable. The same restriction applies to \code{value: view int}.}
+
+\note{This proposal replaces the rule in \clause{expr.call} that permits assignment to a local scalar parameter binding. It leaves assignment to local variables unchanged.}
+\end{draftclause}
+
+\begin{draftclause}{Mutable parameters}{access.param.mut}
+
+\pnum A parameter declared \code{x: mut T} designates the object supplied by the caller. The argument must permit modification. Assignment through \code{x} writes to that object. The parameter designates the same object throughout the call.
+
+\begin{lstlisting}[language=Jvav]
+fun increment(value: mut int) {
+    value += 1
+}
+
+var count = 10
+increment(count)
+\end{lstlisting}
+
+\example{After the call, \code{count} holds 11. A function with a parameter \code{n: int} cannot call \code{increment(n)}. The call would require write access through \code{n}.}
+
+\pnum A write visible to the caller is a side effect (\clause{effect.general}). The permission for local mutation in \clause{effect.local} does not cover such a write.
+\end{draftclause}
+
+\clearpage
+{\color{blueink}\meta{\currentpart}\hfill\meta{\draftsection}\par}
+{\draftheadingfont\fontsize{28}{32}\selectfont Ownership and destruction\par}
+\lead{An object can have several names and a single owner.}
+
+\begin{draftclause}{Owners and aliases}{access.owner}
+
+\pnum In this proposal, ownership is a relation between an owner and an object. Owning and borrowing the same object leave its type unchanged.
+
+\pnum A local binding initialized by constructing an object of class type owns that object. Initializing another name from the first name alone creates an alias. The alias must not outlive the object.
+
+\pnum Neither \code{view} nor \code{mut} transfers ownership. A mutable path alone gives no permission to move from the object or to destroy it.
+\end{draftclause}
+
+\begin{draftclause}{Transfer of ownership}{access.move}
+
+\pnum In the working notation \code{let b = move a}, \code{a} must own the object. The expression \code{move a} transfers responsibility for destruction to \code{b}. If \code{a} is a local \code{let} binding, reading it or moving from it again is ill-formed.
+
+\begin{lstlisting}[language=Jvav]
+let file = File("data.bin")
+{
+    let reader = file
+    inspect(reader)
+}
+let input = move file
+\end{lstlisting}
+
+\example{Assume these declarations occur in a block and \code{inspect} retains no borrow. Leaving the inner block ends the alias. The transfer leaves \code{input} responsible for closing the file.}
+
+\pnum Object identity across a move, the validity of outstanding borrows and the treatment of a moved argument remain open (\issue{O04}, \issue{O09}).
+\end{draftclause}
+
+\begin{draftclause}{Destruction on scope exit}{access.dtor}
+
+\pnum The working notation for the destructor of a class \code{T} is \code{\textasciitilde{}T()}. On leaving a scope, objects still owned by its local bindings are destroyed once, in reverse order of completed initialization. This rule also applies to scopes exited by \code{return}, \code{break} or \code{continue}.
+
+\example{A local guard owns a lock and releases it in its destructor. If the guard remains in scope and retains ownership, the lock stays held until scope exit even when the guard is never read.}
+\end{draftclause}
+
 \topic{Transitions}
 \lead{A transition describes an update to a particular object. A caller can compute a transition, retain it and apply it later.}
 
@@ -130,7 +211,7 @@ pure fun sumSquares(limit: int): int {
 \pnum The working notation uses \code{transition T} for both the input and the result. Their static distinction and the binding of a root to a call remain open under \issue{O11}.
 
 \begin{lstlisting}[language=Jvav]
-pure fun move(p: transition Point, dt: int): transition Point {
+pure fun advance(p: transition Point, dt: int): transition Point {
     let next = p.velocity + p.acceleration * dt
     return {
         position = p.position + next * dt
@@ -139,7 +220,7 @@ pure fun move(p: transition Point, dt: int): transition Point {
 }
 \end{lstlisting}
 
-\example{Assume four independent scalar fields, exact arithmetic and a valid root. The function \code{move} computes the new velocity before using it to compute the new position. The display color is independent of the motion.}
+\example{Assume four independent scalar fields, exact arithmetic and a valid root. The function \code{advance} computes the new velocity before using it to compute the new position. The display color is independent of the motion.}
 \end{draftclause}
 
 \begin{draftclause}{Read and write sets}{trans.dependencies}
@@ -161,7 +242,7 @@ Color & Unused & Omitted & Unchanged \\
 
 \pnum The caller must have permission to modify a compatible target. Computing or passing a transition grants no such permission.
 
-\example{The form \code{transition(point) = move(point, 1)} applies the result to \code{point}.}
+\example{The form \code{transition(point) = advance(point, 1)} applies the result to \code{point}.}
 \end{draftclause}
 
 \topic{Transition input state}

@@ -85,7 +85,7 @@ pure fun sumSquares(limit: int): int {
 
 \begin{draftclause}{访问路径}{types.access}
 
-\pnum 以下拟议写法区分值和对已有对象的访问。
+\pnum 下表列出拟议的访问形式。普通形参省略访问修饰符时适用 \clause{access.param}。
 
 \begin{drafttable}{P{.21\linewidth}YY}
 \textbf{写法} & \textbf{含义} & \textbf{限制} \\\midrule
@@ -120,6 +120,87 @@ pure fun sumSquares(limit: int): int {
 \pnum 访问修饰符与状态转移、延迟求值和上下文形参可以如何组合，尚未确定，见 \issue{O10}。
 \end{draftclause}
 
+\clearpage
+{\color{blueink}\meta{\currentpart}\hfill\meta{\draftsection}\par}
+{\draftheadingfont\fontsize{28}{32}\selectfont 形参的访问权限\par}
+\lead{函数可以读取各个实参。形参声明指明函数可以修改哪些实参。}
+
+\begin{draftclause}{只读形参}{access.param}
+
+\pnum 按拟议的普通形参规则，\code{x: T} 与 \code{x: view T} 声明相同的只读访问权限。标量和类类型的对象均适用这一默认规则。
+
+\pnum 对只读形参赋值或复合赋值均非良构。函数不得通过该形参修改对象，也不得将该形参传给要求可变访问的形参。
+
+\begin{lstlisting}[language=Jvav]
+fun next(value: int): int {
+    var local = value
+    local += 1
+    return local
+}
+\end{lstlisting}
+
+\example{即使调用方传入变量，在 \code{next} 中写 \code{value = 0} 或 \code{value += 1} 均非良构。将形参写成 \code{value: view int} 时也有同样的限制。}
+
+\note{本提案取代 \clause{expr.call} 中允许对标量形参的局部绑定赋值的规则。局部变量的赋值规则保持不变。}
+\end{draftclause}
+
+\begin{draftclause}{可变形参}{access.param.mut}
+
+\pnum 形参 \code{x: mut T} 指称调用方提供的对象。实参必须允许修改。通过 \code{x} 赋值会写入该对象。在整个调用期间，形参始终指称同一对象。
+
+\begin{lstlisting}[language=Jvav]
+fun increment(value: mut int) {
+    value += 1
+}
+
+var count = 10
+increment(count)
+\end{lstlisting}
+
+\example{调用结束后，\code{count} 的值为 11。若函数的形参为 \code{n: int}，则该函数不能调用 \code{increment(n)}，因为这次调用要求通过 \code{n} 写入。}
+
+\pnum 调用方可见的写入属于副作用（\clause{effect.general}）。\clause{effect.local} 允许的局部修改不包括这类写入。
+\end{draftclause}
+
+\clearpage
+{\color{blueink}\meta{\currentpart}\hfill\meta{\draftsection}\par}
+{\draftheadingfont\fontsize{28}{32}\selectfont 所有权与析构\par}
+\lead{一个对象可以有多个名字，只有一个所有者。}
+
+\begin{draftclause}{所有者与别名}{access.owner}
+
+\pnum 在本提案中，所有权是所有者与对象之间的关系。同一对象的类型不因拥有或借用而改变。
+
+\pnum 通过构造类类型的对象来初始化局部绑定时，该绑定拥有所构造的对象。直接用这个名字初始化另一个名字时，后者成为别名。别名的生存期不得超出对象的生存期。
+
+\pnum \code{view} 和 \code{mut} 均不转移所有权。仅凭可变路径不得移走或析构对象。
+\end{draftclause}
+
+\begin{draftclause}{所有权转移}{access.move}
+
+\pnum 在暂定写法 \code{let b = move a} 中，\code{a} 必须拥有该对象。表达式 \code{move a} 将析构责任转移给 \code{b}。若 \code{a} 是局部 \code{let} 绑定，则随后读取 \code{a} 或再次移走其值均非良构。
+
+\begin{lstlisting}[language=Jvav]
+let file = File("data.bin")
+{
+    let reader = file
+    inspect(reader)
+}
+let input = move file
+\end{lstlisting}
+
+\example{假定这些声明出现在块内，且 \code{inspect} 不保留借用。退出内层块时，别名的生存期结束。转移后由 \code{input} 负责关闭文件。}
+
+\pnum 移动是否保留对象身份、已有借用是否仍然有效以及如何处理以 \code{move} 传入的实参，尚未确定（\issue{O04}、\issue{O09}）。
+\end{draftclause}
+
+\begin{draftclause}{退出作用域时的析构}{access.dtor}
+
+\pnum 类 \code{T} 的析构函数暂写作 \code{\textasciitilde{}T()}。退出作用域时，仍由该作用域内的局部绑定拥有的对象按初始化完成的逆序各析构一次。因 \code{return}、\code{break} 或 \code{continue} 退出的作用域也适用这条规则。
+
+\example{局部锁凭证在析构时释放锁。若凭证始终持有该锁且留在原作用域中，即使程序从未读取凭证，也会一直持锁到退出作用域。}
+\end{draftclause}
+
 \topic{状态转移}
 \lead{状态转移描述对特定对象的更新。调用方能计算并保存一次转移，待日后再应用。}
 
@@ -130,7 +211,7 @@ pure fun sumSquares(limit: int): int {
 \pnum 暂定写法对输入和结果均使用 \code{transition T}。如何在静态分析时区分二者，以及如何将根对象绑定到调用，尚未确定，见 \issue{O11}。
 
 \begin{lstlisting}[language=Jvav]
-pure fun move(p: transition Point, dt: int): transition Point {
+pure fun advance(p: transition Point, dt: int): transition Point {
     let next = p.velocity + p.acceleration * dt
     return {
         position = p.position + next * dt
@@ -139,7 +220,7 @@ pure fun move(p: transition Point, dt: int): transition Point {
 }
 \end{lstlisting}
 
-\example{假定四个标量字段相互独立，算术运算精确，根对象有效。函数 \code{move} 先计算新速度，再用它计算新位置。显示颜色与运动无关。}
+\example{假定四个标量字段相互独立，算术运算精确，根对象有效。函数 \code{advance} 先计算新速度，再用它计算新位置。显示颜色与运动无关。}
 \end{draftclause}
 
 \begin{draftclause}{读集与写集}{trans.dependencies}
@@ -161,7 +242,7 @@ pure fun move(p: transition Point, dt: int): transition Point {
 
 \pnum 调用方必须有权修改与转移相容的目标。计算或传递转移不赋予该权限。
 
-\example{\code{transition(point) = move(point, 1)} 将结果应用于 \code{point}。}
+\example{\code{transition(point) = advance(point, 1)} 将结果应用于 \code{point}。}
 \end{draftclause}
 
 \topic{状态转移的输入状态}

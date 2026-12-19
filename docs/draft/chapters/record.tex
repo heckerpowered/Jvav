@@ -6,13 +6,13 @@
 \question{O01}{Source text}{Which source encodings are permitted? How should identifiers beyond ASCII be normalized? Which bytes may appear in strings or comments?}
 \question{O02}{Syntax}{Should the language also accept \code{val}? Where else may separators be used? How do collection loops coexist with three-part loops? What distinguishes a transition result from a block?}
 \question{O03}{Numeric types}{What happens on integer overflow, division by zero or division of the minimum integer by negative one? How do floating-point operations round their results and handle exceptional values?}
-\question{O04}{Object identity and ownership}{What determines object identity and storage duration? How do transfer, copying and destruction affect resources? Which operations can a program observe and which may an implementation omit?}
+\question{O04}{Object identity and ownership}{What determines object identity and storage duration? How do copying and destruction affect resources? Does a move preserve identity? Who destroys an argument passed with \code{move}? Which operations can a program observe and which may an implementation omit?}
 \end{draftclause}
 
 \begin{draftclause}{Program structure}{open.program}
 
 \question{O05}{Modules and initialization}{How do imports expose public names across modules? What determines the entry point? What happens when a variable is read before its initializer executes?}
-\question{O06}{Declarations}{How do defaults, named arguments and type inference affect the choice of an overload? Which rules apply to members, callable values and iteration protocols? Which parameter assignments and value categories are retained?}
+\question{O06}{Declarations}{How do defaults, named arguments and type inference affect the choice of an overload? Which rules apply to members, callable values and iteration protocols? Which value categories are retained? Which temporaries and converted arguments can bind to a mutable parameter (\clause{access.param.mut})?}
 \question{O07}{Evaluation order}{In what order are receivers, arguments, operands and assignment targets evaluated? Which side effects of one argument are visible to another? How are computation and application of a transition sequenced?}
 \question{O08}{Side effects}{How does \code{transition fun} constrain a call? How do allocation, mutable borrows, indirect calls and demand for deferred results affect a function’s purity?}
 \end{draftclause}
@@ -22,7 +22,7 @@
 
 \begin{draftclause}{Access and identity}{open.access}
 
-\question{O09}{Borrowing}{What determines the lifetime of a borrow, a reborrow or a temporary? Which aliases can coexist with a mutable path? How long can a closure or deferred computation retain a view?}
+\question{O09}{Borrowing}{What determines the lifetime of a borrow, a reborrow or a temporary? Which aliases can coexist with a mutable path? Which borrows survive a move? How long can a closure or deferred computation retain a view?}
 \question{O10}{Modifiers}{Which combinations of modifiers are permitted on fields, parameters, results, generic declarations and callable types? When does order matter and how are equivalent combinations normalized?}
 \question{O11}{Transition roots}{How does a call bind an object as the root of a transition? What distinguishes the input from the result in the type system? How is the root selected in nested calls or when several objects are eligible?}
 \question{O12}{Validity and replay}{Which writes invalidate a saved transition? Does it matter whether the component was read, was only written or belongs to neither set? What happens on reuse of storage or application of a stale result?}
@@ -76,5 +76,5 @@
 
 \begin{draftclause}{Proposals}{revision.proposals}
 
-\pnum Sections \ref{topic:12}–\ref{topic:18} describe access paths, transitions with a designated root, deferred evaluation, context parameters and value representation. Sections \ref{topic:21}–\ref{topic:23} retain the issue identifiers from J0001.
+\pnum Sections \ref{topic:12}–\ref{topic:18} describe parameter access, ownership, destruction, transitions with a designated root, deferred evaluation, context parameters and value representation. Sections \ref{topic:21}–\ref{topic:23} retain the issue identifiers from J0001.
 \end{draftclause}
