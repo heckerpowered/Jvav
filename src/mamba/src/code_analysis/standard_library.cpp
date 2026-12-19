@@ -1,0 +1,181 @@
+#include <code_analysis/standard_library.h>
+
+#include <code_analysis/binding/namespaces.h>
+#include <code_analysis/lexer/lexer.h>
+
+#include <algorithm>
+#include <map>
+#include <set>
+#include <utility>
+
+namespace mamba {
+    source_target native_source_target() {
+        return source_target::MAMBA_STREAM_TARGET;
+    }
+
+    source_target source_target_for(std::string_view machine) {
+        // Select sources before binding so that syscall numbers and handle
+        // declarations belong to the target even during cross-compilation.
+        if (machine.empty() || native_source_target() == source_target::provider) return native_source_target();
+        if (machine == "aarch64_darwin") return source_target::darwin_arm64;
+        if (machine == "aarch64_linux") return source_target::linux_arm64;
+        if (machine == "x86_64_darwin") return source_target::darwin_x86_64;
+        if (machine == "x86_64_linux") return source_target::linux_x86_64;
+        if (machine == "aarch64_windows" || machine == "x86_64_windows") return source_target::windows;
+        if (machine == "aarch64" || machine == "x86_64") {
+            const auto host = native_source_target();
+            if (host == source_target::windows) return host;
+            if (host == source_target::darwin_arm64 || host == source_target::darwin_x86_64)
+                return machine == "aarch64" ? source_target::darwin_arm64 : source_target::darwin_x86_64;
+            return machine == "aarch64" ? source_target::linux_arm64 : source_target::linux_x86_64;
+        }
+        return source_target::provider;
+    }
+
+    namespace {
+        using enum source_target;
+        constexpr std::pair<std::string_view, source_target> targets[] = {
+            { "linux_arm64", linux_arm64 }, { "linux_x86_64", linux_x86_64 },
+            { "darwin_arm64", darwin_arm64 }, { "darwin_x86_64", darwin_x86_64 },
+            { "windows", windows }, { "provider", provider }
+        };
+
+        std::string_view selector(std::string_view source) {
+            constexpr std::string_view prefix = "// jvav:target ";
+            if (source.starts_with("\xef\xbb\xbf")) source.remove_prefix(3);
+            if (!source.starts_with(prefix)) return {};
+            source.remove_prefix(prefix.size());
+            return source.substr(0, source.find_first_of(" \t\r\n"));
+        }
+    }
+
+    bool source_enabled(std::string_view source, source_target target) {
+        const auto label = selector(source);
+        if (label.empty()) return true;
+        if (label == "hosted") return target != provider;
+        if (label == "posix") return target != windows && target != provider;
+        for (auto [name, candidate] : targets) if (label == name) return target == candidate;
+        // Never hide a source on account of an unrecognized comment.
+        return true;
+    }
+
+    source_target editing_target(std::string_view text) {
+        if (source_enabled(text, native_source_target())) return native_source_target();
+        for (auto [name, target] : targets) if (source_enabled(text, target)) return target;
+        return native_source_target();
+    }
+
+    std::span<const library_source> all_library_sources() {
+        static constexpr library_source library[] = {
+#include <stdlib.inc>
+        };
+        return library;
+    }
+
+    std::span<const library_source> standard_library() {
+        static const auto selected = [] {
+            std::vector<library_source> result;
+            for (const auto& file : all_library_sources())
+                if (source_enabled(file.text, native_source_target())) result.push_back(file);
+            return result;
+        }();
+        return selected;
+    }
+
+    namespace {
+        bool declares_machine(std::string_view source, std::string_view machine) {
+            if (!source.contains("architecture") || !source.contains(machine)) return false;
+            return std::visit([&](const auto& tokens) {
+                auto text = [&](std::size_t i) { return source.substr(tokens.starts[i], tokens.lengths[i]); };
+                std::size_t depth = 0;
+                for (std::size_t i = 0; i + 2 < tokens.kinds.size(); ++i) {
+                    using enum token_kind;
+                    const auto kind = tokens.kinds[i];
+                    if (kind == open_brace) ++depth;
+                    if (kind == close_brace && depth) --depth;
+                    if (depth || kind != identifier || tokens.kinds[i + 1] != identifier) continue;
+                    const auto next = tokens.kinds[i + 2];
+                    if ((next == colon || next == open_brace) && text(i) == "architecture" && text(i + 1) == machine) return true;
+                }
+                return false;
+            }, lex({ 0, source }));
+        }
+
+        // Leave diagnostics and name resolution to the normal front end.
+        namespace_scope directives(std::string_view source) {
+            using enum token_kind;
+            namespace_scope scope;
+            const auto tokens = lex_directives(source);
+            const auto& kinds = tokens.kinds;
+            for (std::size_t i = 0; i < kinds.size();) {
+                const auto keyword = kinds[i++];
+                if (keyword == semicolon) continue;
+                if (keyword != namespace_keyword && keyword != import_keyword) break;
+                if (i == kinds.size() || kinds[i] != identifier) break;
+                const auto start = tokens.starts[i];
+                while (i + 2 < kinds.size() && kinds[i + 1] == dot && kinds[i + 2] == identifier) i += 2;
+                const auto end = tokens.starts[i] + tokens.lengths[i];
+                auto name = path_name(source.substr(start, end - start));
+                if (keyword == namespace_keyword) scope.name = std::move(name);
+                else scope.imports.push_back(std::move(name));
+                ++i;
+            }
+            return scope;
+        }
+    } // namespace
+
+    std::string source_namespace(std::string_view source) {
+        return directives(source).name;
+    }
+
+    std::vector<library_source> standard_library_for(std::span<const std::string_view> sources, std::string_view machine) {
+        return standard_library_for(sources, machine, source_target_for(machine));
+    }
+
+    std::vector<library_source> standard_library_for(std::span<const std::string_view> sources, std::string_view machine, source_target target) {
+        std::set<std::string> provided;
+        std::vector<std::string> pending;
+        for (const auto source : sources) {
+            auto scope = directives(source);
+            if (!scope.name.empty()) provided.insert(std::move(scope.name));
+            pending.append_range(scope.imports);
+            if (!machine.empty() && declares_machine(source, machine)) machine = {};
+        }
+        if (!machine.empty()) {
+            for (const auto& file : all_library_sources()) {
+                if (source_enabled(file.text, target) && declares_machine(file.text, machine)) pending.push_back(source_namespace(file.text));
+            }
+        }
+        if (pending.empty()) return {};
+
+        std::multimap<std::string, library_source> modules;
+        for (const auto& file : all_library_sources()) {
+            if (source_enabled(file.text, target)) modules.emplace(source_namespace(file.text), file);
+        }
+        std::vector<library_source> result;
+        std::vector<library_source> extensions;
+        while (!pending.empty()) {
+            const auto [name, first] = provided.insert(std::move(pending.back()));
+            pending.pop_back();
+            if (!first) continue;
+            const auto [begin, end] = modules.equal_range(*name);
+            for (auto it = begin; it != end; ++it) {
+                const auto& file = it->second;
+                // A specialization shared by two modules must not pull in
+                // the other module's native dependencies on its own.
+                if (std::string_view(file.path).ends_with(".extension.jvav")) {
+                    extensions.push_back(file);
+                    continue;
+                }
+                result.push_back(file);
+                pending.append_range(directives(file.text).imports);
+            }
+        }
+        for (const auto& file : extensions) {
+            const auto imports = directives(file.text).imports;
+            if (std::ranges::all_of(imports, [&](const auto& name) { return provided.contains(name); }))
+                result.push_back(file);
+        }
+        return result;
+    }
+} // namespace mamba

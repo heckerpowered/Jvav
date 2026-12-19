@@ -1,0 +1,12 @@
+namespace std.build
+
+/** Each flag identifies one managed output format. Both are false for other outputs and checks. */
+struct build_context {
+    val jvm: bool
+    val msil: bool
+}
+
+/** The name supplies the default output stem. Sources live under src/ beside build.jvav. */
+class project {
+    val name: string
+}
