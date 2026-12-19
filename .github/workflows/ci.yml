@@ -209,6 +209,14 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           tag="v$JVAV_VERSION"
+          # GITHUB_TOKEN cannot create a release from a different workflow revision.
+          workflows=$(gh api "repos/$GH_REPO/contents/.github?ref=main" \
+            --jq '.[] | select(.name == "workflows") | .sha')
+          if [[ "$workflows" != "$(git rev-parse HEAD:.github/workflows)" ]]; then
+            echo "::notice::Skipping $tag because main has newer workflows. The packages remain available as artifacts."
+            exit 0
+          fi
+
           # Partial reruns can outlive artifacts from the original build.
           assets=(jvav-toolchain-{linux-x64,macos-arm64}.tar.gz jvav-toolchain-windows-x64.zip
                   jvav-vscode-{linux-x64,macos-arm64,windows-x64}.vsix)

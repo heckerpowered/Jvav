@@ -73,4 +73,6 @@ When a change affects a documented command, example or language rule, update the
 
 [CI](https://github.com/heckerpowered/Jvav/actions/workflows/ci.yml) builds the toolchain and VS Code extension on Linux x64, macOS arm64 and Windows x64. The `Compile` check summarizes the platform builds. Branch and pull request builds provide workflow artifacts.
 
-Successful pushes to `main` publish development builds titled `Jvav 0.1.N` and tagged `v0.1.N`. The patch number `N` is the CI run number, shared with the bundled VSIX. Reruns keep the same number. Other branches and pull requests also use run numbers, so releases can skip numbers. Write commit subjects in English for the changelog shown on the release page.
+Successful pushes to `main` publish development builds titled `Jvav 0.1.N` and tagged `v0.1.N`. If the workflows on `main` change before publication, the older build remains available as workflow artifacts. The next release lists changes since the previous release. Write commit subjects in English for this changelog.
+
+The patch number `N` is the CI run number, shared with the VSIX. Reruns keep the same number. Other branches and pull requests also use run numbers, so releases can skip numbers.
