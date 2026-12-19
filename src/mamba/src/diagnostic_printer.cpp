@@ -80,23 +80,66 @@ namespace {
     }
 } // namespace
 
-bool print_diagnostics(const char* path, std::string_view source, const mamba::compilation_unit_result& file) {
+static void print_source_message(const char* path, std::string_view source, const mamba::compilation_unit_result& file,
+                                 mamba::source_span span, std::string_view description, const char* label, const char* highlight) {
     const auto& starts = file.syntax.lexical.line_starts;
     const auto color = color_terminal();
     const auto reset = os_c_str(color ? "\033[0m" : "");
+    const auto next = std::upper_bound(starts.begin(), starts.end(), span.offset);
+    const auto number = next - starts.begin();
+    const auto start = *(next - 1);
+    const auto end = next == starts.end() ? source.size() : *next;
+    const auto offset = span.offset - start;
+    perrln(os_c_str(color ? "\033[1m" : ""), os_c_str(path), reset, ":", number, ":", offset + 1, ": ", os_c_str(color ? highlight : ""), os_c_str(label), ":", reset, " ", strvw(description));
+    print_line(number, source.substr(start, end - start), offset, span.length, color);
+}
+
+void print_diagnostic(const char* path, std::string_view source, const mamba::compilation_unit_result& file, mamba::diagnostic_view diagnostic) {
+    const bool error = diagnostic.severity == mamba::diagnostic_severity::error;
+    print_source_message(path, source, file, diagnostic.span, diagnostic.description,
+                         file.syntax.language(error ? mamba::msg::error : mamba::msg::warning), error ? "\033[91m" : "\033[93m");
+}
+
+static void print_notes(const char* path, std::string_view source, const mamba::compilation_unit_result& file,
+                        const mamba::binding_diagnostic* binding) {
+    if (!binding) return;
+    for (const auto& note : binding->notes)
+        print_source_message(path, source, file, note.span, note.message, file.syntax.language(mamba::msg::note), "\033[96m");
+}
+
+bool print_diagnostics(const char* path, std::string_view source, const mamba::compilation_unit_result& file) {
     bool success = true;
-    for (const auto& [span, description, severity] : mamba::diagnostics_for(file)) {
-        const auto next = std::upper_bound(starts.begin(), starts.end(), span.offset);
-        const auto number = next - starts.begin();
-        const auto start = *(next - 1);
-        const auto end = next == starts.end() ? source.size() : *next;
-        const auto offset = span.offset - start;
-        const bool error = severity == mamba::diagnostic_severity::error;
-        if (error) success = false;
-        const auto label = file.syntax.language(error ? mamba::msg::error : mamba::msg::warning);
-        const auto highlight = error ? "\033[91m" : "\033[93m";
-        perrln(os_c_str(color ? "\033[1m" : ""), os_c_str(path), reset, ":", number, ":", offset + 1, ": ", os_c_str(color ? highlight : ""), os_c_str(label), ":", reset, " ", strvw(description));
-        print_line(number, source.substr(start, end - start), offset, span.length, color);
+    for (const auto& [diagnostic, binding] : mamba::detailed_diagnostics_for(file)) {
+        print_diagnostic(path, source, file, diagnostic);
+        print_notes(path, source, file, binding);
+        if (diagnostic.severity == mamba::diagnostic_severity::error) success = false;
+    }
+    return success;
+}
+
+bool print_diagnostics(const mamba::compilation_context& compilation, std::size_t index,
+                       std::span<const std::string_view> sources, const std::function<const char*(std::size_t)>& path) {
+    bool success = true;
+    const auto& file = compilation.files[index];
+    for (const auto& [diagnostic, binding] : mamba::detailed_diagnostics_for(file)) {
+        if (diagnostic.severity == mamba::diagnostic_severity::error) success = false;
+        if (!binding || !binding->has_context()) {
+            print_diagnostic(path(index), sources[index], file, diagnostic);
+            print_notes(path(index), sources[index], file, binding);
+            continue;
+        }
+        const auto detail = mamba::explain_template(compilation, index, *binding,
+            [&](std::size_t i) { return sources[i]; });
+        const auto site = binding->argument ? binding->argument->file_index : index;
+        const auto span = binding->argument ? binding->argument->span : diagnostic.span;
+        print_diagnostic(path(site), sources[site], compilation.files[site], { span, detail.message, diagnostic.severity });
+        print_notes(path(index), sources[index], file, binding);
+        for (const auto& note : detail.related) {
+            const auto& starts = compilation.files[note.file_index].syntax.lexical.line_starts;
+            const auto next = std::upper_bound(starts.begin(), starts.end(), note.span.offset);
+            perrln("  ", os_c_str(path(note.file_index)), ":", next - starts.begin(), ":", note.span.offset - *(next - 1) + 1,
+                   "  ", strvw(std::string_view(note.message)));
+        }
     }
     return success;
 }

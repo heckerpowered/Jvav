@@ -20,11 +20,46 @@ A source diagnostic shows the location and message, the source line and a marker
 
 ```text
 bad.jvav:1:9: error: undeclared identifier 'missing'
-  1 | let x = missing
+  1 | val x = missing
     |         ^~~~~~~
 ```
 
 On terminals that support color, errors appear in red, warnings in yellow and markers in green. Redirecting standard error or setting `NO_COLOR` to a nonempty value selects plain text.
+
+## Tracing a secret value
+
+When a `constant_time` check cannot establish that an index, shift count or loop condition is public, the error marks the use. The path starts with the source and ends at the use. Each arrow points to a value or operation that depends on the preceding value.
+
+For example, `secret parameter 'key' → offset → index → array index` means that `offset` depends on `key`, `index` depends on `offset`, and the array access uses `index`. The notes start at the declaration of `key` and follow the same direction. A borrowed local may have unknown secrecy even when the compiler cannot identify a secret input.
+
+The command line shows a source excerpt for each step. The language server attaches the steps to the error as related locations. The checker reports one dependency path and considers all writes to each local, including writes in later loop iterations. A note at a borrow or call explains where the checker could no longer establish that a value was public.
+
+## Reading a template diagnostic
+
+Read the first line for the cause. When two arguments give different types for the same template parameter, the compiler marks the conflicting argument and identifies both sources of the type. For example, consider this declaration and call.
+
+```jvav
+fun choose<T>(left: T, right: T): T = left
+val result = choose(1, "2")
+```
+
+The English message reads `'choose' needs one type for 'T', but argument 1 gives int and argument 2 gives string`. If the caller intended two numbers, pass `choose(1, 2)`. If it intended two strings, pass `choose("1", "2")`.
+
+Errors inside a template body include the instance being checked. The command line lists related locations under the source marker. In VS Code, follow the related locations to the caller or the declarations involved. When the definition is in another file, the calling file also shows the error at the call site.
+
+For a failure during a pack iteration or fold, the compiler can mark the original argument even when another template forwards the pack. For example, the addition below fails on argument 4, `"12"`. The related locations include the fold expression and both calls. Arguments are numbered from 1, excluding the receiver in a method call.
+
+```jvav
+fun subtotal<Items...>(items: Items...): int = (0 + ... + items)
+fun invoice<Items...>(items: Items...): int = subtotal(items...)
+val total = invoice(120, 35, 8, "12")
+```
+
+An empty fold may need an initial value. For example, if an empty product should be 1, write `(1 * ... * factors)` for a left fold or `(factors * ... * 1)` for a right fold.
+
+Read the declaration alongside the concrete call to see which form the compiler selected. For example, `inspect<int, Box>` can use the partial specialization `inspect<int, U>(a: int, b: U): int`. The notes distinguish primary templates, full and partial specializations, and show the receiver for extension functions. When the call is ambiguous, the notes list candidate signatures. An instruction with no matching overload also lists available forms.
+
+Long call paths show the outermost call and the two calls closest to the error. The omitted count indicates how many intermediate calls were skipped. Up to three candidate declarations are shown. These display limits do not affect template selection.
 
 ## Default language
 
