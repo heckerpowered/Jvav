@@ -1,0 +1,210 @@
+"""Exercise instruction lookup through the server's JSON-RPC boundary."""
+
+import json
+import subprocess
+import sys
+
+
+URI = "file:///instruction-statements.jvav"
+requests = []
+version = 0
+
+
+def send(method, params, key=None):
+    message = {"jsonrpc": "2.0", "method": method, "params": params}
+    if key is not None:
+        message["id"] = key
+    body = json.dumps(message).encode()
+    requests.append(b"Content-Length: %d\r\n\r\n" % len(body) + body)
+
+
+def change(text):
+    global version, source
+    version += 1
+    source = text
+    document = {"uri": URI, "version": version}
+    if version == 1:
+        send("textDocument/didOpen", {"textDocument": dict(document, languageId="jvav", text=text)})
+    else:
+        send("textDocument/didChange", {"textDocument": document, "contentChanges": [{"text": text}]})
+
+
+def query(key, operation, after=None, trigger=None, **options):
+    params = {"textDocument": {"uri": URI}}
+    params.update(options)
+    if after is not None:
+        prefix = source[:source.index(after) + len(after)]
+        column = len(prefix.split("\n")[-1].encode("utf-16-le")) // 2
+        params["position"] = {"line": prefix.count("\n"), "character": column}
+    if trigger:
+        params["context"] = {"triggerKind": 2, "triggerCharacter": trigger}
+    send("textDocument/" + operation, params, key)
+
+
+send("initialize", {"locale": "en"}, "init")
+send("initialized", {})
+programs = {
+    "aarch64": ("add(x0, x0, x1); ret()", "add", "x0"),
+    "x86_64": ("mov(rax, rdi); add(rax, rsi); ret()", "mov", "rax"),
+    "jvm": ("iload_0(); iload_1(); iadd(); ireturn()", "iadd", None),
+    "msil": ("ldarg_0(); ldarg_1(); add(); ret()", "ldarg_0", None),
+}
+for target, (body, word, register) in programs.items():
+    change(f"import std.intrinsic.{target}\nfun sum(a: int, b: int): int {{\n    {body}\n}}\n")
+    query(target + "-hover", "hover", word[:2])
+    query(target + "-complete", "completion", word)
+    query(target + "-tokens", "semanticTokens/full")
+    if register:
+        query(target + "-register", "hover", register)
+        query(target + "-args", "completion", word + "(", "(")
+
+change("import std.intrinsic.aarch64\nfun branch(): int {\n    b_eq(done)\n    mov(w0, 3)\n    label(done)\n    ret()\n}")
+query("branch", "hover", "b_eq")
+query("label", "definition", "done")
+query("label-suggestions", "completion", "b_eq(", "(")
+query("register-conflict", "rename", "b_eq(do", newName="x22")
+change("import std.intrinsic.aarch64\nfun select(eq: int): int { cbz(w0, eq); csel(w0, w0, w1, eq); label(eq); ret() }")
+overlap = version
+query("label-rename", "rename", "label(eq", newName="finished")
+change("import std.intrinsic.jvm\nfun jump() { label(again); goto(\n}")
+query("unfinished-branch", "completion", "goto(", "(")
+change("import std.intrinsic.jvm\nfun empty() { return_() }")
+query("keyword", "hover", "return_")
+change("import std.intrinsic.x86_64\nfun example() { vmlaunch(); ret() }")
+query("vm", "completion", "vml")
+change("fun example() { iload_0() }")
+query("auto", "completion", "ilo")
+change("import std.intrinsic.jvm\nfun example() { iload_0() }")
+query("already", "completion", "ilo")
+change("import std.intrinsic.aarch64\nfun example() { iload_0() }")
+query("switched", "completion", "ilo")
+change("""import std.intrinsic.jvm
+fun twice(n: int): int = n + n
+fun use(x: int): int {
+    var temp = x
+    iload(temp); iload(x); iadd(); istore(temp)
+    iload(temp); invokestatic(twice); ireturn()
+}
+""")
+query("slot", "definition", "iload(te")
+query("slot-hover", "hover", "iload(te")
+query("arg", "definition", "iload(x")
+query("method", "definition", "invokestatic(tw")
+query("rename", "rename", "istore(te", newName="value")
+query("same-line", "completion", "iload(x); iad")
+for target, fragment in (("aarch64", "add(x0, "), ("x86_64", "mov(rax, "), ("jvm", "iinc(temp, "), ("msil", "ldarg(")):
+    change(f"import std.intrinsic.{target}\nfun example(n: int) {{\n    var temp = n\n    {fragment}\n}}")
+    query(target + "-help", "signatureHelp", fragment)
+for target, op in (("jvm", "iload"), ("jvm", "istore"), ("jvm", "getstatic"), ("msil", "ldarg"), ("msil", "stloc")):
+    change(f"import std.intrinsic.{target}\nvar top = 1\nfun example(n: int) {{\n    var temp = n\n    val fixed = n\n    {op}(\n}}")
+    query(op + "-slots", "completion", op + "(", "(")
+change("import std.intrinsic.aarch64\nfun example(n: int): int { return add(n, n) }")
+query("expression", "signatureHelp", "add(n,")
+change("import std.intrinsic.aarch64\nforceinline fun example() { ret() }")
+forced = version
+change("import std.intrinsic.aarch64\nfun example(n: string): string { ret() }")
+invalid_signature = version
+change("import std.intrinsic.jvm\nfun jump() { goto(missing); return_() }")
+bad_label = version
+change("import std.intrinsic.jvm\nfun jump() { goto(done); label(done); return_() }")
+fixed_label = version
+change("import std.intrinsic.jvm\nfun test() { invokedynamic(test); return_() }")
+unavailable = version
+query("reference", "hover", "invokedyn")
+query("restricted", "completion", "invokedyn")
+change("import std.intrinsic.aarch64\nfun test() { // add\n    ret()\n}")
+query("comment", "completion", "// add")
+send("shutdown", {}, "end")
+send("exit", {})
+response = subprocess.run([sys.argv[1]], input=b"".join(requests), capture_output=True, check=True, timeout=60)
+replies = {}
+diagnostics = {}
+data = response.stdout
+while data:
+    header, data = data.split(b"\r\n\r\n", 1)
+    size = int(header.split(b":")[1])
+    message = json.loads(data[:size])
+    data = data[size:]
+    if "id" in message:
+        if message["id"] == "register-conflict":
+            replies[message["id"]] = message["error"]["code"]
+            continue
+        assert "error" not in message, message
+        replies[message["id"]] = message["result"]
+    elif message["method"] == "textDocument/publishDiagnostics":
+        diagnostics[message["params"].get("version")] = message["params"]["diagnostics"]
+        if message["params"].get("version", 0) <= 4:
+            assert not message["params"]["diagnostics"], message
+
+
+def items(key, name):
+    result = replies[key]
+    entries = result["items"] if isinstance(result, dict) else result
+    return [item for item in entries if item["label"] == name]
+
+
+def semantic_tokens(target, body):
+    types = replies["init"]["capabilities"]["semanticTokensProvider"]["legend"]["tokenTypes"]
+    data = replies[target + "-tokens"]["data"]
+    line = column = 0
+    tokens = []
+    for i in range(0, len(data), 5):
+        lines, offset, size, kind, _ = data[i:i + 5]
+        line += lines
+        column = offset if lines else column + offset
+        if line == 2:
+            tokens.append((("    " + body)[column:column + size], types[kind]))
+    return tokens
+
+
+for target, (body, word, register) in programs.items():
+    hover = replies[target + "-hover"]["contents"]["value"]
+    assert f"instruction({target}) {word}" in hover and "reference only" not in hover, hover
+    matches = items(target + "-complete", word)
+    assert any(f"instruction({target})" in item["detail"] for item in matches), matches
+    tokens = semantic_tokens(target, body)
+    assert (word, "function") in tokens, tokens
+    if register:
+        assert (register, "variable") in tokens, tokens
+        assert "register " + register in replies[target + "-register"]["contents"]["value"]
+        assert items(target + "-args", register)
+assert "b.eq" in replies["branch"]["contents"]["value"]
+assert replies["label"]["range"]["start"]["line"] == 4
+assert items("label-suggestions", "done") and not items("label-suggestions", "x0")
+assert items("unfinished-branch", "again")
+assert replies["register-conflict"] == -32803
+assert not diagnostics[overlap], diagnostics[overlap]
+assert len(replies["label-rename"]["changes"][URI]) == 2
+assert "Opcode 0xB1" in replies["keyword"]["contents"]["value"]
+assert items("vm", "vmlaunch")
+assert "import std.intrinsic.jvm" in items("auto", "iload_0")[0]["additionalTextEdits"][0]["newText"]
+assert "additionalTextEdits" not in items("already", "iload_0")[0]
+assert not items("switched", "iload_0")
+assert replies["slot"]["range"]["start"]["line"] == 3
+assert "temp" in replies["slot-hover"]["contents"]["value"]
+assert replies["arg"]["range"]["start"]["line"] == 2
+assert replies["method"]["range"]["start"]["line"] == 1
+assert len(replies["rename"]["changes"][URI]) == 4, replies["rename"]
+assert items("same-line", "iadd")
+for target in programs:
+    info = replies[target + "-help"]
+    signature = info["signatures"][info["activeSignature"]]
+    assert info["activeParameter"] == (0 if target == "msil" else 1), info
+    assert signature["label"].startswith("instruction(" + target + ")"), signature
+    assert len(signature["parameters"]) > info["activeParameter"]
+assert replies["jvm-help"]["signatures"][0]["label"].endswith("iinc(local, delta)")
+assert replies["expression"] is None
+assert items("iload-slots", "fixed") and not items("iload-slots", "top")
+assert items("istore-slots", "temp") and not items("istore-slots", "fixed")
+assert items("getstatic-slots", "top") and not items("getstatic-slots", "temp")
+assert items("ldarg-slots", "n") and not items("ldarg-slots", "temp")
+assert items("stloc-slots", "temp") and not items("stloc-slots", "n") and not items("stloc-slots", "fixed")
+assert "forceinline" in diagnostics[forced][0]["message"]
+assert "scalar signature" in diagnostics[invalid_signature][0]["message"]
+assert "label" in diagnostics[bad_label][0]["message"]
+assert not diagnostics[fixed_label]
+assert "bootstrap" in diagnostics[unavailable][0]["message"]
+assert "bootstrap" in replies["reference"]["contents"]["value"]
+assert not items("restricted", "invokedynamic")
+assert not items("comment", "add")
+print("Instruction hovers, register suggestions, local labels and imports passed")

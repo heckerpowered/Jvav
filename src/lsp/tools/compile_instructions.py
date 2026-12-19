@@ -35,6 +35,58 @@ def describe(forms):
     return "\n".join(preview)
 
 
+def managed_parameters(row):
+    name = row["mnemonic"]
+    layout = row.get("operands", "-")
+    if layout == "-":
+        return "()"
+    if name == "wide":
+        return "(opcode, slot, ...)"
+    if name == "tableswitch":
+        return "(default_label, low, labels...)"
+    if name == "lookupswitch":
+        return "(default_label, key, label, ...)"
+    if name == "switch":
+        return "(labels...)"
+    if name == "multianewarray":
+        return "(type, dimensions)"
+    if layout.startswith("offset:"):
+        return "(label)"
+    if layout.startswith("pool:"):
+        if name.startswith("invoke"):
+            return "(method)"
+        if row["kind"] == "FIELD_ACCESS":
+            return "(field)"
+        return "(value)" if name.startswith("ldc") else "(type)"
+    return "(" + ", ".join(field.split(":")[0] for field in layout.split()) + ")"
+
+
+def native_parameters(target, forms):
+    # Show only forms whose operand boundaries are explicit. A complex
+    # decorator or an implicit register is still visible in the full preview.
+    signatures = {}
+    for row in forms:
+        text = row["assembly"]
+        if row["kind"] == "MnemonicAlias" or not text or text == "-":
+            continue
+        if target == "x86_64":
+            text = re.sub(r"\{[^{}]*\|([^{}]*)\}", r"\1", text)
+        opcode, _, operands = text.partition(" ")
+        if not operands and opcode != row["mnemonic"] and "{" not in opcode:
+            continue
+        operands = re.sub(r"\[[^\[\]]+\]!?", "$address", operands)
+        if operands and not re.fullmatch(r"\$\w+(,\s*\$\w+)*", operands):
+            continue
+        for pair in re.findall(r"SeqPairClassOperand:(\$\w+)", row["inputs"]):
+            operands = operands.replace(pair, f"{pair}1, {pair}2")
+        signature = "(" + operands.replace("$", "") + ")"
+        # Keep short, baseline forms ahead of optional CPU extensions.
+        order = (row["predicates"] != "-", signature.count(","), len(signature))
+        if signature not in signatures or order < signatures[signature]:
+            signatures[signature] = order
+    return sorted(signatures, key=signatures.get)[:6] or ["(...)"]
+
+
 def entries(paths):
     grouped = defaultdict(list)
     for path in paths:
@@ -47,10 +99,16 @@ def entries(paths):
         alias = ""
         if target == "x86_64" and mnemonic in {"vmlaunch", "vmresume", "vmrun"}:
             alias = "vmenter"
-        yield prefix + identifier, target + " " + mnemonic, describe(forms), alias
+        if "opcode" in forms[0]:
+            parameters = [managed_parameters(forms[0])]
+        else:
+            parameters = native_parameters(target, forms)
+        yield prefix + identifier, target + " " + mnemonic, describe(forms), alias, parameters
 
 
 if __name__ == "__main__":
     with Path(sys.argv[1]).open("w", encoding="utf-8") as output:
-        for entry in sorted(entries(map(Path, sys.argv[2:]))):
-            output.write("    { " + ", ".join(map(json.dumps, entry)) + " },\n")
+        for *entry, parameters in sorted(entries(map(Path, sys.argv[2:]))):
+            fields = ", ".join(map(json.dumps, entry))
+            signatures = ", ".join(map(json.dumps, parameters))
+            output.write(f"    {{ {fields}, false, {{ {signatures} }} }},\n")

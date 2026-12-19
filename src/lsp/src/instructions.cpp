@@ -1,35 +1,75 @@
 #include <instructions.h>
 
+#include <algorithm>
 #include <string>
 
 namespace jvav {
     namespace {
-        struct reference {
-            std::string_view label;
-            std::string_view name;
-            std::string_view documentation;
-            std::string_view alias;
+        constexpr instruction_reference builtin(std::string_view label, std::string_view signature, std::string_view documentation) {
+            return { label, signature, documentation, "", true };
+        }
+
+        constexpr instruction_reference builtins[] = {
+            builtin("__aligned", "__aligned(ptr: T*, bytes: usize): bool",
+                    "Inside __assume, promises a power-of-two byte alignment. The alignment must be constant."),
+            builtin("__assume", "fun __assume(condition: bool): void",
+                    "Establishes a side-effect-free condition without a runtime check. Unproven conditions require unsafe. "
+                    "Combine __readable, __writable and __aligned with &&."),
+            builtin("__assume_bounds", "fun __assume_bounds(ptr: T*, count: usize): T*",
+                    "Compatibility form returning the same pointer. Prefer __assume with __readable or __writable. "
+                    "Unproven bounds require unsafe."),
+            builtin("__exchange_acquire", "unsafe fun __exchange_acquire(ptr: uint32*, value: uint32): uint32",
+                    "Atomically replaces the word at ptr with value and returns the previous value. "
+                    "Uses acquire ordering. Requires an unsafe context and a writable, 4-byte-aligned word."),
+            builtin("__exclusive", "__exclusive(resource): bool",
+                    "Compile-time exclusive access to a named resource. Use in requires, unsafe requires, ensures or a standalone __assume."),
+            builtin("__fastfail", "noreturn fun __fastfail(): void",
+                    "Terminates execution immediately with a trap. Control never returns to the caller."),
+            builtin("__fence", "__fence(order: enum): void",
+                    "Emits a thread fence. The five enum members select relaxed (no fence), acquire, release, acquire-release and sequentially consistent ordering, in declaration order."),
+            builtin("__is_same", "consteval fun __is_same<T, U>(): bool",
+                    "Returns true at compile time if T and U denote the same type. Takes two type arguments and no value arguments."),
+            builtin("__readable", "__readable(ptr: T*, count: usize): bool",
+                    "Inside __assume, promises count readable elements starting at a named pointer."),
+            builtin("__store_release", "unsafe fun __store_release(ptr: uint32*, value: uint32): void",
+                    "Atomically stores value at ptr with release ordering. "
+                    "Requires an unsafe context and a writable, 4-byte-aligned word."),
+            builtin("__syscall3", "unsafe fun __syscall3(number: usize, a: usize, b: usize, c: usize): isize",
+                    "Issues a native three-argument system call. Use the target kernel ABI. Errors return negative errno."),
+            builtin("__writable", "__writable(ptr: T*, count: usize): bool",
+                    "Inside __assume, promises count writable elements starting at a named mutable pointer.")
         };
 
-        constexpr reference catalog[] = {
+        constexpr instruction_reference catalog[] = {
 #include "instructions.inc"
         };
     } // namespace
 
-    boost::json::value instruction_completions(std::string_view prefix) {
+    const instruction_reference* find_instruction(std::string_view name) {
+        for (const auto& entry : builtins) if (name == entry.label) return &entry;
+        const auto entry = std::ranges::lower_bound(catalog, name, {}, &instruction_reference::label);
+        return entry != std::end(catalog) && entry->label == name ? entry : nullptr;
+    }
+
+    boost::json::value instruction_completions(std::string_view prefix, boost::json::array items) {
         namespace json = boost::json;
-        json::array items;
-        if (std::string_view("__fence").starts_with(prefix)) {
-            items.push_back(json::object{ { "label", "__fence" }, { "kind", 3 }, { "detail", "Thread fence (five-member enum)" } });
+        for (const auto& entry : builtins) {
+            if (!entry.label.starts_with(prefix)) continue;
+            items.push_back(json::object{
+                { "label", entry.label }, { "kind", 3 }, { "detail", entry.name }, { "documentation", entry.documentation }
+            });
         }
 
-        // Ask the client to refresh the list while narrowing a large catalog.
-        constexpr std::size_t limit = 128;
-        if (prefix == "__") {
-            for (auto target : { "__aarch64_", "__x86_64_", "__jvm_", "__msil_" }) {
+        for (std::string_view target : { "__aarch64_", "__x86_64_", "__jvm_", "__msil_" }) {
+            if (target != prefix && target.starts_with(prefix)) {
                 items.push_back(json::object{ { "label", target }, { "kind", 9 }, { "detail", "Instruction reference" } });
             }
-        } else {
+        }
+
+        // Refresh after the first underscore, before the client can filter
+        // an ordinary identifier list down to unrelated names containing "_".
+        constexpr std::size_t limit = 128;
+        if (prefix.size() > 2) {
             const auto query = prefix.substr(2);
             for (const auto& entry : catalog) {
                 const auto marker = entry.name.find(' ');
