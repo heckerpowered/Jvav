@@ -1,6 +1,12 @@
-# Mamba lexer design
+# The Mamba front end
 
-The lexer lets work on different files, different regions of a file and downstream parsing overlap as early as possible. Its basic operation takes a read-only range of source bytes and produces ordered tokens, line starts and diagnostics. For a given input, the result must be independent of task order, chunk boundaries and SIMD width.
+Mamba reads source files, parses them into syntax trees, resolves names and types, and checks control flow and purity. The compiler and language server share this analysis.
+
+- To use the front end from C++, start with [the integration guide](#7-integration).
+- To change how Mamba scans source files, see [the lexer core](#2-lexer-core) and [chunk boundaries](#3-safe-chunk-boundaries).
+- To trace a diagnostic, follow [name lookup](#8-declarations-and-name-lookup), [semantic binding](#9-semantic-binding), [control flow](#10-statement-lowering-and-control-flow-graphs) and [purity checking](#11-purity-checking).
+
+The lexer processes read-only source ranges and produces ordered tokens, line starts and diagnostics. Task order, chunk boundaries and SIMD width must all yield the same result for a given input.
 
 ## 1. Data flow
 
@@ -24,7 +30,7 @@ The scheduler queues work at chunk granularity. Individual tokens and SIMD vecto
 
 ## 2. Lexer core
 
-The file manager owns immutable source snapshots. As in the earlier implementation, the storage unit is a byte. Positions are zero-based byte offsets from the start of the file. Ranges include the start and exclude the end. Chunks borrow the source, and the scheduler keeps the snapshot alive while tasks run.
+The caller owns the source buffers and keeps them unchanged until scanning finishes. A chunk borrows a view into one buffer. Positions are zero-based byte offsets from the start of the file. Ranges include the start and exclude the end.
 
 ```cpp
 struct source_chunk {
@@ -35,30 +41,32 @@ struct source_chunk {
 [[nodiscard]] lexed_chunk lex(source_chunk source);
 ```
 
-The `lex` operation is independent of threading, file I/O, syntax trees, parsing and result publication. It writes only to its own output. The scheduler tracks the file and sequence number of each chunk. The parser skips whitespace, and the original spelling remains available in the source.
+The [lexer](../src/mamba/src/code_analysis/lexer/lexer.cpp) writes only to its own output. The scheduler tracks the file and sequence number of each chunk. Whitespace contributes to the line index but produces no tokens. The source buffer preserves the original spelling.
 
-Each scanner takes the **remaining unconsumed bytes** as input. Only the outer loop advances the cursor within a chunk. Scanners leave the caller's position unchanged.
+Each scanner takes the **remaining unconsumed bytes** as input. Only the outer loop in `scan_chunk` advances the cursor.
 
-| Operation | Result |
+| Operation | Responsibility |
 | --- | --- |
-| `scan_whitespace` | Length of the whitespace prefix and positions of line breaks within it |
-| `scan_identifier` | Identifier length, after which `classify_keyword` receives the full spelling |
-| `scan_integer` | Length and either the integer value or a numeric diagnostic |
-| `scan_string` | Length, presence of escapes and whether the string closed |
-| `scan_punctuation` | Kind and length of the longest valid operator or punctuation mark |
+| `scan_chunk` | Skip horizontal whitespace and record the offset after each line break. |
+| `scan_identifier_or_keyword` | Read the entire identifier before passing its spelling to `classify_keyword`. |
+| `scan_integer` | Return the token length and either an integer value or a diagnostic. |
+| `scan_string` | Distinguish plain strings, escaped strings and unterminated strings. |
+| `scan_punctuation` | Select the longest valid operator or punctuation mark. |
 
-The first byte selects the scanner. On success, the loop commits the entire token at once. An invalid byte produces one `bad_token` and one diagnostic, then advances the cursor by one byte. Every iteration consumes at least one byte. At the end of a chunk, the lexer returns without synthesizing an EOF token. It needs no shared `position`, `start`, `kind` or `value` fields and no lexer state enum that changes with each character.
+The first byte selects the scanner. Each iteration consumes at least one byte. An invalid byte produces one `bad_token` and one diagnostic. The lexer returns at the end of a chunk. Only the [token cursor](../src/mamba/src/code_analysis/lexer/token_cursor.cpp) can report end of file (EOF).
 
 ## 3. Safe chunk boundaries
 
 Under the current lexical rules, identifiers, integers, operators and strings cannot cross a physical line break. There are no multiline comments. Whitespace can span lines, but the parser consumes no whitespace tokens. Even recovery from an unterminated string stops before the line break. Scanning can therefore start independently after a complete line break.
 
-1. Schedule different files first. For a file that needs splitting, let `B` be the target chunk size. Starting at `k = 1`, look for the first line break in each nonoverlapping window `[kB, (k+1)B)`, clipping the last window at the end of the file.
-2. Use the last byte of an LF, a standalone CR or a CRLF pair to assign the break to a window. A CR permits one byte of lookahead within the file. If CRLF straddles two windows, the window containing LF owns the break.
-3. Each window with a match contributes one split point just after the break. Skip windows with no match. Keep each file boundary once. A trailing line break creates no extra empty chunk. An empty file finishes immediately.
-4. Emit ranges incrementally in window order. The first chunk can start as soon as its end is known. Limit how many split points the scheduler finds in advance to avoid scanning the whole file up front or repeatedly searching the same long line.
+The [scheduler](../src/mamba/src/code_analysis/lexer/pipeline.cpp) plans chunks incrementally. Let `B` be the target chunk size in bytes.
 
-A file containing one very long line may yield only one chunk. SIMD still applies within it. The first implementation accepts this limit on parallelism. If future lexical rules allow multiline constructs, the safety of these boundaries will need to be established again.
+1. For the first chunk, start searching at offset `B`. For subsequent chunks, start at the first multiple of `B` at or after the chunk's start.
+2. Find the next CR or LF. Include that byte in the chunk. If a CR is immediately followed by LF, include both bytes even if the pair crosses a window boundary.
+3. If the search reaches EOF, include the remaining bytes in the final chunk. A trailing line break creates no extra chunk. An empty file still gets one delivery so the consumer can observe EOF.
+4. Schedule the chunk as soon as its bounds and buffer reservation are available. Limit the number of chunks in flight per file to avoid scanning the entire file before parsing starts.
+
+A file containing one very long line may yield only one chunk. SIMD still applies within it. Any change that allows a token to span physical lines must also account for chunk boundaries.
 
 The lexer builds the line index as it scans. Every file starts with a line at offset 0. The chunk that consumes a line break records the start of the next line. The next chunk does not record that position again. A final line break leaves an empty line at the end of the file.
 
@@ -78,13 +86,13 @@ The scanner consumes each mask where it is produced. Short tokens can take the s
 
 ### Strings and backslashes
 
-The lexer follows the escape rules in the Jvav 24 draft. A backslash copies the next character literally into the string value and contributes no character of its own. A physical line break always stops the scan. Line continuation and escaping a quote by doubling it are unsupported.
+A backslash copies the next character literally into the string value and contributes no character of its own. A physical line break always stops the scan. Line continuation and escaping a quote by doubling it are unsupported.
 
 | Source | Result |
 | --- | --- |
 | `"a\"b"` | One string with the value `a"b` |
 | `"a\\"` | One string with the value `a\` |
-| `"a\n"` | One string with the value `an`. The draft defines no C-style newline escape. |
+| `"a\n"` | One string with the value `an`. Mamba treats the escaped `n` as a literal letter. |
 | `"a""b"` | Two adjacent string tokens |
 
 Starting after the opening quote, search for the next special byte. At a backslash, check whether another byte follows before a line break. If so, skip both bytes and resume the search. The first unskipped double quote closes the string. An odd run of backslashes before a quote therefore escapes it, while an even run lets it close the string. If a backslash occupies the last byte of a vector, check the next byte within the chunk and reload the vector from the first unconsumed position. Tasks need no shared escape state.
@@ -95,14 +103,14 @@ An unescaped string borrows the source range between the quotes. When constructi
 
 ### Other lexical conventions
 
-- Identifiers match `[A-Za-z_][A-Za-z_0-9]*`. Keyword matching is exact and case-sensitive and runs after the full spelling has been consumed. The keyword set adds `extern` to the 16 spellings from the earlier `SyntaxFacts::GetKeywordKind`. The word `to` remains an identifier.
-- The lexer retains decimal, leading-zero octal, `0b` or `0B` binary and `0x` or `0X` hexadecimal notation. A single `0` is valid. An explicit prefix must start with zero and be followed by at least one valid digit. The lexer diagnoses missing digits, digits invalid for the base and values outside the range of `uint64_t`. An invalid value must remain distinguishable from a valid zero.
-- As before, octal scanning starts only when an octal digit immediately follows `0`. The literal `08` still takes the decimal path. After a digit invalid for the selected base, recovery consumes the remaining consecutive decimal digits so that `0b102` cannot split into two valid integers.
-- The lexer recognizes the same operators and punctuation as the previous lexer. File length determines EOF. An embedded NUL leaves the rest of the file available for scanning. Unrecognized bytes outside strings follow the invalid-byte recovery rule.
+- Identifiers match `[A-Za-z_][A-Za-z_0-9]*`. Keyword matching is exact and case-sensitive and runs after the full spelling has been consumed. For example, `extern` is a keyword, while `external` and `to` are identifiers.
+- The lexer recognizes decimal, leading-zero octal, `0b` or `0B` binary and `0x` or `0X` hexadecimal notation. A single `0` is valid. An explicit prefix must start with zero and be followed by at least one valid digit. The lexer diagnoses missing digits, digits invalid for the base and values outside the range of `uint64_t`. An invalid value must remain distinguishable from a valid zero.
+- Octal scanning starts only when an octal digit immediately follows `0`. The literal `08` still takes the decimal path. After a digit invalid for the selected base, recovery consumes the remaining consecutive decimal digits so that `0b102` cannot split into two valid integers.
+- The [token kinds](../src/mamba/include/code_analysis/lexer/lexer.h) list the supported operators and punctuation. File length determines EOF. An embedded NUL leaves the rest of the file available for scanning. Unrecognized bytes outside strings follow the invalid-byte recovery rule.
 
 ## 5. Output and lifetime
 
-Each `lexed_chunk` is writable only during construction. The initial implementation stores data in columns so parser lookahead needs to read only the kind column.
+Each `lexed_chunk` is writable only during construction. The parser can look ahead by reading just the token kinds because each field occupies a separate column.
 
 | Column | Representation |
 | --- | --- |
@@ -116,20 +124,31 @@ The three main columns use 9 bytes per ordinary token, excluding spare capacity,
 
 Strings with escapes have a distinct internal kind. The parser sees one string kind for both forms. Invalid integers have their own error kind and take no space in the integer value column. Consuming a valid integer also advances the cursor's integer index. Error recovery uses the same operation to skip tokens. Lookahead leaves all indices unchanged.
 
-The parser copies the kinds, file-relative ranges and literal values it needs into the syntax tree. The AST holds no pointers into temporary columns. The file takes ownership of the line index and diagnostics. Once all readers have passed a chunk, its token buffers can be recycled. The file manager can unmap a file only after all objects borrowing the source have been released.
+The parser copies the kinds, file-relative ranges and literal values it needs into the syntax tree. The AST holds no pointers into temporary columns. The pipeline adds the line starts and diagnostics to the file's result before calling the consumer. Once the callback returns, the pipeline can release the token buffers. Callers must keep the original source alive for as long as they use views into it.
 
 ## 6. Ordered publication and backpressure
 
-Chunks within a file receive sequence numbers in source order. The scheduler assigns each in-flight chunk an exclusive result slot. The producer fills the entire chunk and publishes it once. The consumer can read its columns only after acquiring the published read-only result. The queue handoff provides synchronization, keeping locks out of the per-token path.
+Each file has a queue of result slots in source order. A worker fills one chunk and publishes it under the scheduler mutex. The consumer reads the completed columns without taking a lock for each token.
 
 Suppose chunks finish in the order `2 → 0 → 1`. Chunk 2 stays in its slot. The parser can start when chunk 0 is published. If lookahead reaches the end of chunk 0 before chunk 1 is ready, only parsing for that file pauses. Once chunk 1 is published, the parser can consume chunks 1 and 2 in succession.
 
-- The cursor distinguishes an available token, a wait for a specific chunk, end of file, and failure or cancellation. Across chunks, `peek(1)` can skip any number of whitespace-only chunks. Once no chunks remain, the cursor exposes a single zero-length EOF token at the file size. Repeated lookahead returns the same EOF.
-- Suspending a consumer and subscribing to its result must be synchronized with publication to avoid lost wakeups. Workers can run other tasks while waiting. If a chunk fails, wake all dependent consumers, propagate the failure and reclaim later results. Lexical diagnostics are recoverable and do not require a worker to terminate the process.
-- Limit the number of chunks scheduled ahead per file and the bytes of in-flight buffers per compilation. Each file requests its budget in source order. The scheduler dispatches a task only after granting its reservation. The estimate accounts for chunk size, the maximum capacity of each column and allocation growth. Storage is allocated on demand. Dispatched tasks can finish independently, and later chunks cannot take the capacity needed by the first chunk.
-- For lookahead across a boundary, copy the current token and its value into the cursor. Release the old chunk before waiting for the next one. Transfer line information from whitespace-only chunks and release them immediately. The parser can make progress even when the window holds only one chunk.
-- If one chunk's reservation exceeds the entire budget, stop admitting new chunks and wait for outstanding results to be released. Run the oversized chunk alone. Report a resource error if allocation fails. The budget covers only in-flight results for ordinary chunks. Source storage, the AST, persistent line indices and diagnostics are accounted for separately.
-- Collect diagnostics within each chunk and deliver them in order of input file, source offset and emission order at the same offset. Parallel tasks never print diagnostics directly.
+### Delivering tokens
+
+The worker that publishes the first outstanding chunk delivers all consecutive ready chunks in source order. It releases the scheduler mutex during the callback and keeps the current chunk at the head of the queue so no second worker can deliver tokens for that file.
+
+The cursor's `peek()` returns a token kind when input is available, `std::nullopt` when the next chunk is needed and `token_kind::end_of_file` at EOF. The EOF token has zero length and its offset equals the file size. Repeated lookahead returns the same result.
+
+When `peek(1)` needs more input, the consumer can leave one token unread. The pipeline saves that token and its value before releasing the chunk. It can carry the token across any number of whitespace-only chunks, so the parser can make progress even with a single chunk in flight.
+
+### Limiting memory use
+
+The scheduler limits the number of chunks in flight per file and estimates their combined buffer usage across the compilation. Each file requests reservations in source order. The estimate allows for column storage and temporary allocations during vector growth. Reserving space before dispatch ensures that later chunks cannot use the capacity needed by an earlier chunk.
+
+A chunk whose estimate exceeds the budget reserves the entire budget and runs alone. The budget limits scheduling. It excludes source buffers, syntax trees, persistent line indices and retained diagnostics.
+
+### Handling failures
+
+A worker exception stops scheduling and wakes waiting workers. Once all workers have joined, the pipeline propagates the first exception to the caller. Recoverable lexical errors travel with each chunk as diagnostics. The pipeline delivers them in input file order, then by source offset, preserving emission order at the same offset.
 
 ## 7. Integration
 
@@ -143,7 +162,7 @@ Each file has a [recursive descent parser](../src/mamba/src/code_analysis/parser
 
 A [`syntax_tree`](../src/mamba/include/code_analysis/parser/syntax_tree.h) connects parent and child nodes using file-local node indices. Identifiers and unescaped strings store byte ranges into the original file. Escaped strings store the decoded result. Callers that need to recover the original spelling should retain the same source snapshot. On a syntax error, missing tokens have zero-length ranges and missing or invalid expressions retain error nodes.
 
-The grammar follows the earlier Mamba implementation. A `for` header takes the form `for (initializer : condition : update)`. Assignment associates to the right and other binary operators associate to the left. The operand of `return` must start on the same line as the keyword. The parser checks the original bytes between the keyword and the next token, including when a line break falls on a chunk boundary.
+A `for` header takes the form `for (initializer : condition : update)`. Assignment associates to the right and other binary operators associate to the left. The operand of `return` must start on the same line as the keyword. The parser checks the original bytes between the keyword and the next token, including when a line break falls on a chunk boundary.
 
 By default, chunks target 64 KiB, each file can have up to 8 chunks in flight and the global budget for estimated in-flight column storage is 256 MiB. A chunk exceeding the budget runs alone. With GCC or Clang, the SSE2 and little-endian AArch64 NEON paths process 16 bytes at a time. Other targets and tails shorter than a vector use the scalar path.
 
@@ -167,7 +186,7 @@ Once name binding finishes, semantic binding starts immediately for members that
 
 The result of `files[i].expression_for(node)` is the node's [expression information](../src/mamba/include/code_analysis/binding/expressions.h). The fields `type`, `category` and `constant` describe the original expression. The accessors `converted_type()` and `converted_constant()` give the type and value used by the parent. In `let x: double = 1 + 2`, for example, the addition produces the `int` constant 3. Conversion to `double` takes place when initializing `x`. Variables, parameters, string literals and assignment expressions are lvalues. Parentheses preserve the enclosed expression's value category. Assignment also requires a writable target.
 
-[Operator binding](../src/mamba/src/code_analysis/binding/operators.cpp) records operand and result types. The implementation retains the earlier signed 32-bit `int`. Implicit conversions currently allow only identity conversions and promotion from `int` to `double`. Initialization, assignment, arguments and return values share these rules. Branch and loop conditions require `bool`. This stage checks the value of each `return`. Control-flow analysis determines whether all paths return.
+[Operator binding](../src/mamba/src/code_analysis/binding/operators.cpp) records operand and result types. Mamba represents `int` as a signed 32-bit integer. Implicit conversions currently allow only identity conversions and promotion from `int` to `double`. Initialization, assignment, arguments and return values share these rules. Branch and loop conditions require `bool`. This stage checks the value of each `return`. Control-flow analysis determines whether all paths return.
 
 [Constant folding](../src/mamba/src/code_analysis/binding/constant_folding.cpp) propagates known values of read-only variables. It can fold `false && f()` but must preserve the call on the left of `f() && false`. Integer overflow, division by zero and nonfinite floating-point results leave the original operation in place. String constants have storage independent of the source. Expressions referencing the same constant share its contents. Each file's size in bytes sets a cumulative budget for concatenation results. The compiler defers concatenations that exceed the remaining budget until runtime.
 

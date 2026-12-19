@@ -1,84 +1,73 @@
 <h1 align="center">Jvav Programming Language</h1>
 
-Jvav is a programming language first proposed by Dr. Haoyang Zhang and implemented by Heckerpowered.
+<p align="center">
+  <a href="https://jvav.heckerpowered.net/tour/">Language tour</a> ·
+  <a href="https://github.com/heckerpowered/Jvav/releases">Downloads</a> ·
+  <a href="src/vscode/README.md">VS Code</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a>
+</p>
 
-### Language Standard
+Jvav is a programming language under active development. It lets you declare a function `pure` and have the compiler check that its result depends only on its arguments and constants. A pure function can use loops and local variables. It cannot read mutable global state or perform I/O.
 
-Read the J0001R1 working draft in [English](docs/draft/J0001R1.pdf) or [Simplified Chinese](docs/draft/J0001R1-zh-CN.pdf). The draft distinguishes language rules from proposals still under discussion.
+This repository contains **Mamba**, the open-source Jvav compiler, along with the standard library, native runtime, language server and VS Code extension. Mamba implements a subset of the [working draft](#language-specification).
 
-To suggest a change, [open an issue](https://github.com/heckerpowered/Jvav/issues/new) or edit the [draft sources](docs/draft/) and submit a pull request. See the [editorial guide](docs/draft/CONTRIBUTING.md) for help keeping the two editions in sync.
+## Getting started
 
-### Mamba
+Choose a development build from [GitHub Releases](https://github.com/heckerpowered/Jvav/releases) or [build from source](CONTRIBUTING.md#build-from-source).
 
-[Mamba](src/mamba/) is the open-source compiler for Jvav. Its [front end](docs/lexer.md) checks programs and reports [diagnostics](docs/diagnostics.md) in English or Simplified Chinese. The [language server](src/lsp/) uses the same analysis in the editor.
+| Platform | Toolchain | VS Code extension |
+| --- | --- | --- |
+| Linux x64 | `jvav-linux-x64.tar.gz` | `jvav-linux-x64.vsix` |
+| macOS Apple Silicon | `jvav-darwin-arm64.tar.gz` | `jvav-darwin-arm64.vsix` |
+| Windows x64 | `jvav-win32-x64.zip` | `jvav-win32-x64.vsix` |
 
-Mamba can emit [LLVM IR and native object files](docs/llvm.md), as well as [JVM class files and .NET assemblies](docs/managed.md). The compiler implements a subset of the working draft.
+Extract the toolchain archive and open a terminal in the extracted directory. The compiler is `bin/project` (`bin\project.exe` on Windows). The [VS Code extension](src/vscode/README.md) bundles its own language server and can be installed separately.
 
-### Downloads
+### Compile a Jvav file
 
-Download the toolchain for Linux x64, macOS arm64 or Windows x64 from [GitHub Releases](https://github.com/heckerpowered/Jvav/releases). Each archive contains the compiler (`bin/project`), language server (`bin/lsp`), string runtime (`lib/`) and standard library sources (`stdlib/`). For VS Code, install the matching `.vsix` separately. It includes its own language server.
-
-[CI](https://github.com/heckerpowered/Jvav/actions/workflows/ci.yml) builds all three platforms on branch pushes, pull requests and manual runs. A push to `main` publishes a release tagged `main-<12-character commit SHA>` after every platform succeeds. Other builds are available as workflow artifacts.
-
-### Contributing
-
-#### Clone the repository
-
-```sh
-git clone https://github.com/heckerpowered/Jvav.git
-cd Jvav
-```
-
-The previous implementation is available on the [legacy branch](https://github.com/heckerpowered/Jvav/tree/legacy).
-
-#### Developing with CMake
-
-Install CMake 3.30 or later, Python 3, a C compiler and a recent C++ compiler. The project requests C++26. CMake downloads Boost and fast_io during configuration. The commands below use Ninja.
-
-For native code generation, install LLVM with its development files. Put `llvm-config` on your `PATH` or pass `-DLLVM_DIR=/path/to/lib/cmake/llvm` to CMake. LLVM is optional for the front end, language server and managed backends.
-
-```sh
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
-cmake --build build --parallel
-```
-
-This builds the compiler as `build/project` and the language server as `build/lsp`.
-
-#### Compile a Jvav file
-
-Save this function in `MathLib.jvav`.
+Save the following function as `MathLib.jvav`. It adds the integers from 1 through `n` using only local state.
 
 ```jvav
-pure fun twice(x: int): int {
-    return x * 2
+pure fun sum(n: int): int {
+    var total = 0
+    for (var i = n : i > 0 : i -= 1) {
+        total += i
+    }
+    return total
 }
 ```
 
-Run the compiler without an output option to check the source. Use `--emit-jvm` or `--emit-msil` to build a library that Java or C# can call.
+Run the first command to check the source. The next two commands produce libraries for Java and C#.
 
 ```sh
-build/project MathLib.jvav
-build/project --emit-jvm MathLib.jvav -o MathLib.class
-build/project --emit-msil MathLib.jvav -o MathLib.dll
+bin/project MathLib.jvav
+bin/project --emit-jvm MathLib.jvav -o MathLib.class
+bin/project --emit-msil MathLib.jvav -o MathLib.dll
 ```
 
-### Testing
+With the class on the Java class path or the DLL referenced by a C# project, `MathLib.sum(10)` returns `55`. See the [managed backend guide](docs/managed.md) for calling conventions and examples in both languages.
 
-With a JDK and the .NET 8 SDK installed, run the [managed backend checks](docs/managed.md#verification-with-the-host-toolchains) from the repository root.
+## Compiler and libraries
 
-```sh
-python3 src/mamba/tests/managed/verify.py build/project
-```
+| Task | Guide |
+| --- | --- |
+| Generate LLVM IR, compile native objects or call C functions | [LLVM backend](docs/llvm.md) |
+| Use Jvav functions from Java or C# | [JVM and .NET backends](docs/managed.md) |
+| Classify ASCII characters, work with integers or format decimal values | [Standard library](src/stdlib/README.md) |
+| Select a diagnostic language or contribute a translation | [Diagnostic language packs](docs/diagnostics.md) |
+| Follow a source file through parsing, binding and purity checking | [Mamba front end](docs/lexer.md) |
 
-### Debugging with Visual Studio Code
+## Language specification
 
-1. Install [CMake Tools](https://marketplace.visualstudio.com/items?itemName=ms-vscode.cmake-tools) and [CodeLLDB](https://marketplace.visualstudio.com/items?itemName=vadimcn.vscode-lldb).
-2. Open the repository in VS Code, configure CMake and select `project` as the launch target.
-3. Set `args` in [launch.json](.vscode/launch.json) to `["MathLib.jvav"]` to debug the example above. Build the target and press F5.
+Read the J0001R1 working draft in [English](docs/draft/J0001R1.pdf) or [Simplified Chinese](docs/draft/J0001R1-zh-CN.pdf). The draft separates language rules from proposals. A feature described in a proposal may be unavailable in Mamba.
 
-For syntax highlighting, diagnostics and navigation in `.jvav` files, see [Jvav for VS Code](src/vscode/README.md).
+## Contributing
 
-### License
+Bug reports, small examples that clarify a language rule, documentation fixes and code contributions are welcome. [Open an issue](https://github.com/heckerpowered/Jvav/issues/new) or see the [contribution guide](CONTRIBUTING.md) for build instructions, project layout and pull requests.
+
+Dr. Haoyang Zhang first proposed Jvav. Heckerpowered developed the original implementation, available on the [legacy branch](https://github.com/heckerpowered/Jvav/tree/legacy).
+
+## License
 
 Jvav is available under the [MIT License](LICENSE).
 
@@ -88,6 +77,6 @@ Jvav is available under the [MIT License](LICENSE).
 
 ## Website
 
-Visit [jvav.heckerpowered.net](https://jvav.heckerpowered.net/) for the [language tour](https://jvav.heckerpowered.net/tour/) and [language design](https://jvav.heckerpowered.net/design/).
+Explore the [Jvav website](https://jvav.heckerpowered.net/) in English or [Simplified Chinese](https://jvav.heckerpowered.net/zh/).
 
 [![Jvav homepage with the interactive blue surface illustrating program state](docs/images/website.png)](https://jvav.heckerpowered.net/)

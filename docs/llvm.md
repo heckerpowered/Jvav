@@ -1,8 +1,14 @@
 # LLVM backend
 
-## Command line
+Use the LLVM backend to inspect a program's intermediate representation or compile it to a native object file. To produce an executable, [link the object file](#external-functions) with the libraries your program uses.
+
+## Build requirements
+
+The examples use a [source build](../CONTRIBUTING.md#build-from-source). In an extracted toolchain, use `bin/project` for the compiler and look in `lib/` for the runtime.
 
 By default, CMake looks for LLVM using `llvm-config --cmakedir` and its package search paths. Set `LLVM_DIR` to the directory containing `LLVMConfig.cmake` to select a specific installation. If CMake cannot find LLVM or you set `MAMBA_ENABLE_LLVM=OFF`, you can still build the front end and language server. Requests for LLVM IR or native object files then produce an error. The [JVM and .NET backends](managed.md) work independently of LLVM.
+
+## Command line
 
 | Command | Result |
 | --- | --- |
@@ -64,7 +70,7 @@ The backend starts after front-end analysis returns. For a single file, it gener
 
 [Function generation](../src/mamba/src/code_generation/llvm/function.cpp) looks up parameters, local variables and file-local globals by symbol ID. It allocates storage for parameters and locals at function entry. Initializers run at their original positions in the control-flow graph. The backend emits only reachable basic blocks. Each file has a separate initializer for its top-level statements. A constructor in the merged module calls these initializers in input order.
 
-[Expression generation](../src/mamba/src/code_generation/llvm/expressions.cpp) uses the operators and conversions selected during binding. Integers, booleans and floating-point values use `i32`, `i1` and `double` respectively. Integer division retains the earlier implementation's `sdiv` instruction. The backend currently emits no runtime checks for division by zero or division of the minimum signed integer by −1. The front end has already split short-circuit conditions into branches. For `&&` and `||` in value expressions, the backend emits branches and merges the results with a `phi` instruction.
+[Expression generation](../src/mamba/src/code_generation/llvm/expressions.cpp) uses the operators and conversions selected during binding. Integers, booleans and floating-point values use `i32`, `i1` and `double` respectively. Integer division uses `sdiv` without runtime checks for division by zero or division of the minimum signed integer by −1. The front end splits short-circuit conditions into branches. For `&&` and `||` in value expressions, the backend emits branches and merges the results with a `phi` instruction.
 
 ## String ownership
 

@@ -1,56 +1,80 @@
-# Jvav 标准库
+# Jvav standard library
 
-当前以 Jvav 源码交付。将需要的文件和应用源码一起传给编译器。每个文件都能单独选用，没有顶层初始化代码，也不要求固定的输入顺序。
+The standard library ships as Jvav source files. Pass the files you need to Mamba alongside your application. Each file works independently and contains no top-level initialization code, so the library files can appear in any order.
+
+## Use a library function
+
+Save this function in `MathLib.jvav`. It adds two signed integers and clamps the result if the sum would overflow.
+
+```jvav
+fun add(left: int, right: int): int {
+    return std_int_saturating_add(left, right)
+}
+```
+
+From the root of an extracted toolchain, compile the example and the integer library together.
+
+```sh
+bin/project --emit-jvm MathLib.jvav stdlib/integer.jvav -o MathLib.class
+```
+
+From a source checkout, use `build/project` and `src/stdlib/integer.jvav` instead. The [managed backend guide](https://github.com/heckerpowered/Jvav/blob/main/docs/managed.md) explains how to call the generated methods from Java or C#.
+
+All functions share a namespace. The `std_` prefix is a naming convention. The compiler reports duplicate declarations if your program defines a function with the same name as one in a library file. Mamba emits code for every file you pass, even if your application never calls its functions.
+
+### Native programs
+
+These examples assume a source build with LLVM enabled and a `main.jvav` file that defines the native entry point. On macOS, a program that uses only ASCII and integer operations can link directly with Clang.
 
 ```sh
 build/project -c main.jvav src/stdlib/ascii.jvav src/stdlib/integer.jvav -o app.o
 clang app.o -o app
 ```
 
-上面的命令适用于提供原生入口且不使用字符串的程序。如果程序需要整数格式化，加入 `decimal.jvav` 并链接现有的字符串运行库。
+For decimal formatting, include `decimal.jvav` and link the string runtime.
 
 ```sh
 build/project -c main.jvav src/stdlib/decimal.jvav -o app.o
 clang app.o build/libmamba_runtime.a -o app
 ```
 
-当前所有函数共享一个全局命名空间。`std_` 是源码命名约定，编译器不保留这个前缀。标准库和应用中的同名函数遵循普通的重复声明诊断。即使应用没有调用文件中的函数，编译器也会为传入的文件生成代码。只需整数运算时可省略字符串相关文件。
-
-## 可用函数
+## Function reference
 
 ### [ASCII](ascii.jvav)
 
-参数是 `int` 表示的字符编码。分类只覆盖 ASCII，超出 0 到 127 的值判定为假。大小写转换保持其他值不变。
+Pass a character code as an `int`. The classification functions return `false` for values outside the inclusive range 0–127. Case conversion leaves all values outside the relevant letter range unchanged.
 
-| 函数 | 含义 |
+| Function | Result |
 | --- | --- |
-| `std_ascii_is_digit`、`std_ascii_is_hex_digit` | 十进制数字、十六进制数字 |
-| `std_ascii_is_upper`、`std_ascii_is_lower` | 大写字母、小写字母 |
-| `std_ascii_is_alpha`、`std_ascii_is_alnum` | 字母、字母或数字 |
-| `std_ascii_is_space` | 空格或编码 9 到 13 的空白字符 |
-| `std_ascii_to_upper`、`std_ascii_to_lower` | 转为大写、小写 |
-| `std_ascii_hex_value` | 返回 0 到 15，非法字符返回 −1 |
+| `std_ascii_is_digit`, `std_ascii_is_hex_digit` | Whether the code represents a decimal or hexadecimal digit, respectively |
+| `std_ascii_is_upper`, `std_ascii_is_lower` | Whether the code represents an uppercase or lowercase letter, respectively |
+| `std_ascii_is_alpha`, `std_ascii_is_alnum` | Whether the code represents a letter, or a letter or digit, respectively |
+| `std_ascii_is_space` | `true` for a space or a code from 9 through 13 |
+| `std_ascii_to_upper`, `std_ascii_to_lower` | The corresponding uppercase or lowercase character code |
+| `std_ascii_hex_value` | The digit value from 0 through 15, or −1 for an invalid digit |
 
-### [整数](integer.jvav)
+### [Integers](integer.jvav)
 
-| 函数 | 含义 |
+| Function | Result |
 | --- | --- |
-| `std_int_min`、`std_int_max` | 两个整数中的较小值、较大值 |
-| `std_int_sign` | 负数返回 −1，零返回 0，正数返回 1 |
-| `std_int_saturating_add`、`std_int_saturating_sub` | 加法、减法越界时返回最接近的 32 位有符号整数端点 |
+| `std_int_min`, `std_int_max` | The smaller or larger of two integers, respectively |
+| `std_int_sign` | −1 for a negative value, 0 for zero and 1 for a positive value |
+| `std_int_saturating_add`, `std_int_saturating_sub` | The sum or difference clamped to the signed 32-bit range [−2,147,483,648, 2,147,483,647] |
 
-饱和运算先根据右操作数的符号确定安全范围，只有短路条件成立时才计算对应的边界。减法直接检查差值范围，避免对最小负数取反。
+Saturating arithmetic uses the sign of the right operand to choose which bound to check. Short-circuit evaluation ensures that the bound itself can be computed safely. Subtraction checks the difference directly because negating the minimum signed integer would overflow.
 
-### [十进制格式化](decimal.jvav)
+### [Decimal formatting](decimal.jvav)
 
-`std_decimal_digit_text` 将 0 到 9 转为单个数字的字符串，其他输入返回空串。`std_int_to_string` 返回带可选负号的十进制文本，零写成 `"0"`，正数不加正号，没有前导零。
+`std_decimal_digit_text` returns a one-character string for an integer from 0 through 9 and the empty string for any other input.
 
-格式化在非正数范围内逐位取数，因为 `-2147483648` 没有可表示的正数绝对值。整数除法向零截断，所以 `quotient * 10 - remaining` 总能得到 0 到 9 的数字。
+`std_int_to_string` returns decimal text with a leading minus sign for negative values. Zero becomes `"0"`. Positive values have no sign, and the result has no leading zeros.
 
-## 库和编译器的边界
+The formatter keeps the remaining value nonpositive so it can handle `-2147483648`, whose positive magnitude does not fit in an `int`. Integer division truncates toward zero, so `quotient * 10 - remaining` always yields a digit from 0 through 9.
 
-新增库函数走普通的声明、名称查找、类型检查和调用。算法由库源码表达。比如 `std_int_to_string` 自己决定符号和数字顺序，后端只处理已有的算术、控制流和字符串操作。
+## Extending the library
 
-目前的 [字符串运行库](../runtime/src/string.c) 管理不透明句柄、字节存储、引用计数、拼接和相等比较。现有 Jvav 源码无法直接访问其中的字节。字符串表示和所有权约定见 [LLVM 后端](../../docs/llvm.md)。
+Library functions use the same name lookup, type checking and calling rules as application code. Implement algorithms in Jvav where the language provides the necessary operations. For example, `std_int_to_string` determines the sign and digit order using arithmetic, control flow and string concatenation.
 
-标准库和应用都可以通过 [`extern` 声明](../../docs/llvm.md#external-functions)调用 `getchar`、`putchar` 等外部函数。同一符号只需声明一次。格式化、换行与重试策略可以写在 Jvav 源码中。要把字符串算法也移到库内，还需要有明确生命周期和边界的字节访问能力。
+The native [string runtime](https://github.com/heckerpowered/Jvav/blob/main/src/runtime/src/string.c) manages opaque handles, byte storage, reference counts, concatenation and equality. Jvav code cannot access the underlying bytes directly. Algorithms that need byte access will require bounds and lifetime rules for that access. See [string ownership](https://github.com/heckerpowered/Jvav/blob/main/docs/llvm.md#string-ownership) for the current contract.
+
+Native applications and libraries can use [`extern` declarations](https://github.com/heckerpowered/Jvav/blob/main/docs/llvm.md#external-functions) to call functions such as `getchar` and `putchar`. Declare each symbol once per compilation. Formatting, line endings and retry behavior can stay in Jvav code.

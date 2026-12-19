@@ -4,6 +4,18 @@ Write for someone who needs to settle a question about a program. A reader shoul
 
 The [reading guide](chapters/profile.tex) explains how to interpret the draft. Keep conventions that affect the meaning of a clause there. This guide covers editorial choices.
 
+## Find the source for a clause
+
+Start with the [English draft](J0001R1.pdf) or the [Simplified Chinese draft](J0001R1-zh-CN.pdf). Search the chapter sources for the clause identifier, such as `effect.pure`. Identifiers are shared across editions, so they are more useful than page numbers when discussing a change.
+
+To build both PDFs from the repository root, use a full TeX Live installation with XeLaTeX and latexmk.
+
+```sh
+cd docs/draft
+latexmk -xelatex J0001R1.tex
+latexmk -xelatex J0001R1-zh-CN.tex
+```
+
 ## Preserve the status of each claim
 
 | Part | What belongs there |

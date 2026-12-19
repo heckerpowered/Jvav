@@ -1,0 +1,74 @@
+# Contributing to Jvav
+
+You can help by reducing a compiler bug to a small example, clarifying a rule in the draft, translating a diagnostic or improving the tools. Start with the part of the project you use. Most changes need only a subset of the toolchain.
+
+## Report a problem
+
+Search [existing issues](https://github.com/heckerpowered/Jvav/issues) for the same behavior. If you find a match, add any new details there. Otherwise, [open an issue](https://github.com/heckerpowered/Jvav/issues/new) with enough information for someone else to reproduce it.
+
+- Include the smallest source file or workspace that shows the problem. For a cross-file issue, give the filenames and their order on the command line.
+- Share the exact command or editor steps, what you expected and what happened. Include the diagnostic text when available.
+- Identify the release tag or commit, operating system and architecture. For a build failure, include the compiler and CMake versions.
+
+For a language design question, cite the [working draft](docs/draft/J0001R1.pdf) by clause and paragraph if possible. A short example showing how two interpretations differ is especially useful.
+
+## Where to make a change
+
+| Area | Starting point |
+| --- | --- |
+| Language rules and proposals | [Draft sources and editorial guide](docs/draft/CONTRIBUTING.md) |
+| Lexer, parser, binding and control flow | [Front-end design](docs/lexer.md) and [implementation](src/mamba/src/code_analysis/) |
+| Compiler options and messages | [Command-line driver](src/mamba/src/main.cpp) and [language packs](docs/diagnostics.md) |
+| Native code and string ownership | [LLVM backend](docs/llvm.md) and [runtime](src/runtime/) |
+| JVM and .NET output | [Managed backends](docs/managed.md) |
+| Library functions written in Jvav | [Standard library](src/stdlib/README.md) |
+| Editor features | [Language server](src/lsp/) and [VS Code extension](src/vscode/README.md) |
+| Website content and local preview | [Website guide](docs/website/README.md) |
+
+## Build from source
+
+Use a checkout of `main`. If you plan to contribute through a fork, clone your fork in place of the upstream URL.
+
+```sh
+git clone https://github.com/heckerpowered/Jvav.git
+cd Jvav
+```
+
+Install CMake 3.30 or later, Ninja, Python 3 and a toolchain for C and C++. The project requests C++26. CMake fetches Boost and fast_io during configuration, so the first build needs network access.
+
+For native code generation, install the LLVM development files before configuring. Put `llvm-config` on your `PATH` or add `-DLLVM_DIR=/path/to/lib/cmake/llvm` to the configuration command. To build only the front end, managed backends and language server, you can omit LLVM and pass `-DMAMBA_ENABLE_LLVM=OFF`.
+
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+cmake --build build --parallel
+```
+
+With Ninja, the compiler and language server are `build/project` and `build/lsp`. On Windows, both executables have the `.exe` suffix. When CMake finds LLVM and the native backend is enabled, it also builds the `mamba_runtime` static library.
+
+### Work on the compiler
+
+Save the [README example](README.md#compile-a-jvav-file) as `MathLib.jvav` in the repository root. Use the local compiler to check the file.
+
+```sh
+build/project MathLib.jvav
+```
+
+To debug the compiler in VS Code, install [CMake Tools](https://marketplace.visualstudio.com/items?itemName=ms-vscode.cmake-tools) and [CodeLLDB](https://marketplace.visualstudio.com/items?itemName=vadimcn.vscode-lldb). Select `project` as the CMake launch target, set `args` to `["MathLib.jvav"]` in [launch.json](.vscode/launch.json), build the target and press F5.
+
+### Check a change
+
+Choose checks that exercise the behavior you changed. The [LLVM guide](docs/llvm.md#external-functions) includes a native compile-and-link example. For the JVM and .NET backends, install a JDK and the .NET 8 SDK and run the [host toolchain checks](docs/managed.md#verification-with-the-host-toolchains).
+
+```sh
+python3 src/mamba/tests/managed/verify.py build/project
+```
+
+For editor changes, follow the [VSIX packaging instructions](src/vscode/README.md#build-the-extension). For website changes, use the [local preview](docs/website/README.md#local-preview). Neither requires building the native backend.
+
+## Submit a pull request
+
+Create a branch for your change and open a pull request against `main`. Keep unrelated cleanup separate so reviewers can follow the change. Explain the problem, the observable effect and how you checked it. Mention any relevant platforms or cases you could not cover.
+
+When a change affects a documented command, example or language rule, update the corresponding guide. For changes to the specification, keep the English and Simplified Chinese editions aligned.
+
+[CI](https://github.com/heckerpowered/Jvav/actions/workflows/ci.yml) builds the toolchain and VS Code extension on Linux x64, macOS arm64 and Windows x64. The `Compile` check summarizes the platform builds. Branch and pull request builds provide workflow artifacts. Successful pushes to `main` publish development builds tagged `main-<first 12 characters of the commit SHA>`.

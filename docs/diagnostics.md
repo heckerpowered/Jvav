@@ -1,8 +1,10 @@
 # Mamba diagnostic language packs
 
-The command-line compiler and language server share diagnostics for lexing, parsing, binding, control flow and purity. Mamba also uses language packs for its own driver and backend errors. Messages from the operating system and LLVM retain their original wording.
+Mamba includes English and Simplified Chinese diagnostics. The command-line compiler and language server share messages for lexing, parsing, binding, control flow and purity. Language packs also cover Mamba's driver and backend errors. Messages from the operating system and LLVM retain their original wording.
 
 ## Selecting a language
+
+Use `--locale` to select a built-in language or `--language-pack` to load a [custom translation](#creating-a-language-pack). Run these examples from a source checkout after [building the compiler](../CONTRIBUTING.md#build-from-source). In an extracted toolchain, replace `build/project` with `bin/project`.
 
 ```sh
 build/project --locale zh-CN main.jvav

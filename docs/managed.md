@@ -4,6 +4,8 @@ Mamba compiles a set of source files into one JVM class or one .NET assembly con
 
 ## Building a class library
 
+The commands below use a [source build](../CONTRIBUTING.md#build-from-source). In an extracted toolchain, use `bin/project` in place of `build/project`.
+
 Save this function in `MathLib.jvav`.
 
 ```jvav
@@ -19,12 +21,16 @@ build/project --emit-msil MathLib.jvav -o MathLib.dll
 
 For Java, place `MathLib.class` at the root of the class path. For C#, reference `MathLib.dll` in your project. In either language, `MathLib.twice(21)` returns 42. See the complete examples in [Java](../src/mamba/tests/managed/Check.java) and [C#](../src/mamba/tests/managed/Program.cs).
 
-The output filename without its extension determines the public type name and the .NET assembly name. If you omit `-o`, Mamba replaces the extension of the first source filename and writes the result to the current directory. With `-o -`, Mamba takes the name from the first source filename, writes binary data to standard output and sends diagnostics to standard error.
+## Naming and calling generated code
+
+The output filename without its extension determines the public type name and the .NET assembly name. For example, `-o Geometry.dll` exposes `Geometry.twice` even if the source file is named `MathLib.jvav`. If you omit `-o`, Mamba replaces the extension of the first source filename and writes the result to the current directory. With `-o -`, Mamba takes the name from the first source filename, writes binary data to standard output and sends diagnostics to standard error.
 
 - The JVM backend places the class in the unnamed package. Java callers should also use the unnamed package. C# callers use the global namespace. Choose type and function names that the host language can reference directly.
 - Every function definition becomes a public static method with the same name. The library has no executable entry point. A function named `main` is an ordinary method.
 - Each file's top-level variables occupy private static fields. When type initialization first runs, it sets the string fields to the empty string and then executes each file's top-level statements in command-line input order.
 - The managed backends report an error if they need to emit a call to a native `extern` function. Jvav currently has no syntax for binding arbitrary Java or .NET methods.
+
+## Type mapping
 
 | Jvav | JVM | .NET |
 | --- | --- | --- |

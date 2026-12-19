@@ -1,54 +1,41 @@
 # Jvav website
 
-The static website for https://jvav.heckerpowered.net, with English and
-Simplified Chinese pages and the English working-draft PDF. No framework,
-package installation, build step, or server runtime is required.
-
-## Cloudflare Pages
-
-Use these settings in the Pages project connected to this repository:
-
-| Setting | Value |
-| --- | --- |
-| Framework preset | None |
-| Root directory | `docs/website` |
-| Build command | `exit 0` |
-| Build output directory | `.` |
-
-Replace the previous Astro build command and `dist` output setting with the
-values above. Choose the production branch containing the website commit.
-If the project root is left at the repository root instead, set the build
-output directory to `docs/website`.
-
-These settings follow the [Cloudflare Pages static HTML guide](https://developers.cloudflare.com/pages/framework-guides/deploy-anything/).
-Keep the existing `jvav.heckerpowered.net` custom domain attached to the Pages
-project. Repository files alone do not change the Cloudflare project settings.
-
-The existing GitHub Pages workflow uploads this directory directly as a static
-artifact. It no longer needs the former Astro starter or its npm dependencies.
+This directory contains the static files served at [jvav.heckerpowered.net](https://jvav.heckerpowered.net/). Edit the HTML, CSS and JavaScript directly. The site needs no package installation or build step.
 
 ## Local preview
 
-Run from the repository root:
+From the repository root, serve this directory over HTTP.
 
 ```sh
 python3 -m http.server 4173 --bind 127.0.0.1 --directory docs/website
 ```
 
-Open http://127.0.0.1:4173/. Serve the directory over HTTP rather than opening
-HTML files directly, because the site uses JavaScript modules and root-relative
-URLs.
+Open [the English homepage](http://127.0.0.1:4173/) or [the Simplified Chinese homepage](http://127.0.0.1:4173/zh/). Serving the directory as the site root lets the browser resolve JavaScript modules and root-relative links.
 
-## Content
+## Editing a page
 
-- `/` and `/zh/`: English and Chinese homepages.
-- `/tour/`, `/design/`, `/specification/`: introduction, language design, and
-  specification pages, with corresponding routes under `/zh/`.
-- `/visuals/` and `/visuals/forms/`: retained visual candidates in both languages.
-- `/documents/J0001.pdf`: the English working draft.
+| Page | English | Simplified Chinese |
+| --- | --- | --- |
+| Home | [`index.html`](index.html) | [`zh/index.html`](zh/index.html) |
+| Language tour | [`tour/`](tour/) | [`zh/tour/`](zh/tour/) |
+| Language design | [`design/`](design/) | [`zh/design/`](zh/design/) |
+| Specification | [`specification/`](specification/) | [`zh/specification/`](zh/specification/) |
+| Visual studies | [`visuals/`](visuals/) and [`visuals/forms/`](visuals/forms/) | [`zh/visuals/`](zh/visuals/) and [`zh/visuals/forms/`](zh/visuals/forms/) |
 
-Edit the HTML, CSS, and JavaScript files directly. The pages are already the
-publishable output; there is no generated `dist` directory. Keep the two language
-versions consistent. The PDF's pending design questions remain pending; the
-member-function capability model and compilation targets are presented with
-these current design limits in the site copy.
+Keep the two editions aligned when changing examples, links or explanations. Distinguish proposed language features from behavior that Mamba implements. The site links to its own copy of the [English working draft](documents/J0001.pdf). Updating the [draft sources](../draft/) does not replace that PDF.
+
+## Deployment
+
+The [GitHub Pages workflow](../../.github/workflows/deploy.yml) publishes `docs/website/` on pushes to `main`. Maintainers can also start the workflow manually.
+
+For Cloudflare Pages, use the following settings for a [static HTML site](https://developers.cloudflare.com/pages/framework-guides/deploy-anything/).
+
+| Setting | Value |
+| --- | --- |
+| Framework preset | None |
+| Production branch | `main` |
+| Root directory | `docs/website` |
+| Build command | `exit 0` |
+| Build output directory | `.` |
+
+If the project root is the repository root, set the output directory to `docs/website` instead. Cloudflare manages the custom domain separately from the repository. Forks can use their own domain or the default Pages URL.
