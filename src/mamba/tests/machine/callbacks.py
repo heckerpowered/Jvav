@@ -1,0 +1,167 @@
+"""Check native function values, C calls in both directions and the Windows ABI."""
+
+import argparse
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import tempfile
+
+
+HERE = Path(__file__).resolve().parent
+INTRINSIC = HERE.parents[2] / "stdlib" / "intrinsic"
+ARCHITECTURE = [INTRINSIC / "architecture.jvav", *sorted((INTRINSIC / "aarch64").glob("*.jvav"))]
+HOST = platform.system().lower()
+ARM_HOST = platform.machine().lower() in ("arm64", "aarch64")
+CC = shutil.which("cc") or shutil.which("clang")
+READER = shutil.which("llvm-readobj")
+IMPORTS = {
+    "darwin": ("ARM64_RELOC_GOT_LOAD_PAGE21", "ARM64_RELOC_GOT_LOAD_PAGEOFF12"),
+    "linux": ("R_AARCH64_ADR_GOT_PAGE", "R_AARCH64_LD64_GOT_LO12_NC"),
+    "windows": ("IMAGE_REL_ARM64_PAGEBASE_REL21", "IMAGE_REL_ARM64_PAGEOFFSET_12A"),
+}
+
+
+def compile_object(output, *args, error=None):
+    if error:
+        output.write_bytes(b"unchanged")
+    result = subprocess.run([compiler, "--locale", "en", *args, "-o", output], text=True, capture_output=True, timeout=30)
+    if error:
+        assert result.returncode == 1 and error in result.stderr, result
+        assert output.read_bytes() == b"unchanged"
+    else:
+        assert result.returncode == 0 and output.stat().st_size, result
+
+
+def execute(obj, *sources):
+    if not CC:
+        print("Skipping execution, no host C compiler")
+        return
+    program = obj.with_suffix(".exe")
+    subprocess.run([CC, "-O2", *sources, obj, "-o", program], check=True, timeout=30)
+    subprocess.run([program], check=True, timeout=10)
+
+
+def check_calls(root, machine_only):
+    fixtures = [
+        ("callbacks", "round_trip", [HERE / "callbacks.c"]),
+        ("currying", "main", []),
+    ]
+    for name, entry, caller in fixtures:
+        source = HERE / (name + ".jvav")
+        for system, relocations in IMPORTS.items():
+            obj = root / f"{name}-{system}.o"
+            compile_object(obj, "--emit-machine-object", "aarch64_" + system, "--entry", entry, source, *ARCHITECTURE)
+            if READER and name == "callbacks":
+                info = subprocess.check_output([READER, "--relocations", obj], text=True, timeout=10)
+                for relocation in relocations:
+                    assert any(relocation in line and "abs" in line for line in info.splitlines()), info
+            if ARM_HOST and system == HOST:
+                execute(obj, *caller)
+        if not machine_only:
+            obj = root / (name + ".o")
+            for flags in ([], ["-O2"]):
+                compile_object(obj, "-c", *flags, source)
+                execute(obj, *caller)
+
+
+def check_lookup(root, machine_only):
+    # The consumer is collected first. The alias and callback field belong
+    # to the other file, and the first call changes the global it reads.
+    library = root / "library.jvav"
+    library.write_text("""namespace operations
+using operation = (arg: int) -> int
+struct table { var apply: (int) -> int }
+fun inc(x: int): int = x + 1
+fun dec(x: int): int = x - 1
+""")
+    user = root / "user.jvav"
+    user.write_text("""import operations
+var current = inc
+fun switch_operation(): int { current = dec; return 41 }
+fun main(): int {
+    if (current(switch_operation()) != 42) return 1
+    if (current(43) != 42) return 2
+    val steps: operation[2] = { inc, current }
+    if (steps[0](41) != 42) return 3
+    if (steps[1](43) != 42) return 4
+    var callbacks = table(nullptr)
+    if (callbacks.apply != nullptr) return 5
+    callbacks.apply = inc
+    if (callbacks.apply(41) != 42) return 6
+    val again: (int) -> int = callbacks.apply
+    if ((again)(41) != 42) return 7
+    return 0
+}
+""")
+    obj = root / "lookup.o"
+    system = HOST if HOST in IMPORTS else "linux"
+    compile_object(obj, "--emit-machine-object", "aarch64_" + system, "--entry", "main", user, library, *ARCHITECTURE)
+    if ARM_HOST and system == HOST:
+        execute(obj)
+    if not machine_only:
+        compile_object(obj, "-c", "-O2", user, library)
+        execute(obj)
+        for flag in ("--emit-jvm", "--emit-msil"):
+            compile_object(obj, flag, user, library, error="does not support native memory")
+
+
+def check_windows(root, machine_only):
+    entry = HERE / "driver_entry.jvav"
+    compile_object(root / "entry.obj", "--emit-machine-object", "aarch64_windows", "--entry", "DriverEntry", entry, *ARCHITECTURE)
+    if machine_only:
+        return
+    layout = root / "layout.jvav"
+    # Values checked with the WDK declaration in wdm.h on both Windows targets.
+    layout.write_text("""fun size(): usize = sizeof(driver_object)
+fun alignment(): usize = alignof(driver_object)
+fun unload_offset(): usize = offsetof(driver_object, unload)
+fun table_offset(): usize = offsetof(driver_object, major_function)
+""")
+    for target in ("aarch64_windows", "x86_64_windows"):
+        compile_object(root / (target + ".obj"), "-c", "--target", target, entry)
+        ir = root / (target + ".ll")
+        compile_object(ir, "--emit-llvm", "--target", target, entry, layout)
+        text = ir.read_text()
+        assert "store ptr @SampleUnload" in text and "jvav_rt_" not in text
+        for name, value in (("size", 336), ("alignment", 8), ("unload_offset", 104), ("table_offset", 112)):
+            body = text.split("@" + name + "()", 1)[1].split("}", 1)[0]
+            assert f"ret i64 {value}\n" in body, body
+
+
+def check_diagnostics(root):
+    cases = [
+        ("using bad = (void) -> int", "invalid function type"),
+        ("using bad = (bad) -> int", "invalid function type"),
+        ("using bad = (int) - > int", "expected '->'"),
+        ("fun f(op: (int) -> int): int = op()", "wrong number of arguments"),
+        ("fun f(op: (int) -> int): int = op(false)", "expected int for argument 1"),
+        ("fun f(op: (x: int) -> int): int = op(x: 1)", "named arguments"),
+        ("fun f(op: (int*) -> int): int = op(nullptr)", "unsafe"),
+        ("fun f(op: () -> int): () -> bool = op", "expected () -> bool"),
+        ('fun f(op: () -> int): extern "system" () -> int = op', 'extern "system"'),
+        ("pure fun f(op: () -> int): int = op()", "pure function"),
+        ("noalloc fun f(op: () -> int): int = op()", "noalloc"),
+        ("isolated fun f(op: () -> int): int = op()", "isolated"),
+        ("enum fault { error }\nfun bad(): int { throw fault.error }\nval ref = bad", "function value"),
+    ]
+    for modifier in ("consteval", "unsafe", "forceinline"):
+        cases.append((modifier + " fun bad(): int = 1\nval ref = bad", "function value"))
+    source = root / "invalid.jvav"
+    for program, error in cases:
+        source.write_text(program + "\n")
+        compile_object(root / "invalid.o", "--emit-machine-object", "aarch64_windows", source, error=error)
+
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("compiler", type=Path)
+parser.add_argument("--machine-only", action="store_true")
+options = parser.parse_args()
+compiler = options.compiler.resolve()
+with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory)
+    check_calls(root, options.machine_only)
+    check_lookup(root, options.machine_only)
+    check_windows(root, options.machine_only)
+    check_diagnostics(root)
+print("Native callbacks, function selection, layout and diagnostics passed")

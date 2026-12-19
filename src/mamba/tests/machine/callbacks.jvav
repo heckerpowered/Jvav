@@ -1,0 +1,38 @@
+using callback = extern "system" (int) -> int
+using factory = (bool) -> callback
+using many_args = (int, int, int, int, int, int, int, int, int, int) -> int
+
+pack(1) struct callback_table {
+    var tag: uint8
+    var apply: callback
+    var choose: factory
+    var measure: (double, int8, uint16, bool) -> double
+    var sum: many_args
+}
+
+extern "C" fun abs(x: int): int
+
+fun plus_one(x: int): int = x + 1
+fun minus_one(x: int): int = x - 1
+fun select(positive: bool): callback {
+    if (positive) return plus_one
+    return minus_one
+}
+
+// Called from C. Read each imported callback and give C two Jvav
+// entry addresses to call after this function has returned.
+noexcept fun round_trip(table: callback_table*, another: callback, mode: int): int {
+    val imported = abs
+    unsafe {
+        if (table.apply == nullptr) return 1
+        if (table.apply(21) != 42) return 2
+        if (another(21) != 42) return 3
+        if (table.choose(true)(21) != 42) return 4
+        if (table.measure(1.5, -2, 42, true) != 42.5) return 5
+        if (table.sum(1, 2, 3, 4, 5, 6, 7, 8, 9, 10) != 55) return 6
+        table.apply = plus_one
+        table.choose = select
+        if (table.apply(41) != 42) return 7
+    }
+    return imported(mode) - 42
+}

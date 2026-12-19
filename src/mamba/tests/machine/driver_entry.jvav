@@ -1,0 +1,36 @@
+// x64 and ARM64 layout probe. The system supplies both arguments and owns
+// the driver object. The sample installs one callback and owns no resources.
+struct unicode_string {
+    val length: uint16
+    val maximum_length: uint16
+    val buffer: uint16*
+}
+
+using driver_initialize = extern "system" (driver_object*, unicode_string*) -> int32
+using driver_start_io = extern "system" (device: void*, request: void*) -> void
+using driver_dispatch = extern "system" (device: void*, request: void*) -> int32
+
+struct driver_object {
+    val kind: int16
+    val size: int16
+    val device: void*
+    val flags: uint32
+    val start: void*
+    val image_size: uint32
+    val section: void*
+    val extension: void*
+    val name: unicode_string
+    val hardware_database: unicode_string*
+    val fast_io: void*
+    val initialize: driver_initialize
+    var start_io: driver_start_io
+    var unload: extern "system" (driver_object*) -> void
+    var major_function: driver_dispatch[28]
+}
+
+noexcept fun SampleUnload(driver: driver_object*) {}
+
+noexcept fun DriverEntry(driver: driver_object*, registry_path: unicode_string*): int32 {
+    unsafe { driver.unload = SampleUnload }
+    return 0
+}

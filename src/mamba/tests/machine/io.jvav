@@ -1,0 +1,38 @@
+import std.format.integer
+import std.io
+import std.system
+
+var visits = 0
+
+fun initialize(): int {
+    visits += 1
+    return 41
+}
+
+val initial = initialize()
+
+fun increment(value: mut int) {
+    value += 1
+}
+
+fun mark(): bool {
+    visits += 1
+    return true
+}
+
+fun main(): int {
+    if (visits != 1) return 1
+    var n = initial
+    increment(n)
+    if (n != 42) return 2
+
+    val written = print(standard_input(), "rejected") && mark()
+    if (written || visits != 1) return 3
+    val first = read_byte(standard_input())
+    if (first < 0) return 4
+    if (!println(u"你好 ", U"🌏 ", (char8)first, " ", n, " ", hex(65535), " ", (uint64)-1, " ", true)) return 5
+    if (!println(standard_error(), "errors ", (int8)-128)) return 6
+    if (!print("pending")) return 7
+    if (!flush(standard_output())) return 8
+    return 0
+}

@@ -1,0 +1,42 @@
+using unary = (value: int) -> int
+using binary = (int, int) -> int
+
+fun next(x: int): int = x + 1
+fun previous(x: int): int = x - 1
+
+fun step(direction: int): unary {
+    if (direction < 0) return previous
+    return next
+}
+
+// An entry address suffices for step. To retain an arbitrary argument,
+// store it alongside the operation. Each partial application owns its copy.
+struct partial {
+    val operation: binary
+    val first: int
+
+    fun invoke(second: int): int = operation(first, second)
+}
+
+struct curried {
+    val operation: binary
+
+    fun invoke(first: int): partial = partial(operation, first)
+}
+
+fun curry(operation: binary): curried = curried(operation)
+fun add(x: int, y: int): int = x + y
+
+fun main(): int {
+    val select: (int) -> (int) -> int = step
+    if (select(1)(41) != 42) return 1
+    if (select(-1)(43) != 42) return 2
+
+    val sum = curry(add)
+    val plus_two = sum.invoke(2)
+    val plus_four = sum.invoke(4)
+    if (plus_two.invoke(3) != 5) return 3
+    if (plus_four.invoke(3) != 7) return 4
+    if (plus_two.invoke(40) != 42) return 5
+    return 0
+}

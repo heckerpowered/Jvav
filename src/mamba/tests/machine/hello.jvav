@@ -1,0 +1,6 @@
+import std.io
+
+fun main(): int {
+    println("Hello, Jvav!")
+    return 0
+}

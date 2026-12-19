@@ -1,0 +1,124 @@
+import std.atomic
+import std.intrinsic.aarch64
+
+fun pick(x: int64, y: int64, index: int): int64 {
+    val a = { x, x + y, x - y, y }
+    val b = a
+    if (index < 0) return 0
+    if (index >= b.length) return 0
+    return b[index]
+}
+
+fun array_sum(x: int32, y: int32): int32 {
+    val a = { x, y, x + y }
+    var sum = 0
+    for (var i = 0: i < a.length: i += 1) sum += a[i]
+    return sum
+}
+
+fun signed_remainder(a: int64, b: int64): int64 requires b != 0 { return a % b }
+fun unsigned_quotient(a: uint32, b: uint32): uint32 requires b != 0 { return a / b }
+fun shifted_sum(a: uint32, b: uint32): uint32 { return a + (b << 27) }
+fun negate(x: double): double { return -x }
+
+fun maximum(a: int64, b: int64): int64 {
+    cmp(a, b)
+    return csel(a, b, 12)
+}
+
+fun minimum(a: uint32, b: uint32): uint32 {
+    if (a < b) return a
+    return b
+}
+
+fun guarded_divide(a: int32, b: int32): int32 {
+    if (b == 0) return 0
+    return a / b
+}
+
+fun comparisons(a: double, b: double): int32 {
+    var flags = 0
+    if (a == b) flags += 1
+    if (a != b) flags += 2
+    if (a < b) flags += 4
+    if (a <= b) flags += 8
+    if (a > b) flags += 16
+    if (a >= b) flags += 32
+    return flags
+}
+
+fun pair_sum(address: uint64, index: uint64): uint64 {
+    var first: uint64 = 0
+    var second: uint64 = 0
+    var base = address
+    ldp_post(first, second, base)
+    return add(first, second) + ldr_indexed(base, index)
+}
+
+fun pair_copy(destination: uint64, source: uint64) {
+    var first: uint64 = 0
+    var second: uint64 = 0
+    ldp(first, second, source)
+    stp(second, first, destination)
+}
+
+fun load_words(address: uint64): uint64 {
+    var base = address
+    val a = ldr_post(base)
+    val b = ldr_pre(base)
+    return a + b + ldr_offset(base, 1)
+}
+
+fun increment(address: uint64, amount: uint64): uint64 {
+    return fetch_add_acquire_release(address, amount)
+}
+
+fun increment_lse(address: uint64, amount: uint64): uint64 {
+    return fetch_add_acquire_release(address, amount)
+}
+
+fun exchange_pair(address: uint64, x: uint64, y: uint64, a: uint64, b: uint64): uint64 {
+    var first = x
+    var second = y
+    casp(first, second, a, b, address)
+    return first ^ second
+}
+
+fun exclusive_store(address: uint64, value: uint64): uint32 {
+    ldxr(address)
+    return stxr(value, address)
+}
+
+fun floating(a: double, b: double, c: int32): double {
+    return (a * b + c) / (a - b)
+}
+
+fun add_lanes(destination: uint64, left: uint64, right: uint64) {
+    neon_add_uint32(destination, left, right)
+}
+
+fun scalable_add(destination: uint64, left: uint64, right: uint64): uint64 {
+    sve_add_uint32(destination, left, right)
+    return cntb()
+}
+
+fun streaming_length(): uint64 {
+    clear_streaming_matrix()
+    return rdsvl()
+}
+
+fun product_row(destination: uint64, left: uint64, right: uint64, row: uint32) {
+    sme_outer_product_row(destination, left, right, row)
+}
+
+fun barriers() {
+    dmb_inner_shareable()
+    isb()
+}
+
+fun fence_for(value: int32) {
+    var order = memory_order.relaxed
+    if (value == 1) order = memory_order.acquire
+    if (value == 2) order = memory_order.release
+    atomic_thread_fence(order)
+}
