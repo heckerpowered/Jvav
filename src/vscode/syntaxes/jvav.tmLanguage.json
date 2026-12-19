@@ -2,14 +2,82 @@
     "name": "Jvav",
     "scopeName": "source.jvav",
     "patterns": [
+        { "include": "#comments" },
+        {
+            "begin": "^\\s*(throws)\\s*$",
+            "beginCaptures": { "1": { "name": "keyword.control.jvav" } },
+            "end": "^(?!\\s+\\w+\\.)",
+            "patterns": [
+                {
+                    "match": "^\\s*(?:(\\w+(?:\\.\\w+)*)(\\.))?(\\w+)(\\.)(\\w+)\\s*$",
+                    "captures": {
+                        "1": { "name": "entity.name.namespace.jvav" },
+                        "2": { "name": "punctuation.separator.jvav" },
+                        "3": { "name": "entity.name.type.enum.jvav" },
+                        "4": { "name": "punctuation.separator.jvav" },
+                        "5": { "name": "variable.other.enummember.jvav" }
+                    }
+                }
+            ]
+        },
+        {
+            "name": "string.quoted.single.jvav",
+            "begin": "(?:\\b(?:u8|u|U))?'",
+            "end": "'|$",
+            "patterns": [
+                { "name": "constant.character.escape.jvav", "match": "\\\\(?:x[0-9a-fA-F]+|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|[abfnrtv0'\"\\\\])" },
+                { "name": "invalid.illegal.escape.jvav", "match": "\\\\(?:[^\\r\\n]|$)" }
+            ]
+        },
         {
             "name": "string.quoted.double.jvav",
-            "begin": "\"",
+            "begin": "(?:\\b(?:u8|u|U))?\"",
             "end": "\"|$",
             "patterns": [
                 { "name": "constant.character.escape.jvav", "match": "\\\\[^\\r\\n]" },
                 { "name": "invalid.illegal.escape.jvav", "match": "\\\\$" }
             ]
+        },
+        {
+            "match": "\\b(architecture)\\s+([A-Za-z_][A-Za-z_0-9]*)(?:\\s*(:)\\s*([A-Za-z_][A-Za-z_0-9]*)\\b)?",
+            "captures": {
+                "1": { "name": "storage.type.jvav" },
+                "2": { "name": "entity.name.type.jvav" },
+                "3": { "name": "punctuation.separator.jvav" },
+                "4": { "name": "storage.type.primitive.jvav" }
+            }
+        },
+        {
+            "match": "\\b(instruction)\\s*\\(\\s*([A-Za-z_][A-Za-z_0-9]*)\\s*\\)\\s*([A-Za-z_][A-Za-z_0-9]*)",
+            "captures": {
+                "1": { "name": "storage.type.function.jvav" },
+                "2": { "name": "entity.name.type.jvav" },
+                "3": { "name": "entity.name.function.jvav" }
+            }
+        },
+        {
+            "match": "\\b(struct|class|union)\\s+([A-Za-z_][A-Za-z_0-9]*)\\b(?=\\s*(?:<|\\{|$))",
+            "captures": {
+                "1": { "name": "storage.type.jvav" },
+                "2": { "name": "entity.name.type.struct.jvav" }
+            }
+        },
+        {
+            "match": "\\b(using|distinct)\\s+([A-Za-z_][A-Za-z_0-9]*)\\b(?=\\s*=)",
+            "captures": {
+                "1": { "name": "storage.type.jvav" },
+                "2": { "name": "entity.name.type.alias.jvav" }
+            }
+        },
+        { "name": "storage.modifier.jvav", "match": "\\b(?:alignas|pack)\\b(?=\\s*\\(\\s*[0-9]+\\s*\\)\\s*(?:alignas|pack|struct|union|$))" },
+        { "name": "support.function.builtin.jvav", "match": "\\b(?:sizeof|alignof|offsetof)\\b(?=\\s*\\()" },
+        {
+            "match": "\\b(fun)\\s+([A-Za-z_][A-Za-z_0-9]*(?:\\.[A-Za-z_][A-Za-z_0-9]*)*(?:<[^(){}\\n]+>)?)\\s*\\.\\s*([A-Za-z_][A-Za-z_0-9]*)",
+            "captures": {
+                "1": { "name": "storage.type.function.jvav" },
+                "2": { "name": "entity.name.type.jvav" },
+                "3": { "name": "entity.name.function.jvav" }
+            }
         },
         {
             "match": "\\b(fun)\\s+([A-Za-z_][A-Za-z_0-9]*)",
@@ -19,30 +87,98 @@
             }
         },
         {
-            "match": "\\b(let|var)\\s+([A-Za-z_][A-Za-z_0-9]*)",
+            "match": "\\b(val|var)\\s+([A-Za-z_][A-Za-z_0-9]*)",
             "captures": {
                 "1": { "name": "storage.type.jvav" },
                 "2": { "name": "variable.other.readwrite.jvav" }
             }
         },
-        { "name": "storage.type.jvav", "match": "\\b(?:fun|enum|var|let)\\b" },
-        { "name": "storage.modifier.jvav", "match": "\\b(?:mut|pure|inline|forceinline|const|extern|namespace|import)\\b" },
-        { "name": "keyword.control.jvav", "match": "\\b(?:if|else|for|while|do|break|continue|return)\\b" },
-        { "name": "constant.language.boolean.jvav", "match": "\\b(?:true|false)\\b" },
-        { "name": "entity.name.function.call.jvav", "match": "\\b[A-Za-z_][A-Za-z_0-9]*(?=\\s*\\()" },
-        { "name": "storage.type.primitive.jvav", "match": "\\b(?:bool|double|int|string|void)\\b" },
-        { "name": "variable.parameter.jvav", "match": "\\b[A-Za-z_][A-Za-z_0-9]*(?=\\s*:\\s*(?:int|bool|string|double|void)\\b)" },
+        {
+            "begin": "\\b(enum)\\s+([A-Za-z_][A-Za-z_0-9]*)\\s*(\\{)",
+            "beginCaptures": {
+                "1": { "name": "storage.type.jvav" },
+                "2": { "name": "entity.name.type.enum.jvav" },
+                "3": { "name": "punctuation.section.block.begin.jvav" }
+            },
+            "end": "\\}",
+            "endCaptures": {
+                "0": { "name": "punctuation.section.block.end.jvav" }
+            },
+            "patterns": [
+                { "include": "#comments" },
+                { "name": "variable.other.enummember.jvav", "match": "\\b[A-Za-z_][A-Za-z_0-9]*" },
+                { "name": "punctuation.separator.jvav", "match": "," }
+            ]
+        },
+        {
+            "match": "\\b(enum)\\s+([A-Za-z_][A-Za-z_0-9]*)",
+            "captures": {
+                "1": { "name": "storage.type.jvav" },
+                "2": { "name": "entity.name.type.enum.jvav" }
+            }
+        },
+        {
+            "match": "(:)\\s*(scalable|matrix)\\b(?=\\s*\\()",
+            "captures": {
+                "1": { "name": "punctuation.separator.jvav" },
+                "2": { "name": "storage.type.primitive.jvav" }
+            }
+        },
+        {
+            "match": "(:|->)\\s*(?:[A-Za-z_][A-Za-z_0-9]*\\s*\\.\\s*)*([A-Za-z_][A-Za-z_0-9]*)\\b(?=\\s*(?:[*;,){]|=(?!=)|$))",
+            "captures": {
+                "1": { "name": "punctuation.separator.type.jvav" },
+                "2": { "name": "entity.name.type.jvav" }
+            }
+        },
+        {
+            "match": "\\b(namespace|import)\\s+([A-Za-z_][A-Za-z_0-9]*(?:\\s*\\.\\s*[A-Za-z_][A-Za-z_0-9]*)*)",
+            "captures": {
+                "1": { "name": "storage.modifier.jvav" },
+                "2": { "name": "entity.name.namespace.jvav" }
+            }
+        },
+        {
+            "match": "\\b([A-Za-z_][A-Za-z_0-9]*)\\s*(\\.)\\s*(?!encoding\\b)([A-Za-z_][A-Za-z_0-9]*)\\b(?!\\s*[.(])",
+            "captures": {
+                "1": { "name": "entity.name.type.enum.jvav" },
+                "2": { "name": "punctuation.separator.jvav" },
+                "3": { "name": "variable.other.enummember.jvav" }
+            }
+        },
+        { "name": "storage.type.jvav", "match": "\\bregister\\b(?=\\s*(?:\\[\\s*\\]|(?:\\([^{};]*\\)\\s*)?[A-Za-z_][A-Za-z_0-9]*\\s*[:=]))" },
+        { "name": "storage.modifier.jvav", "match": "\\bearly\\b(?=\\s+(?:out|inout)\\b)" },
+        { "name": "storage.modifier.jvav", "match": "\\b(?:in|out|inout|temporary)\\b(?=\\s*(?:\\([^{};]*\\)\\s*)?[A-Za-z_][A-Za-z_0-9]*\\s*:)" },
+        { "name": "storage.type.jvav", "match": "\\b(?:fun|enum|struct|class|var|val)\\b" },
+        { "name": "storage.modifier.jvav", "match": "\\b(?:static|mut|view|volatile|unsafe|public|private|pure|noalloc|isolated|noreturn|nodiscard|requires|ensures|noexcept|constexpr|consteval|inline|forceinline|const|extern|namespace|import|override|final)\\b" },
+        { "name": "keyword.operator.pack.jvav", "match": "\\.\\.\\." },
+        { "name": "keyword.control.jvav", "match": "\\bin\\b(?=\\s+[A-Za-z_][A-Za-z_0-9]*\\s*\\))" },
+        { "name": "keyword.control.jvav", "match": "\\b(?:if|else|for|while|do|break|continue|return|discard|try|throw|catch)\\b" },
+        { "name": "constant.language.boolean.jvav", "match": "\\b(?:true|false|nullptr)\\b" },
+        { "name": "entity.name.function.call.jvav", "match": "\\b[A-Za-z_][A-Za-z_0-9]*(?=(?:<[^;{}<>\\n]+>)?\\s*\\()" },
+        { "name": "storage.type.primitive.jvav", "match": "\\b(?:bool|char(?:8|16|32)?|double|usize|isize|uintptr|int|u?int(?:8|16|32|64)|u?bitint|string(?:8|16|32)?(?:_view)?|void)\\b" },
+        { "name": "variable.parameter.jvav", "match": "\\b[A-Za-z_][A-Za-z_0-9]*(?=\\s*:\\s*[A-Za-z_(])" },
         { "name": "variable.other.readwrite.jvav", "match": "\\b[A-Za-z_][A-Za-z_0-9]*" },
         { "name": "constant.numeric.hex.jvav", "match": "0[xX][0-9a-fA-F]+" },
         { "name": "constant.numeric.binary.jvav", "match": "0[bB][01]+(?![0-9])" },
+        { "name": "constant.numeric.float.jvav", "match": "[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+\\.?[eE][+-]?[0-9]+|[0-9]+\\.(?![.A-Za-z_])" },
         { "name": "constant.numeric.octal.jvav", "match": "0[0-7]+(?![0-9])" },
         { "name": "invalid.illegal.numeric.jvav", "match": "0(?:[bB][0-9]*|[xX]|[0-7][0-9]+)" },
         { "name": "constant.numeric.decimal.jvav", "match": "[0-9]+" },
-        { "name": "keyword.operator.jvav", "match": "&&|\\|\\||[+*/^&|=!<>-]=?|~" },
+        { "name": "keyword.operator.jvav", "match": "->|\\.\\.<?|&&|\\|\\||<<=?|>>=?|[?+*/%^&|=!<>-]=?|~" },
         { "name": "punctuation.section.block.begin.jvav", "match": "\\{" },
         { "name": "punctuation.section.block.end.jvav", "match": "\\}" },
         { "name": "punctuation.section.group.begin.jvav", "match": "\\(" },
         { "name": "punctuation.section.group.end.jvav", "match": "\\)" },
         { "name": "punctuation.separator.jvav", "match": "[:,;.]" }
-    ]
+    ],
+    "repository": {
+        "comments": {
+            "patterns": [
+                { "name": "comment.line.double-slash.jvav", "match": "//.*$" },
+                { "name": "comment.block.documentation.jvav", "begin": "/\\*\\*(?!/)", "end": "\\*/" },
+                { "name": "comment.block.jvav", "begin": "/\\*", "end": "\\*/" }
+            ]
+        }
+    }
 }

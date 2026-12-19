@@ -17,9 +17,42 @@
         "README.md"
     ],
     "contributes": {
+        "commands": [
+            { "command": "jvav.previewTemplate", "category": "Jvav", "title": "Preview Template Expansion" },
+            { "command": "jvav.showTemplateInstances", "category": "Jvav", "title": "Show Specializations and Instances" }
+        ],
+        "menus": {
+            "editor/context": [
+                { "command": "jvav.previewTemplate", "when": "editorLangId == jvav && resourceScheme != jvav-expansion", "group": "navigation@5" },
+                { "command": "jvav.showTemplateInstances", "when": "editorLangId == jvav && resourceScheme != jvav-expansion", "group": "navigation@6" }
+            ],
+            "commandPalette": [
+                { "command": "jvav.previewTemplate", "when": "editorLangId == jvav && resourceScheme != jvav-expansion" },
+                { "command": "jvav.showTemplateInstances", "when": "editorLangId == jvav && resourceScheme != jvav-expansion" }
+            ]
+        },
         "configuration": {
             "title": "Jvav",
             "properties": {
+                "jvav.server.path": {
+                    "type": "string",
+                    "default": "",
+                    "scope": "machine",
+                    "description": "Absolute path to a Jvav language server executable for trusted workspaces. Leave empty to use the bundled server."
+                },
+                "jvav.server.autoRestart": {
+                    "type": "boolean",
+                    "default": false,
+                    "scope": "machine",
+                    "description": "Restart the language server when the executable at jvav.server.path is rebuilt or replaced."
+                },
+                "jvav.projectRoots": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "default": [],
+                    "scope": "resource",
+                    "description": "Independent source directories or individual Jvav files within this workspace folder. Other paths use build.jvav and global main functions for automatic detection."
+                },
                 "jvav.dependencyPaths": {
                     "type": "array",
                     "items": { "type": "string" },

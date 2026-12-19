@@ -1,0 +1,10 @@
+{
+    "jvav.projectRoots": [
+        "src/stdlib",
+        "src/mamba/tests/managed",
+        "src/mamba/tests/machine",
+        "src/mamba/tests/machine/hello.jvav",
+        "src/mamba/tests/machine/io.jvav"
+    ],
+    "jvav.dependencyPaths": ["src/stdlib"]
+}
