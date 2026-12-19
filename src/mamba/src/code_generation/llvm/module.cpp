@@ -1,4 +1,5 @@
 #include <code_generation/llvm/emitter.h>
+#include <code_generation/llvm/lock_retention.h>
 #include <messages.h>
 
 #include <llvm/Bitcode/BitcodeReader.h>
@@ -26,62 +27,88 @@ namespace mamba::codegen {
             return ".jvav.init." + std::to_string(index);
         }
 
-        void emit_cleanup(llvm::Module& module, const std::vector<llvm::GlobalVariable*>& strings) {
-            if (strings.empty()) return;
+        void emit_cleanup(llvm::Module& module, const std::vector<llvm::GlobalVariable*>& references) {
+            if (references.empty()) return;
 
             auto* cleanup = procedure(module, ".jvav.cleanup", llvm::GlobalValue::InternalLinkage);
             llvm::IRBuilder<> builder(llvm::BasicBlock::Create(module.getContext(), "entry", cleanup));
             auto release = module.getOrInsertFunction("jvav_rt_release", builder.getVoidTy(), builder.getPtrTy());
-            for (auto* slot : strings) {
-                auto* value = builder.CreateLoad(builder.getPtrTy(), slot);
+            for (auto it = references.rbegin(); it != references.rend(); ++it) {
+                auto* value = builder.CreateLoad(builder.getPtrTy(), *it);
                 builder.CreateCall(release, { value });
             }
             builder.CreateRetVoid();
             llvm::appendToGlobalDtors(module, cleanup, 65535);
         }
 
-        addresses declare_globals(llvm::Module& module, const compilation_unit_result& file, const compilation_unit& unit) {
+        addresses declare_globals(llvm::Module& module, const compilation_context& compilation, const compilation_unit_result& file, const compilation_unit& unit) {
             addresses globals;
-            std::vector<llvm::GlobalVariable*> strings;
+            std::vector<llvm::GlobalVariable*> references;
             for (const auto node : unit.members) {
-                if (!std::holds_alternative<variable_declaration>(file.syntax.tree[node].value)) continue;
+                const auto* variable = std::get_if<variable_declaration>(&file.syntax.tree[node].value);
+                if (!variable || variable->requires_constant) continue;
 
                 const auto id = file.symbol_for(node).value();
                 const auto& symbol = file.symbols[id.index];
                 const auto type = std::get<variable_symbol>(symbol.value).type.value();
-                auto* storage = llvm_type(module.getContext(), type, file.syntax.language);
-                auto* global = new llvm::GlobalVariable(module, storage, false, llvm::GlobalValue::InternalLinkage,
-                                                        llvm::Constant::getNullValue(storage), ".global." + symbol.name);
+                auto* storage = llvm_type(module.getContext(), type, compilation);
+                const bool addressed = file.address_arguments.contains(id.index);
+                const auto name = addressed ? ".template.global." + std::to_string(id.file_index) + "." + std::to_string(id.index)
+                                            : ".global." + symbol.name;
+                auto* global = new llvm::GlobalVariable(module, storage, false,
+                    addressed ? llvm::GlobalValue::ExternalLinkage : llvm::GlobalValue::InternalLinkage,
+                    llvm::Constant::getNullValue(storage), name);
+                if (is_struct_type(type) || is_fixed_array(type))
+                    global->setAlignment(llvm::Align(compilation.declarations.layout_of(type).alignment));
+                if (addressed) global->setVisibility(llvm::GlobalValue::HiddenVisibility);
                 globals.emplace(id.index, global);
-                if (type == type_symbol::string) strings.push_back(global);
+                if (is_reference_type(type)) references.push_back(global);
             }
-            emit_cleanup(module, strings);
+            emit_cleanup(module, references);
             return globals;
         }
 
-        void emit_file(llvm::Module& module, const compilation_context& compilation, std::size_t index) {
+        void emit_file(llvm::Module& module, const compilation_context& compilation, const native_assembly& assembly, std::size_t index) {
             const auto& file = compilation.files[index];
             const auto& tree = file.syntax.tree;
             const auto& unit = std::get<compilation_unit>(tree[tree.root].value);
-            const auto globals = declare_globals(module, file, unit);
+            const auto globals = declare_globals(module, compilation, file, unit);
 
-            if (const auto* graph = file.flow_for(tree.root)) {
+            if (const auto* graph = function_body(file).initializer()) {
                 // Keep the initializer visible to the linker until startup owns it.
                 auto* initializer = procedure(module, initializer_name(index), llvm::GlobalValue::ExternalLinkage);
-                function_emitter(*initializer, compilation, file, globals).emit(*graph);
+                function_emitter(*initializer, compilation, file, globals, assembly).emit(*graph);
             }
 
             for (const auto node : unit.members) {
                 const auto* declaration = std::get_if<function_declaration>(&tree[node].value);
                 if (!declaration) continue;
-
                 const auto id = file.symbol_for(node).value();
-                auto& function = declare_function(module, compilation, id);
-                if (declaration->external()) continue;
+                for (const auto instance : compilation.runtime_instances(id)) {
+                    auto& function = declare_function(module, compilation, id, instance);
+                    if (declaration->external()) continue;
+                    // Keep the private hook alive until main and its defining
+                    // file have been linked into the same module.
+                    if (file.main_cleanup == id) function.setLinkage(llvm::GlobalValue::ExternalLinkage);
+                    const auto body = compilation.runtime_body(id, instance);
+                    const auto& graph = *body.flow_for(node);
+                    function_emitter(function, compilation, body, globals, assembly).emit(graph, compilation.runtime_parameters(id));
+                    mark_mutex_operations(function, declaration->contracts);
+                }
+            }
+        }
 
-                const auto& signature = std::get<function_symbol>(compilation[id].value);
-                const auto& graph = file.control_flow.at(node.index);
-                function_emitter(function, compilation, file, globals).emit(graph, signature.parameters);
+        void emit_main_cleanup(llvm::Module& module, const compilation_context& compilation) {
+            auto* main = module.getFunction("main");
+            for (const auto& file : compilation.files) {
+                if (!file.main_cleanup) continue;
+                auto* cleanup = module.getFunction(compilation.runtime_name(*file.main_cleanup, 0));
+                cleanup->setLinkage(llvm::GlobalValue::InternalLinkage);
+                if (!main || main->isDeclaration()) continue;
+                for (auto& block : *main) {
+                    auto* exit = block.getTerminator();
+                    if (llvm::isa<llvm::ReturnInst>(exit)) llvm::IRBuilder<>(exit).CreateCall(cleanup);
+                }
             }
         }
 
@@ -109,9 +136,11 @@ namespace mamba::codegen {
             };
 
             for (const auto id : compilation.inline_order) {
-                auto& function = declare_function(module, compilation, id);
-                expand(function);
-                available.emplace(&function, id);
+                for (const auto instance : compilation.runtime_instances(id)) {
+                    auto& function = declare_function(module, compilation, id, instance);
+                    expand(function);
+                    if (!function.hasFnAttribute(llvm::Attribute::Naked)) available.emplace(&function, id);
+                }
             }
             for (auto& function : module) {
                 if (!function.isDeclaration() && !available.contains(&function)) expand(function);
@@ -138,7 +167,7 @@ namespace mamba::codegen {
 
         using bitcode = llvm::SmallVector<char, 0>;
 
-        void emit_files_in_parallel(llvm::Module& module, const compilation_context& compilation) {
+        void emit_files_in_parallel(llvm::Module& module, const compilation_context& compilation, const native_assembly& assembly) {
             // LLVM values cannot cross contexts. Only the linking thread touches
             // the destination module. Workers publish complete bitcode buffers.
             const auto triple = module.getTargetTriple();
@@ -148,7 +177,7 @@ namespace mamba::codegen {
                 llvm::Module part("jvav." + std::to_string(index), context);
                 part.setTargetTriple(triple);
                 part.setDataLayout(layout);
-                emit_file(part, compilation, index);
+                emit_file(part, compilation, assembly, index);
 
                 bitcode bytes;
                 llvm::raw_svector_ostream stream(bytes);
@@ -177,12 +206,20 @@ namespace mamba::codegen {
         }
     } // namespace
 
-    void emit_module(llvm::Module& module, const compilation_context& compilation) {
+    void emit_module(llvm::Module& module, const compilation_context& compilation, const native_assembly& assembly) {
         if (compilation.files.size() == 1) {
-            emit_file(module, compilation, 0);
+            emit_file(module, compilation, assembly, 0);
         } else if (!compilation.files.empty()) {
-            emit_files_in_parallel(module, compilation);
+            emit_files_in_parallel(module, compilation, assembly);
         }
+        // A default may be used in another input file. Once all files are
+        // linked, only the full source function belongs to the external ABI.
+        for (const auto& [name, id] : compilation.functions) {
+            if (!std::get<function_symbol>(compilation[id].value).default_inputs) continue;
+            for (const auto instance : compilation.runtime_instances(id))
+                declare_function(module, compilation, id, instance).setLinkage(llvm::GlobalValue::InternalLinkage);
+        }
+        emit_main_cleanup(module, compilation);
         expand_calls(module, compilation);
         emit_startup(module, compilation.files.size());
     }

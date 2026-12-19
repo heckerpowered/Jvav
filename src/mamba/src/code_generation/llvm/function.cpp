@@ -1,85 +1,176 @@
+#include <code_generation/llvm/assembly.h>
 #include <code_generation/llvm/emitter.h>
+#include <code_analysis/binding/exceptions.h>
 #include <messages.h>
 
 #include <llvm/IR/Attributes.h>
 #include <llvm/IR/CallingConv.h>
 #include <llvm/TargetParser/Triple.h>
 
+#include <algorithm>
 #include <stdexcept>
 
 namespace mamba::codegen {
     namespace {
-        void apply_external_abi(llvm::Function& function, external_abi abi) {
-            const llvm::Triple target(function.getParent()->getTargetTriple());
+        void apply_abi(auto& function, const llvm::Module& module, external_abi abi, type_symbol result, std::size_t count, auto parameter_type) {
+            const llvm::Triple target(module.getTargetTriple());
             if (abi == external_abi::system && target.isOSWindows() && target.getArch() == llvm::Triple::x86) {
                 function.setCallingConv(llvm::CallingConv::X86_StdCall);
             }
-
-            // These C ABIs pass _Bool as a zero-extended i1.
-            if (target.isX86() || target.isOSDarwin() || target.isARM() || target.isThumb()) {
-                if (function.getReturnType()->isIntegerTy(1)) function.addRetAttr(llvm::Attribute::ZExt);
-                for (const auto& parameter : function.args()) {
-                    if (parameter.getType()->isIntegerTy(1)) {
-                        function.addParamAttr(parameter.getArgNo(), llvm::Attribute::ZExt);
-                    }
-                }
+            // The host may consume the entire register on return, including
+            // the high bits of a subword result. Use the same rule at calls.
+            if (!target.isX86() && !target.isOSDarwin() && !target.isARM() && !target.isThumb()) return;
+            auto extension = [&](type_symbol type) {
+                if (type == type_symbol::boolean) return llvm::Attribute::ZExt;
+                if (!is_integer(type) || integer_width(type) >= 32 || target.isOSWindows()) return llvm::Attribute::None;
+                return is_unsigned_integer(type) ? llvm::Attribute::ZExt : llvm::Attribute::SExt;
+            };
+            if (const auto attr = extension(result); attr != llvm::Attribute::None) function.addRetAttr(attr);
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto type = parameter_type(i);
+                if (const auto attr = extension(type); attr != llvm::Attribute::None) function.addParamAttr(i, attr);
             }
         }
     } // namespace
 
-    llvm::Type* llvm_type(llvm::LLVMContext& context, type_symbol type, const language_pack& language) {
+    void apply_callback_abi(llvm::CallInst& call, const function_signature& signature) {
+        apply_abi(call, *call.getModule(), signature.abi, signature.result, signature.parameters.size(),
+            [&](std::size_t i) { return signature.parameters[i]; });
+    }
+
+    llvm::Type* llvm_type(llvm::LLVMContext& context, type_symbol type, const compilation_context& compilation) {
+        if (is_struct_type(type)) {
+            const auto& record = compilation.declarations.native_definition(type);
+            const auto layout = compilation.declarations.layout_of(type);
+            if (record.is_union) return llvm::ArrayType::get(llvm::Type::getInt8Ty(context), layout.size);
+            std::vector<llvm::Type*> fields;
+            for (std::size_t i = 0; i < record.fields.size(); ++i) {
+                const auto field = record.fields[i].second;
+                fields.push_back(llvm_type(context, field, compilation));
+                if (!layout.explicit_padding) continue;
+                // A padding slot follows every field, even when empty. This
+                // keeps the field index stable for both values and addresses.
+                const auto next = i + 1 < record.fields.size() ? layout.offsets[i + 1] : layout.size;
+                const auto end = layout.offsets[i] + compilation.declarations.layout_of(field).size;
+                fields.push_back(llvm::ArrayType::get(llvm::Type::getInt8Ty(context), next - end));
+            }
+            return llvm::StructType::get(context, fields, layout.explicit_padding);
+        }
+        const auto& language = compilation.files.front().syntax.language;
+        if (is_integer(type)) return llvm::IntegerType::get(context, integer_width(type));
+        if (is_fixed_array(type)) return llvm::ArrayType::get(llvm_type(context, fixed_element(type), compilation), fixed_length(type));
+        if (has_array_storage(type) || is_pointer(type) || is_function_pointer(type) || is_opaque_type(type) || is_class_type(type))
+            return llvm::PointerType::getUnqual(context);
         if (is_enum_type(type)) type = type_symbol::integer;
         switch (type) {
+            case type_symbol::char8:     return llvm::Type::getInt8Ty(context);
+            case type_symbol::char16:    return llvm::Type::getInt16Ty(context);
+            case type_symbol::char32:
             case type_symbol::integer:   return llvm::Type::getInt32Ty(context);
             case type_symbol::boolean:   return llvm::Type::getInt1Ty(context);
             case type_symbol::real:      return llvm::Type::getDoubleTy(context);
+            case type_symbol::string_view:
+            case type_symbol::string16_view:
+            case type_symbol::string32_view: {
+                auto* ptr = llvm::PointerType::getUnqual(context);
+                return llvm::StructType::get(context, { ptr, llvm::IntegerType::get(context, integer_width(usize_type)) });
+            }
+            case type_symbol::string16:
+            case type_symbol::string32:
+            case type_symbol::null_pointer:
             case type_symbol::string:    return llvm::PointerType::getUnqual(context);
             case type_symbol::void_type: return llvm::Type::getVoidTy(context);
+            case type_symbol::register_value:
+            case type_symbol::machine_operand:
             case type_symbol::error:     throw std::logic_error(language(msg::invalid_type));
         }
         throw std::logic_error(language(msg::unrecognized_type));
     }
 
-    llvm::Function& declare_function(llvm::Module& module, const compilation_context& compilation, symbol_id id) {
+    llvm::Function& declare_function(llvm::Module& module, const compilation_context& compilation, symbol_id id, std::size_t index) {
         const auto& symbol = compilation[id];
         // Keep source spellings except where a runtime helper could collide.
-        const auto name = compilation.function_syntax(id).external() ? std::string(short_name(symbol.name)) : symbol.name;
-        const auto linkage_name = name.starts_with("jvav_rt_") ? "jvav." + name : name;
+        const auto name = compilation.function_syntax(id).external() ? std::string(short_name(symbol.name)) : compilation.runtime_name(id, index);
+        auto linkage_name = name.starts_with("jvav_rt_") ? "jvav." + name : name;
+        if (compilation.heap) {
+            if (id == compilation.heap->allocate) linkage_name = "jvav_rt_allocate";
+            if (id == compilation.heap->deallocate) linkage_name = "jvav_rt_deallocate";
+        }
         if (auto* existing = module.getFunction(linkage_name)) return *existing;
 
         const auto& signature = std::get<function_symbol>(symbol.value);
-        const auto& language = compilation.files[id.file_index].syntax.language;
         auto& context = module.getContext();
         std::vector<llvm::Type*> parameters;
-        for (const auto parameter : signature.parameters) {
-            const auto type = std::get<parameter_symbol>(compilation[parameter].value).type;
-            parameters.push_back(llvm_type(context, type, language));
+        const auto runtime_parameters = compilation.runtime_parameters(id);
+        for (const auto parameter : runtime_parameters) {
+            const auto& param = std::get<parameter_symbol>(compilation[parameter].value);
+            parameters.push_back(param.borrow == borrow_kind::none ? llvm_type(context, param.type, compilation) : llvm::PointerType::getUnqual(context));
         }
 
-        auto* result = llvm_type(context, signature.return_type, language);
+        if (!signature.is_noexcept()) parameters.push_back(llvm::PointerType::getUnqual(context));
+        auto* result = llvm_type(context, signature.return_type, compilation);
         auto* type = llvm::FunctionType::get(result, parameters, false);
-        auto* function = llvm::Function::Create(type, llvm::GlobalValue::ExternalLinkage, linkage_name, module);
-        if (const auto* external = compilation.function_syntax(id).external()) {
-            apply_external_abi(*function, external->abi);
+        const auto linkage = compilation.function_syntax(id).contracts.file_private
+            ? llvm::GlobalValue::InternalLinkage : llvm::GlobalValue::ExternalLinkage;
+        auto* function = llvm::Function::Create(type, linkage, linkage_name, module);
+        if (compilation.function_syntax(id).contracts.constant_time) {
+            const llvm::Triple triple(module.getTargetTriple());
+            if (triple.getArch() != llvm::Triple::x86_64 && triple.getArch() != llvm::Triple::aarch64)
+                throw std::invalid_argument(compilation.files[id.file_index].syntax.language(msg::constant_time_target));
+            // Keep the checked body separate from possibly branching callers.
+            function->addFnAttr("jvav.constant_time");
+            function->addFnAttr(llvm::Attribute::NoInline);
+            function->addFnAttr(llvm::Attribute::OptimizeNone);
         }
+        if (compilation.files[id.file_index].crypto_primitives && !compilation.function_syntax(id).contracts.constant_time) {
+            function->addFnAttr("jvav.crypto_primitive");
+            function->addFnAttr(llvm::Attribute::NoInline);
+        }
+        if (function->hasFnAttribute("jvav.constant_time") || function->hasFnAttribute("jvav.crypto_primitive")) {
+            // Only the address and length travel across a call as public data.
+            for (std::size_t i = 0; i < runtime_parameters.size(); ++i) {
+                const auto& param = std::get<parameter_symbol>(compilation[runtime_parameters[i]].value);
+                if (compilation.declarations.span_pointer(param.type) != type_symbol::error)
+                    function->addParamAttr(i, llvm::Attribute::get(context, "jvav.span"));
+            }
+        }
+        const auto* external = compilation.function_syntax(id).external();
+        apply_abi(*function, module, external ? external->abi : external_abi::c, signature.return_type, runtime_parameters.size(), [&](std::size_t i) {
+            const auto& parameter = std::get<parameter_symbol>(compilation[runtime_parameters[i]].value);
+            return parameter.borrow == borrow_kind::none ? parameter.type : pointer_to(type_symbol::void_type);
+        });
+        // A Jvav exception returns a status through the native ABI.
+        if ((signature.noreturn || signature.inferred_noreturn) && signature.is_noexcept()) function->addFnAttr(llvm::Attribute::NoReturn);
         return *function;
     }
 
-    function_emitter::function_emitter(llvm::Function& function, const compilation_context& compilation,
-                                       const compilation_unit_result& file, const addresses& globals) :
+    function_emitter::function_emitter(llvm::Function& function, const compilation_context& compilation, function_body file, const addresses& globals, const native_assembly& assembly) :
         function(function), module(*function.getParent()), builder(module.getContext()),
-        compilation(compilation), file(file), globals(globals) {}
+        compilation(compilation), file(file), globals(globals), assembly(assembly) {}
 
     void function_emitter::emit(const control_flow_graph& graph, std::span<const symbol_id> parameters) {
+        if (assembly.emit_body(builder, function, graph)) return;
+
         // Use a separate prologue so all stack slots dominate every use, even
         // when the graph stores a join block before one of its predecessors.
         auto* entry = llvm::BasicBlock::Create(module.getContext(), "entry", &function);
         builder.SetInsertPoint(entry);
         for (auto& argument : function.args()) {
+            if (argument.getArgNo() == parameters.size()) {
+                exception_output = &argument;
+                argument.setName("exception.out");
+                builder.CreateStore(builder.getInt32(0), exception_output);
+                continue;
+            }
             const auto id = parameters[argument.getArgNo()];
             const auto& parameter = compilation[id];
             argument.setName(parameter.name);
-            allocate_local(id, std::get<parameter_symbol>(parameter.value).type);
+            const auto& param = std::get<parameter_symbol>(parameter.value);
+            if (param.borrow != borrow_kind::none) {
+                locals.emplace(id.index, &argument);
+                continue;
+            }
+            allocate_local(id, param.type);
             builder.CreateStore(&argument, address(id));
         }
 
@@ -98,27 +189,112 @@ namespace mamba::codegen {
                 allocate_local(id, variable.type.value());
             }
         }
+        // The CFG can allocate a join before either arm. Symbol indices
+        // follow declarations, so exits unwind initialized slots in reverse.
+        std::ranges::sort(local_references, std::greater{}, &symbol_id::index);
         builder.CreateBr(blocks[graph.entry.index]);
 
         for (std::size_t i = 0; i < graph.blocks.size(); ++i) {
             if (!blocks[i]) continue;
             builder.SetInsertPoint(blocks[i]);
+            const auto& leaving = graph.blocks[i].release_on_entry;
+            for (auto it = leaving.rbegin(); it != leaving.rend(); ++it) {
+                const auto id = file.symbol_for(*it).value();
+                const auto slot = locals.find(id.index);
+                if (slot == locals.end()) continue; // Global or unreachable declaration.
+                release(builder.CreateLoad(builder.getPtrTy(), slot->second));
+                builder.CreateStore(llvm::ConstantPointerNull::get(builder.getPtrTy()), slot->second);
+            }
+            handlers.clear();
+            for (const auto& target : graph.blocks[i].handlers) handlers.push_back({ target.pattern, blocks[target.target.index], 0 });
             for (const auto node : graph.blocks[i].operations) {
                 emit_operation(node);
+                release_temporaries();
+                temporary_owners.clear();
             }
             emit_terminator(graph.blocks[i].terminator);
+            temporary_owners.clear();
         }
     }
 
+    llvm::Value* function_emitter::exception_address() {
+        if (!exception_slot) {
+            llvm::IRBuilderBase::InsertPointGuard guard(builder);
+            builder.SetInsertPoint(&function.getEntryBlock(), function.getEntryBlock().begin());
+            exception_slot = builder.CreateAlloca(builder.getInt32Ty(), nullptr, "exception");
+        }
+        return exception_slot;
+    }
+
+    void function_emitter::propagate(llvm::Value* code) {
+        builder.CreateStore(code, exception_address());
+        // An expression handler resumes with the operands evaluated outside
+        // the protected expression still alive. A statement handler keeps none.
+        auto live = pending_references.size();
+        auto owners_live = temporary_owners.size();
+        for (const auto& target : handlers) {
+            while (live > target.keep) release(pending_references[--live]);
+            if (target.keep_owners < owners_live) {
+                release_temporaries(target.keep_owners);
+                owners_live = target.keep_owners;
+            }
+            if (!target.pattern) {
+                builder.CreateBr(target.destination);
+                return;
+            }
+            const auto range = exception_pattern(compilation, file.source, target.pattern);
+            auto* offset = builder.CreateSub(code, builder.getInt32(range.first));
+            auto* matches = builder.CreateICmpULE(offset, builder.getInt32(range.last - range.first));
+            auto* next = llvm::BasicBlock::Create(builder.getContext(), "catch.next", &function);
+            builder.CreateCondBr(matches, target.destination, next);
+            builder.SetInsertPoint(next);
+        }
+        if (!exception_output) {
+            // Static analysis proved that the preceding handlers are exhaustive.
+            builder.CreateUnreachable();
+            return;
+        }
+        while (live) release(pending_references[--live]);
+        if (owners_live) release_temporaries();
+        release_locals();
+        builder.CreateStore(code, exception_output);
+        if (function.getReturnType()->isVoidTy()) builder.CreateRetVoid();
+        else builder.CreateRet(llvm::Constant::getNullValue(function.getReturnType()));
+    }
+
     void function_emitter::allocate_local(symbol_id id, type_symbol type) {
-        auto* storage_type = llvm_type(module.getContext(), type, file.syntax.language);
+        auto* storage_type = llvm_type(module.getContext(), type, compilation);
         auto* slot = builder.CreateAlloca(storage_type, nullptr, compilation[id].name + ".addr");
+        if (is_struct_type(type) || is_fixed_array(type))
+            slot->setAlignment(llvm::Align(compilation.declarations.layout_of(type).alignment));
         locals.emplace(id.index, slot);
-        if (type == type_symbol::string) {
+        if (is_reference_type(type)) {
             // Exits can bypass the declaration, or a loop can initialize it again.
             builder.CreateStore(llvm::Constant::getNullValue(storage_type), slot);
-            local_strings.push_back(slot);
+            local_references.push_back(id);
         }
+    }
+
+    // A temporary owner can back a call argument until the full expression
+    // finishes. Entry slots also cover skipped branches and exception edges.
+    void function_emitter::keep_until_expression_end(llvm::Value* value) {
+        llvm::IRBuilder<> entry(&function.getEntryBlock(), function.getEntryBlock().begin());
+        auto* slot = entry.CreateAlloca(builder.getPtrTy(), nullptr, "temporary.owner");
+        entry.CreateStore(llvm::ConstantPointerNull::get(builder.getPtrTy()), slot);
+        builder.CreateStore(value, slot);
+        temporary_owners.push_back(slot);
+    }
+
+    void function_emitter::release_temporaries(std::size_t keep) {
+        for (auto i = temporary_owners.size(); i > keep; --i) {
+            auto* slot = temporary_owners[i - 1];
+            release(builder.CreateLoad(builder.getPtrTy(), slot));
+            builder.CreateStore(llvm::ConstantPointerNull::get(builder.getPtrTy()), slot);
+        }
+    }
+
+    void function_emitter::release_locals() {
+        for (auto id : local_references) release(builder.CreateLoad(builder.getPtrTy(), address(id)));
     }
 
     llvm::Value* function_emitter::address(symbol_id id) const {
@@ -128,51 +304,100 @@ namespace mamba::codegen {
 
     void function_emitter::emit_operation(node_id node) {
         const auto& syntax = file.syntax.tree[node].value;
+        if (const auto* code = std::get_if<assembly_expression>(&syntax)) {
+            assembly.emit(builder, *code);
+            return;
+        }
+        if (const auto* expr = file.expression_for(node); expr && expr->evaluated_void) return;
         if (const auto* declaration = std::get_if<variable_declaration>(&syntax)) {
+            const auto type = file.expression_for(declaration->initializer)->type;
+            if (is_fixed_array(type)) {
+                auto* slot = address(file.symbol_for(node).value());
+                const auto& items = std::get<array_expression>(file.syntax.tree[declaration->initializer].value).elements;
+                auto* storage = llvm_type(module.getContext(), type, compilation);
+                // An aggregate zero store can turn into a libc memset even
+                // in an otherwise freestanding program using only byte I/O.
+                if (items.empty()) {
+                    const auto bytes = module.getDataLayout().getTypeAllocSize(storage).getFixedValue();
+                    builder.CreateMemSetInline(slot, llvm::Align(1), builder.getInt8(0), builder.getInt64(bytes));
+                }
+                for (std::size_t i = 0; i < items.size(); ++i) {
+                    auto* target = builder.CreateGEP(storage, slot, { builder.getInt32(0), builder.getInt32(i) });
+                    builder.CreateStore(emit_expression(items[i]), target);
+                }
+                return;
+            }
             auto* initial = emit_expression(declaration->initializer);
             store(file.symbol_for(node).value(), initial);
             return;
         }
 
         auto* discarded = emit_expression(node);
-        if (discarded && discarded->getType()->isPointerTy()) release(discarded);
+        if (discarded && is_reference_type(file.expression_for(node)->converted_type())) release(discarded);
     }
 
     void function_emitter::emit_terminator(const block_terminator& terminator) {
+        if (const auto* raised = std::get_if<throw_terminator>(&terminator)) {
+            auto* ordinal = emit_expression(raised->expression);
+            const auto type = file.expression_for(raised->expression)->type;
+            propagate(builder.CreateAdd(ordinal, builder.getInt32(compilation.declarations.definition(type).first_exception)));
+            return;
+        }
+        if (std::holds_alternative<unreachable_terminator>(terminator)) {
+            builder.CreateUnreachable();
+            return;
+        }
         if (const auto* edge = std::get_if<jump>(&terminator)) {
             builder.CreateBr(blocks[edge->target.index]);
             return;
         }
         if (const auto* branch = std::get_if<conditional_jump>(&terminator)) {
             auto* condition = emit_expression(branch->condition);
+            release_temporaries();
+            if (function.hasFnAttribute("jvav.constant_time")) {
+                const auto index = branch->condition.index;
+                const auto choice = file.source.constant_time_choices.find(index);
+                if (choice != file.source.constant_time_choices.end())
+                    return emit_return_choice(condition, choice->second);
+                if (!file.source.constant_time_loops.contains(index))
+                    throw std::invalid_argument(file.syntax.language(msg::constant_time_control));
+                auto* test = builder.CreateCondBr(condition, blocks[branch->if_true.index], blocks[branch->if_false.index]);
+                test->setMetadata("jvav.public", llvm::MDNode::get(builder.getContext(), {}));
+                return;
+            }
             builder.CreateCondBr(condition, blocks[branch->if_true.index], blocks[branch->if_false.index]);
             return;
         }
 
-        // Evaluate the result while every local is still alive. A string result
+        // Evaluate the result while every local is still alive. A reference result
         // carries its own reference across the return boundary.
         llvm::Value* result = nullptr;
         if (const auto* exit = std::get_if<return_terminator>(&terminator)) {
             const auto& statement = std::get<return_statement>(file.syntax.tree[exit->statement].value);
             if (statement.expression) result = emit_expression(*statement.expression);
         }
-        for (auto* slot : local_strings) {
-            release(builder.CreateLoad(builder.getPtrTy(), slot));
-        }
+        release_temporaries();
+        release_locals();
         if (result) builder.CreateRet(result);
         else builder.CreateRetVoid();
     }
 
     llvm::Value* function_emitter::load(symbol_id id, type_symbol type) {
-        auto* value = builder.CreateLoad(llvm_type(module.getContext(), type, file.syntax.language), address(id), compilation[id].name);
-        if (type == type_symbol::string) retain(value);
+        auto* value = builder.CreateLoad(llvm_type(module.getContext(), type, compilation), address(id), compilation[id].name);
+        if (const auto* param = std::get_if<parameter_symbol>(&compilation[id].value); param && param->borrow != borrow_kind::none)
+            value->setAlignment(llvm::Align(1));
+        if (is_reference_type(type)) retain(value);
         return value;
     }
 
     void function_emitter::store(symbol_id id, llvm::Value* value) {
         auto* slot = address(id);
-        if (value->getType()->isPointerTy()) release(builder.CreateLoad(builder.getPtrTy(), slot));
-        builder.CreateStore(value, slot);
+        const auto& symbol = compilation[id].value;
+        const auto* param = std::get_if<parameter_symbol>(&symbol);
+        const auto type = param ? param->type : *std::get<variable_symbol>(symbol).type;
+        if (is_reference_type(type)) release(builder.CreateLoad(builder.getPtrTy(), slot));
+        auto* write = builder.CreateStore(value, slot);
+        if (param && param->borrow != borrow_kind::none) write->setAlignment(llvm::Align(1));
     }
 
     void function_emitter::retain(llvm::Value* value) {

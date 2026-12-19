@@ -1,0 +1,548 @@
+#include <code_generation/llvm/assembly.h>
+#include <code_generation/llvm/x86.h>
+#include <code_generation/source_error.h>
+#include <code_analysis/assembly.h>
+#include <messages.h>
+
+#include <llvm/Config/llvm-config.h>
+#include <llvm/IR/InlineAsm.h>
+#include <llvm/MC/MCAsmBackend.h>
+#include <llvm/MC/MCAsmInfo.h>
+#include <llvm/MC/MCCodeEmitter.h>
+#include <llvm/MC/MCContext.h>
+#include <llvm/MC/MCInst.h>
+#include <llvm/MC/MCInstrInfo.h>
+#include <llvm/MC/MCObjectFileInfo.h>
+#include <llvm/MC/MCObjectWriter.h>
+#include <llvm/MC/MCParser/MCAsmParser.h>
+#include <llvm/MC/MCParser/MCTargetAsmParser.h>
+#include <llvm/MC/MCRegisterInfo.h>
+#include <llvm/MC/MCStreamer.h>
+#include <llvm/MC/MCSubtargetInfo.h>
+#include <llvm/MC/MCSymbol.h>
+#include <llvm/MC/TargetRegistry.h>
+#include <llvm/Support/MemoryBuffer.h>
+#include <llvm/Support/SourceMgr.h>
+#include <llvm/Target/TargetMachine.h>
+
+#include <algorithm>
+#include <set>
+#include <type_traits>
+
+namespace mamba::codegen {
+    namespace {
+        // The target feature spelling is independent of Jvav's enum spelling.
+        std::string feature_name(std::string_view name, bool arm) {
+            if (arm) {
+                if (name == "crc32") return "crc";
+                if (name == "dot_product") return "dotprod";
+                if (name == "fp16") return "fullfp16";
+            } else {
+                if (name == "sse4_1") return "sse4.1";
+                if (name == "sse4_2") return "sse4.2";
+                if (name == "avx10_1") return "avx10.1";
+                if (name == "avx10_2") return "avx10.2";
+                if (name == "avx10_1_512") return "avx10.1-512";
+                if (name == "avx10_2_512") return "avx10.2-512";
+                if (name == "rdrand") return "rdrnd";
+            }
+            std::string result(name);
+            std::ranges::replace(result, '_', '-');
+            return result;
+        }
+
+        std::optional<bool> processor_feature(const llvm::MCSubtargetInfo& target, std::string_view name) {
+            auto key = [](const auto& feature) -> std::string_view {
+                if constexpr (requires { feature.key(); }) return feature.key();
+                else return feature.Key;
+            };
+            const auto features = target.getAllProcessorFeatures();
+            const auto it = std::ranges::lower_bound(features, name, {}, key);
+            if (it == features.end() || key(*it) != name) return {};
+            return target.getFeatureBits()[it->Value];
+        }
+
+        // The x86 assembler accepts extensions even when a target lacks them.
+        // Use the matched encoding, since e.g. an XMM operand can occur in
+        // legacy SSE, VEX or EVEX forms with different feature requirements.
+        std::string x86_feature(std::string_view predicate) {
+            if (predicate.starts_with("Has")) predicate.remove_prefix(3);
+            else if (predicate.starts_with("UseSSE") || predicate == "UseSSSE3" || predicate == "UseAVX") predicate.remove_prefix(3);
+            else return {};
+
+            static constexpr std::pair<std::string_view, std::string_view> aliases[] = {
+                { "SSE1", "sse" }, { "SSE41", "sse4.1" }, { "SSE42", "sse4.2" },
+                { "AVX512", "avx512f" }, { "VLX", "avx512vl" }, { "BWI", "avx512bw" },
+                { "DQI", "avx512dq" }, { "CDI", "avx512cd" }, { "AVX10_2", "avx10.2" },
+                { "RDRAND", "rdrnd" }, { "LAHFSAHF", "sahf" }, { "PrefetchW", "prfchw" }
+            };
+            for (const auto& [name, feature] : aliases) if (name == predicate) return std::string(feature);
+            static constexpr std::string_view extensions[] = {
+                "FP16", "BF16", "BMM", "VNNI", "IFMA", "BITALG", "VBMI", "VBMI2", "VPOPCNTDQ", "VP2INTERSECT"
+            };
+            const auto name = llvm::StringRef(predicate).lower();
+            if (std::ranges::contains(extensions, predicate)) return "avx512" + name;
+            if (predicate.starts_with("AMX")) return "amx-" + name.substr(3);
+            return name;
+        }
+
+        std::string_view virtualization_feature(std::string_view mnemonic) {
+            static constexpr std::string_view vmx[] = {
+                "vmcall", "vmclear", "vmfunc", "vmlaunch", "vmptrld", "vmptrst", "vmread", "vmresume",
+                "vmwrite", "vmxoff", "vmxon", "invept", "invvpid"
+            };
+            static constexpr std::string_view svm[] = {
+                "vmrun", "vmmcall", "vmload", "vmsave", "stgi", "clgi", "invlpga"
+            };
+            if (std::ranges::contains(vmx, mnemonic)) return "vmx";
+            if (std::ranges::contains(svm, mnemonic)) return "svm";
+            return {};
+        }
+
+        // Some Intel extensions have encodings without a TableGen predicate.
+        // In particular, APX extends old instructions with R16 through R31
+        // without changing the matched opcode.
+        std::string_view additional_x86_feature(std::string_view name) {
+            if (name.starts_with("ccmp") || name.starts_with("ctest")) return "ccmp";
+            if (name.starts_with("setzu")) return "zu";
+            if (name == "push2" || name == "pop2" || name == "push2p" || name == "pop2p") return "push2pop2";
+            if (name == "pushp" || name == "popp") return "ppx";
+            if (name == "adcx" || name == "adox") return "adx";
+            if (name == "invpcid" || name == "jmpabs") return name;
+            if (name == "wrpkru" || name == "rdpkru") return "pku";
+            if (name == "xgetbv" || name == "xsetbv") return "xsave";
+            return {};
+        }
+
+        bool extended_x86_register(llvm::StringRef name) {
+            if (!name.consume_front("R")) return false;
+            if (name.size() == 3 && llvm::StringRef("BWD").contains(name.back())) name = name.drop_back();
+            return name.size() == 2 && name >= "16" && name <= "31" && name[1] >= '0' && name[1] <= '9';
+        }
+
+        // These instructions fall through and keep all values, status flags
+        // and the stack pointer available to the surrounding Jvav code.
+        bool preserves_registers(const assembly_instruction& instruction) {
+            const auto& name = instruction.mnemonic;
+            if (name == "dmb" || name == "dsb" || name == "isb") return true;
+            if (!instruction.operands.empty()) return false;
+            static constexpr std::string_view operations[] = {
+                "nop", "yield", "sev", "sevl", "wfe", "wfi", "sb", "csdb", "ssbb", "pssbb",
+                "pause", "lfence", "sfence", "mfence", "serialize"
+            };
+            return std::ranges::contains(operations, name);
+        }
+
+        // A Jvav statement can use a register between two sequences. Treat each
+        // sequence as a fresh scope, and report its complete write set to LLVM.
+        // Both architectures zero-extend a 32-bit write to the full register.
+        std::string scratch_register(std::string name, const llvm::Triple& triple) {
+            if (triple.isAArch64()) {
+                if (name == "nzcv") return "cc";
+                if (name.starts_with('w')) name[0] = 'x';
+                static constexpr std::string_view scratch[] = {
+                    "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15"
+                };
+                if (std::ranges::contains(scratch, name)) return name;
+                return {};
+            }
+            if (name == "eflags") return "flags";
+            if (name.starts_with('e')) name[0] = 'r';
+            if (name.starts_with('r') && name.ends_with('d')) name.pop_back();
+            if (!triple.isOSWindows() && (name == "rdi" || name == "rsi")) return name;
+            static constexpr std::string_view scratch[] = { "rax", "rcx", "rdx", "r8", "r9", "r10", "r11" };
+            if (std::ranges::contains(scratch, name)) return name;
+            return {};
+        }
+
+        bool integer_operation(std::string_view name) {
+            static constexpr std::string_view operations[] = {
+                "mov", "movz", "movn", "movk", "movsxd", "movabs", "add", "adds", "sub", "subs", "inc", "dec", "neg", "negs",
+                "mul", "imul", "madd", "msub", "and", "ands", "or", "orr", "orn", "xor", "eor", "eon", "not", "mvn", "bic", "bics",
+                "ror", "rol", "lsl", "lsr", "asr", "shl", "shr", "sar", "sal", "rbit", "rev", "bswap", "clz", "cls", "popcnt"
+            };
+            return std::ranges::contains(operations, name);
+        }
+
+        std::string arm_operand(std::string_view operand) {
+            // Shifts and index extensions can appear inside an address as
+            // well as in a separate operand, as in [x0, w1, uxtw(2)].
+            static constexpr std::string_view modifiers[] = {
+                "lsl", "lsr", "asr", "ror", "msl", "uxtb", "uxth", "uxtw", "uxtx", "sxtb", "sxth", "sxtw", "sxtx", "mul"
+            };
+            const auto open = operand.find('(');
+            if (open == std::string_view::npos) return std::string(operand);
+            const auto close = operand.find(')', open);
+            if (close == std::string_view::npos) return std::string(operand);
+            const auto start = operand.substr(0, open).find_last_of("[,") + 1;
+            const auto modifier = operand.substr(start, open - start);
+            if (!std::ranges::contains(modifiers, modifier)) return std::string(operand);
+            auto result = std::string(operand.substr(0, open));
+            result += modifier == "mul" ? " " : " #";
+            result += operand.substr(open + 1, close - open - 1);
+            result += operand.substr(close + 1);
+            return result;
+        }
+
+        struct assembly_source {
+            std::size_t file;
+            const language_pack& language;
+            bool mixed;
+            bool intel = false;
+            std::string text;
+            std::vector<const assembly_instruction*> lines;
+            std::set<std::string> written;
+            std::optional<source_error> error;
+
+            void render(const assembly_expression& code, std::span<const std::string_view> features, std::string_view label_prefix) {
+                const bool arm = code.target == instruction_set::aarch64;
+                intel = !arm;
+                // In Intel inline assembly a reference such as 1b can be a
+                // binary literal. Give every label a target-local spelling.
+                std::map<std::string_view, std::string> labels;
+                for (std::size_t i = 0; i < code.instructions.size(); ++i) {
+                    const auto& instruction = code.instructions[i];
+                    if (instruction.mnemonic != "label") continue;
+                    if (mixed) throw source_error(file, instruction.span, language(msg::llvm_assembly_mixed, instruction.mnemonic));
+                    const auto& args = instruction.operands;
+                    const auto label = std::string(label_prefix) + std::to_string(i);
+                    if (args.size() != 1 || find_register(code.target, args.front()) || !labels.emplace(args.front(), label).second)
+                        throw source_error(file, instruction.span, language(msg::instruction_label));
+                }
+
+                for (std::size_t i = 0; i < code.instructions.size(); ++i) {
+                    const auto& instruction = code.instructions[i];
+                    if (instruction.mnemonic == "label") {
+                        text += labels.at(instruction.operands.front()) + ":\n";
+                        lines.push_back(&instruction);
+                        continue;
+                    }
+                    if (!arm && x86::prefix(instruction.mnemonic)) {
+                        if (!instruction.operands.empty() || i + 1 == code.instructions.size() || !x86::accepts_prefix(instruction.mnemonic, code.instructions[i + 1]))
+                            throw source_error(file, instruction.span, language(msg::llvm_assembly_prefix, instruction.mnemonic));
+                        text += instruction.mnemonic + " ";
+                        ++i;
+                    }
+                    const auto& op = code.instructions[i];
+                    if (!arm) {
+                        const auto feature = virtualization_feature(op.mnemonic);
+                        if (!feature.empty() && !std::ranges::contains(features, feature))
+                            throw source_error(file, op.span, language(msg::llvm_assembly_requirement, feature));
+                        const auto statement = x86::render(op, labels);
+                        if (!statement) throw source_error(file, op.span, language(msg::instruction_syntax));
+                        if (statement->att_syntax) {
+                            intel = false;
+                            // Generated directives have their own source lines
+                            // and cannot affect the following Jvav statement.
+                            text += ".att_syntax\n" + statement->text + "\n.intel_syntax noprefix";
+                            lines.push_back(&op);
+                            lines.push_back(&op);
+                        } else {
+                            text += statement->text;
+                        }
+                    } else {
+                        text += op.mnemonic;
+                        for (std::size_t j = 0; j < op.operands.size(); ++j) {
+                            text += j == 0 ? " " : ", ";
+                            const auto& arg = op.operands[j];
+                            const auto label = labels.find(arg);
+                            if (label != labels.end() && j + 1 == op.operands.size() && arm_label_operand(op.mnemonic))
+                                text += label->second;
+                            else text += arm_operand(arg);
+                        }
+                    }
+                    text += '\n';
+                    lines.push_back(&op);
+                }
+                if (!arm && !intel) {
+                    // LLVM's Intel template expander drops the dollar sign on
+                    // AT&T immediates. That can turn a shift into a memory read.
+                    // Use explicit dialect boundaries for a mixed sequence.
+                    text = ".intel_syntax noprefix\n" + text + ".att_syntax\n";
+                    lines.insert(lines.begin(), &code.instructions.front());
+                    lines.push_back(&code.instructions.back());
+                }
+            }
+
+            std::string inline_template() && {
+                if (!text.contains('$')) return std::move(text);
+                std::string result;
+                result.reserve(text.size());
+                for (const char c : text) {
+                    if (c == '$') result += '$';
+                    result += c;
+                }
+                return result;
+            }
+
+            const assembly_instruction& operation(unsigned line) const {
+                return *lines[line && line <= lines.size() ? line - 1 : 0];
+            }
+
+            void diagnostic(const llvm::SMDiagnostic& diagnostic) {
+                if (error || diagnostic.getKind() == llvm::SourceMgr::DK_Note) return;
+                error.emplace(file, operation(diagnostic.getLineNo()).span, language(msg::llvm_assembly, diagnostic.getMessage().str()));
+            }
+
+            void reject_external_symbols(const llvm::MCContext& context) const {
+                // In Intel syntax a misspelled register may be parsed as an
+                // absolute memory operand and silently introduce a relocation.
+                for (const auto& item : context.getSymbols()) {
+                    const auto* symbol = context.lookupSymbol(item.getKey());
+                    if (!symbol || symbol->isDefined()) continue;
+                    const auto name = symbol->getName().str();
+                    for (const auto* line : lines) {
+                        if (std::ranges::any_of(line->operands, [&](const auto& arg) { return arg.contains(name); }))
+                            throw source_error(file, line->span, language(msg::llvm_assembly_symbol, name));
+                    }
+                }
+            }
+        };
+
+        class checked_emitter final : public llvm::MCCodeEmitter {
+            std::unique_ptr<llvm::MCCodeEmitter> encoder;
+            const llvm::MCInstrInfo& instructions;
+            const llvm::MCRegisterInfo& registers;
+            const llvm::SourceMgr& manager;
+            assembly_source& source;
+
+            bool check_registers(const llvm::MCInst& instruction, const assembly_instruction& operation, const llvm::Triple& triple) const {
+                if (preserves_registers(operation)) return true;
+                const auto& desc = instructions.get(instruction.getOpcode());
+                if (!integer_operation(operation.mnemonic) || desc.mayLoad() || desc.mayStore() || desc.isTerminator() ||
+                    desc.isCall() || desc.isTrap() || desc.hasUnmodeledSideEffects() || !desc.implicit_uses().empty()) return false;
+
+                // Read tied operands before recording any outputs. In particular,
+                // 'add(rax, 1)' needs an earlier write even though it defines rax.
+                const auto definitions = desc.getNumDefs();
+                if (!definitions || definitions > instruction.getNumOperands()) return false;
+                const bool zero = operation.mnemonic == "xor" && operation.operands.size() == 2 && operation.operands[0] == operation.operands[1];
+                for (unsigned i = definitions; i < instruction.getNumOperands(); ++i) {
+                    const auto& operand = instruction.getOperand(i);
+                    if (operand.isImm()) continue;
+                    if (!operand.isReg()) return false;
+                    const auto name = llvm::StringRef(registers.getName(operand.getReg())).lower();
+                    if (name == "wzr" || name == "xzr" || zero) continue;
+                    if (!source.written.contains(scratch_register(name, triple))) return false;
+                }
+                auto write = [&](llvm::MCRegister reg) {
+                    const auto name = scratch_register(llvm::StringRef(registers.getName(reg)).lower(), triple);
+                    if (name.empty()) return false;
+                    source.written.insert(name);
+                    return true;
+                };
+                for (unsigned i = 0; i < definitions; ++i) {
+                    const auto& operand = instruction.getOperand(i);
+                    if (!operand.isReg() || !write(operand.getReg())) return false;
+                }
+                for (const auto reg : desc.implicit_defs()) if (!write(reg)) return false;
+                return true;
+            }
+
+            void check_features(const llvm::MCInst& instruction, const assembly_instruction& operation, const llvm::MCSubtargetInfo& target) const {
+                const auto require = [&](std::string_view feature) {
+                    if (feature.empty() || source.error || processor_feature(target, feature) != false) return;
+                    source.error.emplace(source.file, operation.span, source.language(msg::llvm_assembly_requirement, feature));
+                };
+                if (target.getTargetTriple().isAArch64()) {
+                    // LLVM accepts these as aliases of a system register write
+                    // even without the streaming-mode extension.
+                    if (operation.mnemonic == "smstart" || operation.mnemonic == "smstop") require("sme");
+                    return;
+                }
+                require(additional_x86_feature(operation.mnemonic));
+                for (const auto& operand : instruction) {
+                    if (operand.isReg() && operand.getReg() && extended_x86_register(registers.getName(operand.getReg()))) require("egpr");
+                }
+                const auto opcode = instructions.getName(instruction.getOpcode());
+                const auto predicates = instruction_predicates(instruction_set::x86_64, opcode);
+                for (const auto item : predicates | std::views::split(std::string_view(", "))) {
+                    // Negative predicates and scheduling preferences are not
+                    // ISA requirements. Only a CPU feature can be disabled.
+                    require(x86_feature(std::string_view(item.begin(), item.end())));
+                }
+            }
+
+        public:
+            checked_emitter(std::unique_ptr<llvm::MCCodeEmitter> encoder, const llvm::MCInstrInfo& instructions, const llvm::MCRegisterInfo& registers, const llvm::SourceMgr& manager, assembly_source& source) :
+                encoder(std::move(encoder)), instructions(instructions), registers(registers), manager(manager), source(source) {}
+
+            void encodeInstruction(const llvm::MCInst& instruction, llvm::SmallVectorImpl<char>& bytes, llvm::SmallVectorImpl<llvm::MCFixup>& fixups, const llvm::MCSubtargetInfo& target) const override {
+                if (!source.error) {
+                    const auto loc = instruction.getLoc();
+                    const auto line = loc.isValid() ? manager.FindLineNumber(loc) : 1;
+                    const auto& operation = source.operation(line);
+                    check_features(instruction, operation, target);
+                    if (!source.error && source.mixed && !check_registers(instruction, operation, target.getTargetTriple()))
+                        source.error.emplace(source.file, operation.span, source.language(msg::llvm_assembly_mixed, operation.mnemonic));
+                }
+                encoder->encodeInstruction(instruction, bytes, fixups, target);
+            }
+        };
+
+        // Older LLVM releases return pointers to the target's MC tables.
+        template<class T>
+        const auto& table(const T& value) {
+            if constexpr (std::is_pointer_v<T>) return *value;
+            else return value;
+        }
+
+        // Assemble the entire sequence so the target can check addressing,
+        // labels and fixups before either an IR file or an object is published.
+        void check_encoding(assembly_source& source, const llvm::TargetMachine& machine) {
+            const auto& target = machine.getTarget();
+            const auto& triple = machine.getTargetTriple();
+            const auto& registers = table(machine.getMCRegisterInfo());
+            const auto& info = table(machine.getMCAsmInfo());
+            const auto& instructions = table(machine.getMCInstrInfo());
+            const auto& processor = table(machine.getMCSubtargetInfo());
+            const auto& options = machine.Options.MCOptions;
+            llvm::SourceMgr manager;
+            manager.AddNewSourceBuffer(llvm::MemoryBuffer::getMemBuffer(source.text), llvm::SMLoc{});
+            manager.setDiagHandler([](const llvm::SMDiagnostic& diagnostic, void* context) {
+                static_cast<assembly_source*>(context)->diagnostic(diagnostic);
+            }, &source);
+#if LLVM_VERSION_MAJOR >= 23
+            llvm::MCContext context(triple, info, registers, processor, &manager);
+#else
+            llvm::MCContext context(triple, &info, &registers, &processor, &manager, &options);
+#endif
+            context.setDiagnosticHandler([&](const llvm::SMDiagnostic& diagnostic, auto&&...) { source.diagnostic(diagnostic); });
+            std::unique_ptr<llvm::MCObjectFileInfo> object(target.createMCObjectFileInfo(context, true));
+            context.setObjectFileInfo(object.get());
+
+            llvm::SmallVector<char, 0> bytes;
+            llvm::raw_svector_ostream output(bytes);
+            std::unique_ptr<llvm::MCAsmBackend> backend(target.createMCAsmBackend(processor, registers, options));
+            std::unique_ptr<llvm::MCCodeEmitter> encoder(target.createMCCodeEmitter(instructions, context));
+            if (!backend || !encoder) throw std::runtime_error(source.language(msg::llvm_unavailable));
+            encoder = std::make_unique<checked_emitter>(std::move(encoder), instructions, registers, manager, source);
+            auto writer = backend->createObjectWriter(output);
+            std::unique_ptr<llvm::MCStreamer> stream(target.createMCObjectStreamer(triple, context, std::move(backend), std::move(writer), std::move(encoder), processor));
+            std::unique_ptr<llvm::MCAsmParser> parser(llvm::createMCAsmParser(manager, context, *stream, info));
+#if LLVM_VERSION_MAJOR >= 23
+            std::unique_ptr<llvm::MCTargetAsmParser> syntax(target.createMCAsmParser(processor, *parser, instructions));
+#else
+            std::unique_ptr<llvm::MCTargetAsmParser> syntax(target.createMCAsmParser(processor, *parser, instructions, options));
+#endif
+            if (!syntax) throw std::runtime_error(source.language(msg::llvm_unavailable));
+            parser->setTargetParser(*syntax);
+            if (source.intel) parser->setAssemblerDialect(1);
+            const bool failed = parser->Run(false, true);
+            if (source.error) throw *source.error;
+            if (failed) throw source_error(source.file, source.operation(1).span, source.language(msg::instruction_syntax));
+            source.reject_external_symbols(context);
+            stream->finish();
+            if (source.error) throw *source.error;
+        }
+    } // namespace
+
+    std::string target_features(const llvm::Target& target, const llvm::Triple& triple, std::span<const std::string_view> features, const language_pack& language) {
+        if (features.empty()) return {};
+#if LLVM_VERSION_MAJOR >= 22
+        const auto& architecture = triple;
+#else
+        const auto& architecture = triple.str();
+#endif
+        std::unique_ptr<llvm::MCSubtargetInfo> processor(target.createMCSubtargetInfo(architecture, "generic", ""));
+        if (!processor) throw std::runtime_error(language(msg::llvm_unavailable));
+
+        const bool arm = triple.getArch() == llvm::Triple::aarch64;
+        std::string flags;
+        for (const auto feature : features) {
+            if (!arm && (feature == "vmx" || feature == "svm")) continue;
+            const auto name = feature_name(feature, arm);
+            if (name.ends_with("-mode") || name.starts_with("reserve-") || name == "x32" || !processor_feature(*processor, name).has_value())
+                throw std::invalid_argument(language(msg::llvm_assembly_feature, feature));
+            if (!flags.empty()) flags += ',';
+            flags += '+' + name;
+        }
+        return flags;
+    }
+
+    native_assembly::native_assembly(const compilation_context& compilation, const llvm::TargetMachine& target, std::span<const std::string_view> features) :
+        feature_flags(target.getTargetFeatureString().str()) {
+        const auto& triple = target.getTargetTriple();
+        for (std::size_t index = 0; index < compilation.files.size(); ++index) {
+            const auto& file = compilation.files[index];
+            const auto& tree = file.syntax.tree;
+            const auto& language = file.syntax.language;
+            const auto collect = [&](const control_flow_graph& graph, std::optional<symbol_id> function) {
+                for (const auto& block : graph.blocks) {
+                    if (!block.reachable) continue;
+                    for (const auto node : block.operations) {
+                        const auto* code = std::get_if<assembly_expression>(&tree[node].value);
+                        if (!code) continue;
+                        const bool arm = code->target == instruction_set::aarch64 && triple.getArch() == llvm::Triple::aarch64;
+                        const bool x86 = code->target == instruction_set::x86_64 && triple.getArch() == llvm::Triple::x86_64;
+                        if (!arm && !x86) throw source_error(index, tree[node].span, language(msg::llvm_assembly_target, triple.str()));
+
+                        if (code->terminates && function && code == instruction_body(compilation, *function)) {
+                            bodies.emplace(&graph, code);
+                        } else if (code->terminates) {
+                            const auto& last = code->instructions.back();
+                            throw source_error(index, last.span, language(msg::llvm_assembly_mixed, last.mnemonic));
+                        }
+                        if (sequences.contains(code)) continue;
+                        assembly_source source{ index, language, !code->terminates };
+                        const auto prefix = triple.isOSDarwin() ? "Ljvav_asm_" : ".Ljvav_asm_";
+                        source.render(*code, features, prefix + std::to_string(sequences.size()) + "_");
+                        check_encoding(source, target);
+                        auto& sequence = sequences[code];
+                        sequence.intel = source.intel;
+                        sequence.constraints = "~{memory}";
+                        for (const auto& name : source.written) sequence.constraints += ",~{" + name + "}";
+                        for (const auto* line : source.lines) {
+                            locations.push_back({ index, line->span });
+                            sequence.lines.push_back(static_cast<unsigned>(locations.size()));
+                        }
+                        sequence.text = std::move(source).inline_template();
+                    }
+                }
+            };
+            if (const auto* graph = function_body(file).initializer()) collect(*graph, {});
+            const auto& unit = std::get<compilation_unit>(tree[tree.root].value);
+            for (const auto node : unit.members) {
+                const auto* declaration = std::get_if<function_declaration>(&tree[node].value);
+                if (!declaration || declaration->external()) continue;
+                const auto id = file.symbol_for(node).value();
+                for (const auto instance : compilation.runtime_instances(id))
+                    collect(*compilation.runtime_body(id, instance).flow_for(node), id);
+            }
+        }
+    }
+
+    bool native_assembly::emit_body(llvm::IRBuilder<>& builder, llvm::Function& function, const control_flow_graph& graph) const {
+        const auto found = bodies.find(&graph);
+        if (found == bodies.end()) return false;
+
+        // The instruction body owns the entire calling convention, including
+        // the return. A generated prologue would change its incoming registers.
+        function.addFnAttr(llvm::Attribute::Naked);
+        function.addFnAttr(llvm::Attribute::NoInline);
+        function.addFnAttr(llvm::Attribute::NoUnwind);
+        builder.SetInsertPoint(llvm::BasicBlock::Create(builder.getContext(), "entry", &function));
+        emit(builder, *found->second);
+        builder.CreateUnreachable();
+        return true;
+    }
+
+    void native_assembly::emit(llvm::IRBuilder<>& builder, const assembly_expression& expression) const {
+        const auto& code = sequences.at(&expression);
+        auto& function = *builder.GetInsertBlock()->getParent();
+        if (!feature_flags.empty()) function.addFnAttr("target-features", feature_flags);
+        auto* signature = llvm::FunctionType::get(builder.getVoidTy(), false);
+        const auto dialect = code.intel ? llvm::InlineAsm::AD_Intel : llvm::InlineAsm::AD_ATT;
+        auto* instruction = llvm::InlineAsm::get(signature, code.text, code.constraints, true, false, dialect);
+        auto* call = builder.CreateCall(signature, instruction);
+        llvm::SmallVector<llvm::Metadata*, 8> lines;
+        // LLVM puts an .intel_syntax directive on the first line.
+        if (dialect == llvm::InlineAsm::AD_Intel) lines.push_back(llvm::ConstantAsMetadata::get(builder.getInt32(code.lines.front())));
+        for (const auto cookie : code.lines) lines.push_back(llvm::ConstantAsMetadata::get(builder.getInt32(cookie)));
+        call->setMetadata("srcloc", llvm::MDNode::get(builder.getContext(), lines));
+    }
+
+    const native_assembly::location* native_assembly::locate(std::uint64_t cookie) const {
+        return cookie && cookie <= locations.size() ? &locations[cookie - 1] : nullptr;
+    }
+} // namespace mamba::codegen

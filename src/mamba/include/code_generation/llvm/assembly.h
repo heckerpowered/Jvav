@@ -1,0 +1,42 @@
+#pragma once
+
+#include <code_analysis/compilation.h>
+
+#include <llvm/IR/IRBuilder.h>
+
+namespace llvm {
+    class Target;
+    class TargetMachine;
+}
+
+namespace mamba::codegen {
+    // The assembled source and its line map are immutable while the file
+    // workers build IR in independent LLVM contexts.
+    class native_assembly {
+    public:
+        struct location {
+            std::size_t file_index;
+            source_span span;
+        };
+
+        native_assembly(const compilation_context& compilation, const llvm::TargetMachine& target, std::span<const std::string_view> features);
+        bool emit_body(llvm::IRBuilder<>& builder, llvm::Function& function, const control_flow_graph& graph) const;
+        void emit(llvm::IRBuilder<>& builder, const assembly_expression& expression) const;
+        const location* locate(std::uint64_t cookie) const;
+
+    private:
+        struct sequence {
+            std::string text;
+            std::string constraints;
+            std::vector<unsigned> lines;
+            bool intel;
+        };
+
+        std::vector<location> locations;
+        std::unordered_map<const assembly_expression*, sequence> sequences;
+        std::unordered_map<const control_flow_graph*, const assembly_expression*> bodies;
+        std::string feature_flags;
+    };
+
+    std::string target_features(const llvm::Target& target, const llvm::Triple& triple, std::span<const std::string_view> features, const language_pack& language);
+}
