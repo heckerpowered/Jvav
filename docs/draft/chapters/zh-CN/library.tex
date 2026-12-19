@@ -1,0 +1,108 @@
+\topic{约定与计算}
+\lead{声明概要列出公开名字、类型、重载与显式说明符。相应条款规定各组接口的可观察行为。}
+
+\begin{draftclause}{声明概要的读法}{lib.scope}
+
+\pnum 每份概要描述所列命名空间中的声明。导入只作用于该文件。概要省略函数体及文件局部状态。省去函数体的签名仅在标有 \code{extern} 时表示外部函数。扩展函数以接收者为首个实参执行相应操作，接收者只求值一次，查找采用其静态类型。
+
+\pnum 驱动程序在绑定前纳入所导入的库命名空间及其依赖。显式输入若声明内置库的某个命名空间，就替代该命名空间的全部内置文件。单用限定名不会请求载入模块。所得编译单元集合遵循 \clause{basic.import}。
+
+\pnum 可移植标量操作不依赖堆或流提供方。原生布局、原始内存、宽文本、文本视图与设备访问需要目标平台支持。概要中的目标选择条件见 \clause{lib.target}。实验性描述、兼容源码与编译器观察结果另行标明性质。
+
+\end{draftclause}
+
+\begin{draftclause}{命名空间索引}{lib.index}
+\input{chapters/generated/index}
+\end{draftclause}
+
+\begin{draftclause}{类型查询与归约}{lib.meta}
+
+\pnum \code{is\_same} 与 \code{\_\_is\_same<T,U>()} 均比较类型身份，别名保留身份。\code{pack\_size} 统计全部类型，包含重复项。对 \code{T} 之后的类型，\code{is\_one\_of} 判断是否存在匹配，\code{type\_count} 计数，\code{type\_index} 返回从零开始的首个匹配位置，未找到时返回 $-1$。空包大小为零。\code{value\_sum} 与 \code{value\_product} 采用回绕的 \code{int} 算术，单位元分别为零和一。
+
+\pnum \code{min\_of} 和 \code{max\_of} 保留首次出现的极值，后续元素须可比较并可赋给累加变量。\code{sum} 与 \code{product} 从左归约。四者均要求首个实参，返回其类型。对 $n$ 个值执行 $n-1$ 次比较或算术运算。\code{all} 与 \code{any} 按顺序合并已求值的实参，空包结果分别为真和假。
+
+\pnum \code{make\_pair} 分别推导两个只读字段的类型。\code{make\_cell} 分配新的共享对象。\code{exchange} 替换其值并返回旧值，对固定大小的字段耗时常数，不提供原子性。
+
+\end{draftclause}
+
+\input{chapters/generated/meta}
+
+\begin{draftclause}{整数数学与转换}{lib.numbers}
+
+\pnum \code{min} 和 \code{max} 分别取较小和较大实参。\code{clamp} 将值限制在两端点形成的闭区间内，端点可按任意顺序给出。\code{abs} 在取负前拓宽，因而最小 \code{int} 的绝对值为 $2^{31}$。\code{gcd} 和 \code{lcm} 取非负值。两个零的最大公约数为零，任一实参为零时最小公倍数为零。
+
+\pnum \code{pow} 按 32 位回绕算术求幂，指数为零时即使底数为零也返回一。\code{isqrt} 对非负平方根向下取整，负输入返回 $-1$。\code{sign} 按符号返回 $-1$、零或一。\code{fits\_int} 判断是否可表示。饱和转换、加法、减法和乘法将数学结果限制在 32 位有符号范围内。
+
+\end{draftclause}
+
+\begin{draftclause}{字与序列状态}{lib.bits}
+
+\pnum \code{popcount} 统计置位数。零的前导零和尾随零计数均为 32。二的幂恰有一位置位。旋转距离按模 32 归约，包括负距离。\code{byteswap} 反转四个字节的顺序，保留各字节内的位序。
+
+\pnum \code{xorshift32} 将零状态替换为一。依次将当前字与其左移 13 位、右移 17 位、左移 5 位的结果异或，每步保留 32 位。返回值即下一状态。该序列用于模拟。
+
+\end{draftclause}
+
+\input{chapters/generated/numbers}
+
+\topic{文本与格式化}
+\lead{字符分类依据 ASCII 编码。搜索按码元计数。格式化可以产生拥有型字符串，也可以产生供稍后输出使用的描述。}
+
+\begin{draftclause}{分类与大小写}{lib.ascii}
+
+\pnum 所有谓词对 0 至 127 之外的编码返回假。数字为 48 至 57，大写字母为 65 至 90，小写字母为 97 至 122。字母包含两种大小写，字母数字还包含数字。十六进制数字另含大小写的 A 至 F。\code{hex\_value} 返回 0 至 15 的相应数值，无效时返回 $-1$。大小写转换只改变需要转换的字母。
+
+\pnum 横向空白编码为 9 和 32。空白为 9 至 13 及 32。控制字符为 0 至 31 及 127。可打印字符为 32 至 126，图形字符为 33 至 126。标点包含字母和数字以外的图形字符。各分类操作耗时常数。
+
+\end{draftclause}
+
+\begin{draftclause}{字符串与视图搜索}{lib.search}
+
+\pnum 操作数采用相同编码。\code{starts\_with} 和 \code{ends\_with} 在对应端点匹配整个模式。\code{find} 返回首个匹配的码元偏移，失败时返回文本长度。匹配两端均须为标量边界。空模式在零位置及两端均匹配。即使文本为空，\code{contains} 也接受空模式。
+
+\pnum 设输入与模式分别含 $n$ 和 $m$ 个码元，首尾匹配耗时至多 $O(m+1)$，搜索耗时至多 $O((n+1)(m+1))$。本组操作均不分配存储。
+
+\end{draftclause}
+
+\input{chapters/generated/text}
+
+\begin{draftclause}{整数表示}{lib.format}
+
+\pnum \code{format\_int} 接受 2 至 16 的基数，其他基数返回空字符串。表示采用小写数字，不加前缀或填充。零只用一位。负数且仅负数带前导负号，包括最小 \code{int64}。\code{binary}、\code{octal}、\code{decimal}、\code{hexadecimal} 分别选择基数 2、8、10、16。
+
+\pnum \code{bin}、\code{oct}、\code{dec}、\code{hex} 只存储值和相应基数，不构造字符串。\code{formatted\_size} 按数字位数在线性时间内计算含符号的字节数，基数无效时返回零。
+
+\pnum \code{format\_into} 填满预留的非空切片。调用方确定切片长度、留待后续切片的低位数及当前是否为首片。只有首片可含符号。\code{format\_part} 要求相应的可写字节范围。空范围、空目标指针或无效基数使操作在写入前返回假。两者均不追加终止符。
+
+\end{draftclause}
+
+\input{chapters/generated/format}
+
+\topic{内存、终止与顺序}
+\lead{跨度描述借用的元素。字节操作规定访问的确切范围。屏障约束调用线程中的访问顺序。}
+
+\begin{draftclause}{连续存储借用}{lib.span}
+
+\pnum \code{span<T>(array)} 覆盖定长数组。\code{span<T>(p,n)} 从 \code{p} 起借用连续的 \code{n} 个可读元素。可变元素还要求可写存储。仅当元素数为零时可用空指针。调用方须证明范围或在 \code{unsafe} 中保证其有效。来源须在所有使用期间存活，包括副本及子跨度的使用。
+
+\pnum \code{span<T>} 和 \code{span<mut T>} 允许写入，\code{span<view T>} 只允许读取。\code{size()} 返回 \code{length}，\code{size\_bytes()} 将其乘以元素步长，\code{empty()} 判断是否为零。\code{usize} 下标选取单个元素。\code{subspan(offset,count)} 保留权限，要求 $offset\le length$ 且 $count\le length-offset$。已知越界非良构，动态越界触发陷阱。这些操作耗时常数，不分配或释放元素。
+
+\end{draftclause}
+
+\begin{draftclause}{字节操作与终止}{lib.bytes}
+
+\pnum 在 \code{count} 个字节范围内，源须可读，目标须可写。长度为零时允许空指针。\code{copy\_bytes} 要求范围互不重叠。\code{move\_bytes} 允许重叠，效果如同先保存全部源字节再写入。\code{fill\_bytes} 重复写入一个字节。\code{compare\_bytes} 按无符号字节比较，在首个差异处返回 $-1$ 或 1，相等时返回零。各操作至多耗时线性，辅助空间为常数。
+
+\pnum \code{fastfail()} 调用 \code{\_\_fastfail()} 立即触发陷阱，不展开栈、不执行清理，也不刷新待写输出。
+
+\end{draftclause}
+
+\input{chapters/generated/memory}
+
+\input{chapters/zh-CN/primitives}
+
+\input{chapters/zh-CN/fences}
+
+\input{chapters/zh-CN/streams}
+
+\input{chapters/zh-CN/targets}

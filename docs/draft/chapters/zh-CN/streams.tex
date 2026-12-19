@@ -1,0 +1,56 @@
+\topic{流与设备}
+\lead{流是借用的通道。接收字节、交付设备和持久化是三个不同的事件。}
+
+\begin{draftclause}{标准通道}{lib.stream}
+
+\pnum 三个获取函数分别返回标准输入、标准输出和标准错误。同一通道的多次获取及其副本共享锁、游标和缓冲区。通道由系统拥有。本接口不关闭通道，也不将整数转换为句柄。宿主环境使用枚举，外部提供方使用句柄，参与调用的各方须采用同一种表示。
+
+\end{draftclause}
+
+\input{chapters/generated/streams}
+
+\begin{draftclause}{独占访问}{lib.lock}
+
+\pnum 加锁操作每次取得一次不可重入锁。一次打印中的所有项与自动刷新均在同一锁内。\code{lock\_stream} 显式取得锁。持有者须在独占期间使用相应的 \code{\_nolock} 操作，并在每条退出路径上用 \code{unlock\_stream} 配对释放。回调不得重入同一通道。
+
+\end{draftclause}
+
+\begin{draftclause}{输入、输出与恢复}{lib.transfer}
+
+\pnum \code{read\_byte} 返回 0 至 255 的字节值，输入结束返回 $-1$，失败返回 $-2$。\code{read} 返回实际读取的字节数，可能短于请求。输入结束或请求零字节时返回零，失败返回 $-1$。批量读取要求目标可写，批量写入要求源可读。所提供的 \code{count} 个字节须与通道状态分离。请求零字节时数据指针可为空。
+
+\pnum \code{write} 通过独立、有效且可写的 \code{usize*} 记录已接收的前缀长度，包含缓冲中的字节。即使请求为零也须提供该指针。失败后从该前缀之后续写。若输入已全部接收，只需重试刷新。刷新失败只保留未发送的后缀。\code{flush} 成功表示待写字节已交付设备，不保证持久化。调用方须使用或显式丢弃结果。
+
+\end{draftclause}
+
+\begin{draftclause}{打印与定制}{lib.print}
+
+\pnum \code{print} 默认使用标准输出，首个流实参可选择通道。每个实参求值一次。打印器按顺序处理各值，不插入分隔符或替换格式占位。全部成功后 \code{println} 追加一个 LF。无输出项时 \code{print} 成功且不写入，\code{println} 写一个 LF。失败返回假，可能已有前缀交付或进入缓冲区。重复整个调用可能导致前缀重复。
+
+\pnum 整数用十进制，布尔值用 \code{true} 或 \code{false}，\code{integer\_format} 遵循 \clause{lib.format}。\code{write\_int} 使用十进制，\code{write\_byte} 输出一个字节。\code{char8} 原样输出一个字节。单个宽字符须表示一个标量。文本以 UTF-8 输出，保留零并将 UTF-16 代理对一起解码。无效基数或无效标量使该项失败。
+
+\pnum 静态类型对应的 \code{print\_one\_nolock} 专用化提供打印器。缺少支持的类型非良构。打印器不得抛出异常或重新获取锁，并须报告失败。\code{print\_unbuffered\_nolock} 接收有效整数项的确切格式化长度。内置打印器不分配中间字符串。设备等待和锁竞争没有固定时间上界。
+
+\end{draftclause}
+
+\input{chapters/generated/io}
+
+\begin{draftclause}{设备接口}{lib.device}
+
+\pnum 提供方提供稳定存储、锁字、容量、缓冲模式、读写能力和同步传输。缓冲区容量和位置均以字节计。持锁期间输入游标不得超过已存大小，已存大小不得超过容量。输出区仅在容量内可写。传输报告实际字节数。设备读取失败返回 $-1$，设备写入失败返回零。
+
+\pnum 宿主配置为标准输入与标准输出各提供 4096 字节的缓冲区。标准错误无缓冲。启动时，若标准输出连接到终端，则采用行缓冲，否则采用全缓冲。两种模式下缓冲区满时都会刷新。行缓冲模式下，LF 也会触发刷新。\code{main} 正常返回时尝试刷新标准输出，返回值保持不变。若要求交付，应显式刷新并检查结果。POSIX 使用描述符 0、1、2 并重试被中断的传输。Windows 使用标准句柄与同步文件操作。
+
+\end{draftclause}
+
+\input{chapters/generated/device}
+
+\begin{draftclause}{原生系统调用}{lib.syscall}
+
+\pnum 所选获取函数返回内核读写调用号。\code{\_\_syscall3} 按目标 ABI 接收调用号与三个机器字，返回有符号结果或负错误号。调用方须满足内核的地址、长度与生存期要求。
+
+\end{draftclause}
+
+\input{chapters/generated/syscalls}
+
+\input{chapters/zh-CN/network}

@@ -1,0 +1,19 @@
+\begin{draftclause}{Reasoning about results}{effect.facts}
+
+\pnum Each reachable normal return contributes a possible result. A fact common to every such return can be used after a call. A branch can narrow the possibilities by comparisons, Boolean guards and early exits. A call substitutes argument values at entry. Assigning a new value to a parameter cannot retroactively change that entry value. An exceptional exit supplies no result.
+
+\pnum Integer reasoning must account for conversions, width, signedness and wraparound. An inferred bound must include all representable outcomes of the operation. For example, widening an \code{int} before taking its magnitude permits $2^{31}$. A displayed guarantee of nonnegativity can omit a valid but uninformative upper bound.
+
+\pnum A summary can relate a result to one or more input values, give a set of alternatives, bound a sequence length or express implications of a true predicate. An implication cannot be reversed. For example, a successful representability test narrows the input on its true branch. These summaries may use formulas outside the source grammar for explicit contracts. See \clause{lib.facts}.
+
+\end{draftclause}
+
+\begin{draftclause}{Safety and resource contracts}{effect.safety}
+
+\pnum An \code{unsafe fun} may add \code{unsafe requires} clauses to its ordinary contract. Safety obligations can include guarded comparisons and the predicates in \clause{storage.assume}. The pointer must be passed by value and have a non-pointer element with layout. A writable requirement excludes a read-only pointee. An extent is a nonnegative decimal constant or a by-value unsigned parameter of at most 64 bits. Alignment must be a positive constant power of two.
+
+\pnum An ordinary call must prove the safety obligations. In \code{unsafe} the caller can take responsibility for an unproved safety condition. Known contradictions are errors. This does not discharge ordinary \code{requires} clauses. External headers may express requirements but cannot claim postconditions.
+
+\pnum \code{\_\_exclusive(h)} describes exclusive access to a resource identified by a by-value pointer, enumeration or handle parameter. A requirement demands that access on entry. \code{ensures \_\_exclusive(h)} establishes it on normal return and \code{ensures !\_\_exclusive(h)} releases it. A parameter admits at most one exclusive access condition at entry and one at exit. Copies naming the same tracked resource share its state. A second acquisition while held or a use requiring exclusive access after release is invalid.
+
+\end{draftclause}

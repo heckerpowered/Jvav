@@ -1,0 +1,108 @@
+\topic{Conventions and computation}
+\lead{The synopses give public names, types, overloads and explicit specifiers. The accompanying clauses define the observable behavior of each family.}
+
+\begin{draftclause}{Reading a synopsis}{lib.scope}
+
+\pnum Each listing describes declarations in its named namespace. Imports apply to that file. Function bodies and file-local state are omitted. A header without a body in a synopsis does not declare a foreign function unless marked \code{extern}. An extension performs the corresponding operation with its receiver as the first argument and evaluates the receiver once. Lookup uses its static type.
+
+\pnum The driver includes the sources for imported library namespaces and their dependencies before binding. Explicit input for a bundled namespace replaces the whole bundled namespace. Qualification alone does not request a module. The rules of \clause{basic.import} apply within the resulting compilation.
+
+\pnum The portable scalar operations require neither a heap nor a stream provider. Native layouts, raw memory, wide text, text views and device access require a supporting target. Target selectors in a synopsis follow \clause{lib.target}. Experimental descriptions, compatibility sources and compiler observations carry their own status.
+
+\end{draftclause}
+
+\begin{draftclause}{Namespace index}{lib.index}
+\input{chapters/generated/index}
+\end{draftclause}
+
+\begin{draftclause}{Type queries and reductions}{lib.meta}
+
+\pnum \code{is\_same} compares type identity, as does \code{\_\_is\_same<T,U>()}. Aliases preserve identity. \code{pack\_size} counts all types including repeats. For the types following \code{T}, \code{is\_one\_of} tests membership, \code{type\_count} counts matches and \code{type\_index} returns the first zero-based match or $-1$. Empty packs have size zero. \code{value\_sum} and \code{value\_product} use wrapping \code{int} arithmetic with identities zero and one.
+
+\pnum \code{min\_of} and \code{max\_of} retain the first extremum. Each subsequent element must support comparison and assignment to the accumulator. \code{sum} and \code{product} fold left. All four require a first argument and return its type. A pack of $n$ values takes $n-1$ comparisons or arithmetic operations. \code{all} and \code{any} combine evaluated arguments in order. Their empty results are true and false respectively.
+
+\pnum \code{make\_pair} deduces the two immutable field types independently. \code{make\_cell} allocates a fresh shared object. \code{exchange} replaces its value and returns the old one in constant time for fixed-size fields. This operation provides no atomicity.
+
+\end{draftclause}
+
+\input{chapters/generated/meta}
+
+\begin{draftclause}{Integer mathematics and conversions}{lib.numbers}
+
+\pnum \code{min} and \code{max} select the lesser and greater argument. \code{clamp} confines its value to the closed interval between the endpoints in either order. \code{abs} widens before negation, so the magnitude of the smallest \code{int} is $2^{31}$. \code{gcd} and \code{lcm} use nonnegative magnitudes. Two zeros have gcd zero. Either zero makes the lcm zero.
+
+\pnum \code{pow} computes a wrapping 32-bit power, returning one for exponent zero even at base zero. \code{isqrt} rounds the nonnegative square root down and returns $-1$ for negative input. \code{sign} returns $-1$, zero or one according to sign. \code{fits\_int} tests representability. Saturating conversion, addition, subtraction and multiplication clamp the mathematical result to the signed 32-bit range.
+
+\end{draftclause}
+
+\begin{draftclause}{Words and sequence state}{lib.bits}
+
+\pnum \code{popcount} counts set bits. Leading and trailing zero counts both give 32 for zero. A power of two has exactly one set bit. Rotation distances reduce modulo 32, including negative distances. \code{byteswap} reverses the four bytes while preserving bit order inside each.
+
+\pnum \code{xorshift32} substitutes one for a zero state. It successively XORs the current word with itself shifted left 13, right 17 and left 5 bits, retaining 32 bits at each step. The returned word is the next state. This sequence is intended for simulation.
+
+\end{draftclause}
+
+\input{chapters/generated/numbers}
+
+\topic{Text and formatting}
+\lead{ASCII tests classify codes. Searches count code units. Integer formatting can produce a string or defer conversion until output.}
+
+\begin{draftclause}{Classification and case}{lib.ascii}
+
+\pnum All predicates reject codes outside 0 through 127. Digits are 48 through 57, uppercase letters 65 through 90 and lowercase letters 97 through 122. Alphabetic means either letter range. Alphanumeric includes digits. Hexadecimal adds A through F in either case. \code{hex\_value} returns the corresponding value from 0 through 15 or $-1$ on failure. Case conversion changes only letters of the opposite case.
+
+\pnum Blank codes are 9 and 32. Whitespace includes 9 through 13 and 32. Control codes are 0 through 31 and 127. Printable codes are 32 through 126, graphic codes 33 through 126. Punctuation comprises graphic codes other than letters and digits. Each classification takes constant time.
+
+\end{draftclause}
+
+\begin{draftclause}{Search on strings and views}{lib.search}
+
+\pnum Operands have the same encoding. \code{starts\_with} and \code{ends\_with} match the whole pattern at the corresponding end. \code{find} returns the first matching unit offset or the text size on failure. Both endpoints must be scalar boundaries. An empty pattern matches at zero and at both ends. \code{contains} accepts the empty pattern even on empty text.
+
+\pnum For $n$ input units and $m$ pattern units the end tests take at most $O(m+1)$ time and search takes at most $O((n+1)(m+1))$ time. No operation in this family allocates.
+
+\end{draftclause}
+
+\input{chapters/generated/text}
+
+\begin{draftclause}{Integer representations}{lib.format}
+
+\pnum \code{format\_int} accepts bases 2 through 16. It returns an empty string for any other base. The representation uses lowercase digits without a prefix or padding. Zero has one digit. A minus sign precedes exactly the negative values, including the minimum \code{int64}. \code{binary}, \code{octal}, \code{decimal} and \code{hexadecimal} select bases 2, 8, 10 and 16.
+
+\pnum \code{bin}, \code{oct}, \code{dec} and \code{hex} store the value and corresponding base without creating a string. \code{formatted\_size} counts bytes including the sign in time linear in the digit count, returning zero for an invalid base.
+
+\pnum \code{format\_into} fills a reserved nonempty slice. The caller chooses its length, how many low digits to leave for later slices and whether this is the first slice, which alone can include the sign. \code{format\_part} requires the corresponding writable byte range. An empty range, a null destination or an invalid base returns false before writing. Neither operation appends a terminator.
+
+\end{draftclause}
+
+\input{chapters/generated/format}
+
+\topic{Memory, termination and ordering}
+\lead{A span describes borrowed elements. The byte operations specify exactly which ranges they access. Fences order accesses in the calling thread.}
+
+\begin{draftclause}{Contiguous borrows}{lib.span}
+
+\pnum \code{span<T>(array)} covers a fixed array. \code{span<T>(p,n)} borrows \code{n} contiguous readable elements at \code{p}. Mutable elements also require writable storage. A null pointer is valid only for zero elements. The caller must establish the extent or guarantee it in \code{unsafe}. The source must outlive all uses, including copies and subspans.
+
+\pnum \code{span<T>} and \code{span<mut T>} allow writes. \code{span<view T>} allows reads only. \code{size()} returns \code{length}, \code{size\_bytes()} multiplies it by the element stride and \code{empty()} tests for zero. A \code{usize} subscript selects one element. \code{subspan(offset,count)} preserves permissions and requires $offset\le length$ and $count\le length-offset$. A known violation is ill-formed. Dynamic bounds failure traps. These operations take constant time and neither allocate nor free the elements.
+
+\end{draftclause}
+
+\begin{draftclause}{Byte operations and termination}{lib.bytes}
+
+\pnum For \code{count} bytes each source must be readable and each destination writable. Zero permits null pointers. \code{copy\_bytes} requires disjoint ranges. \code{move\_bytes} permits overlap and has the effect of saving all source bytes before writing. \code{fill\_bytes} repeats one byte. \code{compare\_bytes} compares unsigned bytes, returning $-1$ or 1 at the first difference and zero for equality. Each operation takes at most linear time and uses constant auxiliary storage.
+
+\pnum \code{fastfail()} invokes \code{\_\_fastfail()} and traps immediately. It does not unwind, run cleanup or flush pending output.
+
+\end{draftclause}
+
+\input{chapters/generated/memory}
+
+\input{chapters/primitives}
+
+\input{chapters/fences}
+
+\input{chapters/streams}
+
+\input{chapters/targets}

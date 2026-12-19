@@ -1,0 +1,120 @@
+\topic{存储、访问与文本}
+\lead{指针标识位置。对象的生存期、可访问的范围及其权限共同决定哪些操作有效。}
+
+\begin{draftclause}{句柄与记录}{storage.handle}
+
+\pnum 形如 \code{struct stream} 的声明定义独立的句柄类型，表示占一个原生指针。该声明已完整定义类型，不能随后补写字段，也不能用字段或整数构造句柄。
+
+\pnum 同类型句柄可以复制、传参、返回并用 \code{==} 和 \code{!=} 比较。副本指称同一资源。资源的有效期和释放规则由提供方规定。复制句柄不延长资源的生存期。
+
+\pnum 结构体和类按字段声明顺序接收初值。复制结构体会复制各字段。构造 \code{class} 会创建具有独立身份的对象。复制类引用会共享该对象，对其 \code{var} 字段的写入可通过其他引用观察到。成员访问见 \clause{expr.struct}。
+
+\end{draftclause}
+
+\begin{draftclause}{定长数组与布局}{storage.array}
+
+\pnum \code{T[N]} 的长度为正且属于类型。声明时须显式初始化，列出零个或恰好 \code{N} 个元素。传参只允许 \code{view} 或 \code{mut} 借用。数组连续存放元素，下标从零开始。显式列表按顺序初始化元素，空花括号表示零初始化。元素数 \code{a.length} 的类型为 \code{usize}。可写数组允许对元素赋值。访问时须能证明整数下标位于半开区间 $[0,N)$ 内。
+
+\pnum 对于布局已知的对象类型，\code{sizeof(T)} 给出数组步长，\code{alignof(T)} 给出所需对齐量。两者都是编译期 \code{usize} 值，单位为八位字节。步长包含填充。\code{usize} 和 \code{isize} 分别是指针宽度的无符号和有符号整数。\code{uintptr} 表示无符号地址类型。
+
+\begin{lstlisting}[language=Jvav]
+var bytes: uint8[256] = {}
+bytes[0] = 65
+val first = &bytes[0]
+\end{lstlisting}
+\end{draftclause}
+
+\begin{draftclause}{记录布局}{storage.layout}
+
+\pnum 结构体或联合体的每个字段必须具有已知且有限的布局。字段可以是记录或定长数组。记录不得按值包含自身，即使中间隔着数组或其他记录。字段可以是指向所在记录类型的指针。
+
+\pnum 结构体的字段按声明顺序排列。首个字段的字节偏移为零。其后每个字段从前一字段结束位置起，取满足自身有效对齐要求的最小偏移。联合体所有字段的字节偏移均为零。
+
+\pnum 字段的有效对齐量为其类型的对齐量。指定 \code{pack(N)} 时，有效对齐量以 \code{N} 为上限。此上限也适用于显式指定对齐量的嵌套记录，不改变该记录内部的字段偏移和数组步长。\code{N} 必须是 1、2、4 或 8。
+
+\pnum 记录的对齐量取各字段有效对齐量的最大值。\code{alignas(N)} 将记录本身的对齐量指定为 \code{N}。\code{N} 必须是 1 到 8192 之间的 2 的幂，且不得降低记录的对齐量。两种说明符各至多出现一次。取各字段结束位置的最大字节偏移，向上取整至记录对齐量的整数倍，即得记录大小。
+
+\pnum 表达式 \code{offsetof(T, path)} 给出指定字段相对于类型 \code{T} 的记录起始位置的字节偏移。结果为编译期 \code{usize} 值。点分路径中的每个名字都选择直接包含它的记录的一个字段。路径不得经过指针或对数组取下标。
+\end{draftclause}
+
+\begin{draftclause}{重叠字段}{storage.union}
+
+\pnum 联合体 \code{union} 声明一个或多个共享存储的 \code{var} 字段。联合体没有成员函数或逐字段构造函数。读写联合体字段要求存储可寻址，且须位于 \code{unsafe} 上下文中。一次写入会修改与其他字段重叠的字节。
+
+\pnum 直接访问字段时采用其存储的有效对齐量。取得字段地址时保留该字段实际的对齐量和范围。通过另一个字段读取时，相应字节必须构成所读类型的有效表示。
+
+\begin{lstlisting}[language=Jvav]
+union word {
+    var whole: uint32
+    var halves: uint16[2]
+}
+pack(1) struct packet {
+    var tag: uint8
+    var payload: word
+}
+\end{lstlisting}
+\example{\code{offsetof(packet, payload.whole)} 和 \code{offsetof(packet, payload.halves)} 的结果均为 1。\code{packet} 的大小为 5 字节。}
+\end{draftclause}
+
+\begin{draftclause}{地址与访问}{storage.access}
+
+\pnum \code{\&x} 取得可寻址存储的地址。\code{T*} 表示指向 \code{T} 的指针。\code{*p} 指称所指对象，\code{p[i]} 指称偏移 \code{i} 个元素的对象。两者在可写时都能作为赋值目标。字段地址继承所属对象的生存期，范围限于该字段。返回或保存局部地址不能延长生存期。
+
+\pnum 指针加减整数按元素在同一序列内移动。可以形成尾后位置，但不能通过它访问元素。兼容指针相减得到以元素为单位的 \code{isize} 距离。相减和有序比较要求同一序列。相容地址即使来源不同也可比较相等或不等。\code{nullptr} 给出空指针，不指称任何对象。
+
+\pnum \code{const T*} 限制经该指针写入（\clause{expr.struct}）。\code{volatile T*} 要求显式不安全访问，并保留每次设备读写。复合赋值先读后写。易变访问不提供原子性或同步。转换必须保留这些限制。
+
+\pnum \code{void*} 可携带对象地址，没有元素步长。恢复有类型的指针、地址与整数互转、把指针或结构体的表示作为字节访问都要求 \code{unsafe}。字节视图按字节计量原有范围。往返转换不能扩展范围、恢复写权限或使失效存储重新有效。
+
+\end{draftclause}
+
+\begin{draftclause}{不安全操作与借用}{storage.safety}
+
+\pnum 读取要求整个访问范围存活、对齐且可读，写入还要求写权限。同一调用中同时存在的实参借用只有在双方均允许共享时才可重叠。由借用对象派生的地址不得逃逸出借用期。跨度的元素权限与描述符的借用相互独立（\clause{lib.span}）。
+
+\pnum \code{unsafe fun} 向调用方提出安全要求。若可从函数体概括出不逃逸的访问范围，并在调用处证明所需边界、权限、对齐及冲突区间互不重叠，则允许普通调用。无法概括或证明时须用显式 \code{unsafe} 块。形参或结果含原始指针的外部调用适用同一规则。显式安全要求见 \clause{effect.safety}。
+
+\pnum 在 \code{unsafe} 中，程序员保证未经检查的操作有效，包括满足生存期与外部接口保留地址的约定。该块不授予额外写权限。已知无效的访问和违反静态类型规则的操作仍然非良构。
+
+\end{draftclause}
+
+\begin{draftclause}{假定}{storage.assume}
+
+\pnum \code{\_\_assume(condition)} 向后续推理提供无副作用的事实，不执行运行时检查。条件须由已有事实推出，或在 \code{unsafe} 中由程序员保证为真。假定不能分配存储或延长生存期。
+
+\pnum 在假定内，\code{\_\_readable(p,n)} 与 \code{\_\_writable(p,n)} 分别保证从具名指针起的 \code{n} 个元素可读或可写。空指针只能覆盖空范围。\code{\_\_aligned(p,b)} 指定以字节为单位且为二的幂的常量对齐量。合取可以组合事实。兼容形式 \code{\_\_assume\_bounds(p,n)} 返回原指针并附带所保证的范围。
+
+\begin{lstlisting}[language=Jvav]
+unsafe {
+    __assume(__readable(src, count) && __writable(dst, count))
+}
+\end{lstlisting}
+\end{draftclause}
+
+\begin{draftclause}{字符与字符串编码}{text.units}
+
+\pnum 无前缀、\code{u8}、\code{u}、\code{U} 依次选择 UTF-8、UTF-8、UTF-16、UTF-32。单引号表示一个无符号码元，类型为 \code{char8}、\code{char16} 或 \code{char32}。双引号表示不可变的 \code{string8}、\code{string16} 或 \code{string32}。\code{char} 和 \code{string} 分别是八位形式的别名。\code{string\_view} 同理。
+
+\pnum 字符字面量须将一个标量编码为单个码元。例外是十六进制原始转义可直接指定可表示的码元。Unicode 转义恰取四位或八位十六进制数字，且必须表示标量值。下列写法还可表示反斜杠、引号、零、响铃、退格、换页、换行、回车、制表和垂直制表。字符串的转义另见 \clause{lex.string}。
+
+\begin{lstlisting}[language=Jvav]
+'\xFF'  u'\u4E2D'  U'\U0001F600'
+'\\'  '\''  '\"'  '\0'  '\a'  '\b'  '\f'  '\n'  '\r'  '\t'  '\v'
+\end{lstlisting}
+\end{draftclause}
+
+\begin{draftclause}{文本借用}{text.borrow}
+
+\pnum 同编码的视图转换和 \code{code\_units()} 共享整个存储。切片及其副本借用同一来源。从视图构造拥有型字符串会复制文本。无参构造得到空文本。字面量具有静态存储期。临时值可在完整表达式结束前支撑调用实参。对拥有者重新赋值使原有视图失效。
+
+\pnum 从视图形参返回的切片继承实参的生存期。局部拥有者或按值形参持有的动态存储及局部数组不能支撑返回的视图。不可变定长数组提供全部匹配码元，包括末尾的零。由指针和码元数构造要求 \code{unsafe}，范围须存活、保持不变且可读，视图限在块内使用。数组和指针构造都会验证编码，输入无效时终止执行。
+
+\end{draftclause}
+
+\begin{draftclause}{文本操作}{text.ops}
+
+\pnum \code{size()} 与 \code{byte\_size()} 分别返回 \code{usize} 类型的码元数与字节数。两者和 \code{empty()} 均耗时常数。\code{s[i]} 在已证明有效的 \code{usize} 下标处读取一个码元，位置可以在多码元标量内部。\code{is\_boundary(i)} 接受包括末尾在内的标量边界，越界时返回假。
+
+\pnum \code{slice(first,end)} 借用两个有序标量边界之间的半开区间。无效的常量切片非良构，无效的动态切片触发陷阱。相等比较逐码元进行，包括零。拼接产生拥有型字符串。操作数须采用相同编码，不进行规范化或隐式转码。
+
+\end{draftclause}

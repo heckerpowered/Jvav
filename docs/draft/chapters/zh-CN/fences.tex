@@ -1,0 +1,38 @@
+\begin{draftclause}{指令接口}{library.intrinsic}
+
+\pnum 命名空间 \code{std.intrinsic} 中的函数 \code{thread\_fence} 标有 \code{forceinline}，与 \clause{atomics.fences} 中的 \code{atomic\_thread\_fence} 具有相同的形参类型、返回类型和同步语义。
+
+\end{draftclause}
+
+\input{chapters/generated/fences}
+\clearpage
+{\color{blueink}\meta{\currentpart}\hfill\meta{\draftsection}\par}
+{\draftheadingfont\fontsize{28}{32}\selectfont 内存顺序\par}
+\lead{内存顺序规定一项操作如何约束内存访问的先后次序。线程屏障在执行中的某一点施加这种约束。}
+
+\begin{draftclause}{内存顺序的取值}{atomics.order}
+
+\pnum 命名空间 \code{std.atomic} 中的枚举 \code{memory\_order} 有下表所列的五个不同的值。限定名由类型名、记号 \code{.} 和第一列中的成员名依次组成。
+
+\pnum 两个内存顺序的值相同时，两者相等。此类型仅定义了 \code{==} 和 \code{!=} 两种比较运算。
+
+\begin{drafttable}{P{.43\linewidth}Y}
+\textbf{成员} & \textbf{线程屏障的作用} \\\midrule
+\code{relaxed} & 不施加顺序约束。 \\
+\code{acquire} & 先前的读先于后续的读和写。 \\
+\code{release} & 先前的读和写先于后续的写。 \\
+\code{acquire\_release} & 同时施加获取和释放两种顺序约束。 \\
+\code{sequentially\_consistent} & 同时施加上述两种约束，且所有采用此顺序的屏障构成单一全序。 \\
+\end{drafttable}
+\end{draftclause}
+
+\begin{draftclause}{线程屏障}{atomics.fences}
+
+\pnum 命名空间 \code{std.atomic} 中的函数 \code{atomic\_thread\_fence} 标有 \code{forceinline}，接受一个类型为 \code{memory\_order} 的实参，返回类型为 \code{void}。
+
+\pnum 调用对实参求值一次，并施加 \clause{atomics.order} 规定的顺序约束。先前和后续均以调用线程内的求值顺序为准。顺序一致屏障的全序须与各线程内这些屏障的先后顺序一致。
+
+\pnum 即使实参为 \code{relaxed}，屏障函数仍是非纯函数。
+
+\note{屏障不会使普通访问具有原子性。通过共享对象建立线程间同步的规则尚待确定，见 \issue{O20}。}
+\end{draftclause}

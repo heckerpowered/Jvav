@@ -1,0 +1,38 @@
+\begin{draftclause}{Instruction interface}{library.intrinsic}
+
+\pnum The \code{forceinline} function \code{thread\_fence} in \code{std.intrinsic} has the same parameter type, result type and synchronization semantics as \code{atomic\_thread\_fence} in \clause{atomics.fences}.
+
+\end{draftclause}
+
+\input{chapters/generated/fences}
+\clearpage
+{\color{blueink}\meta{\currentpart}\hfill\meta{\draftsection}\par}
+{\draftheadingfont\fontsize{28}{32}\selectfont Memory ordering\par}
+\lead{A memory order specifies how an operation orders memory accesses. A thread fence applies that order at a point in a thread’s execution.}
+
+\begin{draftclause}{Memory orders}{atomics.order}
+
+\pnum The enumeration \code{memory\_order} in \code{std.atomic} has the five distinct values listed below. A qualified name consists of the type name, the token \code{.} and a member name from the first column.
+
+\pnum Two memory orders compare equal if they denote the same value. The operators \code{==} and \code{!=} are the only comparisons defined for this type.
+
+\begin{drafttable}{P{.43\linewidth}Y}
+\textbf{Member} & \textbf{Effect of a thread fence} \\\midrule
+\code{relaxed} & Imposes no ordering. \\
+\code{acquire} & Orders earlier reads before later reads and writes. \\
+\code{release} & Orders earlier reads and writes before later writes. \\
+\code{acquire\_release} & Imposes both acquire and release ordering. \\
+\code{sequentially\_consistent} & Imposes both orders and participates in a single total order of all such fences. \\
+\end{drafttable}
+\end{draftclause}
+
+\begin{draftclause}{Thread fences}{atomics.fences}
+
+\pnum The \code{forceinline} function \code{atomic\_thread\_fence} in \code{std.atomic} takes one argument of type \code{memory\_order} and returns \code{void}.
+
+\pnum The call evaluates its argument once and applies the ordering in \clause{atomics.order}. Earlier and later refer to evaluations in the calling thread. The total order of sequentially consistent fences respects their order in each thread.
+
+\pnum The fence function is impure even when called with \code{relaxed}.
+
+\note{A fence does not make ordinary accesses atomic. Synchronization through shared objects remains open (\issue{O20}).}
+\end{draftclause}

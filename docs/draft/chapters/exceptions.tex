@@ -1,0 +1,67 @@
+\clearpage
+{\color{blueink}\meta{\currentpart}\hfill\meta{\draftsection}\par}
+{\draftheadingfont\fontsize{28}{32}\selectfont Exceptions and \code{noexcept}\par}
+\lead{A function can return a value or propagate an exception. Its callers can rely on an empty exception set even when the definition omits \code{noexcept}.}
+
+\begin{draftclause}{Throwing and propagation}{except.throw}
+\pnum The operand of \code{throw} must have enumeration type. The statement evaluates the operand once and raises the resulting value. If evaluation itself raises an exception, that exception propagates instead.
+
+\pnum Raising an exception abandons the remaining operations on the current path up to the matching handler (\clause{except.handle}). If no handler matches in this invocation, the call propagates the same value to the caller. An ordinary call needs no marker. Side effects already performed remain in effect.
+
+\pnum The prefix \code{try} in \code{try file.open(path)} makes propagation explicit. It preserves the operand's value and exception set. An enclosing handler may catch the exception.
+
+\pnum Throwing and handling an exception do not by themselves violate purity. For equal arguments a pure function must give the same outcome whenever it completes, including the type and value of any escaping exception.
+\end{draftclause}
+
+\begin{draftclause}{Inferred exception sets}{except.infer}
+\pnum The exception set contains the enumeration values that may escape. A throw of a known member contributes that member. Otherwise a throw contributes every member of its operand type. A call contributes the exceptions from argument evaluation and the callee's set. External calls admit no Jvav exception across the foreign boundary (\issue{O22}).
+
+\pnum Combine contributions by union over reachable paths. Exclude operands skipped by constant short-circuit evaluation. Route each exception to its first matching handler and include the exceptions that escape from that handler. For mutually recursive definitions use the smallest sets satisfying these rules across all files.
+
+\pnum A function with an empty set is \code{noexcept}. A definition explicitly marked \code{noexcept} is ill-formed if its inferred set is nonempty. The specifier has no other effect on propagation or the calling convention.
+\end{draftclause}
+
+\begin{draftclause}{Querying an expression}{expr.noexcept}
+\pnum The constant expression \code{noexcept(e)} has type \code{bool}. Its operand must be well-formed. The operand is unevaluated. The result is true exactly when the exception set of \code{e} is empty. The query itself has an empty set.
+
+\example{If \code{identity} has an empty set but \code{read()} can throw, \code{noexcept(identity(read()))} is false. The query performs no read.}
+\end{draftclause}
+
+\clearpage
+{\color{blueink}\meta{\currentpart}\hfill\meta{\draftsection}\par}
+{\draftheadingfont\fontsize{28}{32}\selectfont Handling exceptions\par}
+\lead{A handler can recover from one enumerator, every value of a type or any exception reaching the protected block.}
+
+\begin{draftclause}{Handler selection}{except.handle}
+\pnum Search the handlers of the innermost enclosing protected block in source order. A member pattern compares both type and value. A typed binding matches its exact type and introduces a read-only local in the handler. An unqualified \code{catch} matches all values and must come last.
+
+\pnum If no handler matches, continue the search in the next enclosing protected block. The handlers of a block do not protect one another. On normal completion of the protected block, skip all its handlers.
+
+\pnum In a value-producing \code{try}, each block contains one expression. The protected expression determines the result type. Each handler result must be convertible to that type. A statement-form \code{try} permits ordinary statement blocks.
+
+\begin{lstlisting}[language=Jvav]
+enum input_error { negative, too_large }
+
+pure fun check(n: int): int {
+    if (n < 0) throw input_error.negative
+    if (n > 100) throw input_error.too_large
+    return n
+}
+
+pure fun bounded(n: int): int {
+    return try { check(n) }
+        catch (input_error.negative) { 0 }
+        catch (input_error.too_large) { 100 }
+}
+\end{lstlisting}
+
+\example{The set of \code{bounded} is empty. Removing its last handler lets \code{input\_error.too\_large} escape. Adding \code{noexcept} to the shortened definition makes it ill-formed.}
+\end{draftclause}
+
+\begin{draftclause}{Optional results and forced evaluation}{except.optional}
+\pnum For an integer, \code{double}, \code{bool}, string or enumeration operand of type \code{T}, \code{try?} produces a \code{T?} containing the result on success and an empty value on exception. In \code{x ?? y}, evaluate \code{x} once. Use its contained value if present. Otherwise evaluate \code{y} and convert its result to \code{T}. Exceptions from \code{y} propagate normally.
+
+\pnum The expression \code{try! e} gives the result of \code{e} on success. An exception from \code{e} causes a failure that a Jvav handler cannot catch. Both forms evaluate their operand once. Neither form catches traps.
+
+\pnum Exception handling also applies during constant evaluation. An exception escaping a required constant evaluation or a file initializer makes the program ill-formed.
+\end{draftclause}

@@ -1,4 +1,4 @@
-\topic{Side effects and purity}
+\topic{Purity and exceptions}
 \lead{A pure function computes a result from its arguments and constants. It may use local variables, loops and recursion.}
 
 \begin{draftclause}{Pure functions}{effect.pure}
@@ -9,7 +9,7 @@
 
 \begin{lstlisting}[language=Jvav]
 pure fun fare(distance: int, rate: int): int {
-    if distance <= 0 { return 0 }
+    if (distance <= 0) return 0
     return distance * rate
 }
 \end{lstlisting}
@@ -66,18 +66,91 @@ pure fun sum_squares(limit: int): int {
 
 \begin{draftclause}{Global bindings}{effect.private}
 
-\pnum A pure function must not read or write a global \code{var}. It may read a global \code{let} only if its initializer is a constant expression. These rules apply equally to public and private declarations.
+\pnum A pure function must not read or write a global \code{var}. It may read a global \code{val} only if its initializer is a constant expression. These rules apply equally to public and private declarations.
 
-\pnum A constant expression consists of literals, enumerators, references to earlier constants, parentheses and built-in unary or binary operations on such expressions. Each evaluated operation must yield a defined value.
+\pnum A constant expression consists of literals, enumerators, \code{noexcept} queries, references to earlier constants, parentheses and built-in unary or binary operations on such expressions. Each evaluated operation must yield a defined value.
 \end{draftclause}
 
 \begin{draftclause}{External functions}{effect.boundary}
 
-\pnum External functions and fence instructions are impure.
+\pnum External functions, fence instructions and instruction statements (\clause{lib.assembly}) are impure. An explicit call to a target instruction in an ordinary function is an impure operation (\clause{arch.call}).
 
 \example{A function that reads a byte by calling \code{getchar()} is impure, even if it discards the byte.}
 \end{draftclause}
 
+\input{chapters/exceptions}
+
+\clearpage
+{\color{blueink}\meta{\currentpart}\hfill\meta{\draftsection}\par}
+{\draftheadingfont\fontsize{28}{32}\selectfont Function contracts\par}
+\begin{draftclause}{Allocation and isolation}{effect.limits}
+
+\pnum \code{noalloc} excludes operations that may allocate dynamic storage, including run-time string concatenation and dynamic array creation. Fixed stack storage and autonomous host memory management are outside this guarantee. Optimization cannot make an invalid program valid.
+
+\pnum \code{isolated} permits local mutation and writes through explicit mutable borrows. Run-time globals, raw pointer indirection, synchronization, device operations and foreign calls are prohibited. Compile-time constants are permitted.
+
+\pnum Both properties are checked independently over reachable calls, including recursion and unannotated helpers. Unverified external calls and target instructions satisfy neither guarantee. Argument evaluation belongs to the caller.
+
+\end{draftclause}
+
+\begin{draftclause}{Normal return and result use}{effect.return}
+
+\pnum A \code{noreturn} definition must have result type \code{void}. No reachable path may return normally or reach the end of the body. Throwing, termination and infinite loops are permitted. A call has no normal successor. Exception handlers remain active.
+
+\pnum A \code{nodiscard} function must return a value. An expression statement or loop update that drops its result requires explicit \code{discard}. Parentheses do not change this rule. Discard evaluates the operand once and preserves effects and exceptions. A warning is recommended for an ignored value from an explicitly \code{pure} function.
+
+\end{draftclause}
+
+\begin{draftclause}{Static preconditions and postconditions}{effect.contract}
+
+\pnum The caller must establish each \code{requires} condition before entry. The definition may rely on it. The definition must establish each \code{ensures} condition on every normal return. The caller may rely on it after normal return. Conditions neither select overloads nor generate run-time checks. Failure to prove a condition makes the program ill-formed.
+
+\pnum Except for \code{requires true} and the resource clauses of \clause{effect.safety}, conditions are conjunctions of possibly guarded integer comparisons. Operands are decimal integers, entry values of by-value integer parameters and, in postconditions, the return value \code{result}. Widths are at most 64 bits. Comparisons use mathematical integers. Multiple clauses form a conjunction.
+
+\begin{lstlisting}[language=Jvav]
+pure noalloc fun clamp(x: int, lo: int, hi: int): int
+    requires lo <= hi
+    ensures result >= lo && result <= hi
+{
+    if (x < lo) return lo
+    if (x > hi) return hi
+    return x
+}
+\end{lstlisting}
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{Contract inference}{effect.inference}
+
+\pnum A definition may establish properties without a written specifier. These include purity, isolation, absence of allocation, absence of escaping exceptions and absence of a normal exit. A requirement to use the result (\code{nodiscard}) needs an explicit declaration.
+
+\pnum An integer divisor must be nonzero for division or remainder to succeed. A fixed array index must lie in the array. A call must satisfy the callee's preconditions after substitution of the arguments. A check in the body can establish any of these facts on the paths that reach the operation.
+
+\pnum A private function with no written precondition acquires outstanding requirements expressible as comparisons of its entry values and constants. A public definition must state or discharge such requirements. A written precondition fixes the domain of admissible inputs, including for a private definition.
+
+\pnum The sole precondition \code{requires true} admits every value allowed by the parameter types. The definition must establish the safety conditions above for that domain. This does not require termination or prohibit exceptions.
+
+\begin{lstlisting}[language=Jvav]
+private fun quotient(a: int, b: int): int = a / b
+
+fun ratio_or_zero(a: int, b: int): int requires true {
+    if (b == 0) return 0
+    return quotient(a, b)
+}
+\end{lstlisting}
+
+\example{The call requires \code{b != 0}. The early return establishes it. Removing the early return admits a call with \code{b == 0} and violates the contract.}
+
+\pnum A precondition comparison may have a guard of the form \code{!enabled ||} or \code{enabled ||}, where \code{enabled} is a by-value Boolean parameter. The comparison applies when the first operand is false. Each guard applies to a single comparison.
+
+\pnum Inferred postconditions hold on every normal exit. They may bound the result, relate it to entry values or describe inputs for which a Boolean result is true. The last kind is usable only on paths where the call returned true.
+\end{draftclause}
+
+\input{chapters/contracts}
+
+\partnameforpages{Standard library}
+\input{chapters/library}
+\addtocontents{toc}{\protect\continuedcontents}
 \partnameforpages{Proposals}
 
 \topic{Access and lifetime}
@@ -178,15 +251,15 @@ increment(count)
 
 \begin{draftclause}{Transfer of ownership}{access.move}
 
-\pnum In the working notation \code{let b = move a}, \code{a} must own the object. The expression \code{move a} transfers responsibility for destruction to \code{b}. If \code{a} is a local \code{let} binding, reading it or moving from it again is ill-formed.
+\pnum In the working notation \code{val b = move a}, \code{a} must own the object. The expression \code{move a} transfers responsibility for destruction to \code{b}. If \code{a} is a local \code{val} binding, reading it or moving from it again is ill-formed.
 
 \begin{lstlisting}[language=Jvav]
-let source = file("data.bin")
+val source = file("data.bin")
 {
-    let reader = source
+    val reader = source
     inspect(reader)
 }
-let input = move source
+val input = move source
 \end{lstlisting}
 
 \example{Assume these declarations occur in a block and \code{inspect} retains no borrow. Leaving the inner block ends the alias. The transfer leaves \code{input} responsible for closing the file.}
@@ -196,9 +269,45 @@ let input = move source
 
 \begin{draftclause}{Destruction on scope exit}{access.dtor}
 
-\pnum The working notation for the destructor of a class \code{T} is \code{\textasciitilde{}T()}. On leaving a scope, objects still owned by its local bindings are destroyed once, in reverse order of completed initialization. This rule also applies to scopes exited by \code{return}, \code{break} or \code{continue}.
+\pnum The working notation for the destructor of a class \code{T} is \code{\textasciitilde{}T()}. On leaving a scope, objects still owned by its local bindings are destroyed once, in reverse order of completed initialization. This rule also applies to scopes exited by \code{return}, \code{break}, \code{continue} or exception propagation. Destructors must have an empty exception set (\clause{except.infer}).
 
-\example{A local guard owns a lock and releases it in its destructor. If the guard remains in scope and retains ownership, the lock stays held until scope exit even when the guard is never read.}
+\example{A local guard owns a lock and releases it in its destructor. If the guard remains in scope and retains ownership, the lock stays held until scope exit even when the guard is never read. For successive guards on the same mutex, see \clause{thread.lock.retention}.}
+\end{draftclause}
+
+\clearpage
+{\color{blueink}\meta{\currentpart}\hfill\meta{\draftsection}\par}
+{\draftheadingfont\fontsize{28}{32}\selectfont Adjacent critical sections\par}
+\lead{Two calls can each create and destroy a guard while the calling thread holds the mutex continuously.}
+
+\begin{draftclause}{Lock retention}{thread.lock.retention}
+
+\pnum A thread acquires a mutex when it gains exclusive ownership and releases it when it gives up that ownership. Lock retention applies to user-defined mutexes without annotation.
+
+\pnum An implementation may pair a release with a subsequent acquisition by the same thread and keep the mutex locked between them. This is \emph{lock retention}. Both operations must refer to the same mutex within a single lifetime.
+
+\pnum Each execution with retention must have the same observable behavior as some permitted execution without retention. In the latter execution, each paired acquisition must be the first acquisition of that mutex after the corresponding release.
+
+\pnum The comparison includes failures, blocking and termination (\issue{O24}). Retention must preserve synchronization and all fairness and progress guarantees for waiters (\issue{O20}).
+
+\pnum Retention must preserve each guard's lifetime (\clause{access.dtor}) and the order of observable side effects from construction, destruction and intervening evaluations.
+
+\begin{lstlisting}[language=Jvav]
+fun print(text: string) {
+    val guard = lock_guard(stdout.mutex)
+    stdout.write_unlocked(text)
+}
+
+fun greet() {
+    print("Hello, ")
+    print("world!")
+}
+\end{lstlisting}
+
+\example{In this working notation, each guard acquires the same output mutex on construction and releases it on destruction. Assume immediate reacquisition is permitted. The caller may hold the mutex across both writes. If it releases the mutex, another thread may write between the calls. In either case, a destructor that increments a counter before releasing the mutex must do so once after each write.}
+
+\example{If the mutex must grant ownership to an earlier waiter at the first release, the caller cannot acquire it next. Retention is then prohibited.}
+
+\note{If a call between the two critical sections never returns, there is no second acquisition to pair with the release. Even a \code{pure} call can fail to return (\clause{effect.checking}).}
 \end{draftclause}
 
 \topic{Transitions}
@@ -212,7 +321,7 @@ let input = move source
 
 \begin{lstlisting}[language=Jvav]
 pure fun advance(p: transition point, dt: int): transition point {
-    let next = p.velocity + p.acceleration * dt
+    val next = p.velocity + p.acceleration * dt
     return {
         position = p.position + next * dt
         velocity = next
@@ -332,7 +441,7 @@ Deferred transition & Establish a deferred computation. & Request the result and
 \pnum A side effect occurs at the event that performs the operation. The side effects of a demand are part of the computation that makes the demand.
 
 \begin{lstlisting}[language=Jvav]
-let result: defer int = defer combine(first(), second())
+val result: defer int = defer combine(first(), second())
 \end{lstlisting}
 
 \example{Suppose \code{first()} reads from a stream. The two proposed rules below differ in when the program consumes input.}
@@ -407,7 +516,7 @@ pure fun horizontal(v: vector): int {
     return v.x
 }
 
-let distance = horizontal(make_vector())
+val distance = horizontal(make_vector())
 \end{lstlisting}
 
 \example{Assume that \code{vector} has independent fields. The call to \code{horizontal} requires only \code{x}. If \code{make\_vector()} records an event, that event must still occur.}
@@ -425,4 +534,440 @@ let distance = horizontal(make_vector())
 \pnum The value passed across a foreign interface must have the representation required by that interface.
 
 \pnum Every representation of a transition must preserve the identity of the root, all reads of the input state, the specified replacements and the point of application.
+\end{draftclause}
+
+\topic{Target architectures}
+\lead{An architecture specifies a target’s storage and instruction set. This section uses proposed notation.}
+
+\begin{draftclause}{Architecture contracts}{arch.contract}
+
+\pnum An architecture has no run-time instance. Every member function is implicitly \code{consteval} (\clause{expr.constant}). A declaration may specify \code{consteval} once without changing its meaning.
+
+\pnum A contract declares members without bodies. Inheritance must be acyclic. A derived target inherits the storage and instructions of its base. A concrete target must implement the inherited contract. An operation member is required only if its operation needs a separate instruction sequence (\clause{arch.selection}).
+
+\pnum An override must specify \code{override} and match the inherited result type and parameter types after substitution. A definition marked \code{final} prohibits further overrides.
+
+\pnum Both models require \code{finish}, \code{load}, \code{store} and \code{materialize}. A register target also requires \code{copy}. Members expand in order. Expansion must terminate and preserve unrelated live values.
+
+\begin{lstlisting}[language=Jvav]
+architecture tiny8 : register_architecture {
+    address_space program: ubitint(14)
+    address_space data: uint8
+    register r0: uint8 = 0
+    register r1: uint8 = 1
+    val general: register[] = { r0, r1 }
+    register flags: uint8
+    register carry = flags[0..<1]
+}
+\end{lstlisting}
+
+\example{This excerpt omits the remaining members. The name \code{carry} designates the low bit of \code{flags}.}
+
+\pnum A target can declare its processor features in an enumeration named \code{cpu\_feature} in the namespace of the architecture that defines its address spaces. A derived architecture uses the same enumeration.
+
+\pnum In an architecture member or an instruction body, \code{target.supports(f)} has type \code{bool}. The argument must have the target's \code{cpu\_feature} type. The expression is true if and only if the feature is enabled for the translation target.
+
+\example{When translating for an AArch64 target with SVE enabled, \code{target.supports(cpu\_feature.sve)} is true even when the translator runs on a different architecture.}
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{Register storage}{arch.register}
+
+\pnum A register has fixed or variable size (\clause{arch.extent}) and an optional encoding. A slice shares its parent's storage and inherits its encoding unless it declares its own. Bit zero is least significant. A slice includes its lower bound and excludes its upper bound.
+
+\pnum A \code{val} declaration in an architecture may name a compile-time array of registers (\clause{expr.array}). The type annotation \code{register[]} is optional. An override substitutes a named register array for a \code{register[]} parameter in the contract.
+
+\pnum The bodies of an architecture's member functions and instructions can access the register arrays it declares or inherits. For an array \code{general}, \code{general.length} gives the element count. Indices follow the order of elements in the initializer. At compile time, \code{general[i].encoding} gives the selected register's encoding as a \code{uint32} without reading its run-time value.
+
+\example{If the first register in \code{general} has encoding 7, then \code{general[0].encoding} is 7.}
+
+\pnum An operand declared with an array name can use only a register in that array. The array must be nonempty. Its registers must have the same shape and width, disjoint storage and distinct encodings. Registers in different arrays may overlap.
+
+\pnum A copy transfers a register value. Loads and stores read and write frame slots. Materialization loads an immediate. All four preserve carry and borrow.
+
+\pnum A declaration of the form \code{register(m)} specifies a write mode. The argument \code{m} must be a constant expression of the enumeration type \code{write\_mode} in \code{std.intrinsic}. The default is \code{preserving}.
+
+\pnum Each mode other than \code{preserving} requires a slice starting at bit zero of its immediate parent. The table specifies the bits of that parent above the slice after a write. The write does not invoke the parent's own write mode.
+
+\begin{drafttable}{P{.35\linewidth}Y}
+\textbf{Member} & \textbf{Upper bits after the write} \\\midrule
+\code{preserving} & Each bit retains its previous value.\\
+\code{zero\_extending} & Each bit is zero.\\
+\code{sign\_extending} & Each bit equals the most significant bit of the value written.\\
+\code{undefined\_upper} & Each bit has an undefined value.\\
+\end{drafttable}
+
+\pnum An instruction may override a register's write mode with \code{out(m)} or \code{inout(m)}. The mode must apply to every register in the array. A write must preserve all bits of other registers in that array and all other live values, including those in overlapping registers.
+
+\begin{lstlisting}[language=Jvav]
+register wide: uint64 = 0
+register(write_mode.zero_extending) low = wide[0..<32]
+register byte = low[0..<8]
+\end{lstlisting}
+
+\example{Suppose \code{wide} initially holds \code{0x123456789abcdef0}. Writing zero to \code{byte} leaves \code{0x123456789abcde00} in \code{wide}. A subsequent write of 1 to \code{low} leaves 1 in \code{wide}.}
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{Instructions and encoding}{arch.instruction}
+
+\pnum A target may overload an instruction name. Each overload must have a distinct sequence of operand types. An \code{in} operand supplies a value, an \code{out} operand receives one and an \code{inout} operand does both in the same location. An \code{early} output may be written before all inputs have been read (\clause{arch.constraints}).
+
+\begin{lstlisting}[language=Jvav]
+instruction(tiny8) adc(inout dst: general, in src: general) {
+    read(carry)
+    emit<ubitint(14)>(0x1800 | (dst.encoding << 2) | src.encoding)
+    invalidate(carry)
+}
+\end{lstlisting}
+
+\pnum Each execution of \code{emit<T>(x)} evaluates \code{x} once and appends one program word in execution order. The unsigned integer type \code{T} must have the program word width and must represent the integer value of \code{x}.
+
+\pnum In a direct field layout, a left shift places a field at the given bit position in the word. Fields must be disjoint, avoid fixed one bits and cover every operand encoding. Shifts in computed expressions follow \clause{expr.bits}.
+
+\pnum The command \code{read} requires the designated state on entry. The command \code{invalidate} ends the validity of its previous value. These commands describe implicit operands and contribute no program words.
+\end{draftclause}
+
+\begin{draftclause}{Operand stack}{arch.stack}
+
+\pnum A stack architecture specifies the maximum depth and number of local slots. A load pushes a local value, a store pops a value into a local and materialization pushes an immediate. A binary operation consumes the right operand first and leaves one result.
+
+\pnum The commands \code{pop(T)} and \code{push(T)} describe stack effects without emitting instructions. Each pop requires a top value of the indicated type. The depth limit applies to intermediate states as well as to member boundaries.
+
+\pnum A member's net stack effect must match its contract. At entry the operand stack is empty. The member \code{finish} consumes the result.
+
+\begin{lstlisting}[language=Jvav]
+instruction(stack32) sub() {
+    pop(uint32)
+    pop(uint32)
+    emit<uint8>(0x11)
+    push(uint32)
+}
+\end{lstlisting}
+
+\example{For a stack ending in 7 and 2, with 2 on top, subtraction pops 2, pops 7 and pushes 5.}
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{Expansion of members and instructions}{arch.expansion}
+
+\pnum Members and instructions use ordinary expressions and statements under the rules for constant evaluation (\clause{expr.constant}). Each expansion must complete during translation.
+
+\pnum Only architecture members and instructions can call a target member. The call selects the final override and may return a value. During expansion an instruction call has type \code{void}. Calls in ordinary functions follow \clause{arch.call}.
+
+\pnum Parameters are read-only. Instruction selection precedes register assignment (\clause{arch.selection}). An instruction body or a member that takes registers or frame slots executes once those locations are known. The expression \code{r.encoding} gives the assigned register's unsigned encoding. Run-time register and memory contents are inaccessible.
+
+\pnum Only instruction bodies and architecture members can execute \code{emit}, and only during encoding. Words follow execution order across loops and calls. Untaken branches emit nothing.
+
+\pnum An instruction declares its register constraints, implicit operands, memory accesses and stack changes at the outermost level of its body. These declarations apply to every invocation, regardless of the path taken during encoding.
+
+\begin{lstlisting}[language=Jvav]
+instruction(stack32) constant(in value: uint32) {
+    emit<uint8>(0x03)
+    for (var i = 0: i < 4: i += 1) {
+        val byte = (uint8)(value >> (8 * i))
+        emit<uint8>(byte)
+    }
+    push(uint32)
+}
+\end{lstlisting}
+
+\example{The argument \code{0x12345678} produces the bytes \code{03 78 56 34 12}.}
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{Compound operands}{arch.aggregate}
+
+\pnum A \code{struct} declaration inside an architecture introduces a distinct type for use during expansion. The members and instructions of that architecture and its derivatives can name the type. A derived architecture must not redeclare it.
+
+\pnum Each field must specify exactly one of \code{val} and \code{var}. Field names must be unique within the structure. A field can hold a scalar value, an enumeration value or a register from a named array. A register field identifies a register independently of its run-time contents.
+
+\begin{lstlisting}[language=Jvav]
+struct memory_operand {
+    val base: general64
+    val index: general64
+    val scale: uint8
+    var displacement: int32
+}
+
+fun base_encoding(address: memory_operand): uint32 {
+    return address.base.encoding
+}
+\end{lstlisting}
+
+\pnum Calling the structure name constructs a value at compile time. The call supplies one argument per field in declaration order. Each argument must be convertible to the field type. A register argument must belong to the specified array.
+
+\pnum The expression \code{x.name} selects the named field of \code{x}. A field assignment requires both a local \code{var} binding for \code{x} and a \code{var} declaration for the field. A parameter or a \code{val} binding permits only reads.
+
+\pnum Initialization, assignment and argument passing copy the value of each field. Updating one copy leaves every other copy unchanged.
+
+\begin{lstlisting}[language=Jvav]
+var address = memory_operand(base, index, 8, 0)
+val saved = address
+address.displacement += 8
+assert(saved.displacement == 0)
+assert(base_encoding(address) == base.encoding)
+\end{lstlisting}
+
+\example{In an instruction with operands \code{base} and \code{index} from \code{general64}, the update changes the displacement of \code{address} to 8. Both copies still identify the same base register.}
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{Instruction selection}{arch.selection}
+
+\pnum A register architecture can select instructions for a binary operation by overriding the corresponding member. Its three parameters of type \code{operand} denote the destination, the left input and the right input, in that order.
+
+\pnum An \code{operand} describes a value or its destination before register assignment. It has no \code{encoding}. A member with an \code{operand} parameter must not execute \code{emit}.
+
+\pnum The \code{bool} expression \code{x.is\_constant} indicates whether \code{x} denotes an integer constant. If true, \code{x.constant} gives the bit pattern of the current data component, zero-extended to \code{uint64}. Otherwise, evaluating \code{x.constant} fails.
+
+\pnum The expression \code{x.operation} has the enumeration type \code{operation} in \code{std.intrinsic}. It identifies the binary operation that produced \code{x}. The expressions \code{x.left} and \code{x.right} denote its inputs and have type \code{operand}. If no such operation is visible, \code{x.operation} is \code{operation.none} and evaluating either input fails.
+
+\pnum During overload resolution, an \code{operand} implicitly matches a register parameter of the same component width (\clause{arch.width}). The parameter names the array of eligible registers. The expression \code{x.use\_register(low)} restricts the match to the array \code{low}. The expression \code{x.use\_register(r0)} requires the register \code{r0} for this occurrence. It must belong to the parameter's array. An \code{operand} never converts implicitly to an immediate.
+
+\pnum Within a member, a viable instruction of the same name takes precedence over the member itself. A call with no unique best match is ill-formed.
+
+\begin{lstlisting}[language=Jvav]
+override fun add(destination: operand, left: operand, right: operand) {
+    if (right.is_constant && right.constant <= 4095) {
+        add(destination, left, (ubitint(12))right.constant)
+        return
+    }
+    add(destination, left, right)
+}
+\end{lstlisting}
+
+\example{Let \code{a} be a run-time \code{uint64} value. Assume two \code{add} instructions that differ only in the last parameter. For \code{a + 7}, the cast selects the \code{ubitint(12)} immediate. For \code{a + 4097}, the last call requests a register.}
+
+\pnum Each instruction call during selection fixes the instruction, its arguments and their access modes. Its body executes after register assignment. The selected instructions retain their call order.
+
+\pnum When the member returns, the selected sequence must contain a write to the destination. The first access to the destination must be through an \code{out} operand. An input cannot serve as an \code{out} or \code{inout} operand.
+
+\pnum Combining operations must preserve every other use of their results.
+
+\example{For \code{a + (b << 3)}, a member can test \code{right.operation == operation.shift\_left} and choose a single instruction that adds a shifted register. Other uses of \code{b << 3} must still receive the shifted value.}
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{Storage widths and integer conversions}{arch.width}
+
+\pnum In a register architecture, \code{address\_space data: T} sets the width of one addressable data unit to that of \code{T}. A frame slot has the same width by default. The declaration \code{address\_space stack: U} sets the slot width to that of \code{U}. Register widths are independent of both declarations.
+
+\pnum An integer can consist of one or more components, each of which fits in one register. Each override of \code{copy} specifies a register array for both parameters. Its register width determines a supported component width. The array must contain at least two registers.
+
+\pnum For each supported width, the target must provide a unique implementation of each of \code{copy}, \code{load}, \code{store} and \code{materialize}. All four must name the same array. This array supplies the registers for allocation at that width. Other arrays may constrain individual operands. In \code{materialize}, the unsigned integer type of that width replaces \code{data\_type}.
+
+\pnum A register operand constrained to one array matches a parameter naming another array if every register of the first belongs to the second. A match on the same array takes precedence.
+
+\pnum In a frame with $S$ bits per slot, a component of $W$ bits occupies $\lceil W/S \rceil$ consecutive whole slots. A \code{stack\_slot} argument designates the first of these slots.
+
+\example{With \code{address\_space data: uint8} and \code{address\_space stack: uint64}, each slot spans eight data units. A 32-bit component and a 64-bit component each occupy one slot. If the second declaration is omitted, they occupy four and eight slots, respectively.}
+
+\pnum For an operand \code{x}, \code{x.bit\_width} has type \code{int} and gives the width of its current component in bits. The \code{bool} expression \code{x.is\_signed} indicates whether the integer type from which the component originates is signed.
+
+\pnum An architecture may override \code{convert} to select instructions for an integer conversion between different widths. Only the destination may be written. Narrowing retains the low bits. Widening extends the sign of a signed source and fills the high bits of an unsigned source with zeros (\clause{expr.cast}). A change of signedness alone requires no instruction.
+
+\begin{lstlisting}[language=Jvav]
+override fun convert(destination: operand, source: operand) {
+    if (destination.bit_width < source.bit_width) truncate(destination, source)
+    else if (source.is_signed) sign_extend(destination, source)
+    else zero_extend(destination, source)
+}
+\end{lstlisting}
+
+\example{Assume the target provides these three instructions for 32-bit and 64-bit registers. When the source bits are \code{0xffffffff}, widening to \code{uint64} yields \code{0xffffffffffffffff} from \code{int32} and \code{0x00000000ffffffff} from \code{uint32}.}
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{Instruction calls in ordinary functions}{arch.call}
+
+\pnum This clause applies to calls with Jvav values as arguments. For instruction statements, see \clause{lib.assembly}. If function lookup finds no declaration and no ambiguity, an ordinary function may call a visible instruction by name. The selected target must provide the instruction. It must take only register and immediate operands and declare no stack effects. The call executes at run time.
+
+\pnum Arguments correspond to operands in declaration order, skipping every \code{temporary}. A register argument must be an integer of the register's width. An immediate requires an \code{in} operand and an integer constant representable in its declared unsigned type.
+
+\pnum If there is exactly one \code{out} operand, the caller may omit it and use its value as the result. The result has the type of the first \code{in} or \code{inout} register argument if its width matches the output width. Otherwise the result is an unsigned integer of the output width.
+
+\pnum A call supplying all outputs has type \code{void}. Every \code{inout} and every explicit \code{out} argument must name a distinct writable \code{var}. A call with several \code{out} operands must supply them all.
+
+\pnum Each input is evaluated once. All inputs, including those of \code{inout} operands, see the values before the instruction writes its results. The call updates all output variables together.
+
+\pnum Among matching forms, the one with the least total cost must be unique. Converting a constant to the immediate type costs one. Passing a constant to an \code{in} register costs two. All other matches cost zero. A call with no matching form is ill-formed.
+
+\begin{lstlisting}[language=Jvav]
+import std.intrinsic.aarch64
+
+fun sum_pair(base: uint64): uint64 {
+    var cursor = base
+    var first: uint64 = 0
+    var second: uint64 = 0
+    ldp_post(first, second, cursor)
+    return add(first, second)
+}
+\end{lstlisting}
+
+\example{Assume \code{base} addresses two readable 64-bit words. The load writes both words to the two outputs and advances \code{cursor} by 16 bytes. The call to \code{add} omits its sole output and yields a \code{uint64}.}
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{Register constraints and implicit state}{arch.constraints}
+
+\pnum Two registers conflict if they share storage or a write to either can change the other (\clause{arch.register}). Register assignment must satisfy all constraints of an invocation together. An invocation for which no such assignment exists is ill-formed.
+
+\pnum Inputs may share a register when they supply the same value. Outputs must occupy mutually nonconflicting registers. An ordinary output may reuse an input register after its last read. An \code{inout} operand reads and writes the same register.
+
+\pnum Only an \code{out} or \code{inout} register operand may specify \code{early}. Its register must not conflict with any other operand's input register, even when two inputs supply the same value.
+
+\pnum A \code{temporary} operand reserves a register for the entire instruction. It takes no argument and yields no result. Its register must not conflict with any other operand, including another temporary. Its array need not provide a \code{copy} operation.
+
+\pnum The command \code{distinct(a, b)} requires two different register operands whose assigned registers do not conflict.
+
+\pnum The command \code{consecutive(a, b, k)} also requires both operands to name the same array. The encoding of \code{a} must be a multiple of \code{k} and that of \code{b} must be exactly one greater, without wraparound. The optional alignment \code{k} must be a positive power of two and defaults to one.
+
+\begin{lstlisting}[language=Jvav]
+consecutive(expected_low, expected_high, 2)
+distinct(expected_low, base)
+distinct(expected_high, base)
+\end{lstlisting}
+
+\example{The pair can use encodings 6 and 7, in that order. Encodings 7 and 8 fail the alignment requirement even if the registers are adjacent in the array.}
+
+\pnum Each \code{read(r)} or \code{invalidate(r)} names a register reserved for implicit state. Its storage and writes must not conflict with allocated registers or temporaries. An instruction may declare each command once per register. Using both declares a dependency on the old value and a possible change to it.
+
+\pnum If an instruction can change \code{r}, a direct instruction call that reads \code{r} must follow a call that declares \code{invalidate(r)} in the same uninterrupted sequence of instruction calls. A branch or an intervening ordinary operation ends the sequence.
+
+\pnum A component that consumes a carry or borrow must read the state produced by the preceding component and update that state for the next component. Intervening operations must preserve the dependency.
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{Variable-size registers and memory access}{arch.extent}
+
+\pnum An unsigned integer type in a register declaration specifies a fixed width. The forms \code{scalable(N)} and \code{matrix(N)} specify a minimum vector width of \code{N} bits. In either form, \code{N} must be a positive multiple of eight.
+
+\pnum At run time a \code{scalable(N)} register has \code{N} bits times the target's active vector scale. The scale is a positive integer. A slice has fixed width and must lie entirely within the minimum width of its parent.
+
+\pnum A \code{matrix(N)} register occupies a whole matrix. The target determines its dimensions from the active vector length. A matrix register cannot be sliced. Only fixed-width registers can form the array that supplies a component width in \clause{arch.width}.
+
+\begin{lstlisting}[language=Jvav]
+register z0: scalable(128) = 0
+register v0 = z0[0..<128]
+register d0 = v0[0..<64]
+register p0: scalable(16) = 0
+register za: matrix(128) = 0
+\end{lstlisting}
+
+\example{At scale two, \code{z0} holds 256 bits and the predicate register \code{p0} holds 32 bits. The low 64 bits of \code{z0}, \code{v0} and \code{d0} designate the same storage.}
+
+\pnum The commands \code{memory\_read(base, n, a)} and \code{memory\_write(base, n, a)} declare a read and a write, respectively, through the given base register. The base must be an \code{in} or \code{inout} register operand. The instruction determines the effective address.
+
+\pnum A size \code{n} denotes a positive number of bytes. A size \code{scalable(n)} multiplies that byte count by the active vector scale. The effective address must be aligned to \code{a} bytes. The optional alignment must be a positive power of two and defaults to one byte.
+
+\pnum An instruction may declare both a read and a write through the same base. These declarations alone imply neither atomicity nor a memory fence.
+
+\begin{lstlisting}[language=Jvav]
+memory_read(left, scalable(16))
+memory_read(right, scalable(16))
+memory_write(destination, scalable(16))
+\end{lstlisting}
+
+\example{At scale two, each of the three accesses spans 32 bytes.}
+
+\pnum For an array held in consecutive frame slots, \code{load\_element(dst, index, first, count, bits)} reads the element at the given index. The first two arguments are register encodings. The others specify the first slot, the element count and the element width in bits. An index outside $[0,\mathit{count})$ must cause a trap before the access.
+
+\pnum The members \code{fence(order)} and \code{dynamic\_fence(order)} implement the ordering specified in \clause{atomics.fences}. The former takes the ordinal of a constant order. The latter takes a register holding the ordinal at run time. A constant relaxed order requires no instruction.
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{Branches and live values}{arch.branch}
+
+\pnum A branch transfers control within one function invocation. Its destination must preserve the semantics of selection, iteration and jumps (\clause{stmt.selection}, \clause{stmt.iteration}, \clause{stmt.jump}). A conditional branch evaluates its condition once per execution.
+
+\pnum The member \code{jump(displacement)} transfers control unconditionally. The member \code{jump\_if\_zero(condition, displacement)} transfers control if the value in the condition register is zero. Otherwise execution continues after the branch sequence.
+
+\pnum The displacement counts bytes from the start of the branch sequence to the destination. Its \code{uint32} argument carries the two's complement representation of a signed 32-bit integer. A backward branch has a negative displacement.
+
+\pnum A branch must preserve the size of its encoding when the destination becomes known. The displacement must satisfy the range and alignment requirements of the selected encoding. A branch that fails either requirement is ill-formed.
+
+\example{A branch from byte offset 48 to byte offset 36 has displacement $-12$. Its argument is \code{0xfffffff4}. If the encoding counts four-byte words, the signed field represents $-3$.}
+
+\pnum At a point reached along several paths, each live value is the one supplied by the path taken. Moving these values to their destinations must preserve all sources until their last use. This rule also applies when control returns to a loop test.
+
+\pnum When both alternatives are available, \code{select(destination, condition, yes, no)} may select a value without a branch. It writes \code{yes} if the condition is true and \code{no} otherwise. Selection must preserve the side effects and traps of the path taken and introduce none from the other path.
+
+\begin{lstlisting}[language=Jvav]
+fun exchange(count: int32, x: int64, y: int64): int64 {
+    var a = x
+    var b = y
+    for (var i = 0: i < count: i += 1) {
+        val saved = a
+        a = b
+        b = saved
+    }
+    return a - b
+}
+\end{lstlisting}
+
+\example{For \code{exchange(1, 3, 8)}, the next test sees 8 in \code{a} and 3 in \code{b}. The function returns 5. With two iterations it returns $-5$.}
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{Argument placement and call frames}{arch.abi}
+
+\pnum A register architecture may define an application binary interface (ABI) for a fixed list of parameters of type \code{double} or a 32-bit or 64-bit integer type. The caller and callee must agree on the location, width and representation of each argument and result (\clause{platform.abi}).
+
+\pnum The ABI classifies each run-time argument in parameter order. Integer and floating-point arguments have separate positions, each starting at zero. The class indicator \code{floating} is zero for an integer and one for a \code{double}. The width \code{bits} counts bits in the parameter type.
+
+\pnum A position below \code{argument\_register\_count(floating)} selects a register of that class. Remaining arguments occupy the stack in parameter order, starting at byte offset zero from the caller's stack pointer at the call.
+
+\pnum For each stack argument, round the next free offset up to \code{argument\_alignment(bits)} and reserve \code{argument\_size(bits)} bytes there. The space must hold the entire argument. Round the final size up to \code{stack\_alignment()}. All alignments are positive powers of two in bytes.
+
+\example{Suppose each class has eight argument registers. After eight integers, a \code{double} still uses the first floating-point register. If the next two arguments are 32-bit integers with size and alignment four, their stack offsets are 0 and 4. With stack alignment 16, the call requires 16 bytes.}
+
+\pnum Each invocation has its own frame. The member \code{begin\_frame(slots, outgoing\_bytes)} provides space for the required number of frame slots (\clause{arch.width}) and the largest outgoing argument area in bytes. Both areas must remain disjoint.
+
+\pnum The member \code{receive\_parameter} transfers an incoming argument to its frame slot. The member \code{pass\_argument} transfers a value from a slot to its outgoing location. Both take the following arguments in order.
+
+\begin{drafttable}{P{.31\linewidth}Y}
+\textbf{Argument} & \textbf{Meaning} \\\midrule
+\code{slot} & First frame slot of the value, of type \code{stack\_slot}.\\
+\code{position} & Zero-based position within the argument class.\\
+\code{bits} & Width of the argument in bits.\\
+\code{stack\_offset} & Byte offset for a stack argument, zero for a register argument.\\
+\code{floating} & Class indicator.\\
+\end{drafttable}
+
+\pnum Except for frame slots, the arguments and query results in this ABI have type \code{uint32}. Queries must not emit program words.
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{Calls, returns and relocation}{arch.linkage}
+
+\pnum For a call under \clause{arch.abi}, placing an argument must preserve every value still needed to place another argument. The caller must preserve values live across the call, including those held in registers the callee may overwrite.
+
+\pnum Once the arguments are in place, a direct call transfers control through \code{invoke()}. For an indirect call (\clause{expr.indirect}), the caller saves the target before evaluating the arguments. The member \code{invoke\_indirect(slot)} reads that address from the designated frame slot, stops execution on a null value and otherwise calls the target with the arguments in place.
+
+\pnum On normal return, \code{resume\_frame(outgoing\_bytes)} restores access to the caller's frame without disturbing the returned value. Each recursive invocation preserves its own continuation and live values.
+
+\pnum The member \code{return\_value(slot, bits, floating)} transfers the result from the callee's frame to the agreed result location. The member \code{call\_result(slot, bits, floating)} transfers a needed result from there into the caller's frame. A \code{void} call requires neither transfer.
+
+\pnum On every normal exit, \code{end\_frame()} restores the stack pointer and the registers the callee must preserve, then returns control to the caller. This applies both to an explicit \code{return} and to falling through a \code{void} function.
+
+\pnum For relocatable code, \code{object\_format()} and \code{machine\_id()} identify the target format and machine. The member \code{call\_relocation()} specifies how a reference at the start of the sequence emitted by \code{invoke()} binds to the callee's symbol. The reference denotes the function entry with zero addend.
+
+\pnum Calls to a local definition, including recursive calls, must resolve to that definition. An external reference uses the linkage name of the declaration (\clause{platform.abi}). Resolving a reference must preserve the calling convention and the continuation of the call.
+
+\pnum When an external function address is formed in two parts, \code{external\_page\_relocation()} and \code{external\_offset\_relocation()} specify their relocations. The sequence \code{address\_page(d)} followed by \code{external\_address\_offset(d)} must leave the callable address in register \code{d}.
+
+\begin{lstlisting}[language=Jvav]
+extern "" fun report(value: int64): int64
+
+fun calculate(a: int32, b: int64): int64 {
+    var result = b
+    for (var i = 0: i < a: i += 1) {
+        result += i
+    }
+    return report(result)
+}
+\end{lstlisting}
+
+\example{The call \code{calculate(4, 10)} passes 16 to the external definition of \code{report}. The value it returns is the result of \code{calculate}.}
 \end{draftclause}

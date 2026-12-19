@@ -1,0 +1,11 @@
+\begin{draftclause}{宿主环境的 TCP 连接}{lib.tcp}
+
+\pnum \code{tcp\_connect} 和 \code{tcp\_listen} 接收数字形式的 IPv4 或 IPv6 地址及主机字节序的端口。地址须含 1 至 45 个字节且无内嵌零。连接端口为 1 至 65535。监听还可指定零以请求可用端口，成功后报告实际绑定的端口。\code{tcp\_accept} 等待一条生存期独立于监听器的连接。这些调用可能阻塞。使用前须检查所返回对象的 \code{error}。
+
+\pnum \code{read\_some} 和 \code{write\_some} 传输的前缀可能短于请求。对非空目标成功读取零字节表示对端已结束发送。\code{write\_all} 重复写入直到完成或失败。\code{write\_text} 发送包含内嵌零的 UTF-8 字节，不附加终止符或 LF。失败时 \code{bytes} 记录已完成的字节数。重试从该前缀之后开始。
+
+\pnum \code{shutdown\_write} 在已排队字节之后结束发送，仍可读取。显式 \code{close} 更新所有别名共享的句柄。关闭出错时仅在 \code{is\_open()} 仍为真时重试。关闭监听器不会关闭已接收的连接。设备接口仅在调用期间借用指针，地址以零结尾。状态零表示成功，本地参数错误或句柄已关闭时可返回 $-1$，设备错误使用正的系统错误码。
+
+\end{draftclause}
+
+\input{chapters/generated/network}

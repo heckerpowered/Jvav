@@ -1,0 +1,56 @@
+\topic{Streams and devices}
+\lead{A stream is a borrowed channel. Acceptance, delivery to the device and persistence are separate events.}
+
+\begin{draftclause}{Standard channels}{lib.stream}
+
+\pnum The three getters return standard input, output and error. Repeated calls and copies for one channel share its lock, cursor and buffer. The system owns the channels. This interface neither closes them nor converts integers into handles. The hosted enumeration and provider handle are distinct target representations. All participants must use the same representation.
+
+\end{draftclause}
+
+\input{chapters/generated/streams}
+
+\begin{draftclause}{Exclusive access}{lib.lock}
+
+\pnum Locking operations acquire one nonrecursive lock per operation, including all items and automatic flushes in a print call. \code{lock\_stream} acquires it explicitly. The holder must use the corresponding \code{\_nolock} operations under exclusive access and pair the acquisition with \code{unlock\_stream} on every exit. A callback must not reenter the same channel.
+
+\end{draftclause}
+
+\begin{draftclause}{Input, output and recovery}{lib.transfer}
+
+\pnum \code{read\_byte} returns 0 through 255 for a byte, $-1$ at end of input and $-2$ on failure. \code{read} returns a possibly short byte count, zero at end of input or on a zero request, and $-1$ on failure. Bulk reads require a writable destination. Bulk writes require a readable source. Supply \code{count} bytes disjoint from the channel state. The data pointer may be null for zero bytes.
+
+\pnum \code{write} stores the accepted prefix length, including pending bytes, through a separate valid writable \code{usize*} even for a zero request. On failure resume after that prefix. If the entire input was accepted, retry only the flush. A failed flush retains only the unsent suffix. A successful \code{flush} delivers pending bytes to the device without promising persistence. The caller must use or explicitly discard its result.
+
+\end{draftclause}
+
+\begin{draftclause}{Printing and customization}{lib.print}
+
+\pnum \code{print} uses standard output unless a leading stream selects a channel. Each argument is evaluated once. The printers process values in order without separators or format substitution. \code{println} appends one LF after all values succeed. With no items \code{print} succeeds without writing and \code{println} writes one LF. Failure returns false and can leave a delivered or buffered prefix. Repeating the whole call can duplicate it.
+
+\pnum Integers use decimal, Booleans use \code{true} or \code{false} and \code{integer\_format} uses \clause{lib.format}. \code{write\_int} selects decimal and \code{write\_byte} emits one byte. \code{char8} emits its byte verbatim. A single wide character must represent one scalar. Text is emitted as UTF-8, preserving zeros and decoding UTF-16 pairs together. An invalid base or invalid scalar fails the item.
+
+\pnum A \code{print\_one\_nolock} specialization for the static type supplies its printer. An unsupported type is ill-formed. The printer must operate without throwing or reacquiring the lock and report failure. \code{print\_unbuffered\_nolock} takes the exact formatted size for a valid integer item. Built-in printers do not allocate intermediate strings. Device wait time and lock contention have no fixed bound.
+
+\end{draftclause}
+
+\input{chapters/generated/io}
+
+\begin{draftclause}{Device interface}{lib.device}
+
+\pnum The provider supplies stable storage, a lock word, capacity, buffering mode, capabilities and synchronous transfers. Buffer capacity and positions count bytes. Under the lock the input cursor cannot exceed the stored size, which cannot exceed capacity. Output storage is writable only within capacity. A transfer reports the actual count. A failed device read gives $-1$ and a failed device write gives zero.
+
+\pnum The hosted profile buffers 4096 bytes each for standard input and output. Standard error is unbuffered. At startup, standard output selects line buffering for a terminal and full buffering otherwise. A full output buffer triggers a flush in both modes. LF also triggers a flush in line-buffered mode. A normal return from \code{main} attempts to flush standard output without changing the return value. Check an explicit flush when delivery matters. POSIX uses descriptors 0, 1 and 2 and retries interrupted transfers. Windows uses the standard handles and synchronous file operations.
+
+\end{draftclause}
+
+\input{chapters/generated/device}
+
+\begin{draftclause}{Native system calls}{lib.syscall}
+
+\pnum The selected getters return the kernel numbers for read and write. \code{\_\_syscall3} takes the number and three machine words according to the target ABI. It returns a signed result or a negative error number. The caller must satisfy kernel address, length and lifetime requirements.
+
+\end{draftclause}
+
+\input{chapters/generated/syscalls}
+
+\input{chapters/network}

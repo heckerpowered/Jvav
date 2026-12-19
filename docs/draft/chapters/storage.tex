@@ -1,0 +1,120 @@
+\topic{Storage, access and text}
+\lead{A pointer identifies a location. The object's lifetime, the accessible range and the permissions on that range determine which operations are valid.}
+
+\begin{draftclause}{Handles and records}{storage.handle}
+
+\pnum A declaration of the form \code{struct stream} defines a distinct handle type. Its representation is one native pointer. The declaration is complete. It admits neither a later field list nor construction from fields or integers.
+
+\pnum Handles of the same type can be copied, passed, returned and compared by \code{==} and \code{!=}. A copy designates the same resource. The provider determines validity and release. Copying the handle does not extend the resource's lifetime.
+
+\pnum A structure or class takes its initial values in field declaration order. Copying a structure copies its fields. Constructing a \code{class} creates an object with its own identity. Copying a class reference shares that object, including writes to its \code{var} fields. Member access follows \clause{expr.struct}.
+
+\end{draftclause}
+
+\begin{draftclause}{Fixed arrays and layout}{storage.array}
+
+\pnum In \code{T[N]} the positive extent belongs to the type. An explicit initializer must contain zero or exactly \code{N} elements. Passing the array requires a \code{view} or \code{mut} borrow. The array contains contiguous elements indexed from zero. An explicit list initializes the elements in order. An empty brace initializer requests zero initialization. The count \code{a.length} has type \code{usize}. A writable array permits element assignment. An access requires proof that the integer index lies in the half-open interval $[0,N)$.
+
+\pnum For a type with a known object layout, \code{sizeof(T)} is its array stride and \code{alignof(T)} its required alignment, both compile-time \code{usize} values in eight-bit bytes. Padding contributes to the stride. \code{usize} and \code{isize} are respectively unsigned and signed pointer-width integers. \code{uintptr} names the unsigned address type.
+
+\begin{lstlisting}[language=Jvav]
+var bytes: uint8[256] = {}
+bytes[0] = 65
+val first = &bytes[0]
+\end{lstlisting}
+\end{draftclause}
+
+\begin{draftclause}{Record layout}{storage.layout}
+
+\pnum Each field of a structure or union must have a known, finite layout. A field may itself be a record or a fixed array. A record must not contain itself by value, even through an array or another record. A pointer to the enclosing type is permitted.
+
+\pnum Place structure fields in declaration order. The first field starts at byte zero. Each subsequent field starts at the least offset at or after the end of the preceding field that satisfies its effective alignment. Every union field starts at byte zero.
+
+\pnum The effective alignment of a field is its type's alignment, capped by \code{pack(N)} if present. The cap also applies to a nested record with explicit alignment. It leaves that record's internal offsets and stride unchanged. The value of \code{N} must be 1, 2, 4 or 8.
+
+\pnum A record has the greatest effective alignment of its fields. The specifier \code{alignas(N)} sets the alignment of the record to \code{N}, which must be a power of two from 1 through 8192 and must not reduce that alignment. Each specifier may appear at most once. Round the greatest field end offset up to a multiple of the record alignment to obtain the size.
+
+\pnum The expression \code{offsetof(T, path)} yields the byte offset of the designated field from the start of a record of type \code{T}. The result is a compile-time \code{usize}. Each name in a dotted path selects a field of the immediately enclosing record. The path cannot cross a pointer or subscript an array.
+\end{draftclause}
+
+\begin{draftclause}{Overlapping fields}{storage.union}
+
+\pnum A \code{union} declares one or more \code{var} fields that share storage. It has no member functions or fieldwise constructor. Reading or writing a union field requires addressable storage and an \code{unsafe} context. A write changes the bytes shared with every overlapping field.
+
+\pnum A direct field access uses the effective alignment of its storage. Taking a field's address preserves the actual alignment and extent of that field. Reading through another field requires a valid representation of the type being read.
+
+\begin{lstlisting}[language=Jvav]
+union word {
+    var whole: uint32
+    var halves: uint16[2]
+}
+pack(1) struct packet {
+    var tag: uint8
+    var payload: word
+}
+\end{lstlisting}
+\example{Both \code{offsetof(packet, payload.whole)} and \code{offsetof(packet, payload.halves)} yield 1. The size of \code{packet} is 5 bytes.}
+\end{draftclause}
+
+\begin{draftclause}{Addresses and access}{storage.access}
+
+\pnum \code{\&x} takes the address of addressable storage. \code{T*} denotes a pointer to \code{T}. \code{*p} designates the pointed-to object and \code{p[i]} designates the object at element offset \code{i}. Either place can receive an assignment if writable. A field address retains the owner's lifetime and is bounded by the field. Returning or storing a local address cannot extend that lifetime.
+
+\pnum Adding or subtracting an integer advances by whole elements within one sequence. The position just past the last element may be formed but cannot be accessed. Subtracting compatible pointers yields their element distance as \code{isize}. Subtraction and ordering require a common sequence. Equality and inequality can compare unrelated compatible addresses. \code{nullptr} supplies a null pointer, which designates no object.
+
+\pnum \code{const T*} restricts writes through that pointer (\clause{expr.struct}). \code{volatile T*} requires explicit unsafe access and preserves each device read or write. A compound assignment reads before writing. Volatility confers no atomicity or synchronization. A conversion must preserve these restrictions.
+
+\pnum \code{void*} can carry an object address but has no element stride. Recovering a typed pointer, converting between addresses and integers, and exposing the representation of a pointer or structure as bytes require \code{unsafe}. A byte view measures the original extent in bytes. A round trip cannot enlarge an extent, restore write permission or revive expired storage.
+
+\end{draftclause}
+
+\begin{draftclause}{Unsafe operations and loans}{storage.safety}
+
+\pnum A read requires live, aligned, readable storage for the entire access. A write also requires write permission. Concurrent argument borrows may overlap only when both allow shared access. An address derived from a borrowed object cannot escape the loan. The element permissions in a span are independent of the borrow on its descriptor (\clause{lib.span}).
+
+\pnum \code{unsafe fun} places an obligation on the caller. An ordinary call is permitted when a nonescaping access summary establishes all required bounds, permissions, alignments and separation of conflicting ranges at that call. If the summary is unavailable or proof fails, the operation requires an explicit \code{unsafe} block. The same rule applies to foreign calls with pointer parameters or results. See \clause{effect.safety} for explicit safety requirements.
+
+\pnum Within \code{unsafe} the programmer guarantees the validity of unchecked operations, including lifetimes and foreign retention rules. The block grants no additional write permission. Known invalid accesses and violations of static type rules remain ill-formed.
+
+\end{draftclause}
+
+\begin{draftclause}{Assumptions}{storage.assume}
+
+\pnum \code{\_\_assume(condition)} establishes a side-effect-free fact for subsequent reasoning without a run-time test. The condition must already follow from the current facts or occur in \code{unsafe}, where the programmer guarantees its truth. An assumption cannot allocate storage or prolong a lifetime.
+
+\pnum Within an assumption, \code{\_\_readable(p,n)} and \code{\_\_writable(p,n)} promise access to \code{n} elements starting at the named pointer. A null pointer can cover only an empty range. \code{\_\_aligned(p,b)} specifies a constant power-of-two byte alignment. Conjunction combines facts. The compatibility form \code{\_\_assume\_bounds(p,n)} returns the same pointer with the promised extent.
+
+\begin{lstlisting}[language=Jvav]
+unsafe {
+    __assume(__readable(src, count) && __writable(dst, count))
+}
+\end{lstlisting}
+\end{draftclause}
+
+\begin{draftclause}{Character and string encodings}{text.units}
+
+\pnum The prefixes absent, \code{u8}, \code{u} and \code{U} select UTF-8, UTF-8, UTF-16 and UTF-32 respectively. Single quotes denote one unsigned code unit of type \code{char8}, \code{char16} or \code{char32}. Double quotes denote an immutable \code{string8}, \code{string16} or \code{string32}. \code{char} and \code{string} name their eight-bit forms. The same convention applies to \code{string\_view}.
+
+\pnum A character literal must encode one scalar in one unit, except that a hexadecimal byte-style escape directly supplies a representable unit. Unicode escapes take exactly four or eight hexadecimal digits and must denote scalar values. The following forms also denote a backslash, quotes, zero and the usual alert, backspace, form feed, line feed, carriage return, tab and vertical tab. String quoting follows \clause{lex.string}.
+
+\begin{lstlisting}[language=Jvav]
+'\xFF'  u'\u4E2D'  U'\U0001F600'
+'\\'  '\''  '\"'  '\0'  '\a'  '\b'  '\f'  '\n'  '\r'  '\t'  '\v'
+\end{lstlisting}
+\end{draftclause}
+
+\begin{draftclause}{Borrowed text}{text.borrow}
+
+\pnum A same-encoding view conversion or \code{code\_units()} shares the entire storage. A slice and its copies borrow the same source. Constructing an owner from a view copies the text. Default construction gives empty text. Literals have static storage. A temporary may back a call argument until the full expression ends. Reassigning the owner invalidates outstanding views.
+
+\pnum A returned slice of a view parameter inherits the argument's lifetime. Dynamic storage owned by a local or by-value parameter and local arrays cannot back returned views. An immutable fixed array supplies all matching units, including a final zero. Construction from a pointer and unit count requires \code{unsafe}, a live unchanged readable range and use confined to the block. Both array and pointer construction validate the encoding and stop on invalid input.
+
+\end{draftclause}
+
+\begin{draftclause}{Operations on text}{text.ops}
+
+\pnum \code{size()} and \code{byte\_size()} return \code{usize} counts of code units and bytes. Both and \code{empty()} take constant time. \code{s[i]} reads one unit at a proven in-range \code{usize} index, even inside a multibyte scalar. \code{is\_boundary(i)} accepts scalar boundaries including the end and rejects out-of-range positions.
+
+\pnum \code{slice(first,end)} borrows the half-open interval between ordered scalar boundaries. An invalid constant slice is ill-formed and an invalid dynamic slice traps. Equality compares exact units, including zero. Concatenation produces an owner. Operands must use the same encoding. No normalization or implicit transcoding occurs.
+
+\end{draftclause}

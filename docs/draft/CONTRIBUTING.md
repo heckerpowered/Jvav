@@ -16,12 +16,25 @@ latexmk -xelatex J0001R1.tex
 latexmk -xelatex J0001R1-zh-CN.tex
 ```
 
+## Refresh the standard library
+
+Both editions include the same [generated synopses](chapters/generated/). A PDF build uses these files directly. After changing a public declaration, an instruction list or compiler inference, run the following from the repository root with Python 3 and a Jvav language server built from the corresponding compiler revision. Substitute its path if needed.
+
+```sh
+python3 docs/draft/tools/generate_library.py --lsp build/managed/lsp
+```
+
+The [generator](tools/generate_library.py) checks its editorial groups against the bundled module list in `src/mamba/CMakeLists.txt`. New modules automatically appear at the end of the informative supplement. Assign them to a group and describe their behavior in both editions when specifying their contracts. The separate compatibility and example sources are listed in `SUPPLEMENT`. The extractor follows the library convention of one header per line with optional contract lines. It retains overloads, extension receivers, target selectors, fields, register sets and explicit contracts. It omits private functions, file-local bindings and bodies, except for the target syscall constants.
+
+The namespace index links each name to its first synopsis. Built-in signatures come from the editor's instruction reference. Managed mnemonic groups come from the JVM and MSIL tables. Native assembly catalog records alone do not declare callable functions. For ordinary scalar and integer formatting functions, the generator opens the actual library files through LSP and extracts the compiler-formatted signature from hover. Keep these observations informative. Review the generated changes alongside both language editions and regenerate the PDFs with the commands above.
+
 ## Preserve the status of each claim
 
 | Part | What belongs there |
 | --- | --- |
-| [Language rules](chapters/profile.tex) | Source forms, observable behavior and library contracts. Section 11 in [design.tex](chapters/design.tex) defines purity. |
-| [Proposals](chapters/design.tex) | Sections 12–18 describe proposed semantics. Mark working notation as such. |
+| [Language rules](chapters/profile.tex) | Source forms and observable behavior, including [storage and text](chapters/storage.tex). Section 11 in [design.tex](chapters/design.tex) defines purity and includes the exception rules from [exceptions.tex](chapters/exceptions.tex). |
+| [Standard library](chapters/library.tex) | Sections 12–16 specify interfaces and behavior. Section 17 collects compiler observations, compatibility sources and experimental machine descriptions. |
+| [Proposals](chapters/design.tex) | Sections 18–25 describe proposed semantics. Mark working notation as such. |
 | [Syntax](chapters/grammar.tex) | Productions for the language and references to the rules that constrain them. |
 | [Decision record](chapters/record.tex) | Open questions and revision history. |
 

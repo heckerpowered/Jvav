@@ -1,0 +1,29 @@
+\begin{draftclause}{十进制格式化}{platform.library}
+
+\pnum 对于任一 \code{int} 值，\code{std\_int\_to\_string} 返回由 ASCII 字节组成的十进制表示。当且仅当实参为负数时，数字前带有负号。
+
+\pnum 零表示为 \code{"0"}。其他结果的首位数字均非零。
+
+\begin{drafttable}{P{.59\linewidth}Y}
+\textbf{调用} & \textbf{结果} \\\midrule
+\code{std\_int\_to\_string(-2147483648)} & \code{"-2147483648"} \\
+\code{std\_int\_to\_string(0)} & \code{"0"} \\
+\code{std\_int\_to\_string(42)} & \code{"42"} \\
+\end{drafttable}
+\end{draftclause}
+
+\begin{draftclause}{饱和算术}{platform}
+
+\pnum \code{std\_int\_saturating\_add} 和 \code{std\_int\_saturating\_sub} 分别返回两个实参的数学和与数学差，结果限制在 \code{int} 的取值范围内。若结果超出范围，则取较近的端点值。
+
+\example{\code{std\_int\_saturating\_add(2147483640, 10)} 返回 \code{2147483647}。}
+\end{draftclause}
+
+\begin{draftclause}{ASCII 数字}{library.ascii}
+
+\pnum 当且仅当编码值在 \code{0x30} 至 \code{0x39} 之间（含两端）时，\code{ascii\_is\_digit} 返回 \code{true}。
+
+\pnum 对于 ASCII 十六进制数字，\code{ascii\_hex\_value} 返回 0 至 15 之间的对应数值。大小写字母对应的数值相同。对于其他输入，函数返回 \code{-1}。
+
+\example{编码值 \code{0x41} 和 \code{0x61} 分别表示大写和小写的字母 A，二者对应的数值均为 10。}
+\end{draftclause}

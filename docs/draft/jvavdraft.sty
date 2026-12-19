@@ -1,6 +1,6 @@
 \ProvidesPackage{jvavdraft}[2026/12/16 Jvav working draft]
 \RequirePackage[margin=25mm,top=23mm,bottom=24mm,headheight=16pt,headsep=17pt,footskip=32pt]{geometry}
-\RequirePackage{amsmath,fontspec,booktabs,tabularx,ragged2e,fancyhdr,tikz,listings,hyperref,bookmark}
+\RequirePackage{amsmath,fontspec,booktabs,tabularx,ragged2e,fancyhdr,tikz,listings,needspace,hyperref,bookmark}
 \setmainfont{SourceSerifPro}[Extension=.otf,UprightFont=*-Regular,ItalicFont=*-RegularIt,BoldFont=*-Semibold,BoldItalicFont=*-SemiboldIt]
 \setsansfont{SourceSansPro}[Extension=.otf,UprightFont=*-Regular,ItalicFont=*-RegularIt,BoldFont=*-Semibold,BoldItalicFont=*-SemiboldIt]
 \setmonofont{SourceCodePro}[Extension=.otf,UprightFont=*-Regular,BoldFont=*-Semibold,Scale=0.88,Ligatures=NoCommon]
@@ -89,14 +89,20 @@
   \renewcommand{\arraystretch}{1.28}\setlength\tabcolsep{6pt}%
   \tabularx{\linewidth}{@{}#1@{}}\toprule}{\bottomrule\endtabularx\endgroup\par}
 \lstdefinelanguage{Jvav}{
-  morekeywords={fun,extern,enum,namespace,import,public,private,if,else,return,let,var,while,for,do,break,continue,pure,inline,forceinline,mut,view,defer,context,transition,true,false},
+  morekeywords={constant_time,operator,unsafe,volatile,sizeof,alignof,offsetof,alignas,pack,union,nullptr,fun,extern,enum,struct,namespace,import,public,private,if,else,return,val,var,while,for,do,break,continue,pure,noalloc,isolated,noreturn,nodiscard,discard,distinct,using,requires,ensures,noexcept,throw,try,catch,inline,forceinline,constexpr,consteval,static,mut,view,defer,context,transition,true,false},
   morecomment=[l]{//},morecomment=[s]{/*}{*/},commentstyle=\color{slate},
-  morekeywords=[2]{int,double,bool,string,void},morestring=[b]",sensitive=true}
+  morekeywords=[2]{char,char8,char16,char32,string8,string16,string32,string_view,string8_view,string16_view,string32_view,usize,isize,uintptr,int,int8,int16,int32,int64,uint8,uint16,uint32,uint64,bitint,ubitint,double,bool,string,void},morestring=[b]",sensitive=true}
 \lstset{basicstyle=\ttfamily\fontsize{10}{13.1}\selectfont\color{ink},
   keywordstyle=\color{blueink}\bfseries,keywordstyle=[2]\color{sea},
   stringstyle=\color{sea},showstringspaces=false,keepspaces=true,columns=fullflexible,
   backgroundcolor=\color{mist},frame=single,rulecolor=\color{mist},framesep=8pt,
   xleftmargin=9pt,xrightmargin=9pt,aboveskip=13pt,belowskip=12pt,upquote=true}
+\lstdefinestyle{synopsis}{language=Jvav,breaklines=true,breakindent=1.6em,
+  basicstyle=\ttfamily\fontsize{9}{11.6}\selectfont\color{ink},
+  aboveskip=10pt,belowskip=10pt}
+\newcommand{\continuedcontents}{\clearpage
+  {\meta{J0001R1}\hfill\meta{\draftstatus}\par}
+  \vspace{9mm}{\draftheadingfont\fontsize{34}{38}\selectfont \draftcontents\par}}
 \newcommand{\cover}{%
   \pagestyle{empty}\color{ink}
   \pdfbookmark[0]{Jvav \drafttitle}{cover}

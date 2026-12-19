@@ -1,0 +1,150 @@
+\topic{Targets and instruction interfaces}
+\lead{Source selection precedes name lookup. A selected interface can still require a particular execution environment or output format.}
+
+\begin{draftclause}{Selecting sources}{lib.target}
+
+\pnum A file beginning with \code{// jvav:target } followed by a label participates when the label matches. An initial UTF-8 byte order mark is permitted. The first space, tab or line break after the label ends it. Untagged files and unrecognized labels leave the file enabled. Selection uses the compilation target.
+
+\pnum \code{linux\_arm64}, \code{linux\_x86\_64}, \code{darwin\_arm64} and \code{darwin\_x86\_64} form \code{posix}. Adding \code{windows} gives \code{hosted}. \code{provider} selects an external stream implementation. Only the selected sources contribute declarations. Conflicts within that set remain errors.
+
+\end{draftclause}
+
+\begin{draftclause}{Project description}{lib.build}
+
+\pnum In project mode a separately translated \code{build.jvav} imports \code{std.build} and defines the non-template entry below. The argument is passed by value. The flags select JVM or MSIL output. Both are false for other outputs and checks. The returned name supplies the default output stem. It must be nonempty, contain no control characters or reserved filename characters and end in neither a period nor a space.
+
+\begin{lstlisting}[language=Jvav]
+consteval fun build(context: build_context): project = project("demo")
+\end{lstlisting}
+\pnum Source discovery collects regular \code{.jvav} files recursively under the sibling \code{src} directory in sorted path order. It omits nested project directories. At least one source is required.
+
+\end{draftclause}
+
+\input{chapters/generated/build}
+
+\begin{draftclause}{Compiler operations}{lib.builtins}
+
+\pnum Memory predicates and assumptions follow \clause{storage.assume}. \code{\_\_is\_same} follows \clause{lib.meta}, \code{\_\_fastfail} follows \clause{lib.bytes} and \code{\_\_syscall3} follows \clause{lib.syscall}. The placeholders \code{T} and \code{enum} below depend on the operation. These reserved names need no import.
+
+\pnum \code{\_\_exchange\_acquire} atomically replaces a word with acquire ordering and returns the previous value. \code{\_\_store\_release} atomically stores with release ordering. Both require \code{unsafe} and a live writable four-byte-aligned \code{uint32}. \code{\_\_fence} applies the order indicated by the enumeration position in \clause{atomics.order}.
+
+\end{draftclause}
+
+\input{chapters/generated/builtins}
+
+\begin{draftclause}{Instruction statements}{lib.assembly}
+
+\pnum The namespaces \code{std.intrinsic.aarch64}, \code{std.intrinsic.x86\_64}, \code{std.intrinsic.jvm} and \code{std.intrinsic.msil} supply instruction names. An instruction statement consists of a visible instruction name and a parenthesized operand list. The opening parenthesis must be on the same line as the name. An instruction statement is impure.
+
+\pnum Spell a mnemonic in lower case, replacing each period with an underscore. Append an underscore to \code{break}, \code{return} and \code{throw}. A conditional branch names its condition, as in \code{b\_ge(done)}.
+
+\pnum A call within a larger expression follows the ordinary expression rules. A local binding with the name of a register hides that register. A native instruction called with Jvav values follows \clause{arch.call}. A branch can name a label as its destination. The target must be unambiguous and must support the instruction, its operand forms and all required features.
+
+\pnum Consecutive instruction statements for one target in the same block form a sequence. The statement \code{label(name)} defines a position in that sequence. The identifier must be unique within the sequence and must not name a physical register. A branch to a label may precede its definition. Both must occur in the same sequence.
+
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{Native instructions}{lib.native}
+
+\pnum A native sequence that forms the entire function body and ends in a control transfer implements the calling convention. It receives arguments in their entry locations and must preserve the registers and stack state required by the caller.
+
+\pnum Such a function must be non-throwing and take a fixed number of scalar arguments by value. Its result must be scalar or \code{void}. Integer types in the signature may be at most 64 bits wide. The function must not be declared \code{forceinline}.
+
+\pnum A native sequence embedded in ordinary code must fall through and preserve the surrounding computation.
+
+\begin{lstlisting}[language=Jvav]
+import std.intrinsic.aarch64
+
+fun sum(a: int64, b: int64): int64 {
+    add(x0, x0, x1)
+    ret()
+}
+\end{lstlisting}
+\example{On AArch64 the arguments arrive in \code{x0} and \code{x1}. The sum replaces the first argument. On x86-64, with the arguments in \code{rdi} and \code{rsi} and the result in \code{rax}, the corresponding body is \code{mov(rax, rdi); add(rax, rsi); ret()}.}
+
+\end{draftclause}
+
+\begin{draftclause}{Operand stacks}{lib.stack}
+
+\pnum A JVM or MSIL sequence starts with an empty operand stack. Control paths that meet must agree on stack height and have compatible types at each position. Fallthrough into ordinary code requires an empty stack. A return must match the function result. A slot operand may name a visible binding. A store must respect its write permissions.
+
+\begin{lstlisting}[language=Jvav]
+import std.intrinsic.jvm
+
+fun sum(a: int, b: int): int {
+    iload(a)
+    iload(b)
+    iadd()
+    ireturn()
+}
+\end{lstlisting}
+\example{The loads push two integers. The addition replaces them with their sum, which the return consumes. The corresponding MSIL body is \code{ldarg\_0(); ldarg\_1(); add(); ret()}.}
+
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{Target features}{lib.features}
+
+\pnum Within a machine description, \code{target.supports} queries the enabled features of the translation target using its own \code{cpu\_feature}. The feature set starts empty and is independent of the host processor.
+
+\end{draftclause}
+
+\input{chapters/generated/features}
+
+\begin{draftclause}{Managed opcode index (informative)}{lib.managed}
+
+\pnum The left column gives the encoded operand layout and the right column lists mnemonics sharing it. A dash denotes no encoded operand. This index covers the JVM and MSIL instruction tables, excluding reserved opcodes. The tables also specify opcode bytes and stack effects. Native assembly catalogs for AArch64 and x86-64 contain reference entries beyond the declarations in \clause{lib.arm}.
+
+\end{draftclause}
+
+\input{chapters/generated/managed}
+
+\topic{Supplementary material}
+\lead{This section is informative. It records observed compiler facts, separately supplied functions and experimental machine interfaces.}
+
+\begin{draftclause}{Compiler-derived signatures}{lib.facts}
+
+\pnum These signatures show compiler analysis of ordinary functions in the scalar and integer formatting modules. Explicit specifiers are retained. Further facts, including alternatives, predicate implications and lengths, follow \clause{effect.inference}. A stronger proof may change the display without changing the library contract. Omission conveys no negative guarantee.
+
+\end{draftclause}
+
+\input{chapters/generated/inference}
+
+\begin{draftclause}{Unnamed namespace sources}{lib.compat}
+
+\pnum The following compatibility sources require explicit inclusion. Minimum, maximum and sign follow \clause{lib.numbers}. ASCII operations follow \clause{lib.ascii}. \code{std\_decimal\_digit\_text} maps 0 through 9 to their one-character decimal strings and returns the empty string otherwise.
+
+\end{draftclause}
+
+\input{chapters/generated/compat}
+
+\input{chapters/compat}
+
+\begin{draftclause}{Experimental machine models}{lib.machine}
+
+\pnum The following declarations accompany the proposal in \clause{arch.call}. The root supplies finalization. Register machines expose register groups, stack slots and selection operations. Stack machines load and store locals and materialize constants. Register slices follow the listed write modes. The operation enumeration identifies selection requests.
+
+\end{draftclause}
+
+\input{chapters/generated/machines}
+
+\begin{draftclause}{AArch64 descriptions and encodings}{lib.arm}
+
+\pnum The raw image entry receives the frame in \code{x16} and the return address in \code{x30}. Native variants select Mach-O for Darwin, ELF for Linux and COFF for Windows. Integer and floating-point argument classes have distinct register assignments. The following declarations preserve register encodings, groups and instruction operand directions. The target definitions supply emission and relocation rules.
+
+\end{draftclause}
+
+\input{chapters/generated/aarch64}
+
+\input{chapters/generated/instructions}
+
+\begin{draftclause}{Example targets}{lib.samples}
+
+\pnum The separately supplied \code{tiny8} and \code{stack32} sources illustrate a register machine with eight-bit components and a stack machine with 32-bit locals. Neither target is implicitly imported.
+
+\end{draftclause}
+
+\input{chapters/generated/samples}
+
+\input{chapters/generated/additional}

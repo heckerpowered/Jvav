@@ -1,0 +1,67 @@
+\clearpage
+{\color{blueink}\meta{\currentpart}\hfill\meta{\draftsection}\par}
+{\draftheadingfont\fontsize{28}{32}\selectfont 异常与 \code{noexcept}\par}
+\lead{函数可以返回结果，也可以传播异常。只要推导出的异常集合为空，调用方就能依赖这项保证，即使定义中省略了 \code{noexcept}。}
+
+\begin{draftclause}{抛出与传播}{except.throw}
+\pnum \code{throw} 的操作数必须具有枚举类型。该语句对操作数求值一次，抛出所得的值。若求值本身抛出异常，则传播求值时抛出的异常。
+
+\pnum 抛出异常后，执行转入匹配的处理器（\clause{except.handle}），跳过当前路径上在此之前尚未执行的操作。若本次调用中没有匹配的处理器，调用将同一异常值传给调用方。普通调用无需标记。已经发生的副作用仍然有效。
+
+\pnum 在 \code{try file.open(path)} 中，前缀 \code{try} 显式标记异常传播。它保留操作数的值和异常集合。外围处理器仍可捕获该异常。
+
+\pnum 抛出和处理异常本身均不违反纯度要求。对于相同的实参，纯函数每次完成时的结果必须相同。这项要求也适用于向外传播的异常的类型和值。
+\end{draftclause}
+
+\begin{draftclause}{异常集合的推导}{except.infer}
+\pnum 异常集合包含可能向外传播的枚举值。若抛出的值是已知的枚举成员，则计入该成员。否则计入操作数类型的全部成员。调用引入实参求值可能产生的异常和被调用函数的异常集合。外部调用不允许 Jvav 异常跨越外部接口（\issue{O22}）。
+
+\pnum 对可达路径上的异常集合取并集。常量短路求值跳过的操作数不参与推导。每个异常交由首个匹配的处理器处理，计入从该处理器向外传播的异常。对于相互递归的定义，跨文件取满足这些规则的最小异常集合。
+
+\pnum 异常集合为空的函数具有 \code{noexcept} 属性。若显式标有 \code{noexcept} 的函数定义推导出的集合非空，则该定义非良构。显式标注本身不改变传播行为或调用约定。
+\end{draftclause}
+
+\begin{draftclause}{查询表达式}{expr.noexcept}
+\pnum 常量表达式 \code{noexcept(e)} 的类型为 \code{bool}。操作数必须良构，但不对其求值。当且仅当 \code{e} 的异常集合为空时，结果为真。查询本身的异常集合为空。
+
+\example{若 \code{identity} 的异常集合为空，但 \code{read()} 可能抛出异常，则 \code{noexcept(identity(read()))} 为假。查询不会执行读取操作。}
+\end{draftclause}
+
+\clearpage
+{\color{blueink}\meta{\currentpart}\hfill\meta{\draftsection}\par}
+{\draftheadingfont\fontsize{28}{32}\selectfont 异常处理\par}
+\lead{处理器可以匹配单个枚举成员、某一类型的全部值或传到受保护块的任意异常。}
+
+\begin{draftclause}{处理器的选择}{except.handle}
+\pnum 从最内层受保护块开始，按源码顺序查找处理器。枚举成员模式同时比较类型和值。带类型的绑定精确匹配该类型，并在处理器内引入只读局部绑定。无条件的 \code{catch} 匹配全部异常，必须放在最后。
+
+\pnum 若没有匹配的处理器，则继续在外一层受保护块中查找。同一受保护块的处理器不相互保护。受保护块正常完成时，跳过其全部处理器。
+
+\pnum 在产生值的 \code{try} 表达式中，每个块包含一个表达式。受保护表达式决定结果类型。各处理器的结果必须可转换为该类型。语句形式的 \code{try} 允许使用普通语句块。
+
+\begin{lstlisting}[language=Jvav]
+enum input_error { negative, too_large }
+
+pure fun check(n: int): int {
+    if (n < 0) throw input_error.negative
+    if (n > 100) throw input_error.too_large
+    return n
+}
+
+pure fun bounded(n: int): int {
+    return try { check(n) }
+        catch (input_error.negative) { 0 }
+        catch (input_error.too_large) { 100 }
+}
+\end{lstlisting}
+
+\example{\code{bounded} 的异常集合为空。移除最后一个处理器后，\code{input\_error.too\_large} 可以向外传播。此时再给函数加上 \code{noexcept}，该定义就非良构。}
+\end{draftclause}
+
+\begin{draftclause}{可选结果与强制求值}{except.optional}
+\pnum 对于类型为 \code{T} 的整数、\code{double}、\code{bool}、字符串或枚举操作数，\code{try?} 产生一个 \code{T?} 值。成功时它包含所得结果，发生异常时它为空。表达式 \code{x ?? y} 对 \code{x} 求值一次。若其中有值，则使用该值。否则才对 \code{y} 求值，并将结果转换为 \code{T}。\code{y} 产生的异常照常传播。
+
+\pnum 表达式 \code{try! e} 在成功时给出 \code{e} 的结果。若 \code{e} 抛出异常，则引发 Jvav 处理器无法捕获的失败。两种形式都只对操作数求值一次，均不捕获陷阱。
+
+\pnum 常量求值期间也适用异常处理规则。若异常逃逸出强制常量求值或文件初始化过程，则程序非良构。
+\end{draftclause}

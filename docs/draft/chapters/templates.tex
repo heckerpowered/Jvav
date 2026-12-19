@@ -1,0 +1,224 @@
+\clearpage
+\begin{draftclause}{Function templates}{temp.decl}
+
+\pnum In a global function definition, a nonempty list in angle brackets after the function name gives the \emph{template pattern}. Each item occupies one position. An external declaration must not have a template pattern.
+
+\pnum Look up type names in the definition's scope under \clause{basic.import}. A visible type name denotes that type, including a type declared later in the same compilation. Ambiguous lookup or a failed qualified lookup makes the program ill-formed. An unqualified identifier that names no type introduces a type parameter. Further occurrences in the pattern denote the same parameter.
+
+\pnum An item such as \code{N: int} declares a value parameter. Its name must be fresh and its type and identity follow \clause{temp.value}. Literals and enumerators match specified values. Each \code{*} after a type parameter matches one unqualified pointer level.
+
+\pnum A definition in which each item declares a distinct parameter is a \emph{primary template}. Other definitions are \emph{specializations}. Each template has one primary, subject to the constrained overloads in \clause{temp.constraints}. Only the primary introduces a global name (\clause{basic.scope}). An ordinary function must not share that name in the same scope.
+
+\pnum Template parameters are in scope in the signature and body. Value parameters are read-only constants. Function parameters and locals must not redeclare a template parameter. Template arguments occupy no function argument positions.
+
+\begin{lstlisting}[language=Jvav]
+fun max<T>(a: T, b: T): T {
+    if (a > b) return a
+    return b
+}
+\end{lstlisting}
+\example{If \code{color} is a visible enumeration, \code{max<color>} specifies a specialization for it. Renaming a type parameter cannot introduce another primary.}
+\end{draftclause}
+
+\begin{draftclause}{Explicit arguments and deduction}{temp.deduct}
+
+\pnum Before deduction, match function arguments using the primary template's parameter names and defaults (\clause{expr.args}). Omitted arguments do not contribute to type deduction. A specialization does not change the names or defaults used at the call site.
+
+\pnum In a call, a \code{<} adjacent to the callee name opens a nonempty template argument list if the next token after the matching \code{>} is \code{(}. Comparisons inside parentheses do not participate in pairing. Otherwise the signs are operators. Angle comparisons in value arguments require parentheses.
+
+\pnum Look up the primary first. Explicit arguments supply a prefix of its parameters in order. Look up types at the call site. Each value argument must yield a constant before instantiation. Convert it to the declared type under \clause{types.general} and match the converted value. Excess arguments, a wrong argument kind or a failed conversion make the program ill-formed.
+
+\pnum Supply all value parameters explicitly. Deduce remaining types by matching the primary's parameter types against static argument types before call conversions. \code{T} takes the whole type. Each \code{*} in \code{T*} or a longer chain removes one unqualified pointer level. Other forms and the expected result do not contribute. Each missing parameter must receive one consistent type.
+
+\example{\code{max(1, 2)} deduces \code{int}. Deductions conflict in \code{max(1, 2.0)}. In \code{max<double>(1, 2.0)}, 1 converts to \code{double} after selection.}
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{Full and partial specializations}{temp.spec}
+
+\pnum A specialization must share the primary's namespace and visibility. All definitions of a private template must occur in one file. Lookup of the primary includes all its specializations in the compilation. File and declaration order do not affect selection.
+
+\pnum Without packs a specialization must have as many pattern positions as the primary. A type position matches only types. A value position accepts a constant convertible to its declared type or a value parameter of that type. A specialization retaining parameters is \emph{partial}. Otherwise it is \emph{full}.
+
+\pnum Match each position against the complete argument list. Concrete types require type identity. Constants require equality after conversion. Every occurrence of one parameter must receive the same substitution. Patterns differing only in parameter names or equivalent spellings of a type are equivalent. Equivalent patterns are permitted only for constrained overloads (\clause{temp.constraints}).
+
+\pnum Substitute the respective matches into the selected specialization and the primary. Their function parameter types in order, constant requirements on each parameter, result types and safety requirements for calling must agree. The selected definition determines the remaining function specifiers.
+
+\begin{lstlisting}[language=Jvav]
+constexpr fun scale<T, N: int>(x: T): T = x + scale<T, N - 1>(x)
+constexpr fun scale<T, 0>(x: T): T = x - x
+constexpr fun scale<int, 0>(x: int): int = 0
+\end{lstlisting}
+
+\example{\code{scale<int, 2>(7)} requires instances with value arguments 2, 1 and 0 in turn and returns 14. The final step selects the full specialization. The call \code{scale<double, 0>(2.5)} selects the partial specialization.}
+\end{draftclause}
+
+\begin{draftclause}{Partial ordering}{temp.order}
+
+\pnum Pattern A is more specialized than B if B matches A and A does not match B. For this comparison, treat distinct parameters of the pattern being matched as distinct unknown types or values. Each equals only itself and retains any surrounding pointer levels. Perform the two matches independently.
+
+\pnum Select the primary if no specialization matches. Otherwise one matching specialization must be more specialized than every other match. Without such a definition the call is ambiguous and the program is ill-formed. The validity of a body does not affect ordering.
+
+\example{For a primary \code{f<T, U>}, both \code{f<int, U>} and \code{f<T, int>} match \code{f<int, int>}. Neither matches the other. Adding the full specialization \code{f<int, int>} resolves the ambiguity. The partial specialization \code{f<T, T>} accepts only pairs of identical types.}
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{Requirement expressions, concepts and constrained overloads}{temp.constraints}
+
+\pnum \code{requires \{ E \}} is a constant expression of type \code{bool}. Check name lookup, access, types and call resolution for E in the current scope after substitution. E is unevaluated and has no side effects. Any result type is permitted. In particular, \code{requires \{ false \}} is true. A requirement \code{E: R} also requires the exact static type R without implicit conversion. Separate requirements by a newline or semicolon. Check in order until one fails. An empty list or a syntax error makes the program ill-formed.
+
+\pnum An invalid expression, including a call with no match or an ambiguous call, makes its requirement false. Checking a call examines the selected signature without checking the body. Errors in independent declarations remain errors. A successful check neither proves run-time preconditions nor grants permission to perform an unsafe operation.
+
+\pnum A namespace-scope \code{concept} declares a named constraint with positional type parameters. Local parameters in parentheses supply hypothetical objects without constructing them. The definition is a constant boolean expression or a requirement list as shorthand. A concept application \code{C<T>} is a boolean constant expression. Cyclic definitions are ill-formed. Conjunction and disjunction short-circuit from left to right.
+
+\pnum When the annotation names a visible concept application, \code{T: C<T>} declares a type parameter T and adds the constraint \code{C<T>}. The form \code{N: int} still declares a value parameter. A function template can append \code{requires (condition)} or \code{requires \{ requirements \}} to the signature. Combine constraints by conjunction. A precondition such as \code{requires x != 0} remains a call contract and never participates in selection.
+
+\pnum Function templates sharing a deduction pattern and function parameter type sequence may differ in constraints, with at most one unconstrained fallback. Deduce arguments before discarding unsatisfied candidates. Order matching specializations by \clause{temp.order}. For equivalent patterns prefer a strict superset of constraint atoms. Expand conjunctions in named concepts. Identical applications of the same concept share requirements. Separately written requirement expressions are distinct atoms. Do not infer implications between arbitrary boolean formulas. Diagnose ambiguity if no unique best candidate exists and report unsatisfied requirements if none is viable. Errors in a selected body cannot trigger fallback.
+
+\begin{lstlisting}[language=Jvav]
+concept Weighted<T>(x: T) = requires { x.weight: int }
+fun weight<T>(x: T): int = 0
+fun weight<T: Weighted<T>>(x: T): int = x.weight
+
+concept Comparable<T>(a: T, b: T) { a > b: bool }
+fun max<T: Comparable<T>>(a: T, b: T): T {
+    if (a > b) return a
+    return b
+}
+\end{lstlisting}
+\end{draftclause}
+
+\begin{draftclause}{Instantiation on demand}{temp.inst}
+
+\pnum Translation checks the syntax, pattern and association with a primary for every definition. Once a call determines all template arguments, select one definition under \clause{temp.order}. Instantiate only that definition. Substitute types in type positions and values in constant positions and value expressions. Look up other names in the selected definition's scope.
+
+\pnum Check the substituted signature, body and call. Ordinary rules govern operators, conversions, return paths, purity and constant evaluation. Failed substitution or an ill-formed selected definition makes the call ill-formed. Selection must not fall back to another definition. Operations in an uninstantiated body need not be valid for every type.
+
+\pnum The same primary and the same ordered template arguments identify one function instance. Compare types by identity and values after conversion. Explicit or deduced origin, the calling file and run-time arguments do not affect identity.
+
+\pnum The signature is available before checking the body. Recursion can refer to that instance. A different argument list requires a fresh selection. Implementations must document their instantiation limits and diagnose attempts to exceed them. Constant evaluation has separate limits (\clause{expr.constant}).
+\end{draftclause}
+
+\begin{draftclause}{Compile-time branches and type identity}{temp.if}
+
+\pnum An \code{if constexpr} must occur in the body of a function template or specialization. In each instance the substituted condition must yield a constant of type \code{bool} independent of function parameter values. The type query \code{\_\_is\_same<T, U>()} takes exactly two type arguments and no function arguments. It is true exactly when the types are identical.
+
+\pnum A true condition selects the first branch. Otherwise it selects the \code{else} branch, if any. An absent selected branch has no effect. Both branches must satisfy the syntax. The discarded branch undergoes no lookup, type checking or instantiation and contributes no return paths, effects or constant evaluation. Both arms of an ordinary \code{if} undergo semantic checking.
+
+\begin{lstlisting}[language=Jvav]
+consteval fun factorial<N: int>(): int {
+    if constexpr (N == 0) return 1
+    else return N * factorial<N - 1>()
+}
+\end{lstlisting}
+
+\example{Translation evaluates \code{factorial<5>()} to 120. In \code{factorial<0>} the discarded branch contains the recursive call, so no instance of \code{factorial<-1>} is requested.}
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{Non-type template arguments}{temp.value}
+
+\pnum A value parameter may have integer, character, Boolean, floating-point, enumeration, string, structure or pointer type. A parameter such as \code{N: auto} takes the static type of its argument. Each argument must be a constant expression. Convert it to the specified type, if any. Failed conversion, an out-of-range integer or dependence on runtime state makes the program ill-formed.
+
+\pnum Both the converted type and the value determine identity. Compare integers, characters, Booleans and enumerators by value. Compare floating-point values by their target representation, distinguishing positive and negative zero. Compare strings by encoding and all code units, including embedded zeros. Compare structures by type and recursively by field in declaration order, ignoring padding. Each field must satisfy these rules. Comparison invokes no user-defined equality operator.
+
+\pnum A pointer argument may be null or designate a named object with static storage duration. Compare non-null pointers by declaration identity. Addresses of temporaries, automatic locals and string literals and addresses constructed from integers are ineligible. Instance identity is independent of addresses in the compiler process.
+
+\begin{lstlisting}[language=Jvav]
+enum Color { Red, Green, Blue }
+
+fun channel<C: Color>(): int = 0
+fun channel<Color.Green>(): int = 1
+fun channel<Color.Blue>(): int = 2
+
+fun factor<K: double>(x: double): double = K * x
+fun label<S: string>(): string = S
+\end{lstlisting}
+
+\example{\code{factor<0.5>(8.0)} yields 4.0. Calls to \code{label} with equal string contents select the same instance.}
+\end{draftclause}
+
+\begin{draftclause}{Structure templates}{temp.struct}
+
+\pnum A type argument may be prefixed by \code{view} or \code{mut}. An unqualified concrete type argument has the same identity as the corresponding \code{mut} argument. A \code{view} argument has a distinct identity. Substituting a read-only type argument for \code{T} makes a field of type \code{T} read-only and makes \code{T*} a pointer to a read-only object. Forwarding the type parameter preserves the restriction.
+
+\example{In \code{view span<int>} the descriptor is read-only and the elements are writable. In \code{span<view int>} the elements are read-only. The latter type remains distinct from \code{span<mut int>}.}
+
+\pnum A pattern after a structure name declares a primary, full specialization or partial specialization under \clause{temp.decl}. Specify all arguments explicitly. Select a unique definition under \clause{temp.order} before substituting field types. A specialization may change the number, names, order and types of the fields.
+
+\pnum The same primary and ordered arguments identify the same type. Different instances are distinct even with identical layouts. Constructor arguments correspond to the selected fields in declaration order. Ordinary field storage rules apply. Recursive containment by value is ill-formed.
+
+\begin{lstlisting}[language=Jvav]
+struct Pair<T, U> { val first: T, val second: U }
+struct Pair<T, T> { val left: T, val right: T }
+
+fun first(p: Pair<int, double>): int = p.first
+\end{lstlisting}
+\example{\code{Pair<int, int>(3, 4)} selects the partial specialization with fields \code{left} and \code{right}.}
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{Parameter packs, expansion and iteration}{temp.pack}
+
+\pnum The last pattern may declare a type pack \code{T...} or a value pack \code{N: int...}. A pack may be empty. A final function parameter \code{args: T...} declares a separate parameter for each type in the pack. Deduce omitted types from the corresponding arguments, preserving order and duplicates. Explicit types constrain only the corresponding prefix.
+
+\pnum A final parameter \code{args: mut T...} declares one mutable borrow per element. Each argument must satisfy the borrow requirements for its substituted type. The borrows must be mutually disjoint. An assignment through an element updates the corresponding argument.
+
+\pnum In a function or template argument list, \code{args...} inserts the elements in order at that position. An empty pack inserts zero elements. The expression \code{args.length} is a compile-time constant of type \code{int}. A pack has no runtime array representation. An unexpanded pack cannot serve as one value or type.
+
+\pnum A \code{for (x in args)} statement instantiates its body once per element in order. Each iteration has a fresh block scope. The name \code{x} denotes the current element with its own type. An empty pack instantiates no body. The original call evaluates its arguments once. Ordinary statements execute when invoked. A \code{return} exits the enclosing function. Expansion itself supplies no target for \code{break} or \code{continue}.
+
+\begin{lstlisting}[language=Jvav]
+fun forward<T...>(args: T...): int = count(args...)
+fun count<T...>(args: T...): int = args.length
+
+fun total<T...>(args: T...): int {
+    var result = 0
+    for (x in args) result += x
+    return result
+}
+\end{lstlisting}
+\end{draftclause}
+
+\begin{draftclause}{Fold expressions}{temp.fold}
+
+\pnum Let \code{p} contain a, b and c in order. Each \code{op} denotes the same binary operator. The parentheses are required. Ordinary typing, evaluation order and short-circuit rules apply.
+\begin{lstlisting}[language=Jvav]
+(... op p)        // (a op b) op c
+(p op ...)        // a op (b op c)
+(z op ... op p)   // ((z op a) op b) op c
+(p op ... op z)   // a op (b op (c op z))
+\end{lstlisting}
+
+\pnum An empty fold with an initializer yields that initializer. A single element without an initializer yields the element. Only logical AND and OR permit empty folds without an initializer, yielding true and false respectively. Both operators in a binary fold must match.
+
+\begin{lstlisting}[language=Jvav]
+fun sum<T...>(args: T...): int = (0 + ... + args)
+consteval fun product<N: int...>(): int = (1 * ... * N)
+\end{lstlisting}
+\example{\code{sum()} yields 0 and \code{product<2, 3, 4>()} yields 24.}
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{Classes, objects and class templates}{temp.class}
+
+\pnum A \code{class} declares a named reference type. Each successful construction creates a fresh object with distinct identity. Supply an initializer for every field in declaration order. References are non-null. Initialization, assignment and argument passing of references preserve object identity. The object remains valid while reachable through a usable reference.
+
+\pnum Field names must be unique within a class. Only construction may initialize a \code{val} field. Any reference may modify a \code{var} field. A binding \code{val b = a} prevents reassignment of b while permitting writes to mutable fields through b. For references of the same class type, \code{==} compares identity and \code{!=} negates that result. A class reference is ineligible as a value template argument.
+
+\pnum Class templates use the instance identity, specialization selection and field substitution rules of \clause{temp.struct}. The primary and each specialization must all be classes. Distinct instances have no implicit conversion between them. The selected fields are accessible outside the class. Object allocation and access to mutable state are subject to \clause{effect.pure}.
+
+\begin{lstlisting}[language=Jvav]
+class Box<T> { var value: T }
+class Box<bool> { var flag: bool }
+
+fun shared(): int {
+    val a = Box<int>(1)
+    val b = a
+    b.value = 2
+    return a.value
+}
+\end{lstlisting}
+
+\example{The call \code{shared()} returns 2. A separate construction \code{Box<int>(2)} yields a different object. The field of \code{Box<bool>} is named \code{flag}.}
+\end{draftclause}

@@ -1,4 +1,4 @@
-\topic{副作用与纯度}
+\topic{纯度与异常}
 \lead{纯函数根据实参和常量计算结果。纯函数可以使用局部变量、循环和递归。}
 
 \begin{draftclause}{纯函数}{effect.pure}
@@ -9,7 +9,7 @@
 
 \begin{lstlisting}[language=Jvav]
 pure fun fare(distance: int, rate: int): int {
-    if distance <= 0 { return 0 }
+    if (distance <= 0) return 0
     return distance * rate
 }
 \end{lstlisting}
@@ -66,18 +66,91 @@ pure fun sum_squares(limit: int): int {
 
 \begin{draftclause}{全局绑定}{effect.private}
 
-\pnum 纯函数不得读写全局 \code{var}。仅当全局 \code{let} 的初始化式是常量表达式时，纯函数才可以读取它。公开声明和私有声明均遵循这些规则。
+\pnum 纯函数不得读写全局 \code{var}。仅当全局 \code{val} 的初始化式是常量表达式时，纯函数才可以读取它。公开声明和私有声明均遵循这些规则。
 
-\pnum 常量表达式由字面量、枚举成员、对先前定义的常量的引用、圆括号和作用于这些表达式的内建一元或二元运算组成。每个参与求值的操作都必须产生有定义的值。
+\pnum 常量表达式由字面量、枚举成员、\code{noexcept} 查询、对先前定义的常量的引用、圆括号和作用于这些表达式的内建一元或二元运算组成。每个参与求值的操作都必须产生有定义的值。
 \end{draftclause}
 
 \begin{draftclause}{外部函数}{effect.boundary}
 
-\pnum 外部函数和屏障指令都是非纯的。
+\pnum 外部函数、屏障指令和指令语句（\clause{lib.assembly}）都是非纯的。在普通函数中显式调用目标指令是非纯操作（\clause{arch.call}）。
 
 \example{调用 \code{getchar()} 读取一个字节的函数是非纯函数，即使它随后丢弃该字节。}
 \end{draftclause}
 
+\input{chapters/zh-CN/exceptions}
+
+\clearpage
+{\color{blueink}\meta{\currentpart}\hfill\meta{\draftsection}\par}
+{\draftheadingfont\fontsize{28}{32}\selectfont 函数契约\par}
+\begin{draftclause}{分配与隔离}{effect.limits}
+
+\pnum \code{noalloc} 禁止可能动态分配存储的语言操作，包括运行时字符串拼接和动态数组创建。固定栈存储及宿主自行进行的内存管理不计入。优化消除分配不能使不合规的源程序合法。
+
+\pnum \code{isolated} 允许局部修改和通过显式可写借用修改数据。禁止依赖运行时全局状态、裸指针间接访问、同步、设备操作和外部调用。可读取编译期常量。
+
+\pnum 两种性质分别检查，均沿可达调用传递，包括递归和未标注的辅助函数。无法验证的外部调用和目标指令不能满足任一保证。实参求值属于调用方。
+
+\end{draftclause}
+
+\begin{draftclause}{正常返回与结果使用}{effect.return}
+
+\pnum \code{noreturn} 定义的结果类型必须是 \code{void}。任何可达路径均不得执行正常返回或到达函数末尾。抛出异常、终止执行和无限循环均符合要求。调用后没有正常后继，异常处理仍然生效。
+
+\pnum \code{nodiscard} 要求函数返回值。表达式语句或循环更新式必须显式使用 \code{discard} 放弃此类调用的结果。括号不影响此规则。丢弃操作仅求值一次，保留副作用和异常。丢弃有返回值的显式 \code{pure} 调用时建议给出警告。
+
+\end{draftclause}
+
+\begin{draftclause}{静态前置条件与后置条件}{effect.contract}
+
+\pnum \code{requires} 要求调用方在调用前证明条件，函数入口可使用该条件。\code{ensures} 要求定义在每次正常返回时证明条件，调用方可在正常返回后使用该条件。条件不参与重载选择，不生成运行时检查。无法证明时程序不合规。
+
+\pnum 除 \code{requires true} 及 \clause{effect.safety} 中的资源条款外，条件由可带守卫的整数比较取合取得到。操作数为十进制整数、按值传入的整数形参的入口值或后置条件中的返回值 \code{result}。位宽至多 64 位。比较按数学整数进行。重复的子句取合取。
+
+\begin{lstlisting}[language=Jvav]
+pure noalloc fun clamp(x: int, lo: int, hi: int): int
+    requires lo <= hi
+    ensures result >= lo && result <= hi
+{
+    if (x < lo) return lo
+    if (x > hi) return hi
+    return x
+}
+\end{lstlisting}
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{契约推导}{effect.inference}
+
+\pnum 即使没有显式说明符，函数定义也可以证明函数是纯函数、满足隔离要求、不分配内存、没有异常逸出或没有正常出口。要求调用方使用结果的 \code{nodiscard} 必须显式声明。
+
+\pnum 整数除法与取余要求除数非零，定长数组的下标必须落在数组内。调用时须将实参代入被调用函数的前置条件并证明条件成立。函数体内的检查可在到达操作的路径上证明这些事实。
+
+\pnum 私有函数没有显式前置条件时，若尚未满足的要求可以用形参入口值和常量之间的比较表达，则这些要求成为该函数的前置条件。公开函数须显式声明这些要求或在函数体内满足它们。只要写出前置条件，允许的输入范围就由声明确定，私有函数也遵循这条规则。
+
+\pnum \code{requires true} 必须是唯一的前置条件。它允许形参类型所能表示的所有输入。函数定义须在这个范围内证明上述安全条件。此声明不保证函数终止，也不禁止抛出异常。
+
+\begin{lstlisting}[language=Jvav]
+private fun quotient(a: int, b: int): int = a / b
+
+fun ratio_or_zero(a: int, b: int): int requires true {
+    if (b == 0) return 0
+    return quotient(a, b)
+}
+\end{lstlisting}
+
+\example{调用 \code{quotient} 要求 \code{b != 0}。提前返回满足了该要求。删去提前返回后，\code{b == 0} 时也会执行调用，违反契约。}
+
+\pnum 前置条件中的比较可以带有 \code{!enabled ||} 或 \code{enabled ||} 形式的守卫，其中 \code{enabled} 是按值传入的布尔形参。仅当左操作数为假时才要求比较成立。每个守卫只约束紧随其后的一个比较。
+
+\pnum 推导出的后置条件在每个正常出口都成立。它可以限定返回值的范围，描述返回值与形参入口值的关系，或指出布尔结果为真时输入满足的条件。最后一类条件仅可用于调用返回真的路径。
+\end{draftclause}
+
+\input{chapters/zh-CN/contracts}
+
+\partnameforpages{标准库}
+\input{chapters/zh-CN/library}
+\addtocontents{toc}{\protect\continuedcontents}
 \partnameforpages{设计提案}
 
 \topic{访问与生存期}
@@ -178,15 +251,15 @@ increment(count)
 
 \begin{draftclause}{所有权转移}{access.move}
 
-\pnum 在暂定写法 \code{let b = move a} 中，\code{a} 必须拥有该对象。表达式 \code{move a} 将析构责任转移给 \code{b}。若 \code{a} 是局部 \code{let} 绑定，则随后读取 \code{a} 或再次移走其值均非良构。
+\pnum 在暂定写法 \code{val b = move a} 中，\code{a} 必须拥有该对象。表达式 \code{move a} 将析构责任转移给 \code{b}。若 \code{a} 是局部 \code{val} 绑定，则随后读取 \code{a} 或再次移走其值均非良构。
 
 \begin{lstlisting}[language=Jvav]
-let source = file("data.bin")
+val source = file("data.bin")
 {
-    let reader = source
+    val reader = source
     inspect(reader)
 }
-let input = move source
+val input = move source
 \end{lstlisting}
 
 \example{假定这些声明出现在块内，且 \code{inspect} 不保留借用。退出内层块时，别名的生存期结束。转移后由 \code{input} 负责关闭文件。}
@@ -196,9 +269,45 @@ let input = move source
 
 \begin{draftclause}{退出作用域时的析构}{access.dtor}
 
-\pnum 类 \code{T} 的析构函数暂写作 \code{\textasciitilde{}T()}。退出作用域时，仍由该作用域内的局部绑定拥有的对象按初始化完成的逆序各析构一次。因 \code{return}、\code{break} 或 \code{continue} 退出的作用域也适用这条规则。
+\pnum 类 \code{T} 的析构函数暂写作 \code{\textasciitilde{}T()}。退出作用域时，仍由该作用域内的局部绑定拥有的对象按初始化完成的逆序各析构一次。因 \code{return}、\code{break}、\code{continue} 或异常传播而退出的作用域也适用这条规则。析构函数的异常集合必须为空（\clause{except.infer}）。
 
-\example{局部锁凭证在析构时释放锁。若凭证始终持有该锁且留在原作用域中，即使程序从未读取凭证，也会一直持锁到退出作用域。}
+\example{局部锁凭证在析构时释放锁。若凭证始终持有该锁且留在原作用域中，即使程序从未读取凭证，也会一直持锁到退出作用域。多个凭证先后持有同一把互斥锁的情形见 \clause{thread.lock.retention}。}
+\end{draftclause}
+
+\clearpage
+{\color{blueink}\meta{\currentpart}\hfill\meta{\draftsection}\par}
+{\draftheadingfont\fontsize{28}{32}\selectfont 相邻临界区\par}
+\lead{两次调用各自构造和析构锁凭证，调用线程仍可连续持锁。}
+
+\begin{draftclause}{锁保留}{thread.lock.retention}
+
+\pnum 线程取得互斥锁的独占权时即获取该锁，放弃独占权时即释放该锁。锁保留也适用于用户定义的互斥锁，无须显式标注。
+
+\pnum 实现可以将同一线程先后执行的释放和获取操作配对，让该线程在两次操作之间持续持锁。这称为\emph{锁保留}。两次操作必须作用于同一把互斥锁，且处于该锁的同一生存期内。
+
+\pnum 每次保留锁的执行都必须与程序允许的某次未保留锁的执行具有相同的可观察行为。在后者中，每一对操作之间都不得有其他获取该锁的操作。
+
+\pnum 比较两次执行时，必须考虑失败、阻塞与终止行为（\issue{O24}）。锁保留必须维持同步语义，并遵守互斥锁对等待线程的公平性和进展所作的保证（\issue{O20}）。
+
+\pnum 各个锁凭证的生存期保持不变（\clause{access.dtor}）。构造、析构及其间各次求值的可观察副作用必须按规定的顺序发生。
+
+\begin{lstlisting}[language=Jvav]
+fun print(text: string) {
+    val guard = lock_guard(stdout.mutex)
+    stdout.write_unlocked(text)
+}
+
+fun greet() {
+    print("Hello, ")
+    print("world!")
+}
+\end{lstlisting}
+
+\example{在上述暂定写法中，两个锁凭证在构造时获取同一把输出锁，在析构时释放它。假定允许调用线程立即重新获取该锁。调用线程可以连续持锁完成两次写入。若它在第一次写入后释放锁，其他线程就可能在两次调用之间写入。若析构函数在释放锁前递增计数器，无论是否保留锁，每次写入后都必须递增一次。}
+
+\example{若第一次释放锁时必须将锁交给已在排队的线程，则调用线程不能成为下一个持锁者。此时不得保留锁。}
+
+\note{若两个临界区之间的调用始终不返回，就没有第二次获取操作与第一次释放操作配对。即使是 \code{pure} 函数也可能不返回（\clause{effect.checking}）。}
 \end{draftclause}
 
 \topic{状态转移}
@@ -212,7 +321,7 @@ let input = move source
 
 \begin{lstlisting}[language=Jvav]
 pure fun advance(p: transition point, dt: int): transition point {
-    let next = p.velocity + p.acceleration * dt
+    val next = p.velocity + p.acceleration * dt
     return {
         position = p.position + next * dt
         velocity = next
@@ -332,7 +441,7 @@ pure fun swap(value: transition pair): transition pair {
 \pnum 副作用发生在执行相应操作的事件中。请求结果所产生的副作用计入发出请求的计算。
 
 \begin{lstlisting}[language=Jvav]
-let result: defer int = defer combine(first(), second())
+val result: defer int = defer combine(first(), second())
 \end{lstlisting}
 
 \example{假设 \code{first()} 从流中读取数据。按下列两种拟议规则，程序消耗输入的时机不同。}
@@ -407,7 +516,7 @@ pure fun horizontal(v: vector): int {
     return v.x
 }
 
-let distance = horizontal(make_vector())
+val distance = horizontal(make_vector())
 \end{lstlisting}
 
 \example{假定 \code{vector} 的各字段相互独立。调用 \code{horizontal} 只需要 \code{x} 的值。若 \code{make\_vector()} 会记录一个事件，则该事件仍必须发生。}
@@ -425,4 +534,440 @@ let distance = horizontal(make_vector())
 \pnum 通过外部接口传递的值必须采用该接口规定的表示方式。
 
 \pnum 状态转移的任何表示都必须保留根对象的身份、对输入状态的所有读取、指定的替换值和应用转移的时机。
+\end{draftclause}
+
+\topic{目标架构}
+\lead{架构描述翻译目标所提供的存储和指令。本节采用提案中的暂定写法。}
+
+\begin{draftclause}{架构契约}{arch.contract}
+
+\pnum 架构没有运行时实例。每个架构成员函数均隐含 \code{consteval}（\clause{expr.constant}）。声明可以显式指定一次 \code{consteval}，其含义不变。
+
+\pnum 契约声明不带函数体的成员签名。继承关系不得成环。派生架构继承基架构的存储和指令。具体目标必须实现继承的契约。对于运算成员，仅当该运算需要单独的指令序列时，才要求提供其实现（\clause{arch.selection}）。
+
+\pnum 重写成员必须指定 \code{override}，并匹配继承成员的返回类型和替换后的形参类型序列。带函数体的成员可以指定 \code{final} 禁止后续重写。其余成员默认允许重写。
+
+\pnum 公共契约要求提供 \code{finish()}。寄存器架构还要求提供 \code{copy}、\code{load}、\code{store} 和 \code{materialize}，栈架构要求提供其中后三项。成员按顺序展开为目标指令。展开必须终止，并保持无关的活跃值不变。
+
+\begin{lstlisting}[language=Jvav]
+architecture tiny8 : register_architecture {
+    address_space program: ubitint(14)
+    address_space data: uint8
+    register r0: uint8 = 0
+    register r1: uint8 = 1
+    val general: register[] = { r0, r1 }
+    register flags: uint8
+    register carry = flags[0..<1]
+}
+\end{lstlisting}
+
+\example{该节选省略了其余成员。\code{carry} 指定 \code{flags} 的最低位。}
+
+\pnum 目标可以用名为 \code{cpu\_feature} 的枚举声明处理器特性。该枚举与定义地址空间的架构位于同一命名空间。派生架构沿用该枚举。
+
+\pnum 在架构成员或指令体中，表达式 \code{target.supports(f)} 的类型为 \code{bool}。实参必须具有该目标的 \code{cpu\_feature} 类型。当且仅当翻译目标启用了该特性时，表达式的值为真。
+
+\example{若翻译目标为已启用 SVE 的 AArch64，即使翻译器运行在其他架构上，\code{target.supports(cpu\_feature.sve)} 的值仍为真。}
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{寄存器存储}{arch.register}
+
+\pnum 寄存器的大小可以固定或可变（\clause{arch.extent}），声明时可指定编码。位片与父寄存器共享存储，若未另行指定，则继承父寄存器的编码。第零位为最低有效位。位片从下界起，至上界前一位止。
+
+\pnum 架构中的 \code{val} 声明可以将编译期寄存器数组绑定到一个名字（\clause{expr.array}）。类型标注 \code{register[]} 可以省略。架构契约中的 \code{register[]} 形参在重写时由具体的寄存器数组名限定。
+
+\pnum 架构成员和相应指令的函数体可以访问该架构声明或继承的寄存器数组。对于数组 \code{general}，\code{general.length} 表示元素个数。下标按初始化式中的元素顺序确定。\code{general[i].encoding} 在编译期给出所选寄存器的编码，类型为 \code{uint32}，不读取该寄存器的运行时值。
+
+\example{若 \code{general} 中第一个寄存器的编码为 7，则 \code{general[0].encoding} 的值为 7。}
+
+\pnum 数组名用于操作数声明时，该操作数只能选用数组中的寄存器。该数组不得为空。数组中各寄存器的形状和位宽必须相同，存储区域互不重叠，且各有不同的编码。不同数组中的寄存器可以共享存储区域。
+
+\pnum 复制在寄存器间传递值。加载读取栈帧槽，存储写入栈帧槽。立即数装载将立即值写入寄存器。这些操作须保留宽整数分段运算所需的进位或借位。
+
+\pnum \code{register(m)} 为寄存器指定写入模式。实参 \code{m} 必须是 \code{std.intrinsic} 中枚举类型 \code{write\_mode} 的常量表达式。省略实参时，写入模式为 \code{preserving}。
+
+\pnum 除 \code{preserving} 外，其余模式只适用于从直接父寄存器第 0 位开始的位片。写入位片时，直接父寄存器中高于该位片的各位按下表确定。写入不会触发父寄存器自身的写入模式。
+
+\begin{drafttable}{P{.35\linewidth}Y}
+\textbf{枚举成员} & \textbf{写入后的高位} \\\midrule
+\code{preserving} & 保持原值。\\
+\code{zero\_extending} & 各位均为零。\\
+\code{sign\_extending} & 各位均等于写入值的最高位。\\
+\code{undefined\_upper} & 各位的值未定义。\\
+\end{drafttable}
+
+\pnum 指令可以用 \code{out(m)} 或 \code{inout(m)} 覆盖寄存器的写入模式。该模式必须适用于数组中的每个寄存器。写入须保持同一数组中其他寄存器的所有位不变，并保留其他所有活跃值，包括与所写寄存器共享存储的活跃值。
+
+\begin{lstlisting}[language=Jvav]
+register wide: uint64 = 0
+register(write_mode.zero_extending) low = wide[0..<32]
+register byte = low[0..<8]
+\end{lstlisting}
+
+\example{设 \code{wide} 的初值为 \code{0x123456789abcdef0}。向 \code{byte} 写入零后，\code{wide} 的值为 \code{0x123456789abcde00}。再向 \code{low} 写入 1 后，\code{wide} 的值为 1。}
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{指令与编码}{arch.instruction}
+
+\pnum 同一目标可以重载指令名。各重载的操作数类型序列必须互不相同。\code{in} 操作数提供值，\code{out} 操作数接收值，\code{inout} 操作数在同一位置提供并接收值。标有 \code{early} 的输出可在读完全部输入前写入（\clause{arch.constraints}）。
+
+\begin{lstlisting}[language=Jvav]
+instruction(tiny8) adc(inout dst: general, in src: general) {
+    read(carry)
+    emit<ubitint(14)>(0x1800 | (dst.encoding << 2) | src.encoding)
+    invalidate(carry)
+}
+\end{lstlisting}
+
+\pnum 每次执行 \code{emit<T>(x)}，先对 \code{x} 求值一次，再按执行顺序追加一个程序字。\code{T} 必须是与程序字等宽的无符号整数类型，且能表示 \code{x} 的整数值。
+
+\pnum 在直接拼接字段的编码中，左移指定字段在程序字中的起始位。各字段不得重叠，不得占用固定为一的位，且须覆盖各操作数编码的全部位。普通计算表达式的移位遵循 \clause{expr.bits}。
+
+\pnum \code{read} 要求进入指令时指定状态可用。\code{invalidate} 使该状态的旧值失效。这些命令描述隐式操作数，不产生程序字。
+\end{draftclause}
+
+\begin{draftclause}{操作数栈}{arch.stack}
+
+\pnum 栈架构规定最大栈深度和局部槽数量。加载将局部值压栈，存储将栈顶值弹出并写入局部槽，立即数装载将立即值压栈。二元运算先取出右操作数，最后留下一个结果。
+
+\pnum \code{pop(T)} 和 \code{push(T)} 描述栈变化，不产生指令。每次弹出都要求栈顶有指定类型的值。栈深度限制适用于成员执行的中间状态和成员边界。
+
+\pnum 每个成员对栈的净影响必须符合其契约。入口处操作数栈为空。\code{finish} 消耗返回值。
+
+\begin{lstlisting}[language=Jvav]
+instruction(stack32) sub() {
+    pop(uint32)
+    pop(uint32)
+    emit<uint8>(0x11)
+    push(uint32)
+}
+\end{lstlisting}
+
+\example{若栈顶两个值从下至上为 7 和 2，减法先弹出 2，再弹出 7，最后压入 5。}
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{架构成员与指令的展开}{arch.expansion}
+
+\pnum 架构成员和指令的函数体使用普通的表达式与语句。每次展开都必须在翻译期间完成。局部绑定、分支、循环、返回和函数调用遵循常量求值规则（\clause{expr.constant}）。
+
+\pnum 只有架构成员和指令可以调用目标架构的成员。调用时选用最终重写的定义，成员可以返回值。展开期间，指令调用的类型为 \code{void}。普通函数中的指令调用遵循 \clause{arch.call}。
+
+\pnum 形参是只读的。指令选择先于寄存器分配（\clause{arch.selection}）。指令体以及以寄存器或帧槽为形参的成员在相应位置确定后执行。\code{r.encoding} 给出所分配寄存器的无符号编码。求值不得读取目标程序运行时的寄存器或内存内容。
+
+\pnum 只有指令体和架构成员可以执行 \code{emit}，且仅限于编码期间。未执行的分支不产生程序字。每次迭代和嵌套调用所产生的程序字均保留其执行顺序。
+
+\pnum 指令在其函数体最外层声明寄存器约束、隐式操作数、内存访问和栈变化。每次调用指令时，这些声明均适用，与编码期间执行的分支无关。
+
+\begin{lstlisting}[language=Jvav]
+instruction(stack32) constant(in value: uint32) {
+    emit<uint8>(0x03)
+    for (var i = 0: i < 4: i += 1) {
+        val byte = (uint8)(value >> (8 * i))
+        emit<uint8>(byte)
+    }
+    push(uint32)
+}
+\end{lstlisting}
+
+\example{若实参为 \code{0x12345678}，展开产生的字节依次为 \code{03 78 56 34 12}。循环在翻译期间执行。}
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{复合操作数}{arch.aggregate}
+
+\pnum 架构内的 \code{struct} 声明引入一个在展开期间使用的独立类型。该架构及其派生架构的成员和指令均可使用此类型名。派生架构不得重新声明该类型。
+
+\pnum 每个字段必须显式指定 \code{val} 或 \code{var}，二者只能选其一。字段名在同一结构体中必须唯一。字段可以保存标量值、枚举值或指定数组中的寄存器。寄存器字段标识寄存器本身，与其运行时内容无关。
+
+\begin{lstlisting}[language=Jvav]
+struct memory_operand {
+    val base: general64
+    val index: general64
+    val scale: uint8
+    var displacement: int32
+}
+
+fun base_encoding(address: memory_operand): uint32 {
+    return address.base.encoding
+}
+\end{lstlisting}
+
+\pnum 调用结构体名在编译期构造一个值。实参与字段按声明顺序一一对应。每个实参必须能转换为相应字段的类型。寄存器实参必须属于指定的数组。
+
+\pnum 表达式 \code{x.name} 选取 \code{x} 中名为 \code{name} 的字段。给字段赋值时，\code{x} 必须是局部 \code{var} 绑定，该字段也必须以 \code{var} 声明。通过形参或 \code{val} 绑定只能读取字段。
+
+\pnum 初始化、赋值和传递实参时，逐个复制字段的值。修改一个副本不影响其他副本。
+
+\begin{lstlisting}[language=Jvav]
+var address = memory_operand(base, index, 8, 0)
+val saved = address
+address.displacement += 8
+assert(saved.displacement == 0)
+assert(base_encoding(address) == base.encoding)
+\end{lstlisting}
+
+\example{假定指令的操作数 \code{base} 和 \code{index} 均来自 \code{general64}。赋值后，\code{address} 的位移量变为 8。两个副本仍标识同一个基址寄存器。}
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{指令选择}{arch.selection}
+
+\pnum 寄存器架构可以重写二元运算对应的成员，为该运算选择指令。该成员的三个形参均为 \code{operand} 类型，依次表示结果位置、左输入和右输入。
+
+\pnum \code{operand} 在寄存器分配之前描述输入值或结果位置。该类型没有 \code{encoding} 成员。含 \code{operand} 形参的成员不得执行 \code{emit}。
+
+\pnum \code{bool} 类型的表达式 \code{x.is\_constant} 表示 \code{x} 是否为整数常量。其值为真时，\code{x.constant} 给出当前数据分量的位模式，高位补零至 \code{uint64}。否则，对 \code{x.constant} 求值失败。
+
+\pnum 表达式 \code{x.operation} 的类型为 \code{std.intrinsic} 中的枚举类型 \code{operation}。其值表示产生 \code{x} 的二元运算。\code{x.left} 和 \code{x.right} 分别表示该运算的两个输入，类型均为 \code{operand}。若没有可见的二元运算，\code{x.operation} 为 \code{operation.none}，对任一输入求值均失败。
+
+\pnum 在重载解析中，\code{operand} 隐式匹配与其分量等宽的寄存器形参（\clause{arch.width}）。形参指定可选寄存器的数组。表达式 \code{x.use\_register(low)} 将匹配限定为数组 \code{low}。表达式 \code{x.use\_register(r0)} 要求本次使用寄存器 \code{r0}。该寄存器必须属于形参指定的数组。\code{operand} 不能隐式转换为立即数。
+
+\pnum 在成员函数体内，若同名指令能匹配调用，则优先于该成员自身。若没有唯一的最佳匹配，则调用非良构。
+
+\begin{lstlisting}[language=Jvav]
+override fun add(destination: operand, left: operand, right: operand) {
+    if (right.is_constant && right.constant <= 4095) {
+        add(destination, left, (ubitint(12))right.constant)
+        return
+    }
+    add(destination, left, right)
+}
+\end{lstlisting}
+
+\example{设 \code{a} 是类型为 \code{uint64} 的运行时值，两条 \code{add} 指令只有最后一个形参不同。对于 \code{a + 7}，显式转换选中 \code{ubitint(12)} 立即数形式。对于 \code{a + 4097}，末尾的调用请求寄存器。}
+
+\pnum 指令选择期间的每个指令调用确定所选指令、实参及其访问方式。指令体在寄存器分配后执行。所选指令保持调用顺序。
+
+\pnum 成员返回时，所选指令序列必须包含对结果位置的写入。首次访问该位置时必须使用 \code{out} 操作数。输入不得用作 \code{out} 或 \code{inout} 操作数。
+
+\pnum 合并运算时，必须保留各运算结果的其他所有用途。
+
+\example{对于 \code{a + (b << 3)}，成员可以检查 \code{right.operation == operation.shift\_left}，选用一条带移位的加法指令。其他使用 \code{b << 3} 的表达式仍须取得移位后的值。}
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{存储位宽与整数转换}{arch.width}
+
+\pnum 在寄存器架构中，\code{address\_space data: T} 规定一个可寻址数据单元与 \code{T} 等宽。栈帧槽默认与数据单元等宽。声明 \code{address\_space stack: U} 时，每个栈帧槽与 \code{U} 等宽。寄存器位宽独立于这两项声明。
+
+\pnum 一个整数可由一个或多个分量组成，每个分量可存入一个寄存器。重写 \code{copy} 时，两个形参须指定同一个寄存器数组。数组中寄存器的位宽确定一种受支持的分量位宽。该数组必须包含至少两个寄存器。
+
+\pnum 对每种受支持的位宽，目标的 \code{copy}、\code{load}、\code{store} 和 \code{materialize} 必须各有唯一的实现。四个成员须指定同一寄存器数组。该位宽的寄存器从此数组中分配。其他数组可以限定个别操作数。在 \code{materialize} 中，\code{data\_type} 替换为该位宽的无符号整数类型。
+
+\pnum 若限定操作数的数组中的每个寄存器都属于形参指定的数组，则该操作数与该形参匹配。指定同一数组的匹配优先。
+
+\pnum 栈帧槽位宽为 $S$ 时，$W$ 位分量占用连续的 $\lceil W/S \rceil$ 个完整栈帧槽。\code{stack\_slot} 实参指定其中的首个槽。
+
+\example{若声明 \code{address\_space data: uint8} 和 \code{address\_space stack: uint64}，则每个栈帧槽跨八个数据单元。32 位分量和 64 位分量各占一个槽。若省略后一项声明，则两者分别占四个槽和八个槽。}
+
+\pnum 对于操作数 \code{x}，\code{x.bit\_width} 的类型为 \code{int}，表示当前分量的位数。\code{bool} 类型的表达式 \code{x.is\_signed} 表示该分量所属的原整数类型是否有符号。
+
+\pnum 架构可以重写 \code{convert}，为不同位宽之间的整数转换选择指令。只有结果位置可写。缩窄转换保留低位。拓宽转换对有符号源操作数作符号扩展，对无符号源操作数作零扩展（\clause{expr.cast}）。同位宽的有符号整数与无符号整数之间的转换无需指令。
+
+\begin{lstlisting}[language=Jvav]
+override fun convert(destination: operand, source: operand) {
+    if (destination.bit_width < source.bit_width) truncate(destination, source)
+    else if (source.is_signed) sign_extend(destination, source)
+    else zero_extend(destination, source)
+}
+\end{lstlisting}
+
+\example{假定目标为 32 位和 64 位寄存器提供了上述三条指令。将位模式为 \code{0xffffffff} 的值拓宽至 \code{uint64} 时，若源类型为 \code{int32}，则结果为 \code{0xffffffffffffffff}。若源类型为 \code{uint32}，则结果为 \code{0x00000000ffffffff}。}
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{普通函数中的指令调用}{arch.call}
+
+\pnum 本条适用于以 Jvav 值为实参的调用。指令语句见 \clause{lib.assembly}。若函数名查找未找到声明且未产生歧义，普通函数可以按名称调用可见的指令。所选目标必须提供该指令。其操作数只限寄存器和立即数，且不得声明操作数栈的变化。调用在运行时执行。
+
+\pnum 实参按声明顺序与操作数对应，跳过所有 \code{temporary} 操作数。寄存器实参必须是与寄存器等宽的整数。立即数操作数必须声明为 \code{in}，其实参必须是所声明的无符号类型能表示的整数常量。
+
+\pnum 若恰有一个 \code{out} 操作数，调用方可以省略该实参，以其输出值作为调用结果。若首个 \code{in} 或 \code{inout} 寄存器实参与输出等宽，结果类型与该实参相同。否则结果为与输出等宽的无符号整数。
+
+\pnum 显式给出全部输出的调用具有 \code{void} 类型。每个 \code{inout} 实参和显式给出的 \code{out} 实参必须分别指称不同的可写 \code{var} 绑定。若有多个 \code{out} 操作数，调用方必须全部给出。
+
+\pnum 每个输入只求值一次。所有输入均读取指令写入结果前的值，包括 \code{inout} 操作数的输入。调用同时更新所有输出变量。
+
+\pnum 在匹配的指令形式中，总代价最低的形式必须唯一。将常量转换为立即数类型的代价为一，将常量传给 \code{in} 寄存器的代价为二，其余匹配的代价为零。没有匹配形式的调用非良构。
+
+\begin{lstlisting}[language=Jvav]
+import std.intrinsic.aarch64
+
+fun sum_pair(base: uint64): uint64 {
+    var cursor = base
+    var first: uint64 = 0
+    var second: uint64 = 0
+    ldp_post(first, second, cursor)
+    return add(first, second)
+}
+\end{lstlisting}
+
+\example{假定 \code{base} 指向两个可读的 64 位字。加载指令把这两个字分别写入两个输出变量，并将 \code{cursor} 后移 16 字节。\code{add} 调用省略了唯一的输出，返回一个 \code{uint64} 值。}
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{寄存器约束与隐式状态}{arch.constraints}
+
+\pnum 若两个寄存器共享存储，或写入其中一个可能改变另一个，则二者冲突（\clause{arch.register}）。寄存器分配必须同时满足一次调用的全部约束。不存在可行分配的调用非良构。
+
+\pnum 输入提供相同的值时，可以共用一个寄存器。各输出所占用的寄存器之间不得冲突。普通输出可以在输入寄存器最后一次被读取后复用它。\code{inout} 操作数在同一寄存器上读写。
+
+\pnum 只有 \code{out} 或 \code{inout} 寄存器操作数可以指定 \code{early}。该操作数所占的寄存器不得与其他操作数的输入寄存器冲突，即使两个输入提供相同的值。
+
+\pnum \code{temporary} 操作数在整条指令执行期间独占一个寄存器。调用方无需传入实参，也不从该操作数取得结果。该寄存器不得与其他操作数所占的寄存器冲突，包括其他临时寄存器。临时寄存器所在的数组无需提供 \code{copy} 操作。
+
+\pnum 命令 \code{distinct(a, b)} 要求 \code{a} 和 \code{b} 是两个不同的寄存器操作数，且所分配的寄存器互不冲突。
+
+\pnum 命令 \code{consecutive(a, b, k)} 还要求两个操作数指定同一个数组。\code{a} 的寄存器编码必须是 \code{k} 的倍数，\code{b} 的寄存器编码必须恰好比它大一，不得回绕。可选的对齐参数 \code{k} 必须是二的非负整数次幂，默认值为一。
+
+\begin{lstlisting}[language=Jvav]
+consecutive(expected_low, expected_high, 2)
+distinct(expected_low, base)
+distinct(expected_high, base)
+\end{lstlisting}
+
+\example{这对寄存器可以依次采用编码 6 和 7。编码 7 和 8 不满足对齐要求，即使这两个寄存器在数组中相邻。}
+
+\pnum 每个 \code{read(r)} 或 \code{invalidate(r)} 都指称一个为隐式状态保留的寄存器。其存储与写入范围不得与分配给操作数的寄存器或临时寄存器冲突。每条指令对同一寄存器至多各声明一次这两个命令。同时声明两者表示指令依赖旧值且可能修改该值。
+
+\pnum 若指令可以改变 \code{r}，直接调用指令读取 \code{r} 时，同一连续指令调用序列中必须已有一次调用声明了 \code{invalidate(r)}。分支或其间的普通操作会结束该序列。
+
+\pnum 使用进位或借位的分量必须读取前一分量产生的状态，并为后一分量更新该状态。其间执行的操作必须保持这一依赖关系。
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{可变大小的寄存器与内存访问}{arch.extent}
+
+\pnum 寄存器声明中的无符号整数类型指定固定位宽。\code{scalable(N)} 和 \code{matrix(N)} 均指定最小向量宽度为 \code{N} 位。两种形式中的 \code{N} 都必须是八的正整数倍。
+
+\pnum \code{scalable(N)} 寄存器的运行时位宽为 \code{N} 乘以目标当前的向量伸缩倍数。伸缩倍数为正整数。位片的宽度固定，范围必须完全落在父寄存器的最小位宽内。
+
+\pnum \code{matrix(N)} 寄存器占用整个矩阵。目标根据当前向量长度确定矩阵的各维大小。矩阵寄存器不得切片。\clause{arch.width} 中确定分量位宽的数组只能包含固定位宽的寄存器。
+
+\begin{lstlisting}[language=Jvav]
+register z0: scalable(128) = 0
+register v0 = z0[0..<128]
+register d0 = v0[0..<64]
+register p0: scalable(16) = 0
+register za: matrix(128) = 0
+\end{lstlisting}
+
+\example{伸缩倍数为二时，\code{z0} 的位宽为 256，谓词寄存器 \code{p0} 的位宽为 32。\code{z0}、\code{v0} 和 \code{d0} 的低 64 位指称同一片存储。}
+
+\pnum 命令 \code{memory\_read(base, n, a)} 和 \code{memory\_write(base, n, a)} 分别声明通过给定基址寄存器进行的读取和写入。基址必须是 \code{in} 或 \code{inout} 寄存器操作数。有效地址由指令确定。
+
+\pnum 访问大小 \code{n} 表示正整数字节数。\code{scalable(n)} 表示将该字节数乘以当前向量伸缩倍数。有效地址必须按 \code{a} 字节对齐。可选的对齐参数必须是二的非负整数次幂，默认按一字节对齐。
+
+\pnum 指令可以同时声明通过同一个基址读取和写入。仅凭这两项声明不保证原子性，也不构成内存屏障。
+
+\begin{lstlisting}[language=Jvav]
+memory_read(left, scalable(16))
+memory_read(right, scalable(16))
+memory_write(destination, scalable(16))
+\end{lstlisting}
+
+\example{伸缩倍数为二时，这三次访问各涉及 32 字节。}
+
+\pnum 对于存放在连续栈帧槽中的数组，\code{load\_element(dst, index, first, count, bits)} 读取指定下标处的元素。前两个实参为寄存器编码，其余实参依次指定首个槽、元素个数和元素位宽。若下标超出 $[0,\mathit{count})$，则必须在访问前触发陷阱。
+
+\pnum 成员 \code{fence(order)} 和 \code{dynamic\_fence(order)} 实现 \clause{atomics.fences} 规定的内存顺序。前者接受常量内存顺序的枚举序号，后者接受运行时保存该序号的寄存器。常量宽松顺序无需生成指令。
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{分支与活跃值}{arch.branch}
+
+\pnum 分支在同一次函数调用内转移控制。其目标位置必须符合选择、迭代和跳转语句的语义（\clause{stmt.selection}、\clause{stmt.iteration}、\clause{stmt.jump}）。条件分支每次执行时只对条件求值一次。
+
+\pnum 成员 \code{jump(displacement)} 无条件转移控制。成员 \code{jump\_if\_zero(condition, displacement)} 在条件寄存器中的值为零时转移控制，否则从分支序列之后继续执行。
+
+\pnum 位移量按字节计算，起点为分支序列的首字节，终点为目标位置。\code{uint32} 实参保存该位移量作为 32 位有符号整数的补码表示。跳转目标位于分支之前时，位移量为负。
+
+\pnum 目标位置确定后，分支编码的长度必须保持不变。位移量必须满足所选编码的范围和对齐要求。违反任一要求的分支非良构。
+
+\example{从字节偏移 48 跳到字节偏移 36 的位移量为 $-12$，对应的实参为 \code{0xfffffff4}。若编码以四字节的字为单位，则有符号位移字段表示 $-3$。}
+
+\pnum 多条路径汇合时，每个活跃值均取自实际经过的路径。将这些值移至目标位置时，必须保留每个源值直至其最后一次使用。控制回到循环条件时也适用此规则。
+
+\pnum 若两个候选值均已就绪，\code{select(destination, condition, yes, no)} 可以省去分支。条件为真时写入 \code{yes}，否则写入 \code{no}。选择操作必须保留所选路径上的副作用与陷阱，且不得引入另一条路径上的副作用或陷阱。
+
+\begin{lstlisting}[language=Jvav]
+fun exchange(count: int32, x: int64, y: int64): int64 {
+    var a = x
+    var b = y
+    for (var i = 0: i < count: i += 1) {
+        val saved = a
+        a = b
+        b = saved
+    }
+    return a - b
+}
+\end{lstlisting}
+
+\example{在 \code{exchange(1, 3, 8)} 中，再次检查循环条件时 \code{a} 为 8，\code{b} 为 3。函数返回 5。若迭代两次，函数返回 $-5$。}
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{实参位置与调用帧}{arch.abi}
+
+\pnum 寄存器架构可以为形参数量固定的函数定义应用程序二进制接口（ABI）。每个形参的类型为 \code{double} 或 32 位、64 位整数类型。调用方与被调用方对每个实参和返回值的位置、位宽及表示必须约定一致（\clause{platform.abi}）。
+
+\pnum ABI 按形参顺序对运行时实参分类。整数实参和浮点实参分别从零开始编号。类别标记 \code{floating} 对整数为零，对 \code{double} 为一。\code{bits} 表示形参类型的位宽。
+
+\pnum 若序号小于 \code{argument\_register\_count(floating)}，则该序号指定这一类中的实参寄存器。其余实参依形参顺序放在栈上，起始位置相对于调用时调用方的栈指针偏移零字节。
+
+\pnum 对每个栈上传递的实参，将下一个空闲偏移量向上对齐至 \code{argument\_alignment(bits)}，再从该位置预留 \code{argument\_size(bits)} 字节。预留的空间必须容纳整个实参。最终大小向上对齐至 \code{stack\_alignment()}。对齐值均以字节计，且必须为二的非负整数次幂。
+
+\example{假定每类各有八个实参寄存器。传入八个整数后，再传入的 \code{double} 仍使用第一个浮点寄存器。若随后的两个实参均为 32 位整数，大小和对齐值均为四字节，则它们在栈上的偏移量分别为 0 和 4。若栈按 16 字节对齐，此次调用需要 16 字节。}
+
+\pnum 每次调用都有独立的帧。成员 \code{begin\_frame(slots, outgoing\_bytes)} 为所需数量的帧槽（\clause{arch.width}）和本函数各次调用中最大的传出实参区预留空间。后者以字节计。两个区域不得重叠。
+
+\pnum 成员 \code{receive\_parameter} 将传入的实参移至帧槽，成员 \code{pass\_argument} 将帧槽中的值移至传出位置。两者按下表顺序接收实参。
+
+\begin{drafttable}{P{.31\linewidth}Y}
+\textbf{实参} & \textbf{含义} \\\midrule
+\code{slot} & 值所占的首个帧槽，类型为 \code{stack\_slot}。\\
+\code{position} & 该类实参中从零开始的序号。\\
+\code{bits} & 实参的位宽。\\
+\code{stack\_offset} & 栈上传递时以字节计的偏移量，寄存器传递时为零。\\
+\code{floating} & 类别标记。\\
+\end{drafttable}
+
+\pnum 除帧槽外，该 ABI 各成员的实参和查询结果均为 \code{uint32} 类型。查询不得产生程序字。
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{调用、返回与重定位}{arch.linkage}
+
+\pnum 按 \clause{arch.abi} 进行调用时，放置一个实参必须保留其余实参尚需使用的值。调用方必须保留调用后仍然活跃的值，包括存放在被调用方可以改写的寄存器中的值。
+
+\pnum 实参全部就位后，直接调用通过 \code{invoke()} 将控制转移给被调用方。对于间接调用（\clause{expr.indirect}），调用方在实参求值前保存目标地址。成员 \code{invoke\_indirect(slot)} 从指定帧槽读取该地址。地址为空时终止执行，否则以已经就位的实参调用目标函数。
+
+\pnum 被调用方正常返回后，\code{resume\_frame(outgoing\_bytes)} 恢复对调用方帧的访问并保留返回值。每次递归调用都有独立的返回位置和活跃值。
+
+\pnum 成员 \code{return\_value(slot, bits, floating)} 将结果从被调用方的帧移至约定的返回位置。成员 \code{call\_result(slot, bits, floating)} 将调用方需要的结果从该位置移入调用方的帧。\code{void} 调用无需这两次传递。
+
+\pnum 每次正常退出时，\code{end\_frame()} 恢复栈指针和被调用方须保留的寄存器，再将控制交还调用方。无论是显式执行 \code{return}，还是执行到 \code{void} 函数末尾，均适用此规则。
+
+\pnum 对于可重定位代码，\code{object\_format()} 和 \code{machine\_id()} 分别标识目标格式和目标机器。成员 \code{call\_relocation()} 指定如何将 \code{invoke()} 所产生序列起点处的引用绑定到被调用方的符号。该引用指向函数入口，附加值为零。
+
+\pnum 对本地定义的调用必须解析到该定义，递归调用亦然。外部引用采用声明的链接名（\clause{platform.abi}）。引用解析必须保持调用约定和调用的返回位置不变。
+
+\pnum 分两步形成外部函数地址时，\code{external\_page\_relocation()} 和 \code{external\_offset\_relocation()} 分别指定两步使用的重定位。依次执行 \code{address\_page(d)} 和 \code{external\_address\_offset(d)} 后，寄存器 \code{d} 中必须存有可调用的函数地址。
+
+\begin{lstlisting}[language=Jvav]
+extern "" fun report(value: int64): int64
+
+fun calculate(a: int32, b: int64): int64 {
+    var result = b
+    for (var i = 0: i < a: i += 1) {
+        result += i
+    }
+    return report(result)
+}
+\end{lstlisting}
+
+\example{调用 \code{calculate(4, 10)} 时，实参 16 传给外部定义的 \code{report}。该函数的返回值即为 \code{calculate} 的结果。}
 \end{draftclause}

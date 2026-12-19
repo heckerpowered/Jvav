@@ -1,0 +1,19 @@
+\begin{draftclause}{密码学原语与 X25519}{lib.primitives}
+
+\pnum \code{constant\_time\_select} 的两个值实参均求值，条件为真时取第一个，否则取第二个。主模板用掩码在同一类型的两个 8、16、32 或 64 位整数之间选择。\code{constant\_time\_swap} 读写两处互不重叠的可写位置，当且仅当条件为真时交换其值。
+
+\pnum \code{constant\_time\_equal} 将长度视为公开信息。长度不等时返回假。等长时读取两个跨度的全部字节，当且仅当对应字节全部相等时返回真。\code{secure\_zero} 通过易失访问将所给范围的每个字节写零，不擦除其他副本。两种遍历的耗时均与访问字节数成正比。
+
+\pnum 带说明符的函数所受限制见 \clause{expr.constant.time}。
+\pnum 在 \code{std.crypto.field25519} 中，\code{field\_element} 按权重递增的顺序存储五个 64 位无符号分量。第 $i$ 个分量的权重为 $2^{51i}$，下标从零开始。构造函数原样保存各分量。算术函数接受所有这样的表示，返回模 $p=2^{255}-19$ 的最小非负剩余，每个分量均小于 $2^{51}$。\code{invert} 对非零元素返回乘法逆元，对零返回零。
+
+\pnum \code{from\_bytes} 按小端序读取区间的前 32 字节，清除第 255 位，再对 $p$ 取模。\code{to\_bytes} 将规范的小端表示写入目标区间的前 32 字节。区间不足 32 字节时触发陷阱，目标区间可能已部分写入。
+
+\pnum 同时导入两个命名空间后，\code{std.crypto} 中选择和交换的专用化会原样保留所选值的五个分量。
+
+\pnum 在 \code{std.crypto.x25519} 中，\code{x25519} 实现 RFC 7748 第 5 节定义的函数。它使用每个区间的前 32 字节，读取标量时按规定置位和清位，以小端序写出规范坐标。区间不足 32 字节时触发陷阱，目标区间可能已部分写入。\code{x25519\_public\_key} 使用基点坐标 9 派生公钥。
+
+\pnum \code{x25519\_shared\_secret} 写出的结果与 \code{x25519} 相同，当且仅当输出的 32 字节全为零时返回假。返回假时，调用方须中止密钥协商。私钥生成和后续的密钥派生由调用方负责。
+\end{draftclause}
+
+\input{chapters/generated/primitives}

@@ -1,0 +1,29 @@
+\begin{draftclause}{Decimal formatting}{platform.library}
+
+\pnum For every \code{int} value, \code{std\_int\_to\_string} returns its decimal representation as a string of ASCII bytes. A minus sign precedes the digits exactly when the argument is negative.
+
+\pnum Zero has the representation \code{"0"}. The first digit of any other result is nonzero.
+
+\begin{drafttable}{P{.59\linewidth}Y}
+\textbf{Call} & \textbf{Result} \\\midrule
+\code{std\_int\_to\_string(-2147483648)} & \code{"-2147483648"} \\
+\code{std\_int\_to\_string(0)} & \code{"0"} \\
+\code{std\_int\_to\_string(42)} & \code{"42"} \\
+\end{drafttable}
+\end{draftclause}
+
+\begin{draftclause}{Saturating arithmetic}{platform}
+
+\pnum The function \code{std\_int\_saturating\_add} returns the sum of its arguments. The function \code{std\_int\_saturating\_sub} returns their difference. If the mathematical result falls outside the range of \code{int}, the function returns the nearer endpoint.
+
+\example{\code{std\_int\_saturating\_add(2147483640, 10)} returns \code{2147483647}.}
+\end{draftclause}
+
+\begin{draftclause}{ASCII digits}{library.ascii}
+
+\pnum The function \code{ascii\_is\_digit} returns \code{true} exactly for codes from \code{0x30} through \code{0x39}.
+
+\pnum For an ASCII hexadecimal digit, \code{ascii\_hex\_value} returns its value from 0 through 15. Uppercase and lowercase letters have the same value. For any other input the function returns \code{-1}.
+
+\example{The codes \code{0x41} and \code{0x61} both denote the digit with value 10.}
+\end{draftclause}

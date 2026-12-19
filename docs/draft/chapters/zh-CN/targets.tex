@@ -1,0 +1,150 @@
+\topic{目标与指令接口}
+\lead{源文件选择先于名字查找。选入的接口仍可能要求特定执行环境或输出格式。}
+
+\begin{draftclause}{源文件选择}{lib.target}
+
+\pnum 文件开头的 \code{// jvav:target } 后可写一个标签。标签匹配编译目标时选入文件。开头允许 UTF-8 字节序标记。标签之后的首个空格、制表或换行结束标签。无标签或无法识别的标签均保留文件。
+
+\pnum \code{linux\_arm64}、\code{linux\_x86\_64}、\code{darwin\_arm64} 与 \code{darwin\_x86\_64} 组成 \code{posix}。加上 \code{windows} 构成 \code{hosted}。\code{provider} 选择外部流实现。仅选入的源码贡献声明，选入集合内的冲突仍是错误。
+
+\end{draftclause}
+
+\begin{draftclause}{项目描述}{lib.build}
+
+\pnum 在项目模式下，单独翻译的 \code{build.jvav} 导入 \code{std.build} 并定义下列非模板入口。实参按值传递。标志分别表示 JVM 或 MSIL 输出，其他输出及仅检查时两者均为假。返回的名称提供默认输出文件的主名。名称非空，不得含控制字符或保留的文件名字符，也不得以句点或空格结尾。
+
+\begin{lstlisting}[language=Jvav]
+consteval fun build(context: build_context): project = project("demo")
+\end{lstlisting}
+\pnum 源文件发现从同级 \code{src} 目录递归收集普通 \code{.jvav} 文件，按路径排序并跳过嵌套项目目录。须至少有一个源文件。
+
+\end{draftclause}
+
+\input{chapters/generated/build}
+
+\begin{draftclause}{编译器操作}{lib.builtins}
+
+\pnum 内存谓词及假定见 \clause{storage.assume}。\code{\_\_is\_same} 见 \clause{lib.meta}，\code{\_\_fastfail} 见 \clause{lib.bytes}，\code{\_\_syscall3} 见 \clause{lib.syscall}。下列 \code{T} 与 \code{enum} 是各操作的类型占位记号。使用这些保留名字无需导入。
+
+\pnum \code{\_\_exchange\_acquire} 以获取顺序原子替换一个字并返回旧值。\code{\_\_store\_release} 以释放顺序原子写入。两者都要求 \code{unsafe} 及存活、可写、按四字节对齐的 \code{uint32}。\code{\_\_fence} 按 \clause{atomics.order} 中的枚举位置应用相应顺序。
+
+\end{draftclause}
+
+\input{chapters/generated/builtins}
+
+\begin{draftclause}{指令语句}{lib.assembly}
+
+\pnum 命名空间 \code{std.intrinsic.aarch64}、\code{std.intrinsic.x86\_64}、\code{std.intrinsic.jvm} 和 \code{std.intrinsic.msil} 提供指令名。指令语句由可见的指令名和圆括号括起的操作数列表组成。左圆括号必须与指令名位于同一行。指令语句是非纯操作。
+
+\pnum 助记符用小写字母书写，句点逐一替换为下划线。\code{break}、\code{return} 和 \code{throw} 末尾须加下划线。条件分支的指令名包含所选条件，如 \code{b\_ge(done)}。
+
+\pnum 调用构成更大表达式的一部分时，适用普通表达式的规则。与寄存器同名的局部绑定隐藏该寄存器。以 Jvav 值为实参调用原生指令时，适用 \clause{arch.call} 的规则。分支可以用标签指明目标。指令所属的目标平台必须唯一确定，并须支持所用指令、操作数形式及所需特性。
+
+\pnum 同一块中连续出现且目标相同的指令语句组成一个序列。语句 \code{label(name)} 在序列中定义一个位置。标识符在序列内必须唯一，且不得与物理寄存器同名。分支可以引用在后文定义的标签。分支与所引用的标签须位于同一序列。
+
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{原生指令}{lib.native}
+
+\pnum 原生指令序列若构成整个函数体并以控制转移结束，则由该序列履行调用约定。序列从函数入口规定的位置取得实参，并须按约定保留寄存器和栈状态。
+
+\pnum 此类函数不得抛出异常。形参数量须固定，各形参均按值接收标量。返回类型须为标量类型或 \code{void}。签名中的整数类型宽度不得超过 64 位。此类函数不得声明为 \code{forceinline}。
+
+\pnum 嵌在普通代码中的原生指令序列须顺序执行至末尾，并保留周围计算所需的状态。
+
+\begin{lstlisting}[language=Jvav]
+import std.intrinsic.aarch64
+
+fun sum(a: int64, b: int64): int64 {
+    add(x0, x0, x1)
+    ret()
+}
+\end{lstlisting}
+\example{在 AArch64 上，两个实参分别位于 \code{x0} 和 \code{x1}。加法用两数之和替换第一个实参。在 x86-64 上，若实参位于 \code{rdi} 和 \code{rsi}，结果应写入 \code{rax}，则相应的函数体为 \code{mov(rax, rdi); add(rax, rsi); ret()}。}
+
+\end{draftclause}
+
+\begin{draftclause}{操作数栈}{lib.stack}
+
+\pnum JVM 或 MSIL 指令序列的操作数栈在入口处为空。控制路径汇合时，栈高度须相同，各位置的类型须相容。顺序执行至后续普通代码时，栈须为空。返回指令必须与函数的结果类型匹配。槽位操作数可以指名可见的绑定。写入须遵守该绑定的写权限。
+
+\begin{lstlisting}[language=Jvav]
+import std.intrinsic.jvm
+
+fun sum(a: int, b: int): int {
+    iload(a)
+    iload(b)
+    iadd()
+    ireturn()
+}
+\end{lstlisting}
+\example{两条加载指令各将一个整数压栈。加法以两数之和替换它们，返回指令将和弹出。相应的 MSIL 函数体为 \code{ldarg\_0(); ldarg\_1(); add(); ret()}。}
+
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{目标特性}{lib.features}
+
+\pnum 在机器描述内，\code{target.supports} 使用目标自身的 \code{cpu\_feature} 查询翻译目标启用的特性。特性集合初始为空，与宿主处理器无关。
+
+\end{draftclause}
+
+\input{chapters/generated/features}
+
+\begin{draftclause}{托管指令索引（资料性）}{lib.managed}
+
+\pnum 左栏给出编码中的操作数布局，右栏列出采用该布局的助记符。短横线表示无编码操作数。索引覆盖 JVM 与 MSIL 指令表，不含保留操作码。表中另有操作码字节与栈效果。AArch64 与 x86-64 的原生汇编目录还包含 \clause{lib.arm} 声明之外的参考条目。
+
+\end{draftclause}
+
+\input{chapters/generated/managed}
+
+\topic{补充资料}
+\lead{本节为资料性内容，记录编译器推导结果、另行提供的函数和实验性机器接口。}
+
+\begin{draftclause}{编译器推导的签名}{lib.facts}
+
+\pnum 下列签名展示编译器对标量及整数格式化模块中普通函数的分析。显式说明符予以保留。其他事实包括候选值、谓词蕴含和长度，见 \clause{effect.inference}。证明能力提高可以改变显示结果而不改变库契约。未显示某项不能据此断定其不成立。
+
+\end{draftclause}
+
+\input{chapters/generated/inference}
+
+\begin{draftclause}{无名命名空间源码}{lib.compat}
+
+\pnum 下列兼容源码须显式纳入。最小值、最大值及符号见 \clause{lib.numbers}。ASCII 操作见 \clause{lib.ascii}。\code{std\_decimal\_digit\_text} 将 0 至 9 映射到对应的单字符十进制字符串，其他输入返回空字符串。
+
+\end{draftclause}
+
+\input{chapters/generated/compat}
+
+\input{chapters/zh-CN/compat}
+
+\begin{draftclause}{实验性机器模型}{lib.machine}
+
+\pnum 以下声明配合 \clause{arch.call} 所属提案。根架构提供收尾操作。寄存器机器提供寄存器组、栈槽及选择操作。栈机器读写局部槽并装入常量。寄存器切片按所列写入模式更新，操作枚举标识选择请求。
+
+\end{draftclause}
+
+\input{chapters/generated/machines}
+
+\begin{draftclause}{AArch64 描述与编码}{lib.arm}
+
+\pnum 裸映像入口用 \code{x16} 接收帧地址，用 \code{x30} 接收返回地址。原生变体对 Darwin、Linux、Windows 分别选择 Mach-O、ELF、COFF。整数和浮点参数类别分别分配寄存器。以下声明保留寄存器编码、分组及指令操作数方向。目标定义提供发射及重定位规则。
+
+\end{draftclause}
+
+\input{chapters/generated/aarch64}
+
+\input{chapters/generated/instructions}
+
+\begin{draftclause}{示例目标}{lib.samples}
+
+\pnum 另行提供的 \code{tiny8} 与 \code{stack32} 源码分别演示采用八位分量的寄存器机器和采用 32 位局部槽的栈机器。两者均不隐式导入。
+
+\end{draftclause}
+
+\input{chapters/generated/samples}
+
+\input{chapters/generated/additional}

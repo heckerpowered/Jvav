@@ -6,45 +6,136 @@
 \pnum The symbol \code{name} denotes an identifier. See \clause{basic.import} for lookup.
 
 \begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
-unit       = [ "namespace" path ] { "import" path }
-             { global | action | ";" }
+unit       = { ";" } [ "namespace" path { ";" } ]
+             { "import" path { ";" } } { global | action | ";" }
 path       = name { "." name }
-global     = [ visibility ] ( binding | function | external | enum )
+global     = [ visibility ] function | binding | external
+           | enum | named | structure | class | conceptDecl
 enum       = "enum" name "{" name { "," name } [ "," ] "}"
 visibility = "public" | "private"
-function   = [ specifiers ] header block
-specifiers = inlining [ "pure" ] | "pure" [ inlining ]
+function   = { specifier } ( header | opHeader ) [ constraint ] { contract }
+             ( block | "=" expression )
+specifier  = inlining | "pure" | "noexcept" | "constexpr" | "consteval"
+           | "noalloc" | "isolated" | "noreturn" | "nodiscard" | "unsafe"
+           | "constant_time"
 inlining   = "inline" | "forceinline"
 external   = "extern" string ( decl | "{" { decl | ";" } "}" )
-decl       = [ inlining ] header
-header     = "fun" name "(" [ parameters ] ")" [ typeClause ]
+decl       = { inlining | "noexcept" | "nodiscard" | "unsafe" } header
+             { precondition }
+header     = "fun" [ receiver "." ] name [ patterns ]
+             "(" [ parameters ] ")" [ typeClause ]
+conceptDecl = "concept" name patterns [ "(" [ parameters ] ")" ]
+              ( "=" expression | requirements )
+constraint = "requires" ( "(" expression ")" | requirements )
+requirements = "{" requirement { separator requirement } [ separator ] "}"
+requirement = expression [ ":" type ]
+separator  = ";" | lineBreak
+receiver   = path [ templateArgs ]
+patterns   = "<" pattern { "," pattern } ">"
+pattern    = ( name typeClause | type ) [ "..." ] | literal
+literal    = [ "-" ] ( integer | floating ) | character | string
+           | "true" | "false" | "nullptr"
+type       = { "const" | "volatile" } ( path [ templateArgs ] | bitType )
+             { "*" | "[" digits "]" }
+           | functionType
+functionType = [ "extern" string ] "(" [ inputs ] ")" "->" type
+inputs     = input { "," input } [ "," ]
+input      = [ name ":" ] type
 parameters = parameter { "," parameter } [ "," ]
-parameter  = name typeClause
-typeClause = ":" path
-binding    = ( "let" | "var" ) name [ typeClause ] "=" expression
+parameter  = [ "constexpr" ] name typeClause [ "..." | "=" expression ]
+           | name ":" ( "view" | "mut" ) type [ "..." ]
+typeClause = ":" type [ "?" ]
+bitType    = ( "bitint" | "ubitint" ) "(" ( digits | name ) ")"
+binding    = kind name [ typeClause ] "=" ( expression | "{" "}" )
+kind       = [ "constexpr" ] "val" | "var"
 \end{lstlisting}
 
+\pnum Widths follow \clause{types.integer}. Specifiers and constant evaluation follow \clause{expr.constant} and \clause{expr.inline}.
+
 \pnum Visibility follows \clause{basic.scope}. External declarations follow \clause{platform.ffi}.
+
+\pnum Patterns follow \clause{temp.decl}. An external declaration must omit \code{patterns}. A named width must denote an integer template value parameter. See \clause{temp.deduct} for argument lists and comparisons and \clause{temp.if} for compile-time branches.
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{Operator function headers}{grammar.operator}
+
+\begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
+opHeader   = "operator" "fun" arithmetic "(" operand ","
+             operand [ "," ] ")" typeClause
+arithmetic = "+" | "-" | "*" | "/"
+operand    = name typeClause
+\end{lstlisting}
+
+\pnum The contextual identifier \code{operator} introduces an operator function only immediately before \code{fun} in a top-level function header. Visibility and function specifiers precede \code{operator}. See \clause{expr.operator} for parameters and lookup and \clause{expr.constant.time} for the restrictions on \code{constant\_time}.
 \end{draftclause}
 
 \begin{draftclause}{Statements}{grammar.statement}
 
 \begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
-block      = "{" { statement } "}"
+block      = "{" { statement | ";" } "}"
+body       = statement | ";"
 statement  = binding | action
-action     = block | expression | selection | iteration
+action     = [ "constexpr" | "unsafe" ] block | [ "discard" ] expression
+           | selection | iteration | instructionStatement
            | "break" | "continue" | "return" [ expression ]
-selection  = "if" expression statement [ "else" statement ]
-iteration  = "while" expression statement
+           | "throw" expression | "try" block handler { handler }
+instructionStatement = name "(" [ targetOperands ] ")"
+handler    = catchHead block
+catchHead  = "catch" [ "(" ( name ":" path | path "." name ) ")" ]
+selection  = "if" [ "constexpr" ] expression body [ [ ";" ] "else" body ]
+iteration  = "while" expression body
+           | "for" "(" name "in" name ")" body
            | "do" statement "while" expression
-           | "for" "(" statement ":" expression ":" expression ")"
-             statement
+           | "for" "(" statement ":" expression ":"
+                   [ "discard" ] expression ")" body
 \end{lstlisting}
 
-\pnum Each expression extends as far as the syntax permits. An \code{else} binds to the nearest unmatched \code{if} (\clause{stmt.selection}).
+\pnum For instruction recognition and the target-specific sequence \code{targetOperands}, see \clause{lib.assembly}.
 
-\pnum A line break, closing brace, semicolon or end of input immediately after \code{return} leaves the statement without an operand (\clause{lex.syntax}).
+\pnum Statement boundaries follow \clause{lex.syntax}. A semicolon alone denotes an empty \code{body}. Colons separate the parts of a \code{for} header.
 
+\pnum An \code{else} binds to the nearest unmatched \code{if} (\clause{stmt.selection}). At most one semicolon may precede \code{else}, including one denoting an empty branch.
+\end{draftclause}
+
+\begin{draftclause}{Type aliases, named scalars and function contracts}{grammar.contract}
+
+\begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
+structure  = "struct" name [ [ patterns ] "{" member { member } "}" ]
+           | layout { layout } "struct" name "{" member { member } "}"
+           | { layout } "union" name "{" alternative { alternative } "}"
+layout     = ( "pack" | "alignas" ) "(" digits ")"
+alternative = "var" name typeClause [ "," ]
+member     = ( field | "mut" "var" name typeClause ) [ "," ] | method
+class      = "class" name [ [ patterns ] "{" classItem { classItem } "}" ]
+classItem  = field [ "," ] | method
+field      = ( "var" | "val" ) name typeClause
+method     = { specifier | "view" | "mut" | "static" }
+             "fun" name [ patterns ] "(" [ parameters ] ")" [ typeClause ]
+             { contract } ( block | "=" expression )
+named      = "distinct" name "=" scalar
+           | "using" name "=" ( path | bitType | functionType )
+           | "using" name "=" scalar "[" [ bound ] ".." [ bound ] "]"
+scalar     = name | bitType
+bound      = [ "-" ] digits
+contract   = precondition | "ensures" post { "&&" post }
+precondition = "requires" ( "true" | pre { "&&" pre } )
+           | "unsafe" "requires" safety { "&&" safety }
+pre        = guarded | exclusive
+post       = relation | [ "!" ] exclusive
+exclusive  = "__exclusive" "(" name ")"
+safety     = pre | predicate "(" name "," ( name | digits ) ")"
+predicate  = "__readable" | "__writable" | "__aligned"
+guarded    = [ [ "!" ] name "||" ] relation
+relation   = term compareOp term
+term       = name | bound
+\end{lstlisting}
+
+\pnum Member function modifiers follow \clause{expr.method}. At most one occurrence of \code{static}, \code{view} or \code{mut} is permitted in the modifier list.
+
+\pnum Type aliases and named scalars follow \clause{types.named}. See \clause{effect.limits}, \clause{effect.return}, \clause{effect.contract}, \clause{effect.inference} and \clause{effect.safety} for function contracts.
+
+\pnum \code{distinct} and \code{using} have special meaning only when introducing a named scalar or type alias declaration. See \clause{temp.constraints} for constraints and requirement expressions. Other uses of \code{requires} and \code{ensures} after a function header introduce contracts.
 \end{draftclause}
 
 \topic{Expression syntax}
@@ -54,21 +145,47 @@ iteration  = "while" expression statement
 
 \pnum The lexical rules are in §§\ref{topic:3}–\ref{topic:4}. The symbol \code{digits} denotes one or more decimal digits. Only nonempty lists may end in a comma.
 
-\begin{lstlisting}
+\begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
 expression  = assignment
-assignment  = name assignOp assignment | disjunction
-assignOp    = "=" | "+=" | "-=" | "*=" | "/=" | "&=" | "|=" | "^="
+assignment  = unary assignOp assignment | fallback
+fallback    = disjunction [ "??" fallback ]
+assignOp    = "=" | "+=" | "-=" | "*=" | "/=" | "%="
+            | "<<=" | ">>=" | "&=" | "|=" | "^="
 disjunction = conjunction { ( "|" | "||" | "^" ) conjunction }
 conjunction = comparison { ( "&" | "&&" ) comparison }
-comparison  = sum { compareOp sum }
+comparison  = shift { compareOp shift }
 compareOp   = "==" | "!=" | "<" | "<=" | ">" | ">="
+shift       = sum { ( "<<" | ">>" ) sum }
 sum         = product { ( "+" | "-" ) product }
-product     = unary { ( "*" | "/" ) unary }
-unary       = ( "+" | "-" | "!" | "~" ) unary | primary
-primary     = integer | floating | string | "true" | "false"
-            | path [ "(" [ arguments ] ")" ]
-            | "(" expression ")"
-arguments   = expression { "," expression } [ "," ]
+product     = unary { ( "*" | "/" | "%" ) unary }
+unary       = ( "+" | "-" | "!" | "~" | "&" | "*" ) unary
+            | "(" castType ")" unary | postfix
+            | "try" [ "?" | "!" ] unary
+            | "try" valueBlock valueHandler { valueHandler }
+valueBlock  = "{" expression [ ";" ] "}"
+valueHandler = catchHead valueBlock
+castType    = integerType | path | { "const" | "volatile" } path "*" { "*" }
+integerType = "int" | "int8" | "int16" | "int32" | "int64"
+            | "uint8" | "uint16" | "uint32" | "uint64" | bitType
+postfix     = primary { "[" expression [ "..<" expression ] "]"
+                      | "(" [ arguments ] ")"
+                      | "." name [ [ templateArgs ] "(" [ arguments ] ")" ] }
+primary     = "requires" requirements | path templateArgs
+            | literal | ( "sizeof" | "alignof" ) "(" type ")"
+            | "offsetof" "(" type "," path ")"
+            | "(" [ expression op ] "..." op name ")"
+            | "(" name op "..." [ op expression ] ")"
+            | "noexcept" "(" expression ")"
+            | path [ [ templateArgs ] "(" [ arguments ] ")" ]
+            | "(" expression ")" | "{" elements "}"
+op          = compareOp | "+" | "-" | "*" | "/" | "%" | "<<" | ">>"
+            | "&" | "|" | "^" | "&&" | "||"
+templateArgs = "<" templateArg { "," templateArg } ">"
+templateArg = [ "view" | "mut" ] type | expression | name "..."
+arguments   = argument { "," argument } [ "," ]
+argument    = element | name ":" expression
+elements    = element { "," element } [ "," ]
+element     = expression | name "..."
 floating    = ( digits "." [ digits ] | "." digits ) [ exponent ]
             | digits exponent
 exponent    = ( "e" | "E" ) [ "+" | "-" ] digits
@@ -77,7 +194,7 @@ exponent    = ( "e" | "E" ) [ "+" | "-" ] digits
 
 \begin{draftclause}{Grouping}{expr}
 
-\pnum Binary operators at one level group to the left, except for assignment, which groups to the right. Evaluation order is a separate rule (\issue{O07}).
+\pnum Binary operators at one level group to the left, except for assignment and \code{??}, which group to the right. Evaluation order is a separate rule (\issue{O07}).
 
 \begin{drafttable}{P{.27\linewidth}Y}
 \textbf{Expression} & \textbf{Grouping and consequences} \\\midrule

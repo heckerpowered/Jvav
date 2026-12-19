@@ -4,8 +4,8 @@
 \begin{draftclause}{Source text and values}{open}
 
 \question{O01}{Source text}{Which source encodings are permitted? How should identifiers beyond ASCII be normalized? Which bytes may appear in strings or comments?}
-\question{O02}{Syntax}{Should the language also accept \code{val}? Where else may separators be used? How do collection loops coexist with three-part loops? What distinguishes a transition result from a block?}
-\question{O03}{Numeric types}{What happens on integer overflow, division by zero or division of the minimum integer by negative one? How do floating-point operations round their results and handle exceptional values?}
+\question{O02}{Syntax}{Where else may separators be used? How do collection loops coexist with three-part loops? What distinguishes a transition result from a block?}
+\question{O03}{Numeric types}{How do floating-point operations round their results and handle exceptional values?}
 \question{O04}{Object identity and ownership}{What determines object identity and storage duration? How do copying and destruction affect resources? Does a move preserve identity? Who destroys an argument passed with \code{move}? Which operations can a program observe and which may an implementation omit?}
 \end{draftclause}
 
@@ -13,7 +13,7 @@
 
 \question{O05}{Modules and initialization}{How do imports expose public names across modules? What determines the entry point? What happens when a variable is read before its initializer executes?}
 \question{O06}{Declarations}{How do defaults, named arguments and type inference affect the choice of an overload? Which rules apply to members, callable values and iteration protocols? Which value categories are retained? Which temporaries and converted arguments can bind to a mutable parameter (\clause{access.param.mut})?}
-\question{O07}{Evaluation order}{In what order are receivers, arguments, operands and assignment targets evaluated? Which side effects of one argument are visible to another? How are computation and application of a transition sequenced?}
+\question{O07}{Evaluation order}{Beyond the call order in \clause{expr.args}, in what order are operands and assignment targets evaluated? How are computation and application of a transition sequenced?}
 \question{O08}{Side effects}{How does \code{transition fun} constrain a call? How do allocation, mutable borrows, indirect calls and demand for deferred results affect a function’s purity?}
 \end{draftclause}
 
@@ -44,12 +44,12 @@
 \question{O17}{Capture and demand}{Which calls in \code{defer combine(first(), second())} occur at creation? What triggers demand, how do nested deferred computations interact and which borrows can the result retain?}
 \question{O18}{Deferred transitions}{When are the root, its state and its lineage determined? How do demand, reuse of a cached result, replay and intervening writes affect those choices?}
 \question{O19}{Context resolution}{Which providers are in scope and how do overrides affect priority? How are missing or ambiguous providers and indirect calls handled? Can a context parameter convey write access, and how is that permission declared?}
-\question{O20}{Concurrency}{Under what conditions may loop iterations or transitions execute in parallel? Which operations synchronize threads? How are memory accesses ordered, what constitutes a data race and when does a commit become visible?}
+\question{O20}{Concurrency}{Under what conditions may loop iterations or transitions execute in parallel? Which operations synchronize threads? How are memory accesses ordered, what constitutes a data race and when does a commit become visible? When must a mutex admit waiting threads, and in what order (\clause{thread.lock.retention})?}
 \end{draftclause}
 
 \begin{draftclause}{Language and platform interfaces}{open.platform}
 
-\question{O21}{Language facilities}{Which rules govern classes, dispatch, generics and operators? When do typed transformations take place? How are generated names, hygiene and side effects handled?}
+\question{O21}{Language facilities}{Which rules govern inheritance, dispatch and operators? When do typed transformations take place? How are generated names, hygiene and side effects handled?}
 \question{O22}{Libraries and foreign calls}{How are errors and side effects communicated across an interface? What determines pointer lifetime, resource ownership and compatibility of function types beyond direct calls?}
 \question{O23}{Diagnostics and conformance}{Which violations require diagnostics? How are program errors distinguished from unsupported features? What limits and extension rules apply to a conformance claim?}
 \question{O24}{Failure and termination}{Which failures and traps are observable? How do resource limits and nontermination affect behavior? When may a pure computation be omitted, repeated or reordered?}
@@ -60,7 +60,7 @@
 
 \begin{draftclause}{Declarations and expressions}{sources.revision}
 
-\pnum Global declarations are public by default. The modifier \code{private} limits the visibility of a variable or function to its declaring file (\clause{basic.scope}).
+\pnum Top-level bindings are file-local. A function is public by default and can be made private to its file (\clause{basic.scope}).
 
 \pnum Line and block comments separate tokens. Physical line breaks inside comments count when determining whether a \code{return} statement has an operand (\clause{lex.comment}, \clause{lex.syntax}).
 
@@ -69,12 +69,31 @@
 
 \begin{draftclause}{Functions}{revision.functions}
 
+\pnum Function calls accept named arguments and runtime defaults. Evaluation proceeds in source order for explicit arguments, then in parameter order for omitted arguments (\clause{expr.args}).
+
+\pnum Binary arithmetic operators can be overloaded for structures (\clause{expr.operator}). In a \code{constant\_time} function, the selected overload must satisfy the constant-time checks (\clause{expr.constant.time}).
+
+\pnum The keyword \code{static} declares a structure or class member function that can be called without an object (\clause{expr.method}).
+
 \pnum An external declaration specifies a calling convention for one function or a block of functions (\clause{platform.ffi}).
 
 \pnum The purity rules cover local mutation, access to global bindings and calls across files. A definition marked \code{pure} must satisfy these rules (\clause{effect.pure}).
+
+\pnum Function, class and structure templates accept type parameters, value parameters and packs. Full and partial specializations and \code{if constexpr} determine which code is instantiated (\clause{temp.decl} through \clause{temp.class}).
+
+\pnum A function with an explicit non-\code{void} result can use an expression body (\clause{expr.call}).
 \end{draftclause}
 
 \begin{draftclause}{Proposals}{revision.proposals}
 
-\pnum Sections \ref{topic:12}–\ref{topic:18} describe parameter access, ownership, destruction, transitions with a designated root, deferred evaluation, context parameters and value representation. Sections \ref{topic:21}–\ref{topic:23} retain the issue identifiers from J0001.
+\pnum Section \ref{topic:25} proposes architecture contracts, instruction encodings, direct instruction calls (\clause{arch.call}) and rules for calls between functions (\clause{arch.abi}, \clause{arch.linkage}).
+
+\pnum Sections \ref{topic:18}–\ref{topic:24} describe parameter access, ownership, destruction, transitions with a designated root, deferred evaluation, context parameters and value representation. Sections \ref{topic:28}–\ref{topic:30} retain the issue identifiers from J0001.
+
+\pnum The lock retention proposal allows a thread to hold a mutex across adjacent critical sections without extending the lifetime of either guard (\clause{thread.lock.retention}).
+\end{draftclause}
+
+\begin{draftclause}{Storage and the standard library}{revision.library}
+
+\pnum Section \ref{topic:10} describes native storage, safety and encoded text. Sections \ref{topic:12}–\ref{topic:17} collect library contracts, target interfaces and informative synopses. See \clause{effect.facts} and \clause{effect.safety} for inferred and explicit obligations.
 \end{draftclause}

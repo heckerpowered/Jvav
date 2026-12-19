@@ -1,0 +1,224 @@
+\clearpage
+\begin{draftclause}{函数模板}{temp.decl}
+
+\pnum 在全局函数定义中，函数名后的非空尖括号列表给出\emph{模板模式}。列表的每一项占一个位置。外部声明不得带模板模式。
+
+\pnum 在定义所在的作用域中，先按 \clause{basic.import} 查找类型名。可见的类型名指称该类型，包括同一次编译中稍后声明的类型。查找有歧义或限定名查找失败时，程序非良构。未指称类型的非限定标识符引入类型形参。该标识符在同一模式中再次出现时指称同一个形参。
+
+\pnum 形如 \code{N: int} 的项声明值形参。其名字必须是新标识符，其类型和值的身份遵循 \clause{temp.value}。字面量及枚举项匹配给定的值。类型形参后可以带一个或多个 \code{*}，逐层匹配无修饰的指针。
+
+\pnum 若每一项都单独声明一个新形参，该定义是\emph{主模板}。其余定义是\emph{专用化}。每个模板必须恰有一个主模板，但函数模板可依 \clause{temp.constraints} 声明约束重载。只有主模板引入全局名字（\clause{basic.scope}）。普通函数不得与同一作用域中的模板同名。
+
+\pnum 模板形参在函数签名和函数体中可见。值形参是只读常量。函数形参和局部变量不得与模板形参同名。模板实参不占用函数实参的位置。
+
+\begin{lstlisting}[language=Jvav]
+fun max<T>(a: T, b: T): T {
+    if (a > b) return a
+    return b
+}
+\end{lstlisting}
+\example{若 \code{color} 是可见的枚举类型，\code{max<color>} 指定该类型的专用化。改变类型形参的拼写不会引入另一个主模板。}
+\end{draftclause}
+
+\begin{draftclause}{显式实参与推导}{temp.deduct}
+
+\pnum 推导前，按主模板的函数形参名和默认值匹配函数实参（\clause{expr.args}）。省略的函数实参不参与类型推导。专用化不改变调用处使用的形参名和默认值。
+
+\pnum 在调用中，紧接被调用名字的 \code{<} 开始一个非空模板实参列表，条件是与它配对的 \code{>} 后的下一个词法单元是 \code{(}。括号内的比较符不参与配对。其他情形按运算符解析。值实参中的尖括号比较必须加圆括号。
+
+\pnum 先查找主模板。显式实参从左到右对应主模板形参的一个前缀。类型实参在调用处查找。值实参必须在实例化前求得常量，并按 \clause{types.general} 转换为所声明的类型。转换后的值参与匹配。实参过多、种类不符或转换失败均使程序非良构。
+
+\pnum 值形参必须显式给出。对其余类型形参，将主模板的函数形参类型与对应实参在调用转换前的静态类型匹配。\code{T} 推导出整个类型，\code{T*} 先去掉一层无修饰指针再推导，依此类推。其他形式及预期返回类型不参与推导。每个待推导形参必须得到唯一且一致的类型。
+
+\example{\code{max(1, 2)} 推导出 \code{int}。\code{max(1, 2.0)} 的两次推导冲突。\code{max<double>(1, 2.0)} 已指定类型，选定定义后将 1 转换为 \code{double}。}
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{全特化与偏特化}{temp.spec}
+
+\pnum 专用化必须与主模板属于同一命名空间并具有相同的可见性。私有模板的所有定义必须在同一文件中。查找主模板时一并考虑本次编译中属于它的所有专用化。文件顺序和声明顺序不影响选择。
+
+\pnum 无参数包时专用化与主模板的模式长度必须相同。类型位置只能匹配类型。值位置只能匹配可转换为该位置类型的常量或同类型的值形参。仍含形参的专用化是\emph{偏特化}，其余为\emph{全特化}。
+
+\pnum 模式逐项匹配完整实参列表。具体类型要求类型相同，常量要求转换后的值相同。同一形参的每次出现必须得到相同的替换。只改变形参名或将类型换成同一类型的另一种拼写，所得模式等价。同一模板不得有两个等价模式，约束重载见 \clause{temp.constraints}。
+
+\pnum 对所选专用化和主模板分别代入匹配结果。两者的函数形参类型序列、各形参的常量要求、返回类型以及调用所需的安全条件必须一致。其余函数说明符按所选定义解释。
+
+\begin{lstlisting}[language=Jvav]
+constexpr fun scale<T, N: int>(x: T): T = x + scale<T, N - 1>(x)
+constexpr fun scale<T, 0>(x: T): T = x - x
+constexpr fun scale<int, 0>(x: int): int = 0
+\end{lstlisting}
+
+\example{\code{scale<int, 2>(7)} 依次需要值实参为 2、1 和 0 的实例，结果为 14。最后一步选择全特化。\code{scale<double, 0>(2.5)} 选择偏特化。}
+\end{draftclause}
+
+\begin{draftclause}{专用化的偏序}{temp.order}
+
+\pnum 若模式 B 能匹配模式 A，而 A 不能匹配 B，则 A 比 B 更专用。比较时，将被匹配模式中各个不同的形参视为互不相同的未知类型或未知值。它们只与自身相同，并保留外围的指针层次。每次比较独立进行。
+
+\pnum 若没有专用化匹配，选择主模板。否则必须有一个匹配的专用化比其余每个匹配的专用化都更专用。若不存在这样的定义，调用有歧义，程序非良构。函数体是否有效不参与排序。
+
+\example{对主模板 \code{f<T, U>}，\code{f<int, U>} 和 \code{f<T, int>} 都匹配 \code{f<int, int>}，但彼此不能匹配。加入全特化 \code{f<int, int>} 可以消除该歧义。偏特化 \code{f<T, T>} 只匹配相同类型的实参对。}
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{要求表达式、概念与约束重载}{temp.constraints}
+
+\pnum \code{requires \{ E \}} 是类型为 \code{bool} 的常量表达式。依当前作用域及替换结果检查 E 的名字查找、可访问性、类型和调用匹配。E 不求值，不产生副作用，不要求 E 的类型为 \code{bool}。\code{requires \{ false \}} 为真。\code{E: R} 另要求 E 的静态类型与 R 相同，不作隐式转换。多项要求用换行或分号分隔，依次检查，首项不满足即为假。空列表及语法错误使程序非良构。
+
+\pnum 若要求中的表达式不能成立（包括无匹配或有歧义的调用），该要求为假。检查调用只需要所选声明的签名，不检查被调用函数体。不得以要求表达式掩盖独立声明中的错误。此检查不证明运行时前置条件，也不授权执行不安全操作。
+
+\pnum \code{concept} 在命名空间作用域声明具名约束。其类型形参按位置替换。圆括号中的局部形参只提供假想对象的类型，不创建对象。定义为布尔常量表达式，或以要求列表简写。概念引用 \code{C<T>} 是布尔常量表达式。循环定义非良构。合取和析取从左到右短路。
+
+\pnum 在模板形参列表中，若冒号后为可见的概念应用，则 \code{T: C<T>} 声明类型形参 T 并附加约束 \code{C<T>}。\code{N: int} 仍声明值形参。函数模板可在签名后附加 \code{requires (条件)} 或 \code{requires \{ 要求列表 \}}。各约束取合取。原有的 \code{requires x != 0} 是调用契约，永不参与候选选择。
+
+\pnum 同名函数模板可以在相同推导模式及函数形参类型序列上提供不同约束，允许一个无约束后备定义。先推导实参，再排除约束不满足的候选。匹配的专用化按 \clause{temp.order} 排序。等价模式间，若一个候选包含另一个的全部约束原子且至少多一个，则优先选择前者。展开命名概念中的合取，同一概念的同一实参应用共享其要求。独立书写的要求表达式各自构成原子，不对任意布尔公式作逻辑证明。无唯一最佳候选时报告歧义，无可行候选时报告未满足的要求。选定后函数体中的错误不得触发回退。
+
+\begin{lstlisting}[language=Jvav]
+concept Weighted<T>(x: T) = requires { x.weight: int }
+fun weight<T>(x: T): int = 0
+fun weight<T: Weighted<T>>(x: T): int = x.weight
+
+concept Comparable<T>(a: T, b: T) { a > b: bool }
+fun max<T: Comparable<T>>(a: T, b: T): T {
+    if (a > b) return a
+    return b
+}
+\end{lstlisting}
+\end{draftclause}
+
+\begin{draftclause}{按需实例化}{temp.inst}
+
+\pnum 翻译时检查每个定义的语法、模板模式及其与主模板的归属关系。调用确定完整模板实参后，按 \clause{temp.order} 选择一个定义。只实例化所选定义。将类型代入类型位置，将值代入常量位置及值表达式。其余名字按该定义所在的作用域查找。
+
+\pnum 检查替换后的签名、函数体及调用。运算符、转换、返回路径、纯度和常量求值分别遵循普通函数的规则。替换失败或所选定义非良构时，调用非良构。不得退回其他定义。未实例化的函数体不要求其运算对所有类型均有效。
+
+\pnum 同一主模板与相同的有序模板实参列表确定同一个函数实例。类型按类型身份比较，值按转换后的值比较。显式指定或推导、调用所在的文件及运行时实参均不影响实例身份。
+
+\pnum 实例的签名在检查其函数体前可用。递归调用可指称同一实例。需要不同实参列表时，重新进行专用化选择。实现必须说明实例化的资源限制，并在超过限制时给出诊断。编译期求值的限制另见 \clause{expr.constant}。
+\end{draftclause}
+
+\begin{draftclause}{编译期分支与类型判断}{temp.if}
+
+\pnum \code{if constexpr} 只能出现在函数模板或其专用化的函数体中。每次实例化时，替换模板实参后的条件必须能求得 \code{bool} 常量。条件不得依赖本次函数调用的形参值。类型判断 \code{\_\_is\_same<T, U>()} 恰好接受两个类型实参及零个函数实参。当且仅当两个类型相同时，其值为真。
+
+\pnum 条件为真时选择第一分支，否则选择 \code{else} 分支。若所选分支不存在，该语句不执行任何操作。两个分支均须符合语法。未选分支不进行名字查找、类型检查或实例化，也不参与返回路径、副作用和常量求值的判定。普通 \code{if} 的两个分支均须通过语义检查。
+
+\begin{lstlisting}[language=Jvav]
+consteval fun factorial<N: int>(): int {
+    if constexpr (N == 0) return 1
+    else return N * factorial<N - 1>()
+}
+\end{lstlisting}
+
+\example{\code{factorial<5>()} 在翻译期间得到 120。在 \code{factorial<0>} 中，递归调用所在的分支被舍弃，不会请求 \code{factorial<-1>}。}
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{非类型模板实参}{temp.value}
+
+\pnum 值形参的类型可以是整数、字符、布尔、浮点、枚举、字符串、结构体或指针类型。\code{N: auto} 采用实参的静态类型。每个实参必须是常量表达式。指定类型时先按该类型转换，转换失败、整数越界或依赖运行时状态均使程序非良构。
+
+\pnum 实参的身份由转换后的类型和值共同决定。整数、字符、布尔和枚举按值比较。浮点数按目标类型的位表示比较，故正零和负零不同。字符串按编码和全部码元比较，包括内嵌零。结构体按类型及声明顺序逐字段递归比较，忽略填充字节。每个字段都必须满足本条的要求。不得调用用户定义的相等运算符。
+
+\pnum 指针实参可以为空，或指称具有静态存储期的具名对象。非空指针按所指对象的声明身份比较。临时量、局部自动对象、字符串字面量的地址以及由整数构造的地址不得作为实参。实例身份不依赖编译器进程中的地址。
+
+\begin{lstlisting}[language=Jvav]
+enum Color { Red, Green, Blue }
+
+fun channel<C: Color>(): int = 0
+fun channel<Color.Green>(): int = 1
+fun channel<Color.Blue>(): int = 2
+
+fun factor<K: double>(x: double): double = K * x
+fun label<S: string>(): string = S
+\end{lstlisting}
+
+\example{\code{factor<0.5>(8.0)} 的值为 4.0。两次使用内容相同的字符串调用 \code{label} 选择同一实例。}
+\end{draftclause}
+
+\begin{draftclause}{结构体模板}{temp.struct}
+
+\pnum 类型实参可带前缀 \code{view} 或 \code{mut}。省略修饰符的具体类型实参与相应的 \code{mut} 实参具有相同身份。\code{view} 实参具有不同身份。将只读类型实参代入 \code{T} 时，类型为 \code{T} 的字段只读，\code{T*} 成为指向只读对象的指针。继续传递该类型形参时保留只读限制。
+
+\example{在 \code{view span<int>} 中，区间描述符只读，元素可写。在 \code{span<view int>} 中，元素只读。后者与 \code{span<mut int>} 是不同类型。}
+
+\pnum 结构体名后的模板模式按 \clause{temp.decl} 引入主模板、全特化或偏特化。使用者显式给出完整实参列表。按 \clause{temp.order} 选定唯一定义后才代入字段类型。专用化可以改变字段的数量、名字、顺序和类型。
+
+\pnum 同一主模板与相同的有序实参确定同一类型。不同实例即使具有相同布局也属于不同类型。构造实参与所选定义的字段按声明顺序对应。字段类型必须满足普通结构体的存储规则，按值递归包含自身的实例非良构。
+
+\begin{lstlisting}[language=Jvav]
+struct Pair<T, U> { val first: T, val second: U }
+struct Pair<T, T> { val left: T, val right: T }
+
+fun first(p: Pair<int, double>): int = p.first
+\end{lstlisting}
+\example{\code{Pair<int, int>(3, 4)} 选择偏特化，字段为 \code{left} 和 \code{right}。}
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{参数包、展开与遍历}{temp.pack}
+
+\pnum 模板模式列表的末项可以用 \code{T...} 声明类型形参包，或用 \code{N: int...} 声明值形参包。包可以为空。函数形参列表的末项 \code{args: T...} 为类型包的每一项声明一个独立形参。省略类型实参时按对应函数实参逐项推导，保留顺序和重复项。显式给出的类型前缀只约束对应位置。
+
+\pnum 末尾形参 \code{args: mut T...} 为每一项声明一个可变借用。各实参必须满足替换后相应类型的借用要求，且各借用的存储范围不得重叠。通过包中某一项赋值会更新对应的实参。
+
+\pnum 在函数实参或模板实参列表中，\code{args...} 在原位置依次插入各项。空包插入零项。\code{args.length} 是类型为 \code{int} 的编译期常量。包本身没有运行时数组表示。未展开的包不能用作单个值或类型。
+
+\pnum \code{for (x in args)} 按声明顺序为每一项分别实例化循环体。每次都有独立的块作用域，\code{x} 指称当前项并保留其类型。空包不实例化循环体。原调用的实参各求值一次。循环体内的普通语句在调用时执行，\code{return} 从外围函数返回。展开本身不为 \code{break} 或 \code{continue} 引入跳转目标。
+
+\begin{lstlisting}[language=Jvav]
+fun forward<T...>(args: T...): int = count(args...)
+fun count<T...>(args: T...): int = args.length
+
+fun total<T...>(args: T...): int {
+    var result = 0
+    for (x in args) result += x
+    return result
+}
+\end{lstlisting}
+\end{draftclause}
+
+\begin{draftclause}{折叠表达式}{temp.fold}
+
+\pnum 设包 \code{p} 依次含有 a、b、c，\code{op} 表示同一个二元运算符。圆括号是语法的一部分。运算符按普通表达式的类型、求值顺序及短路规则解释。
+\begin{lstlisting}[language=Jvav]
+(... op p)        // (a op b) op c
+(p op ...)        // a op (b op c)
+(z op ... op p)   // ((z op a) op b) op c
+(p op ... op z)   // a op (b op (c op z))
+\end{lstlisting}
+
+\pnum 有初值的空包折叠产生初值。无初值且只有一项时产生该项。无初值的空包仅允许逻辑与和逻辑或，结果分别为真和假。不同位置的运算符必须相同。
+
+\begin{lstlisting}[language=Jvav]
+fun sum<T...>(args: T...): int = (0 + ... + args)
+consteval fun product<N: int...>(): int = (1 * ... * N)
+\end{lstlisting}
+\example{\code{sum()} 得到 0，\code{product<2, 3, 4>()} 得到 24。}
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{类、对象与类模板}{temp.class}
+
+\pnum \code{class} 声明具名引用类型。每次成功构造产生具有独立身份的新对象。按字段声明顺序接收初值，所有字段均须初始化。引用非空；构造、赋值和传参不隐式复制对象。对象在仍有可用引用时必须保持有效。
+
+\pnum 字段名在类内唯一。\code{val} 字段只能在构造时初始化，\code{var} 字段可以通过任一引用修改。声明 \code{val b = a} 限制对 b 本身的重新赋值，仍允许通过 b 修改对象的可写字段。对同一类类型的两个引用，\code{==} 比较对象身份，\code{!=} 取其反。类引用不得作为值模板实参。
+
+\pnum 类模板遵循 \clause{temp.struct} 的实例身份、专用化选择和字段替换规则。主模板与专用化必须同为类。不同实例间没有隐式转换。选定的字段在类外也可访问。对象分配和可变状态访问受 \clause{effect.pure} 的限制。
+
+\begin{lstlisting}[language=Jvav]
+class Box<T> { var value: T }
+class Box<bool> { var flag: bool }
+
+fun shared(): int {
+    val a = Box<int>(1)
+    val b = a
+    b.value = 2
+    return a.value
+}
+\end{lstlisting}
+
+\example{\code{shared()} 返回 2。另一次构造 \code{Box<int>(2)} 所得对象与 a 不同。\code{Box<bool>} 的字段名为 \code{flag}。}
+\end{draftclause}

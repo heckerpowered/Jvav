@@ -1,0 +1,11 @@
+\begin{draftclause}{Hosted TCP connections}{lib.tcp}
+
+\pnum \code{tcp\_connect} and \code{tcp\_listen} take a numeric IPv4 or IPv6 address and a host-order port. The address must contain 1 through 45 bytes without embedded zeros. Connection ports range from 1 through 65535. A listener also accepts zero to request an available port and reports the bound port on success. \code{tcp\_accept} waits for a connection with a lifetime independent of the listener. These calls can block. Check the returned object's \code{error} before use.
+
+\pnum \code{read\_some} and \code{write\_some} transfer a possibly short prefix. A successful zero-byte read into a nonempty destination indicates peer EOF. \code{write\_all} repeats writes until completion or failure. \code{write\_text} sends UTF-8 including embedded zeros without appending a terminator or LF. On failure \code{bytes} counts progress already made. Resume after that prefix.
+
+\pnum \code{shutdown\_write} ends sending after queued bytes and leaves reading available. Explicit \code{close} updates the shared handle for all aliases. After a close error, retry only if \code{is\_open()} remains true. Closing a listener leaves accepted connections open. The device API borrows pointers only during the call and takes zero-terminated addresses. Zero status means success, local argument or closed-handle errors use $-1$, and device errors use positive system codes.
+
+\end{draftclause}
+
+\input{chapters/generated/network}
