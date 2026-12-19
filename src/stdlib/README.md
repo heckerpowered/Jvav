@@ -53,4 +53,4 @@ clang app.o build/libmamba_runtime.a -o app
 
 目前的 [字符串运行库](../runtime/src/string.c) 管理不透明句柄、字节存储、引用计数、拼接和相等比较。现有 Jvav 源码无法直接访问其中的字节。字符串表示和所有权约定见 [LLVM 后端](../../docs/llvm.md)。
 
-标准库和应用都可以通过 [`extern` 声明](../../docs/llvm.md#外部函数)调用 `getchar`、`putchar` 等外部函数。同一符号只需声明一次。格式化、换行与重试策略可以写在 Jvav 源码中。要把字符串算法也移到库内，还需要有明确生命周期和边界的字节访问能力。
+标准库和应用都可以通过 [`extern` 声明](../../docs/llvm.md#external-functions)调用 `getchar`、`putchar` 等外部函数。同一符号只需声明一次。格式化、换行与重试策略可以写在 Jvav 源码中。要把字符串算法也移到库内，还需要有明确生命周期和边界的字节访问能力。

@@ -1,8 +1,8 @@
-# Mamba 诊断语言包
+# Mamba diagnostic language packs
 
-命令行和 LSP 共享词法、语法、绑定、控制流和纯度诊断。Mamba 自己生成的驱动和后端错误也使用语言包。系统和 LLVM 返回的原始错误保留原文。
+The command-line compiler and language server share diagnostics for lexing, parsing, binding, control flow and purity. Mamba also uses language packs for its own driver and backend errors. Messages from the operating system and LLVM retain their original wording.
 
-## 选择语言
+## Selecting a language
 
 ```sh
 build/project --locale zh-CN main.jvav
@@ -10,51 +10,51 @@ build/project --locale en main.jvav
 build/project --language-pack translations/ja.mlang main.jvav
 ```
 
-命令行从左到右处理选项。语言选项影响后续选项错误和整次编译。`--locale auto` 恢复环境选择。诊断通过 fast_io 写到标准错误。LLVM 负责输出 IR 和目标文件，包括 `-o -` 的标准输出。
+The driver processes options from left to right. A language option applies to subsequent command-line errors and to the entire compilation. Use `--locale auto` to restore the environment default. The driver writes diagnostics to standard error through fast_io. LLVM writes IR and object files, including output sent to standard output with `-o -`.
 
-## 命令行显示
+## Command-line output
 
-源码诊断依次显示位置和消息、源码行、标记范围。行号和字节列号从 1 开始。制表符按四列制表位展开。跨行范围只标出首行，缺失的语法用单个 `^` 标记。
+A source diagnostic shows the location and message, the source line and a marker under the affected range. Line numbers and byte columns start at 1. Tabs expand to four-column tab stops. For a range that spans multiple lines, the marker covers only the first line. A single `^` marks missing syntax.
 
 ```text
-bad.jvav:1:9: 错误: 未声明的标识符 'missing'
+bad.jvav:1:9: error: undeclared identifier 'missing'
   1 | let x = missing
     |         ^~~~~~~
 ```
 
-在支持颜色的终端中，错误为红色，警告为黄色，标记为绿色。重定向标准错误或设置非空的 `NO_COLOR` 时使用纯文本。
+On terminals that support color, errors appear in red, warnings in yellow and markers in green. Redirecting standard error or setting `NO_COLOR` to a nonempty value selects plain text.
 
-## 默认语言
+## Default language
 
-| 调用方 | 语言选择 |
+| Caller | Selection |
 | --- | --- |
-| 命令行默认值 | 使用 `LC_ALL`、`LC_MESSAGES`、`LANG` 中第一个非空值。未设置时使用简体中文。 |
-| LSP | 优先加载进程环境变量 `MAMBA_LANGUAGE_PACK` 指定的文件。加载失败时写入日志，继续使用客户端 `initialize.params.locale` 指定的内置语言或环境默认值。 |
-| C++ API | `analyze_sources(sources, options, language)` 和 `parse_sources(sources, options, language)` 接受只读的 `mamba::language_pack`。省略语言参数时保留简体中文。 |
+| Command line | Use the first nonempty value of `LC_ALL`, `LC_MESSAGES` and `LANG`, in that order. If all three are empty or unset, use Simplified Chinese. |
+| Language server | Prefer the file specified by the process environment variable `MAMBA_LANGUAGE_PACK`. If loading fails, log the error and use the built-in language selected by the client's `initialize.params.locale` or the environment default. |
+| C++ API | `analyze_sources(sources, options, language)` and `parse_sources(sources, options, language)` accept a read-only `mamba::language_pack`. Omitting the language argument selects Simplified Chinese. |
 
-内置语言按主语言标签匹配，支持 `zh` 和 `en`，例如 `zh_CN.UTF-8` 和 `en-US`。`C`、`POSIX` 和不支持的环境语言使用英文。命令行显式指定未知标签或无效文件时报告错误。
+Mamba matches built-in languages by primary language tag. It recognizes `zh` and `en` in forms such as `zh_CN.UTF-8` and `en-US`. The `C` and `POSIX` locales and unsupported environment locales select English. Explicitly passing an unknown tag or an invalid language pack on the command line produces an error.
 
-## 制作语言包
+## Creating a language pack
 
-复制 [en.json](../src/mamba/locales/en.json)，保留键名，翻译每个值并保存为 UTF-8。每个参数使用一次，序号从 1 开始。译文可以改变顺序。例如同一条类型诊断在英文中先给出预期类型，在中文中先给出出错的位置。
+Copy [en.json](../src/mamba/locales/en.json), keep the keys, translate each value and save the file as UTF-8. Use each argument exactly once. Argument numbers start at 1 and can appear in any order. For example, the English message below names the expected type first, while the Chinese translation starts with the context of the error.
 
-| 语言 | `type_mismatch` |
+| Language | `type_mismatch` |
 | --- | --- |
 | en | `expected $2 for $1, got $3` |
 | zh-CN | `$1需要 $2，实际为 $3` |
 
-从仓库根目录运行语言包编译器即可生成独立文件，无需重编 Mamba。以下示例假定译文保存在 `translations/ja.json`。
+Run the language pack compiler from the repository root to create a standalone pack without rebuilding Mamba. This example assumes the translation is in `translations/ja.json`.
 
 ```sh
 python3 src/mamba/tools/compile_languages.py --output translations translations/ja.json
 ```
 
-常规 CMake 构建通过 Python 3 生成两份内置包并嵌入编译器。可分发的副本位于构建目录的 `src/mamba/languages/`。更新消息键或参数数量后需要重新生成配套语言包。
+The regular CMake build uses Python 3 to generate both built-in packs and embed them in the compiler. Distributable copies are available under `src/mamba/languages/` in the build directory. Regenerate the corresponding packs whenever a message key or argument count changes.
 
-## 二进制格式
+## Binary format
 
-文件头包含四字节签名 `MLPK`、单字节版本号 1 和 16 字节的消息表指纹。按键名排序后，每个键及其参数数量组成一行 `name:arity\n`。取这些行的 SHA-256 摘要前 16 字节作为指纹，用于识别不兼容的消息表。
+The header contains the four-byte signature `MLPK`, a one-byte version number (1) and a 16-byte fingerprint of the message table. Sort the keys by name and write one line per key in the form `name:arity\n`. The first 16 bytes of the SHA-256 digest of these lines form the fingerprint. The loader uses it to detect incompatible message tables.
 
-消息依键名排序。一条有 N 个参数的消息包含 N + 1 个片段。每段依次存放两个字节的小端文本长度、一个字节的参数序号和对应长度的 UTF-8 文本。序号 0 标识末段，其余序号指定紧接在文本后的参数。空文本允许参数出现在消息开头或相邻位置。
+Messages appear in key order. A message with N arguments has N + 1 segments. Each segment contains a two-byte little-endian text length, a one-byte argument index and that many bytes of UTF-8 text. Index 0 marks the final segment. Any other index identifies the argument to append immediately after the text. Empty text allows an argument at the start of a message or two adjacent arguments.
 
-加载器检查指纹、记录边界、参数序号和文件结尾。生成的 C++ 消息标识包含首段下标及参数数量。输出时直接按下标读取片段，依序追加文本和实参。源文件中的名称和运算符只作为数据插入。
+The loader checks the fingerprint, record boundaries, argument indices and end of file. Each generated C++ message ID contains the index of the first segment and the argument count. The formatter looks up the segments by index and appends text and arguments in order. It treats names and operators from the source as data.

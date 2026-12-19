@@ -1,8 +1,8 @@
-# Mamba 词法分析设计
+# Mamba lexer design
 
-目标是让不同文件、同一文件的不同区间以及下游 Parser 尽早同时工作。词法分析的基本操作是把一段只读源码变成一批有序 Token、行起点和诊断。给定相同源码，任务执行顺序、切分位置和 SIMD 宽度都不能改变结果。
+The lexer lets work on different files, different regions of a file and downstream parsing overlap as early as possible. Its basic operation takes a read-only range of source bytes and produces ordered tokens, line starts and diagnostics. For a given input, the result must be independent of task order, chunk boundaries and SIMD width.
 
-## 1. 数据流
+## 1. Data flow
 
 ```text
 file A ──┬─ lex [0, a) ────► slot 0 ─┐
@@ -12,19 +12,19 @@ file A ──┬─ lex [0, a) ────► slot 0 ─┐
 file B ──── lex [0, end) ──► slot 0 ───► cursor B ─► parser B
 ```
 
-每个文件独立接入调度器。文件 B 就绪就能解析，文件 A 的 Parser 只需要等自己即将读取的 Token。单个小文件在同一任务中直接从词法分析进入解析，省去排队和跨线程交接。大文件允许多个任务乱序完成。
+Each file enters the scheduler independently. Parsing can start on file B as soon as it is ready. The parser for file A waits only for the tokens it needs next. For a single small file, the same task goes straight from lexing to parsing, avoiding another trip through the queue and a handoff between threads. For large files, tasks can finish out of order.
 
-| 单位 | 边界 | 用途 |
+| Unit | Boundaries | Purpose |
 | --- | --- | --- |
-| 源码分片 | 完整换行之后或文件首尾 | 并行执行，每片有独立输出 |
-| SIMD 向量 | 固定数量的连续字节 | 在分片内并行查找字符，允许横跨 Token |
-| Token | 按词法规则确定 | Parser 的最小输入单位 |
+| Source chunk | At file boundaries or just after a complete line break | Run in parallel with separate output for each chunk |
+| SIMD vector | A fixed number of consecutive bytes | Search bytes in parallel within a chunk, even across token boundaries |
+| Token | Defined by the lexical rules | Smallest unit of parser input |
 
-程序只在分片之间调度任务。SIMD 向量和单个 Token 都不进入任务队列。
+The scheduler queues work at chunk granularity. Individual tokens and SIMD vectors never enter the task queue.
 
-## 2. 词法核心
+## 2. Lexer core
 
-文件管理器持有不可变的源码快照。沿用旧项目默认的单字节存储，所有位置均为从文件首字节起算的零基字节偏移，区间左闭右开。分片借用源码，调度器保证任务执行期间快照有效。
+The file manager owns immutable source snapshots. As in the earlier implementation, the storage unit is a byte. Positions are zero-based byte offsets from the start of the file. Ranges include the start and exclude the end. Chunks borrow the source, and the scheduler keeps the snapshot alive while tasks run.
 
 ```cpp
 struct source_chunk {
@@ -35,172 +35,172 @@ struct source_chunk {
 [[nodiscard]] lexed_chunk lex(source_chunk source);
 ```
 
-`lex` 与线程、文件 I/O、SyntaxTree、Parser 和结果发布无关。它只写自己拥有的输出。分片的序号和所属文件由调度层管理。空白不会出现在 Parser 的输入中，原始拼写始终可以从源码恢复。
+The `lex` operation is independent of threading, file I/O, syntax trees, parsing and result publication. It writes only to its own output. The scheduler tracks the file and sequence number of each chunk. The parser skips whitespace, and the original spelling remains available in the source.
 
-内部操作以**尚未消费的字节区间**为输入。分片内只有外层循环推进游标，识别函数不修改调用者的位置。
+Each scanner takes the **remaining unconsumed bytes** as input. Only the outer loop advances the cursor within a chunk. Scanners leave the caller's position unchanged.
 
-| 操作 | 返回的信息 |
+| Operation | Result |
 | --- | --- |
-| `scan_whitespace` | 空白前缀长度及其中的换行位置 |
-| `scan_identifier` | 标识符长度，完整拼写再交给 `classify_keyword` |
-| `scan_integer` | 长度、整数值或数字诊断 |
-| `scan_string` | 长度、是否含转义、是否闭合 |
-| `scan_punctuation` | 最长合法运算符或标点的种类与长度 |
+| `scan_whitespace` | Length of the whitespace prefix and positions of line breaks within it |
+| `scan_identifier` | Identifier length, after which `classify_keyword` receives the full spelling |
+| `scan_integer` | Length and either the integer value or a numeric diagnostic |
+| `scan_string` | Length, presence of escapes and whether the string closed |
+| `scan_punctuation` | Kind and length of the longest valid operator or punctuation mark |
 
-按首字节选择识别函数。识别成功后一次提交整个 Token，非法字节产生一个 `bad_token` 和一条诊断并前进一个字节。每轮至少消费一个字节。到达分片末尾直接返回，不构造伪 EOF。没有共享的 `position`、`start`、`kind`、`value` 或逐字符切换的 Lexer 状态枚举。
+The first byte selects the scanner. On success, the loop commits the entire token at once. An invalid byte produces one `bad_token` and one diagnostic, then advances the cursor by one byte. Every iteration consumes at least one byte. At the end of a chunk, the lexer returns without synthesizing an EOF token. It needs no shared `position`, `start`, `kind` or `value` fields and no lexer state enum that changes with each character.
 
-## 3. 安全切分
+## 3. Safe chunk boundaries
 
-当前语法中，标识符、整数、运算符和字符串均不能跨越物理换行，也没有跨行注释。空白可以跨行，但 Parser 不消费空白 Token。即使字符串未闭合，词法恢复也在换行前结束。因此换行之后可以独立开始扫描。
+Under the current lexical rules, identifiers, integers, operators and strings cannot cross a physical line break. There are no multiline comments. Whitespace can span lines, but the parser consumes no whitespace tokens. Even recovery from an unterminated string stops before the line break. Scanning can therefore start independently after a complete line break.
 
-1. 优先调度不同文件。对于需要拆分的文件，从目标分片长度 `B` 处开始，在每个互不重叠的窗口 `[kB, (k+1)B)` 中找第一个换行，窗口裁到文件末尾。首个窗口从 `k = 1` 开始。
-2. 以 LF、单独的 CR 或 CRLF 的末字节为准。判断 CR 时可在文件范围内向后看一个字节。跨窗口的 CRLF 由包含 LF 的窗口负责。
-3. 每个命中的窗口贡献一个换行后的切点。无换行的窗口跳过。文件首尾各保留一次，尾部换行不产生额外空片。空文件直接结束。
-4. 按窗口顺序增量发出已确定的区间。第一个切点确定即可启动首片。只提前寻找有限数量的切点，避免全文件预扫描和对同一超长行反复搜索。
+1. Schedule different files first. For a file that needs splitting, let `B` be the target chunk size. Starting at `k = 1`, look for the first line break in each nonoverlapping window `[kB, (k+1)B)`, clipping the last window at the end of the file.
+2. Use the last byte of an LF, a standalone CR or a CRLF pair to assign the break to a window. A CR permits one byte of lookahead within the file. If CRLF straddles two windows, the window containing LF owns the break.
+3. Each window with a match contributes one split point just after the break. Skip windows with no match. Keep each file boundary once. A trailing line break creates no extra empty chunk. An empty file finishes immediately.
+4. Emit ranges incrementally in window order. The first chunk can start as soon as its end is known. Limit how many split points the scheduler finds in advance to avoid scanning the whole file up front or repeatedly searching the same long line.
 
-单行超长文件可能只有一个分片，仍可使用 SIMD。首版接受这个并行度限制。若将来词法规则允许跨行内容，必须先重新证明切点安全性。
+A file containing one very long line may yield only one chunk. SIMD still applies within it. The first implementation accepts this limit on parallelism. If future lexical rules allow multiline constructs, the safety of these boundaries will need to be established again.
 
-行索引与词法扫描同时生成。文件从行起点 0 开始，每个换行由消费它的分片记录下一行起点。分片开头不重复登记。文件以换行结束时保留位于文件末尾的空行。
+The lexer builds the line index as it scans. Every file starts with a line at offset 0. The chunk that consumes a line break records the start of the next line. The next chunk does not record that position again. A final line break leaves an empty line at the end of the file.
 
-## 4. SIMD 扫描
+## 4. SIMD scanning
 
-标量和 SIMD 实现共享同一套 Token 规则。向量操作只回答局部问题，例如「第一个不属于标识符的字节在哪里」。掩码最低位对应最低地址。完整向量在分片内加载，尾部使用有界标量读取，不依赖映射区外可读或额外的零填充。
+The scalar and SIMD implementations share the same token rules. Vector operations answer local questions such as which byte first falls outside an identifier. The least significant mask bit corresponds to the lowest address. Only complete vectors are loaded within a chunk. Bounded scalar reads handle the tail. The scanner assumes neither readable memory beyond the mapping nor extra zero padding.
 
-| 区间 | 向量查询 | 消费方式 |
+| Range | Vector query | How the scanner uses the result |
 | --- | --- | --- |
-| 切点搜索 | CR 或 LF | 找首个完整换行 |
-| 空白 | 空格、Tab、CR、LF | 跳过连续空白，枚举该前缀内的换行 |
-| 标识符 | ASCII 字母、数字或下划线 | 找第一个不匹配的字节 |
-| 整数 | 对应进制的数字 | 确定数字区间，转换时检查溢出 |
-| 字符串 | 双引号、反斜杠、CR、LF | 跳到最早需要处理的位置 |
+| Split point search | CR or LF | Find the first complete line break. |
+| Whitespace | Space, tab, CR or LF | Skip the whitespace prefix and enumerate line breaks within it. |
+| Identifier | ASCII letter, digit or underscore | Find the first byte that fails to match. |
+| Integer | Digit valid in the selected base | Find the digit span and check for overflow during conversion. |
+| String | Double quote, backslash, CR or LF | Jump to the first byte requiring special handling. |
 
-向量内产生的掩码就地消费。短 Token 可以直接走标量路径。标点最多两个字节，按当前位置和一个有界前瞻完成最长匹配，例如 `===` 产生 `==` 和 `=`。这样不会重复消费重叠候选，也不会把字符串内的运算符识别成独立 Token。
+The scanner consumes each mask where it is produced. Short tokens can take the scalar path directly. Punctuation occupies at most two bytes. The current byte and one bounded lookahead suffice for the longest match. For example, `===` yields `==` followed by `=`. This avoids consuming overlapping candidates twice or recognizing operators inside strings as separate tokens.
 
-### 字符串与反斜杠
+### Strings and backslashes
 
-采用 Jvav 24 草案的转义规则。反斜杠使紧随的一个字符按原文进入字符串值，反斜杠本身不进入值。物理换行始终终止扫描，禁止续行。连续两个双引号不再作为转义。
+The lexer follows the escape rules in the Jvav 24 draft. A backslash copies the next character literally into the string value and contributes no character of its own. A physical line break always stops the scan. Line continuation and escaping a quote by doubling it are unsupported.
 
-| 源码 | 结果 |
+| Source | Result |
 | --- | --- |
-| `"a\"b"` | 一个字符串，值为 `a"b` |
-| `"a\\"` | 一个字符串，值为 `a\` |
-| `"a\n"` | 一个字符串，值为 `an`，草案没有定义 C 风格换行转义 |
-| `"a""b"` | 两个相邻的字符串 Token |
+| `"a\"b"` | One string with the value `a"b` |
+| `"a\\"` | One string with the value `a\` |
+| `"a\n"` | One string with the value `an`. The draft defines no C-style newline escape. |
+| `"a""b"` | Two adjacent string tokens |
 
-从起始双引号之后搜索下一个特殊字节。遇到反斜杠，先检查是否还有非换行的后继字节，有则跳过这一对，继续搜索。遇到未被跳过的双引号就闭合。由此自然得到奇偶规则，双引号前连续的反斜杠为奇数时转义，为偶数时闭合。反斜杠落在向量的最后一字节时，直接在分片内检查下一字节，再从消费后的位置重新加载向量，无需跨任务传递转义状态。
+Starting after the opening quote, search for the next special byte. At a backslash, check whether another byte follows before a line break. If so, skip both bytes and resume the search. The first unskipped double quote closes the string. An odd run of backslashes before a quote therefore escapes it, while an even run lets it close the string. If a backslash occupies the last byte of a vector, check the next byte within the chunk and reload the vector from the first unconsumed position. Tasks need no shared escape state.
 
-遇到 CR、LF、文件末尾或孤立的尾反斜杠时，发出一条未闭合字符串诊断。错误 Token 覆盖从开引号到换行前或文件末尾的全部字节，包括尾反斜杠。换行留给空白扫描。零长度的文件尾诊断位置合法，不能读取该位置的字节。
+A CR, LF, end of file or lone trailing backslash before the closing quote produces one unterminated string diagnostic. The error token covers every byte from the opening quote up to the line break or end of file, including any trailing backslash. The whitespace scanner consumes the line break. A zero-length diagnostic at the end of the file is valid, but the scanner must never read a byte at that position.
 
-无转义的字符串值直接借用去掉引号的源码区间。带转义的字符串在构造字面量时解码一次，由语法树持有结果。扫描和解码使用相同的转义规则。
+An unescaped string borrows the source range between the quotes. When constructing a literal with escapes, the parser decodes it once and the syntax tree owns the result. Scanning and decoding follow the same escape rules.
 
-### 其余词法约定
+### Other lexical conventions
 
-- 标识符匹配 `[A-Za-z_][A-Za-z_0-9]*`。消费完整拼写后精确匹配关键字，区分大小写。在旧版 `SyntaxFacts::GetKeywordKind` 的 16 个拼写之外增加 `extern`，`to` 仍是标识符。
-- 十进制、前导零八进制、`0b` / `0B` 二进制和 `0x` / `0X` 十六进制沿用旧项目的进制设计。单独的 `0` 合法。显式前缀必须以零开始并至少跟一个合法数字。缺失数字、进制不符和超出 `uint64_t` 的值在词法阶段报告，错误值不能冒充合法的零。
-- 沿用旧版的进制选择顺序，只有 `0` 后紧跟八进制数字时才进入八进制扫描，`08` 仍走十进制路径。对已选定进制的非法数字，恢复时一起消费连续的十进制数字，避免把 `0b102` 误拆为两个合法整数。
-- 运算符和标点沿用旧 Lexer 的实际识别集合。文件长度决定 EOF，嵌入的 NUL 不截断剩余文件。字符串外不能识别的字节按非法字节恢复。
+- Identifiers match `[A-Za-z_][A-Za-z_0-9]*`. Keyword matching is exact and case-sensitive and runs after the full spelling has been consumed. The keyword set adds `extern` to the 16 spellings from the earlier `SyntaxFacts::GetKeywordKind`. The word `to` remains an identifier.
+- The lexer retains decimal, leading-zero octal, `0b` or `0B` binary and `0x` or `0X` hexadecimal notation. A single `0` is valid. An explicit prefix must start with zero and be followed by at least one valid digit. The lexer diagnoses missing digits, digits invalid for the base and values outside the range of `uint64_t`. An invalid value must remain distinguishable from a valid zero.
+- As before, octal scanning starts only when an octal digit immediately follows `0`. The literal `08` still takes the decimal path. After a digit invalid for the selected base, recovery consumes the remaining consecutive decimal digits so that `0b102` cannot split into two valid integers.
+- The lexer recognizes the same operators and punctuation as the previous lexer. File length determines EOF. An embedded NUL leaves the rest of the file available for scanning. Unrecognized bytes outside strings follow the invalid-byte recovery rule.
 
-## 5. 输出与生命周期
+## 5. Output and lifetime
 
-每个 `lexed_chunk` 只在构造期间可写。首版按列存放，Parser 前瞻只读种类列。
+Each `lexed_chunk` is writable only during construction. The initial implementation stores data in columns so parser lookahead needs to read only the kind column.
 
-| 列 | 表示 |
+| Column | Representation |
 | --- | --- |
-| `kinds` | 每个 Token 一个 8 位词法种类，与 AST 节点种类分开 |
-| `starts`、`lengths` | 分片内的相对字节偏移和长度，通常各 32 位 |
-| `integer_values` | 按出现顺序存放合法整数的 64 位值 |
-| `line_starts` | 换行后相对分片起点的字节偏移 |
-| `diagnostics` | 诊断代码和源码区间，按出现顺序存放 |
+| `kinds` | One 8-bit lexical kind per token, separate from AST node kinds |
+| `starts`, `lengths` | Byte offsets relative to the chunk and byte lengths, usually 32 bits each |
+| `integer_values` | Valid 64-bit integer values in source order |
+| `line_starts` | Byte offsets after line breaks, relative to the start of the chunk |
+| `diagnostics` | Diagnostic codes and source ranges in order of occurrence |
 
-普通 Token 三列的净载荷为 9 字节，不含容量余量、整数值和其他侧表。文件基址使用 `std::size_t`。若单个分片超过 32 位范围，整片的偏移和长度列使用宽表示，在分片入口选择一次。禁止截断超长 Token。
+The three main columns use 9 bytes per ordinary token, excluding spare capacity, integer values and other side tables. The file offset of the chunk uses `std::size_t`. If a chunk exceeds the 32-bit range, its entire offset and length columns use a wider representation. The lexer makes this choice once on entry to the chunk. It must never truncate a long token.
 
-带转义的字符串在内部用独立种类标记，向 Parser 暴露统一的字符串种类。非法整数使用独立错误种类，不占整数值列。游标消费合法整数时同步推进整数值下标，跳过 Token 的错误恢复也走同一消费操作。前瞻不改变任何下标。
+Strings with escapes have a distinct internal kind. The parser sees one string kind for both forms. Invalid integers have their own error kind and take no space in the integer value column. Consuming a valid integer also advances the cursor's integer index. Error recovery uses the same operation to skip tokens. Lookahead leaves all indices unchanged.
 
-Parser 将需要保留的种类、文件内区间和字面量值写入语法树。AST 不保存指向临时列的指针。行索引和诊断移交给文件，所有读者越过分片后即可归还其 Token 缓冲区。借用源码的对象全部释放后，文件管理器才能解除映射。
+The parser copies the kinds, file-relative ranges and literal values it needs into the syntax tree. The AST holds no pointers into temporary columns. The file takes ownership of the line index and diagnostics. Once all readers have passed a chunk, its token buffers can be recycled. The file manager can unmap a file only after all objects borrowing the source have been released.
 
-## 6. 有序发布与背压
+## 6. Ordered publication and backpressure
 
-同一文件的分片按源码顺序编号。调度器给每个在途分片一个独占结果槽。生产者填好整片后一次发布，消费者取得已发布的只读结果后才能访问各列。队列交接负责同步，Token 热路径无锁。
+Chunks within a file receive sequence numbers in source order. The scheduler assigns each in-flight chunk an exclusive result slot. The producer fills the entire chunk and publishes it once. The consumer can read its columns only after acquiring the published read-only result. The queue handoff provides synchronization, keeping locks out of the per-token path.
 
-例如完成顺序为 `2 → 0 → 1`。片 2 先留在槽内，片 0 发布即可启动 Parser。Parser 读到片 0 的末尾需要前瞻时，若片 1 尚未发布，只暂停该文件的解析。片 1 发布后可连续消费片 1 和片 2。
+Suppose chunks finish in the order `2 → 0 → 1`. Chunk 2 stays in its slot. The parser can start when chunk 0 is published. If lookahead reaches the end of chunk 0 before chunk 1 is ready, only parsing for that file pauses. Once chunk 1 is published, the parser can consume chunks 1 and 2 in succession.
 
-- 游标区分「有 Token」「等待指定分片」「文件结束」「失败或取消」。跨片 `peek(1)` 可跳过任意多个纯空白片。仅在确认没有剩余分片时提供唯一的零长度 EOF，位置为文件大小。重复前瞻返回同一个 EOF。
-- 挂起和订阅结果必须与发布同步，避免丢失唤醒。等待期间 Worker 可以执行其他任务。若某片失败，唤醒所有依赖它的消费者，传播失败并回收后续结果。词法诊断可恢复，无需让 Worker 退出进程。
-- 按文件限制提前调度的片数，并按编译任务限制在途缓冲区字节数。每个文件按源码顺序申请预算，获准后才能投递任务。按分片字节数和各列最大容量预留额度，计入分配器的扩容开销，实际存储按需分配。已投递任务可以独立完成，后面的分片无法占用首片所需的额度。
-- 跨片前瞻时将当前 Token 连同值复制到游标，归还旧片再等待下一片。纯空白片立即移交行信息并释放。即使窗口只能容纳一个分片，Parser 也可以继续前进。
-- 如果单片的预留额度超过整个预算，就先停止接收新片，等在途结果释放后让该片独占运行。若实际分配失败，报告资源错误。该预算只约束普通分片的在途结果，源码、AST、持久行索引和诊断另计。
-- 诊断在各片内收集，按输入文件序号、源码偏移和同位置的产生顺序交付。并行任务不直接打印。
+- The cursor distinguishes an available token, a wait for a specific chunk, end of file, and failure or cancellation. Across chunks, `peek(1)` can skip any number of whitespace-only chunks. Once no chunks remain, the cursor exposes a single zero-length EOF token at the file size. Repeated lookahead returns the same EOF.
+- Suspending a consumer and subscribing to its result must be synchronized with publication to avoid lost wakeups. Workers can run other tasks while waiting. If a chunk fails, wake all dependent consumers, propagate the failure and reclaim later results. Lexical diagnostics are recoverable and do not require a worker to terminate the process.
+- Limit the number of chunks scheduled ahead per file and the bytes of in-flight buffers per compilation. Each file requests its budget in source order. The scheduler dispatches a task only after granting its reservation. The estimate accounts for chunk size, the maximum capacity of each column and allocation growth. Storage is allocated on demand. Dispatched tasks can finish independently, and later chunks cannot take the capacity needed by the first chunk.
+- For lookahead across a boundary, copy the current token and its value into the cursor. Release the old chunk before waiting for the next one. Transfer line information from whitespace-only chunks and release them immediately. The parser can make progress even when the window holds only one chunk.
+- If one chunk's reservation exceeds the entire budget, stop admitting new chunks and wait for outstanding results to be released. Run the oversized chunk alone. Report a resource error if allocation fails. The budget covers only in-flight results for ordinary chunks. Source storage, the AST, persistent line indices and diagnostics are accounted for separately.
+- Collect diagnostics within each chunk and deliver them in order of input file, source offset and emission order at the same offset. Parallel tasks never print diagnostics directly.
 
-## 7. 接入方式
+## 7. Integration
 
-[词法核心](../src/mamba/include/code_analysis/lexer/lexer.h)提供同步的 `lex(source_chunk)`。[流水线](../src/mamba/include/code_analysis/lexer/pipeline.h)提供 `lex_sources(sources, consume, options)`，借用一组只读文件视图，返回与输入顺序一致的行索引和诊断。调用方在函数返回前保持所有源码存储有效且内容不变。
+The [lexer core](../src/mamba/include/code_analysis/lexer/lexer.h) provides the synchronous operation `lex(source_chunk)`. The [pipeline](../src/mamba/include/code_analysis/lexer/pipeline.h) exposes `lex_sources(sources, consume, options)`. It borrows read-only file views and returns line indices and diagnostics in input order. Callers must keep the underlying source storage alive and unchanged until the function returns.
 
-同一文件的 `consume(file_index, cursor)` 串行调用，可以切换工作线程。不同文件的回调可并行。Parser 按文件保留解析上下文，不能保留游标引用。回调内先检查 `cursor.peek()`，需要前瞻时再检查 `cursor.peek(1)`。缺少输入时返回，调度器在下一片就绪后重新调用。每次返回最多留下一个等待前瞻的 Token，最后一片必须消费到 EOF。违约或回调抛异常时，调度器停止派发新任务，等待工作线程退出后向调用方传播异常。
+Calls to `consume(file_index, cursor)` for one file run sequentially but may move between workers. Callbacks for different files can overlap. The parser keeps its context per file and must never retain a cursor reference. Check `cursor.peek()` first and use `cursor.peek(1)` when lookahead is necessary. Return when input is missing. The scheduler calls the consumer again when the next chunk is ready. A callback may leave at most one token pending for lookahead and must consume through EOF on the final chunk. If the callback violates this contract or throws, the scheduler stops dispatching tasks, waits for the workers to exit and propagates the exception to the caller.
 
-命令行通过 fast_io 映射各个输入文件，将映射作为只读视图传给 [`analyze_sources`](../src/mamba/include/code_analysis/compilation.h)。空文件无需映射。读取失败或出现词法、语法、绑定错误时返回非零退出码。诊断按文件输入顺序、源码位置合并，行号和字节列从 1 开始。诊断语言由[语言包](diagnostics.md)决定。默认只执行前端分析，生成 IR 和目标文件的选项见 [LLVM 后端](llvm.md)。只需要语法树时可直接调用 [`parse_sources`](../src/mamba/include/code_analysis/parser/parser.h)。
+The command-line driver maps each input file through fast_io and passes read-only views of the mappings to [`analyze_sources`](../src/mamba/include/code_analysis/compilation.h). Empty files need no mapping. Read failures and lexical, syntax or binding errors produce a nonzero exit status. The driver merges diagnostics by input file and source position, with one-based line numbers and byte columns. A [language pack](diagnostics.md) determines the diagnostic language. By default, the driver runs only front-end analysis. See the [LLVM backend](llvm.md) for IR and object file options. Call [`parse_sources`](../src/mamba/include/code_analysis/parser/parser.h) directly if you need only syntax trees.
 
-每个文件有一个[递归下降 Parser](../src/mamba/src/code_analysis/parser/parser.cpp)。分片用尽时，正在读取下一个 Token 的语法规则挂起，回调返回并释放当前分片。下一片到达后从原位置恢复。纯空白片不会结束表达式，只有文件末尾产生 EOF。不同文件可同时解析，同一文件的语法规则按源码顺序执行。
+Each file has a [recursive descent parser](../src/mamba/src/code_analysis/parser/parser.cpp). When a chunk runs out, the grammar rule waiting for the next token suspends. The callback returns and releases the current chunk. Parsing resumes at the same point when the next chunk arrives. A whitespace-only chunk cannot end an expression. Only the end of the file produces EOF. Files can be parsed concurrently, while grammar rules within one file run in source order.
 
-[`syntax_tree`](../src/mamba/include/code_analysis/parser/syntax_tree.h) 用文件内节点索引连接父子节点。标识符和无转义的字符串保存原文件字节区间，带转义的字符串保存解码结果。需要还原原始拼写时，调用方应保留同一份源码。发生语法错误时，缺失的 Token 用零长度区间表示，缺失或无效的表达式保留错误节点。
+A [`syntax_tree`](../src/mamba/include/code_analysis/parser/syntax_tree.h) connects parent and child nodes using file-local node indices. Identifiers and unescaped strings store byte ranges into the original file. Escaped strings store the decoded result. Callers that need to recover the original spelling should retain the same source snapshot. On a syntax error, missing tokens have zero-length ranges and missing or invalid expressions retain error nodes.
 
-语法以旧 Mamba 实现为准。`for` 头部使用 `for (初始化 : 条件 : 更新)`，赋值右结合，其他二元运算左结合。`return` 的操作数必须在同一行开始。Parser 直接检查关键字与下一个 Token 之间的原文字节，换行位于分片边界时也适用。
+The grammar follows the earlier Mamba implementation. A `for` header takes the form `for (initializer : condition : update)`. Assignment associates to the right and other binary operators associate to the left. The operand of `return` must start on the same line as the keyword. The parser checks the original bytes between the keyword and the next token, including when a line break falls on a chunk boundary.
 
-默认目标分片为 64 KiB，每个文件最多 8 片在途，全局按 256 MiB 估算在途列存储。超出预算的单片独占运行。支持 GCC 或 Clang 的 SSE2 及小端 AArch64 NEON 路径，每次处理 16 字节，其他目标与不足一组的尾部走标量路径。
+By default, chunks target 64 KiB, each file can have up to 8 chunks in flight and the global budget for estimated in-flight column storage is 256 MiB. A chunk exceeding the budget runs alone. With GCC or Clang, the SSE2 and little-endian AArch64 NEON paths process 16 bytes at a time. Other targets and tails shorter than a vector use the scalar path.
 
-## 8. 声明和名称查找
+## 8. Declarations and name lookup
 
-Parser 完成一个顶层成员后，在同一个工作线程中调用[声明绑定](../src/mamba/src/code_analysis/binding/declarations.cpp)。回调只在本次调用期间借用已经构造的节点，跨回调保留节点索引。每个文件独立维护作用域、符号和待解析调用，其他文件可以继续扫描和解析。
+After parsing a top-level member, the parser invokes [declaration binding](../src/mamba/src/code_analysis/binding/declarations.cpp) on the same worker. The callback borrows existing nodes only for the duration of the call and retains node indices between calls. Each file maintains its own scopes, symbols and unresolved calls. Other files can continue lexing and parsing.
 
-函数先登记名称，再按源码顺序登记参数，最后查找函数体里的名称。递归调用此时可以看到完整签名。同文件的前向调用按函数名暂存，签名就绪时处理。全部文件解析结束后，编译上下文按输入顺序汇总函数，再处理仍未解析的调用。当前同名函数会产生重复声明诊断，尚无重载决议。
+The binder registers a function's name, registers its parameters in source order and then looks up names in its body. Recursive calls can therefore see the complete signature. The binder groups forward calls within the file by function name and resolves them when the signature becomes available. After parsing all files, the compilation context collects functions in input order and resolves outstanding calls. Functions with the same name currently produce a duplicate declaration diagnostic. Overload resolution is still unsupported.
 
-顶层的 [`extern` 声明](llvm.md#外部函数)沿用普通函数的名称查找和调用检查。声明块内每个函数都是独立的顶层成员，读完参数和返回类型就可以发布。用 `context.function_syntax(id).external()` 读取声明上的 ABI。外部函数没有函数体，`flow_for` 对它返回空指针。
+Top-level [`extern` declarations](llvm.md#external-functions) follow the same name lookup and call checks as ordinary functions. Each function in a declaration block is a separate top-level member. Its signature becomes available as soon as the parser reads the parameters and return type. Use `context.function_syntax(id).external()` to read the ABI from the declaration. External functions have no body, so `flow_for` returns a null pointer for them.
 
-顶层变量留在本文件，初始化表达式先于新变量绑定。查找从当前作用域向外进行。嵌套块再次声明可见的外层变量会产生诊断。`for` 初始化语句里的变量对条件、更新和循环体可见，离开循环后失效。
+Top-level variables are local to their file. The binder processes the initializer before introducing the new variable. Lookup proceeds outward from the current scope. Redeclaring a visible outer variable in a nested block produces a diagnostic. A variable declared in a `for` initializer is visible in the condition, update and loop body. Its scope ends with the loop.
 
-[`compilation_context`](../src/mamba/include/code_analysis/compilation.h) 持有每个文件的语法树、符号和诊断。用 `files[i].symbol_for(node)` 从当前文件的声明或引用节点取得 `symbol_id`，再用 `context[id]` 读取目标符号。跨文件引用的目标文件由 ID 指定。`loop_targets` 把有效的 `break` 和 `continue` 节点下标映射到最近一层循环的节点 ID。
+The [`compilation_context`](../src/mamba/include/code_analysis/compilation.h) owns each file's syntax tree, symbols and diagnostics. Use `files[i].symbol_for(node)` to get a `symbol_id` from a declaration or reference in the current file, then read the target symbol with `context[id]`. For cross-file references, the ID identifies the target file. The `loop_targets` map associates each valid `break` or `continue` node index with the node ID of its innermost enclosing loop.
 
-## 9. 语义绑定
+## 9. Semantic binding
 
-一个顶层成员的节点在语法树中占据连续区间，子节点排在父节点之前。[语义绑定](../src/mamba/src/code_analysis/binding/semantics.cpp)按这个顺序处理表达式，再用初始化表达式的结果推导变量类型或检查显式类型。类型尚未推导时符号保存 `std::nullopt`，无法确定类型时使用 `type_symbol::error`，避免外层运算重复报错。
+The nodes of each top-level member occupy a contiguous range in the syntax tree, with children preceding their parents. [Semantic binding](../src/mamba/src/code_analysis/binding/semantics.cpp) processes expressions in that order, then uses the initializer's result to infer the variable's type or check an explicit type. A symbol holds `std::nullopt` while type inference is pending. If the type cannot be determined, `type_symbol::error` prevents cascading diagnostics in enclosing operations.
 
-名称绑定完成后，不依赖未解析调用的成员立即进入语义绑定。含有未解析调用的成员，以及引用了这些成员中待推导变量的成员，按源码顺序暂存。同文件最后一个待解析调用找到签名时，先处理暂存的成员，再绑定新函数的函数体。若仍有跨文件调用，则在所有文件的函数签名汇总后按文件处理剩余成员。
+Once name binding finishes, semantic binding starts immediately for members that have no dependencies on unresolved calls. The binder defers members with unresolved calls in source order, along with any members that reference variables in them whose types are still pending. When the last pending call in the file finds its signature, the binder processes the deferred members before binding the new function's body. If cross-file calls remain, it processes the outstanding members file by file after collecting all function signatures.
 
-`files[i].expression_for(node)` 返回该节点的[表达式信息](../src/mamba/include/code_analysis/binding/expressions.h)。`type`、`category` 和 `constant` 描述原表达式，`converted_type()` 和 `converted_constant()` 给出父节点使用的类型和值。例如 `let x: double = 1 + 2` 中，加法的结果是 `int` 常量 3，初始化 `x` 时才转换为 `double`。变量、参数、字符串字面量和赋值表达式是左值，括号保留内部表达式的值类别。赋值还需要检查目标是否可写。
+The result of `files[i].expression_for(node)` is the node's [expression information](../src/mamba/include/code_analysis/binding/expressions.h). The fields `type`, `category` and `constant` describe the original expression. The accessors `converted_type()` and `converted_constant()` give the type and value used by the parent. In `let x: double = 1 + 2`, for example, the addition produces the `int` constant 3. Conversion to `double` takes place when initializing `x`. Variables, parameters, string literals and assignment expressions are lvalues. Parentheses preserve the enclosed expression's value category. Assignment also requires a writable target.
 
-[运算符绑定](../src/mamba/src/code_analysis/binding/operators.cpp)记录操作数类型和结果类型。当前沿用旧版的 32 位有符号 `int`，隐式转换暂只支持同类型和 `int` 提升到 `double`。初始化、赋值、实参和返回值使用相同的转换规则。分支和循环条件要求 `bool`。此阶段检查每条 `return` 的返回值，所有路径是否返回留到控制流分析。
+[Operator binding](../src/mamba/src/code_analysis/binding/operators.cpp) records operand and result types. The implementation retains the earlier signed 32-bit `int`. Implicit conversions currently allow only identity conversions and promotion from `int` to `double`. Initialization, assignment, arguments and return values share these rules. Branch and loop conditions require `bool`. This stage checks the value of each `return`. Control-flow analysis determines whether all paths return.
 
-[常量折叠](../src/mamba/src/code_analysis/binding/constant_folding.cpp)传播只读变量的已知值。`false && f()` 可以折叠，`f() && false` 需要保留左侧调用。整数溢出、除零或浮点结果非有限时保留原运算。字符串常量独立于源码存储，引用同一个常量的表达式共享内容。每个文件用源码字节数作为拼接结果的累计预算，超过剩余额度的拼接留到运行时。
+[Constant folding](../src/mamba/src/code_analysis/binding/constant_folding.cpp) propagates known values of read-only variables. It can fold `false && f()` but must preserve the call on the left of `f() && false`. Integer overflow, division by zero and nonfinite floating-point results leave the original operation in place. String constants have storage independent of the source. Expressions referencing the same constant share its contents. Each file's size in bytes sets a cumulative budget for concatenation results. The compiler defers concatenations that exceed the remaining budget until runtime.
 
-## 10. 语句降级和控制流图
+## 10. Statement lowering and control-flow graphs
 
-每个函数完成语义绑定后，当前工作线程直接[构建控制流图](../src/mamba/src/code_analysis/flow/lowering.cpp)。不依赖其他文件的函数可以在 Parser 读取下一个成员前完成这一步。需要跨文件签名的函数在补完绑定时处理。文件的顶层语句按源码顺序组成另一张图，在该文件所有待处理成员绑定完成后构建。
+As soon as semantic binding finishes for a function, the current worker [builds its control-flow graph](../src/mamba/src/code_analysis/flow/lowering.cpp). For functions with no dependencies on other files, this can finish before the parser reads the next member. Functions waiting for cross-file signatures get their graphs when binding completes. Once all pending members in a file have been bound, its top-level statements form a separate graph in source order.
 
-用 `files[i].flow_for(declaration)` 取得函数的[控制流图](../src/mamba/include/code_analysis/control_flow.h)。传入语法树的根节点可以取得顶层语句的图，文件只有函数声明时返回空指针。块编号只在所属图中有效。块内的操作按执行顺序引用变量声明或表达式，块末尾的终结指令决定下一步。
+Use `files[i].flow_for(declaration)` to get a function's [control-flow graph](../src/mamba/include/code_analysis/control_flow.h). Pass the syntax tree's root node to get the graph for top-level statements. A file containing only function declarations returns a null pointer for that query. Block IDs are local to the graph. Operations within a block reference variable declarations or expressions in execution order. The block's terminator determines what happens next.
 
-| 语句 | 首次进入 | 正常完成循环体或执行 `continue` | 执行 `break` |
+| Statement | First entry | End of body or `continue` | `break` |
 | --- | --- | --- | --- |
-| `while` | 判断条件 | 判断条件 | 到循环之后 |
-| `do while` | 执行循环体 | 判断条件 | 到循环之后 |
-| `for` | 执行初始化，再判断条件 | 执行更新，再判断条件 | 到循环之后 |
+| `while` | Test the condition | Test the condition | Exit the loop |
+| `do while` | Execute the body | Test the condition | Exit the loop |
+| `for` | Run the initializer, then test the condition | Run the update, then test the condition | Exit the loop |
 
-条件里的 `&&` 和 `||` 用跳转表示短路。例如 `if f() || true` 仍先调用 `f()`，两条路径最终都进入真分支。其他值表达式保留绑定结果，留给后端生成求值指令。
+Branches implement short-circuit evaluation of `&&` and `||` in conditions. For example, `if f() || true` still calls `f()` first, and both paths eventually enter the true branch. Other value expressions retain their binding results so the backend can generate evaluation instructions.
 
-从 `entry` 沿后继边遍历得到每个块的 `reachable`。图中保留不可达块及其前驱，便于定位源语句。即使一组块彼此相连，只要入口无法到达它们，它们仍不可达。命令行和语言服务器将不可达代码标记为警告，单独出现警告时命令行仍返回成功。
+Traversing successor edges from `entry` determines the `reachable` flag of each block. The graph retains unreachable blocks and their predecessors to help locate the corresponding source statements. A group of connected blocks remains unreachable if no path leads to it from the entry. The command-line compiler and language server report unreachable code as a warning. Warnings alone leave the command-line exit status successful.
 
-显式 `return` 结束当前路径。只有自然执行到函数末尾的路径才进入 `fallthrough`。非 `void` 函数存在这样的路径时，在函数名处报告错误。没有可达 `break` 的无条件循环不会触发缺少返回值的诊断。每条 `return` 自身的类型错误由语义绑定报告。
+An explicit `return` ends the current path. Only paths that reach the end of the function naturally enter `fallthrough`. For a non-`void` function, any such path produces an error at the function name. An unconditional loop without a reachable `break` produces no missing-return diagnostic. Semantic binding reports type errors in individual `return` statements.
 
-## 11. 纯度检查
+## 11. Purity checking
 
-`pure fun` 要求编译器检查函数体。普通函数无需标注，只要它的实现能通过同样的检查，`pure` 函数就能调用它。检查不要求函数一定终止，也不保证算术不会出错。
+Declaring a function with `pure fun` requires the compiler to check its body. A `pure` function can call an unannotated function if its implementation passes the same checks. The analysis requires no proof of termination and gives no guarantee that arithmetic will succeed.
 
-- 参数和局部变量属于本次调用。允许重新赋值给参数和局部 `var`，局部 `let` 仍遵守只读规则。
-- 读取或写入顶层 `var` 都违反纯度。顶层 `let` 在使用处能折叠成常量时可以读取。需要使用运行时取得的值时，由调用者显式传入。
-- `extern` 只提供调用约定，无法证明外部函数的纯度。可达的外部调用会阻止证明。
+- Parameters and locals belong to the current invocation. Parameters and local `var` bindings can be reassigned. Local `let` bindings remain read-only.
+- Reading or writing a top-level `var` violates purity. A function can read a top-level `let` when its value folds to a constant at the point of use. The caller must pass any value needed from runtime state explicitly.
+- An `extern` declaration supplies a calling convention but gives no evidence of purity. A reachable external call prevents the compiler from proving purity.
 
-[纯度分析](../src/mamba/src/code_analysis/binding/purity.cpp)在每个函数的控制流图就绪后，记录可达的全局访问和调用。已折叠的值直接使用常量，因此 `false && probe()` 跳过右侧，`probe() && false` 仍会检查调用。名称和类型检查仍覆盖不可达代码。
+Once a function's control-flow graph is ready, [purity analysis](../src/mamba/src/code_analysis/binding/purity.cpp) records reachable global accesses and calls. Folded values use their constants directly, so `false && probe()` skips the right operand while `probe() && false` still requires the call to be checked. Name and type checking still cover unreachable code.
 
-跨文件调用全部解析后，从全局访问和外部调用出发，沿调用关系反向传播。每个函数只记录首次发现的原因。互相递归的函数没有通往这些操作的路径时可以通过检查。违反承诺时，在 `pure` 函数里标出对应的操作或调用，并给出一条通向原因的调用链。
+After all cross-file calls have been resolved, the analysis starts at global accesses and external calls and propagates their effects back to callers. Each function records only the first cause discovered. Mutually recursive functions can pass if no path leads to one of these operations. When a `pure` function violates its declaration, the diagnostic identifies the operation or call in that function and gives a call chain leading to the cause.
 
-## 12. 性能判断
+## 12. Evaluating performance
 
-性能基线选同一实现的单线程标量路径，保留相同的诊断、数字转换和行索引工作量。分别关注大量小文件、单个大文件和超长行。观察源字节吞吐、首个可解析 Token 的延迟、Parser 等待时间和峰值在途内存。分片大小、提前调度窗口、短串阈值和 SIMD 宽度都属于待测参数。
+Use the single-threaded scalar path of the same implementation as the baseline. Keep diagnostics, numeric conversion and line indexing identical. Consider many small files, a single large file and very long lines separately. Measure source bytes per second, latency to the first token available for parsing, parser wait time and peak memory for in-flight results. Chunk size, scheduling window, the threshold for short strings and SIMD width all remain parameters to measure.
