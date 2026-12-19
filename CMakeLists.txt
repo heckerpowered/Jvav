@@ -8,7 +8,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 include(FetchContent)
 
-set(BOOST_INCLUDE_LIBRARIES json nowide uuid)
+set(BOOST_INCLUDE_LIBRARIES charconv json multiprecision nowide uuid)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 FetchContent_Declare(
@@ -31,9 +31,9 @@ endif()
 
 add_subdirectory(src/mamba)
 add_subdirectory(src/lsp)
+add_subdirectory(src/runtime)
 
-if(TARGET mamba_llvm)
+if(TARGET mamba_runtime)
     # Generated programs link the runtime separately from the compiler.
-    add_subdirectory(src/runtime)
-    add_dependencies(project mamba_runtime)
+    add_dependencies(project mamba_runtime mamba_runtime_freestanding)
 endif()

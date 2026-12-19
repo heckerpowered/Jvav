@@ -82,9 +82,9 @@ jobs:
             -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
             "-DLLVM_DIR=$llvm/lib/cmake/llvm" -DMAMBA_LINK_LLVM_STATIC=ON
 
-      # The runtime target exists only when CMake found the native backend.
+      # Require LLVM explicitly so a missing backend cannot silently ship.
       - name: Build compiler, runtime and language server
-        run: cmake --build build --config Release --parallel 3 --target project mamba_runtime lsp
+        run: cmake --build build --config Release --parallel 3 --target project mamba_llvm mamba_runtime mamba_runtime_freestanding lsp
 
       - name: Package toolchain
         shell: bash
@@ -101,14 +101,14 @@ jobs:
             archive="$TOOLCHAIN.zip"
             cp build/Release/project.exe "$TOOLCHAIN/bin/mamba.exe"
             cp build/Release/lsp.exe "$TOOLCHAIN/bin/"
-            cp build/Release/mamba_runtime.lib "$TOOLCHAIN/lib/"
+            cp build/Release/mamba_runtime.lib build/Release/mamba_runtime_freestanding.lib "$TOOLCHAIN/lib/"
             cmake -E tar cf "dist/$archive" --format=zip "$TOOLCHAIN"
             echo "LSP=../../$TOOLCHAIN/bin/lsp.exe" >> "$GITHUB_ENV"
           else
             archive="$TOOLCHAIN.tar.gz"
             cp build/project "$TOOLCHAIN/bin/mamba"
             cp build/lsp "$TOOLCHAIN/bin/"
-            cp build/libmamba_runtime.a "$TOOLCHAIN/lib/"
+            cp build/libmamba_runtime.a build/libmamba_runtime_freestanding.a "$TOOLCHAIN/lib/"
             tar -czf "dist/$archive" "$TOOLCHAIN"
             echo "LSP=../../$TOOLCHAIN/bin/lsp" >> "$GITHUB_ENV"
           fi
