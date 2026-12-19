@@ -198,8 +198,8 @@ jobs:
             echo
             echo "## Downloads"
             echo
-            echo '- **jvav-toolchain** includes the Mamba compiler (`bin/mamba` or `bin/mamba.exe`), language server, runtime and standard library.'
-            echo '- **jvav-vscode** installs the VS Code extension with its own language server.'
+            echo '- **jvav-toolchain** — Mamba compiler, language server, runtime and standard library.'
+            echo '- **jvav-vscode** — VS Code extension with a built-in language server.'
           } > "$RUNNER_TEMP/release.md"
 
       - name: Publish this commit's packages
