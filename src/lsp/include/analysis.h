@@ -60,7 +60,7 @@ namespace jvav {
         json::object range(std::size_t index, mamba::source_span span) const;
         json::object location(std::size_t index, mamba::source_span span) const;
         std::string signature(mamba::symbol_id id) const;
-        json::array completions(std::size_t index, std::size_t byte) const;
+        json::value completions(std::size_t index, std::size_t byte) const;
         json::array symbols(std::size_t index) const;
         json::object semantic_tokens(std::size_t index) const;
     };

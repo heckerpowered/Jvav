@@ -20,7 +20,7 @@
 
 \pnum A statement in the present tense defines a term or describes behavior. The words \textbf{must} and \textbf{must not} express requirements. The word \textbf{may} grants permission. The word \textbf{can} expresses capability or possibility.
 
-\pnum A construct that violates a syntactic or static semantic rule is \emph{ill-formed}. Requirements for diagnostics remain open under \issue{O23}.
+\pnum A construct that violates a syntactic or static semantic rule is \emph{ill-formed}. Except where specified, diagnostic requirements remain open (\issue{O23}).
 
 \pnum Notes and examples illustrate the rules. An open issue identifies a question reserved for a later decision.
 \end{draftclause}
@@ -38,13 +38,13 @@
 
 \begin{draftclause}{Global declarations}{basic.scope}
 
-\pnum A source file is a compilation unit. A variable declaration, function definition or external declaration at its outermost level is a \emph{global declaration}.
+\pnum A source file is a compilation unit. A declaration at its outermost level is a \emph{global declaration}.
 
-\pnum A global declaration is \code{public} by default. A public name is visible in every file of the compilation. A name declared \code{private} is visible only in the declaring file.
+\pnum A global declaration is \code{public} by default. Public names participate in lookup across files (\clause{basic.import}). A name declared \code{private} is visible only in the declaring file.
 
-\pnum The optional modifier \code{public} or \code{private} precedes the declaration, including any \code{pure} specifier. Only global declarations may carry a visibility modifier.
+\pnum Only global declarations may carry a visibility modifier. If present, \code{public} or \code{private} comes first, before any function specifiers.
 
-\pnum Global names must be unique within a file. Public names must also be unique across the compilation. Two files may each declare a private name with the same spelling.
+\pnum Global names must be unique within a file. Public names must be unique in their namespace. Two files may each declare a private name with the same spelling.
 
 \example{The two files share \code{scale} and \code{unit}. Only \code{scale.jvav} can name \code{factor}.}
 
@@ -52,13 +52,13 @@
 // scale.jvav
 private let factor = 3
 let unit = 7
-public fun scale(value: int): int { return value * factor }
+public inline fun scale(value: int): int { return value * factor }
 
 // main.jvav
 fun main(): int { return scale(unit) }
 \end{lstlisting}
 
-After initialization, \code{main()} returns 21.
+When \code{scale(unit)} expands, \code{factor} still denotes the private binding in \code{scale.jvav} (\clause{expr.inline}). After initialization, \code{main()} returns 21.
 \end{draftclause}
 
 \begin{draftclause}{Initialization order}{basic}
@@ -73,18 +73,55 @@ After initialization, \code{main()} returns 21.
 \pnum Files may be translated concurrently. Translation order must preserve the results of name lookup and the order of initialization.
 \end{draftclause}
 
+\clearpage
+{\color{blueink}\meta{\currentpart}\hfill\meta{\draftsection}\par}
+{\draftheadingfont\fontsize{28}{32}\selectfont Namespaces and imports\par}
+\lead{A namespace groups declarations across files. An import makes the names in one namespace available in the importing file.}
+
+\begin{draftclause}{Namespaces}{basic.namespace}
+
+\pnum A file may start with one \code{namespace} directive. Files with the same namespace name contribute to the same namespace. Files without a directive share the unnamed namespace.
+
+\pnum A fully qualified name consists of a namespace name, a dot and the declared name. Its lookup starts at the root. A use of this form outside a directive warrants a warning. Selection of an enumerator by its type name does not by itself qualify the type.
+\end{draftclause}
+
+\begin{draftclause}{Imports}{basic.import}
+
+\pnum An \code{import} directive names a namespace in the compilation. Imports follow the optional namespace directive and precede all declarations and statements. An import neither adds files to a compilation nor re-exports names.
+
+\pnum Lookup of a short name considers local declarations, then the current namespace, then the public declarations directly in imported namespaces. Lookup stops at the first level with a match. Two distinct matches at that level make the use ill-formed.
+
+\begin{lstlisting}[language=Jvav]
+namespace example
+import std.atomic
+
+fun publish() {
+    atomic_thread_fence(memory_order.release)
+}
+\end{lstlisting}
+\end{draftclause}
+
+\begin{draftclause}{Enumerations}{dcl.enum}
+
+\pnum An \code{enum} declaration introduces a distinct type with one or more named values. Their names must be unique within the enumeration. The expression \code{color.red} denotes the member \code{red} of the enumeration \code{color}.
+
+\pnum Enumerators are constants. Values of the same enumeration support equality and inequality. There is no implicit conversion between an enumeration and an integer or between distinct enumerations.
+\end{draftclause}
+
 \topic{Lexical structure}
-\lead{Comments separate tokens. A line break can leave \code{return} without an operand.}
+\lead{Line breaks can end a \code{return} statement.}
 
 \begin{draftclause}{Identifiers and keywords}{lex.source}
 
 \pnum An identifier starts with an ASCII letter or underscore. Subsequent characters are ASCII letters, digits or underscores. An identifier is a keyword if it matches an entry below exactly.
 
 \begin{lstlisting}
-break    const     continue    do       else     extern    false
-for      fun       if          let      mut      private   public
-pure     return    true        var      while
+break      const        continue  do    else    enum    extern  false
+for        forceinline  fun       if    import  inline  let     mut
+namespace  private      public    pure  return  true    var     while
 \end{lstlisting}
+
+\pnum Names beginning with \code{\_\_} are reserved to the implementation. Programs may call instructions by these names but must not declare them.
 
 \pnum Identifiers are case-sensitive. The keywords \code{const} and \code{mut} are reserved.
 \end{draftclause}
@@ -98,7 +135,7 @@ pure     return    true        var      while
 
 \begin{draftclause}{Comments}{lex.comment}
 
-\pnum A line comment begins with \code{//} and extends to the next line break or the end of input, whichever comes first.
+\pnum A line comment runs from \code{//} to the next line break or the end of input.
 
 \pnum A block comment begins with \code{/*} and ends at the first subsequent \code{*/}. Block comments do not nest. An unterminated block comment is ill-formed.
 
@@ -111,9 +148,9 @@ pure     return    true        var      while
 
 \pnum An operator can continue an expression on the next line. Semicolons may separate top-level members and headers in an external block. They cannot end statements in a function body.
 
-\pnum If a \code{return} statement has an operand, its first token must appear on the same physical line as \code{return}. The rest of the expression can extend over subsequent lines.
+\pnum A return operand must start on the same physical line as \code{return}. It can span several lines.
 
-\example{\code{return /* unit */ 1} returns 1. A line break inside the comment would leave \code{return} without an operand.}
+\example{\code{return /* unit */ 1} returns 1 unless the comment contains a line break.}
 \end{draftclause}
 
 \topic{Literals}
@@ -166,7 +203,7 @@ Hexadecimal & \code{0x} or \code{0X} & \code{0x2A} \\
 
 \begin{draftclause}{Variable declarations}{stmt.decl}
 
-\pnum Every variable declaration includes an initializer. Reassignment is permitted for variables declared with \code{var} and prohibited for those declared with \code{let}.
+\pnum Every variable requires an initializer. Only a variable declared with \code{var} can be reassigned.
 
 \pnum If the declaration omits the type, the variable has the type of its initializer. Otherwise, the initializer must be convertible to the declared type (\clause{types.general}).
 
@@ -177,7 +214,7 @@ area += width
 let estimate: double = area
 \end{lstlisting}
 
-\example{The type of \code{width} is \code{int}. The assignment increases \code{area} from 36 to 42. Initialization of \code{estimate} converts 42 to \code{double}. An assignment to \code{width} would be ill-formed.}
+\example{Adding \code{width} increases \code{area} from 36 to 42. Initializing \code{estimate} converts 42 to \code{double}. Assigning to \code{width} would be ill-formed.}
 
 \begin{drafttable}{P{.18\linewidth}Y}
 \textbf{Type} & \textbf{Values and restrictions} \\\midrule
@@ -198,52 +235,59 @@ let estimate: double = area
 
 \begin{draftclause}{Name lookup}{stmt.block}
 
-\pnum Each block introduces a scope. Lookup proceeds from the innermost scope to the enclosing file, then to public names in other files (\clause{basic.scope}). A variable enters scope in its own file after its initializer.
+\pnum Each block introduces a scope. Lookup proceeds outwards to the file, then follows \clause{basic.import}. A variable enters scope in its own file after its initializer.
 
 \pnum Two declarations of the same name in one scope are ill-formed. A local variable must not hide a visible variable in an enclosing scope.
 
-\example{Two sibling blocks can each declare a variable named \code{area}. Neither declaration is visible in the other block.}
+\example{Two sibling blocks can each declare their own \code{area}.}
 \end{draftclause}
 
 \topic{Functions and calls}
-\lead{A function declaration specifies an ordered list of parameters and an optional result type. Calls supply arguments by position.}
+\lead{Arguments correspond to parameters by position.}
 
 \begin{draftclause}{Parameters and results}{expr.call}
 
 \pnum Parameter names must be distinct. Each parameter has an explicit type. Assignment to a scalar parameter changes only the binding for that invocation.
 
-\pnum Omitting the result type specifies \code{void}. A function with a non-void result type must have no reachable fallthrough.
+\pnum The result type defaults to \code{void}. Only a \code{void} function may fall through.
 
 \begin{lstlisting}[language=Jvav]
-pure fun twice(value: int): int {
-    return value + value
-}
-
-fun ratio(numerator: double, denominator: double): double {
-    return numerator / denominator
-}
-
-let answer = twice(21)
-let fraction = ratio(1, 2)
+pure inline fun twice(value: int): int { return value + value }
+fun ratio(a: double, b: double): double { return a / b }
 \end{lstlisting}
 
-\example{In \code{ratio(1, 2)}, both arguments convert to \code{double} before division, yielding one half. In \code{ratio(1 / 2, 1)}, integer division yields zero before conversion to \code{double}.}
+\example{\code{ratio(1, 2)} gives one half. In \code{ratio(1 / 2, 1)}, integer division gives zero.}
 \end{draftclause}
 
 \begin{draftclause}{Direct calls}{expr.name}
 
-\pnum A call must name a function. A local binding can hide a function. A function may be called before its declaration in the same file or through a public declaration in another file. Mutual recursion is permitted.
+\pnum A call must name a function or an implementation-defined instruction. A local binding can hide a function. A call may precede the definition or name a public function in another file.
 
-\pnum A call supplies one argument per parameter in declaration order. Each argument must be convertible to the type of the corresponding parameter.
+\pnum A call supplies one argument per parameter. The caller evaluates each argument once. Each argument must be convertible to the corresponding parameter type.
 
-\pnum A call with result type \code{void} can form an expression statement. A function name alone does not denote a value.
+\pnum A \code{void} call can form an expression statement. A function name alone is not a value.
 \end{draftclause}
 
 \begin{draftclause}{Purity declarations}{expr.pure}
 
-\pnum The specifier \code{pure} precedes \code{fun}. A definition marked \code{pure} is ill-formed if the function fails to satisfy \clause{effect.pure}.
+\pnum A definition marked \code{pure} must satisfy \clause{effect.pure}. Inlining preserves purity.
 
-\example{In \code{twice(readSample())}, the caller reads one sample. Both uses of \code{value} denote that sample. Evaluating the argument can have side effects even though \code{twice} is pure.}
+\example{\code{twice(read\_sample())} reads once. The side effect of reading belongs to the caller.}
+\end{draftclause}
+
+\begin{draftclause}{Inline functions}{expr.inline}
+
+\pnum At most one of \code{inline} and \code{forceinline} may precede \code{fun}. A definition may also specify \code{pure} once, in either order.
+
+\pnum Inlining replaces a direct call with the body, even across files. Exports remain callable by the host.
+
+\pnum Expansion preserves argument evaluation order and name bindings at the definition. Each invocation has its own parameters and locals. A \code{return} exits only that invocation.
+
+\pnum An implementation must attempt to expand each call to an \code{inline} function regardless of cost. If expansion is impossible, it must retain the call without a diagnostic for that failure.
+
+\pnum Every call to a \code{forceinline} function must expand. A missing body or a failure to expand makes the program ill-formed and requires a diagnostic.
+
+\pnum A cycle may retain an \code{inline} call. A cycle of only \code{forceinline} functions cannot expand.
 \end{draftclause}
 
 \topic{Operators and evaluation}
@@ -300,7 +344,7 @@ Assignment & \code{=  +=  -=  *=  /=  \&=  |=  \textasciicircum{}=} & A writable
 \pnum A \code{for} statement executes its initializer once. A binding introduced there is visible in the condition, the update and the body. The update follows each normal completion of the body.
 
 \begin{lstlisting}[language=Jvav]
-fun sumExcept(limit: int, skip: int): int {
+fun sum_except(limit: int, skip: int): int {
     var total = 0
     for (var i = 0 : i < limit : i += 1) {
         if i == skip { continue }
@@ -310,7 +354,7 @@ fun sumExcept(limit: int, skip: int): int {
 }
 \end{lstlisting}
 
-\example{The call \code{sumExcept(5, 2)} returns 8, the sum of 0, 1, 3 and 4. When \code{i} is 2, the \code{continue} statement transfers control to the update.}
+\example{The call \code{sum\_except(5, 2)} returns 8, the sum of 0, 1, 3 and 4. When \code{i} is 2, the \code{continue} statement transfers control to the update.}
 
 \begin{drafttable}{P{.18\linewidth}YP{.38\linewidth}}
 \textbf{Loop} & \textbf{Initial operation} & \textbf{Destination of \code{continue}} \\\midrule
@@ -334,7 +378,7 @@ fun sumExcept(limit: int, skip: int): int {
 
 \pnum After any visibility modifier, \code{extern} introduces a quoted calling convention and a function header or block of headers. An external function has no body in the compilation.
 
-\pnum An external block introduces no scope. Its convention and visibility apply to each function in the block.
+\pnum An external block introduces no scope. Its convention and visibility apply to all its functions. An inlining specifier applies only to the header that follows it (\clause{expr.inline}).
 
 \begin{drafttable}{P{.32\linewidth}Y}
 \textbf{Convention name} & \textbf{Calling convention} \\\midrule
@@ -344,7 +388,7 @@ fun sumExcept(limit: int, skip: int): int {
 
 \begin{lstlisting}[language=Jvav]
 extern "C" {
-    fun getchar(): int
+    inline fun getchar(): int
     fun putchar(character: int): int
 }
 
@@ -356,7 +400,7 @@ fun main(): int {
 }
 \end{lstlisting}
 
-\example{The program copies one byte and returns 1 if either call yields a negative value. The output function alone can be declared as \code{extern "" fun putchar(character: int): int}.}
+\example{The program copies one byte and returns 1 if either call yields a negative value. The call to \code{getchar} remains because its declaration supplies no body.}
 \end{draftclause}
 
 \begin{draftclause}{Signature and linkage}{platform.abi}
@@ -371,7 +415,7 @@ fun main(): int {
 \end{draftclause}
 
 \topic{Standard library}
-\lead{The standard library provides operations on character codes and integers, including conversion to decimal text.}
+\lead{The library provides integer and character operations, decimal formatting and memory fences.}
 
 \begin{draftclause}{Decimal formatting}{platform.library}
 
@@ -401,4 +445,59 @@ fun main(): int {
 \pnum For an ASCII hexadecimal digit, \code{std\_ascii\_hex\_value} returns its value from 0 through 15. Uppercase and lowercase letters have the same value. For any other input the function returns \code{-1}.
 
 \example{The codes \code{0x41} and \code{0x61} both denote the digit with value 10.}
+\end{draftclause}
+
+\begin{draftclause}{Instruction interface}{library.intrinsic}
+
+\pnum The \code{forceinline} function \code{thread\_fence} in \code{std.intrinsic} has the same parameter type, result type and synchronization semantics as \code{atomic\_thread\_fence} in \clause{atomics.fences}.
+
+\begin{lstlisting}[language=Jvav]
+namespace std.intrinsic
+import std.atomic
+
+forceinline fun thread_fence(order: memory_order) {
+    __fence(order)
+}
+\end{lstlisting}
+\end{draftclause}
+
+\clearpage
+{\color{blueink}\meta{\currentpart}\hfill\meta{\draftsection}\par}
+{\draftheadingfont\fontsize{28}{32}\selectfont Memory ordering\par}
+\lead{A memory order specifies how an operation orders memory accesses. A thread fence applies that order at a point in a thread’s execution.}
+
+\begin{draftclause}{Memory orders}{atomics.order}
+
+\pnum The enumeration \code{memory\_order} in \code{std.atomic} has the five distinct values listed below. A qualified name consists of the type name, the token \code{.} and a member name from the first column.
+
+\pnum Two memory orders compare equal if they denote the same value. The operators \code{==} and \code{!=} are the only comparisons defined for this type.
+
+\begin{drafttable}{P{.43\linewidth}Y}
+\textbf{Member} & \textbf{Effect of a thread fence} \\\midrule
+\code{relaxed} & Imposes no ordering. \\
+\code{acquire} & Orders earlier reads before later reads and writes. \\
+\code{release} & Orders earlier reads and writes before later writes. \\
+\code{acquire\_release} & Imposes both acquire and release ordering. \\
+\code{sequentially\_consistent} & Imposes both orders and participates in a single total order of all such fences. \\
+\end{drafttable}
+\end{draftclause}
+
+\begin{draftclause}{Thread fences}{atomics.fences}
+
+\pnum The \code{forceinline} function \code{atomic\_thread\_fence} in \code{std.atomic} takes one argument of type \code{memory\_order} and returns \code{void}.
+
+\pnum The call evaluates its argument once and applies the ordering in \clause{atomics.order}. Earlier and later refer to evaluations in the calling thread. The total order of sequentially consistent fences respects their order in each thread.
+
+\pnum The fence function is impure even when called with \code{relaxed}.
+
+\begin{lstlisting}[language=Jvav]
+namespace std.atomic
+import std.intrinsic
+
+forceinline fun atomic_thread_fence(order: memory_order) {
+    thread_fence(order)
+}
+\end{lstlisting}
+
+\note{A fence does not make ordinary accesses atomic. Synchronization through shared objects remains open (\issue{O20}).}
 \end{draftclause}

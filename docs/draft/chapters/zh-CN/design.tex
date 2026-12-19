@@ -52,7 +52,7 @@ fun square(x: int): int {
     return x * x
 }
 
-pure fun sumSquares(limit: int): int {
+pure fun sum_squares(limit: int): int {
     var total = 0
     for (var i = 0 : i < limit : i += 1) {
         total += square(i)
@@ -68,12 +68,12 @@ pure fun sumSquares(limit: int): int {
 
 \pnum 纯函数不得读写全局 \code{var}。仅当全局 \code{let} 的初始化式是常量表达式时，纯函数才可以读取它。公开声明和私有声明均遵循这些规则。
 
-\pnum 此处的常量表达式由字面量、对先前定义的常量的引用、圆括号和作用于这些表达式的内建一元或二元运算组成。每个参与求值的操作都必须产生有定义的值。
+\pnum 常量表达式由字面量、枚举成员、对先前定义的常量的引用、圆括号和作用于这些表达式的内建一元或二元运算组成。每个参与求值的操作都必须产生有定义的值。
 \end{draftclause}
 
 \begin{draftclause}{外部函数}{effect.boundary}
 
-\pnum 用 \code{extern} 声明的函数是非纯函数。
+\pnum 外部函数和屏障指令都是非纯的。
 
 \example{调用 \code{getchar()} 读取一个字节的函数是非纯函数，即使它随后丢弃该字节。}
 \end{draftclause}
@@ -181,12 +181,12 @@ increment(count)
 \pnum 在暂定写法 \code{let b = move a} 中，\code{a} 必须拥有该对象。表达式 \code{move a} 将析构责任转移给 \code{b}。若 \code{a} 是局部 \code{let} 绑定，则随后读取 \code{a} 或再次移走其值均非良构。
 
 \begin{lstlisting}[language=Jvav]
-let file = File("data.bin")
+let source = file("data.bin")
 {
-    let reader = file
+    let reader = source
     inspect(reader)
 }
-let input = move file
+let input = move source
 \end{lstlisting}
 
 \example{假定这些声明出现在块内，且 \code{inspect} 不保留借用。退出内层块时，别名的生存期结束。转移后由 \code{input} 负责关闭文件。}
@@ -211,7 +211,7 @@ let input = move file
 \pnum 暂定写法对输入和结果均使用 \code{transition T}。如何在静态分析时区分二者，以及如何将根对象绑定到调用，尚未确定，见 \issue{O11}。
 
 \begin{lstlisting}[language=Jvav]
-pure fun advance(p: transition Point, dt: int): transition Point {
+pure fun advance(p: transition point, dt: int): transition point {
     let next = p.velocity + p.acceleration * dt
     return {
         position = p.position + next * dt
@@ -255,10 +255,10 @@ pure fun advance(p: transition Point, dt: int): transition Point {
 \pnum 通过根对象进行的每次读取均观察到输入状态。为一个分量指定替换值不会改变后续读取所能取得的值。
 
 \begin{lstlisting}[language=Jvav]
-pure fun swap(pair: transition Pair): transition Pair {
+pure fun swap(value: transition pair): transition pair {
     return {
-        a = pair.b
-        b = pair.a
+        a = value.b
+        b = value.a
     }
 }
 \end{lstlisting}
@@ -355,7 +355,7 @@ let result: defer int = defer combine(first(), second())
 
 \pnum 延迟转移只能在借用的生存期内保留该借用。在哪些事件中选择根对象、确定输入状态和验证结果，尚未确定，见 \issue{O18}。
 
-\example{对于 \code{defer transition Point}，若点在创建与请求之间移动，则创建时读取位置和请求时读取位置可能得到不同的结果。}
+\example{对于 \code{defer transition point}，若点在创建与请求之间移动，则创建时读取位置和请求时读取位置可能得到不同的结果。}
 \end{draftclause}
 
 \topic{上下文形参}
@@ -366,8 +366,8 @@ let result: defer int = defer combine(first(), second())
 \pnum \emph{提供方}为上下文形参提供有类型的实参。所提供的值是调用的输入，与显式实参以相同的方式影响结果。
 
 \begin{lstlisting}[language=Jvav]
-pure fun quote(units: int, rates: context Rates): int {
-    return units * rates.unitPrice
+pure fun quote(units: int, rates: context rate_table): int {
+    return units * rates.unit_price
 }
 \end{lstlisting}
 
@@ -403,14 +403,14 @@ pure fun quote(units: int, rates: context Rates): int {
 \pnum 若函数仅使用聚合值的一个独立分量，则可以只传递该分量。实参求值的可观察行为必须保持不变。
 
 \begin{lstlisting}[language=Jvav]
-pure fun horizontal(v: Vector): int {
+pure fun horizontal(v: vector): int {
     return v.x
 }
 
-let distance = horizontal(makeVector())
+let distance = horizontal(make_vector())
 \end{lstlisting}
 
-\example{假定 \code{Vector} 的各字段相互独立。调用 \code{horizontal} 只需要 \code{x} 的值。若 \code{makeVector()} 会记录一个事件，则该事件仍必须发生。}
+\example{假定 \code{vector} 的各字段相互独立。调用 \code{horizontal} 只需要 \code{x} 的值。若 \code{make\_vector()} 会记录一个事件，则该事件仍必须发生。}
 \end{draftclause}
 
 \begin{draftclause}{省略}{repr.elision}

@@ -35,6 +35,8 @@ An editorial change preserves the set of programs and behaviors a rule permits. 
 4. **Describe observable behavior.** State what a program can observe. Keep compiler internals, backend choices and build instructions in project documentation. Define purity in terms of permitted operations and their side effects.
 5. **Illustrate the rule.** State any assumptions the example relies on. A reader who skips the lead, notes and examples should still have the complete rule.
 
+Use the [Jvav naming convention](../../CONTRIBUTING.md#naming-jvav-code) for new examples. Write `memory_order.sequentially_consistent` in full. Preserve the spelling of names from other languages when quoting their interfaces.
+
 ## Choose precise verbs
 
 Use direct English and the present tense. Expressions are evaluated, statements are executed, and declarations introduce names. Prefer a short sentence with an explicit subject when the actor matters.

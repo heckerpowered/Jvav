@@ -52,7 +52,7 @@ fun square(x: int): int {
     return x * x
 }
 
-pure fun sumSquares(limit: int): int {
+pure fun sum_squares(limit: int): int {
     var total = 0
     for (var i = 0 : i < limit : i += 1) {
         total += square(i)
@@ -68,12 +68,12 @@ pure fun sumSquares(limit: int): int {
 
 \pnum A pure function must not read or write a global \code{var}. It may read a global \code{let} only if its initializer is a constant expression. These rules apply equally to public and private declarations.
 
-\pnum For this purpose, a constant expression consists of literals, references to previously defined constants, parentheses and built-in unary or binary operations on such expressions. Each evaluated operation must yield a defined value.
+\pnum A constant expression consists of literals, enumerators, references to earlier constants, parentheses and built-in unary or binary operations on such expressions. Each evaluated operation must yield a defined value.
 \end{draftclause}
 
 \begin{draftclause}{External functions}{effect.boundary}
 
-\pnum A function declared with \code{extern} is impure.
+\pnum External functions and fence instructions are impure.
 
 \example{A function that reads a byte by calling \code{getchar()} is impure, even if it discards the byte.}
 \end{draftclause}
@@ -181,12 +181,12 @@ increment(count)
 \pnum In the working notation \code{let b = move a}, \code{a} must own the object. The expression \code{move a} transfers responsibility for destruction to \code{b}. If \code{a} is a local \code{let} binding, reading it or moving from it again is ill-formed.
 
 \begin{lstlisting}[language=Jvav]
-let file = File("data.bin")
+let source = file("data.bin")
 {
-    let reader = file
+    let reader = source
     inspect(reader)
 }
-let input = move file
+let input = move source
 \end{lstlisting}
 
 \example{Assume these declarations occur in a block and \code{inspect} retains no borrow. Leaving the inner block ends the alias. The transfer leaves \code{input} responsible for closing the file.}
@@ -211,7 +211,7 @@ let input = move file
 \pnum The working notation uses \code{transition T} for both the input and the result. Their static distinction and the binding of a root to a call remain open under \issue{O11}.
 
 \begin{lstlisting}[language=Jvav]
-pure fun advance(p: transition Point, dt: int): transition Point {
+pure fun advance(p: transition point, dt: int): transition point {
     let next = p.velocity + p.acceleration * dt
     return {
         position = p.position + next * dt
@@ -255,10 +255,10 @@ Color & Unused & Omitted & Unchanged \\
 \pnum Each read through the root observes the input state. Specifying a replacement for one component leaves the values available to subsequent reads unchanged.
 
 \begin{lstlisting}[language=Jvav]
-pure fun swap(pair: transition Pair): transition Pair {
+pure fun swap(value: transition pair): transition pair {
     return {
-        a = pair.b
-        b = pair.a
+        a = value.b
+        b = value.a
     }
 }
 \end{lstlisting}
@@ -355,7 +355,7 @@ Defer the expression & Retain the required environment. & Evaluate the arguments
 
 \pnum A deferred transition can retain a borrow only within the lifetime of that borrow. The events that select the root, determine its input state and validate the result remain open under \issue{O18}.
 
-\example{For \code{defer transition Point}, reading the position at creation and reading it on demand can produce different results if the point moves between the two events.}
+\example{For \code{defer transition point}, reading the position at creation and reading it on demand can produce different results if the point moves between the two events.}
 \end{draftclause}
 
 \topic{Context parameters}
@@ -366,8 +366,8 @@ Defer the expression & Retain the required environment. & Evaluate the arguments
 \pnum A \emph{provider} supplies a typed argument for a context parameter. The supplied value is an input to the call and contributes to its result in the same way as an explicit argument.
 
 \begin{lstlisting}[language=Jvav]
-pure fun quote(units: int, rates: context Rates): int {
-    return units * rates.unitPrice
+pure fun quote(units: int, rates: context rate_table): int {
+    return units * rates.unit_price
 }
 \end{lstlisting}
 
@@ -403,14 +403,14 @@ Retaining a computation & The lifetime of the provider and the time at which its
 \pnum When a function uses only one independent component of an aggregate, that component may be passed alone. Evaluation of the argument must preserve its observable behavior.
 
 \begin{lstlisting}[language=Jvav]
-pure fun horizontal(v: Vector): int {
+pure fun horizontal(v: vector): int {
     return v.x
 }
 
-let distance = horizontal(makeVector())
+let distance = horizontal(make_vector())
 \end{lstlisting}
 
-\example{Assume that \code{Vector} has independent fields. The call to \code{horizontal} requires only \code{x}. If \code{makeVector()} records an event, that event must still occur.}
+\example{Assume that \code{vector} has independent fields. The call to \code{horizontal} requires only \code{x}. If \code{make\_vector()} records an event, that event must still occur.}
 \end{draftclause}
 
 \begin{draftclause}{Elision}{repr.elision}

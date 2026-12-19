@@ -3,19 +3,20 @@
 #include <code_generation/managed.h>
 
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace mamba::managed {
     enum class opcode {
-        constant, load, store, load_static, store_static, call,
+        constant, load, store, load_static, store_static, call, thread_fence,
         duplicate, discard, to_double, negate, complement, logical_not,
         add, subtract, multiply, divide, bit_and, bit_or, bit_xor,
         equal, unequal, less, less_equal, greater, greater_equal,
         label, jump, if_true, if_false, ret
     };
 
-    // Index refers to a constant, slot, field, method or label, depending on
+    // Index refers to a constant, slot, field, method, order or label, depending on
     // the operation. Comparison instructions carry the type of the operands.
     struct instruction {
         opcode op;
@@ -36,6 +37,17 @@ namespace mamba::managed {
         std::size_t labels = 0;
         // Upper bound in JVM words, also sufficient for the CIL evaluation stack.
         std::size_t max_stack = 0;
+        bool expanded_required_call = false;
+    };
+
+    // A method can overflow even if the rest of the output fits. Keep the
+    // caller's index so a retry can preserve expansions in unrelated methods.
+    struct method_limit : std::length_error {
+        method_limit(std::size_t index, const method& body) : std::length_error("method size limit"), index(index) {
+            if (body.expanded_required_call) caller = body.name;
+        }
+        std::size_t index;
+        std::string caller;
     };
 
     struct module {

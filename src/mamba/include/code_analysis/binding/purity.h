@@ -3,11 +3,11 @@
 #include <code_analysis/binding/semantics.h>
 
 namespace mamba::detail {
-    enum class effect_kind { read_global, write_global, call };
+    enum class effect_kind { read_global, write_global, call, fence };
 
     struct effect_site {
         symbol_id function;
-        symbol_id target;
+        std::optional<symbol_id> target;
         source_span span;
         effect_kind kind;
     };

@@ -1,0 +1,7 @@
+namespace std.intrinsic
+
+import std.atomic
+
+forceinline fun thread_fence(order: memory_order) {
+    __fence(order)
+}

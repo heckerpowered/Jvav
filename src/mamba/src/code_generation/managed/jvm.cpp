@@ -10,6 +10,7 @@ namespace mamba::managed {
         using enum type_symbol;
 
         std::string_view descriptor(type_symbol type) {
+            if (is_enum_type(type)) type = integer;
             switch (type) {
                 case integer:   return "I";
                 case boolean:   return "Z";
@@ -183,6 +184,15 @@ namespace mamba::managed {
                     case load_static:  out.u1(0xb2); out.u2(fields.at(index)); return;
                     case store_static: out.u1(0xb3); out.u2(fields.at(index)); return;
                     case call:         out.u1(0xb8); out.u2(methods.at(index)); return;
+                    case thread_fence: {
+                        const auto order = static_cast<fence_order>(index);
+                        const auto name = order == fence_order::acquire ? "acquireFence" :
+                                          order == fence_order::release ? "releaseFence" : "fullFence";
+                        const auto owner = pool.class_ref("java/lang/invoke/VarHandle");
+                        out.u1(0xb8); // invokestatic
+                        out.u2(pool.member(false, owner, name, "()V"));
+                        return;
+                    }
                     case duplicate:    return out.u1(wide ? 0x5c : 0x59);
                     case discard:      return out.u1(wide ? 0x58 : 0x57);
                     case to_double:    return out.u1(0x87);
@@ -221,7 +231,7 @@ namespace mamba::managed {
                 }
             }
 
-            void write_method(bytes& out, const method& body) {
+            void write_method(bytes& out, const method& body, std::size_t index) {
                 frame layout;
                 for (const auto type : body.parameters) layout.allocate(type);
                 require_size(layout.count <= 255);
@@ -229,7 +239,9 @@ namespace mamba::managed {
                 code instructions(body.labels);
                 for (const auto& ins : body.code) encode(instructions, ins, body, layout);
                 instructions.resolve();
-                require_size(instructions.size() <= UINT16_MAX);
+                if (instructions.size() > UINT16_MAX || layout.count > UINT16_MAX || body.max_stack > UINT16_MAX) {
+                    throw method_limit(index, body);
+                }
 
                 const auto init = body.kind == method_kind::type_initializer;
                 out.u2(init ? 0x0008 : body.kind == method_kind::function ? 0x0009 : 0x000a);
@@ -266,7 +278,7 @@ namespace mamba::managed {
                 for (const auto& body : program.methods) {
                     if (body.kind != method_kind::type_initializer) methods.push_back(pool.member(false, owner, body.name, descriptor(body)));
                 }
-                for (const auto& body : program.methods) write_method(members, body);
+                for (std::size_t i = 0; i < program.methods.size(); ++i) write_method(members, program.methods[i], i);
                 members.u2(0);
 
                 bytes file;

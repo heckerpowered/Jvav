@@ -3,27 +3,33 @@
 
 \begin{draftclause}{编译单元与声明}{grammar}
 
-\pnum 编译单元包含顶层声明、语句和分隔符。符号 \code{name} 表示标识符。
+\pnum 符号 \code{name} 表示标识符。名字查找见 \clause{basic.import}。
 
-\begin{lstlisting}
-unit       = { global | action | ";" }
-global     = [ visibility ] ( binding | function | external )
+\begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
+unit       = [ "namespace" path ] { "import" path }
+             { global | action | ";" }
+path       = name { "." name }
+global     = [ visibility ] ( binding | function | external | enum )
+enum       = "enum" name "{" name { "," name } [ "," ] "}"
 visibility = "public" | "private"
-function   = [ "pure" ] header block
-external   = "extern" string ( header | "{" { header | ";" } "}" )
+function   = [ specifiers ] header block
+specifiers = inlining [ "pure" ] | "pure" [ inlining ]
+inlining   = "inline" | "forceinline"
+external   = "extern" string ( decl | "{" { decl | ";" } "}" )
+decl       = [ inlining ] header
 header     = "fun" name "(" [ parameters ] ")" [ typeClause ]
 parameters = parameter { "," parameter } [ "," ]
 parameter  = name typeClause
-typeClause = ":" name
+typeClause = ":" path
 binding    = ( "let" | "var" ) name [ typeClause ] "=" expression
 \end{lstlisting}
 
-\pnum 全局声明默认为 \code{public}（\clause{basic.scope}）。外部声明中的调用约定必须符合 \clause{platform.ffi}。
+\pnum 可见性遵循 \clause{basic.scope}。外部声明遵循 \clause{platform.ffi}。
 \end{draftclause}
 
 \begin{draftclause}{语句}{grammar.statement}
 
-\begin{lstlisting}
+\begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
 block      = "{" { statement } "}"
 statement  = binding | action
 action     = block | expression | selection | iteration
@@ -60,7 +66,7 @@ sum         = product { ( "+" | "-" ) product }
 product     = unary { ( "*" | "/" ) unary }
 unary       = ( "+" | "-" | "!" | "~" ) unary | primary
 primary     = integer | floating | string | "true" | "false"
-            | name [ "(" [ arguments ] ")" ]
+            | path [ "(" [ arguments ] ")" ]
             | "(" expression ")"
 arguments   = expression { "," expression } [ "," ]
 floating    = ( digits "." [ digits ] | "." digits ) [ exponent ]

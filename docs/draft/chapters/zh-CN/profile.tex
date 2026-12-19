@@ -20,7 +20,7 @@
 
 \pnum 陈述句用于定义术语或描述行为。\textbf{必须}和\textbf{不得}表示要求，\textbf{可以}表示许可，\textbf{能}和\textbf{可能}表示能力或可能性。
 
-\pnum 违反语法规则或静态语义规则的构造是\emph{非良构}的。诊断要求见未决问题 \issue{O23}。
+\pnum 违反语法规则或静态语义规则的构造是\emph{非良构}的。除非另有规定，诊断要求尚待确定（\issue{O23}）。
 
 \pnum 注和示例用于阐释规则。未决问题列出有待讨论的事项。
 \end{draftclause}
@@ -38,13 +38,13 @@
 
 \begin{draftclause}{全局声明}{basic.scope}
 
-\pnum 一个源文件构成一个编译单元。文件最外层的变量声明、函数定义和外部声明统称为\emph{全局声明}。
+\pnum 一个源文件构成一个编译单元。文件最外层的声明称为\emph{全局声明}。
 
-\pnum 全局声明默认为 \code{public}。公开的名字在同一次编译的所有文件中可见。声明为 \code{private} 的名字仅在声明它的文件中可见。
+\pnum 全局声明默认为 \code{public}。公开的名字参与跨文件查找（\clause{basic.import}）。声明为 \code{private} 的名字仅在声明它的文件中可见。
 
-\pnum 可见性修饰符 \code{public} 或 \code{private} 写在声明最前面。若有 \code{pure}，则修饰符写在它之前。只有全局声明可以带可见性修饰符。
+\pnum 只有全局声明可以带可见性修饰符。\code{public} 或 \code{private} 写在声明最前面，先于所有函数说明符。
 
-\pnum 同一文件中的全局名字必须互不相同。公开的名字在同一次编译中也必须唯一。不同文件可以各自声明同名的私有名字。
+\pnum 同一文件中的全局名字必须互不相同。公开的名字在所属命名空间中也必须唯一。不同文件可以各自声明同名的私有名字。
 
 \example{两个文件都能使用 \code{scale} 和 \code{unit}。只有 \code{scale.jvav} 能使用 \code{factor}。}
 
@@ -52,13 +52,13 @@
 // scale.jvav
 private let factor = 3
 let unit = 7
-public fun scale(value: int): int { return value * factor }
+public inline fun scale(value: int): int { return value * factor }
 
 // main.jvav
 fun main(): int { return scale(unit) }
 \end{lstlisting}
 
-初始化完成后，\code{main()} 返回 21。
+展开 \code{scale(unit)} 时，\code{factor} 仍指称 \code{scale.jvav} 中的私有绑定（\clause{expr.inline}）。初始化完成后，\code{main()} 返回 21。
 \end{draftclause}
 
 \begin{draftclause}{初始化顺序}{basic}
@@ -73,6 +73,41 @@ fun main(): int { return scale(unit) }
 \pnum 文件可以并发翻译。翻译的先后不得改变名字查找的结果或初始化顺序。
 \end{draftclause}
 
+\clearpage
+{\color{blueink}\meta{\currentpart}\hfill\meta{\draftsection}\par}
+{\draftheadingfont\fontsize{28}{32}\selectfont 命名空间与导入\par}
+\lead{命名空间把多个文件中的声明组织在一起。导入使当前文件可以使用指定命名空间中的名字。}
+
+\begin{draftclause}{命名空间}{basic.namespace}
+
+\pnum 文件开头可以有一条 \code{namespace} 指令。命名空间名相同的文件向同一命名空间提供声明。省略该指令的文件共享未命名的命名空间。
+
+\pnum 全限定名由命名空间名、点号和声明引入的名字组成，从根开始查找。在指令以外使用全限定名时应发出警告。通过类型名选取枚举成员本身不构成对类型名的全限定。
+\end{draftclause}
+
+\begin{draftclause}{导入}{basic.import}
+
+\pnum \code{import} 指令指定本次编译中的一个命名空间。导入位于可选的命名空间指令之后、所有声明和语句之前。导入不增加编译输入文件，也不转导名字。
+
+\pnum 短名查找依次考虑局部声明、当前命名空间，以及所导入命名空间直接包含的公开声明。在第一个找到匹配的层次停止查找。若该层次有两个不同的匹配，此处的名字使用非良构。
+
+\begin{lstlisting}[language=Jvav]
+namespace example
+import std.atomic
+
+fun publish() {
+    atomic_thread_fence(memory_order.release)
+}
+\end{lstlisting}
+\end{draftclause}
+
+\begin{draftclause}{枚举}{dcl.enum}
+
+\pnum \code{enum} 声明引入一个独立类型，包含一个或多个具名值。同一枚举中的成员名必须互不相同。表达式 \code{color.red} 指称枚举 \code{color} 的成员 \code{red}。
+
+\pnum 枚举成员是常量。同一枚举类型的值可以比较相等或不等。枚举与整数之间以及不同枚举之间均无隐式转换。
+\end{draftclause}
+
 \topic{词法结构}
 \lead{注释分隔词法单元。换行影响 \code{return} 语句是否带有操作数。}
 
@@ -81,10 +116,12 @@ fun main(): int { return scale(unit) }
 \pnum 标识符以 ASCII 字母或下划线开头，后续字符为 ASCII 字母、数字或下划线。标识符区分大小写。仅当完整拼写与下列某一项相同时，它才是关键字。
 
 \begin{lstlisting}
-break    const     continue    do       else     extern    false
-for      fun       if          let      mut      private   public
-pure     return    true        var      while
+break      const        continue  do    else    enum    extern  false
+for        forceinline  fun       if    import  inline  let     mut
+namespace  private      public    pure  return  true    var     while
 \end{lstlisting}
+
+\pnum 以两个下划线开头的标识符保留给实现。程序不得声明这样的名字。实现可以定义通过这些名字调用的指令。
 
 \pnum 关键字 \code{const} 和 \code{mut} 保留供将来使用。
 \end{draftclause}
@@ -198,7 +235,7 @@ let estimate: double = area
 
 \begin{draftclause}{名字查找}{stmt.block}
 
-\pnum 每个块引入一个作用域。名字查找从最内层作用域逐层向外，直到所在文件，再查找其他文件中的公开名字（\clause{basic.scope}）。在声明变量的文件内，变量名从初始化式之后起可见。
+\pnum 每个块引入一个作用域。名字查找向外逐层进行，直到所在文件，再按 \clause{basic.import} 继续查找。在声明变量的文件内，变量名从初始化式之后起可见。
 
 \pnum 在同一作用域内两次声明同一名字的程序非良构。局部变量不得隐藏外层作用域中可见的变量。
 
@@ -206,7 +243,7 @@ let estimate: double = area
 \end{draftclause}
 
 \topic{函数与调用}
-\lead{函数声明指定有序的形参列表，并可指定返回类型。调用按位置提供实参。}
+\lead{实参按位置与形参对应。}
 
 \begin{draftclause}{形参与返回值}{expr.call}
 
@@ -215,35 +252,42 @@ let estimate: double = area
 \pnum 省略返回类型等同于指定 \code{void}。若返回类型不是 \code{void}，则任何可达路径都不得自然执行至函数体末尾。
 
 \begin{lstlisting}[language=Jvav]
-pure fun twice(value: int): int {
-    return value + value
-}
-
-fun ratio(numerator: double, denominator: double): double {
-    return numerator / denominator
-}
-
-let answer = twice(21)
-let fraction = ratio(1, 2)
+pure inline fun twice(value: int): int { return value + value }
+fun ratio(a: double, b: double): double { return a / b }
 \end{lstlisting}
 
-\example{在 \code{ratio(1, 2)} 中，两个实参在除法前均转换为 \code{double}，结果为二分之一。在 \code{ratio(1 / 2, 1)} 中，整数除法先得到零，再将零转换为 \code{double}。}
+\example{\code{ratio(1, 2)} 先转换实参，得到二分之一。\code{ratio(1 / 2, 1)} 先做整数除法，得到零。}
 \end{draftclause}
 
 \begin{draftclause}{直接调用}{expr.name}
 
-\pnum 调用中的名字必须指称函数。局部绑定可能隐藏函数。函数可以在同一文件内先调用后声明，也可以通过其他文件中的公开声明调用。允许相互递归。
+\pnum 调用中的名字必须指称函数或实现定义的指令。局部绑定可能隐藏函数。函数可在同一文件内先调用后声明，也可通过其他文件中的公开声明调用。
 
-\pnum 调用按声明顺序为每个形参提供一个实参。每个实参必须能转换为相应形参的类型。
+\pnum 每个形参对应一个实参。实参必须能转换为相应形参的类型。调用方对每个实参求值一次。
 
 \pnum 返回类型为 \code{void} 的调用能构成表达式语句。单独出现的函数名不表示值。
 \end{draftclause}
 
 \begin{draftclause}{纯度声明}{expr.pure}
 
-\pnum 说明符 \code{pure} 位于 \code{fun} 之前。若函数不满足 \clause{effect.pure} 的要求，则标有 \code{pure} 的定义非良构。
+\pnum 标有 \code{pure} 的函数定义必须满足 \clause{effect.pure} 的要求。内联不改变纯度。
 
-\example{在 \code{twice(readSample())} 中，调用方读取一个样本。\code{value} 的两次使用均指称该样本。即使 \code{twice} 是纯函数，实参求值仍可能产生副作用。}
+\example{\code{twice(read\_sample())} 只读取一次样本。读取的副作用属于调用方。}
+\end{draftclause}
+
+\begin{draftclause}{内联函数}{expr.inline}
+
+\pnum \code{fun} 前至多有一个内联说明符，即 \code{inline} 或 \code{forceinline}。函数定义还可带一个 \code{pure}，两个说明符的顺序不限。
+
+\pnum 内联以函数体替换直接调用。跨文件调用适用同一规则。宿主仍可调用导出的函数。
+
+\pnum 展开保留实参求值次序和定义处的名字绑定。每次调用都有独立的形参和局部变量。\code{return} 只退出本次调用。
+
+\pnum 对 \code{inline} 函数的每个调用，实现都必须尝试展开，不得以开销为由放弃。无法展开时保留普通调用，不为此给出诊断。
+
+\pnum 对 \code{forceinline} 函数的每个调用都必须展开。若函数缺少函数体或有调用无法展开，则程序非良构，实现必须给出诊断。
+
+\pnum 仅由 \code{forceinline} 函数构成的调用环无法展开。其余环可保留对 \code{inline} 函数的调用。
 \end{draftclause}
 
 \topic{运算符与求值}
@@ -300,7 +344,7 @@ let fraction = ratio(1, 2)
 \pnum \code{for} 语句执行一次初始化语句。该语句引入的绑定在条件、更新表达式和循环体中均可见。循环体每次正常执行完毕后，执行更新表达式。
 
 \begin{lstlisting}[language=Jvav]
-fun sumExcept(limit: int, skip: int): int {
+fun sum_except(limit: int, skip: int): int {
     var total = 0
     for (var i = 0 : i < limit : i += 1) {
         if i == skip { continue }
@@ -310,7 +354,7 @@ fun sumExcept(limit: int, skip: int): int {
 }
 \end{lstlisting}
 
-\example{\code{sumExcept(5, 2)} 返回 8，即 0、1、3 和 4 之和。当 \code{i} 为 2 时，\code{continue} 将控制转移到更新表达式。}
+\example{\code{sum\_except(5, 2)} 返回 8，即 0、1、3 和 4 之和。当 \code{i} 为 2 时，\code{continue} 将控制转移到更新表达式。}
 
 \begin{drafttable}{P{.18\linewidth}YP{.38\linewidth}}
 \textbf{循环} & \textbf{起始操作} & \textbf{\code{continue} 的跳转目标} \\\midrule
@@ -334,7 +378,7 @@ fun sumExcept(limit: int, skip: int): int {
 
 \pnum 在可选的可见性修饰符之后，\code{extern} 引入以引号括起的调用约定名和一个函数头或一组置于块中的函数头。外部函数在本次编译中没有函数体。
 
-\pnum 外部声明块不引入作用域。块的调用约定和可见性适用于块内的每个函数。
+\pnum 外部声明块不引入作用域。块的调用约定和可见性适用于块内的每个函数。内联说明符只适用于紧随其后的函数头（\clause{expr.inline}）。
 
 \begin{drafttable}{P{.32\linewidth}Y}
 \textbf{约定名} & \textbf{调用约定} \\\midrule
@@ -344,7 +388,7 @@ fun sumExcept(limit: int, skip: int): int {
 
 \begin{lstlisting}[language=Jvav]
 extern "C" {
-    fun getchar(): int
+    inline fun getchar(): int
     fun putchar(character: int): int
 }
 
@@ -356,7 +400,7 @@ fun main(): int {
 }
 \end{lstlisting}
 
-\example{该程序复制一个字节。若任一调用返回负值，程序返回 1。单独声明输出函数可写作 \code{extern "" fun putchar(character: int): int}。}
+\example{该程序复制一个字节。若任一调用返回负值，程序返回 1。\code{getchar} 没有函数体，其调用保持原样。}
 \end{draftclause}
 
 \begin{draftclause}{签名与链接}{platform.abi}
@@ -371,7 +415,7 @@ fun main(): int {
 \end{draftclause}
 
 \topic{标准库}
-\lead{标准库提供字符编码值和整数的常用操作，包括将整数转换为十进制文本。}
+\lead{标准库提供整数和字符操作、十进制格式化及内存屏障。}
 
 \begin{draftclause}{十进制格式化}{platform.library}
 
@@ -401,4 +445,59 @@ fun main(): int {
 \pnum 对于 ASCII 十六进制数字，\code{std\_ascii\_hex\_value} 返回 0 至 15 之间的对应数值。大小写字母对应的数值相同。对于其他输入，函数返回 \code{-1}。
 
 \example{编码值 \code{0x41} 和 \code{0x61} 分别表示大写和小写的字母 A，二者对应的数值均为 10。}
+\end{draftclause}
+
+\begin{draftclause}{指令接口}{library.intrinsic}
+
+\pnum 命名空间 \code{std.intrinsic} 中的函数 \code{thread\_fence} 标有 \code{forceinline}，与 \clause{atomics.fences} 中的 \code{atomic\_thread\_fence} 具有相同的形参类型、返回类型和同步语义。
+
+\begin{lstlisting}[language=Jvav]
+namespace std.intrinsic
+import std.atomic
+
+forceinline fun thread_fence(order: memory_order) {
+    __fence(order)
+}
+\end{lstlisting}
+\end{draftclause}
+
+\clearpage
+{\color{blueink}\meta{\currentpart}\hfill\meta{\draftsection}\par}
+{\draftheadingfont\fontsize{28}{32}\selectfont 内存顺序\par}
+\lead{内存顺序规定一项操作如何约束内存访问的先后次序。线程屏障在执行中的某一点施加这种约束。}
+
+\begin{draftclause}{内存顺序的取值}{atomics.order}
+
+\pnum 命名空间 \code{std.atomic} 中的枚举 \code{memory\_order} 有下表所列的五个不同的值。限定名由类型名、记号 \code{.} 和第一列中的成员名依次组成。
+
+\pnum 两个内存顺序的值相同时，两者相等。此类型仅定义了 \code{==} 和 \code{!=} 两种比较运算。
+
+\begin{drafttable}{P{.43\linewidth}Y}
+\textbf{成员} & \textbf{线程屏障的作用} \\\midrule
+\code{relaxed} & 不施加顺序约束。 \\
+\code{acquire} & 先前的读先于后续的读和写。 \\
+\code{release} & 先前的读和写先于后续的写。 \\
+\code{acquire\_release} & 同时施加获取和释放两种顺序约束。 \\
+\code{sequentially\_consistent} & 同时施加上述两种约束，且所有采用此顺序的屏障构成单一全序。 \\
+\end{drafttable}
+\end{draftclause}
+
+\begin{draftclause}{线程屏障}{atomics.fences}
+
+\pnum 命名空间 \code{std.atomic} 中的函数 \code{atomic\_thread\_fence} 标有 \code{forceinline}，接受一个类型为 \code{memory\_order} 的实参，返回类型为 \code{void}。
+
+\pnum 调用对实参求值一次，并施加 \clause{atomics.order} 规定的顺序约束。先前和后续均以调用线程内的求值顺序为准。顺序一致屏障的全序须与各线程内这些屏障的先后顺序一致。
+
+\pnum 即使实参为 \code{relaxed}，屏障函数仍是非纯函数。
+
+\begin{lstlisting}[language=Jvav]
+namespace std.atomic
+import std.intrinsic
+
+forceinline fun atomic_thread_fence(order: memory_order) {
+    thread_fence(order)
+}
+\end{lstlisting}
+
+\note{屏障不会使普通访问具有原子性。通过共享对象建立线程间同步的规则尚待确定，见 \issue{O20}。}
 \end{draftclause}

@@ -55,7 +55,9 @@ namespace mamba::detail {
                 record_global(assignment->target, effect_kind::write_global);
                 pending.push_back(assignment->value);
             } else if (const auto* call = std::get_if<call_expression>(&syntax)) {
-                if (const auto target = file.symbol_for(node)) {
+                if (call->instruction == instruction_kind::fence) {
+                    sites.push_back({ *function, std::nullopt, call->name, effect_kind::fence });
+                } else if (const auto target = file.symbol_for(node)) {
                     sites.push_back({ *function, *target, call->name, effect_kind::call });
                 }
                 pending.insert(pending.end(), call->arguments.rbegin(), call->arguments.rend());
@@ -84,8 +86,8 @@ namespace mamba::detail {
             void check(std::span<const file_effects> files) {
                 for (const auto& file : files) {
                     for (const auto& site : file.sites) {
-                        if (site.kind == effect_kind::call && !context.function_syntax(site.target).external()) {
-                            summary(site.target).callers.push_back(&site);
+                        if (site.kind == effect_kind::call && context.function_syntax(*site.target).body()) {
+                            summary(*site.target).callers.push_back(&site);
                         } else {
                             mark_unproven(site);
                         }
@@ -130,15 +132,16 @@ namespace mamba::detail {
                 auto path = context[first.function].name;
                 auto* site = &first;
                 while (site->kind == effect_kind::call) {
-                    const auto& callee = context[site->target];
-                    if (context.function_syntax(site->target).external()) {
+                    const auto& callee = context[*site->target];
+                    if (context.function_syntax(*site->target).external()) {
                         return language(msg::pure_external, path, callee.name);
                     }
                     path += " -> " + callee.name;
-                    site = summary(site->target).cause;
+                    site = summary(*site->target).cause;
                 }
 
-                const auto& global = context[site->target];
+                if (site->kind == effect_kind::fence) return language(msg::pure_fence, path);
+                const auto& global = context[*site->target];
                 if (site->kind == effect_kind::write_global) {
                     return language(msg::pure_write, path, global.name);
                 }

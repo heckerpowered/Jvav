@@ -1,0 +1,4 @@
+mnemonic	opcode
+breakpoint	CA
+impdep1	FE
+impdep2	FF

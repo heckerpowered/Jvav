@@ -66,8 +66,13 @@ namespace mamba {
         return_keyword,
         mut_keyword,
         pure_keyword,
+        inline_keyword,
+        forceinline_keyword,
         const_keyword,
         extern_keyword,
+        enum_keyword,
+        namespace_keyword,
+        import_keyword,
 
         // Storage tag. The parser sees string_literal and the has_escapes flag.
         escaped_string

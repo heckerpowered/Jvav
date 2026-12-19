@@ -270,7 +270,9 @@ namespace mamba::detail {
         const auto& unit = std::get<compilation_unit>(tree[tree.root].value);
         std::vector<node_id> statements;
         for (const auto member : unit.members) {
-            if (!std::holds_alternative<function_declaration>(tree[member].value)) {
+            const auto& value = tree[member].value;
+            if (std::holds_alternative<namespace_directive>(value) || std::holds_alternative<enum_declaration>(value)) continue;
+            if (!std::holds_alternative<function_declaration>(value)) {
                 statements.push_back(member);
             }
         }

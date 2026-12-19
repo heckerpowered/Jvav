@@ -33,7 +33,8 @@ async function pack() {
         external: ['vscode'],
         metafile: true
     });
-    fs.writeFileSync('dist/ThirdPartyNotices.txt', notices(Object.keys(bundle.metafile.inputs)));
+    const llvmLicense = fs.readFileSync('../stdlib/intrinsic/LLVM-LICENSE.txt', 'utf8');
+    fs.writeFileSync('dist/ThirdPartyNotices.txt', notices(Object.keys(bundle.metafile.inputs)) + '\nLLVM instruction data\n' + llvmLicense);
     fs.copyFileSync(server, path.join('dist', executable));
     fs.copyFileSync('node_modules/vscode-languageclient/lib/node/terminateProcess.sh', 'dist/terminateProcess.sh');
     await vsce.createVSIX({

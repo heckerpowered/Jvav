@@ -1,3 +1,4 @@
+#include <code_analysis/binding/inlining.h>
 #include <code_analysis/incremental.h>
 
 #include <code_analysis/parser/parse_members.h>
@@ -12,7 +13,7 @@ namespace mamba {
         struct dependencies {
             std::vector<symbol_id> functions;
             std::vector<std::string> external_calls;
-            std::size_t diagnostics_before_purity = 0;
+            std::size_t local_diagnostics = 0;
 
             bool affected_by(const compilation_context& context, const std::unordered_set<std::string>& names) const {
                 // A new declaration can resolve a missing call or turn a
@@ -96,7 +97,7 @@ namespace mamba {
                 next[i].syntax.language = language;
             } else if (*old == i) {
                 next[i] = std::move(context.files[i]);
-                next[i].binding_diagnostics.resize(previous->files[i].diagnostics_before_purity);
+                next[i].binding_diagnostics.resize(previous->files[i].local_diagnostics);
             } else {
                 next[i].syntax = std::move(context.files.at(*old).syntax);
             }
@@ -116,7 +117,7 @@ namespace mamba {
         if (!texts.empty()) {
             auto bind = [&](std::size_t slot, node_id member, std::span<const syntax_node> nodes) {
                 const auto i = changed[slot];
-                bindings[i]->bind_member(i, member, nodes);
+                bindings[i]->bind_parsed_member(i, member, nodes);
             };
             auto parsed = detail::parse_members(texts, {}, bind, language);
             for (std::size_t slot = 0; slot < changed.size(); ++slot) {
@@ -124,22 +125,27 @@ namespace mamba {
             }
         }
 
+        declaration_index declarations;
+        for (std::size_t i = 0; i < sources.size(); ++i) {
+            declarations.collect(i, sources[i].text, context.files[i].syntax.tree);
+        }
+        // Enum identities and ordinal constants can be embedded anywhere in
+        // bound expressions. Keep syntax and refresh bindings on a schema edit.
+        const bool types_changed = declarations != context.declarations;
+        context.declarations = std::move(declarations);
         auto rebind = [&](std::size_t i) {
             auto& file = context.files[i];
             auto syntax = std::move(file.syntax);
             file = {};
             file.syntax = std::move(syntax);
-            auto& binding = start_binding(i);
-            const auto& tree = file.syntax.tree;
-            for (const auto member : std::get<compilation_unit>(tree[tree.root].value).members) {
-                binding.bind_member(i, member, tree.nodes);
-            }
+            start_binding(i).bind_remaining(i);
         };
 
         exports after;
         for (std::size_t i = 0; i < sources.size(); ++i) {
-            if (sources[i].previous_index == i) continue;
-            if (!bindings[i]) rebind(i);
+            if (!types_changed && sources[i].previous_index == i) continue;
+            if (bindings[i]) bindings[i]->bind_remaining(i);
+            else rebind(i);
             after.collect(context, bindings[i]->functions);
         }
         const auto names = after.changes_from(before);
@@ -152,7 +158,13 @@ namespace mamba {
                 cached.functions = std::move(bindings[i]->functions);
                 cached.external_calls.clear();
                 for (const auto& [name, calls] : bindings[i]->pending_calls) {
-                    cached.external_calls.emplace_back(name);
+                    if (name.contains('.')) {
+                        cached.external_calls.push_back(name);
+                    } else {
+                        const auto& scope = context.files[i].scope;
+                        cached.external_calls.push_back(qualify(scope.name, name));
+                        for (const auto& imported : scope.imports) cached.external_calls.push_back(qualify(imported, name));
+                    }
                 }
             }
             detail::publish_functions(context, cached.functions, bindings[i].has_value());
@@ -162,8 +174,9 @@ namespace mamba {
         // exports. Effects, however, can propagate through arbitrarily many calls.
         for (const auto i : rebound) {
             bindings[i]->finish();
-            previous->files[i].diagnostics_before_purity = context.files[i].binding_diagnostics.size();
+            previous->files[i].local_diagnostics = context.files[i].binding_diagnostics.size();
         }
+        detail::plan_inlining(context);
         detail::check_purity(context, previous->effects);
         return rebound;
     }

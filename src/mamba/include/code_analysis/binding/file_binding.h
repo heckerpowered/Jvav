@@ -14,16 +14,18 @@ namespace mamba::detail {
         file_effects& effects;
         scope globals;
         std::vector<symbol_id> functions;
-        std::unordered_map<std::string_view, std::vector<node_id>> pending_calls;
+        std::map<std::string, std::vector<node_id>, std::less<>> pending_calls;
         std::size_t next_member_start = 0;
         std::vector<member_range> deferred_members;
 
-        void bind_member(std::size_t index, node_id member, std::span<const syntax_node> nodes);
+        bool waiting_for_types = false;
+        void bind_parsed_member(std::size_t index, node_id member, std::span<const syntax_node> nodes);
+        void bind_remaining(std::size_t index);
         void finish();
 
         void analyze_member(std::span<const syntax_node> nodes, member_range member) {
             const auto* function = std::get_if<function_declaration>(&nodes[member.root.index].value);
-            if (function && function->external()) return;
+            if (function && !function->body()) return;
 
             semantics.bind(nodes, member);
             if (!function) return;

@@ -3,27 +3,33 @@
 
 \begin{draftclause}{Compilation units and declarations}{grammar}
 
-\pnum A compilation unit contains top-level declarations, statements and separators. The symbol \code{name} denotes an identifier.
+\pnum The symbol \code{name} denotes an identifier. See \clause{basic.import} for lookup.
 
-\begin{lstlisting}
-unit       = { global | action | ";" }
-global     = [ visibility ] ( binding | function | external )
+\begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
+unit       = [ "namespace" path ] { "import" path }
+             { global | action | ";" }
+path       = name { "." name }
+global     = [ visibility ] ( binding | function | external | enum )
+enum       = "enum" name "{" name { "," name } [ "," ] "}"
 visibility = "public" | "private"
-function   = [ "pure" ] header block
-external   = "extern" string ( header | "{" { header | ";" } "}" )
+function   = [ specifiers ] header block
+specifiers = inlining [ "pure" ] | "pure" [ inlining ]
+inlining   = "inline" | "forceinline"
+external   = "extern" string ( decl | "{" { decl | ";" } "}" )
+decl       = [ inlining ] header
 header     = "fun" name "(" [ parameters ] ")" [ typeClause ]
 parameters = parameter { "," parameter } [ "," ]
 parameter  = name typeClause
-typeClause = ":" name
+typeClause = ":" path
 binding    = ( "let" | "var" ) name [ typeClause ] "=" expression
 \end{lstlisting}
 
-\pnum Global declarations are public by default (\clause{basic.scope}). The convention named in an external declaration must satisfy \clause{platform.ffi}.
+\pnum Visibility follows \clause{basic.scope}. External declarations follow \clause{platform.ffi}.
 \end{draftclause}
 
 \begin{draftclause}{Statements}{grammar.statement}
 
-\begin{lstlisting}
+\begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
 block      = "{" { statement } "}"
 statement  = binding | action
 action     = block | expression | selection | iteration
@@ -60,7 +66,7 @@ sum         = product { ( "+" | "-" ) product }
 product     = unary { ( "*" | "/" ) unary }
 unary       = ( "+" | "-" | "!" | "~" ) unary | primary
 primary     = integer | floating | string | "true" | "false"
-            | name [ "(" [ arguments ] ")" ]
+            | path [ "(" [ arguments ] ")" ]
             | "(" expression ")"
 arguments   = expression { "," expression } [ "," ]
 floating    = ( digits "." [ digits ] | "." digits ) [ exponent ]

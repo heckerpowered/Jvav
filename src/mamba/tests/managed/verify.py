@@ -8,7 +8,7 @@ import tempfile
 
 
 HERE = Path(__file__).resolve().parent
-DECIMAL = HERE.parents[2] / "stdlib" / "decimal.jvav"
+DECIMAL = HERE.parents[2] / "stdlib" / "text" / "decimal.jvav"
 
 
 def boundary_cases():

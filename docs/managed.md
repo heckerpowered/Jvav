@@ -26,7 +26,7 @@ For Java, place `MathLib.class` at the root of the class path. For C#, reference
 The output filename without its extension determines the public type name and the .NET assembly name. For example, `-o Geometry.dll` exposes `Geometry.twice` even if the source file is named `MathLib.jvav`. If you omit `-o`, Mamba replaces the extension of the first source filename and writes the result to the current directory. With `-o -`, Mamba takes the name from the first source filename, writes binary data to standard output and sends diagnostics to standard error.
 
 - The JVM backend places the class in the unnamed package. Java callers should also use the unnamed package. C# callers use the global namespace. Choose type and function names that the host language can reference directly.
-- Every function definition becomes a public static method with the same name. The library has no executable entry point. A function named `main` is an ordinary method.
+- Every function definition becomes a public static method. Names in the unnamed namespace are unchanged. For other functions, dots in the qualified name become `$` in metadata. A C# caller can use an unqualified Jvav wrapper or reflection to reach these methods. The library has no executable entry point. A function named `main` is an ordinary method.
 - Each file's top-level variables occupy private static fields. When type initialization first runs, it sets the string fields to the empty string and then executes each file's top-level statements in command-line input order.
 - The managed backends report an error if they need to emit a call to a native `extern` function. Jvav currently has no syntax for binding arbitrary Java or .NET methods.
 
@@ -37,10 +37,29 @@ The output filename without its extension determines the public type name and th
 | `int` | `int` | `System.Int32` |
 | `bool` | `boolean` | `System.Boolean` |
 | `double` | `double` | `System.Double` |
+| Enumeration | `int` | `System.Int32` |
 | `string` | `java.lang.String` | `System.String` |
 | `void` | `void` | `System.Void` |
 
 String constants must contain valid UTF-8. Mamba preserves embedded null characters and performs no Unicode normalization. Host callers should pass non-null references to valid Unicode strings. Concatenation and equality comparison use the host's standard library. Integer division by zero and division of the minimum signed integer by −1 follow the host instruction's behavior. The two runtimes may differ in the latter case.
+
+## Memory orders
+
+In Jvav, `memory_order` is a distinct type. Host callers must use one of the following integer encodings for a parameter of this type.
+
+| Member | Host value | JVM fence | .NET fence |
+| --- | ---: | --- | --- |
+| `relaxed` | 0 | None | None |
+| `acquire` | 1 | `acquireFence` | `MemoryBarrier` |
+| `release` | 2 | `releaseFence` | `MemoryBarrier` |
+| `acquire_release` | 3 | `fullFence` | `MemoryBarrier` |
+| `sequentially_consistent` | 4 | `fullFence` | `MemoryBarrier` |
+
+The table shows how Mamba compiles `atomic_thread_fence` with a constant argument. JVM fences use [VarHandle](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/invoke/VarHandle.html) and require Java 9 or later. The .NET backend calls [Thread.MemoryBarrier](https://learn.microsoft.com/en-us/dotnet/api/system.threading.thread.memorybarrier). For a runtime argument, both backends skip the fence for `relaxed` and use a full fence otherwise.
+
+## Inline calls
+
+The JVM and .NET backends expand `inline` and `forceinline` calls in the shared instruction stream before serialization. Argument expressions retain their evaluation order. Each expansion has separate local slots and a common continuation for its returns. Public methods remain available to the host. If expansion would exceed a format limit, the compiler can retain ordinary `inline` calls silently. A required expansion that cannot fit produces a diagnostic.
 
 ## Code generation
 

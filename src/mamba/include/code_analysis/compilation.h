@@ -1,6 +1,7 @@
 #pragma once
 
 #include <code_analysis/binding/expressions.h>
+#include <code_analysis/binding/namespaces.h>
 #include <code_analysis/binding/symbols.h>
 #include <code_analysis/control_flow.h>
 #include <code_analysis/parser/parser.h>
@@ -26,6 +27,10 @@ namespace mamba {
         // Declaration, name and call nodes map to the same symbol identity.
         // A missing entry denotes an unresolved name or a node without a symbol.
         std::unordered_map<std::size_t, symbol_id> bindings;
+
+        namespace_scope scope;
+
+        void warn_qualified_name(source_span span, std::string_view name);
 
         // Indexed by syntax node. Statements have no expression entry.
         // Expressions with no known result type use type_symbol::error.
@@ -69,12 +74,19 @@ namespace mamba {
     [[nodiscard]] std::vector<diagnostic_view> diagnostics_for(const compilation_unit_result& result);
 
     struct compilation_context {
+        // Callees precede callers. A recursive edge to a later entry keeps its call.
+        std::vector<symbol_id> inline_order;
+        declaration_index declarations;
         std::vector<compilation_unit_result> files;
         std::map<std::string, symbol_id, std::less<>> functions;
 
         [[nodiscard]] const symbol& operator[](symbol_id id) const {
             return files.at(id.file_index).symbols.at(id.index);
         }
+
+        // Recognize a transparent one-argument forwarder by its resolved body.
+        // No library function name implies permission to bypass user code.
+        [[nodiscard]] bool is_fence_call(symbol_id id) const;
 
         // The declaration lives in the defining file, even for a cross-file call.
         [[nodiscard]] const function_declaration& function_syntax(symbol_id id) const {

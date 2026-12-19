@@ -1,3 +1,4 @@
+#include <code_analysis/binding/inlining.h>
 #include <code_analysis/compilation.h>
 #include <messages.h>
 
@@ -6,6 +7,7 @@
 
 #include <algorithm>
 #include <utility>
+#include <unordered_set>
 
 namespace mamba::detail {
     namespace {
@@ -64,10 +66,12 @@ namespace mamba::detail {
                 if (name.length == 0) {
                     return type_symbol::error; // The parser already diagnosed the missing type.
                 }
-                const auto spelling = name.text(source);
-                const auto type = lookup_type(spelling);
+                const auto spelling = path_name(name.text(source));
+                bool ambiguous = false;
+                const auto type = file.semantics.context.declarations.resolve(output.scope, spelling, ambiguous);
+                if (is_enum_type(type)) output.warn_qualified_name(name, spelling);
                 if (type == type_symbol::error) {
-                    output.binding_diagnostics.push_back({ name, output.syntax.language(msg::unknown_type, spelling) });
+                    output.binding_diagnostics.push_back({ name, output.syntax.language(ambiguous ? msg::ambiguous_name : msg::unknown_type, spelling) });
                 }
                 return type;
             }
@@ -80,6 +84,10 @@ namespace mamba::detail {
 
             type_symbol bind_signature_type(source_span name, const function_declaration& function) {
                 const auto type = bind_type(name);
+                if (function.external() && is_enum_type(type)) {
+                    output.binding_diagnostics.push_back({ name, output.syntax.language(msg::external_enum) });
+                    return type_symbol::error;
+                }
                 if (function.external() && type == type_symbol::string) {
                     output.binding_diagnostics.push_back({ name, output.syntax.language(msg::external_string) });
                     return type_symbol::error;
@@ -97,6 +105,7 @@ namespace mamba::detail {
                 const auto id = add_symbol(function.name, function_symbol{ node, return_type, {} });
                 output.bindings.emplace(node.index, id);
                 const auto name = function.name.text(source);
+                output.symbols[id.index].name = qualify(output.scope.name, name);
                 if (function.external() && name.starts_with("jvav_rt_")) {
                     output.binding_diagnostics.push_back({ function.name, output.syntax.language(msg::reserved_prefix) });
                 }
@@ -270,15 +279,16 @@ namespace mamba::detail {
                     if (std::holds_alternative<name_expression>(expression)) {
                         bind_name(node, enclosing);
                     } else if (const auto* call = std::get_if<call_expression>(&expression)) {
+                        pending.insert(pending.end(), call->arguments.rbegin(), call->arguments.rend());
+                        if (call->instruction != instruction_kind::none) continue;
                         const auto name = call->name.text(source);
                         const auto target = enclosing.lookup(name);
                         if (target) {
                             bind_call(output, node, *call, *target, output.symbols[target->index]);
                         } else {
-                            file.pending_calls[name].push_back(node);
+                            file.pending_calls[path_name(name)].push_back(node);
                             depends_on_pending_call = true;
                         }
-                        pending.insert(pending.end(), call->arguments.rbegin(), call->arguments.rend());
                     } else if (const auto* group = std::get_if<parenthesized_expression>(&expression)) {
                         pending.push_back(group->expression);
                     } else if (const auto* unary = std::get_if<unary_expression>(&expression)) {
@@ -295,8 +305,65 @@ namespace mamba::detail {
         };
     } // namespace
 
-    void file_binding::bind_member(std::size_t index, node_id member, std::span<const syntax_node> nodes) {
+    // Continue streaming until the first member that needs the cross-file
+    // type index. Later members may depend on the globals it introduces.
+    void file_binding::bind_parsed_member(std::size_t index, node_id member, std::span<const syntax_node> nodes) {
+        if (waiting_for_types) return;
+        auto needs_lookup = [&](source_span name) { return lookup_type(name.text(semantics.source)) == type_symbol::error; };
+        for (const auto& node : nodes.subspan(next_member_start, member.index + 1 - next_member_start)) {
+            const auto& value = node.value;
+            if (const auto* function = std::get_if<function_declaration>(&value)) {
+                waiting_for_types = (function->return_type && needs_lookup(*function->return_type)) ||
+                    std::ranges::any_of(function->parameters, needs_lookup, &parameter::type);
+            } else if (const auto* variable = std::get_if<variable_declaration>(&value)) {
+                waiting_for_types = variable->type && needs_lookup(*variable->type);
+            } else {
+                waiting_for_types = std::holds_alternative<namespace_directive>(value) ||
+                    std::holds_alternative<enum_declaration>(value) || std::holds_alternative<qualified_name_expression>(value);
+            }
+            if (waiting_for_types) return;
+        }
         member_binder(index, nodes, *this).bind(member);
+    }
+
+    void file_binding::bind_remaining(std::size_t index) {
+        auto& file = semantics.file;
+        const auto& tree = file.syntax.tree;
+        const auto& declarations = semantics.context.declarations;
+        auto report = [&](source_span span, message_id<1> message) {
+            file.binding_diagnostics.push_back({ span, file.syntax.language(message, span.text(semantics.source)) });
+        };
+        for (const auto node : std::get<compilation_unit>(tree[tree.root].value).members) {
+            if (node.index < next_member_start) continue;
+            const auto& value = tree[node].value;
+            if (const auto* directive = std::get_if<namespace_directive>(&value)) {
+                auto path = path_name(directive->name.text(semantics.source));
+                if (!directive->is_import) {
+                    file.scope.name = std::move(path);
+                } else if (!declarations.namespaces.contains(path)) {
+                    if (!path.empty()) report(directive->name, msg::unknown_namespace);
+                } else if (!std::ranges::contains(file.scope.imports, path)) {
+                    file.scope.imports.push_back(std::move(path));
+                }
+            } else if (const auto* decl = std::get_if<enum_declaration>(&value)) {
+                if (decl->name.length) {
+                    const auto name = decl->name.text(semantics.source);
+                    const auto type = declarations.types.at(qualify(file.scope.name, name));
+                    const auto& first = declarations.definition(type);
+                    if (first.file_index != index || first.node_index != node.index || lookup_type(name) != type_symbol::error) {
+                        report(decl->name, msg::duplicate_declaration);
+                    }
+                }
+                std::unordered_set<std::string_view> members;
+                for (const auto span : decl->members) {
+                    if (!members.insert(span.text(semantics.source)).second) report(span, msg::duplicate_declaration);
+                }
+            } else {
+                member_binder(index, tree.nodes, *this).bind(node);
+                continue;
+            }
+            next_member_start = node.index + 1;
+        }
     }
 
     // Input order determines the first declaration, regardless of worker order.
@@ -304,7 +371,7 @@ namespace mamba::detail {
         for (const auto id : functions) {
             const auto& declaration = context[id];
             const bool inserted = context.functions.emplace(declaration.name, id).second;
-            if (!inserted && diagnose_duplicates) {
+            if (diagnose_duplicates && (!inserted || context.declarations.types.contains(declaration.name))) {
                 report_duplicate(context.files[id.file_index], declaration);
             }
         }
@@ -314,13 +381,15 @@ namespace mamba::detail {
         const auto& context = semantics.context;
         auto& file = semantics.file;
         for (const auto& [name, calls] : pending_calls) {
-            const auto target = context.find_function(name);
+            bool ambiguous = false;
+            const auto target = file.scope.lookup(context.functions, name, ambiguous);
             for (const auto node : calls) {
                 const auto& call = std::get<call_expression>(file.syntax.tree[node].value);
-                if (target) {
-                    bind_call(file, node, call, *target, context[*target]);
+                if (target != context.functions.end()) {
+                    file.warn_qualified_name(call.name, name);
+                    bind_call(file, node, call, target->second, context[target->second]);
                 } else {
-                    file.binding_diagnostics.push_back({ call.name, file.syntax.language(msg::undeclared_function, name) });
+                    file.binding_diagnostics.push_back({ call.name, file.syntax.language(ambiguous ? msg::ambiguous_name : msg::undeclared_function, name) });
                 }
             }
         }
@@ -330,6 +399,37 @@ namespace mamba::detail {
 } // namespace mamba::detail
 
 namespace mamba {
+    void compilation_unit_result::warn_qualified_name(source_span span, std::string_view name) {
+        const auto dot = name.rfind('.');
+        if (dot == name.npos) return;
+        const auto space = name.substr(0, dot);
+        auto message = syntax.language(msg::qualified_name, name, name.substr(dot + 1), space);
+        binding_diagnostics.push_back({ span, std::move(message), diagnostic_severity::warning });
+    }
+
+    bool compilation_context::is_fence_call(symbol_id id) const {
+        // A cycle of forwarders has no instruction at its end.
+        for (std::size_t depth = 0; depth < functions.size(); ++depth) {
+            const auto& signature = std::get<function_symbol>((*this)[id].value);
+            if (function_syntax(id).inlining == inline_policy::none) return false;
+            const auto* body = function_syntax(id).body();
+            if (!body || signature.parameters.size() != 1 || signature.return_type != type_symbol::void_type) return false;
+
+            const auto& file = files[id.file_index];
+            const auto& tree = file.syntax.tree;
+            const auto& statements = std::get<block_statement>(tree[*body].value).statements;
+            if (statements.size() != 1) return false;
+            const auto* statement = std::get_if<expression_statement>(&tree[statements.front()].value);
+            if (!statement) return false;
+            const auto* call = std::get_if<call_expression>(&tree[statement->expression].value);
+            if (!call || call->arguments.size() != 1) return false;
+            if (file.symbol_for(call->arguments.front()) != signature.parameters.front()) return false;
+            if (call->instruction == instruction_kind::fence) return true;
+            id = file.symbol_for(statement->expression).value();
+        }
+        return false;
+    }
+
     compilation_context analyze_sources(std::span<const std::string_view> sources, lexer_options options) {
         return analyze_sources(sources, options, {});
     }
@@ -347,17 +447,21 @@ namespace mamba {
         }
 
         auto bind_member = [&](std::size_t index, node_id member, std::span<const syntax_node> nodes) {
-            bindings[index].bind_member(index, member, nodes);
+            bindings[index].bind_parsed_member(index, member, nodes);
         };
         auto syntax = detail::parse_members(sources, options, bind_member, language);
 
-        for (const auto& file : bindings) detail::publish_functions(context, file.functions);
-        for (std::size_t index = 0; index < sources.size(); ++index) {
-            auto& file = context.files[index];
-            file.syntax = std::move(syntax[index]);
-            bindings[index].finish();
+        for (std::size_t i = 0; i < sources.size(); ++i) {
+            context.files[i].syntax = std::move(syntax[i]);
+            context.declarations.collect(i, sources[i], context.files[i].syntax.tree);
         }
+        for (std::size_t i = 0; i < bindings.size(); ++i) {
+            bindings[i].bind_remaining(i);
+            detail::publish_functions(context, bindings[i].functions);
+        }
+        for (auto& binding : bindings) binding.finish();
 
+        detail::plan_inlining(context);
         detail::check_purity(context, effects);
         for (auto& file : context.files) {
             std::ranges::stable_sort(file.binding_diagnostics, {}, [](const auto& diagnostic) {

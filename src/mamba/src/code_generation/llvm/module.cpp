@@ -3,7 +3,9 @@
 
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
+#include <llvm/IR/InstIterator.h>
 #include <llvm/Linker/Linker.h>
+#include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Support/MemoryBufferRef.h>
 #include <llvm/Support/ThreadPool.h>
 #include <llvm/Support/raw_ostream.h>
@@ -83,6 +85,39 @@ namespace mamba::codegen {
             }
         }
 
+        void expand_calls(llvm::Module& module, const compilation_context& compilation) {
+            if (compilation.inline_order.empty()) return;
+            std::unordered_map<llvm::Function*, symbol_id> available;
+            auto expand = [&](llvm::Function& caller) {
+                // Inlining splits blocks. Collect the original calls before changing them.
+                llvm::SmallVector<llvm::WeakTrackingVH, 8> calls;
+                for (auto& instruction : llvm::instructions(caller)) {
+                    auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+                    if (call && available.contains(call->getCalledFunction())) calls.push_back(call);
+                }
+                for (auto& value : calls) {
+                    if (!value) continue;
+                    auto& call = *llvm::cast<llvm::CallBase>(value);
+                    const auto id = available.at(call.getCalledFunction());
+                    llvm::InlineFunctionInfo info;
+                    if (llvm::InlineFunction(call, info).isSuccess()) continue;
+                    if (compilation.function_syntax(id).inlining == inline_policy::required) {
+                        const auto& language = compilation.files[id.file_index].syntax.language;
+                        throw std::runtime_error(language(msg::forceinline_failed, compilation[id].name));
+                    }
+                }
+            };
+
+            for (const auto id : compilation.inline_order) {
+                auto& function = declare_function(module, compilation, id);
+                expand(function);
+                available.emplace(&function, id);
+            }
+            for (auto& function : module) {
+                if (!function.isDeclaration() && !available.contains(&function)) expand(function);
+            }
+        }
+
         void emit_startup(llvm::Module& module, std::size_t file_count) {
             // A single constructor makes top-level effects follow input order.
             std::vector<llvm::Function*> initializers;
@@ -148,6 +183,7 @@ namespace mamba::codegen {
         } else if (!compilation.files.empty()) {
             emit_files_in_parallel(module, compilation);
         }
+        expand_calls(module, compilation);
         emit_startup(module, compilation.files.size());
     }
 } // namespace mamba::codegen

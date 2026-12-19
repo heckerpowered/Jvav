@@ -53,7 +53,7 @@ With the class on the Java class path or the DLL referenced by a C# project, `Ma
 | --- | --- |
 | Generate LLVM IR, compile native objects or call C functions | [LLVM backend](docs/llvm.md) |
 | Use Jvav functions from Java or C# | [JVM and .NET backends](docs/managed.md) |
-| Classify ASCII characters, work with integers or format decimal values | [Standard library](src/stdlib/README.md) |
+| Use memory fences, classify ASCII characters, work with integers or format decimal values | [Standard library](src/stdlib/README.md) |
 | Select a diagnostic language or contribute a translation | [Diagnostic language packs](docs/diagnostics.md) |
 | Follow a source file through parsing, binding and purity checking | [Mamba front end](docs/lexer.md) |
 

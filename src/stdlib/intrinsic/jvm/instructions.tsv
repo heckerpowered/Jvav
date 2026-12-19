@@ -1,0 +1,215 @@
+mnemonic	opcode	operands	size	kind	pop	push
+nop	00	-	1	NOP	-	-
+aconst_null	01	-	1	CONSTANT	-	ref
+iconst_m1	02	-	1	CONSTANT	-	int
+iconst_0	03	-	1	CONSTANT	-	int
+iconst_1	04	-	1	CONSTANT	-	int
+iconst_2	05	-	1	CONSTANT	-	int
+iconst_3	06	-	1	CONSTANT	-	int
+iconst_4	07	-	1	CONSTANT	-	int
+iconst_5	08	-	1	CONSTANT	-	int
+lconst_0	09	-	1	CONSTANT	-	long
+lconst_1	0A	-	1	CONSTANT	-	long
+fconst_0	0B	-	1	CONSTANT	-	float
+fconst_1	0C	-	1	CONSTANT	-	float
+fconst_2	0D	-	1	CONSTANT	-	float
+dconst_0	0E	-	1	CONSTANT	-	double
+dconst_1	0F	-	1	CONSTANT	-	double
+bipush	10	value:i8	2	CONSTANT	-	int
+sipush	11	value:i16	3	CONSTANT	-	int
+ldc	12	pool:u8	2	CONSTANT	-	int|float|ref
+ldc_w	13	pool:u16	3	CONSTANT	-	int|float|ref
+ldc2_w	14	pool:u16	3	CONSTANT	-	long|double
+iload	15	local:u8	2	LOAD	-	int
+lload	16	local:u8	2	LOAD	-	long
+fload	17	local:u8	2	LOAD	-	float
+dload	18	local:u8	2	LOAD	-	double
+aload	19	local:u8	2	LOAD	-	ref
+iload_0	1A	-	1	LOAD	-	int
+iload_1	1B	-	1	LOAD	-	int
+iload_2	1C	-	1	LOAD	-	int
+iload_3	1D	-	1	LOAD	-	int
+lload_0	1E	-	1	LOAD	-	long
+lload_1	1F	-	1	LOAD	-	long
+lload_2	20	-	1	LOAD	-	long
+lload_3	21	-	1	LOAD	-	long
+fload_0	22	-	1	LOAD	-	float
+fload_1	23	-	1	LOAD	-	float
+fload_2	24	-	1	LOAD	-	float
+fload_3	25	-	1	LOAD	-	float
+dload_0	26	-	1	LOAD	-	double
+dload_1	27	-	1	LOAD	-	double
+dload_2	28	-	1	LOAD	-	double
+dload_3	29	-	1	LOAD	-	double
+aload_0	2A	-	1	LOAD	-	ref
+aload_1	2B	-	1	LOAD	-	ref
+aload_2	2C	-	1	LOAD	-	ref
+aload_3	2D	-	1	LOAD	-	ref
+iaload	2E	-	1	ARRAY_LOAD	ref int	int
+laload	2F	-	1	ARRAY_LOAD	ref int	long
+faload	30	-	1	ARRAY_LOAD	ref int	float
+daload	31	-	1	ARRAY_LOAD	ref int	double
+aaload	32	-	1	ARRAY_LOAD	ref int	ref
+baload	33	-	1	ARRAY_LOAD	ref int	int
+caload	34	-	1	ARRAY_LOAD	ref int	int
+saload	35	-	1	ARRAY_LOAD	ref int	int
+istore	36	local:u8	2	STORE	int	-
+lstore	37	local:u8	2	STORE	long	-
+fstore	38	local:u8	2	STORE	float	-
+dstore	39	local:u8	2	STORE	double	-
+astore	3A	local:u8	2	STORE	ref|returnAddress	-
+istore_0	3B	-	1	STORE	int	-
+istore_1	3C	-	1	STORE	int	-
+istore_2	3D	-	1	STORE	int	-
+istore_3	3E	-	1	STORE	int	-
+lstore_0	3F	-	1	STORE	long	-
+lstore_1	40	-	1	STORE	long	-
+lstore_2	41	-	1	STORE	long	-
+lstore_3	42	-	1	STORE	long	-
+fstore_0	43	-	1	STORE	float	-
+fstore_1	44	-	1	STORE	float	-
+fstore_2	45	-	1	STORE	float	-
+fstore_3	46	-	1	STORE	float	-
+dstore_0	47	-	1	STORE	double	-
+dstore_1	48	-	1	STORE	double	-
+dstore_2	49	-	1	STORE	double	-
+dstore_3	4A	-	1	STORE	double	-
+astore_0	4B	-	1	STORE	ref|returnAddress	-
+astore_1	4C	-	1	STORE	ref|returnAddress	-
+astore_2	4D	-	1	STORE	ref|returnAddress	-
+astore_3	4E	-	1	STORE	ref|returnAddress	-
+iastore	4F	-	1	ARRAY_STORE	ref int int	-
+lastore	50	-	1	ARRAY_STORE	ref int long	-
+fastore	51	-	1	ARRAY_STORE	ref int float	-
+dastore	52	-	1	ARRAY_STORE	ref int double	-
+aastore	53	-	1	ARRAY_STORE	ref int ref	-
+bastore	54	-	1	ARRAY_STORE	ref int int	-
+castore	55	-	1	ARRAY_STORE	ref int int	-
+sastore	56	-	1	ARRAY_STORE	ref int int	-
+pop	57	-	1	STACK	A	-
+pop2	58	-	1	STACK	X	-
+dup	59	-	1	STACK	A	A A
+dup_x1	5A	-	1	STACK	B A	A B A
+dup_x2	5B	-	1	STACK	X A	A X A
+dup2	5C	-	1	STACK	X	X X
+dup2_x1	5D	-	1	STACK	A X	X A X
+dup2_x2	5E	-	1	STACK	Y X	X Y X
+swap	5F	-	1	STACK	B A	A B
+iadd	60	-	1	OPERATOR	int int	int
+ladd	61	-	1	OPERATOR	long long	long
+fadd	62	-	1	OPERATOR	float float	float
+dadd	63	-	1	OPERATOR	double double	double
+isub	64	-	1	OPERATOR	int int	int
+lsub	65	-	1	OPERATOR	long long	long
+fsub	66	-	1	OPERATOR	float float	float
+dsub	67	-	1	OPERATOR	double double	double
+imul	68	-	1	OPERATOR	int int	int
+lmul	69	-	1	OPERATOR	long long	long
+fmul	6A	-	1	OPERATOR	float float	float
+dmul	6B	-	1	OPERATOR	double double	double
+idiv	6C	-	1	OPERATOR	int int	int
+ldiv	6D	-	1	OPERATOR	long long	long
+fdiv	6E	-	1	OPERATOR	float float	float
+ddiv	6F	-	1	OPERATOR	double double	double
+irem	70	-	1	OPERATOR	int int	int
+lrem	71	-	1	OPERATOR	long long	long
+frem	72	-	1	OPERATOR	float float	float
+drem	73	-	1	OPERATOR	double double	double
+ineg	74	-	1	OPERATOR	int	int
+lneg	75	-	1	OPERATOR	long	long
+fneg	76	-	1	OPERATOR	float	float
+dneg	77	-	1	OPERATOR	double	double
+ishl	78	-	1	OPERATOR	int int	int
+lshl	79	-	1	OPERATOR	long int	long
+ishr	7A	-	1	OPERATOR	int int	int
+lshr	7B	-	1	OPERATOR	long int	long
+iushr	7C	-	1	OPERATOR	int int	int
+lushr	7D	-	1	OPERATOR	long int	long
+iand	7E	-	1	OPERATOR	int int	int
+land	7F	-	1	OPERATOR	long long	long
+ior	80	-	1	OPERATOR	int int	int
+lor	81	-	1	OPERATOR	long long	long
+ixor	82	-	1	OPERATOR	int int	int
+lxor	83	-	1	OPERATOR	long long	long
+iinc	84	local:u8 delta:i8	3	INCREMENT	-	-
+i2l	85	-	1	CONVERT	int	long
+i2f	86	-	1	CONVERT	int	float
+i2d	87	-	1	CONVERT	int	double
+l2i	88	-	1	CONVERT	long	int
+l2f	89	-	1	CONVERT	long	float
+l2d	8A	-	1	CONVERT	long	double
+f2i	8B	-	1	CONVERT	float	int
+f2l	8C	-	1	CONVERT	float	long
+f2d	8D	-	1	CONVERT	float	double
+d2i	8E	-	1	CONVERT	double	int
+d2l	8F	-	1	CONVERT	double	long
+d2f	90	-	1	CONVERT	double	float
+i2b	91	-	1	CONVERT	int	int
+i2c	92	-	1	CONVERT	int	int
+i2s	93	-	1	CONVERT	int	int
+lcmp	94	-	1	OPERATOR	long long	int
+fcmpl	95	-	1	OPERATOR	float float	int
+fcmpg	96	-	1	OPERATOR	float float	int
+dcmpl	97	-	1	OPERATOR	double double	int
+dcmpg	98	-	1	OPERATOR	double double	int
+ifeq	99	offset:i16	3	BRANCH	int	-
+ifne	9A	offset:i16	3	BRANCH	int	-
+iflt	9B	offset:i16	3	BRANCH	int	-
+ifge	9C	offset:i16	3	BRANCH	int	-
+ifgt	9D	offset:i16	3	BRANCH	int	-
+ifle	9E	offset:i16	3	BRANCH	int	-
+if_icmpeq	9F	offset:i16	3	BRANCH	int int	-
+if_icmpne	A0	offset:i16	3	BRANCH	int int	-
+if_icmplt	A1	offset:i16	3	BRANCH	int int	-
+if_icmpge	A2	offset:i16	3	BRANCH	int int	-
+if_icmpgt	A3	offset:i16	3	BRANCH	int int	-
+if_icmple	A4	offset:i16	3	BRANCH	int int	-
+if_acmpeq	A5	offset:i16	3	BRANCH	ref ref	-
+if_acmpne	A6	offset:i16	3	BRANCH	ref ref	-
+goto	A7	offset:i16	3	BRANCH	-	-
+jsr	A8	offset:i16	3	DISCONTINUED_JSR	-	returnAddress
+ret	A9	local:u8	2	DISCONTINUED_RET	-	-
+tableswitch	AA	padding default:i32 low:i32 high:i32 targets:i32[high-low+1]	variable	TABLE_SWITCH	int	-
+lookupswitch	AB	padding default:i32 count:i32 pairs:(i32,i32)[count]	variable	LOOKUP_SWITCH	int	-
+ireturn	AC	-	1	RETURN	int	-
+lreturn	AD	-	1	RETURN	long	-
+freturn	AE	-	1	RETURN	float	-
+dreturn	AF	-	1	RETURN	double	-
+areturn	B0	-	1	RETURN	ref	-
+return	B1	-	1	RETURN	-	-
+getstatic	B2	pool:u16	3	FIELD_ACCESS	-	field
+putstatic	B3	pool:u16	3	FIELD_ACCESS	field	-
+getfield	B4	pool:u16	3	FIELD_ACCESS	ref	field
+putfield	B5	pool:u16	3	FIELD_ACCESS	ref field	-
+invokevirtual	B6	pool:u16	3	INVOKE	ref args	result
+invokespecial	B7	pool:u16	3	INVOKE	ref args	result
+invokestatic	B8	pool:u16	3	INVOKE	args	result
+invokeinterface	B9	pool:u16 count:u8 zero:u8	5	INVOKE	ref args	result
+invokedynamic	BA	pool:u16 zero:u16	5	INVOKE_DYNAMIC	args	result
+new	BB	pool:u16	3	NEW_OBJECT	-	uninitialized
+newarray	BC	atype:u8	2	NEW_PRIMITIVE_ARRAY	int	ref
+anewarray	BD	pool:u16	3	NEW_REF_ARRAY	int	ref
+arraylength	BE	-	1	OPERATOR	ref	int
+athrow	BF	-	1	THROW_EXCEPTION	ref	-
+checkcast	C0	pool:u16	3	TYPE_CHECK	ref	ref
+instanceof	C1	pool:u16	3	TYPE_CHECK	ref	int
+monitorenter	C2	-	1	MONITOR	ref	-
+monitorexit	C3	-	1	MONITOR	ref	-
+wide	C4	modified_opcode operands	variable	PREFIX	modified	modified
+iload_w	C415	local:u16	4	LOAD	-	int
+lload_w	C416	local:u16	4	LOAD	-	long
+fload_w	C417	local:u16	4	LOAD	-	float
+dload_w	C418	local:u16	4	LOAD	-	double
+aload_w	C419	local:u16	4	LOAD	-	ref
+istore_w	C436	local:u16	4	STORE	int	-
+lstore_w	C437	local:u16	4	STORE	long	-
+fstore_w	C438	local:u16	4	STORE	float	-
+dstore_w	C439	local:u16	4	STORE	double	-
+astore_w	C43A	local:u16	4	STORE	ref|returnAddress	-
+iinc_w	C484	local:u16 delta:i16	6	INCREMENT	-	-
+ret_w	C4A9	local:u16	4	DISCONTINUED_RET	-	-
+multianewarray	C5	pool:u16 dimensions:u8	4	NEW_MULTI_ARRAY	int[dimensions]	ref
+ifnull	C6	offset:i16	3	BRANCH	ref	-
+ifnonnull	C7	offset:i16	3	BRANCH	ref	-
+goto_w	C8	offset:i32	5	BRANCH	-	-
+jsr_w	C9	offset:i32	5	DISCONTINUED_JSR	-	returnAddress

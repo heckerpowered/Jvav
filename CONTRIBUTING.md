@@ -25,6 +25,12 @@ For a language design question, cite the [working draft](docs/draft/J0001R1.pdf)
 | Editor features | [Language server](src/lsp/) and [VS Code extension](src/vscode/README.md) |
 | Website content and local preview | [Website guide](docs/website/README.md) |
 
+## Naming Jvav code
+
+Follow the C++ standard library convention of lowercase words separated by underscores (`snake_case`) for Jvav types, functions, variables, parameters and enumerators. Prefer full words, as in `memory_order.acquire_release` and `memory_order.sequentially_consistent`. Keep widely recognized abbreviations such as `ascii` and `utf8`. Preserve established spellings such as `OpenGL` when referring to an external name.
+
+This is the default style for new code and examples. It imposes no additional restrictions on identifiers. Preserve existing `std_` APIs in the unnamed namespace. Group new [library declarations](src/stdlib/README.md) under a named namespace such as `std.atomic`. Prefer an import and short names at call sites.
+
 ## Build from source
 
 Use a checkout of `main`. If you plan to contribute through a fork, clone your fork in place of the upstream URL.

@@ -25,8 +25,8 @@
                 "2": { "name": "variable.other.readwrite.jvav" }
             }
         },
-        { "name": "storage.type.jvav", "match": "\\b(?:fun|var|let)\\b" },
-        { "name": "storage.modifier.jvav", "match": "\\b(?:mut|pure|const|extern)\\b" },
+        { "name": "storage.type.jvav", "match": "\\b(?:fun|enum|var|let)\\b" },
+        { "name": "storage.modifier.jvav", "match": "\\b(?:mut|pure|inline|forceinline|const|extern|namespace|import)\\b" },
         { "name": "keyword.control.jvav", "match": "\\b(?:if|else|for|while|do|break|continue|return)\\b" },
         { "name": "constant.language.boolean.jvav", "match": "\\b(?:true|false)\\b" },
         { "name": "entity.name.function.call.jvav", "match": "\\b[A-Za-z_][A-Za-z_0-9]*(?=\\s*\\()" },

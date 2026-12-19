@@ -17,6 +17,18 @@
         "README.md"
     ],
     "contributes": {
+        "configuration": {
+            "title": "Jvav",
+            "properties": {
+                "jvav.dependencyPaths": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "default": [],
+                    "scope": "resource",
+                    "description": "Directories containing Jvav dependency sources, absolute or relative to each trusted workspace folder."
+                }
+            }
+        },
         "configurationDefaults": {
             "[jvav]": { "editor.semanticHighlighting.enabled": true }
         },

@@ -58,7 +58,7 @@ namespace mamba::managed::cil {
             extended(out, 0x01); // ceq
         }
 
-        void string_call(code& out, string_method method) {
+        void call_member(code& out, member_ref method) {
             out.u1(0x28);
             out.u4(0x0a000000 | static_cast<std::uint32_t>(method));
         }
@@ -81,6 +81,7 @@ namespace mamba::managed::cil {
                     return;
                 case load_static:  out.u1(0x7e); out.u4(0x04000001 + index); return;
                 case store_static: out.u1(0x80); out.u4(0x04000001 + index); return;
+                case thread_fence: return call_member(out, member_ref::memory_barrier);
                 case call:         out.u1(0x28); out.u4(0x06000001 + index); return;
                 case duplicate:    return out.u1(0x25);
                 case discard:      return out.u1(0x26);
@@ -89,7 +90,7 @@ namespace mamba::managed::cil {
                 case complement:   return out.u1(0x66);
                 case logical_not:  return invert(out);
                 case add:
-                    if (type == string) return string_call(out, string_method::concat);
+                    if (type == string) return call_member(out, member_ref::concat);
                     return out.u1(0x58);
                 case subtract: return out.u1(0x59);
                 case multiply: return out.u1(0x5a);
@@ -99,7 +100,7 @@ namespace mamba::managed::cil {
                 case bit_xor:  return out.u1(0x61);
                 case equal:
                 case unequal:
-                    if (type == string) return string_call(out, op == equal ? string_method::equal : string_method::unequal);
+                    if (type == string) return call_member(out, op == equal ? member_ref::equal : member_ref::unequal);
                     extended(out, 0x01);
                     if (op == unequal) invert(out);
                     return;

@@ -1,0 +1,9 @@
+mnemonic	opcode
+prefix7	F8
+prefix6	F9
+prefix5	FA
+prefix4	FB
+prefix3	FC
+prefix2	FD
+prefix1	FE
+prefixref	FF

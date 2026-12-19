@@ -27,6 +27,16 @@ namespace mamba {
         std::vector<node_id> members;
     };
 
+    struct namespace_directive {
+        source_span name;
+        bool is_import;
+    };
+
+    struct enum_declaration {
+        source_span name;
+        std::vector<source_span> members;
+    };
+
     struct parameter {
         source_span name;
         source_span type;
@@ -40,6 +50,8 @@ namespace mamba {
         external_abi abi;
     };
 
+    enum class inline_policy { none, preferred, required };
+
     struct function_declaration {
         source_span name;
         std::vector<parameter> parameters;
@@ -47,6 +59,7 @@ namespace mamba {
         std::variant<node_id, external_declaration> implementation;
         // A source-level promise. Inferred purity of helpers does not change their declarations.
         bool declared_pure = false;
+        inline_policy inlining = inline_policy::none;
 
         [[nodiscard]] const node_id* body() const { return std::get_if<node_id>(&implementation); }
         [[nodiscard]] const external_declaration* external() const {
@@ -102,6 +115,12 @@ namespace mamba {
     // The enclosing node's span contains the name or the complete literal.
     struct name_expression {};
 
+    struct qualified_name_expression {
+        source_span qualifier;
+        std::size_t dot_offset;
+        source_span member;
+    };
+
     struct literal_expression {
         // Plain strings reference the unquoted contents by offset. Strings with
         // escapes own the decoded bytes. Neither representation stores a view.
@@ -112,9 +131,12 @@ namespace mamba {
         node_id expression;
     };
 
+    enum class instruction_kind { none, fence };
+
     struct call_expression {
         source_span name;
         std::vector<node_id> arguments;
+        instruction_kind instruction = instruction_kind::none;
     };
 
     struct unary_expression {
@@ -141,10 +163,10 @@ namespace mamba {
     struct error_expression {};
 
     using syntax_value = std::variant<
-        compilation_unit, function_declaration, variable_declaration,
+        compilation_unit, namespace_directive, enum_declaration, function_declaration, variable_declaration,
         block_statement, if_statement, while_statement, do_while_statement, for_statement,
         break_statement, continue_statement, return_statement, expression_statement,
-        name_expression, literal_expression, parenthesized_expression, call_expression,
+        name_expression, qualified_name_expression, literal_expression, parenthesized_expression, call_expression,
         unary_expression, binary_expression, assignment_expression, error_expression>;
 
     struct syntax_node {

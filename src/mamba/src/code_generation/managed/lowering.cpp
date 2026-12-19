@@ -7,6 +7,8 @@
 #include <span>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 
 #include <boost/nowide/utf/utf.hpp>
 
@@ -156,6 +158,21 @@ namespace mamba::managed {
                 }
             }
 
+            void thread_fence(node_id argument, std::size_t depth) {
+                if (const auto* order = std::get_if<std::int32_t>(&file.expression_for(argument)->constant)) {
+                    if (*order != static_cast<std::int32_t>(fence_order::relaxed)) emit(opcode::thread_fence, void_type, static_cast<std::size_t>(*order));
+                    return;
+                }
+
+                // A full fence satisfies every non-relaxed order on both hosts.
+                // The zero encoding of relaxed lets us skip it with one branch.
+                const auto done = body.labels++;
+                expression(argument, depth);
+                emit(opcode::if_false, integer, done);
+                emit(opcode::thread_fence, void_type, static_cast<std::size_t>(fence_order::sequentially_consistent));
+                emit(opcode::label, void_type, done);
+            }
+
             void value(node_id node, const bound_expression& bound, std::size_t depth) {
                 if (!std::holds_alternative<std::monostate>(bound.constant)) {
                     emit(opcode::constant, bound.type, body.constants.size());
@@ -168,7 +185,9 @@ namespace mamba::managed {
                 } else if (const auto* group = std::get_if<parenthesized_expression>(&syntax)) {
                     expression(group->expression, depth);
                 } else if (const auto* call = std::get_if<call_expression>(&syntax)) {
+                    if (call->instruction == instruction_kind::fence) return thread_fence(call->arguments.front(), depth);
                     const auto id = file.symbol_for(node).value();
+                    if (context.is_fence_call(id)) return thread_fence(call->arguments.front(), depth);
                     if (context.function_syntax(id).external()) {
                         throw std::invalid_argument(file.syntax.language(msg::managed_external, context[id].name));
                     }
@@ -199,15 +218,96 @@ namespace mamba::managed {
             }
         };
 
-        module lower(const compilation_context& context, std::string_view name) {
+        void append_body(method& caller, const method& callee) {
+            const auto slots = caller.parameters.size() + caller.locals.size();
+            const auto labels = caller.labels;
+            const auto constants = caller.constants.size();
+            const auto exit = labels + callee.labels;
+            caller.locals.insert(caller.locals.end(), callee.parameters.begin(), callee.parameters.end());
+            caller.locals.insert(caller.locals.end(), callee.locals.begin(), callee.locals.end());
+            caller.constants.insert(caller.constants.end(), callee.constants.begin(), callee.constants.end());
+            caller.labels = exit + 1;
+
+            // The last argument is on top. All arguments have already been evaluated once.
+            for (auto i = callee.parameters.size(); i > 0; --i) {
+                caller.code.push_back({ opcode::store, callee.parameters[i - 1], slots + i - 1 });
+            }
+            for (auto item : callee.code) {
+                switch (item.op) {
+                    case opcode::load:
+                    case opcode::store:    item.index += slots; break;
+                    case opcode::constant: item.index += constants; break;
+                    case opcode::label:
+                    case opcode::jump:
+                    case opcode::if_true:
+                    case opcode::if_false: item.index += labels; break;
+                    case opcode::ret:      item = { opcode::jump, void_type, exit }; break;
+                    default: break;
+                }
+                caller.code.push_back(item);
+            }
+            // A returned value remains on the stack at the continuation.
+            caller.code.push_back({ opcode::label, void_type, exit });
+        }
+
+        struct expansion_options {
+            managed_target target;
+            std::unordered_set<std::size_t> limited_callers;
+            bool required_only = false;
+        };
+
+        void expand_calls(module& program, const compilation_context& context, const std::map<std::string, std::size_t>& functions, const expansion_options& options) {
+            if (context.inline_order.empty()) return;
+            std::vector<inline_policy> available(program.methods.size());
+            auto expand = [&](std::size_t index) {
+                auto& caller = program.methods[index];
+                const bool required_only = options.required_only || options.limited_callers.contains(index);
+                auto eligible = [&](instruction item) {
+                    if (item.op != opcode::call) return false;
+                    const auto policy = available[item.index];
+                    return policy == inline_policy::required || (policy == inline_policy::preferred && !required_only);
+                };
+                if (std::ranges::none_of(caller.code, eligible)) return;
+                const auto original = std::exchange(caller.code, {});
+                std::size_t extra_stack = 0;
+                for (const auto item : original) {
+                    if (!eligible(item)) {
+                        caller.code.push_back(item);
+                        continue;
+                    }
+                    const auto& callee = program.methods[item.index];
+                    if (available[item.index] == inline_policy::required) caller.expanded_required_call = true;
+                    append_body(caller, callee);
+                    extra_stack = std::max(extra_stack, callee.max_stack);
+                    // Each instruction except a label needs at least one byte.
+                    if (caller.locals.size() > UINT16_MAX || (options.target == managed_target::jvm && caller.code.size() > UINT16_MAX + caller.labels)) {
+                        throw method_limit(index, caller);
+                    }
+                }
+                caller.max_stack += extra_stack;
+            };
+
+            for (const auto id : context.inline_order) {
+                const auto index = functions.at(context[id].name);
+                expand(index);
+                available[index] = context.function_syntax(id).inlining;
+            }
+            for (std::size_t i = 0; i < program.methods.size(); ++i) {
+                if (available[i] == inline_policy::none) expand(i);
+            }
+        }
+
+        module lower(const compilation_context& context, std::string_view name, const expansion_options& options) {
             module program{ std::string(name) };
             std::vector<file_layout> files(context.files.size());
             std::map<std::string, std::size_t> functions;
             for (const auto& [spelling, id] : context.functions) {
-                if (context.function_syntax(id).external()) continue;
+                if (!context.function_syntax(id).body()) continue;
                 const auto& signature = std::get<function_symbol>(context[id].value);
                 functions.emplace(spelling, program.methods.size());
-                method body{ spelling, method_kind::function, signature.return_type };
+                auto method_name = spelling;
+                std::ranges::replace(method_name, '.', '$');
+                method body{ std::move(method_name), method_kind::function, signature.return_type };
                 for (const auto param : signature.parameters) {
                     body.parameters.push_back(std::get<parameter_symbol>(context[param].value).type);
                 }
@@ -254,6 +354,7 @@ namespace mamba::managed {
                 startup.code.push_back({ opcode::ret });
                 program.methods.push_back(std::move(startup));
             }
+            expand_calls(program, context, functions, options);
             return program;
         }
     } // namespace
@@ -287,8 +388,24 @@ namespace mamba {
                 managed::utf16(name);
                 managed::require_size(name.size() <= 1019);
             }
-            const auto program = managed::lower(compilation, name);
-            return target == managed_target::jvm ? managed::class_file(program) : managed::assembly(program);
+            managed::expansion_options options{ target };
+            for (;;) {
+                try {
+                    const auto program = managed::lower(compilation, name, options);
+                    return target == managed_target::jvm ? managed::class_file(program) : managed::assembly(program);
+                } catch (const managed::method_limit& limit) {
+                    if (options.required_only && !limit.caller.empty()) {
+                        throw std::runtime_error(language(msg::forceinline_limit, limit.caller));
+                    }
+                    if (options.required_only || compilation.inline_order.empty()) throw;
+                    if (options.limited_callers.insert(limit.index).second) continue;
+                    // A required callee may itself contain optional expansions.
+                    options.required_only = true;
+                } catch (const std::length_error&) {
+                    if (options.required_only || compilation.inline_order.empty()) throw;
+                    options.required_only = true;
+                }
+            }
         } catch (const std::length_error&) {
             throw std::runtime_error(language(msg::managed_limit));
         } catch (const std::range_error&) {

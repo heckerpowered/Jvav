@@ -41,6 +41,7 @@ namespace mamba::codegen {
         llvm::Value* emit_expression(node_id node);
         llvm::Value* emit_value(node_id node, const bound_expression& bound);
         llvm::Value* emit_constant(const constant_value& value);
+        void emit_thread_fence(node_id argument);
         llvm::Value* emit_call(node_id node, const call_expression& call);
         llvm::Value* emit_assignment(const assignment_expression& assignment, const bound_expression& bound);
         llvm::Value* emit_short_circuit(const binary_expression& binary, llvm::Value* left);

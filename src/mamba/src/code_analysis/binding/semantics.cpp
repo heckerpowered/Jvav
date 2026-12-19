@@ -13,13 +13,6 @@ namespace mamba::detail {
         using enum type_symbol;
         using enum value_category;
 
-        std::string_view spelling(type_symbol type) {
-            for (const auto& builtin : builtin_types) {
-                if (builtin.type == type) return builtin.name;
-            }
-            return "<error>";
-        }
-
         // The positive magnitude in -2147483648 cannot itself fit in int.
         constexpr auto minimum_magnitude = std::uint64_t{ 1 } << 31;
 
@@ -58,6 +51,8 @@ namespace mamba::detail {
             std::span<const syntax_node> nodes;
             std::size_t& remaining_concat_bytes;
             std::optional<type_symbol> return_type;
+
+            std::string_view spelling(type_symbol type) const { return context.declarations.spelling(type); }
 
             bound_expression& expression(node_id node) {
                 return file.expressions.at(node.index).value();
@@ -146,6 +141,7 @@ namespace mamba::detail {
             std::optional<bound_expression> bind_expression(node_id node, const syntax_value& value) {
                 if (const auto* literal = std::get_if<literal_expression>(&value)) return bind_literal(node, *literal);
                 if (std::holds_alternative<name_expression>(value)) return bind_name(node);
+                if (const auto* name = std::get_if<qualified_name_expression>(&value)) return bind_qualified_name(*name);
                 if (const auto* group = std::get_if<parenthesized_expression>(&value)) {
                     const auto& inner = expression(group->expression);
                     return bound_expression{ inner.type, inner.category, inner.constant };
@@ -181,6 +177,26 @@ namespace mamba::detail {
                 return { string, lvalue, std::make_shared<const std::string>(std::get<std::string>(literal.value)) };
             }
 
+            bound_expression bind_qualified_name(const qualified_name_expression& name) {
+                const auto qualifier = path_name(name.qualifier.text(source));
+                const auto member = name.member.text(source);
+                bool ambiguous = false;
+                const auto type = context.declarations.resolve(file.scope, qualifier, ambiguous);
+                if (type == error) {
+                    file.binding_diagnostics.push_back({ name.qualifier, language(ambiguous ? msg::ambiguous_name : msg::unknown_type, qualifier) });
+                    return {};
+                }
+                if (member.empty()) return {};
+                if (is_enum_type(type)) {
+                    file.warn_qualified_name(name.qualifier, qualifier);
+                    const auto& members = context.declarations.definition(type).members;
+                    const auto found = std::ranges::find(members, member);
+                    if (found != members.end()) return { type, prvalue, static_cast<std::int32_t>(found - members.begin()) };
+                }
+                file.binding_diagnostics.push_back({ name.member, language(msg::unknown_member, qualifier, member) });
+                return {};
+            }
+
             bound_expression bind_name(node_id node) {
                 const auto id = file.symbol_for(node);
                 if (!id) return {};
@@ -202,7 +218,24 @@ namespace mamba::detail {
                 return result;
             }
 
+            bound_expression bind_fence(const call_expression& call) {
+                if (call.arguments.size() != 1) {
+                    file.binding_diagnostics.push_back({ call.name, language(msg::argument_count, call.name.text(source), "1", std::to_string(call.arguments.size())) });
+                    return {};
+                }
+                const auto operand = call.arguments.front();
+                const auto type = expression(operand).type;
+                if (type == error) return {};
+                constexpr auto count = static_cast<std::size_t>(fence_order::sequentially_consistent) + 1;
+                if (!is_enum_type(type) || context.declarations.definition(type).members.size() != count) {
+                    report(operand, language(msg::invalid_intrinsic));
+                    return {};
+                }
+                return { void_type, prvalue };
+            }
+
             bound_expression bind_call(node_id node, const call_expression& call) {
+                if (call.instruction == instruction_kind::fence) return bind_fence(call);
                 const auto id = file.symbol_for(node);
                 if (!id) return {};
 

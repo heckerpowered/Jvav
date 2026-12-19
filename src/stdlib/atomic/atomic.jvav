@@ -1,0 +1,15 @@
+namespace std.atomic
+
+import std.intrinsic
+
+enum memory_order {
+    relaxed,
+    acquire,
+    release,
+    acquire_release,
+    sequentially_consistent
+}
+
+forceinline fun atomic_thread_fence(order: memory_order) {
+    thread_fence(order)
+}

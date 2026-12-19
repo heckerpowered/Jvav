@@ -71,8 +71,42 @@ namespace mamba::codegen {
         return builder.CreateCall(make, { data, builder.getInt64(bytes.size()) });
     }
 
+    void function_emitter::emit_thread_fence(node_id argument) {
+        auto emit_order = [&](fence_order order) {
+            switch (order) {
+                case fence_order::relaxed: return;
+                case fence_order::acquire: builder.CreateFence(llvm::AtomicOrdering::Acquire); return;
+                case fence_order::release: builder.CreateFence(llvm::AtomicOrdering::Release); return;
+                case fence_order::acquire_release: builder.CreateFence(llvm::AtomicOrdering::AcquireRelease); return;
+                case fence_order::sequentially_consistent: builder.CreateFence(llvm::AtomicOrdering::SequentiallyConsistent); return;
+            }
+        };
+        if (const auto* order = std::get_if<std::int32_t>(&file.expression_for(argument)->constant)) {
+            return emit_order(static_cast<fence_order>(*order));
+        }
+
+        // LLVM fence takes an immediate ordering. Evaluate the argument once
+        // and dispatch to a separate instruction for each nontrivial order.
+        auto* value = emit_expression(argument);
+        auto* done = llvm::BasicBlock::Create(builder.getContext(), "fence.end", &function);
+        auto* dispatch = builder.CreateSwitch(value, done);
+        for (const auto order : { fence_order::acquire, fence_order::release, fence_order::acquire_release, fence_order::sequentially_consistent }) {
+            auto* block = llvm::BasicBlock::Create(builder.getContext(), "fence", &function, done);
+            dispatch->addCase(builder.getInt32(static_cast<std::int32_t>(order)), block);
+            builder.SetInsertPoint(block);
+            emit_order(order);
+            builder.CreateBr(done);
+        }
+        builder.SetInsertPoint(done);
+    }
+
     llvm::Value* function_emitter::emit_call(node_id node, const call_expression& call) {
-        auto& target = declare_function(module, compilation, file.symbol_for(node).value());
+        const auto id = file.symbol_for(node);
+        if (call.instruction == instruction_kind::fence || compilation.is_fence_call(id.value())) {
+            emit_thread_fence(call.arguments.front());
+            return nullptr;
+        }
+        auto& target = declare_function(module, compilation, id.value());
         llvm::SmallVector<llvm::Value*, 4> arguments;
         for (const auto argument : call.arguments) {
             arguments.push_back(emit_expression(argument));

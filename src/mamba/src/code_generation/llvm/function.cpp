@@ -28,6 +28,7 @@ namespace mamba::codegen {
     } // namespace
 
     llvm::Type* llvm_type(llvm::LLVMContext& context, type_symbol type, const language_pack& language) {
+        if (is_enum_type(type)) type = type_symbol::integer;
         switch (type) {
             case type_symbol::integer:   return llvm::Type::getInt32Ty(context);
             case type_symbol::boolean:   return llvm::Type::getInt1Ty(context);
@@ -42,7 +43,7 @@ namespace mamba::codegen {
     llvm::Function& declare_function(llvm::Module& module, const compilation_context& compilation, symbol_id id) {
         const auto& symbol = compilation[id];
         // Keep source spellings except where a runtime helper could collide.
-        const auto& name = symbol.name;
+        const auto name = compilation.function_syntax(id).external() ? std::string(short_name(symbol.name)) : symbol.name;
         const auto linkage_name = name.starts_with("jvav_rt_") ? "jvav." + name : name;
         if (auto* existing = module.getFunction(linkage_name)) return *existing;
 
@@ -134,7 +135,7 @@ namespace mamba::codegen {
         }
 
         auto* discarded = emit_expression(node);
-        if (discarded->getType()->isPointerTy()) release(discarded);
+        if (discarded && discarded->getType()->isPointerTy()) release(discarded);
     }
 
     void function_emitter::emit_terminator(const block_terminator& terminator) {

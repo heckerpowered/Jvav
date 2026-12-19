@@ -1,4 +1,5 @@
 #include <analysis.h>
+#include <instructions.h>
 
 #include <algorithm>
 #include <iterator>
@@ -13,13 +14,6 @@ namespace jvav {
 
         bool continuation(unsigned char byte) {
             return (byte & 0xc0) == 0x80;
-        }
-
-        std::string display_type(type_symbol type) {
-            for (const auto& builtin : builtin_types) {
-                if (builtin.type == type) return std::string(builtin.name);
-            }
-            return "?";
         }
 
         // Indices and bits in the semantic token legend below.
@@ -41,7 +35,7 @@ namespace jvav {
             { "definitionProvider", true },
             { "referencesProvider", true },
             { "documentSymbolProvider", true },
-            { "completionProvider", json::object{ { "triggerCharacters", json::array{ ":" } } } },
+            { "completionProvider", json::object{ { "triggerCharacters", json::array{ ":", ".", "_" } } } },
             { "semanticTokensProvider", json::object{
                 { "legend", json::object{
                     { "tokenTypes", json::array{ "function", "parameter", "variable" } },
@@ -181,6 +175,7 @@ namespace jvav {
 
     std::string analysis::signature(symbol_id id) const {
         const auto& item = context[id];
+        auto display_type = [&](type_symbol type) { return std::string(context.declarations.spelling(type)); };
         if (const auto* fun = std::get_if<function_symbol>(&item.value)) {
             std::string result;
             const auto& declaration = context.function_syntax(id);
@@ -191,6 +186,8 @@ namespace jvav {
             } else if (declaration.declared_pure) {
                 result = "pure ";
             }
+            if (declaration.inlining == inline_policy::preferred) result += "inline ";
+            if (declaration.inlining == inline_policy::required) result += "forceinline ";
             result += "fun " + item.name + "(";
             for (const auto parameter : fun->parameters) {
                 if (parameter != fun->parameters.front()) result += ", ";
@@ -237,6 +234,14 @@ namespace jvav {
         const auto& unit = context.files[index];
         json::array result;
         for (const auto node : std::get<compilation_unit>(unit.syntax.tree[unit.syntax.tree.root].value).members) {
+            if (const auto* decl = std::get_if<enum_declaration>(&unit.syntax.tree[node].value)) {
+                result.push_back(json::object{
+                    { "name", decl->name.text(*files[index].text) }, { "kind", 10 },
+                    { "range", range(index, unit.syntax.tree[node].span) },
+                    { "selectionRange", range(index, decl->name) }
+                });
+                continue;
+            }
             const auto id = unit.symbol_for(node);
             if (!id) continue;
             const auto& item = context[*id];
@@ -251,7 +256,7 @@ namespace jvav {
         return result;
     }
 
-    json::array analysis::completions(std::size_t index, std::size_t byte) const {
+    json::value analysis::completions(std::size_t index, std::size_t byte) const {
         const auto& unit = context.files[index];
         const auto& tree = unit.syntax.tree;
         const std::string_view text = *files[index].text;
@@ -266,10 +271,76 @@ namespace jvav {
             return !columns.kinds.empty() && columns.kinds.back() == token_kind::unterminated_string;
         }, tokens)) return result;
 
+        const auto& declarations = context.declarations;
+        const auto line = prefix.substr(start);
+        const auto word = line.substr(line.find_last_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") + 1);
+        if (word.starts_with("__")) return instruction_completions(word);
+        const auto first = line.find_first_not_of(" \t");
+        if (first != line.npos && line.substr(first).starts_with("import ")) {
+            const auto begin = line.find_first_not_of(" \t", first + 6);
+            const auto offset = begin == line.npos ? byte : start + begin;
+            for (const auto& space : declarations.namespaces) {
+                if (space == unit.scope.name || std::ranges::contains(unit.scope.imports, space)) continue;
+                json::object edit{ { "range", range(index, { offset, byte - offset }) }, { "newText", space } };
+                result.push_back(json::object{ { "label", space }, { "kind", 9 }, { "textEdit", std::move(edit) } });
+            }
+            return result;
+        }
+
+        std::size_t insertion = 0;
+        for (const auto node : std::get<compilation_unit>(tree[tree.root].value).members) {
+            if (!std::holds_alternative<namespace_directive>(tree[node].value)) break;
+            insertion = end_of(tree[node].span);
+            if (insertion < text.size() && text[insertion] == ';') ++insertion;
+        }
+        const auto newline = text.contains("\r\n") ? "\r\n" : "\n";
+        auto suggest = [&](const auto& entries, std::string_view path, int kind, std::string_view detail) {
+            const auto name = short_name(path);
+            bool ambiguous = false;
+            const auto found = unit.scope.lookup(entries, name, ambiguous);
+            json::object item{ { "label", name }, { "kind", kind }, { "detail", detail } };
+            if (ambiguous || (found != entries.end() && found->first != path)) return;
+            if (found == entries.end() && !std::ranges::contains(unit.scope.imports, path.substr(0, path.rfind('.')))) {
+                if (!path.contains('.')) return;
+                const auto space = path.substr(0, path.rfind('.'));
+                auto directive = "import " + std::string(space);
+                item["labelDetails"] = json::object{ { "description", space } };
+                if (insertion == 0) directive += newline;
+                else directive.insert(0, newline);
+                item["additionalTextEdits"] = json::array{ json::object{
+                    { "range", range(index, { insertion, 0 }) }, { "newText", directive }
+                } };
+            }
+            result.push_back(std::move(item));
+        };
+
         for (const auto& type : builtin_types) {
             result.push_back(json::object{ { "label", type.name }, { "kind", 7 } });
         }
+        for (const auto& entry : declarations.enums) suggest(declarations.types, entry.name, 13, entry.name);
         for (const auto& syntax : tree.nodes) {
+            if (const auto* name = std::get_if<qualified_name_expression>(&syntax.value)) {
+                if (byte <= name->dot_offset || byte > end_of(name->member)) continue;
+                result.clear();
+                const auto qualifier = path_name(name->qualifier.text(text));
+                bool ambiguous = false;
+                const auto type = declarations.resolve(unit.scope, qualifier, ambiguous);
+                if (is_enum_type(type)) {
+                    const auto& entry = declarations.definition(type);
+                    for (const auto& member : entry.members) {
+                        result.push_back(json::object{ { "label", member }, { "kind", 20 }, { "detail", entry.name } });
+                    }
+                } else if (declarations.namespaces.contains(qualifier)) {
+                    auto add = [&](std::string_view path, int kind) {
+                        if (path.starts_with(qualifier + ".") && path.size() == qualifier.size() + 1 + short_name(path).size()) {
+                            result.push_back(json::object{ { "label", short_name(path) }, { "kind", kind }, { "detail", path } });
+                        }
+                    };
+                    for (const auto& entry : declarations.enums) add(entry.name, 13);
+                    for (const auto& [path, id] : context.functions) add(path, 3);
+                }
+                return result;
+            }
             auto in_type = [&](source_span span) { return span.offset <= byte && byte <= end_of(span); };
             if (const auto* fun = std::get_if<function_declaration>(&syntax.value)) {
                 if (fun->return_type && in_type(*fun->return_type)) return result;
@@ -281,14 +352,14 @@ namespace jvav {
             }
         }
 
-        for (const auto keyword : { "fun", "pure", "extern", "let", "var", "if", "else", "while", "do", "for", "break",
+        for (const auto keyword : { "namespace", "import", "enum", "fun", "pure", "inline", "forceinline", "extern", "let", "var", "if", "else", "while", "do", "for", "break",
                                     "continue", "return", "true", "false" }) {
             result.push_back(json::object{ { "label", keyword }, { "kind", 14 } });
         }
 
         // Follow just the scopes enclosing the cursor. A declaration becomes
         // visible after its initializer, and an unbraced body has its own scope.
-        auto visible = context.functions;
+        std::map<std::string, symbol_id, std::less<>> visible;
         auto add_variable = [&](node_id node) {
             const auto& syntax = tree[node];
             if (!std::holds_alternative<variable_declaration>(syntax.value) || end_of(syntax.span) >= byte) return;
@@ -341,6 +412,9 @@ namespace jvav {
             visit(visit, node);
         }
 
+        for (const auto& [path, id] : context.functions) {
+            if (!visible.contains(short_name(path))) suggest(context.functions, path, 3, signature(id));
+        }
         for (const auto& [name, id] : visible) {
             const auto& item = context[id];
             const auto* var = std::get_if<variable_symbol>(&item.value);

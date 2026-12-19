@@ -21,6 +21,16 @@ If you omit `-o`, the driver writes to the current directory using the first inp
 
 The `-c` option stops at the object file. Supply an entry point appropriate for the host platform. The backend does not generate `main` for you. On macOS, for example, use `clang app.o build/libmamba_runtime.a -o app` to link a program that uses the string runtime from the default build directory.
 
+## Inline calls
+
+Mamba expands direct calls after linking the input files, before it writes IR or an object file. An `inline` function is expanded regardless of size when possible. A recursive call or a declaration without a body can keep its call silently. A `forceinline` function must have a body and every call must expand. A cycle consisting entirely of such functions is an error. Both modifiers preserve exported definitions for host callers.
+
+## Memory orders
+
+Use `atomic_thread_fence(memory_order.release)` to emit a release fence. The argument has type `memory_order` and can also come from a variable or a function call. A fence orders memory accesses. It does not make a load or store atomic.
+
+Mamba emits no fence for `relaxed`. The remaining orders `acquire`, `release`, `acquire_release` and `sequentially_consistent` map to LLVM `acquire`, `release`, `acq_rel` and `seq_cst` fences respectively. A runtime order is evaluated once and dispatched to the corresponding fence. External signatures cannot use `memory_order`.
+
 ## External functions
 
 Use a top-level `extern` declaration for a function implemented in another library. This `main.jvav` calls the C standard library function `putchar` to print the letter A followed by a newline.

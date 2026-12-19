@@ -113,6 +113,7 @@ namespace mamba {
                     if (name == "mut") return mut_keyword;
                     break;
                 case 4:
+                    if (name == "enum") return enum_keyword;
                     if (name == "else") return else_keyword;
                     if (name == "true") return true_keyword;
                     if (name == "pure") return pure_keyword;
@@ -124,11 +125,19 @@ namespace mamba {
                     if (name == "const") return const_keyword;
                     break;
                 case 6:
+                    if (name == "inline") return inline_keyword;
+                    if (name == "import") return import_keyword;
                     if (name == "extern") return extern_keyword;
                     if (name == "return") return return_keyword;
                     break;
                 case 8:
                     if (name == "continue") return continue_keyword;
+                    break;
+                case 9:
+                    if (name == "namespace") return namespace_keyword;
+                    break;
+                case 11:
+                    if (name == "forceinline") return forceinline_keyword;
                     break;
             }
             return identifier;

@@ -1,0 +1,117 @@
+#include <code_analysis/binding/inlining.h>
+#include <messages.h>
+
+namespace mamba::detail {
+    namespace {
+        struct call {
+            std::size_t target;
+            source_span span;
+        };
+
+        struct function {
+            symbol_id id;
+            bool required;
+            std::vector<call> calls;
+            std::vector<std::size_t> callers;
+        };
+
+        // Group recursive functions before reordering their required calls.
+        // Without this step a forced edge could move a caller ahead of a
+        // nonrecursive inline dependency outside its cycle.
+        std::vector<std::size_t> group_cycles(const std::vector<function>& graph, const std::vector<std::size_t>& order) {
+            std::vector<bool> seen(graph.size());
+            std::vector<std::size_t> grouped;
+            std::vector<std::size_t> pending;
+            for (auto root = order.rbegin(); root != order.rend(); ++root) {
+                if (seen[*root]) continue;
+                pending.push_back(*root);
+                while (!pending.empty()) {
+                    const auto index = pending.back();
+                    pending.pop_back();
+                    if (seen[index]) continue;
+                    seen[index] = true;
+                    grouped.push_back(index);
+                    const auto& callers = graph[index].callers;
+                    pending.insert(pending.end(), callers.begin(), callers.end());
+                }
+            }
+            return { grouped.rbegin(), grouped.rend() };
+        }
+
+        // Walk the complete source graph, including calls in folded branches.
+        // The first pass orders acyclic calls. In a cycle the second pass gives
+        // priority to required edges, leaving only ordinary inline calls unexpanded.
+        std::vector<std::size_t> postorder(compilation_context& context, const std::vector<function>& graph, const std::vector<std::size_t>& roots, bool required_only) {
+            enum class state { unseen, visiting, done };
+            struct frame {
+                std::size_t index;
+                std::size_t next = 0;
+            };
+            std::vector<state> states(graph.size());
+            std::vector<frame> stack;
+            std::vector<std::size_t> order;
+            for (const auto root : roots) {
+                if (states[root] == state::done) continue;
+                stack.push_back({ root });
+                while (!stack.empty()) {
+                    auto& [index, next] = stack.back();
+                    const auto& caller = graph[index];
+                    states[index] = state::visiting;
+                    if (next == caller.calls.size()) {
+                        states[index] = state::done;
+                        order.push_back(index);
+                        stack.pop_back();
+                        continue;
+                    }
+
+                    const auto edge = caller.calls[next++];
+                    const auto& target = graph[edge.target];
+                    if (required_only && !target.required) continue;
+                    if (states[edge.target] == state::unseen) {
+                        stack.push_back({ edge.target });
+                    } else if (required_only && states[edge.target] == state::visiting) {
+                        auto& file = context.files[caller.id.file_index];
+                        file.binding_diagnostics.push_back({ edge.span, file.syntax.language(msg::forceinline_cycle, context[target.id].name) });
+                    }
+                }
+            }
+            return order;
+        }
+    } // namespace
+
+    void plan_inlining(compilation_context& context) {
+        context.inline_order.clear();
+        std::vector<function> graph;
+        std::vector<std::size_t> roots;
+        std::unordered_map<std::string_view, std::size_t> indices;
+        for (const auto& [name, id] : context.functions) {
+            const auto& syntax = context.function_syntax(id);
+            if (!syntax.body() || syntax.inlining == inline_policy::none) continue;
+            indices.emplace(name, graph.size());
+            roots.push_back(graph.size());
+            graph.push_back({ id, syntax.inlining == inline_policy::required, {}, {} });
+        }
+
+        for (const auto index : roots) {
+            auto& caller = graph[index];
+            const auto& file = context.files[caller.id.file_index];
+            const auto& tree = file.syntax.tree;
+            const auto body = *context.function_syntax(caller.id).body();
+            // Children precede their parent in the syntax tree.
+            for (auto i = body.index; i > 0 && tree.nodes[i - 1].span.offset >= tree[body].span.offset; --i) {
+                const auto* expression = std::get_if<call_expression>(&tree.nodes[i - 1].value);
+                if (!expression) continue;
+                const auto id = file.symbol_for({ i - 1 });
+                if (!id) continue;
+                const auto found = indices.find(context[*id].name);
+                if (found == indices.end()) continue;
+                caller.calls.push_back({ found->second, expression->name });
+                graph[found->second].callers.push_back(index);
+            }
+        }
+        const auto preferred = group_cycles(graph, postorder(context, graph, roots, false));
+        for (const auto index : postorder(context, graph, preferred, true)) {
+            context.inline_order.push_back(graph[index].id);
+        }
+    }
+} // namespace mamba::detail

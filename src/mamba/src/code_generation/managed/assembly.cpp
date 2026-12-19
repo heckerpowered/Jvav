@@ -12,6 +12,7 @@ namespace mamba::managed {
         constexpr std::size_t cli_header_size = 72;
 
         std::uint8_t element(type_symbol type) {
+            if (is_enum_type(type)) type = integer;
             switch (type) {
                 case void_type: return 0x01;
                 case boolean:   return 0x02;
@@ -122,10 +123,10 @@ namespace mamba::managed {
                 // StandAloneSig, Assembly and AssemblyRef in table-number order.
                 rows.u8(0x0000000900020457ULL);
                 rows.u8(0); // no sort order promised
-                rows.u4(1); rows.u4(2); rows.u4(2);
+                rows.u4(1); rows.u4(3); rows.u4(2);
                 rows.u4(program.fields.size());
                 rows.u4(program.methods.size());
-                rows.u4(3); rows.u4(local_signatures);
+                rows.u4(4); rows.u4(local_signatures);
                 rows.u4(1); rows.u4(1);
 
                 rows.u2(0);
@@ -138,6 +139,9 @@ namespace mamba::managed {
                     rows.u4(text(name));
                     rows.u4(system);
                 }
+                rows.u2((1 << 2) | 2); // TypeRef 3, System.Threading.Thread
+                rows.u4(text("Thread"));
+                rows.u4(text("System.Threading"));
                 type_def(rows, 0, "<Module>", 0);
                 type_def(rows, 0x181, program.name, (1 << 2) | 1); // public abstract sealed, extends Object
                 rows.append(fields.bytes);
@@ -145,6 +149,9 @@ namespace mamba::managed {
                 string_member(rows, "Concat", string);
                 string_member(rows, "op_Equality", boolean);
                 string_member(rows, "op_Inequality", boolean);
+                rows.u2((3 << 3) | 1); // MemberRefParent: TypeRef 3
+                rows.u4(text("MemoryBarrier"));
+                rows.u4(blob(signature(void_type, {}).bytes));
                 rows.append(locals.bytes);
 
                 rows.u4(0x8004); // Assembly.HashAlgId
