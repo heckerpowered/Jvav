@@ -1,0 +1,2911 @@
+#include <code_analysis/assembly.h>
+#include <code_analysis/binding/evaluation.h>
+#include <code_analysis/binding/operators.h>
+#include <code_analysis/binding/semantics.h>
+#include <messages.h>
+
+#include "../proof/verify.h"
+
+#include <boost/multiprecision/cpp_int.hpp>
+
+#include <algorithm>
+#include <deque>
+#include <limits>
+#include <map>
+#include <numeric>
+#include <stdexcept>
+#include <unordered_set>
+#include <utility>
+
+namespace mamba {
+    std::string describe_condition(const compilation_context& context, symbol_id id, const comparison_contract& test) {
+        using enum token_kind;
+        const auto& params = std::get<function_symbol>(context[id].value).parameters;
+        auto text = [&](const contract_operand& value) -> std::string {
+            if (const auto* index = std::get_if<std::size_t>(&value)) return context[params[*index]].name;
+            if (const auto* n = std::get_if<decimal_bound>(&value)) return (n->negative ? "-" : "") + std::to_string(n->magnitude);
+            return "result";
+        };
+        std::string result;
+        if (test.guard) {
+            if (test.guard->when_true) result += '!';
+            result += context[params[test.guard->parameter]].name + " || ";
+        }
+        if (test.when_result_true) result += "!result || ";
+        result += text(test.left);
+        switch (test.operation) {
+            case less: result += " < "; break;
+            case less_equals: result += " <= "; break;
+            case greater: result += " > "; break;
+            case greater_equals: result += " >= "; break;
+            case double_equals: result += " == "; break;
+            case bang_equals: result += " != "; break;
+            default: throw std::logic_error("invalid contract comparison");
+        }
+        return result + text(test.right);
+    }
+
+    std::string describe_contract(const compilation_context& context, symbol_id id, const comparison_contract& test) {
+        return (test.postcondition ? "ensures " : test.safety ? "unsafe requires " : "requires ") + describe_condition(context, id, test);
+    }
+
+    void compilation_context::require_portable_storage() const {
+        const auto native = [](type_symbol type) {
+            while (has_array_storage(type)) type = element_type(type);
+            return native_memory(type) || (is_text(type) && type != type_symbol::string);
+        };
+        for (const auto& file : files) {
+            auto unsupported = [&] { throw std::invalid_argument(file.syntax.language(msg::native_only)); };
+            for (const auto& symbol : file.symbols) {
+                if (const auto* fn = std::get_if<function_symbol>(&symbol.value)) {
+                    if (native(fn->return_type)) unsupported();
+                    const auto* decl = std::get_if<function_declaration>(&file.syntax.tree[fn->declaration].value);
+                    if (decl && decl->contracts.constant_time && decl->patterns.empty()) unsupported();
+                }
+                if (const auto* p = std::get_if<parameter_symbol>(&symbol.value); p && (native(p->type) || p->borrow != borrow_kind::none) &&
+                    function_syntax(p->function).patterns.empty()) unsupported();
+            }
+            for (const auto& expr : file.expressions) if (expr && (native(expr->type) || native(expr->converted_type()))) unsupported();
+            for (std::size_t i = 0; i < file.syntax.tree.nodes.size(); ++i) {
+                if (!file.expression_for({ i })) continue;
+                const auto& node = file.syntax.tree.nodes[i];
+                const auto* call = std::get_if<call_expression>(&node.value);
+                if (const auto* item = std::get_if<subscript_expression>(&node.value);
+                    item && file.expression_for(item->array) && is_text(file.expression_for(item->array)->type)) unsupported();
+                if (call && text_instruction(call->instruction)) unsupported();
+                if (std::holds_alternative<layout_expression>(node.value) || (call && (call->instruction == instruction_kind::syscall3 || call->instruction == instruction_kind::fastfail || call->instruction == instruction_kind::assume))) unsupported();
+            }
+        }
+    }
+}
+
+namespace mamba::detail {
+    namespace {
+        using enum token_kind;
+        using key = std::size_t;
+        constexpr key none = std::numeric_limits<key>::max();
+
+        // Offsets use mathematical integers. Scalar arithmetic is projected
+        // back into the result type after each operation.
+        using number_type = boost::multiprecision::int128_t;
+        const number_type infinity = number_type(1) << 96;
+        struct interval {
+            number_type lo = -infinity;
+            number_type hi = infinity;
+            bool operator==(const interval&) const = default;
+        };
+
+        bool sequence(type_symbol type) {
+            return is_text(type) || is_array_type(type) || is_fixed_array(type);
+        }
+
+        // Sequence facts count array elements or text code units.
+        interval domain(type_symbol type) {
+            if (is_text(type)) return { 0, domain(usize_type).hi };
+            if (is_array_type(type)) return { 0, domain(type_symbol::integer).hi };
+            if (is_fixed_array(type)) return { fixed_length(type), fixed_length(type) };
+            if (type == type_symbol::boolean) return { 0, 1 };
+            const auto width = integer_width(type);
+            if (!width || width > 64) return {};
+            const bool positive = is_unsigned_integer(type);
+            const number_type limit = number_type(1) << (width - !positive);
+            return { positive ? number_type(0) : -limit, limit - 1 };
+        }
+
+        number_type bound_value(decimal_bound value) {
+            const number_type magnitude(value.magnitude);
+            return value.negative ? -magnitude : magnitude;
+        }
+
+        interval bounds(const named_scalar& scalar) {
+            auto limits = domain(scalar.base);
+            if (scalar.lower) limits.lo = bound_value(*scalar.lower);
+            if (scalar.upper) limits.hi = bound_value(*scalar.upper);
+            return limits;
+        }
+
+        bool contains(interval outer, interval inner) {
+            return outer.lo <= inner.lo && inner.hi <= outer.hi;
+        }
+
+        void validate_scalars(compilation_context& context) {
+            for (const auto& scalar : context.declarations.scalars) {
+                if (scalar.kind == scalar_kind::alias) continue;
+                const auto type = scalar.base;
+                if (scalar.distinct()) {
+                    if (is_integer(type) || type == type_symbol::real) continue;
+                } else {
+                    const auto range = bounds(scalar);
+                    if (is_integer(type) && integer_width(type) <= 64 && (scalar.lower || scalar.upper) &&
+                        range.lo <= range.hi && contains(domain(type), range)) continue;
+                }
+                auto& file = context.files[scalar.file_index];
+                const auto span = file.syntax.tree.nodes[scalar.node_index].span;
+                file.binding_diagnostics.push_back({ span, file.syntax.language(scalar.distinct() ? msg::invalid_distinct : msg::invalid_range) });
+            }
+        }
+
+        interval sum(interval a, interval b, bool subtract = false) {
+            if (subtract) b = { -b.hi, -b.lo };
+            return { a.lo + b.lo, a.hi + b.hi };
+        }
+
+        interval product(interval a, interval b) {
+            // The full unsigned 64-bit product fits in int128_t's 128 magnitude bits.
+            const auto [lo, hi] = std::minmax({ a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi });
+            return { lo, hi };
+        }
+
+        interval wrapped(interval value, interval limits) {
+            if (value.lo > value.hi) return limits;
+            if (contains(limits, value)) return value;
+            const number_type modulus = limits.hi - limits.lo + 1;
+            if (value.hi - value.lo >= modulus) return limits;
+            number_type start = (value.lo - limits.lo) % modulus;
+            if (start < 0) start += modulus;
+            start += limits.lo;
+            const number_type end = start + (value.hi - value.lo);
+            return end > limits.hi ? limits : interval{ start, end };
+        }
+
+        interval quotient(interval a, interval b, interval limits) {
+            // On normal exits the divisor is nonzero. Split at zero since
+            // the closest values to zero may give the largest quotients.
+            interval result{ limits.hi, limits.lo };
+            auto include = [&](number_type divisor) {
+                if (!divisor) return;
+                for (number_type n : { a.lo, a.hi }) {
+                    const number_type q = n / divisor;
+                    if (q > limits.hi) {
+                        // Signed minimum / -1 wraps. Its neighbour need not.
+                        result.lo = limits.lo;
+                        result.hi = a.lo == a.hi ? std::max(result.hi, limits.lo) : limits.hi;
+                    } else {
+                        result.lo = std::min(result.lo, q);
+                        result.hi = std::max(result.hi, q);
+                    }
+                }
+            };
+            include(b.lo);
+            include(b.hi);
+            if (b.lo <= -2 && b.hi >= -1 && a.lo == limits.lo) include(-2);
+            if (b.lo < 0 && b.hi >= 0) include(-1);
+            if (b.lo <= 0 && b.hi > 0) include(1);
+            return result.lo <= result.hi ? result : limits;
+        }
+
+        interval remainder(interval a, interval b, interval limits) {
+            const number_type magnitude = std::max(number_type(-b.lo), b.hi);
+            if (!magnitude) return limits;
+            const number_type bound = magnitude - 1;
+            return { std::max(number_type(-bound), std::min(number_type(0), a.lo)),
+                     std::min(bound, std::max(number_type(0), a.hi)) };
+        }
+
+        interval bitwise(token_kind op, interval a, interval b, interval limits) {
+            if (op == ampersand) {
+                if (a.lo >= 0) limits = { 0, std::min(limits.hi, a.hi) };
+                if (b.lo >= 0) limits = { 0, std::min(limits.hi, b.hi) };
+                return limits;
+            }
+            if (a.lo < 0 || b.lo < 0) return limits;
+            const auto high = std::max(a.hi, b.hi);
+            const number_type mask = high == 0 ? 0 : (number_type(1) << (boost::multiprecision::msb(high) + 1)) - 1;
+            return { op == token_kind::pipe ? std::max(a.lo, b.lo) : number_type(0), mask };
+        }
+
+        using field_path = std::vector<key>;
+
+        struct address {
+            key root = none;
+            interval offset{ 0, 0 };
+            number_type length = -1;
+            key count = none; // Dynamic length supplied by an explicit contract.
+            key lifetime = none; // Last syntax node of the enclosing scope.
+            bool null = false;
+            bool bounded = false;
+            unsigned cv = 0;
+            bool inside = false; // Proven interior position of a dynamic range.
+            // A range promised for one operation does not grant the other.
+            bool readable = true;
+            bool writable = true;
+            std::uint64_t alignment = 1;
+            bool nonnull = false;
+            field_path path{};
+            bool rebased = false; // The offset now refers to a subrange, not the original storage.
+            key allocation_owner = none; // Direct element operation only, never an escaping address.
+            // A field path omits array indices and can name overlapping union views.
+            bool shared_path = false;
+            bool operator==(const address&) const = default;
+        };
+
+        enum class ownership { unknown, held, released, mixed };
+
+        std::optional<std::uint64_t> exact_size(const interval& range) {
+            if (range.lo != range.hi || range.lo < 0 || range.hi > UINT64_MAX) return {};
+            return static_cast<std::uint64_t>(range.lo);
+        }
+
+        // Only the immutable binding of the original return value can prove
+        // a release. Copies of the raw pointer never duplicate this proof.
+        struct allocation {
+            std::optional<std::uint64_t> length;
+            key count = none;
+            bool live = true;
+            std::vector<std::uint64_t> initialized;
+            bool operator==(const allocation&) const = default;
+
+            bool can_read(const interval& offset) const {
+                const auto index = exact_size(offset);
+                return index && std::ranges::contains(initialized, *index);
+            }
+
+            void record_write(const interval& offset) {
+                const auto index = exact_size(offset);
+                if (index && !std::ranges::contains(initialized, *index)) initialized.push_back(*index);
+            }
+
+            void intersect(const allocation& other) {
+                if (length != other.length) length.reset();
+                if (count != other.count) count = none;
+                live &= other.live;
+                std::erase_if(initialized, [&](auto i) { return !std::ranges::contains(other.initialized, i); });
+            }
+        };
+
+        struct fact {
+            interval range;
+            key below = none; // A strict upper bound, either a count or array.length.
+            address ptr;
+            // Identities refer only to immutable snapshots of parameters at
+            // entry. Overwriting a parameter cannot change an earlier copy.
+            key origin = none;
+            std::vector<std::pair<token_kind, key>> relations;
+            std::optional<number_type> excluded;
+            // Inside a body the linear parameter is a local symbol index.
+            std::optional<linear_result> linear;
+            std::vector<key> alternatives;
+            std::optional<interval> element_lengths;
+            // Only store pointer leaves. A recursive link ends at the address
+            // of another object, so cycles never expand into recursive facts.
+            std::map<field_path, address> links{};
+            key unknown_link_lifetime = none;
+            // Copies share an identity until a write or join loses its origin.
+            key resource = none;
+            ownership access = ownership::unknown;
+            std::optional<allocation> storage{};
+
+            key untracked_lifetime() const {
+                return links.empty() ? ptr.lifetime : unknown_link_lifetime;
+            }
+            bool operator==(const fact&) const = default;
+        };
+        using state = std::unordered_map<key, fact>;
+
+        token_kind reversed(token_kind op) {
+            switch (op) {
+                case less: return greater;
+                case greater: return less;
+                case less_equals: return greater_equals;
+                case greater_equals: return less_equals;
+                default: return op;
+            }
+        }
+
+        std::optional<token_kind> negated(token_kind op) {
+            switch (op) {
+                case less: return greater_equals;
+                case less_equals: return greater;
+                case greater: return less_equals;
+                case greater_equals: return less;
+                case bang_equals: return double_equals;
+                case double_equals: return bang_equals;
+                default: return {};
+            }
+        }
+
+        void restrict_value(fact& value, token_kind op, const fact& other) {
+            const auto limit = other.range;
+            const int strict = op == less || op == greater;
+            if (op == less || op == less_equals || op == double_equals)
+                value.range.hi = std::min(value.range.hi, number_type(limit.hi - strict));
+            if (op == greater || op == greater_equals || op == double_equals)
+                value.range.lo = std::max(value.range.lo, number_type(limit.lo + strict));
+            if (op == bang_equals && limit.lo == limit.hi) {
+                if (value.excluded != 0) value.excluded = limit.lo;
+                if (value.range.lo == limit.lo) ++value.range.lo;
+                if (value.range.hi == limit.lo) --value.range.hi;
+            }
+            if (other.origin != none) {
+                const auto relation = std::pair{ op, other.origin };
+                if (!std::ranges::contains(value.relations, relation)) value.relations.push_back(relation);
+            }
+        }
+
+        bool related(const fact& left, token_kind op, const fact& right) {
+            if (right.origin == none) return false;
+            const auto knows = [&](token_kind test) {
+                return std::ranges::contains(left.relations, std::pair{ test, right.origin });
+            };
+            const bool equal = left.origin == right.origin || knows(double_equals);
+            if (op == less_equals && (equal || knows(less))) return true;
+            if (op == greater_equals && (equal || knows(greater))) return true;
+            if (op == bang_equals && (knows(less) || knows(greater))) return true;
+            return (op == double_equals && equal) || knows(op);
+        }
+
+        bool proves(const fact& left, token_kind op, const fact& right) {
+            if (related(left, op, right) || related(right, reversed(op), left)) return true;
+            const auto a = left.range;
+            const auto b = right.range;
+            switch (op) {
+                case less: return a.hi < b.lo;
+                case less_equals: return a.hi <= b.lo;
+                case greater: return a.lo > b.hi;
+                case greater_equals: return a.lo >= b.hi;
+                case double_equals: return a.lo == a.hi && a == b;
+                case bang_equals: return a.hi < b.lo || b.hi < a.lo ||
+                    (b.lo == b.hi && left.excluded == b.lo) || (a.lo == a.hi && right.excluded == a.lo);
+                default: return false;
+            }
+        }
+
+        fact operand(const contract_operand& term, std::span<const fact> arguments, const fact& result) {
+            if (const auto* literal = std::get_if<decimal_bound>(&term)) {
+                const auto value = bound_value(*literal);
+                return { { value, value } };
+            }
+            if (const auto* index = std::get_if<key>(&term)) return *index < arguments.size() ? arguments[*index] : fact{};
+            return result;
+        }
+
+        void merge(interval& old, interval next, interval limits, bool widen) {
+            if (next.lo < old.lo) old.lo = widen ? limits.lo : next.lo;
+            if (next.hi > old.hi) old.hi = widen ? limits.hi : next.hi;
+        }
+
+        decimal_bound literal(number_type value) {
+            return { static_cast<std::uint64_t>(value < 0 ? -value : value), value < 0 };
+        }
+
+        fact constant(number_type n) { return { { n, n } }; }
+
+        fact sized_value(interval length) {
+            fact result{ length };
+            if (length.lo == length.hi) result.ptr.length = length.lo;
+            return result;
+        }
+
+        std::optional<linear_result> linear_form(const fact& input, type_symbol type) {
+            if (input.origin != none) return linear_result{ input.origin, 1, 0, type };
+            if (input.linear && input.linear->arithmetic_type == type) return input.linear;
+            return {};
+        }
+
+        std::optional<linear_result> transform(const fact& input, type_symbol type, number_type factor, number_type offset) {
+            auto form = linear_form(input, type);
+            if (!form || !factor) return {};
+            const number_type a = factor * form->coefficient;
+            const number_type b = factor * form->offset + offset;
+            const auto fits = [](number_type n) { return n >= INT64_MIN && n <= INT64_MAX; };
+            if (!fits(a) || !fits(b)) return {};
+            form->coefficient = static_cast<std::int64_t>(a);
+            form->offset = static_cast<std::int64_t>(b);
+            return form;
+        }
+
+        std::vector<key> origins(const fact& value) {
+            if (value.origin != none) return { value.origin };
+            return value.alternatives;
+        }
+
+        void join_origins(fact& value, const fact& incoming) {
+            if (value.origin == incoming.origin && value.alternatives == incoming.alternatives) return;
+            auto choices = origins(value);
+            const auto other = origins(incoming);
+            value.origin = none;
+            value.alternatives.clear();
+            if (choices.empty() || other.empty()) return;
+            for (auto id : other) if (!std::ranges::contains(choices, id)) choices.push_back(id);
+            value.alternatives = std::move(choices);
+        }
+
+        // Join only normal returns. A comparison can escape the function
+        // only if every return establishes it against the same entry value.
+        struct return_facts {
+            std::optional<interval> range;
+            bool nonzero = true;
+            bool only_parameters = true;
+            std::vector<key> returned;
+            std::vector<comparison_contract> comparisons;
+            std::vector<fact> on_true;
+            std::optional<linear_result> linear;
+            std::optional<interval> lengths;
+            std::vector<std::pair<key, bool>> length_sources;
+
+            void observe(const fact& result, std::span<const fact> entry) {
+                if (!range) {
+                    for (key i = 0; i < entry.size(); ++i) {
+                        if (entry[i].origin == none) continue;
+                        for (auto op : { less_equals, greater_equals })
+                            comparisons.push_back({ true, result_operand{}, op, i });
+                    }
+                    range = result.range;
+                    linear = result.linear;
+                } else {
+                    merge(*range, result.range, {}, false);
+                    if (linear != result.linear) linear.reset();
+                }
+                nonzero &= proves(result, bang_equals, constant(0));
+                std::erase_if(comparisons, [&](const auto& test) {
+                    return !proves(result, test.operation, entry[std::get<key>(test.right)]);
+                });
+                const auto choices = origins(result);
+                if (choices.empty()) only_parameters = false;
+                for (auto id : choices) {
+                    const auto it = std::ranges::find(entry, id, &fact::origin);
+                    if (it == entry.end()) only_parameters = false;
+                    else if (!std::ranges::contains(returned, key(it - entry.begin()))) returned.push_back(it - entry.begin());
+                }
+            }
+
+            void observe_length(const fact& result, std::span<const fact> inputs) {
+                if (!lengths) {
+                    lengths = result.range;
+                    for (key i = 0; i < inputs.size(); ++i)
+                        if (inputs[i].origin != none) length_sources.emplace_back(i, true);
+                } else merge(*lengths, result.range, {}, false);
+                std::erase_if(length_sources, [&](const auto& source) {
+                    return !proves(result, less_equals, inputs[source.first]);
+                });
+                for (auto& [index, equal] : length_sources) equal &= proves(result, double_equals, inputs[index]);
+            }
+
+            void observe_true(std::vector<fact> values) {
+                if (on_true.empty()) on_true = std::move(values);
+                else for (key i = 0; i < values.size(); ++i) {
+                    merge(on_true[i].range, values[i].range, {}, false);
+                    if (on_true[i].excluded != values[i].excluded) on_true[i].excluded.reset();
+                }
+            }
+
+            void publish(inferred_contracts& output, const function_contracts& declared, interval limits,
+                         std::span<const fact> entry) const {
+                auto add = [&](comparison_contract test) {
+                    if (!std::ranges::contains(declared.conditions, test)) output.conditions.push_back(test);
+                };
+                auto bounds_for = [&](contract_operand term, interval value, interval base, bool excludes_zero, bool conditional) {
+                    if (!contains(base, value) || value.lo > value.hi) return;
+                    auto bound = [&](token_kind op, number_type n) {
+                        add({ true, term, op, literal(n), {}, {}, conditional });
+                    };
+                    if (value.lo == value.hi) bound(double_equals, value.lo);
+                    else {
+                        if (value.lo > base.lo) bound(greater_equals, value.lo);
+                        if (value.hi < base.hi) bound(less_equals, value.hi);
+                        if (excludes_zero && value.lo < 0 && value.hi > 0) bound(bang_equals, 0);
+                    }
+                };
+                if (range) {
+                    bounds_for(result_operand{}, *range, limits, nonzero, false);
+                    for (key i = 0; i < comparisons.size(); ++i) {
+                        auto test = comparisons[i];
+                        if (i + 1 < comparisons.size() && comparisons[i + 1].right == test.right) {
+                            test.operation = double_equals;
+                            ++i;
+                        }
+                        add(test);
+                    }
+                    if (only_parameters) {
+                        output.returned_parameters = returned;
+                        std::ranges::sort(output.returned_parameters);
+                    }
+                    if (linear && range->lo != range->hi) {
+                        const auto it = std::ranges::find(entry, linear->parameter, &fact::origin);
+                        if (it != entry.end()) {
+                            output.linear = linear;
+                            output.linear->parameter = it - entry.begin();
+                        }
+                    }
+                }
+                if (lengths && contains(limits, *lengths) && lengths->lo <= lengths->hi &&
+                    (*lengths != limits || !length_sources.empty())) {
+                    length_result size{ static_cast<std::uint64_t>(lengths->lo), {}, {} };
+                    if (lengths->hi < limits.hi || lengths->lo == lengths->hi)
+                        size.maximum = static_cast<std::uint64_t>(lengths->hi);
+                    for (const auto& [index, equal] : length_sources) {
+                        if (!equal && (size.parameter || lengths->hi == 0)) continue;
+                        size.parameter = index;
+                        size.equal = equal;
+                    }
+                    output.length = size;
+                }
+                for (key i = 0; i < on_true.size(); ++i) {
+                    if (entry[i].origin == none) continue;
+                    bounds_for(i, on_true[i].range, entry[i].range, on_true[i].excluded == 0, true);
+                }
+            }
+        };
+
+        // Lexical lifetimes and address exposure are independent of the
+        // calling context. Index them once even for specialized calls.
+        struct file_layout {
+            compilation_unit_result& source;
+            std::unordered_map<key, key> scopes;
+            std::unordered_set<key> exposed;
+            std::unordered_set<key> reassigned_owners;
+
+            file_layout(const compilation_context& context, compilation_unit_result& source) : source(source) {
+                const auto& tree = source.syntax.tree;
+                // Postorder makes the first enclosing block the shortest lifetime.
+                auto local = [&](node_id node, key owner) {
+                    if (std::holds_alternative<variable_declaration>(tree[node].value)) {
+                        if (auto id = source.symbol_for(node)) scopes.emplace(id->index, owner);
+                    }
+                };
+                for (key i = 0; i < tree.nodes.size(); ++i) {
+                    const auto& syntax = tree.nodes[i].value;
+                    if (const auto* call = std::get_if<call_expression>(&syntax); call && iteration_instruction(call->instruction)) {
+                        local(call->arguments.front(), i);
+                    } else if (const auto* block = std::get_if<block_statement>(&syntax)) {
+                        for (auto statement : block->statements) local(statement, i);
+                    } else if (const auto* fn = std::get_if<function_declaration>(&syntax)) {
+                        if (const auto id = source.symbol_for({ i })) {
+                            for (auto param : std::get<function_symbol>(context[*id].value).parameters) scopes[param.index] = i;
+                        }
+                    } else if (const auto* loop = std::get_if<for_statement>(&syntax)) {
+                        local(loop->initializer, i);
+                        local(loop->body, i);
+                    } else if (const auto* assignment = std::get_if<assignment_expression>(&syntax)) {
+                        auto target = assignment->target;
+                        while (const auto* group = std::get_if<parenthesized_expression>(&tree[target].value))
+                            target = group->expression;
+                        if (std::holds_alternative<name_expression>(tree[target].value)) {
+                            const auto* expr = source.expression_for(target);
+                            if (expr && is_class_type(expr->type))
+                                if (auto id = source.symbol_for(target)) reassigned_owners.insert(id->index);
+                        }
+                    } else if (const auto* op = std::get_if<unary_expression>(&syntax); op && op->operation == ampersand) {
+                        auto operand = op->operand;
+                        while (const auto* group = std::get_if<parenthesized_expression>(&tree[operand].value))
+                            operand = group->expression;
+                        if (std::holds_alternative<name_expression>(tree[operand].value) ||
+                            std::holds_alternative<qualified_name_expression>(tree[operand].value))
+                            if (auto id = source.symbol_for(operand)) exposed.insert(id->index);
+                    }
+                }
+                for (key i = 0; i < source.symbols.size(); ++i) {
+                    const auto* var = std::get_if<variable_symbol>(&source.symbols[i].value);
+                    if (var && !scopes.contains(i) && (!var->read_only || (var->type && context.declarations.has_mutable_fields(*var->type))))
+                        exposed.insert(i);
+                }
+            }
+        };
+
+        class memory_checker {
+            const compilation_context& context;
+            std::span<const std::optional<file_layout>> layouts;
+            const file_layout& layout;
+            compilation_unit_result& source;
+            function_body file;
+            const syntax_tree& tree;
+            const language_pack& language;
+            std::unordered_set<key> reported;
+            unsigned proof_attempts = 0;
+            bool diagnosing = false;
+            std::optional<symbol_id> current_function;
+            std::vector<fact> entry_arguments;
+            inferred_contracts* collecting = nullptr;
+            return_facts exits;
+
+            // Only ranges cross the call boundary. Origins and addresses use
+            // symbol indices local to the caller and cannot be copied.
+            struct call_bounds {
+                std::vector<interval> arguments;
+                std::optional<interval> result;
+            };
+            std::unordered_map<key, call_bounds> calls;
+            std::span<const interval> supplied;
+
+            bool integer_parameter(const fact& value) const {
+                if (value.origin == none) return false;
+                const auto& item = source.symbols[value.origin];
+                const auto type = symbol_type(value.origin);
+                return is_integer(type) && integer_width(type) <= 64 &&
+                       (!item.scalar || !context.declarations.scalars[*item.scalar].distinct());
+            }
+
+            key position(const fact& value) const {
+                if (value.origin == none) return none;
+                auto it = std::ranges::find(entry_arguments, value.origin, &fact::origin);
+                return it == entry_arguments.end() ? none : key(it - entry_arguments.begin());
+            }
+
+            std::optional<contract_operand> entry_operand(const fact& value) const {
+                if (integer_parameter(value)) {
+                    if (const auto i = position(value); i != none) return i;
+                }
+                if (value.range.lo == value.range.hi && contains({ -number_type(UINT64_MAX), UINT64_MAX }, value.range))
+                    return literal(value.range.lo);
+                return {};
+            }
+
+            std::optional<contract_guard> path_guard(const state& values) const {
+                for (key i = 0; i < entry_arguments.size(); ++i) {
+                    const auto id = entry_arguments[i].origin;
+                    if (id == none || symbol_type(id) != type_symbol::boolean) continue;
+                    const auto flag = get(values, id);
+                    if (flag.origin == id && flag.range.lo == flag.range.hi)
+                        return contract_guard{ i, flag.range.lo != 0 };
+                }
+                return {};
+            }
+
+            bool require(const state& values, node_id where, const fact& left, token_kind op, const fact& right,
+                         std::optional<contract_guard> guard = {}, proof::obligation goal = {}) {
+                if (!diagnosing || proves(left, op, right)) return true;
+                if (!current_function) return false;
+                const auto& declared = context.function_syntax(*current_function).contracts;
+                if (declared.accepts_all) return false;
+                const auto a = entry_operand(left);
+                const auto b = entry_operand(right);
+                if (!a || !b || *a == *b || (std::holds_alternative<decimal_bound>(*a) && std::holds_alternative<decimal_bound>(*b)))
+                    return false;
+                comparison_contract test{ false, *a, op, *b, tree[where].span, guard ? guard : path_guard(values) };
+                if (collecting) {
+                    auto& out = declared.infer_preconditions() ? collecting->conditions : collecting->missing;
+                    if (!std::ranges::contains(out, test)) out.push_back(test);
+                } else {
+                    contract_error(where, msg::missing_precondition, describe_contract(context, *current_function, test), goal);
+                }
+                return true;
+            }
+
+            interval limits(const symbol& item, type_symbol type) const {
+                return item.scalar ? bounds(context.declarations.scalars[*item.scalar]) : domain(type);
+            }
+
+            void report_failure(node_id node, std::string message, proof::obligation goal) {
+                if (reported.contains(node.index)) return;
+                binding_diagnostic diagnostic{ tree[node].span, std::move(message) };
+                if (current_function && goal.kind != proof::check::none && proof_attempts < 12) {
+                    ++proof_attempts;
+                    if (proof::verify(context, *current_function, node, goal, diagnostic)) return;
+                }
+                reported.insert(node.index);
+                source.binding_diagnostics.push_back(std::move(diagnostic));
+            }
+
+            void contract_error(node_id node, message_id<1> message, const std::string& name, proof::obligation goal = {}) {
+                if (diagnosing && !collecting) report_failure(node, language(message, name), goal);
+            }
+
+            void check_range(const symbol& target, const fact& value, node_id where) {
+                if (!target.scalar) return;
+                const auto& scalar = context.declarations.scalars[*target.scalar];
+                if (!scalar.distinct() && !contains(bounds(scalar), value.range))
+                    contract_error(where, msg::unproven_range, scalar.name, { proof::check::range, nullptr, &scalar });
+            }
+
+            std::vector<comparison_contract> conditions_for(symbol_id id) const {
+                auto result = context.function_syntax(id).contracts.conditions;
+                const auto& inferred = std::get<function_symbol>(context[id].value).inferred.conditions;
+                result.insert(result.end(), inferred.begin(), inferred.end());
+                return result;
+            }
+
+            std::vector<comparison_contract> assumptions;
+
+            bool contains_pointer(type_symbol type) const {
+                if (is_fixed_array(type)) return contains_pointer(fixed_element(type));
+                if (!is_struct_type(type)) return is_pointer(type);
+                return std::ranges::any_of(context.declarations.native_definition(type).fields,
+                                           [&](const auto& field) { return contains_pointer(field.second); });
+            }
+
+            void enter(state& values, node_id owner) {
+                current_function = file.symbol_for(owner);
+                entry_arguments.clear();
+                assumptions.clear();
+                if (!current_function) return;
+                const auto& fn = std::get<function_symbol>(context[*current_function].value);
+                // Derive requirements afresh on every pass. Reusing the old
+                // requirements as assumptions would hide their own cause.
+                const auto& declared = context.function_syntax(*current_function).contracts;
+                assumptions = collecting ? declared.conditions : conditions_for(*current_function);
+                if (collecting)
+                    for (const auto& test : collecting->conditions)
+                        if (test.safety || declared.infer_preconditions()) assumptions.push_back(test);
+                for (auto id : fn.parameters) {
+                    auto value = get(values, id.index);
+                    const auto& param = std::get<parameter_symbol>(context[id].value);
+                    // A borrowed record may carry pointers into the caller's local storage.
+                    // A copy of the record or one of its pointers cannot outlive the call.
+                    if ((param.borrow != borrow_kind::none && is_struct_type(param.type) && contains_pointer(param.type)) ||
+                        context.declarations.span_pointer(param.type) != type_symbol::error) {
+                        value.ptr.lifetime = scope(id.index);
+                        values[id.index] = value;
+                    }
+                    if ((is_integer(param.type) || param.type == type_symbol::boolean || sequence(param.type)) && param.borrow == borrow_kind::none)
+                        value.origin = id.index;
+                    if (param.borrow == borrow_kind::none && (is_enum_type(param.type) || is_opaque_type(param.type) || is_pointer(param.type)))
+                        value.resource = id.index;
+                    if (!supplied.empty() && value.origin != none)
+                        restrict_value(value, double_equals, fact{ supplied[entry_arguments.size()] });
+                    entry_arguments.push_back(value);
+                }
+                for (const auto& test : assumptions) {
+                    if (test.postcondition || test.guard) continue;
+                    auto apply = [&](const contract_operand& left, token_kind op, const contract_operand& right) {
+                        if (const auto* i = std::get_if<key>(&left))
+                            restrict_value(entry_arguments[*i], op, operand(right, entry_arguments, {}));
+                    };
+                    apply(test.left, test.operation, test.right);
+                    apply(test.right, reversed(test.operation), test.left);
+                }
+                for (const auto& clause : declared.ownership)
+                    if (clause.effect == ownership_effect::require || clause.effect == ownership_effect::unsafe_require)
+                        entry_arguments[clause.parameter].access = ownership::held;
+                const auto& inferred = collecting ? collecting->owned_parameters : fn.inferred.owned_parameters;
+                for (const auto i : inferred) entry_arguments[i].access = ownership::held;
+                for (const auto& requirement : declared.memory) {
+                    if (requirement.other) continue;
+                    auto& p = entry_arguments[requirement.pointer].ptr;
+                    const auto* n = std::get_if<decimal_bound>(&requirement.extent);
+                    if (requirement.access == instruction_kind::aligned) {
+                        if (n) p.alignment = std::max(p.alignment, n->magnitude);
+                        continue;
+                    }
+                    if (!p.bounded) p.readable = p.writable = false;
+                    p.bounded = true;
+                    p.readable |= requirement.access == instruction_kind::readable;
+                    p.writable |= requirement.access == instruction_kind::writable;
+                    if (n) p.length = n->magnitude;
+                    else p.count = fn.parameters[std::get<key>(requirement.extent)].index;
+                }
+                for (key i = 0; i < fn.parameters.size(); ++i)
+                    if (entry_arguments[i].origin != none || entry_arguments[i].resource != none)
+                        values[fn.parameters[i].index] = entry_arguments[i];
+            }
+
+            std::vector<fact> integer_entries() const {
+                auto entries = entry_arguments;
+                for (auto& item : entries) if (!integer_parameter(item)) item.origin = none;
+                return entries;
+            }
+
+            void check_return(const state& values, node_id where, const fact& result) {
+                if (!current_function) return;
+                const auto& item = context[*current_function];
+                if (collecting && diagnosing) {
+                    const auto type = std::get<function_symbol>(item.value).return_type;
+                    if (type == type_symbol::boolean && result.range.hi != 0) {
+                        auto success = values;
+                        if (file.expression_for(where)) refine(success, where, true);
+                        auto inputs = integer_entries();
+                        for (auto& value : inputs) {
+                            if (value.origin == none) continue;
+                            auto refined = get(success, value.origin);
+                            if (refined.origin == value.origin) value = refined;
+                        }
+                        exits.observe_true(std::move(inputs));
+                    } else if (sequence(type)) {
+                        auto inputs = entry_arguments;
+                        for (auto& input : inputs) {
+                            if (input.origin == none) continue;
+                            if (!sequence(symbol_type(input.origin))) {
+                                input.origin = none;
+                                continue;
+                            }
+                            const auto current = get(values, input.origin);
+                            if (current.origin == input.origin) input = current;
+                        }
+                        exits.observe_length(result, inputs);
+                    } else if (is_integer(type) && integer_width(type) <= 64 &&
+                               (!item.scalar || !context.declarations.scalars[*item.scalar].distinct())) {
+                        exits.observe(result, integer_entries());
+                    }
+                }
+                check_range(item, result, where);
+                const auto& signature = std::get<function_symbol>(item.value);
+                const auto& clauses = context.function_syntax(*current_function).contracts.ownership;
+                for (key i = 0; i < entry_arguments.size(); ++i) {
+                    auto expected = entry_arguments[i].access;
+                    for (const auto& clause : clauses) {
+                        if (clause.parameter != i) continue;
+                        if (clause.effect == ownership_effect::acquire) expected = ownership::held;
+                        if (clause.effect == ownership_effect::release) expected = ownership::released;
+                    }
+                    if (expected == ownership::unknown) continue;
+                    const auto id = signature.parameters[i].index;
+                    const auto value = get(values, id);
+                    if (value.resource != id || value.access != expected) error(where, msg::ownership_exit);
+                }
+                for (const auto& test : context.function_syntax(*current_function).contracts.conditions) {
+                    if (test.postcondition && !proves(operand(test.left, entry_arguments, result), test.operation,
+                                                      operand(test.right, entry_arguments, result)))
+                        contract_error(where, msg::postcondition_failed, item.name, { proof::check::postcondition, &test });
+                }
+            }
+
+            // An exception can leave an expression before its final assignment.
+            // Keep the state at the throwing calls separately from normal exit.
+            std::optional<state> exceptional;
+
+            void record_exception(const state& values) {
+                if (exceptional) join(*exceptional, values, false);
+                else exceptional = values;
+            }
+
+            const bound_expression& bound(node_id node) const { return *file.expression_for(node); }
+            type_symbol type(node_id node) const { return bound(node).type; }
+            type_symbol symbol_type(key id) const {
+                const auto& symbol = source.symbols[id].value;
+                if (const auto* param = std::get_if<parameter_symbol>(&symbol)) return param->type;
+                return *std::get<variable_symbol>(symbol).type;
+            }
+
+            key scope(key id) const {
+                const auto it = layout.scopes.find(id);
+                return it == layout.scopes.end() ? none : it->second;
+            }
+
+            node_id ungroup(node_id node) const {
+                while (const auto* group = std::get_if<parenthesized_expression>(&tree[node].value)) node = group->expression;
+                return node;
+            }
+
+            key name(node_id node) const {
+                node = ungroup(node);
+                if (!std::holds_alternative<name_expression>(tree[node].value)) return none;
+                const auto id = file.symbol_for(node);
+                return id ? id->index : none;
+            }
+
+            void error(node_id node, message_id<0> message, proof::obligation goal = {}) {
+                if (diagnosing && !collecting) report_failure(node, language(message), goal);
+            }
+
+            fact get(const state& values, key id) const {
+                const auto found = values.find(id);
+                if (found != values.end()) return found->second;
+                fact result;
+                const auto t = symbol_type(id);
+                result.range = limits(source.symbols[id], t);
+                if (is_fixed_array(t)) result.ptr = { id, { 0, 0 }, fixed_length(t), none, scope(id), false, true };
+                return result;
+            }
+
+            key length_receiver(node_id node) const {
+                node = ungroup(node);
+                const auto& syntax = tree[node].value;
+                if (const auto* method = std::get_if<call_expression>(&syntax); method && method->instruction == instruction_kind::text_size)
+                    return name(method->arguments.front());
+                if (const auto* member = std::get_if<unary_expression>(&syntax);
+                    member && member->operation == dot && is_array_type(type(member->operand)))
+                    return name(member->operand);
+                if (std::holds_alternative<qualified_name_expression>(syntax)) {
+                    const auto id = file.symbol_for(node);
+                    if (id && is_array_type(symbol_type(id->index))) return id->index;
+                }
+                return none;
+            }
+
+            static fact length_of(const fact& value) {
+                fact length{ value.range };
+                length.origin = value.origin;
+                length.relations = value.relations;
+                return length;
+            }
+
+            static void constrain_length(fact& result, const fact& input, bool equal) {
+                restrict_value(result, equal ? double_equals : less_equals, input);
+                if (equal) {
+                    result.origin = input.origin;
+                    result.relations = input.relations;
+                    return;
+                }
+                // A slice of a slice remains bounded by the original input.
+                for (const auto& [op, source] : input.relations) {
+                    if (op != less && op != less_equals && op != double_equals) continue;
+                    const auto relation = std::pair{ less_equals, source };
+                    if (!std::ranges::contains(result.relations, relation)) result.relations.push_back(relation);
+                }
+            }
+
+            fact read(const state& values, node_id node) const {
+                const auto& value = bound(node);
+                if (is_fixed_array(value.type) && value.operation && value.operation->operation == dot) {
+                    fact result;
+                    result.ptr.bounded = true;
+                    result.ptr.length = fixed_length(value.type);
+                    return result;
+                }
+                if (const auto* pointer = std::get_if<static_address>(&value.constant)) {
+                    fact result;
+                    result.ptr.null = !pointer->file;
+                    result.ptr.bounded = true;
+                    result.ptr.length = pointer->file ? 1 : 0;
+                    result.ptr.cv = qualifiers(value.type);
+                    if (pointer->file && &context.files[*pointer->file] == &source) result.ptr.root = pointer->symbol;
+                    return result;
+                }
+                if (const auto* flag = std::get_if<bool>(&value.constant)) return constant(*flag ? 1 : 0);
+                if (const auto* n = std::get_if<std::int32_t>(&value.constant)) return { { *n, *n } };
+                if (const auto* n = std::get_if<sized_integer>(&value.constant); n && integer_width(n->type) <= 64) {
+                    const number_type v(n->decimal);
+                    return { { v, v } };
+                }
+                if (const auto* text = std::get_if<constant_string>(&value.constant)) {
+                    const auto length = (*text)->size() / stride(text_unit(value.type));
+                    return sized_value({ length, length });
+                }
+                if (const auto* array = std::get_if<constant_array>(&value.constant)) {
+                    const auto length = (*array)->elements.size();
+                    return sized_value({ length, length });
+                }
+                if (const auto id = length_receiver(node); id != none)
+                    return length_of(get(values, id));
+                if (const auto id = name(node); id != none) {
+                    auto value = get(values, id);
+                    value.storage.reset();
+                    return value;
+                }
+                fact result;
+                result.range = domain(value.type);
+                return result;
+            }
+
+            // A write also kills relational facts referring to the old value.
+            void forget(state& values, key id) const {
+                // Forgetting a pointer's target cannot turn a local address
+                // into an address that is allowed to escape.
+                const auto old = values.find(id);
+                if (old != values.end() && old->second.ptr.lifetime != none) {
+                    const auto lifetime = old->second.ptr.lifetime;
+                    old->second = {};
+                    old->second.ptr.lifetime = lifetime;
+                } else values.erase(id);
+                for (auto& [other, value] : values) {
+                    if (value.resource == id) {
+                        value.resource = none;
+                        value.access = ownership::unknown;
+                    }
+                    if (value.below == id) value.below = none;
+                    if (value.ptr.count == id) value.ptr.count = none;
+                    if (value.storage && value.storage->count == id) value.storage->count = none;
+                    for (auto& [path, link] : value.links) if (link.count == id) link.count = none;
+                }
+            }
+
+            void invalidate_aliases(state& values) const {
+                for (auto id : layout.exposed) forget(values, id);
+            }
+
+            void apply_instruction_writes(state& values, node_id node, const assembly_expression& code) const {
+                if (native_instructions(code.target)) {
+                    // Mixed native sequences cannot address Jvav locals.
+                    if (code.terminates) invalidate_aliases(values);
+                    return;
+                }
+                bool globals = false, arguments = false, locals = false;
+                for (const auto& op : code.instructions) {
+                    const auto& name = op.mnemonic;
+                    if (name == "invokestatic" || name == "call" || name == "calli" || name == "jmp") globals = true;
+                    const auto slot = referenced_slot(code.target, op);
+                    if (!slot || !slot->written) continue;
+                    const auto bound = source.instruction_slots.find({ node.index, op.span.offset });
+                    if (bound != source.instruction_slots.end()) {
+                        forget(values, bound->second.index);
+                        continue;
+                    }
+                    // Numeric JVM slots include both arguments and locals.
+                    // The exact numbering is assigned by the target later.
+                    globals |= slot->storage == instruction_storage::global;
+                    arguments |= slot->storage == instruction_storage::argument || slot->storage == instruction_storage::jvm_slot;
+                    locals |= slot->storage == instruction_storage::local || slot->storage == instruction_storage::jvm_slot;
+                }
+                if (globals) invalidate_aliases(values);
+                if (!arguments && !locals) return;
+                for (const auto& [id, owner] : layout.scopes) {
+                    const auto* var = std::get_if<variable_symbol>(&source.symbols[id].value);
+                    if (var ? locals && !var->read_only : arguments) forget(values, id);
+                }
+            }
+
+            void assign(state& values, key id, fact value, node_id where) {
+                check_range(source.symbols[id], value, where);
+                if (value.ptr.lifetime < scope(id)) error(where, msg::address_escape);
+                forget(values, id);
+                const auto type = symbol_type(id);
+                if (value.storage) {
+                    const auto* variable = std::get_if<variable_symbol>(&source.symbols[id].value);
+                    if (!variable || !variable->read_only || layout.exposed.contains(id) ||
+                        type != bound(where).type || !std::holds_alternative<call_expression>(tree[ungroup(where)].value))
+                        value.storage.reset();
+                }
+                if (value.resource == none && (is_enum_type(type) || is_opaque_type(type) || is_pointer(type)) &&
+                    std::holds_alternative<variable_symbol>(source.symbols[id].value)) value.resource = id;
+                if (value.below == id) value.below = none;
+                if (value.ptr.count == id) value.ptr.count = none;
+                for (auto& [path, link] : value.links) if (link.count == id) link.count = none;
+                values[id] = std::move(value);
+            }
+
+            static void join_address(address& p, const address& q, bool widen) {
+                const auto cv = p.cv | q.cv;
+                const auto readable = p.readable && q.readable;
+                const auto writable = p.writable && q.writable;
+                const auto alignment = std::min(p.alignment, q.alignment);
+                const auto nonnull = p.nonnull && q.nonnull;
+                if (p.root != q.root || p.path != q.path || p.length != q.length || p.count != q.count || p.bounded != q.bounded) {
+                    p = { none, {}, -1, none, std::min(p.lifetime, q.lifetime), p.null && q.null, p.bounded || q.bounded };
+                } else {
+                    merge(p.offset, q.offset, {}, widen);
+                    p.lifetime = std::min(p.lifetime, q.lifetime);
+                    p.null &= q.null;
+                    p.inside &= q.inside;
+                    p.rebased |= q.rebased;
+                    p.shared_path |= q.shared_path;
+                }
+                p.cv = cv;
+                p.readable = readable;
+                p.writable = writable;
+                p.alignment = alignment;
+                p.nonnull = nonnull;
+            }
+
+            // Only facts shared by all predecessors survive. Widen growing
+            // loop ranges at the header, then apply the test again on entry.
+            bool join(state& old, const state& next, bool widen) const {
+                bool changed = false;
+                for (const auto& [id, value] : next) {
+                    if ((value.ptr.lifetime != none || value.ptr.bounded || !value.links.empty() ||
+                         value.access != ownership::unknown) && !old.contains(id)) old.emplace(id, get(old, id));
+                }
+                for (auto& [id, value] : old) {
+                    const auto incoming = get(next, id);
+                    const auto before = value;
+                    merge(value.range, incoming.range, limits(source.symbols[id], symbol_type(id)), widen);
+                    join_origins(value, incoming);
+                    if (value.resource != incoming.resource) {
+                        value.resource = none;
+                        if (value.access == ownership::held) value.access = ownership::mixed;
+                    }
+                    if (value.access != incoming.access) value.access = ownership::mixed;
+                    if (!incoming.storage) value.storage.reset();
+                    else if (value.storage) value.storage->intersect(*incoming.storage);
+                    if (value.linear != incoming.linear) value.linear.reset();
+                    if (value.element_lengths && incoming.element_lengths) {
+                        if (widen && value.element_lengths != incoming.element_lengths) value.element_lengths.reset();
+                        else merge(*value.element_lengths, *incoming.element_lengths, {}, false);
+                    } else value.element_lengths.reset();
+                    if (value.excluded != incoming.excluded) value.excluded.reset();
+                    std::erase_if(value.relations, [&](auto relation) { return !std::ranges::contains(incoming.relations, relation); });
+                    if (value.below != incoming.below) value.below = none;
+                    const auto unknown_lifetime = std::min(value.untracked_lifetime(), incoming.untracked_lifetime());
+                    for (auto& [path, link] : value.links) {
+                        const auto it = incoming.links.find(path);
+                        address unknown;
+                        unknown.lifetime = incoming.ptr.lifetime;
+                        join_address(link, it == incoming.links.end() ? unknown : it->second, widen);
+                    }
+                    for (const auto& [path, link] : incoming.links) {
+                        if (value.links.contains(path)) continue;
+                        auto& prior = value.links[path];
+                        prior.lifetime = value.ptr.lifetime;
+                        join_address(prior, link, widen);
+                    }
+                    if (!value.links.empty()) value.unknown_link_lifetime = unknown_lifetime;
+                    join_address(value.ptr, incoming.ptr, widen);
+                    changed |= value != before;
+                }
+                return changed;
+            }
+
+            void refine(state& values, node_id condition, bool truth) const {
+                condition = ungroup(condition);
+                const auto& syntax = tree[condition].value;
+                if (const auto* unary = std::get_if<unary_expression>(&syntax); unary && unary->operation == bang)
+                    return refine(values, unary->operand, !truth);
+                if (const auto id = name(condition); id != none && type(condition) == type_symbol::boolean) {
+                    auto flag = get(values, id);
+                    flag.range = constant(truth ? 1 : 0).range;
+                    values[id] = flag;
+                    const auto index = position(flag);
+                    for (const auto& test : assumptions) {
+                        if (!test.guard || test.guard->parameter != index || test.guard->when_true != truth) continue;
+                        auto apply = [&](const contract_operand& left, token_kind op, const contract_operand& right) {
+                            const auto* i = std::get_if<key>(&left);
+                            if (!i) return;
+                            const auto original = entry_arguments[*i].origin;
+                            for (auto& [name, value] : values)
+                                if (value.origin == original && original != none)
+                                    restrict_value(value, op, operand(right, entry_arguments, {}));
+                        };
+                        apply(test.left, test.operation, test.right);
+                        apply(test.right, reversed(test.operation), test.left);
+                    }
+                    return;
+                }
+                if (const auto* call = std::get_if<call_expression>(&syntax); call && !call->arguments.empty()) {
+                    if (call->instruction == instruction_kind::text_empty) {
+                        const auto id = name(call->arguments.front());
+                        if (id == none || layout.exposed.contains(id)) return;
+                        auto input = get(values, id);
+                        restrict_value(input, truth ? double_equals : greater, constant(0));
+                        values[id] = input;
+                        return;
+                    }
+                    const auto target = file.symbol_for(condition);
+                    if (!truth || !target) return;
+                    const auto* fn = std::get_if<function_symbol>(&context[*target].value);
+                    if (!fn || fn->parameters.size() != call->arguments.size()) return;
+                    // A later argument may overwrite an earlier one. Only
+                    // refine stable names in calls with simple arguments.
+                    for (auto arg : call->arguments)
+                        if (name(arg) == none && std::holds_alternative<std::monostate>(bound(arg).constant)) return;
+                    for (const auto& test : fn->inferred.conditions) {
+                        if (!test.when_result_true) continue;
+                        const auto index = std::get_if<key>(&test.left);
+                        if (!index || !std::holds_alternative<decimal_bound>(test.right)) continue;
+                        const auto id = name(call->arguments[*index]);
+                        if (id == none || layout.exposed.contains(id)) continue;
+                        auto value = get(values, id);
+                        restrict_value(value, test.operation, operand(test.right, {}, {}));
+                        values[id] = value;
+                    }
+                    return;
+                }
+                const auto* test = std::get_if<binary_expression>(&syntax);
+                if (!test) return;
+                auto op = test->operation;
+                if ((op == double_ampersand && truth) || (op == double_pipe && !truth)) {
+                    refine(values, test->left, truth);
+                    refine(values, test->right, truth);
+                    return;
+                }
+                if (!truth) {
+                    const auto inverse = negated(op);
+                    if (!inverse) return;
+                    op = *inverse;
+                }
+                if (op == double_equals || op == bang_equals) {
+                    auto constrain_null = [&](node_id pointer, node_id other) {
+                        const auto id = name(pointer);
+                        if (id == none || !is_pointer(type(pointer)) || type(other) != type_symbol::null_pointer) return;
+                        auto value = get(values, id);
+                        value.ptr.null = op == double_equals;
+                        value.ptr.nonnull = op == bang_equals;
+                        values[id] = value;
+                    };
+                    constrain_null(test->left, test->right);
+                    constrain_null(test->right, test->left);
+                }
+                // Floating-point conversions can round away a difference
+                // between two large integers. They establish no integer order.
+                if (!is_integer(bound(test->left).converted_type()) || !is_integer(bound(test->right).converted_type())) return;
+                auto constrain = [&](node_id left, node_id right, bool reverse) {
+                    auto id = name(left);
+                    if (id == none) id = length_receiver(left);
+                    if (id == none || !is_integer(type(left)) || integer_width(type(left)) > 64) return;
+                    right = ungroup(right);
+                    const auto other = name(right);
+                    const auto length = length_receiver(right);
+                    if (other == none && length == none && std::holds_alternative<std::monostate>(bound(right).constant)) return;
+                    auto value = get(values, id);
+                    const auto comparison = reverse ? reversed(op) : op;
+                    restrict_value(value, comparison, read(values, right));
+                    if (comparison == less && !sequence(symbol_type(id))) value.below = length != none ? length : other;
+                    values[id] = value;
+                };
+                constrain(test->left, test->right, false);
+                constrain(test->right, test->left, true);
+            }
+
+            address advance(const state& values, node_id node, address p, const fact& index, bool subtract, bool access) {
+                if (p.inside && index.range == interval{ 0, 0 }) return p;
+                const bool from_start = p.offset == interval{ 0, 0 };
+                if (index.range != interval{ 0, 0 }) p.alignment = 1;
+                p.offset = sum(p.offset, index.range, subtract);
+                if (p.null && (access || p.offset != interval{ 0, 0 })) error(node, msg::invalid_address);
+                if (p.null) return p;
+                const bool symbolic = !subtract && from_start && p.count != none &&
+                    (index.below == p.count || proves(index, access ? less : less_equals, get(values, p.count)));
+                const auto last = p.length - (access ? 1 : 0);
+                if (p.offset.hi < 0 || (p.length >= 0 && p.offset.lo > last)) error(node, msg::invalid_address);
+                else if (p.offset.lo < 0 || (!symbolic && (p.length < 0 || p.offset.hi > last))) error(node, msg::unproven_index);
+                p.inside = symbolic && access;
+                return p;
+            }
+
+            address dereference(const state& values, node_id node, address p, type_symbol pointer) {
+                if (p.null) error(node, msg::invalid_address);
+                if ((!p.bounded || points_to_volatile(pointer)) && !tree[node].unsafe_context) error(node, msg::unsafe_required);
+                if (p.bounded) return advance(values, node, p, fact{ { 0, 0 } }, false, true);
+                return p;
+            }
+
+            bool borrowed_storage(key root) const {
+                const auto* param = std::get_if<parameter_symbol>(&source.symbols[root].value);
+                return param && param->borrow != borrow_kind::none;
+            }
+
+            // Field addresses retain the lifetime and permissions of their
+            // owner, but pointer arithmetic is confined to the field itself.
+            address field_place(state& values, node_id node, const bound_operator& op) {
+                const auto* member = std::get_if<unary_expression>(&tree[node].value);
+                address base;
+                if (is_struct_pointer(op.operand_type)) {
+                    fact receiver;
+                    if (member) receiver = evaluate(values, member->operand);
+                    else if (const auto id = file.symbol_for(node)) receiver = get(values, id->index);
+                    base = dereference(values, node, receiver.ptr, op.operand_type);
+                } else if (member) {
+                    base = place(values, member->operand);
+                } else {
+                    const auto id = file.symbol_for(node)->index;
+                    base = { id, { 0, 0 }, 1, none, scope(id), false, true };
+                }
+                // Packing can weaken even the alignment of a nested record.
+                // The field address preserves only the alignment shared by
+                // the incoming address and this field's byte offset.
+                const bool indirect = is_struct_pointer(op.operand_type);
+                const auto owner = indirect ? pointee(op.operand_type) : op.operand_type;
+                const auto layout = context.declarations.layout_of(owner);
+                if (!member && !indirect && !borrowed_storage(base.root)) base.alignment = layout.alignment;
+                if (op.field_index < layout.offsets.size())
+                    base.alignment = std::gcd(base.alignment, layout.offsets[op.field_index]);
+                base.shared_path |= context.declarations.native_definition(owner).is_union || is_fixed_array(op.result_type);
+                base.path.push_back(op.field_index);
+                base.offset = { 0, 0 };
+                base.length = is_fixed_array(op.result_type) ? fixed_length(op.result_type) : 1;
+                base.count = none;
+                base.inside = false;
+                return base;
+            }
+
+            static void store_field(fact& owner, const field_path& path, type_symbol type, const fact& value) {
+                // Preserve the conservative bound of a borrowed or clobbered
+                // object. Known links can instead be replaced or disconnected.
+                owner.unknown_link_lifetime = owner.untracked_lifetime();
+                if (is_struct_type(type)) {
+                    owner.unknown_link_lifetime = std::min(owner.unknown_link_lifetime, value.untracked_lifetime());
+                    std::erase_if(owner.links, [&](const auto& item) { return std::ranges::starts_with(item.first, path); });
+                    for (const auto& [suffix, link] : value.links) {
+                        auto full = path;
+                        full.insert(full.end(), suffix.begin(), suffix.end());
+                        owner.links[std::move(full)] = link;
+                    }
+                } else if (is_pointer(type) || value.ptr.lifetime != none) {
+                    owner.links[path] = value.ptr;
+                } else {
+                    owner.links.erase(path);
+                }
+                owner.ptr.lifetime = owner.unknown_link_lifetime;
+                for (const auto& [field, link] : owner.links)
+                    owner.ptr.lifetime = std::min(owner.ptr.lifetime, link.lifetime);
+            }
+
+            fact load_field(const state& values, node_id node, const fact& owner, const field_path& path) const {
+                auto result = read(values, node);
+                const auto unknown = owner.untracked_lifetime();
+                if (is_struct_type(type(node))) {
+                    result.unknown_link_lifetime = unknown;
+                    result.ptr.lifetime = unknown;
+                    for (const auto& [full, link] : owner.links) {
+                        if (!std::ranges::starts_with(full, path)) continue;
+                        result.links.emplace(field_path(full.begin() + path.size(), full.end()), link);
+                        result.ptr.lifetime = std::min(result.ptr.lifetime, link.lifetime);
+                    }
+                } else if (const auto it = owner.links.find(path); it != owner.links.end()) {
+                    result.ptr = it->second;
+                } else if (is_pointer(type(node))) {
+                    result.ptr.lifetime = unknown;
+                }
+                return result;
+            }
+
+            fact load_place(const state& values, node_id node, const address& p) {
+                if (p.allocation_owner != none) {
+                    const auto& storage = values.at(p.allocation_owner).storage;
+                    if (!storage || !storage->live) error(node, msg::ownership_released);
+                    else if (!tree[node].unsafe_context && !storage->can_read(p.offset))
+                        error(node, msg::allocation_uninitialized);
+                }
+                if (!p.readable) error(node, msg::range_permission);
+                if (p.root == none) {
+                    auto result = read(values, node);
+                    if (p.lifetime != none && contains_pointer(type(node)))
+                        result.ptr.lifetime = std::min(result.ptr.lifetime, p.lifetime);
+                    return result;
+                }
+                if (!p.path.empty()) return load_field(values, node, get(values, p.root), p.path);
+                if (type(node) == symbol_type(p.root)) return get(values, p.root);
+                return read(values, node);
+            }
+
+            // Record only bounds established by the settled dataflow pass.
+            // An unrestricted integer domain does not imply a buffer size.
+            std::unordered_map<key, memory_extent> indexed_extents;
+
+            void apply_memory_extent(const function_symbol& fn, key position, const memory_extent& extent, address& base) const {
+                // Recheck the access against the published contract. Only grant
+                // permissions whose complete extent was exported to callers.
+                const auto& requirements = fn.inferred.memory;
+                const bool read = std::ranges::contains(requirements, memory_requirement{ position, instruction_kind::readable, extent });
+                const bool write = std::ranges::contains(requirements, memory_requirement{ position, instruction_kind::writable, extent });
+                if (!read && !write) return;
+                base.readable = read;
+                base.writable = write;
+                base.bounded = true;
+                if (const auto* size = std::get_if<decimal_bound>(&extent)) base.length = size->magnitude;
+                else base.count = fn.parameters[std::get<key>(extent)].index;
+            }
+
+            void infer_indexed_extent(node_id node, const subscript_expression& item, const fact& index, address& base) {
+                if (!diagnosing || !current_function || index.range.lo < 0 ||
+                    !context.function_syntax(*current_function).unsafe_call) return;
+                const auto& fn = std::get<function_symbol>(context[*current_function].value);
+                const auto position = parameter_position(fn, item.array);
+                if (position == none || integer_width(type(item.index)) > 64) return;
+                memory_extent extent;
+                const auto count = std::ranges::find(fn.parameters, index.below, &symbol_id::index);
+                if (count != fn.parameters.end() && is_unsigned_integer(symbol_type(count->index)) &&
+                    integer_width(symbol_type(count->index)) <= 64) {
+                    extent = key(count - fn.parameters.begin());
+                } else if (index.range.hi < UINT64_MAX &&
+                           (index.range.lo == index.range.hi || index.range.hi < domain(type(item.index)).hi)) {
+                    extent = literal(index.range.hi + 1);
+                } else return;
+                if (collecting) indexed_extents.insert_or_assign(node.index, extent);
+                else apply_memory_extent(fn, position, extent, base);
+            }
+
+            // Confine the proof to a direct load or store. Giving it to &p[i]
+            // would allow that address to outlive a later deallocation.
+            void apply_allocation(const state& values, node_id pointer, address& base) {
+                const auto id = name(pointer);
+                const auto it = values.find(id);
+                if (it == values.end() || !it->second.storage) return;
+                const auto& storage = *it->second.storage;
+                base.allocation_owner = id;
+                base.bounded = true;
+                base.count = storage.count;
+                if (storage.length) base.length = *storage.length;
+            }
+
+            address place(state& values, node_id node, bool direct_access = false) {
+                node = ungroup(node);
+                const auto& syntax = tree[node].value;
+                if (const auto id = name(node); id != none) {
+                    if (is_fixed_array(type(node))) return get(values, id).ptr;
+                    return { id, { 0, 0 }, 1, none, scope(id), false, true };
+                }
+                if (const auto* item = std::get_if<subscript_expression>(&syntax)) {
+                    const auto storage = evaluate(values, item->array);
+                    auto base = storage.ptr;
+                    const auto index = evaluate(values, item->index);
+                    if (context.declarations.vector_element(type(item->array)) != type_symbol::error) {
+                        // Each vector operation checks the index against the current size.
+                        return {};
+                    }
+                    if (direct_access && is_pointer(type(item->array))) apply_allocation(values, item->array, base);
+                    if (const auto ptr = context.declarations.span_pointer(type(item->array)); ptr != type_symbol::error) {
+                        // The emitted check bounds a dynamic index by the captured length.
+                        // An address obtained by indexing is valid for that element only.
+                        if (index.range.lo >= storage.range.hi) error(item->index, msg::invalid_address);
+                        address element;
+                        element.lifetime = storage.ptr.lifetime;
+                        element.bounded = true;
+                        element.length = 1;
+                        element.writable = !points_to_const(ptr);
+                        return element;
+                    }
+                    if (is_array_type(type(item->array)) || is_text(type(item->array))) {
+                        base.count = name(item->array);
+                        if (base.length < 0) {
+                            if (auto length = known_length(context, file, tree.nodes, item->array)) base.length = *length;
+                            else if (index.range.lo >= 0 && index.range.hi < storage.range.lo) {
+                                // The lower bound proves this access only. It is not the array length.
+                                base.offset = index.range;
+                                base.inside = true;
+                                return base;
+                            }
+                        }
+                    }
+                    if (is_pointer(type(item->array)) && !base.bounded)
+                        infer_indexed_extent(node, *item, index, base);
+                    if (is_pointer(type(item->array)) && points_to_volatile(type(item->array)) && !tree[node].unsafe_context)
+                        error(node, msg::unsafe_required);
+                    if (is_fixed_array(type(item->array)) && base.offset == interval{ 0, 0 } && base.length > 0) {
+                        require(values, item->index, index, greater_equals, constant(0));
+                        require(values, item->index, index, less, constant(base.length));
+                    }
+                    return advance(values, item->index, base, index, false, true);
+                }
+                const auto& op = bound(node).operation;
+                if (op && op->operation == dot && (is_struct_pointer(op->operand_type) || is_struct_type(op->operand_type)))
+                    return field_place(values, node, *op);
+                const auto* unary = std::get_if<unary_expression>(&syntax);
+                if (!unary || unary->operation != star) return {};
+                auto pointer = evaluate(values, unary->operand);
+                if (direct_access) apply_allocation(values, unary->operand, pointer.ptr);
+                if (!pointer.ptr.bounded && current_function && diagnosing && !collecting) {
+                    const auto& fn = std::get<function_symbol>(context[*current_function].value);
+                    const auto position = parameter_position(fn, unary->operand);
+                    if (position != none) apply_memory_extent(fn, position, decimal_bound{ 1, false }, pointer.ptr);
+                }
+                return dereference(values, node, pointer.ptr, type(unary->operand));
+            }
+
+            fact calculate(const state& values, node_id node, token_kind op, fact left, fact right, type_symbol lhs, node_id operand_node) {
+                const auto rhs = type(operand_node);
+                if ((op == slash || op == percent) && is_integer(type(node)) && diagnosing) {
+                    if (right.range == interval{ 0, 0 }) {
+                        error(operand_node, msg::zero_divisor, { proof::check::divisor });
+                    } else if (!require(values, operand_node, right, bang_equals, constant(0), {}, { proof::check::divisor }) && current_function) {
+                        const auto& contracts = context.function_syntax(*current_function).contracts;
+                        // Checked division has no runtime zero test. An obligation
+                        // that cannot be expressed as a precondition still needs proof.
+                        if (contracts.constant_time) {
+                            error(operand_node, msg::constant_time_divisor, { proof::check::divisor });
+                        } else if (contracts.accepts_all) {
+                            if (integer_parameter(right))
+                                contract_error(operand_node, msg::requires_all_zero, source.symbols[right.origin].name, { proof::check::divisor });
+                            else error(operand_node, msg::unknown_divisor, { proof::check::divisor });
+                        }
+                    }
+                }
+                if (is_pointer(lhs) || is_pointer(rhs)) {
+                    if (is_pointer(type(node))) {
+                        if (!is_pointer(lhs)) std::swap(left, right);
+                        left.ptr = advance(values, node, left.ptr, right, op == minus, false);
+                        return left;
+                    }
+                    if ((op == double_equals || op == bang_equals) && (left.ptr.null || right.ptr.null)) {
+                        const auto& other = left.ptr.null ? right.ptr : left.ptr;
+                        if (other.null || other.nonnull) return constant(other.null == (op == double_equals) ? 1 : 0);
+                    }
+                    if (op != double_equals && op != bang_equals && !(left.ptr.null && right.ptr.null && op == minus) &&
+                        (left.ptr.root == none || left.ptr.root != right.ptr.root || left.ptr.path != right.ptr.path)) error(node, msg::pointer_sequence);
+                }
+                fact result;
+                result.range = domain(type(node));
+                const auto output = type(node);
+                if (output == type_symbol::boolean && is_integer(lhs) && is_integer(rhs)) {
+                    const auto comparison_type = bound(operand_node).converted_type();
+                    const auto bounds = domain(comparison_type);
+                    if (const auto inverse = negated(op); inverse && is_integer(comparison_type) &&
+                        contains(bounds, left.range) && contains(bounds, right.range)) {
+                        if (proves(left, op, right)) return constant(1);
+                        if (proves(left, *inverse, right)) return constant(0);
+                    }
+                }
+                if (op == plus && is_text(output)) {
+                    const auto size = sum(left.range, right.range);
+                    if (size.lo >= 0 && size.lo <= result.range.hi)
+                        return sized_value({ size.lo, std::min(size.hi, result.range.hi) });
+                    return result;
+                }
+                if (!is_integer(output) || integer_width(output) > 64 || !is_integer(lhs) || !is_integer(rhs)) return result;
+                const auto a = left.range;
+                const auto b = right.range;
+                const auto limits = result.range;
+                if (a.lo > a.hi || b.lo > b.hi || !contains(limits, a) || (!is_shift(op) && !contains(limits, b))) return result;
+                const bool fixed_a = a.lo == a.hi;
+                const bool fixed_b = b.lo == b.hi;
+                if (op == plus || op == minus) {
+                    if (op == minus && proves(left, double_equals, right)) return constant(0);
+                    result.range = wrapped(sum(a, b, op == minus), limits);
+                    if (fixed_b) result.linear = transform(left, output, 1, op == minus ? -b.lo : b.lo);
+                    else if (fixed_a) result.linear = transform(right, output, op == minus ? -1 : 1, a.lo);
+                    else if (left.origin != none && left.origin == right.origin && op == plus)
+                        result.linear = transform(left, output, 2, 0);
+                } else if (op == star) {
+                    auto range = product(a, b);
+                    if (proves(left, double_equals, right)) range.lo = std::max(number_type(0), range.lo);
+                    result.range = wrapped(range, limits);
+                    if (fixed_b) result.linear = transform(left, output, b.lo, 0);
+                    else if (fixed_a) result.linear = transform(right, output, a.lo, 0);
+                } else if (op == slash) {
+                    result.range = quotient(a, b, limits);
+                    if (fixed_b && (b.lo == 1 || b.lo == -1)) result.linear = transform(left, output, b.lo, 0);
+                } else if (op == percent) {
+                    result.range = remainder(a, b, limits);
+                } else if (op == ampersand || op == token_kind::pipe || op == hat) {
+                    result.range = bitwise(op, a, b, limits);
+                } else if (is_shift(op) && fixed_b) {
+                    const auto width = integer_width(output);
+                    const auto count = static_cast<unsigned>((b.lo % width + width) % width);
+                    const number_type scale = number_type(1) << count;
+                    if (op == shift_left) {
+                        result.range = wrapped(product(a, { scale, scale }), limits);
+                        result.linear = transform(left, output, scale, 0);
+                    } else {
+                        auto shift = [&](number_type n) -> number_type {
+                            return n < 0 ? -1 - ((-1 - n) / scale) : n / scale;
+                        };
+                        result.range = { shift(a.lo), shift(a.hi) };
+                    }
+                }
+                return result;
+            }
+
+            // A general summary may include fallback returns that a particular
+            // caller cannot reach. Revisit one body at most one level deep,
+            // caching the last argument ranges per call site during this pass.
+            std::optional<interval> specialized_bounds(node_id node, symbol_id target, std::span<const fact> inputs) {
+                if (!supplied.empty() || inputs.empty() || target == current_function) return {};
+                const auto& fn = std::get<function_symbol>(context[target].value);
+                const bool size = sequence(fn.return_type);
+                if (!size && (!is_integer(fn.return_type) || integer_width(fn.return_type) > 64 ||
+                              fn.inferred.linear || fn.inferred.returned_parameters.size() == 1)) return {};
+                const auto& declaration = context.function_syntax(target);
+                if (declaration.external() || !declaration.patterns.empty() || !declaration.machine_target.empty() ||
+                    declaration.has_constant_parameters()) return {};
+                bool narrower = false;
+                std::vector<interval> ranges(inputs.size());
+                for (key i = 0; i < inputs.size(); ++i) {
+                    const auto& item = context[fn.parameters[i]];
+                    const auto& param = std::get<parameter_symbol>(item.value);
+                    if (param.borrow != borrow_kind::none || (!is_integer(param.type) && !sequence(param.type) &&
+                                                              param.type != type_symbol::boolean)) continue;
+                    const auto base = limits(item, param.type);
+                    const auto range = inputs[i].range;
+                    if (range.lo > range.hi || !contains(base, range) || range == base) continue;
+                    ranges[i] = range;
+                    narrower = true;
+                }
+                if (!narrower) return {};
+                auto& cached = calls[node.index];
+                if (cached.arguments == ranges) return cached.result;
+                cached = { std::move(ranges), {} };
+                const auto& unit = context.files[target.file_index];
+                if (!layouts[target.file_index] || !function_body(unit).flow_for(fn.declaration)) return {};
+                memory_checker callee(context, layouts, target.file_index, unit.evaluated);
+                callee.supplied = cached.arguments;
+                inferred_contracts local;
+                callee.collecting = &local;
+                callee.run(fn.declaration);
+                cached.result = size ? callee.exits.lengths : callee.exits.range;
+                return cached.result;
+            }
+
+            key parameter_position(const function_symbol& fn, node_id node) const {
+                const auto id = name(node);
+                const auto it = std::ranges::find(fn.parameters, id, &symbol_id::index);
+                return it == fn.parameters.end() ? none : key(it - fn.parameters.begin());
+            }
+
+            std::optional<memory_extent> argument_extent(const function_symbol& fn, node_id node) const {
+                if (const auto index = parameter_position(fn, node); index != none) {
+                    const auto t = symbol_type(fn.parameters[index].index);
+                    if (is_unsigned_integer(t) && integer_width(t) <= 64) return index;
+                    return {};
+                }
+                const auto value = bound(node).converted_constant();
+                if (const auto* n = std::get_if<sized_integer>(&value); n && integer_width(n->type) <= 64 && !n->decimal.starts_with('-'))
+                    return decimal_bound{ n->low_bits(), false };
+                if (const auto* n = std::get_if<std::int32_t>(&value); n && *n >= 0)
+                    return decimal_bound{ static_cast<std::uint64_t>(*n), false };
+                return {};
+            }
+
+            // Preserve the distinction between parameters that must not alias.
+            // If two such arguments map to one parameter, the caller's own
+            // disjointness check could no longer express that obligation.
+            std::vector<memory_requirement> forward_memory(const function_symbol& caller, const function_symbol& callee,
+                                                            const call_expression& call) const {
+                if (call.arguments.size() != callee.parameters.size()) return {};
+                std::unordered_map<key, key> forwarded;
+                auto result = callee.inferred.memory;
+                for (auto& requirement : result) {
+                    const auto pointer = parameter_position(caller, call.arguments[requirement.pointer]);
+                    if (pointer == none) return {};
+                    const auto [it, inserted] = forwarded.emplace(pointer, requirement.pointer);
+                    if (!inserted && it->second != requirement.pointer) return {};
+                    requirement.pointer = pointer;
+                    if (requirement.other) {
+                        const auto second = parameter_position(caller, call.arguments[*requirement.other]);
+                        if (second == none || second == pointer) return {};
+                        requirement.other = second;
+                    }
+                    if (const auto* count = std::get_if<key>(&requirement.extent)) {
+                        const auto size = argument_extent(caller, call.arguments[*count]);
+                        if (!size) return {};
+                        requirement.extent = *size;
+                    }
+                }
+                return result;
+            }
+
+            // A nonempty summary certifies the whole unsafe body. Collect the
+            // union over all paths, including early exits. Only scalar effects
+            // and nonescaping pointers can be expressed by this contract.
+            std::unordered_map<key, comparison_contract> assumed_comparisons;
+
+            std::vector<memory_requirement> infer_memory(const function_symbol& fn, inferred_contracts& summary) const {
+                const auto& declaration = context.function_syntax(*current_function);
+                if (!declaration.unsafe_call || !declaration.body() || fn.variadic ||
+                    native_memory(fn.return_type) || is_reference_type(fn.return_type) || is_string_view(fn.return_type)) return {};
+
+                for (auto id : fn.parameters) {
+                    const auto& param = std::get<parameter_symbol>(context[id].value);
+                    if (param.borrow != borrow_kind::none) return {};
+                    if (is_pointer(param.type)) {
+                        const auto element = pointee(param.type);
+                        if (!has_layout(element) || is_pointer(element) || points_to_volatile(param.type)) return {};
+                    } else if (!is_integer(param.type) && !is_enum_type(param.type) &&
+                               param.type != type_symbol::real && param.type != type_symbol::boolean) return {};
+                }
+
+                std::vector<memory_requirement> result;
+                std::vector<comparison_contract> comparisons;
+                auto add = [&](memory_requirement requirement) {
+                    if (!std::ranges::contains(result, requirement)) result.push_back(requirement);
+                };
+                // Walk parents before children so a dereference can distinguish
+                // plain stores from loads and read-modify-write operations.
+                std::unordered_map<key, token_kind> stores;
+                auto access = [&](key node, key pointer, memory_extent size) {
+                    const auto store = stores.find(node);
+                    if (store == stores.end() || store->second != equals)
+                        add({ pointer, instruction_kind::readable, size });
+                    if (store != stores.end()) add({ pointer, instruction_kind::writable, size });
+                };
+                const auto& members = std::get<compilation_unit>(tree[tree.root].value).members;
+                const auto member = std::ranges::lower_bound(members, fn.declaration.index, {}, &node_id::index);
+                if (member == members.end() || member->index != fn.declaration.index) return {};
+                const auto first = member == members.begin() ? 0 : (member - 1)->index + 1;
+                for (key i = fn.declaration.index; i > first;) {
+                    const node_id node{ --i };
+                    const auto& syntax = tree[node].value;
+                    if (node.index == tree.root.index) break;
+                    if (std::holds_alternative<qualified_name_expression>(syntax) ||
+                        std::holds_alternative<assembly_expression>(syntax) ||
+                        std::holds_alternative<throw_statement>(syntax)) return {};
+                    if (const auto* assignment = std::get_if<assignment_expression>(&syntax)) {
+                        const auto target = ungroup(assignment->target);
+                        if (!file.expression_for(target) || parameter_position(fn, target) != none || is_pointer(type(target))) return {};
+                        stores.emplace(target.index, assignment->operation);
+                    }
+                    if (const auto* var = std::get_if<variable_declaration>(&syntax)) {
+                        if (!file.expression_for(var->initializer) || is_pointer(type(var->initializer))) return {};
+                    }
+                    const auto* expression = file.expression_for(node);
+                    if (!expression) {
+                        if (std::holds_alternative<call_expression>(syntax)) return {};
+                        continue;
+                    }
+                    if (std::holds_alternative<name_expression>(syntax)) {
+                        const auto id = file.symbol_for(node);
+                        if (!id || id->file_index != current_function->file_index || scope(id->index) == none) return {};
+                        if (is_pointer(expression->type) && parameter_position(fn, node) == none) return {};
+                    } else if (is_pointer(expression->type) && !std::holds_alternative<parenthesized_expression>(syntax)) {
+                        // No address fabrication, escaping pointer slots or casts.
+                        return {};
+                    }
+                    if (const auto* unary = std::get_if<unary_expression>(&syntax)) {
+                        if (unary->operation == open_parenthesis && is_pointer(type(unary->operand))) return {};
+                        if (unary->operation == star) {
+                            const auto pointer = parameter_position(fn, unary->operand);
+                            if (pointer == none) return {};
+                            access(i, pointer, decimal_bound{ 1, false });
+                        }
+                    }
+                    if (const auto* item = std::get_if<subscript_expression>(&syntax)) {
+                        if (const auto it = indexed_extents.find(i); it != indexed_extents.end()) {
+                            const auto pointer = parameter_position(fn, item->array);
+                            if (pointer == none) return {};
+                            access(i, pointer, it->second);
+                        }
+                    }
+                    const auto* call = std::get_if<call_expression>(&syntax);
+                    if (!call) continue;
+                    if (memory_predicate(call->instruction)) continue;
+                    if (call->instruction == instruction_kind::assume) {
+                        std::vector<node_id> terms{ call->arguments.front() };
+                        while (!terms.empty()) {
+                            const auto term = ungroup(terms.back());
+                            terms.pop_back();
+                            const auto& item = tree[term].value;
+                            if (const auto* op = std::get_if<binary_expression>(&item); op && op->operation == double_ampersand) {
+                                terms.push_back(op->right);
+                                terms.push_back(op->left);
+                                continue;
+                            }
+                            if (const auto it = assumed_comparisons.find(term.index); it != assumed_comparisons.end()) {
+                                comparisons.push_back(it->second);
+                                continue;
+                            }
+                            const auto* predicate = std::get_if<call_expression>(&item);
+                            if (!predicate || !memory_predicate(predicate->instruction)) return {};
+                            const auto pointer = parameter_position(fn, predicate->arguments.front());
+                            const auto size = argument_extent(fn, predicate->arguments.back());
+                            if (pointer == none || !size) return {};
+                            add({ pointer, predicate->instruction, *size });
+                        }
+                        continue;
+                    }
+                    // A forwarding function can inherit a complete summary. An
+                    // opaque call, including any foreign call, could retain an address.
+                    const auto target = file.symbol_for(node);
+                    if (!target || call->instruction != instruction_kind::none) return {};
+                    const auto* callee = std::get_if<function_symbol>(&context[*target].value);
+                    if (!callee) return {};
+                    if (tree[node].unsafe_context) {
+                        const auto& declared = context.function_syntax(*target).contracts;
+                        if (!declared.ownership.empty() || !callee->inferred.owned_parameters.empty() ||
+                            std::ranges::any_of(conditions_for(*target), [](const auto& test) { return test.safety; })) return {};
+                    }
+                    const auto forwarded = forward_memory(fn, *callee, *call);
+                    if (forwarded.empty()) return {};
+                    for (const auto& requirement : forwarded) add(requirement);
+                }
+                // Publish only after every operation has been accounted for.
+                for (const auto& test : comparisons) {
+                    if (!std::ranges::contains(declaration.contracts.conditions, test) &&
+                        !std::ranges::contains(summary.conditions, test)) summary.conditions.push_back(test);
+                }
+                summary.checked_call = !result.empty() || !comparisons.empty();
+                return result;
+            }
+
+            bool covers(const state& values, const address& p, const fact& limit, key length) const {
+                if (!p.bounded || p.offset.lo < 0 || limit.range.lo < 0) return false;
+                if (p.length >= 0 && p.offset.hi + limit.range.hi <= p.length) return true;
+                if (p.inside && limit.range.hi <= 1) return true;
+                if (p.offset != interval{ 0, 0 } || p.count == none) return false;
+                return p.count == length || proves(limit, less_equals, get(values, p.count));
+            }
+
+            struct accessed_range {
+                const address& base;
+                key parameter;
+                bool write;
+                number_type bytes;
+                std::size_t stride;
+                number_type minimum_bytes;
+            };
+
+            static bool overlap(const accessed_range& a, const accessed_range& b) {
+                if (a.base.root == none || a.base.root != b.base.root || a.base.path != b.base.path ||
+                    a.base.rebased || b.base.rebased || a.minimum_bytes <= 0 || b.minimum_bytes <= 0) return false;
+                return a.base.offset.lo * a.stride + a.minimum_bytes > b.base.offset.hi * b.stride &&
+                       b.base.offset.lo * b.stride + b.minimum_bytes > a.base.offset.hi * a.stride;
+            }
+
+            static bool separate(const accessed_range& a, const accessed_range& b) {
+                if (a.base.root == none || b.base.root == none) return false;
+                if (a.base.root != b.base.root) return true;
+                if (a.base.path != b.base.path) {
+                    // Ordinary siblings are separate, but a record overlaps
+                    // its fields and different union members can overlap.
+                    if (a.base.shared_path || b.base.shared_path) return false;
+                    return !std::ranges::starts_with(a.base.path, b.base.path) &&
+                           !std::ranges::starts_with(b.base.path, a.base.path);
+                }
+                if (a.base.rebased || b.base.rebased) return false;
+                return a.base.offset.hi * a.stride + a.bytes <= b.base.offset.lo * b.stride ||
+                       b.base.offset.hi * b.stride + b.bytes <= a.base.offset.lo * a.stride;
+            }
+
+            void check_memory_call(const state& values, node_id node, const call_expression& call,
+                                   const function_symbol& fn, std::span<const fact> inputs,
+                                   std::span<const memory_requirement> requirements) {
+                if (!diagnosing || collecting || requirements.empty()) return;
+                const bool trusted = tree[node].unsafe_context;
+                // An audited forwarding body has already mapped every callee
+                // requirement (including disjointness) onto its own parameters.
+                if (current_function) {
+                    const auto& caller = std::get<function_symbol>(context[*current_function].value);
+                    if (!caller.inferred.memory.empty()) {
+                        const auto forwarded = forward_memory(caller, fn, call);
+                        // A wrapper may have reassigned a parameter before forwarding.
+                        const auto original = [&](key i) {
+                            const auto id = name(call.arguments[i]);
+                            return id != none && inputs[i].resource == id;
+                        };
+                        const bool unchanged = std::ranges::all_of(requirements, [&](const auto& r) {
+                            if (!original(r.pointer) || (r.other && !original(*r.other))) return false;
+                            const auto* n = std::get_if<key>(&r.extent);
+                            return !n || name(call.arguments[*n]) == none || inputs[*n].origin == name(call.arguments[*n]);
+                        });
+                        if (unchanged && !forwarded.empty() && std::ranges::all_of(forwarded, [&](const auto& requirement) {
+                            return std::ranges::contains(caller.inferred.memory, requirement);
+                        })) return;
+                    }
+                }
+
+                // Argument evaluation can overwrite a count after a pointer
+                // snapshot was taken. Numerical bounds remain valid, but a
+                // symbolic count must still refer to the same value.
+                const bool stable = std::ranges::all_of(call.arguments, [&](node_id arg) {
+                    const auto& syntax = tree[ungroup(arg)].value;
+                    return std::holds_alternative<name_expression>(syntax) || std::holds_alternative<literal_expression>(syntax);
+                });
+                auto conflict = [&](const accessed_range& a, const accessed_range& b) {
+                    if (!trusted) return !separate(a, b);
+                    if (a.minimum_bytes > 0 && b.minimum_bytes > 0 && stable) {
+                        const auto first = name(call.arguments[a.parameter]);
+                        if (first != none && first == name(call.arguments[b.parameter])) return true;
+                    }
+                    return overlap(a, b);
+                };
+                std::vector<accessed_range> ranges;
+                for (const auto& requirement : requirements) {
+                    const auto index = requirement.pointer;
+                    const auto& pointer = inputs[index].ptr;
+                    const auto* count = std::get_if<key>(&requirement.extent);
+                    const auto limit = count ? inputs[*count] : constant(std::get<decimal_bound>(requirement.extent).magnitude);
+                    if (requirement.access == instruction_kind::aligned) {
+                        if (!trusted && !pointer.null && pointer.alignment < limit.range.hi) return error(call.arguments[index], msg::unsafe_alignment);
+                        continue;
+                    }
+                    if (limit.range == interval{ 0, 0 }) continue;
+                    const bool write = requirement.access == instruction_kind::writable;
+                    auto range = [&](key i) {
+                        const auto type = std::get<parameter_symbol>(context[fn.parameters[i]].value).type;
+                        const auto width = stride(pointee(type));
+                        return accessed_range{ inputs[i].ptr, i, write, limit.range.hi * width, width, limit.range.lo * width };
+                    };
+                    const auto current = range(index);
+                    if (requirement.other) {
+                        const auto other = range(*requirement.other);
+                        if (conflict(current, other)) return error(node, msg::unsafe_overlap);
+                        continue;
+                    }
+                    if (write ? !pointer.writable : !pointer.readable) return error(call.arguments[index], msg::range_permission);
+                    auto base = pointer;
+                    if (!stable) base.count = none;
+                    const auto length = count && stable ? name(call.arguments[*count]) : none;
+                    const bool invalid = limit.range.lo > 0 && (base.null || base.offset.hi < 0 ||
+                        (base.length >= 0 && base.offset.lo + limit.range.lo > base.length));
+                    if (invalid || (!trusted && (base.null || !covers(values, base, limit, length))))
+                        return error(call.arguments[index], write ? msg::unsafe_write_range : msg::unsafe_read_range);
+
+                    for (const auto& previous : ranges) {
+                        if (previous.parameter == index || !(write || previous.write)) continue;
+                        if (conflict(previous, current)) return error(node, msg::unsafe_overlap);
+                    }
+                    ranges.push_back(current);
+                }
+            }
+
+            fact assume_range(state& values, node_id node, const call_expression& call, bool trusted) {
+                const auto pointer = call.arguments.front();
+                const auto count = call.arguments.back();
+                auto result = evaluate(values, pointer);
+                const auto limit = evaluate(values, count);
+                auto& p = result.ptr;
+                const bool legacy = call.instruction == instruction_kind::assume_bounds;
+                const bool read = legacy || call.instruction == instruction_kind::readable;
+                const bool write = (legacy && !points_to_const(type(pointer))) || call.instruction == instruction_kind::writable;
+                const auto length = name(count);
+                const bool known = covers(values, p, limit, length);
+                if (p.null && limit.range.lo > 0) error(node, msg::invalid_address);
+                if (p.bounded && !known && limit.range.hi != 0) error(count, msg::unproven_index);
+                const bool permitted = (!read || p.readable) && (!write || p.writable);
+                if (!trusted && limit.range.hi != 0 && (!known || !permitted || p.null)) error(node, msg::unsafe_required);
+
+                // Preserve a proven allocation and its offset. If a new permission
+                // covers only a prefix, never apply it to the remainder.
+                if (legacy || !p.bounded || !permitted) {
+                    const bool existing = p.bounded;
+                    p.readable = read || (existing && p.readable);
+                    p.writable = write || (existing && p.writable);
+                    p.length = limit.range.lo == limit.range.hi ? limit.range.lo : number_type(-1);
+                    p.count = length;
+                    p.rebased |= p.offset != interval{ 0, 0 };
+                    p.offset = { 0, 0 };
+                    p.bounded = true;
+                    p.inside = false;
+                } else if (length != none && p.offset == interval{ 0, 0 } && p.length >= 0) {
+                    p.count = length;
+                }
+                if (limit.range.lo > 0) {
+                    p.nonnull = true;
+                    if (p.path.empty())
+                        p.alignment = std::max<std::uint64_t>(p.alignment, context.declarations.layout_of(pointee(type(pointer))).alignment);
+                }
+                return result;
+            }
+
+            void set_ownership(state& values, key id, ownership access) const {
+                if (id == none) return;
+                auto value = get(values, id);
+                if (value.resource == none) value.resource = id;
+                for (auto& [other, alias] : values)
+                    if (alias.resource == value.resource) alias.access = access;
+                value.access = access;
+                values[id] = std::move(value);
+            }
+
+            void require_ownership(const state& values, node_id node, node_id argument, const fact& captured, bool safety) {
+                const auto id = name(argument);
+                if (id == none || scope(id) == none) {
+                    if (!safety || !tree[node].unsafe_context) error(argument, msg::ownership_required);
+                    return;
+                }
+                const auto value = get(values, id);
+                if (value.resource != captured.resource) {
+                    if (!safety || !tree[node].unsafe_context) error(argument, msg::ownership_required);
+                    return;
+                }
+                if (value.access == ownership::held) return;
+                if (value.access == ownership::released) return error(argument, msg::ownership_released);
+                if (safety && tree[node].unsafe_context) return;
+                if (safety && collecting && diagnosing && current_function && value.access == ownership::unknown &&
+                    value.resource != none && context.function_syntax(*current_function).unsafe_call) {
+                    const auto& fn = std::get<function_symbol>(context[*current_function].value);
+                    const auto it = std::ranges::find(fn.parameters, value.resource, &symbol_id::index);
+                    if (it != fn.parameters.end()) {
+                        const auto i = key(it - fn.parameters.begin());
+                        if (!std::ranges::contains(collecting->owned_parameters, i)) collecting->owned_parameters.push_back(i);
+                    }
+                }
+                error(argument, msg::ownership_required);
+            }
+
+            void apply_ownership(state& values, const call_expression& call, const function_contracts& contracts,
+                                 std::span<const fact> captured) {
+                // Postconditions apply only on normal return, after all arguments
+                // have been evaluated. A release also invalidates copied handles.
+                for (const auto& clause : contracts.ownership) {
+                    if (clause.effect != ownership_effect::acquire && clause.effect != ownership_effect::release) continue;
+                    const auto argument = call.arguments[clause.parameter];
+                    const auto id = name(argument);
+                    if (id == none || scope(id) == none || layout.exposed.contains(id) ||
+                        get(values, id).resource != captured[clause.parameter].resource) {
+                        if (clause.effect == ownership_effect::release)
+                            for (auto& [other, value] : values)
+                                if (value.access == ownership::held) value.access = ownership::unknown;
+                        continue;
+                    }
+                    const auto before = get(values, id).access;
+                    const bool acquire = clause.effect == ownership_effect::acquire;
+                    if (acquire && (before == ownership::held || before == ownership::mixed)) error(argument, msg::ownership_held);
+                    set_ownership(values, id, acquire ? ownership::held : ownership::released);
+                }
+            }
+
+            void assume(state& values, node_id condition, bool trusted) {
+                if (const auto test = ownership_assumption(tree.nodes, condition)) {
+                    const auto id = name(test->resource);
+                    if (id == none || scope(id) == none || layout.exposed.contains(id) ||
+                        (!is_enum_type(symbol_type(id)) && !is_pointer(symbol_type(id)) && !is_opaque_type(symbol_type(id))))
+                        return error(condition, msg::invalid_resource_contract);
+                    const auto access = test->held ? ownership::held : ownership::released;
+                    if (!trusted && get(values, id).access != access) return error(condition, msg::unsafe_required);
+                    set_ownership(values, id, access);
+                    return;
+                }
+                // Only positive conjunctions establish every constituent fact.
+                // Process them in order so a guard can prove a later extent.
+                std::vector<node_id> terms{ condition };
+                while (!terms.empty()) {
+                    const auto node = ungroup(terms.back());
+                    terms.pop_back();
+                    const auto& syntax = tree[node].value;
+                    if (const auto* op = std::get_if<binary_expression>(&syntax); op && op->operation == double_ampersand) {
+                        terms.push_back(op->right);
+                        terms.push_back(op->left);
+                        continue;
+                    }
+                    const auto* call = std::get_if<call_expression>(&syntax);
+                    if (call && memory_predicate(call->instruction)) {
+                        const auto id = name(call->arguments.front());
+                        if (id == none) {
+                            error(node, msg::predicate_operands);
+                            continue;
+                        }
+                        if (call->instruction == instruction_kind::aligned) {
+                            auto value = get(values, id);
+                            const auto bytes = std::get<sized_integer>(bound(call->arguments.back()).converted_constant()).low_bits();
+                            if (!trusted && !value.ptr.null && value.ptr.alignment < bytes) error(node, msg::unsafe_required);
+                            value.ptr.alignment = std::max(bytes, value.ptr.alignment);
+                            values[id] = value;
+                        } else {
+                            values[id] = assume_range(values, node, *call, trusted);
+                        }
+                        continue;
+                    }
+                    if (trusted && collecting && diagnosing && current_function &&
+                        context.function_syntax(*current_function).unsafe_call) {
+                        const auto* op = std::get_if<binary_expression>(&syntax);
+                        if (op && negated(op->operation) && is_integer(bound(op->left).converted_type()) &&
+                            is_integer(bound(op->right).converted_type())) {
+                            const auto left = entry_operand(read(values, ungroup(op->left)));
+                            const auto right = entry_operand(read(values, ungroup(op->right)));
+                            if (left && right && *left != *right &&
+                                (std::holds_alternative<key>(*left) || std::holds_alternative<key>(*right)))
+                                assumed_comparisons.insert_or_assign(node.index, comparison_contract{
+                                    false, *left, op->operation, *right, tree[node].span, path_guard(values), false, true });
+                        }
+                    }
+                    const auto test = evaluate(values, node);
+                    if (test.range.hi == 0) error(node, msg::invalid_assumption);
+                    else if (!trusted && test.range != interval{ 1, 1 }) error(node, msg::unsafe_required);
+                    refine(values, node, true);
+                }
+                for (const auto& [id, value] : values)
+                    if (value.range.lo > value.range.hi) error(condition, msg::invalid_assumption);
+            }
+
+            fact span_value(state& values, node_id node, const call_expression& call, type_symbol pointer) {
+                const auto source = call.arguments.front();
+                const bool array = call.instruction == instruction_kind::span_array;
+                fact storage;
+                if (array) storage.ptr = place(values, source);
+                else storage = evaluate(values, source);
+                if (call.instruction == instruction_kind::span_subspan) {
+                    const auto offset = evaluate(values, call.arguments[1]).range;
+                    const auto count = evaluate(values, call.arguments[2]).range;
+                    if (offset.lo + count.lo > storage.range.hi) error(node, msg::invalid_address);
+                    // A slice cannot reuse a proof about the old starting address.
+                    storage.links.clear();
+                    storage.range = count;
+                    return storage;
+                }
+                const auto count = array ? constant(fixed_length(type(source))) : evaluate(values, call.arguments.back());
+                const auto& p = storage.ptr;
+                if (count.range.hi != 0) {
+                    if (!p.readable || (!points_to_const(pointer) && !p.writable)) error(node, msg::range_permission);
+                    if (p.null || (p.length >= 0 && p.offset.lo + count.range.lo > p.length)) error(node, msg::invalid_address);
+                    if (!array && !covers(values, p, count, name(call.arguments.back())) && !tree[node].unsafe_context)
+                        error(node, msg::unproven_index);
+                }
+                fact result{ count.range };
+                store_field(result, { 0 }, pointer, storage);
+                return result;
+            }
+
+            void release_allocation(state& values, node_id node, const call_expression& call, std::span<const fact> inputs) {
+                const auto pointer = call.arguments[1];
+                const auto count = call.arguments[2];
+                const auto range = inputs[2].range;
+                if (inputs[1].ptr.null && range == interval{ 0, 0 }) return;
+                const auto id = name(pointer);
+                const auto it = values.find(id);
+                if (it == values.end() || !it->second.storage) {
+                    if (!tree[node].unsafe_context) error(pointer, msg::unsafe_required);
+                    // An unsafe release through a known copy also ends the
+                    // original binding's lifetime.
+                    const auto owner = values.find(inputs[1].resource);
+                    if (owner != values.end() && owner->second.storage) {
+                        if (!owner->second.storage->live) error(pointer, msg::ownership_released);
+                        owner->second.storage->live = false;
+                    }
+                    return;
+                }
+                auto& storage = *it->second.storage;
+                if (storage.length == 0 && range == interval{ 0, 0 }) return;
+                if (!storage.live) return error(pointer, msg::ownership_released);
+                const bool same_count = storage.count != none && storage.count == name(count);
+                const bool exact = storage.length && range.lo == *storage.length && range.hi == *storage.length;
+                const bool mismatch = storage.length && (range.hi < *storage.length || range.lo > *storage.length);
+                if (mismatch || (!same_count && !exact && !tree[node].unsafe_context))
+                    error(count, msg::allocation_count);
+                storage.live = false;
+            }
+
+            fact iterate(state& values, node_id node, const call_expression& call) {
+                const auto item = call.arguments.front();
+                const auto body = call.arguments.back();
+                const auto id = file.symbol_for(item)->index;
+                evaluate(values, std::get<variable_declaration>(tree[item].value).initializer);
+                // A capture may change on each visit. Widen the loop header,
+                // retaining the empty sequence as a possible path.
+                const bool report = std::exchange(diagnosing, false);
+                auto visit = [&] {
+                    auto iteration = values;
+                    iteration[id] = fact{ domain(symbol_type(id)) };
+                    const auto output = evaluate(iteration, body);
+                    if (call.instruction == instruction_kind::sequence_map && output.ptr.lifetime != none)
+                        error(body, msg::address_escape);
+                    iteration.erase(id);
+                    return iteration;
+                };
+                while (join(values, visit(), true)) {}
+                diagnosing = report;
+                if (report) visit();
+                return read(values, node);
+            }
+
+            fact invoke(state& values, node_id node, const call_expression& call, std::span<const fact> outer = {}) {
+                if (iteration_instruction(call.instruction)) return iterate(values, node, call);
+                if (vector_instruction(call.instruction)) {
+                    for (auto arg : call.arguments) {
+                        const auto input = evaluate(values, arg);
+                        if (input.ptr.lifetime != none) error(arg, msg::address_escape);
+                    }
+                    invalidate_aliases(values);
+                    return read(values, node);
+                }
+                if (const auto it = source.indirect_calls.find(node.index); it != source.indirect_calls.end()) {
+                    // A native signature carries no bounds, ownership or alias
+                    // promises. Read the callee first, then each argument once.
+                    const auto& callee = it->second;
+                    if (!is_function_pointer(callee.type)) return {};
+                    const auto& signature = context.declarations.signature(callee.type);
+                    const bool raw_receiver = callee.field && is_struct_pointer(type(call.arguments.front()));
+                    const bool unsafe = raw_receiver || is_pointer(signature.result) || std::ranges::any_of(signature.parameters, is_pointer);
+                    for (const auto arg : call.arguments) {
+                        const auto input = evaluate(values, arg);
+                        if (raw_receiver && arg.index == call.arguments.front().index && input.ptr.null)
+                            error(arg, msg::invalid_address);
+                    }
+                    if (unsafe && !tree[node].unsafe_context) error(node, msg::unsafe_required);
+                    invalidate_aliases(values);
+                    return read(values, node);
+                }
+                if (const auto pointer = context.declarations.span_pointer(type(node));
+                    pointer != type_symbol::error && !file.symbol_for(node) && !call.arguments.empty())
+                    return span_value(values, node, call, pointer);
+                if (text_instruction(call.instruction) && !call.arguments.empty()) {
+                    auto input = evaluate(values, call.arguments.front());
+                    if (call.instruction == instruction_kind::text_construct && is_pointer(type(call.arguments.front()))) {
+                        const auto count = call.arguments.back();
+                        const auto size = evaluate(values, count).range;
+                        const auto& p = input.ptr;
+                        if (p.null && size.lo > 0) error(count, msg::invalid_address);
+                        if (p.bounded && p.length >= 0 && p.offset.lo + size.lo > p.length) error(count, msg::invalid_address);
+                        return sized_value(size);
+                    }
+                    if (call.instruction == instruction_kind::text_construct && is_fixed_array(type(call.arguments.front()))) {
+                        const auto count = fixed_length(type(call.arguments.front()));
+                        return sized_value({ count, count });
+                    }
+                    if (call.instruction == instruction_kind::text_construct || call.instruction == instruction_kind::text_units)
+                        return input;
+                    if (call.instruction == instruction_kind::text_size) return length_of(input);
+                    if (call.instruction == instruction_kind::text_empty) {
+                        if (input.range.lo > 0) return constant(0);
+                        if (input.range.hi == 0) return constant(1);
+                    }
+                    if (call.instruction == instruction_kind::text_slice) {
+                        const auto first = evaluate(values, call.arguments[1]).range;
+                        const auto end = evaluate(values, call.arguments[2]);
+                        if (first == interval{ 0, 0 } && proves(end, double_equals, input)) return input;
+                        auto length = sum(end.range, first, true);
+                        length.lo = std::max(number_type(0), length.lo);
+                        length.hi = std::min(input.range.hi, length.hi);
+                        if (length.hi < length.lo) return read(values, node);
+                        auto result = sized_value(length);
+                        constrain_length(result, input, false);
+                        return result;
+                    }
+                    if (call.instruction == instruction_kind::text_boundary) evaluate(values, call.arguments[1]);
+                    return read(values, node);
+                }
+                if (call.instruction == instruction_kind::assume) {
+                    assume(values, call.arguments.front(), tree[node].unsafe_context);
+                    return {};
+                }
+                if (call.instruction == instruction_kind::assume_bounds)
+                    return assume_range(values, node, call, tree[node].unsafe_context);
+                if (call.instruction == instruction_kind::syscall3) {
+                    for (auto arg : call.arguments) evaluate(values, arg);
+                    invalidate_aliases(values);
+                    return read(values, node);
+                }
+                if (call.instruction == instruction_kind::exchange_acquire || call.instruction == instruction_kind::store_release) {
+                    const auto p = evaluate(values, call.arguments.front()).ptr;
+                    if (p.null || (p.bounded && p.length >= 0 && p.offset.lo >= p.length)) error(node, msg::invalid_address);
+                    evaluate(values, call.arguments.back());
+                    if (p.root != none) forget(values, p.root);
+                    else invalidate_aliases(values);
+                    return read(values, node);
+                }
+                const auto target = file.symbol_for(node);
+                if (!target || source.instruction_calls.contains(node.index) || !std::holds_alternative<function_symbol>(context[*target].value)) {
+                    auto result = read(values, node);
+                    for (key i = 0; i < call.arguments.size(); ++i) {
+                        const auto arg = call.arguments[i];
+                        auto value = evaluate(values, arg);
+                        if (!target && is_struct_type(type(node))) {
+                            const auto& fields = context.declarations.native_definition(type(node)).fields;
+                            store_field(result, { i }, fields.at(i).second, value);
+                        } else if (is_class_type(type(node)) && value.ptr.lifetime != none) error(arg, msg::address_escape);
+                    }
+                    return result;
+                }
+                const auto& function = context.function_syntax(*target);
+                const auto& signature = std::get<function_symbol>(context[*target].value);
+                if (signature.parameters.size() != call.arguments.size()) return read(values, node);
+                bool unsafe = function.unsafe_call || (function.external() && is_pointer(signature.return_type));
+                const auto conditions = conditions_for(*target);
+                std::vector<fact> inputs(call.arguments.size());
+                std::vector<std::pair<address, borrow_kind>> arguments;
+                for (key step = 0; step < call.arguments.size(); ++step) {
+                    const auto i = call.parameter_at(step);
+                    const auto arg = call.arguments[i];
+                    const auto& param = std::get<parameter_symbol>(context[signature.parameters[i]].value);
+                    if (function.external() && is_pointer(param.type)) unsafe = true;
+                    if (param.borrow == borrow_kind::none) {
+                        const auto copy = tree.copied_argument(arg);
+                        const auto* evaluator = tree.default_call(call, i);
+                        const auto value = copy ? (outer.empty() ? inputs[*copy] : outer[*copy]) :
+                            evaluator ? invoke(values, arg, *evaluator, inputs) : evaluate(values, arg);
+                        check_range(context[signature.parameters[i]], value, arg);
+                        inputs[i] = value;
+                        if (const auto id = name(arg); id != none && scope(id) != none)
+                            if (const auto at = values.find(id); at != values.end()) inputs[i].resource = at->second.resource;
+                        if (is_struct_type(param.type) && context.declarations.span_pointer(param.type) == type_symbol::error &&
+                            value.ptr.lifetime != none && !unsafe) error(arg, msg::address_escape);
+                        if (is_pointer(param.type)) {
+                            if (value.ptr.lifetime != none && !unsafe) error(arg, msg::address_escape);
+                            arguments.emplace_back(value.ptr, borrow_kind::none);
+                        }
+                        continue;
+                    }
+                    auto p = place(values, tree.argument_source(arg));
+                    if (!p.readable || (param.borrow == borrow_kind::mut && !p.writable)) error(arg, msg::range_permission);
+                    // The stateless allocator has no receiver bytes that can
+                    // overlap the storage being released.
+                    if (i == 0 && signature.allocation != allocation_effect::none && param.borrow == borrow_kind::view) continue;
+                    if (p.root == none || scope(p.root) == none) error(arg, msg::invalid_borrow);
+                    if (is_fixed_array(param.type)) p.offset.hi = fixed_length(param.type) - 1;
+                    arguments.emplace_back(p, param.borrow);
+                }
+                for (const auto& clause : function.contracts.ownership) {
+                    if (clause.effect == ownership_effect::require || clause.effect == ownership_effect::unsafe_require)
+                        require_ownership(values, node, call.arguments[clause.parameter], inputs[clause.parameter],
+                                          clause.effect == ownership_effect::unsafe_require);
+                }
+                for (auto i : signature.inferred.owned_parameters)
+                    require_ownership(values, node, call.arguments[i], inputs[i], true);
+                if (signature.allocation == allocation_effect::deallocate) {
+                    release_allocation(values, node, call, inputs);
+                } else if (unsafe) {
+                    if (!function.contracts.declares_safety() && !signature.inferred.checked_call && !tree[node].unsafe_context)
+                        error(node, msg::unsafe_required);
+                    check_memory_call(values, node, call, signature, inputs,
+                                      signature.inferred.memory.empty() ? function.contracts.memory : signature.inferred.memory);
+                }
+                for (key i = 0; i < arguments.size(); ++i) {
+                    const auto& [a, kind] = arguments[i];
+                    if (kind == borrow_kind::none) continue;
+                    for (key j = 0; j < arguments.size(); ++j) {
+                        const auto& [b, other] = arguments[j];
+                        if (i == j || (kind == borrow_kind::view && other == borrow_kind::view)) continue;
+                        if (a.root != none && b.root != none && (a.root != b.root ||
+                            (a.path == b.path && (a.offset.hi < b.offset.lo || b.offset.hi < a.offset.lo)))) continue;
+                        error(node, msg::borrow_overlap);
+                    }
+                    if (a.root != none && (kind == borrow_kind::mut || context.declarations.has_mutable_fields(symbol_type(a.root))))
+                        forget(values, a.root);
+                }
+                invalidate_aliases(values);
+                if (!signature.is_noexcept()) record_exception(values);
+                apply_ownership(values, call, function.contracts, inputs);
+                auto result = read(values, node);
+                if (signature.allocation == allocation_effect::allocate) {
+                    auto& storage = result.storage.emplace();
+                    storage.length = exact_size(inputs[1].range);
+                    const auto count = name(call.arguments[1]);
+                    if (!layout.exposed.contains(count)) storage.count = count;
+                }
+                if (context[*target].scalar) {
+                    const auto& scalar = context.declarations.scalars[*context[*target].scalar];
+                    if (!scalar.distinct()) restrict_value(result, double_equals, fact{ bounds(scalar) });
+                }
+                if (result.range.lo != result.range.hi) {
+                    if (auto range = specialized_bounds(node, *target, inputs))
+                        restrict_value(result, double_equals, fact{ *range });
+                }
+                if (const auto& length = signature.inferred.length) {
+                    restrict_value(result, greater_equals, constant(length->minimum));
+                    if (length->maximum) restrict_value(result, less_equals, constant(*length->maximum));
+                    if (length->parameter) constrain_length(result, inputs[*length->parameter], length->equal);
+                }
+                if (sequence(signature.return_type) && result.range.lo == result.range.hi) result.ptr.length = result.range.lo;
+                if (const auto& form = signature.inferred.linear) {
+                    const auto& input = inputs[form->parameter];
+                    const auto limits = domain(form->arithmetic_type);
+                    if (contains(limits, input.range)) {
+                        const auto scaled = product(input.range, { form->coefficient, form->coefficient });
+                        const auto range = sum(scaled, { form->offset, form->offset });
+                        restrict_value(result, double_equals, fact{ wrapped(range, limits) });
+                        result.linear = transform(input, form->arithmetic_type, form->coefficient, form->offset);
+                        if (form->coefficient == 1 && contains(limits, range))
+                            restrict_value(result, form->offset < 0 ? less : form->offset > 0 ? greater : double_equals, input);
+                    }
+                }
+                const auto& returned = signature.inferred.returned_parameters;
+                if (!returned.empty()) {
+                    const auto& first = inputs[returned.front()];
+                    auto range = first.range;
+                    result.origin = first.origin;
+                    result.alternatives = first.alternatives;
+                    result.linear = first.linear;
+                    for (auto i : returned) {
+                        merge(range, inputs[i].range, {}, false);
+                        join_origins(result, inputs[i]);
+                        if (inputs[i].linear != result.linear) result.linear.reset();
+                    }
+                    restrict_value(result, double_equals, fact{ range });
+                    if (std::ranges::all_of(returned, [&](key i) { return proves(inputs[i], bang_equals, constant(0)); }))
+                        restrict_value(result, bang_equals, constant(0));
+                }
+                for (const auto& condition : conditions) {
+                    if (condition.when_result_true) continue;
+                    const auto left = operand(condition.left, inputs, result);
+                    const auto right = operand(condition.right, inputs, result);
+                    if (!condition.postcondition) {
+                        std::optional<contract_guard> guard;
+                        if (condition.guard) {
+                            const auto& flag = inputs[condition.guard->parameter];
+                            const auto active = condition.guard->when_true;
+                            if (flag.range.lo == flag.range.hi) {
+                                if ((flag.range.lo != 0) != active) continue;
+                            } else if (const auto index = position(flag); index != none) {
+                                guard = contract_guard{ index, active };
+                                if (std::ranges::any_of(assumptions, [&](const auto& test) {
+                                    return test.guard == guard && test.operation == condition.operation &&
+                                           entry_operand(left) == test.left && entry_operand(right) == test.right;
+                                })) continue;
+                            }
+                        }
+                        if (condition.safety) {
+                            if (proves(left, condition.operation, right)) continue;
+                            const auto inverse = negated(condition.operation);
+                            const bool impossible = inverse && proves(left, *inverse, right) &&
+                                (!condition.guard || inputs[condition.guard->parameter].range.lo == inputs[condition.guard->parameter].range.hi);
+                            if (!impossible && tree[node].unsafe_context) continue;
+                            if (!impossible && collecting && diagnosing && current_function && context.function_syntax(*current_function).unsafe_call) {
+                                const auto a = entry_operand(left);
+                                const auto b = entry_operand(right);
+                                if (a && b && *a != *b) {
+                                    comparison_contract test{ false, *a, condition.operation, *b, tree[node].span,
+                                        guard ? guard : path_guard(values), false, true };
+                                    if (!std::ranges::contains(collecting->conditions, test)) collecting->conditions.push_back(test);
+                                }
+                            }
+                            contract_error(node, impossible ? msg::safety_false : msg::safety_unproven,
+                                           context[*target].name + " (" + describe_contract(context, *target, condition) + ")");
+                            continue;
+                        }
+                        const proof::obligation goal{ proof::check::precondition, &condition };
+                        if (require(values, node, left, condition.operation, right, guard, goal)) continue;
+                        if (current_function && context.function_syntax(*current_function).contracts.accepts_all &&
+                            condition.operation == bang_equals && right.range == interval{ 0, 0 } && integer_parameter(left)) {
+                            contract_error(node, msg::requires_all_zero, source.symbols[left.origin].name, goal);
+                        } else {
+                            const auto& name = context[*target].name;
+                            contract_error(node, msg::precondition_failed,
+                                           name.substr(0, name.find('$')) + " (" + describe_contract(context, *target, condition) + ")", goal);
+                        }
+                    } else if (std::holds_alternative<result_operand>(condition.left)) {
+                        restrict_value(result, condition.operation, right);
+                    } else if (std::holds_alternative<result_operand>(condition.right)) {
+                        restrict_value(result, reversed(condition.operation), left);
+                    }
+                }
+                return result;
+            }
+
+            fact evaluate(state& values, node_id node) {
+                const auto& syntax = tree[node].value;
+                if (const auto* code = std::get_if<assembly_expression>(&syntax)) {
+                    apply_instruction_writes(values, node, *code);
+                    if (current_function && returns_to_caller(*code)) {
+                        // No Jvav expression describes the value in the ABI
+                        // return register or on the VM operand stack.
+                        const auto& fn = std::get<function_symbol>(context[*current_function].value);
+                        check_return(values, node, fact{ domain(fn.return_type) });
+                    }
+                    return {};
+                }
+                if (const auto* var = std::get_if<variable_declaration>(&syntax)) {
+                    auto value = evaluate(values, var->initializer);
+                    const auto id = file.symbol_for(node)->index;
+                    if (!is_fixed_array(symbol_type(id))) assign(values, id, value, var->initializer);
+                    return {};
+                }
+                if (const auto* attempt = std::get_if<try_expression>(&syntax)) {
+                    auto outer = std::exchange(exceptional, std::nullopt);
+                    auto value = evaluate(values, attempt->body);
+                    auto failed = std::exchange(exceptional, std::move(outer));
+                    if (!failed) return value;
+                    if (attempt->kind == try_kind::optional) join(values, *failed, false);
+                    bool exhaustive = attempt->kind == try_kind::optional || attempt->kind == try_kind::forced;
+                    for (const auto& handler : attempt->handlers) {
+                        auto branch = *failed;
+                        const auto alternate = evaluate(branch, handler.body);
+                        if (alternate.ptr.lifetime != none) error(handler.body, msg::address_escape);
+                        join(values, branch, false);
+                        exhaustive |= !handler.pattern;
+                    }
+                    if (!exhaustive) record_exception(*failed);
+                    if (value.ptr.lifetime != none) error(attempt->body, msg::address_escape);
+                    return read(values, node);
+                }
+                if (std::holds_alternative<null_expression>(syntax)) {
+                    fact value;
+                    value.ptr.null = true;
+                    return value;
+                }
+                if (const auto* group = std::get_if<parenthesized_expression>(&syntax)) return evaluate(values, group->expression);
+                if (const auto* literal = std::get_if<array_expression>(&syntax)) {
+                    const auto size = literal->elements.size();
+                    auto value = sized_value({ size, size });
+                    for (auto item : literal->elements) {
+                        const auto element = evaluate(values, item);
+                        if (element.ptr.lifetime != none) error(item, msg::address_escape);
+                        if (!sequence(type(item))) continue;
+                        if (!value.element_lengths) value.element_lengths = element.range;
+                        else merge(*value.element_lengths, element.range, {}, false);
+                    }
+                    return value;
+                }
+                if (const auto* call = std::get_if<call_expression>(&syntax)) return invoke(values, node, *call);
+                const auto& access = bound(node).operation;
+                if (access && access->operation == dot) {
+                    if (is_fixed_array(type(node)) && bound(node).category == value_category::lvalue &&
+                        (is_struct_type(access->operand_type) || is_struct_pointer(access->operand_type))) {
+                        // An inline array has the lifetime of its enclosing object.
+                        // A length alone would let a pointer to a local element escape.
+                        auto result = read(values, node);
+                        result.ptr = field_place(values, node, *access);
+                        result.ptr.bounded = true;
+                        return result;
+                    }
+                    if (context.declarations.borrows_region(access->operand_type, type(node))) {
+                        auto owner = none;
+                        if (const auto* member = std::get_if<unary_expression>(&syntax)) {
+                            evaluate(values, member->operand);
+                            owner = name(member->operand);
+                        } else if (const auto id = file.symbol_for(node)) owner = id->index;
+                        // The emitter keeps a temporary owner alive only through
+                        // this expression. A stable binding also permits local
+                        // copies, subspans and pointers up to its scope exit.
+                        auto result = read(values, node);
+                        const bool stable = owner != none && !layout.exposed.contains(owner) &&
+                                            !layout.reassigned_owners.contains(owner);
+                        result.ptr.lifetime = stable ? scope(owner) : 0;
+                        return result;
+                    }
+                    if (is_struct_pointer(access->operand_type))
+                        return load_place(values, node, field_place(values, node, *access));
+                    if (is_struct_type(access->operand_type)) {
+                        if (const auto* member = std::get_if<unary_expression>(&syntax)) {
+                            auto owner = evaluate(values, member->operand);
+                            return load_field(values, node, owner, { access->field_index });
+                        }
+                        if (const auto id = file.symbol_for(node))
+                            return load_field(values, node, get(values, id->index), { access->field_index });
+                    }
+                }
+                if (const auto* item = std::get_if<subscript_expression>(&syntax)) {
+                    const auto array = name(item->array);
+                    std::optional<interval> sizes;
+                    if (array != none && sequence(type(node))) sizes = get(values, array).element_lengths;
+                    const auto p = place(values, node, true);
+                    if (sizes && std::holds_alternative<std::monostate>(bound(node).constant)) return sized_value(*sizes);
+                    return load_place(values, node, p);
+                }
+                if (const auto* op = std::get_if<unary_expression>(&syntax)) {
+                    if (op->operation == ampersand) {
+                        fact value;
+                        value.ptr = place(values, op->operand);
+                        value.ptr.nonnull = true;
+                        if (value.ptr.root != none && value.ptr.path.empty() && !borrowed_storage(value.ptr.root)) {
+                            const auto element = pointee(type(node));
+                            value.ptr.alignment = std::max<std::uint64_t>(value.ptr.alignment, context.declarations.layout_of(element).alignment);
+                        }
+                        return value;
+                    }
+                    if (op->operation == star) {
+                        return load_place(values, node, place(values, node, true));
+                    }
+                    auto value = evaluate(values, op->operand);
+                    if (op->operation == dot && is_array_type(type(op->operand))) return length_of(value);
+                    if (op->operation == plus) return value;
+                    if (op->operation == bang && value.range.lo == value.range.hi) return constant(value.range.lo == 0 ? 1 : 0);
+                    if (op->operation == minus && is_integer(type(node)) && integer_width(type(node)) <= 64) {
+                        const auto limits = domain(type(node));
+                        if (contains(limits, value.range)) {
+                            fact result{ wrapped({ -value.range.hi, -value.range.lo }, limits) };
+                            result.linear = transform(value, type(node), -1, 0);
+                            return result;
+                        }
+                    }
+                    if (op->operation == tilde && is_integer(type(node)) && integer_width(type(node)) <= 64) {
+                        const auto limits = domain(type(node));
+                        if (!contains(limits, value.range)) return read(values, node);
+                        const auto mask = limits.lo + limits.hi;
+                        return { { mask - value.range.hi, mask - value.range.lo } };
+                    }
+                    if (op->operation == open_parenthesis) {
+                        const auto from = type(op->operand);
+                        const auto to = type(node);
+                        if (is_pointer(to) && (is_integer(from) || (is_pointer(from) && pointee(from) == type_symbol::void_type))) {
+                            if (!tree[node].unsafe_context) error(node, msg::unsafe_required);
+                            if (value.ptr.cv & ~qualifiers(to)) error(node, msg::storage_required);
+                            if (is_integer(from) && value.range == interval{ 0, 0 }) value.ptr.null = true;
+                            // An integer or opaque round trip cannot widen known
+                            // bounds, restore write access or erase a lifetime.
+                            if (value.ptr.root != none) {
+                                const auto root_type = symbol_type(value.ptr.root);
+                                auto original = root_type;
+                                for (auto field : value.ptr.path) {
+                                    if (!is_struct_type(original)) break;
+                                    original = context.declarations.native_definition(original).fields.at(field).second;
+                                }
+                                if (is_fixed_array(original)) original = fixed_element(original);
+                                if (original != pointee(to)) error(node, msg::storage_required);
+                            }
+                            return value;
+                        }
+                        if (is_pointer(to)) {
+                            if (is_pointer(from) && pointee(to) == integer_type(8, true) && pointee(from) != pointee(to)) {
+                                const auto scale = context.declarations.layout_of(pointee(from)).size;
+                                auto& p = value.ptr;
+                                if (p.length >= 0) p.length *= scale;
+                                p.offset = { p.offset.lo * scale, p.offset.hi * scale };
+                                p.count = none;
+                                if ((is_pointer(pointee(from)) || is_struct_pointer(from)) && !tree[node].unsafe_context) error(node, msg::unsafe_required);
+                            }
+                            return value;
+                        }
+                        if (is_pointer(from)) {
+                            if (!tree[node].unsafe_context) error(node, msg::unsafe_required);
+                            value.range = domain(to);
+                            value.ptr.cv |= qualifiers(from);
+                            return value;
+                        }
+                        if (is_integer(to) && (is_integer(from) || from == type_symbol::boolean)) {
+                            const auto limits = domain(to);
+                            if (value.range.lo >= limits.lo && value.range.hi <= limits.hi) return value;
+                        }
+                    }
+                    return read(values, node);
+                }
+                if (const auto* op = std::get_if<binary_expression>(&syntax)) {
+                    if (op->operation != coalesce && op->operation != double_ampersand && op->operation != double_pipe) {
+                        // A left-associative chain can be much deeper than the host stack.
+                        std::vector<node_id> chain;
+                        auto first = node;
+                        while (const auto* part = std::get_if<binary_expression>(&tree[first].value)) {
+                            if (part->operation == coalesce || part->operation == double_ampersand || part->operation == double_pipe) break;
+                            chain.push_back(first);
+                            first = part->left;
+                        }
+                        auto value = evaluate(values, first);
+                        while (!chain.empty()) {
+                            const auto current = chain.back();
+                            chain.pop_back();
+                            const auto& part = std::get<binary_expression>(tree[current].value);
+                            auto right = evaluate(values, part.right);
+                            if (!std::holds_alternative<std::monostate>(bound(current).constant)) value = read(values, current);
+                            else value = calculate(values, current, part.operation, std::move(value), std::move(right), type(part.left), part.right);
+                        }
+                        return value;
+                    }
+                    const auto left = evaluate(values, op->left);
+                    if (op->operation == coalesce) {
+                        auto branch = values;
+                        evaluate(branch, op->right);
+                        join(values, branch, false);
+                        return read(values, node);
+                    }
+                    const bool positive = op->operation == double_ampersand;
+                    const bool known = left.range.lo == left.range.hi;
+                    if (known && (left.range.lo != 0) != positive) return constant(!positive ? 1 : 0);
+                    auto branch = values;
+                    refine(branch, op->left, positive);
+                    const auto right = evaluate(branch, op->right);
+                    if (known) values = std::move(branch);
+                    else join(values, branch, false);
+                    if (right.range.lo == right.range.hi && (known || (right.range.lo != 0) != positive))
+                        return constant(right.range.lo);
+                    return read(values, node);
+                }
+                if (const auto* assignment = std::get_if<assignment_expression>(&syntax)) {
+                    const auto dest = place(values, assignment->target, true);
+                    if (!dest.writable || (assignment->operation != equals && !dest.readable))
+                        error(assignment->target, msg::range_permission);
+                    const bool direct = dest.root != none && dest.path.empty() && symbol_type(dest.root) == type(node);
+                    const auto before = assignment->operation == equals ? fact{} : load_place(values, assignment->target, dest);
+                    auto value = evaluate(values, assignment->value);
+                    if (assignment->operation != equals)
+                        value = calculate(values, node, compound_operation(assignment->operation), before, value, type(node), assignment->value);
+                    if (dest.root != none && value.ptr.lifetime != none) {
+                        const auto* param = std::get_if<parameter_symbol>(&source.symbols[dest.root].value);
+                        if (param && param->borrow != borrow_kind::none) error(node, msg::address_escape);
+                    }
+                    if (dest.allocation_owner != none) {
+                        if (value.ptr.lifetime != none) error(node, msg::address_escape);
+                        auto& storage = values[dest.allocation_owner].storage;
+                        if (!storage || !storage->live) error(assignment->target, msg::ownership_released);
+                        else storage->record_write(dest.offset);
+                    } else if (direct) {
+                        assign(values, dest.root, value, assignment->value);
+                    } else if (dest.root != none && !dest.path.empty() && is_struct_type(symbol_type(dest.root))) {
+                        auto owner = get(values, dest.root);
+                        if (dest.shared_path) {
+                            // A write through another view can invalidate any
+                            // previously tracked pointer into the same storage.
+                            owner.ptr.lifetime = std::min(owner.ptr.lifetime, value.ptr.lifetime);
+                            owner.links.clear();
+                        } else store_field(owner, dest.path, type(node), value);
+                        assign(values, dest.root, std::move(owner), assignment->value);
+                    } else {
+                        if (value.ptr.lifetime != none) error(node, msg::address_escape);
+                        if (dest.root == none) invalidate_aliases(values);
+                        else forget(values, dest.root);
+                    }
+                    return value;
+                }
+                return read(values, node);
+            }
+
+            std::optional<bool> transfer(const basic_block& block, state& values) {
+                exceptional.reset();
+                for (const auto node : block.operations) evaluate(values, node);
+                if (const auto* test = std::get_if<conditional_jump>(&block.terminator)) {
+                    const auto condition = evaluate(values, test->condition);
+                    if (condition.range.lo == condition.range.hi) return condition.range.lo != 0;
+                }
+                if (const auto* raised = std::get_if<throw_terminator>(&block.terminator)) {
+                    evaluate(values, raised->expression);
+                    record_exception(values);
+                }
+                if (const auto* exit = std::get_if<return_terminator>(&block.terminator)) {
+                    const auto result = std::get<return_statement>(tree[exit->statement].value).expression;
+                    const auto value = result ? evaluate(values, *result) : fact{};
+                    if (result && value.ptr.lifetime != none) error(*result, msg::address_escape);
+                    check_return(values, result.value_or(exit->statement), value);
+                } else if (current_function && std::holds_alternative<end_of_body>(block.terminator)) {
+                    check_return(values, std::get<function_symbol>(context[*current_function].value).declaration, {});
+                }
+                return {};
+            }
+
+        public:
+            memory_checker(const compilation_context& context, std::span<const std::optional<file_layout>> layouts,
+                           key index, const evaluation_result& result)
+                : context(context), layouts(layouts), layout(*layouts[index]), source(layout.source),
+                  file(source, result), tree(file.syntax.tree), language(file.syntax.language) {}
+
+            inferred_contracts infer(node_id owner) {
+                inferred_contracts result;
+                collecting = &result;
+                exits = {};
+                run(owner);
+                if (!result.conditions.empty() || !result.owned_parameters.empty()) {
+                    // Infer the return facts on the domain admitted by the new requirements.
+                    exits = {};
+                    run(owner);
+                }
+                collecting = nullptr;
+                if (current_function) {
+                    const auto& item = context[*current_function];
+                    const auto& signature = std::get<function_symbol>(item.value);
+                    const auto& contracts = context.function_syntax(*current_function).contracts;
+                    result.memory = contracts.memory;
+                    for (const auto& requirement : infer_memory(signature, result))
+                        if (!std::ranges::contains(result.memory, requirement)) result.memory.push_back(requirement);
+                    // Inferred forwarding requirements cannot certify unrelated
+                    // unsafe blocks. The memory audit accounts for its own assumptions.
+                    if (context.function_syntax(*current_function).unsafe_call) {
+                        if (!result.checked_call && (!result.owned_parameters.empty() ||
+                            std::ranges::any_of(result.conditions, [](const auto& c) { return c.safety; }))) {
+                            const auto& members = std::get<compilation_unit>(tree[tree.root].value).members;
+                            const auto member = std::ranges::lower_bound(members, owner.index, {}, &node_id::index);
+                            const auto first = member == members.begin() ? 0 : (member - 1)->index + 1;
+                            result.checked_call = member != members.end() && member->index == owner.index &&
+                                std::none_of(tree.nodes.begin() + first, tree.nodes.begin() + owner.index,
+                                             [](const auto& n) { return n.unsafe_context; });
+                        }
+                    }
+                    exits.publish(result, context.function_syntax(*current_function).contracts,
+                                  limits(item, signature.return_type), integer_entries());
+                }
+                return result;
+            }
+
+            void check_constant_initializers() {
+                current_function.reset();
+                entry_arguments.clear();
+                assumptions.clear();
+                // Constant bindings are absent from runtime graphs. Only
+                // inspect bound initializers, never discarded template arms.
+                diagnosing = true;
+                state values;
+                for (key i = 0; i < tree.nodes.size(); ++i) {
+                    const auto* var = std::get_if<variable_declaration>(&tree.nodes[i].value);
+                    if (!var || !var->requires_constant || !file.symbol_for({ i }) || !file.expression_for(var->initializer)) continue;
+                    evaluate(values, { i });
+                }
+            }
+
+            void run(node_id owner) {
+                proof_attempts = 0;
+                calls.clear();
+                indexed_extents.clear();
+                assumed_comparisons.clear();
+                const auto* graph = file.flow_for(owner);
+                if (!graph) return;
+                const auto& blocks = graph->blocks;
+                std::vector<std::optional<state>> entries(blocks.size());
+                std::vector<bool> visited(blocks.size());
+                std::deque<key> pending{ graph->entry.index };
+                enter(entries[pending.front()].emplace(), owner);
+                diagnosing = false;
+                while (!pending.empty()) {
+                    const auto i = pending.front();
+                    pending.pop_front();
+                    const auto& block = blocks[i];
+                    auto values = *entries[i];
+                    const auto outcome = transfer(block, values);
+                    block.for_each_successor([&](block_id target) {
+                        const bool handler = std::ranges::any_of(block.handlers, [&](const auto& item) { return item.target == target; });
+                        auto incoming = handler && exceptional ? *exceptional : values;
+                        if (const auto* test = std::get_if<conditional_jump>(&block.terminator); test && !handler && test->if_true != test->if_false) {
+                            const bool truth = test->if_true == target;
+                            if (outcome && *outcome != truth) return;
+                            refine(incoming, test->condition, truth);
+                        }
+                        auto& entry = entries[target.index];
+                        if (!entry) entry = std::move(incoming);
+                        // Lowering also emits backward edges from else arms.
+                        // Widen only after the edge has been traversed before.
+                        else if (!join(*entry, incoming, target.index <= i && visited[i])) return;
+                        pending.push_back(target.index);
+                    });
+                    visited[i] = true;
+                }
+                diagnosing = true;
+                for (key i = 0; i < blocks.size(); ++i) if (entries[i]) transfer(blocks[i], *entries[i]);
+            }
+        };
+    }
+
+    void check_memory(compilation_context& context) {
+        validate_scalars(context);
+        // Incremental binding can reuse callers whose callees have new bodies.
+        // Recompute from empty summaries, then diagnose using the settled facts.
+        struct work_item {
+            symbol_id id;
+            node_id owner;
+            std::vector<key> callers;
+            bool queued = true;
+            key revisions = 0;
+        };
+        std::vector<work_item> work;
+        std::vector<std::optional<file_layout>> layouts(context.files.size());
+        std::vector<std::unordered_map<key, key>> by_symbol(context.files.size());
+        for (key i = 0; i < context.files.size(); ++i) {
+            auto& source = context.files[i];
+            for (auto& item : source.symbols)
+                if (auto* fn = std::get_if<function_symbol>(&item.value)) fn->inferred = {};
+            if (source.syntax.has_errors()) continue;
+            if (std::ranges::any_of(source.binding_diagnostics, [](const auto& d) { return d.severity == diagnostic_severity::error; })) continue;
+            layouts[i].emplace(context, source);
+            for (const auto& [index, graph] : source.control_flow) {
+                const auto* fn = std::get_if<function_declaration>(&source.syntax.tree.nodes[index].value);
+                if (!fn || !fn->machine_target.empty() || !fn->patterns.empty() || fn->has_constant_parameters()) continue;
+                const auto id = source.symbol_for({ index });
+                if (!id) continue;
+                by_symbol[i].emplace(id->index, work.size());
+                work.push_back({ *id, { index }, {} });
+            }
+        }
+        std::deque<key> pending;
+        for (key i = 0; i < work.size(); ++i) {
+            pending.push_back(i);
+            const auto& item = work[i];
+            const auto& source = context.files[item.id.file_index];
+            const auto& tree = source.syntax.tree;
+            const auto start = tree[item.owner].span.offset;
+            for (key n = item.owner.index; n > 0 && tree.nodes[n - 1].span.offset >= start; --n) {
+                if (!std::holds_alternative<call_expression>(tree.nodes[n - 1].value)) continue;
+                const auto target = source.symbol_for({ n - 1 });
+                if (!target) continue;
+                const auto& functions = by_symbol[target->file_index];
+                if (const auto it = functions.find(target->index); it != functions.end())
+                    work[it->second].callers.push_back(i);
+            }
+        }
+        while (!pending.empty()) {
+            auto& item = work[pending.front()];
+            pending.pop_front();
+            item.queued = false;
+            auto& source = context.files[item.id.file_index];
+            auto& fn = std::get<function_symbol>(source.symbols[item.id.index].value);
+            memory_checker checker(context, layouts, item.id.file_index, source.evaluated);
+            auto inferred = checker.infer(item.owner);
+            if (fn.inferred == inferred) continue;
+            fn.inferred = std::move(inferred);
+            // Recursive arithmetic can tighten an interval one unit at a time.
+            // Stop refining it after a bounded number of changes. The final
+            // pass still checks all outstanding obligations.
+            if (++item.revisions > work.size() + 8) continue;
+            for (auto caller : item.callers) {
+                if (work[caller].queued) continue;
+                work[caller].queued = true;
+                pending.push_back(caller);
+            }
+        }
+        const auto has_contract = [&](symbol_id id) {
+            const auto& fn = std::get<function_symbol>(context[id].value);
+            return context[id].scalar || !fn.inferred.conditions.empty() || !fn.inferred.missing.empty() ||
+                   !context.function_syntax(id).contracts.conditions.empty() || !context.function_syntax(id).contracts.ownership.empty() ||
+                   std::ranges::any_of(fn.parameters, [&](symbol_id param) { return context[param].scalar.has_value(); });
+        };
+        for (key file_index = 0; file_index < context.files.size(); ++file_index) {
+            if (!layouts[file_index]) continue;
+            auto& source = context.files[file_index];
+            const auto& tree = source.syntax.tree;
+            // Skip a second traversal for bodies with no obligations.
+            std::unordered_set<key> owners;
+            key first = 0;
+            for (auto member : std::get<compilation_unit>(tree[tree.root].value).members) {
+                const auto* declaration = std::get_if<function_declaration>(&tree[member].value);
+                for (key i = first; i <= member.index; ++i) {
+                    const auto& syntax = tree.nodes[i].value;
+                    const auto* expr = source.expression_for({ i });
+                    const auto* call = std::get_if<call_expression>(&syntax);
+                    bool needed = (expr && (native_memory(expr->type) ||
+                        (expr->operation && is_struct_pointer(expr->operation->operand_type)))) ||
+                        std::holds_alternative<subscript_expression>(syntax);
+                    if (const auto* op = std::get_if<binary_expression>(&syntax))
+                        needed |= op->operation == slash || op->operation == percent;
+                    if (const auto* op = std::get_if<assignment_expression>(&syntax))
+                        needed |= op->operation == slash_equals || op->operation == percent_equals;
+                    if (const auto id = source.symbol_for({ i }); id && !call) {
+                        needed |= context[*id].scalar.has_value();
+                        if (std::holds_alternative<function_declaration>(syntax)) needed |= has_contract(*id);
+                    }
+                    if (call) {
+                        needed |= source.indirect_calls.contains(i) || call->instruction == instruction_kind::syscall3 ||
+                                  call->instruction == instruction_kind::assume || call->instruction == instruction_kind::assume_bounds;
+                        if (auto id = source.symbol_for({ i }); id && std::holds_alternative<function_symbol>(context[*id].value)) {
+                            const auto& callee = context.function_syntax(*id);
+                            needed |= has_contract(*id) || callee.unsafe_call || std::ranges::any_of(callee.parameters, [](const auto& p) { return p.borrow != borrow_kind::none; });
+                        }
+                    }
+                    if (needed) {
+                        owners.insert(declaration ? member.index : tree.root.index);
+                        break;
+                    }
+                }
+                first = member.index + 1;
+            }
+            if (owners.empty()) continue;
+            memory_checker checker(context, layouts, file_index, source.evaluated);
+            checker.check_constant_initializers();
+            for (const auto& [index, graph] : source.control_flow) {
+                if (!owners.contains(index) && !std::holds_alternative<block_statement>(tree.nodes[index].value)) continue;
+                const auto* fn = std::get_if<function_declaration>(&tree.nodes[index].value);
+                if (fn && !fn->machine_target.empty()) continue;
+                if (const auto instances = source.instances.find(index); instances != source.instances.end()) {
+                    for (const auto& instance : instances->second) memory_checker(context, layouts, file_index, instance.evaluated).run({ index });
+                } else checker.run({ index });
+            }
+        }
+    }
+}
