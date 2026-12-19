@@ -57,6 +57,8 @@ namespace mamba {
             token result{ parser_kind(stored), offset, columns.lengths[index] };
             if (stored == token_kind::number) {
                 result.integer_value = columns.integer_values[integer_index++];
+            } else if (stored == token_kind::floating_number) {
+                result.floating_value = columns.floating_values[floating_index++];
             }
             result.has_escapes = stored == token_kind::escaped_string;
             return result;

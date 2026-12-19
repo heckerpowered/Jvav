@@ -81,6 +81,9 @@ namespace mamba::detail {
     [[nodiscard]] inline std::size_t find_line_break(std::string_view bytes) noexcept {
         return scan_prefix(bytes, [](auto c) { return is_line_break(c) == 0; });
     }
+
+    // Extend a proposed line boundary past any block comment crossing it.
+    std::size_t complete_comment_lines(std::string_view bytes, std::size_t end) noexcept;
 } // namespace mamba::detail
 
 #undef MAMBA_LEXER_SIMD

@@ -9,7 +9,7 @@
 namespace mamba {
     struct lexer_options {
         std::size_t worker_count = 0; // Zero selects the hardware concurrency.
-        // Positive target, rounded to a line boundary. A single long line can exceed it.
+        // Positive target, rounded to a line boundary outside block comments.
         std::size_t chunk_bytes = 64 * 1024;
         std::size_t chunks_per_file = 8;
         // Admission estimate for in-flight columns. An oversized chunk runs alone.
@@ -20,6 +20,7 @@ namespace mamba {
         // Absolute byte offsets, including zero and the start of any final empty line.
         std::vector<std::size_t> line_starts{ 0 };
         std::vector<lexical_diagnostic> diagnostics;
+        std::vector<comment_span> comments;
     };
 
     namespace detail {
@@ -52,6 +53,7 @@ namespace mamba {
         std::optional<std::size_t> eof_offset;
         std::size_t position = 0;
         std::size_t integer_index = 0;
+        std::size_t floating_index = 0;
     };
 
     // Drain until EOF or missing input. One pending token may be left for lookahead

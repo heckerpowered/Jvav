@@ -32,11 +32,11 @@ namespace mamba::detail {
                 return { start, remaining };
             }
             const auto length = line_break + line_break_width(remaining.substr(line_break));
-            return { start, remaining.substr(0, length) };
+            return { start, remaining.substr(0, complete_comment_lines(remaining, length)) };
         }
 
         std::size_t estimate_buffer_bytes(std::size_t source_bytes, std::size_t budget) noexcept {
-            // Allow for wide starts, lengths, integer values and line offsets.
+            // Allow for wide starts, lengths, one numeric value and a line offset.
             // During vector growth both the old and new capacity can be live.
             constexpr auto column_bytes = sizeof(token_kind) + 4 * sizeof(std::uint64_t) + sizeof(lexical_diagnostic);
             constexpr auto bytes_per_input_byte = 4 * column_bytes;
@@ -78,6 +78,7 @@ namespace mamba::detail {
                 file.line_starts.push_back(chunk.file_offset + offset);
             }
             file.diagnostics.insert(file.diagnostics.end(), chunk.diagnostics.begin(), chunk.diagnostics.end());
+            file.comments.insert(file.comments.end(), chunk.comments.begin(), chunk.comments.end());
         }
     } // namespace
 

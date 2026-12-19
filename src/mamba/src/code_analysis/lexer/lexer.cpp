@@ -2,6 +2,8 @@
 
 #include <code_analysis/lexer/scan.h>
 
+#include <boost/charconv/from_chars.hpp>
+
 #include <array>
 #include <charconv>
 #include <limits>
@@ -14,23 +16,44 @@ namespace mamba {
         using enum token_kind;
 
         struct scanned_token {
-            // Only an integer carries a value. A failed scan carries its diagnostic.
-            std::variant<token_kind, std::uint64_t, lexical_error> result;
+            // Numeric tokens carry their values. A failed scan carries its diagnostic.
+            std::variant<token_kind, std::uint64_t, double, lexical_error> result;
             std::size_t length;
         };
 
         scanned_token scan_identifier_or_keyword(std::string_view input) noexcept;
-        scanned_token scan_integer(std::string_view input) noexcept;
+        scanned_token scan_number(std::string_view input) noexcept;
         scanned_token scan_string(std::string_view input) noexcept;
         scanned_token scan_punctuation(std::string_view input) noexcept;
 
+        scanned_token scan_character(std::string_view input, std::size_t prefix) noexcept {
+            auto position = prefix + 1;
+            while (position < input.size() && !detail::is_line_break(input[position])) {
+                const auto c = input[position++];
+                if (c == '\'') return { character_literal, position };
+                if (c == '\\' && position < input.size() && !detail::is_line_break(input[position])) ++position;
+            }
+            return { lexical_error::unterminated_character, position };
+        }
+
         scanned_token scan_token(std::string_view input) noexcept {
             const char first = input.front();
+            if (first == '\'') return scan_character(input, 0);
+            if (first == 'u' || first == 'U') {
+                const auto prefix = input.starts_with("u8\"") ? 2u : 1u;
+                if (input.size() > prefix && input[prefix] == '"') {
+                    auto result = scan_string(input.substr(prefix));
+                    result.length += prefix;
+                    return result;
+                }
+                if (input.starts_with("u8'")) return scan_character(input, 2);
+                if (input.size() > 1 && input[1] == '\'') return scan_character(input, 1);
+            }
             if (first == '_' || detail::is_letter(first)) {
                 return scan_identifier_or_keyword(input);
             }
-            if (detail::is_decimal_digit(first)) {
-                return scan_integer(input);
+            if (detail::is_decimal_digit(first) || (first == '.' && input.size() > 1 && detail::is_decimal_digit(input[1]))) {
+                return scan_number(input);
             }
             if (first == '"') {
                 return scan_string(input);
@@ -41,7 +64,10 @@ namespace mamba {
         token_kind recovery_token(lexical_error error) noexcept {
             switch (error) {
                 case lexical_error::invalid_character: return bad_token;
+                case lexical_error::unterminated_character: return unterminated_character;
                 case lexical_error::unterminated_string: return unterminated_string;
+                case lexical_error::invalid_exponent:
+                case lexical_error::floating_overflow: return invalid_floating;
                 default: return invalid_integer;
             }
         }
@@ -55,6 +81,9 @@ namespace mamba {
             } else if (const auto* value = std::get_if<std::uint64_t>(&item.result)) {
                 output.kinds.push_back(number);
                 output.integer_values.push_back(*value);
+            } else if (const auto* value = std::get_if<double>(&item.result)) {
+                output.kinds.push_back(floating_number);
+                output.floating_values.push_back(*value);
             } else {
                 const auto error = std::get<lexical_error>(item.result);
                 output.kinds.push_back(recovery_token(error));
@@ -62,7 +91,7 @@ namespace mamba {
             }
         }
 
-        template<typename Offset>
+        template<typename Offset, bool directives_only = false>
         token_columns<Offset> scan_chunk(source_chunk source) {
             token_columns<Offset> output{};
             output.file_offset = source.file_offset;
@@ -79,14 +108,77 @@ namespace mamba {
                     output.line_starts.push_back(static_cast<Offset>(position));
                     continue;
                 }
+                if (input.starts_with("//")) {
+                    const auto length = detail::find_line_break(input);
+                    output.comments.push_back({ source.file_offset + position, length });
+                    position += length;
+                    continue;
+                }
+                if (input.starts_with("/*")) {
+                    const auto close = input.find("*/", 2);
+                    const auto length = close == input.npos ? input.size() : close + 2;
+                    const auto offset = source.file_offset + position;
+                    if (close == input.npos) output.diagnostics.push_back({ lexical_error::unterminated_comment, offset, 2 });
+                    output.comments.push_back({ offset, length });
+                    const auto comment = input.substr(0, length);
+                    for (std::size_t i = 0; i < length;) {
+                        i += detail::find_line_break(comment.substr(i));
+                        if (i == length) break;
+                        i += detail::line_break_width(comment.substr(i));
+                        output.line_starts.push_back(static_cast<Offset>(position + i));
+                    }
+                    position += length;
+                    continue;
+                }
 
                 const auto item = scan_token(input);
                 append_token(output, position, item);
+                if constexpr (directives_only) {
+                    const auto kind = output.kinds.back();
+                    if (kind != namespace_keyword && kind != import_keyword && kind != identifier &&
+                        kind != dot && kind != semicolon) break;
+                }
                 position += item.length;
             }
             return output;
         }
     } // namespace
+
+    std::size_t detail::complete_comment_lines(std::string_view bytes, std::size_t end) noexcept {
+        if (!bytes.substr(0, end).contains("/*")) return end;
+
+        // A delimiter in a string or line comment cannot open a block. Reuse
+        // the lexer's escape handling so chunk boundaries agree with lex().
+        std::size_t position = 0;
+        while (position < end) {
+            position = bytes.substr(0, end).find_first_of("\"'/", position);
+            if (position == bytes.npos) break;
+            const auto input = bytes.substr(position);
+            if (input.front() == '"') {
+                position += scan_string(input).length;
+            } else if (input.front() == '\'') {
+                position += scan_character(input, 0).length;
+            } else if (input.starts_with("//")) {
+                position += find_line_break(input);
+            } else if (input.starts_with("/*")) {
+                const auto close = input.find("*/", 2);
+                if (close == input.npos) return bytes.size();
+                position += close + 2;
+                if (position > end) {
+                    end = position + find_line_break(bytes.substr(position));
+                    if (end == bytes.size()) return end;
+                    end += line_break_width(bytes.substr(end));
+                }
+            } else {
+                ++position;
+            }
+        }
+        return end;
+    }
+
+    token_columns<std::size_t> lex_directives(std::string_view source) {
+        return scan_chunk<std::size_t, true>({ 0, source });
+    }
 
     lexed_chunk lex(source_chunk source) {
         if (source.bytes.size() > std::numeric_limits<std::size_t>::max() - source.file_offset) {
@@ -106,8 +198,9 @@ namespace mamba {
                     if (name == "do") return do_keyword;
                     break;
                 case 3:
+                    if (name == "try") return try_keyword;
                     if (name == "fun") return function_keyword;
-                    if (name == "let") return let_keyword;
+                    if (name == "val") return val_keyword;
                     if (name == "var") return var_keyword;
                     if (name == "for") return for_keyword;
                     if (name == "mut") return mut_keyword;
@@ -119,21 +212,36 @@ namespace mamba {
                     if (name == "pure") return pure_keyword;
                     break;
                 case 5:
+                    if (name == "throw") return throw_keyword;
+                    if (name == "catch") return catch_keyword;
                     if (name == "while") return while_keyword;
                     if (name == "false") return false_keyword;
                     if (name == "break") return break_keyword;
                     if (name == "const") return const_keyword;
                     break;
                 case 6:
+                    if (name == "static") return static_keyword;
+                    if (name == "struct") return struct_keyword;
+                    if (name == "unsafe") return unsafe_keyword;
                     if (name == "inline") return inline_keyword;
                     if (name == "import") return import_keyword;
                     if (name == "extern") return extern_keyword;
                     if (name == "return") return return_keyword;
                     break;
+                case 7:
+                    if (name == "noalloc") return noalloc_keyword;
+                    if (name == "discard") return discard_keyword;
+                    break;
                 case 8:
+                    if (name == "isolated") return isolated_keyword;
+                    if (name == "noreturn") return noreturn_keyword;
+                    if (name == "noexcept") return noexcept_keyword;
                     if (name == "continue") return continue_keyword;
                     break;
                 case 9:
+                    if (name == "nodiscard") return nodiscard_keyword;
+                    if (name == "constexpr") return constexpr_keyword;
+                    if (name == "consteval") return consteval_keyword;
                     if (name == "namespace") return namespace_keyword;
                     break;
                 case 11:
@@ -168,7 +276,45 @@ namespace mamba {
             return { 10, 0, lexical_error::invalid_decimal };
         }
 
-        scanned_token scan_integer(std::string_view input) noexcept {
+        bool starts_exponent(std::string_view suffix) noexcept {
+            if (!suffix.starts_with('e') && !suffix.starts_with('E')) return false;
+            return suffix.size() == 1 || (!detail::is_letter(suffix[1]) && suffix[1] != '_');
+        }
+
+        bool decimal_point(std::string_view suffix) noexcept {
+            if (!suffix.starts_with('.') || suffix.starts_with("..")) return false;
+            if (suffix.size() == 1 || (!detail::is_letter(suffix[1]) && suffix[1] != '_')) return true;
+            // Keep the dot in 1.length or 1.encoding available for member access.
+            return suffix.size() > 2 && starts_exponent(suffix.substr(1)) &&
+                   (detail::is_decimal_digit(suffix[2]) || suffix[2] == '+' || suffix[2] == '-');
+        }
+
+        scanned_token scan_floating(std::string_view input, std::size_t length) noexcept {
+            if (input[length] == '.') {
+                ++length;
+                length += detail::scan_prefix(input.substr(length), detail::is_decimal_digit);
+            }
+            if (starts_exponent(input.substr(length))) {
+                ++length;
+                if (length < input.size() && (input[length] == '+' || input[length] == '-')) ++length;
+                const auto digits = detail::scan_prefix(input.substr(length), detail::is_decimal_digit);
+                if (!digits) return { lexical_error::invalid_exponent, length };
+                length += digits;
+            }
+
+            double value = 0;
+            const auto end = input.data() + length;
+            // The erange variant preserves the rounded zero on underflow.
+            const auto [next, error] = boost::charconv::from_chars_erange(input.data(), end, value);
+            if (error == std::errc::result_out_of_range) {
+                if (value == 0.0) return { value, length };
+                return { lexical_error::floating_overflow, length };
+            }
+            if (error != std::errc{} || next != end) return { lexical_error::invalid_decimal, length };
+            return { value, length };
+        }
+
+        scanned_token scan_number(std::string_view input) noexcept {
             const auto format = identify_integer_format(input);
             const auto digits = input.substr(format.prefix_length);
 
@@ -177,6 +323,11 @@ namespace mamba {
                 ? detail::scan_prefix(digits, detail::is_hexadecimal_digit)
                 : detail::scan_prefix(digits, detail::is_decimal_digit);
             const auto length = format.prefix_length + digit_count;
+            // Only an explicit binary or hexadecimal prefix rules out a decimal float.
+            const auto suffix = input.substr(length);
+            if (!format.prefix_length && (decimal_point(suffix) || starts_exponent(suffix))) {
+                return scan_floating(input, length);
+            }
             if (digit_count == 0) {
                 return { format.invalid_literal, length };
             }
@@ -185,7 +336,8 @@ namespace mamba {
             const auto end = digits.data() + digit_count;
             const auto [next, error] = std::from_chars(digits.data(), end, value, format.base);
             if (error == std::errc::result_out_of_range) {
-                return { lexical_error::integer_overflow, length };
+                if (next != end) return { format.invalid_literal, length };
+                return { wide_number, length };
             }
             if (error != std::errc{} || next != end) {
                 return { format.invalid_literal, length };
@@ -220,6 +372,7 @@ namespace mamba {
             token_kind single = bad_token;
             token_kind with_equals = bad_token;
             token_kind doubled = bad_token;
+            token_kind doubled_with_equals = bad_token;
         };
 
         constexpr auto punctuation_table = [] {
@@ -228,13 +381,15 @@ namespace mamba {
             table['-'] = { minus, minus_equals };
             table['*'] = { star, star_equals };
             table['/'] = { slash, slash_equals };
+            table['%'] = { percent, percent_equals };
             table['^'] = { hat, hat_equals };
             table['&'] = { ampersand, ampersand_equals, double_ampersand };
             table['|'] = { pipe, pipe_equals, double_pipe };
             table['='] = { equals, double_equals };
+            table['?'] = { question, bad_token, coalesce };
             table['!'] = { bang, bang_equals };
-            table['<'] = { less, less_equals };
-            table['>'] = { greater, greater_equals };
+            table['<'] = { less, less_equals, shift_left, shift_left_equals };
+            table['>'] = { greater, greater_equals, shift_right, shift_right_equals };
             table['~'] = { tilde };
             table['('] = { open_parenthesis };
             table[')'] = { close_parenthesis };
@@ -243,12 +398,17 @@ namespace mamba {
             table[':'] = { colon };
             table[','] = { comma };
             table['.'] = { dot };
+            table['['] = { open_bracket };
+            table[']'] = { close_bracket };
             table[';'] = { semicolon };
             return table;
         }();
 
         scanned_token scan_punctuation(std::string_view input) noexcept {
             const auto first = static_cast<unsigned char>(input.front());
+            if (first == '.' && input.starts_with("..<")) return { range_until, 3 };
+            if (first == '.' && input.starts_with("...")) return { ellipsis, 3 };
+            if (first == '.' && input.starts_with("..")) return { range_closed, 2 };
             const auto entry = punctuation_table[first];
             if (entry.single == bad_token) {
                 return { lexical_error::invalid_character, 1 };
@@ -258,6 +418,9 @@ namespace mamba {
                     return { entry.with_equals, 2 };
                 }
                 if (input[1] == input[0] && entry.doubled != bad_token) {
+                    if (input.size() >= 3 && input[2] == '=' && entry.doubled_with_equals != bad_token) {
+                        return { entry.doubled_with_equals, 3 };
+                    }
                     return { entry.doubled, 2 };
                 }
             }
@@ -269,7 +432,9 @@ namespace mamba {
         if (kind != token_kind::string_literal || length < 2) {
             throw std::invalid_argument("Expected a complete string literal");
         }
-        const auto contents = text(file).substr(1, length - 2);
+        auto contents = text(file);
+        contents.remove_prefix(contents.find('"') + 1);
+        contents.remove_suffix(1);
         if (!has_escapes) {
             return contents;
         }
