@@ -3,6 +3,7 @@
 import argparse
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import tempfile
@@ -106,6 +107,26 @@ fun main(): int {
             compile_object(obj, flag, user, library, error="does not support native memory")
 
 
+def check_wdk(root, target, values):
+    # Compile against the actual headers without installing or loading a driver.
+    include = options.wdk_include
+    cpu, macro = ("aarch64", "_ARM64_") if target.startswith("aarch64") else ("x86_64", "_AMD64_")
+    caller = root / "wdk.c"
+    caller.write_text(f"""#include <wdm.h>
+_Static_assert(sizeof(DRIVER_OBJECT) == {values["size"]}, "driver size");
+_Static_assert(_Alignof(DRIVER_OBJECT) == {values["alignment"]}, "driver alignment");
+_Static_assert(__builtin_offsetof(DRIVER_OBJECT, DriverUnload) == {values["unload_offset"]}, "callback");
+_Static_assert(__builtin_offsetof(DRIVER_OBJECT, MajorFunction) == {values["table_offset"]}, "dispatch table");
+DRIVER_INITIALIZE DriverEntry;
+DRIVER_UNLOAD SampleUnload;
+""")
+    args = ["clang", "--target=" + cpu + "-pc-windows-msvc", "-ffreestanding", "-fsyntax-only",
+            "-fms-extensions", "-fms-compatibility-version=19.40", "-D" + macro, "-D_WIN32_WINNT=0x0A00"]
+    for folder in ("km", "shared", "km/crt", "ucrt"):
+        args.extend(["-isystem", include / folder])
+    subprocess.run([*args, caller], check=True, timeout=30)
+
+
 def check_windows(root, machine_only):
     entry = HERE / "driver_entry.jvav"
     compile_object(root / "entry.obj", "--emit-machine-object", "aarch64_windows", "--entry", "DriverEntry", entry, *ARCHITECTURE)
@@ -124,9 +145,16 @@ fun table_offset(): usize = offsetof(driver_object, major_function)
         compile_object(ir, "--emit-llvm", "--target", target, entry, layout)
         text = ir.read_text()
         assert "store ptr @SampleUnload" in text and "jvav_rt_" not in text
-        for name, value in (("size", 336), ("alignment", 8), ("unload_offset", 104), ("table_offset", 112)):
+        expected = {"size": 336, "alignment": 8, "unload_offset": 104, "table_offset": 112}
+        values = {}
+        for name in expected:
             body = text.split("@" + name + "()", 1)[1].split("}", 1)[0]
-            assert f"ret i64 {value}\n" in body, body
+            result = re.search(r"ret i64 (\d+)", body)
+            assert result, body
+            values[name] = int(result[1])
+        assert values == expected, (target, values)
+        if options.wdk_include:
+            check_wdk(root, target, values)
 
 
 def check_diagnostics(root):
@@ -156,7 +184,10 @@ def check_diagnostics(root):
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("compiler", type=Path)
 parser.add_argument("--machine-only", action="store_true")
+parser.add_argument("--wdk-include", type=Path, help="Windows Kits Include/<version> directory containing km and shared")
 options = parser.parse_args()
+if options.machine_only and options.wdk_include:
+    parser.error("--wdk-include compares the LLVM layout and cannot be used with --machine-only")
 compiler = options.compiler.resolve()
 with tempfile.TemporaryDirectory() as directory:
     root = Path(directory)
