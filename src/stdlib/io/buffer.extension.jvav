@@ -1,0 +1,31 @@
+namespace std.io
+
+import std.io.buffer
+import std.memory
+
+struct memory_print_buffer {
+    val data: uint8*
+    val capacity: usize
+    var used: usize
+}
+
+// Publish the appended range only after all items and the optional LF fit.
+private noexcept fun print_memory<T...>(buffer: byte_buffer, newline: bool, items: view T...): bool {
+    val data = buffer.bytes
+    if (buffer.size > data.length) return false
+    var output = memory_print_buffer(data.data, data.length, buffer.size)
+    unsafe {
+        if (!print_buffered(&output, newline, items...)) return false
+    }
+    buffer.size = output.used
+    return true
+}
+
+fun print<byte_buffer, T...>(buffer: byte_buffer, items: view T...): bool =
+    print_memory(buffer, false, items...)
+
+fun println<byte_buffer, T...>(buffer: byte_buffer, items: view T...): bool =
+    print_memory(buffer, true, items...)
+
+fun byte_buffer.print<T...>(items: view T...): bool = print(this, items...)
+fun byte_buffer.println<T...>(items: view T...): bool = println(this, items...)

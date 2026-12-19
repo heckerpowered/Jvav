@@ -1,0 +1,8 @@
+// jvav:target linux_x86_64
+namespace std.system.posix
+
+// Kernel ABI for linux x86_64. No libc symbols are involved.
+consteval fun read_number(): syscall_number = 0
+consteval fun write_number(): syscall_number = 1
+consteval fun ioctl_number(): syscall_number = 16
+consteval fun get_termios_request(): uint64 = 0x5401 // TCGETS

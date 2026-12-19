@@ -1,0 +1,174 @@
+namespace std.io
+
+import std.system
+import std.memory
+import std.ascii
+
+// The three public scanning operations hold the stream lock across the
+// entire request. Other devices control their own buffering and lifetime.
+private fun next_byte<Input>(input: Input): int {
+    if constexpr (__is_same<Input, stream>()) {
+        unsafe { return read_byte_nolock(input) }
+    } else {
+        var byte: uint8[1] = {}
+        val part = read_some(input, span<uint8>(byte))
+        if (part.error != 0 || part.bytes > 1) return -2
+        if (part.bytes == 0) return -1
+        return byte[0]
+    }
+}
+
+private fun first_byte<Input>(input: Input): int {
+    var code = next_byte(input)
+    while (is_space(code)) code = next_byte(input)
+    return code
+}
+
+// Keep reading after overflow so the next request begins at a token boundary.
+// Accumulate the magnitude so that INT64_MIN and UINT64_MAX both fit.
+private fun scan_one<Input, T>(input: Input, value: mut T): int {
+    val signed_type = __is_same<T, int8>() || __is_same<T, int16>() || __is_same<T, int>() || __is_same<T, int64>()
+    constexpr {
+        assert(signed_type || __is_same<T, uint8>() || __is_same<T, uint16>() || __is_same<T, uint32>() || __is_same<T, uint64>())
+    }
+    var code = first_byte(input)
+    if (code == -1) return -2
+    if (code < 0) return -1
+    val negative = code == '-'
+    if (negative || code == '+') code = next_byte(input)
+    val bits = (int)sizeof(T) * 8
+    var limit = ~(uint64)0 >> (64 - bits)
+    if constexpr (signed_type) {
+        limit >>= 1
+        if (negative) limit += 1
+    }
+    val cutoff = limit / 10
+    val last = limit % 10
+    var magnitude: uint64 = 0
+    var invalid = !is_digit(code) || (negative && !signed_type)
+    var overflow = false
+    while (code >= 0 && !is_space(code)) {
+        if (!is_digit(code)) invalid = true
+        else if (!overflow) {
+            val digit = (uint64)(code - '0')
+            if (magnitude > cutoff || (magnitude == cutoff && digit > last)) overflow = true
+            else magnitude = magnitude * 10 + digit
+        }
+        code = next_byte(input)
+    }
+    if (code == -2) return -1
+    if (invalid) return -3
+    if (overflow) return -4
+    if (negative) magnitude = (uint64)0 - magnitude
+    value = (T)magnitude
+    return 0
+}
+
+private fun scan_one<Input, char8>(input: Input, value: mut char8): int {
+    val code = first_byte(input)
+    if (code == -1) return -2
+    if (code < 0) return -1
+    value = (char8)code
+    return 0
+}
+
+private fun boolean_spelling(first: int): string_view {
+    if (first == 't') return string_view("true")
+    if (first == '1') return string_view("1")
+    if (first == '0') return string_view("0")
+    return string_view("false")
+}
+
+private fun scan_one<Input, bool>(input: Input, value: mut bool): int {
+    var code = first_byte(input)
+    if (code == -1) return -2
+    if (code < 0) return -1
+    val truth = code == 't' || code == '1'
+    val expected = boolean_spelling(code)
+    var matched: usize = 0
+    var invalid = false
+    while (code >= 0 && !is_space(code)) {
+        if (matched < expected.size()) {
+            if (code != expected[matched]) invalid = true
+            matched += 1
+        } else invalid = true
+        code = next_byte(input)
+    }
+    if (code == -2) return -1
+    if (invalid || matched != expected.size()) return -3
+    value = truth
+    return 0
+}
+
+private noexcept fun scan_items<Input, T...>(input: Input, values: mut T...): int {
+    for (value in values) {
+        val status = scan_one(input, value)
+        if (status != 0) return status
+    }
+    return 0
+}
+
+/** Return 0 on success, -1 for I/O failure, -2 for EOF, -3 for invalid
+ * input or -4 for overflow. Only previously completed fields are assigned. */
+nodiscard fun scan_checked<Input, T...>(input: Input, values: mut T...): int {
+    if constexpr (__is_same<Input, stream>()) {
+        lock_stream(input)
+        val status = scan_items(input, values...)
+        unlock_stream(input)
+        return status
+    } else return scan_items(input, values...)
+}
+
+/** Scan decimal integers, booleans and non-whitespace char8 values in order. */
+nodiscard fun scan<Input, T...>(input: Input, values: mut T...): bool =
+    scan_checked(input, values...) == 0
+
+// A CR is pending until we know whether it belongs to a CRLF terminator.
+// Drain an oversized field without writing outside the caller's storage.
+private noexcept fun read_field<Input>(input: Input, dst: span<uint8>, line: bool): io_result {
+    var code = next_byte(input)
+    if (!line) {
+        while (is_space(code)) code = next_byte(input)
+    }
+    if (code == -1) return io_result(0, -2)
+    var count: usize = 0
+    var pending_cr = false
+    var status = 0
+    while (true) {
+        if (code == -2) return io_result(count, -1)
+        if (code == '\n') break
+        if (pending_cr) {
+            if (count < dst.length) {
+                dst[count] = '\r'
+                count += 1
+            } else status = -5
+        }
+        if (code == -1 || (!line && is_space(code))) break
+        pending_cr = line && code == '\r'
+        if (!pending_cr) {
+            if (count < dst.length) {
+                dst[count] = (uint8)code
+                count += 1
+            } else status = -5
+        }
+        code = next_byte(input)
+    }
+    return io_result(count, status)
+}
+
+private fun read_field_locked<Input>(input: Input, dst: span<uint8>, line: bool): io_result {
+    if constexpr (__is_same<Input, stream>()) {
+        lock_stream(input)
+        val part = read_field(input, dst, line)
+        unlock_stream(input)
+        return part
+    } else return read_field(input, dst, line)
+}
+
+/** Skip ASCII whitespace and read one token. Error -5 means a truncated prefix. */
+nodiscard fun scan_token<Input>(input: Input, dst: span<uint8>): io_result =
+    read_field_locked(input, dst, false)
+
+/** Read through LF or CRLF, excluding the terminator. Preserve a final unterminated line. */
+nodiscard fun read_line<Input>(input: Input, dst: span<uint8>): io_result =
+    read_field_locked(input, dst, true)

@@ -1,0 +1,10 @@
+// jvav:target hosted
+namespace std.io
+
+import std.system
+
+// Native main has already computed its result. Applications that need to
+// report a write failure must check flush before returning.
+private noexcept fun finish_standard_output() {
+    discard flush(standard_output())
+}

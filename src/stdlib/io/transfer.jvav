@@ -1,0 +1,121 @@
+namespace std.io
+
+import std.system
+import std.memory
+
+/** Count the accepted prefix even on failure. Zero error means success.
+ * A nonempty read returning zero bytes and zero error is EOF. */
+struct io_result {
+    val bytes: usize
+    val error: int
+}
+
+/** A device may implement read_some(dst) or specialize this operation. */
+nodiscard fun read_some<Input>(input: Input, dst: span<uint8>): io_result =
+    input.read_some(dst)
+
+nodiscard fun read_some<stream>(input: stream, dst: span<uint8>): io_result {
+    if (dst.length == 0) return io_result(0, 0)
+    unsafe {
+        val n = read(input, dst.data, dst.length)
+        if (n < 0) return io_result(0, -1)
+        return io_result((usize)n, 0)
+    }
+}
+
+/** A device may implement write_some(src) or specialize this operation.
+ * Report bytes accepted into a device buffer even if its flush failed. */
+nodiscard fun write_some<Output>(output: Output, src: span<view uint8>): io_result =
+    output.write_some(src)
+
+nodiscard fun write_some<stream>(output: stream, src: span<view uint8>): io_result {
+    if (src.length == 0) return io_result(0, 0)
+    var accepted: usize = 0
+    unsafe {
+        if (!write(output, src.data, src.length, &accepted)) return io_result(accepted, -1)
+    }
+    return io_result(accepted, 0)
+}
+
+/** Fill the destination. Error -2 means EOF before the requested count. */
+nodiscard fun read_exact<Input>(input: Input, dst: span<uint8>): io_result {
+    var done: usize = 0
+    while (done < dst.length) {
+        val remaining = dst.length - done
+        val part = read_some(input, dst.subspan(done, remaining))
+        if (part.bytes > remaining) return io_result(done, -1)
+        done += part.bytes
+        if (part.error != 0) return io_result(done, part.error)
+        if (part.bytes == 0) return io_result(done, -2)
+    }
+    return io_result(done, 0)
+}
+
+/** Retry short writes. A zero-progress write on nonempty input is a failure. */
+nodiscard fun write_all<Output>(output: Output, src: span<view uint8>): io_result {
+    var done: usize = 0
+    while (done < src.length) {
+        val remaining = src.length - done
+        val part = write_some(output, src.subspan(done, remaining))
+        if (part.bytes > remaining) return io_result(done, -1)
+        done += part.bytes
+        if (part.error != 0) return io_result(done, part.error)
+        if (part.bytes == 0) return io_result(done, -1)
+    }
+    return io_result(done, 0)
+}
+
+/** bytes counts output progress. The input has advanced by bytes + pending.
+ * For transmit_buffered the unsent range starts at offset in the caller's buffer. */
+struct transmit_result {
+    val bytes: uint64
+    val error: int
+    val offset: usize
+    val pending: usize
+}
+
+private fun transfer<Output, Input>(output: Output, input: Input, buffer: span<uint8>,
+    limit: uint64, exact: bool): transmit_result {
+    if (buffer.length == 0) return transmit_result(0, -1, 0, 0)
+    var done: uint64 = 0
+    while (done < limit) {
+        var count = buffer.length
+        if (limit - done < (uint64)count) count = (usize)(limit - done)
+        val part = read_some(input, buffer.subspan(0, count))
+        if (part.bytes > count) return transmit_result(done, -1, 0, 0)
+        if (part.bytes == 0) {
+            if (part.error != 0) return transmit_result(done, part.error, 0, 0)
+            if (exact) return transmit_result(done, -2, 0, 0)
+            return transmit_result(done, 0, 0, 0)
+        }
+        // Expose only initialized bytes and keep the writable span for the next read.
+        unsafe {
+            val src = span<view uint8>(buffer.data, part.bytes)
+            val sent = write_all(output, src)
+            done += (uint64)sent.bytes
+            if (sent.error != 0) {
+                return transmit_result(done, sent.error, sent.bytes, part.bytes - sent.bytes)
+            }
+        }
+        if (part.error != 0) return transmit_result(done, part.error, 0, 0)
+    }
+    if (!exact) return transmit_result(done, -4, 0, 0)
+    return transmit_result(done, 0, 0, 0)
+}
+
+/** Copy until EOF using nonempty storage disjoint from both devices.
+ * On output failure write the pending range before reading more input. */
+nodiscard fun transmit_buffered<Output, Input>(output: Output, input: Input, buffer: span<uint8>): transmit_result =
+    transfer(output, input, buffer, ~(uint64)0, false)
+
+/** Destination first. Copy until EOF. This call neither flushes nor closes either device. */
+nodiscard fun transmit<Output, Input>(output: Output, input: Input): transmit_result {
+    var buffer: uint8[16384] = {}
+    return transmit_buffered(output, input, span<uint8>(buffer))
+}
+
+/** Copy exactly count bytes without requesting any bytes beyond the limit. */
+nodiscard fun transmit_all<Output, Input>(output: Output, input: Input, count: uint64): transmit_result {
+    var buffer: uint8[16384] = {}
+    return transfer(output, input, span<uint8>(buffer), count, true)
+}

@@ -1,0 +1,60 @@
+// jvav:target hosted
+namespace std.io.device
+
+import std.system
+import std.memory
+
+// Process storage belongs to the channel, never to a copy of stream.
+// Only the lock word and immutable capacities are used without the lock.
+var input_buffer: uint8[4096] = {}
+var output_buffer: uint8[4096] = {}
+var input_lock: uint32 = 0
+var output_lock: uint32 = 0
+var error_lock: uint32 = 0
+var input_size: usize = 0
+var input_cursor: usize = 0
+var output_size: usize = 0
+
+inline fun jvav_stream_lock_word(channel: stream): uint32* {
+    if (channel == stream.input) return &input_lock
+    if (channel == stream.output) return &output_lock
+    return &error_lock
+}
+
+fun jvav_stream_buffer(channel: stream): uint8* {
+    if (channel == stream.input) return &input_buffer[0]
+    if (channel == stream.output) return &output_buffer[0]
+    return nullptr
+}
+
+/** Borrow only while holding the stream lock. */
+unsafe fun jvav_stream_output_buffer(channel: stream): span<uint8> {
+    if (channel == stream.output) return span<uint8>(output_buffer)
+    return span<uint8>(nullptr, 0)
+}
+
+fun jvav_stream_capacity(channel: stream): usize {
+    if (channel == stream.input) return input_buffer.length
+    if (channel == stream.output) return output_buffer.length
+    return 0
+}
+
+unsafe fun jvav_stream_size(channel: stream): usize unsafe requires __exclusive(channel) {
+    if (channel == stream.input) return input_size
+    if (channel == stream.output) return output_size
+    return 0
+}
+
+unsafe fun jvav_stream_cursor(channel: stream): usize unsafe requires __exclusive(channel) {
+    if (channel == stream.input) return input_cursor
+    return 0
+}
+
+unsafe fun jvav_stream_set_size(channel: stream, size: usize) unsafe requires __exclusive(channel) {
+    if (channel == stream.input) input_size = size
+    if (channel == stream.output) output_size = size
+}
+
+unsafe fun jvav_stream_set_cursor(channel: stream, cursor: usize) unsafe requires __exclusive(channel) {
+    if (channel == stream.input) input_cursor = cursor
+}

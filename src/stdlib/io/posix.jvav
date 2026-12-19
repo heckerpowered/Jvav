@@ -1,0 +1,51 @@
+// jvav:target posix
+namespace std.io.device
+
+import std.system
+import std.system.posix
+
+// Query fd 1 once. The kernel writes a termios record (at most 72 bytes
+// on these targets). Only the success of the query matters.
+private fun stdout_is_terminal(): bool {
+    var settings: uint64[9] = {}
+    unsafe {
+        val address = (uintptr)&settings[0]
+        var result = __syscall3(ioctl_number(), 1, get_termios_request(), address)
+        while (result == -4) result = __syscall3(ioctl_number(), 1, get_termios_request(), address)
+        return result == 0
+    }
+}
+
+val output_is_terminal = stdout_is_terminal()
+
+fun jvav_stream_line_buffered(channel: stream): bool = channel == stream.output && output_is_terminal
+fun jvav_stream_readable(channel: stream): bool = channel == stream.input
+fun jvav_stream_writable(channel: stream): bool = channel == stream.output || channel == stream.error
+
+// The native instructions return a byte count or a negative errno. Retry
+// EINTR only. A positive short transfer belongs to the caller.
+unsafe fun jvav_stream_read(channel: stream, data: uint8*, count: usize): isize {
+    if (channel != stream.input || data == nullptr) return -1
+    if (count > 0x7fffffff) count = 0x7fffffff
+    unsafe {
+        val address = (uintptr)data
+        var n = __syscall3(read_number(), 0, address, count)
+        while (n == -4) n = __syscall3(read_number(), 0, address, count)
+        if (n < 0) return -1
+        return n
+    }
+}
+
+unsafe fun jvav_stream_write(channel: stream, data: const uint8*, count: usize): usize {
+    if (data == nullptr || !jvav_stream_writable(channel)) return 0
+    var fd: file_descriptor = 1
+    if (channel == stream.error) fd = 2
+    if (count > 0x7fffffff) count = 0x7fffffff
+    unsafe {
+        val address = (uintptr)data
+        var n = __syscall3(write_number(), (uint64)fd, address, count)
+        while (n == -4) n = __syscall3(write_number(), (uint64)fd, address, count)
+        if (n < 0) return 0
+        return (usize)n
+    }
+}

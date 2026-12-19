@@ -1,0 +1,520 @@
+namespace std.io
+
+import std.system
+import std.io.device
+import std.memory
+import std.format.integer
+
+/** Nonrecursive. Pair with unlock_stream on every exit. */
+inline fun lock_stream(channel: stream) ensures __exclusive(channel) {
+    unsafe {
+        val word = jvav_stream_lock_word(channel)
+        while (__exchange_acquire(word, 1) != 0) {}
+        __assume(__exclusive(channel))
+    }
+}
+
+/** Releases the lock held by this caller. */
+unsafe inline fun unlock_stream(channel: stream)
+    unsafe requires __exclusive(channel)
+    ensures !__exclusive(channel) {
+    unsafe {
+        __store_release(jvav_stream_lock_word(channel), 0)
+        __assume(!__exclusive(channel))
+    }
+}
+
+/** Reads a prefix into separate writable storage. Returns zero at EOF and -1 on error. */
+unsafe fun read_nolock(channel: stream, dst: uint8*, count: usize): isize
+    unsafe requires __exclusive(channel) && __writable(dst, count) {
+    if (count == 0) return 0
+    if (dst == nullptr || !jvav_stream_readable(channel)) return -1
+    val capacity = jvav_stream_capacity(channel)
+    var size = jvav_stream_size(channel)
+    var cursor = jvav_stream_cursor(channel)
+    if (cursor > size || size > capacity) return -1
+    if (cursor == size && count >= capacity) {
+        unsafe { return jvav_stream_read(channel, dst, count) }
+    }
+    var buffer: uint8* = nullptr
+    unsafe { buffer = jvav_stream_buffer(channel) }
+    if (buffer == nullptr) return -1
+    if (cursor == size) {
+        var received: isize = 0
+        unsafe { received = jvav_stream_read(channel, buffer, capacity) }
+        if (received <= 0) return received
+        cursor = 0
+        size = (usize)received
+        if (size > capacity) return -1
+        jvav_stream_set_size(channel, size)
+    }
+    if (cursor >= size) return -1
+    unsafe { __assume(__readable(buffer, size)) }
+    var n: usize = 0
+    while (cursor < size && n < count) {
+        dst[n] = buffer[cursor]
+        cursor += 1
+        n += 1
+    }
+    jvav_stream_set_cursor(channel, cursor)
+    return (isize)n
+}
+
+/** dst must hold count bytes and must not alias the channel. May return a short read. */
+unsafe fun read(channel: stream, dst: uint8*, count: usize): isize
+    unsafe requires __writable(dst, count) {
+    lock_stream(channel)
+    val n = read_nolock(channel, dst, count)
+    unlock_stream(channel)
+    return n
+}
+
+/** Requires exclusive access. Returns 0..255, -1 at EOF or -2 on error. */
+unsafe fun read_byte_nolock(channel: stream): int
+    unsafe requires __exclusive(channel) {
+    var byte: uint8 = 0
+    val n = read_nolock(channel, &byte, 1)
+    if (n < 0) return -2
+    if (n == 0) return -1
+    return byte
+}
+
+fun read_byte(channel: stream): int {
+    lock_stream(channel)
+    val result = read_byte_nolock(channel)
+    unlock_stream(channel)
+    return result
+}
+
+/** Flushes under a caller-held lock. On failure only the unsent suffix remains buffered. */
+unsafe fun flush_nolock(channel: stream): bool
+    unsafe requires __exclusive(channel) {
+    if (!jvav_stream_writable(channel)) return false
+    val used = jvav_stream_size(channel)
+    if (used == 0) return true
+    var buffer = span<uint8>(nullptr, 0)
+    unsafe { buffer = jvav_stream_output_buffer(channel) }
+    if (used > buffer.length) return false
+
+    var sent: usize = 0
+    while (sent < used) {
+        val remaining = used - sent
+        var n: usize = 0
+        unsafe { n = jvav_stream_write(channel, &buffer[sent], remaining) }
+        if (n == 0 || n > remaining) {
+            if (sent != 0) {
+                // The destination precedes the source, so forward copying is safe.
+                for (var i: usize = 0 : i < remaining : i += 1) {
+                    buffer[i] = buffer[sent + i]
+                }
+                jvav_stream_set_size(channel, remaining)
+            }
+            return false
+        }
+        sent += n
+    }
+    jvav_stream_set_size(channel, 0)
+    return true
+}
+
+nodiscard fun flush(channel: stream): bool {
+    lock_stream(channel)
+    val ok = flush_nolock(channel)
+    unlock_stream(channel)
+    return ok
+}
+
+// The caller holds the lock until commit_output. An empty span signals
+// failure. Never retain a view of the previous tail across a flush.
+private fun reserve_output(channel: stream, capacity: usize, requested: usize): span<uint8>
+    requires __exclusive(channel) {
+    val empty = span<uint8>(nullptr, 0)
+    if (requested == 0 || capacity == 0) return empty
+    // Keep a value contiguous when it fits. Larger values use successive tails.
+    var minimum = requested
+    if (minimum > capacity) minimum = 1
+    var used = jvav_stream_size(channel)
+    if (used > capacity) return empty
+    if (minimum > capacity - used) {
+        if (!flush_nolock(channel)) return empty
+        used = jvav_stream_size(channel)
+        if (used > capacity || minimum > capacity - used) return empty
+    }
+    var buffer = empty
+    unsafe { buffer = jvav_stream_output_buffer(channel) }
+    if (buffer.length != capacity) return empty
+    return buffer.subspan(used, capacity - used)
+}
+
+// Publish the prefix before flushing. Even if the device fails, the caller
+// has already handed these bytes to the stream.
+private fun commit_output(channel: stream, capacity: usize, tail: span<uint8>, written: usize, newline: bool): bool
+    requires __exclusive(channel) {
+    if (tail.length > capacity || written > tail.length) return false
+    val end = capacity - tail.length + written
+    jvav_stream_set_size(channel, end)
+    if (end == capacity || (newline && jvav_stream_line_buffered(channel))) {
+        return flush_nolock(channel)
+    }
+    return true
+}
+
+/**
+ * Requires exclusive access. data must contain count readable bytes, disjoint
+ * from the channel. accepted points to a separate writable counter. On failure
+ * resume after that prefix, including any bytes still pending in the buffer.
+ */
+unsafe fun write_nolock(channel: stream, data: const uint8*, count: usize, accepted: usize*): bool
+    unsafe requires __exclusive(channel) && __readable(data, count) && __writable(accepted, 1) {
+    if (accepted == nullptr) return false
+    *accepted = 0
+    if (count == 0) return true
+    if (data == nullptr || !jvav_stream_writable(channel)) return false
+    val capacity = jvav_stream_capacity(channel)
+    var done: usize = 0
+    if (capacity == 0) {
+        while (done < count) {
+            var n: usize = 0
+            unsafe { n = jvav_stream_write(channel, &data[done], count - done) }
+            if (n == 0 || n > count - done) return false
+            done += n
+            *accepted = done
+        }
+        return true
+    }
+
+    val lines = jvav_stream_line_buffered(channel)
+    while (done < count) {
+        val tail = reserve_output(channel, capacity, count - done)
+        if (tail.length == 0) return false
+        var written: usize = 0
+        var newline = false
+        while (done < count && written < tail.length) {
+            val byte = data[done]
+            tail[written] = byte
+            done += 1
+            written += 1
+            if (lines && byte == '\n') {
+                newline = true
+                break
+            }
+        }
+        *accepted = done
+        if (!commit_output(channel, capacity, tail, written, newline)) return false
+    }
+    return true
+}
+
+/** Holds one lock over the entire write, including automatic flushes. See write_nolock for pointer and retry requirements. */
+unsafe fun write(channel: stream, data: const uint8*, count: usize, accepted: usize*): bool
+    unsafe requires __readable(data, count) && __writable(accepted, 1) {
+    lock_stream(channel)
+    val ok = write_nolock(channel, data, count, accepted)
+    unlock_stream(channel)
+    return ok
+}
+
+/** Requires exclusive access. A failed automatic flush can leave the byte pending. */
+unsafe fun write_byte_nolock(channel: stream, value: uint8): bool
+    unsafe requires __exclusive(channel) {
+    if (!jvav_stream_writable(channel)) return false
+    val capacity = jvav_stream_capacity(channel)
+    if (capacity == 0) {
+        unsafe { return jvav_stream_write(channel, &value, 1) == 1 }
+    }
+    val tail = reserve_output(channel, capacity, 1)
+    if (tail.length == 0) return false
+    tail[0] = value
+    return commit_output(channel, capacity, tail, 1, value == '\n')
+}
+
+fun write_byte(channel: stream, value: uint8): bool {
+    lock_stream(channel)
+    val ok = write_byte_nolock(channel, value)
+    unlock_stream(channel)
+    return ok
+}
+
+// Only an unbuffered stream needs scratch storage.
+// The longest representation is a minus sign followed by 64 binary digits.
+unsafe fun print_unbuffered_nolock(channel: stream, item: integer_format, size: usize): bool
+    unsafe requires __exclusive(channel) {
+    var scratch: uint8[65] = {}
+    if (size > scratch.length) return false
+    val storage = span<uint8>(scratch)
+    if (!format_into(storage.subspan(0, size), item, 0, true)) return false
+    var accepted: usize = 0
+    return write_nolock(channel, &scratch[0], size, &accepted)
+}
+
+/**
+ * Specialize in std.io to print one value. The caller has exclusive
+ * access. Use only nolock operations on this channel and return false on
+ * failure. The enclosing print operation must be nonthrowing.
+ */
+unsafe inline fun print_one_nolock<T>(channel: stream, item: T): bool
+    unsafe requires __exclusive(channel) {
+    return print_value_nolock(channel, item)
+}
+
+// An output supplies three operations: one byte, a UTF-8 view and an
+// integer format. All outputs share the conversions into those forms.
+unsafe fun print_value_nolock<Output, T>(channel: Output, item: T): bool
+    unsafe requires __exclusive(channel) {
+    // An unsupported type is an error at instantiation, before any I/O.
+    constexpr { assert(false) }
+    return false
+}
+
+/** Commit each part only after conversion succeeds. */
+unsafe fun print_value_nolock<stream, integer_format>(channel: stream, item: integer_format): bool
+    unsafe requires __exclusive(channel) {
+    val size = formatted_size(item)
+    if (size == 0 || !jvav_stream_writable(channel)) return false
+    val capacity = jvav_stream_capacity(channel)
+    if (capacity == 0) {
+        return print_unbuffered_nolock(channel, item, size)
+    }
+    var remaining = size
+    while (remaining != 0) {
+        val tail = reserve_output(channel, capacity, remaining)
+        if (tail.length == 0) return false
+        var n = remaining
+        if (n > tail.length) n = tail.length
+        val part = tail.subspan(0, n)
+        if (!format_into(part, item, remaining - n, remaining == size)) return false
+        if (!commit_output(channel, capacity, tail, n, false)) return false
+        remaining -= n
+    }
+    return true
+}
+
+unsafe fun print_value_nolock<Output, int8>(channel: Output, item: int8): bool
+    unsafe requires __exclusive(channel) {
+    return print_value_nolock(channel, dec(item))
+}
+unsafe fun print_value_nolock<Output, int16>(channel: Output, item: int16): bool
+    unsafe requires __exclusive(channel) {
+    return print_value_nolock(channel, dec(item))
+}
+unsafe fun print_value_nolock<Output, int>(channel: Output, item: int): bool
+    unsafe requires __exclusive(channel) {
+    return print_value_nolock(channel, dec(item))
+}
+unsafe fun print_value_nolock<Output, int64>(channel: Output, item: int64): bool
+    unsafe requires __exclusive(channel) {
+    return print_value_nolock(channel, dec(item))
+}
+unsafe fun print_value_nolock<Output, uint8>(channel: Output, item: uint8): bool
+    unsafe requires __exclusive(channel) {
+    return print_value_nolock(channel, dec(item))
+}
+unsafe fun print_value_nolock<Output, uint16>(channel: Output, item: uint16): bool
+    unsafe requires __exclusive(channel) {
+    return print_value_nolock(channel, dec(item))
+}
+unsafe fun print_value_nolock<Output, uint32>(channel: Output, item: uint32): bool
+    unsafe requires __exclusive(channel) {
+    return print_value_nolock(channel, dec(item))
+}
+unsafe fun print_value_nolock<Output, uint64>(channel: Output, item: uint64): bool
+    unsafe requires __exclusive(channel) {
+    if ((item >> 63) == 0) return print_value_nolock(channel, dec((int64)item))
+    // Dropping the last decimal digit puts even UINT64_MAX in int64 range.
+    if (!print_value_nolock(channel, dec((int64)(item / 10)))) return false
+    return print_value_nolock(channel, (char8)('0' + (int)(item % 10)))
+}
+
+unsafe fun print_value_nolock<stream, char8>(channel: stream, item: char8): bool
+    unsafe requires __exclusive(channel) {
+    return write_byte_nolock(channel, item)
+}
+
+// Encode one scalar directly on the byte stream. A lone surrogate cannot
+// be printed as a character, even when its storage type is char16.
+unsafe fun print_value_nolock<Output, char32>(channel: Output, item: char32): bool
+    unsafe requires __exclusive(channel) {
+    val code = (uint32)item
+    if (code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) return false
+    if (code < 0x80) return print_value_nolock(channel, (char8)code)
+    if (code < 0x800) {
+        if (!print_value_nolock(channel, (char8)(0xc0 | (code >> 6)))) return false
+    } else {
+        if (code < 0x10000) {
+            if (!print_value_nolock(channel, (char8)(0xe0 | (code >> 12)))) return false
+        } else {
+            if (!print_value_nolock(channel, (char8)(0xf0 | (code >> 18)))) return false
+            if (!print_value_nolock(channel, (char8)(0x80 | ((code >> 12) & 0x3f)))) return false
+        }
+        if (!print_value_nolock(channel, (char8)(0x80 | ((code >> 6) & 0x3f)))) return false
+    }
+    return print_value_nolock(channel, (char8)(0x80 | (code & 0x3f)))
+}
+
+unsafe fun print_value_nolock<Output, char16>(channel: Output, item: char16): bool
+    unsafe requires __exclusive(channel) {
+    return print_value_nolock(channel, (char32)item)
+}
+
+// Fill either the stream's free space or a bounded chunk for a direct write.
+// The source can contain zero bytes, so only the view length ends the copy.
+fun copy_utf8(dst: span<uint8>, text: string_view, start: usize, lines: bool): usize {
+    var count: usize = 0
+    for (var i = start : i < text.size() && count < dst.length : i += 1) {
+        val byte = text[i]
+        dst[count] = byte
+        count += 1
+        if (lines && byte == '\n') break
+    }
+    return count
+}
+
+private unsafe fun print_unbuffered_text_nolock(channel: stream, text: string_view): bool
+    unsafe requires __exclusive(channel) {
+    var chunk: uint8[256] = {}
+    val storage = span<uint8>(chunk)
+    var accepted: usize = 0
+    var start: usize = 0
+    while (start < text.size()) {
+        val n = copy_utf8(storage, text, start, false)
+        if (n == 0 || n > chunk.length) return false
+        if (!write_nolock(channel, &chunk[0], n, &accepted)) return false
+        start += n
+    }
+    return true
+}
+
+private unsafe fun print_text_chunks_nolock(channel: stream, item: string_view, start: usize, capacity: usize, lines: bool): bool
+    unsafe requires __exclusive(channel) {
+    var offset = start
+    while (offset < item.size()) {
+        val tail = reserve_output(channel, capacity, item.size() - offset)
+        if (tail.length == 0) return false
+        val n = copy_utf8(tail, item, offset, lines)
+        if (n == 0 || n > tail.length) return false
+        offset += n
+        if (!commit_output(channel, capacity, tail, n, lines && tail[n - 1] == '\n')) return false
+    }
+    return true
+}
+
+unsafe inline fun print_value_nolock<stream, string_view>(channel: stream, item: string_view): bool
+    unsafe requires __exclusive(channel) {
+    if (item.empty()) return true
+    if (!jvav_stream_writable(channel)) return false
+    val capacity = jvav_stream_capacity(channel)
+    if (capacity == 0) return print_unbuffered_text_nolock(channel, item)
+    val lines = jvav_stream_line_buffered(channel)
+    val used = jvav_stream_size(channel)
+    // An exact fit also needs a flush. Keep the common copy bounded by
+    // the text length alone so a literal can fold to fixed-width stores.
+    if (used >= capacity || item.size() >= capacity - used) {
+        return print_text_chunks_nolock(channel, item, 0, capacity, lines)
+    }
+    var buffer = span<uint8>(nullptr, 0)
+    unsafe { buffer = jvav_stream_output_buffer(channel) }
+    if (buffer.length != capacity) return false
+    val dst = buffer.subspan(used, item.size())
+    val n = copy_utf8(dst, item, 0, lines)
+    if (n == 0 || n > dst.length) return false
+    jvav_stream_set_size(channel, used + n)
+    if (!lines || dst[n - 1] != '\n') return true
+    if (!flush_nolock(channel)) return false
+    return print_text_chunks_nolock(channel, item, n, capacity, lines)
+}
+
+unsafe fun print_value_nolock<Output, string>(channel: Output, item: string): bool
+    unsafe requires __exclusive(channel) {
+    return print_value_nolock(channel, string_view(item))
+}
+
+unsafe fun print_value_nolock<Output, string16_view>(channel: Output, item: string16_view): bool
+    unsafe requires __exclusive(channel) {
+    for (var i: usize = 0 : i < item.size() : i += 1) {
+        var code = (uint32)item[i]
+        if (code >= 0xd800 && code <= 0xdbff) {
+            i += 1
+            if (i >= item.size()) return false
+            val low = (uint32)item[i]
+            if (low < 0xdc00 || low > 0xdfff) return false
+            code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00)
+        }
+        if (!print_value_nolock(channel, (char32)code)) return false
+    }
+    return true
+}
+
+unsafe fun print_value_nolock<Output, string16>(channel: Output, item: string16): bool
+    unsafe requires __exclusive(channel) {
+    return print_value_nolock(channel, string16_view(item))
+}
+
+unsafe fun print_value_nolock<Output, string32_view>(channel: Output, item: string32_view): bool
+    unsafe requires __exclusive(channel) {
+    for (var i: usize = 0 : i < item.size() : i += 1) {
+        if (!print_value_nolock(channel, item[i])) return false
+    }
+    return true
+}
+
+unsafe fun print_value_nolock<Output, string32>(channel: Output, item: string32): bool
+    unsafe requires __exclusive(channel) {
+    return print_value_nolock(channel, string32_view(item))
+}
+
+unsafe fun print_value_nolock<Output, bool>(channel: Output, item: bool): bool
+    unsafe requires __exclusive(channel) {
+    if (item) return print_value_nolock(channel, string_view("true"))
+    return print_value_nolock(channel, string_view("false"))
+}
+
+/** Requires exclusive access. Stop at the first failed item. */
+unsafe noexcept inline fun print_nolock<T...>(channel: stream, items: view T...): bool
+    unsafe requires __exclusive(channel) {
+    for (item in items) {
+        if (!print_one_nolock(channel, item)) return false
+    }
+    return true
+}
+
+/** Append LF only after every item succeeds. Requires exclusive access. */
+unsafe noexcept inline fun println_nolock<T...>(channel: stream, items: view T...): bool
+    unsafe requires __exclusive(channel) {
+    if (!print_nolock(channel, items...)) return false
+    return write_byte_nolock(channel, '\n')
+}
+
+/** Write adjacent values to standard output or to a leading stream. */
+inline fun print<T...>(items: view T...): bool = print(standard_output(), items...)
+inline fun print<stream, T...>(channel: stream, items: view T...): bool {
+    lock_stream(channel)
+    val ok = print_nolock(channel, items...)
+    unlock_stream(channel)
+    return ok
+}
+
+/** Keep the final LF under the same lock as the values. */
+inline fun println<T...>(items: view T...): bool = println(standard_output(), items...)
+inline fun println<stream, T...>(channel: stream, items: view T...): bool {
+    lock_stream(channel)
+    val ok = println_nolock(channel, items...)
+    unlock_stream(channel)
+    return ok
+}
+
+unsafe fun write_int_nolock(channel: stream, value: int): bool {
+    return print_nolock(channel, dec(value))
+}
+
+fun write_int(channel: stream, value: int): bool = print(channel, dec(value))
+
+fun stream.read_byte(): int = read_byte(this)
+fun stream.write_byte(value: uint8): bool = write_byte(this, value)
+fun stream.write_int(value: int): bool = write_int(this, value)
+nodiscard fun stream.flush(): bool = flush(this)
+
+/** Holds the stream lock for the entire sequence. Stops on the first failed write. */
+inline fun stream.print<T...>(items: view T...): bool = print(this, items...)
+
+/** Appends LF under the same lock if all items were written successfully. */
+inline fun stream.println<T...>(items: view T...): bool = println(this, items...)

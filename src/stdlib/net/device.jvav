@@ -1,0 +1,14 @@
+// jvav:target hosted
+namespace std.net.tcp.device
+
+// Addresses are NUL-terminated numeric literals. No pointer escapes a call.
+// Status is zero on success, -1 for invalid input or a positive OS error.
+extern "C" {
+    fun jvav_tcp_connect(address: const uint8*, port: int, handle: uintptr*): int
+    fun jvav_tcp_listen(address: const uint8*, port: int, handle: uintptr*, bound_port: int*): int
+    fun jvav_tcp_accept(listener: uintptr, handle: uintptr*): int
+    fun jvav_tcp_read(handle: uintptr, data: uint8*, count: usize, received: usize*): int
+    fun jvav_tcp_write(handle: uintptr, data: const uint8*, count: usize, sent: usize*): int
+    fun jvav_tcp_shutdown_write(handle: uintptr): int
+    fun jvav_tcp_close(handle: uintptr*): int
+}

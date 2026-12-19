@@ -1,0 +1,16 @@
+// jvav:target provider
+namespace std.system
+
+/** A borrowed system stream. Copies refer to the same channel, lock and buffers. */
+struct stream
+
+extern "system" {
+    fun jvav_sys_standard_input(): stream
+    fun jvav_sys_standard_output(): stream
+    fun jvav_sys_standard_error(): stream
+}
+
+/** The process or board owns these streams for the lifetime of the program. */
+fun standard_input(): stream = jvav_sys_standard_input()
+fun standard_output(): stream = jvav_sys_standard_output()
+fun standard_error(): stream = jvav_sys_standard_error()

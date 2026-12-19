@@ -1,0 +1,97 @@
+namespace std.io.buffer
+
+import std.io
+import std.memory
+
+class byte_storage
+
+extern "C" unsafe fun jvav_io_storage(capacity: usize, data: uint8**): byte_storage
+
+/** Owns fixed-capacity storage. Copies share the read cursor and append position.
+ * Keep this object alive while using its bytes. Only the first size bytes hold data. */
+class byte_buffer {
+    val storage: byte_storage
+    val bytes: span<uint8>
+    var cursor: usize
+    var size: usize
+
+    fun rewind() {
+        this.cursor = 0
+    }
+
+    fun clear() {
+        this.cursor = 0
+        this.size = 0
+    }
+
+    fun read_some(dst: span<uint8>): io_result {
+        val data = this.bytes
+        val start = this.cursor
+        if (start > this.size || this.size > data.length) return io_result(0, -1)
+        var count = this.size - start
+        if (count > dst.length) count = dst.length
+        if (count != 0) {
+            unsafe { move_bytes(dst.data, &data[start], count) }
+            this.cursor = start + count
+        }
+        return io_result(count, 0)
+    }
+
+    fun write_some(src: span<view uint8>): io_result {
+        val data = this.bytes
+        val start = this.size
+        if (start > data.length) return io_result(0, -1)
+        var count = data.length - start
+        if (count > src.length) count = src.length
+        if (count != 0) {
+            unsafe { move_bytes(&data[start], src.data, count) }
+            this.size = start + count
+        }
+        if (count < src.length) return io_result(count, -5)
+        return io_result(count, 0)
+    }
+}
+
+/** Allocate an empty byte stream. Reads never discard the stored prefix. */
+nodiscard fun memory_buffer(capacity: usize): byte_buffer {
+    var data: uint8* = nullptr
+    unsafe {
+        val owner = jvav_io_storage(capacity, &data)
+        return byte_buffer(owner, span<uint8>(data, capacity), 0, 0)
+    }
+}
+
+/** Keep one reader per input. All later reads must go through it until the
+ * pending bytes are consumed. The caller still owns the input device. */
+class buffered_input<Input> {
+    val source: Input
+    val buffer: byte_buffer
+    var pending_error: int
+
+    fun read_some(dst: span<uint8>): io_result {
+        val cache = this.buffer
+        if (dst.length == 0) return io_result(0, 0)
+        if (cache.cursor < cache.size) return cache.read_some(dst)
+        if (this.pending_error != 0) {
+            val status = this.pending_error
+            this.pending_error = 0
+            return io_result(0, status)
+        }
+        val data = cache.bytes
+        if (dst.length >= data.length) return refill(this.source, dst)
+        val part = refill(this.source, data)
+        if (part.bytes == 0) return part
+        if (part.bytes > data.length) return io_result(0, -1)
+        cache.cursor = 0
+        cache.size = part.bytes
+        this.pending_error = part.error
+        return cache.read_some(dst)
+    }
+}
+
+// Resolve the free read_some customization outside the method of the same name.
+private fun refill<Input>(input: Input, dst: span<uint8>): io_result = read_some(input, dst)
+
+/** Read ahead in 4096-byte blocks. Larger transfers bypass an empty cache. */
+nodiscard fun buffered<Input>(input: Input): buffered_input<Input> =
+    buffered_input<Input>(input, memory_buffer(4096), 0)

@@ -1,0 +1,61 @@
+// jvav:target windows
+namespace std.io.device
+
+import std.system
+
+// Kernel32 owns the standard handles. No host C stream or Jvav provider
+// participates in a transfer. BOOL is a 32-bit integer in the system ABI.
+extern "system" {
+    fun GetStdHandle(which: uint32): uintptr
+    fun GetConsoleMode(handle: uintptr, mode: uint32*): int
+    fun ReadFile(handle: uintptr, data: uint8*, count: uint32, received: uint32*, overlapped: void*): int
+    fun WriteFile(handle: uintptr, data: const uint8*, count: uint32, sent: uint32*, overlapped: void*): int
+    fun GetLastError(): uint32
+}
+
+val input_handle = GetStdHandle((uint32)-10)
+val output_handle = GetStdHandle((uint32)-11)
+val error_handle = GetStdHandle((uint32)-12)
+
+private fun available(handle: uintptr): bool = handle != 0 && handle != ~(uintptr)0
+
+private fun is_console(handle: uintptr): bool {
+    if (!available(handle)) return false
+    var mode: uint32 = 0
+    unsafe { return GetConsoleMode(handle, &mode) != 0 }
+}
+
+val output_is_terminal = is_console(output_handle)
+
+fun jvav_stream_line_buffered(channel: stream): bool = channel == stream.output && output_is_terminal
+fun jvav_stream_readable(channel: stream): bool = channel == stream.input && available(input_handle)
+fun jvav_stream_writable(channel: stream): bool {
+    if (channel == stream.output) return available(output_handle)
+    return channel == stream.error && available(error_handle)
+}
+
+unsafe fun jvav_stream_read(channel: stream, data: uint8*, count: usize): isize {
+    if (data == nullptr || !jvav_stream_readable(channel)) return -1
+    if (count > 0x7fffffff) count = 0x7fffffff
+    var received: uint32 = 0
+    unsafe {
+        if (ReadFile(input_handle, data, (uint32)count, &received, nullptr) != 0) return (isize)received
+    }
+    val status = GetLastError()
+    // A message-mode pipe may return a valid prefix with ERROR_MORE_DATA.
+    if (status == 234 && received != 0) return (isize)received
+    if (status == 109 || status == 38) return 0
+    return -1
+}
+
+unsafe fun jvav_stream_write(channel: stream, data: const uint8*, count: usize): usize {
+    if (data == nullptr || !jvav_stream_writable(channel)) return 0
+    var handle = output_handle
+    if (channel == stream.error) handle = error_handle
+    if (count > 0x7fffffff) count = 0x7fffffff
+    var sent: uint32 = 0
+    unsafe {
+        if (WriteFile(handle, data, (uint32)count, &sent, nullptr) == 0) return 0
+    }
+    return (usize)sent
+}

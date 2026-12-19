@@ -1,0 +1,79 @@
+namespace std.format.integer
+
+import std.memory
+
+/** A deferred integer conversion. There is no string storage in this value. */
+struct integer_format {
+    val value: int64
+    val base: int
+}
+
+fun bin(value: int64): integer_format = integer_format(value, 2)
+fun oct(value: int64): integer_format = integer_format(value, 8)
+fun dec(value: int64): integer_format = integer_format(value, 10)
+fun hex(value: int64): integer_format = integer_format(value, 16)
+
+/** Returns the exact byte count including the sign, or zero for an invalid base. */
+fun formatted_size(item: integer_format): usize {
+    val base = item.base
+    if (base < 2 || base > 16) return 0
+    var remaining = item.value
+    var size: usize = 0
+    if (remaining < 0) size = 1
+    do {
+        remaining /= base
+        size += 1
+    } while (remaining != 0)
+    return size
+}
+
+/**
+ * Writes a reserved part of the representation, with trailing digits left
+ * for later buffers. dst must hold count bytes. Include the sign only in the
+ * first part. The caller computes the full length with formatted_size.
+ */
+unsafe fun format_part(dst: uint8*, count: usize, item: integer_format, trailing: usize, first: bool): bool {
+    if (dst == nullptr || count == 0) return false
+    unsafe { return format_into(span<uint8>(dst, count), item, trailing, first) }
+}
+
+/** Fill exactly the reserved slice. Leave trailing low digits for the next slice. */
+fun format_into(dst: span<uint8>, item: integer_format, trailing: usize, first: bool): bool {
+    val base = item.base
+    if (dst.length == 0 || base < 2 || base > 16) return false
+    // Staying nonpositive keeps the minimum int64 representable.
+    var remaining = item.value
+    if (remaining > 0) remaining = -remaining
+    while (trailing != 0) {
+        remaining /= base
+        trailing -= 1
+    }
+    var begin: usize = 0
+    if (first && item.value < 0) {
+        dst[0] = '-'
+        begin = 1
+    }
+    var pos = dst.length
+    while (pos > begin) {
+        pos -= 1
+        val digit = (int)-(remaining % base)
+        if (digit < 10) dst[pos] = (uint8)('0' + digit)
+        else dst[pos] = (uint8)('a' + digit - 10)
+        remaining /= base
+    }
+    return true
+}
+
+fun int.bin(): integer_format = bin(this)
+fun int64.bin(): integer_format = bin(this)
+
+fun int.oct(): integer_format = oct(this)
+fun int64.oct(): integer_format = oct(this)
+
+fun int.dec(): integer_format = dec(this)
+fun int64.dec(): integer_format = dec(this)
+
+fun int.hex(): integer_format = hex(this)
+fun int64.hex(): integer_format = hex(this)
+
+fun integer_format.formatted_size(): usize = formatted_size(this)

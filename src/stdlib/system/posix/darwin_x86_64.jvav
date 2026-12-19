@@ -1,0 +1,8 @@
+// jvav:target darwin_x86_64
+namespace std.system.posix
+
+// Kernel ABI for darwin x86_64. No libc symbols are involved.
+consteval fun read_number(): syscall_number = 0x02000003
+consteval fun write_number(): syscall_number = 0x02000004
+consteval fun ioctl_number(): syscall_number = 0x02000036
+consteval fun get_termios_request(): uint64 = 0x40487413 // TIOCGETA

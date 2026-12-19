@@ -1,0 +1,9 @@
+// jvav:target hosted
+namespace std.system
+
+/** Borrowed process channels. Each channel has one shared lock and buffering state. */
+enum stream { input, output, error }
+
+inline fun standard_input(): stream = stream.input
+inline fun standard_output(): stream = stream.output
+inline fun standard_error(): stream = stream.error

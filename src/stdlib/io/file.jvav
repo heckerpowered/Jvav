@@ -1,0 +1,107 @@
+// jvav:target hosted
+namespace std.io.file
+
+import std.memory
+import std.io.file.device
+
+/** automatic requests population where MAP_POPULATE is available. */
+enum file_loading { automatic, on_demand, preload }
+
+/** Reasons why opening, mapping or creating a file failed. */
+enum file_error { invalid_path, not_found, access_denied, not_regular, too_large, open_failed, mapping_failed, already_exists }
+
+/**
+ * Copies share the mapping until the last owner leaves scope. Borrow bytes
+ * from a live owner. Keep the file stable while mapped. Writes are private.
+ */
+class mapped_file {
+    val bytes: span<uint8>
+    val mapping: file_mapping
+}
+
+/** Shared, unbuffered output. The descriptor belongs to owner. Use close
+ * explicitly to observe errors. Last release closes any remaining handle. */
+class output_file {
+    val owner: file_owner
+    val slot: uintptr*
+}
+
+/** Open mapped input or create new output without constructing a file object. */
+class file {
+    /** Open a regular file using the native loading policy. Throws file_error on failure. */
+    nodiscard static fun open(path: string_view): mapped_file = try map(path, file_loading.automatic)
+
+    /**
+     * Accepts 1..4095 UTF-8 bytes without embedded zeros. Preloading is a hint.
+     * Throws file_error on failure. Empty files have a valid zero-length span.
+     */
+    nodiscard static fun map(path: string_view, loading: file_loading): mapped_file {
+        var name: uint8[4096] = {}
+        if (!copy_path(span<uint8>(name), path)) throw file_error.invalid_path
+
+        var mode = 0
+        if (loading == file_loading.on_demand) mode = 1
+        if (loading == file_loading.preload) mode = 2
+        var data: uint8* = nullptr
+        var length: usize = 0
+        var status = 0
+        unsafe {
+            val owner = jvav_open_file_mapping(&name[0], mode, &data, &length, &status)
+            if (status != 0) throw file_status_error(status)
+            return mapped_file(span<uint8>(data, length), owner)
+        }
+    }
+
+    /** Create a new file without replacing any existing path. Throws file_error. */
+    nodiscard static fun create(path: string_view): output_file {
+        var name: uint8[4096] = {}
+        if (!copy_path(span<uint8>(name), path)) throw file_error.invalid_path
+        var slot: uintptr* = nullptr
+        var status = 0
+        unsafe {
+            val owner = jvav_create_file(&name[0], &slot, &status)
+            if (status != 0) throw file_status_error(status)
+            return output_file(owner, slot)
+        }
+    }
+}
+
+// Keep the original unqualified and fully qualified function calls available.
+nodiscard fun open(path: string_view): mapped_file = try file.open(path)
+nodiscard fun map(path: string_view, loading: file_loading): mapped_file = try file.map(path, loading)
+nodiscard fun create(path: string_view): output_file = try file.create(path)
+
+fun output_file.is_open(): bool {
+    val slot = this.slot
+    unsafe { return slot != nullptr && *slot != ~(uintptr)0 }
+}
+
+/** Zero means success or already closed. Retry only if is_open() remains true. */
+nodiscard fun output_file.close(): int {
+    if (this.slot == nullptr) return -1
+    unsafe { return jvav_close_output_file(this.slot) }
+}
+
+private fun copy_path(dst: span<uint8>, path: string_view): bool {
+    if (path.empty() || path.size() >= dst.length) return false
+    for (var i: usize = 0 : i < path.size() : i += 1) {
+        val byte = path[i]
+        if (byte == 0) return false
+        dst[i] = byte
+    }
+    dst[path.size()] = 0
+    return true
+}
+
+// file_status in the hosted runtime has a stable integer ABI. Jvav exception
+// codes are assigned per compilation and must stay on this side of the call.
+private fun file_status_error(status: int): file_error {
+    if (status == 1) return file_error.invalid_path
+    if (status == 2) return file_error.not_found
+    if (status == 3) return file_error.access_denied
+    if (status == 4) return file_error.not_regular
+    if (status == 5) return file_error.too_large
+    if (status == 6) return file_error.mapping_failed
+    if (status == 8) return file_error.already_exists
+    return file_error.open_failed
+}

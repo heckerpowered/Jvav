@@ -1,0 +1,18 @@
+// jvav:target hosted
+namespace std.io.file.device
+
+/** The runtime unmaps the original range on the last release. */
+class file_mapping
+
+// The path is NUL-terminated. Empty files and failures need no owner.
+// The returned reference owns data, and no argument address escapes.
+extern "C" unsafe fun jvav_open_file_mapping(path: const uint8*, loading: int, data: uint8**, length: usize*, status: int*): file_mapping
+
+class file_owner
+
+// The descriptor slot is borrowed from the returned owner, including after close.
+extern "C" {
+    unsafe fun jvav_create_file(path: const uint8*, slot: uintptr**, status: int*): file_owner
+    unsafe fun jvav_write_file(slot: const uintptr*, data: const uint8*, count: usize, sent: usize*): int
+    unsafe fun jvav_close_output_file(slot: uintptr*): int
+}

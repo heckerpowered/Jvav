@@ -1,0 +1,81 @@
+namespace std.io
+
+import std.memory
+import std.format.integer
+
+// Each descriptor has data, capacity and used. A fixed buffer has no
+// destination for overflow. Streaming devices supply a prefix writer.
+unsafe fun write_print_chunk<Buffer>(output: Buffer, src: span<view uint8>): io_result
+    unsafe requires __exclusive(output) {
+    return io_result(0, -5)
+}
+
+unsafe fun drain_print_buffer<Buffer>(output: Buffer): bool
+    unsafe requires __exclusive(output) {
+    unsafe {
+        val used = output.used
+        if (used > output.capacity) return false
+        val src = span<view uint8>(output.data, used)
+        var offset: usize = 0
+        while (offset < used) {
+            val part = write_print_chunk(output, src.subspan(offset, used - offset))
+            if (part.error != 0 || part.bytes == 0 || part.bytes > used - offset) return false
+            offset += part.bytes
+        }
+        output.used = 0
+        return true
+    }
+}
+
+unsafe fun print_value_nolock<Buffer*, char8>(channel: Buffer*, item: char8): bool
+    unsafe requires __exclusive(channel) {
+    unsafe {
+        if (channel.capacity == 0) return false
+        if (channel.used == channel.capacity && !drain_print_buffer(channel)) return false
+        val data = span<uint8>(channel.data, channel.capacity)
+        data[channel.used] = item
+        channel.used += 1
+        return true
+    }
+}
+
+unsafe fun print_value_nolock<Buffer*, string_view>(channel: Buffer*, item: string_view): bool
+    unsafe requires __exclusive(channel) {
+    unsafe {
+        val data = span<uint8>(channel.data, channel.capacity)
+        var start: usize = 0
+        while (start < item.size()) {
+            if (channel.used == data.length && !drain_print_buffer(channel)) return false
+            val tail = data.subspan(channel.used, data.length - channel.used)
+            val count = copy_utf8(tail, item, start, false)
+            if (count == 0) return false
+            channel.used += count
+            start += count
+        }
+        return true
+    }
+}
+
+unsafe fun print_value_nolock<Buffer*, integer_format>(channel: Buffer*, item: integer_format): bool
+    unsafe requires __exclusive(channel) {
+    unsafe {
+        val size = formatted_size(item)
+        if (size == 0 || size > channel.capacity) return false
+        if (size > channel.capacity - channel.used && !drain_print_buffer(channel)) return false
+        val data = span<uint8>(channel.data, channel.capacity)
+        if (!format_into(data.subspan(channel.used, size), item, 0, true)) return false
+        channel.used += size
+        return true
+    }
+}
+
+/** Render into one exclusively borrowed descriptor. The caller commits
+ * the final prefix or sends it to the device before reporting success. */
+unsafe noexcept fun print_buffered<Buffer, T...>(output: Buffer, newline: bool, items: view T...): bool
+    unsafe requires __exclusive(output) {
+    for (item in items) {
+        if (!print_value_nolock(output, item)) return false
+    }
+    if (newline) return print_value_nolock(output, '\n')
+    return true
+}

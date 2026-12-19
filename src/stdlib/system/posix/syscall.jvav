@@ -1,0 +1,5 @@
+// jvav:target posix
+namespace std.system.posix
+
+using syscall_number = uint64
+using file_descriptor = int
