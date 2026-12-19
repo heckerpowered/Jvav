@@ -7,9 +7,9 @@
   <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
-Jvav is a programming language under active development. It lets you declare a function `pure` and have the compiler check that its result depends only on its arguments and constants. A pure function can use loops and local variables. It cannot read mutable global state or perform I/O.
+Jvav is a programming language under active development. Its open-source compiler, **Mamba**, implements a subset of the [working draft](#language-specification).
 
-This repository contains **Mamba**, the open-source Jvav compiler, along with the standard library, native runtime, language server and VS Code extension. Mamba implements a subset of the [working draft](#language-specification).
+This repository contains Mamba and the Jvav standard library, native runtime, language server and VS Code extension.
 
 ## Getting started
 
