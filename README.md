@@ -14,6 +14,12 @@ To suggest a change, [open an issue](https://github.com/heckerpowered/Jvav/issue
 
 Mamba can emit [LLVM IR and native object files](docs/llvm.md), as well as [JVM class files and .NET assemblies](docs/managed.md). The compiler implements a subset of the working draft.
 
+### Downloads
+
+Download the toolchain for Linux x64, macOS arm64 or Windows x64 from [GitHub Releases](https://github.com/heckerpowered/Jvav/releases). Each archive contains the compiler (`bin/project`), language server (`bin/lsp`), string runtime (`lib/`) and standard library sources (`stdlib/`). For VS Code, install the matching `.vsix` separately. It includes its own language server.
+
+[CI](https://github.com/heckerpowered/Jvav/actions/workflows/ci.yml) builds all three platforms on branch pushes, pull requests and manual runs. A push to `main` publishes a release tagged `main-<12-character commit SHA>` after every platform succeeds. Other builds are available as workflow artifacts.
+
 ### Contributing
 
 #### Clone the repository

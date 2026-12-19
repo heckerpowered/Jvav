@@ -1,0 +1,161 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    env:
+      PACKAGE: jvav-${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux-x64
+          - runner: macos-15
+            platform: darwin-arm64
+          - runner: windows-2025
+            platform: win32-x64
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Configure Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-20 llvm-20-dev libzstd-dev libedit-dev zlib1g-dev
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang-20 -DCMAKE_CXX_COMPILER=clang++-20 \
+            -DLLVM_DIR="$(llvm-config-20 --cmakedir)" -DMAMBA_LINK_LLVM_STATIC=ON
+
+      - name: Configure macOS
+        if: runner.os == 'macOS'
+        run: |
+          brew install llvm@20
+          llvm="$(brew --prefix llvm@20)"
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER="$llvm/bin/clang" -DCMAKE_CXX_COMPILER="$llvm/bin/clang++" \
+            -DLLVM_DIR="$llvm/lib/cmake/llvm" -DMAMBA_LINK_LLVM_STATIC=ON
+
+      - name: Configure Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          # The runner's Clang installation lacks the LLVM development libraries.
+          $archive = "clang+llvm-20.1.8-x86_64-pc-windows-msvc.tar.xz"
+          $llvm = "$env:RUNNER_TEMP/llvm"
+          curl.exe -fL --retry 3 "https://github.com/llvm/llvm-project/releases/download/llvmorg-20.1.8/$archive" -o $archive
+          if ((Get-FileHash $archive).Hash -ne "f229769f11d6a6edc8ada599c0cda964b7dee6ab1a08c6cf9dd7f513e85b107f") {
+            throw "LLVM archive checksum mismatch"
+          }
+          New-Item -ItemType Directory -Path $llvm
+          tar.exe -xf $archive -C $llvm --strip-components 1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:CXXFLAGS = "/utf-8 /DNOMINMAX /bigobj"
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -T ClangCL `
+            "-DLLVM_DIR=$llvm/lib/cmake/llvm" -DMAMBA_LINK_LLVM_STATIC=ON
+
+      # The runtime target exists only when CMake found the native backend.
+      - name: Build compiler, runtime and language server
+        run: cmake --build build --config Release --parallel 3 --target project mamba_runtime lsp
+
+      - name: Package toolchain
+        shell: bash
+        run: |
+          mkdir -p "$PACKAGE"/{bin,lib,licenses} dist
+          cp -R src/stdlib "$PACKAGE/"
+          cp LICENSE "$PACKAGE/"
+          cp build/_deps/boost-src/LICENSE_1_0.txt "$PACKAGE/licenses/boost.txt"
+          cp build/_deps/fast_io-src/license.txt "$PACKAGE/licenses/fast_io.txt"
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-20.1.8/llvm/LICENSE.TXT \
+            -o "$PACKAGE/licenses/llvm.txt"
+
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cp build/Release/{project,lsp}.exe "$PACKAGE/bin/"
+            cp build/Release/mamba_runtime.lib "$PACKAGE/lib/"
+            cmake -E tar cf "dist/$PACKAGE.zip" --format=zip "$PACKAGE"
+            echo "LSP=../../$PACKAGE/bin/lsp.exe" >> "$GITHUB_ENV"
+          else
+            cp build/{project,lsp} "$PACKAGE/bin/"
+            cp build/libmamba_runtime.a "$PACKAGE/lib/"
+            tar -czf "dist/$PACKAGE.tar.gz" "$PACKAGE"
+            echo "LSP=../../$PACKAGE/bin/lsp" >> "$GITHUB_ENV"
+          fi
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - name: Package VS Code extension
+        working-directory: src/vscode
+        shell: bash
+        run: |
+          npm install --global pnpm@10
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm run package "$LSP"
+          cp *.vsix "../../dist/$PACKAGE.vsix"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.PACKAGE }}
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  release:
+    name: Publish GitHub Release
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.deleted
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency: release-${{ github.sha }}
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: jvav-*
+          merge-multiple: true
+          path: dist
+
+      - name: Publish this commit's packages
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="main-${GITHUB_SHA:0:12}"
+          # Partial reruns can outlive artifacts from the original build.
+          assets=(jvav-{linux-x64,darwin-arm64}.tar.gz jvav-win32-x64.zip
+                  jvav-{linux-x64,darwin-arm64,win32-x64}.vsix)
+          sha256sum "${assets[@]}" > SHA256SUMS
+
+          if draft=$(gh release view "$tag" --json isDraft --jq .isDraft); then
+            if [[ "$draft" == false ]]; then
+              echo "$tag has already been published."
+              exit 0
+            fi
+          else
+            gh release create "$tag" --draft --target "$GITHUB_SHA" \
+              --title "Jvav $tag" --generate-notes
+          fi
+
+          gh release upload "$tag" "${assets[@]}" SHA256SUMS --clobber
+
+          # A slow build of an older commit must not replace the latest main build.
+          head=$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)
+          latest=false
+          if [[ "$head" == "$GITHUB_SHA" ]]; then latest=true; fi
+          gh release edit "$tag" --draft=false --latest="$latest"
