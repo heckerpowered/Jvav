@@ -14,7 +14,7 @@ namespace mamba {
 
     class incremental_compilation {
     public:
-        explicit incremental_compilation(language_pack language = {});
+        explicit incremental_compilation(language_pack language = {}, bool trace_evaluation = false);
         ~incremental_compilation();
 
         // Supply the complete input order. Text is borrowed until return.

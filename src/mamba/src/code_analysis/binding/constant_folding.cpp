@@ -1,18 +1,78 @@
 #include <code_analysis/binding/operators.h>
 
 #include <cmath>
-#include <limits>
+#include <cstring>
 
 namespace mamba::detail {
     namespace {
+        std::uint32_t unit_at(const std::string& bytes, std::size_t index, std::size_t width) {
+            const auto* data = bytes.data() + index * width;
+            if (width == 1) return static_cast<unsigned char>(*data);
+            if (width == 2) {
+                std::uint16_t unit;
+                std::memcpy(&unit, data, sizeof(unit));
+                return unit;
+            }
+            std::uint32_t unit;
+            std::memcpy(&unit, data, sizeof(unit));
+            return unit;
+        }
+    }
+
+    constant_value fold_text_unit(type_symbol text, const constant_value& value, const constant_value& index) {
+        const auto* bytes = std::get_if<constant_string>(&value);
+        const auto* pos = std::get_if<sized_integer>(&index);
+        const auto type = text_unit(text);
+        const auto width = stride(type);
+        if (!bytes || !pos || pos->low_bits() >= (*bytes)->size() / width) return {};
+        return sized_integer{ type, std::to_string(unit_at(**bytes, pos->low_bits(), width)) };
+    }
+
+    constant_value fold_text(instruction_kind op, type_symbol source, const constant_value& text,
+                             const constant_value& first, const constant_value& end) {
+        using enum instruction_kind;
+        const auto* bytes = std::get_if<constant_string>(&text);
+        if (!bytes) return {};
+        const auto width = stride(text_unit(source));
+        const auto size = (*bytes)->size() / width;
+        if (op == text_construct || op == text_units) return text;
+        if (op == text_empty) return size == 0;
+        if (op == text_size || op == text_bytes)
+            return sized_integer{ usize_type, std::to_string(op == text_bytes ? (*bytes)->size() : size) };
+        const auto boundary = [&](std::uint64_t index) {
+            if (index >= size) return index == size;
+            const auto unit = unit_at(**bytes, index, width);
+            if (width == 1) return (unit & 0xc0) != 0x80;
+            return width != 2 || (unit & 0xfc00) != 0xdc00;
+        };
+        const auto* a = std::get_if<sized_integer>(&first);
+        if (!a) return {};
+        const auto begin = a->low_bits();
+        if (op == text_boundary) return boundary(begin);
+        const auto* b = std::get_if<sized_integer>(&end);
+        if (!b) return {};
+        const auto last = b->low_bits();
+        if (begin > last || !boundary(begin) || !boundary(last)) return {};
+        return std::make_shared<const std::string>(**bytes, begin * width, (last - begin) * width);
+    }
+
+    constant_value fold_length(const constant_value& array) {
+        if (const auto* value = std::get_if<constant_array>(&array)) return static_cast<std::int32_t>((*value)->elements.size());
+        return {};
+    }
+
+    constant_value fold_subscript(const constant_value& array, const constant_value& index) {
+        const auto* value = std::get_if<constant_array>(&array);
+        const auto* position = std::get_if<std::int32_t>(&index);
+        if (!value || !position || *position < 0 || static_cast<std::size_t>(*position) >= (*value)->elements.size()) return {};
+        return (*value)->elements[*position];
+    }
+
+    namespace {
         using enum token_kind;
 
-        // Keep an operation for runtime evaluation when its result cannot be
-        // represented. Widen before arithmetic, including negation of INT_MIN.
-        constant_value checked_integer(std::int64_t value) {
-            if (value < std::numeric_limits<std::int32_t>::min() || value > std::numeric_limits<std::int32_t>::max()) {
-                return {};
-            }
+        // Compute in 64 bits before reducing to the low 32 bits.
+        constant_value wrap_integer(std::int64_t value) {
             return static_cast<std::int32_t>(value);
         }
 
@@ -39,12 +99,15 @@ namespace mamba::detail {
         constant_value fold(token_kind operation, std::int32_t left, std::int32_t right) {
             const auto wide = static_cast<std::int64_t>(left);
             switch (operation) {
-                case plus: return checked_integer(wide + right);
-                case minus: return checked_integer(wide - right);
-                case star: return checked_integer(wide * right);
+                case plus: return wrap_integer(wide + right);
+                case minus: return wrap_integer(wide - right);
+                case star: return wrap_integer(wide * right);
                 case slash:
                     if (right == 0) return {};
-                    return checked_integer(wide / right);
+                    return wrap_integer(wide / right);
+                case percent:
+                    if (right == 0) return {};
+                    return wrap_integer(wide % right);
                 case ampersand: return left & right;
                 case token_kind::pipe: return left | right;
                 case hat: return left ^ right;
@@ -87,10 +150,26 @@ namespace mamba::detail {
         }
     } // namespace
 
-    constant_value fold_unary(token_kind operation, const constant_value& operand) {
+    constant_value fold_unary(const bound_operator& op, const constant_value& operand) {
+        const auto operation = op.operation;
+        if (operation == dot) {
+            if (is_machine_record(op.operand_type) || is_struct_type(op.operand_type)) {
+                const auto* record = std::get_if<constant_array>(&operand);
+                return record ? (*record)->elements.at(op.field_index) : constant_value{};
+            }
+            if (const auto* reg = std::get_if<register_literal>(&operand); reg && reg->encoding) {
+                return sized_integer{ op.result_type, std::to_string(*reg->encoding) };
+            }
+            return fold_length(operand);
+        }
+        if (operation == open_parenthesis && op.result_type == type_symbol::real) return operand;
+        if (operation == open_parenthesis || operation == open_bracket) {
+            return fold_integer_cast(operand, op.result_type, op.bit_offset);
+        }
         if (operation == plus) return operand;
+        if (const auto* value = std::get_if<sized_integer>(&operand)) return fold_integer(operation, *value);
         if (const auto* value = std::get_if<std::int32_t>(&operand)) {
-            if (operation == minus) return checked_integer(-static_cast<std::int64_t>(*value));
+            if (operation == minus) return wrap_integer(-static_cast<std::int64_t>(*value));
             if (operation == tilde) return ~*value;
         }
         if (const auto* value = std::get_if<double>(&operand)) {
@@ -104,13 +183,25 @@ namespace mamba::detail {
 
     constant_value fold_binary(token_kind operation, const constant_value& left, const constant_value& right,
                                std::size_t& remaining_concat_bytes) {
+        if (operation == coalesce) {
+            const auto* array = std::get_if<constant_array>(&left);
+            if (!array) return {};
+            return (*array)->elements.empty() ? right : (*array)->elements.front();
+        }
         // Only a known left operand can skip an effectful right operand.
         // In particular, f() && false must still call f().
         if (const auto* condition = std::get_if<bool>(&left)) {
             if (operation == double_ampersand && !*condition) return false;
             if (operation == double_pipe && *condition) return true;
         }
+        if (is_shift(operation)) {
+            if (std::holds_alternative<std::monostate>(left) || std::holds_alternative<std::monostate>(right)) return {};
+            return fold_shift(operation, left, right);
+        }
         if (left.index() != right.index()) return {};
+        if (const auto* id = std::get_if<operand_reference>(&left)) return compare(operation, id->index, std::get<operand_reference>(right).index);
+        if (const auto* reg = std::get_if<register_literal>(&left)) return compare(operation, reg->index, std::get<register_literal>(right).index);
+        if (const auto* value = std::get_if<sized_integer>(&left)) return fold_integer(operation, *value, std::get<sized_integer>(right));
 
         if (const auto* value = std::get_if<std::int32_t>(&left)) return fold(operation, *value, std::get<std::int32_t>(right));
         if (const auto* value = std::get_if<double>(&left)) return fold(operation, *value, std::get<double>(right));

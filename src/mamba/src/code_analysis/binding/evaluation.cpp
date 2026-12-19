@@ -1,0 +1,795 @@
+#include <code_analysis/binding/evaluation.h>
+#include <code_analysis/binding/exceptions.h>
+#include <code_analysis/binding/operators.h>
+#include <code_analysis/binding/semantics.h>
+#include <code_analysis/flow/lowering.h>
+#include <messages.h>
+
+#include <algorithm>
+#include <bit>
+#include <deque>
+#include <utility>
+
+namespace mamba::detail {
+    namespace {
+        using enum evaluation_policy;
+        using frame = std::unordered_map<std::size_t, constant_value>;
+
+        enum class failure { dynamic, operation, limit, invalid_source };
+
+        struct evaluation_error {
+            const compilation_unit_result& file;
+            source_span span;
+            std::string message;
+        };
+
+        bool known(const constant_value& value) {
+            return !std::holds_alternative<std::monostate>(value);
+        }
+
+        bool valid_source(const compilation_unit_result& file) {
+            if (file.syntax.has_errors()) return false;
+            return std::ranges::none_of(file.binding_diagnostics, [](const auto& d) { return d.severity == diagnostic_severity::error; });
+        }
+
+        class interpreter {
+            const compilation_context& context;
+            const std::vector<bool>* valid = nullptr;
+            const machine_expansion* expansion = nullptr;
+            type_symbol result_class = type_symbol::error;
+            bool during_binding = false;
+            std::vector<evaluation_step>* trace = nullptr;
+            std::size_t steps = 100000;
+            std::size_t string_bytes = 4 * 1024 * 1024;
+
+            void tick(unsigned depth) {
+                if (!steps || depth > 256) throw failure::limit;
+                --steps;
+            }
+
+            constant_value binary(token_kind op, const constant_value& left, const constant_value& right) {
+                auto result = fold_binary(op, left, right, string_bytes);
+                if (!known(result)) {
+                    if (std::holds_alternative<constant_string>(left)) throw failure::limit;
+                    throw failure::operation;
+                }
+                return result;
+            }
+
+            constant_value field_value(const machine::record_definition& record, std::size_t index, constant_value value) const {
+                if (record.field_types.at(index) != type_symbol::register_value) return value;
+                // A register parameter carries an encoding. Recover its actual
+                // view from the declared array, since several views can share it.
+                const auto& field = record.syntax.fields[index];
+                const auto id = machine::lookup_register_array(context, record.target, field.type.text);
+                if (!id) throw failure::invalid_source;
+                const auto& owner = context.files[id->file_index];
+                const auto& array = std::get<variable_symbol>(context[*id].value);
+                const auto init = std::get<variable_declaration>(owner.syntax.tree[array.declaration].value).initializer;
+                const auto* bound = owner.expression_for(init);
+                const auto* registers = bound ? std::get_if<constant_array>(&bound->constant) : nullptr;
+                if (!registers || !*registers) throw failure::invalid_source;
+                const auto* bits = std::get_if<sized_integer>(&value);
+                for (const auto& member : (*registers)->elements) {
+                    const auto& reg = std::get<register_literal>(member);
+                    if (bits ? reg.encoding == bits->low_bits() : member == value) return member;
+                }
+                throw failure::operation;
+            }
+
+            constant_value call(const function_body& file, node_id node, const call_expression& call, frame& locals, unsigned depth,
+                                const frame* outer = nullptr, const function_symbol* enclosing = nullptr) {
+                const auto type = file.expression_for(node)->type;
+                if (iteration_instruction(call.instruction) || vector_instruction(call.instruction))
+                    throw failure::dynamic;
+                if (text_instruction(call.instruction)) {
+                    const auto receiver = call.arguments.front();
+                    auto text = expression(file, receiver, locals, depth);
+                    constant_value indices[2];
+                    for (std::size_t i = 1; i < call.arguments.size(); ++i)
+                        indices[i - 1] = expression(file, call.arguments[i], locals, depth);
+                    auto result = fold_text(call.instruction, file.expression_for(receiver)->type, text, indices[0], indices[1]);
+                    if (!known(result)) throw failure::operation;
+                    return result;
+                }
+                if (file.expression_for(node)->scalar && !file.symbol_for(node))
+                    return expression(file, call.arguments.front(), locals, depth);
+                if ((is_struct_type(type) || type == result_class) && !file.symbol_for(node)) {
+                    if (context.declarations.span_pointer(type) != type_symbol::error) throw failure::dynamic;
+                    auto result = std::make_shared<array_value>();
+                    for (const auto arg : call.arguments) result->elements.push_back(expression(file, arg, locals, depth));
+                    return result;
+                }
+                if (is_machine_record(type) && !file.symbol_for(node)) {
+                    const auto& record = context.record(type);
+                    auto result = std::make_shared<array_value>();
+                    result->elements.reserve(call.arguments.size());
+                    for (const auto arg : call.arguments) {
+                        auto value = expression(file, arg, locals, depth);
+                        result->elements.push_back(field_value(record, result->elements.size(), std::move(value)));
+                    }
+                    return result;
+                }
+                if (call.instruction == instruction_kind::supports) {
+                    if (!expansion) throw failure::dynamic;
+                    const auto arg = call.arguments.front();
+                    if (file.expression_for(arg)->type != expansion->cpu_features.type) throw failure::operation;
+                    const auto ordinal = std::get<std::int32_t>(expression(file, arg, locals, depth));
+                    return expansion->cpu_features.enabled.at(ordinal);
+                }
+                if (call.instruction == instruction_kind::use_register) {
+                    if (!expansion || !std::holds_alternative<instruction_selection>(expansion->stage)) throw failure::dynamic;
+                    auto operand = std::get<operand_reference>(expression(file, call.arguments.front(), locals, depth));
+                    const auto& request = context[file.symbol_for(call.arguments.back()).value()].name;
+                    if (!operand.register_request.empty() && operand.register_request != request) {
+                        throw evaluation_error{ file.source, file.syntax.tree[node].span, file.syntax.language(msg::machine_register_choices, request) };
+                    }
+                    operand.register_request = request;
+                    return operand;
+                }
+                if (call.instruction == instruction_kind::constant_assertion) {
+                    const auto answer = expression(file, call.arguments.front(), locals, depth);
+                    if (!std::get<bool>(answer)) throw evaluation_error{ file.source, file.syntax.tree[node].span, file.syntax.language(msg::constant_assertion) };
+                    return {};
+                }
+                if (call.instruction == instruction_kind::emit) {
+                    if (!expansion) throw failure::dynamic;
+                    const auto* encoder = std::get_if<machine_encoding>(&expansion->stage);
+                    if (!encoder) throw std::invalid_argument(file.syntax.language(msg::machine_selection_emit));
+                    const auto value = expression(file, call.arguments.front(), locals, depth);
+                    const auto word = resize_integer(value, integer_type(call.word_bits, true));
+                    const auto* bits = std::get_if<sized_integer>(&word);
+                    if (!bits) throw std::invalid_argument(file.syntax.language(msg::machine_word, std::to_string(call.word_bits)));
+                    encoder->emit(call.word_bits, static_cast<unsigned>(bits->low_bits()));
+                    return {};
+                }
+                auto target = file.symbol_for(node);
+                if (!target || context.function_syntax(*target).external()) throw failure::dynamic;
+                if (valid && !(*valid)[target->file_index]) throw failure::invalid_source;
+                const auto& declaration = context.function_syntax(*target);
+                if (!declaration.machine_target.empty()) {
+                    if (!expansion) throw failure::dynamic;
+                    if (!declaration.is_instruction) {
+                        const auto& name = context[*target].name;
+                        const auto& members = expansion->target.members;
+                        target = members.contains(name) ? members.at(name) : members.at(machine::member_key(name, declaration));
+                    }
+                }
+                const auto& function = std::get<function_symbol>(context[*target].value);
+                if (during_binding && (declaration.evaluation == ordinary || !declaration.patterns.empty() ||
+                    !context.files[target->file_index].flow_for(function.declaration) ||
+                    function.parameters.size() != call.arguments.size())) throw failure::dynamic;
+                if (expansion && !declaration.machine_target.empty()) {
+                    const auto* selection = std::get_if<instruction_selection>(&expansion->stage);
+                    const bool copy = !declaration.selects_instructions() && context[*target].name == "copy";
+                    if (selection && (declaration.is_instruction || copy)) {
+                        std::vector<constant_value> operands;
+                        for (const auto arg : call.arguments) operands.push_back(expression(file, arg, locals, depth));
+                        const auto found = file.source.machine_overloads.find(node.index);
+                        if (found == file.source.machine_overloads.end()) selection->record({ &*target, 1 }, operands);
+                        else selection->record(found->second, operands);
+                        return {};
+                    }
+                }
+                frame arguments;
+                for (std::size_t step = 0; step < call.arguments.size(); ++step) {
+                    const auto i = call.parameter_at(step);
+                    // Constant frames hold values. Copying a mutable record here
+                    // would discard writes to the caller's storage.
+                    const auto& param = std::get<parameter_symbol>(context[function.parameters[i]].value);
+                    if (is_struct_type(param.type) && (param.borrow == borrow_kind::mut ||
+                        (param.borrow == borrow_kind::view && context.declarations.has_mutable_fields(param.type)))) throw failure::dynamic;
+                    const auto arg = call.arguments[i];
+                    const auto& tree = file.syntax.tree;
+                    constant_value value;
+                    if (const auto copy = tree.copied_argument(arg)) {
+                        if (outer) value = outer->at(enclosing->parameters[*copy].index);
+                        else if (!function.default_inputs) value = arguments.at(function.parameters[*copy].index);
+                        else {
+                            // A required constant default can be requested by
+                            // itself, before a runtime argument frame exists.
+                            const auto source = tree.argument_source(arg);
+                            value = file.expression_for(source)->converted_constant();
+                            if (!known(value)) throw failure::dynamic;
+                        }
+                    } else if (const auto* evaluate = tree.default_call(call, i)) {
+                        value = this->call(file, arg, *evaluate, locals, depth + 1, &arguments, &function);
+                    } else value = expression(file, arg, locals, depth);
+                    arguments.emplace(function.parameters[i].index, std::move(value));
+                }
+                if (declaration.is_instruction) std::get<machine_encoding>(expansion->stage).instruction(*target);
+                const auto& owner = context.files[target->file_index];
+                auto answer = execute(owner, function.declaration, arguments, depth);
+                if (!known(answer) && function.return_type != type_symbol::void_type) throw failure::operation;
+                if (trace && trace->size() < 128 && known(answer)) trace->push_back({ *target, answer });
+                return answer;
+            }
+
+            constant_value unary(const bound_operator& op, const constant_value& receiver) const {
+                if (!op.property) return fold_unary(op, receiver);
+                if (!expansion) throw failure::dynamic;
+                const auto* selection = std::get_if<instruction_selection>(&expansion->stage);
+                if (!selection) throw failure::operation;
+                return selection->inspect(std::get<operand_reference>(receiver), *op.property);
+            }
+
+            std::int32_t code(exception_value exception) const {
+                return context.declarations.definition(exception.type).first_exception + exception.ordinal;
+            }
+
+            constant_value attempt_value(const function_body& file, const try_expression& attempt, frame& locals, unsigned depth) {
+                try {
+                    auto value = expression(file, attempt.body, locals, depth);
+                    if (attempt.kind != try_kind::optional) return value;
+                    auto one = std::make_shared<array_value>();
+                    one->elements.push_back(std::move(value));
+                    return one;
+                } catch (exception_value raised) {
+                    if (attempt.kind == try_kind::forced) throw failure::operation;
+                    if (attempt.kind == try_kind::optional) return std::make_shared<array_value>();
+                    for (const auto& handler : attempt.handlers) {
+                        if (!exception_pattern(context, file.source, handler.pattern).contains(code(raised))) continue;
+                        if (handler.binding) locals[file.symbol_for(*handler.binding)->index] = raised.ordinal;
+                        return expression(file, handler.body, locals, depth);
+                    }
+                    throw;
+                }
+            }
+
+            constant_value value(const function_body& file, node_id node, frame& locals, unsigned depth) {
+                tick(depth);
+                const auto* info = file.expression_for(node);
+                if (!info || info->type == type_symbol::error) throw failure::invalid_source;
+                const auto& bound = *info;
+                if (during_binding && known(bound.constant)) return bound.constant;
+                auto dynamic = [&](type_symbol t) { return native_memory(t) && !is_struct_type(t) && t != result_class; };
+                if (dynamic(bound.type) || (bound.operation && dynamic(bound.operation->operand_type))) throw failure::dynamic;
+                if (known(bound.constant) || bound.evaluated_void) return bound.constant;
+                const auto& syntax = file.syntax.tree[node].value;
+                if (const auto* attempt = std::get_if<try_expression>(&syntax)) return attempt_value(file, *attempt, locals, depth + 1);
+                if (const auto* array = std::get_if<array_expression>(&syntax)) {
+                    auto result = std::make_shared<array_value>();
+                    for (const auto element : array->elements) result->elements.push_back(expression(file, element, locals, depth + 1));
+                    return result;
+                }
+                if (const auto* item = std::get_if<subscript_expression>(&syntax)) {
+                    const auto array = expression(file, item->array, locals, depth + 1);
+                    const auto index = expression(file, item->index, locals, depth + 1);
+                    const auto base = file.expression_for(item->array)->type;
+                    if (is_text(base)) {
+                        if (auto result = fold_text_unit(base, array, index); known(result)) return result;
+                        throw failure::operation;
+                    }
+                    if (auto result = fold_subscript(array, index); known(result)) return result;
+                    const auto position = std::get<std::int32_t>(index);
+                    const auto length = std::get<constant_array>(array)->elements.size();
+                    throw evaluation_error{ file.source, file.syntax.tree[item->index].span, file.syntax.language(msg::array_bounds, std::to_string(position), std::to_string(length)) };
+                }
+                if (std::holds_alternative<name_expression>(syntax) || std::holds_alternative<qualified_name_expression>(syntax)) {
+                    auto select = [&](const constant_value& value) {
+                        return bound.operation && bound.operation->operation == token_kind::dot ? unary(*bound.operation, value) : value;
+                    };
+                    if (!file.symbol_for(node)) throw failure::dynamic;
+                    const auto id = file.symbol_for(node).value();
+                    const auto& owner = context.files[id.file_index];
+                    if (&owner != &file.source) {
+                        const auto& variable = std::get<variable_symbol>(context[id].value);
+                        const auto& decl = std::get<variable_declaration>(owner.syntax.tree[variable.declaration].value);
+                        if (!decl.requires_constant && variable.type && context.declarations.has_mutable_fields(*variable.type)) throw failure::dynamic;
+                        const auto* init = owner.expression_for(decl.initializer);
+                        if (!init || !known(init->constant)) throw failure::invalid_source;
+                        return select(init->converted_constant());
+                    }
+                    if (auto it = locals.find(id.index); it != locals.end()) return select(it->second);
+                    const auto* var = std::get_if<variable_symbol>(&context[id].value);
+                    if (!var || !var->read_only) throw failure::dynamic;
+                    const auto& decl = std::get<variable_declaration>(file.syntax.tree[var->declaration].value);
+                    if (decl.iteration_parameter) throw failure::dynamic;
+                    if (!decl.requires_constant && var->type && context.declarations.has_mutable_fields(*var->type)) throw failure::dynamic;
+                    // A reference can precede evaluation of the defining file.
+                    // Never replay a run-time initializer in the caller's frame.
+                    const auto& init = *file.expression_for(decl.initializer);
+                    if (known(init.constant)) return select(init.converted_constant());
+                    if (!decl.requires_constant) throw failure::dynamic;
+                    return select(expression(file, decl.initializer, locals, depth + 1));
+                }
+                if (const auto* group = std::get_if<parenthesized_expression>(&syntax)) {
+                    return expression(file, group->expression, locals, depth + 1);
+                }
+                if (const auto* op = std::get_if<unary_expression>(&syntax)) {
+                    auto result = unary(*bound.operation, expression(file, op->operand, locals, depth + 1));
+                    if (!known(result)) throw failure::operation;
+                    return result;
+                }
+                if (const auto* op = std::get_if<binary_expression>(&syntax)) {
+                    const auto left = expression(file, op->left, locals, depth + 1);
+                    if (op->operation == token_kind::coalesce) {
+                        const auto& items = std::get<constant_array>(left)->elements;
+                        if (!items.empty()) return items.front();
+                        return expression(file, op->right, locals, depth + 1);
+                    }
+                    if (op->operation == token_kind::double_ampersand && !std::get<bool>(left)) return false;
+                    if (op->operation == token_kind::double_pipe && std::get<bool>(left)) return true;
+                    const auto right = expression(file, op->right, locals, depth + 1);
+                    auto result = binary(op->operation, left, right);
+                    if (trace && op->expanded_fold && trace->size() < 128)
+                        trace->push_back({ fold_step{ file.source.scope.file_index, node, left, right }, result });
+                    return result;
+                }
+                if (const auto* assign = std::get_if<assignment_expression>(&syntax)) {
+                    if (!file.symbol_for(assign->target)) throw failure::dynamic;
+                    const auto id = file.symbol_for(assign->target).value();
+                    if (!locals.contains(id.index)) throw failure::dynamic;
+                    const auto& access = file.expression_for(assign->target)->operation;
+                    if (access && is_struct_pointer(access->operand_type)) throw failure::dynamic;
+                    if (access && (is_machine_record(access->operand_type) || is_struct_type(access->operand_type))) {
+                        const auto index = access->field_index;
+                        const auto before = std::get<constant_array>(locals.at(id.index))->elements.at(index);
+                        auto next = expression(file, assign->value, locals, depth + 1);
+                        if (bound.operation) next = binary(bound.operation->operation, before, next);
+                        if (is_machine_record(access->operand_type))
+                            next = field_value(context.record(access->operand_type), index, std::move(next));
+                        // Copy after the right side runs so it can update other
+                        // fields without modifying earlier copies of this value.
+                        auto updated = std::make_shared<array_value>(*std::get<constant_array>(locals.at(id.index)));
+                        updated->elements[index] = next;
+                        locals[id.index] = std::move(updated);
+                        return next;
+                    }
+                    const auto before = locals.at(id.index);
+                    auto next = expression(file, assign->value, locals, depth + 1);
+                    if (bound.operation) next = binary(bound.operation->operation, before, next);
+                    locals[id.index] = next;
+                    return next;
+                }
+                if (const auto* invocation = std::get_if<call_expression>(&syntax)) {
+                    return call(file, node, *invocation, locals, depth + 1);
+                }
+                throw failure::dynamic;
+            }
+
+            constant_value expression(const function_body& file, node_id node, frame& locals, unsigned depth) {
+                auto result = value(file, node, locals, depth);
+                return file.expression_for(node)->convert(result);
+            }
+
+            constant_value execute(const function_body& file, node_id owner, frame& locals, unsigned depth) {
+                const auto& alternate = file.source.compile_time_flows;
+                const auto& graph = alternate.contains(owner.index) ? alternate.at(owner.index) : *file.source.flow_for(owner);
+                auto current = graph.entry;
+                std::optional<exception_value> caught;
+                for (;;) {
+                    tick(depth);
+                    const auto& block = graph.blocks[current.index];
+                    try {
+                        for (const auto node : block.operations) {
+                            if (const auto* var = std::get_if<variable_declaration>(&file.syntax.tree[node].value)) {
+                                if (std::holds_alternative<caught_value>(file.syntax.tree[var->initializer].value)) {
+                                    locals[file.symbol_for(node)->index] = caught.value().ordinal;
+                                } else {
+                                    locals[file.symbol_for(node)->index] = expression(file, var->initializer, locals, depth);
+                                }
+                            } else {
+                                expression(file, node, locals, depth);
+                            }
+                        }
+                        if (const auto* edge = std::get_if<jump>(&block.terminator)) {
+                            current = edge->target;
+                        } else if (const auto* branch = std::get_if<conditional_jump>(&block.terminator)) {
+                            const auto condition = expression(file, branch->condition, locals, depth);
+                            current = std::get<bool>(condition) ? branch->if_true : branch->if_false;
+                        } else if (const auto* raised = std::get_if<throw_terminator>(&block.terminator)) {
+                            auto payload = expression(file, raised->expression, locals, depth);
+                            throw exception_value{ file.expression_for(raised->expression)->type, std::get<std::int32_t>(payload) };
+                        } else if (const auto* exit = std::get_if<return_terminator>(&block.terminator)) {
+                            const auto& ret = std::get<return_statement>(file.syntax.tree[exit->statement].value);
+                            if (ret.expression) return expression(file, *ret.expression, locals, depth);
+                            return {};
+                        } else {
+                            return {};
+                        }
+                    } catch (exception_value raised) {
+                        const auto handler = std::ranges::find_if(block.handlers, [&](const catch_target& target) {
+                            return exception_pattern(context, file.source, target.pattern).contains(code(raised));
+                        });
+                        if (handler == block.handlers.end()) throw;
+                        caught = raised;
+                        current = handler->target;
+                    }
+                }
+            }
+
+        public:
+            interpreter(const compilation_context& context, const std::vector<bool>& valid, bool during_binding = false,
+                        std::vector<evaluation_step>* trace = nullptr) :
+                context(context), valid(&valid), during_binding(during_binding), trace(trace) {}
+            interpreter(const compilation_context& context, const machine_expansion& expansion) : context(context), expansion(&expansion) {}
+            interpreter(const compilation_context& context, type_symbol result_class) : context(context), result_class(result_class) {}
+
+            constant_value expand(symbol_id member, std::span<const constant_value> arguments) {
+                const auto& fn = std::get<function_symbol>(context[member].value);
+                frame locals;
+                for (std::size_t i = 0; i < arguments.size(); ++i) {
+                    locals.emplace(fn.parameters.at(i).index, arguments[i]);
+                }
+                if (context.function_syntax(member).is_instruction) std::get<machine_encoding>(expansion->stage).instruction(member);
+                return execute(context.files[member.file_index], fn.declaration, locals, 0);
+            }
+
+            constant_value evaluate(const function_body& file, node_id node, frame locals) {
+                if (std::holds_alternative<block_statement>(file.syntax.tree[node].value)) return execute(file, node, locals, 0);
+                return value(file, node, locals, 0);
+            }
+        };
+
+        class evaluator {
+            compilation_context& context;
+            std::vector<bool> valid;
+
+            struct request {
+                symbol_id callee;
+                std::size_t index;
+            };
+
+            std::deque<request> pending;
+            std::size_t instance_count = 0;
+            frame parameters;
+            std::size_t remaining_concat_bytes = 4 * 1024 * 1024;
+
+            std::size_t trace_budget = 4096;
+
+            void require(compilation_unit_result& file, evaluation_result& result, node_id node, const auto& diagnostic, bool optional = false) {
+                const auto* bound = function_body(file, result).expression_for(node);
+                if (bound && (known(bound->constant) || bound->evaluated_void)) return;
+                try {
+                    std::vector<evaluation_step> steps;
+                    const bool trace = context.trace_evaluation && trace_budget && &result == &file.evaluated;
+                    auto value = interpreter(context, valid, false, trace ? &steps : nullptr)
+                        .evaluate(function_body(file, result), node, parameters);
+                    if (!steps.empty()) {
+                        if (steps.size() > trace_budget) steps.resize(trace_budget);
+                        trace_budget -= steps.size();
+                        file.evaluation_steps.insert_or_assign(node.index, std::move(steps));
+                    }
+                    if (!bound) return; // A constexpr block has no run-time value.
+                    auto folded = *bound;
+                    folded.evaluated_void = bound->type == type_symbol::void_type;
+                    folded.constant = std::move(value);
+                    result.values.insert_or_assign(node.index, std::move(folded));
+                    return;
+                } catch (exception_value raised) {
+                    if (optional) return;
+                    file.binding_diagnostics.push_back({ file.syntax.tree[node].span, file.syntax.language(msg::uncaught_exception, exception_name(context, raised)) });
+                } catch (const evaluation_error& error) {
+                    if (optional) return;
+                    const auto span = &error.file == &file ? error.span : file.syntax.tree[node].span;
+                    file.binding_diagnostics.push_back({ span, error.message });
+                } catch (failure reason) {
+                    if (optional || reason == failure::invalid_source) return;
+                    const auto& language = file.syntax.language;
+                    std::string message;
+                    switch (reason) {
+                        case failure::limit: message = language(msg::constant_limit); break;
+                        case failure::operation: message = language(msg::constant_operation); break;
+                        default: message = diagnostic(); break;
+                    }
+                    file.binding_diagnostics.push_back({ file.syntax.tree[node].span, std::move(message) });
+                }
+                const auto id = file.symbol_for(node);
+                if (id && context.files[id->file_index].function_arguments.contains(id->index))
+                    file.binding_diagnostics.back().instance = *id;
+            }
+
+            static bool equal(const constant_value& a, const constant_value& b) {
+                // Each position has its parameter's type after conversion.
+                if (const auto* text = std::get_if<constant_string>(&a)) return **text == *std::get<constant_string>(b);
+                if (const auto* real = std::get_if<double>(&a)) {
+                    return std::bit_cast<std::uint64_t>(*real) == std::bit_cast<std::uint64_t>(std::get<double>(b));
+                }
+                return a == b;
+            }
+
+            void specialize(compilation_unit_result& file, evaluation_result& result, node_id node, symbol_id callee, std::vector<constant_value> arguments) {
+                auto& owner = context.files[callee.file_index];
+                const auto declaration = std::get<function_symbol>(context[callee].value).declaration;
+                auto& instances = owner.instances[declaration.index];
+                for (std::size_t i = 0; i < instances.size(); ++i) {
+                    if (!std::ranges::equal(instances[i].arguments, arguments, equal)) continue;
+                    result.callees.emplace(node.index, i);
+                    return;
+                }
+                // Publish before checking the body so recursive calls reuse
+                // this instance. A changing sequence of arguments is bounded.
+                if (instance_count >= 4096 || instances.size() >= 256) {
+                    file.binding_diagnostics.push_back({ file.syntax.tree[node].span, file.syntax.language(msg::constant_limit) });
+                    return;
+                }
+                ++instance_count;
+                result.callees.emplace(node.index, instances.size());
+                pending.push_back({ callee, instances.size() });
+                instances.push_back({ std::move(arguments), {} });
+            }
+
+            void check_call(compilation_unit_result& file, evaluation_result& result, node_id node) {
+                const auto& language = file.syntax.language;
+                if (const auto it = file.instruction_calls.find(node.index); it != file.instruction_calls.end()) {
+                    const auto& call = it->second;
+                    const auto& operands = context.instruction_syntax(call.form).operands;
+                    for (std::size_t i = 0; i < operands.size(); ++i) {
+                        if (!call.arguments[i] || !machine::width(operands[i].type.text)) continue;
+                        require(file, result, *call.arguments[i], [&] { return language(msg::machine_immediate, operands[i].id.text); });
+                    }
+                    return;
+                }
+                const auto callee = file.symbol_for(node).value();
+                const auto& declaration = context.function_syntax(callee);
+                if (declaration.evaluation == immediate) {
+                    require(file, result, node, [&] { return language(msg::constant_call, context[callee].name); });
+                    return;
+                }
+
+                const auto& call = std::get<call_expression>(file.syntax.tree[node].value);
+                const auto& params = std::get<function_symbol>(context[callee].value).parameters;
+                const function_body body(file, result);
+                std::vector<constant_value> arguments;
+                for (std::size_t i = 0; i < params.size(); ++i) {
+                    if (!declaration.parameters[i].requires_constant) continue;
+                    const auto& param = context[params[i]];
+                    const auto argument = file.syntax.tree.argument_source(call.arguments[i]);
+                    require(file, result, argument, [&] { return language(msg::constant_argument, param.name); });
+                    arguments.push_back(body.expression_for(argument)->converted_constant());
+                }
+                if (!std::ranges::all_of(arguments, known)) return;
+                if (declaration.evaluation == constant_capable) {
+                    require(file, result, node, [&] { return language(msg::constant_required); }, true);
+                }
+                if (!arguments.empty() && !result.values.contains(node.index)) {
+                    specialize(file, result, node, callee, std::move(arguments));
+                }
+            }
+
+            // A complete subtree is contiguous in the parser's postorder.
+            // Nested calls in required expressions execute in the interpreter,
+            // including the selected arms of short-circuit operators.
+            void check_member(compilation_unit_result& file, evaluation_result& result, std::size_t first, node_id root) {
+                const auto& tree = file.syntax.tree;
+                const auto& language = file.syntax.language;
+                if (const auto* argument = std::get_if<expression_statement>(&tree[root].value); argument && argument->requires_constant) {
+                    require(file, result, argument->expression, [&] { return language(msg::constant_required); });
+                    return;
+                }
+
+                std::vector<node_id> requests;
+                for (std::size_t i = root.index + 1; i > first;) {
+                    const node_id node{ --i };
+                    const auto& syntax = tree[node].value;
+                    if (std::holds_alternative<noexcept_expression>(syntax)) {
+                        while (i > first && tree.nodes[i - 1].span.offset >= tree[node].span.offset) --i;
+                        continue;
+                    }
+                    if (const auto* block = std::get_if<block_statement>(&syntax)) {
+                        if (!block->requires_constant) continue;
+                    } else if (const auto* var = std::get_if<variable_declaration>(&syntax)) {
+                        if (!var->requires_constant) continue;
+                    } else if (std::holds_alternative<call_expression>(syntax)) {
+                        if (file.instruction_calls.contains(node.index)) {
+                            requests.push_back(node);
+                            continue;
+                        }
+                        const auto id = file.symbol_for(node);
+                        if (!id) continue;
+                        const auto* signature = std::get_if<function_symbol>(&context[*id].value);
+                        if (!signature || signature->default_inputs) continue; // Defaults are scheduled with the enclosing call.
+                        const auto& invocation = std::get<call_expression>(syntax);
+                        for (const auto position : std::span(invocation.evaluation_order).last(invocation.defaults_used)) {
+                            const auto arg = invocation.arguments[position];
+                            if (const auto helper = file.symbol_for(arg); helper && context.function_syntax(*helper).has_constant_parameters())
+                                requests.push_back(arg);
+                        }
+                        const auto& function = context.function_syntax(*id);
+                        if (function.evaluation != immediate) {
+                            if (function.evaluation == constant_capable || function.has_constant_parameters()) requests.push_back(node);
+                            continue;
+                        }
+                    } else {
+                        continue;
+                    }
+                    requests.push_back(node);
+                    while (i > first && tree.nodes[i - 1].span.offset >= tree[node].span.offset) --i;
+                }
+                for (auto it = requests.rbegin(); it != requests.rend(); ++it) {
+                    const auto node = *it;
+                    const auto& syntax = tree[node].value;
+                    if (const auto* var = std::get_if<variable_declaration>(&syntax)) {
+                        require(file, result, var->initializer, [&] { return language(msg::constant_required); });
+                    } else if (std::holds_alternative<block_statement>(syntax)) {
+                        require(file, result, node, [&] { return language(msg::constant_block); });
+                    } else {
+                        check_call(file, result, node);
+                    }
+                }
+            }
+
+            void propagate(compilation_unit_result& source, evaluation_result& result, std::size_t first, std::size_t end) {
+                if (!valid_source(source)) return;
+                const function_body file(source, result);
+                const auto& nodes = file.syntax.tree.nodes;
+                for (std::size_t i = first; i < end; ++i) {
+                    const auto& syntax = nodes[i].value;
+                    const auto* bound = file.expression_for({ i });
+                    if (bound && (native_memory(bound->type) || (bound->operation && native_memory(bound->operation->operand_type)))) continue;
+                    const bool member = bound && bound->operation && bound->operation->operation == token_kind::dot;
+                    if (std::holds_alternative<name_expression>(syntax) || (member && std::holds_alternative<qualified_name_expression>(syntax))) {
+                        const auto id = file.symbol_for({ i });
+                        if (!id || !bound || known(bound->constant)) continue;
+                        const auto& owner = context.files[id->file_index];
+                        const bool local = &owner == &source;
+                        if (const auto param = parameters.find(id->index); local && param != parameters.end()) {
+                            auto value = *bound;
+                            value.constant = param->second;
+                            result.values.emplace(i, std::move(value));
+                            continue;
+                        }
+                        const auto* var = std::get_if<variable_symbol>(&context[*id].value);
+                        if (!var || !var->read_only) continue;
+                        const auto& decl = std::get<variable_declaration>(owner.syntax.tree[var->declaration].value);
+                        if (decl.iteration_parameter) continue;
+                        const auto* init = local ? file.expression_for(decl.initializer) : owner.expression_for(decl.initializer);
+                        if (!init || !known(init->constant)) continue;
+                        if (!local && init->type != array_of(type_symbol::register_value)) continue;
+                        auto value = *bound;
+                        value.constant = member ? fold_unary(*bound->operation, init->constant) : init->converted_constant();
+                        result.values.emplace(i, std::move(value));
+                        continue;
+                    }
+                    // Revisit parents of late constants in postorder, without
+                    // executing calls or assignments a second time.
+                    if (!bound || known(bound->constant)) continue;
+                    auto folded = *bound;
+                    if (const auto* group = std::get_if<parenthesized_expression>(&syntax)) {
+                        const auto* inner = file.expression_for(group->expression);
+                        folded.evaluated_void = inner->evaluated_void;
+                        folded.constant = inner->converted_constant();
+                    } else if (const auto* array = std::get_if<array_expression>(&syntax)) {
+                        auto values = std::make_shared<array_value>();
+                        for (const auto element : array->elements) {
+                            const auto& item = *file.expression_for(element);
+                            if (!known(item.constant)) break;
+                            values->elements.push_back(item.converted_constant());
+                        }
+                        if (values->elements.size() == array->elements.size()) folded.constant = std::move(values);
+                    } else if (const auto* item = std::get_if<subscript_expression>(&syntax)) {
+                        if (!is_array_type(file.expression_for(item->array)->type)) continue;
+                        if (auto issue = array_bounds_error(context, file, nodes, *item)) {
+                            source.binding_diagnostics.push_back(std::move(*issue));
+                            continue;
+                        }
+                        folded.constant = fold_subscript(file.expression_for(item->array)->constant, file.expression_for(item->index)->converted_constant());
+                    } else if (const auto* unary = std::get_if<unary_expression>(&syntax)) {
+                        if (!bound->operation) continue;
+                        folded.constant = fold_unary(*bound->operation, file.expression_for(unary->operand)->converted_constant());
+                    } else if (const auto* binary = std::get_if<binary_expression>(&syntax)) {
+                        const auto left = file.expression_for(binary->left)->converted_constant();
+                        const auto right = file.expression_for(binary->right)->converted_constant();
+                        folded.constant = fold_binary(binary->operation, left, right, remaining_concat_bytes);
+                    }
+                    if (folded.evaluated_void || known(folded.constant)) result.values.emplace(i, std::move(folded));
+                }
+            }
+
+        public:
+            explicit evaluator(compilation_context& context) : context(context) {
+                for (const auto& file : context.files) valid.push_back(valid_source(file));
+            }
+
+            void run() {
+                for (std::size_t i = 0; i < context.files.size(); ++i) {
+                    if (!valid[i]) continue;
+                    auto& file = context.files[i];
+                    const auto& tree = file.syntax.tree;
+                    std::size_t first = 0;
+                    for (const auto root : std::get<compilation_unit>(tree[tree.root].value).members) {
+                        const auto* function = std::get_if<function_declaration>(&tree[root].value);
+                        if (!function || (function->patterns.empty() && function->evaluation != immediate && !function->has_constant_parameters())) {
+                            const auto start = file.binding_diagnostics.size();
+                            check_member(file, file.evaluated, first, root);
+                            if (function && function->template_origin) {
+                                for (auto j = start; j < file.binding_diagnostics.size(); ++j) {
+                                    auto& diagnostic = file.binding_diagnostics[j];
+                                    if (!diagnostic.instance) diagnostic.instance = file.symbol_for(root);
+                                }
+                            }
+                        }
+                        first = root.index + 1;
+                    }
+                }
+                // Instructions in one file may use an array evaluated in another.
+                // Propagate only after the required values exist in every file.
+                for (auto& file : context.files) {
+                    const auto& machines = file.syntax.machines;
+                    if (file.evaluated.values.empty() && machines.architectures.empty() && machines.instructions.empty()) continue;
+                    propagate(file, file.evaluated, 0, file.syntax.tree.nodes.size());
+                }
+                while (!pending.empty()) {
+                    const auto [id, index] = pending.front();
+                    pending.pop_front();
+                    if (!valid[id.file_index]) continue;
+                    auto& file = context.files[id.file_index];
+                    const auto& function = std::get<function_symbol>(context[id].value);
+                    auto& instance = file.instances.at(function.declaration.index)[index];
+                    parameters.clear();
+                    std::size_t argument = 0;
+                    for (const auto parameter : function.parameters) {
+                        if (!std::get<parameter_symbol>(context[parameter].value).requires_constant) continue;
+                        parameters.emplace(parameter.index, instance.arguments[argument++]);
+                    }
+                    const auto& tree = file.syntax.tree;
+                    const auto root = *context.function_syntax(id).body();
+                    auto first = root.index;
+                    while (first && tree.nodes[first - 1].span.offset >= tree[root].span.offset) --first;
+                    const auto start = file.binding_diagnostics.size();
+                    check_member(file, instance.evaluated, first, root);
+                    if (context.function_syntax(id).template_origin) {
+                        for (auto j = start; j < file.binding_diagnostics.size(); ++j) {
+                            auto& diagnostic = file.binding_diagnostics[j];
+                            if (!diagnostic.instance) diagnostic.instance = id;
+                        }
+                    }
+                    propagate(file, instance.evaluated, first, root.index);
+                }
+            }
+        };
+    }
+
+    constant_value expand_machine(const compilation_context& context, const machine_expansion& expansion, symbol_id member, std::span<const constant_value> arguments) {
+        const auto& language = context.files[member.file_index].syntax.language;
+        try {
+            return interpreter(context, expansion).expand(member, arguments);
+        } catch (exception_value raised) {
+            throw std::invalid_argument(language(msg::uncaught_exception, exception_name(context, raised)));
+        } catch (const evaluation_error& error) {
+            throw std::invalid_argument(language(msg::machine_expansion, context[member].name, error.message));
+        } catch (failure reason) {
+            const auto message = reason == failure::limit ? msg::constant_limit : msg::constant_operation;
+            throw std::invalid_argument(language(msg::machine_expansion, context[member].name, language(message)));
+        }
+    }
+
+    constant_value evaluate_build(const compilation_context& context, symbol_id entry, constant_value argument) {
+        const auto& language = context.files[entry.file_index].syntax.language;
+        const auto& function = std::get<function_symbol>(context[entry].value);
+        try {
+            return interpreter(context, function.return_type).expand(entry, { &argument, 1 });
+        } catch (exception_value raised) {
+            throw std::invalid_argument(language(msg::uncaught_exception, exception_name(context, raised)));
+        } catch (const evaluation_error& error) {
+            throw std::invalid_argument(error.message);
+        } catch (failure reason) {
+            throw std::invalid_argument(language(reason == failure::limit ? msg::constant_limit : msg::constant_operation));
+        }
+    }
+
+    constant_value template_constant(const compilation_context& context, const compilation_unit_result& file, node_id node) {
+        if (!valid_source(file)) return {};
+        std::vector<bool> valid;
+        for (const auto& unit : context.files) valid.push_back(valid_source(unit));
+        try {
+            return interpreter(context, valid, true).evaluate(file, node, {});
+        } catch (failure) {
+            return {};
+        } catch (const evaluation_error&) {
+            return {};
+        } catch (exception_value) {
+            return {};
+        }
+    }
+
+    void evaluate_constants(compilation_context& context) {
+        if (std::ranges::any_of(context.files, [](const auto& file) { return file.syntax.has_constant_evaluation || !file.instruction_calls.empty(); })) {
+            evaluator(context).run();
+        }
+        finish_control_flow(context);
+        check_memory(context);
+        check_view_lifetimes(context);
+    }
+}

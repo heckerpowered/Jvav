@@ -1,8 +1,10 @@
+#include <code_analysis/binding/evaluation.h>
+#include <code_analysis/binding/exceptions.h>
 #include <code_analysis/binding/inlining.h>
 #include <code_analysis/incremental.h>
 
 #include <code_analysis/parser/parse_members.h>
-#include <code_analysis/binding/file_binding.h>
+#include <code_analysis/binding/templates.h>
 
 #include <algorithm>
 #include <unordered_set>
@@ -14,6 +16,7 @@ namespace mamba {
             std::vector<symbol_id> functions;
             std::vector<std::string> external_calls;
             std::size_t local_diagnostics = 0;
+            bool uses_templates = false;
 
             bool affected_by(const compilation_context& context, const std::unordered_set<std::string>& names) const {
                 // A new declaration can resolve a missing call or turn a
@@ -31,9 +34,20 @@ namespace mamba {
         // Callers retain symbol IDs. Even with an identical signature, adding
         // a local earlier in the defining file can change the function's ID.
         struct signature {
+            struct parameter_info {
+                std::string name;
+                type_symbol type;
+                borrow_kind borrow;
+                bool has_default;
+                bool operator==(const parameter_info&) const = default;
+            };
             symbol_id id;
             type_symbol result;
-            std::vector<type_symbol> parameters;
+            std::vector<parameter_info> parameters;
+            bool unsafe_call;
+            bool is_static;
+            bool noreturn;
+            std::vector<std::optional<std::size_t>> scalars;
 
             bool operator==(const signature&) const = default;
         };
@@ -45,9 +59,13 @@ namespace mamba {
                 for (const auto id : functions) {
                     const auto& item = context[id];
                     const auto& function = std::get<function_symbol>(item.value);
-                    signature entry{ id, function.return_type, {} };
+                    const auto& syntax = context.function_syntax(id);
+                    signature entry{ id, function.return_type, {}, syntax.unsafe_call, syntax.is_static, function.noreturn, { item.scalar } };
                     for (const auto parameter : function.parameters) {
-                        entry.parameters.push_back(std::get<parameter_symbol>(context[parameter].value).type);
+                        const auto& param = std::get<parameter_symbol>(context[parameter].value);
+                        entry.scalars.push_back(context[parameter].scalar);
+                        const auto& declared = syntax.parameters[entry.parameters.size()];
+                        entry.parameters.push_back({ context[parameter].name, param.type, param.borrow, declared.default_value.has_value() });
                     }
                     declarations[item.name].push_back(std::move(entry));
                 }
@@ -68,12 +86,17 @@ namespace mamba {
     } // namespace
 
     struct incremental_compilation::cache {
+        // Compare the source schema before publishing class fields and generated records.
+        std::optional<declaration_index> source_schema;
+        std::set<std::string, std::less<>> template_names;
         std::vector<dependencies> files;
         std::vector<detail::file_effects> effects;
     };
 
-    incremental_compilation::incremental_compilation(language_pack language) :
-        previous(std::make_unique<cache>()), language(std::move(language)) {}
+    incremental_compilation::incremental_compilation(language_pack language, bool trace_evaluation) :
+        previous(std::make_unique<cache>()), language(std::move(language)) {
+        context.trace_evaluation = trace_evaluation;
+    }
 
     incremental_compilation::~incremental_compilation() = default;
 
@@ -83,7 +106,7 @@ namespace mamba {
         std::vector<std::size_t> changed;
         std::vector<std::string_view> texts;
         for (std::size_t i = 0; i < context.files.size(); ++i) {
-            if (i >= sources.size() || sources[i].previous_index != i) {
+            if (i >= sources.size() || sources[i].previous_index != i || previous->files[i].uses_templates) {
                 before.collect(context, previous->files[i].functions);
             }
         }
@@ -97,6 +120,9 @@ namespace mamba {
                 next[i].syntax.language = language;
             } else if (*old == i) {
                 next[i] = std::move(context.files[i]);
+                next[i].evaluated = {};
+                next[i].evaluation_steps.clear();
+                next[i].instances.clear();
                 next[i].binding_diagnostics.resize(previous->files[i].local_diagnostics);
             } else {
                 next[i].syntax = std::move(context.files.at(*old).syntax);
@@ -125,34 +151,116 @@ namespace mamba {
             }
         }
 
+        // Instances are numbered in demand order. Rebuild producers and potential
+        // consumers together, including calls that failed deduction last time.
+        std::set<std::string, std::less<>> template_names;
+        bool has_records = false;
         declaration_index declarations;
+        pending_types pending;
         for (std::size_t i = 0; i < sources.size(); ++i) {
-            declarations.collect(i, sources[i].text, context.files[i].syntax.tree);
+            auto& tree = context.files[i].syntax.tree;
+            auto& members = std::get<compilation_unit>(tree.nodes[tree.root.index].value).members;
+            while (!members.empty() && members.back().index > tree.root.index) members.pop_back();
+            tree.nodes.resize(tree.root.index + 1);
+            for (const auto node : members) {
+                const auto* fn = std::get_if<function_declaration>(&tree[node].value);
+                const auto* record = std::get_if<native_type_declaration>(&tree[node].value);
+                if (fn && (fn->extension || !fn->patterns.empty())) template_names.emplace(fn->name.text(sources[i].text));
+                if (record && (record->is_class || !record->patterns.empty())) {
+                    template_names.emplace(record->name.text(sources[i].text));
+                    has_records = true;
+                }
+            }
+            declarations.collect(i, sources[i].text, context.files[i].syntax.tree, pending);
         }
+        declarations.resolve_types(pending);
         // Enum identities and ordinal constants can be embedded anywhere in
         // bound expressions. Keep syntax and refresh bindings on a schema edit.
-        const bool types_changed = declarations != context.declarations;
+        const bool types_changed = declarations != (previous->source_schema ? *previous->source_schema : context.declarations);
+        if (has_records) {
+            previous->source_schema = declarations;
+            // A non-template factory can expose a generated record without its
+            // caller ever spelling the type. Include such signatures by name.
+            const auto record_names = template_names;
+            for (std::size_t i = 0; i < sources.size(); ++i) {
+                const auto& tree = context.files[i].syntax.tree;
+                auto depends = [&](source_span span) {
+                    const auto type = path_name(span.text(sources[i].text));
+                    return type.contains('<') || record_names.contains(short_name(type.substr(0, type.find_first_of("*[?"))));
+                };
+                for (auto node : std::get<compilation_unit>(tree[tree.root].value).members) {
+                    const auto* fn = std::get_if<function_declaration>(&tree[node].value);
+                    if (fn && ((fn->return_type && depends(*fn->return_type)) ||
+                        std::ranges::any_of(fn->parameters, depends, &parameter::type)))
+                        template_names.emplace(fn->name.text(sources[i].text));
+                }
+            }
+        } else previous->source_schema.reset();
+        const bool names_changed = template_names != previous->template_names;
+        previous->template_names = std::move(template_names);
         context.declarations = std::move(declarations);
-        auto rebind = [&](std::size_t i) {
+        context.vector_providers.clear();
+        auto reset_binding = [&](std::size_t i) -> detail::file_binding& {
             auto& file = context.files[i];
             auto syntax = std::move(file.syntax);
             file = {};
             file.syntax = std::move(syntax);
-            start_binding(i).bind_remaining(i);
+            return start_binding(i);
         };
+        auto rebind = [&](std::size_t i) { reset_binding(i).bind_remaining(i); };
 
+        detail::template_registry templates(context);
+        for (std::size_t i = 0; i < sources.size(); ++i) {
+            auto& cached = previous->files[i];
+            const bool was_dependent = cached.uses_templates;
+            if (names_changed || sources[i].previous_index != i) {
+                cached.uses_templates = false;
+                if (!previous->template_names.empty()) {
+                    const auto text = sources[i].text;
+                    // A lexical dependency also covers unfinished type annotations,
+                    // qualified names and newly introduced specializations.
+                    cached.uses_templates = std::visit([&](const auto& tokens) {
+                        for (std::size_t j = 0; j < tokens.kinds.size(); ++j) {
+                            if (tokens.kinds[j] == token_kind::identifier &&
+                                previous->template_names.contains(text.substr(tokens.starts[j], tokens.lengths[j]))) return true;
+                        }
+                        return false;
+                    }, lex({ 0, text }));
+                }
+            }
+            const auto& file = context.files[i];
+            if (!bindings[i] && (types_changed || was_dependent || cached.uses_templates || !file.receiver_calls.empty() ||
+                std::ranges::any_of(file.syntax.tree.nodes, [](const auto& node) {
+                    if (const auto* fn = std::get_if<function_declaration>(&node.value))
+                        return std::ranges::any_of(fn->parameters, [](const auto& p) { return p.default_value.has_value(); });
+                    const auto* call = std::get_if<call_expression>(&node.value);
+                    // Synthesized defaults were trimmed along with instances.
+                    return call && (call->method || call->defaults_used);
+                }) ||
+                sources[i].previous_index != i || !file.template_definitions.empty() ||
+                !file.function_arguments.empty() || !file.record_arguments.empty())) reset_binding(i);
+            if (bindings[i] && !previous->template_names.empty()) templates.collect_records(i, *bindings[i]);
+        }
+        templates.publish_records();
         exports after;
         for (std::size_t i = 0; i < sources.size(); ++i) {
-            if (!types_changed && sources[i].previous_index == i) continue;
-            if (bindings[i]) bindings[i]->bind_remaining(i);
-            else rebind(i);
+            if (!bindings[i]) continue;
+            bindings[i]->bind_remaining(i);
             after.collect(context, bindings[i]->functions);
         }
-        const auto names = after.changes_from(before);
+        auto names = after.changes_from(before);
+        for (const auto& [name, forms] : context.instructions) names.insert(name);
+        for (const auto& file : context.files) {
+            for (const auto& ins : file.syntax.machines.instructions) names.insert(qualify(file.scope.name, ins.id.text));
+        }
         std::vector<std::size_t> rebound;
         for (std::size_t i = 0; i < sources.size(); ++i) {
             auto& cached = previous->files[i];
-            if (!bindings[i] && !names.empty() && cached.affected_by(context, names)) rebind(i);
+            const auto& machines = context.files[i].syntax.machines;
+            // A target can acquire new overloads, inherited members and
+            // helper signatures in another file without changing its own text.
+            const bool machine_file = !machines.architectures.empty() || !machines.instructions.empty();
+            if (!bindings[i] && (machine_file || (!names.empty() && cached.affected_by(context, names)))) rebind(i);
             if (bindings[i]) {
                 rebound.push_back(i);
                 cached.functions = std::move(bindings[i]->functions);
@@ -160,6 +268,15 @@ namespace mamba {
                 for (const auto& [name, calls] : bindings[i]->pending_calls) {
                     if (name.contains('.')) {
                         cached.external_calls.push_back(name);
+                        bool ambiguous = false;
+                        const auto qualifier = std::string_view(name).substr(0, name.rfind('.'));
+                        const auto& scope = context.files[i].scope;
+                        const auto imported = scope.imported_namespace(qualifier, ambiguous);
+                        if (!imported.empty()) cached.external_calls.push_back(qualify(imported, short_name(name)));
+                        // Keep the member key even for a call that failed before the method was added.
+                        const auto type = context.declarations.resolve(scope, qualifier, ambiguous);
+                        if (is_struct_type(type) || is_class_type(type))
+                            cached.external_calls.push_back(method_key(context.declarations.native_definition(type).name, short_name(name)));
                     } else {
                         const auto& scope = context.files[i].scope;
                         cached.external_calls.push_back(qualify(scope.name, name));
@@ -172,12 +289,23 @@ namespace mamba {
 
         // Signatures are explicit, so rebinding a caller cannot change its
         // exports. Effects, however, can propagate through arbitrarily many calls.
+        for (const auto i : rebound) templates.collect(i, *bindings[i]);
+        templates.publish();
+        machine::index_functions(context);
+        for (const auto i : rebound) bindings[i]->finish();
+        templates.bind_bodies();
         for (const auto i : rebound) {
-            bindings[i]->finish();
+            bindings[i]->bind_machine_members();
             previous->files[i].local_diagnostics = context.files[i].binding_diagnostics.size();
         }
+        detail::infer_receivers(context);
         detail::plan_inlining(context);
+        detail::infer_exceptions(context);
+        detail::bind_heap_provider(context);
         detail::check_purity(context, previous->effects);
+        detail::check_constant_time(context, previous->effects);
+        detail::evaluate_constants(context);
+        machine::bind_declarations(context);
         return rebound;
     }
 } // namespace mamba

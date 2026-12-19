@@ -11,6 +11,7 @@ namespace mamba {
     };
 
     struct end_of_body {};
+    struct unreachable_terminator {};
 
     struct jump {
         block_id target;
@@ -26,7 +27,13 @@ namespace mamba {
         node_id statement;
     };
 
-    using block_terminator = std::variant<end_of_body, jump, conditional_jump, return_terminator>;
+    struct throw_terminator { node_id expression; };
+    using block_terminator = std::variant<end_of_body, jump, conditional_jump, return_terminator, throw_terminator, unreachable_terminator>;
+
+    struct catch_target {
+        std::optional<node_id> pattern;
+        block_id target;
+    };
 
     struct basic_block {
         // Variable declarations and expressions in execution order. A branch
@@ -38,9 +45,15 @@ namespace mamba {
         // from the entry, even when a disconnected loop has predecessors.
         std::vector<block_id> predecessors;
         bool reachable = false;
+        // Innermost handlers first. Handler bodies inherit only outer handlers.
+        std::vector<catch_target> handlers{};
+        // Class declarations whose scopes were exited on the incoming edge.
+        // A handler may be reached before some of these slots are initialized.
+        std::vector<node_id> release_on_entry{};
 
         // Direct successors only, true edge first for a conditional jump.
         void for_each_successor(auto visit) const {
+            for (const auto& handler : handlers) visit(handler.target);
             if (const auto* edge = std::get_if<jump>(&terminator)) {
                 visit(edge->target);
             } else if (const auto* branch = std::get_if<conditional_jump>(&terminator)) {

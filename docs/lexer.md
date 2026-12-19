@@ -1,10 +1,10 @@
 # The Mamba front end
 
-Mamba reads source files, parses them into syntax trees, resolves names and types, and checks control flow and purity. The compiler and language server share this analysis.
+Mamba reads source files, parses them into syntax trees, resolves names and types, checks control flow and purity, and infers escaping exceptions. The compiler and language server share this analysis.
 
 - To use the front end from C++, start with [the integration guide](#7-integration).
 - To change how Mamba scans source files, see [the lexer core](#2-lexer-core) and [chunk boundaries](#3-safe-chunk-boundaries).
-- To trace a diagnostic, follow [name lookup](#8-declarations-and-name-lookup), [semantic binding](#9-semantic-binding), [control flow](#10-statement-lowering-and-control-flow-graphs) and [purity checking](#11-purity-checking).
+- To trace a diagnostic, follow [name lookup](#8-declarations-and-name-lookup), [semantic binding](#9-semantic-binding), [control flow](#10-statement-lowering-and-control-flow-graphs), [purity checking](#11-purity-checking) and [exception inference](#111-inferred-exceptions).
 
 The lexer processes read-only source ranges and produces ordered tokens, line starts and diagnostics. Task order, chunk boundaries and SIMD width must all yield the same result for a given input.
 
@@ -22,7 +22,7 @@ Each file enters the scheduler independently. Parsing can start on file B as soo
 
 | Unit | Boundaries | Purpose |
 | --- | --- | --- |
-| Source chunk | At file boundaries or just after a complete line break | Run in parallel with separate output for each chunk |
+| Source chunk | At file boundaries or just after a complete line break outside a block comment | Run in parallel with separate output for each chunk |
 | SIMD vector | A fixed number of consecutive bytes | Search bytes in parallel within a chunk, even across token boundaries |
 | Token | Defined by the lexical rules | Smallest unit of parser input |
 
@@ -50,6 +50,7 @@ Each scanner takes the **remaining unconsumed bytes** as input. Only the outer l
 | `scan_chunk` | Skip horizontal whitespace and record the offset after each line break. |
 | `scan_identifier_or_keyword` | Read the entire identifier before passing its spelling to `classify_keyword`. |
 | `scan_integer` | Return the token length and either an integer value or a diagnostic. |
+| `scan_character` | Consume a single-quoted character literal and its optional prefix, stopping at a line break. |
 | `scan_string` | Distinguish plain strings, escaped strings and unterminated strings. |
 | `scan_punctuation` | Select the longest valid operator or punctuation mark. |
 
@@ -57,14 +58,15 @@ The first byte selects the scanner. Each iteration consumes at least one byte. A
 
 ## 3. Safe chunk boundaries
 
-Under the current lexical rules, identifiers, integers, operators and strings cannot cross a physical line break. There are no multiline comments. Whitespace can span lines, but the parser consumes no whitespace tokens. Even recovery from an unterminated string stops before the line break. Scanning can therefore start independently after a complete line break.
+Identifiers, integers, operators, character literals, strings and `//` comments end on the same physical line. A block comment can extend across several lines. The scanner records each comment's byte range for the language server and preserves its line breaks in the line index. The parser sees only the surrounding tokens.
 
 The [scheduler](../src/mamba/src/code_analysis/lexer/pipeline.cpp) plans chunks incrementally. Let `B` be the target chunk size in bytes.
 
 1. For the first chunk, start searching at offset `B`. For subsequent chunks, start at the first multiple of `B` at or after the chunk's start.
 2. Find the next CR or LF. Include that byte in the chunk. If a CR is immediately followed by LF, include both bytes even if the pair crosses a window boundary.
-3. If the search reaches EOF, include the remaining bytes in the final chunk. A trailing line break creates no extra chunk. An empty file still gets one delivery so the consumer can observe EOF.
-4. Schedule the chunk as soon as its bounds and buffer reservation are available. Limit the number of chunks in flight per file to avoid scanning the entire file before parsing starts.
+3. If a block comment crosses the proposed boundary, extend the chunk to the first line break outside the comment. Skip delimiters inside character literals, strings and line comments. A block comment ends at the first `*/`. An unterminated comment extends to EOF and produces a diagnostic at its opening delimiter.
+4. If the search reaches EOF, include the remaining bytes in the final chunk. A trailing line break creates no extra chunk. An empty file still gets one delivery so the consumer can observe EOF.
+5. Schedule the chunk as soon as its bounds and buffer reservation are available. Limit the number of chunks in flight per file to avoid scanning the entire file before parsing starts.
 
 A file containing one very long line may yield only one chunk. SIMD still applies within it. Any change that allows a token to span physical lines must also account for chunk boundaries.
 
@@ -84,7 +86,23 @@ The scalar and SIMD implementations share the same token rules. Vector operation
 
 The scanner consumes each mask where it is produced. Short tokens can take the scalar path directly. Punctuation occupies at most two bytes. The current byte and one bounded lookahead suffice for the longest match. For example, `===` yields `==` followed by `=`. This avoids consuming overlapping candidates twice or recognizing operators inside strings as separate tokens.
 
+### Character types and literals
+
+`char` is an alias for `char8`. Each character type holds one unsigned code unit. Each has a distinct type identity and follows the arithmetic and conversion rules of the unsigned integer of the same width.
+
+| Type | Width | Literal | Value |
+| --- | --- | --- | --- |
+| `char`, `char8` | 8 bits | `'A'` or `u8'A'` | 0x41 |
+| `char16` | 16 bits | `u'中'` | 0x4E2D |
+| `char32` | 32 bits | `U'😀'` | 0x1F600 |
+
+The lexer reads the prefix and quoted contents as a single token. The parser decodes one Unicode scalar from UTF-8 source or a Unicode escape (`\u` with four hex digits or `\U` with eight). The scalar must fit in one code unit of the selected encoding. For example, `'中'` needs three UTF-8 bytes and `u'😀'` needs a UTF-16 surrogate pair, so both are errors. The prefix determines the type even when an assignment declares a wider destination.
+
+Character literals accept `\0`, `\a`, `\b`, `\f`, `\n`, `\r`, `\t`, `\v`, `\\`, `\'` and `\"`. Use `\x` followed by one or more hexadecimal digits for a raw code unit within the type's unsigned range. For example, `'\xFF'` stores byte 255 and `u'\xD800'` stores a single surrogate. Raw units can be used to process incomplete or ill-formed input. Empty literals, multiple characters, invalid escapes and overflow are diagnosed.
+
 ### Strings and backslashes
+
+Source text inside double quotes must be valid UTF-8 after escape processing. An unprefixed literal or `u8"…"` has type `string` (`string8`). The parser encodes `u"…"` as `string16` and `U"…"` as `string32`, using the native byte order of the target. Prefixes are adjacent to the opening quote. See [strings and views](../src/stdlib/README.md#strings-and-views) for indexing, slicing and ownership.
 
 A backslash copies the next character literally into the string value and contributes no character of its own. A physical line break always stops the scan. Line continuation and escaping a quote by doubling it are unsupported.
 
@@ -99,12 +117,12 @@ Starting after the opening quote, search for the next special byte. At a backsla
 
 A CR, LF, end of file or lone trailing backslash before the closing quote produces one unterminated string diagnostic. The error token covers every byte from the opening quote up to the line break or end of file, including any trailing backslash. The whitespace scanner consumes the line break. A zero-length diagnostic at the end of the file is valid, but the scanner must never read a byte at that position.
 
-An unescaped string borrows the source range between the quotes. When constructing a literal with escapes, the parser decodes it once and the syntax tree owns the result. Scanning and decoding follow the same escape rules.
+An unescaped UTF-8 string borrows the source range between the quotes. The syntax tree owns the decoded bytes for escaped and wide literals. Scanning and decoding follow the same escape rules.
 
 ### Other lexical conventions
 
 - Identifiers match `[A-Za-z_][A-Za-z_0-9]*`. Keyword matching is exact and case-sensitive and runs after the full spelling has been consumed. For example, `extern` is a keyword, while `external` and `to` are identifiers.
-- The lexer recognizes decimal, leading-zero octal, `0b` or `0B` binary and `0x` or `0X` hexadecimal notation. A single `0` is valid. An explicit prefix must start with zero and be followed by at least one valid digit. The lexer diagnoses missing digits, digits invalid for the base and values outside the range of `uint64_t`. An invalid value must remain distinguishable from a valid zero.
+- The lexer recognizes decimal, leading-zero octal, `0b` or `0B` binary and `0x` or `0X` hexadecimal notation. A single `0` is valid. An explicit prefix must start with zero and be followed by at least one valid digit. The lexer diagnoses missing digits and digits invalid for the base. A wider magnitude uses a dedicated token whose source span supplies the digits during binding. An invalid value must remain distinguishable from a valid zero.
 - Octal scanning starts only when an octal digit immediately follows `0`. The literal `08` still takes the decimal path. After a digit invalid for the selected base, recovery consumes the remaining consecutive decimal digits so that `0b102` cannot split into two valid integers.
 - The [token kinds](../src/mamba/include/code_analysis/lexer/lexer.h) list the supported operators and punctuation. File length determines EOF. An embedded NUL leaves the rest of the file available for scanning. Unrecognized bytes outside strings follow the invalid-byte recovery rule.
 
@@ -160,9 +178,9 @@ The command-line driver maps each input file through fast_io and passes read-onl
 
 Each file has a [recursive descent parser](../src/mamba/src/code_analysis/parser/parser.cpp). When a chunk runs out, the grammar rule waiting for the next token suspends. The callback returns and releases the current chunk. Parsing resumes at the same point when the next chunk arrives. A whitespace-only chunk cannot end an expression. Only the end of the file produces EOF. Files can be parsed concurrently, while grammar rules within one file run in source order.
 
-A [`syntax_tree`](../src/mamba/include/code_analysis/parser/syntax_tree.h) connects parent and child nodes using file-local node indices. Identifiers and unescaped strings store byte ranges into the original file. Escaped strings store the decoded result. Callers that need to recover the original spelling should retain the same source snapshot. On a syntax error, missing tokens have zero-length ranges and missing or invalid expressions retain error nodes.
+A [`syntax_tree`](../src/mamba/include/code_analysis/parser/syntax_tree.h) connects parent and child nodes using file-local node indices. Identifiers and unescaped UTF-8 strings store byte ranges into the original file. Escaped and wide strings store the decoded result. Callers that need to recover the original spelling should retain the same source snapshot. On a syntax error, missing tokens have zero-length ranges and missing or invalid expressions retain error nodes.
 
-A `for` header takes the form `for (initializer : condition : update)`. Assignment associates to the right and other binary operators associate to the left. The operand of `return` must start on the same line as the keyword. The parser checks the original bytes between the keyword and the next token, including when a line break falls on a chunk boundary.
+A `for` header takes the form `for (initializer : condition : update)` or, for a parameter pack, `for (item in pack)`. Assignment and `??` associate to the right. Other binary operators associate to the left. The operand of `return` must start on the same line as the keyword. The parser checks the original bytes between the keyword and the next token, including when a line break falls on a chunk boundary.
 
 By default, chunks target 64 KiB, each file can have up to 8 chunks in flight and the global budget for estimated in-flight column storage is 256 MiB. A chunk exceeding the budget runs alone. With GCC or Clang, the SSE2 and little-endian AArch64 NEON paths process 16 bytes at a time. Other targets and tails shorter than a vector use the scalar path.
 
@@ -170,7 +188,9 @@ By default, chunks target 64 KiB, each file can have up to 8 chunks in flight an
 
 After parsing a top-level member, the parser invokes [declaration binding](../src/mamba/src/code_analysis/binding/declarations.cpp) on the same worker. The callback borrows existing nodes only for the duration of the call and retains node indices between calls. Each file maintains its own scopes, symbols and unresolved calls. Other files can continue lexing and parsing.
 
-The binder registers a function's name, registers its parameters in source order and then looks up names in its body. Recursive calls can therefore see the complete signature. The binder groups forward calls within the file by function name and resolves them when the signature becomes available. After parsing all files, the compilation context collects functions in input order and resolves outstanding calls. Functions with the same name currently produce a duplicate declaration diagnostic. Overload resolution is still unsupported.
+The binder registers a function's name, registers its parameters in source order and then looks up names in its body. Recursive calls can therefore see the complete signature. The binder groups forward calls within the file by function name and resolves them when the signature becomes available. After parsing all files, the compilation context collects functions in input order and resolves outstanding calls. Each name in a namespace identifies one ordinary function or one primary template with its specializations. Ordinary function overloading is unsupported.
+
+A function with an explicit non-`void` result may use an expression body. The parser represents `fun answer(): int = 42` as a block containing `return 42`. Return conversions and diagnostics apply to both forms.
 
 Top-level [`extern` declarations](llvm.md#external-functions) follow the same name lookup and call checks as ordinary functions. Each function in a declaration block is a separate top-level member. Its signature becomes available as soon as the parser reads the parameters and return type. Use `context.function_syntax(id).external()` to read the ABI from the declaration. External functions have no body, so `flow_for` returns a null pointer for them.
 
@@ -178,17 +198,98 @@ Top-level variables are local to their file. The binder processes the initialize
 
 The [`compilation_context`](../src/mamba/include/code_analysis/compilation.h) owns each file's syntax tree, symbols and diagnostics. Use `files[i].symbol_for(node)` to get a `symbol_id` from a declaration or reference in the current file, then read the target symbol with `context[id]`. For cross-file references, the ID identifies the target file. The `loop_targets` map associates each valid `break` or `continue` node index with the node ID of its innermost enclosing loop.
 
+### Function templates
+
+The [working draft](draft/chapters/templates.tex) defines deduction, specialization and instantiation. A visible type name such as `int` in a declaration pattern matches that type. A fresh name introduces a type parameter. A parameter such as `N: int` binds a compile-time value.
+
+```jvav
+fun max<T>(a: T, b: T): T {
+    if (a > b) return a
+    return b
+}
+
+consteval fun factorial<N: int>(): int = N * factorial<N - 1>()
+consteval fun factorial<0>(): int = 1
+```
+
+`max(1, 2)` and `max<int>(1, 2)` select the same instance. Keep the opening `<` adjacent to the function name. Supply value arguments explicitly. Each step of `factorial<5>()` requests a new instance until the specialization for zero stops the recursion.
+
+The [template registry](../src/mamba/src/code_analysis/binding/templates.cpp) collects definitions across files, selects the unique most specialized match and publishes the concrete signature before binding the body. A partial specialization such as `scale<T, 0>` still binds `T`. A matching `scale<int, 0>` takes precedence for `int`. Only the selected definition and the selected arm of each `if constexpr` undergo semantic binding.
+
+### Compile-time values
+
+Value arguments and `if constexpr` conditions must be available when the binder selects an instance or branch. Arithmetic, template constants and `__is_same<T, U>()` can fold directly. The [constant evaluator](../src/mamba/src/code_analysis/binding/evaluation.cpp) can also run a `constexpr` or `consteval` function whose body has already been bound and lowered. Calls that still need a queued instance body cannot supply a value at this point.
+
+Use `N: auto` to retain the argument's static type or specify a type to convert the constant before matching. Integer, character, Boolean and enum arguments compare by value. Floating-point arguments compare by bit pattern, strings by encoded contents and constant structs by field values in declaration order. Pointer arguments can be `nullptr` or the address of a named object with static storage. A class instance cannot be a value argument.
+
+### Parameter packs
+
+```jvav
+fun count<T...>(args: T...): int = args.length
+fun forward<T...>(args: T...): int = count<T...>(args...)
+fun sum<T...>(args: T...): int = (0 + ... + args)
+consteval fun product<N: int...>(): int = (1 * ... * N)
+
+fun total<T...>(args: T...): int {
+    var result = 0
+    for (x in args) result += x
+    return result
+}
+```
+
+Put a single pack last in each parameter list. [Expansion](../src/mamba/src/code_analysis/binding/template_expansion.cpp) gives every argument its own parameter and static type. The caller evaluates each argument once. The binder copies the loop body into a fresh scope per element in order. Empty packs omit the body. A return exits the enclosing function. The expansion introduces no jump target for `break` or `continue`.
+
+For `items: view T...`, deduction maps each owning string to the corresponding string view. Other inferred argument types are unchanged. Explicit type arguments still specify their exact types. The normal view lifetime rules apply. The printing functions use this form to borrow text for the duration of a call.
+
+For `items: mut T...`, each element is a mutable borrow. The caller must supply distinct writable locations with the exact types expected after substitution. A loop over the pack or a forwarded expansion can update the original locations. For example, [`scan(input, count, enabled)`](../src/stdlib/README.md#generic-io) can write an integer and a Boolean in one call.
+
+For a binary operator `op`, `(... op args)` folds left and `(args op ...)` folds right. Use `(initial op ... op args)` or `(args op ... op initial)` to supply an initial value. Empty packs produce the initial value. With no initial value, only `&&` and `||` accept an empty pack, yielding `true` and `false` respectively.
+
+### Struct and class templates
+
+```jvav
+struct buffer<T, N: int> { val data: T[N] }
+struct pair<T, U> {
+    val first: T
+    val second: U
+}
+struct pair<T, T> {
+    val left: T
+    val right: T
+}
+
+class box<T> { var value: T }
+class box<bool> { var flag: bool }
+
+fun shared(): int {
+    val a = box<int>(1)
+    val b = a
+    b.value = 2
+    return a.value
+}
+```
+
+Declare each field with `val` or `var`. Commas between fields are optional. A struct field is writable only when the field is declared with `var` and the containing storage is writable.
+
+Supply record arguments explicitly. The selected definition determines the fields and their order. For example, `pair<int, int>(1, 2)` has fields `left` and `right`. A struct copies its fields by value. Initialize a fixed array field with a nonempty literal of the declared length, as in `buffer<int, 3>({1, 2, 3})`.
+
+Each successful class construction creates a new object. Assignment and argument passing share its identity. In `shared`, both bindings refer to the same object, so the result is 2. A `val` binding prevents rebinding. A `val` field prevents writes after construction. Equality compares object identity. The current class model has public fields and positional construction. Both record kinds require the native LLVM backend.
+
+Type annotations currently accept a narrower set of value arguments than constructor calls. Use a bound value parameter, decimal number, Boolean, enumerator, UTF-8 string literal or null pointer in an annotation. General constant expressions belong in a call.
+
+Mamba limits distinct instances to 256 per primary template and 4096 per compilation. Record resolution has a nesting limit of 128. Pack expansion allows 512 levels of syntax nesting and 65,536 generated nodes per instance.
+
 ## 9. Semantic binding
 
 The nodes of each top-level member occupy a contiguous range in the syntax tree, with children preceding their parents. [Semantic binding](../src/mamba/src/code_analysis/binding/semantics.cpp) processes expressions in that order, then uses the initializer's result to infer the variable's type or check an explicit type. A symbol holds `std::nullopt` while type inference is pending. If the type cannot be determined, `type_symbol::error` prevents cascading diagnostics in enclosing operations.
 
 Once name binding finishes, semantic binding starts immediately for members that have no dependencies on unresolved calls. The binder defers members with unresolved calls in source order, along with any members that reference variables in them whose types are still pending. When the last pending call in the file finds its signature, the binder processes the deferred members before binding the new function's body. If cross-file calls remain, it processes the outstanding members file by file after collecting all function signatures.
 
-The result of `files[i].expression_for(node)` is the node's [expression information](../src/mamba/include/code_analysis/binding/expressions.h). The fields `type`, `category` and `constant` describe the original expression. The accessors `converted_type()` and `converted_constant()` give the type and value used by the parent. In `let x: double = 1 + 2`, for example, the addition produces the `int` constant 3. Conversion to `double` takes place when initializing `x`. Variables, parameters, string literals and assignment expressions are lvalues. Parentheses preserve the enclosed expression's value category. Assignment also requires a writable target.
+The result of `files[i].expression_for(node)` is the node's [expression information](../src/mamba/include/code_analysis/binding/expressions.h). The fields `type`, `category` and `constant` describe the original expression. The accessors `converted_type()` and `converted_constant()` give the type and value used by the parent. In `val x: double = 1 + 2`, for example, the addition produces the `int` constant 3. Conversion to `double` takes place when initializing `x`. Variables, parameters, string literals and assignment expressions are lvalues. Parentheses preserve the enclosed expression's value category. Assignment also requires a writable target.
 
-[Operator binding](../src/mamba/src/code_analysis/binding/operators.cpp) records operand and result types. Mamba represents `int` as a signed 32-bit integer. Implicit conversions currently allow only identity conversions and promotion from `int` to `double`. Initialization, assignment, arguments and return values share these rules. Branch and loop conditions require `bool`. This stage checks the value of each `return`. Control-flow analysis determines whether all paths return.
+[Operator binding](../src/mamba/src/code_analysis/binding/operators.cpp) records operand and result types. Mamba accepts integer widths from 1 through 65,535 in the front end. See §§5–6 of the [working draft](draft/J0001R1.pdf) for conversions and constant evaluation. Evaluation allows 100,000 steps, a nesting depth of 256 and 4 MiB of string concatenation per request. Specialization is limited to 256 instances per function and 4,096 per compilation. Branch and loop conditions require `bool`. This stage checks the value of each `return`. Control-flow analysis determines whether all paths return.
 
-[Constant folding](../src/mamba/src/code_analysis/binding/constant_folding.cpp) propagates known values of read-only variables. It can fold `false && f()` but must preserve the call on the left of `f() && false`. Integer overflow, division by zero and nonfinite floating-point results leave the original operation in place. String constants have storage independent of the source. Expressions referencing the same constant share its contents. Each file's size in bytes sets a cumulative budget for concatenation results. The compiler defers concatenations that exceed the remaining budget until runtime.
+[Constant folding](../src/mamba/src/code_analysis/binding/constant_folding.cpp) propagates known values of read-only variables. It can fold `false && f()` but must preserve the call on the left of `f() && false`. Integer overflow wraps at the result width. Division or remainder by zero and nonfinite floating-point results leave the original operation in place. String constants have storage independent of the source. Expressions referencing the same constant share its contents. Each file's size in bytes sets a cumulative budget for concatenation results. The compiler defers concatenations that exceed the remaining budget until runtime.
 
 ## 10. Statement lowering and control-flow graphs
 
@@ -212,13 +313,104 @@ An explicit `return` ends the current path. Only paths that reach the end of the
 
 Declaring a function with `pure fun` requires the compiler to check its body. A `pure` function can call an unannotated function if its implementation passes the same checks. The analysis requires no proof of termination and gives no guarantee that arithmetic will succeed.
 
-- Parameters and locals belong to the current invocation. Parameters and local `var` bindings can be reassigned. Local `let` bindings remain read-only.
-- Reading or writing a top-level `var` violates purity. A function can read a top-level `let` when its value folds to a constant at the point of use. The caller must pass any value needed from runtime state explicitly.
+- Parameters and locals belong to the current invocation. Parameters and local `var` bindings can be reassigned. Local `val` bindings remain read-only.
+- Reading or writing a top-level `var` violates purity. A function can read a top-level `val` when its value folds to a constant at the point of use. The caller must pass any value needed from runtime state explicitly.
 - An `extern` declaration supplies a calling convention but gives no evidence of purity. A reachable external call prevents the compiler from proving purity.
 
 Once a function's control-flow graph is ready, [purity analysis](../src/mamba/src/code_analysis/binding/purity.cpp) records reachable global accesses and calls. Folded values use their constants directly, so `false && probe()` skips the right operand while `probe() && false` still requires the call to be checked. Name and type checking still cover unreachable code.
 
 After all cross-file calls have been resolved, the analysis starts at global accesses and external calls and propagates their effects back to callers. Each function records only the first cause discovered. Mutually recursive functions can pass if no path leads to one of these operations. When a `pure` function violates its declaration, the diagnostic identifies the operation or call in that function and gives a call chain leading to the cause.
+
+## 11.1 Inferred exceptions
+
+The [exception analysis](../src/mamba/src/code_analysis/binding/exceptions.cpp) runs after name and type binding. It starts each function with an empty set and revisits callers whenever the callee gains an exception. Each incremental revision starts over so removing a throw also updates callers whose source text has stayed the same. Read `function_symbol::exceptions` for the resulting set and `is_noexcept()` for the empty-set check. Use `function_body(file).flow_for(declaration)` to see the graph with unreachable handler edges removed.
+
+`throw` raises an enumeration value. Ordinary calls propagate exceptions automatically. The compiler computes the escaping values across recursive calls and removes those covered by handlers. An empty set implies `noexcept` even without a modifier. Writing `noexcept` checks this property at compile time. The boolean query `noexcept(expression)` checks the operand without running it.
+
+```jvav
+enum input_error { negative }
+
+fun check(n: int): int {
+    if (n < 0) throw input_error.negative
+    return n
+}
+
+fun bounded(n: int): int {
+    return try { check(n) } catch (input_error.negative) { 0 }
+}
+```
+
+`bounded` is inferred to be `noexcept`. A handler may also bind all values of one type with `catch (e: input_error)` or handle all remaining exceptions with `catch`. Each block in a value-producing `try` contains a single expression. Statement blocks may contain multiple statements.
+
+`try? check(n)` yields an `int?`. Use `??` for a lazy default or `try!` to make failure a trap. The LLVM, JVM and CIL backends support exception propagation. The experimental machine backend cannot lower live exception paths.
+
+## 11.2 Function contracts and named scalars
+
+The checker follows reachable calls through unannotated helpers and recursive groups for each of `pure`, `isolated` and `noalloc`. A failure of one property does not imply a failure of the others. An isolated function can write through a `mut` borrow. Raw memory operations, synchronization and access to runtime globals prevent that guarantee. Neither `isolated` nor `noalloc` accepts unverified foreign calls or target instructions.
+
+The allocation check is conservative across targets. It accounts for dynamic arrays, copying a dynamic string view to an owning string, runtime string concatenation, optional results from `try?` and calls that may require a managed exception status array. Fixed inline arrays, static string literals and string slices are allowed. The guarantee excludes work the host performs independently, such as JIT compilation.
+
+A `noreturn` function has a `void` result and no reachable normal exit. Exception handlers still receive thrown values. A standalone `nodiscard` call is an error unless written with `discard`. Ignoring a value from an explicitly `pure` function produces a warning. Both rules apply to loop updates too.
+
+```jvav
+using byte = uint8
+distinct channel_id = uint64
+using percentage = int[0..100]
+
+pure noalloc fun complement(value: percentage): percentage
+    ensures result >= 0 && result <= 100
+{
+    return 100 - value
+}
+
+fun adjust(value: int): int {
+    if (value < 0 || value > 100) return 0
+    return complement(value)
+}
+```
+
+The [range analysis](../src/mamba/src/code_analysis/binding/memory.cpp) uses the two failed comparisons in `adjust` to establish the precondition for conversion to `percentage`. The same analysis checks `requires` at calls and `ensures` at normal exits. In a postcondition, a parameter denotes its entry value even if the function reassigns it. A returned range or a proven bound on `result` can inform later checks in the caller.
+
+Use comparisons between integer parameters, decimal literals and, in postconditions, `result`. Combine comparisons with `&&`. The checker tracks integer intervals up to 64 bits and direct comparisons. Integer arithmetic follows the width and signedness of the operation. When wraparound splits a range, the checker can fall back to the full type range. It can reject a true condition when the available facts are insufficient. There is no automatic runtime fallback.
+
+An `unsafe fun` can specify `unsafe requires` alongside ordinary `requires`. Only the former allows the caller to take responsibility for an unproven condition in an `unsafe` block. A known contradiction remains an error. The compiler can infer safety requirements from bounded pointer accesses, simple integer assumptions and calls that forward parameters. An opaque unsafe function without a complete safety contract still requires an explicit block. See [memory access and ownership](memory-access.zh-CN.md#谁承担安全前提).
+
+A `private fun` is visible in its defining file. Without a written precondition it inherits outstanding requirements on entry parameters from integer division, remainder, fixed array indexing and calls. Functions are public by default. A public definition must state such a requirement or handle the input itself. Any written precondition fixes the accepted domain. Use `requires true` to admit every well-typed input.
+
+```jvav
+private fun quotient(a: int, b: int): int = a / b
+
+fun ratio_or_zero(a: int, b: int): int requires true {
+    if (b == 0) return 0
+    return quotient(a, b)
+}
+```
+
+The inferred precondition of `quotient` is `b != 0`. The return on zero establishes it at the call. A guard such as `requires !enabled || b != 0` applies to the comparison immediately after `||`. Integer division and remainder with a known zero divisor are errors even without a contract. With `requires true`, an unknown divisor also needs proof.
+
+### Inferred postconditions
+
+The compiler keeps facts shared by all reachable normal returns. A comparison that is already decided by the current ranges can eliminate a branch. A successful Boolean predicate can narrow several arguments when they are stable names. For example, a digit predicate can narrow its argument to the digit range.
+
+| Expression or return paths | Information available to callers |
+| --- | --- |
+| `x & 0xff` | The result lies between 0 and 255 inclusive. |
+| `x % 10` for signed `int` | The result lies between −9 and 9 inclusive. A nonnegative input narrows the lower bound to 0. |
+| `x / 100` for signed `int` | Division truncates toward zero, giving bounds of −21474836 and 21474836. |
+| `x * 2 + 1` | Callers can substitute the argument into the expression at the original arithmetic width. For `x` between 0 and 100 the result lies between 1 and 201. |
+| `return a` or `return b` | The result equals one of the two entry values. If both are nonzero, so is the result. |
+| Text concatenation and slicing | `.size()` counts code units. A slice is at most as long as the input. |
+| Array literals and returned arrays | `.length` counts elements. A guard on the input length can establish that the result is no longer than that input. |
+
+When arguments narrow the declared domain, the checker can revisit one level of callees with those ranges. For example, `format_int(value, base)` can return empty text for an invalid base. The decimal wrapper passes 10, so that fallback is unreachable. A specialized range applies only to that call. General summaries propagate through further calls.
+
+The language server reads these facts from the bound function symbol. Hover and completion details combine declared and inferred modifiers and contracts in the function signature. Each postcondition starts on a new line, with numeric bounds grouped by `&&`. For widened magnitudes such as `std.math.abs(value: int): int64`, the signature shows `ensures result >= 0`. The compiler retains the inferred upper bound of 2147483648 for callers. Explicit bounds always appear in the signature. The display can describe relationships such as `result == a || result == b` beyond the comparisons currently accepted in handwritten contracts. Outstanding requirements appear separately as `// missing` comments and do not change the public signature. An inferred effect does not impose a `nodiscard` requirement.
+
+### Aliases and named scalars
+
+`using byte = uint8` gives `uint8` another name. Values pass between `byte` and `uint8` in both directions without conversion. An alias may refer to a built-in type, a named type or another alias, including a qualified name from a different namespace. Alias chains must resolve to a type without cycling. Aliasing a distinct type preserves its identity. Aliasing a range preserves its bounds.
+
+Distinct types and ranges use the underlying representation. `channel_id(7)` explicitly constructs an ID and `(uint64)id` extracts its value. The binder tracks the declaration identity separately from the storage type. Distinct types and ranges currently support by-value bindings and function results. They cannot be borrowed, addressed or used directly in foreign declarations. Callers outside Jvav must uphold the input contracts themselves.
 
 ## 12. Evaluating performance
 

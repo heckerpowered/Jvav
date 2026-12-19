@@ -17,19 +17,33 @@ namespace mamba::detail {
         std::map<std::string, std::vector<node_id>, std::less<>> pending_calls;
         std::size_t next_member_start = 0;
         std::vector<member_range> deferred_members;
+        std::vector<member_range> machine_members;
+        std::vector<member_range> template_members;
+        std::vector<symbol_id> functions_with_defaults;
+        void bind_default_bodies(symbol_id function, const substitutions* bindings);
+
+        symbol_id declare_instance(symbol_id origin, std::string name, const substitutions& bindings);
+        void bind_instance(symbol_id instance, member_range member, const substitutions& bindings);
+        void resolve_calls();
 
         bool waiting_for_types = false;
+        bool waiting_for_global_lookup = false;
         void bind_parsed_member(std::size_t index, node_id member, std::span<const syntax_node> nodes);
         void bind_remaining(std::size_t index);
         void finish();
+        void bind_machine_members() {
+            for (const auto member : machine_members) analyze_member(semantics.file.syntax.tree.nodes, member);
+        }
 
         void analyze_member(std::span<const syntax_node> nodes, member_range member) {
             const auto* function = std::get_if<function_declaration>(&nodes[member.root.index].value);
             if (function && !function->body()) return;
 
             semantics.bind(nodes, member);
-            if (!function) return;
+            if (function) lower_member(nodes, member);
+        }
 
+        void lower_member(std::span<const syntax_node> nodes, member_range member) {
             lower_function(semantics.file, nodes, member.root);
             effects.collect(semantics.file, nodes, member);
         }
@@ -42,5 +56,7 @@ namespace mamba::detail {
         }
     };
 
+    void infer_receivers(compilation_context& context);
+    void bind_heap_provider(compilation_context& context);
     void publish_functions(compilation_context& context, std::span<const symbol_id> functions, bool diagnose_duplicates = true);
 } // namespace mamba::detail

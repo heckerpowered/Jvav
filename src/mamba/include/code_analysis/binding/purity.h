@@ -3,7 +3,7 @@
 #include <code_analysis/binding/semantics.h>
 
 namespace mamba::detail {
-    enum class effect_kind { read_global, write_global, call, fence };
+    enum class effect_kind { read_global, write_global, call, indirect_call, fence, memory, borrow, allocation, instruction };
 
     struct effect_site {
         symbol_id function;
@@ -17,9 +17,13 @@ namespace mamba::detail {
     struct file_effects {
         std::vector<symbol_id> contracts;
         std::vector<effect_site> sites;
+        std::vector<symbol_id> noalloc;
+        std::vector<symbol_id> isolated;
+        std::vector<member_range> constant_time;
 
         void collect(const compilation_unit_result& file, std::span<const syntax_node> nodes, member_range member);
     };
 
     void check_purity(compilation_context& context, std::span<const file_effects> files);
+    void check_constant_time(compilation_context& context, std::span<const file_effects> files);
 } // namespace mamba::detail

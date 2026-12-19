@@ -3,11 +3,19 @@
 #include <code_analysis/compilation.h>
 
 namespace mamba::detail {
+    // Check the extent separately from folding the elements. An initializer
+    // can have observable side effects even when its length is known.
+    std::optional<std::size_t> known_length(const compilation_context& context, const function_body& file, std::span<const syntax_node> nodes, node_id array);
+    std::optional<binding_diagnostic> array_bounds_error(const compilation_context& context, const function_body& file, std::span<const syntax_node> nodes, const subscript_expression& item);
+
     // A completed member occupies consecutive postorder nodes, ending at root.
     struct member_range {
         std::size_t first;
         node_id root;
     };
+
+    class template_registry;
+    struct substitutions;
 
     struct file_semantics {
         const compilation_context& context;
@@ -15,9 +23,15 @@ namespace mamba::detail {
         std::string_view source;
 
         // Limit retained concatenations to one extra copy of the input.
-        // Repeated uses of a let can otherwise double the length at each step.
+        // Repeated uses of a val can otherwise double the length at each step.
         std::size_t remaining_concat_bytes = source.size();
 
-        void bind(std::span<const syntax_node> nodes, member_range member);
+        // Only unshadowed names can reach instruction overload resolution.
+        std::unordered_map<std::size_t, std::span<const machine::instruction_form>> instruction_candidates;
+
+        template_registry* templates = nullptr;
+        void bind_defaults(symbol_id function);
+        void bind(std::span<const syntax_node> nodes, member_range member, const substitutions* bindings = nullptr,
+                  std::optional<node_id> through = {});
     };
 } // namespace mamba::detail

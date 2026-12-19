@@ -2,8 +2,10 @@
 
 #include <code_analysis/binding/types.h>
 
+#include <compare>
 #include <cstddef>
 #include <optional>
+#include <set>
 #include <string>
 #include <variant>
 #include <vector>
@@ -17,15 +19,78 @@ namespace mamba {
         bool operator==(const symbol_id&) const = default;
     };
 
+    struct exception_value {
+        type_symbol type;
+        std::int32_t ordinal;
+        auto operator<=>(const exception_value&) const = default;
+    };
+
+    using exception_set = std::set<exception_value>;
+
+    // Arithmetic is evaluated at the indicated width, including wraparound.
+    struct linear_result {
+        std::size_t parameter;
+        std::int64_t coefficient;
+        std::int64_t offset;
+        type_symbol arithmetic_type;
+        bool operator==(const linear_result&) const = default;
+    };
+
+    struct length_result {
+        std::uint64_t minimum;
+        // Absent when only the sequence type itself bounds the length.
+        std::optional<std::uint64_t> maximum;
+        // Compare lengths only. The result need not share storage with the input.
+        std::optional<std::size_t> parameter;
+        bool equal = false;
+        bool operator==(const length_result&) const = default;
+    };
+
+    struct inferred_contracts {
+        std::vector<comparison_contract> conditions;
+        // Suggestions for the definition. A caller cannot assume these.
+        std::vector<comparison_contract> missing;
+        // Every normal exit copies one of these entry values.
+        std::vector<std::size_t> returned_parameters;
+        std::optional<linear_result> linear;
+        std::optional<length_result> length;
+        // Declared bounds and audited, inferred accesses. Distinct writable ranges must be exclusive.
+        std::vector<memory_requirement> memory;
+        std::vector<std::size_t> owned_parameters;
+        // All safety obligations were inferred. Partial inference alone cannot discharge an unsafe call.
+        bool checked_call = false;
+        bool operator==(const inferred_contracts&) const = default;
+    };
+
+    enum class allocation_effect { none, allocate, deallocate };
+
     struct function_symbol {
         node_id declaration;
         type_symbol return_type;
         std::vector<symbol_id> parameters; // In source order, including invalid parameters.
+        exception_set exceptions{};
+        bool noreturn = false;
+        bool variadic = false;
+        bool inferred_pure = false;
+        bool inferred_noalloc = false;
+        bool inferred_isolated = false;
+        bool inferred_noreturn = false;
+        inferred_contracts inferred{};
+        bool mutable_receiver = false;
+        // For a default expression, each input is a converted argument of
+        // the enclosing call. An empty capture list still denotes a default.
+        std::optional<std::vector<std::size_t>> default_inputs{};
+        allocation_effect allocation = allocation_effect::none;
+        [[nodiscard]] bool is_noexcept() const { return exceptions.empty(); }
     };
 
     struct parameter_symbol {
         symbol_id function;
         type_symbol type;
+        bool requires_constant = false;
+        borrow_kind borrow = borrow_kind::none;
+        bool view_type = false;
+        std::optional<symbol_id> default_function{};
     };
 
     struct variable_symbol {
@@ -39,5 +104,8 @@ namespace mamba {
         std::string name;
         source_span name_span;
         std::variant<function_symbol, parameter_symbol, variable_symbol> value;
+        // The signature carries the storage type. Keep the source identity for
+        // assignment, argument and return checks before lowering.
+        std::optional<std::size_t> scalar{};
     };
 } // namespace mamba

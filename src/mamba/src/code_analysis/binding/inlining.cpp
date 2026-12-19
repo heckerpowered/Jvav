@@ -86,7 +86,7 @@ namespace mamba::detail {
         std::unordered_map<std::string_view, std::size_t> indices;
         for (const auto& [name, id] : context.functions) {
             const auto& syntax = context.function_syntax(id);
-            if (!syntax.body() || syntax.inlining == inline_policy::none) continue;
+            if (!syntax.patterns.empty() || !syntax.body() || syntax.evaluation == evaluation_policy::immediate || syntax.inlining == inline_policy::none) continue;
             indices.emplace(name, graph.size());
             roots.push_back(graph.size());
             graph.push_back({ id, syntax.inlining == inline_policy::required, {}, {} });
@@ -97,16 +97,33 @@ namespace mamba::detail {
             const auto& file = context.files[caller.id.file_index];
             const auto& tree = file.syntax.tree;
             const auto body = *context.function_syntax(caller.id).body();
+            const auto add_call = [&](symbol_id id, source_span span) {
+                const auto found = indices.find(context[id].name);
+                if (found == indices.end()) return;
+                caller.calls.push_back({ found->second, span });
+                graph[found->second].callers.push_back(index);
+            };
             // Children precede their parent in the syntax tree.
             for (auto i = body.index; i > 0 && tree.nodes[i - 1].span.offset >= tree[body].span.offset; --i) {
-                const auto* expression = std::get_if<call_expression>(&tree.nodes[i - 1].value);
-                if (!expression) continue;
-                const auto id = file.symbol_for({ i - 1 });
-                if (!id) continue;
-                const auto found = indices.find(context[*id].name);
-                if (found == indices.end()) continue;
-                caller.calls.push_back({ found->second, expression->name });
-                graph[found->second].callers.push_back(index);
+                if (std::holds_alternative<noexcept_expression>(tree.nodes[i - 1].value)) {
+                    const auto start = tree.nodes[i - 1].span.offset;
+                    while (i > 1 && tree.nodes[i - 2].span.offset >= start) --i;
+                    continue;
+                }
+                const auto& syntax = tree.nodes[i - 1].value;
+                if (const auto* expression = std::get_if<call_expression>(&syntax)) {
+                    if (const auto id = file.symbol_for({ i - 1 })) add_call(*id, expression->name);
+                } else if (const auto* code = std::get_if<assembly_expression>(&syntax)) {
+                    if (code->target != instruction_set::jvm && code->target != instruction_set::msil) continue;
+                    for (const auto& ins : code->instructions) {
+                        if (ins.operands.size() != 1) continue;
+                        if (code->target == instruction_set::jvm && ins.mnemonic != "invokestatic") continue;
+                        if (code->target == instruction_set::msil && ins.mnemonic != "call" && ins.mnemonic != "jmp") continue;
+                        bool ambiguous = false;
+                        const auto call = file.scope.lookup_function(context.functions, ins.operands.front(), ambiguous);
+                        if (!ambiguous && call != context.functions.end()) add_call(call->second, ins.span);
+                    }
+                }
             }
         }
         const auto preferred = group_cycles(graph, postorder(context, graph, roots, false));

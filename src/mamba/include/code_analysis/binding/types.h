@@ -2,16 +2,177 @@
 
 #include <code_analysis/parser/syntax_tree.h>
 
+#include <charconv>
 #include <cstdint>
+#include <functional>
 #include <string_view>
 
 namespace mamba {
     // error propagates a failed type lookup. It is never a source-level type.
-    enum class type_symbol : std::size_t { integer, boolean, string, real, void_type, error };
+    enum class type_symbol : std::size_t { integer, boolean, string, real, void_type, register_value, machine_operand, null_pointer, char8, char16, char32,
+        string16, string32, string_view, string16_view, string32_view, error };
 
-    // Values after the built-in range index the compilation's enum declarations.
-    constexpr bool is_enum_type(type_symbol type) { return type > type_symbol::error; }
-    constexpr std::size_t first_enum_type = static_cast<std::size_t>(type_symbol::error) + 1;
+    // Give every width a stable identity, including before other files bind.
+    constexpr unsigned max_integer_width = 65535;
+    constexpr std::size_t integer_base = static_cast<std::size_t>(type_symbol::error) + 1;
+    constexpr std::size_t first_enum_type = integer_base + 2 * max_integer_width;
+    // The upper byte counts array dimensions. Length belongs to each array
+    // value, so inferred types are independent of declaration and file order.
+    constexpr std::size_t array_dimension = std::size_t{1} << (sizeof(std::size_t) * 8 - 8);
+    // Architecture records have nominal identities outside the ordinary enum index.
+    constexpr std::size_t first_machine_record = array_dimension / 2;
+
+    // T? has distinct type identity. The existing array representation holds
+    // either zero or one element, including a present empty string.
+    constexpr std::size_t optional_tag = first_machine_record + first_machine_record / 2;
+    constexpr bool is_optional(type_symbol type) {
+        const auto id = static_cast<std::size_t>(type);
+        return id >= optional_tag && id < array_dimension;
+    }
+    constexpr bool is_array_type(type_symbol type) { return static_cast<std::size_t>(type) >= array_dimension; }
+    constexpr bool has_array_storage(type_symbol type) { return is_array_type(type) || is_optional(type); }
+    constexpr type_symbol array_of(type_symbol element) { return static_cast<type_symbol>(static_cast<std::size_t>(element) + array_dimension); }
+    constexpr type_symbol element_type(type_symbol array) { return static_cast<type_symbol>(static_cast<std::size_t>(array) - (is_optional(array) ? optional_tag : array_dimension)); }
+    constexpr unsigned array_rank(type_symbol type) { return static_cast<std::size_t>(type) / array_dimension; }
+    constexpr bool is_string_view(type_symbol type) {
+        return type == type_symbol::string_view || type == type_symbol::string16_view || type == type_symbol::string32_view;
+    }
+    constexpr bool is_text(type_symbol type) {
+        return type == type_symbol::string || type == type_symbol::string16 || type == type_symbol::string32 || is_string_view(type);
+    }
+    constexpr type_symbol owning_string(type_symbol type) {
+        if (type == type_symbol::string16_view) return type_symbol::string16;
+        if (type == type_symbol::string32_view) return type_symbol::string32;
+        return type == type_symbol::string_view ? type_symbol::string : type;
+    }
+    constexpr type_symbol text_view(type_symbol type) {
+        if (type == type_symbol::string16) return type_symbol::string16_view;
+        if (type == type_symbol::string32) return type_symbol::string32_view;
+        return type == type_symbol::string ? type_symbol::string_view : type;
+    }
+    constexpr type_symbol text_unit(type_symbol type) {
+        if (owning_string(type) == type_symbol::string16) return type_symbol::char16;
+        if (owning_string(type) == type_symbol::string32) return type_symbol::char32;
+        return type_symbol::char8;
+    }
+    constexpr std::size_t first_class_type = std::size_t{7} << 28;
+    constexpr bool is_class_type(type_symbol type) {
+        const auto id = static_cast<std::size_t>(type);
+        return id >= first_class_type && id < (std::size_t{1} << 31);
+    }
+    constexpr bool contains_string_view(type_symbol type) {
+        while (has_array_storage(type)) type = element_type(type);
+        return is_string_view(type);
+    }
+    constexpr bool is_reference_type(type_symbol type) { return (is_text(type) && !is_string_view(type)) || has_array_storage(type) || is_class_type(type); }
+
+    constexpr type_symbol integer_type(unsigned width, bool unsigned_value = false) {
+        if (!width || width > max_integer_width) return type_symbol::error;
+        if (!unsigned_value && width == 32) return type_symbol::integer;
+        return static_cast<type_symbol>(integer_base + 2 * (width - 1) + unsigned_value);
+    }
+
+    // Compact, structural type IDs keep independently bound files comparable.
+    // Bits 0..17 hold a scalar or a compact struct index, then a sentinel and two qualifiers per '*'.
+    // A fixed array stores its count above the complete 32-bit element ID.
+    constexpr std::size_t pointer_tag = std::size_t{1} << 31;
+    constexpr std::size_t first_native_type = pointer_tag / 2;
+    constexpr std::size_t first_function_type = first_native_type + first_native_type / 4;
+    constexpr std::size_t first_struct_type = first_native_type + first_native_type / 2;
+    constexpr std::size_t compact_function_base = std::size_t{7} << 15;
+    constexpr std::size_t fixed_tag = first_machine_record / 2;
+    constexpr std::size_t scalar_mask = (1u << 18) - 1;
+    constexpr type_symbol usize_type = integer_type(sizeof(void*) * 8, true);
+    constexpr type_symbol isize_type = integer_type(sizeof(void*) * 8);
+    constexpr bool is_pointer(type_symbol type) {
+        const auto id = static_cast<std::size_t>(type);
+        return id >= pointer_tag && id < fixed_tag;
+    }
+    constexpr bool is_fixed_array(type_symbol type) {
+        const auto id = static_cast<std::size_t>(type);
+        return id >= fixed_tag && id < first_machine_record;
+    }
+    constexpr bool is_native_type(type_symbol type) {
+        const auto id = static_cast<std::size_t>(type);
+        return (id >= first_native_type && id < first_function_type) || (id >= first_struct_type && id < pointer_tag);
+    }
+    constexpr bool is_function_pointer(type_symbol type) {
+        const auto id = static_cast<std::size_t>(type);
+        return id >= first_function_type && id < first_struct_type;
+    }
+    constexpr bool is_struct_type(type_symbol type) {
+        return is_native_type(type) && !is_class_type(type) && static_cast<std::size_t>(type) >= first_struct_type;
+    }
+    constexpr bool is_opaque_type(type_symbol type) { return is_native_type(type) && !is_struct_type(type) && !is_class_type(type); }
+    constexpr bool native_memory(type_symbol type) {
+        return is_native_type(type) || is_function_pointer(type) || is_pointer(type) || is_fixed_array(type) || type == type_symbol::null_pointer;
+    }
+    constexpr std::size_t fixed_length(type_symbol type) {
+        return (static_cast<std::size_t>(type) - fixed_tag) >> 32;
+    }
+    constexpr type_symbol fixed_element(type_symbol type) {
+        return static_cast<type_symbol>(static_cast<std::uint32_t>(type));
+    }
+    constexpr unsigned qualifiers(type_symbol type) { return (static_cast<std::size_t>(type) >> 18) & 3; }
+    constexpr bool points_to_const(type_symbol type) { return qualifiers(type) & 1; }
+    constexpr bool points_to_volatile(type_symbol type) { return qualifiers(type) & 2; }
+    constexpr type_symbol pointee(type_symbol type) {
+        const auto id = static_cast<std::size_t>(type) - pointer_tag;
+        const auto chain = id >> 20;
+        const auto base = id & scalar_mask;
+        if (chain != 1) return static_cast<type_symbol>(pointer_tag | base | (chain << 18));
+        // Compact IDs above the integer range denote records or function slots.
+        if (base >= compact_function_base) return static_cast<type_symbol>(first_function_type + (base - compact_function_base));
+        return static_cast<type_symbol>(base < first_enum_type ? base : first_struct_type + (base - first_enum_type));
+    }
+
+    constexpr bool is_struct_pointer(type_symbol type) { return is_pointer(type) && is_struct_type(pointee(type)); }
+    constexpr bool is_enum_type(type_symbol type) { return static_cast<std::size_t>(type) >= first_enum_type && static_cast<std::size_t>(type) < first_native_type; }
+    constexpr bool is_machine_record(type_symbol type) { return static_cast<std::size_t>(type) >= first_machine_record && !has_array_storage(type); }
+    constexpr bool is_character(type_symbol type) {
+        return type == type_symbol::char8 || type == type_symbol::char16 || type == type_symbol::char32;
+    }
+    constexpr bool is_integer(type_symbol type) {
+        return type == type_symbol::integer || is_character(type) || (type > type_symbol::error && static_cast<std::size_t>(type) < first_enum_type);
+    }
+    constexpr type_symbol optional_of(type_symbol type) {
+        if (!is_integer(type) && !is_enum_type(type) && type != type_symbol::real &&
+            !is_text(type) && type != type_symbol::boolean) return type_symbol::error;
+        return static_cast<type_symbol>(optional_tag + static_cast<std::size_t>(type));
+    }
+    constexpr unsigned integer_width(type_symbol type) {
+        if (type == type_symbol::char8) return 8;
+        if (type == type_symbol::char16) return 16;
+        if (type == type_symbol::char32 || type == type_symbol::integer) return 32;
+        if (!is_integer(type)) return 0;
+        return 1 + (static_cast<std::size_t>(type) - integer_base) / 2;
+    }
+    constexpr bool is_unsigned_integer(type_symbol type) {
+        if (is_character(type)) return true;
+        return type > type_symbol::error && static_cast<std::size_t>(type) < first_enum_type && (static_cast<std::size_t>(type) - integer_base) % 2;
+    }
+
+    constexpr bool has_layout(type_symbol type) {
+        const auto bits = integer_width(type);
+        return is_pointer(type) || is_function_pointer(type) || type == type_symbol::real || bits == 8 || bits == 16 || bits == 32 || bits == 64;
+    }
+    constexpr std::size_t stride(type_symbol type) {
+        if (is_pointer(type) || is_function_pointer(type)) return sizeof(void*);
+        return type == type_symbol::real ? 8 : integer_width(type) / 8;
+    }
+    constexpr type_symbol pointer_to(type_symbol type, unsigned cv = 0) {
+        auto id = static_cast<std::size_t>(type);
+        if (is_struct_type(type)) {
+            id = first_enum_type + (id - first_struct_type);
+            if (id >= compact_function_base) return type_symbol::error;
+        } else if (is_function_pointer(type)) {
+            id = compact_function_base + (id - first_function_type);
+            if (id > scalar_mask) return type_symbol::error;
+        } else if (!has_layout(type) && type != type_symbol::void_type) return type_symbol::error;
+        const auto chain = is_pointer(type) ? (id - pointer_tag) >> 18 : 1;
+        if (chain >= (1u << 11)) return type_symbol::error;
+        return static_cast<type_symbol>(pointer_tag | (id & scalar_mask) | ((chain * 4 + cv) << 18));
+    }
 
     // Operand encoding of the portable fence instruction.
     enum class fence_order : std::int32_t { relaxed, acquire, release, acquire_release, sequentially_consistent };
@@ -23,8 +184,30 @@ namespace mamba {
 
     inline constexpr builtin_type builtin_types[] = {
         { "int", type_symbol::integer },
+        { "int8", integer_type(8) },
+        { "int16", integer_type(16) },
+        { "int32", integer_type(32) },
+        { "int64", integer_type(64) },
+        { "uint8", integer_type(8, true) },
+        { "uint16", integer_type(16, true) },
+        { "uint32", integer_type(32, true) },
+        { "uint64", integer_type(64, true) },
+        { "char8", type_symbol::char8 },
+        { "char16", type_symbol::char16 },
+        { "char32", type_symbol::char32 },
+        { "char", type_symbol::char8 },
+        { "usize", usize_type },
+        { "isize", isize_type },
+        { "uintptr", usize_type },
         { "bool", type_symbol::boolean },
         { "string", type_symbol::string },
+        { "string8", type_symbol::string },
+        { "string16", type_symbol::string16 },
+        { "string32", type_symbol::string32 },
+        { "string_view", type_symbol::string_view },
+        { "string8_view", type_symbol::string_view },
+        { "string16_view", type_symbol::string16_view },
+        { "string32_view", type_symbol::string32_view },
         { "double", type_symbol::real },
         { "void", type_symbol::void_type }
     };
@@ -35,12 +218,28 @@ namespace mamba {
                 return builtin.type;
             }
         }
-        return type_symbol::error;
+        const bool unsigned_value = name.starts_with("ubitint(");
+        if ((!unsigned_value && !name.starts_with("bitint(")) || !name.ends_with(')')) return type_symbol::error;
+        name.remove_prefix(unsigned_value ? 8 : 7);
+        name.remove_suffix(1);
+        unsigned bits = 0;
+        const auto end = name.data() + name.size();
+        const auto parsed = std::from_chars(name.data(), end, bits);
+        if (parsed.ec != std::errc{} || parsed.ptr != end) return type_symbol::error;
+        return integer_type(bits, unsigned_value);
     }
 
+    [[nodiscard]] type_symbol storage_type(std::string_view name,
+        const std::function<type_symbol(std::string_view)>& resolve_base = lookup_type);
+
     [[nodiscard]] inline type_symbol type_of(const literal_expression& literal) noexcept {
-        if (std::holds_alternative<std::uint64_t>(literal.value)) return type_symbol::integer;
+        if (const auto* c = std::get_if<character_value>(&literal.value))
+            return c->width == 8 ? type_symbol::char8 : c->width == 16 ? type_symbol::char16 : type_symbol::char32;
+        if (std::holds_alternative<std::uint64_t>(literal.value) || std::holds_alternative<wide_integer_literal>(literal.value)) return type_symbol::integer;
+        if (std::holds_alternative<double>(literal.value)) return type_symbol::real;
         if (std::holds_alternative<bool>(literal.value)) return type_symbol::boolean;
+        if (literal.string_width == 16) return type_symbol::string16;
+        if (literal.string_width == 32) return type_symbol::string32;
         return type_symbol::string;
     }
 } // namespace mamba

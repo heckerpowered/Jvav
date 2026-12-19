@@ -6,7 +6,17 @@ namespace mamba::detail {
 
     std::optional<implicit_conversion> conversion_to(type_symbol from, type_symbol to) noexcept {
         if (from == to) return implicit_conversion::identity;
-        if (from == integer && to == real) return implicit_conversion::integer_to_double;
+        if (from == null_pointer && is_function_pointer(to)) return implicit_conversion::identity;
+        if (is_text(from) && text_view(from) == to) return implicit_conversion::borrow_text;
+        if (is_pointer(to) && (from == null_pointer ||
+            (is_pointer(from) && !(qualifiers(from) & ~qualifiers(to)) &&
+             (pointee(to) == void_type || pointee(to) == pointee(from))))) return implicit_conversion::identity;
+        if (is_integer(from) && to == real && integer_width(from) <= 32) return implicit_conversion::integer_to_double;
+        if (is_integer(from) && is_integer(to)) {
+            if (is_unsigned_integer(to) && !is_unsigned_integer(from)) return std::nullopt;
+            const auto sign_bit = is_unsigned_integer(from) != is_unsigned_integer(to);
+            if (integer_width(from) + sign_bit <= integer_width(to)) return implicit_conversion::integer_width_change;
+        }
         return std::nullopt;
     }
 
@@ -14,10 +24,10 @@ namespace mamba::detail {
         switch (operation) {
             case plus:
             case minus:
-                if (operand == integer || operand == real) return bound_operator{ operation, operand, operand };
+                if (is_integer(operand) || operand == real) return bound_operator{ operation, operand, operand };
                 break;
             case tilde:
-                if (operand == integer) return bound_operator{ operation, integer, integer };
+                if (is_integer(operand)) return bound_operator{ operation, operand, operand };
                 break;
             case bang:
                 if (operand == boolean) return bound_operator{ operation, boolean, boolean };
@@ -28,9 +38,35 @@ namespace mamba::detail {
     }
 
     std::optional<bound_operator> bind_binary(token_kind operation, type_symbol left, type_symbol right) noexcept {
-        // The only mixed pair with a common operand type is int and double.
-        if (left == error || right == error || left == void_type || right == void_type) {
+        if (left == error || right == error || left == void_type || right == void_type || has_array_storage(left) || has_array_storage(right)) {
             return std::nullopt;
+        }
+        if (is_struct_type(left) || is_struct_type(right)) return std::nullopt;
+        if (is_fixed_array(left) || is_fixed_array(right)) return std::nullopt;
+        if (is_opaque_type(left) || is_opaque_type(right) || is_class_type(left) || is_class_type(right)) {
+            if (left == right && (operation == double_equals || operation == bang_equals))
+                return bound_operator{ operation, left, boolean };
+            return std::nullopt;
+        }
+        if (native_memory(left) || native_memory(right)) {
+            const auto ptr = is_pointer(left) || is_function_pointer(left) ? left : right;
+            const auto offset = is_pointer(left) ? right : left;
+            if (is_pointer(ptr) && pointee(ptr) != void_type && is_integer(offset) &&
+                (operation == plus || (operation == minus && ptr == left))) {
+                return bound_operator{ operation, ptr, ptr, offset };
+            }
+            if (!conversion_to(left, right) && !conversion_to(right, left)) return std::nullopt;
+            if (operation == double_equals || operation == bang_equals) return bound_operator{ operation, ptr, boolean };
+            if (!is_pointer(left) || !is_pointer(right) || pointee(left) != pointee(right) || pointee(left) == void_type) return std::nullopt;
+            if (operation == minus) return bound_operator{ operation, left, isize_type };
+            if (operation == less || operation == less_equals || operation == greater || operation == greater_equals)
+                return bound_operator{ operation, left, boolean };
+            return std::nullopt;
+        }
+        if (is_machine_record(left) || is_machine_record(right)) return std::nullopt;
+        if (is_shift(operation)) {
+            if (!is_integer(left) || !is_integer(right)) return std::nullopt;
+            return bound_operator{ operation, left, left, right };
         }
         auto operand = left;
         if (conversion_to(left, right)) {
@@ -39,10 +75,10 @@ namespace mamba::detail {
             return std::nullopt;
         }
 
-        const bool numeric = operand == integer || operand == real;
+        const bool numeric = is_integer(operand) || operand == real;
         switch (operation) {
             case plus:
-                if (operand == string) return bound_operator{ plus, string, string };
+                if (is_text(operand)) return bound_operator{ plus, operand, owning_string(operand) };
                 [[fallthrough]];
             case minus:
             case star:
@@ -50,10 +86,13 @@ namespace mamba::detail {
                 if (numeric) return bound_operator{ operation, operand, operand };
                 break;
 
+            case percent:
+                if (is_integer(operand)) return bound_operator{ operation, operand, operand };
+                break;
             case ampersand:
             case token_kind::pipe:
             case hat:
-                if (operand == integer || operand == boolean) return bound_operator{ operation, operand, operand };
+                if (is_integer(operand) || operand == boolean) return bound_operator{ operation, operand, operand };
                 break;
             case double_ampersand:
             case double_pipe:
@@ -80,6 +119,9 @@ namespace mamba::detail {
             case minus_equals: return minus;
             case star_equals: return star;
             case slash_equals: return slash;
+            case percent_equals: return percent;
+            case shift_left_equals: return shift_left;
+            case shift_right_equals: return shift_right;
             case ampersand_equals: return ampersand;
             case pipe_equals: return token_kind::pipe;
             case hat_equals: return hat;
