@@ -1,0 +1,35 @@
+namespace std.numeric
+
+/** Returns -1, 0 or 1 according to the sign of value. */
+constexpr fun sign(value: int): int {
+    if (value < 0) return -1
+    if (value > 0) return 1
+    return 0
+}
+
+/** Whether conversion to int preserves the entire value. */
+constexpr fun fits_int(value: int64): bool = value >= -2147483648 && value <= 2147483647
+
+/** Converts to int, mapping out-of-range values to the nearest endpoint. */
+constexpr fun saturating_int(value: int64): int {
+    if (value < -2147483648) return -2147483648
+    if (value > 2147483647) return 2147483647
+    return (int)value
+}
+
+/** Clamps the exact sum to the signed 32-bit range. */
+constexpr fun saturating_add(left: int, right: int): int = saturating_int((int64)left + right)
+
+/** Clamps the exact difference to the signed 32-bit range. */
+constexpr fun saturating_sub(left: int, right: int): int = saturating_int((int64)left - right)
+
+/** Clamps the exact product to the signed 32-bit range. */
+constexpr fun saturating_mul(left: int, right: int): int = saturating_int((int64)left * right)
+
+constexpr fun int.sign(): int = sign(this)
+constexpr fun int64.fits_int(): bool = fits_int(this)
+constexpr fun int64.saturating_int(): int = saturating_int(this)
+
+constexpr fun int.saturating_add(right: int): int = saturating_add(this, right)
+constexpr fun int.saturating_sub(right: int): int = saturating_sub(this, right)
+constexpr fun int.saturating_mul(right: int): int = saturating_mul(this, right)

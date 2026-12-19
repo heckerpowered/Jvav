@@ -1,0 +1,6 @@
+namespace std.runtime
+
+/** Stops execution immediately without unwinding, flushing streams or running cleanup. */
+noreturn forceinline fun fastfail() {
+    __fastfail()
+}

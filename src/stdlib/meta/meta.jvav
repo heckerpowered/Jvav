@@ -1,0 +1,41 @@
+namespace std.meta
+
+/** Tests type identity. Implicit conversions do not count as a match. */
+consteval fun is_same<T, U>(): bool = false
+consteval fun is_same<T, T>(): bool = true
+
+/** Counts types, including duplicates. Call pack_size() for the empty pack. */
+consteval fun pack_size<Types...>(): int = Types.length
+
+/** Tests membership in the types following T. An empty list never matches. */
+consteval fun is_one_of<T, Types...>(): bool {
+    for (Item in Types) {
+        if (__is_same<T, Item>()) return true
+    }
+    return false
+}
+
+/** Counts occurrences of T in the remaining types. */
+consteval fun type_count<T, Types...>(): int {
+    var count = 0
+    for (Item in Types) {
+        if (__is_same<T, Item>()) count += 1
+    }
+    return count
+}
+
+/** Returns the first zero-based position of T in the remaining types, or -1. */
+consteval fun type_index<T, Types...>(): int {
+    var index = 0
+    for (Item in Types) {
+        if (__is_same<T, Item>()) return index
+        index += 1
+    }
+    return -1
+}
+
+/** Sums int template arguments with wrapping arithmetic. The empty sum is zero. */
+consteval fun value_sum<Values: int...>(): int = (0 + ... + Values)
+
+/** Multiplies int template arguments with wrapping arithmetic. The empty product is one. */
+consteval fun value_product<Values: int...>(): int = (1 * ... * Values)

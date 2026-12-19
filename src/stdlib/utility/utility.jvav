@@ -1,0 +1,28 @@
+namespace std.utility
+
+/** An ordered value with two immutable fields. Both types must be valid struct fields. */
+struct pair<T, U> {
+    val first: T
+    val second: U
+}
+
+/** Deduces both field types independently. */
+fun make_pair<T, U>(first: T, second: U): pair<T, U> = pair<T, U>(first, second)
+
+/** A shared mutable slot. Copying a cell reference preserves its identity. */
+class cell<T> {
+    var value: T
+}
+
+/** Allocates a new cell for each call. */
+fun make_cell<T>(value: T): cell<T> = cell<T>(value)
+
+/** Replaces the stored value and returns the previous one. This operation is not atomic. */
+fun exchange<T>(slot: cell<T>, replacement: T): T {
+    val previous = slot.value
+    slot.value = replacement
+    return previous
+}
+
+/** Returns the old value. All aliases observe the replacement. This operation is not atomic. */
+fun cell<T>.exchange<T>(replacement: T): T = exchange<T>(this, replacement)

@@ -1,0 +1,116 @@
+namespace std.ascii
+
+constexpr fun is_ascii(code: int): bool = code >= 0 && code <= 0x7f
+constexpr fun is_digit(code: int): bool = code >= '0' && code <= '9'
+constexpr fun is_upper(code: int): bool = code >= 'A' && code <= 'Z'
+constexpr fun is_lower(code: int): bool = code >= 'a' && code <= 'z'
+constexpr fun is_alpha(code: int): bool = is_upper(code) || is_lower(code)
+constexpr fun is_alnum(code: int): bool = is_alpha(code) || is_digit(code)
+constexpr fun is_space(code: int): bool = code == ' ' || (code >= '\t' && code <= '\r')
+constexpr fun is_blank(code: int): bool = code == ' ' || code == '\t'
+constexpr fun is_control(code: int): bool = (code >= 0 && code < ' ') || code == 0x7f
+constexpr fun is_printable(code: int): bool = code >= ' ' && code <= '~'
+constexpr fun is_graphic(code: int): bool = code >= '!' && code <= '~'
+constexpr fun is_punctuation(code: int): bool = is_graphic(code) && !is_alnum(code)
+
+/** Converts ASCII uppercase letters and leaves all other values unchanged. */
+constexpr fun to_lower(code: int): int {
+    if (is_upper(code)) return code + 0x20
+    return code
+}
+
+/** Converts ASCII lowercase letters and leaves all other values unchanged. */
+constexpr fun to_upper(code: int): int {
+    if (is_lower(code)) return code - 0x20
+    return code
+}
+
+/** Returns 0 through 15 for a hexadecimal digit in either case, or -1 otherwise. */
+constexpr fun hex_value(code: int): int {
+    if (is_digit(code)) return code - '0'
+    val upper = to_upper(code)
+    if (upper >= 'A' && upper <= 'F') return upper - 'A' + 10
+    return -1
+}
+
+constexpr fun is_hex_digit(code: int): bool = hex_value(code) >= 0
+
+constexpr fun int.is_ascii(): bool = is_ascii(this)
+constexpr fun char8.is_ascii(): bool = is_ascii(this)
+constexpr fun char16.is_ascii(): bool = is_ascii(this)
+constexpr fun char32.is_ascii(): bool = is_ascii((int)this)
+
+constexpr fun int.is_digit(): bool = is_digit(this)
+constexpr fun char8.is_digit(): bool = is_digit(this)
+constexpr fun char16.is_digit(): bool = is_digit(this)
+constexpr fun char32.is_digit(): bool = is_digit((int)this)
+
+constexpr fun int.is_hex_digit(): bool = is_hex_digit(this)
+constexpr fun char8.is_hex_digit(): bool = is_hex_digit(this)
+constexpr fun char16.is_hex_digit(): bool = is_hex_digit(this)
+constexpr fun char32.is_hex_digit(): bool = is_hex_digit((int)this)
+
+constexpr fun int.is_upper(): bool = is_upper(this)
+constexpr fun char8.is_upper(): bool = is_upper(this)
+constexpr fun char16.is_upper(): bool = is_upper(this)
+constexpr fun char32.is_upper(): bool = is_upper((int)this)
+
+constexpr fun int.is_lower(): bool = is_lower(this)
+constexpr fun char8.is_lower(): bool = is_lower(this)
+constexpr fun char16.is_lower(): bool = is_lower(this)
+constexpr fun char32.is_lower(): bool = is_lower((int)this)
+
+constexpr fun int.is_alpha(): bool = is_alpha(this)
+constexpr fun char8.is_alpha(): bool = is_alpha(this)
+constexpr fun char16.is_alpha(): bool = is_alpha(this)
+constexpr fun char32.is_alpha(): bool = is_alpha((int)this)
+
+constexpr fun int.is_alnum(): bool = is_alnum(this)
+constexpr fun char8.is_alnum(): bool = is_alnum(this)
+constexpr fun char16.is_alnum(): bool = is_alnum(this)
+constexpr fun char32.is_alnum(): bool = is_alnum((int)this)
+
+constexpr fun int.is_space(): bool = is_space(this)
+constexpr fun char8.is_space(): bool = is_space(this)
+constexpr fun char16.is_space(): bool = is_space(this)
+constexpr fun char32.is_space(): bool = is_space((int)this)
+
+constexpr fun int.is_blank(): bool = is_blank(this)
+constexpr fun char8.is_blank(): bool = is_blank(this)
+constexpr fun char16.is_blank(): bool = is_blank(this)
+constexpr fun char32.is_blank(): bool = is_blank((int)this)
+
+constexpr fun int.is_control(): bool = is_control(this)
+constexpr fun char8.is_control(): bool = is_control(this)
+constexpr fun char16.is_control(): bool = is_control(this)
+constexpr fun char32.is_control(): bool = is_control((int)this)
+
+constexpr fun int.is_printable(): bool = is_printable(this)
+constexpr fun char8.is_printable(): bool = is_printable(this)
+constexpr fun char16.is_printable(): bool = is_printable(this)
+constexpr fun char32.is_printable(): bool = is_printable((int)this)
+
+constexpr fun int.is_graphic(): bool = is_graphic(this)
+constexpr fun char8.is_graphic(): bool = is_graphic(this)
+constexpr fun char16.is_graphic(): bool = is_graphic(this)
+constexpr fun char32.is_graphic(): bool = is_graphic((int)this)
+
+constexpr fun int.is_punctuation(): bool = is_punctuation(this)
+constexpr fun char8.is_punctuation(): bool = is_punctuation(this)
+constexpr fun char16.is_punctuation(): bool = is_punctuation(this)
+constexpr fun char32.is_punctuation(): bool = is_punctuation((int)this)
+
+constexpr fun int.to_lower(): int = to_lower(this)
+constexpr fun char8.to_lower(): char8 = (char8)to_lower(this)
+constexpr fun char16.to_lower(): char16 = (char16)to_lower(this)
+constexpr fun char32.to_lower(): char32 = (char32)to_lower((int)this)
+
+constexpr fun int.to_upper(): int = to_upper(this)
+constexpr fun char8.to_upper(): char8 = (char8)to_upper(this)
+constexpr fun char16.to_upper(): char16 = (char16)to_upper(this)
+constexpr fun char32.to_upper(): char32 = (char32)to_upper((int)this)
+
+constexpr fun int.hex_value(): int = hex_value(this)
+constexpr fun char8.hex_value(): int = hex_value(this)
+constexpr fun char16.hex_value(): int = hex_value(this)
+constexpr fun char32.hex_value(): int = hex_value((int)this)

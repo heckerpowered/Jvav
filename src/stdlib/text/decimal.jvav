@@ -1,33 +1,29 @@
 fun std_decimal_digit_text(digit: int): string {
-    if digit == 0 { return "0" }
-    if digit == 1 { return "1" }
-    if digit == 2 { return "2" }
-    if digit == 3 { return "3" }
-    if digit == 4 { return "4" }
-    if digit == 5 { return "5" }
-    if digit == 6 { return "6" }
-    if digit == 7 { return "7" }
-    if digit == 8 { return "8" }
-    if digit == 9 { return "9" }
+    if (digit == 0) return "0"
+    if (digit == 1) return "1"
+    if (digit == 2) return "2"
+    if (digit == 3) return "3"
+    if (digit == 4) return "4"
+    if (digit == 5) return "5"
+    if (digit == 6) return "6"
+    if (digit == 7) return "7"
+    if (digit == 8) return "8"
+    if (digit == 9) return "9"
     return ""
 }
 
 fun std_int_to_string(value: int): string {
     var remaining = value
-    if remaining > 0 {
-        remaining = -remaining
-    }
+    if (remaining > 0) remaining = -remaining
 
     var digits = ""
     do {
-        let quotient = remaining / 10
-        let digit = quotient * 10 - remaining
+        val quotient = remaining / 10
+        val digit = quotient * 10 - remaining
         digits = std_decimal_digit_text(digit) + digits
         remaining = quotient
-    } while remaining != 0
+    } while (remaining != 0)
 
-    if value < 0 {
-        return "-" + digits
-    }
+    if (value < 0) return "-" + digits
     return digits
 }

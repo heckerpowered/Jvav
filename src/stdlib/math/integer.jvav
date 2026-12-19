@@ -1,0 +1,77 @@
+namespace std.math
+
+constexpr fun min(left: int, right: int): int {
+    if (left < right) return left
+    return right
+}
+
+constexpr fun max(left: int, right: int): int {
+    if (left > right) return left
+    return right
+}
+
+/** Restricts value to the closed interval between the two endpoints, in either order. */
+constexpr fun clamp(value: int, first: int, second: int): int {
+    if (first > second) return min(first, max(second, value))
+    return min(second, max(first, value))
+}
+
+/** The magnitude of any int, including 2147483648 for the minimum int. */
+constexpr fun abs(value: int): int64 {
+    if (value < 0) return -(int64)value
+    return value
+}
+
+/** Nonnegative greatest common divisor. The result for two zeros is zero. */
+constexpr fun gcd(left: int, right: int): int64 {
+    var a = abs(left)
+    var b = abs(right)
+    while (b != 0) {
+        val remainder = a % b
+        a = b
+        b = remainder
+    }
+    return a
+}
+
+/** Nonnegative least common multiple. Either argument may be zero. */
+constexpr fun lcm(left: int, right: int): int64 {
+    if (left == 0 || right == 0) return 0
+    return abs(left) / gcd(left, right) * abs(right)
+}
+
+/** Integer exponentiation modulo 2^32. A zero exponent always gives one. */
+constexpr fun pow(base: int, exponent: uint32): int {
+    var result = 1
+    while (exponent != 0) {
+        if ((exponent & 1) != 0) result *= base
+        exponent >>= 1
+        base *= base
+    }
+    return result
+}
+
+/** Returns the floor of the square root, or -1 for a negative input. */
+constexpr fun isqrt(value: int): int {
+    if (value < 0) return -1
+    var lower = 0
+    // 46341 is the first positive integer whose square exceeds every int.
+    var upper = 46341
+    while (lower + 1 < upper) {
+        val middle = (lower + upper) / 2
+        if (middle * middle <= value) lower = middle
+        else upper = middle
+    }
+    return lower
+}
+
+constexpr fun int.min(other: int): int = min(this, other)
+constexpr fun int.max(other: int): int = max(this, other)
+constexpr fun int.clamp(first: int, second: int): int = clamp(this, first, second)
+
+constexpr fun int.abs(): int64 = abs(this)
+constexpr fun int.gcd(other: int): int64 = gcd(this, other)
+constexpr fun int.lcm(other: int): int64 = lcm(this, other)
+
+constexpr fun int.pow(exponent: uint32): int = pow(this, exponent)
+constexpr fun int.isqrt(): int = isqrt(this)

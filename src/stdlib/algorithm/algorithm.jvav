@@ -1,0 +1,31 @@
+namespace std.algorithm
+
+/** Returns the first minimum. Each later item must compare and assign to T. */
+constexpr fun min_of<T, Rest...>(first: T, rest: Rest...): T {
+    var best = first
+    for (item in rest) {
+        if (item < best) best = item
+    }
+    return best
+}
+
+/** Returns the first maximum. Each later item must compare and assign to T. */
+constexpr fun max_of<T, Rest...>(first: T, rest: Rest...): T {
+    var best = first
+    for (item in rest) {
+        if (item > best) best = item
+    }
+    return best
+}
+
+/** Adds from left to right. The result must convert to the first argument's type. */
+constexpr fun sum<T, Rest...>(first: T, rest: Rest...): T = (first + ... + rest)
+
+/** Multiplies from left to right. The result must convert to the first argument's type. */
+constexpr fun product<T, Rest...>(first: T, rest: Rest...): T = (first * ... * rest)
+
+/** True when every argument is true, including the empty case. Arguments are evaluated before the call. */
+constexpr fun all<T...>(items: T...): bool = (... && items)
+
+/** True when at least one argument is true. All arguments are evaluated before the call. */
+constexpr fun any<T...>(items: T...): bool = (... || items)

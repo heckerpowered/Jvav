@@ -2,14 +2,83 @@ namespace std.atomic
 
 import std.intrinsic
 
+/**
+ * Selects the ordering guarantees of a thread fence.
+ *
+ * The order describes which reads and writes in the calling thread must
+ * stay ordered across the fence. An acquire fence constrains earlier reads.
+ * A release fence constrains later writes.
+ *
+ * Pass a member to `atomic_thread_fence`, for example
+ * `atomic_thread_fence(memory_order.release)`. The fence orders accesses
+ * without making an ordinary read or write atomic.
+ */
 enum memory_order {
+    /**
+     * Imposes no additional ordering on reads or writes.
+     *
+     * Use this value when a caller can choose an order at run time and the
+     * current operation needs no fence. The call still evaluates its argument
+     * once, even though it emits no fence.
+     */
     relaxed,
+
+    /**
+     * Orders every read before the fence ahead of every read and write
+     * that follows it in the calling thread.
+     *
+     * A consumer can use this order after reading a publication flag.
+     * The flag read then precedes the consumer's accesses to the payload.
+     * The protocol must also specify how the producer publishes the flag.
+     */
     acquire,
+
+    /**
+     * Orders every read and write before the fence ahead of every write
+     * that follows it in the calling thread.
+     *
+     * A producer can use this order after filling a payload and before
+     * writing a publication flag. The payload writes then precede the flag
+     * write. The consumer still needs a matching synchronization protocol.
+     */
     release,
+
+    /**
+     * Combines the guarantees of `acquire` and `release` at one point.
+     *
+     * Earlier reads precede later reads and writes. Earlier writes also
+     * precede later writes. This is useful when a thread both consumes
+     * and publishes data in the same protocol.
+     *
+     * This order does not require a single total order across threads.
+     */
     acquire_release,
+
+    /**
+     * Combines acquire and release ordering with a single total order
+     * shared by all sequentially consistent fences across threads.
+     *
+     * The total order preserves the order of these fences in each thread.
+     * Use it when a protocol depends on all threads agreeing on the relative
+     * order of fences issued by different threads.
+     *
+     * The total order applies to the fences. Individual accesses to shared
+     * data still need the synchronization required by the protocol.
+     */
     sequentially_consistent
 }
 
+/**
+ * Orders memory accesses on either side of this call in the calling thread.
+ *
+ * The argument `order` is evaluated once. Choose `memory_order.acquire`
+ * after reading a publication flag or `memory_order.release` before writing
+ * one. Use `memory_order.sequentially_consistent` when the protocol also
+ * requires a single total order of those fences across threads.
+ *
+ * Passing `memory_order.relaxed` emits no fence. The call remains impure
+ * for every order. A fence alone does not make shared variables atomic.
+ */
 forceinline fun atomic_thread_fence(order: memory_order) {
     thread_fence(order)
 }

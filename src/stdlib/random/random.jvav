@@ -1,0 +1,16 @@
+namespace std.random
+
+/**
+ * Advances a xorshift32 sequence. Keep the returned word as the next state.
+ * A zero seed starts the same sequence as one. For simulation only.
+ */
+constexpr fun xorshift32(state: uint32): uint32 {
+    if (state == 0) state = 1
+    state ^= state << 13
+    state ^= state >> 17
+    state ^= state << 5
+    return state
+}
+
+/** Returns the next state without modifying the receiver. */
+constexpr fun uint32.xorshift32(): uint32 = xorshift32(this)
