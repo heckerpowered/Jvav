@@ -20,14 +20,62 @@ fun scale(d: double, n: int): double {
     return x /= 2
 }
 
+fun affine(x: double): double { return x * 1.5 + .5 }
+
+constexpr {
+    assert(-2. == -2)
+    assert(078.5 == 785E-1)
+    assert(1.e-5 == .00001)
+    assert(5e-324 > 0. && 1e-5000 == 0.)
+    assert(9007199254740993. == 9007199254740992.)
+}
+
 fun ordered(a: double, b: double): bool { return a <= b || a >= b }
 fun different(a: double, b: double): bool { return a != b }
 
 fun factorial(n: int): int {
-    if n < 2 { return 1 }
+    if (n < 2) return 1
     return n * factorial(n - 1)
 }
 
 fun label(name: string): string { return greeting + name }
 fun same(name: string): bool { return name == "abc" }
 fun bits(n: int): int { return (~n & 7) ^ 1 }
+
+constexpr val width = power_of_two(3)
+constexpr {
+    assert(width == 8)
+    assert(square(width) == 64)
+}
+
+fun sized(n: int): int {
+    constexpr val offset = square(3)
+    return scale_by(n, 1) + scale_by(n, 2) + square(n) + offset
+}
+
+fun pick(row: int, column: int): int {
+    constexpr val powers = { power_of_two(1), power_of_two(2) }
+    var rows = { powers, { column, 10, 20 } }
+    val original = rows
+    rows = { { 0 } }
+    if (row < 0) return -1
+    if (row >= original.length) return -1
+    val selected = original[row]
+    if (column < 0) return -1
+    if (column >= selected.length) return -1
+    return 100 * rows.length + 10 * selected.length + selected[column]
+}
+
+fun mixed(value: uint32, index: int): int64 {
+    val values = { value, -1, (int64)3 }
+    if (index < 0) return 0
+    if (index >= values.length) return 0
+    return values[index]
+}
+
+fun message(name: string, index: int): string {
+    val names = { name, name + "!" }
+    if (index < 0) return ""
+    if (index >= names.length) return ""
+    return names[index]
+}

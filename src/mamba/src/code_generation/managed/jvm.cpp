@@ -9,7 +9,12 @@ namespace mamba::managed {
         using code = method_body<std::endian::big, branch_origin::opcode>;
         using enum type_symbol;
 
-        std::string_view descriptor(type_symbol type) {
+        std::string descriptor(type_symbol type) {
+            if (has_array_storage(type)) return "[" + descriptor(element_type(type));
+            if (type == integer_type(8)) return "B";
+            if (type == integer_type(16)) return "S";
+            if (type == char16 || type == integer_type(16, true)) return "C";
+            if (is_integer(type)) return integer_width(type) > 32 ? "J" : "I";
             if (is_enum_type(type)) type = integer;
             switch (type) {
                 case integer:   return "I";
@@ -72,12 +77,27 @@ namespace mamba::managed {
                 if (const auto* number = std::get_if<std::int32_t>(&value)) {
                     entry.u1(3);
                     entry.u4(static_cast<std::uint32_t>(*number));
+                } else if (const auto* number = std::get_if<sized_integer>(&value)) {
+                    if (integer_width(number->type) > 32) {
+                        entry.u1(5);
+                        entry.u8(number->low_bits());
+                    } else {
+                        entry.u1(3);
+                        entry.u4(static_cast<std::uint32_t>(number->low_bits()));
+                    }
                 } else if (const auto* number = std::get_if<double>(&value)) {
                     entry.u1(6);
                     entry.u8(std::bit_cast<std::uint64_t>(*number));
                 } else {
                     return reference(8, text(*std::get<constant_string>(value)));
                 }
+                return intern(entry);
+            }
+
+            std::size_t float_literal(std::uint32_t bits) {
+                bytes entry;
+                entry.u1(4);
+                entry.u4(bits);
                 return intern(entry);
             }
 
@@ -103,7 +123,7 @@ namespace mamba::managed {
                 const auto [it, inserted] = indices.emplace(entry.bytes, next);
                 if (inserted) {
                     entries.append(entry.bytes);
-                    next += entry.bytes.front() == 6 ? 2 : 1; // Double occupies two pool entries.
+                    next += (entry.bytes.front() == 5 || entry.bytes.front() == 6) ? 2 : 1; // Long and double occupy two entries.
                     require_size(next <= UINT16_MAX);
                 }
                 return it->second;
@@ -116,29 +136,51 @@ namespace mamba::managed {
 
             void allocate(type_symbol type) {
                 slots.push_back(count);
-                count += type == real ? 2 : 1;
+                count += type == real || integer_width(type) > 32 ? 2 : 1;
             }
         };
 
         void local(code& out, bool store, type_symbol type, std::size_t slot) {
-            const auto load = type == real ? 0x18 : type == string ? 0x19 : 0x15;
+            const auto load = type == real ? 0x18 : is_reference_type(type) ? 0x19 : integer_width(type) > 32 ? 0x16 : 0x15;
             if (slot > UINT8_MAX) out.u1(0xc4); // wide
             out.u1(load + (store ? 0x21 : 0));
             if (slot > UINT8_MAX) out.u2(slot);
             else out.u1(slot);
         }
 
-        void compare(code& out, opcode op, bool floating) {
+        void explicit_local(code& out, std::uint16_t encoding, const local_access& access, const frame& layout) {
+            const auto slot = access.temporary ? layout.count + access.slot : layout.slots.at(access.slot);
+            auto op = static_cast<std::uint8_t>(encoding);
+            // An inlined compact local can move to any physical slot.
+            const bool store = access.access == slot_access::store;
+            const auto first = store ? 0x3b : 0x1a;
+            if (op >= first && op < first + 20) {
+                const auto family = (op - first) / 4;
+                if (slot < 4) return out.u1(first + 4 * family + slot);
+                op = (store ? 0x36 : 0x15) + family;
+            }
+            const bool wide = encoding > UINT8_MAX || slot > UINT8_MAX;
+            if (wide) out.u1(0xc4);
+            out.u1(op);
+            if (wide) out.u2(slot);
+            else out.u1(slot);
+            if (op == 0x84) { // iinc
+                if (wide) out.u2(static_cast<std::uint16_t>(access.increment));
+                else out.u1(static_cast<std::uint8_t>(access.increment));
+            }
+        }
+
+        void compare(code& out, opcode op, bool floating, bool against_zero) {
             // dcmpg orders NaN above both operands for < and <=. dcmpl
             // orders it below for > and >=, so ordered tests always fail.
             if (floating) out.u1(op == opcode::less || op == opcode::less_equal ? 0x98 : 0x97);
             switch (op) {
-                case opcode::equal:         out.u1(floating ? 0x99 : 0x9f); break;
-                case opcode::unequal:       out.u1(floating ? 0x9a : 0xa0); break;
-                case opcode::less:          out.u1(floating ? 0x9b : 0xa1); break;
-                case opcode::greater_equal: out.u1(floating ? 0x9c : 0xa2); break;
-                case opcode::greater:       out.u1(floating ? 0x9d : 0xa3); break;
-                case opcode::less_equal:    out.u1(floating ? 0x9e : 0xa4); break;
+                case opcode::equal:         out.u1(against_zero ? 0x99 : 0x9f); break;
+                case opcode::unequal:       out.u1(against_zero ? 0x9a : 0xa0); break;
+                case opcode::less:          out.u1(against_zero ? 0x9b : 0xa1); break;
+                case opcode::greater_equal: out.u1(against_zero ? 0x9c : 0xa2); break;
+                case opcode::greater:       out.u1(against_zero ? 0x9d : 0xa3); break;
+                case opcode::less_equal:    out.u1(against_zero ? 0x9e : 0xa4); break;
                 default: throw std::logic_error("invalid JVM comparison");
             }
             out.u2(7);                         // if true, jump to iconst_1
@@ -166,11 +208,99 @@ namespace mamba::managed {
             std::vector<std::size_t> fields;
             std::vector<std::size_t> methods;
 
+            void explicit_code(code& out, const vm_instruction& ins, const method& body, const frame& layout) {
+                const auto op = ins.encoding;
+                if (const auto* access = std::get_if<local_access>(&ins.operand)) return explicit_local(out, op, *access, layout);
+                if (const auto* edge = std::get_if<branch_target>(&ins.operand)) return out.branch(op, edge->label, edge);
+                if (const auto* table = std::get_if<branch_table>(&ins.operand)) {
+                    const auto origin = out.size();
+                    out.u1(op);
+                    out.align(4);
+                    out.displacement(table->labels.front(), origin);
+                    if (op == 0xaa) { // tableswitch
+                        for (const auto bound : table->keys) out.u4(static_cast<std::uint32_t>(bound));
+                    } else out.u4(table->keys.size());
+                    for (std::size_t i = 1; i < table->labels.size(); ++i) {
+                        if (op == 0xab) out.u4(static_cast<std::uint32_t>(table->keys[i - 1]));
+                        out.displacement(table->labels[i], origin);
+                    }
+                    return;
+                }
+                if (op == 0x12 || op == 0x13 || op == 0x14) {
+                    std::size_t entry;
+                    if (const auto* literal = std::get_if<pool_literal>(&ins.operand)) entry = pool.literal(body.constants.at(literal->index));
+                    else if (const auto* type = std::get_if<metadata_type>(&ins.operand)) entry = pool.class_ref(type->type == string ? "java/lang/String" : descriptor(type->type));
+                    else entry = pool.float_literal(std::get<immediate>(ins.operand).bits);
+                    if (op == 0x12 && entry <= UINT8_MAX) {
+                        out.u1(op);
+                        return out.u1(entry);
+                    }
+                    out.u1(op == 0x12 ? 0x13 : op); // Widen ldc if another method filled the pool.
+                    return out.u2(entry);
+                }
+                out.emit_opcode(op);
+                if (const auto* value = std::get_if<immediate>(&ins.operand)) {
+                    if (value->width == 1) out.u1(value->bits);
+                    else out.u2(static_cast<std::uint16_t>(value->bits));
+                } else if (const auto* type = std::get_if<metadata_type>(&ins.operand)) {
+                    out.u2(pool.class_ref(type->type == string ? "java/lang/String" : descriptor(type->type)));
+                } else if (const auto* shape = std::get_if<array_shape>(&ins.operand)) {
+                    out.u2(pool.class_ref(descriptor(shape->type)));
+                    out.u1(shape->dimensions);
+                }
+            }
+
+            void array_operation(code& out, opcode op, type_symbol element) {
+                // The component descriptor selects both the newarray atype
+                // and the matching xaload/xastore pair.
+                const auto component = descriptor(element);
+                if (is_reference_type(element)) {
+                    if (op == opcode::new_array) {
+                        out.u1(0xbd);
+                        out.u2(pool.class_ref(element == string ? "java/lang/String" : component));
+                    } else out.u1(op == opcode::load_element ? 0x32 : 0x53);
+                    return;
+                }
+                struct encoding { char descriptor; unsigned atype, load; };
+                static constexpr encoding primitives[] = {
+                    { 'Z', 4, 0x33 }, { 'C', 5, 0x34 }, { 'D', 7, 0x31 },
+                    { 'B', 8, 0x33 }, { 'S', 9, 0x35 }, { 'I', 10, 0x2e }, { 'J', 11, 0x2f }
+                };
+                for (const auto& entry : primitives) {
+                    if (entry.descriptor != component.front()) continue;
+                    if (op == opcode::new_array) {
+                        out.u1(0xbc);
+                        out.u1(entry.atype);
+                    } else out.u1(entry.load + (op == opcode::store_element ? 0x21 : 0));
+                    return;
+                }
+                throw std::logic_error("invalid JVM array element");
+            }
+
             void encode(code& out, const instruction& ins, const method& body, const frame& layout) {
                 const auto [op, type, index] = ins;
-                const bool wide = type == real;
+                const auto bits = integer_width(type);
+                const bool long_value = bits > 32;
+                const bool wide = type == real || long_value;
+                const auto arithmetic = type == real ? 3 : long_value ? 1 : 0;
+                auto unsigned_operation = [&](std::string_view name, std::string_view signature) {
+                    const auto owner = pool.class_ref(long_value ? "java/lang/Long" : "java/lang/Integer");
+                    out.u1(0xb8);
+                    out.u2(pool.member(false, owner, name, signature));
+                };
                 using enum opcode;
                 switch (op) {
+                    case explicit_instruction: return explicit_code(out, body.explicit_code.at(index), body, layout);
+                    case null_reference: return out.u1(0x01);
+                    case trap: out.u1(0x01); return out.u1(0xbf);
+                    case new_array:
+                    case load_element:
+                    case store_element: return array_operation(out, op, type);
+                    case array_length: return out.u1(0xbe);
+                    case small_integer:
+                        out.u1(0x10); out.u1(index); // bipush
+                        if (long_value) out.u1(0x85);
+                        return;
                     case constant:
                         if (type == boolean) {
                             out.u1(std::get<bool>(body.constants[index]) ? 0x04 : 0x03);
@@ -195,19 +325,44 @@ namespace mamba::managed {
                     }
                     case duplicate:    return out.u1(wide ? 0x5c : 0x59);
                     case discard:      return out.u1(wide ? 0x58 : 0x57);
-                    case to_double:    return out.u1(0x87);
-                    case negate:       return out.u1(wide ? 0x77 : 0x74);
-                    case complement:   out.u1(0x02); return out.u1(0x82);
+                    case to_double:
+                        if (bits == 32 && is_unsigned_integer(type)) {
+                            unsigned_operation("toUnsignedLong", "(I)J");
+                            return out.u1(0x8a);
+                        }
+                        return out.u1(0x87);
+                    case narrow: return out.u1(0x88); // l2i
+                    case widen:
+                        if (bits == 32 && is_unsigned_integer(type)) return unsigned_operation("toUnsignedLong", "(I)J");
+                        return out.u1(0x85);
+                    case normalize: {
+                        const auto shift = (long_value ? 64 : 32) - bits;
+                        out.u1(0x10); out.u1(shift); out.u1(0x78 + long_value);
+                        out.u1(0x10); out.u1(shift);
+                        return out.u1((is_unsigned_integer(type) ? 0x7c : 0x7a) + long_value);
+                    }
+                    case negate: return out.u1(0x74 + arithmetic);
+                    case complement:
+                        out.u1(0x02);
+                        if (long_value) out.u1(0x85);
+                        return out.u1(0x82 + long_value);
                     case logical_not:  out.u1(0x04); return out.u1(0x82);
                     case add:
                         if (type == string) return string_operation(out, pool, op);
-                        return out.u1(wide ? 0x63 : 0x60);
-                    case subtract:     return out.u1(wide ? 0x67 : 0x64);
-                    case multiply:     return out.u1(wide ? 0x6b : 0x68);
-                    case divide:       return out.u1(wide ? 0x6f : 0x6c);
-                    case bit_and:      return out.u1(0x7e);
-                    case bit_or:       return out.u1(0x80);
-                    case bit_xor:      return out.u1(0x82);
+                        return out.u1(0x60 + arithmetic);
+                    case subtract:     return out.u1(0x64 + arithmetic);
+                    case multiply:     return out.u1(0x68 + arithmetic);
+                    case divide:
+                        if (is_unsigned_integer(type)) return unsigned_operation("divideUnsigned", long_value ? "(JJ)J" : "(II)I");
+                        return out.u1(0x6c + arithmetic);
+                    case modulo:
+                        if (is_unsigned_integer(type)) return unsigned_operation("remainderUnsigned", long_value ? "(JJ)J" : "(II)I");
+                        return out.u1(0x70 + long_value);
+                    case left_shift:   return out.u1(0x78 + long_value);
+                    case right_shift:  return out.u1((is_unsigned_integer(type) ? 0x7c : 0x7a) + long_value);
+                    case bit_and:      return out.u1(0x7e + long_value);
+                    case bit_or:       return out.u1(0x80 + long_value);
+                    case bit_xor:      return out.u1(0x82 + long_value);
                     case equal:
                     case unequal:
                     case less:
@@ -215,7 +370,12 @@ namespace mamba::managed {
                     case greater:
                     case greater_equal:
                         if (type == string) return string_operation(out, pool, op);
-                        return compare(out, op, wide);
+                        if (is_unsigned_integer(type)) {
+                            unsigned_operation("compareUnsigned", long_value ? "(JJ)I" : "(II)I");
+                        } else if (long_value) {
+                            out.u1(0x94); // lcmp
+                        }
+                        return compare(out, op, type == real, wide || is_unsigned_integer(type));
                     case label: return out.mark(index);
                     case if_true:
                     case if_false:
@@ -226,8 +386,8 @@ namespace mamba::managed {
                     case jump: return out.branch(0xc8, index);
                     case ret:
                         if (type == void_type) return out.u1(0xb1);
-                        if (type == string) return out.u1(0xb0);
-                        return out.u1(wide ? 0xaf : 0xac);
+                        if (is_reference_type(type)) return out.u1(0xb0);
+                        return out.u1(0xac + arithmetic);
                 }
             }
 
@@ -236,22 +396,22 @@ namespace mamba::managed {
                 for (const auto type : body.parameters) layout.allocate(type);
                 require_size(layout.count <= 255);
                 for (const auto type : body.locals) layout.allocate(type);
+                const auto max_locals = layout.count + body.temporary_words;
+                if (max_locals > UINT16_MAX || body.max_stack > UINT16_MAX) throw method_limit(index, body);
                 code instructions(body.labels);
                 for (const auto& ins : body.code) encode(instructions, ins, body, layout);
                 instructions.resolve();
-                if (instructions.size() > UINT16_MAX || layout.count > UINT16_MAX || body.max_stack > UINT16_MAX) {
-                    throw method_limit(index, body);
-                }
+                if (instructions.size() > UINT16_MAX) throw method_limit(index, body);
 
                 const auto init = body.kind == method_kind::type_initializer;
-                out.u2(init ? 0x0008 : body.kind == method_kind::function ? 0x0009 : 0x000a);
+                out.u2(init ? 0x0008 : body.kind == method_kind::function && !body.file_private ? 0x0009 : 0x000a);
                 out.u2(pool.text(init ? "<clinit>" : body.name));
                 out.u2(pool.text(descriptor(body)));
                 out.u2(1); // Code attribute only
                 out.u2(pool.text("Code"));
                 out.u4(12 + instructions.size());
                 out.u2(body.max_stack);
-                out.u2(layout.count);
+                out.u2(max_locals);
                 out.u4(instructions.size());
                 out.append(instructions.bytes);
                 out.u2(0); // exception table

@@ -5,23 +5,74 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <variant>
 #include <vector>
 
 namespace mamba::managed {
     enum class opcode {
-        constant, load, store, load_static, store_static, call, thread_fence,
-        duplicate, discard, to_double, negate, complement, logical_not,
-        add, subtract, multiply, divide, bit_and, bit_or, bit_xor,
+        null_reference, trap, constant, small_integer, load, store, load_static, store_static, call, thread_fence,
+        new_array, load_element, store_element, array_length,
+        duplicate, discard, to_double, widen, narrow, normalize, negate, complement, logical_not,
+        add, subtract, multiply, divide, modulo, left_shift, right_shift, bit_and, bit_or, bit_xor,
         equal, unequal, less, less_equal, greater, greater_equal,
-        label, jump, if_true, if_false, ret
+        label, jump, if_true, if_false, ret, explicit_instruction
     };
 
-    // Index refers to a constant, slot, field, method, order or label, depending on
+    // Index refers to a constant, immediate, slot, field, method, order or label, depending on
     // the operation. Comparison instructions carry the type of the operands.
     struct instruction {
         opcode op;
         type_symbol type = type_symbol::void_type;
         std::size_t index = 0;
+    };
+
+    // Keep method-relative operands symbolic until after inline expansion.
+    struct immediate { std::uint64_t bits; unsigned width; };
+    enum class slot_access { load, store, increment, address };
+    struct local_access {
+        std::size_t slot;
+        slot_access access;
+        std::int32_t increment = 0;
+        bool temporary = false; // Word offset after the JVM frame's declared locals.
+    };
+    struct pool_literal { std::size_t index; };
+    struct array_shape { type_symbol type; unsigned dimensions; };
+    // System.Single and System.IntPtr are metadata operands only. Their
+    // array dimensions use the same representation as a declared element.
+    struct metadata_type {
+        enum class primitive { declared, single, native_integer };
+        type_symbol type;
+        primitive scalar;
+
+        metadata_type(type_symbol type = type_symbol::void_type, primitive scalar = primitive::declared) : type(type), scalar(scalar) {}
+        bool operator==(const metadata_type&) const = default;
+        metadata_type array() const { return { array_of(type), scalar }; }
+        metadata_type element() const { return { element_type(type), scalar }; }
+        bool reference() const { return is_reference_type(type); }
+    };
+    enum class member_kind { field, method, signature };
+    struct member_operand { member_kind kind; std::size_t index; };
+
+    // The source instruction belongs to the compilation and survives layout
+    // retries. Short-branch range errors are known only once labels are placed.
+    struct branch_target {
+        std::size_t label;
+        unsigned width;
+        std::size_t file;
+        const assembly_instruction* source;
+    };
+    struct branch_limit : std::length_error {
+        explicit branch_limit(const branch_target& target) : std::length_error("branch range"), target(target) {}
+        branch_target target;
+    };
+    struct branch_table {
+        // JVM tables start with the default label. CIL uses fallthrough.
+        std::vector<std::size_t> labels;
+        std::vector<std::int32_t> keys;
+    };
+    struct vm_instruction {
+        std::uint16_t encoding;
+        std::variant<std::monostate, immediate, local_access, pool_literal, branch_target, branch_table, metadata_type, array_shape, member_operand> operand;
     };
 
     enum class method_kind { function, file_initializer, type_initializer };
@@ -38,6 +89,10 @@ namespace mamba::managed {
         // Upper bound in JVM words, also sufficient for the CIL evaluation stack.
         std::size_t max_stack = 0;
         bool expanded_required_call = false;
+        bool file_private = false;
+        std::vector<vm_instruction> explicit_code;
+        std::size_t temporary_words = 0;
+        inline_policy inlining = inline_policy::none;
     };
 
     // A method can overflow even if the rest of the output fits. Keep the

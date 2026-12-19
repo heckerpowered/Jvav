@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <unordered_map>
 #include <boost/uuid/name_generator_sha1.hpp>
 
 namespace mamba::managed {
@@ -12,6 +13,12 @@ namespace mamba::managed {
         constexpr std::size_t cli_header_size = 72;
 
         std::uint8_t element(type_symbol type) {
+            if (type == char16) return 0x03; // ELEMENT_TYPE_CHAR
+            if (is_integer(type)) {
+                const auto bits = integer_width(type);
+                const auto tag = bits <= 8 ? 0x04 : bits <= 16 ? 0x06 : bits <= 32 ? 0x08 : 0x0a;
+                return tag + is_unsigned_integer(type);
+            }
             if (is_enum_type(type)) type = integer;
             switch (type) {
                 case void_type: return 0x01;
@@ -23,12 +30,22 @@ namespace mamba::managed {
             }
         }
 
+        void write_type(bytes& sig, metadata_type type) {
+            while (has_array_storage(type.type)) {
+                sig.u1(0x1d); // ELEMENT_TYPE_SZARRAY
+                type = type.element();
+            }
+            if (type.scalar == metadata_type::primitive::single) return sig.u1(0x0c);
+            if (type.scalar == metadata_type::primitive::native_integer) return sig.u1(0x18);
+            sig.u1(element(type.type));
+        }
+
         bytes signature(type_symbol result, std::span<const type_symbol> parameters) {
             bytes sig;
             sig.u1(0); // default, static
             cil::compressed(sig, parameters.size());
-            sig.u1(element(result));
-            for (const auto type : parameters) sig.u1(element(type));
+            write_type(sig, result);
+            for (const auto type : parameters) write_type(sig, type);
             return sig;
         }
 
@@ -36,8 +53,10 @@ namespace mamba::managed {
         // are always four bytes, table indices and coded indices two bytes.
         struct metadata {
             bytes strings, user_strings, blobs;
-            bytes fields, methods, locals;
-            std::size_t local_signatures = 0;
+            bytes fields, methods, standalone_signatures;
+            std::vector<std::string_view> primitives;
+            std::vector<metadata_type> array_specs;
+            std::unordered_map<std::size_t, std::uint32_t> call_signatures;
 
             metadata() {
                 strings.u1(0);
@@ -62,10 +81,17 @@ namespace mamba::managed {
             void declare_field(std::size_t index, type_symbol type) {
                 bytes sig;
                 sig.u1(6); // FIELD
-                sig.u1(element(type));
+                write_type(sig, type);
                 fields.u2(0x11); // private static
                 fields.u4(text("$field" + std::to_string(index)));
                 fields.u4(blob(sig.bytes));
+            }
+
+            std::uint32_t standalone_token(const bytes& sig) {
+                standalone_signatures.u4(blob(sig.bytes));
+                const auto row = standalone_signatures.size() / 4;
+                require_size(row <= 0xffffff);
+                return 0x11000000 | static_cast<std::uint32_t>(row);
             }
 
             std::size_t local_token(const method& body) {
@@ -73,24 +99,54 @@ namespace mamba::managed {
                 bytes sig;
                 sig.u1(7); // LOCAL_SIG
                 cil::compressed(sig, body.locals.size());
-                for (const auto type : body.locals) sig.u1(element(type));
-                locals.u4(blob(sig.bytes));
-                return 0x11000000 | ++local_signatures;
+                for (const auto type : body.locals) write_type(sig, type);
+                return standalone_token(sig);
             }
 
-            void write_method(bytes& section, const method& body) {
+            std::uint32_t call_token(const module& program, std::size_t index) {
+                const auto [entry, inserted] = call_signatures.try_emplace(index);
+                if (inserted) {
+                    const auto& target = program.methods.at(index);
+                    entry->second = standalone_token(signature(target.result, target.parameters));
+                }
+                return entry->second;
+            }
+
+            std::uint32_t type_token(metadata_type type) {
+                if (has_array_storage(type.type)) {
+                    auto index = std::ranges::find(array_specs, type) - array_specs.begin();
+                    if (index == array_specs.size()) array_specs.push_back(type);
+                    require_size(array_specs.size() < 8192);
+                    return 0x1b000001 + index; // TypeSpec for a nested array
+                }
+                if (type == string) return 0x01000002;
+                static constexpr std::string_view names[] = {
+                    "", "", "Boolean", "Char", "SByte", "Byte", "Int16", "UInt16", "Int32", "UInt32", "Int64", "UInt64", "", "Double"
+                };
+                const auto name = type.scalar == metadata_type::primitive::single ? "Single" :
+                                  type.scalar == metadata_type::primitive::native_integer ? "IntPtr" : names[element(type.type)];
+                const auto index = std::ranges::find(primitives, name) - primitives.begin();
+                if (index == primitives.size()) primitives.push_back(name);
+                return 0x01000004 + index; // TypeRef after Object, String and Thread
+            }
+
+            void write_method(bytes& section, const module& program, const method& body) {
                 require_size(body.parameters.size() <= UINT16_MAX && body.locals.size() <= UINT16_MAX);
                 section.align(4);
                 const auto init = body.kind == method_kind::type_initializer;
                 require_size(body.name.size() <= 1023);
                 methods.u4(section_rva + section.size());
                 methods.u2(0); // managed IL
-                methods.u2(init ? 0x1891 : body.kind == method_kind::function ? 0x0096 : 0x0091);
+                methods.u2(init ? 0x1891 : body.kind == method_kind::function && !body.file_private ? 0x0096 : 0x0091);
                 methods.u4(text(init ? ".cctor" : body.name));
                 methods.u4(blob(signature(body.result, body.parameters).bytes));
                 methods.u2(1); // no optional Param rows
 
-                const auto instructions = cil::encode(body, user_strings);
+                const cil::metadata_tokens tokens{
+                    [&](metadata_type type) { return type_token(type); },
+                    [&](std::size_t index) { return call_token(program, index); }
+                };
+                const auto instructions = cil::encode(body, user_strings, tokens);
                 section.u2(0x3013); // fat header, three words, init locals
                 section.u2(body.max_stack);
                 section.u4(instructions.size());
@@ -120,13 +176,14 @@ namespace mamba::managed {
                 rows.u1(2); rows.u1(0);
                 rows.u1(7); rows.u1(1);
                 // Module, TypeRef, TypeDef, Field, MethodDef, MemberRef,
-                // StandAloneSig, Assembly and AssemblyRef in table-number order.
-                rows.u8(0x0000000900020457ULL);
+                // StandAloneSig, optional TypeSpec, Assembly and AssemblyRef.
+                rows.u8(0x0000000900020457ULL | (array_specs.empty() ? 0 : 1ULL << 27));
                 rows.u8(0); // no sort order promised
-                rows.u4(1); rows.u4(3); rows.u4(2);
+                rows.u4(1); rows.u4(3 + primitives.size()); rows.u4(2);
                 rows.u4(program.fields.size());
                 rows.u4(program.methods.size());
-                rows.u4(4); rows.u4(local_signatures);
+                rows.u4(4); rows.u4(standalone_signatures.size() / 4);
+                if (!array_specs.empty()) rows.u4(array_specs.size());
                 rows.u4(1); rows.u4(1);
 
                 rows.u2(0);
@@ -142,6 +199,11 @@ namespace mamba::managed {
                 rows.u2((1 << 2) | 2); // TypeRef 3, System.Threading.Thread
                 rows.u4(text("Thread"));
                 rows.u4(text("System.Threading"));
+                for (const auto name : primitives) {
+                    rows.u2((1 << 2) | 2);
+                    rows.u4(text(name));
+                    rows.u4(system);
+                }
                 type_def(rows, 0, "<Module>", 0);
                 type_def(rows, 0x181, program.name, (1 << 2) | 1); // public abstract sealed, extends Object
                 rows.append(fields.bytes);
@@ -152,7 +214,12 @@ namespace mamba::managed {
                 rows.u2((3 << 3) | 1); // MemberRefParent: TypeRef 3
                 rows.u4(text("MemoryBarrier"));
                 rows.u4(blob(signature(void_type, {}).bytes));
-                rows.append(locals.bytes);
+                rows.append(standalone_signatures.bytes);
+                for (const auto type : array_specs) {
+                    bytes sig;
+                    write_type(sig, type);
+                    rows.u4(blob(sig.bytes));
+                }
 
                 rows.u4(0x8004); // Assembly.HashAlgId
                 rows.u8(1); // version 1.0.0.0
@@ -277,7 +344,7 @@ namespace mamba::managed {
         section.u4(1); // ILONLY
         section.zeros(cli_header_size - section.size());
         for (std::size_t i = 0; i < program.fields.size(); ++i) info.declare_field(i, program.fields[i]);
-        for (const auto& body : program.methods) info.write_method(section, body);
+        for (const auto& body : program.methods) info.write_method(section, program, body);
         section.align(4);
         const auto root = info.root(program, section);
         require_size(section.size() + root.size() <= UINT32_MAX - section_rva);

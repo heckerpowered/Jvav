@@ -37,6 +37,14 @@ namespace mamba::managed::cil {
             if (const auto* number = std::get_if<std::int32_t>(&value)) {
                 out.u1(0x20); // ldc.i4
                 out.u4(static_cast<std::uint32_t>(*number));
+            } else if (const auto* number = std::get_if<sized_integer>(&value)) {
+                if (integer_width(number->type) > 32) {
+                    out.u1(0x21);
+                    out.u8(number->low_bits());
+                } else {
+                    out.u1(0x20);
+                    out.u4(static_cast<std::uint32_t>(number->low_bits()));
+                }
             } else if (const auto* number = std::get_if<double>(&value)) {
                 out.u1(0x23); // ldc.r8
                 out.u8(std::bit_cast<std::uint64_t>(*number));
@@ -63,11 +71,87 @@ namespace mamba::managed::cil {
             out.u4(0x0a000000 | static_cast<std::uint32_t>(method));
         }
 
-        void encode_instruction(code& out, const method& body, const instruction& ins, bytes& heap) {
+        void division(code& out, type_symbol type, bool remainder) {
+            if (is_unsigned_integer(type)) return out.u1(remainder ? 0x5e : 0x5c);
+            const auto width = integer_width(type);
+            if (width == 32 || width == 64) {
+                // Avoid the CLR overflow at MIN / -1 and MIN % -1.
+                // For divisor -1, replace (x, -1) with (neg x, 1).
+                out.u1(0x25); // dup
+                out.u1(0x15); // ldc.i4.m1
+                if (width == 64) out.u1(0x6a);
+                out.u1(0x33); out.u1(width == 64 ? 4 : 3); // bne.un.s
+                out.u1(0x26); // pop
+                out.u1(0x65); // neg
+                out.u1(0x17); // ldc.i4.1
+                if (width == 64) out.u1(0x6a);
+            }
+            out.u1(remainder ? 0x5d : 0x5b);
+        }
+
+        void explicit_local(code& out, std::uint16_t encoding, const local_access& access, std::size_t arguments) {
+            // A callee's arguments become caller locals when expanded.
+            const bool argument = access.slot < arguments;
+            const auto index = argument ? access.slot : access.slot - arguments;
+            const bool store = access.access == slot_access::store;
+            if (encoding <= 0x0d && index < 4 && !(argument && store)) {
+                return out.u1((argument ? 0x02 : store ? 0x0a : 0x06) + index);
+            }
+            // Both forms list load, address and store in that order.
+            const auto operation = store ? 2 : access.access == slot_access::address ? 1 : 0;
+            if (encoding <= UINT8_MAX && index <= UINT8_MAX) {
+                out.u1((argument ? 0x0e : 0x11) + operation);
+                return out.u1(index);
+            }
+            extended(out, (argument ? 0x09 : 0x0c) + operation);
+            out.u2(index);
+        }
+
+        void explicit_code(code& out, const vm_instruction& ins, const method& body, bytes& heap, const metadata_tokens& tokens) {
+            if (const auto* access = std::get_if<local_access>(&ins.operand)) return explicit_local(out, ins.encoding, *access, body.parameters.size());
+            if (const auto* edge = std::get_if<branch_target>(&ins.operand)) return out.branch(ins.encoding, edge->label, edge);
+            if (const auto* value = std::get_if<pool_literal>(&ins.operand)) return literal(out, heap, body.constants.at(value->index));
+            out.emit_opcode(ins.encoding);
+            if (const auto* table = std::get_if<branch_table>(&ins.operand)) {
+                out.u4(table->labels.size());
+                const auto origin = out.size() + table->labels.size() * 4;
+                for (const auto label : table->labels) out.displacement(label, origin);
+            } else if (const auto* value = std::get_if<immediate>(&ins.operand)) {
+                if (value->width == 1) out.u1(value->bits);
+                else if (value->width == 4) out.u4(static_cast<std::uint32_t>(value->bits));
+                else out.u8(value->bits);
+            } else if (const auto* type = std::get_if<metadata_type>(&ins.operand)) out.u4(tokens.type(*type));
+            else if (const auto* member = std::get_if<member_operand>(&ins.operand)) {
+                switch (member->kind) {
+                    case member_kind::field: return out.u4(0x04000001 + member->index);
+                    case member_kind::method: return out.u4(0x06000001 + member->index);
+                    case member_kind::signature: return out.u4(tokens.signature(member->index));
+                }
+            }
+        }
+
+        void encode_instruction(code& out, const method& body, const instruction& ins, bytes& heap, const metadata_tokens& tokens) {
             using enum opcode;
             const auto [op, type, index] = ins;
             const auto arguments = body.parameters.size();
             switch (op) {
+                case explicit_instruction: return explicit_code(out, body.explicit_code.at(index), body, heap, tokens);
+                case null_reference: return out.u1(0x14);
+                case trap: out.u1(0x14); return out.u1(0x7a);
+                case new_array:
+                case load_element:
+                case store_element:
+                    out.u1(op == new_array ? 0x8d : op == load_element ? 0xa3 : 0xa4);
+                    out.u4(tokens.type(type));
+                    return;
+                case array_length:
+                    out.u1(0x8e); // ldlen
+                    out.u1(0x69); // conv.i4
+                    return;
+                case small_integer:
+                    out.u1(0x1f); out.u1(index); // ldc.i4.s
+                    if (integer_width(type) > 32) out.u1(0x6a);
+                    return;
                 case constant: return literal(out, heap, body.constants.at(index));
                 case load:
                 case store:
@@ -85,7 +169,18 @@ namespace mamba::managed::cil {
                 case call:         out.u1(0x28); out.u4(0x06000001 + index); return;
                 case duplicate:    return out.u1(0x25);
                 case discard:      return out.u1(0x26);
-                case to_double:    return out.u1(0x6c);
+                case to_double:
+                    if (is_unsigned_integer(type)) out.u1(0x76); // conv.r.un
+                    return out.u1(0x6c);
+                case narrow: return out.u1(0x69); // conv.i4
+                case widen: return out.u1(is_unsigned_integer(type) ? 0x6e : 0x6a);
+                case normalize: {
+                    const auto width = integer_width(type);
+                    const auto shift = (width > 32 ? 64 : 32) - width;
+                    out.u1(0x1f); out.u1(shift); out.u1(0x62); // shl
+                    out.u1(0x1f); out.u1(shift);
+                    return out.u1(is_unsigned_integer(type) ? 0x64 : 0x63);
+                }
                 case negate:       return out.u1(0x65);
                 case complement:   return out.u1(0x66);
                 case logical_not:  return invert(out);
@@ -94,7 +189,10 @@ namespace mamba::managed::cil {
                     return out.u1(0x58);
                 case subtract: return out.u1(0x59);
                 case multiply: return out.u1(0x5a);
-                case divide:   return out.u1(0x5b);
+                case divide:
+                case modulo:      return division(out, type, op == modulo);
+                case left_shift:  return out.u1(0x62);
+                case right_shift: return out.u1(is_unsigned_integer(type) ? 0x64 : 0x63);
                 case bit_and:  return out.u1(0x5f);
                 case bit_or:   return out.u1(0x60);
                 case bit_xor:  return out.u1(0x61);
@@ -104,11 +202,11 @@ namespace mamba::managed::cil {
                     extended(out, 0x01);
                     if (op == unequal) invert(out);
                     return;
-                case less:    return extended(out, 0x04);
-                case greater: return extended(out, 0x02);
+                case less:    return extended(out, is_unsigned_integer(type) ? 0x05 : 0x04);
+                case greater: return extended(out, is_unsigned_integer(type) ? 0x03 : 0x02);
                 // Inverting an unordered comparison also excludes NaN.
-                case less_equal:    extended(out, type == real ? 0x03 : 0x02); return invert(out);
-                case greater_equal: extended(out, type == real ? 0x05 : 0x04); return invert(out);
+                case less_equal:    extended(out, type == real || is_unsigned_integer(type) ? 0x03 : 0x02); return invert(out);
+                case greater_equal: extended(out, type == real || is_unsigned_integer(type) ? 0x05 : 0x04); return invert(out);
                 case label:    return out.mark(index);
                 case jump:     return out.branch(0x38, index);
                 case if_false: return out.branch(0x39, index);
@@ -118,9 +216,9 @@ namespace mamba::managed::cil {
         }
     } // namespace
 
-    bytes encode(const method& body, bytes& user_strings) {
+    bytes encode(const method& body, bytes& user_strings, const metadata_tokens& tokens) {
         code instructions(body.labels);
-        for (const auto& ins : body.code) encode_instruction(instructions, body, ins, user_strings);
+        for (const auto& ins : body.code) encode_instruction(instructions, body, ins, user_strings, tokens);
         instructions.resolve();
         return { std::move(instructions.bytes) };
     }

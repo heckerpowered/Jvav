@@ -1,5 +1,7 @@
 #pragma once
 
+#include <code_generation/managed/module.h>
+
 #include <bit>
 #include <cstdint>
 #include <utility>
@@ -35,10 +37,13 @@ namespace mamba::managed {
         }
         void u8(std::uint64_t value) { integer(value); }
 
-        void patch_u4(std::size_t offset, std::uint32_t value) {
+        template<typename T>
+        void patch(std::size_t offset, T value) {
             value = ordered(value);
             bytes.replace(offset, sizeof(value), reinterpret_cast<const char*>(&value), sizeof(value));
         }
+
+        void patch_u4(std::size_t offset, std::uint32_t value) { patch(offset, value); }
 
     private:
         template<typename T>
@@ -62,27 +67,45 @@ namespace mamba::managed {
 
         void mark(std::size_t label) { positions.at(label) = this->size(); }
 
+        void emit_opcode(std::uint16_t encoding) {
+            // CIL's FE and the JVM's wide prefix precede the opcode on both hosts.
+            if (encoding > UINT8_MAX) this->u1(encoding >> 8);
+            this->u1(encoding);
+        }
+
+        void displacement(std::size_t label, std::size_t origin, const branch_target* source = nullptr) {
+            branches.push_back({ this->size(), label, origin, source });
+            this->zeros(source ? source->width : 4);
+        }
+
         // JVM displacements start at the opcode, CIL displacements at the
         // following instruction. Resolve only after every label has an offset.
-        void branch(std::uint8_t op, std::size_t label) {
+        void branch(std::uint8_t op, std::size_t label, const branch_target* source = nullptr) {
             const auto start = this->size();
+            const auto width = source ? source->width : 4;
             this->u1(op);
-            this->u4(0);
-            branches.push_back({ start, label });
+            displacement(label, Origin == branch_origin::opcode ? start : this->size() + width, source);
         }
 
         void resolve() {
             require_size(this->size() <= INT32_MAX);
-            for (const auto& [start, label] : branches) {
+            for (const auto& [position, label, origin, source] : branches) {
                 const auto target = positions.at(label);
                 if (target == std::string::npos) throw std::logic_error("unbound branch label");
-                const auto origin = Origin == branch_origin::opcode ? start : start + 5;
-                this->patch_u4(start + 1, static_cast<std::uint32_t>(target - origin));
+                const auto distance = static_cast<std::int64_t>(target) - static_cast<std::int64_t>(origin);
+                if (source && source->width == 1) {
+                    if (!std::in_range<std::int8_t>(distance)) throw branch_limit(*source);
+                    this->patch(position, static_cast<std::uint8_t>(distance));
+                } else if (source && source->width == 2) {
+                    if (!std::in_range<std::int16_t>(distance)) throw branch_limit(*source);
+                    this->patch(position, static_cast<std::uint16_t>(distance));
+                } else this->patch_u4(position, static_cast<std::uint32_t>(distance));
             }
         }
 
     private:
         std::vector<std::size_t> positions;
-        std::vector<std::pair<std::size_t, std::size_t>> branches;
+        struct fixup { std::size_t position, label, origin; const branch_target* source; };
+        std::vector<fixup> branches;
     };
 } // namespace mamba::managed

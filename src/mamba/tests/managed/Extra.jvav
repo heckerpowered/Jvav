@@ -1,3 +1,71 @@
 var counter = next()
 
 fun other(): int { return counter + sum(3) }
+
+constexpr fun square(x: int): int { return x * x }
+
+consteval fun power_of_two(bits: int): int {
+    var value = 1
+    while bits > 0 {
+        value *= 2
+        bits -= 1
+    }
+    return value
+}
+
+fun scale_by(value: int, constexpr bits: int): int {
+    constexpr val factor = power_of_two(bits)
+    return value * factor
+}
+
+fun wrap_byte(value: uint8): uint8 { return value + 1 }
+fun extend(value: int8): int64 { return value }
+fun unsigned_half(value: uint64): uint64 { return value / 2 }
+fun complement(value: bitint(13)): bitint(13) { return ~value }
+
+consteval fun increment(value: bitint(123)): bitint(123) { return value + 1 }
+constexpr {
+    val top: ubitint(123) = 0x7ffffffffffffffffffffffffffffff
+    assert(top + 1 == 0)
+    assert(increment(18446744073709551616) == 18446744073709551617)
+}
+
+fun shifted(x: bitint(13), n: int64): bitint(13) { return x >> n }
+fun shifted_unsigned(x: ubitint(13), n: uint64): ubitint(13) { return x >> n }
+fun rotate_part(x: uint64, n: int): uint8 { return (x >> n)[0..<8] }
+fun field(x: int64): uint8 { return x[32..<48][4..<12] }
+fun sign_extend(x: uint64): int64 { return (int64)(int8)x }
+fun quotient(x: int64, y: int64): int64 requires y != 0 { return x / y }
+fun residue(x: int64, y: int64): int64 requires y != 0 { return x % y }
+fun unsigned_residue(x: uint64, y: uint64): uint64 requires y != 0 { return x % y }
+
+constexpr fun update_bits(x: uint8, n: int): uint8 {
+    x <<= n
+    x >>= 1
+    x %= 7
+    return x
+}
+
+consteval fun high_bits(x: bitint(123)): uint8 {
+    return (uint8)(x >> 115)
+}
+
+constexpr {
+    assert(2147483647 + 1 == -2147483648)
+    assert(-2147483648 / -1 == -2147483648)
+    assert(-2147483648 % -1 == 0)
+    assert(-17 % 5 == -2)
+    assert(1 << 1 + 2 == 8)
+    assert(((ubitint(123))1 << 122)[120..<123] == 4)
+    assert(high_bits(-1) == 255)
+    assert((int8)255 == -1)
+    assert((int8)127 + 1 == -128)
+    assert((bitint(13))-4096 >> -1 == -1)
+    assert((int8)255 >> 1 == -1)
+    assert((uint8)255 >> 1 == 127)
+    assert(((uint8)1 << 8) == 1)
+    assert((int8)-128 / -1 == -128)
+    assert((int8)-128 % -1 == 0)
+    assert((uint8)-1 == 255)
+    assert(update_bits(255, 9) == 1)
+}

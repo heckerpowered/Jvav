@@ -26,6 +26,13 @@ def verify(directory, compiler, ilverify, references):
     def run(*args):
         subprocess.run(args, cwd=directory, check=True)
 
+    # The front end rejects an unchecked read before either VM can execute it.
+    unchecked = directory / "Unchecked.jvav"
+    unchecked.write_text("fun read(index: int): int { return { 1, 2 }[index] }")
+    for option in ("--emit-jvm", "--emit-msil"):
+        result = subprocess.run([compiler, "--locale", "en", option, unchecked], cwd=directory, capture_output=True, text=True, timeout=10)
+        assert result.returncode == 1 and "cannot prove that the index" in result.stderr, result
+
     for name in ("Check.java", "Program.cs", "Check.csproj"):
         shutil.copy(HERE / name, directory)
     (directory / "NuGet.Config").write_text("<configuration><packageSources><clear /></packageSources></configuration>")
