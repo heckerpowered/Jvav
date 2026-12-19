@@ -42,14 +42,14 @@ cd Jvav
 
 Install CMake 3.30 or later, Ninja, Python 3 and a toolchain for C and C++. The project requests C++26. CMake fetches Boost and fast_io during configuration, so the first build needs network access.
 
-For native code generation, install the LLVM development files before configuring. Put `llvm-config` on your `PATH` or add `-DLLVM_DIR=/path/to/lib/cmake/llvm` to the configuration command. To build only the front end, managed backends and language server, you can omit LLVM and pass `-DMAMBA_ENABLE_LLVM=OFF`.
+For `-c` and `--emit-llvm`, install the LLVM development files before configuring. Put `llvm-config` on your `PATH` or add `-DLLVM_DIR=/path/to/lib/cmake/llvm` to the configuration command. With `-DMAMBA_ENABLE_LLVM=OFF`, the front end, [machine targets](src/stdlib/intrinsic/README.md#native-aarch64-objects), managed backends and language server still build.
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
 cmake --build build --parallel
 ```
 
-With Ninja, the compiler and language server are `build/project` and `build/lsp`. On Windows, both executables have the `.exe` suffix. When CMake finds LLVM and the native backend is enabled, it also builds the `mamba_runtime` static library.
+With Ninja, the compiler and language server are `build/project` and `build/lsp`. On Windows, both executables have the `.exe` suffix. The build includes the `mamba_runtime_freestanding` archive. On Unix and Windows it also builds the hosted `mamba_runtime` archive, including when LLVM is disabled. To build only the freestanding runtime with a C toolchain, see the [standalone build instructions](docs/llvm.md#freestanding-runtime).
 
 ### Work on the compiler
 

@@ -47,13 +47,43 @@ bin/mamba --emit-msil MathLib.jvav -o MathLib.dll
 
 With the class on the Java class path or the DLL referenced by a C# project, `MathLib.sum(10)` returns `55`. See the [managed backend guide](docs/managed.md) for calling conventions and examples in both languages.
 
+### Build a project
+
+For a project with several files, put the sources under `MathLib/src/` and save this file as `MathLib/build.jvav`.
+
+```jvav
+import std.build
+
+consteval fun build(context: build_context): project {
+    return project("MathLib")
+}
+```
+
+Pass the directory or its `build.jvav` to Mamba. The first command checks the project. The second writes `MathLib.class` in the current directory.
+
+```sh
+bin/mamba --project MathLib
+bin/mamba --project MathLib/build.jvav --emit-jvm
+```
+
+Mamba evaluates `build` at compile time in a separate compilation. The [build context](src/stdlib/build/project.jvav) exposes `context.jvm` for `--emit-jvm` and `context.msil` for `--emit-msil`. Both are false for other formats and for checking. The project name supplies the default output stem. Use `-o` to override the output.
+
+Mamba collects `.jvav` files recursively under `src/` in lexicographic path order, using `/` as the separator. This order determines top-level initialization. A directory with its own `build.jvav` starts a separate project and is skipped. Select one project per invocation, or pass individual source files in the order you want.
+
 ## Compiler and libraries
 
 | Task | Guide |
 | --- | --- |
+| Look up integer types, constant evaluation, the standard library and target architectures | [Working draft](docs/draft/J0001R1.pdf), §§5, 6, 12–17 and 25 |
 | Generate LLVM IR, compile native objects or call C functions | [LLVM backend](docs/llvm.md) |
+| Write AArch64, x86-64, JVM or MSIL instructions in a function | [Instruction statements](src/stdlib/intrinsic/README.md#instruction-statements) |
+| Build the freestanding runtime | [Freestanding runtime](docs/llvm.md#freestanding-runtime) |
+| Emit raw program words or AArch64 objects using Jvav target definitions | [Experimental targets](src/stdlib/intrinsic/README.md#experimental-machine-architectures) |
 | Use Jvav functions from Java or C# | [JVM and .NET backends](docs/managed.md) |
-| Use memory fences, classify ASCII characters, work with integers or format decimal values | [Standard library](src/stdlib/README.md) |
+| Query types at compile time, fold argument packs or use pairs and cells | [Template utilities](src/stdlib/README.md#template-utilities) |
+| Import integer math, numeric conversions, bit operations, ASCII, formatting, random numbers, native memory, system streams or memory fences | [Standard library](src/stdlib/README.md) |
+| Connect to a TCP server or listen on an IPv4 or IPv6 address | [Blocking TCP](src/stdlib/README.md#blocking-tcp) |
+| Scan typed fields and transfer bytes between streams, files, buffers and sockets | [Generic I/O](src/stdlib/README.md#generic-io) |
 | Select a diagnostic language or contribute a translation | [Diagnostic language packs](docs/diagnostics.md) |
 | Follow a source file through parsing, binding and purity checking | [Mamba front end](docs/lexer.md) |
 
