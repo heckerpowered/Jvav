@@ -1,0 +1,45 @@
+namespace std.memory
+
+/** Copies count bytes. Both ranges must be valid and must not overlap. */
+unsafe fun copy_bytes(dst: uint8*, src: const uint8*, count: usize) {
+    for (var i: usize = 0 : i < count : i += 1) {
+        dst[i] = src[i]
+    }
+}
+
+/** Copies count bytes between valid ranges, including overlapping ranges. */
+unsafe fun move_bytes(dst: uint8*, src: const uint8*, count: usize) {
+    if (dst == src || count == 0) return
+    unsafe { __assume(__writable(dst, count) && __readable(src, count)) }
+    // Only equality is defined for pointers into unrelated allocations.
+    for (var i: usize = 1 : i < count : i += 1) {
+        if (dst == &src[i]) {
+            var remaining = count
+            while (remaining != 0) {
+                remaining -= 1
+                unsafe { __assume(remaining < count) }
+                dst[remaining] = src[remaining]
+            }
+            return
+        }
+    }
+    for (var i: usize = 0 : i < count : i += 1) {
+        dst[i] = src[i]
+    }
+}
+
+/** The destination must contain at least count writable bytes. */
+unsafe fun fill_bytes(dst: uint8*, value: uint8, count: usize) {
+    for (var i: usize = 0 : i < count : i += 1) {
+        dst[i] = value
+    }
+}
+
+/** Returns -1, 0 or 1 in unsigned byte order. Both ranges must be readable. */
+unsafe fun compare_bytes(a: const uint8*, b: const uint8*, count: usize): int {
+    for (var i: usize = 0 : i < count : i += 1) {
+        if (a[i] < b[i]) return -1
+        if (a[i] > b[i]) return 1
+    }
+    return 0
+}

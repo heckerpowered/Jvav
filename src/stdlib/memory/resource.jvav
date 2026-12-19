@@ -1,0 +1,21 @@
+namespace std.memory.resource
+
+extern "C" {
+    unsafe noexcept fun jvav_default_allocate(bytes: usize, alignment: usize): void*
+    unsafe noexcept fun jvav_default_deallocate(address: void*, bytes: usize, alignment: usize)
+}
+
+/** The native program's storage provider. Supply this namespace to replace both methods. */
+struct heap {
+    /** Return uninitialized storage or stop execution. Zero bytes returns nullptr.
+     * Alignment in bytes must be a nonzero power of two. */
+    static unsafe noexcept fun allocate(bytes: usize, alignment: usize): void* {
+        unsafe { return jvav_default_allocate(bytes, alignment) }
+    }
+
+    /** Release a live allocation once with the original byte count and alignment.
+     * A null pointer with zero bytes requires no work. */
+    static unsafe noexcept fun deallocate(address: void*, bytes: usize, alignment: usize) {
+        unsafe { jvav_default_deallocate(address, bytes, alignment) }
+    }
+}

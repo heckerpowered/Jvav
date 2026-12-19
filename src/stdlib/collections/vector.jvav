@@ -1,0 +1,37 @@
+namespace std.collections
+
+import std.memory.allocator
+import std.runtime
+
+/**
+ * Growable contiguous storage for native values. Copies share the same elements.
+ * Construct with vector<T>() or vector<T, A>(pool) for a stateful allocator.
+ * The native backend implements size(), capacity(), empty(), reserve(n),
+ * push_back(value), pop_back(), clear(), indexing and iteration.
+ * The last reference releases the buffer through the stored allocator.
+ */
+class vector<T, A = allocator<T>> {
+    /** Keep the source alive and start before the first element. */
+    fun iterator(): vector_iterator<T, A> = vector_iterator<T, A>(this, 0, this.version())
+}
+
+/** A forward cursor. Inserting or removing an element invalidates the cursor.
+ * Copies share the position. Call iterator() again for an independent traversal. */
+class vector_iterator<T, A> {
+    val source: vector<T, A>
+    var position: usize
+    val revision: usize
+
+    fun has_next(): bool {
+        if (this.source.version() != this.revision) fastfail()
+        return this.position < this.source.size()
+    }
+
+    /** Return the current value and advance. Exhaustion stops execution. */
+    fun next(): T {
+        if (!this.has_next()) fastfail()
+        val value = this.source[this.position]
+        this.position += 1
+        return value
+    }
+}

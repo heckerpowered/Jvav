@@ -1,0 +1,33 @@
+namespace std.memory.allocator
+
+import std.memory.resource
+import std.runtime
+
+/** Stateless storage for writable native elements. Counts are in elements, not bytes. */
+struct allocator<T> {
+    /** Reserve uninitialized storage for count elements. Zero returns nullptr.
+     * Overflow, invalid storage or allocation failure stops execution. */
+    nodiscard noexcept fun allocate(count: usize): T* {
+        if (count == 0) return nullptr
+        val bytes = allocation_bytes(count, sizeof(T))
+        unsafe {
+            val address = heap.allocate(bytes, alignof(T))
+            if (address == nullptr || (uintptr)address % alignof(T) != 0) fastfail()
+            return (T*)address
+        }
+    }
+
+    /** Release the original pointer and count after all uses end. No elements are destroyed.
+     * A direct call is safe when the compiler can verify the live allocation and count. */
+    unsafe noexcept fun deallocate(address: T*, count: usize) {
+        if (count == 0 && address == nullptr) return
+        if (address == nullptr || count == 0) fastfail()
+        val bytes = allocation_bytes(count, sizeof(T))
+        unsafe { heap.deallocate(address, bytes, alignof(T)) }
+    }
+}
+
+private noexcept fun allocation_bytes(count: usize, stride: usize): usize {
+    if (stride == 0 || count > ~(usize)0 / stride) fastfail()
+    return count * stride
+}

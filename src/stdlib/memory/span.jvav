@@ -1,0 +1,15 @@
+namespace std.memory
+
+/**
+ * Borrows length contiguous elements starting at data. The source must
+ * outlive every access. Use span<view T> for read-only elements.
+ * The compiler checks construction, indexing and subspan(offset, count).
+ */
+struct span<T> {
+    val data: T*
+    val length: usize
+
+    view fun size(): usize = this.length
+    view fun empty(): bool = this.length == 0
+    view fun size_bytes(): usize = this.length * sizeof(T)
+}
