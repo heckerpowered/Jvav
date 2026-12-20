@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <set>
+#include <stdexcept>
 #include <type_traits>
 
 namespace mamba::codegen {

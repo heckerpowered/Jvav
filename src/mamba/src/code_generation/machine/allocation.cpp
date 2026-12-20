@@ -169,7 +169,8 @@ namespace mamba::machine {
                             if (common.empty()) continue;
                             auto merged = inputs;
                             merged[a].candidates = std::move(common);
-                            merged[a].positions.append_range(inputs[b].positions);
+                            auto& positions = merged[a].positions;
+                            positions.insert(positions.end(), inputs[b].positions.begin(), inputs[b].positions.end());
                             merged.erase(merged.begin() + b);
                             if (!place_inputs(merged, assignment)) continue;
                             inputs = std::move(merged);
@@ -232,7 +233,7 @@ namespace mamba::machine {
                 for (const auto& request : requests) {
                     const auto i = request.position;
                     const auto& arg = instruction.arguments[i];
-                    available.insert_range(request.allowed);
+                    available.insert(request.allowed.begin(), request.allowed.end());
                     if (effects.directions[i] == access::temporary) ++temporaries;
                     if (arg.input) inputs.insert(*arg.input);
                     if (arg.output) ++outputs;
@@ -455,7 +456,7 @@ namespace mamba::machine {
                 }
                 for (const auto id : action.inputs) consume(id);
                 if (destination) prepare_write(*destination);
-                arguments.append_range(action.immediates);
+                arguments.insert(arguments.end(), action.immediates.begin(), action.immediates.end());
                 output.member(action.member, arguments);
                 if (destination) owners[*destination] = action.result;
             }

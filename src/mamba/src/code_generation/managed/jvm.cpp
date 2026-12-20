@@ -1,6 +1,7 @@
 #include <code_generation/managed/binary.h>
 #include <code_generation/managed/module.h>
 
+#include <stdexcept>
 #include <unordered_map>
 
 namespace mamba::managed {

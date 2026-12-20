@@ -826,7 +826,10 @@ namespace mamba::machine {
                     widths(result).size() > metadata.property("argument_register_count", { 0 });
                 std::vector<type_symbol> types;
                 if (indirect) types.push_back(usize_type);
-                for (const auto parameter : context.runtime_parameters(id)) types.append_range(parameter_parts(parameter));
+                for (const auto parameter : context.runtime_parameters(id)) {
+                    const auto parts = parameter_parts(parameter);
+                    types.insert(types.end(), parts.begin(), parts.end());
+                }
                 auto layout = classify_arguments(metadata, language, types);
                 layout.indirect_result = indirect;
                 // Platform-specific stack packing for sub-word parameters is

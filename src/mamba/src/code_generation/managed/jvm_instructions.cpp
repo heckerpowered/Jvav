@@ -3,6 +3,7 @@
 
 #include <array>
 #include <bit>
+#include <stdexcept>
 
 namespace mamba::managed::vm {
     namespace {

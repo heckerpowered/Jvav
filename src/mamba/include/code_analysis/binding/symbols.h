@@ -16,7 +16,11 @@ namespace mamba {
         std::size_t file_index;
         std::size_t index;
 
-        bool operator==(const symbol_id&) const = default;
+        // ClangCL with MSVC STL 14.52 otherwise selects an unsupported 16-byte
+        // vectorized find for defaulted equality (microsoft/STL#6294).
+        constexpr bool operator==(const symbol_id& other) const noexcept {
+            return file_index == other.file_index && index == other.index;
+        }
     };
 
     struct exception_value {

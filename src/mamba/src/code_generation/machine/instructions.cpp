@@ -5,6 +5,7 @@
 #include <messages.h>
 
 #include <charconv>
+#include <stdexcept>
 
 namespace mamba::machine {
     namespace {

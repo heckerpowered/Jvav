@@ -326,7 +326,7 @@ namespace mamba::detail {
                 // ordinary functions a selector before packing larger values.
                 std::vector<key> order;
                 if (target == closure_target::managed) order = plan.captureless;
-                order.append_range(plan.order);
+                order.insert(order.end(), plan.order.begin(), plan.order.end());
                 for (const auto slot : order) layout(slot);
                 for (key f = 0; f < context.files.size(); ++f) specialize(f);
                 for (const auto slot : order) {

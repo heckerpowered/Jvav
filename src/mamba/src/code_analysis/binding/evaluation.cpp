@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <bit>
 #include <deque>
+#include <stdexcept>
 #include <utility>
 
 namespace mamba::detail {

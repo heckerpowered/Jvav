@@ -366,7 +366,8 @@ namespace mamba::machine {
                             if (&reg != &other && reg.overlaps_until(other, *reg.parent_end)) reject(file, arg.id, msg::machine_write_overlap);
                         }
                     }
-                    extended_writes.insert_range(group->second.declarations);
+                    const auto& members = group->second.declarations;
+                    extended_writes.insert(members.begin(), members.end());
                 }
             }
 

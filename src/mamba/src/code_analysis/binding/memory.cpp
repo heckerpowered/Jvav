@@ -220,6 +220,10 @@ namespace mamba::detail {
 
         using field_path = std::vector<key>;
 
+        bool has_field_prefix(const field_path& path, const field_path& prefix) {
+            return prefix.size() <= path.size() && std::equal(prefix.begin(), prefix.end(), path.begin());
+        }
+
         struct address {
             key root = none;
             interval offset{ 0, 0 };
@@ -1494,7 +1498,7 @@ namespace mamba::detail {
                 owner.unknown_link_lifetime = owner.untracked_lifetime();
                 if (is_struct_type(type)) {
                     owner.unknown_link_lifetime = std::min(owner.unknown_link_lifetime, value.untracked_lifetime());
-                    std::erase_if(owner.links, [&](const auto& item) { return std::ranges::starts_with(item.first, path); });
+                    std::erase_if(owner.links, [&](const auto& item) { return has_field_prefix(item.first, path); });
                     for (const auto& [suffix, link] : value.links) {
                         auto full = path;
                         full.insert(full.end(), suffix.begin(), suffix.end());
@@ -1517,7 +1521,7 @@ namespace mamba::detail {
                     result.unknown_link_lifetime = unknown;
                     result.ptr.lifetime = unknown;
                     for (const auto& [full, link] : owner.links) {
-                        if (!std::ranges::starts_with(full, path)) continue;
+                        if (!has_field_prefix(full, path)) continue;
                         result.links.emplace(field_path(full.begin() + path.size(), full.end()), link);
                         result.ptr.lifetime = std::min(result.ptr.lifetime, link.lifetime);
                     }
@@ -2006,8 +2010,7 @@ namespace mamba::detail {
                     // Ordinary siblings are separate, but a record overlaps
                     // its fields and different union members can overlap.
                     if (a.base.shared_path || b.base.shared_path) return false;
-                    return !std::ranges::starts_with(a.base.path, b.base.path) &&
-                           !std::ranges::starts_with(b.base.path, a.base.path);
+                    return !has_field_prefix(a.base.path, b.base.path) && !has_field_prefix(b.base.path, a.base.path);
                 }
                 if (a.base.rebased || b.base.rebased) return false;
                 return a.base.offset.hi * a.stride + a.bytes <= b.base.offset.lo * b.stride ||

@@ -4,6 +4,7 @@
 #include <code_analysis/lexer/lexer.h>
 
 #include <algorithm>
+#include <iterator>
 #include <map>
 #include <set>
 #include <utility>
@@ -141,7 +142,7 @@ namespace mamba {
         for (const auto source : sources) {
             auto scope = directives(source);
             if (!scope.name.empty()) provided.insert(std::move(scope.name));
-            pending.append_range(scope.imports);
+            std::ranges::move(scope.imports, std::back_inserter(pending));
             if (!machine.empty() && declares_machine(source, machine)) machine = {};
         }
         if (!machine.empty()) {
@@ -171,7 +172,7 @@ namespace mamba {
                     continue;
                 }
                 result.push_back(file);
-                pending.append_range(directives(file.text).imports);
+                std::ranges::move(directives(file.text).imports, std::back_inserter(pending));
             }
         }
         for (const auto& file : extensions) {
