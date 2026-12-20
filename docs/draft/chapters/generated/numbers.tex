@@ -3,23 +3,138 @@
 \phantomsection\label{libns:std.math}
 \begin{lstlisting}[style=synopsis]
 namespace std.math
+import std.meta
 
-constexpr fun min(left: int, right: int): int
-constexpr fun max(left: int, right: int): int
-constexpr fun clamp(value: int, first: int, second: int): int
-constexpr fun abs(value: int): int64
-constexpr fun gcd(left: int, right: int): int64
-constexpr fun lcm(left: int, right: int): int64
-constexpr fun pow(base: int, exponent: uint32): int
-constexpr fun isqrt(value: int): int
-constexpr fun int.min(other: int): int
-constexpr fun int.max(other: int): int
-constexpr fun int.clamp(first: int, second: int): int
-constexpr fun int.abs(): int64
-constexpr fun int.gcd(other: int): int64
-constexpr fun int.lcm(other: int): int64
-constexpr fun int.pow(exponent: uint32): int
-constexpr fun int.isqrt(): int
+concept integer_number<T>(x: T) = requires { signed_width(x) } || requires {
+    unsigned_width(x) }
+concept number<T> = integer_number<T> || is_same<T, double>()
+constexpr fun min<T: number<T>, U: number<U>>(left: T, right: U)
+constexpr fun max<T: number<T>, U: number<U>>(left: T, right: U)
+constexpr fun clamp<T: number<T>, U: number<U>, V: number<V>>(value: T, first: U,
+    second: V)
+constexpr fun abs<T: number<T>>(value: T)
+constexpr fun gcd<T: integer_number<T>, U: integer_number<U>>(left: T, right: U)
+constexpr fun lcm<T: integer_number<T>, U: integer_number<U>>(left: T, right: U)
+constexpr fun pow<T: number<T>, E: integer_number<E>>(base: T, exponent: E): T
+    requires exponent >= 0
+constexpr fun isqrt<T: integer_number<T>>(value: T): T
+constexpr fun floor_div<T: integer_number<T>, U: integer_number<U>>(value: T, divisor: U)
+constexpr fun ceil_div<T: integer_number<T>, U: integer_number<U>>(value: T, divisor: U)
+constexpr fun floor_mod<T: integer_number<T>, U: integer_number<U>>(value: T, divisor: U)
+constexpr fun is_odd<T: integer_number<T>>(value: T): bool
+constexpr fun is_even<T: integer_number<T>>(value: T): bool
+constexpr fun is_square<T: integer_number<T>>(value: T): bool
+constexpr fun midpoint<T: number<T>, U: number<U>>(first: T, second: U)
+constexpr fun T.min<T, U>(other: U) where number<T> && number<U>
+constexpr fun T.max<T, U>(other: U) where number<T> && number<U>
+constexpr fun T.clamp<T, U, V>(first: U, second: V) where number<T> && number<U>
+    && number<V>
+constexpr fun T.abs<T>() where number<T>
+constexpr fun T.gcd<T, U>(other: U) where integer_number<T> && integer_number<U>
+constexpr fun T.lcm<T, U>(other: U) where integer_number<T> && integer_number<U>
+constexpr fun T.pow<T, E>(exponent: E): T where number<T> && integer_number<E>
+    requires exponent >= 0
+constexpr fun T.isqrt<T>(): T where integer_number<T>
+constexpr fun T.floor_div<T, U>(divisor: U) where integer_number<T> && integer_number<U>
+constexpr fun T.ceil_div<T, U>(divisor: U) where integer_number<T> && integer_number<U>
+constexpr fun T.floor_mod<T, U>(divisor: U) where integer_number<T> && integer_number<U>
+constexpr fun T.midpoint<T, U>(other: U) where number<T> && number<U>
+constexpr fun T.is_even<T>(): bool where integer_number<T>
+constexpr fun T.is_odd<T>(): bool where integer_number<T>
+constexpr fun T.is_square<T>(): bool where integer_number<T>
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+namespace std.math
+
+constexpr val pi: double = 3.141592653589793
+constexpr val tau: double = 2.0 * pi
+constexpr val e: double = 2.718281828459045
+constexpr fun radians(angle: double): double
+constexpr fun degrees(angle: double): double
+constexpr fun lerp(first: double, second: double, t: double): double
+constexpr fun is_nan(value: double): bool
+constexpr fun is_finite(value: double): bool
+constexpr fun is_infinite(value: double): bool
+constexpr fun double.radians(): double
+constexpr fun double.degrees(): double
+constexpr fun double.lerp(second: double, t: double): double
+constexpr fun double.is_nan(): bool
+constexpr fun double.is_finite(): bool
+constexpr fun double.is_infinite(): bool
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+// jvav:target hosted
+namespace std.math
+import std.meta
+
+extern "C" {
+    fun floor(value: double): double
+    fun ceil(value: double): double
+    fun trunc(value: double): double
+    fun round(value: double): double
+    fun fmod(value: double, divisor: double): double
+    fun remainder(value: double, divisor: double): double
+    fun sqrt(value: double): double
+    fun cbrt(value: double): double
+    fun hypot(x: double, y: double): double
+    fun exp(value: double): double
+    fun exp2(value: double): double
+    fun expm1(value: double): double
+    fun log(value: double): double
+    fun log2(value: double): double
+    fun log10(value: double): double
+    fun log1p(value: double): double
+    fun sin(angle: double): double
+    fun cos(angle: double): double
+    fun tan(angle: double): double
+    fun asin(value: double): double
+    fun acos(value: double): double
+    fun atan(value: double): double
+    fun atan2(y: double, x: double): double
+    fun sinh(value: double): double
+    fun cosh(value: double): double
+    fun tanh(value: double): double
+    fun asinh(value: double): double
+    fun acosh(value: double): double
+    fun atanh(value: double): double
+    fun copysign(magnitude: double, sign: double): double
+    fun nextafter(value: double, toward: double): double
+    fun fma(left: double, right: double, addend: double): double
+}
+inline fun T.floor<T>(): double where is_same<T, double>()
+inline fun T.ceil<T>(): double where is_same<T, double>()
+inline fun T.trunc<T>(): double where is_same<T, double>()
+inline fun T.round<T>(): double where is_same<T, double>()
+inline fun T.fmod<T>(divisor: double): double where is_same<T, double>()
+inline fun T.remainder<T>(divisor: double): double where is_same<T, double>()
+inline fun T.sqrt<T>(): double where is_same<T, double>()
+inline fun T.cbrt<T>(): double where is_same<T, double>()
+inline fun T.hypot<T>(y: double): double where is_same<T, double>()
+inline fun T.exp<T>(): double where is_same<T, double>()
+inline fun T.exp2<T>(): double where is_same<T, double>()
+inline fun T.expm1<T>(): double where is_same<T, double>()
+inline fun T.log<T>(): double where is_same<T, double>()
+inline fun T.log2<T>(): double where is_same<T, double>()
+inline fun T.log10<T>(): double where is_same<T, double>()
+inline fun T.log1p<T>(): double where is_same<T, double>()
+inline fun T.sin<T>(): double where is_same<T, double>()
+inline fun T.cos<T>(): double where is_same<T, double>()
+inline fun T.tan<T>(): double where is_same<T, double>()
+inline fun T.asin<T>(): double where is_same<T, double>()
+inline fun T.acos<T>(): double where is_same<T, double>()
+inline fun T.atan<T>(): double where is_same<T, double>()
+inline fun T.atan2<T>(x: double): double where is_same<T, double>()
+inline fun T.sinh<T>(): double where is_same<T, double>()
+inline fun T.cosh<T>(): double where is_same<T, double>()
+inline fun T.tanh<T>(): double where is_same<T, double>()
+inline fun T.asinh<T>(): double where is_same<T, double>()
+inline fun T.acosh<T>(): double where is_same<T, double>()
+inline fun T.atanh<T>(): double where is_same<T, double>()
+inline fun T.copysign<T>(sign: double): double where is_same<T, double>()
+inline fun T.nextafter<T>(toward: double): double where is_same<T, double>()
+inline fun T.fma<T>(right: double, addend: double): double where is_same<T, double>()
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.numeric}

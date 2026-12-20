@@ -5,8 +5,12 @@ import std.memory
 import std.crypto
 import std.crypto.random.device
 
-/** Obtain fresh bytes from the operating system. An empty request succeeds.
- * On failure wipe the entire destination and return false. Do not use it. */
+/**
+ * Fills `dst` with random bytes from the operating system. An empty request succeeds.
+ *
+ * **Returns** `true` when every byte is available. On failure the entire destination is wiped and
+ * the function returns `false`. Discard that output.
+ */
 nodiscard fun secure_random(dst: span<uint8>): bool {
     var offset: usize = 0
     while (offset < dst.length) {

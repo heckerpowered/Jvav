@@ -4,11 +4,12 @@ import std.memory.resource
 import std.memory
 import std.runtime
 
-// The LLVM literal and class layouts start with these four native words.
+// Literals and classes using the shared ownership ABI start with these four words.
 // A zero allocation size marks a literal in read-only storage.
 struct object_header {
     var bytes: usize
-    var references: usize
+    // Zero denotes exclusive ownership. Only additional owners are counted.
+    var extra_owners: usize
     var length: usize
     var child_stride: usize
 }
@@ -25,7 +26,7 @@ private unsafe noexcept fun allocate_object(bytes: usize, length: usize, stride:
         val p = (object_header*)heap.allocate(bytes, alignof(object_header))
         if (p == nullptr || (uintptr)p % alignof(object_header) != 0) fastfail()
         p.bytes = bytes
-        p.references = 1
+        p.extra_owners = 0
         p.length = length
         p.child_stride = stride
         return p
@@ -44,6 +45,36 @@ unsafe noexcept fun new_class(bytes: usize, children: usize): object_header* {
         // A throwing initializer may leave some handles unassigned.
         fill_bytes(payload(owner), 0, children * sizeof(object_header*))
         return owner
+    }
+}
+
+// The compiler supplies the same layout at creation and final release. Only
+// the leading owned fields need zeroing for partially initialized objects.
+unsafe noexcept fun new_unique_class(bytes: usize, alignment: usize, children: usize): void* {
+    if (alignment == 0 || children > bytes / sizeof(object_header*)) fastfail()
+    unsafe {
+        val p = heap.allocate(bytes, alignment)
+        if (p == nullptr || (uintptr)p % alignment != 0) fastfail()
+        if (children != 0) fill_bytes((uint8*)p, 0, children * sizeof(object_header*))
+        return p
+    }
+}
+
+unsafe noexcept fun delete_unique_class(p: void*, bytes: usize, alignment: usize) {
+    if (p == nullptr) return
+    unsafe { heap.deallocate(p, bytes, alignment) }
+}
+
+unsafe noexcept fun destroy_unique_class(p: void*, bytes: usize, alignment: usize, children: usize) {
+    if (p == nullptr) return
+    unsafe {
+        var i = children
+        while (i != 0) {
+            i -= 1
+            val slot = (object_header**)((uintptr)p + i * sizeof(object_header*))
+            release(*slot)
+        }
+        heap.deallocate(p, bytes, alignment)
     }
 }
 
@@ -91,16 +122,17 @@ unsafe noexcept fun own_region(data: void*, length: usize, destroy: destructor):
 unsafe noexcept fun retain(owner: object_header*) {
     unsafe {
         if (owner == nullptr || owner.bytes == 0) return
-        if (owner.references == ~(usize)0) fastfail()
-        owner.references += 1
+        if (owner.extra_owners == ~(usize)0) fastfail()
+        owner.extra_owners += 1
     }
 }
 
 private unsafe noexcept fun drop_reference(owner: object_header*): bool {
     unsafe {
         if (owner == nullptr || owner.bytes == 0) return false
-        owner.references -= 1
-        return owner.references == 0
+        if (owner.extra_owners == 0) return true
+        owner.extra_owners -= 1
+        return false
     }
 }
 

@@ -12,8 +12,32 @@ FIELDS = set("""AsmString OutOperandList InOperandList Uses Defs Constraints Pre
                 FromMnemonic ToMnemonic isPseudo isAsmParserOnly isCodeGenOnly Name NeedsReg
                 Requires RequiresStr RegUse""".split())
 COLUMNS = "mnemonic record kind assembly inputs outputs uses defs constraints predicates alias note".split()
-VMX = set("vmcall vmclear vmfunc vmlaunch vmptrld vmptrst vmread vmresume vmwrite vmxoff vmxon invept invvpid".split())
-SVM = set("vmrun vmmcall vmload vmsave stgi clgi invlpga".split())
+NOTES = {
+    "vmlaunch": "Starts the guest described by the current VMCS. Use VMRESUME after the first successful launch. Requires Intel VMX.",
+    "vmresume": "Resumes a previously launched guest using the current VMCS. Requires Intel VMX.",
+    "vmrun": "Starts or resumes an AMD SVM guest using the VMCB whose physical address is in RAX.",
+    "vmcall": "Requests a service from the Intel VMX hypervisor. The hypervisor defines the calling convention.",
+    "vmclear": "Marks the specified Intel VMX control structure as clear so it can be launched again.",
+    "vmfunc": "Invokes an Intel VMX function enabled for the guest by the hypervisor.",
+    "vmptrld": "Selects the Intel VMX control structure to use for subsequent VMCS operations.",
+    "vmptrst": "Stores the physical address of the current Intel VMX control structure.",
+    "vmread": "Reads a field from the current Intel VMX control structure.",
+    "vmwrite": "Writes a field of the current Intel VMX control structure.",
+    "vmxoff": "Ends Intel VMX operation on the current logical processor.",
+    "vmxon": "Enters Intel VMX operation on the current logical processor.",
+    "invept": "Invalidates cached translations derived from extended page tables on Intel VMX.",
+    "invvpid": "Invalidates cached address translations associated with virtual processor identifiers on Intel VMX.",
+    "vmmcall": "Requests a service from the AMD SVM hypervisor. The hypervisor defines the calling convention.",
+    "vmload": "Loads additional processor state from an AMD SVM control block.",
+    "vmsave": "Saves additional processor state to an AMD SVM control block.",
+    "stgi": "Sets the AMD SVM global interrupt flag.",
+    "clgi": "Clears the AMD SVM global interrupt flag.",
+    "invlpga": "Invalidates an AMD SVM address translation for a virtual address and address space identifier.",
+    "hvc": "Requests a service from the hypervisor. Behavior depends on EL2 and trap settings.",
+    "smc": "Requests a service from the secure monitor. Behavior depends on the exception level and trap settings.",
+    "eret": "Returns from an exception and restores the saved execution state. Requires privileged execution.",
+    "skinit": "Starts AMD secure initialization. Requires privileged execution."
+}
 
 
 def read_records(lines):
@@ -47,16 +71,8 @@ def mnemonic(assembly, x86):
 
 
 def annotation(name, predicates):
-    if name in VMX:
-        return "Intel VMX. " + {"vmlaunch": "VM entry (launch).", "vmresume": "VM entry (resume)."}.get(name, "Requires VMX support and appropriate execution state.")
-    if name in SVM:
-        return "AMD SVM. " + ("VM entry. VMCB address in RAX." if name == "vmrun" else "Requires SVM support and appropriate execution state.")
-    special = {"hvc": "Hypervisor call. Depends on EL2 and trap configuration.",
-               "smc": "Secure monitor call. Depends on exception level and trap configuration.",
-               "eret": "Exception return. Privileged execution.",
-               "skinit": "AMD SKINIT. Privileged execution."}
-    if name in special:
-        return special[name]
+    if name in NOTES:
+        return NOTES[name]
     features = [value[3:] for value in predicates if value.startswith("Has")]
     return "LLVM features: " + ", ".join(features) if features else "-"
 

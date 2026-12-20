@@ -63,9 +63,30 @@ For native objects, [the LLVM backend](../../../docs/llvm.md) checks encodings f
 - Use lower case and replace periods with underscores. Write `b_ge(done)` for `b.ge`, `ldc_i4(42)` for `ldc.i4` and `return_()`, `break_()` or `throw_()` for mnemonics that coincide with keywords.
 - Write immediate values as Jvav numbers. Use `ldr(x0, [x1, 8])` and `add(x0, x0, x1, lsl(3))` on AArch64. The x86-64 forms use the destination first, as in `mov(rax, qword([rdi + rsi * 8]))`.
 - A sequence consists of adjacent instructions for one target. A branch can use a forward or backward label in the same sequence. For example, `cmp(x0, x1); b_ge(done); mov(x0, x1); label(done); ret()` returns the larger signed argument.
-- In ordinary native code, use a fall-through sequence that preserves surrounding values. Both native paths accept barriers such as `isb()`. The LLVM path also accepts selected register operations on scratch registers initialized within that sequence. Use a complete instruction body when you need to read the ABI registers, access memory directly or branch.
+- Ordinary functions can mix Jvav statements with native sequences that access registers, memory and local labels. Keep instructions that share physical registers together. The compiler can reuse those registers between sequences. Restore the stack pointer before resuming ordinary code. Use `return` for a normal function return. A raw `ret()` bypasses the generated epilogue.
 - JVM and MSIL sequences may reference visible slots by name or number. The operand stack starts empty, must have compatible states at branch joins and must be empty when returning to ordinary code. See the [managed examples](../../mamba/tests/managed/instructions.py) for switches, local stores and method calls.
 - The compiler rejects [reference-only entries](reference_only.tsv) with the reason. Use a concrete condition such as `je(done)` in place of `jcc`. The editor lists available spellings after import. Hover shows the target operands.
+
+### Native function bodies and register operands
+
+Declare a complete, hand-written native body with `unsafe naked fun`. It must implement the ABI itself, including the final control transfer. Existing unmarked complete instruction bodies remain valid in compatibility mode. Recognized privileged operations outside an unsafe context produce a warning. Pass `--strict-asm` to require raw native sequences to be inside `unsafe { ... }` or to form the complete body of an `unsafe` function. This option does not validate hardware state or catch processor faults.
+
+For ordinary functions on the LLVM backend, use `register_of(name)` to request a register for a local integer or a by-value parameter. The compiler selects a register for this instruction and writes the result back to a writable local. The selected register can differ from the one used to pass the argument at function entry. This keeps `add(a, b)` available for ordinary function calls.
+
+```jvav
+import std.intrinsic.x86_64
+
+fun twice(value: int): int {
+    var result: int = 0
+    mov(register_of(result), register_of(value))
+    add(register_of(result), value)
+    return result
+}
+```
+
+Each bound instruction stands alone. All bound integers must have the same width, either 32 or 64 bits. Both architectures support `mov`. On x86-64, `add`, `sub`, `and`, `or` and `xor` read and replace the destination. AArch64 uses three operands for `add`, `sub`, `and`, `orr` and `eor`, for example `add(register_of(result), value, value)`. A transfer between a 64-bit value and an x86-64 control register (`cr0`, `cr2`, `cr3`, `cr4` or `cr8`) requires an explicit `unsafe` block. The control register disambiguates the instruction, so `mov(result, cr4)` can omit `register_of`.
+
+The [native ABI checks](../../mamba/tests/machine/native_abi.py) compile privileged examples without running them. The host checks run ordinary arithmetic and C calls only.
 
 The [direct encoding checks](../../mamba/tests/machine/direct.py) also run without LLVM. The [LLVM checks](../../mamba/tests/machine/llvm_instructions.py) cover both processors and three object formats. The [managed coverage checks](../../mamba/tests/managed/instructions_coverage.py) exercise every row of both opcode tables.
 
@@ -84,7 +105,7 @@ fun mix(a: uint64, b: uint64): uint64 = a + (b << 3)
 
 fun main(): int {
     var x: uint64 = 2
-    for (var i = 0: i < 5: i += 1) {
+    for (var i = 0; i < 5; i += 1) {
         x = add(x, 1)
     }
     return (int)mix(x, 5)
@@ -158,6 +179,12 @@ build/project --emit-machine aarch64 --entry calculate app64.jvav -o calculate64
 
 The caller passes a pointer to the 256-slot frame in `x16` and a return address in `x30`. In this example the two inputs occupy slots 0 and 1 and the result goes in slot 2. Reserve `x0` through `x15`, `x17` and the condition flags as scratch state. Floating-point and vector code also requires the corresponding scratch registers and execution state.
 
+### Choosing an instruction sequence
+
+During instruction selection or encoding, `target.choose(count: int): int` draws a uniform index in `[0, count)` at compile time. The count must be positive. A count of one always gives zero. Save the result in a local when several steps must use the same choice. The compiler diagnoses a choice during a target property query or a branch fixup.
+
+List only alternatives that work for the current operands and CPU features. The architecture author is responsible for preserving the result, register constraints and observable effects. Each evaluation makes a new draw, so builds using this operation can differ. The [Carnival example](../../../examples/aarch64-carnival/) applies this to an order total while keeping the business logic independent of the target.
+
 ### Target features and verification
 
 An architecture member or instruction can query `target.supports(cpu_feature.sve)`. Pass `--cpu-feature sve` to enable that feature. Repeat the option for each feature. The initial set is empty and independent of the host CPU. Feature names come from the target's own enumeration, such as [AArch64](aarch64/cpu_feature.jvav) or [x86-64](x86_64/cpu_feature.jvav). An enum entry alone provides no instruction encoding.
@@ -178,7 +205,7 @@ python3 src/mamba/tests/machine/instructions.py build/project --lse --emulator /
 | JVM | [Instructions](jvm/instructions.tsv) · [Reading the table](jvm/README.md) | Encodings, operands, variable lengths and stack transitions |
 | MSIL | [Instructions](msil/instructions.tsv) · [Reading the table](msil/README.md) | Encodings, operands, flow control and evaluation stack behavior |
 
-Mamba reserves names beginning with `__`. The language server provides signatures and documentation for `__assume` and its memory predicates, the compatibility form `__assume_bounds`, `__exchange_acquire`, `__fastfail`, `__fence`, `__is_same`, `__store_release`, `__syscall3` and `__syscall6`.
+Mamba reserves names beginning with `__`. The language server provides signatures and documentation for `__assume` and its memory predicates, the compatibility form `__assume_bounds`, `__exchange_acquire`, `__fastfail`, `__fence`, `__store_release`, `__syscall3` and `__syscall6`.
 
 The language server indexes the tables at build time. A completion marked “reference only” has no callable declaration. Searching `__vmenter` finds [Intel VMX](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html) `vmlaunch` and `vmresume`, and [AMD SVM](https://www.amd.com/en/search/documentation/hub.html) `vmrun`. The search term has no encoding of its own. The index includes privileged instructions regardless of the machine running the editor.
 

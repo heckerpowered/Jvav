@@ -19,13 +19,19 @@ namespace mamba::detail {
         const machine::target& target;
         std::variant<instruction_selection, machine_encoding> stage;
         const machine::cpu_feature_set& cpu_features;
+        std::int32_t (*choose)(std::int32_t count) = nullptr;
     };
 
     constant_value expand_machine(const compilation_context& context, const machine_expansion& expansion, symbol_id member, std::span<const constant_value> arguments);
 
+    struct build_result {
+        constant_array fields;
+        std::vector<constant_string> paths;
+    };
+
     // The driver has checked the entry signature and the bundled result class.
     // Materialize its fields for the host without allocating a runtime object.
-    constant_value evaluate_build(const compilation_context& context, symbol_id entry, constant_value argument);
+    build_result evaluate_build(const compilation_context& context, symbol_id entry, constant_value argument);
 
     // Run after cross-file name resolution. Results are separate from local
     // constant folding because a callee body can change without a signature edit.

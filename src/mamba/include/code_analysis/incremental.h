@@ -20,7 +20,7 @@ namespace mamba {
         // Supply the complete input order. Text is borrowed until return.
         // Returns the indices whose symbol occurrences need to be reindexed.
         // Discard the session if an update throws.
-        [[nodiscard]] std::vector<std::size_t> update(std::span<const source_revision> sources);
+        [[nodiscard]] std::vector<std::size_t> update(std::span<const source_revision> sources, const c_header_calls& c_calls = {});
 
         // Contents and symbol identities are valid until the next update.
         [[nodiscard]] const compilation_context& result() const noexcept { return context; }

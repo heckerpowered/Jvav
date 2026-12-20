@@ -1,0 +1,256 @@
+import std.cryptography
+import std.memory
+
+private fun invalid_hex(text: string): bool {
+    try { val bad = crypto_bytes.from_hex(text) }
+    catch (crypto_error.invalid_hex) { return true }
+    catch { return false }
+    return false
+}
+
+private fun invalid_utf8(hex: string): bool {
+    try { val bad = crypto_bytes.from_hex(hex).to_utf8() }
+    catch (crypto_error.invalid_utf8) { return true }
+    catch { return false }
+    return false
+}
+
+fun run_bytes(): int {
+    try {
+        if (crypto_bytes.from_hex("").to_hex() != "") return 1
+        if (crypto_bytes.create(0).to_utf8() != "") return 2
+        val text = "你好 🌏"
+        if (crypto_bytes.from_utf8(text).to_utf8() != text) return 3
+        val binary = crypto_bytes.from_hex("4100fF")
+        if (binary.to_hex() != "4100ff") return 4
+        if (crypto_bytes.from_utf8(crypto_bytes.from_hex("610062").to_utf8()).to_hex() != "610062") return 5
+        if (!invalid_hex("abc") || !invalid_hex("0G") || !invalid_hex("x0") || !invalid_hex(" 0")) return 6
+        if (!invalid_utf8("80") || !invalid_utf8("c080") || !invalid_utf8("c2") || !invalid_utf8("e08080")) return 7
+        if (!invalid_utf8("eda080") || !invalid_utf8("f0808080") || !invalid_utf8("f4908080") || !invalid_utf8("f5808080")) return 8
+        val other = crypto_bytes.copy_from(binary.bytes)
+        val alias = binary
+        if (!other.fixed_time_equals(alias)) return 9
+        alias.clear()
+        if (binary.to_hex() != "000000" || other.to_hex() != "4100ff") return 10
+        if (binary.fixed_time_equals(other) || binary.fixed_time_equals(crypto_bytes.create(4))) return 11
+        var raw: uint8[3] = {97, 98, 99}
+        val copied = crypto_bytes.from_array(raw)
+        val digest = sha256.hash_data("abc")
+        if (digest.to_hex() != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") return 12
+        if (!sha256.hash_data(span<uint8>(raw)).fixed_time_equals(digest)) return 13
+        if (!sha256.hash_data(span<view uint8>(raw)).fixed_time_equals(digest)) return 14
+        if (!sha256.hash_data(string_view("abc")).fixed_time_equals(digest)) return 15
+        raw[0] = 0
+        if (!sha256.hash_data(copied).fixed_time_equals(digest)) return 16
+        if (shake128.hash_data("", 0).size() != 0) return 17
+        if (random_number_generator.get_bytes(0).size() != 0) return 18
+        if (random_number_generator.get_bytes(257).size() != 257) return 19
+        random_number_generator.fill(span<uint8>(raw))
+        return 0
+    } catch { return 20 }
+}
+
+private fun incremental<State>(state: State, first: crypto_bytes, whole: crypto_bytes, empty: crypto_bytes): bool {
+    var transcript = state
+    transcript.append_data("a")
+    if (!transcript.get_current_hash().fixed_time_equals(first)) return false
+    var copy = transcript
+    transcript.append_data(crypto_bytes.from_utf8("bc"))
+    if (!transcript.get_hash_and_reset().fixed_time_equals(whole)) return false
+    if (!transcript.get_current_hash().fixed_time_equals(empty)) return false
+    if (!copy.get_current_hash().fixed_time_equals(first)) return false
+    copy.reset()
+    copy.append_data("abc")
+    return copy.get_hash_and_reset().fixed_time_equals(whole)
+}
+
+fun run_incremental(): int {
+    if (!incremental(sha224.create(), sha224.hash_data("a"), sha224.hash_data("abc"), sha224.hash_data(""))) return 1
+    if (!incremental(sha256.create(), sha256.hash_data("a"), sha256.hash_data("abc"), sha256.hash_data(""))) return 2
+    if (!incremental(sha384.create(), sha384.hash_data("a"), sha384.hash_data("abc"), sha384.hash_data(""))) return 3
+    if (!incremental(sha512.create(), sha512.hash_data("a"), sha512.hash_data("abc"), sha512.hash_data(""))) return 4
+    if (!incremental(sha512_224.create(), sha512_224.hash_data("a"), sha512_224.hash_data("abc"), sha512_224.hash_data(""))) return 5
+    if (!incremental(sha512_256.create(), sha512_256.hash_data("a"), sha512_256.hash_data("abc"), sha512_256.hash_data(""))) return 6
+    return 0
+}
+
+fun run_mac(): int {
+    try {
+        // RFC 4231 test case 1.
+        val key = crypto_bytes.from_hex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b")
+        val tag = hmac_sha256.hash_data(key, "Hi There")
+        if (tag.to_hex() != "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7") return 1
+        if (!hmac_sha256.verify_data(key, "Hi There", tag)) return 2
+        if (hmac_sha256.verify_data(key, "hi there", tag) || hmac_sha256.verify_data(key, "Hi There", crypto_bytes.create(31))) return 3
+        val tag384 = hmac_sha384.hash_data(key, "Hi There")
+        if (tag384.to_hex() != "afd03944d84895626b0825f4ab46907f15f9dadbe4101ec682aa034c7cebc59cfaea9ea9076ede7f4af152e8b2fa9cb6") return 4
+        if (!hmac_sha384.verify_data(key, "Hi There", tag384)) return 5
+        val tag512 = hmac_sha512.hash_data(key, "Hi There")
+        if (tag512.to_hex() != "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cde" +
+                              "daa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854") return 6
+        if (!hmac_sha512.verify_data(key, "Hi There", tag512)) return 7
+
+        // RFC 5869 test cases 1 and 3.
+        val ikm = crypto_bytes.from_hex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b")
+        val salt = crypto_bytes.from_hex("000102030405060708090a0b0c")
+        val info = crypto_bytes.from_hex("f0f1f2f3f4f5f6f7f8f9")
+        val output = hkdf_sha256.derive_key(ikm, 42, salt, info)
+        if (output.to_hex() != "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865") return 8
+        if (hkdf_sha256.derive_key(ikm, 42).to_hex() != "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8") return 9
+        val a = hkdf_sha384.derive_key(ikm, 65, info: info)
+        val b = hkdf_sha384.derive_key(ikm, 65, crypto_bytes.create(0), info)
+        if (!a.fixed_time_equals(b) || a.size() != 65 || hkdf_sha256.derive_key(ikm, 0).size() != 0) return 10
+        try {
+            val too_large = hkdf_sha256.derive_key(ikm, 8161)
+            return 11
+        } catch (crypto_error.invalid_length) {}
+        try {
+            val too_large = hkdf_sha384.derive_key(ikm, 12241)
+            return 12
+        } catch (crypto_error.invalid_length) {}
+        return 0
+    } catch { return 13 }
+}
+
+private fun rejects<Cipher>(cipher: Cipher, packet: crypto_bytes, aad: crypto_bytes, expected: crypto_error): bool {
+    try { val bad = cipher.decrypt(packet, aad) }
+    catch (crypto_error.authentication_failed) { return expected == crypto_error.authentication_failed }
+    catch (crypto_error.invalid_length) { return expected == crypto_error.invalid_length }
+    catch (crypto_error.invalid_key) { return expected == crypto_error.invalid_key }
+    catch { return false }
+    return false
+}
+
+private fun authenticated<Cipher>(cipher: Cipher, nonce: crypto_bytes, message: crypto_bytes, aad: crypto_bytes, expected: string): bool {
+    try {
+        val packet = cipher.encrypt_with_nonce(nonce, message, aad)
+        if (packet.to_hex() != nonce.to_hex() + expected) return false
+        if (!cipher.decrypt(packet, aad).fixed_time_equals(message)) return false
+        if (!rejects(cipher, packet, crypto_bytes.from_utf8("different"), crypto_error.authentication_failed)) return false
+        if (!rejects(cipher, crypto_bytes.create(27), aad, crypto_error.invalid_length)) return false
+        val bytes = packet.writable
+        for (var i: usize = 0; i < 3; i += 1) {
+            var pos: usize = 0
+            if (i == 1) pos = 12
+            if (i == 2) pos = packet.size() - 1
+            bytes[pos] ^= 1
+            if (!rejects(cipher, packet, aad, crypto_error.authentication_failed)) return false
+            bytes[pos] ^= 1
+        }
+        return true
+    } catch { return false }
+}
+
+fun run_packets(): int {
+    try {
+        // NIST GCM and ACVP-AES-CCM-1.0 case 2021.
+        val iv = crypto_bytes.create(12)
+        val empty = crypto_bytes.create(0)
+        val gcm = aes_gcm(crypto_bytes.create(16))
+        if (!authenticated(gcm, iv, crypto_bytes.create(16), empty, "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf")) return 1
+        val ccm = aes_ccm(crypto_bytes.from_hex("b606ea27a38c9f56ca97e75dc857e309"))
+        val ccm_nonce = crypto_bytes.from_hex("9ed7f9461aeabd572efa5d3c")
+        val ccm_aad = crypto_bytes.from_hex("63813df84c8718bdd50ac77df2614ebe8d9de2771243c96b0c132ceeb1c6357b")
+        val ccm_msg = crypto_bytes.from_hex("de46b732477e84dd88f14b2cf4ad0ffaa091c3f01d0a3568f97cf923b4823865")
+        if (!authenticated(ccm, ccm_nonce, ccm_msg, ccm_aad, "10800dfbeda9b9bc8e9ed63da4e37281619dc676fa9fe88478c5aedd9d7970ee58dcdbf55a6fc1809b110c5d469670c0")) return 2
+
+        // RFC 8439 section 2.8.2.
+        val chacha = chacha20_poly1305(crypto_bytes.from_hex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f"))
+        val nonce = crypto_bytes.from_hex("070000004041424344454647")
+        val aad = crypto_bytes.from_hex("50515253c0c1c2c3c4c5c6c7")
+        val message = crypto_bytes.from_utf8("Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.")
+        val expected = "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6" +
+                       "3dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b36" +
+                       "92ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc" +
+                       "3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691"
+        if (!authenticated(chacha, nonce, message, aad, expected)) return 3
+
+        val cipher = aes_gcm.create()
+        val packet = cipher.encrypt("你好", aad)
+        if (packet.size() != 34 || cipher.decrypt(packet, aad).to_utf8() != "你好") return 4
+        if (cipher.encrypt("你好", aad).fixed_time_equals(packet)) return 5
+        val blank = cipher.encrypt("")
+        if (blank.size() != 28 || cipher.decrypt(blank).to_utf8() != "") return 6
+        if (!rejects(aes_gcm.create(), packet, aad, crypto_error.authentication_failed)) return 7
+        if (!rejects(aes_gcm(crypto_bytes.create(24)), packet, aad, crypto_error.invalid_key)) return 8
+        if (!rejects(aes_ccm(crypto_bytes.create(32)), packet, aad, crypto_error.invalid_key)) return 9
+        if (!rejects(chacha20_poly1305(crypto_bytes.create(16)), packet, aad, crypto_error.invalid_key)) return 10
+        try {
+            val bad = cipher.encrypt_with_nonce(crypto_bytes.create(11), "hello")
+            return 11
+        } catch (crypto_error.invalid_length) {}
+        try {
+            val bad = aes_gcm(empty).encrypt("hello")
+            return 12
+        } catch (crypto_error.invalid_key) {}
+        return 0
+    } catch { return 13 }
+}
+
+fun run_keys(): int {
+    try {
+        val signer = ed25519.create()
+        val signature = signer.sign_data("给 Jvav")
+        if (!ed25519.verify_data(signer.public_key(), "给 Jvav", signature)) return 1
+        if (ed25519.verify_data(signer.public_key(), "", signature)) return 2
+        if (ed25519.verify_data(signer.public_key(), "给 Jvav", crypto_bytes.create(63))) return 3
+        try {
+            val bad = ed25519(crypto_bytes.create(31)).sign_data("message")
+            return 4
+        } catch (crypto_error.invalid_key) {}
+
+        // RFC 7748 section 6.1.
+        val alice = x25519(crypto_bytes.from_hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"))
+        val bob = x25519(crypto_bytes.from_hex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb"))
+        if (alice.public_key().to_hex() != "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a") return 5
+        if (bob.public_key().to_hex() != "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f") return 6
+        val secret = alice.derive_raw_secret(bob.public_key())
+        if (secret.to_hex() != "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742") return 7
+        if (!secret.fixed_time_equals(bob.derive_raw_secret(alice.public_key()))) return 8
+        try {
+            val bad = alice.derive_raw_secret(crypto_bytes.create(32))
+            return 9
+        } catch (crypto_error.invalid_key) {}
+        try {
+            val bad = x25519(crypto_bytes.create(33)).public_key()
+            return 10
+        } catch (crypto_error.invalid_key) {}
+        try {
+            val bad = x25519.create().derive_raw_secret(crypto_bytes.create(31))
+            return 11
+        } catch (crypto_error.invalid_key) {}
+
+        val first = ecdh.create()
+        val second = ecdh.create()
+        if (!first.derive_raw_secret(second.public_key).fixed_time_equals(second.derive_raw_secret(first.public_key))) return 12
+        return 0
+    } catch { return 13 }
+}
+
+private fun exchange(recipient: ml_kem, size: usize): bool {
+    try {
+        val sent = recipient.public_key.encapsulate()
+        if (sent.ciphertext.size() != size || sent.shared_secret.size() != 32) return false
+        if (!sent.shared_secret.fixed_time_equals(recipient.decapsulate(sent.ciphertext))) return false
+        val altered = sent.ciphertext
+        val data = altered.writable
+        data[0] ^= 1
+        if (sent.shared_secret.fixed_time_equals(recipient.decapsulate(altered))) return false
+        try { val bad = recipient.decapsulate(crypto_bytes.create(size - 1)) }
+        catch (crypto_error.invalid_length) { return true }
+        return false
+    } catch { return false }
+}
+
+fun run_ml_kem(): int {
+    try {
+        if (!exchange(ml_kem.create(ml_kem_algorithm.ml_kem_512), 768)) return 1
+        if (!exchange(ml_kem.create(), 1088)) return 2
+        if (!exchange(ml_kem.create(ml_kem_algorithm.ml_kem_1024), 1568)) return 3
+        try {
+            val bad = ml_kem_public_key(ml_kem_algorithm.ml_kem_768, crypto_bytes.create(800)).encapsulate()
+            return 4
+        } catch (crypto_error.invalid_key) {}
+        return 0
+    } catch { return 5 }
+}

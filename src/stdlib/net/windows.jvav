@@ -1,25 +1,46 @@
 // jvav:target windows
 namespace std.net.tcp.device
 
+/** Identifies IPv6 addresses in the target system's socket interface. */
 constexpr val inet6_family: int = 23
+/** Gets the byte offset of the family field in a native socket address. */
 constexpr val family_offset: usize = 0
 
 extern "system" {
+    /**
+     * Initializes Winsock and returns zero on success. Pair each successful call with
+     * `WSACleanup`.
+     */
     fun WSAStartup(version: uint32, data: uint64*): int
+    /** Releases one reference acquired by `WSAStartup`. */
     fun WSACleanup(): int
+    /** Returns the calling thread's most recent Winsock error. */
     fun WSAGetLastError(): int
+    /** Creates a Winsock socket with the specified address family, type and flags. */
     fun WSASocketW(family: int, kind: int, protocol: int, info: void*, group: uint32, flags: uint32): uintptr
+    /** Updates the handle flags selected by `mask`. */
     fun SetHandleInformation(handle: uintptr, mask: uint32, flags: uint32): int
+    /** Returns the calling thread's last Windows error code. */
     fun GetLastError(): uint32
+    /** Connects a socket to the specified remote endpoint. */
     fun connect(fd: uintptr, address: uint8*, length: int): int
+    /** Associates a socket with a local address and port. */
     fun bind(fd: uintptr, address: uint8*, length: int): int
+    /** Starts listening for incoming connections on a bound socket. */
     fun listen(fd: uintptr, backlog: int): int
+    /** Retrieves the local address and port assigned to a socket. */
     fun getsockname(fd: uintptr, address: uint8*, length: int*): int
+    /** Changes a socket option at the specified protocol level. */
     fun setsockopt(fd: uintptr, level: int, option: int, value: int*, length: int): int
+    /** Removes a connection from the pending queue and returns its socket. */
     fun accept(fd: uintptr, address: void*, length: int*): uintptr
+    /** Receives bytes from a connected socket and returns the count or a socket error. */
     fun recv(fd: uintptr, data: uint8*, bytes: int, flags: int): int
-    fun send(fd: uintptr, data: const uint8*, bytes: int, flags: int): int
+    /** Submits bytes to a connected socket. The returned count can be smaller than requested. */
+    fun send(fd: uintptr, data: view uint8*, bytes: int, flags: int): int
+    /** Disables sending, receiving or both according to `mode`. */
     fun shutdown(fd: uintptr, mode: int): int
+    /** Releases a Winsock socket. Zero indicates success. */
     fun closesocket(fd: uintptr): int
 }
 
@@ -38,6 +59,10 @@ private noexcept fun fail_socket(fd: uintptr, status: int): int {
     }
 }
 
+/**
+ * Closes the socket in the handle slot. Closing an already cleared slot succeeds. Check the
+ * returned error code.
+ */
 unsafe noexcept fun jvav_tcp_close(handle: uintptr*): int {
     unsafe {
         if (*handle == ~(uintptr)0) return 0
@@ -52,6 +77,10 @@ unsafe noexcept fun jvav_tcp_close(handle: uintptr*): int {
     }
 }
 
+/**
+ * Opens a TCP connection when `bound` is null. Otherwise, starts a listener and writes its port
+ * to `bound`. Zero indicates success.
+ */
 unsafe noexcept fun open_socket(peer: uint8*, length: int, handle: uintptr*, bound: int*): int {
     val status = start_network()
     if (status != 0) return status
@@ -79,6 +108,10 @@ unsafe noexcept fun open_socket(peer: uint8*, length: int, handle: uintptr*, bou
     }
 }
 
+/**
+ * Accepts a connection and writes a new socket to `handle`. The listener remains open. Zero
+ * indicates success.
+ */
 unsafe noexcept fun jvav_tcp_accept(listener: uintptr, handle: uintptr*): int {
     val status = start_network()
     if (status != 0) return status
@@ -91,6 +124,10 @@ unsafe noexcept fun jvav_tcp_accept(listener: uintptr, handle: uintptr*): int {
     }
 }
 
+/**
+ * Receives up to `count` bytes. On success, returns zero and stores the byte count in `received`.
+ * A nonempty read of zero bytes indicates end of stream.
+ */
 unsafe noexcept fun jvav_tcp_read(handle: uintptr, data: uint8*, count: usize, received: usize*): int {
     if (count > 0x7fffffff) count = 0x7fffffff
     unsafe {
@@ -101,7 +138,11 @@ unsafe noexcept fun jvav_tcp_read(handle: uintptr, data: uint8*, count: usize, r
     }
 }
 
-unsafe noexcept fun jvav_tcp_write(handle: uintptr, data: const uint8*, count: usize, sent: usize*): int {
+/**
+ * Sends up to `count` bytes. On success, returns zero and stores the accepted prefix length in
+ * `sent`. Continue with the remaining bytes.
+ */
+unsafe noexcept fun jvav_tcp_write(handle: uintptr, data: view uint8*, count: usize, sent: usize*): int {
     if (count > 0x7fffffff) count = 0x7fffffff
     unsafe {
         val n = send(handle, data, (int)count, 0)
@@ -112,6 +153,7 @@ unsafe noexcept fun jvav_tcp_write(handle: uintptr, data: const uint8*, count: u
     }
 }
 
+/** Ends local sending while leaving the receive direction open. Zero indicates success. */
 noexcept fun jvav_tcp_shutdown_write(handle: uintptr): int {
     unsafe {
         if (shutdown(handle, 1) != 0) return WSAGetLastError()

@@ -1,36 +1,62 @@
 namespace std.intrinsic.aarch64
 
+/** Returns to the address in the specified register. */
 instruction(aarch64) ret(in address: general64) {
     emit<uint32>(0xd65f0000 | (address.encoding << 5))
 }
 
+/** Branches to the address in the specified register without saving a return address. */
 instruction(aarch64) br(in address: general64) {
     emit<uint32>(0xd61f0000 | (address.encoding << 5))
 }
 
 // A branch displacement is the signed distance from the current instruction,
 // measured in 32-bit words. Each field holds its two's complement bit pattern.
+/**
+ * Branches relative to this instruction. Encode the signed distance in four-byte units as a
+ * 26-bit two's complement value.
+ */
 instruction(aarch64) b(in distance: ubitint(26)) {
     emit<uint32>(0x14000000 | (uint32)distance)
 }
 
+/**
+ * Branches when the condition flags satisfy `condition`. Encode the signed distance from this
+ * instruction in four-byte units using 19 bits.
+ */
 instruction(aarch64) b_cond(in condition: ubitint(4), in distance: ubitint(19)) {
     read(nzcv)
     emit<uint32>(0x54000000 | ((uint32)distance << 5) | (uint32)condition)
 }
 
+/**
+ * Branches if `value` is zero. The signed 19-bit distance counts four-byte units from this
+ * instruction.
+ */
 instruction(aarch64) cbz(in value: general32, in distance: ubitint(19)) {
     emit<uint32>(0x34000000 | ((uint32)distance << 5) | value.encoding)
 }
 
+/**
+ * Branches if `value` is zero. The signed 19-bit distance counts four-byte units from this
+ * instruction.
+ */
 instruction(aarch64) cbz(in value: general64, in distance: ubitint(19)) {
     emit<uint32>(0xb4000000 | ((uint32)distance << 5) | value.encoding)
 }
 
+/**
+ * Branches if `value` is nonzero. The signed 19-bit distance counts four-byte units from this
+ * instruction.
+ */
 instruction(aarch64) cbnz(in value: general32, in distance: ubitint(19)) {
     emit<uint32>(0x35000000 | ((uint32)distance << 5) | value.encoding)
 }
 
+/**
+ * Branches if `value` is nonzero. The signed 19-bit distance counts four-byte units from this
+ * instruction.
+ */
 instruction(aarch64) cbnz(in value: general64, in distance: ubitint(19)) {
     emit<uint32>(0xb5000000 | ((uint32)distance << 5) | value.encoding)
 }

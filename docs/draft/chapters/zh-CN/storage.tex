@@ -1,11 +1,11 @@
 \topic{存储、访问与文本}
 \lead{指针标识位置。对象的生存期、可访问的范围及其权限共同决定哪些操作有效。}
 
-\begin{draftclause}{句柄与记录}{storage.handle}
+\begin{draftclause}{结构体的声明与定义}{storage.handle}
 
-\pnum 形如 \code{struct stream} 的声明定义独立的句柄类型，表示占一个原生指针。该声明已完整定义类型，不能随后补写字段，也不能用字段或整数构造句柄。
+\pnum 无字段列表的 \code{struct H} 是结构体前向声明。同一命名空间内可重复声明，并可给出一次定义。定义在整个编译中生效。若无定义，\code{H} 为不完整类型，可声明、传递和比较指向它的指针。\code{sizeof(H*)} 有效。不得按值使用 \code{H}，也不得查询其布局、解引用指向它的指针或以它为步长进行指针运算。
 
-\pnum 同类型句柄可以复制、传参、返回并用 \code{==} 和 \code{!=} 比较。副本指称同一资源。资源的有效期和释放规则由提供方规定。复制句柄不延长资源的生存期。
+\pnum 在 \code{struct H} 之后，\code{using P = H*} 为指针类型引入别名。\code{P*} 与 \code{H**} 是同一类型。复制指针不延长所指对象的生存期。
 
 \pnum 结构体和类按字段声明顺序接收初值。复制结构体会复制各字段。构造 \code{class} 会创建具有独立身份的对象。复制类引用会共享该对象，对其 \code{var} 字段的写入可通过其他引用观察到。成员访问见 \clause{expr.struct}。
 
@@ -16,6 +16,10 @@
 \pnum \code{T[N]} 的长度为正且属于类型。声明时须显式初始化，列出零个或恰好 \code{N} 个元素。传参只允许 \code{view} 或 \code{mut} 借用。数组连续存放元素，下标从零开始。显式列表按顺序初始化元素，空花括号表示零初始化。元素数 \code{a.length} 的类型为 \code{usize}。可写数组允许对元素赋值。访问时须能证明整数下标位于半开区间 $[0,N)$ 内。
 
 \pnum 对于布局已知的对象类型，\code{sizeof(T)} 给出数组步长，\code{alignof(T)} 给出所需对齐量。两者都是编译期 \code{usize} 值，单位为八位字节。步长包含填充。\code{usize} 和 \code{isize} 分别是指针宽度的无符号和有符号整数。\code{uintptr} 表示无符号地址类型。
+
+\pnum \code{sizeof} 和 \code{alignof} 也接受表达式。编译器检查表达式的静态类型，不对表达式求值。可见的值绑定优先于同名类型。若 \code{data} 是定长数组，\code{sizeof(data)} 给出整个数组的字节数，\code{sizeof(data[0])} 给出元素步长。若 \code{p} 是指针，\code{sizeof(p)} 给出指针自身的大小，\code{sizeof(*p)} 给出所指对象的大小。
+
+\pnum \code{bitint(N)} 与 \code{ubitint(N)} 具有相同的对象布局。对齐量取能容纳 $N$ 位的最小二次幂字节数，至多为 16 字节。步长取能容纳 $N$ 位的最小对齐量倍数。填充位不参与整数运算。例如，\code{ubitint(123)} 的步长和对齐量均为 16 字节，\code{bitint(257)} 的步长为 48 字节，对齐量为 16 字节。
 
 \begin{lstlisting}[language=Jvav]
 var bytes: uint8[256] = {}
@@ -62,7 +66,9 @@ pack(1) struct packet {
 
 \pnum 指针加减整数按元素在同一序列内移动。可以形成尾后位置，但不能通过它访问元素。兼容指针相减得到以元素为单位的 \code{isize} 距离。相减和有序比较要求同一序列。相容地址即使来源不同也可比较相等或不等。\code{nullptr} 给出空指针，不指称任何对象。
 
-\pnum \code{const T*} 限制经该指针写入（\clause{expr.struct}）。\code{volatile T*} 要求显式不安全访问，并保留每次设备读写。复合赋值先读后写。易变访问不提供原子性或同步。转换必须保留这些限制。
+\pnum \code{view T*} 限制经该指针写入（\clause{expr.struct}）。\code{volatile T*} 要求显式不安全访问，并保留每次设备读写。复合赋值先读后写。易变访问不提供原子性或同步。转换必须保留这些限制。
+
+\pnum \code{T* view} 禁止对指针本身重新赋值。\code{view T* view} 同时限制指针和所指对象。\code{T* view*} 指向一个只读的指针槽。复制指针值时，所指对象的访问限制随副本保留。
 
 \pnum \code{void*} 可携带对象地址，没有元素步长。恢复有类型的指针、地址与整数互转、把指针或结构体的表示作为字节访问都要求 \code{unsafe}。字节视图按字节计量原有范围。往返转换不能扩展范围、恢复写权限或使失效存储重新有效。
 

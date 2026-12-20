@@ -28,7 +28,7 @@ import std.system
 import std.memory
 
 using read_callback = extern "system" (stream, uint8*, usize) -> isize
-using write_callback = extern "system" (stream, const uint8*, usize) -> usize
+using write_callback = extern "system" (stream, view uint8*, usize) -> usize
 
 struct stream_layout {
     var lock: uint32
@@ -55,7 +55,7 @@ unsafe fun jvav_stream_set_size(channel: stream, size: usize)
 unsafe fun jvav_stream_set_cursor(channel: stream, cursor: usize)
     unsafe requires __exclusive(channel)
 unsafe fun jvav_stream_read(channel: stream, data: uint8*, count: usize): isize
-unsafe fun jvav_stream_write(channel: stream, data: const uint8*, count: usize): usize
+unsafe fun jvav_stream_write(channel: stream, data: view uint8*, count: usize): usize
 unsafe fun jvav_stream_output_buffer(channel: stream): span<uint8>
 \end{lstlisting}
 \Needspace{6\baselineskip}
@@ -69,7 +69,7 @@ fun jvav_stream_line_buffered(channel: stream): bool
 fun jvav_stream_readable(channel: stream): bool
 fun jvav_stream_writable(channel: stream): bool
 unsafe fun jvav_stream_read(channel: stream, data: uint8*, count: usize): isize
-unsafe fun jvav_stream_write(channel: stream, data: const uint8*, count: usize): usize
+unsafe fun jvav_stream_write(channel: stream, data: view uint8*, count: usize): usize
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
@@ -82,7 +82,7 @@ extern "system" {
     fun GetConsoleMode(handle: uintptr, mode: uint32*): int
     fun ReadFile(handle: uintptr, data: uint8*, count: uint32, received: uint32*,
         overlapped: void*): int
-    fun WriteFile(handle: uintptr, data: const uint8*, count: uint32, sent: uint32*,
+    fun WriteFile(handle: uintptr, data: view uint8*, count: uint32, sent: uint32*,
         overlapped: void*): int
     fun GetLastError(): uint32
 }
@@ -90,5 +90,5 @@ fun jvav_stream_line_buffered(channel: stream): bool
 fun jvav_stream_readable(channel: stream): bool
 fun jvav_stream_writable(channel: stream): bool
 unsafe fun jvav_stream_read(channel: stream, data: uint8*, count: usize): isize
-unsafe fun jvav_stream_write(channel: stream, data: const uint8*, count: usize): usize
+unsafe fun jvav_stream_write(channel: stream, data: view uint8*, count: usize): usize
 \end{lstlisting}

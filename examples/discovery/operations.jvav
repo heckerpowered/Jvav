@@ -1,0 +1,7 @@
+fun merged(x: uint8, y: uint8): uint8 = x | y
+fun common(x: uint8, y: uint8): uint8 = x & y
+fun complement(x: uint8): uint8 = ~x
+fun toggled(x: uint8, y: uint8): uint8 = x ^ y
+fun both(x: bool, y: bool): bool = x && y
+fun either(x: bool, y: bool): bool = x || y
+fun opposite(x: bool): bool = !x

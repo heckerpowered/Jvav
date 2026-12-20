@@ -3,11 +3,18 @@
 #include <code_analysis/standard_library.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <charconv>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <mutex>
 #include <set>
 #include <stdexcept>
+#include <thread>
+#include <utility>
 
 #ifdef _WIN32
 #include <fcntl.h>
@@ -16,11 +23,28 @@
 
 namespace jvav {
     namespace {
+        // A Clang child can exit while this thread is blocked on stdin. A
+        // SIGCHLD interruption must not look like EOF, even mid-packet.
+        int read_byte() {
+            for (;;) {
+                const int c = std::getc(stdin);
+                if (c != EOF || !std::ferror(stdin) || errno != EINTR) return c;
+                std::clearerr(stdin);
+            }
+        }
+
         // Content-Length counts UTF-8 bytes. stdout is reserved for JSON-RPC.
         std::optional<std::string> read_packet() {
             std::optional<std::size_t> length;
             std::string header;
-            while (std::getline(std::cin, header)) {
+            for (;;) {
+                header.clear();
+                for (;;) {
+                    const int c = read_byte();
+                    if (c == EOF) return std::nullopt;
+                    if (c == '\n') break;
+                    header += static_cast<char>(c);
+                }
                 if (header.ends_with('\r')) header.pop_back();
                 if (header.empty()) break;
                 constexpr std::string_view prefix = "Content-Length:";
@@ -31,16 +55,30 @@ namespace jvav {
                 const auto [next, error] = std::from_chars(header.data() + start, end, length.emplace());
                 if (error != std::errc{} || next != end) throw std::runtime_error("Invalid Content-Length");
             }
-            if (!std::cin) return std::nullopt;
             if (!length) throw std::runtime_error("Missing Content-Length");
             std::string bytes(*length, '\0');
-            if (!std::cin.read(bytes.data(), bytes.size())) throw std::runtime_error("Truncated message");
+            for (std::size_t read = 0; read < bytes.size();) {
+                const auto count = std::fread(bytes.data() + read, 1, bytes.size() - read, stdin);
+                read += count;
+                if (std::ferror(stdin) && errno == EINTR) std::clearerr(stdin);
+                else if (!count) throw std::runtime_error("Truncated message");
+            }
             return bytes;
+        }
+
+        // Diagnostics and completion replies share stdout. Writing to stderr
+        // also flushes stdout, so serialize both streams with the same lock.
+        std::mutex output;
+
+        void log_error(std::string_view operation, const std::exception& error) {
+            std::lock_guard lock(output);
+            std::cerr << operation << ": " << error.what() << '\n';
         }
 
         void send(json::object packet) {
             packet["jsonrpc"] = "2.0";
             const auto bytes = json::serialize(packet);
+            std::lock_guard lock(output);
             std::cout << "Content-Length: " << bytes.size() << "\r\n\r\n" << bytes << std::flush;
         }
 
@@ -71,7 +109,7 @@ namespace jvav {
                 try {
                     return language.load(path);
                 } catch (const std::exception& error) {
-                    std::cerr << "lsp: " << error.what() << '\n';
+                    log_error("lsp", error);
                 }
             }
             return language;
@@ -108,6 +146,9 @@ namespace jvav {
             std::string uri;
             std::vector<std::string> projects;
             std::vector<std::string> dependencies;
+            // Exact membership per project. Two projects may reference different
+            // versions of the same namespace in one workspace.
+            std::map<std::string, std::set<std::string>> project_files;
         };
 
         std::vector<folder> read_folders(const json::array& entries) {
@@ -121,13 +162,86 @@ namespace jvav {
                 };
                 paths("projects", item.projects);
                 paths("dependencies", item.dependencies);
+                if (const auto* projects = entry.as_object().if_contains("projectFiles")) {
+                    for (const auto& [project, files] : projects->as_object()) {
+                        auto& members = item.project_files[std::string(project)];
+                        for (const auto& uri : files.as_array()) members.insert(string_from(uri));
+                    }
+                }
             }
             return result;
         }
 
+        // Full-document sync lets us keep just the newest edit. A request
+        // belongs to the version that was current when the client sent it.
+        class analysis_queue {
+        public:
+            using clock = std::chrono::steady_clock;
+            struct batch {
+                json::value edit;
+                std::vector<json::object> requests;
+                clock::time_point due = clock::now();
+            };
+
+            void replace(std::optional<batch> next) {
+                std::unique_lock lock(mutex);
+                auto previous = std::exchange(pending, std::move(next));
+                lock.unlock();
+                wake.notify_one();
+                if (!previous) return;
+                for (const auto& message : previous->requests)
+                    fail(message.at("id"), -32801, "Document changed before analysis");
+            }
+
+            void defer(const json::value& edit) {
+                replace(batch{ edit, {}, clock::now() + std::chrono::milliseconds(100) });
+            }
+
+            void enqueue(const json::object& request) {
+                std::lock_guard lock(mutex);
+                if (!pending) pending.emplace();
+                pending->requests.push_back(request);
+                wake.notify_one();
+            }
+
+            void cancel(const json::value& id) {
+                std::unique_lock lock(mutex);
+                if (!pending) return;
+                const auto removed = std::erase_if(pending->requests, [&](const auto& request) { return request.at("id") == id; });
+                lock.unlock();
+                if (removed) fail(id, -32800, "Request cancelled");
+            }
+
+            std::optional<clock::time_point> wait(std::stop_token stop) {
+                std::unique_lock lock(mutex);
+                while (wake.wait(lock, stop, [&] { return pending.has_value(); })) {
+                    const auto due = pending->due;
+                    const bool replaced = wake.wait_until(lock, stop, due, [&] { return !pending || pending->due != due; });
+                    if (stop.stop_requested()) return {};
+                    if (!replaced) return due;
+                }
+                return {};
+            }
+
+            // Check the deadline again after acquiring the compiler. A new
+            // keystroke may have postponed the batch while we waited for it.
+            std::optional<batch> take(clock::time_point until) {
+                std::lock_guard lock(mutex);
+                if (!pending || pending->due > until) return {};
+                return std::exchange(pending, std::nullopt);
+            }
+
+        private:
+            std::optional<batch> pending;
+            std::mutex mutex;
+            std::condition_variable_any wake;
+        };
+
         class server {
         public:
             int run() {
+                std::jthread diagnostics([this](std::stop_token stop) { analyze_when_idle(stop); });
+                std::jthread headers([this](std::stop_token stop) { analyze_headers(stop); });
                 while (const auto bytes = read_packet()) {
                     boost::system::error_code error;
                     const auto packet = json::parse(*bytes, error);
@@ -157,7 +271,7 @@ namespace jvav {
                         }
                     } catch (const std::exception& error) {
                         if (id) fail(*id, -32602, "Invalid parameters");
-                        std::cerr << name << ": " << error.what() << '\n';
+                        log_error(name, error);
                     }
                 }
                 return state == phase::shutdown ? 0 : 1;
@@ -166,17 +280,120 @@ namespace jvav {
         private:
             enum class phase { starting, running, shutdown };
             phase state = phase::starting;
+            bool cancels_stale_requests = false;
+            bool enable_headers = true;
+            std::vector<std::string> header_flags;
             mamba::language_pack language;
             documents inputs;
+            struct typing_session {
+                std::string uri;
+                std::int64_t version;
+                analysis::name_completion choices;
+            };
+            struct header_work {
+                std::unique_ptr<analysis> snapshot;
+                std::optional<documents> next;
+                json::array changes;
+                std::set<analysis::header_language> searches;
+                std::vector<json::object> requests;
+                bool preview_ready = false;
+                documents preview_sources;
+                std::optional<typing_session> typing;
+            };
             struct workspace {
-                explicit workspace(const mamba::language_pack& language) : snapshot(language) {}
+                explicit workspace(const mamba::language_pack& language) : snapshot(std::make_unique<analysis>(language)) {}
 
-                analysis snapshot;
+                std::unique_ptr<analysis> snapshot;
+                std::shared_ptr<header_work> pending;
                 std::set<std::string_view> overridden_modules;
             };
             using scope = std::pair<std::string, mamba::source_target>;
             std::map<scope, workspace> workspaces;
             std::vector<folder> folders;
+
+            // Only the input thread touches the current completion list. It
+            // never needs the compiler lock to narrow a name or handle a delete.
+            std::optional<typing_session> typing;
+            std::mutex compiler;
+            std::condition_variable_any header_ready;
+            analysis_queue queue;
+
+            // Called with the compiler locked. Never wait for the compiler
+            // while holding the queue lock: typing can replace the pending edit.
+            void finish_pending(analysis_queue::clock::time_point until = analysis_queue::clock::time_point::max()) {
+                auto batch = queue.take(until);
+                if (!batch) return;
+                if (!batch->edit.is_null()) {
+                    try {
+                        update_editor("textDocument/didChange", batch->edit);
+                        refresh_projects();
+                    } catch (...) {
+                        for (const auto& message : batch->requests) fail(message.at("id"), -32603, "Analysis failed");
+                        throw;
+                    }
+                }
+                for (const auto& message : batch->requests) {
+                    const auto& id = message.at("id");
+                    try {
+                        respond(id, message.at("method").as_string(), message);
+                    } catch (const std::exception&) {
+                        fail(id, -32602, "Invalid parameters");
+                    }
+                }
+            }
+
+            void analyze_when_idle(std::stop_token stop) {
+                while (auto due = queue.wait(stop)) {
+                    try {
+                        std::lock_guard access(compiler);
+                        finish_pending(*due);
+                    } catch (const std::exception& error) {
+                        log_error("textDocument/didChange", error);
+                    }
+                }
+            }
+
+            bool defer_name_edit(const json::value& params) {
+                const auto& document = params.at("textDocument");
+                const auto uri = string_from(document.at("uri"));
+                const auto version = document.at("version").to_number<std::int64_t>();
+                const auto& edits = params.at("contentChanges").as_array();
+                if (edits.empty() || edits.back().as_object().contains("range")) return false;
+                const std::string_view text = edits.back().at("text").as_string();
+                if (typing && typing->uri != uri) return false;
+                if (typing && version <= typing->version) return true;
+
+                if (!typing || !typing->choices.update(text)) {
+                    std::lock_guard access(compiler);
+                    const auto input = inputs.find(uri);
+                    if (input == inputs.end() || !input->second.editor || version <= input->second.editor->version) return false;
+                    const auto workspace = workspaces.find(scope_for(uri));
+                    if (workspace == workspaces.end() || workspace->second.pending) return false;
+                    auto choices = workspace->second.snapshot->edited_name(uri, text);
+                    if (!choices) {
+                        // Accepting a suggestion supersedes the partial word.
+                        // Check the resulting call and import together, once.
+                        if (typing) queue.replace(std::nullopt);
+                        return false;
+                    }
+                    typing.emplace(uri, version, std::move(*choices));
+                }
+                typing->version = version;
+                queue.defer(params);
+                return true;
+            }
+
+            // These are editor refreshes, often sent between two characters.
+            // Run them on the same version as diagnostics, off the input thread.
+            bool background_request(std::string_view name, const json::value& params) const {
+                if (!cancels_stale_requests) return false;
+                if (name == "textDocument/codeAction") {
+                    const auto trigger = params.try_at_pointer("/context/triggerKind");
+                    return trigger && *trigger == 2;
+                }
+                return name == "textDocument/semanticTokens/full" || name == "textDocument/inlayHint" ||
+                       name == "textDocument/codeLens" || name == "textDocument/documentSymbol";
+            }
 
             const folder* folder_for(std::string_view uri) const {
                 const folder* best = nullptr;
@@ -254,11 +471,37 @@ namespace jvav {
             }
 
             void request(const json::value& id, std::string_view name, const json::object& message) {
+                if (typing && state == phase::running && message.contains("params")) {
+                    const auto& params = message.at("params");
+                    const auto uri = params.try_at_pointer("/textDocument/uri");
+                    if (uri && uri->is_string() && uri->as_string() == typing->uri) {
+                        if (name == "textDocument/completion") {
+                            if (auto items = typing->choices.complete(params))
+                                return send({ { "id", id }, { "result", std::move(*items) } });
+                        } else if (background_request(name, params)) {
+                            queue.enqueue(message);
+                            return;
+                        }
+                    }
+                }
+                std::lock_guard access(compiler);
+                finish_pending();
+                respond(id, name, message);
+            }
+
+            void respond(const json::value& id, std::string_view name, const json::object& message) {
                 json::value result;
                 if (state == phase::starting && name == "initialize") {
                     language = diagnostic_language(message);
                     if (const auto* params = message.if_contains("params"); params && params->is_object()) {
                         const auto& init = params->as_object();
+                        if (const auto enabled = params->try_at_pointer("/initializationOptions/cHeaders"))
+                            enable_headers = *enabled == true;
+                        if (const auto paths = params->try_at_pointer("/initializationOptions/cIncludePaths"); paths && paths->is_array())
+                            for (const auto& path : paths->as_array())
+                                if (path.is_string()) header_flags.push_back("-I" + string_from(path));
+                        const auto cancel = params->try_at_pointer("/capabilities/general/staleRequestSupport/cancel");
+                        cancels_stale_requests = cancel && *cancel == true;
                         if (const auto* roots = init.if_contains("workspaceFolders"); roots && roots->is_array())
                             folders = read_folders(roots->as_array());
                         if (const auto* root = init.if_contains("rootUri"); folders.empty() && root && root->is_string())
@@ -275,6 +518,7 @@ namespace jvav {
                 } else if (name == "jvav/stdlibSource") {
                     const auto uri = string_from(message.at("params").at("uri"));
                     if (const auto file = library.find(uri); file != library.end()) result = *file->second.text;
+                    else if (const auto source = analysis::builtin_source(uri)) result = *source;
                 } else if (name == "textDocument/hover" || name == "textDocument/definition" ||
                            name == "textDocument/references" || name == "textDocument/completion" ||
                            name == "jvav/templateExpansion" || name == "jvav/analyzeFunction" || name == "jvav/compareFunction" ||
@@ -294,7 +538,23 @@ namespace jvav {
                         }
                         const auto key = scope_for(uri);
                         if (!workspaces.contains(key)) refresh(key);
-                        result = workspaces.at(key).snapshot.request(name, params);
+                        auto& project = workspaces.at(key);
+                        std::optional<analysis::header_language> search;
+                        if (project.pending) {
+                            if (name == "textDocument/completion") result = preview_completion(project, key, uri, params, search);
+                            if (!search && (result.is_null() || (result.is_array() && result.as_array().empty()))) {
+                                project.pending->requests.push_back(message);
+                                return;
+                            }
+                            if (cancels_stale_requests && result.is_array())
+                                result = json::object{{"isIncomplete", true}, {"items", std::move(result)}};
+                        } else result = project.snapshot->request(name, params, &search);
+                        if (search) {
+                            auto& work = start_headers(project, include_library(key, project.overridden_modules));
+                            work.searches.insert(*search);
+                            work.requests.push_back(message);
+                            return;
+                        }
                     }
                     if (name == "textDocument/rename" && result.is_null())
                         return fail(id, -32803, "Cannot rename this symbol. Check for a reserved name, a conflict, a shared access or a read-only declaration.");
@@ -305,46 +565,199 @@ namespace jvav {
             }
 
             void notify(std::string_view name, const json::value& params) {
-                if (name == "jvav/workspaceFiles") {
-                    update_saved_files(params);
-                } else if (name == "textDocument/didOpen" || name == "textDocument/didChange" ||
-                           name == "textDocument/didClose") {
-                    update_editor(name, params);
-                } else {
+                if (name == "$/cancelRequest") {
+                    const auto& id = params.at("id");
+                    queue.cancel(id);
+                    std::lock_guard access(compiler);
+                    for (auto& [key, project] : workspaces) {
+                        if (!project.pending) continue;
+                        if (std::erase_if(project.pending->requests, [&](const auto& request) { return request.at("id") == id; }))
+                            return fail(id, -32800, "Request cancelled");
+                    }
                     return;
                 }
+                if (name != "workspace/didChangeWatchedFiles" && name != "jvav/workspaceFiles" && name != "textDocument/didOpen" &&
+                    name != "textDocument/didChange" && name != "textDocument/didClose") return;
+                if (name == "textDocument/didChange" && defer_name_edit(params)) return;
 
+                std::lock_guard access(compiler);
+                if (typing && name == "textDocument/didClose" && params.at("textDocument").at("uri").as_string() == typing->uri)
+                    queue.replace(std::nullopt);
+                else
+                    finish_pending();
+                typing.reset();
+                if (name == "workspace/didChangeWatchedFiles") {
+                    const auto& changes = params.at("changes").as_array();
+                    for (auto& [key, workspace] : workspaces) {
+                        const bool dirty = workspace.snapshot->headers_changed(changes);
+                        if (workspace.pending) {
+                            workspace.pending->preview_sources.clear();
+                            workspace.pending->typing.reset();
+                            for (const auto& change : changes) workspace.pending->changes.push_back(change);
+                        }
+                        if (dirty || workspace.pending) refresh(key);
+                    }
+                    return;
+                }
+                if (name == "jvav/workspaceFiles") {
+                    update_saved_files(params);
+                } else {
+                    update_editor(name, params);
+                }
+
+                refresh_projects();
+            }
+
+            void refresh_projects() {
                 assign_projects();
                 std::set<scope> active;
                 for (const auto& [uri, input] : inputs)
                     if (input.editor) active.insert(scope_for(uri));
+                for (auto& [key, project] : workspaces)
+                    if (!active.contains(key)) cancel_headers(project);
                 std::erase_if(workspaces, [&](const auto& entry) { return !active.contains(entry.first); });
                 for (const auto& key : active) refresh(key);
             }
 
+            void cancel_requests(header_work& work) {
+                for (const auto& message : work.requests)
+                    fail(message.at("id"), -32801, "Document changed before analysis");
+                work.requests.clear();
+            }
+
+            void cancel_headers(workspace& project) {
+                if (!project.pending) return;
+                cancel_requests(*project.pending);
+                project.pending.reset();
+            }
+
+            json::value preview_completion(workspace& project, const scope& key, const std::string& uri, const json::value& params, std::optional<analysis::header_language>& search) {
+                auto& work = *project.pending;
+                if (!work.preview_ready) {
+                    auto sources = include_library(key, project.overridden_modules);
+                    // While Clang runs, more edits can arrive at the same
+                    // expression. Reuse the normal name filter only when all
+                    // other files still refer to the same immutable buffers.
+                    const bool same_scope = std::ranges::equal(sources, work.preview_sources, [&](const auto& a, const auto& b) {
+                        return a.first == b.first && (a.first == uri || a.second.text() == b.second.text());
+                    });
+                    const auto input = sources.find(uri);
+                    if (same_scope && input != sources.end()) {
+                        const auto& text = *input->second.text();
+                        if (!work.typing || work.typing->uri != uri || !work.typing->choices.update(text)) {
+                            work.typing.reset();
+                            if (auto choices = project.snapshot->edited_name(uri, text))
+                                work.typing.emplace(uri, 0, std::move(*choices));
+                        }
+                        if (work.typing) {
+                            if (auto items = work.typing->choices.complete(params)) return std::move(*items);
+                        }
+                    }
+                    work.typing.reset();
+                    work.preview_sources = sources;
+                    project.snapshot->update_preview(sources, language);
+                    work.preview_ready = true;
+                }
+                if (!project.snapshot->can_complete_while_loading(params)) return nullptr;
+                return project.snapshot->request("textDocument/completion", params, &search);
+            }
+
+            header_work& start_headers(workspace& project, documents sources) {
+                if (!project.pending) {
+                    auto preview = project.snapshot->header_preview(language);
+                    project.pending = std::make_shared<header_work>();
+                    project.pending->snapshot = std::exchange(project.snapshot, std::move(preview));
+                }
+                project.pending->next = std::move(sources);
+                project.pending->preview_ready = false;
+                header_ready.notify_one();
+                return *project.pending;
+            }
+
             void refresh(const scope& key) {
                 try {
-                    auto& state = workspaces.try_emplace(key, language).first->second;
-                    auto sources = include_library(key, state.overridden_modules);
-                    state.snapshot.update(sources);
-                    if (update_architecture_overrides(state, sources)) {
-                        sources = include_library(key, state.overridden_modules);
-                        state.snapshot.update(sources);
+                    auto& project = workspaces.try_emplace(key, language).first->second;
+                    auto sources = include_library(key, project.overridden_modules);
+                    const bool headers = enable_headers && key.second != mamba::source_target::vulkan;
+                    if (headers) {
+                        const auto* owner = folder_for(key.first);
+                        const auto nested = owner ? std::span<const std::string>(owner->projects) : std::span<const std::string>{};
+                        project.snapshot->configure_headers(sources, header_flags, owner ? key.first : std::string_view{}, nested);
                     }
-                    std::size_t index = 0;
-                    for (const auto& [uri, source] : sources) {
-                        const auto current = index++;
-                        const auto it = inputs.find(uri);
-                        if (it == inputs.end() || !it->second.editor || scope_for(uri) != key) continue;
-                        auto& editor = *it->second.editor;
-                        auto diagnostics = state.snapshot.diagnostics(current);
-                        if (editor.published && *editor.published == diagnostics) continue;
-                        publish(uri, diagnostics, editor.version);
-                        editor.published = std::move(diagnostics);
+                    if (headers && analysis::needs_headers(sources)) {
+                        if (project.pending) cancel_requests(*project.pending);
+                        start_headers(project, std::move(sources));
+                        return;
                     }
+                    cancel_headers(project);
+                    if (headers) project.snapshot->update_with_headers(sources, language, header_flags);
+                    else project.snapshot->update(sources);
+                    finish_refresh(key, project, sources);
                 } catch (...) {
                     workspaces.erase(key);
                     throw;
+                }
+            }
+
+            void finish_refresh(const scope& key, workspace& project, const documents& sources) {
+                if (update_architecture_overrides(project, sources)) return refresh(key);
+                std::size_t index = 0;
+                for (const auto& [uri, source] : sources) {
+                    const auto current = index++;
+                    const auto it = inputs.find(uri);
+                    if (it == inputs.end() || !it->second.editor || scope_for(uri) != key) continue;
+                    auto& editor = *it->second.editor;
+                    auto diagnostics = project.snapshot->diagnostics(current);
+                    if (editor.published && *editor.published == diagnostics) continue;
+                    publish(uri, diagnostics, editor.version);
+                    editor.published = std::move(diagnostics);
+                }
+            }
+
+            // One worker owns all mutable Clang state for the active build.
+            // Keep just the newest revision of each project while it runs.
+            void analyze_headers(std::stop_token stop) {
+                std::unique_lock lock(compiler);
+                auto ready = [](const auto& entry) { return entry.second.pending && entry.second.pending->next; };
+                while (header_ready.wait(lock, stop, [&] { return std::ranges::any_of(workspaces, ready); })) {
+                    if (stop.stop_requested()) return;
+                    const auto it = std::ranges::find_if(workspaces, ready);
+                    const auto key = it->first;
+                    const auto work = it->second.pending;
+                    auto sources = std::move(*work->next);
+                    work->next.reset();
+                    auto changes = std::exchange(work->changes, {});
+                    auto searches = std::exchange(work->searches, {});
+                    lock.unlock();
+                    try {
+                        for (const auto mode : searches) work->snapshot->load_system_paths(mode, language);
+                        if (!changes.empty()) work->snapshot->headers_changed(changes, false);
+                        work->snapshot->update_with_headers(sources, language, header_flags);
+                        lock.lock();
+                        if (stop.stop_requested() || state != phase::running) return;
+                        const auto current = workspaces.find(key);
+                        // Closing the project, removing its imports or typing
+                        // another edit revokes this job's right to publish.
+                        if (current == workspaces.end() || current->second.pending != work || work->next) continue;
+                        auto& project = current->second;
+                        project.snapshot = std::move(work->snapshot);
+                        project.pending.reset();
+                        finish_refresh(key, project, sources);
+                        for (const auto& request : work->requests) {
+                            try {
+                                respond(request.at("id"), request.at("method").as_string(), request);
+                            } catch (const std::exception&) {
+                                fail(request.at("id"), -32602, "Invalid parameters");
+                            }
+                        }
+                    } catch (const std::exception& error) {
+                        if (!lock.owns_lock()) lock.lock();
+                        const auto current = workspaces.find(key);
+                        if (current != workspaces.end() && (!current->second.pending || current->second.pending == work))
+                            workspaces.erase(current);
+                        for (const auto& request : work->requests) fail(request.at("id"), -32603, "Header analysis failed");
+                        log_error("header analysis", error);
+                    }
                 }
             }
 
@@ -352,7 +765,7 @@ namespace jvav {
                 std::set<std::string_view> workspace;
                 std::size_t index = 0;
                 for (const auto& [uri, input] : sources) {
-                    const auto declarations = state.snapshot.architectures(index++);
+                    const auto declarations = state.snapshot->architectures(index++);
                     if (declarations.empty()) continue;
                     const auto bundled = library.find(uri);
                     for (const auto& arch : declarations) {
@@ -373,10 +786,17 @@ namespace jvav {
             documents include_library(const scope& key, std::set<std::string_view> provided) const {
                 const auto& [project, target] = key;
                 const auto* owner = folder_for(project);
+                const std::set<std::string>* members = nullptr;
+                if (owner) {
+                    const auto it = owner->project_files.find(project);
+                    if (it != owner->project_files.end()) members = &it->second;
+                }
                 documents sources;
                 for (const auto& [uri, input] : inputs) {
                     if (uri != project && (uri.ends_with("/build.jvav") || project.ends_with("/build.jvav"))) continue;
-                    if (input.project != project && (!owner || !std::ranges::any_of(owner->dependencies,
+                    if (members) {
+                        if (!members->contains(uri)) continue;
+                    } else if (input.project != project && (!owner || !std::ranges::any_of(owner->dependencies,
                         [&](const auto& root) { return contains_uri(root, uri); }))) continue;
                     if (!mamba::source_enabled(*input.text(), target)) continue;
                     sources[uri].saved = input.text();
@@ -392,7 +812,7 @@ namespace jvav {
             void update_editor(std::string_view name, const json::value& params) {
                 const auto& item = params.at("textDocument");
                 const auto uri = string_from(item.at("uri"));
-                if (library.contains(uri)) return;
+                if (uri.starts_with("jvav-stdlib:")) return;
                 if (name == "textDocument/didClose") {
                     if (auto it = inputs.find(uri); it != inputs.end()) {
                         it->second.editor.reset();
@@ -433,7 +853,7 @@ namespace jvav {
                     for (auto& [uri, input] : inputs) input.saved.reset();
                 }
                 for (auto& [uri, text] : changes) {
-                    if (library.contains(uri)) continue;
+                    if (uri.starts_with("jvav-stdlib:")) continue;
                     auto& input = inputs[uri];
                     input.saved = std::move(text);
                     if (!input.editor && input.saved) index_source(input);

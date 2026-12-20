@@ -3,7 +3,7 @@ extern "" fun collect(a: int64, b: int64, c: int64, d: int64, e: int64, f: int64
 
 fun calculate(a: int32, b: int64): int64 {
     var result = b
-    for (var i = 0: i < a: i += 1) {
+    for (var i = 0; i < a; i += 1) {
         result += i
     }
     return report(result)
@@ -25,7 +25,7 @@ fun evaluate(n: int32, a: int64, b: int64): int64 {
 fun exchange(count: int32, x: int64, y: int64): int64 {
     var a = x
     var b = y
-    for (var i = 0: i < count: i += 1) {
+    for (var i = 0; i < count; i += 1) {
         val saved = a
         a = b
         b = saved

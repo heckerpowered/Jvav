@@ -17,7 +17,7 @@
 
 \begin{draftclause}{Type queries and reductions}{lib.meta}
 
-\pnum \code{is\_same} compares type identity, as does \code{\_\_is\_same<T,U>()}. Aliases preserve identity. \code{pack\_size} counts all types including repeats. For the types following \code{T}, \code{is\_one\_of} tests membership, \code{type\_count} counts matches and \code{type\_index} returns the first zero-based match or $-1$. Empty packs have size zero. \code{value\_sum} and \code{value\_product} use wrapping \code{int} arithmetic with identities zero and one.
+\pnum The primary template \code{is\_same<T,U>} returns \code{false}. Its partial specialization \code{is\_same<T,T>} returns \code{true}. Aliases preserve type identity. An implicit conversion does not establish identity. \code{pack\_size} counts all types including repeats. For the types following \code{T}, \code{is\_one\_of} tests membership, \code{type\_count} counts matches and \code{type\_index} returns the first zero-based match or $-1$. Empty packs have size zero. \code{value\_sum} and \code{value\_product} use wrapping \code{int} arithmetic with identities zero and one.
 
 \pnum \code{min\_of} and \code{max\_of} retain the first extremum. Each subsequent element must support comparison and assignment to the accumulator. \code{sum} and \code{product} fold left. All four require a first argument and return its type. A pack of $n$ values takes $n-1$ comparisons or arithmetic operations. \code{all} and \code{any} combine evaluated arguments in order. Their empty results are true and false respectively.
 
@@ -33,7 +33,7 @@
 
 \pnum In \code{std.collections}, the associated cursor type of \code{iterable<T>} is the result of \code{iterator()}. A cursor must provide \code{has\_next(): bool} and \code{next(): T}. Array and span cursors traverse increasing indices. Borrowed storage must remain valid throughout traversal.
 
-\pnum For a non-pack source, \code{for (x in source)} evaluates source once and calls \code{iterator()} once. Test \code{has\_next()} before each iteration and exit on false. Otherwise call \code{next()} once, bind its result to the read-only local x for that iteration and execute the body. A \code{continue} resumes at the test. A \code{break} ends the loop.
+\pnum For an iterable object, \code{for (x in source)} evaluates \code{source} once and calls \code{iterator()} once. Test \code{has\_next()} before each iteration and exit on false. Otherwise call \code{next()} once, bind its result to the read-only local x for that iteration and execute the body. A \code{continue} resumes at the test. A \code{break} ends the loop.
 
 \pnum An interface default may declare one \code{inline} unary callback. A trailing block contains one expression. Its argument is named \code{it} or the explicit name before the arrow. The callback borrows caller variables synchronously. It may only be invoked directly and cannot be stored or returned. A void callback discards the expression result.
 
@@ -44,11 +44,31 @@
 
 \input{chapters/generated/collections}
 
-\begin{draftclause}{Integer mathematics and conversions}{lib.numbers}
+\begin{draftclause}{Mathematics and conversions}{lib.numbers}
 
-\pnum \code{min} and \code{max} select the lesser and greater argument. \code{clamp} confines its value to the closed interval between the endpoints in either order. \code{abs} widens before negation, so the magnitude of the smallest \code{int} is $2^{31}$. \code{gcd} and \code{lcm} use nonnegative magnitudes. Two zeros have gcd zero. Either zero makes the lcm zero.
+\pnum In \code{std.math}, \code{integer\_number} includes supported signed and unsigned integers and excludes character types. \code{number} also includes \code{double}. Free functions and their corresponding extensions follow the same rules.
 
-\pnum \code{pow} computes a wrapping 32-bit power, returning one for exponent zero even at base zero. \code{isqrt} rounds the nonnegative square root down and returns $-1$ for negative input. \code{sign} returns $-1$, zero or one according to sign. \code{fits\_int} tests representability. Saturating conversion, addition, subtraction and multiplication clamp the mathematical result to the signed 32-bit range.
+\pnum \code{min} and \code{max} select the lesser and greater number. \code{clamp} confines its value to the closed interval between the endpoints in either order. The result has the common type of the arguments under the return type deduction rules.
+
+\pnum For an $N$-bit integer, \code{abs} widens to $2N$ bits before negation, preserving signedness. \code{gcd} and \code{lcm} return nonnegative results and apply the same widening rule to the common integer type of their two arguments. The target shall support the result width. Two zeros have gcd zero. Either zero makes the lcm zero. For a \code{double} argument, \code{abs} returns a \code{double}.
+
+\example{The magnitude of the smallest \code{int} is $2^{31}$ of type \code{int64}. The least common multiple of two \code{ubitint(65)} arguments has type \code{ubitint(130)}.}
+
+\pnum \code{pow} takes an integer or \code{double} base and a nonnegative integer exponent. The result has the base type and integer arithmetic wraps at the base width. Exponent zero yields one converted to the base type, even for base zero. \code{isqrt} preserves the integer argument type, rounds the nonnegative square root down and returns $-1$ for negative input.
+
+\pnum \code{floor\_div} rounds an integer quotient toward negative infinity and \code{ceil\_div} toward positive infinity. For a nonzero divisor $b$, \code{floor\_mod} returns $a-b\lfloor a/b\rfloor$. A nonzero result has the sign of $b$. The three functions use the common integer type and follow \clause{expr.integer} for overflow and division by zero.
+
+\example{For arguments $-7$ and $3$, the floor quotient is $-3$, the ceiling quotient is $-2$ and the floor remainder is $2$.}
+
+\pnum \code{is\_even}, \code{is\_odd} and \code{is\_square} test evenness, oddness and whether the argument is the square of an integer. Zero is even and a square.
+
+\pnum \code{midpoint} computes the midpoint in the common numeric type without overflowing for finite inputs. An integer result rounds toward the first argument. \code{lerp(a, b, t)} interpolates linearly from $a$ at $t=0$ to $b$ at $t=1$ and extrapolates outside that interval.
+
+\pnum The \code{double} constants \code{pi}, \code{tau} and \code{e} represent $\pi$, $2\pi$ and the base of the natural logarithm. \code{radians} converts degrees to radians and \code{degrees} performs the inverse conversion. \code{is\_finite}, \code{is\_infinite} and \code{is\_nan} distinguish finite numbers, infinities and NaNs.
+
+\pnum The external functions in the hosted synopsis below use the native platform's double precision math library at run time. Trigonometric angles are in radians. \code{atan2(y, x)} takes the vertical coordinate first. \code{log} is the natural logarithm. \code{floor}, \code{ceil}, \code{trunc} and \code{round} return a \code{double} rounded down, up, toward zero or to nearest with ties away from zero, respectively. Domain and range errors follow the host library.
+
+\pnum \code{sign} returns $-1$, zero or one according to sign. \code{fits\_int} tests representability. Saturating conversion, addition, subtraction and multiplication clamp the mathematical result to the signed 32-bit range.
 
 \end{draftclause}
 

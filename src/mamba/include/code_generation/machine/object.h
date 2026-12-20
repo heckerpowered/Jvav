@@ -42,4 +42,7 @@ namespace mamba::machine {
     // References without a definition in this image are resolved by the linker.
     // Invalid inputs and fields too large for the format throw std::invalid_argument.
     [[nodiscard]] std::string write_object(object_format format, unsigned machine_id, std::span<const function_image> functions, std::span<const data_image> data = {});
+    // Library filenames follow the same rules as extern import declarations.
+    [[nodiscard]] std::string write_object(object_format format, unsigned machine_id, std::span<const function_image> functions,
+        std::span<const data_image> data, std::span<const std::string> libraries);
 }

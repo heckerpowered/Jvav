@@ -1,6 +1,10 @@
 # Function analysis and version comparison
 
-A normal source check can discharge integer contracts and explain a failed proof with concrete arguments. Use `--analyze` to inspect one function. Use `--compare` to check a proposed replacement before committing to a refactor. Both operations run entirely in the compiler front end.
+A normal source check can discharge integer contracts and explain a failed proof with concrete arguments. Use `--analyze` to inspect a function and `--compare` to check a proposed replacement before committing to a refactor. Both operations run entirely in the compiler front end.
+
+For an overloaded name, `--analyze` prints a separate report for each signature. For example, `--analyze fee` can report both `fee(int)` and `fee(int64)`. Version comparison pairs ordinary overloads by parameter types even when the definitions change order. A missing counterpart prevents a proof of equivalence for the set. In the editor, hover and navigation use the overload selected at the call.
+
+The [three-person checkout example](../examples/checkout/main.jvav) shows how a coupon can increase the final price by invalidating free shipping. The [Chinese walkthrough](../examples/checkout/README.md) follows the counterexample, proves the pricing rule and checks that the three payments add up to the exact amount due.
 
 ## Find a failing input
 
@@ -94,6 +98,10 @@ bin/mamba --analyze billing.shipping_fee billing.jvav
 
 The balance is between zero and `total`, and `result + used == total`. The fee is either 0 or 800. The equivalence `(result == 0) == (total >= 9900)` allows callers to reason backwards from a zero fee to the original total. A one-way implication does not permit this step.
 
+Hover combines the two fee facts into `ensures result == (total >= 9900 ? 0 : 800)`. The first value applies when the condition holds, the second when it fails. This display requires exactly two possible integer results and a condition that selects one of them exactly over the admitted inputs. The full report keeps the alternatives and equivalence separate.
+
+The compiler can also prove comparisons between an integer result and a parameter's value on entry. In the [checkout example](../examples/checkout/main.jvav), `savings` has no written postcondition. Its callers can rely on both `result <= face` and `result <= total`. If a change invalidates an inferred bound, the compiler withdraws it. Write `ensures result <= face` when breaking that guarantee should be an error in `savings` itself.
+
 Analysis reports may contain mathematical equalities, alternatives and loop formulas beyond the grammar of explicit contracts. These formulas introduce no new keywords. The compiler can also report the following properties when it can prove them.
 
 - A second application of a normalization yields the first result. The second call must itself be legal.
@@ -106,6 +114,47 @@ Analysis reports may contain mathematical equalities, alternatives and loop form
 A report may also include an input that makes an operation wrap. Wraparound by itself is allowed. A failure to prove an optional property imposes no new requirement on the caller.
 
 The resource checker tracks aliases of an exclusive handle. It warns about paths leaving an acquisition unbalanced, and distinguishes an explicit transfer of ownership. The hosted TCP checks distinguish a close attempt from a successful close, and track a shut-down write side separately. Test `is_open()` before retrying a failed close. Warnings do not change successful compilation into failure.
+
+## Discover algorithms and algebraic laws
+
+Hover over the functions in the [discovery examples](../examples/discovery/README.md), or select one from the command line.
+
+```sh
+bin/mamba --analyze wtf examples/discovery/floor_sum.jvav
+bin/mamba --analyze tickets examples/discovery/bit_reductions.jvav
+bin/mamba --analyze handoff examples/discovery/recurrences.jvav
+bin/mamba --analyze disable examples/discovery/state.jvav
+```
+
+Mamba proposes laws and checks them against the bound operations, input domain and machine widths. A function's name provides no evidence for a law.
+
+For a template, `--analyze` reports each concrete specialization used by the supplied sources. For example, add `fun sample(a: int, b: int) = gcd(a, b)` to a file that imports `std.math`, then select `--analyze std.math.gcd`. A proof for `gcd<int, int>` applies to that specialization only. Without a call to bind the types, an open template can remain unanalyzed.
+
+| Example | What establishes the result |
+| --- | --- |
+| `wtf` | Pairing the floors at indices `i` and `a - i` over a complete period introduces `gcd(a, b)`. The proof checks the zero cases, the intermediate widths and the final cast. The cyclic group description requires `a > 0`. |
+| `last_batch` | Every loop path preserves the common divisors and decreases the sum of the two nonnegative state variables. Every exit returns the surviving value. |
+| `tickets` and `streak` | The change in the accumulator accounts for the bits removed in one iteration. Both count set bits. One visits only set bits, the other visits every significant bit. |
+| `handoff` and `relay` | Two different pairs of assignments induce the same scalar recurrence with the same seeds. The recurrence holds modulo the result width, including after the first overflow. |
+| `merged` | The binary operation is closed, associative, commutative and idempotent. The report also gives an identity, an absorbing element and a relationship with `common` under complementation. |
+| `disable` and `mark` | Reapplying either update leaves the modeled fields unchanged. The call in `mark` can produce additional output, so the report leaves safe retry unproved. |
+
+In the [composition example](../examples/discovery/composition.jvav), `take(take(total, a), b)` can become `take(total, a + b)` in `small`. The two arguments are each at most 2500, so their sum fits the coupon limit of 5000. The same change in `large` could violate that limit. The editor offers only candidates that rebind successfully and pass an equivalence check on the caller's entire domain. Select a code action to apply a change. Analysis alone leaves the source untouched.
+
+## Read a complexity report
+
+Each bound describes source-level growth with fixed-width operations counted at unit cost. It does not predict runtime, object layout or allocator overhead. `Θ` indicates a tight order in this model, `O` an upper bound, `0` no storage of that kind and `unknown` an unresolved bound. The whole section is omitted when all six fields are unknown.
+
+| Field | What is counted |
+| --- | --- |
+| Time | Worst-case work, including recognized calls and loop bodies |
+| Auxiliary space | Temporary storage and active frames, excluding borrowed input and the returned value |
+| Output space | Storage for the returned value |
+| Stack depth | Maximum number of simultaneously active frames |
+| Peak heap | Maximum live heap storage, including returned allocations |
+| Total allocation | Cumulative volume allocated, including storage later released |
+
+Reserving space for `n` fixed-size elements, appending exactly `n` and returning the vector takes `Θ(n)` time and `Θ(1)` auxiliary space. The output occupies `Θ(n)`. Allocating and releasing an `n`-element buffer in each of `n` iterations gives a peak heap bound of `O(n)` and a total allocation bound of `O(n²)`. The analyzer checks that counter updates cannot wrap before assigning a finite trip count.
 
 ## Compare two implementations
 
@@ -134,8 +183,9 @@ The exact model covers by-value Booleans and integers of up to 64 bits, local mu
 
 The server advertises `experimental.analyzeFunction` and `experimental.compareFunction`. Both requests take a `textDocument` identifier and a UTF-16 `position` in the function definition. An optional `textDocument.version` rejects stale requests. A position outside a function returns `null`.
 
-- `jvav/analyzeFunction` returns the signature, additional `ensures` formulas, proved properties, observations and any limitation.
+- `jvav/analyzeFunction` returns the signature, additional `ensures` formulas, proved properties, observations and any limitation. Optional `mathematics` contains the mathematical report. Optional `complexity` contains the strings `time`, `auxiliarySpace`, `outputSpace`, `stackDepth`, `peakHeap` and `totalAllocation`. Clients that display `properties` and `observations` already receive the formatted sections.
 - `jvav/compareFunction` takes the entire previous document as `previousText`. It rebinds a separate snapshot using the active workspace dependencies. It returns `status` (`equivalent`, `different` or `unknown`), an explanation and, for a difference, a counterexample. Argument and result values are strings so that JavaScript clients preserve 64-bit integers.
-- Ordinary diagnostics carry the same witness locations and messages as the driver in `relatedInformation`. Hover uses a smaller budget and skips algebraic self-comparisons.
+- Ordinary diagnostics carry the same witness locations and messages as the driver in `relatedInformation`. Hover uses a smaller analysis budget than the full report and can omit results that require more work.
+- `textDocument/codeAction` offers verified changes as `refactor.rewrite` or, when filtered to quick fixes, as `quickfix`.
 
 Run the focused regressions with `python3 src/mamba/tests/proof.py build/project` and `python3 src/lsp/tests/proof.py build/lsp`.

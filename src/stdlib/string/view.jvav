@@ -1,12 +1,21 @@
 namespace std.string_view
 
-/** Compares exact code units. Both arguments must have the same encoding. */
+/**
+ * Returns `true` if the text begins with the specified prefix. An empty prefix always matches.
+ *
+ * Use the same encoding for both inputs. The comparison is case-sensitive and compares code units
+ * exactly.
+ */
 noalloc constexpr fun starts_with<Text, Prefix>(text: Text, prefix: Prefix): bool {
     val end = prefix.size()
     return text.is_boundary(end) && text.slice(0, end) == prefix
 }
 
-/** An empty suffix matches every string, including an empty one. */
+/**
+ * Returns `true` if the text ends with the specified suffix. An empty suffix always matches.
+ *
+ * Both inputs must use the same encoding. Matching is exact and case-sensitive.
+ */
 noalloc constexpr fun ends_with<Text, Suffix>(text: Text, suffix: Suffix): bool {
     val size = text.size()
     val count = suffix.size()
@@ -16,8 +25,10 @@ noalloc constexpr fun ends_with<Text, Suffix>(text: Text, suffix: Suffix): bool 
 }
 
 /**
- * Returns the first matching code-unit offset, or text.size() if absent.
- * An empty pattern matches at zero. Both operands use the same encoding.
+ * Returns the first matching offset in code units, or the size of the text if no match exists.
+ *
+ * The first offset is zero. An empty pattern matches there. Both inputs must use the same
+ * encoding. Matches start and end at Unicode scalar boundaries.
  */
 noalloc constexpr fun find<Text, Pattern>(text: Text, pattern: Pattern): usize {
     val size = text.size()
@@ -25,41 +36,185 @@ noalloc constexpr fun find<Text, Pattern>(text: Text, pattern: Pattern): usize {
     if (count == 0) return 0
     if (count > size) return size
     val last = size - count
-    for (var i: usize = 0 : i <= last : i += 1) {
+    for (var i: usize = 0; i <= last; i += 1) {
         if (!text.is_boundary(i) || !text.is_boundary(i + count)) continue
         if (text.slice(i, i + count) == pattern) return i
     }
     return size
 }
 
+/**
+ * Returns `true` if the text contains the specified sequence of code units. An empty pattern
+ * always matches.
+ *
+ * Matching is case-sensitive. Both inputs must use the same encoding.
+ */
 noalloc constexpr fun contains<Text, Pattern>(text: Text, pattern: Pattern): bool {
     return pattern.empty() || find(text, pattern) != text.size()
 }
 
+/**
+ * Returns `true` if the text begins with the specified prefix. An empty prefix always matches.
+ *
+ * Use the same encoding for both inputs. The comparison is case-sensitive and compares code units
+ * exactly.
+ */
 noalloc constexpr fun string.starts_with<Prefix>(prefix: Prefix): bool = starts_with(this, prefix)
+/**
+ * Returns `true` if the text begins with the specified prefix. An empty prefix always matches.
+ *
+ * Use the same encoding for both inputs. The comparison is case-sensitive and compares code units
+ * exactly.
+ */
 noalloc constexpr fun string_view.starts_with<Prefix>(prefix: Prefix): bool = starts_with(this, prefix)
+/**
+ * Returns `true` if the text begins with the specified prefix. An empty prefix always matches.
+ *
+ * Use the same encoding for both inputs. The comparison is case-sensitive and compares code units
+ * exactly.
+ */
 noalloc constexpr fun string16.starts_with<Prefix>(prefix: Prefix): bool = starts_with(this, prefix)
+/**
+ * Returns `true` if the text begins with the specified prefix. An empty prefix always matches.
+ *
+ * Use the same encoding for both inputs. The comparison is case-sensitive and compares code units
+ * exactly.
+ */
 noalloc constexpr fun string16_view.starts_with<Prefix>(prefix: Prefix): bool = starts_with(this, prefix)
+/**
+ * Returns `true` if the text begins with the specified prefix. An empty prefix always matches.
+ *
+ * Use the same encoding for both inputs. The comparison is case-sensitive and compares code units
+ * exactly.
+ */
 noalloc constexpr fun string32.starts_with<Prefix>(prefix: Prefix): bool = starts_with(this, prefix)
+/**
+ * Returns `true` if the text begins with the specified prefix. An empty prefix always matches.
+ *
+ * Use the same encoding for both inputs. The comparison is case-sensitive and compares code units
+ * exactly.
+ */
 noalloc constexpr fun string32_view.starts_with<Prefix>(prefix: Prefix): bool = starts_with(this, prefix)
 
+/**
+ * Returns `true` if the text ends with the specified suffix. An empty suffix always matches.
+ *
+ * Both inputs must use the same encoding. Matching is exact and case-sensitive.
+ */
 noalloc constexpr fun string.ends_with<Suffix>(suffix: Suffix): bool = ends_with(this, suffix)
+/**
+ * Returns `true` if the text ends with the specified suffix. An empty suffix always matches.
+ *
+ * Both inputs must use the same encoding. Matching is exact and case-sensitive.
+ */
 noalloc constexpr fun string_view.ends_with<Suffix>(suffix: Suffix): bool = ends_with(this, suffix)
+/**
+ * Returns `true` if the text ends with the specified suffix. An empty suffix always matches.
+ *
+ * Both inputs must use the same encoding. Matching is exact and case-sensitive.
+ */
 noalloc constexpr fun string16.ends_with<Suffix>(suffix: Suffix): bool = ends_with(this, suffix)
+/**
+ * Returns `true` if the text ends with the specified suffix. An empty suffix always matches.
+ *
+ * Both inputs must use the same encoding. Matching is exact and case-sensitive.
+ */
 noalloc constexpr fun string16_view.ends_with<Suffix>(suffix: Suffix): bool = ends_with(this, suffix)
+/**
+ * Returns `true` if the text ends with the specified suffix. An empty suffix always matches.
+ *
+ * Both inputs must use the same encoding. Matching is exact and case-sensitive.
+ */
 noalloc constexpr fun string32.ends_with<Suffix>(suffix: Suffix): bool = ends_with(this, suffix)
+/**
+ * Returns `true` if the text ends with the specified suffix. An empty suffix always matches.
+ *
+ * Both inputs must use the same encoding. Matching is exact and case-sensitive.
+ */
 noalloc constexpr fun string32_view.ends_with<Suffix>(suffix: Suffix): bool = ends_with(this, suffix)
 
+/**
+ * Returns the first matching offset in code units, or the size of the text if no match exists.
+ *
+ * The first offset is zero. An empty pattern matches there. Both inputs must use the same
+ * encoding. Matches start and end at Unicode scalar boundaries.
+ */
 noalloc constexpr fun string.find<Pattern>(pattern: Pattern): usize = find(this, pattern)
+/**
+ * Returns the first matching offset in code units, or the size of the text if no match exists.
+ *
+ * The first offset is zero. An empty pattern matches there. Both inputs must use the same
+ * encoding. Matches start and end at Unicode scalar boundaries.
+ */
 noalloc constexpr fun string_view.find<Pattern>(pattern: Pattern): usize = find(this, pattern)
+/**
+ * Returns the first matching offset in code units, or the size of the text if no match exists.
+ *
+ * The first offset is zero. An empty pattern matches there. Both inputs must use the same
+ * encoding. Matches start and end at Unicode scalar boundaries.
+ */
 noalloc constexpr fun string16.find<Pattern>(pattern: Pattern): usize = find(this, pattern)
+/**
+ * Returns the first matching offset in code units, or the size of the text if no match exists.
+ *
+ * The first offset is zero. An empty pattern matches there. Both inputs must use the same
+ * encoding. Matches start and end at Unicode scalar boundaries.
+ */
 noalloc constexpr fun string16_view.find<Pattern>(pattern: Pattern): usize = find(this, pattern)
+/**
+ * Returns the first matching offset in code units, or the size of the text if no match exists.
+ *
+ * The first offset is zero. An empty pattern matches there. Both inputs must use the same
+ * encoding. Matches start and end at Unicode scalar boundaries.
+ */
 noalloc constexpr fun string32.find<Pattern>(pattern: Pattern): usize = find(this, pattern)
+/**
+ * Returns the first matching offset in code units, or the size of the text if no match exists.
+ *
+ * The first offset is zero. An empty pattern matches there. Both inputs must use the same
+ * encoding. Matches start and end at Unicode scalar boundaries.
+ */
 noalloc constexpr fun string32_view.find<Pattern>(pattern: Pattern): usize = find(this, pattern)
 
+/**
+ * Returns `true` if the text contains the specified sequence of code units. An empty pattern
+ * always matches.
+ *
+ * Matching is case-sensitive. Both inputs must use the same encoding.
+ */
 noalloc constexpr fun string.contains<Pattern>(pattern: Pattern): bool = contains(this, pattern)
+/**
+ * Returns `true` if the text contains the specified sequence of code units. An empty pattern
+ * always matches.
+ *
+ * Matching is case-sensitive. Both inputs must use the same encoding.
+ */
 noalloc constexpr fun string_view.contains<Pattern>(pattern: Pattern): bool = contains(this, pattern)
+/**
+ * Returns `true` if the text contains the specified sequence of code units. An empty pattern
+ * always matches.
+ *
+ * Matching is case-sensitive. Both inputs must use the same encoding.
+ */
 noalloc constexpr fun string16.contains<Pattern>(pattern: Pattern): bool = contains(this, pattern)
+/**
+ * Returns `true` if the text contains the specified sequence of code units. An empty pattern
+ * always matches.
+ *
+ * Matching is case-sensitive. Both inputs must use the same encoding.
+ */
 noalloc constexpr fun string16_view.contains<Pattern>(pattern: Pattern): bool = contains(this, pattern)
+/**
+ * Returns `true` if the text contains the specified sequence of code units. An empty pattern
+ * always matches.
+ *
+ * Matching is case-sensitive. Both inputs must use the same encoding.
+ */
 noalloc constexpr fun string32.contains<Pattern>(pattern: Pattern): bool = contains(this, pattern)
+/**
+ * Returns `true` if the text contains the specified sequence of code units. An empty pattern
+ * always matches.
+ *
+ * Matching is case-sensitive. Both inputs must use the same encoding.
+ */
 noalloc constexpr fun string32_view.contains<Pattern>(pattern: Pattern): bool = contains(this, pattern)

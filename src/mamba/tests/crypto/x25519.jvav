@@ -1,7 +1,7 @@
 import std.crypto.x25519
 import std.memory
 
-unsafe fun run_x25519(dst: uint8*, k: const uint8*, u: const uint8*, op: int): int {
+unsafe fun run_x25519(dst: uint8*, k: view uint8*, u: view uint8*, op: int): int {
     unsafe {
         val out = span<uint8>(dst, 32)
         val scalar = span<view uint8>(k, 32)

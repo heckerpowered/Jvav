@@ -2,15 +2,40 @@ namespace std.format.integer
 
 import std.memory
 
-/** A deferred integer conversion. There is no string storage in this value. */
+/**
+ * Describes how to print an integer without constructing a string. Use `bin`, `oct`, `dec` or
+ * `hex` to choose the base.
+ */
 struct integer_format {
+    /** Gets the signed integer to format. */
     val value: int64
+    /** Gets the radix used to format the integer. Supported values range from 2 through 16. */
     val base: int
 }
 
+/**
+ * Formats an integer for binary output without creating a string.
+ *
+ * **Example** `print(bin(42))` writes `101010`.
+ */
 fun bin(value: int64): integer_format = integer_format(value, 2)
+/**
+ * Formats an integer for octal output without creating a string.
+ *
+ * **Example** `print(oct(42))` writes `52`.
+ */
 fun oct(value: int64): integer_format = integer_format(value, 8)
+/**
+ * Formats an integer for decimal output without creating a string.
+ *
+ * **Example** `print(dec(42))` writes `42`.
+ */
 fun dec(value: int64): integer_format = integer_format(value, 10)
+/**
+ * Formats an integer for lowercase hexadecimal output without creating a string.
+ *
+ * **Example** `print(hex(42))` writes `2a`.
+ */
 fun hex(value: int64): integer_format = integer_format(value, 16)
 
 private inline fun magnitude(value: int64): uint64 {
@@ -42,7 +67,10 @@ private inline fun decimal_digits(value: uint64): usize {
     return digits + 7
 }
 
-/** Returns the exact byte count including the sign, or zero for an invalid base. */
+/**
+ * Returns the number of bytes required for the digits and any minus sign. An invalid base returns
+ * zero.
+ */
 inline fun formatted_size(item: integer_format): usize {
     val base = item.base
     if (base < 2 || base > 16) return 0
@@ -91,8 +119,13 @@ private inline fun write_leading_digits(dst: span<uint8>, value: uint32): usize 
     return 4
 }
 
-/** Write a decimal uint32 into a ten-byte reservation. Returns the number
- * of bytes written, or zero if the reservation is smaller than ten bytes. */
+/**
+ * Writes a decimal representation of an unsigned 32-bit integer at the start of `dst` without
+ * padding.
+ *
+ * **Returns** The number of bytes written. A destination shorter than 10 bytes is left unchanged
+ * and returns zero.
+ */
 inline fun format_decimal(dst: span<uint8>, value: uint32): usize {
     if (dst.length < 10) return 0
     if (value < 10000) return write_leading_digits(dst, value)
@@ -119,10 +152,30 @@ inline fun format_decimal(dst: span<uint8>, value: uint32): usize {
     return n + 8
 }
 
+// JEAIII for exactly eight digits. The leading pair is the integer part
+// of value / 10^6 in Q32. Multiplying the fraction by 100 extracts each
+// subsequent pair, including zero pairs in the middle of a wide integer.
+private inline fun write_decimal_octet(dst: span<uint8>, value: uint32) {
+    // ceil(2^51 / 10^6) + 1, with four low bits of rounding bias.
+    var fraction = (((uint64)value * 2251799815) >> 19) + 4
+    write_decimal_pair(dst.subspan(0, 2), fraction >> 32)
+    fraction = (uint64)(uint32)fraction * 100
+    write_decimal_pair(dst.subspan(2, 2), fraction >> 32)
+    fraction = (uint64)(uint32)fraction * 100
+    write_decimal_pair(dst.subspan(4, 2), fraction >> 32)
+    fraction = (uint64)(uint32)fraction * 100
+    write_decimal_pair(dst.subspan(6, 2), fraction >> 32)
+}
+
 private inline fun write_decimal(dst: span<uint8>, value: uint64) {
     // A later slice may still have higher digits in value. Only emit the
     // low digits that fit this slice, including any leading zeroes.
     var pos = dst.length
+    while (pos >= 8) {
+        pos -= 8
+        write_decimal_octet(dst.subspan(pos, 8), (uint32)(value % 100000000))
+        value /= 100000000
+    }
     while (pos >= 4) {
         pos -= 4
         write_decimal_quad(dst.subspan(pos, 4), (uint32)(value % 10000))
@@ -137,16 +190,23 @@ private inline fun write_decimal(dst: span<uint8>, value: uint64) {
 }
 
 /**
- * Writes a reserved part of the representation, with trailing digits left
- * for later buffers. dst must hold count bytes. Include the sign only in the
- * first part. The caller computes the full length with formatted_size.
+ * Writes `count` bytes of a formatted integer to writable memory at `dst`.
+ *
+ * Pass `first` only for the part containing the sign. Reserve `trailing` low digits for later
+ * parts. A null pointer, zero count or invalid base returns `false`.
  */
 unsafe fun format_part(dst: uint8*, count: usize, item: integer_format, trailing: usize, first: bool): bool {
     if (dst == nullptr || count == 0) return false
     unsafe { return format_into(span<uint8>(dst, count), item, trailing, first) }
 }
 
-/** Fill exactly the reserved slice. Leave trailing low digits for the next slice. */
+/**
+ * Fills the destination slice with part of an integer's digits and, on the first slice, its minus
+ * sign if needed.
+ *
+ * Use `formatted_size` to size the output. Leave `trailing` low digits for later slices. An empty
+ * slice or an invalid base returns `false`.
+ */
 inline fun format_into(dst: span<uint8>, item: integer_format, trailing: usize, first: bool): bool {
     val base = item.base
     if (dst.length == 0 || base < 2 || base > 16) return false
@@ -177,16 +237,60 @@ inline fun format_into(dst: span<uint8>, item: integer_format, trailing: usize, 
     return true
 }
 
+/**
+ * Formats an integer for binary output without creating a string.
+ *
+ * **Example** `print(bin(42))` writes `101010`.
+ */
 fun int.bin(): integer_format = bin(this)
+/**
+ * Formats an integer for binary output without creating a string.
+ *
+ * **Example** `print(bin(42))` writes `101010`.
+ */
 fun int64.bin(): integer_format = bin(this)
 
+/**
+ * Formats an integer for octal output without creating a string.
+ *
+ * **Example** `print(oct(42))` writes `52`.
+ */
 fun int.oct(): integer_format = oct(this)
+/**
+ * Formats an integer for octal output without creating a string.
+ *
+ * **Example** `print(oct(42))` writes `52`.
+ */
 fun int64.oct(): integer_format = oct(this)
 
+/**
+ * Formats an integer for decimal output without creating a string.
+ *
+ * **Example** `print(dec(42))` writes `42`.
+ */
 fun int.dec(): integer_format = dec(this)
+/**
+ * Formats an integer for decimal output without creating a string.
+ *
+ * **Example** `print(dec(42))` writes `42`.
+ */
 fun int64.dec(): integer_format = dec(this)
 
+/**
+ * Formats an integer for lowercase hexadecimal output without creating a string.
+ *
+ * **Example** `print(hex(42))` writes `2a`.
+ */
 fun int.hex(): integer_format = hex(this)
+/**
+ * Formats an integer for lowercase hexadecimal output without creating a string.
+ *
+ * **Example** `print(hex(42))` writes `2a`.
+ */
 fun int64.hex(): integer_format = hex(this)
 
+/**
+ * Returns the number of bytes required for the digits and any minus sign. An invalid base returns
+ * zero.
+ */
 fun integer_format.formatted_size(): usize = formatted_size(this)

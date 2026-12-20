@@ -7,7 +7,10 @@
 
 \begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
 unit       = { ";" } [ "namespace" path { ";" } ]
-             { "import" path { ";" } } { global | action | ";" }
+             { ( "import" importSpec | link ) { ";" } }
+             { global | action | ";" }
+importSpec = path | "C" string [ link ] | "cpp" ( string | "<" headerName ">" )
+link       = "link" string
 path       = name { "." name }
 global     = [ visibility ] function | binding | external
            | enum | named | structure | class | conceptDecl | interfaceDecl
@@ -17,27 +20,37 @@ function   = { specifier } ( header | opHeader ) [ constraint ] { contract }
              ( block | "=" expression )
 specifier  = inlining | "pure" | "noexcept" | "constexpr" | "consteval"
            | "noalloc" | "isolated" | "noreturn" | "nodiscard" | "unsafe"
-           | "constant_time"
+           | "constant_time" | "naked"
 inlining   = "inline" | "forceinline"
-external   = "extern" string ( decl | "{" { decl | ";" } "}" )
+external   = "extern" string [ "import" string ]
+             ( decl | "{" { decl | ";" } "}" )
+           | "extern" string "dynamic" "import" [ "?" ] string
+             ( dynDecl | "{" { dynDecl | ";" } "}" )
+dynDecl    = decl [ "else" ( path | block ) ]
 decl       = { inlining | "noexcept" | "nodiscard" | "unsafe" } header
              { precondition }
 header     = "fun" [ receiver "." ] name [ patterns ]
-             "(" [ parameters ] ")" [ typeClause ]
+             "(" [ parameters [ "," "..." ] ] ")" [ typeClause ]
 receiver   = path [ templateArgs ]
 patterns   = "<" pattern { "," pattern } ">"
 pattern    = ( name typeClause | type ) [ "..." ] | literal
 literal    = [ "-" ] ( integer | floating ) | character | string
            | "true" | "false" | "nullptr"
-type       = { "const" | "volatile" } ( path [ templateArgs ] | bitType )
-             { "*" | "[" digits "]" }
+\end{lstlisting}
+\clausebreak
+\begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
+type       = ( baseType | pointerType ) [ "[" digits "]" ]
            | functionType
+baseType   = path [ templateArgs ] | bitType
+qualifier  = "view" | "volatile"
+pointerType = { qualifier } baseType "*" { { qualifier } "*" } [ "view" ]
 functionType = [ "extern" string ] "(" [ inputs ] ")" "->" type
 inputs     = input { "," input } [ "," ]
 input      = [ name ":" ] type
 parameters = parameter { "," parameter } [ "," ]
-parameter  = [ "constexpr" ] name typeClause [ "..." | "=" expression ]
+parameter  = [ "constexpr" ] name [ typeClause [ "..." | "=" expression ] ]
            | name ":" ( "view" | "mut" ) type [ "..." ]
+           | name ":" "view" "(" pointerType ")"
 typeClause = ":" type [ "?" ]
 bitType    = ( "bitint" | "ubitint" ) "(" ( digits | name ) ")"
 binding    = kind name [ typeClause ] "=" ( expression | "{" "}" )
@@ -46,12 +59,11 @@ kind       = [ "constexpr" ] "val" | "var"
 
 \pnum 位宽见 \clause{types.integer}。说明符与编译期求值见 \clause{expr.constant} 和 \clause{expr.inline}。
 
-\pnum 可见性遵循 \clause{basic.scope}。外部声明遵循 \clause{platform.ffi}。
+\pnum 可见性遵循 \clause{basic.scope}。外部声明遵循 \clause{platform.ffi}。只有链接时解析的外部函数才可在固定形参后使用 \code{, ...}（\clause{platform.abi}）。
 
 \pnum 模式见 \clause{temp.decl}。外部声明不得带 \code{patterns}。位宽位置的名字必须指称整数模板值形参。模板实参与比较表达式的区分见 \clause{temp.deduct}，编译期分支见 \clause{temp.if}。
 \end{draftclause}
 
-\clearpage
 \begin{draftclause}{运算符函数头}{grammar.operator}
 
 \begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
@@ -88,16 +100,20 @@ fieldBind  = name [ ":" name ]
 arm        = labels "->" body
 valueMatch = matchHead "{" valueArm { valueArm } "}"
 valueArm   = labels "->" expression
+\end{lstlisting}
+
+\begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
 iteration  = "while" expression body
-           | "for" "(" name "in" expression ")" body
+           | "for" "(" name "in" iterationSource ")" body
            | "do" statement "while" expression
-           | "for" "(" statement ":" expression ":"
+           | "for" "(" statement ";" expression ";"
                    [ "discard" ] expression ")" body
+iterationSource = expression [ ( ".." | "..<" ) expression ]
 \end{lstlisting}
 
 \pnum 指令识别及目标特有的操作数序列 \code{targetOperands} 见 \clause{lib.assembly}。
 
-\pnum 语句边界遵循 \clause{lex.syntax}。\code{body} 中的单个分号表示空体。\code{for} 的循环头用冒号分隔各部分。
+\pnum 语句边界遵循 \clause{lex.syntax}。\code{body} 中的单个分号表示空体。三段式 \code{for} 循环头中的两个分号均不可省略（\clause{stmt.iteration}）。
 
 \pnum 上下文名称 \code{match} 后可以直接跟左花括号，或先跟圆括号括起的主体表达式，再在右圆括号所在行跟左花括号。语句开头的匹配采用语句形式，其他表达式位置采用 \code{valueMatch}。各分支按语句的规则分隔。\code{else ->} 引入最后一个分支，优先于下述结合规则。
 
@@ -122,7 +138,7 @@ method     = { specifier | "view" | "mut" | "static" }
              "fun" name [ patterns ] "(" [ parameters ] ")" [ typeClause ]
              { contract } ( block | "=" expression )
 named      = "distinct" name "=" scalar
-           | "using" name "=" ( path | bitType | functionType )
+           | "using" name "=" type
            | "using" name "=" scalar "[" [ bound ] ".." [ bound ] "]"
 scalar     = name | bitType
 bound      = [ "-" ] digits | typeLimit
@@ -196,22 +212,23 @@ unary       = ( "+" | "-" | "!" | "~" | "&" | "*" ) unary
             | "try" valueBlock valueHandler { valueHandler }
 valueBlock  = "{" expression [ ";" ] "}"
 valueHandler = catchHead valueBlock
-castType    = integerType | path | { "const" | "volatile" } path "*" { "*" }
+castType    = integerType | path | pointerType
 integerType = "int" | "int8" | "int16" | "int32" | "int64"
             | "uint8" | "uint16" | "uint32" | "uint64" | bitType
 postfix     = primary { "[" expression [ "..<" expression ] "]"
-                      | "(" [ arguments ] ")"
-                      | "." name [ [ templateArgs ] "(" [ arguments ] ")"
-                                 | trailingBlock ] }
-trailingBlock = "{" [ name "->" ] expression [ ";" ] "}"
+                      | "(" [ arguments ] ")" [ trailingBlock ]
+                      | "." name [ [ templateArgs ] callSuffix ] }
+callSuffix  = "(" [ arguments ] ")" [ trailingBlock ] | trailingBlock
+trailingBlock = closure | block
 primary     = valueMatch
             | "requires" requirements | path templateArgs | path "is" interfaceId
-            | literal | ( "sizeof" | "alignof" ) "(" type ")"
+            | literal | ( "sizeof" | "alignof" ) "(" ( type | expression ) ")"
             | "offsetof" "(" type "," path ")"
             | "(" [ expression op ] "..." op name ")"
             | "(" name op "..." [ op expression ] ")"
             | "noexcept" "(" expression ")"
-            | path [ [ templateArgs ] "(" [ arguments ] ")" ]
+            | path [ [ templateArgs ] callSuffix ]
+            | path "?" "." "(" [ arguments ] ")" [ trailingBlock ]
             | "(" expression ")" | "{" elements "}" | closure
 op          = compareOp | "+" | "-" | "*" | "/" | "%" | "<<" | ">>"
             | "&" | "|" | "^" | "&&" | "||"
@@ -233,12 +250,12 @@ exponent    = ( "e" | "E" ) [ "+" | "-" ] digits
 \begin{draftclause}{闭包表达式}{grammar.closure}
 
 \begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
-closure     = "{" [ formals ] "->" expression [ ";" ] "}"
+closure     = "{" [ formals ] "->" { statement | ";" } "}"
 formals     = formal { "," formal }
 formal      = name [ ":" type ]
 \end{lstlisting}
 
-\pnum \code{->} 的两个字符必须相邻。无形参的闭包也必须写出箭头。在表达式位置，\code{\{ x, y \}} 是数组字面量（\clause{expr.array}），\code{\{ x, y -> x + y \}} 是闭包表达式（\clause{expr.closure}）。
+\pnum \code{->} 的两个字符必须相邻。除尾随闭包外，无形参的闭包也必须写出箭头。在表达式位置，\code{\{ x, y \}} 是数组字面量（\clause{expr.array}），\code{\{ x, y -> x + y \}} 是闭包表达式（\clause{expr.closure}）。
 \end{draftclause}
 
 \begin{draftclause}{分组}{expr}

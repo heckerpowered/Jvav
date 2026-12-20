@@ -2,7 +2,7 @@ import std.crypto.sha2
 import std.crypto.sha3
 import std.memory
 
-unsafe fun run_sha(dst: uint8*, size: usize, src: const uint8*, length: usize, op: int) {
+unsafe fun run_sha(dst: uint8*, size: usize, src: view uint8*, length: usize, op: int) {
     unsafe {
         val out = span<uint8>(dst, size)
         val data = span<view uint8>(src, length)

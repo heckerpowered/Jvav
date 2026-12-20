@@ -3,17 +3,29 @@ namespace std.io
 import std.system
 import std.memory
 
-/** Count the accepted prefix even on failure. Zero error means success.
- * A nonempty read returning zero bytes and zero error is EOF. */
+/** Reports the number of bytes accepted by a read or write, including any progress before an error. */
 struct io_result {
+    /** Gets the number of bytes successfully transferred to the destination. */
     val bytes: usize
+    /** Gets the operation status. Zero indicates success. Always check the byte count as well. */
     val error: int
 }
 
-/** A device may implement read_some(dst) or specialize this operation. */
+/**
+ * Reads up to `dst.length` bytes from the input. The result may be shorter than requested.
+ *
+ * **Returns** For a nonempty destination, zero bytes with no error means end of input. A device
+ * can provide `read_some(dst)` or specialize this function.
+ */
 nodiscard fun read_some<Input>(input: Input, dst: span<uint8>): io_result =
     input.read_some(dst)
 
+/**
+ * Reads up to `dst.length` bytes from the input. The result may be shorter than requested.
+ *
+ * **Returns** For a nonempty destination, zero bytes with no error means end of input. A device
+ * can provide `read_some(dst)` or specialize this function.
+ */
 nodiscard fun read_some<stream>(input: stream, dst: span<uint8>): io_result {
     if (dst.length == 0) return io_result(0, 0)
     unsafe {
@@ -23,11 +35,21 @@ nodiscard fun read_some<stream>(input: stream, dst: span<uint8>): io_result {
     }
 }
 
-/** A device may implement write_some(src) or specialize this operation.
- * Report bytes accepted into a device buffer even if its flush failed. */
+/**
+ * Writes as much of `src` as the output accepts in one operation.
+ *
+ * Check `bytes` before retrying. It includes data accepted into a device buffer even if flushing
+ * later failed. A device can implement `write_some(src)` or specialize this function.
+ */
 nodiscard fun write_some<Output>(output: Output, src: span<view uint8>): io_result =
     output.write_some(src)
 
+/**
+ * Writes as much of `src` as the output accepts in one operation.
+ *
+ * Check `bytes` before retrying. It includes data accepted into a device buffer even if flushing
+ * later failed. A device can implement `write_some(src)` or specialize this function.
+ */
 nodiscard fun write_some<stream>(output: stream, src: span<view uint8>): io_result {
     if (src.length == 0) return io_result(0, 0)
     var accepted: usize = 0
@@ -37,7 +59,12 @@ nodiscard fun write_some<stream>(output: stream, src: span<view uint8>): io_resu
     return io_result(accepted, 0)
 }
 
-/** Fill the destination. Error -2 means EOF before the requested count. */
+/**
+ * Reads repeatedly until `dst` is full or an error occurs.
+ *
+ * **Returns** The number of bytes stored and the error code. Error `-2` means the input ended
+ * before the destination was full.
+ */
 nodiscard fun read_exact<Input>(input: Input, dst: span<uint8>): io_result {
     var done: usize = 0
     while (done < dst.length) {
@@ -51,7 +78,13 @@ nodiscard fun read_exact<Input>(input: Input, dst: span<uint8>): io_result {
     return io_result(done, 0)
 }
 
-/** Retry short writes. A zero-progress write on nonempty input is a failure. */
+/**
+ * Writes all of `src`, continuing after partial writes until the output reports an error or stops
+ * making progress.
+ *
+ * **Returns** The number of bytes accepted and the error code. A write that accepts no remaining
+ * bytes fails with `-1`.
+ */
 nodiscard fun write_all<Output>(output: Output, src: span<view uint8>): io_result {
     var done: usize = 0
     while (done < src.length) {
@@ -65,12 +98,20 @@ nodiscard fun write_all<Output>(output: Output, src: span<view uint8>): io_resul
     return io_result(done, 0)
 }
 
-/** bytes counts output progress. The input has advanced by bytes + pending.
- * For transmit_buffered the unsent range starts at offset in the caller's buffer. */
+/**
+ * Reports how much data reached the output and how much has been read but not yet written.
+ *
+ * The input has advanced by `bytes + pending` bytes. With `transmit_buffered`, the pending data
+ * begins at `offset` in the caller's buffer.
+ */
 struct transmit_result {
+    /** Gets the number of bytes successfully transferred to the destination. */
     val bytes: uint64
+    /** Gets the operation status. Zero indicates success. Always check the byte count as well. */
     val error: int
+    /** Gets the starting byte offset of the unwritten part of the current block. */
     val offset: usize
+    /** Gets the number of bytes already read but not accepted by the output. */
     val pending: usize
 }
 
@@ -103,18 +144,30 @@ private fun transfer<Output, Input>(output: Output, input: Input, buffer: span<u
     return transmit_result(done, 0, 0, 0)
 }
 
-/** Copy until EOF using nonempty storage disjoint from both devices.
- * On output failure write the pending range before reading more input. */
+/**
+ * Copies bytes from `input` to `output` until end of input, using the caller's nonempty buffer.
+ *
+ * The buffer must be separate from both devices. After an output error, write the `pending` bytes
+ * at `offset` before reading again.
+ */
 nodiscard fun transmit_buffered<Output, Input>(output: Output, input: Input, buffer: span<uint8>): transmit_result =
     transfer(output, input, buffer, ~(uint64)0, false)
 
-/** Destination first. Copy until EOF. This call neither flushes nor closes either device. */
+/**
+ * Copies data from `input` to `output` until end of input or an error. The destination is the
+ * first argument.
+ *
+ * Both devices remain open. Flush the output separately if needed.
+ */
 nodiscard fun transmit<Output, Input>(output: Output, input: Input): transmit_result {
     var buffer: uint8[16384] = {}
     return transmit_buffered(output, input, span<uint8>(buffer))
 }
 
-/** Copy exactly count bytes without requesting any bytes beyond the limit. */
+/**
+ * Copies exactly `count` bytes without reading past that limit. Returns error `-2` if the input
+ * ends early.
+ */
 nodiscard fun transmit_all<Output, Input>(output: Output, input: Input, count: uint64): transmit_result {
     var buffer: uint8[16384] = {}
     return transfer(output, input, span<uint8>(buffer), count, true)

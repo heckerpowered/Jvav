@@ -1,0 +1,144 @@
+// jvav:target hosted
+namespace std.cryptography
+
+import std.crypto.aes_ccm
+import std.crypto.aes_gcm
+import std.crypto.chacha20_poly1305
+import std.meta
+
+// The packet layout is nonce || ciphertext || full authentication tag.
+constexpr val nonce_size: usize = 12
+constexpr val tag_size: usize = 16
+constexpr val overhead: usize = nonce_size + tag_size
+
+private fun check_message_size<Cipher>(cipher: Cipher, length: usize, aad_length: usize) {
+    val key_size = cipher.key.size()
+    if (length > ~(usize)0 - overhead) throw crypto_error.invalid_length
+    if constexpr (is_same<Cipher, aes_gcm>()) {
+        if (key_size != 16 && key_size != 32) throw crypto_error.invalid_key
+        if ((uint64)length > 0xfffffffe0 || (uint64)aad_length >= ((uint64)1 << 61)) throw crypto_error.invalid_length
+    } else if constexpr (is_same<Cipher, aes_ccm>()) {
+        if (key_size != 16) throw crypto_error.invalid_key
+        if (length > 0xffffff) throw crypto_error.invalid_length
+    } else {
+        if (key_size != 32) throw crypto_error.invalid_key
+        if ((uint64)length > (uint64)0xffffffff * 64) throw crypto_error.invalid_length
+    }
+}
+
+private fun encrypt_packet<Cipher>(cipher: Cipher, nonce: crypto_bytes, input: crypto_bytes, aad: crypto_bytes): crypto_bytes {
+    if (nonce.size() != nonce_size) throw crypto_error.invalid_length
+    try check_message_size(cipher, input.size(), aad.size())
+    val result = crypto_bytes.create(input.size() + overhead)
+    val dst = result.writable
+    val iv = nonce.bytes
+    for (var i: usize = 0; i < nonce_size; i += 1) dst[i] = iv[i]
+    return try seal_packet(cipher, result, input, aad)
+}
+
+private fun seal_packet<Cipher>(cipher: Cipher, result: crypto_bytes, input: crypto_bytes, aad: crypto_bytes): crypto_bytes {
+    val iv = result.bytes.subspan(0, nonce_size)
+    val sealed = result.writable.subspan(nonce_size, input.size() + tag_size)
+    var ok = false
+    if constexpr (is_same<Cipher, aes_gcm>()) {
+        ok = aes_gcm_seal(sealed, cipher.key.bytes, iv, aad.bytes, input.bytes)
+    } else if constexpr (is_same<Cipher, aes_ccm>()) {
+        ok = aes_ccm_seal(sealed, cipher.key.bytes, iv, aad.bytes, input.bytes)
+    } else {
+        ok = chacha20_poly1305_seal(sealed, cipher.key.bytes, iv, aad.bytes, input.bytes)
+    }
+    if (!ok) throw crypto_error.invalid_length
+    return result
+}
+
+private fun decrypt_packet<Cipher>(cipher: Cipher, packet: crypto_bytes, aad: crypto_bytes): crypto_bytes {
+    if (packet.size() < overhead) throw crypto_error.invalid_length
+    val length = packet.size() - overhead
+    try check_message_size(cipher, length, aad.size())
+    val iv = packet.bytes.subspan(0, nonce_size)
+    val sealed = packet.bytes.subspan(nonce_size, length + tag_size)
+    val result = crypto_bytes.create(length)
+    var ok = false
+    if constexpr (is_same<Cipher, aes_gcm>()) {
+        ok = aes_gcm_open(result.writable, cipher.key.bytes, iv, aad.bytes, sealed)
+    } else if constexpr (is_same<Cipher, aes_ccm>()) {
+        ok = aes_ccm_open(result.writable, cipher.key.bytes, iv, aad.bytes, sealed)
+    } else {
+        ok = chacha20_poly1305_open(result.writable, cipher.key.bytes, iv, aad.bytes, sealed)
+    }
+    if (!ok) throw crypto_error.authentication_failed
+    return result
+}
+
+/** Authenticated encryption with AES-GCM and a full 16-byte tag. */
+class aes_gcm {
+    /** Holds the shared 16- or 32-byte key. Keep it secret and unchanged while in use. */
+    val key: crypto_bytes
+
+    /** Creates an instance with a fresh 32-byte key from the operating system. */
+    nodiscard static fun create(): aes_gcm = aes_gcm(try random_number_generator.get_bytes(32))
+
+    /**
+     * Encrypts UTF-8 text or bytes with a fresh random nonce. Returns nonce || ciphertext || tag.
+     * Use at most 2^32 encryptions per key across all writers. Reserve a separate key for
+     * explicit nonces. Supply the same optional associated data when decrypting.
+     */
+    nodiscard fun encrypt<T>(plaintext: T, aad: crypto_bytes = crypto_bytes.create(0)): crypto_bytes {
+        val input = as_bytes(plaintext)
+        try check_message_size(this, input.size(), aad.size())
+        val result = crypto_bytes.create(input.size() + overhead)
+        try random_number_generator.fill(result.writable.subspan(0, nonce_size))
+        return try seal_packet(this, result, input, aad)
+    }
+
+    /**
+     * Encrypts UTF-8 text or bytes with a caller-managed 12-byte nonce unique to this key.
+     * Returns nonce || ciphertext || tag. Supply the same optional associated data when decrypting.
+     */
+    nodiscard fun encrypt_with_nonce<T>(nonce: crypto_bytes, plaintext: T, aad: crypto_bytes = crypto_bytes.create(0)): crypto_bytes =
+        try encrypt_packet(this, nonce, as_bytes(plaintext), aad)
+
+    /** Returns authenticated plaintext bytes or throws authentication_failed on a tag mismatch. */
+    nodiscard fun decrypt(packet: crypto_bytes, aad: crypto_bytes = crypto_bytes.create(0)): crypto_bytes =
+        try decrypt_packet(this, packet, aad)
+}
+
+/** Authenticated encryption with AES-CCM and a full 16-byte tag. */
+class aes_ccm {
+    /** Holds the shared 16-byte key. Keep it secret and unchanged while in use. */
+    val key: crypto_bytes
+
+    /** Creates an instance with a fresh 16-byte key from the operating system. */
+    nodiscard static fun create(): aes_ccm = aes_ccm(try random_number_generator.get_bytes(16))
+
+    /**
+     * Encrypts UTF-8 text or bytes with a caller-managed 12-byte nonce unique to this key.
+     * Returns nonce || ciphertext || tag. Supply the same optional associated data when decrypting.
+     */
+    nodiscard fun encrypt_with_nonce<T>(nonce: crypto_bytes, plaintext: T, aad: crypto_bytes = crypto_bytes.create(0)): crypto_bytes =
+        try encrypt_packet(this, nonce, as_bytes(plaintext), aad)
+
+    /** Returns authenticated plaintext bytes or throws authentication_failed on a tag mismatch. */
+    nodiscard fun decrypt(packet: crypto_bytes, aad: crypto_bytes = crypto_bytes.create(0)): crypto_bytes =
+        try decrypt_packet(this, packet, aad)
+}
+
+/** Authenticated encryption with ChaCha20-Poly1305 and a full 16-byte tag. */
+class chacha20_poly1305 {
+    /** Holds the shared 32-byte key. Keep it secret and unchanged while in use. */
+    val key: crypto_bytes
+
+    /** Creates an instance with a fresh 32-byte key from the operating system. */
+    nodiscard static fun create(): chacha20_poly1305 = chacha20_poly1305(try random_number_generator.get_bytes(32))
+
+    /**
+     * Encrypts UTF-8 text or bytes with a caller-managed 12-byte nonce unique to this key.
+     * Returns nonce || ciphertext || tag. Supply the same optional associated data when decrypting.
+     */
+    nodiscard fun encrypt_with_nonce<T>(nonce: crypto_bytes, plaintext: T, aad: crypto_bytes = crypto_bytes.create(0)): crypto_bytes =
+        try encrypt_packet(this, nonce, as_bytes(plaintext), aad)
+
+    /** Returns authenticated plaintext bytes or throws authentication_failed on a tag mismatch. */
+    nodiscard fun decrypt(packet: crypto_bytes, aad: crypto_bytes = crypto_bytes.create(0)): crypto_bytes =
+        try decrypt_packet(this, packet, aad)
+}

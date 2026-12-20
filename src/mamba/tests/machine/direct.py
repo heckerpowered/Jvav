@@ -40,6 +40,7 @@ def encoding(body, words, *options):
 encoding("add(x0, x0, x1); ret()", "0000018b c0035fd6")
 encoding("add(\nx0, /* ignored */ x0, x1, lsl(3))\nret()", "000c018b c0035fd6")
 encoding("cmp(x0, x1); b_ge(done); mov(x0, x1); label(done); ret()", "1f0001eb 4a000054 e00301aa c0035fd6")
+encoding("b_eq(done); mov(x0, x1); label(done); ret()", "40000054 e00301aa c0035fd6")
 encoding("label(again); sub(x0, x0, 1); cbnz(x0, again); ret()", "000400d1 e0ffffb5 c0035fd6")
 encoding("mov(x16, x0); mov(x0, x16); ret()", "f00300aa e00310aa c0035fd6")
 for immediate in ("08", "010", "0b1000", "0X8"):
@@ -67,13 +68,14 @@ maximum = compile_source(function("cmp(left, right); return csel(left, right, 12
 assert maximum == compile_source(IMPORT + "fun main(x0: int64, x1: int64): int64 { cmp(x0, x1); return csel(x0, x1, 12) }")
 compile_source(function("val a = {left, right}; cmp(a[0], a[1]); return csel(left, right, 12)"))
 compile_source(function("isb(); return left + right"))
+mixed = compile_source(function("cmp(x0, x1); b_ge(done); mov(x0, x1); label(done); return left"))
+assert bytes.fromhex("1f0001eb 4a000054 e00301aa") in mixed, mixed.hex()
 assert compile_source(IMPORT + "noreturn fun main() { label(loop); b(loop) }") == bytes.fromhex("00000014")
 for body, error in (
     ("add(x0, w0, x1); ret()", "cannot encode"),
     ("add(xzr, x0, 1); ret()", "cannot encode"),
     ("ldr(x0, [xzr]); ret()", "cannot encode"),
     ("ldr(x0, [x0, 3]); ret()", "assertion failed"),
-    ("mov(x0, x1); return left", "entirely of native"),
     ("label(x0); ret()", "invalid label"),
     ("label(again); label(again); ret()", "invalid label"),
     ("b(missing); ret()", "invalid label"),
@@ -105,8 +107,14 @@ inline fun greater(a: int64, b: int64): int64 {
     label(done)
     ret()
 }
+fun keep(left: int64, right: int64): int64 {
+    mov(x0, x1)
+    mov(x1, 0)
+    return left - right
+}
 fun main(): int {
     isb()
+    if (keep(13, 5) != 8) return 3
     if (greater(-7, 3) != 3) return 1
     if (greater(5, 1) != 5) return 2
     return 0

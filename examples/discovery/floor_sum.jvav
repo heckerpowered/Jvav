@@ -1,0 +1,15 @@
+fun wtf(a: uint32, b: uint32): uint32 {
+    if (a == 0) return b
+    if (b == 0) return a
+
+    val x: uint64 = a
+    val y: uint64 = b
+
+    var s: uint64 = 0
+
+    for (var i: uint64 = 1; i < x; i += 1) {
+        s += i * y / x
+    }
+
+    return (uint32)(s + s - (x - 1) * (y - 1) + 1)
+}

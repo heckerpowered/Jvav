@@ -40,8 +40,21 @@ namespace jvav {
         };
     } // namespace
 
-    const assembly_opcode* analysis::visible_instruction(std::size_t index, std::string_view name) const {
-        const auto& scope = context.files[index].scope;
+    const instruction_reference analysis::register_of{
+        register_operand_name, "register_of(name)",
+        "Asks LLVM to choose a register for a local variable or a by-value parameter for this instruction. "
+        "The register can differ from the one used to pass the argument.\n\n"
+        "**Example** `mov(register_of(result), register_of(value))` copies `value` into `result`. "
+        "The destination must be a writable local variable. Use 32-bit or 64-bit integers of the same width."
+        " On AArch64, use variables for all operands in this form. A physical register such as `w1` cannot be mixed with `register_of`.",
+        "", true
+    };
+
+    bool analysis::imports_native_instructions(const namespace_scope& scope) {
+        return imported(scope, instruction_set::aarch64) || imported(scope, instruction_set::x86_64);
+    }
+
+    const assembly_opcode* analysis::visible_instruction(const namespace_scope& scope, std::string_view name) {
         const assembly_opcode* result = nullptr;
         for (const auto target : targets) {
             if (!imported(scope, target)) continue;
@@ -61,11 +74,11 @@ namespace jvav {
         return result;
     }
 
-    json::value analysis::instruction_help(const assembly_opcode& op, std::size_t position) {
+    json::value analysis::instruction_help(const assembly_opcode& op, std::size_t position) const {
         const auto* entry = reference(op);
         if (!entry || op.restriction) return nullptr;
         const auto prefix = "instruction(" + std::string(platform(op.target)) + ") " + std::string(op.name);
-        const json::object docs{ { "kind", "markdown" }, { "value", assembly_documentation(op) } };
+        const json::object docs{ { "kind", "markdown" }, { "value", instructions.description(op) } };
         json::array signatures;
         std::optional<std::size_t> selected;
         for (auto form : entry->parameters) {
@@ -91,10 +104,10 @@ namespace jvav {
         return json::object{ { "signatures", std::move(signatures) }, { "activeSignature", active }, { "activeParameter", parameter } };
     }
 
-    std::string analysis::assembly_documentation(const assembly_opcode& op) {
+    std::string analysis::instruction_catalog::description(const assembly_opcode& op, bool include_encoding) const {
         const auto* entry = reference(op);
         auto result = "`" + std::string(assembly_namespace(op.target)) + "` · `" + std::string(op.mnemonic) + "`";
-        if (entry) result += "\n\n```text\n" + std::string(entry->documentation) + "\n```";
+        if (entry) result += "\n\n" + reference_markdown(*entry, include_encoding);
         return result;
     }
 
@@ -143,6 +156,12 @@ namespace jvav {
                         file.names.push_back({ token, binding_name{ index, token.offset }, true });
                     } else if (operand && short_name(context[*operand].name) == name) {
                         file.names.push_back({ token, *operand, false });
+                    } else if (sequence.bound_operands && !depth && name == register_operand_name &&
+                               i + 1 < columns.kinds.size() && columns.kinds[i + 1] == token_kind::open_parenthesis) {
+                        file.names.push_back({ token, instruction_use{ &register_of, type_symbol::void_type }, false });
+                    } else if (const auto value = unit.instruction_values.find({ node.index, argument });
+                               value != unit.instruction_values.end() && context[value->second].name == name) {
+                        file.names.push_back({ token, value->second, false });
                     } else if (const auto* reg = find_register(sequence.target, name)) {
                         file.names.push_back({ token, reg, false });
                     } else if (op && uses_label(*op, instruction, argument)) {
@@ -163,7 +182,7 @@ namespace jvav {
         const auto open = statement.find('(');
         auto name = statement.substr(0, open);
         name = name.substr(0, name.find_last_not_of(" \t") + 1);
-        const auto* op = visible_instruction(index, name);
+        const auto* op = visible_instruction(context.files[index].scope, name);
         if (!op || op->restriction) return {};
         if (branch_operand(*op, std::ranges::count(statement, ','))) {
             const auto& file = files[index];
@@ -185,13 +204,12 @@ namespace jvav {
         }
         for (const auto& reg : assembly_registers(op->target)) {
             if (!reg.name.starts_with(word)) continue;
-            items.push_back(json::object{ { "label", reg.name }, { "kind", 6 }, { "detail", reg.role } });
+            items.push_back(json::object{ { "label", reg.name }, { "kind", 6 }, { "detail", instructions.localized(reg.role) } });
         }
         return {};
     }
 
-    const assembly_opcode* analysis::callable_instruction(std::size_t index, const instruction_reference& entry) const {
-        const auto& scope = context.files[index].scope;
+    const assembly_opcode* analysis::callable_instruction(const namespace_scope& scope, const instruction_reference& entry) {
         const auto split = entry.name.find(' ');
         if (split == entry.name.npos) return nullptr;
         const auto owner = entry.name.substr(0, split);
@@ -200,29 +218,28 @@ namespace jvav {
             if (platform(target) != owner) continue;
             const auto* op = find_opcode(target, entry.name.substr(split + 1));
             if (!op || op->restriction) return nullptr;
-            if (visible && visible_instruction(index, op->name) != op) return nullptr;
+            if (visible && visible_instruction(scope, op->name) != op) return nullptr;
             return op;
         }
         return nullptr;
     }
 
-    json::object analysis::assembly_completion(std::size_t index, const assembly_opcode& op, const import_insertion& insertion) const {
+    json::object analysis::instruction_catalog::assembly_completion(const namespace_scope& scope, const assembly_opcode& op, const import_insertion& insertion) const {
         const auto space = assembly_namespace(op.target);
         json::object item{
             { "label", op.name }, { "kind", 3 }, { "detail", assembly_signature(op) },
-            { "documentation", json::object{ { "kind", "markdown" }, { "value", assembly_documentation(op) } } }
+            { "documentation", json::object{ { "kind", "markdown" }, { "value", description(op) } } }
         };
-        if (imported(context.files[index].scope, op.target)) item["labelDetails"] = json::object{ { "description", space } };
+        if (imported(scope, op.target)) item["labelDetails"] = json::object{ { "description", space } };
         else insertion.attach(item, space);
         return item;
     }
 
-    bool analysis::suggest_assembly(json::array& items, std::size_t index, std::string_view word, const import_insertion& insertion) const {
-        const auto& scope = context.files[index].scope;
+    bool analysis::instruction_catalog::suggest_assembly(json::array& items, const namespace_scope& scope, std::string_view word, const import_insertion& insertion) const {
         const bool visible = std::ranges::any_of(targets, [&](auto target) { return imported(scope, target); });
         if (!visible && word.empty()) return true;
         if (visible && label.label.starts_with(word))
-            items.push_back(json::object{ { "label", label.label }, { "kind", 3 }, { "detail", label.name }, { "documentation", label.documentation } });
+            items.push_back(json::object{ { "label", label.label }, { "kind", 3 }, { "detail", label.name }, { "documentation", description(label) } });
 
         // Interleave the sorted ranges so a short prefix cannot hide the
         // exact match for another target behind a long list of variants.
@@ -237,7 +254,7 @@ namespace jvav {
                 for (const auto name : { "vmlaunch", "vmresume", "vmrun" }) {
                     const auto* op = find_instruction_name(target, name);
                     if (!op || op->restriction) continue;
-                    auto item = assembly_completion(index, *op, insertion);
+                    auto item = assembly_completion(scope, *op, insertion);
                     item["filterText"] = "vmenter";
                     items.push_back(std::move(item));
                 }
@@ -250,7 +267,7 @@ namespace jvav {
                 while (!codes.empty() && codes.front().restriction) codes = codes.subspan(1);
                 if (codes.empty() || !codes.front().name.starts_with(word)) continue;
                 if (count == limit) return true;
-                items.push_back(assembly_completion(index, codes.front(), insertion));
+                items.push_back(assembly_completion(scope, codes.front(), insertion));
                 codes = codes.subspan(1);
                 ++count;
             }

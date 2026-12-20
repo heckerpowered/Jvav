@@ -17,7 +17,7 @@
 
 \begin{draftclause}{类型查询与归约}{lib.meta}
 
-\pnum \code{is\_same} 与 \code{\_\_is\_same<T,U>()} 均比较类型身份，别名保留身份。\code{pack\_size} 统计全部类型，包含重复项。对 \code{T} 之后的类型，\code{is\_one\_of} 判断是否存在匹配，\code{type\_count} 计数，\code{type\_index} 返回从零开始的首个匹配位置，未找到时返回 $-1$。空包大小为零。\code{value\_sum} 与 \code{value\_product} 采用回绕的 \code{int} 算术，单位元分别为零和一。
+\pnum 主模板 \code{is\_same<T,U>} 返回 \code{false}，偏专用化 \code{is\_same<T,T>} 返回 \code{true}。类型别名保留类型身份。仅存在隐式转换不能使两个类型相同。\code{pack\_size} 统计全部类型，包含重复项。对 \code{T} 之后的类型，\code{is\_one\_of} 判断是否存在匹配，\code{type\_count} 计数，\code{type\_index} 返回从零开始的首个匹配位置，未找到时返回 $-1$。空包大小为零。\code{value\_sum} 与 \code{value\_product} 采用回绕的 \code{int} 算术，单位元分别为零和一。
 
 \pnum \code{min\_of} 和 \code{max\_of} 保留首次出现的极值，后续元素须可比较并可赋给累加变量。\code{sum} 与 \code{product} 从左归约。四者均要求首个实参，返回其类型。对 $n$ 个值执行 $n-1$ 次比较或算术运算。\code{all} 与 \code{any} 按顺序合并已求值的实参，空包结果分别为真和假。
 
@@ -33,7 +33,7 @@
 
 \pnum \code{std.collections} 中的 \code{iterable<T>} 以 \code{iterator()} 的返回类型作为关联类型。游标必须提供 \code{has\_next(): bool} 和 \code{next(): T}。数组和 \code{span} 提供按索引递增的游标。借用存储必须在整个遍历期间有效。
 
-\pnum 对非形参包的 \code{for (x in source)}，只求值一次 source 并调用一次 \code{iterator()}。每次先调用 \code{has\_next()}，若为假则结束。否则调用一次 \code{next()}，将结果绑定为本轮只读变量 x，再执行循环体。\code{continue} 返回条件检查，\code{break} 结束循环。
+\pnum 对可迭代对象，\code{for (x in source)} 只求值一次 \code{source} 并调用一次 \code{iterator()}。每次先调用 \code{has\_next()}，若为假则结束。否则调用一次 \code{next()}，将结果绑定为本轮只读变量 x，再执行循环体。\code{continue} 返回条件检查，\code{break} 结束循环。
 
 \pnum 接口默认方法可声明一个 \code{inline} 单参数回调。尾随块由一个表达式组成。用 \code{it} 或箭头前的显式名字引用实参。回调同步借用调用方变量，只能直接调用，不能保存或返回。返回类型为 \code{void} 时丢弃表达式结果。
 
@@ -44,11 +44,31 @@
 
 \input{chapters/generated/collections}
 
-\begin{draftclause}{整数数学与转换}{lib.numbers}
+\begin{draftclause}{数学与转换}{lib.numbers}
 
-\pnum \code{min} 和 \code{max} 分别取较小和较大实参。\code{clamp} 将值限制在两端点形成的闭区间内，端点可按任意顺序给出。\code{abs} 在取负前拓宽，因而最小 \code{int} 的绝对值为 $2^{31}$。\code{gcd} 和 \code{lcm} 取非负值。两个零的最大公约数为零，任一实参为零时最小公倍数为零。
+\pnum \code{std.math} 中的 \code{integer\_number} 包括受支持的有符号和无符号整数，不含字符类型。\code{number} 还包括 \code{double}。自由函数和对应扩展函数遵循相同的规则。
 
-\pnum \code{pow} 按 32 位回绕算术求幂，指数为零时即使底数为零也返回一。\code{isqrt} 对非负平方根向下取整，负输入返回 $-1$。\code{sign} 按符号返回 $-1$、零或一。\code{fits\_int} 判断是否可表示。饱和转换、加法、减法和乘法将数学结果限制在 32 位有符号范围内。
+\pnum \code{min} 和 \code{max} 分别取较小和较大的数。\code{clamp} 将值限制在两端点形成的闭区间内，端点可按任意顺序给出。结果类型按返回类型推导规则取实参的公共类型。
+
+\pnum 对于 $N$ 位整数，\code{abs} 在取负前拓宽到 $2N$ 位，保留符号性。\code{gcd} 和 \code{lcm} 对两个整数取非负结果，以实参的公共整数类型为基础，按同一规则拓宽。目标须支持结果位宽。两个零的最大公约数为零，任一实参为零时最小公倍数为零。\code{abs} 对 \code{double} 返回 \code{double}。
+
+\example{最小 \code{int} 的绝对值是类型为 \code{int64} 的 $2^{31}$。两个 \code{ubitint(65)} 实参的最小公倍数类型为 \code{ubitint(130)}。}
+
+\pnum \code{pow} 的底数为整数或 \code{double}，指数为非负整数。结果类型与底数相同，整数运算按底数位宽回绕。指数为零时，即使底数为零也返回转换为底数类型的一。\code{isqrt} 保留输入的整数类型，对非负平方根向下取整，负输入返回 $-1$。
+
+\pnum \code{floor\_div} 将整数商向负无穷取整，\code{ceil\_div} 向正无穷取整。除数 $b$ 非零时，\code{floor\_mod} 返回 $a-b\lfloor a/b\rfloor$，非零结果与 $b$ 同号。三个函数均采用公共整数类型，溢出和除零遵循 \clause{expr.integer}。
+
+\example{实参为 $-7$ 和 $3$ 时，向下取整的商为 $-3$，向上取整的商为 $-2$，向下取整除法的余数为 $2$。}
+
+\pnum \code{is\_even}、\code{is\_odd} 和 \code{is\_square} 分别判断整数是否为偶数、奇数和完全平方数。零是偶数，也是完全平方数。
+
+\pnum \code{midpoint} 在公共数值类型中计算中点，有限输入不会引起溢出。整数结果向第一个实参舍入。\code{lerp(a, b, t)} 在 $t=0$ 时取 $a$，在 $t=1$ 时取 $b$，区间内按直线插值，区间外按直线外推。
+
+\pnum \code{double} 常量 \code{pi}、\code{tau} 和 \code{e} 分别表示 $\pi$、$2\pi$ 和自然对数的底。\code{radians} 将角度转换为弧度，\code{degrees} 执行反向转换。\code{is\_finite}、\code{is\_infinite} 和 \code{is\_nan} 分别判断值是否为有限数、无穷或非数。
+
+\pnum 下列宿主环境摘要中的外部函数在运行时调用本机双精度数学库。三角函数的角度以弧度为单位。\code{atan2(y, x)} 先传纵坐标。\code{log} 表示自然对数。\code{floor}、\code{ceil}、\code{trunc} 和 \code{round} 均返回 \code{double}，依次向下、向上、向零和向最近整数舍入。最后一种在恰好居中时远离零。定义域错误和范围错误的处理遵循宿主数学库。
+
+\pnum \code{sign} 按符号返回 $-1$、零或一。\code{fits\_int} 判断是否可表示。饱和转换、加法、减法和乘法将数学结果限制在 32 位有符号范围内。
 
 \end{draftclause}
 

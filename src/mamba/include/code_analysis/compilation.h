@@ -1,5 +1,6 @@
 #pragma once
 
+#include <code_analysis/binding/c_calls.h>
 #include <code_analysis/binding/expressions.h>
 #include <code_analysis/binding/machine.h>
 #include <code_analysis/binding/namespaces.h>
@@ -30,6 +31,7 @@ namespace mamba {
     // The argument as written by the caller, before forwarding or expansion.
     struct pack_argument {
         std::size_t file_index;
+        source_span call;
         source_span span;
         std::size_t position;
         bool template_argument;
@@ -42,6 +44,11 @@ namespace mamba {
         source_span call;
         std::optional<symbol_id> parent;
         std::optional<template_source> selection{};
+    };
+
+    struct assertion_message {
+        constant_string text;
+        std::optional<pack_argument> input;
     };
 
     // Same-file locations in explanation order, attached to one diagnostic.
@@ -67,6 +74,7 @@ namespace mamba {
         std::optional<template_source> selected{};
 
         std::vector<diagnostic_note> requirements{};
+        bool custom_assertion = false;
         bool has_context() const { return instance || !candidates.empty() || selected || argument || !requirements.empty(); }
     };
 
@@ -165,6 +173,7 @@ namespace mamba {
         std::unordered_map<std::size_t, std::vector<template_argument>> function_arguments;
         // The first request for each instance forms an acyclic provenance chain.
         std::unordered_map<std::size_t, instantiation_site> instantiation_sites;
+        std::unordered_map<std::size_t, assertion_message> assertion_messages;
         using query_scope = std::map<std::string, symbol_id, std::less<>>;
         std::unordered_map<std::size_t, query_scope> query_scopes;
         std::unordered_map<std::size_t, bool> selected_branches; // copied if constexpr node
@@ -185,6 +194,8 @@ namespace mamba {
         std::unordered_map<std::size_t, symbol_id> bindings;
         // A sequence is one syntax node. Each instruction can name a slot.
         std::map<std::pair<std::size_t, std::size_t>, symbol_id> instruction_slots;
+        // Local scalar operands of a single native instruction, by node and operand index.
+        std::map<std::pair<std::size_t, std::size_t>, symbol_id> instruction_values;
         // The component widths of symbolic operands become known during selection.
         std::unordered_map<std::size_t, std::vector<symbol_id>> machine_overloads;
         std::unordered_map<std::size_t, machine::instruction_call> instruction_calls;
@@ -236,12 +247,24 @@ namespace mamba {
             return &*expressions[node.index];
         }
 
-        [[nodiscard]] std::optional<symbol_id> symbol_for(node_id node) const {
+        [[nodiscard]] std::optional<symbol_id> binding_for(node_id node) const {
             const auto found = bindings.find(node.index);
-            if (found == bindings.end()) {
-                return std::nullopt;
-            }
+            if (found == bindings.end()) return std::nullopt;
             return found->second;
+        }
+
+        // Keep the source binding for navigation, but use one storage identity
+        // for reads, writes, borrow checks and generated code.
+        [[nodiscard]] std::optional<symbol_id> symbol_for(node_id node) const {
+            const auto binding = binding_for(node);
+            if (!binding) return {};
+            const auto id = *binding;
+            if (id.index < symbols.size()) {
+                const auto* variable = std::get_if<variable_symbol>(&symbols[id.index].value);
+                if (variable && variable->borrowed_from && variable->borrowed_from->file_index == id.file_index &&
+                    variable->declaration.index != node.index) return variable->borrowed_from;
+            }
+            return id;
         }
     };
 
@@ -263,6 +286,19 @@ namespace mamba {
         }
 
         [[nodiscard]] std::optional<symbol_id> symbol_for(node_id node) const { return source.symbol_for(node); }
+
+        // The proof pass and both native backends must agree on which
+        // arguments share storage. Folded values may have no slot at all.
+        [[nodiscard]] bool borrow_in_place(node_id node) const {
+            while (const auto* group = std::get_if<parenthesized_expression>(&syntax.tree[node].value))
+                node = group->expression;
+            const auto* value = expression_for(node);
+            if (!value || !std::holds_alternative<std::monostate>(value->constant) || !symbol_for(node)) return false;
+            const auto& expression = syntax.tree[node].value;
+            if (std::holds_alternative<name_expression>(expression)) return true;
+            return std::holds_alternative<qualified_name_expression>(expression) && value->operation &&
+                value->operation->operation == token_kind::dot && is_struct_type(value->operation->operand_type);
+        }
 
         [[nodiscard]] const control_flow_graph* flow_for(node_id owner) const {
             const auto found = evaluated.flows.find(owner.index);
@@ -309,6 +345,7 @@ namespace mamba {
     namespace detail { struct closure_plan; }
 
     struct compilation_context {
+        c_header_calls c_calls;
         std::shared_ptr<const detail::closure_plan> closure_layouts;
         // Callees precede callers. A recursive edge to a later entry keeps its call.
         std::vector<symbol_id> inline_order;
@@ -324,7 +361,12 @@ namespace mamba {
         std::map<std::string, std::vector<machine::instruction_form>, std::less<>> instructions;
         std::vector<machine::record_definition> machine_records;
         std::vector<compilation_unit_result> files;
+        // Each function occurs once. The source name indexes a representative
+        // for namespace lookup, with the other entries keyed by linkage name.
         std::map<std::string, symbol_id, std::less<>> functions;
+        std::map<std::string, std::vector<symbol_id>, std::less<>> overloads;
+        std::vector<std::string> native_libraries; // First declaration order across input files.
+        bool has_dynamic_imports = false;
         std::map<std::string, symbol_id, std::less<>> constants;
         struct heap_provider {
             symbol_id allocate;
@@ -374,6 +416,12 @@ namespace mamba {
             return std::get<function_declaration>(files[id.file_index].syntax.tree[function.declaration].value);
         }
 
+        [[nodiscard]] std::string_view external_name(symbol_id id) const {
+            const auto& imported = function_syntax(id).external()->imported;
+            if (imported && !imported->symbol.empty()) return imported->symbol;
+            return short_name((*this)[id].name);
+        }
+
         [[nodiscard]] auto runtime_instances(symbol_id id) const {
             const auto& declaration = function_syntax(id);
             std::size_t count = 1;
@@ -394,8 +442,20 @@ namespace mamba {
             return { file, file.instances.at(key).at(index).evaluated };
         }
 
+        [[nodiscard]] std::span<const symbol_id> function_overloads(symbol_id id) const {
+            const auto group = overloads.find((*this)[id].name);
+            if (group == overloads.end()) return {};
+            return group->second;
+        }
+
+        [[nodiscard]] const std::string& linkage_name(symbol_id id) const {
+            const auto& item = (*this)[id];
+            const auto& linkage = std::get<function_symbol>(item.value).overload_linkage;
+            return linkage.empty() ? item.name : linkage;
+        }
+
         [[nodiscard]] std::string runtime_name(symbol_id id, std::size_t index) const {
-            const auto& name = (*this)[id].name;
+            const auto& name = linkage_name(id);
             if (!function_syntax(id).has_constant_parameters()) return name;
             return name + "$" + std::to_string(index);
         }
@@ -409,12 +469,15 @@ namespace mamba {
         }
 
         [[nodiscard]] std::optional<symbol_id> find_function(std::string_view name) const {
+            if (overloads.contains(name)) return std::nullopt;
             const auto found = functions.find(name);
             if (found == functions.end()) {
                 return std::nullopt;
             }
             return found->second;
         }
+
+        [[nodiscard]] std::optional<symbol_id> corresponding_function(const compilation_context& original, symbol_id id) const;
     };
 
     struct template_diagnostic {
@@ -422,11 +485,18 @@ namespace mamba {
         std::vector<diagnostic_note> related;
         // Cross-file clients can show the diagnostic at the outermost call.
         std::optional<instantiation_site> caller;
+        struct location {
+            std::size_t file_index;
+            source_span span;
+        };
+        std::optional<location> primary{};
     };
 
     [[nodiscard]] template_diagnostic explain_template(const compilation_context& context, std::size_t owner,
         const binding_diagnostic& diagnostic, const std::function<std::string_view(std::size_t)>& source);
 
+    // Format a concrete template argument list using the defining file's source.
+    [[nodiscard]] std::string describe_instance(const compilation_context& context, symbol_id id, std::string_view source);
     [[nodiscard]] std::string describe_condition(const compilation_context& context, symbol_id id, const comparison_contract& condition);
     [[nodiscard]] std::string describe_contract(const compilation_context& context, symbol_id id, const comparison_contract& condition);
 
@@ -435,5 +505,6 @@ namespace mamba {
     // Functions participate in compilation-wide lookup. Variables are file-local.
     [[nodiscard]] compilation_context analyze_sources(
         std::span<const std::string_view> sources, lexer_options options = {});
-    [[nodiscard]] compilation_context analyze_sources(std::span<const std::string_view> sources, lexer_options options, const language_pack& language);
+    [[nodiscard]] compilation_context analyze_sources(std::span<const std::string_view> sources, lexer_options options,
+        const language_pack& language, const c_header_calls& c_calls = {});
 } // namespace mamba

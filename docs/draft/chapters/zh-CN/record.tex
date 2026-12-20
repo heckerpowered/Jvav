@@ -4,7 +4,7 @@
 \begin{draftclause}{源文本与值}{open}
 
 \question{O01}{源文本}{允许哪些源码编码？如何规范化含非 ASCII 字符的标识符？字符串字面量和注释中可以出现哪些字节序列？}
-\question{O02}{语法}{还有哪些位置可以使用分隔符？集合循环和三段式循环如何共存？如何区分状态转移结果与块？}
+\question{O02}{语法}{还有哪些位置可以使用分隔符？如何区分状态转移结果与块？}
 \question{O03}{数值类型}{浮点运算如何对结果舍入并处理特殊值？}
 \question{O04}{对象身份与所有权}{对象身份和存储期由什么决定？复制和析构如何影响资源？移动后对象身份是否保留？以 \code{move} 传入实参时，谁负责析构？程序能观察哪些操作？实现可以省略哪些操作？}
 \end{draftclause}
@@ -12,7 +12,7 @@
 \begin{draftclause}{程序结构}{open.program}
 
 \question{O05}{模块与初始化}{导入如何使公开名字跨模块可见？入口点由什么决定？在初始化式执行前读取变量会发生什么？}
-\question{O06}{声明}{默认值、具名实参和类型推断如何影响重载选择？成员、可调用值和迭代协议适用哪些规则？保留哪些值类别？按 \clause{access.param.mut}，可变形参能接受哪些临时对象和转换后的实参？}
+\question{O06}{声明}{保留哪些值类别？按 \clause{access.param.mut}，可变形参能接受哪些临时对象和转换后的实参？}
 \question{O07}{求值顺序}{除 \clause{expr.args} 规定的调用顺序外，操作数和赋值目标按何种顺序求值？转移的计算与应用之间有怎样的先后关系？}
 \question{O08}{副作用}{\code{transition fun} 如何约束调用？内存分配、可变借用、间接调用和请求延迟计算的结果如何影响所在函数的纯度？}
 \end{draftclause}
@@ -65,9 +65,13 @@
 \pnum 行注释和块注释分隔词法单元。判断 \code{return} 语句是否带有操作数时，注释中的物理换行仍然计入（\clause{lex.comment}、\clause{lex.syntax}）。
 
 \pnum 十进制浮点字面量具有 \code{double} 类型，可以包含指数部分（\clause{lex.float}）。
+
+\pnum 三段式 \code{for} 循环头以分号分隔各部分。\code{for} 语句可遍历半开或闭整数区间（\clause{stmt.iteration}）。
 \end{draftclause}
 
 \begin{draftclause}{函数}{revision.functions}
+
+\pnum 函数可以同名且形参类型列表不同。调用根据实参转换和使用默认值的个数选出唯一最佳匹配（\clause{expr.overload}）。
 
 \pnum 函数调用允许命名实参和运行时默认表达式。显式实参按源码顺序求值，随后按形参声明顺序求值所需的默认表达式（\clause{expr.args}）。
 
@@ -77,11 +81,15 @@
 
 \pnum 外部声明为单个函数或块内的一组函数指定调用约定（\clause{platform.ffi}）。
 
+\pnum 原生库的静态导入可为整个声明块指定库，也可为单个函数指定库和符号（\clause{platform.import}）。
+
+\pnum 动态导入在首次使用时解析符号，支持可选调用、具名备用函数和备用代码块（\clause{platform.dynamic}）。
+
 \pnum 纯度规则涵盖局部修改、全局绑定的访问和跨文件调用。标有 \code{pure} 的函数定义必须符合这些规则（\clause{effect.pure}）。
 
 \pnum 函数、类和结构体模板允许类型形参、值形参及参数包。全特化、偏特化和 \code{if constexpr} 决定实例化哪些代码（\clause{temp.decl} 至 \clause{temp.class}）。
 
-\pnum 显式声明非 \code{void} 返回类型的函数可用一个表达式作为函数体（\clause{expr.call}）。
+\pnum 函数定义可省略返回类型，也可用有值或 \code{void} 表达式作为函数体（\clause{expr.call}）。每个未标注类型的形参各引入一个独立的类型形参（\clause{temp.decl}）。
 \end{draftclause}
 
 \begin{draftclause}{设计提案}{revision.proposals}

@@ -4,12 +4,12 @@ import std.crypto.hmac
 import std.crypto.hkdf
 import std.crypto.tls13
 
-unsafe fun run_nonce(dst: uint8*, iv: const uint8*, sequence: uint64): int {
+unsafe fun run_nonce(dst: uint8*, iv: view uint8*, sequence: uint64): int {
     unsafe { return (int)tls13_record_nonce(span<uint8>(dst, 12), span<view uint8>(iv, 12), sequence) }
 }
 
-unsafe fun run_kdf(dst: uint8*, size: usize, raw_key: const uint8*, nk: usize, first: const uint8*,
-                   n: usize, second: const uint8*, m: usize, op: int): int {
+unsafe fun run_kdf(dst: uint8*, size: usize, raw_key: view uint8*, nk: usize, first: view uint8*,
+                   n: usize, second: view uint8*, m: usize, op: int): int {
     unsafe {
         val out = span<uint8>(dst, size)
         val key = span<view uint8>(raw_key, nk)

@@ -4,13 +4,21 @@ namespace std.memory.pages
 import std.runtime
 
 extern "system" {
+    /** Requests a region of virtual memory from Windows. Returns a null pointer on failure. */
     fun VirtualAlloc(address: void*, size: usize, mode: uint32, protection: uint32): void*
+    /** Releases or decommits a virtual memory region. Zero indicates failure. */
     fun VirtualFree(address: void*, size: usize, mode: uint32): int
 }
 
+/** Gets the number of bytes in a page used by the heap allocator. */
 constexpr val page_bytes: usize = 65536
+/** Gets the number of size classes for small heap allocations. */
 constexpr val bucket_count: usize = 7
 
+/**
+ * Reserves a contiguous writable region of at least `bytes` bytes. Pass a positive size. Failure
+ * stops execution.
+ */
 unsafe noexcept fun map_pages(bytes: usize): void* {
     unsafe {
         val address = VirtualAlloc(nullptr, bytes, 0x3000, 4)
@@ -19,6 +27,10 @@ unsafe noexcept fun map_pages(bytes: usize): void* {
     }
 }
 
+/**
+ * Releases a region obtained from `map_pages`. Supply the original address and byte count after
+ * all uses end.
+ */
 unsafe noexcept fun unmap_pages(address: void*, bytes: usize) {
     unsafe {
         if (VirtualFree(address, 0, 0x8000) == 0) fastfail()

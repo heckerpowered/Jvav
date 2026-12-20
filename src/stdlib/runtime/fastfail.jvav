@@ -1,6 +1,11 @@
 namespace std.runtime
 
-/** Stops execution immediately without unwinding, flushing streams or running cleanup. */
+/**
+ * Stops the program immediately and never returns to the caller.
+ *
+ * The runtime skips stack unwinding, resource cleanup and stream flushing. Buffered output can be
+ * lost.
+ */
 noreturn forceinline fun fastfail() {
     __fastfail()
 }

@@ -1,0 +1,7 @@
+// 金额单位为分。调用方保证优惠券不超过货款，且金额计算不溢出。
+fun checkout(unit_price: uint64, quantity: uint64, coupon: uint64, delivery: uint64): uint64 {
+    val goods = unit_price * quantity
+    val discounted = goods - coupon
+    val packing_per_item: uint64 = 30
+    return discounted + delivery + packing_per_item * quantity
+}

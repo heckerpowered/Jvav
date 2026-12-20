@@ -6,18 +6,32 @@ import std.memory
 
 // The system provider owns the stream. Access its mutable state only while
 // holding its lock or when the caller guarantees exclusive access.
+/** Reads at most the requested number of bytes. Returns a byte count or a negative error value. */
 using read_callback = extern "system" (stream, uint8*, usize) -> isize
-using write_callback = extern "system" (stream, const uint8*, usize) -> usize
+/** Writes up to the requested byte count and returns the number accepted. */
+using write_callback = extern "system" (stream, view uint8*, usize) -> usize
 
 // Matches system/stream.h. A borrowed stream is one pointer to this record.
+/**
+ * Describes the stream state owned by the system provider. Hold its lock while changing buffered
+ * data.
+ */
 struct stream_layout {
+    /** Stores the synchronization word shared by all users of the stream. */
     var lock: uint32
+    /** Points to the stream's borrowed byte buffer. */
     val buffer: uint8*
+    /** Gets the total size of the stream buffer in bytes. */
     val capacity: usize
+    /** Counts the valid bytes at the start of the buffer. */
     var size: usize
+    /** Stores the byte offset to read next. */
     var cursor: usize
+    /** Indicates whether a line feed triggers a flush. */
     val line_buffered: bool
+    /** Supplies the provider's input operation, if available. */
     val read: read_callback
+    /** Supplies the provider's output operation, if available. */
     val write: write_callback
 }
 
@@ -25,38 +39,58 @@ private fun state(channel: stream): stream_layout* {
     unsafe { return (stream_layout*)(void*)channel }
 }
 
+/** Returns the address of the lock shared by all copies of this stream. */
 fun jvav_stream_lock_word(channel: stream): uint32* {
     unsafe { return &state(channel).lock }
 }
+/**
+ * Returns the stream's borrowed buffer pointer, or a null pointer if unbuffered. Hold the stream
+ * lock while using the buffer.
+ */
 fun jvav_stream_buffer(channel: stream): uint8* {
     unsafe { return state(channel).buffer }
 }
+/** Returns the stream buffer capacity in bytes, or zero for an unbuffered stream. */
 fun jvav_stream_capacity(channel: stream): usize {
     unsafe { return state(channel).capacity }
 }
+/** Returns `true` if writing a line feed should flush the stream. */
 fun jvav_stream_line_buffered(channel: stream): bool {
     unsafe { return state(channel).line_buffered }
 }
+/** Indicates whether the channel supports reading. */
 fun jvav_stream_readable(channel: stream): bool {
     unsafe { return state(channel).read != nullptr }
 }
+/** Indicates whether the channel supports writing. */
 fun jvav_stream_writable(channel: stream): bool {
     unsafe { return state(channel).write != nullptr }
 }
 
+/** Returns the number of valid bytes in the buffer. The caller must have exclusive access. */
 unsafe fun jvav_stream_size(channel: stream): usize unsafe requires __exclusive(channel) {
     unsafe { return state(channel).size }
 }
+/** Returns the byte offset of the next read. The caller must have exclusive access. */
 unsafe fun jvav_stream_cursor(channel: stream): usize unsafe requires __exclusive(channel) {
     unsafe { return state(channel).cursor }
 }
+/**
+ * Sets the valid byte count while the caller has exclusive access. Keep it within the buffer
+ * capacity.
+ */
 unsafe fun jvav_stream_set_size(channel: stream, size: usize) unsafe requires __exclusive(channel) {
     unsafe { state(channel).size = size }
 }
+/** Sets the next read position in bytes. Keep it within the valid data and hold exclusive access. */
 unsafe fun jvav_stream_set_cursor(channel: stream, cursor: usize) unsafe requires __exclusive(channel) {
     unsafe { state(channel).cursor = cursor }
 }
 
+/**
+ * Reads up to `count` bytes into `data`. For a nonempty request, zero indicates end of input and
+ * -1 indicates failure.
+ */
 unsafe fun jvav_stream_read(channel: stream, data: uint8*, count: usize): isize {
     if (data == nullptr || !jvav_stream_readable(channel)) return -1
     if (count > (~(usize)0 >> 1)) count = ~(usize)0 >> 1
@@ -68,7 +102,11 @@ unsafe fun jvav_stream_read(channel: stream, data: uint8*, count: usize): isize 
     }
 }
 
-unsafe fun jvav_stream_write(channel: stream, data: const uint8*, count: usize): usize {
+/**
+ * Writes up to `count` bytes from `data`. Returns the number accepted, which can be smaller than
+ * requested. Zero indicates no progress.
+ */
+unsafe fun jvav_stream_write(channel: stream, data: view uint8*, count: usize): usize {
     if (data == nullptr || !jvav_stream_writable(channel)) return 0
     if (count > (~(usize)0 >> 1)) count = ~(usize)0 >> 1
     unsafe {
@@ -79,7 +117,10 @@ unsafe fun jvav_stream_write(channel: stream, data: const uint8*, count: usize):
     }
 }
 
-/** The provider guarantees stable storage of capacity bytes under the lock. */
+/**
+ * Borrows the output buffer while the caller holds the stream lock. Returns an empty span if no
+ * buffer is available.
+ */
 unsafe fun jvav_stream_output_buffer(channel: stream): span<uint8> {
     val capacity = jvav_stream_capacity(channel)
     unsafe {

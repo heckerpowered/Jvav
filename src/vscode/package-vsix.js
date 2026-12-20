@@ -39,8 +39,14 @@ async function pack() {
     const llvmLicense = fs.readFileSync('../stdlib/intrinsic/LLVM-LICENSE.txt', 'utf8');
     const licenses = [notices(Object.keys(bundle.metafile.inputs)), 'LLVM', llvmLicense];
     // A checkout shared with WSL can contain tools from both hosts.
-    for (const name of windows ? ['lsp', 'mamba'] : ['lsp.exe', 'mamba.exe']) {
-        fs.rmSync(path.join('dist', name), { force: true });
+    for (const name of ['lsp', 'mamba', 'lakers', 'heli']) {
+        fs.rmSync(path.join('dist', windows ? name : name + '.exe'), { force: true });
+    }
+    for (const name of ['lakers', 'heli']) {
+        const binary = windows ? name + '.exe' : name;
+        const destination = path.join('dist', binary);
+        if (compiler) fs.copyFileSync(path.join(path.dirname(compiler), binary), destination);
+        else fs.rmSync(destination, { force: true });
     }
     const bundled = path.join('dist', compilerName);
     if (compiler) {

@@ -9,6 +9,14 @@
 #include <filesystem>
 
 namespace mamba::codegen {
+    void record_optimization(llvm_debug_report& report, const llvm::DebugLoc& location, llvm_debug_change change) {
+        if (!location || !location.getLine()) return;
+        const auto path = std::filesystem::path(location->getDirectory().str()) / location->getFilename().str();
+        auto& lines = report.files[path.string()];
+        if (change == llvm_debug_change::inlined) lines.insert_or_assign(location.getLine(), change);
+        else lines.try_emplace(location.getLine(), change);
+    }
+
     debug_info::debug_info(llvm::Module& module, const compilation_context& compilation, std::size_t index, const std::string& path, bool optimized) :
         module(module), symbols(module), compilation(compilation), tree(compilation.files[index].syntax.tree), lines(compilation.files[index].syntax.lexical.line_starts), optimized(optimized) {
         const auto absolute = std::filesystem::absolute(path).lexically_normal();
@@ -110,7 +118,7 @@ namespace mamba::codegen {
 
     void debug_info::declare_local(llvm::IRBuilderBase& builder, llvm::Value* storage, symbol_id id, type_symbol type, unsigned argument) {
         const auto& value = compilation[id];
-        if (value.is_match_subject() || value.name == "for" || !value.name_span.length) return;
+        if (value.is_implicit_local() || !value.name_span.length) return;
         llvm::DILocalScope* scope = function;
         if (const auto* local = std::get_if<variable_symbol>(&value.value)) {
             const auto span = tree[local->declaration].span;
@@ -125,6 +133,7 @@ namespace mamba::codegen {
 
     llvm::DIType* debug_info::describe_record(type_symbol type) {
         const auto& record = compilation.declarations.native_definition(type);
+        if (record.incomplete) return symbols.createForwardDecl(llvm::dwarf::DW_TAG_structure_type, record.name, file, file, 0);
         const auto layout = compilation.declarations.layout_of(type);
         auto* description = record.is_union
             ? symbols.createUnionType(file, record.name, file, 0, layout.size * 8, layout.alignment * 8, llvm::DINode::FlagZero, {})
@@ -172,7 +181,7 @@ namespace mamba::codegen {
             auto* length = symbols.createMemberType(file, "length", file, 0, pointer_bits, pointer_bits, pointer_bits, llvm::DINode::FlagZero, describe(usize_type));
             result = symbols.createStructType(file, name, file, 0, 2 * pointer_bits, pointer_bits, llvm::DINode::FlagZero, nullptr, symbols.getOrCreateArray({ pointer, length }));
         } else {
-            // Opaque handles and managed references occupy one pointer slot.
+            // Pointers and managed references occupy one pointer slot.
             result = symbols.createPointerType(is_pointer(type) ? describe(pointee(type)) : nullptr, pointer_bits, 0, std::nullopt, name);
         }
         types.insert_or_assign(type, result);

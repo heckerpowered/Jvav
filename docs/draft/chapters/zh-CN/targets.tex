@@ -24,7 +24,7 @@ consteval fun build(context: build_context): project = project("demo")
 
 \begin{draftclause}{编译器操作}{lib.builtins}
 
-\pnum 内存谓词及假定见 \clause{storage.assume}。\code{\_\_is\_same} 见 \clause{lib.meta}，\code{\_\_fastfail} 见 \clause{lib.bytes}，\code{\_\_syscall3} 见 \clause{lib.syscall}。下列 \code{T} 与 \code{enum} 是各操作的类型占位记号。使用这些保留名字无需导入。
+\pnum 内存谓词及假定见 \clause{storage.assume}。\code{\_\_fastfail} 见 \clause{lib.bytes}，\code{\_\_syscall3} 见 \clause{lib.syscall}。下列 \code{T} 与 \code{enum} 是各操作的类型占位记号。使用这些保留名字无需导入。
 
 \pnum \code{\_\_exchange\_acquire} 以获取顺序原子替换一个字并返回旧值。\code{\_\_store\_release} 以释放顺序原子写入。两者都要求 \code{unsafe} 及存活、可写、按四字节对齐的 \code{uint32}。\code{\_\_fence} 按 \clause{atomics.order} 中的枚举位置应用相应顺序。
 
@@ -51,7 +51,13 @@ consteval fun build(context: build_context): project = project("demo")
 
 \pnum 此类函数不得抛出异常。形参数量须固定，各形参均按值接收标量。返回类型须为标量类型或 \code{void}。签名中的整数类型宽度不得超过 64 位。此类函数不得声明为 \code{forceinline}。
 
-\pnum 嵌在普通代码中的原生指令序列须顺序执行至末尾，并保留周围计算所需的状态。
+\pnum \code{unsafe naked fun} 显式要求上述完整指令体。为兼容已有程序，允许省略 \code{naked}。严格模式下，原始指令须位于 \code{unsafe} 块中，或构成 \code{unsafe} 函数的完整指令体。兼容模式下，实现对识别到的未经标记的特权指令发出警告。
+
+\pnum \code{register\_of(name)} 将本地整数值绑定到编译器分配的寄存器。绑定指令独立成序列。第一操作数若绑定到值，须为可写局部变量。输入还可使用按值形参。整数位宽须相同，且为 32 或 64。访问控制寄存器时可直接写局部名字，须使用 64 位值并置于显式 \code{unsafe} 块内。
+
+\pnum 普通代码中的原生指令序列可以访问物理寄存器和内存，也可以转移控制。两个独立序列开始执行时，同一物理寄存器的值可以不同。
+
+\pnum 若控制返回普通代码，序列须恢复栈指针，并保留继续执行所需的状态。若序列直接返回调用方，则须满足所在函数的调用约定。
 
 \begin{lstlisting}[language=Jvav]
 import std.intrinsic.aarch64

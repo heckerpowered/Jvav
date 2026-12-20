@@ -12,6 +12,9 @@ namespace jvav {
         bool callable = false;
         // Source operands for signature help. Encoded widths stay in the reference.
         std::array<std::string_view, 6> parameters{};
+        std::string_view chinese_documentation{};
+        std::string_view usage{};
+        std::string_view chinese_usage{};
     };
 
     // The returned entry belongs to the immutable, embedded catalog.

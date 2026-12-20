@@ -1,8 +1,10 @@
+const lakers = require('./lakers');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const vscode = require('vscode');
 const { selectTarget, build } = require('./build');
+const { mixedTarget } = require('./cpp');
 
 async function activeSource() {
     if (!vscode.workspace.isTrusted) throw new Error('请先信任当前工作区，再运行 Jvav 程序。');
@@ -16,10 +18,30 @@ async function activeSource() {
     return document.uri;
 }
 
-async function saveInputs(target) {
+async function saveInputs(target, tools) {
+    let dependencies;
+    if (target.managed) {
+        const scripts = new Set(vscode.workspace.textDocuments.filter(document =>
+            document.isDirty && document.uri.scheme === 'file' && path.basename(document.fileName) === 'build.jvav'));
+        let roots = [target.cwd];
+        for (;;) {
+            for (const document of scripts) {
+                if (!roots.includes(path.dirname(document.fileName))) continue;
+                if (!await document.save()) throw new Error('无法保存 ' + document.fileName);
+                scripts.delete(document);
+            }
+            const plan = await lakers.metadata(target.cwd, tools.bundled, tools.compiler);
+            roots = plan.packages.map(item => path.normalize(item.root));
+            if (![...scripts].some(document => roots.includes(path.dirname(document.fileName)))) {
+                dependencies = new Set(plan.packages.flatMap(item => item.sources.map(file => path.normalize(file))));
+                break;
+            }
+        }
+    }
     for (const document of vscode.workspace.textDocuments) {
-        if (!document.isDirty || document.uri.scheme !== 'file' || document.languageId !== 'jvav') continue;
-        if (await target.includes(document.uri.fsPath) && !await document.save()) {
+        if (!document.isDirty || document.uri.scheme !== 'file' ||
+            (document.languageId !== 'jvav' && !(target.mixed && document.languageId === 'cpp'))) continue;
+        if ((dependencies?.has(document.uri.fsPath) || await target.includes(document.uri.fsPath)) && !await document.save()) {
             throw new Error('无法保存 ' + document.fileName);
         }
     }
@@ -55,6 +77,49 @@ async function runProgram(folder, config) {
     await vscode.tasks.executeTask(task);
 }
 
+function sourcePath(file) {
+    const normalized = path.normalize(file);
+    return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
+
+// Observe the first frame VS Code requests for a stop. Fetching a new stack
+// ourselves can race a resume and leave the adapter with stale frame IDs.
+function trackOptimizations(files) {
+    let warned = false;
+    let stop;
+    const requests = new Set();
+    return {
+        onWillReceiveMessage(message) {
+            if (warned || !stop || message.type !== 'request' || message.command !== 'stackTrace') return;
+            const args = message.arguments;
+            if (!args || args.startFrame > 0 || (stop.threadId != null && stop.threadId !== args.threadId)) return;
+            requests.add(message.seq);
+        },
+        onDidSendMessage(message) {
+            if (warned) return;
+            if (message.type === 'event') {
+                if (message.event === 'stopped') stop = message.body;
+                else if (message.event === 'continued' || message.event === 'terminated' || message.event === 'exited') stop = undefined;
+                else return;
+                requests.clear();
+                return;
+            }
+            if (message.type !== 'response' || message.command !== 'stackTrace' ||
+                !requests.delete(message.request_seq) || !message.success) return;
+            const frame = message.body?.stackFrames?.[0];
+            const file = frame?.source?.path;
+            if (!file || !frame.line) return;
+            const change = files.get(sourcePath(file))?.[frame.line];
+            if (change !== 'inline' && change !== 'optimized') return;
+            warned = true;
+            const location = path.basename(file) + ' 第 ' + frame.line + ' 行';
+            void vscode.window.showWarningMessage(change === 'inline'
+                ? `Jvav 已将 ${location} 的函数调用内联。单步执行可能多次停在同一行，或跳过被内联的函数。`
+                : `Jvav 已优化 ${location} 的代码。单步执行可能跳过部分语句，某些局部变量可能无法查看。`);
+        }
+    };
+}
+
 function compile(target, directory, tools, debug, output, token, controller) {
     const progress = { location: vscode.ProgressLocation.Notification, title: 'Jvav · ' + target.name, cancellable: true };
     return vscode.window.withProgress(progress, async (_, cancel) => {
@@ -63,7 +128,11 @@ function compile(target, directory, tools, debug, output, token, controller) {
         const cancelDebug = token?.onCancellationRequested(stop);
         try {
             if (token?.isCancellationRequested || cancel.isCancellationRequested) stop();
-            return await build(target, directory, tools, debug, output, controller.signal);
+            const optimizations = new Map();
+            const program = await build(target, directory, tools, debug, output, controller.signal, files => {
+                for (const [file, lines] of Object.entries(files)) optimizations.set(sourcePath(file), lines);
+            });
+            return { program, optimizations };
         } finally {
             cancelBuild.dispose();
             cancelDebug?.dispose();
@@ -102,18 +171,20 @@ function registerDebugging(context) {
         const folder = vscode.workspace.getWorkspaceFolder(uri);
         const settings = vscode.workspace.getConfiguration('jvav', uri);
         const tools = toolPaths(context, settings);
-        const target = await selectTarget(uri.fsPath, folder?.uri.fsPath, settings.get('projectRoots', []));
-        await saveInputs(target);
+        const mixed = mixedTarget(folder?.uri.fsPath, settings.get('cpp.sources'), settings.get('cpp.driver'));
+        const target = mixed?.includes(uri.fsPath) ? mixed :
+            await selectTarget(uri.fsPath, folder?.uri.fsPath, settings.get('projectRoots', []));
+        await saveInputs(target, tools);
         if (token?.isCancellationRequested || controller.signal.aborted) return;
         output.appendLine(target.cwd);
         const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'jvav-'));
         try {
-            const program = await compile(target, directory, tools, !config.noDebug, output, token, controller);
+            const { program, optimizations } = await compile(target, directory, tools, !config.noDebug, output, token, controller);
             const launch = {
                 ...config, type: 'lldb', request: 'launch', name: config.name || 'Jvav · ' + target.name,
                 program, cwd: target.cwd, args: config.args ?? [], terminal: 'integrated'
             };
-            programs.set(program, { directory });
+            programs.set(program, { directory, optimizations });
             return { folder, launch };
         } catch (error) {
             await cleanup(directory);
@@ -153,6 +224,12 @@ function registerDebugging(context) {
         vscode.commands.registerCommand('jvav.run', () => start({ noDebug: true })),
         vscode.debug.registerDebugConfigurationProvider('jvav', {
             resolveDebugConfiguration: (_, config, token) => start(config, true, token)
+        }),
+        vscode.debug.registerDebugAdapterTrackerFactory('lldb', {
+            createDebugAdapterTracker(session) {
+                const files = programs.get(session.configuration.program)?.optimizations;
+                if (files?.size) return trackOptimizations(files);
+            }
         }),
         vscode.debug.onDidTerminateDebugSession(session => release(session.configuration.program)),
         vscode.tasks.onDidEndTask(({ execution }) => release(execution.task.definition.program))

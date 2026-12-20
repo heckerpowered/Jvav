@@ -5,6 +5,16 @@
 #include <set>
 
 namespace mamba::detail {
+    // An omitted type has no user-visible name. Its source position is
+    // unique in the declaration and survives copies of the template body.
+    inline std::string implicit_parameter_key(source_span parameter) {
+        return "$arg" + std::to_string(parameter.offset);
+    }
+
+    inline std::string parameter_type_name(const parameter& p, std::string_view source) {
+        return p.inferred_type ? implicit_parameter_key(p.name) : path_name(p.type.text(source));
+    }
+
     // Type arguments have no value. Value arguments carry the declared
     // or inferred type and a normalized compile-time constant.
     struct substitutions {
@@ -22,6 +32,9 @@ namespace mamba::detail {
         std::map<std::size_t, std::size_t> elements;
         std::vector<symbol_id> parameters;
         std::vector<pack_argument> pack_sources;
+        // Fixed parameters are keyed by the symbol of this instance, not by spelling.
+        std::map<std::size_t, pack_argument> parameter_sources;
+        const pack_argument* argument_source(const compilation_unit_result& file, node_id node) const;
         // The loop iteration or fold step responsible for a generated node.
         std::unordered_map<std::size_t, std::size_t> expansion_steps;
 
@@ -29,6 +42,8 @@ namespace mamba::detail {
 
         type_symbol resolve(const file_semantics& owner, std::string_view name, bool& ambiguous) const;
     };
+
+    std::optional<std::string> invalid_integer_width(const language_pack& language, std::string_view name, const substitutions* bindings = nullptr);
 
     member_range copy_default_body(compilation_unit_result& file, const parameter& parameter,
                                    function_declaration declaration);
@@ -56,8 +71,8 @@ namespace mamba::detail {
         bound_expression probe_call(file_semantics& caller, const call_expression& call, symbol_id primary,
                                     const substitutions* bindings);
         void collect_records(std::size_t index, file_binding& binding);
-        void publish_records();
-        bool has_record(const namespace_scope& scope, std::string_view name) const;
+        void publish_records(pending_types& pending);
+        bool has_record(const namespace_scope& scope, std::string_view name, bool* ambiguous = nullptr) const;
         type_symbol record_type(const file_semantics& caller, std::string_view name, const substitutions* bindings, bool& ambiguous);
         type_symbol construct(file_semantics& caller, const call_expression& call, const substitutions* bindings);
         void collect(std::size_t index, file_binding& binding);
@@ -68,6 +83,9 @@ namespace mamba::detail {
         std::optional<symbol_id> instantiate(file_semantics& caller, const call_expression& call,
                                              symbol_id primary, const substitutions* bindings);
         constant_value evaluate_constant(const compilation_unit_result& file, node_id expression);
+        // Called only between expressions. A needed specialization may
+        // append its body to any syntax vector, including the caller's.
+        bool resolve_result(symbol_id id, bool for_evaluation = false);
         void bind_bodies();
 
     private:
@@ -172,8 +190,9 @@ namespace mamba::detail {
         bool explicit_argument(pattern& result, const pattern& parameter, file_semantics& caller, node_id node, const substitutions* bindings);
         std::optional<symbol_id> active_instance;
         std::deque<request> pending;
+        unsigned result_depth = 0;
         std::vector<std::size_t> evaluating_files;
-        void bind_body(request next);
+        member_range bind_body(request next);
         std::size_t count = 0;
 
         static bool matches(const arguments& patterns, const arguments& actual, substitutions* result = nullptr);

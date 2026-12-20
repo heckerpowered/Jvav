@@ -164,29 +164,30 @@ namespace mamba::machine {
         void check_target(const program& code, const target& machine, std::size_t file, const assembly_expression& sequence) {
             std::string_view owner = machine.architecture;
             while (!owner.empty() && owner != "aarch64") owner = code.context.machine_functions.at(std::string(owner)).base;
-            if (!owner.empty() && sequence.target == instruction_set::aarch64 && std::holds_alternative<register_file>(machine.storage)) return;
+            if (!sequence.bound_operands && !owner.empty() && sequence.target == instruction_set::aarch64 && std::holds_alternative<register_file>(machine.storage)) return;
             const auto& language = code.context.files[file].syntax.language;
             throw source_error(file, sequence.instructions.front().span, language(msg::llvm_assembly_target, machine.architecture));
         }
     } // namespace
 
-    std::string encode_body(const program& code, const target& machine, symbol_id function, const assembly_expression& body) {
-        const auto file = function.file_index;
+    std::string encode_instructions(const program& code, const target& machine, std::size_t file, const assembly_expression& sequence) {
         const auto& context = code.context;
         const auto& language = context.files[file].syntax.language;
-        check_target(code, machine, file, body);
+        check_target(code, machine, file, sequence);
 
         label_map labels;
         std::size_t position = 0;
-        for (const auto& instruction : body.instructions) {
+        for (const auto& instruction : sequence.instructions) {
             if (instruction.mnemonic != "label") ++position;
             else if (!labels.emplace(instruction.operands.front(), position).second)
                 throw source_error(file, instruction.span, language(msg::instruction_label));
         }
         encoder output(code, machine, language);
         lane_effects state;
+        // A raw sequence may use the incoming machine state, including flags.
+        for (const auto& name : std::get<register_file>(machine.storage).mutable_implicit) state.outputs.insert(name);
         position = 0;
-        for (const auto& instruction : body.instructions) {
+        for (const auto& instruction : sequence.instructions) {
             if (instruction.mnemonic == "label") continue;
             try {
                 auto call = operands_for(instruction, labels, position++, language);
@@ -200,24 +201,5 @@ namespace mamba::machine {
             }
         }
         return output.take();
-    }
-
-    void append_instructions(program& code, const target& machine, std::size_t file, const assembly_expression& sequence) {
-        check_target(code, machine, file, sequence);
-        const auto& language = code.context.files[file].syntax.language;
-        for (const auto& instruction : sequence.instructions) {
-            const auto& name = instruction.mnemonic;
-            if (name != "nop" && name != "yield" && name != "isb" && name != "dmb" && name != "dsb" &&
-                name != "sev" && name != "sevl" && name != "wfe" && name != "wfi")
-                throw source_error(file, instruction.span, language(msg::llvm_assembly_mixed, name));
-            try {
-                const auto selected = resolve(code, machine, operands_for(instruction, {}, 0, language), language);
-                selected_instruction step{ selected.function, name, {}, true };
-                for (const auto arg : selected.arguments) step.arguments.push_back({ {}, {}, arg });
-                code.steps.emplace_back(std::move(step));
-            } catch (const std::invalid_argument& error) {
-                throw source_error(file, instruction.span, error.what());
-            }
-        }
     }
 } // namespace mamba::machine

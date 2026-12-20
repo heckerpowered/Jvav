@@ -26,8 +26,12 @@ namespace mamba::proof {
         std::size_t arity() const { return signature.parameters.size(); }
         bool well_formed() const;
         bool effect_free() const;
+        bool concrete() const;
         bool unrestricted_integer_parameters() const;
     };
+
+    [[nodiscard]] std::optional<complexity_bounds> analyze_complexity(const function& fn, detail_level level);
+    [[nodiscard]] bool constant_cost_without_heap(const function& fn);
 
     using arguments = std::vector<word>;
     std::string display(const word& value, const diagram::model& model, type_symbol type);
@@ -41,6 +45,9 @@ namespace mamba::proof {
     word constant(type_symbol type, std::uint64_t bits);
     word convert(const word& value, type_symbol type);
     bool same_polynomial(const function& before, const function& after);
+    bool equivalent_sum(const function& loop, const function& formula);
+    std::optional<std::string> sum_formula(const function& fn);
+    std::vector<std::string> simplified_polynomials(const function& fn);
     bool polynomial_bound(const function& fn, node_id site, const comparison_contract& clause, const function* helper);
     enum class polynomial_result { unavailable, exact, may_wrap };
     polynomial_result infer_polynomial(const function& fn, report& output);
@@ -71,6 +78,16 @@ namespace mamba::proof {
     // Each query owns its diagram. Sharing within a query gives both versions
     // of a function the very same input bits, including signed high bits.
     class execution {
+        friend struct euclidean_proof;
+        friend struct loop_step;
+        friend struct state_proof;
+        bool bounded_calls = false;
+        // For a single loop transition the quotient and remainder can be
+        // independent symbols, subject only to exact division identities.
+        struct abstract_division {
+            word dividend, divisor, quotient, remainder;
+        };
+        std::span<const abstract_division> divisions;
         struct path {
             block_id block;
             bit active;
@@ -81,6 +98,7 @@ namespace mamba::proof {
             const arguments& inputs;
             std::size_t depth;
             const word* contract_result = nullptr;
+            const arguments* fields = nullptr;
         };
 
         integers& math;

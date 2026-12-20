@@ -45,9 +45,13 @@ namespace mamba::detail {
                 } else if constexpr (std::is_same_v<T, do_while_statement>) {
                     move(node.body);
                     move(node.condition);
+                } else if constexpr (std::is_same_v<T, range_initializer>) {
+                    move(node.counter);
+                    move(node.limit);
                 } else if constexpr (std::is_same_v<T, for_statement>) {
                     move(node.initializer);
                     move(node.condition);
+                    optional(node.last_iteration);
                     move(node.update);
                     move(node.body);
                 } else if constexpr (std::is_same_v<T, return_statement>) {
@@ -64,6 +68,8 @@ namespace mamba::detail {
                     }
                 } else if constexpr (std::is_same_v<T, noexcept_expression>) {
                     move(node.operand);
+                } else if constexpr (std::is_same_v<T, layout_expression>) {
+                    optional(node.operand);
                 } else if constexpr (std::is_same_v<T, array_expression>) {
                     for (auto& id : node.elements) move(id);
                 } else if constexpr (std::is_same_v<T, subscript_expression>) {
@@ -248,8 +254,7 @@ namespace mamba::detail {
                     } else if (auto* lambda = std::get_if<lambda_expression>(&node.value)) {
                         lambda->declaration = copy(lambda->declaration);
                         const auto& fn = std::get<function_declaration>(tree[lambda->declaration].value);
-                        const auto& block = std::get<block_statement>(tree[*fn.body()].value);
-                        lambda->body = *std::get<return_statement>(tree[block.statements.front()].value).expression;
+                        lambda->body = *fn.body();
                         lambda->body_nodes = lambda->body.index + 1 - begin.index;
                     } else visit_children(node.value, [&](node_id& child) { child = copy(child); });
                     if (auto* branch = std::get_if<if_statement>(&node.value); branch && branch->constant_begin)
@@ -322,8 +327,9 @@ namespace mamba::detail {
         return { first, member };
     }
 
-    void template_registry::bind_body(request next) {
+    member_range template_registry::bind_body(request next) {
         auto& owner = *next.declaration.owner;
+        owner.semantics.file.syntax.tree.publish_defaults();
         auto& diagnostics = owner.semantics.file.binding_diagnostics;
         const auto first = diagnostics.size();
         const auto parent = std::exchange(active_instance, next.instance);
@@ -333,6 +339,7 @@ namespace mamba::detail {
         for (auto i = first; i < diagnostics.size(); ++i) {
             if (!diagnostics[i].instance) diagnostics[i].instance = next.instance;
         }
+        return copy;
     }
 
     constant_value template_registry::evaluate_constant(const compilation_unit_result& file, node_id expression) {
@@ -357,6 +364,40 @@ namespace mamba::detail {
         }
         evaluating_files.pop_back();
         return template_constant(context, file, expression);
+    }
+
+    bool template_registry::resolve_result(symbol_id id, bool for_evaluation) {
+        if (result_depth >= 64) return false;
+        if (!owners.contains(id.file_index)) return true; // Unchanged incremental input.
+        auto& owner = *owners.at(id.file_index);
+        ++result_depth;
+        if (const auto it = owner.pending_results.find(id.index); it != owner.pending_results.end()) {
+            owner.analyze_member(owner.semantics.file.syntax.tree.nodes, it->second);
+        } else if (!pending.empty()) {
+            // A predicate may call another template. Bind only its dependencies,
+            // without charging ordinary consteval recursion to result deduction.
+            std::vector<symbol_id> needed{ id };
+            while (!needed.empty() && !pending.empty()) {
+                const auto callee = needed.back();
+                needed.pop_back();
+                const auto it = std::ranges::find(pending, callee, &request::instance);
+                if (it == pending.end()) continue;
+                auto next = std::move(*it);
+                pending.erase(it);
+                const auto body = bind_body(std::move(next));
+                if (!for_evaluation || pending.empty()) continue;
+                const auto& file = context.files[callee.file_index];
+                for (auto i = body.first; i < body.root.index; ++i) {
+                    if (!std::holds_alternative<call_expression>(file.syntax.tree.nodes[i].value)) continue;
+                    const auto child = file.symbol_for({ i });
+                    if (child && context.files[child->file_index].function_arguments.contains(child->index) &&
+                        context.function_syntax(*child).evaluation != evaluation_policy::ordinary)
+                        needed.push_back(*child);
+                }
+            }
+        }
+        --result_depth;
+        return true;
     }
 
     void template_registry::bind_bodies() {

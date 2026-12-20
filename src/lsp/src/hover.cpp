@@ -12,13 +12,22 @@ namespace jvav {
             return (n.negative ? "-" : "") + std::to_string(n.magnitude);
         }
 
-        std::string builtin_description(type_symbol type) {
+        std::string builtin_description(type_symbol type, bool chinese) {
             if (is_text(type)) {
                 const auto encoding = "UTF-" + std::to_string(integer_width(text_unit(type)));
+                if (chinese) {
+                    if (is_string_view(type)) return "只读的 " + encoding + " 文本视图。使用期间，源文本必须保持有效且内容不变。";
+                    return "不可变的 " + encoding + " 文本。索引读取单个码元，相等性比较要求编码内容完全一致。";
+                }
                 if (is_string_view(type)) return "A read-only " + encoding + " slice. The source must stay alive and unchanged while the view is in use.";
                 return "Immutable " + encoding + " text. Indexing reads one code unit. Equality compares the exact encoded contents.";
             }
             if (is_character(type)) {
+                if (chinese) {
+                    auto result = "一个无符号的 UTF-" + std::to_string(integer_width(type)) + " 码元。";
+                    if (type == type_symbol::char8) result += "`char` 和 `char8` 表示同一类型。";
+                    return result;
+                }
                 auto result = "One unsigned UTF-" + std::to_string(integer_width(type)) + " code unit.";
                 if (type == type_symbol::char8) result += " The names `char` and `char8` denote the same type.";
                 return result;
@@ -26,6 +35,16 @@ namespace jvav {
             if (is_integer(type)) {
                 const auto width = integer_width(type);
                 const bool unsigned_value = is_unsigned_integer(type);
+                if (chinese) {
+                    auto result = std::to_string(width) + (unsigned_value ? " 位无符号整数。" : " 位有符号整数，使用补码表示。");
+                    if (const auto bounds = integer_type_bounds(type); bounds.lower && bounds.upper) {
+                        result += "\n\n取值范围为 `" + number(*bounds.lower) + "` 至 `" + number(*bounds.upper) + "`，包含两端。";
+                    } else {
+                        result += unsigned_value ? "\n\n所有位均用于表示数值。" : "\n\n位宽包含符号位。";
+                    }
+                    if (type == type_symbol::integer) result += "`int` 和 `int32` 表示同一类型。";
+                    return result;
+                }
                 std::string result = unsigned_value ? "An unsigned " : "A signed ";
                 result += std::to_string(width) + "-bit integer";
                 result += unsigned_value ? "." : " in two's complement representation.";
@@ -39,21 +58,38 @@ namespace jvav {
             }
             switch (type) {
                 case type_symbol::real:
+                    if (chinese) return "采用 IEEE 754 binary64 格式的双精度浮点数。\n\n不超过 32 位的整数可隐式转换为 `double`，不会损失精度。";
                     return "A double-precision floating-point number in the IEEE 754 binary64 format.\n\n"
                            "An integer with a width of up to 32 bits converts implicitly to `double` without losing precision.";
                 case type_symbol::boolean:
+                    if (chinese) return "布尔值，取值为 `true` 或 `false`。\n\n条件必须是布尔表达式。例如，用 `count != 0` 判断整数是否非零。";
                     return "A Boolean value, either `true` or `false`.\n\n"
                            "Conditions require a Boolean expression. For an integer count, write `count != 0` to test whether it is nonzero.";
                 case type_symbol::void_type:
+                    if (chinese) return "省略返回类型的函数返回 `void`，不产生返回值。\n\n函数可执行到末尾，也可单独使用 `return`。变量和参数不能使用 `void` 类型。";
                     return "A function that omits its result type has type `void` as its result and returns no value.\n\n"
                            "Such a function may reach the end of its body or use `return` without an expression. Variables and parameters cannot have type `void`.";
                 case type_symbol::machine_operand:
+                    if (chinese) return "选择指令时使用的编译期操作数描述。将它传给寄存器参数会从对应数组请求寄存器，分配后才能取得物理编码。";
                     return "A compile-time description of a value used to select instructions. Passing it to a register parameter requests a register from the matching array. Its physical encoding becomes available after allocation.";
                 default: return {};
             }
         }
 
-        std::string format_comment(std::string_view body) {
+        bool standard_library_source(std::string_view uri) {
+            return uri.starts_with("jvav-stdlib:/stdlib/");
+        }
+
+        void keep_summary(std::string& text) {
+            const auto end = text.find("\n\n");
+            if (end != text.npos) text.resize(end);
+        }
+
+        void set_documentation(json::object& item, std::string text) {
+            if (!text.empty()) item["documentation"] = json::object{ { "kind", "markdown" }, { "value", std::move(text) } };
+        }
+
+        std::string comment_text(std::string_view body) {
             std::string result;
             bool paragraph = false;
             while (!body.empty()) {
@@ -73,12 +109,7 @@ namespace jvav {
                 }
                 if (!result.empty()) result += paragraph ? "\n\n" : "\n";
                 paragraph = false;
-                // Keep inline code and emphasis. Source comments must not
-                // introduce links, remote images or HTML into the tooltip.
-                for (const char c : line) {
-                    if (c == '\\' || c == '[' || c == ']' || c == '<' || c == '>') result += '\\';
-                    result += c;
-                }
+                result += line;
             }
             return result;
         }
@@ -144,6 +175,20 @@ namespace jvav {
         return "constexpr val " + spelling + "." + std::string(name) + ": " + spelling + " = " + number(*value);
     }
 
+    std::string_view analysis::instruction_catalog::localized(std::string_view english) const {
+        if (!chinese) return english;
+        using namespace std::string_view_literals;
+        struct translation {
+            std::string_view english;
+            std::string_view chinese;
+        };
+        static constexpr translation catalog[] = {
+#include "documentation.inc"
+        };
+        const auto entry = std::ranges::lower_bound(catalog, english, {}, &translation::english);
+        return entry != std::end(catalog) && entry->english == english ? entry->chinese : english;
+    }
+
     std::string analysis::documentation(std::size_t index, source_span declaration) const {
         const auto& comments = context.files[index].syntax.lexical.comments;
         const auto next = std::ranges::lower_bound(comments, declaration.offset, {}, &comment_span::offset);
@@ -154,8 +199,116 @@ namespace jvav {
         const auto comment = source.substr(previous.offset, previous.length);
         if (comment.size() < 5 || !comment.starts_with("/**") || !comment.ends_with("*/")) return {};
         const auto end = previous.offset + previous.length;
-        if (source.substr(end, declaration.offset - end).find_first_not_of(" \t\r\n") != source.npos) return {};
-        return format_comment(comment.substr(3, comment.size() - 5));
+        auto prefix = source.substr(end, declaration.offset - end);
+        prefix.remove_prefix(std::min(prefix.size(), prefix.find_first_not_of(" \t\r\n")));
+        prefix = prefix.substr(0, prefix.find_last_not_of(" \t\r\n") + 1);
+        // Native fields retain the name span, without the access specifier.
+        if (!prefix.empty() && prefix != "val" && prefix != "var" && prefix != "mut var") return {};
+        const auto original = comment_text(comment.substr(3, comment.size() - 5));
+        std::string_view text = original;
+        if (instructions.chinese && standard_library_source(files[index].uri)) {
+            // Ignore soft line breaks in the lookup key, but retain paragraph boundaries.
+            auto key = original;
+            for (std::size_t i = 0; i < key.size(); ++i) {
+                if (key[i] != '\n') continue;
+                if (key[i + 1] == '\n') ++i;
+                else key[i] = ' ';
+            }
+            const auto translated = instructions.localized(key);
+            if (translated != key) text = translated;
+        }
+
+        // Keep inline code and emphasis. Neither source comments nor translations
+        // may introduce links, remote images or HTML into the tooltip.
+        std::string result;
+        for (const char c : text) {
+            if (c == '\\' || c == '[' || c == ']' || c == '<' || c == '>') result += '\\';
+            result += c;
+        }
+        return result;
+    }
+
+    void analysis::attach_documentation(json::object& item, std::size_t index, source_span declaration) const {
+        set_documentation(item, documentation(index, declaration));
+    }
+
+    void analysis::attach_completion_documentation(json::object& item, std::size_t index, source_span declaration) const {
+        auto docs = documentation(index, declaration);
+        if (standard_library_source(files[index].uri)) keep_summary(docs);
+        set_documentation(item, std::move(docs));
+    }
+
+    void analysis::attach_function_documentation(json::object& item, symbol_id id) const {
+        const auto& fn = std::get<function_symbol>(context[id].value);
+        attach_completion_documentation(item, id.file_index, context.files[id.file_index].syntax.tree[fn.declaration].span);
+    }
+
+    json::value analysis::hover_at(std::size_t index, std::size_t byte) const {
+        const auto& file = files[index];
+        const auto* name = file.name_at(byte);
+        auto result = name ? hover(index, *name) : json::value(nullptr);
+        const auto& tree = context.files[index].syntax.tree;
+        const auto contains = [byte](source_span span) {
+            return span.length && span.offset <= byte && byte < span.offset + span.length;
+        };
+
+        // Use the identifier for calls, including qualified calls. Hovering an argument
+        // must not show the result or template arguments of the enclosing call.
+        std::optional<node_id> initializer;
+        if (name && name->declaration) {
+            if (const auto* id = std::get_if<symbol_id>(&name->target); id && id->file_index == index) {
+                if (const auto* var = std::get_if<variable_symbol>(&context[*id].value)) {
+                    const auto* decl = std::get_if<variable_declaration>(&tree[var->declaration].value);
+                    if (decl && decl->requires_constant) initializer = decl->initializer;
+                }
+            }
+        }
+
+        source_span target = name ? name->span : source_span{ byte, 0 };
+        std::string summary;
+        std::string steps;
+        for (const auto& site : file.hint_sites) {
+            const auto& expr = tree[site.expression];
+            const bool at_declaration = initializer && initializer->index == site.expression.index;
+            const bool at_name = name && name->span.offset == site.anchor.offset;
+            if (!at_declaration && !at_name && !contains(site.anchor)) {
+                if (name || !contains(expr.span) || std::holds_alternative<call_expression>(expr.value)) continue;
+            }
+            const auto info = hint_at(index, site);
+            if (!info) continue;
+            if (info->kind == hint_kind::arguments && name) {
+                const auto original = template_origin(name->target);
+                if (original && abbreviated_template(*original)) continue;
+            }
+            if (!name) target = contains(site.anchor) ? site.anchor : expr.span;
+            if (!summary.empty()) summary += " · ";
+            const auto title = info->kind == hint_kind::arguments ? "Inferred template arguments" :
+                               info->kind == hint_kind::constraint ? "Constraint result" : "Compile-time result";
+            summary += "**";
+            summary += instructions.localized(title);
+            // A constant string can contain backticks. Keep its contents inside a code span.
+            std::size_t run = 0, longest = 0;
+            for (char c : info->text) {
+                run = c == '`' ? run + 1 : 0;
+                longest = std::max(longest, run);
+            }
+            const std::string delimiter(longest + 1, '`');
+            summary += "** " + delimiter + " " + info->text + " " + delimiter;
+            if (!info->trace.empty()) {
+                steps += "\n\n**";
+                steps += instructions.localized("Compile-time evaluation (return order)");
+                steps += "**\n\n```text\n" + info->trace + "```";
+            }
+        }
+        if (summary.empty()) return result;
+        if (!result.is_null()) {
+            summary += "\n\n---\n\n";
+            summary += std::string_view(result.at("contents").at("value").as_string());
+        }
+        return json::object{
+            { "contents", json::object{ { "kind", "markdown" }, { "value", summary + steps } } },
+            { "range", range(index, target) }
+        };
     }
 
     json::value analysis::hover(std::size_t index, const occurrence& name) const {
@@ -182,6 +335,14 @@ namespace jvav {
             description = documentation(file, declaration);
             if (owner.empty()) owner = unit.scope.name;
             if (!owner.empty()) origin = "`" + std::string(owner) + "` · ";
+            if (const auto* c = header_at(file, id)) {
+                if (!c->spelling.empty()) {
+                    const auto fence = files[file].uri == cpp_header_uri ? "```cpp\n" : "```c\n";
+                    description = fence + c->spelling + "\n```";
+                }
+                origin = source_label(c->uri, c->line + 1);
+                return;
+            }
             const auto& starts = unit.syntax.lexical.line_starts;
             const auto line = std::ranges::upper_bound(starts, id.offset) - starts.begin();
             origin += source_label(files[file].uri, line);
@@ -201,8 +362,10 @@ namespace jvav {
         }
         if (const auto* id = std::get_if<symbol_id>(&name.target)) {
             const auto selected = template_origin(name.target);
+            const bool cpp = files[id->file_index].uri == cpp_header_uri;
             const bool instantiated = selected && context.files[id->file_index].function_arguments.contains(id->index);
-            if (selected) {
+            const bool abbreviated = selected && abbreviated_template(*selected);
+            if (selected && !abbreviated && !cpp) {
                 const auto& defs = context.files[selected->file_index].template_definitions;
                 if (const auto it = defs.find(selected->node_index); it != defs.end()) {
                     const auto primary = it->second.primary;
@@ -210,25 +373,50 @@ namespace jvav {
                     if (specialized) {
                         code = template_header(primary);
                         describe(primary.file_index, definition(primary).span, definition(primary).span);
-                        origin = "Primary template · " + origin;
+                        origin = std::string(instructions.localized("Primary template")) + " · " + origin;
                         append_signature();
                     }
                     if (instantiated) {
                         code = template_header(*selected);
                         describe(selected->file_index, definition(*selected).span, context[*id].name_span);
-                        origin = (specialized ? "Selected specialization · " :
-                            it->second.constrained ? "Selected constrained overload · " : "Primary template · ") + origin;
+                        const auto kind = specialized ? "Selected specialization" :
+                            it->second.constrained ? "Selected constrained overload" : "Primary template";
+                        origin = std::string(instructions.localized(kind)) + " · " + origin;
                         append_signature();
                     }
                 }
             }
-            code = signature(*id, signature_format::hover);
             const auto& item = context[*id];
             const auto& tree = context.files[id->file_index].syntax.tree;
             auto declaration = item.name_span;
-            if (const auto* fun = std::get_if<function_symbol>(&item.value)) declaration = tree[fun->declaration].span;
+            std::optional<proof::report> facts;
+            if (const auto* fun = std::get_if<function_symbol>(&item.value)) {
+                declaration = tree[fun->declaration].span;
+                const auto& syntax = context.function_syntax(*id);
+                if (!cpp && syntax.patterns.empty() && !syntax.external() && syntax.body() && context.files[id->file_index].flow_for(fun->declaration))
+                    facts = proof::analyze(context, *id, proof::detail_level::hover);
+            }
+            code = signature(*id, signature_format::hover, facts ? &*facts : nullptr);
+            if (abbreviated && !instantiated) {
+                // The declaration has no single parameter or result type.
+                // Show only the concrete signatures used by this workspace.
+                std::set<std::string> instances;
+                for (const auto& [index, arguments] : context.files[id->file_index].function_arguments) {
+                    const symbol_id instance{ id->file_index, index };
+                    const auto& fn = context.function_syntax(instance);
+                    if (fn.template_origin && fn.template_origin->index == selected->node_index)
+                        instances.insert(signature(instance, signature_format::hover));
+                }
+                if (!instances.empty()) {
+                    code.clear();
+                    for (const auto& entry : instances) {
+                        if (!code.empty()) code += "\n";
+                        code += entry;
+                    }
+                }
+            }
             if (const auto* var = std::get_if<variable_symbol>(&item.value)) declaration = tree[var->declaration].span;
-            if (instantiated) origin = "Instantiated signature";
+            if (instantiated && !abbreviated && !cpp) origin = instructions.localized("Instantiated signature");
             else describe(id->file_index, declaration, item.name_span);
             const auto& values = context.files[index].integer_values;
             if (const auto it = values.find(name.span.offset); it != values.end() && it->second.symbol == *id) {
@@ -243,6 +431,9 @@ namespace jvav {
             };
             if (const auto* fn = std::get_if<function_symbol>(&item.value)) {
                 for (const auto& condition : fn->inferred.missing) suggest(*id, condition);
+                if (facts && !facts->mathematics.empty()) add_detail("```text\n" + facts->mathematics + "\n```");
+                if (facts && facts->complexity)
+                    add_detail("```text\n" + proof::format_complexity(*facts->complexity) + "\n```");
             } else if (const auto* param = std::get_if<parameter_symbol>(&item.value); param && param->function.file_index == index) {
                 const auto& owner = std::get<function_symbol>(context[param->function].value);
                 for (const auto& condition : owner.inferred.missing) {
@@ -254,11 +445,11 @@ namespace jvav {
             if (is_function_pointer(type) && !code.contains("->")) add_detail("`" + declarations.spelling(type) + "`");
         } else if (const auto* closure = std::get_if<closure_site>(&name.target)) {
             code = closure_signature(index, closure->node);
-            origin = "Jvav · Closure";
+            origin = instructions.localized("Jvav · Closure");
         } else if (const auto* query = std::get_if<layout_site>(&name.target)) {
             code = query->operation->signature;
-            description = query->operation->description;
-            origin = "Jvav · Native layout";
+            description = instructions.localized(query->operation->description);
+            origin = instructions.localized("Jvav · Native layout");
             if (query->node) {
                 const auto& unit = context.files[index];
                 const auto* value = unit.expression_for({ *query->node });
@@ -272,11 +463,11 @@ namespace jvav {
             code = binding.detail;
             describe(local->file_index, binding.name, binding.name);
             switch (binding.kind) {
-                case binding_kind::type: description = binding.pack ? "Template type parameter pack" : "Template type parameter"; break;
-                case binding_kind::value: description = binding.pack ? "Compile-time value pack" : "Compile-time value parameter"; break;
-                case binding_kind::pack_item: description = "Each iteration preserves the static type of the current pack element."; break;
-                case binding_kind::concept_name: description = "Concept · compile-time constraint"; break;
-                case binding_kind::closure_parameter: description = "Closure parameter"; break;
+                case binding_kind::type: description = instructions.localized(binding.pack ? "Template type parameter pack" : "Template type parameter"); break;
+                case binding_kind::value: description = instructions.localized(binding.pack ? "Compile-time value pack" : "Compile-time value parameter"); break;
+                case binding_kind::pack_item: description = instructions.localized("Each iteration preserves the static type of the current pack element."); break;
+                case binding_kind::concept_name: description = instructions.localized("Concept · compile-time constraint"); break;
+                case binding_kind::closure_parameter: description = instructions.localized("Closure parameter"); break;
                 case binding_kind::local: break;
             }
         } else if (const auto* source = std::get_if<template_source>(&name.target)) {
@@ -306,39 +497,47 @@ namespace jvav {
                 } else code += declarations.spelling(type);
                 describe(owner, decl.name, decl.name, entry.name);
                 const auto layout = declarations.layout_of(field->receiver);
-                if (field->ordinal < layout.offsets.size()) add_detail("Byte offset " + std::to_string(layout.offsets[field->ordinal]) + " in `" + entry.name + "`.");
+                if (field->ordinal < layout.offsets.size()) {
+                    const auto offset = std::to_string(layout.offsets[field->ordinal]);
+                    add_detail(instructions.chinese ? "在 `" + entry.name + "` 中的字节偏移量为 " + offset + "。" :
+                               "Byte offset " + offset + " in `" + entry.name + "`.");
+                }
             }
         } else if (const auto* access = std::get_if<member_access>(&name.target)) {
             const auto* member = access->member;
             if (!member) return nullptr;
-            description = member->description;
+            description = instructions.localized(member->description);
             if (is_integer(access->receiver)) {
                 code = integer_member_signature(access->receiver, member->name);
-                origin = "Jvav · Built-in type";
+                origin = instructions.localized("Jvav · Built-in type");
             } else {
                 code = (member->method() ? "fun " : "val ") + member->signature();
-                if (access->receiver == type_symbol::error) origin = "Jvav · Parameter pack";
-                else if (is_array_type(access->receiver)) origin = "Jvav · Array";
-                else if (access->receiver == type_symbol::register_value) origin = "Jvav · Register";
-                else origin = "Jvav · Operand";
+                if (access->receiver == type_symbol::error) origin = instructions.localized("Jvav · Parameter pack");
+                else if (is_text(access->receiver)) origin = "Jvav · `" + declarations.spelling(access->receiver) + "`";
+                else if (is_array_type(access->receiver)) origin = instructions.localized("Jvav · Array");
+                else if (access->receiver == type_symbol::register_value) origin = instructions.localized("Jvav · Register");
+                else origin = instructions.localized("Jvav · Operand");
             }
         } else if (const auto* part = std::get_if<target_access>(&name.target)) {
             if (*part == target_access::incomplete) return nullptr;
             if (*part == target_access::receiver) {
                 code = "target";
-                description = "The compilation target for this architecture member or instruction. Use `target.supports(feature)` to query its enabled CPU features.";
+                description = instructions.localized("Use `target.supports(feature)` to query CPU features or `target.choose(count)` to select an alternative at compile time.");
+            } else if (*part == target_access::choose) {
+                code = "consteval fun " + std::string(choose_signature);
+                description = instructions.localized(choose_description);
             } else {
                 code = "consteval fun " + std::string(supports_signature);
-                description = supports_description;
+                description = instructions.localized(supports_description);
             }
-            origin = "Jvav · Compilation target";
+            origin = instructions.localized("Jvav · Compilation target");
         } else if (const auto* parameter = std::get_if<contract_parameter>(&name.target)) {
             code = std::string(name.span.text(*files[index].text)) + ": " + parameter->type;
-            origin = parameter->callback_type_offset ? "Jvav · Function type" : "Jvav · Architecture contract";
+            origin = instructions.localized(parameter->callback_type_offset ? "Jvav · Function type" : "Jvav · Architecture contract");
         } else if (const auto* command = std::get_if<const instruction_command*>(&name.target)) {
             code = std::string((*command)->name) + std::string((*command)->parameters);
-            description = (*command)->description;
-            origin = "Jvav · Instruction";
+            description = instructions.localized((*command)->description);
+            origin = instructions.localized("Jvav · Instruction");
         } else if (const auto* site = std::get_if<instruction_site>(&name.target)) {
             const auto& call = context.files[index].instruction_calls.at(site->node);
             const auto& ins = context.instruction_syntax(call.form);
@@ -352,7 +551,7 @@ namespace jvav {
                 describe(definition->file_index, definition->declaration, definition->id);
                 if (candidate.kind == machine_kind::address_space) {
                     code.insert(0, "address_space ");
-                    description = address_space_description(candidate.signature);
+                    description = instructions.localized(address_space_description(candidate.signature));
                 }
                 append_signature();
             }
@@ -378,20 +577,25 @@ namespace jvav {
                     code = record.is_class ? "class " : record.is_union ? "union " : "struct ";
                     code += instance_name(record.name.text(text), it->second);
                 } else code = machine_signature(node.span.text(text));
+                if (entry.incomplete) add_detail(instructions.chinese ? "不完整结构体 · 仅可通过指针使用" : "Incomplete structure · Use through a pointer");
                 const auto layout = declarations.layout_of(*type);
-                if (layout.size) add_detail("Size " + std::to_string(layout.size) + " bytes · Alignment " + std::to_string(layout.alignment) + " bytes");
+                if (layout.size) {
+                    const auto size = std::to_string(layout.size);
+                    const auto alignment = std::to_string(layout.alignment);
+                    add_detail(instructions.chinese ? "大小 " + size + " 字节 · 对齐 " + alignment + " 字节" :
+                               "Size " + size + " bytes · Alignment " + alignment + " bytes");
+                }
             } else if (is_enum_type(*type)) {
                 const auto& entry = declarations.definition(*type);
                 const auto& node = context.files[entry.file_index].syntax.tree.nodes.at(entry.node_index);
                 describe(entry.file_index, node.span, std::get<enum_declaration>(node.value).name);
                 code = "enum " + std::string(short_name(entry.name));
-                const auto summary_end = description.find("\n\n");
-                if (summary_end != description.npos) description.resize(summary_end);
+                keep_summary(description);
             } else {
                 code = declarations.spelling(*type);
                 if (name.span.text(*files[index].text) == "int32") code = "int32";
-                description = builtin_description(*type);
-                origin = "Jvav · Built-in type";
+                description = builtin_description(*type, instructions.chinese);
+                origin = instructions.localized("Jvav · Built-in type");
             }
         } else if (const auto* member = std::get_if<record_member>(&name.target)) {
             if (!member->index) return nullptr;
@@ -404,17 +608,17 @@ namespace jvav {
             const auto& node = context.files[entry.file_index].syntax.tree.nodes.at(entry.node_index);
             const auto id = std::get<enum_declaration>(node.value).members.at(member->ordinal);
             code = std::string(short_name(entry.name)) + "." + entry.members.at(member->ordinal);
-            code += "\n// Enum constant ordinal: " + std::to_string(member->ordinal);
+            code += (instructions.chinese ? "\n// 枚举成员序号 " : "\n// Enum constant ordinal: ") + std::to_string(member->ordinal);
             describe(entry.file_index, id, id, entry.name);
         } else if (const auto* opcode = std::get_if<const assembly_opcode*>(&name.target)) {
             code = assembly_signature(**opcode);
-            description = assembly_documentation(**opcode);
+            description = instructions.description(**opcode, true);
             if (const auto reason = (*opcode)->restriction) {
                 description += "\n\n" + std::string(context.files[index].syntax.language(*reason));
             }
         } else if (const auto* reg = std::get_if<const assembly_register*>(&name.target)) {
             code = "register " + std::string((*reg)->name);
-            description = (*reg)->role;
+            description = instructions.localized((*reg)->role);
         } else {
             const auto& use = std::get<instruction_use>(name.target);
             const auto& entry = *use.entry;
@@ -426,10 +630,11 @@ namespace jvav {
                     const auto ptr = declarations.spelling(use.operand);
                     code = "fun __assume_bounds(ptr: " + ptr + ", count: usize): " + ptr;
                 }
-                description = entry.documentation;
+                description = instructions.description(entry);
             } else {
                 code = entry.label;
-                description = std::string(entry.name) + " (reference only)\n\n```text\n" + std::string(entry.documentation) + "\n```";
+                description = std::string(entry.name) + std::string(instructions.localized(" (reference only)")) +
+                    "\n\n" + instructions.reference_markdown(entry, true);
             }
         }
 
@@ -440,11 +645,13 @@ namespace jvav {
         if (parameter && files[index].parameter_types.contains(*parameter)) {
             const auto& types = files[index].parameter_types.at(*parameter);
             const auto* local = std::get_if<binding_name>(&name.target);
-            if (local && local->file_index == index && files[index].locals.at(*parameter).kind == binding_kind::closure_parameter && types.size() == 1 && !code.contains(':')) {
+            const bool implicit_parameter = local ? local->file_index == index && files[index].locals.at(*parameter).kind == binding_kind::closure_parameter
+                                                  : std::holds_alternative<symbol_id>(name.target);
+            if (implicit_parameter && types.size() == 1 && !code.contains(':')) {
                 code += ": " + declarations.spelling(*types.begin());
             } else {
                 if (!description.empty()) description += "\n\n";
-                description += "Types in current instances";
+                description += instructions.localized("Types in current instances");
                 for (const auto type : types) description += " `" + declarations.spelling(type) + "`";
             }
         }

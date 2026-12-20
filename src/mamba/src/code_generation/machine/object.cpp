@@ -1,4 +1,5 @@
 #include <code_generation/machine/object.h>
+#include <code_generation/native_libraries.h>
 
 #include <algorithm>
 #include <bit>
@@ -201,10 +202,19 @@ namespace mamba::machine {
             }
         };
 
-        std::string macho(unsigned cpu, layout& image) {
+        std::string macho(unsigned cpu, layout& image, std::span<const std::string> libraries) {
+            bytes options;
+            for (const auto& library : libraries) {
+                const auto option = codegen::macho_library_option(library);
+                options.u4(0x2d); // LC_LINKER_OPTION
+                options.u4(aligned(12 + option.size() + 1, 8));
+                options.u4(1);
+                options.string(option);
+                options.align(8);
+            }
             const auto section_count = image.section_count();
             const auto segment_command_size = 72 + 80 * section_count;
-            const auto command_size = segment_command_size + 24 + 24 + 80;
+            const auto command_size = segment_command_size + 24 + 24 + 80 + options.data.size();
             const auto text_start = 32 + command_size;
             const auto segment_size = image.place_sections(0);
             const auto reloc_start = aligned(text_start + segment_size, 8);
@@ -232,7 +242,7 @@ namespace mamba::machine {
             file.u4(cpu);
             file.u4(cpu == 0x01000007 ? 3 : 0); // CPU_SUBTYPE_X86_64_ALL is 3.
             file.u4(1); // MH_OBJECT
-            file.u4(4);
+            file.u4(4 + libraries.size());
             file.u4(command_size);
             file.u4(0x2000); // MH_SUBSECTIONS_VIA_SYMBOLS
             file.u4(0);
@@ -288,6 +298,7 @@ namespace mamba::machine {
             file.u4(image.definition_count);
             file.u4(image.symbols.size() - image.definition_count);
             file.zeros(48);
+            file.data.append(options.data);
 
             image.write_sections(file);
             file.align(8);
@@ -307,11 +318,13 @@ namespace mamba::machine {
             return std::move(file.data);
         }
 
-        std::string elf(unsigned machine, layout& image) {
+        std::string elf(unsigned machine, layout& image, std::span<const std::string> libraries) {
+            bytes dependencies;
+            for (const auto& library : libraries) dependencies.string(library);
             const auto rela = 1 + image.section_count(); // Section zero precedes the loadable sections.
             const auto symtab = rela + 1 + image.initializer.has_value();
             const auto strtab = symtab + 1;
-            const auto section_count = strtab + 2; // .strtab and .note.GNU-stack
+            const auto section_count = strtab + 2 + !libraries.empty();
 
             // One string table serves both section and symbol names.
             bytes strings, symbols;
@@ -373,8 +386,13 @@ namespace mamba::machine {
             section_header(strings.string(".symtab"), 2, 0, symbol_start, symbols.data.size(), strtab, first_symbol + image.local_count, 8, 24);
             const auto names = strings.string(".strtab");
             const auto non_executable_stack = strings.string(".note.GNU-stack");
+            const auto deplibs = libraries.empty() ? 0 : strings.string(".deplibs");
             section_header(names, 3, 0, string_start, strings.data.size(), 0, 0, 1, 0);
             section_header(non_executable_stack, 1, 0, string_start, 0, 0, 0, 1, 0);
+            if (deplibs) {
+                // SHT_LLVM_DEPENDENT_LIBRARIES contains NUL-terminated names.
+                section_header(deplibs, 0x6fff4c04, 0, string_start + strings.data.size(), dependencies.data.size(), 0, 0, 1, 0);
+            }
 
             bytes file;
             file.fixed("\177ELF\2\1\1", 16); // ELFCLASS64, ELFDATA2LSB, EV_CURRENT
@@ -382,7 +400,7 @@ namespace mamba::machine {
             file.u2(machine);
             file.u4(1);
             file.zeros(16);
-            file.u8(aligned(string_start + strings.data.size(), 8));
+            file.u8(aligned(string_start + strings.data.size() + dependencies.data.size(), 8));
             file.u4(0);
             file.u2(64);
             file.u2(0); file.u2(0);
@@ -402,19 +420,23 @@ namespace mamba::machine {
             if (image.initializer) write_relocation(image.initializer->target);
             file.data.append(symbols.data);
             file.data.append(strings.data);
+            file.data.append(dependencies.data);
             file.align(8);
             file.data.append(sections.data);
             return std::move(file.data);
         }
 
-        std::string coff(unsigned machine, layout& image) {
-            const auto section_count = image.section_count();
+        std::string coff(unsigned machine, layout& image, std::span<const std::string> libraries) {
+            std::string directives;
+            for (const auto& library : libraries) directives += " " + codegen::coff_library_option(library);
+            const auto section_count = image.section_count() + !directives.empty();
             const auto text_start = 20 + 40 * section_count;
             const auto reloc_start = image.place_sections(text_start);
             const auto count = image.references.size();
             const bool overflow = count >= UINT16_MAX;
             const auto init_reloc_start = reloc_start + 10 * (count + overflow);
-            const auto symbol_start = init_reloc_start + (image.initializer ? 10 : 0);
+            const auto directive_start = init_reloc_start + (image.initializer ? 10 : 0);
+            const auto symbol_start = directive_start + directives.size();
 
             bytes file;
             file.u2(machine);
@@ -444,6 +466,8 @@ namespace mamba::machine {
             if (image.initializer) {
                 section_header(".CRT$XCU", image.initializer->address, 8, 8, init_reloc_start, 1, 0x40000040);
             }
+            if (!directives.empty())
+                section_header(".drectve", directive_start - text_start, directives.size(), 1, 0, 0, 0x00000a00);
 
             image.write_sections(file);
             if (overflow) {
@@ -458,6 +482,7 @@ namespace mamba::machine {
             };
             for (const auto& field : image.references) write_relocation(field);
             if (image.initializer) write_relocation(image.initializer->target);
+            file.data.append(directives);
 
             bytes strings;
             for (offset i = 0; i < image.symbols.size(); ++i) {
@@ -481,12 +506,17 @@ namespace mamba::machine {
     }
 
     std::string write_object(object_format format, unsigned machine_id, std::span<const function_image> functions, std::span<const data_image> data) {
+        return write_object(format, machine_id, functions, data, {});
+    }
+
+    std::string write_object(object_format format, unsigned machine_id, std::span<const function_image> functions,
+        std::span<const data_image> data, std::span<const std::string> libraries) {
         if (!machine_id) throw std::invalid_argument("missing object machine identifier");
         layout image(functions, data);
         switch (format) {
-            case object_format::macho: return macho(machine_id, image);
-            case object_format::elf: return elf(machine_id, image);
-            case object_format::coff: return coff(machine_id, image);
+            case object_format::macho: return macho(machine_id, image, libraries);
+            case object_format::elf: return elf(machine_id, image, libraries);
+            case object_format::coff: return coff(machine_id, image, libraries);
         }
         throw std::invalid_argument("unknown object format");
     }

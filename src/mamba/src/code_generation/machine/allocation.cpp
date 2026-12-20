@@ -489,6 +489,13 @@ namespace mamba::machine {
                 consume(fence.order);
             }
 
+            void execute(const native_sequence& sequence) {
+                // Physical registers belong to the whole sequence. Inserting a
+                // spill between instructions would also invalidate label offsets.
+                spill_registers();
+                output.append(sequence.bytes);
+            }
+
             void execute(label target) {
                 spill_registers();
                 offsets.at(target.index) = output.position();

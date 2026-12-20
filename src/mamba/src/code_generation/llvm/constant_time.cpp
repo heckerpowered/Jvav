@@ -9,6 +9,7 @@
 #include <llvm/Config/llvm-config.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/InlineAsm.h>
+#include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/LegacyPassManager.h>
@@ -186,6 +187,24 @@ namespace mamba::codegen {
             return std::ranges::any_of(directives, [&](const char* directive) { return name == directive; });
         }
 
+        bool uses_wide_integers(const llvm::Module& module) {
+            const auto wide = [](const llvm::Type* type) {
+                return type->isIntegerTy() && type->getIntegerBitWidth() > 128;
+            };
+            for (const auto& function : module) {
+                if (function.isDeclaration()) continue;
+                if (wide(function.getReturnType()) || std::ranges::any_of(function.getFunctionType()->params(), wide)) return true;
+                for (const auto& instruction : llvm::instructions(function)) {
+                    if (wide(instruction.getType())) return true;
+                    // A store or call can consume a wide constant without a defining instruction.
+                    for (const auto& operand : instruction.operands()) {
+                        if (wide(operand->getType())) return true;
+                    }
+                }
+            }
+            return false;
+        }
+
         struct audit_result {
             std::set<std::string> pending;
             std::string error;
@@ -299,9 +318,20 @@ namespace mamba::codegen {
         for (const auto& fn : module) {
             if (checked(fn)) result.pending.insert(fn.getName().str());
         }
+        // GlobalISel recursively selects AArch64 carry chains at -O0. Keep
+        // integers wider than a register pair on the SelectionDAG path.
+        const bool use_dag = target.getTargetTriple().isAArch64() && target.Options.EnableGlobalISel && uses_wide_integers(module);
+        if (use_dag) target.setGlobalISel(false);
         object_pipeline passes(result);
         if (target.addPassesToEmitFile(passes, output, nullptr, llvm::CodeGenFileType::ObjectFile))
             throw std::runtime_error(language(msg::object_unsupported));
+        // Installing the -O0 pipeline turns on FastISel when GlobalISel is
+        // off. FastISel can introduce a multiply for a scaled array index
+        // in a checked function that shares the module with a wide integer.
+        if (use_dag) {
+            target.setFastISel(false);
+            target.setO0WantsFastISel(false);
+        }
         passes.run(module);
         // A changed or missing printer hook must never silently skip a body.
         if (!result.error.empty()) throw std::invalid_argument(language(msg::constant_time_machine, result.error));

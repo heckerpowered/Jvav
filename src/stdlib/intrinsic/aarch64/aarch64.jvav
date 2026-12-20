@@ -2,7 +2,7 @@ namespace std.intrinsic.aarch64
 
 import std.intrinsic
 
-/** Integer operations for a raw machine image. The loader passes the frame in x16. */
+/** Generates AArch64 machine code for a raw image. The loader supplies the frame address in `x16`. */
 architecture aarch64 : register_architecture {
     address_space program: uint32
     address_space data: uint8
@@ -236,35 +236,50 @@ architecture aarch64 : register_architecture {
     val matrix_accumulator = { za }
     val matrix_row = { w12, w13, w14, w15 }
 
+    /** Describes an indexed memory access using a base register, index, scale and displacement. */
     struct memory_operand {
+        /** Holds the starting byte address. */
         val base: general64
+        /** Holds the zero-based element index. */
         val index: general64
+        /** Specifies the size of an indexed element in bytes. */
         val scale: uint8
+        /** Specifies the additional signed byte offset. */
         val displacement: int32
     }
 
+    /** Encodes the base and index registers. Requires a scale of 4 or 8 and zero displacement. */
     fun indexed_address(address: memory_operand): uint32 {
         assert(address.displacement == 0)
         assert(address.scale == 4 || address.scale == 8)
         return (address.index.encoding << 16) | (address.base.encoding << 5)
     }
 
+    /** Copies the source register into the destination register. */
     override fun copy(destination: allocatable32, source: allocatable32) { mov(destination, source) }
+    /** Copies the source register into the destination register. */
     override fun copy(destination: allocatable64, source: allocatable64) { mov(destination, source) }
+    /** Loads the value in a stack slot into the destination register. */
     override fun load(destination: allocatable32, slot: stack_slot) { ldr(destination, slot) }
+    /** Loads the value in a stack slot into the destination register. */
     override fun load(destination: allocatable64, slot: stack_slot) { ldr(destination, slot) }
+    /** Saves the source register in a stack slot. */
     override fun store(slot: stack_slot, source: allocatable32) { str(slot, source) }
+    /** Saves the source register in a stack slot. */
     override fun store(slot: stack_slot, source: allocatable64) { str(slot, source) }
+    /** Emits the return sequence that ends the generated function. */
     override fun finish() { ret() }
 
     // The fence order follows the ordinal of memory_order. A relaxed fence
     // has already been elided when the order is a constant.
+    /** Emits the barrier for a constant, nonrelaxed memory order. */
     fun fence(order: uint32) {
         assert(order >= 1 && order <= 4)
         if (order == 1) emit<uint32>(0xd50339bf) // dmb ishld
         else emit<uint32>(0xd5033bbf) // dmb ish
     }
 
+    /** Selects a barrier at run time. A relaxed order skips the barrier. */
     fun dynamic_fence(order: general32) {
         emit<uint32>(0x340000c0 | order.encoding) // cbz order, .+24
         emit<uint32>(0x7100041f | (order.encoding << 5)) // cmp order, #1
@@ -276,6 +291,10 @@ architecture aarch64 : register_architecture {
 
     // Each element occupies one eight-byte frame slot. The unsigned check
     // rejects negative indices too, before x17 forms the element address.
+    /**
+     * Loads a 32- or 64-bit element from consecutive stack slots. An index outside `[0, count)`
+     * traps.
+     */
     fun load_element(destination: uint32, index: uint32, first: uint32, count: uint32, bits: uint32) {
         assert(first < 256 && count <= 256 - first)
         assert(bits == 32 || bits == 64)
@@ -289,38 +308,53 @@ architecture aarch64 : register_architecture {
     }
 
     // A label displacement counts bytes from the current instruction.
+    /**
+     * Emits a relative branch. The signed byte displacement must be a multiple of four in
+     * `[-134217728, 134217728)`.
+     */
     fun jump(displacement: uint32) {
         val offset = (int32)displacement
         assert(offset % 4 == 0 && offset >= -134217728 && offset < 134217728)
         emit<uint32>(0x14000000 | (uint32)displacement[2..<28])
     }
 
+    /**
+     * Branches if the register is zero. The signed byte displacement must be a multiple of four
+     * in `[-1048576, 1048576)`.
+     */
     fun jump_if_zero(condition: general32, displacement: uint32) {
         val offset = (int32)displacement
         assert(offset % 4 == 0 && offset >= -1048576 && offset < 1048576)
         emit<uint32>(0x34000000 | ((uint32)displacement[2..<21] << 5) | condition.encoding)
     }
 
+    /** Loads a constant into the destination register. */
     override fun materialize(destination: allocatable32, value: uint32) {
         movz(destination, value[0..<16])
         val high = value[16..<32]
         if (high != 0) movk(destination, high, 1)
     }
 
+    /** Loads a constant into the destination register. */
     override fun materialize(destination: allocatable64, value: uint64) {
         movz(destination, value[0..<16])
-        for (var i = 1: i < 4: i += 1) {
+        for (var i = 1; i < 4; i += 1) {
             val part = (uint16)(value >> (i * 16))
             if (part != 0) movk(destination, part, (ubitint(2))i)
         }
     }
 
+    /**
+     * Converts an integer to the destination width. When widening, the source signedness
+     * determines how to fill the high bits.
+     */
     override fun convert(destination: operand, source: operand) {
         if (destination.bit_width < source.bit_width) truncate(destination, source)
         else if (source.is_signed) sxtw(destination, source)
         else uxtw(destination, source)
     }
 
+    /** Adds the two operands. */
     override fun add(destination: operand, left: operand, right: operand) {
         if (right.is_constant) {
             val value = right.constant
@@ -344,6 +378,7 @@ architecture aarch64 : register_architecture {
         add(destination, left, right)
     }
 
+    /** Subtracts the right operand from the left operand. */
     override fun subtract(destination: operand, left: operand, right: operand) {
         if (right.is_constant && right.constant <= 4095) {
             sub(destination, left, (ubitint(12))right.constant)
@@ -356,22 +391,29 @@ architecture aarch64 : register_architecture {
         sub(destination, left, right)
     }
 
+    /** Multiplies the two operands. */
     override fun multiply(destination: operand, left: operand, right: operand) { mul(destination, left, right) }
 
+    /** Computes the integer quotient of the left operand divided by the right operand. */
     override fun divide(destination: operand, left: operand, right: operand) {
         if (!right.is_constant || right.constant == 0) require_nonzero(right)
         if (left.is_signed) sdiv(destination, left, right) else udiv(destination, left, right)
     }
 
+    /** Computes the remainder after dividing the left operand by the right operand. */
     override fun remainder(destination: operand, left: operand, right: operand) {
         divide(destination, left, right)
         msub(destination, destination, right, left)
     }
 
+    /** Sets each result bit only when both input bits are set. */
     override fun bit_and(destination: operand, left: operand, right: operand) { and(destination, left, right) }
+    /** Sets each result bit when either input bit is set. */
     override fun bit_or(destination: operand, left: operand, right: operand) { orr(destination, left, right) }
+    /** Sets each result bit when the input bits differ. */
     override fun bit_xor(destination: operand, left: operand, right: operand) { eor(destination, left, right) }
 
+    /** Shifts the left operand left by the specified bit count, filling low bits with zeros. */
     override fun shift_left(destination: operand, left: operand, right: operand) {
         if (right.is_constant) {
             lsl(destination, left, (ubitint(6))right.constant)
@@ -380,19 +422,27 @@ architecture aarch64 : register_architecture {
         lsl(destination, left, right)
     }
 
+    /** Shifts the left operand right, copying its sign bit into the vacated positions. */
     override fun shift_right(destination: operand, left: operand, right: operand) { asr(destination, left, right) }
+    /** Shifts the left operand right, filling high bits with zeros. */
     override fun shift_right_logical(destination: operand, left: operand, right: operand) { lsr(destination, left, right) }
 
+    /** Converts a signed or unsigned integer to a floating-point value. */
     override fun to_floating(destination: operand, source: operand) {
         if (source.is_signed) scvtf(destination, source) else ucvtf(destination, source)
     }
 
+    /** Adds two floating-point values. */
     override fun floating_add(destination: operand, left: operand, right: operand) { fadd(destination, left, right) }
+    /** Subtracts the right floating-point value from the left. */
     override fun floating_subtract(destination: operand, left: operand, right: operand) { fsub(destination, left, right) }
+    /** Multiplies two floating-point values. */
     override fun floating_multiply(destination: operand, left: operand, right: operand) { fmul(destination, left, right) }
+    /** Divides the left floating-point value by the right. */
     override fun floating_divide(destination: operand, left: operand, right: operand) { fdiv(destination, left, right) }
 
     // Keep a comparison in NZCV when the two alternatives are already available.
+    /** Copies `yes` to the destination if the condition is true, or `no` otherwise. */
     override fun select(destination: operand, condition: operand, yes: operand, no: operand) {
         val kind = condition.operation
         if (integer_comparison(kind) || floating_comparison(kind)) {
@@ -404,12 +454,14 @@ architecture aarch64 : register_architecture {
         }
     }
 
+    /** Returns `true` if the operation compares two integers. */
     fun integer_comparison(kind: operation): bool {
         if (kind == operation.equal || kind == operation.not_equal) return true
         if (kind == operation.less || kind == operation.less_equal) return true
         return kind == operation.greater || kind == operation.greater_equal
     }
 
+    /** Returns `true` if the operation compares two floating-point values. */
     fun floating_comparison(kind: operation): bool {
         if (kind == operation.floating_equal || kind == operation.floating_not_equal) return true
         if (kind == operation.floating_less || kind == operation.floating_less_equal) return true
@@ -418,6 +470,7 @@ architecture aarch64 : register_architecture {
 
     // CSET and CSEL consume the same condition. FCMP sets NZCV to 0011
     // for unordered inputs, so only != may accept that outcome.
+    /** Emits a comparison and returns the four-bit condition code that tests its result. */
     fun compare(kind: operation, left: operand, right: operand): ubitint(4) {
         if (floating_comparison(kind)) {
             fcmp(left, right)
@@ -443,50 +496,62 @@ architecture aarch64 : register_architecture {
         return 2
     }
 
+    /** Tests whether the left integer value is equal to the right value. */
     override fun equal(destination: operand, left: operand, right: operand) {
         cset(destination, compare(operation.equal, left, right))
     }
 
+    /** Tests whether the left integer value is unequal to the right value. */
     override fun not_equal(destination: operand, left: operand, right: operand) {
         cset(destination, compare(operation.not_equal, left, right))
     }
 
+    /** Tests whether the left integer value is less than the right value. */
     override fun less(destination: operand, left: operand, right: operand) {
         cset(destination, compare(operation.less, left, right))
     }
 
+    /** Tests whether the left integer value is less than or equal to the right value. */
     override fun less_equal(destination: operand, left: operand, right: operand) {
         cset(destination, compare(operation.less_equal, left, right))
     }
 
+    /** Tests whether the left integer value is greater than the right value. */
     override fun greater(destination: operand, left: operand, right: operand) {
         cset(destination, compare(operation.greater, left, right))
     }
 
+    /** Tests whether the left integer value is greater than or equal to the right value. */
     override fun greater_equal(destination: operand, left: operand, right: operand) {
         cset(destination, compare(operation.greater_equal, left, right))
     }
 
+    /** Tests whether the left floating-point value is equal to the right value. */
     override fun floating_equal(destination: operand, left: operand, right: operand) {
         cset(destination, compare(operation.floating_equal, left, right))
     }
 
+    /** Tests whether the left floating-point value is unequal to the right value. */
     override fun floating_not_equal(destination: operand, left: operand, right: operand) {
         cset(destination, compare(operation.floating_not_equal, left, right))
     }
 
+    /** Tests whether the left floating-point value is less than the right value. */
     override fun floating_less(destination: operand, left: operand, right: operand) {
         cset(destination, compare(operation.floating_less, left, right))
     }
 
+    /** Tests whether the left floating-point value is less than or equal to the right value. */
     override fun floating_less_equal(destination: operand, left: operand, right: operand) {
         cset(destination, compare(operation.floating_less_equal, left, right))
     }
 
+    /** Tests whether the left floating-point value is greater than the right value. */
     override fun floating_greater(destination: operand, left: operand, right: operand) {
         cset(destination, compare(operation.floating_greater, left, right))
     }
 
+    /** Tests whether the left floating-point value is greater than or equal to the right value. */
     override fun floating_greater_equal(destination: operand, left: operand, right: operand) {
         cset(destination, compare(operation.floating_greater_equal, left, right))
     }

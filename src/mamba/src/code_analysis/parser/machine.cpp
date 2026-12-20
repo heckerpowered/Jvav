@@ -117,7 +117,7 @@ namespace mamba::machine {
                 unsigned width = 0;
                 const auto end = digits.data() + digits.size();
                 const auto parsed = std::from_chars(digits.data(), end, width);
-                if (parsed.ec != std::errc{} || parsed.ptr != end || !width || width > 65535) fail(msg::integer_width);
+                if (parsed.ec != std::errc{} || parsed.ptr != end || !width || width > 65535) fail(msg::machine_integer_width);
                 ++index;
                 expect(")");
                 // Keep overload keys identical for equivalent spellings.
@@ -207,7 +207,7 @@ namespace mamba::machine {
                     } else {
                         const auto type = operand_type();
                         reg.bits = unsigned_width(type.text);
-                        if (!reg.bits) throw syntax_diagnostic{ type.span, output.language(msg::integer_width) };
+                        if (!reg.bits) throw syntax_diagnostic{ type.span, output.language(msg::machine_integer_width) };
                     }
                 } else {
                     expect("=");

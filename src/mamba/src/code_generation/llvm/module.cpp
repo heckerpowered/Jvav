@@ -1,17 +1,23 @@
 #include <code_generation/llvm/emitter.h>
+#include <code_analysis/binding/exceptions.h>
 #include <code_generation/llvm/debug_info.h>
 #include <code_generation/llvm/lock_retention.h>
 #include <code_generation/llvm/loop_specialization.h>
+#include <code_generation/native_libraries.h>
+#include <code_generation/source_error.h>
 #include <messages.h>
 
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
+#include <llvm/IR/DebugInfoMetadata.h>
 #include <llvm/IR/InstIterator.h>
+#include <llvm/IR/Metadata.h>
 #include <llvm/Linker/Linker.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Support/MemoryBufferRef.h>
 #include <llvm/Support/ThreadPool.h>
 #include <llvm/Support/raw_ostream.h>
+#include <llvm/TargetParser/Triple.h>
 #include <llvm/Transforms/Utils/ModuleUtils.h>
 
 #include <deque>
@@ -93,7 +99,7 @@ namespace mamba::codegen {
                 const auto id = file.symbol_for(node).value();
                 for (const auto instance : compilation.runtime_instances(id)) {
                     auto& function = declare_function(module, compilation, id, instance);
-                    if (declaration->external()) continue;
+                    if (!declaration->body()) continue;
                     // Keep compiler hooks alive until the per-file modules link.
                     if (file.main_cleanup == id || declaration->contracts.batch) function.setLinkage(llvm::GlobalValue::ExternalLinkage);
                     const auto body = compilation.runtime_body(id, instance);
@@ -121,7 +127,57 @@ namespace mamba::codegen {
             }
         }
 
-        void expand_calls(llvm::Module& module, const compilation_context& compilation) {
+        void emit_main_wrapper(llvm::Module& module, const compilation_context& compilation) {
+            const auto id = compilation.find_function("main");
+            auto* body = module.getFunction("main");
+            if (!id || !body || body->isDeclaration() || compilation.function_syntax(*id).external()) return;
+            const auto& signature = std::get<function_symbol>(compilation[*id].value);
+            if (signature.is_noexcept()) return;
+            const auto& language = compilation.files[id->file_index].syntax.language;
+            if (!body->getReturnType()->isIntegerTy(32) && !body->getReturnType()->isVoidTy())
+                throw source_error(id->file_index, compilation[*id].name_span, language(msg::machine_entry, "main"));
+
+            // Existing Jvav calls keep the throwing ABI, including recursive calls.
+            // The host supplies only the source parameters, never exception.out.
+            auto& context = module.getContext();
+            body->setName(".jvav.main");
+            body->setLinkage(llvm::GlobalValue::InternalLinkage);
+            if (auto* debug = body->getSubprogram())
+                debug->replaceLinkageName(llvm::MDString::get(context, body->getName()));
+            auto* type = llvm::FunctionType::get(llvm::Type::getInt32Ty(context), body->getFunctionType()->params().drop_back(), false);
+            auto* entry = llvm::Function::Create(type, llvm::GlobalValue::ExternalLinkage, "main", module);
+            llvm::IRBuilder<> ir(llvm::BasicBlock::Create(context, "entry", entry));
+            auto* slot = ir.CreateAlloca(ir.getInt32Ty(), nullptr, "exception");
+            llvm::SmallVector<llvm::Value*, 3> arguments;
+            for (auto& argument : entry->args()) arguments.push_back(&argument);
+            arguments.push_back(slot);
+            auto* result = ir.CreateCall(body, arguments);
+            auto* code = ir.CreateLoad(ir.getInt32Ty(), slot);
+            auto* normal = llvm::BasicBlock::Create(context, "normal", entry);
+            auto* unknown = llvm::BasicBlock::Create(context, "unknown", entry);
+            auto* dispatch = ir.CreateSwitch(code, unknown, signature.exceptions.size() + 1);
+            dispatch->addCase(ir.getInt32(0), normal);
+            ir.SetInsertPoint(normal);
+            if (result->getType()->isVoidTy()) ir.CreateRet(ir.getInt32(0));
+            else ir.CreateRet(result);
+
+            auto* size = ir.getIntPtrTy(module.getDataLayout());
+            auto report = module.getOrInsertFunction("std.detail.native.report_uncaught_exception", ir.getVoidTy(), ir.getPtrTy(), size);
+            auto fail = [&](llvm::BasicBlock* block, const std::string& name) {
+                ir.SetInsertPoint(block);
+                const auto message = language(msg::uncaught_exception, name) + "\n";
+                ir.CreateCall(report, { ir.CreateGlobalString(message), llvm::ConstantInt::get(size, message.size()) });
+                ir.CreateRet(ir.getInt32(1));
+            };
+            for (const auto value : signature.exceptions) {
+                auto* block = llvm::BasicBlock::Create(context, "uncaught", entry);
+                dispatch->addCase(ir.getInt32(exception_code(compilation, value)), block);
+                fail(block, exception_name(compilation, value));
+            }
+            fail(unknown, "?");
+        }
+
+        void expand_calls(llvm::Module& module, const compilation_context& compilation, llvm_debug_report* report) {
             if (compilation.inline_order.empty()) return;
             std::unordered_map<llvm::Function*, symbol_id> available;
             auto expand = [&](llvm::Function& caller) {
@@ -135,8 +191,13 @@ namespace mamba::codegen {
                     if (!value) continue;
                     auto& call = *llvm::cast<llvm::CallBase>(value);
                     const auto id = available.at(call.getCalledFunction());
+                    // InlineFunction erases the call on success.
+                    const auto site = call.getDebugLoc();
                     llvm::InlineFunctionInfo info;
-                    if (llvm::InlineFunction(call, info).isSuccess()) continue;
+                    if (llvm::InlineFunction(call, info).isSuccess()) {
+                        if (report) record_optimization(*report, site, llvm_debug_change::inlined);
+                        continue;
+                    }
                     if (compilation.function_syntax(id).inlining == inline_policy::required) {
                         const auto& language = compilation.files[id.file_index].syntax.language;
                         throw std::runtime_error(language(msg::forceinline_failed, compilation[id].name));
@@ -153,6 +214,18 @@ namespace mamba::codegen {
             }
             for (auto& function : module) {
                 if (!function.isDeclaration() && !available.contains(&function)) expand(function);
+            }
+        }
+
+        void emit_native_libraries(llvm::Module& module, std::span<const std::string> libraries) {
+            if (libraries.empty()) return;
+            const llvm::Triple target(module.getTargetTriple());
+            auto& context = module.getContext();
+            auto* options = module.getOrInsertNamedMetadata(target.isOSBinFormatELF() ? "llvm.dependent-libraries" : "llvm.linker.options");
+            for (const auto& library : libraries) {
+                const auto option = target.isOSBinFormatCOFF() ? coff_library_option(library)
+                    : target.isOSBinFormatMachO() ? macho_library_option(library) : library;
+                options->addOperand(llvm::MDNode::get(context, llvm::MDString::get(context, option)));
             }
         }
 
@@ -231,9 +304,14 @@ namespace mamba::codegen {
                 declare_function(module, compilation, id, instance).setLinkage(llvm::GlobalValue::InternalLinkage);
         }
         emit_main_cleanup(module, compilation);
+        if (compilation.has_dynamic_imports) emit_dynamic_imports(module, compilation);
         // Match the resolved scalar operations before inlining erases their identity.
-        if (options.specialize_loops) specialize_counted_loops(module, compilation);
-        expand_calls(module, compilation);
+        if (options.specialize_loops) specialize_counted_loops(module, compilation, options.report);
+        expand_calls(module, compilation, options.report);
+        lower_record_abi(module, compilation);
+        emit_main_wrapper(module, compilation);
+        emit_native_libraries(module, compilation.native_libraries);
+        if (options.crash_dump) emit_crash_dump(module, compilation.files.at(0).syntax.language);
         emit_startup(module, compilation.files.size());
     }
 } // namespace mamba::codegen

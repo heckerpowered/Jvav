@@ -5,6 +5,8 @@
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Module.h>
 
+namespace mamba { struct llvm_debug_report; }
+
 namespace mamba::codegen {
     class native_assembly;
     class debug_info;
@@ -12,11 +14,17 @@ namespace mamba::codegen {
         bool specialize_loops = false;
         bool optimized = false;
         std::span<const std::string> debug_sources{};
+        llvm_debug_report* report = nullptr;
+        bool crash_dump = false;
     };
     void emit_module(llvm::Module& module, const compilation_context& compilation, const native_assembly& assembly, module_options options = {});
     llvm::Type* llvm_type(llvm::LLVMContext& context, type_symbol type, const compilation_context& compilation);
     llvm::Function& declare_function(llvm::Module& module, const compilation_context& compilation, symbol_id id, std::size_t index);
     void apply_callback_abi(llvm::CallInst& call, const function_signature& signature);
+    llvm::Function* import_resolver(llvm::Module& module, const compilation_context& compilation, symbol_id id);
+    void lower_record_abi(llvm::Module& module, const compilation_context& compilation);
+    void emit_dynamic_imports(llvm::Module& module, const compilation_context& compilation);
+    void emit_crash_dump(llvm::Module& module, const language_pack& language);
 
     // Global addresses live for the module. A function owns its local slots.
     // All variable and parameter indices belong to the current file.
@@ -59,6 +67,7 @@ namespace mamba::codegen {
         void allocate_local(symbol_id id, type_symbol type);
         void release_locals();
         void emit_operation(node_id node);
+        void emit_bound_instruction(node_id node, const assembly_expression& code);
         void emit_terminator(const block_terminator& terminator);
         void emit_return_choice(llvm::Value* condition, compilation_unit_result::return_choice choice);
         llvm::Value* address(symbol_id id) const;
@@ -97,11 +106,14 @@ namespace mamba::codegen {
         llvm::Value* emit_vector_element(const subscript_expression& item, const bound_expression& bound,
                                          const assignment_expression* assignment = nullptr);
         llvm::Value* class_field_slot(llvm::Value* object, const bound_operator& field);
+        bool stable_handle(symbol_id id) const;
+        llvm::Value* borrow_handle(node_id node);
         llvm::Value* read_class_field(llvm::Value* object, const bound_operator& field);
         llvm::Value* emit_length(llvm::Value* array);
         llvm::Value* emit_subscript(const subscript_expression& item, type_symbol type);
         void emit_thread_fence(node_id argument);
-        llvm::Value* emit_call(node_id node, const call_expression& call, std::span<llvm::Value* const> inputs = {});
+        llvm::Value* emit_optional_import(node_id node, const call_expression& call);
+        llvm::Value* emit_call(node_id node, const call_expression& call, std::span<llvm::Value* const> inputs = {}, llvm::Value* resolved = nullptr);
         llvm::Value* callback_address(const call_expression& call, const indirect_call& target);
         llvm::Value* emit_indirect(const call_expression& call, const indirect_call& target);
         llvm::Value* emit_assignment(const assignment_expression& assignment, const bound_expression& bound);

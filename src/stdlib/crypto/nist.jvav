@@ -7,27 +7,43 @@ import std.crypto.sha2
 // P-256, P-384 and P-521 have a = -3 and cofactor 1. A common layout
 // keeps all operations on secret scalars fixed-size. Limbs are little
 // endian. External coordinates and scalars use fixed-width big endian.
+/** Represents a fixed-width integer used by the NIST curves. */
 struct ec_integer {
+    /** Stores 17 unsigned 32-bit words, least significant first. */
     var words: uint32[17]
 }
 
+/** Groups a modulus with the constants used for Montgomery arithmetic. */
 struct ec_modulus {
+    /** Stores the modulus used to reduce integers. */
     val n: ec_integer
+    /** Stores the reduction factor for the low word. */
     val factor: uint32
+    /** Represents one in Montgomery form. */
     val one: ec_integer
+    /** Stores the squared Montgomery radix modulo `n` for conversion into Montgomery form. */
     val r2: ec_integer
 }
 
+/** Represents a point on a NIST curve using three projective coordinates. */
 struct ec_point {
+    /** Stores the projective X coordinate. */
     val x: ec_integer
+    /** Stores the projective Y coordinate. */
     val y: ec_integer
+    /** Stores the projective Z coordinate. Zero denotes the point at infinity. */
     val z: ec_integer
 }
 
+/** Describes a NIST curve with coefficient `a = -3`. */
 struct ec_curve {
+    /** Defines the modulus for point coordinates. */
     val field: ec_modulus
+    /** Defines the modulus for scalar arithmetic. */
     val order: ec_modulus
+    /** Stores the constant term of the curve equation. */
     val b: ec_integer
+    /** Stores the base point used to derive public keys. */
     val generator: ec_point
 }
 
@@ -38,13 +54,13 @@ private constant_time fun small(x: uint32): ec_integer {
 
 private constant_time fun is_zero(x: ec_integer): bool {
     var bits: uint32 = 0
-    for (var i: usize = 0 : i < 17 : i += 1) bits |= x.words[i]
+    for (var i: usize = 0; i < 17; i += 1) bits |= x.words[i]
     return bits == 0
 }
 
 private constant_time fun choose(bit: bool, a: ec_integer, b: ec_integer): ec_integer {
     var out = small(0)
-    for (var i: usize = 0 : i < 17 : i += 1) {
+    for (var i: usize = 0; i < 17; i += 1) {
         out.words[i] = constant_time_select(bit, a.words[i], b.words[i])
     }
     return out
@@ -52,7 +68,7 @@ private constant_time fun choose(bit: bool, a: ec_integer, b: ec_integer): ec_in
 
 private constant_time fun less(a: ec_integer, b: ec_integer): bool {
     var borrow: uint64 = 0
-    for (var i: usize = 0 : i < 17 : i += 1) {
+    for (var i: usize = 0; i < 17; i += 1) {
         borrow = ((uint64)a.words[i] - (uint64)b.words[i] - borrow) >> 63
     }
     return borrow != 0
@@ -61,14 +77,14 @@ private constant_time fun less(a: ec_integer, b: ec_integer): bool {
 private constant_time fun subtract(a: ec_integer, b: ec_integer, n: view ec_integer): ec_integer {
     var out = small(0)
     var borrow: uint64 = 0
-    for (var i: usize = 0 : i < 17 : i += 1) {
+    for (var i: usize = 0; i < 17; i += 1) {
         val v = (uint64)a.words[i] - (uint64)b.words[i] - borrow
         out.words[i] = (uint32)v
         borrow = v >> 63
     }
     val mask = -(uint32)borrow
     var carry: uint64 = 0
-    for (var i: usize = 0 : i < 17 : i += 1) {
+    for (var i: usize = 0; i < 17; i += 1) {
         val v = (uint64)out.words[i] + (uint64)(n.words[i] & mask) + carry
         out.words[i] = (uint32)v
         carry = v >> 32
@@ -84,7 +100,7 @@ private constant_time fun reduce_once(x: ec_integer, n: view ec_integer): ec_int
 private constant_time fun add(a: ec_integer, b: ec_integer, n: view ec_integer): ec_integer {
     var sum = small(0)
     var carry: uint64 = 0
-    for (var i: usize = 0 : i < 17 : i += 1) {
+    for (var i: usize = 0; i < 17; i += 1) {
         val v = (uint64)a.words[i] + (uint64)b.words[i] + carry
         sum.words[i] = (uint32)v
         carry = v >> 32
@@ -100,9 +116,9 @@ private constant_time fun triple(x: ec_integer, n: view ec_integer): ec_integer 
 // value stays below a+n, so the final carry fits in the high limb.
 private constant_time fun product(a: ec_integer, b: ec_integer, m: view ec_modulus): ec_integer {
     var t = small(0)
-    for (var i: usize = 0 : i < 17 : i += 1) {
+    for (var i: usize = 0; i < 17; i += 1) {
         var carry: uint64 = 0
-        for (var j: usize = 0 : j < 17 : j += 1) {
+        for (var j: usize = 0; j < 17; j += 1) {
             val v = (uint64)a.words[j] * (uint64)b.words[i] + (uint64)t.words[j] + carry
             t.words[j] = (uint32)v
             carry = v >> 32
@@ -110,7 +126,7 @@ private constant_time fun product(a: ec_integer, b: ec_integer, m: view ec_modul
         val top = (uint32)carry
         val q = t.words[0] * m.factor
         carry = ((uint64)q * (uint64)m.n.words[0] + (uint64)t.words[0]) >> 32
-        for (var j: usize = 1 : j < 17 : j += 1) {
+        for (var j: usize = 1; j < 17; j += 1) {
             val v = (uint64)q * (uint64)m.n.words[j] + (uint64)t.words[j] + carry
             t.words[j - 1] = (uint32)v
             carry = v >> 32
@@ -123,11 +139,11 @@ private constant_time fun product(a: ec_integer, b: ec_integer, m: view ec_modul
 private fun modulus(n: ec_integer): ec_modulus {
     // Newton iteration doubles the number of correct low bits each time.
     var inverse: uint32 = 1
-    for (var i = 0 : i < 5 : i += 1) inverse *= 2 - n.words[0] * inverse
+    for (var i = 0; i < 5; i += 1) inverse *= 2 - n.words[0] * inverse
     var one = small(1)
-    for (var i = 0 : i < 544 : i += 1) one = add(one, one, n)
+    for (var i = 0; i < 544; i += 1) one = add(one, one, n)
     var r2 = one
-    for (var i = 0 : i < 544 : i += 1) r2 = add(r2, r2, n)
+    for (var i = 0; i < 544; i += 1) r2 = add(r2, r2, n)
     return ec_modulus(n, -inverse, one, r2)
 }
 
@@ -138,9 +154,9 @@ private constant_time fun decode(x: ec_integer, m: view ec_modulus): ec_integer 
 private constant_time fun reciprocal(x: ec_integer, m: view ec_modulus): ec_integer {
     val exponent = subtract(m.n, small(2), m.n)
     var result = m.one
-    for (var i: usize = 0 : i < 17 : i += 1) {
+    for (var i: usize = 0; i < 17; i += 1) {
         val word = exponent.words[16 - i]
-        for (var j: usize = 0 : j < 32 : j += 1) {
+        for (var j: usize = 0; j < 32; j += 1) {
             val squared = product(result, result, m)
             val bit = ((word >> (31 - j)) & 1) != 0
             result = choose(bit, product(squared, x, m), squared)
@@ -254,9 +270,9 @@ private constant_time fun plus(a: view ec_point, b: view ec_point, m: view ec_mo
 
 private constant_time fun scale(p: view ec_point, scalar: ec_integer, curve: view ec_curve): ec_point {
     var result = ec_point(small(0), curve.field.one, small(0))
-    for (var i: usize = 0 : i < 17 : i += 1) {
+    for (var i: usize = 0; i < 17; i += 1) {
         val word = scalar.words[16 - i]
-        for (var j: usize = 0 : j < 32 : j += 1) {
+        for (var j: usize = 0; j < 32; j += 1) {
             val bit = ((word >> (31 - j)) & 1) != 0
             val doubled = plus(result, result, curve.field, curve.b)
             val added = plus(doubled, p, curve.field, curve.b)
@@ -270,7 +286,7 @@ private constant_time fun scale(p: view ec_point, scalar: ec_integer, curve: vie
 private fun read_integer(src: span<view uint8>): ec_integer {
     var x = small(0)
     val limbs = span<uint32>(x.words)
-    for (var i: usize = 0 : i < src.length : i += 1) {
+    for (var i: usize = 0; i < src.length; i += 1) {
         limbs[i >> 2] |= (uint32)src[src.length - 1 - i] << (8 * (i & 3))
     }
     return x
@@ -278,7 +294,7 @@ private fun read_integer(src: span<view uint8>): ec_integer {
 
 private fun write_integer(dst: span<uint8>, x: ec_integer) {
     val limbs = span<view uint32>(x.words)
-    for (var i: usize = 0 : i < dst.length : i += 1) {
+    for (var i: usize = 0; i < dst.length; i += 1) {
         dst[dst.length - 1 - i] = (uint8)(limbs[i >> 2] >> (8 * (i & 3)))
     }
 }
@@ -329,27 +345,57 @@ private fun shared_secret(dst: span<uint8>, private_key: span<view uint8>, peer:
     return true
 }
 
-/** Supply a big-endian private scalar in [1, order) with exactly 32, 48
- * or 66 bytes. Output is an uncompressed point of 65, 97 or 133 bytes.
- * Incorrect lengths and invalid scalars return false without writing. */
+/**
+ * Derives a 65-byte uncompressed P-256 public key from a 32-byte big-endian private scalar.
+ *
+ * Lengths must match exactly. Invalid lengths or a scalar outside `[1, order)` return `false`
+ * without writing.
+ */
 nodiscard fun p256_public_key(dst: span<uint8>, private_key: span<view uint8>): bool =
     public_key(dst, private_key, p256(), 32)
 
+/**
+ * Derives a 97-byte uncompressed P-384 public key from a 48-byte big-endian private scalar.
+ *
+ * Lengths must match exactly. Invalid lengths or a scalar outside `[1, order)` return `false`
+ * without writing.
+ */
 nodiscard fun p384_public_key(dst: span<uint8>, private_key: span<view uint8>): bool =
     public_key(dst, private_key, p384(), 48)
 
+/**
+ * Derives a 133-byte uncompressed P-521 public key from a 66-byte big-endian private scalar.
+ *
+ * Lengths must match exactly. Invalid lengths or a scalar outside `[1, order)` return `false`
+ * without writing.
+ */
 nodiscard fun p521_public_key(dst: span<uint8>, private_key: span<view uint8>): bool =
     public_key(dst, private_key, p521(), 66)
 
-/** ECDH with an uncompressed peer point. The output is the fixed-width
- * big-endian x coordinate, for use in the protocol KDF. Failure leaves
- * dst untouched. Never continue a handshake after false. */
+/**
+ * Computes a P-256 ECDH secret from a 32-byte private key and a 65-byte uncompressed peer point.
+ *
+ * Supply exactly 32 bytes in `dst`. Pass the big-endian x coordinate to the protocol KDF. On
+ * `false`, `dst` is unchanged and the handshake must stop.
+ */
 nodiscard fun p256_shared_secret(dst: span<uint8>, private_key: span<view uint8>, peer: span<view uint8>): bool =
     shared_secret(dst, private_key, peer, p256(), 32)
 
+/**
+ * Computes a P-384 ECDH secret from a 48-byte private key and a 97-byte uncompressed peer point.
+ *
+ * Supply exactly 48 bytes in `dst`. Pass the big-endian x coordinate to the protocol KDF. On
+ * `false`, `dst` is unchanged and the handshake must stop.
+ */
 nodiscard fun p384_shared_secret(dst: span<uint8>, private_key: span<view uint8>, peer: span<view uint8>): bool =
     shared_secret(dst, private_key, peer, p384(), 48)
 
+/**
+ * Computes a P-521 ECDH secret from a 66-byte private key and a 133-byte uncompressed peer point.
+ *
+ * Supply exactly 66 bytes in `dst`. Pass the big-endian x coordinate to the protocol KDF. On
+ * `false`, `dst` is unchanged and the handshake must stop.
+ */
 nodiscard fun p521_shared_secret(dst: span<uint8>, private_key: span<view uint8>, peer: span<view uint8>): bool =
     shared_secret(dst, private_key, peer, p521(), 66)
 
@@ -407,9 +453,12 @@ private fun verify(signature: span<view uint8>, pk: span<view uint8>, digest: sp
     return is_zero(subtract(reduced, r, order.n))
 }
 
-/** Verify a DER signature over an already computed SHA-256, SHA-384 or
- * SHA-512 digest. The uncompressed public key length selects the curve.
- * Check the certificate's declared curve and signature algorithm separately. */
+/**
+ * Checks a DER-encoded ECDSA signature against a SHA-256, SHA-384 or SHA-512 digest.
+ *
+ * The uncompressed public key length selects the curve. Check the certificate's declared curve
+ * and signature algorithm separately.
+ */
 nodiscard fun ecdsa_verify_digest(signature: span<view uint8>, pk: span<view uint8>,
                                   digest: span<view uint8>): bool {
     if (digest.length != 32 && digest.length != 48 && digest.length != 64) return false
@@ -419,8 +468,10 @@ nodiscard fun ecdsa_verify_digest(signature: span<view uint8>, pk: span<view uin
     return false
 }
 
-/** Verify a DER signature over the original message using the indicated
- * TLS 1.3 curve and hash pair. Supply the uncompressed public point. */
+/**
+ * Hashes the original message with SHA-256 and checks its DER-encoded ECDSA signature using a
+ * 65-byte uncompressed P-256 public key.
+ */
 nodiscard fun ecdsa_p256_sha256_verify(signature: span<view uint8>, pk: span<view uint8>,
                                        message: span<view uint8>): bool {
     if (pk.length != 65) return false
@@ -429,6 +480,10 @@ nodiscard fun ecdsa_p256_sha256_verify(signature: span<view uint8>, pk: span<vie
     return ecdsa_verify_digest(signature, pk, span<view uint8>(digest))
 }
 
+/**
+ * Hashes the original message with SHA-384 and checks its DER-encoded ECDSA signature using a
+ * 97-byte uncompressed P-384 public key.
+ */
 nodiscard fun ecdsa_p384_sha384_verify(signature: span<view uint8>, pk: span<view uint8>,
                                        message: span<view uint8>): bool {
     if (pk.length != 97) return false
@@ -437,6 +492,10 @@ nodiscard fun ecdsa_p384_sha384_verify(signature: span<view uint8>, pk: span<vie
     return ecdsa_verify_digest(signature, pk, span<view uint8>(digest))
 }
 
+/**
+ * Hashes the original message with SHA-512 and checks its DER-encoded ECDSA signature using a
+ * 133-byte uncompressed P-521 public key.
+ */
 nodiscard fun ecdsa_p521_sha512_verify(signature: span<view uint8>, pk: span<view uint8>,
                                        message: span<view uint8>): bool {
     if (pk.length != 133) return false

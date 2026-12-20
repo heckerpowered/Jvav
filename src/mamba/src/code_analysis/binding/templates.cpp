@@ -40,15 +40,31 @@ namespace mamba::detail {
                 }
                 return result;
             }
-            while (name.ends_with('*')) {
-                actual = is_pointer(actual) && !qualifiers(actual) ? pointee(actual) : error;
-                name.remove_suffix(1);
-            }
             if (name == parameter) return actual;
-            return {};
+            if (!pointer_spelling(name)) return {};
+            // Deduce the base, then apply the written qualifiers at each depth.
+            // Only the outer pointer permits an implicit qualification conversion.
+            const auto first = name.find('*', name.rfind('>') + 1);
+            if (first == name.npos) return {};
+            auto base = actual;
+            for (const auto ch : name.substr(first)) {
+                if (ch == '*') base = is_pointer(base) ? pointee(base) : error;
+            }
+            bool matched = false;
+            const auto expected = storage_type(name, [&](std::string_view part) {
+                matched = part == parameter;
+                return matched ? base : error;
+            });
+            if (!matched) return {};
+            return expected != error && conversion_to(actual, expected) ? base : error;
         }
 
         bool type_access(std::string_view& name, const substitutions* bindings) {
+            if (read_only_pointer(name)) {
+                name.remove_suffix(4);
+                return true;
+            }
+            if (name.ends_with('*') && name.starts_with("view ")) return false;
             const bool view = name.starts_with("view ");
             if (view || name.starts_with("mut ")) name.remove_prefix(view ? 5 : 4);
             return view || (bindings && bindings->view_types.contains(name));
@@ -117,6 +133,15 @@ namespace mamba::detail {
         }
     }
 
+    std::optional<std::string> invalid_integer_width(const language_pack& language, std::string_view name, const substitutions* bindings) {
+        while (name.starts_with("view ") || name.starts_with("volatile ")) name.remove_prefix(name.find(' ') + 1);
+        if (!name.starts_with("bitint(") && !name.starts_with("ubitint(")) return {};
+        name = name.substr(0, name.find(')') + 1);
+        const auto spelling = bindings ? specialize_dimension(*bindings, name) : std::string(name);
+        if (lookup_type(spelling) != type_symbol::error) return {};
+        return language(msg::integer_width_limit, spelling, std::to_string(max_integer_width));
+    }
+
     bool template_registry::pattern::operator==(const pattern& other) const {
         return type == other.type && read_only == other.read_only && parameter == other.parameter && pointers == other.pointers &&
                scalar == other.scalar && pack == other.pack && inferred == other.inferred && equal_constants(value, other.value);
@@ -166,8 +191,10 @@ namespace mamba::detail {
         if (name.find_first_of("*[(") == name.npos) return declarations.resolve(owner.file.scope, name, ambiguous);
         auto spelling = specialize_dimension(*this, name);
         const auto star = spelling.find('*');
-        if (star != spelling.npos && view_types.contains(std::string_view(spelling).substr(0, star)))
-            spelling.insert(0, "const");
+        if (star != spelling.npos) {
+            const auto base = std::string_view(spelling).substr(0, star);
+            if (view_types.contains(base) || declarations.read_only_alias(owner.file.scope, base)) spelling.insert(0, "view ");
+        }
         return storage_type(spelling, [&](std::string_view base) {
             if (base != spelling && scalar(owner, base)) return error;
             if (const auto found = types.find(base); found != types.end()) return found->second;
@@ -184,7 +211,7 @@ namespace mamba::detail {
         const auto& node = caller.file.syntax.tree[argument];
         const auto spelling = path_name(node.span.text(caller.source));
         std::string_view name = spelling;
-        const bool read_only = type_access(name, bindings);
+        const bool read_only = type_access(name, bindings) || caller.context.declarations.read_only_alias(caller.file.scope, name);
         bool ambiguous = false;
         const auto* ref = std::get_if<name_expression>(&node.value);
         auto type = error;
@@ -201,7 +228,9 @@ namespace mamba::detail {
                             : caller.context.declarations.resolve(caller.file.scope, name, ambiguous);
         }
         if (type != error) caller.file.substituted_types[argument.index] = type;
-        if (type == error) diagnose(caller.file, node.span, ambiguous ? msg::ambiguous_name : msg::unknown_type, name);
+        else if (auto message = invalid_integer_width(caller.file.syntax.language, name, bindings))
+            caller.file.binding_diagnostics.push_back({ node.span, *message });
+        else diagnose(caller.file, node.span, ambiguous ? msg::ambiguous_name : msg::unknown_type, name);
         return { type, bindings ? bindings->scalar(caller, name) : caller.context.declarations.scalar(caller.file.scope, name), read_only };
     }
 
@@ -230,15 +259,22 @@ namespace mamba::detail {
         }
     }
 
-    bool template_registry::has_record(const namespace_scope& scope, std::string_view name) const {
-        bool ambiguous = false;
-        return scope.lookup(records, name, ambiguous) != records.end();
+    bool template_registry::has_record(const namespace_scope& scope, std::string_view name, bool* ambiguous) const {
+        bool conflict = false;
+        const bool found = scope.lookup(records, name, conflict) != records.end();
+        if (ambiguous) *ambiguous = conflict;
+        // Keep ambiguous constructors on the template path for a precise diagnostic.
+        return found || conflict;
     }
 
     type_symbol template_registry::construct(file_semantics& caller, const call_expression& call, const substitutions* bindings) {
         const auto name = path_name(call.name.text(caller.source));
         bool ambiguous = false;
         auto it = caller.file.scope.lookup(records, name, ambiguous);
+        if (ambiguous) {
+            diagnose(caller.file, call.name, msg::ambiguous_name, name);
+            return error;
+        }
         if (it == records.end() || !it->second.primary) return error;
         const auto& primary = it->second.primary->declaration;
         const template_source definition_site{ primary.id.file_index, primary.range.root.index };
@@ -283,7 +319,7 @@ namespace mamba::detail {
         }
         const auto type = instantiate_record(records.at(it->first), it->first, std::move(actual));
         if (type == error) {
-            diagnose(caller.file, call.name, msg::record_template, name);
+            diagnose(caller.file, call.name, it->first.starts_with("cpp.") ? msg::cpp_element : msg::record_template, name);
             const auto& origin = selected->declaration;
             caller.file.binding_diagnostics.back().candidates.push_back({ origin.id.file_index, origin.range.root.index });
         }
@@ -292,7 +328,7 @@ namespace mamba::detail {
 
     type_symbol template_registry::record_type(const file_semantics& caller, std::string_view name,
                                               const substitutions* bindings, bool& ambiguous) {
-        if (name.ends_with('*') || name.ends_with(']')) {
+        if (pointer_spelling(name) || name.ends_with(']')) {
             return storage_type(name, [&](std::string_view base) {
                 return record_type(caller, base, bindings, ambiguous);
             });
@@ -326,7 +362,7 @@ namespace mamba::detail {
             const auto& param = params[std::min(actual.size(), params.size() - 1)];
             auto& arg = actual.emplace_back();
             if (param.type == error) {
-                arg.read_only = type_access(part, bindings);
+                arg.read_only = type_access(part, bindings) || context.declarations.read_only_alias(caller.file.scope, part);
                 if (part.contains('<')) {
                     ++record_depth;
                     arg.type = record_type(caller, part, bindings, ambiguous);
@@ -419,10 +455,11 @@ namespace mamba::detail {
         ++count;
         ++record_depth;
         native_type record{ name + "<", origin.id.file_index, origin.range.root.index, {} };
+        record.implicit_copy = decl.implicit_copy;
         for (std::size_t i = 0; i < actual.size(); ++i) {
             const auto& arg = actual[i];
             if (i) record.name += ", ";
-            if (arg.read_only) record.name += "view ";
+            if (arg.read_only && !is_pointer(arg.type)) record.name += "view ";
             if (std::holds_alternative<std::monostate>(arg.value))
                 record.name += arg.scalar ? context.declarations.scalars[*arg.scalar].name : context.declarations.spelling(arg.type);
             else if (auto flag = std::get_if<bool>(&arg.value)) record.name += *flag ? "true" : "false";
@@ -430,6 +467,7 @@ namespace mamba::detail {
             else if (auto text = std::get_if<constant_string>(&arg.value)) record.name += "\"" + **text + "\"";
             else if (is_integer(arg.type)) record.name += decimal(arg.value);
             else record.name += context.declarations.spelling(arg.type) + "#" + std::to_string(slot);
+            if (arg.read_only && is_pointer(arg.type)) record.name += " view";
         }
         record.name += ">";
         // Publish identity before resolving fields. A pointer can name this
@@ -454,9 +492,19 @@ namespace mamba::detail {
                 break;
             }
             record.fields.emplace_back(local, type);
-            record.access.push_back(captured.view_types.contains(spelling) ? field_access::val : field.access);
+            record.access.push_back(captured.view_types.contains(spelling) || context.declarations.read_only_alias(owner.file.scope, spelling) ? field_access::val : field.access);
         }
         --record_depth;
+        if (record.cpp_object()) {
+            // The C++ bridge copies scalars and UTF-8 strings. Proxies, views
+            // and nonstandard integer widths have no adapter ABI.
+            for (const auto& arg : actual) {
+                const auto width = integer_width(arg.type);
+                valid &= !arg.read_only && !arg.scalar && (arg.type == real || arg.type == char8 || arg.type == string ||
+                    (is_integer(arg.type) && !is_character(arg.type) &&
+                        (width == 8 || width == 16 || width == 32 || width == 64)));
+            }
+        }
         if (name == "std.collections.vector" && decl.is_class) {
             valid &= actual.size() == 2 && record.fields.empty() && !actual[0].read_only && !actual[0].scalar &&
                 !actual[1].read_only && is_struct_type(actual[1].type) && pointer_to(actual[0].type) != error &&
@@ -522,6 +570,7 @@ namespace mamba::detail {
     }
 
     void template_registry::collect(std::size_t index, file_binding& binding) {
+        owners[index] = &binding;
         auto& semantics = binding.semantics;
         semantics.templates = this;
         auto& file = semantics.file;
@@ -574,7 +623,9 @@ namespace mamba::detail {
         std::set<std::string, std::less<>> parameters;
         std::set<std::string, std::less<>> value_parameters;
         bool primary = true;
-        bool valid = (!origin.record && context.function_syntax(origin.id).owner.length) || !binding.globals.lookup(local);
+        const auto local_symbol = binding.globals.lookup(local);
+        bool valid = !local_symbol || (!origin.record && (context.function_syntax(origin.id).owner.length ||
+            std::holds_alternative<function_symbol>(context[*local_symbol].value)));
         for (const auto& syntax : patterns) {
             auto text = path_name(syntax.spelling.text(semantics.source));
             pattern item;
@@ -583,7 +634,10 @@ namespace mamba::detail {
             bool ambiguous = false;
             const auto annotation = syntax.value_type ? path_name(syntax.value_type->text(semantics.source)) : std::string{};
             const auto open = annotation.find('<');
-            if (syntax.value_type && file.scope.lookup(interfaces, annotation.substr(0, open), ambiguous) != interfaces.end()) {
+            if (syntax.implicit) {
+                item.parameter = implicit_parameter_key(syntax.spelling);
+                parameters.insert(item.parameter);
+            } else if (syntax.value_type && file.scope.lookup(interfaces, annotation.substr(0, open), ambiguous) != interfaces.end()) {
                 valid &= !ambiguous && !text.empty() && !item.pack && parameters.insert(text).second;
                 item.parameter = text;
                 entry.interfaces.emplace_back(text, *syntax.value_type);
@@ -688,7 +742,7 @@ namespace mamba::detail {
         std::set<std::string_view> introduced;
         for (std::size_t i = 0; i < patterns.size(); ++i) {
             const auto& parameter = entry.patterns[i].parameter;
-            if (parameter.empty() || !introduced.insert(parameter).second) continue;
+            if (patterns[i].implicit || parameter.empty() || !introduced.insert(parameter).second) continue;
             info.parameters.push_back({ patterns[i].spelling.offset, parameter.size() });
         }
         info.constrained = entry.constrained();
@@ -703,7 +757,7 @@ namespace mamba::detail {
             const auto& base = *group.primary;
             const auto& other = context.function_syntax(base.declaration.id);
             auto normalize = [](const candidate& candidate, const parameter& p) {
-                auto text = path_name(p.type.text(candidate.declaration.owner->semantics.source));
+                auto text = parameter_type_name(p, candidate.declaration.owner->semantics.source);
                 for (std::size_t i = 0; i < candidate.patterns.size(); ++i) {
                     const auto& name = candidate.patterns[i].parameter;
                     if (name.empty()) continue;
@@ -747,9 +801,27 @@ namespace mamba::detail {
         for (auto type : concrete) validate_implementations(type);
     }
 
-    void template_registry::publish_records() {
+    void template_registry::publish_records(pending_types& pending) {
         validate_concepts();
         publish(records);
+        // Specializations can depend on other aliases and supply types for later signatures.
+        while (!pending.aliases.empty()) {
+            const auto added = std::erase_if(pending.aliases, [&](const auto& alias) {
+                const auto& ref = alias.second;
+                if (!ref.target.contains('<') || !owners.contains(ref.file_index)) return false;
+                auto& owner = owners.at(ref.file_index)->semantics;
+                bool ambiguous = false;
+                const auto type = record_type(owner, ref.target, nullptr, ambiguous);
+                if (type == error || ambiguous) return false;
+                auto& entry = context.declarations.scalars[alias.first];
+                entry.base = type;
+                entry.read_only = read_only_pointer(ref.target);
+                context.declarations.types.at(entry.name) = type;
+                return true;
+            });
+            if (!added) break;
+            context.declarations.resolve_types(pending);
+        }
         // A non-template record can have a field whose type is a specialization
         // declared in another file. Resolve it after all families are visible.
         const substitutions empty;
@@ -770,6 +842,10 @@ namespace mamba::detail {
                 if (!decl.is_class && !spelling.contains('<')) continue;
                 bool ambiguous = false;
                 const auto field = empty.resolve(owner, spelling, ambiguous);
+                if (context.declarations.incomplete(field)) {
+                    diagnose(file, span, msg::incomplete_structure, spelling);
+                    continue;
+                }
                 if (!decl.is_class && !native_field_type(field)) {
                     file.binding_diagnostics.push_back({ span, file.syntax.language(msg::native_fields) });
                     continue;
@@ -797,7 +873,7 @@ namespace mamba::detail {
             }
             const auto& primary = *group.primary;
             const auto id = primary.declaration.id;
-            if (!primary.declaration.record) publish_functions(context, { &id, 1 });
+            if (!primary.declaration.record) publish_functions(context, { &id, 1 }, primary.declaration.owner->semantics.source);
             if ((primary.declaration.record && context.declarations.types.contains(name)) ||
                 (!primary.declaration.record && records.contains(name)))
                 diagnose(primary.declaration.owner->semantics.file, primary.declaration.name, msg::duplicate_declaration, name);
@@ -969,15 +1045,18 @@ namespace mamba::detail {
         const auto& primary = *family->second.primary;
         const auto& owner = primary.declaration.owner->semantics;
         const auto& fn = context.function_syntax(primary.declaration.id);
-        const auto positional = call.arguments.size() - call.labels.size();
+        const auto positional = call.positional_count();
         auto parameter = [&](std::size_t i) -> std::string {
-            if (i >= positional) {
+            if (call.is_trailing_lambda(i)) {
+                if (fn.parameters.empty()) return {};
+                i = fn.parameters.size() - 1;
+            } else if (i >= positional) {
                 const auto label = call.labels[i - positional].text(caller.source);
                 i = 0;
                 while (i < fn.parameters.size() && fn.parameters[i].name.text(owner.source) != label) ++i;
             }
             if (i >= fn.parameters.size()) return {};
-            return path_name(fn.parameters[i].type.text(owner.source));
+            return parameter_type_name(fn.parameters[i], owner.source);
         };
         const auto spelling = parameter(argument);
         const auto* signature = function_pattern(owner, spelling);
@@ -1081,6 +1160,36 @@ namespace mamba::detail {
                 if (!explicit_argument(arg, param, caller, call.template_arguments[i - inherited], bindings)) return {};
                 continue;
             }
+            if (param.type == integer && !param.pack) {
+                const auto signed_type = "bitint(" + param.parameter + ")";
+                const auto unsigned_type = "u" + signed_type;
+                const auto source = primary.declaration.owner->semantics.source;
+                std::optional<std::size_t> first;
+                for (std::size_t j = 0; j < ordinary; ++j) {
+                    if (call.uses_default(j)) continue;
+                    const auto expected = parameter_type_name(fn.parameters[j], source);
+                    if (expected != signed_type && expected != unsigned_type) continue;
+                    const auto input = call.arguments[j];
+                    const auto* value = caller.file.expression_for(input);
+                    if (!value || value->type == error) return {};
+                    const auto span = caller.file.syntax.tree[input].span;
+                    const auto type = value->type;
+                    if (!is_integer(type) || is_character(type) || is_unsigned_integer(type) != (expected == unsigned_type) ||
+                        (value->scalar && context.declarations.scalars[*value->scalar].distinct())) {
+                        diagnose(caller.file, span, msg::template_no_type, argument_label(j), param.parameter, expected, type_name(context.declarations, { type, value->scalar }));
+                        return {};
+                    }
+                    const auto width = static_cast<std::int32_t>(integer_width(type));
+                    if (first && std::get<std::int32_t>(arg.value) != width) {
+                        diagnose(caller.file, span, msg::template_width_conflict, callee, param.parameter, argument_label(*first), decimal(arg.value), argument_label(j), std::to_string(width));
+                        return {};
+                    }
+                    if (!first) first = j;
+                    arg.type = integer;
+                    arg.value = width;
+                }
+                if (first) continue;
+            }
             if (param.type != error) {
                 if (param.inferred) diagnose(caller.file, call.name, msg::template_missing_constant, param.parameter, callee);
                 else diagnose(caller.file, call.name, msg::template_missing_value, param.parameter,
@@ -1104,7 +1213,7 @@ namespace mamba::detail {
             std::optional<std::size_t> first_match;
             for (std::size_t j = 0; j < ordinary; ++j) {
                 if (call.uses_default(j)) continue;
-                auto name = path_name(fn.parameters[j].type.text(primary.declaration.owner->semantics.source));
+                auto name = parameter_type_name(fn.parameters[j], primary.declaration.owner->semantics.source);
                 const auto* expr = caller.file.expression_for(call.arguments[j]);
                 if (!expr || expr->type == error) return {};
                 const auto deduced = deduce_component(primary.declaration.owner->semantics, name, expr->type, param.parameter);
@@ -1112,9 +1221,11 @@ namespace mamba::detail {
                 const auto type = *deduced;
                 const auto span = caller.file.syntax.tree[call.arguments[j]].span;
                 if (type == error || type == null_pointer || (type == void_type && !is_function_pointer(expr->type))) {
-                    diagnose(caller.file, span.length ? span : call.name, msg::template_no_type,
-                             argument_label(j), param.parameter, fn.parameters[j].type.text(primary.declaration.owner->semantics.source),
-                             type_name(context.declarations, { expr->type, expr->scalar }));
+                    const auto& parameter = fn.parameters[j];
+                    const auto source = primary.declaration.owner->semantics.source;
+                    const auto input = parameter.inferred_type ? parameter.name.text(source) : std::string_view(param.parameter);
+                    const auto expected = parameter.inferred_type ? "auto" : parameter.type.text(source);
+                    diagnose(caller.file, span.length ? span : call.name, msg::template_no_type, argument_label(j), input, expected, type_name(context.declarations, { expr->type, expr->scalar }));
                     return {};
                 }
                 if (first_match && (arg.type != type || arg.scalar != expr->scalar)) {
@@ -1222,6 +1333,15 @@ namespace mamba::detail {
         return true;
     }
 
+    const pack_argument* substitutions::argument_source(const compilation_unit_result& file, node_id node) const {
+        const auto element = elements.find(node.index);
+        if (element != elements.end() && element->second < pack_sources.size()) return &pack_sources[element->second];
+        const auto id = file.symbol_for(node);
+        if (!id || id->file_index != file.scope.file_index) return nullptr;
+        const auto it = parameter_sources.find(id->index);
+        return it == parameter_sources.end() ? nullptr : &it->second;
+    }
+
     std::optional<symbol_id> template_registry::instantiate_selected(file_semantics& caller, const call_expression& call,
                                                                     symbol_id primary, const substitutions* bindings, arguments actual) {
         const auto key = context[primary].name;
@@ -1237,7 +1357,15 @@ namespace mamba::detail {
 
         constraint_check failure;
         std::vector<template_source> candidates;
+        // A Boolean constraint can call the very template being selected.
+        // Share the recursion guard with unevaluated requirement probes.
+        if (probing_calls.size() >= 64 || std::ranges::contains(probing_calls, primary)) {
+            diagnose(caller.file, call.name, msg::template_limit, name);
+            return {};
+        }
+        probing_calls.push_back(primary);
         const auto* selected = select(group, actual, &failure, &candidates);
+        probing_calls.pop_back();
         if (!selected) {
             if (!failure.failed.empty()) {
                 diagnose(caller.file, call.name, msg::constraint_failure, name, failure.failed);
@@ -1269,7 +1397,7 @@ namespace mamba::detail {
                             parameters.emplace_back(type_argument{ element.type, element.scalar }, p.borrow, p.requires_constant);
                     } else {
                         bool ambiguous = false;
-                        const auto type = path_name(p.type.text(owner.source));
+                        const auto type = parameter_type_name(p, owner.source);
                         parameters.emplace_back(type_argument{ bindings.resolve(owner, type, ambiguous), bindings.scalar(owner, type) },
                                                 p.borrow, p.requires_constant);
                     }
@@ -1324,31 +1452,33 @@ namespace mamba::detail {
         const auto& syntax = context.function_syntax(origin.id);
         if (!group.specializations.empty() || !group.overloads.empty() || selected->constrained() || syntax.extension)
             site.selection = template_source{ origin.id.file_index, origin.range.root.index };
-        file.instantiation_sites.emplace(id.index, site);
+        file.instantiation_sites.emplace(id.index, std::move(site));
         for (auto i = first_error; i < file.binding_diagnostics.size(); ++i) file.binding_diagnostics[i].instance = id;
         const bool runtime_pack = !syntax.parameters.empty() && syntax.parameters.back().pack;
+        const auto& params = std::get<function_symbol>(context[id].value).parameters;
+        auto argument_source = [&](node_id node, std::size_t position, bool type, type_symbol fallback, std::optional<std::size_t> scalar) -> pack_argument {
+            if (bindings) {
+                if (const auto* original = bindings->argument_source(caller.file, node)) return *original;
+            }
+            const auto* expression = type ? nullptr : caller.file.expression_for(node);
+            return { caller.file.scope.file_index, call.name, caller.file.syntax.tree[node].span, position, type,
+                     expression ? expression->type : fallback, expression ? expression->scalar : scalar };
+        };
+        const auto fixed = std::min({ syntax.parameters.size() - runtime_pack, call.arguments.size(), params.size() });
+        for (std::size_t i = call.method; i < fixed; ++i) {
+            const auto& param = context[params[i]];
+            captured.parameter_sources.emplace(params[i].index, argument_source(call.arguments[i], i + 1 - call.method, false, std::get<parameter_symbol>(param.value).type, param.scalar));
+        }
         const auto& inputs = runtime_pack ? call.arguments : call.template_arguments;
         if (inputs.size() >= captured.pack.size()) {
             const auto first = inputs.size() - captured.pack.size();
             for (std::size_t i = first; i < inputs.size(); ++i) {
-                const auto node = inputs[i];
-                if (bindings) {
-                    const auto it = bindings->elements.find(node.index);
-                    if (it != bindings->elements.end() && it->second < bindings->pack_sources.size()) {
-                        captured.pack_sources.push_back(bindings->pack_sources[it->second]);
-                        continue;
-                    }
-                }
                 const auto& value = captured.pack[i - first];
-                const auto* argument = runtime_pack ? caller.file.expression_for(node) : nullptr;
-                captured.pack_sources.push_back({ caller.file.scope.file_index, caller.file.syntax.tree[node].span,
-                    i + 1 - (runtime_pack && call.method), !runtime_pack,
-                    argument ? argument->type : value.type, argument ? argument->scalar : value.scalar });
+                captured.pack_sources.push_back(argument_source(inputs[i], i + 1 - (runtime_pack && call.method), !runtime_pack, value.type, value.scalar));
             }
         }
         if (runtime_pack) {
             captured.parameter_pack = syntax.parameters.back().name.text(origin.owner->semantics.source);
-            const auto& params = std::get<function_symbol>(context[id].value).parameters;
             captured.parameters.assign(params.end() - captured.pack.size(), params.end());
         }
         context.functions.emplace(std::move(linkage), id);

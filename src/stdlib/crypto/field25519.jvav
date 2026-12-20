@@ -3,19 +3,27 @@ namespace std.crypto.field25519
 import std.memory
 
 /**
- * Represents sum(limb_i * 2^(51*i)) modulo 2^255 - 19, least significant
- * limb first. Arithmetic accepts all uint64 limb values and returns the
- * unique representative below the modulus with each limb below 2^51.
+ * Represents an integer modulo `2^255 - 19` using five base-`2^51` digits, least significant
+ * first.
+ *
+ * Arithmetic accepts any `uint64` digits and returns the unique reduced representation.
  */
 struct field_element {
+    /** Stores the digit with weight `2^0`. */
     val limb0: uint64
+    /** Stores the digit with weight `2^51`. */
     val limb1: uint64
+    /** Stores the digit with weight `2^102`. */
     val limb2: uint64
+    /** Stores the digit with weight `2^153`. */
     val limb3: uint64
+    /** Stores the digit with weight `2^204`. */
     val limb4: uint64
 }
 
+/** Returns the field element that leaves a value unchanged when added to it. */
 constant_time noalloc fun zero(): field_element = field_element(0, 0, 0, 0, 0)
+/** Returns the field element that leaves a value unchanged when multiplied by it. */
 constant_time noalloc fun one(): field_element = field_element(1, 0, 0, 0, 0)
 
 // Each carry out of bit 254 contributes 19 at bit zero.
@@ -32,7 +40,7 @@ private constant_time noalloc fun propagate(x: field_element, extra: uint64): fi
     return field_element(a & mask, b & mask, c & mask, d & mask, e)
 }
 
-/** Canonicalizes even a manually constructed value with overflowing limbs. */
+/** Returns the canonical representation of `x`, even when a digit exceeds 51 bits. */
 constant_time noalloc fun reduce(x: field_element): field_element {
     val mask = ((uint64)1 << 51) - 1
     // Split before adding. Each upper part has at most 13 bits, so the
@@ -49,6 +57,7 @@ constant_time noalloc fun reduce(x: field_element): field_element {
     return field_element(result.limb0, result.limb1, result.limb2, result.limb3, result.limb4 & mask)
 }
 
+/** Returns the sum of two elements modulo `2^255 - 19`. */
 constant_time noalloc fun add(left: field_element, right: field_element): field_element {
     val a = reduce(left)
     val b = reduce(right)
@@ -56,6 +65,7 @@ constant_time noalloc fun add(left: field_element, right: field_element): field_
                                 a.limb3 + b.limb3, a.limb4 + b.limb4))
 }
 
+/** Subtracts `right` from `left` and reduces the result modulo `2^255 - 19`. */
 constant_time noalloc fun sub(left: field_element, right: field_element): field_element {
     val a = reduce(left)
     val b = reduce(right)
@@ -83,8 +93,8 @@ private constant_time noalloc fun multiply_reduced(a: field_element, b: field_el
         b.limb4 & mask, b.limb4 >> 26
     }
     var c: uint64[19] = {}
-    for (var i: usize = 0 : i < 10 : i += 1) {
-        for (var j: usize = 0 : j < 10 : j += 1) {
+    for (var i: usize = 0; i < 10; i += 1) {
+        for (var j: usize = 0; j < 10; j += 1) {
             c[i + j] += (x[i] * y[j]) << (i & j & 1)
         }
     }
@@ -92,7 +102,7 @@ private constant_time noalloc fun multiply_reduced(a: field_element, b: field_el
     // Columns 10..18 start 255 bits above columns 0..8. After folding,
     // each column has at most ten terms below 19 * 2^52, leaving room
     // in uint64 for the incoming carry.
-    for (var k = 0 : k < 9 : k += 1) {
+    for (var k = 0; k < 9; k += 1) {
         c[k] += times_19(c[k + 10])
         val carry = c[k] >> (26 - (k & 1))
         c[k] -= carry << (26 - (k & 1))
@@ -106,9 +116,11 @@ private constant_time noalloc fun multiply_reduced(a: field_element, b: field_el
         c[6] | (c[7] << 26), c[8] | (c[9] << 26)))
 }
 
+/** Returns the product of two elements modulo `2^255 - 19`. */
 constant_time noalloc fun mul(left: field_element, right: field_element): field_element =
     multiply_reduced(reduce(left), reduce(right))
 
+/** Returns the square of `value` modulo `2^255 - 19`. */
 constant_time noalloc fun square(value: field_element): field_element {
     val x = reduce(value)
     return multiply_reduced(x, x)
@@ -117,13 +129,16 @@ constant_time noalloc fun square(value: field_element): field_element {
 // The exponentiation chain supplies the repetition count at instantiation.
 private constant_time noalloc fun square_n<N: int>(x: field_element): field_element {
     var result = x
-    for (var i = 0 : i < N : i += 1) {
+    for (var i = 0; i < N; i += 1) {
         result = multiply_reduced(result, result)
     }
     return result
 }
 
-/** Returns x^(p-2) modulo p. Zero maps to zero, as in RFC 7748. */
+/**
+ * Returns the multiplicative inverse of a nonzero element. For zero, returns zero as specified by
+ * RFC 7748.
+ */
 constant_time noalloc fun invert(value: field_element): field_element {
     val x = reduce(value)
     val x2 = multiply_reduced(x, x)
@@ -142,15 +157,16 @@ constant_time noalloc fun invert(value: field_element): field_element {
 }
 
 /**
- * Reads the first 32 bytes as an X25519 u-coordinate in little-endian
- * order. Ignores bit 255 and reduces noncanonical inputs. Short spans trap.
+ * Reads an X25519 coordinate from the first 32 bytes of `src` in little-endian order.
+ *
+ * Ignores bit 255 and reduces the value modulo `2^255 - 19`. A shorter input traps.
  */
 constant_time noalloc fun from_bytes(src: span<view uint8>): field_element {
     var w0: uint64 = 0
     var w1: uint64 = 0
     var w2: uint64 = 0
     var w3: uint64 = 0
-    for (var i: usize = 0 : i < 8 : i += 1) {
+    for (var i: usize = 0; i < 8; i += 1) {
         w0 |= (uint64)src[i] << (i << 3)
         w1 |= (uint64)src[i + 8] << (i << 3)
         w2 |= (uint64)src[i + 16] << (i << 3)
@@ -163,8 +179,9 @@ constant_time noalloc fun from_bytes(src: span<view uint8>): field_element {
 }
 
 /**
- * Writes the canonical 32-byte little-endian encoding at the start of dst.
- * A short span traps and may have been partially written.
+ * Writes the canonical little-endian encoding of `value` to the first 32 bytes of `dst`.
+ *
+ * A shorter destination traps and may already contain part of the result.
  */
 constant_time noalloc fun to_bytes(dst: span<uint8>, value: field_element) {
     val x = reduce(value)
@@ -172,7 +189,7 @@ constant_time noalloc fun to_bytes(dst: span<uint8>, value: field_element) {
     val w1 = (x.limb1 >> 13) | (x.limb2 << 38)
     val w2 = (x.limb2 >> 26) | (x.limb3 << 25)
     val w3 = (x.limb3 >> 39) | (x.limb4 << 12)
-    for (var i: usize = 0 : i < 8 : i += 1) {
+    for (var i: usize = 0; i < 8; i += 1) {
         dst[i] = (uint8)(w0 >> (i << 3))
         dst[i + 8] = (uint8)(w1 >> (i << 3))
         dst[i + 16] = (uint8)(w2 >> (i << 3))

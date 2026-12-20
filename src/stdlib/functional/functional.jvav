@@ -1,6 +1,11 @@
 namespace std.functional
 
-/** Captures the operation once. Each first argument produces an independent closure. */
+/**
+ * Converts a two-argument function into a function that accepts the arguments one at a time.
+ *
+ * For `f = curry(operation)`, `f(a)` returns a new function that calls `operation(a, b)` when
+ * given `b`. Each call to `f` captures its own first argument.
+ */
 fun curry<A, B, R>(operation: (A, B) -> R): (A) -> (B) -> R {
     return { first -> { second -> operation(first, second) } }
 }

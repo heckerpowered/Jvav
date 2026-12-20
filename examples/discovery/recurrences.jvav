@@ -1,0 +1,42 @@
+fun handoff(n: uint32): uint64 {
+    var left: uint64 = 0
+    var right: uint64 = 1
+    for (var i: uint32 = 0; i < n; i += 1) {
+        left += right
+        right = left - right
+    }
+    return left
+}
+
+fun relay(n: uint32): uint64 {
+    var old: uint64 = 0
+    var next: uint64 = 1
+    for (i in 0..<n) {
+        val sum = old + next
+        old = next
+        next = sum
+    }
+    return old
+}
+
+fun packets(n: uint32): uint64 {
+    var x: uint64 = 2
+    var y: uint64 = 1
+    for (i in 0..<n) {
+        val tmp = x
+        x = y
+        y += tmp
+    }
+    return x
+}
+
+fun offsets(n: uint32): uint64 {
+    var x: uint64 = 0
+    var y: uint64 = 1
+    for (i in 0..<n) {
+        val tmp = x + y + 1
+        x = y
+        y = tmp
+    }
+    return x
+}

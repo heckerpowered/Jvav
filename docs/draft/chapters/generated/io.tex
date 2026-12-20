@@ -23,12 +23,11 @@ fun read_byte(channel: stream): int
 unsafe fun flush_nolock(channel: stream): bool
     unsafe requires __exclusive(channel)
 nodiscard fun flush(channel: stream): bool
-unsafe fun write_nolock(channel: stream, data: const uint8*, count: usize,
+unsafe fun write_nolock(channel: stream, data: view uint8*, count: usize,
     accepted: usize*): bool
     unsafe requires __exclusive(channel) && __readable(data, count)
         && __writable(accepted, 1)
-unsafe fun write(channel: stream, data: const uint8*, count: usize,
-    accepted: usize*): bool
+unsafe fun write(channel: stream, data: view uint8*, count: usize, accepted: usize*): bool
     unsafe requires __readable(data, count) && __writable(accepted, 1)
 unsafe fun write_byte_nolock(channel: stream, value: uint8): bool
     unsafe requires __exclusive(channel)

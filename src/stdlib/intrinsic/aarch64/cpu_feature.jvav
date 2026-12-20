@@ -1,23 +1,37 @@
 namespace std.intrinsic.aarch64
 
-/** Optional AArch64 extensions enabled for the translation target. */
+/**
+ * Identifies optional AArch64 instructions available to the compilation target. Query a feature
+ * with `target.supports(feature)`.
+ */
 enum cpu_feature {
-    /** Advanced SIMD. */
+    /** Enables Advanced SIMD operations on fixed-width vectors. */
     neon,
-    /** Scalable Vector Extension. */
+    /** Enables scalable vector instructions whose vector length can vary at run time. */
     sve,
+    /** Enables the second generation of scalable vector instructions. */
     sve2,
-    /** Scalable Matrix Extension. */
+    /** Enables streaming vector and matrix operations using the Scalable Matrix Extension. */
     sme,
+    /** Enables the second generation of scalable matrix instructions. */
     sme2,
-    /** Large System Extensions for atomic operations. */
+    /** Enables Large System Extensions for atomic read-modify-write operations. */
     lse,
-    /** Common Short Sequence Compression. */
+    /**
+     * Enables instructions that replace common short sequences, such as integer minimum and
+     * maximum.
+     */
     cssc,
+    /** Enables hardware updates of CRC32 and CRC32C checksums. */
     crc32,
+    /** Enables vector instructions that accumulate products of byte elements. */
     dot_product,
+    /** Enables arithmetic on half-precision floating-point values. */
     fp16,
+    /** Enables instructions for the bfloat16 floating-point format. */
     bf16,
+    /** Enables instructions that perform individual AES round operations. */
     aes,
+    /** Enables instructions for SHA-256 compression and message scheduling. */
     sha2
 }

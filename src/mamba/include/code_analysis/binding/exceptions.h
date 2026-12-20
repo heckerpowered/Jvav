@@ -1,8 +1,14 @@
 #pragma once
 
 #include <code_analysis/compilation.h>
+#include <limits>
 
 namespace mamba {
+    // A loader failure has no source enum or payload. Only an untyped
+    // handler (including try?) matches the reserved status.
+    inline constexpr exception_value import_failure{ type_symbol::void_type, 0 };
+    inline constexpr auto import_failure_code = std::numeric_limits<std::int32_t>::max();
+
     // The code is local to a linked program. Zero means normal completion.
     struct exception_range {
         std::int32_t first;
@@ -11,6 +17,7 @@ namespace mamba {
     };
 
     exception_range exception_pattern(const compilation_context& context, const compilation_unit_result& file, std::optional<node_id> pattern);
+    std::int32_t exception_code(const compilation_context& context, exception_value value);
     std::string exception_name(const compilation_context& context, exception_value value);
 
     namespace detail {

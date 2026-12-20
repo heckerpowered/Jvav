@@ -9,7 +9,7 @@ import std.crypto.aes
 // three bytes for the plaintext length in B0 or the counter in Ai.
 private fun format_block(block: span<uint8>, flags: uint8, nonce: span<view uint8>, value: usize) {
     block[0] = flags | 2
-    for (var i: usize = 0 : i < 12 : i += 1) block[i + 1] = nonce[i]
+    for (var i: usize = 0; i < 12; i += 1) block[i + 1] = nonce[i]
     block[13] = (uint8)(value >> 16)
     block[14] = (uint8)(value >> 8)
     block[15] = (uint8)value
@@ -39,11 +39,11 @@ private fun absorb_aad(mac: span<uint8>, keys: span<view uint8>, aad: span<view 
             mac[1] ^= 0xff
             used = 10
         }
-        for (var i: usize = 2 : i < used : i += 1) {
+        for (var i: usize = 2; i < used; i += 1) {
             mac[i] ^= (uint8)((uint64)aad.length >> (8 * (used - i - 1)))
         }
     }
-    for (var i: usize = 0 : i < aad.length : i += 1) {
+    for (var i: usize = 0; i < aad.length; i += 1) {
         mac[used] ^= aad[i]
         used += 1
         if (used == 16) {
@@ -73,15 +73,15 @@ private fun authenticate(tag: span<uint8>, keys: span<view uint8>, nonce: span<v
     encrypt(mac, keys)
     if (aad.length != 0) absorb_aad(mac, keys, aad)
 
-    for (var offset: usize = 0 : offset < payload.length : offset += 16) {
+    for (var offset: usize = 0; offset < payload.length; offset += 16) {
         if (opening) counter(stream, keys, nonce, 1 + offset / 16)
         var n = payload.length - offset
         if (n > 16) n = 16
-        for (var i: usize = 0 : i < n : i += 1) mac[i] ^= payload[offset + i] ^ stream[i]
+        for (var i: usize = 0; i < n; i += 1) mac[i] ^= payload[offset + i] ^ stream[i]
         encrypt(mac, keys)
     }
     counter(stream, keys, nonce, 0)
-    for (var i: usize = 0 : i < tag.length : i += 1) tag[i] = mac[i] ^ stream[i]
+    for (var i: usize = 0; i < tag.length; i += 1) tag[i] = mac[i] ^ stream[i]
     secure_zero(mac)
     secure_zero(stream)
 }
@@ -89,11 +89,11 @@ private fun authenticate(tag: span<uint8>, keys: span<view uint8>, nonce: span<v
 private fun crypt(dst: span<uint8>, keys: span<view uint8>, nonce: span<view uint8>, src: span<view uint8>) {
     var mask: uint8[16] = {}
     val stream = span<uint8>(mask)
-    for (var offset: usize = 0 : offset < src.length : offset += 16) {
+    for (var offset: usize = 0; offset < src.length; offset += 16) {
         counter(stream, keys, nonce, 1 + offset / 16)
         var n = src.length - offset
         if (n > 16) n = 16
-        for (var i: usize = 0 : i < n : i += 1) dst[offset + i] = src[offset + i] ^ stream[i]
+        for (var i: usize = 0; i < n; i += 1) dst[offset + i] = src[offset + i] ^ stream[i]
     }
     secure_zero(stream)
 }
@@ -126,27 +126,54 @@ private fun process(dst: span<uint8>, key: span<view uint8>, nonce: span<view ui
     return ok
 }
 
-/** RFC 5116 §5.3. Use a 16-byte key, a unique 12-byte nonce per key,
- * up to 2^24 - 1 plaintext bytes and disjoint buffers. Write ciphertext
- * followed by a 16-byte tag. Require exactly plaintext.length + 16 bytes. */
+/**
+ * Encrypts `plaintext` with AES-CCM and authenticates `aad`. Writes the ciphertext followed by a
+ * 16-byte tag.
+ *
+ * Use separate buffers, a 16-byte key and a 12-byte nonce unique to this key. The plaintext limit
+ * is 16777215 bytes. Reserve exactly `plaintext.length + 16` bytes in `dst`. Invalid sizes return
+ * `false` without writing.
+ */
 nodiscard fun aes_ccm_seal(dst: span<uint8>, key: span<view uint8>, nonce: span<view uint8>,
                            aad: span<view uint8>, plaintext: span<view uint8>): bool =
     process(dst, key, nonce, aad, plaintext, 16, false)
 
-/** Authenticate before writing sealed.length - 16 plaintext bytes.
- * Invalid sizes and failed authentication leave dst untouched. */
+/**
+ * Verifies the 16-byte AES-CCM tag and associated data before writing plaintext.
+ *
+ * Use separate buffers, a 16-byte key and a 12-byte nonce unique to this key. The plaintext limit
+ * is 16777215 bytes. Use exactly `sealed.length - 16` bytes in `dst`.
+ *
+ * **Returns** `false` on an invalid length or authentication failure, leaving `dst` unchanged.
+ * Only use the output on `true`.
+ */
 nodiscard fun aes_ccm_open(dst: span<uint8>, key: span<view uint8>, nonce: span<view uint8>,
                            aad: span<view uint8>, sealed: span<view uint8>): bool =
     process(dst, key, nonce, aad, sealed, 16, true)
 
-/** RFC 6655 §6.1. Use only for an explicitly negotiated CCM_8 suite.
- * The 8-byte tag length is bound into the MAC. Never truncate a CCM tag. */
+/**
+ * Encrypts `plaintext` with AES-CCM_8 and authenticates `aad`. Writes the ciphertext followed by
+ * an 8-byte tag.
+ *
+ * Use separate buffers, a 16-byte key and a 12-byte nonce unique to this key. The plaintext limit
+ * is 16777215 bytes. Use only for negotiated CCM_8. Never truncate a CCM tag or retry a failed
+ * CCM operation with CCM_8. Reserve exactly `plaintext.length + 8` bytes in `dst`. Invalid sizes
+ * return `false` without writing.
+ */
 nodiscard fun aes_ccm_8_seal(dst: span<uint8>, key: span<view uint8>, nonce: span<view uint8>,
                              aad: span<view uint8>, plaintext: span<view uint8>): bool =
     process(dst, key, nonce, aad, plaintext, 8, false)
 
-/** Authenticate the CCM_8 tag before writing sealed.length - 8 bytes.
- * A failure leaves dst untouched. Never retry a failed CCM open as CCM_8. */
+/**
+ * Verifies the 8-byte AES-CCM_8 tag and associated data before writing plaintext.
+ *
+ * Use separate buffers, a 16-byte key and a 12-byte nonce unique to this key. The plaintext limit
+ * is 16777215 bytes. Use only for negotiated CCM_8. Never truncate a CCM tag or retry a failed
+ * CCM operation with CCM_8. Use exactly `sealed.length - 8` bytes in `dst`.
+ *
+ * **Returns** `false` on an invalid length or authentication failure, leaving `dst` unchanged.
+ * Only use the output on `true`.
+ */
 nodiscard fun aes_ccm_8_open(dst: span<uint8>, key: span<view uint8>, nonce: span<view uint8>,
                              aad: span<view uint8>, sealed: span<view uint8>): bool =
     process(dst, key, nonce, aad, sealed, 8, true)

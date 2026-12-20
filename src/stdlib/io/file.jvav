@@ -5,36 +5,85 @@ import std.memory
 import std.memory.allocator
 import std.io.file.device
 
-/** automatic requests population where MAP_POPULATE is available. */
-enum file_loading { automatic, on_demand, preload }
+/** Specifies when the system should try to load pages of a mapped file. Preloading is a hint. */
+enum file_loading {
+    /** Uses the platform default and requests page population where `MAP_POPULATE` is available. */
+    automatic,
+    /** Maps the file without requesting preload. Pages can be loaded when first accessed. */
+    on_demand,
+    /**
+     * Asks the system to load pages in advance when supported. Pages may still be loaded on
+     * demand.
+     */
+    preload
+}
 
-/** Reasons why opening, mapping or creating a file failed. */
-enum file_error { invalid_path, not_found, access_denied, not_regular, too_large, open_failed, mapping_failed, already_exists }
+/** Identifies the reason a file could not be opened, mapped or created. */
+enum file_error {
+    /** The path is invalid, empty, longer than 4095 UTF-8 bytes or contains a zero byte. */
+    invalid_path,
+    /** The specified file or a directory in its path could not be found. */
+    not_found,
+    /** The system denied the requested file access. */
+    access_denied,
+    /** The path does not identify a regular file that can be mapped. */
+    not_regular,
+    /** The file is too large to map on this target. */
+    too_large,
+    /** The system could not open or create the file for another reason. */
+    open_failed,
+    /** The file was opened but its contents could not be mapped into memory. */
+    mapping_failed,
+    /** The requested path already exists. Creation leaves the existing file untouched. */
+    already_exists
+}
 
 /**
- * Copies share the mapping until the last owner leaves scope. Borrow bytes
- * from a live owner. Keep the file stable while mapped. Writes are private.
+ * Provides a private memory view of a regular file. Changes to the view are not written back to
+ * the file.
+ *
+ * Copies share the same mapping. Keep an owner alive while using the bytes and keep the file
+ * stable until the last owner releases the mapping.
  */
 class mapped_file {
+    /** Gets a borrowed view of the mapped bytes. An empty file yields a valid view of length zero. */
     val bytes: span<uint8>
+    /** Keeps the underlying file mapping alive while the byte view is in use. */
     val mapping: file_mapping
 }
 
-/** Shared, unbuffered output. The descriptor belongs to owner. Use close
- * explicitly to observe errors. Last release closes any remaining handle. */
+/**
+ * Represents a shared, unbuffered file opened for writing.
+ *
+ * Call `close` explicitly to handle errors. Releasing the last reference closes any remaining
+ * handle.
+ */
 class output_file {
+    /** Owns the shared file handle and its storage until the last reference is released. */
     val owner: file_owner
+    /** Refers to the handle storage managed by `owner`. Do not release it separately. */
     val slot: uintptr*
 }
 
-/** Open mapped input or create new output without constructing a file object. */
+/** Provides static methods for mapping an existing file or creating a new output file. */
 class file {
-    /** Open a regular file using the native loading policy. Throws file_error on failure. */
+    /**
+     * Opens a regular file as a private memory mapping using the default loading policy.
+     *
+     * **Returns** A `mapped_file` with a byte view, which is empty for a zero-length file.
+     *
+     * **Exceptions** Throws `file_error` if opening or mapping fails.
+     */
     nodiscard static fun open(path: string_view): mapped_file = try map(path, file_loading.automatic)
 
     /**
-     * Accepts 1..4095 UTF-8 bytes without embedded zeros. Preloading is a hint.
-     * Throws file_error on failure. Empty files have a valid zero-length span.
+     * Maps a regular file into memory using the requested page loading policy.
+     *
+     * Supply a path of 1 to 4095 UTF-8 bytes without embedded zeros. An empty file returns an
+     * empty view. Changes to the view are private.
+     *
+     * **Exceptions** Throws `file_error` for an invalid path, an open failure or a mapping
+     * failure.
      */
     nodiscard static fun map(path: string_view, loading: file_loading): mapped_file {
         val pool = allocator<uint8>()
@@ -54,7 +103,14 @@ class file {
         }
     }
 
-    /** Create a new file without replacing any existing path. Throws file_error. */
+    /**
+     * Creates a new file for writing without overwriting an existing file.
+     *
+     * **Returns** An open `output_file`. Call `close` to observe close errors.
+     *
+     * **Exceptions** Throws `file_error` on failure, including `already_exists` if the path is
+     * taken.
+     */
     nodiscard static fun create(path: string_view): output_file {
         val pool = allocator<uint8>()
         val name = try copy_path(path, pool)
@@ -70,16 +126,44 @@ class file {
 }
 
 // Keep the original unqualified and fully qualified function calls available.
+/**
+ * Opens a regular file as a private memory mapping using the default loading policy.
+ *
+ * **Returns** A `mapped_file` with a byte view, which is empty for a zero-length file.
+ *
+ * **Exceptions** Throws `file_error` if opening or mapping fails.
+ */
 nodiscard fun open(path: string_view): mapped_file = try file.open(path)
+/**
+ * Maps a regular file into memory using the requested page loading policy.
+ *
+ * Supply a path of 1 to 4095 UTF-8 bytes without embedded zeros. An empty file returns an empty
+ * view. Changes to the view are private.
+ *
+ * **Exceptions** Throws `file_error` for an invalid path, an open failure or a mapping failure.
+ */
 nodiscard fun map(path: string_view, loading: file_loading): mapped_file = try file.map(path, loading)
+/**
+ * Creates a new file for writing without overwriting an existing file.
+ *
+ * **Returns** An open `output_file`. Call `close` to observe close errors.
+ *
+ * **Exceptions** Throws `file_error` on failure, including `already_exists` if the path is taken.
+ */
 nodiscard fun create(path: string_view): output_file = try file.create(path)
 
+/** Indicates whether this file still has an open output handle. */
 fun output_file.is_open(): bool {
     val slot = this.slot
     unsafe { return slot != nullptr && *slot != ~(uintptr)0 }
 }
 
-/** Zero means success or already closed. Retry only if is_open() remains true. */
+/**
+ * Closes the file for all references and returns the close status.
+ *
+ * Zero means success or an already closed file. After an error retry only if `is_open()` remains
+ * true.
+ */
 nodiscard fun output_file.close(): int {
     if (this.slot == nullptr) return -1
     unsafe { return jvav_close_output_file(this.slot) }
@@ -88,13 +172,13 @@ nodiscard fun output_file.close(): int {
 // Keep the maximum path off the stack so Windows needs no stack probe.
 private fun copy_path(path: string_view, pool: allocator<uint8>): uint8* {
     if (path.empty() || path.size() >= 4096) throw file_error.invalid_path
-    for (var i: usize = 0 : i < path.size() : i += 1) {
+    for (var i: usize = 0; i < path.size(); i += 1) {
         if (path[i] == 0) throw file_error.invalid_path
     }
     val dst = pool.allocate(path.size() + 1)
     unsafe {
         val bytes = span<uint8>(dst, path.size() + 1)
-        for (var i: usize = 0 : i < path.size() : i += 1) bytes[i] = path[i]
+        for (var i: usize = 0; i < path.size(); i += 1) bytes[i] = path[i]
         bytes[path.size()] = 0
     }
     return dst

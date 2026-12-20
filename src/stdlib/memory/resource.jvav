@@ -5,21 +5,36 @@ import std.runtime
 
 // Only pages with available slots are linked. A dedicated large allocation
 // uses the same header but never enters a list. The heap is single threaded.
+/**
+ * Tracks the storage and live allocations in one heap page. Large allocations use a dedicated
+ * page.
+ */
 struct page {
+    /** Links to the preceding page with free slots in this size class. */
     var previous: page*
+    /** Links to the next page with free slots in this size class. */
     var next: page*
+    /** Points to the first slot available for reuse. */
     var recycled: slot*
+    /** Counts the allocations still in use on this page. */
     var live: usize
+    /** Gets the number of allocations the page can hold. */
     var capacity: usize
+    /** Gets the size of the page mapping in bytes. */
     var bytes: usize
+    /** Identifies the size class used to find free space on this page. */
     var bucket: usize
 }
 
+/** Identifies the owning page of an allocated block or the next block in a free list. */
 union slot {
+    /** Points to the page that owns this allocated slot. */
     var owner: page*
+    /** Links to the next free slot on this page. */
     var next: slot*
 }
 
+/** Lists pages with free slots by size class. */
 var available: page*[7] = {}
 
 private unsafe noexcept fun insert_page(p: page*) {
@@ -82,9 +97,19 @@ private unsafe noexcept fun reserve_slot(bytes: usize): slot* {
     }
 }
 
-/** Replace this namespace to supply both allocation methods. */
+/**
+ * Provides aligned byte storage for the default native allocator. This heap requires serialized
+ * access.
+ *
+ * Replace `std.memory.resource` to supply both allocation and release operations.
+ */
 struct heap {
-    /** Return aligned uninitialized storage, or nullptr for zero bytes. */
+    /**
+     * Reserves `bytes` uninitialized bytes at an address aligned to `alignment` bytes.
+     *
+     * **Returns** A pointer to the allocation, or `nullptr` for zero bytes. Alignment must be a
+     * nonzero power of two. Invalid alignment, overflow or allocation failure stops execution.
+     */
     static unsafe noexcept fun allocate(bytes: usize, alignment: usize): void* {
         if (alignment == 0 || (alignment & (alignment - 1)) != 0) fastfail()
         if (bytes == 0) return nullptr
@@ -102,7 +127,12 @@ struct heap {
         }
     }
 
-    /** Release once with the original byte count and alignment. */
+    /**
+     * Releases a block returned by `heap.allocate`. A null pointer has no effect.
+     *
+     * Use the original address, byte count and alignment. Release the block only once and do not
+     * access it afterwards.
+     */
     static unsafe noexcept fun deallocate(address: void*, bytes: usize, alignment: usize) {
         if (address == nullptr) return
         unsafe {

@@ -1409,7 +1409,7 @@ eorv	EORV_VPZ_B	instruction	eorv $Vd, $Pg, $Zn	(ins PPR3bAny:$Pg, ZPR8:$Zn)	(out
 eorv	EORV_VPZ_D	instruction	eorv $Vd, $Pg, $Zn	(ins PPR3bAny:$Pg, ZPR64:$Zn)	(outs FPR64asZPR:$Vd)	[]	[]	-	HasSVE_or_SME	-	LLVM features: SVE_or_SME
 eorv	EORV_VPZ_H	instruction	eorv $Vd, $Pg, $Zn	(ins PPR3bAny:$Pg, ZPR16:$Zn)	(outs FPR16asZPR:$Vd)	[]	[]	-	HasSVE_or_SME	-	LLVM features: SVE_or_SME
 eorv	EORV_VPZ_S	instruction	eorv $Vd, $Pg, $Zn	(ins PPR3bAny:$Pg, ZPR32:$Zn)	(outs FPR32asZPR:$Vd)	[]	[]	-	HasSVE_or_SME	-	LLVM features: SVE_or_SME
-eret	ERET	instruction	eret	(ins)	(outs)	[]	[]	-	-	-	Exception return. Privileged execution.
+eret	ERET	instruction	eret	(ins)	(outs)	[]	[]	-	-	-	Returns from an exception and restores the saved execution state. Requires privileged execution.
 eretaa	ERETAA	instruction	eretaa	(ins)	(outs)	[LR, SP]	[]	-	HasPAuth	-	LLVM features: PAuth
 eretab	ERETAB	instruction	eretab	(ins)	(outs)	[LR, SP]	[]	-	HasPAuth	-	LLVM features: PAuth
 esb	anonymous_16511	InstAlias	esb	(ins imm0_127:$imm)	(outs)	[]	[]	-	HasRAS	(HINT 16)	LLVM features: RAS
@@ -3121,7 +3121,7 @@ histcnt	HISTCNT_ZPzZZ_D	instruction	histcnt $Zd, $Pg/z, $Zn, $Zm	(ins PPR3bAny:$
 histcnt	HISTCNT_ZPzZZ_S	instruction	histcnt $Zd, $Pg/z, $Zn, $Zm	(ins PPR3bAny:$Pg, ZPR32:$Zn, ZPR32:$Zm)	(outs ZPR32:$Zd)	[]	[]	-	HasSVE2	-	LLVM features: SVE2
 histseg	HISTSEG_ZZZ	instruction	histseg $Zd, $Zn, $Zm	(ins ZPR8:$Zn, ZPR8:$Zm)	(outs ZPR8:$Zd)	[]	[]	-	HasSVE2	-	LLVM features: SVE2
 hlt	HLT	instruction	hlt $imm	(ins timm32_0_65535:$imm)	(outs)	[]	[]	-	-	-	-
-hvc	HVC	instruction	hvc $imm	(ins timm32_0_65535:$imm)	(outs)	[]	[]	-	-	-	Hypervisor call. Depends on EL2 and trap configuration.
+hvc	HVC	instruction	hvc $imm	(ins timm32_0_65535:$imm)	(outs)	[]	[]	-	-	-	Requests a service from the hypervisor. Behavior depends on EL2 and trap settings.
 ic	anonymous_31077	system-alias	ic IALLUIS	none	-	-	-	-	-	sys	System operation. Access depends on exception level and traps.
 ic	anonymous_31078	system-alias	ic IALLU	none	-	-	-	-	-	sys	System operation. Access depends on exception level and traps.
 ic	anonymous_31079	system-alias	ic IVAU	register	-	-	-	-	-	sys	System operation. Access depends on exception level and traps.
@@ -6757,7 +6757,7 @@ smaxv	SMAXVv4i16v	instruction	smaxv{ $Rd, $Rn.4h|.4h $Rd, $Rn}	(ins V64:$Rn)	(ou
 smaxv	SMAXVv4i32v	instruction	smaxv{ $Rd, $Rn.4s|.4s $Rd, $Rn}	(ins V128:$Rn)	(outs FPR32:$Rd)	[]	[]	-	HasNEON	-	LLVM features: NEON
 smaxv	SMAXVv8i16v	instruction	smaxv{ $Rd, $Rn.8h|.8h $Rd, $Rn}	(ins V128:$Rn)	(outs FPR16:$Rd)	[]	[]	-	HasNEON	-	LLVM features: NEON
 smaxv	SMAXVv8i8v	instruction	smaxv{ $Rd, $Rn.8b|.8b $Rd, $Rn}	(ins V64:$Rn)	(outs FPR8:$Rd)	[]	[]	-	HasNEON	-	LLVM features: NEON
-smc	SMC	instruction	smc $imm	(ins timm32_0_65535:$imm)	(outs)	[]	[]	-	HasEL3	-	Secure monitor call. Depends on exception level and trap configuration.
+smc	SMC	instruction	smc $imm	(ins timm32_0_65535:$imm)	(outs)	[]	[]	-	HasEL3	-	Requests a service from the secure monitor. Behavior depends on the exception level and trap settings.
 smin	SMINWri	instruction	smin $Rd, $Rn, $imm	(ins GPR32:$Rn, simm8_32b:$imm)	(outs GPR32:$Rd)	[]	[]	-	HasCSSC	-	LLVM features: CSSC
 smin	SMINWrr	instruction	smin $Rd, $Rn, $Rm	(ins GPR32:$Rn, GPR32:$Rm)	(outs GPR32:$Rd)	[]	[]	-	HasCSSC	-	LLVM features: CSSC
 smin	SMINXri	instruction	smin $Rd, $Rn, $imm	(ins GPR64:$Rn, simm8_64b:$imm)	(outs GPR64:$Rd)	[]	[]	-	HasCSSC	-	LLVM features: CSSC

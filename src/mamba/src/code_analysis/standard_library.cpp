@@ -38,7 +38,7 @@ namespace mamba {
         constexpr std::pair<std::string_view, source_target> targets[] = {
             { "linux_arm64", linux_arm64 }, { "linux_x86_64", linux_x86_64 },
             { "darwin_arm64", darwin_arm64 }, { "darwin_x86_64", darwin_x86_64 },
-            { "windows", windows }, { "provider", provider }
+            { "windows", windows }, { "provider", provider }, { "vulkan", vulkan }
         };
 
         std::string_view selector(std::string_view source) {
@@ -54,10 +54,10 @@ namespace mamba {
         const auto label = selector(source);
         if (label.empty()) return true;
         if (label == "arm64") return target == linux_arm64 || target == darwin_arm64;
-        if (label == "hosted") return target != provider;
+        if (label == "hosted") return target != provider && target != vulkan;
         if (label == "linux") return target == linux_x86_64 || target == linux_arm64;
         if (label == "darwin") return target == darwin_x86_64 || target == darwin_arm64;
-        if (label == "posix") return target != windows && target != provider;
+        if (label == "posix") return target != windows && target != provider && target != vulkan;
         for (auto [name, candidate] : targets) if (label == name) return target == candidate;
         // Never hide a source on account of an unrecognized comment.
         return true;
@@ -114,6 +114,12 @@ namespace mamba {
             for (std::size_t i = 0; i < kinds.size();) {
                 const auto keyword = kinds[i++];
                 if (keyword == semicolon) continue;
+                // Both standalone and trailing link requests can precede more imports.
+                if (keyword == identifier && i < kinds.size() && kinds[i] == string_literal &&
+                    source.substr(tokens.starts[i - 1], tokens.lengths[i - 1]) == "link") {
+                    ++i;
+                    continue;
+                }
                 if (keyword != namespace_keyword && keyword != import_keyword) break;
                 if (i == kinds.size() || kinds[i] != identifier) break;
                 const auto start = tokens.starts[i];
@@ -121,7 +127,10 @@ namespace mamba {
                 const auto end = tokens.starts[i] + tokens.lengths[i];
                 auto name = path_name(source.substr(start, end - start));
                 if (keyword == namespace_keyword) scope.name = std::move(name);
-                else scope.imports.push_back(std::move(name));
+                else {
+                    if ((name == "C" || name == "cpp") && i + 1 < kinds.size() && kinds[i + 1] == string_literal) ++i;
+                    scope.imports.push_back(std::move(name));
+                }
                 ++i;
             }
             return scope;

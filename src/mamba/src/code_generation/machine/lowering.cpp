@@ -62,15 +62,15 @@ namespace mamba::machine {
                     return component_bits(machine, scalar_width(part)) == scalar_width(part);
                 });
             };
-            if (function.variadic || (function.return_type != type_symbol::void_type && !supports(function.return_type))) return false;
+            if (function.variadic || function.c_variadic || (function.return_type != type_symbol::void_type && !supports(function.return_type))) return false;
             for (const auto param : context.runtime_parameters(id)) {
                 const auto& parameter = std::get<parameter_symbol>(context[param].value);
-                if (parameter.borrow != borrow_kind::none && is_struct_type(parameter.type)) {
+                if (parameter.by_address() && is_struct_type(parameter.type)) {
                     // The ABI carries one address even when the record has multiple fields.
                     if (!native || !supports(usize_type) || value_components(context, parameter.type).empty()) return false;
                     continue;
                 }
-                if (parameter.borrow != borrow_kind::none && (!native || !has_layout(parameter.type))) return false;
+                if (parameter.borrow != borrow_kind::none && (!native || !has_native_scalar_layout(parameter.type))) return false;
                 if (!supports(parameter.type)) return false;
             }
             return true;
@@ -266,13 +266,24 @@ namespace mamba::machine {
 
             bool in_memory(symbol_id id) const {
                 const auto& current = calls.back();
-                return current.objects.contains(id.index) || current.borrows.contains(id.index) || (object && object->global(id));
+                const auto* variable = std::get_if<variable_symbol>(&context[id].value);
+                return (variable && variable->borrowed_field) || current.objects.contains(id.index) ||
+                    current.borrows.contains(id.index) || (object && object->global(id));
             }
 
             value_id location(symbol_id id) {
                 const auto& current = calls.back();
                 if (const auto it = current.borrows.find(id.index); it != current.borrows.end()) return it->second;
                 if (const auto it = current.objects.find(id.index); it != current.objects.end()) return frame_address(it->second);
+                // A projected alias has no independent register to save on a
+                // control-flow edge. Recompute its fixed offset from the owner.
+                if (const auto* variable = std::get_if<variable_symbol>(&context[id].value); variable && variable->borrowed_field) {
+                    const auto& file = context.files[id.file_index];
+                    const auto node = *variable->borrowed_field;
+                    const auto& field = *file.expression_for(node)->operation;
+                    const auto offset = context.declarations.layout_of(field.operand_type).offsets.at(field.field_index);
+                    return byte_offset(location(*file.symbol_for(node)), offset);
+                }
                 if (object) {
                     if (const auto* global = object->global(id)) return address_of_symbol(global->name);
                 }
@@ -282,7 +293,7 @@ namespace mamba::machine {
             unsigned memory_bits(type_symbol type) const {
                 if (type == type_symbol::boolean) return 8;
                 if (is_enum_type(type)) return 32;
-                if (!has_layout(type)) unsupported();
+                if (!has_native_scalar_layout(type)) unsupported();
                 return static_cast<unsigned>(stride(type) * 8);
             }
 
@@ -291,13 +302,28 @@ namespace mamba::machine {
                 return scalar(binary({ token_kind::plus, usize_type, usize_type }, { base }, literal(offset, storage_width(usize_type))));
             }
 
+            std::size_t field_width(type_symbol type) const {
+                return is_struct_type(type) ? value_components(context, type).size() : 1;
+            }
+
+            integer field_value(const integer& value, type_symbol type, std::size_t index) const {
+                const auto& fields = context.declarations.native_definition(type).fields;
+                std::size_t first = 0;
+                for (std::size_t i = 0; i < index; ++i) first += field_width(fields.at(i).second);
+                const auto end = first + field_width(fields.at(index).second);
+                if (end > value.size()) unsupported();
+                return integer(value.begin() + first, value.begin() + end);
+            }
+
             integer load(value_id address, type_symbol type) {
                 if (is_struct_type(type)) {
                     const auto& fields = context.declarations.native_definition(type).fields;
                     const auto layout = context.declarations.layout_of(type);
                     integer value;
-                    for (std::size_t i = 0; i < fields.size(); ++i)
-                        value.push_back(scalar(load(byte_offset(address, layout.offsets.at(i)), fields[i].second)));
+                    for (std::size_t i = 0; i < fields.size(); ++i) {
+                        const auto field = load(byte_offset(address, layout.offsets.at(i)), fields[i].second);
+                        value.insert(value.end(), field.begin(), field.end());
+                    }
                     return value;
                 }
                 const bool sign = is_integer(type) && !is_unsigned_integer(type);
@@ -308,9 +334,14 @@ namespace mamba::machine {
                 if (is_struct_type(type)) {
                     const auto& fields = context.declarations.native_definition(type).fields;
                     const auto layout = context.declarations.layout_of(type);
-                    if (fields.size() != value.size()) unsupported();
-                    for (std::size_t i = 0; i < fields.size(); ++i)
-                        store(byte_offset(address, layout.offsets.at(i)), { value[i] }, fields[i].second);
+                    std::size_t first = 0;
+                    for (std::size_t i = 0; i < fields.size(); ++i) {
+                        const auto end = first + field_width(fields[i].second);
+                        if (end > value.size()) unsupported();
+                        store(byte_offset(address, layout.offsets.at(i)), integer(value.begin() + first, value.begin() + end), fields[i].second);
+                        first = end;
+                    }
+                    if (first != value.size()) unsupported();
                     return;
                 }
                 code.schedule(register_action{ "memory_store", {}, { address, scalar(value) }, { memory_bits(type) } });
@@ -391,6 +422,11 @@ namespace mamba::machine {
 
             integer constant(const constant_value& value, type_symbol type) {
                 if (const auto* text = std::get_if<constant_string>(&value)) {
+                    if (object && is_pointer(type)) {
+                        const auto unit = stride(pointee(type));
+                        const auto& data = object->text((*text)->substr(0, (*text)->size() - unit), unit);
+                        return { address_of_symbol(data.name) };
+                    }
                     if (!object || !is_text(type)) unsupported();
                     const auto& data = object->text(**text, stride(text_unit(type)));
                     return { address_of_symbol(data.name), scalar(literal((*text)->size(), storage_width(usize_type))) };
@@ -408,7 +444,8 @@ namespace mamba::machine {
                     if (fields.size() != (*record)->elements.size()) unsupported();
                     integer result;
                     for (std::size_t i = 0; i < fields.size(); ++i) {
-                        result.push_back(scalar(constant((*record)->elements[i], fields[i].second)));
+                        const auto field = constant((*record)->elements[i], fields[i].second);
+                        result.insert(result.end(), field.begin(), field.end());
                     }
                     return result;
                 }
@@ -671,8 +708,10 @@ namespace mamba::machine {
                     return load(address(file, bindings, node), bound->type);
                 if (std::holds_alternative<qualified_name_expression>(syntax)) {
                     if (!bound->operation || !is_struct_type(bound->operation->operand_type)) unsupported();
-                    const auto receiver = read(bindings, *file.symbol_for(node), bound->operation->operand_type);
-                    return { receiver.at(bound->operation->field_index) };
+                    const auto receiver = *file.symbol_for(node);
+                    if (in_memory(receiver)) return load(address(file, bindings, node), bound->type);
+                    const auto type = bound->operation->operand_type;
+                    return field_value(read(bindings, receiver, type), type, bound->operation->field_index);
                 }
                 if (const auto* group = std::get_if<parenthesized_expression>(&syntax)) {
                     return expression(file, bindings, group->expression);
@@ -704,7 +743,7 @@ namespace mamba::machine {
                     switch (op->operation) {
                         case token_kind::star: return load(scalar(operand), bound->type);
                         case token_kind::dot:
-                            if (is_struct_type(bound->operation->operand_type)) return { operand.at(bound->operation->field_index) };
+                            if (is_struct_type(bound->operation->operand_type)) return field_value(operand, bound->operation->operand_type, bound->operation->field_index);
                             unsupported();
                         case token_kind::open_parenthesis: {
                             const auto from = bound->operation->operand_type;
@@ -762,7 +801,10 @@ namespace mamba::machine {
                             return { offset_address(span.front(), element, offset, usize_type), count };
                         }
                         integer result;
-                        for (const auto argument : call->arguments) result.push_back(scalar(expression(file, bindings, argument)));
+                        for (const auto argument : call->arguments) {
+                            const auto field = expression(file, bindings, argument);
+                            result.insert(result.end(), field.begin(), field.end());
+                        }
                         return result;
                     }
                     if (object && text_instruction(call->instruction)) return text_call(file, bindings, *call, bound->type);
@@ -780,14 +822,26 @@ namespace mamba::machine {
                     const auto& declaration = context.function_syntax(*callee);
                     for (std::size_t step = 0; step < call->arguments.size(); ++step) {
                         const auto i = call->parameter_at(step);
-                        const auto& parameter = declaration.parameters.at(i);
+                        const auto param = std::get<function_symbol>(context[*callee].value).parameters.at(i);
+                        const auto& parameter = std::get<parameter_symbol>(context[param].value);
                         if (parameter.requires_constant) continue;
                         const auto argument = call->arguments[i];
-                        if (const auto copy = file.syntax.tree.copied_argument(argument)) args[i] = inputs.empty() ? args[*copy] : inputs[*copy];
-                        else if (file.syntax.tree.default_call(*call, i))
-                            args[i] = expression_value(file, bindings, argument, file.expression_for(argument), args);
-                        else if (parameter.borrow == borrow_kind::none) args[i] = expression(file, bindings, argument);
-                        else args[i] = { address(file, bindings, argument) };
+                        if (const auto copy = file.syntax.tree.copied_argument(argument)) {
+                            args[i] = inputs.empty() ? args[*copy] : inputs[*copy];
+                            continue;
+                        }
+                        const bool evaluate = file.syntax.tree.default_call(*call, i) != nullptr;
+                        if (parameter.by_address() && !evaluate && (!parameter.implicit_borrow || file.borrow_in_place(argument))) {
+                            args[i] = { address(file, bindings, argument) };
+                            continue;
+                        }
+                        args[i] = evaluate ? expression_value(file, bindings, argument, file.expression_for(argument), args)
+                                           : expression(file, bindings, argument);
+                        if (parameter.by_address()) {
+                            const auto temporary = frame_address(reserve_object(parameter.type));
+                            store(temporary, args[i], parameter.type);
+                            args[i] = { temporary };
+                        }
                     }
                     if (declaration.has_constant_parameters()) {
                         std::size_t next = 0;
@@ -813,7 +867,7 @@ namespace mamba::machine {
 
             std::vector<type_symbol> parameter_parts(symbol_id id) const {
                 const auto& param = std::get<parameter_symbol>(context[id].value);
-                if (param.borrow != borrow_kind::none) return { usize_type };
+                if (param.by_address()) return { usize_type };
                 return value_components(context, param.type);
             }
 
@@ -841,7 +895,7 @@ namespace mamba::machine {
                         const auto& p = std::get<parameter_symbol>(context[param].value);
                         const auto& location = layout.locations.at(i++);
                         const bool narrow = p.type == type_symbol::boolean || (is_integer(p.type) && integer_width(p.type) < 32);
-                        if (p.borrow == borrow_kind::none && narrow && location.position >= limit) {
+                        if (!p.by_address() && narrow && location.position >= limit) {
                             throw std::invalid_argument(language(msg::machine_entry, context[id].name));
                         }
                     }
@@ -873,7 +927,7 @@ namespace mamba::machine {
                 const auto value = expression(file, bindings, receiver);
                 if (!target.field) return scalar(value);
                 const auto type = file.expression_for(receiver)->type;
-                if (is_struct_type(type)) return value.at(*target.field);
+                if (is_struct_type(type)) return scalar(field_value(value, type, *target.field));
                 if (!is_struct_pointer(type)) unsupported();
                 const auto offset = context.declarations.layout_of(pointee(type)).offsets.at(*target.field);
                 return scalar(load(byte_offset(scalar(value), offset), target.type));
@@ -924,7 +978,7 @@ namespace mamba::machine {
                 for (const auto node : block.operations) {
                     if (const auto* expr = file.expression_for(node); expr && expr->evaluated_void) continue;
                     if (const auto* sequence = std::get_if<assembly_expression>(&file.syntax.tree[node].value)) {
-                        append_instructions(code, machine, file.source.scope.file_index, *sequence);
+                        code.schedule(native_sequence{ encode_instructions(code, machine, file.source.scope.file_index, *sequence) });
                         continue;
                     }
                     if (const auto* var = std::get_if<variable_declaration>(&file.syntax.tree[node].value)) {
@@ -932,6 +986,7 @@ namespace mamba::machine {
                         const auto symbol = file.symbol_for(node).value();
                         const auto id = symbol.index;
                         const auto type = local_type(file, id);
+                        if (std::get<variable_symbol>(context[symbol].value).borrowed_field) continue;
                         if (is_fixed_array(type)) {
                             if (!object) unsupported();
                             initialize_array(file, bindings, calls.back().objects.at(id), type, var->initializer);
@@ -972,12 +1027,13 @@ namespace mamba::machine {
                 auto& current = calls.back();
                 auto allocate = [&](symbol_id id, type_symbol type) {
                     if (object->global(id) || current.borrows.contains(id.index)) return;
+                    if (const auto* variable = std::get_if<variable_symbol>(&context[id].value); variable && variable->borrowed_field) return;
                     if (!is_fixed_array(type) && !access.addressed.contains(id.index)) return;
                     current.objects.emplace(id.index, reserve_object(type));
                 };
                 for (const auto id : context.runtime_parameters(current.function)) {
                     const auto& p = std::get<parameter_symbol>(context[id].value);
-                    if (p.borrow != borrow_kind::none) {
+                    if (p.by_address()) {
                         current.borrows.emplace(id.index, scalar(parameters.at(id.index)));
                         parameters.erase(id.index);
                     } else if (access.addressed.contains(id.index)) {
@@ -1306,7 +1362,7 @@ namespace mamba::machine {
                 if (const auto* body = instruction_body(context, entry)) {
                     if (code.constant_time) throw std::invalid_argument(language(msg::constant_time_control));
                     if (object) code.frame.emplace();
-                    return encode_body(code, machine, entry, *body);
+                    return encode_instructions(code, machine, entry.file_index, *body);
                 }
                 const auto* stack = std::get_if<stack_layout>(&machine.storage);
                 const auto* registers = std::get_if<register_file>(&machine.storage);
@@ -1338,7 +1394,7 @@ namespace mamba::machine {
                             arg.push_back(code.create({ location.bits, {}, slot }));
                         }
                         const auto& symbol = std::get<parameter_symbol>(context[param].value);
-                        if (symbol.borrow == borrow_kind::none) arg = normalize(std::move(arg), symbol.type);
+                        if (!symbol.by_address()) arg = normalize(std::move(arg), symbol.type);
                         args.push_back(std::move(arg));
                     }
                     code.output_slot = code.frame_slots;
@@ -1388,6 +1444,7 @@ namespace mamba {
         const auto& context = lowered ? *lowered : source;
         if (!object) context.require_portable_storage();
         const auto& language = context.files.at(0).syntax.language;
+        if (context.has_dynamic_imports) throw std::invalid_argument(language(msg::dynamic_import_target));
         const auto found = context.machines.find(architecture);
         if (found == context.machines.end()) {
             for (const auto& file : context.files) {
@@ -1442,7 +1499,7 @@ namespace mamba {
                 generate(retry);
             }
         }
-        return machine::write_object(static_cast<machine::object_format>(format), machine_id, functions, builder.data);
+        return machine::write_object(static_cast<machine::object_format>(format), machine_id, functions, builder.data, context.native_libraries);
     }
 
     std::string emit_machine(const compilation_context& context, std::string_view architecture, std::string_view entry, std::span<const std::string_view> cpu_features) {

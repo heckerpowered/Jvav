@@ -8,7 +8,7 @@ namespace mamba {
         type_symbol component(const declaration_index& declarations, const namespace_scope& scope, std::string_view name) {
             bool ambiguous = false;
             const auto type = declarations.resolve(scope, name, ambiguous);
-            if (ambiguous || declarations.scalar(scope, name)) return type_symbol::error;
+            if (ambiguous || declarations.incomplete(type) || declarations.scalar(scope, name)) return type_symbol::error;
             if (function_value_type(type) || type == type_symbol::void_type) return type;
             return type_symbol::error;
         }
@@ -47,11 +47,11 @@ namespace mamba {
         return found == written_callbacks.end() ? callback_paths{} : found->second;
     }
 
-    void declaration_index::resolve_function_types(pending_types& pending) {
-        // A callback may mention a later alias, including one imported from
-        // another file. A cycle never produces a callable type.
-        while (!pending.function_types.empty()) {
-            const auto progress = std::erase_if(pending.function_types, [&](const pending_types::signature_reference& ref) {
+    void declaration_index::resolve_signatures_and_aliases(pending_types& pending) {
+        // Aliases and callback signatures can depend on each other across files.
+        // Leave cycles and references to unpublished specializations pending.
+        while (!pending.function_types.empty() || !pending.aliases.empty()) {
+            const auto signatures_added = std::erase_if(pending.function_types, [&](const pending_types::signature_reference& ref) {
                 const auto type = intern(*this, pending.scopes[ref.file_index], ref);
                 if (type == type_symbol::error) return false;
                 written_signatures.emplace(std::pair{ ref.file_index, ref.spelling }, type);
@@ -67,17 +67,21 @@ namespace mamba {
                 if (!paths.empty()) written_callbacks.emplace(std::pair{ ref.file_index, ref.spelling }, std::move(paths));
                 return true;
             });
-            if (!progress) break;
-            std::erase_if(pending.aliases, [&](const auto& alias) {
+            const auto aliases_added = std::erase_if(pending.aliases, [&](const auto& alias) {
                 const auto& ref = alias.second;
-                const auto found = written_signatures.find({ ref.file_index, ref.target });
-                if (found == written_signatures.end()) return false;
-                auto& scalar = scalars[alias.first];
-                scalar.base = found->second;
-                scalar.callbacks = callback_requirements(pending.scopes[ref.file_index], ref.target);
-                types.at(scalar.name) = found->second;
+                const auto& scope = pending.scopes[ref.file_index];
+                bool ambiguous = false;
+                const auto type = resolve(scope, ref.target, ambiguous);
+                if (type == type_symbol::error || ambiguous) return false;
+                auto& entry = scalars[alias.first];
+                entry.base = type;
+                entry.alias_of = scalar(scope, ref.target);
+                entry.read_only = read_only_pointer(ref.target) || read_only_alias(scope, ref.target);
+                entry.callbacks = callback_requirements(scope, ref.target);
+                types.at(entry.name) = type;
                 return true;
             });
+            if (!signatures_added && !aliases_added) break;
         }
         for (const auto& ref : pending.functions) intern(*this, pending.scopes[ref.file_index], ref);
     }

@@ -1,0 +1,206 @@
+namespace std.cryptography
+
+import std.crypto.sha2
+import std.crypto.sha3
+
+/** Accumulates a SHA-2 digest. Copy the state to continue with a different suffix. */
+struct incremental_hash<Word> {
+    /** Preserves the initial chaining words and variant for resets. */
+    val initial: sha2_state<Word>
+    /** Holds the current message state. Prefer append_data and get_hash_and_reset. */
+    var state: sha2_state<Word>
+
+    /** Appends UTF-8 text or bytes in order. */
+    mut fun append_data<T>(data: T) {
+        val input = as_bytes(data)
+        this.state.update(input.bytes)
+    }
+
+    /** Returns a snapshot while preserving the current transcript. */
+    nodiscard view fun get_current_hash(): crypto_bytes {
+        val result = crypto_bytes.create(this.initial.digest_size)
+        this.state.digest(result.writable)
+        return result
+    }
+
+    /** Returns the current hash, wipes the message state and starts a new transcript. */
+    nodiscard mut fun get_hash_and_reset(): crypto_bytes {
+        val hash = this.get_current_hash()
+        this.reset()
+        return hash
+    }
+
+    /** Wipes the pending message and returns to the initial state. */
+    mut fun reset() {
+        this.state.clear()
+        this.state = this.initial
+    }
+}
+
+/** SHA-224 hashing. */
+class sha224 {
+    /** Returns the 28-byte digest for UTF-8 text or bytes. */
+    nodiscard static fun hash_data<T>(data: T): crypto_bytes {
+        val input = as_bytes(data)
+        val result = crypto_bytes.create(28)
+        sha2.sha224(result.writable, input.bytes)
+        return result
+    }
+
+    /** Starts an incremental SHA-224 hash. */
+    nodiscard static fun create(): incremental_hash<uint32> {
+        val initial = sha224_init()
+        return incremental_hash<uint32>(initial, initial)
+    }
+}
+
+/** SHA-256 hashing. */
+class sha256 {
+    /** Returns the 32-byte digest for UTF-8 text or bytes. */
+    nodiscard static fun hash_data<T>(data: T): crypto_bytes {
+        val input = as_bytes(data)
+        val result = crypto_bytes.create(32)
+        sha2.sha256(result.writable, input.bytes)
+        return result
+    }
+
+    /** Starts an incremental SHA-256 hash. */
+    nodiscard static fun create(): incremental_hash<uint32> {
+        val initial = sha256_init()
+        return incremental_hash<uint32>(initial, initial)
+    }
+}
+
+/** SHA-384 hashing. */
+class sha384 {
+    /** Returns the 48-byte digest for UTF-8 text or bytes. */
+    nodiscard static fun hash_data<T>(data: T): crypto_bytes {
+        val input = as_bytes(data)
+        val result = crypto_bytes.create(48)
+        sha2.sha384(result.writable, input.bytes)
+        return result
+    }
+
+    /** Starts an incremental SHA-384 hash. */
+    nodiscard static fun create(): incremental_hash<uint64> {
+        val initial = sha384_init()
+        return incremental_hash<uint64>(initial, initial)
+    }
+}
+
+/** SHA-512 hashing. */
+class sha512 {
+    /** Returns the 64-byte digest for UTF-8 text or bytes. */
+    nodiscard static fun hash_data<T>(data: T): crypto_bytes {
+        val input = as_bytes(data)
+        val result = crypto_bytes.create(64)
+        sha2.sha512(result.writable, input.bytes)
+        return result
+    }
+
+    /** Starts an incremental SHA-512 hash. */
+    nodiscard static fun create(): incremental_hash<uint64> {
+        val initial = sha512_init()
+        return incremental_hash<uint64>(initial, initial)
+    }
+}
+
+/** SHA-512/224 hashing. */
+class sha512_224 {
+    /** Returns the 28-byte digest for UTF-8 text or bytes. */
+    nodiscard static fun hash_data<T>(data: T): crypto_bytes {
+        val input = as_bytes(data)
+        val result = crypto_bytes.create(28)
+        sha2.sha512_224(result.writable, input.bytes)
+        return result
+    }
+
+    /** Starts an incremental SHA-512/224 hash. */
+    nodiscard static fun create(): incremental_hash<uint64> {
+        val initial = sha512_224_init()
+        return incremental_hash<uint64>(initial, initial)
+    }
+}
+
+/** SHA-512/256 hashing. */
+class sha512_256 {
+    /** Returns the 32-byte digest for UTF-8 text or bytes. */
+    nodiscard static fun hash_data<T>(data: T): crypto_bytes {
+        val input = as_bytes(data)
+        val result = crypto_bytes.create(32)
+        sha2.sha512_256(result.writable, input.bytes)
+        return result
+    }
+
+    /** Starts an incremental SHA-512/256 hash. */
+    nodiscard static fun create(): incremental_hash<uint64> {
+        val initial = sha512_256_init()
+        return incremental_hash<uint64>(initial, initial)
+    }
+}
+
+/** SHA3-224 hashing. */
+class sha3_224 {
+    /** Returns the 28-byte digest for UTF-8 text or bytes. */
+    nodiscard static fun hash_data<T>(data: T): crypto_bytes {
+        val input = as_bytes(data)
+        val result = crypto_bytes.create(28)
+        sha3.sha3_224(result.writable, input.bytes)
+        return result
+    }
+}
+
+/** SHA3-256 hashing. */
+class sha3_256 {
+    /** Returns the 32-byte digest for UTF-8 text or bytes. */
+    nodiscard static fun hash_data<T>(data: T): crypto_bytes {
+        val input = as_bytes(data)
+        val result = crypto_bytes.create(32)
+        sha3.sha3_256(result.writable, input.bytes)
+        return result
+    }
+}
+
+/** SHA3-384 hashing. */
+class sha3_384 {
+    /** Returns the 48-byte digest for UTF-8 text or bytes. */
+    nodiscard static fun hash_data<T>(data: T): crypto_bytes {
+        val input = as_bytes(data)
+        val result = crypto_bytes.create(48)
+        sha3.sha3_384(result.writable, input.bytes)
+        return result
+    }
+}
+
+/** SHA3-512 hashing. */
+class sha3_512 {
+    /** Returns the 64-byte digest for UTF-8 text or bytes. */
+    nodiscard static fun hash_data<T>(data: T): crypto_bytes {
+        val input = as_bytes(data)
+        val result = crypto_bytes.create(64)
+        sha3.sha3_512(result.writable, input.bytes)
+        return result
+    }
+}
+
+/** SHAKE128 extendable output. */
+class shake128 {
+    /** Returns length output bytes for UTF-8 text or bytes. */
+    nodiscard static fun hash_data<T>(data: T, length: usize): crypto_bytes {
+        val input = as_bytes(data)
+        val result = crypto_bytes.create(length)
+        sha3.shake128(result.writable, input.bytes)
+        return result
+    }
+}
+
+/** SHAKE256 extendable output. */
+class shake256 {
+    /** Returns length output bytes for UTF-8 text or bytes. */
+    nodiscard static fun hash_data<T>(data: T, length: usize): crypto_bytes {
+        val input = as_bytes(data)
+        val result = crypto_bytes.create(length)
+        sha3.shake256(result.writable, input.bytes)
+        return result
+    }
+}

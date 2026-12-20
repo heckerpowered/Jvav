@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <bit>
 #include <deque>
+#include <map>
 #include <stdexcept>
 #include <utility>
 
@@ -22,6 +23,7 @@ namespace mamba::detail {
             const compilation_unit_result& file;
             source_span span;
             std::string message;
+            std::optional<node_id> custom_assertion{};
         };
 
         bool known(const constant_value& value) {
@@ -38,6 +40,10 @@ namespace mamba::detail {
             const std::vector<bool>* valid = nullptr;
             const machine_expansion* expansion = nullptr;
             type_symbol result_class = type_symbol::error;
+            // A script may construct several projects. Only the returned object's
+            // dependency calls count, including calls made through an alias.
+            using dependency_map = std::map<constant_array, std::vector<constant_string>>;
+            dependency_map* dependencies = nullptr;
             bool during_binding = false;
             std::vector<evaluation_step>* trace = nullptr;
             std::size_t steps = 100000;
@@ -112,6 +118,16 @@ namespace mamba::detail {
                     }
                     return result;
                 }
+                if (call.instruction == instruction_kind::choose) {
+                    if (!expansion) throw failure::dynamic;
+                    if (!expansion->choose)
+                        throw evaluation_error{ file.source, file.syntax.tree[node].span, file.syntax.language(msg::machine_choice_context) };
+                    const auto arg = call.arguments.front();
+                    const auto count = std::get<std::int32_t>(expression(file, arg, locals, depth));
+                    if (count <= 0)
+                        throw evaluation_error{ file.source, file.syntax.tree[arg].span, file.syntax.language(msg::machine_choice_count) };
+                    return count == 1 ? std::int32_t{0} : expansion->choose(count);
+                }
                 if (call.instruction == instruction_kind::supports) {
                     if (!expansion) throw failure::dynamic;
                     const auto arg = call.arguments.front();
@@ -131,8 +147,11 @@ namespace mamba::detail {
                 }
                 if (call.instruction == instruction_kind::constant_assertion) {
                     const auto answer = expression(file, call.arguments.front(), locals, depth);
-                    if (!std::get<bool>(answer)) throw evaluation_error{ file.source, file.syntax.tree[node].span, file.syntax.language(msg::constant_assertion) };
-                    return {};
+                    if (std::get<bool>(answer)) return {};
+                    const auto custom = file.source.assertion_messages.find(node.index);
+                    if (custom != file.source.assertion_messages.end())
+                        throw evaluation_error{ file.source, file.syntax.tree[node].span, *custom->second.text, node };
+                    throw evaluation_error{ file.source, file.syntax.tree[node].span, file.syntax.language(msg::constant_assertion) };
                 }
                 if (call.instruction == instruction_kind::emit) {
                     if (!expansion) throw failure::dynamic;
@@ -198,6 +217,14 @@ namespace mamba::detail {
                         value = this->call(file, arg, *evaluate, locals, depth + 1, &arguments, &function);
                     } else value = expression(file, arg, locals, depth);
                     arguments.emplace(function.parameters[i].index, std::move(value));
+                }
+                if (dependencies && declaration.has_receiver() && function.parameters.size() == 2 &&
+                    (context[*target].name == "std.build.project$dependency" ||
+                     context[*target].name == "std.build.library$dependency")) {
+                    const auto& object = std::get<constant_array>(arguments.at(function.parameters.front().index));
+                    const auto& path = std::get<constant_string>(arguments.at(function.parameters.back().index));
+                    (*dependencies)[object].push_back(path);
+                    return {};
                 }
                 if (declaration.is_instruction) std::get<machine_encoding>(expansion->stage).instruction(*target);
                 const auto& owner = context.files[target->file_index];
@@ -393,6 +420,7 @@ namespace mamba::detail {
                     try {
                         for (const auto node : block.operations) {
                             if (const auto* var = std::get_if<variable_declaration>(&file.syntax.tree[node].value)) {
+                                if (std::get<variable_symbol>(context[*file.symbol_for(node)].value).borrowed_field) throw failure::dynamic;
                                 if (std::holds_alternative<caught_value>(file.syntax.tree[var->initializer].value)) {
                                     locals[file.symbol_for(node)->index] = caught.value().ordinal;
                                 } else {
@@ -435,7 +463,8 @@ namespace mamba::detail {
                         std::vector<evaluation_step>* trace = nullptr) :
                 context(context), valid(&valid), during_binding(during_binding), trace(trace) {}
             interpreter(const compilation_context& context, const machine_expansion& expansion) : context(context), expansion(&expansion) {}
-            interpreter(const compilation_context& context, type_symbol result_class) : context(context), result_class(result_class) {}
+            interpreter(const compilation_context& context, type_symbol result_class, dependency_map& dependencies) :
+                context(context), result_class(result_class), dependencies(&dependencies) {}
 
             constant_value expand(symbol_id member, std::span<const constant_value> arguments) {
                 const auto& fn = std::get<function_symbol>(context[member].value);
@@ -495,6 +524,11 @@ namespace mamba::detail {
                     if (optional) return;
                     const auto span = &error.file == &file ? error.span : file.syntax.tree[node].span;
                     file.binding_diagnostics.push_back({ span, error.message });
+                    if (error.custom_assertion) {
+                        auto& diagnostic = file.binding_diagnostics.back();
+                        diagnostic.custom_assertion = true;
+                        diagnostic.argument = error.file.assertion_messages.at(error.custom_assertion->index).input;
+                    }
                 } catch (failure reason) {
                     if (optional || reason == failure::invalid_source) return;
                     const auto& language = file.syntax.language;
@@ -594,7 +628,7 @@ namespace mamba::detail {
                 for (std::size_t i = root.index + 1; i > first;) {
                     const node_id node{ --i };
                     const auto& syntax = tree[node].value;
-                    if (std::holds_alternative<noexcept_expression>(syntax)) {
+                    if (std::holds_alternative<noexcept_expression>(syntax) || std::holds_alternative<layout_expression>(syntax)) {
                         while (i > first && tree.nodes[i - 1].span.offset >= tree[node].span.offset) --i;
                         continue;
                     }
@@ -679,7 +713,7 @@ namespace mamba::detail {
                             continue;
                         }
                         const auto* var = std::get_if<variable_symbol>(&context[*id].value);
-                        if (!var || !var->read_only) continue;
+                        if (!var || !var->read_only || var->borrowed_field) continue;
                         const auto& decl = std::get<variable_declaration>(owner.syntax.tree[var->declaration].value);
                         if (decl.iteration_parameter) continue;
                         const auto* init = local ? file.expression_for(decl.initializer) : owner.expression_for(decl.initializer);
@@ -803,11 +837,14 @@ namespace mamba::detail {
         }
     }
 
-    constant_value evaluate_build(const compilation_context& context, symbol_id entry, constant_value argument) {
+    build_result evaluate_build(const compilation_context& context, symbol_id entry, constant_value argument) {
         const auto& language = context.files[entry.file_index].syntax.language;
         const auto& function = std::get<function_symbol>(context[entry].value);
         try {
-            return interpreter(context, function.return_type).expand(entry, { &argument, 1 });
+            std::map<constant_array, std::vector<constant_string>> dependencies;
+            auto value = interpreter(context, function.return_type, dependencies).expand(entry, { &argument, 1 });
+            const auto& fields = std::get<constant_array>(value);
+            return { fields, std::move(dependencies[fields]) };
         } catch (exception_value raised) {
             throw std::invalid_argument(language(msg::uncaught_exception, exception_name(context, raised)));
         } catch (const evaluation_error& error) {

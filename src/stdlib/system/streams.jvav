@@ -1,9 +1,33 @@
 // jvav:target hosted
 namespace std.system
 
-/** Borrowed process channels. Each channel has one shared lock and buffering state. */
-enum stream { input, output, error }
+/** Represents a borrowed system stream. Copies share the same channel, lock and buffering state. */
+enum stream {
+    /** Identifies the process's standard input stream. */
+    input,
+    /** Identifies the process's standard output stream used by `print` and `println` by default. */
+    output,
+    /**
+     * Identifies the process's standard error stream, which can be redirected independently of
+     * standard output.
+     */
+    error
+}
 
+/**
+ * Returns the standard input stream. Copies share the same lock and buffers. The system owns
+ * the stream.
+ */
 inline fun standard_input(): stream = stream.input
+
+/**
+ * Returns the standard output stream. Copies share the same lock and buffers. The system
+ * owns the stream.
+ */
 inline fun standard_output(): stream = stream.output
+
+/**
+ * Returns the standard error stream. Copies share the same lock and buffers. The system owns
+ * the stream.
+ */
 inline fun standard_error(): stream = stream.error

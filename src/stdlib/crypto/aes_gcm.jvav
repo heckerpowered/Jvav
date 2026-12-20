@@ -7,8 +7,11 @@ import std.crypto.aes
 
 // NIST SP 800-38D, Algorithms 1 and 2. The first bit in network order
 // represents the constant coefficient. No table is indexed by a secret.
+/** Stores a 128-bit GHASH value as two 64-bit words. */
 struct ghash_block {
+    /** Gets the most significant 64 bits of the block. */
     val hi: uint64
+    /** Gets the least significant 64 bits of the block. */
     val lo: uint64
 }
 
@@ -19,7 +22,7 @@ private constant_time fun multiply(x: ghash_block, h: ghash_block): ghash_block 
     var b = h.lo
     var u = x.hi
     var v = x.lo
-    for (var i = 0 : i < 128 : i += 1) {
+    for (var i = 0; i < 128; i += 1) {
         val mask = -(u >> 63)
         hi ^= mask & a
         lo ^= mask & b
@@ -35,7 +38,7 @@ private constant_time fun multiply(x: ghash_block, h: ghash_block): ghash_block 
 private fun load_block(data: span<view uint8>): ghash_block {
     var hi: uint64 = 0
     var lo: uint64 = 0
-    for (var i: usize = 0 : i < data.length : i += 1) {
+    for (var i: usize = 0; i < data.length; i += 1) {
         if (i < 8) hi |= (uint64)data[i] << (56 - i * 8)
         else lo |= (uint64)data[i] << (120 - i * 8)
     }
@@ -56,8 +59,8 @@ private fun absorb(start: ghash_block, h: ghash_block, data: span<view uint8>): 
 }
 
 private fun set_counter(block: span<uint8>, nonce: span<view uint8>, counter: uint32) {
-    for (var i: usize = 0 : i < 12 : i += 1) block[i] = nonce[i]
-    for (var i: usize = 0 : i < 4 : i += 1) block[12 + i] = (uint8)(counter >> (24 - 8 * i))
+    for (var i: usize = 0; i < 12; i += 1) block[i] = nonce[i]
+    for (var i: usize = 0; i < 4; i += 1) block[12 + i] = (uint8)(counter >> (24 - 8 * i))
 }
 
 // Only the 96-bit nonce construction is used in TLS. J0 ends in 1,
@@ -73,7 +76,7 @@ private fun authenticate(tag: span<uint8>, keys: span<view uint8>, nonce: span<v
     val y = multiply(ghash_block(c.hi ^ ((uint64)aad.length << 3), c.lo ^ ((uint64)ciphertext.length << 3)), h)
     set_counter(span<uint8>(block), nonce, 1)
     if (!aes_encrypt_expanded(span<uint8>(mask), keys, span<view uint8>(block))) fastfail()
-    for (var i: usize = 0 : i < 8 : i += 1) {
+    for (var i: usize = 0; i < 8; i += 1) {
         tag[i] = mask[i] ^ (uint8)(y.hi >> (56 - 8 * i))
         tag[8 + i] = mask[8 + i] ^ (uint8)(y.lo >> (56 - 8 * i))
     }
@@ -89,7 +92,7 @@ private fun crypt(dst: span<uint8>, keys: span<view uint8>, nonce: span<view uin
         if (!aes_encrypt_expanded(span<uint8>(stream), keys, span<view uint8>(block))) fastfail()
         var n = src.length - offset
         if (n > 16) n = 16
-        for (var i: usize = 0 : i < n : i += 1) dst[offset + i] = src[offset + i] ^ stream[i]
+        for (var i: usize = 0; i < n; i += 1) dst[offset + i] = src[offset + i] ^ stream[i]
         offset += n
     }
     secure_zero(span<uint8>(stream))
@@ -131,15 +134,26 @@ private fun process(dst: span<uint8>, key: span<view uint8>, nonce: span<view ui
     return ok
 }
 
-/** Write ciphertext || 16-byte tag. Supply a 16 or 32-byte key, a unique
- * 12-byte nonce per key, and exactly plaintext.length + 16 output bytes.
- * Use disjoint spans. Invalid lengths return false without writing. */
+/**
+ * Encrypts `plaintext` with AES-GCM and authenticates `aad`. Writes the ciphertext followed by a
+ * 16-byte tag.
+ *
+ * Use separate buffers, a 16- or 32-byte key and a 12-byte nonce unique to this key. Reserve
+ * exactly `plaintext.length + 16` bytes in `dst`. Invalid sizes return `false` without writing.
+ */
 nodiscard fun aes_gcm_seal(dst: span<uint8>, key: span<view uint8>, nonce: span<view uint8>,
                            aad: span<view uint8>, plaintext: span<view uint8>): bool =
     process(dst, key, nonce, aad, plaintext, false)
 
-/** Authenticate before writing. Supply exactly sealed.length - 16 output
- * bytes. On any failure return false and leave the destination untouched. */
+/**
+ * Verifies the 16-byte AES-GCM tag and associated data before writing plaintext.
+ *
+ * Use separate buffers, a 16- or 32-byte key and a 12-byte nonce unique to this key. Use exactly
+ * `sealed.length - 16` bytes in `dst`.
+ *
+ * **Returns** `false` on an invalid length or authentication failure, leaving `dst` unchanged.
+ * Only use the output on `true`.
+ */
 nodiscard fun aes_gcm_open(dst: span<uint8>, key: span<view uint8>, nonce: span<view uint8>,
                            aad: span<view uint8>, sealed: span<view uint8>): bool =
     process(dst, key, nonce, aad, sealed, true)

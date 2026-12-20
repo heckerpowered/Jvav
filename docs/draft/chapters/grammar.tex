@@ -7,7 +7,10 @@
 
 \begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
 unit       = { ";" } [ "namespace" path { ";" } ]
-             { "import" path { ";" } } { global | action | ";" }
+             { ( "import" importSpec | link ) { ";" } }
+             { global | action | ";" }
+importSpec = path | "C" string [ link ] | "cpp" ( string | "<" headerName ">" )
+link       = "link" string
 path       = name { "." name }
 global     = [ visibility ] function | binding | external
            | enum | named | structure | class | conceptDecl | interfaceDecl
@@ -17,27 +20,37 @@ function   = { specifier } ( header | opHeader ) [ constraint ] { contract }
              ( block | "=" expression )
 specifier  = inlining | "pure" | "noexcept" | "constexpr" | "consteval"
            | "noalloc" | "isolated" | "noreturn" | "nodiscard" | "unsafe"
-           | "constant_time"
+           | "constant_time" | "naked"
 inlining   = "inline" | "forceinline"
-external   = "extern" string ( decl | "{" { decl | ";" } "}" )
+external   = "extern" string [ "import" string ]
+             ( decl | "{" { decl | ";" } "}" )
+           | "extern" string "dynamic" "import" [ "?" ] string
+             ( dynDecl | "{" { dynDecl | ";" } "}" )
+dynDecl    = decl [ "else" ( path | block ) ]
 decl       = { inlining | "noexcept" | "nodiscard" | "unsafe" } header
              { precondition }
 header     = "fun" [ receiver "." ] name [ patterns ]
-             "(" [ parameters ] ")" [ typeClause ]
+             "(" [ parameters [ "," "..." ] ] ")" [ typeClause ]
 receiver   = path [ templateArgs ]
 patterns   = "<" pattern { "," pattern } ">"
 pattern    = ( name typeClause | type ) [ "..." ] | literal
 literal    = [ "-" ] ( integer | floating ) | character | string
            | "true" | "false" | "nullptr"
-type       = { "const" | "volatile" } ( path [ templateArgs ] | bitType )
-             { "*" | "[" digits "]" }
+\end{lstlisting}
+\clausebreak
+\begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
+type       = ( baseType | pointerType ) [ "[" digits "]" ]
            | functionType
+baseType   = path [ templateArgs ] | bitType
+qualifier  = "view" | "volatile"
+pointerType = { qualifier } baseType "*" { { qualifier } "*" } [ "view" ]
 functionType = [ "extern" string ] "(" [ inputs ] ")" "->" type
 inputs     = input { "," input } [ "," ]
 input      = [ name ":" ] type
 parameters = parameter { "," parameter } [ "," ]
-parameter  = [ "constexpr" ] name typeClause [ "..." | "=" expression ]
+parameter  = [ "constexpr" ] name [ typeClause [ "..." | "=" expression ] ]
            | name ":" ( "view" | "mut" ) type [ "..." ]
+           | name ":" "view" "(" pointerType ")"
 typeClause = ":" type [ "?" ]
 bitType    = ( "bitint" | "ubitint" ) "(" ( digits | name ) ")"
 binding    = kind name [ typeClause ] "=" ( expression | "{" "}" )
@@ -46,12 +59,11 @@ kind       = [ "constexpr" ] "val" | "var"
 
 \pnum Widths follow \clause{types.integer}. Specifiers and constant evaluation follow \clause{expr.constant} and \clause{expr.inline}.
 
-\pnum Visibility follows \clause{basic.scope}. External declarations follow \clause{platform.ffi}.
+\pnum Visibility follows \clause{basic.scope}. External declarations follow \clause{platform.ffi}. Only a linked external function may use \code{, ...} after its fixed parameters (\clause{platform.abi}).
 
 \pnum Patterns follow \clause{temp.decl}. An external declaration must omit \code{patterns}. A named width must denote an integer template value parameter. See \clause{temp.deduct} for argument lists and comparisons and \clause{temp.if} for compile-time branches.
 \end{draftclause}
 
-\clearpage
 \begin{draftclause}{Operator function headers}{grammar.operator}
 
 \begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
@@ -88,16 +100,20 @@ fieldBind  = name [ ":" name ]
 arm        = labels "->" body
 valueMatch = matchHead "{" valueArm { valueArm } "}"
 valueArm   = labels "->" expression
+\end{lstlisting}
+
+\begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
 iteration  = "while" expression body
-           | "for" "(" name "in" expression ")" body
+           | "for" "(" name "in" iterationSource ")" body
            | "do" statement "while" expression
-           | "for" "(" statement ":" expression ":"
+           | "for" "(" statement ";" expression ";"
                    [ "discard" ] expression ")" body
+iterationSource = expression [ ( ".." | "..<" ) expression ]
 \end{lstlisting}
 
 \pnum For instruction recognition and the target-specific sequence \code{targetOperands}, see \clause{lib.assembly}.
 
-\pnum Statement boundaries follow \clause{lex.syntax}. A semicolon alone denotes an empty \code{body}. Colons separate the parts of a \code{for} header.
+\pnum Statement boundaries follow \clause{lex.syntax}. A semicolon alone denotes an empty \code{body}. Both semicolons in a three-part \code{for} header are required (\clause{stmt.iteration}).
 
 \pnum The contextual name \code{match} precedes an opening brace, optionally with a parenthesized subject whose closing parenthesis is on the same line as the brace. A match at the start of a statement takes the statement form. In expression position it takes the form \code{valueMatch}. Arm boundaries follow the statement separator rules. An \code{else ->} introduces the final arm and takes precedence over the following rule.
 
@@ -122,7 +138,7 @@ method     = { specifier | "view" | "mut" | "static" }
              "fun" name [ patterns ] "(" [ parameters ] ")" [ typeClause ]
              { contract } ( block | "=" expression )
 named      = "distinct" name "=" scalar
-           | "using" name "=" ( path | bitType | functionType )
+           | "using" name "=" type
            | "using" name "=" scalar "[" [ bound ] ".." [ bound ] "]"
 scalar     = name | bitType
 bound      = [ "-" ] digits | typeLimit
@@ -196,22 +212,23 @@ unary       = ( "+" | "-" | "!" | "~" | "&" | "*" ) unary
             | "try" valueBlock valueHandler { valueHandler }
 valueBlock  = "{" expression [ ";" ] "}"
 valueHandler = catchHead valueBlock
-castType    = integerType | path | { "const" | "volatile" } path "*" { "*" }
+castType    = integerType | path | pointerType
 integerType = "int" | "int8" | "int16" | "int32" | "int64"
             | "uint8" | "uint16" | "uint32" | "uint64" | bitType
 postfix     = primary { "[" expression [ "..<" expression ] "]"
-                      | "(" [ arguments ] ")"
-                      | "." name [ [ templateArgs ] "(" [ arguments ] ")"
-                                 | trailingBlock ] }
-trailingBlock = "{" [ name "->" ] expression [ ";" ] "}"
+                      | "(" [ arguments ] ")" [ trailingBlock ]
+                      | "." name [ [ templateArgs ] callSuffix ] }
+callSuffix  = "(" [ arguments ] ")" [ trailingBlock ] | trailingBlock
+trailingBlock = closure | block
 primary     = valueMatch
             | "requires" requirements | path templateArgs | path "is" interfaceId
-            | literal | ( "sizeof" | "alignof" ) "(" type ")"
+            | literal | ( "sizeof" | "alignof" ) "(" ( type | expression ) ")"
             | "offsetof" "(" type "," path ")"
             | "(" [ expression op ] "..." op name ")"
             | "(" name op "..." [ op expression ] ")"
             | "noexcept" "(" expression ")"
-            | path [ [ templateArgs ] "(" [ arguments ] ")" ]
+            | path [ [ templateArgs ] callSuffix ]
+            | path "?" "." "(" [ arguments ] ")" [ trailingBlock ]
             | "(" expression ")" | "{" elements "}" | closure
 op          = compareOp | "+" | "-" | "*" | "/" | "%" | "<<" | ">>"
             | "&" | "|" | "^" | "&&" | "||"
@@ -233,12 +250,12 @@ exponent    = ( "e" | "E" ) [ "+" | "-" ] digits
 \begin{draftclause}{Closure expressions}{grammar.closure}
 
 \begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
-closure     = "{" [ formals ] "->" expression [ ";" ] "}"
+closure     = "{" [ formals ] "->" { statement | ";" } "}"
 formals     = formal { "," formal }
 formal      = name [ ":" type ]
 \end{lstlisting}
 
-\pnum The characters of \code{->} must be adjacent. A closure with no parameters still requires the arrow. In expression position, \code{\{ x, y \}} is an array literal (\clause{expr.array}) and \code{\{ x, y -> x + y \}} is a closure expression (\clause{expr.closure}).
+\pnum The characters of \code{->} must be adjacent. Outside a trailing block, a closure with no parameters still requires the arrow. In expression position, \code{\{ x, y \}} is an array literal (\clause{expr.array}) and \code{\{ x, y -> x + y \}} is a closure expression (\clause{expr.closure}).
 \end{draftclause}
 
 \begin{draftclause}{Grouping}{expr}

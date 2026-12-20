@@ -1,0 +1,136 @@
+// jvav:target hosted
+namespace std.math
+
+import std.meta
+
+extern "C" {
+    /** Rounds toward negative infinity. */
+    fun floor(value: double): double
+    /** Rounds toward positive infinity. */
+    fun ceil(value: double): double
+    /** Rounds toward zero. */
+    fun trunc(value: double): double
+    /** Rounds to the nearest integer, with ties away from zero. */
+    fun round(value: double): double
+    /** Returns the floating remainder for a quotient truncated toward zero. */
+    fun fmod(value: double, divisor: double): double
+    /** Returns the floating remainder for the nearest integer quotient, with ties to even. */
+    fun remainder(value: double, divisor: double): double
+    /** Returns the nonnegative square root. Negative arguments yield NaN. */
+    fun sqrt(value: double): double
+    /** Returns the real cube root, including for negative inputs. */
+    fun cbrt(value: double): double
+    /** Returns the length of the vector `(x, y)` without squaring large inputs directly. */
+    fun hypot(x: double, y: double): double
+    /** Returns Euler's number raised to the given power. */
+    fun exp(value: double): double
+    /** Returns two raised to the given power. */
+    fun exp2(value: double): double
+    /** Computes `exp(value) - 1` accurately near zero. */
+    fun expm1(value: double): double
+    /** Returns the natural logarithm. Zero yields negative infinity and negative inputs yield NaN. */
+    fun log(value: double): double
+    /** Returns the base-two logarithm. */
+    fun log2(value: double): double
+    /** Returns the base-ten logarithm. */
+    fun log10(value: double): double
+    /** Computes `log(1 + value)` accurately near zero. */
+    fun log1p(value: double): double
+    /** Returns the sine of an angle in radians. */
+    fun sin(angle: double): double
+    /** Returns the cosine of an angle in radians. */
+    fun cos(angle: double): double
+    /** Returns the tangent of an angle in radians. */
+    fun tan(angle: double): double
+    /** Returns the inverse sine in radians, from `-pi / 2` to `pi / 2`. */
+    fun asin(value: double): double
+    /** Returns the inverse cosine in radians, from zero to `pi`. */
+    fun acos(value: double): double
+    /** Returns the inverse tangent in radians, from `-pi / 2` to `pi / 2`. */
+    fun atan(value: double): double
+    /** Returns the angle of `(x, y)` in radians, from `-pi` to `pi`. Pass `y` first. */
+    fun atan2(y: double, x: double): double
+    /** Returns the hyperbolic sine. */
+    fun sinh(value: double): double
+    /** Returns the hyperbolic cosine. */
+    fun cosh(value: double): double
+    /** Returns the hyperbolic tangent. */
+    fun tanh(value: double): double
+    /** Returns the inverse hyperbolic sine. */
+    fun asinh(value: double): double
+    /** Returns the inverse hyperbolic cosine for values at least one. */
+    fun acosh(value: double): double
+    /** Returns the inverse hyperbolic tangent. */
+    fun atanh(value: double): double
+    /** Returns the magnitude of the first argument with the sign of the second, including signed zero. */
+    fun copysign(magnitude: double, sign: double): double
+    /** Returns the next representable value toward the target, or the target if equal. */
+    fun nextafter(value: double, toward: double): double
+    /** Computes `left * right + addend` with one final rounding. */
+    fun fma(left: double, right: double, addend: double): double
+}
+
+/** Rounds toward negative infinity. */
+inline fun T.floor<T>(): double where is_same<T, double>() = floor(this)
+/** Rounds toward positive infinity. */
+inline fun T.ceil<T>(): double where is_same<T, double>() = ceil(this)
+/** Rounds toward zero. */
+inline fun T.trunc<T>(): double where is_same<T, double>() = trunc(this)
+/** Rounds to the nearest integer, with ties away from zero. */
+inline fun T.round<T>(): double where is_same<T, double>() = round(this)
+/** Returns the floating remainder for a quotient truncated toward zero. */
+inline fun T.fmod<T>(divisor: double): double where is_same<T, double>() = fmod(this, divisor)
+/** Returns the floating remainder for the nearest integer quotient, with ties to even. */
+inline fun T.remainder<T>(divisor: double): double where is_same<T, double>() = remainder(this, divisor)
+/** Returns the nonnegative square root. Negative arguments yield NaN. */
+inline fun T.sqrt<T>(): double where is_same<T, double>() = sqrt(this)
+/** Returns the real cube root, including for negative inputs. */
+inline fun T.cbrt<T>(): double where is_same<T, double>() = cbrt(this)
+/** Returns the length of the vector `(x, y)` without squaring large inputs directly. */
+inline fun T.hypot<T>(y: double): double where is_same<T, double>() = hypot(this, y)
+/** Returns Euler's number raised to the given power. */
+inline fun T.exp<T>(): double where is_same<T, double>() = exp(this)
+/** Returns two raised to the given power. */
+inline fun T.exp2<T>(): double where is_same<T, double>() = exp2(this)
+/** Computes `exp(value) - 1` accurately near zero. */
+inline fun T.expm1<T>(): double where is_same<T, double>() = expm1(this)
+/** Returns the natural logarithm. Zero yields negative infinity and negative inputs yield NaN. */
+inline fun T.log<T>(): double where is_same<T, double>() = log(this)
+/** Returns the base-two logarithm. */
+inline fun T.log2<T>(): double where is_same<T, double>() = log2(this)
+/** Returns the base-ten logarithm. */
+inline fun T.log10<T>(): double where is_same<T, double>() = log10(this)
+/** Computes `log(1 + value)` accurately near zero. */
+inline fun T.log1p<T>(): double where is_same<T, double>() = log1p(this)
+/** Returns the sine of an angle in radians. */
+inline fun T.sin<T>(): double where is_same<T, double>() = sin(this)
+/** Returns the cosine of an angle in radians. */
+inline fun T.cos<T>(): double where is_same<T, double>() = cos(this)
+/** Returns the tangent of an angle in radians. */
+inline fun T.tan<T>(): double where is_same<T, double>() = tan(this)
+/** Returns the inverse sine in radians, from `-pi / 2` to `pi / 2`. */
+inline fun T.asin<T>(): double where is_same<T, double>() = asin(this)
+/** Returns the inverse cosine in radians, from zero to `pi`. */
+inline fun T.acos<T>(): double where is_same<T, double>() = acos(this)
+/** Returns the inverse tangent in radians, from `-pi / 2` to `pi / 2`. */
+inline fun T.atan<T>(): double where is_same<T, double>() = atan(this)
+/** Returns the angle of `(x, y)` in radians, from `-pi` to `pi`. Pass `y` first. */
+inline fun T.atan2<T>(x: double): double where is_same<T, double>() = atan2(this, x)
+/** Returns the hyperbolic sine. */
+inline fun T.sinh<T>(): double where is_same<T, double>() = sinh(this)
+/** Returns the hyperbolic cosine. */
+inline fun T.cosh<T>(): double where is_same<T, double>() = cosh(this)
+/** Returns the hyperbolic tangent. */
+inline fun T.tanh<T>(): double where is_same<T, double>() = tanh(this)
+/** Returns the inverse hyperbolic sine. */
+inline fun T.asinh<T>(): double where is_same<T, double>() = asinh(this)
+/** Returns the inverse hyperbolic cosine for values at least one. */
+inline fun T.acosh<T>(): double where is_same<T, double>() = acosh(this)
+/** Returns the inverse hyperbolic tangent. */
+inline fun T.atanh<T>(): double where is_same<T, double>() = atanh(this)
+/** Returns the magnitude of the first argument with the sign of the second, including signed zero. */
+inline fun T.copysign<T>(sign: double): double where is_same<T, double>() = copysign(this, sign)
+/** Returns the next representable value toward the target, or the target if equal. */
+inline fun T.nextafter<T>(toward: double): double where is_same<T, double>() = nextafter(this, toward)
+/** Computes `left * right + addend` with one final rounding. */
+inline fun T.fma<T>(right: double, addend: double): double where is_same<T, double>() = fma(this, right, addend)

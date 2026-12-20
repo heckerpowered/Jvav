@@ -14,6 +14,8 @@ namespace mamba::detail {
         if (declaration.contracts.noalloc) noalloc.push_back(*function);
         if (declaration.contracts.isolated) isolated.push_back(*function);
         if (declaration.contracts.constant_time) constant_time.push_back(member);
+        if (std::get<function_symbol>(file.symbols.at(function->index).value).allocation == allocation_effect::allocate)
+            sites.push_back({ *function, std::nullopt, declaration.name, effect_kind::allocation });
         for (const auto& param : declaration.parameters) {
             if (param.borrow != borrow_kind::none) sites.push_back({ *function, std::nullopt, param.type, effect_kind::borrow });
         }
@@ -162,7 +164,7 @@ namespace mamba::detail {
             void check(std::span<const file_effects> files, property rule, std::vector<symbol_id> file_effects::* requests) {
                 for (const auto& file : files) {
                     for (const auto& site : file.sites) {
-                        if (site.kind == effect_kind::call && context.function_syntax(*site.target).body()) {
+                        if (site.kind == effect_kind::call && !context.function_syntax(*site.target).external() && context.function_syntax(*site.target).body()) {
                             summary(*site.target).callers.push_back(&site);
                             // Managed calls that can throw need a status array.
                             if (rule == property::noalloc && !std::get<function_symbol>(context[*site.target].value).is_noexcept())
@@ -184,7 +186,7 @@ namespace mamba::detail {
                 for (const auto& [name, id] : context.functions) {
                     auto& file = context.files[id.file_index];
                     auto& fn = std::get<function_symbol>(file.symbols[id.index].value);
-                    const bool proven = file.flow_for(fn.declaration) && !summary(id).cause;
+                    const bool proven = !context.function_syntax(id).external() && file.flow_for(fn.declaration) && !summary(id).cause;
                     if (rule == property::purity) fn.inferred_pure = proven;
                     if (rule == property::isolated) fn.inferred_isolated = proven;
                     if (rule == property::noalloc) fn.inferred_noalloc = proven;

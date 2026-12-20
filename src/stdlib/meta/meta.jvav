@@ -1,41 +1,69 @@
 namespace std.meta
 
-/** Tests type identity. Implicit conversions do not count as a match. */
+/**
+ * Returns `true` at compile time if both arguments denote the same type. An implicit conversion
+ * alone does not count.
+ *
+ * **Example** `is_same<int, int32>()` returns `true`.
+ */
 consteval fun is_same<T, U>(): bool = false
+/**
+ * Returns `true` at compile time if both arguments denote the same type. An implicit conversion
+ * alone does not count.
+ *
+ * **Example** `is_same<int, int32>()` returns `true`.
+ */
 consteval fun is_same<T, T>(): bool = true
 
-/** Counts types, including duplicates. Call pack_size() for the empty pack. */
+/** Returns the number of types in the pack, counting repetitions. An empty pack has size zero. */
 consteval fun pack_size<Types...>(): int = Types.length
 
-/** Tests membership in the types following T. An empty list never matches. */
+/** Returns `true` if any type after `T` is identical to `T`. An empty list returns `false`. */
 consteval fun is_one_of<T, Types...>(): bool {
     for (Item in Types) {
-        if (__is_same<T, Item>()) return true
+        if (is_same<T, Item>()) return true
     }
     return false
 }
 
-/** Counts occurrences of T in the remaining types. */
+/**
+ * Counts exact matches for `T` in the types that follow it.
+ *
+ * **Example** `type_count<int, int, bool, int>()` returns `2`.
+ */
 consteval fun type_count<T, Types...>(): int {
     var count = 0
     for (Item in Types) {
-        if (__is_same<T, Item>()) count += 1
+        if (is_same<T, Item>()) count += 1
     }
     return count
 }
 
-/** Returns the first zero-based position of T in the remaining types, or -1. */
+/**
+ * Returns the zero-based index of the first match for `T` among the following types, or `-1` if
+ * absent.
+ *
+ * **Example** `type_index<int, bool, int>()` returns `1`.
+ */
 consteval fun type_index<T, Types...>(): int {
     var index = 0
     for (Item in Types) {
-        if (__is_same<T, Item>()) return index
+        if (is_same<T, Item>()) return index
         index += 1
     }
     return -1
 }
 
-/** Sums int template arguments with wrapping arithmetic. The empty sum is zero. */
+/**
+ * Adds integer template arguments at compile time. An empty pack returns `0`. Overflow wraps to
+ * 32 bits.
+ */
 consteval fun value_sum<Values: int...>(): int = (0 + ... + Values)
 
-/** Multiplies int template arguments with wrapping arithmetic. The empty product is one. */
+/**
+ * Multiplies integer template arguments at compile time. An empty pack returns `1`. Overflow
+ * wraps to 32 bits.
+ *
+ * **Example** `value_product<2, 3, 4>()` returns `24`.
+ */
 consteval fun value_product<Values: int...>(): int = (1 * ... * Values)

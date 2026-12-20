@@ -1,0 +1,7 @@
+// jvav:target hosted
+import std.detail.native
+
+// The adapter that allocated the C++ object also supplies its typed deleter.
+unsafe noexcept fun jvav_cpp_region(data: void*, destroy: destructor): object_header* {
+    unsafe { return own_region(data, 0, destroy) }
+}

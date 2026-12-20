@@ -12,7 +12,7 @@ fun pick(x: int64, y: int64, index: int): int64 {
 fun array_sum(x: int32, y: int32): int32 {
     val a = { x, y, x + y }
     var sum = 0
-    for (var i = 0: i < a.length: i += 1) sum += a[i]
+    for (var i = 0; i < a.length; i += 1) sum += a[i]
     return sum
 }
 

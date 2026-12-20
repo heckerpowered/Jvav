@@ -3,10 +3,20 @@ namespace std.memory.allocator
 import std.memory.resource
 import std.runtime
 
-/** Stateless storage for writable native elements. Counts are in elements, not bytes. */
+/**
+ * Allocates uninitialized native storage for elements of type `T`. Counts are measured in
+ * elements.
+ *
+ * Use a nonempty type that supports a writable native pointer. This allocator has no per-instance
+ * state.
+ */
 struct allocator<T> {
-    /** Reserve uninitialized storage for count elements. Zero returns nullptr.
-     * Overflow, invalid storage or allocation failure stops execution. */
+    /**
+     * Reserves aligned storage for `count` elements of type `T` without initializing them.
+     *
+     * **Returns** A pointer to the storage, or `nullptr` for zero elements. Invalid element
+     * sizes, arithmetic overflow and allocation failure stop execution.
+     */
     nodiscard noexcept fun allocate(count: usize): T* {
         if (count == 0) return nullptr
         val bytes = allocation_bytes(count, sizeof(T))
@@ -17,8 +27,13 @@ struct allocator<T> {
         }
     }
 
-    /** Release the original pointer and count after all uses end. No elements are destroyed.
-     * A direct call is safe when the compiler can verify the live allocation and count. */
+    /**
+     * Releases storage previously returned by `allocate`. This operation does not destroy the
+     * elements.
+     *
+     * Pass the original address and element count exactly once, after all uses end. A null
+     * address with a count of zero has no effect.
+     */
     unsafe noexcept fun deallocate(address: T*, count: usize) {
         if (count == 0 && address == nullptr) return
         if (address == nullptr || count == 0) fastfail()

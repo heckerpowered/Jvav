@@ -4,7 +4,7 @@
 \begin{draftclause}{Source text and values}{open}
 
 \question{O01}{Source text}{Which source encodings are permitted? How should identifiers beyond ASCII be normalized? Which bytes may appear in strings or comments?}
-\question{O02}{Syntax}{Where else may separators be used? How do collection loops coexist with three-part loops? What distinguishes a transition result from a block?}
+\question{O02}{Syntax}{Where else may separators be used? What distinguishes a transition result from a block?}
 \question{O03}{Numeric types}{How do floating-point operations round their results and handle exceptional values?}
 \question{O04}{Object identity and ownership}{What determines object identity and storage duration? How do copying and destruction affect resources? Does a move preserve identity? Who destroys an argument passed with \code{move}? Which operations can a program observe and which may an implementation omit?}
 \end{draftclause}
@@ -12,7 +12,7 @@
 \begin{draftclause}{Program structure}{open.program}
 
 \question{O05}{Modules and initialization}{How do imports expose public names across modules? What determines the entry point? What happens when a variable is read before its initializer executes?}
-\question{O06}{Declarations}{How do defaults, named arguments and type inference affect the choice of an overload? Which rules apply to members, callable values and iteration protocols? Which value categories are retained? Which temporaries and converted arguments can bind to a mutable parameter (\clause{access.param.mut})?}
+\question{O06}{Declarations}{Which value categories are retained? Which temporaries and converted arguments can bind to a mutable parameter (\clause{access.param.mut})?}
 \question{O07}{Evaluation order}{Beyond the call order in \clause{expr.args}, in what order are operands and assignment targets evaluated? How are computation and application of a transition sequenced?}
 \question{O08}{Side effects}{How does \code{transition fun} constrain a call? How do allocation, mutable borrows, indirect calls and demand for deferred results affect a function’s purity?}
 \end{draftclause}
@@ -65,9 +65,13 @@
 \pnum Line and block comments separate tokens. Physical line breaks inside comments count when determining whether a \code{return} statement has an operand (\clause{lex.comment}, \clause{lex.syntax}).
 
 \pnum Decimal floating-point literals have type \code{double} and may include an exponent (\clause{lex.float}).
+
+\pnum Semicolons separate the parts of a three-part \code{for} header. A \code{for} statement can traverse a half-open or closed integer range (\clause{stmt.iteration}).
 \end{draftclause}
 
 \begin{draftclause}{Functions}{revision.functions}
+
+\pnum Functions may have the same name with different parameter lists. Calls select a unique best match by argument conversions and the number of defaults used (\clause{expr.overload}).
 
 \pnum Function calls accept named arguments and runtime defaults. Evaluation proceeds in source order for explicit arguments, then in parameter order for omitted arguments (\clause{expr.args}).
 
@@ -77,11 +81,15 @@
 
 \pnum An external declaration specifies a calling convention for one function or a block of functions (\clause{platform.ffi}).
 
+\pnum A static native import can name a library for a block or a library and symbol for one function (\clause{platform.import}).
+
+\pnum Dynamic imports resolve symbols on first use and support optional calls, named fallbacks and fallback blocks (\clause{platform.dynamic}).
+
 \pnum The purity rules cover local mutation, access to global bindings and calls across files. A definition marked \code{pure} must satisfy these rules (\clause{effect.pure}).
 
 \pnum Function, class and structure templates accept type parameters, value parameters and packs. Full and partial specializations and \code{if constexpr} determine which code is instantiated (\clause{temp.decl} through \clause{temp.class}).
 
-\pnum A function with an explicit non-\code{void} result can use an expression body (\clause{expr.call}).
+\pnum A function definition can omit its result type and use a value or \code{void} expression as its body (\clause{expr.call}). Each untyped parameter introduces a distinct type parameter (\clause{temp.decl}).
 \end{draftclause}
 
 \begin{draftclause}{Proposals}{revision.proposals}

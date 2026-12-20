@@ -19,7 +19,7 @@ unsafe fun run_keygen(pk: uint8*, n: usize, key: uint8*, size: usize, op: int): 
     }
 }
 
-unsafe fun run_agreement(dst: uint8*, key: const uint8*, size: usize, pk: const uint8*, n: usize, op: int): int {
+unsafe fun run_agreement(dst: uint8*, key: view uint8*, size: usize, pk: view uint8*, n: usize, op: int): int {
     unsafe {
         val out = span<uint8>(dst, size)
         val d = span<view uint8>(key, size)

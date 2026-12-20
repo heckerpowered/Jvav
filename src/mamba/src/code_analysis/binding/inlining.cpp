@@ -87,7 +87,7 @@ namespace mamba::detail {
         for (const auto& [name, id] : context.functions) {
             const auto& syntax = context.function_syntax(id);
             if (!syntax.patterns.empty() || !syntax.body() || syntax.evaluation == evaluation_policy::immediate || syntax.inlining == inline_policy::none) continue;
-            indices.emplace(name, graph.size());
+            indices.emplace(context.linkage_name(id), graph.size());
             roots.push_back(graph.size());
             graph.push_back({ id, syntax.inlining == inline_policy::required, {}, {} });
         }
@@ -98,14 +98,14 @@ namespace mamba::detail {
             const auto& tree = file.syntax.tree;
             const auto body = *context.function_syntax(caller.id).body();
             const auto add_call = [&](symbol_id id, source_span span) {
-                const auto found = indices.find(context[id].name);
+                const auto found = indices.find(context.linkage_name(id));
                 if (found == indices.end()) return;
                 caller.calls.push_back({ found->second, span });
                 graph[found->second].callers.push_back(index);
             };
             // Children precede their parent in the syntax tree.
             for (auto i = body.index; i > 0 && tree.nodes[i - 1].span.offset >= tree[body].span.offset; --i) {
-                if (std::holds_alternative<noexcept_expression>(tree.nodes[i - 1].value)) {
+                if (std::holds_alternative<noexcept_expression>(tree.nodes[i - 1].value) || std::holds_alternative<layout_expression>(tree.nodes[i - 1].value)) {
                     const auto start = tree.nodes[i - 1].span.offset;
                     while (i > 1 && tree.nodes[i - 2].span.offset >= start) --i;
                     continue;
@@ -121,7 +121,8 @@ namespace mamba::detail {
                         if (code->target == instruction_set::msil && ins.mnemonic != "call" && ins.mnemonic != "jmp") continue;
                         bool ambiguous = false;
                         const auto call = file.scope.lookup_function(context.functions, ins.operands.front(), ambiguous);
-                        if (!ambiguous && call != context.functions.end()) add_call(call->second, ins.span);
+                        if (!ambiguous && call != context.functions.end() && context.function_overloads(call->second).empty())
+                            add_call(call->second, ins.span);
                     }
                 }
             }

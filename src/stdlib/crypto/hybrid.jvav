@@ -7,32 +7,59 @@ import std.crypto.x25519
 import std.crypto.nist
 
 // RFC 10024 §7, TLS NamedGroup values.
+/** Identifies the TLS group that places ML-KEM-768 before X25519 in each share. */
 constexpr val x25519_mlkem768: uint16 = 0x11ec
+/** Identifies the TLS group that combines P-256 with ML-KEM-768. */
 constexpr val secp256r1_mlkem768: uint16 = 0x11eb
+/** Identifies the TLS group that combines P-384 with ML-KEM-1024. */
 constexpr val secp384r1_mlkem1024: uint16 = 0x11ed
 
-enum hybrid_status { success, illegal_parameter, internal_error }
+/**
+ * Indicates whether a hybrid key exchange succeeded and distinguishes invalid peer input from
+ * local errors.
+ */
+enum hybrid_status {
+    /** The combined secret is ready for the TLS key schedule. */
+    success,
+    /** The peer sent an invalid key share. Abort the handshake. */
+    illegal_parameter,
+    /** Local parameters or key material prevented the operation from completing. */
+    internal_error
+}
 
 // X25519MLKEM768 has ML-KEM first in both key shares and the combined
 // secret. The two NIST groups put the traditional component first.
+/** Describes the size and order of the two components of a TLS hybrid key share. */
 struct hybrid_layout {
+    /** Gets the encoded elliptic curve public key length in bytes. */
     val point_size: usize
+    /** Gets the private scalar length in bytes. */
     val scalar_size: usize
+    /** Gets the ML-KEM encapsulation key length in bytes. */
     val ek_size: usize
+    /** Gets the ML-KEM ciphertext length in bytes. */
     val ct_size: usize
+    /** Gets the ML-KEM decapsulation key length in bytes. */
     val dk_size: usize
+    /** Indicates whether the ML-KEM component precedes the elliptic curve component. */
     val kem_first: bool
 
+    /** Returns the starting byte offset of the ML-KEM component in a key share. */
     view fun kem_offset(): usize {
         if (this.kem_first) return 0
         return this.point_size
     }
 
+    /**
+     * Returns the byte offset of the curve point for a share containing `kem_size` bytes of
+     * ML-KEM data.
+     */
     view fun point_offset(kem_size: usize): usize {
         if (this.kem_first) return kem_size
         return 0
     }
 
+    /** Returns the byte offset of the ML-KEM secret within the combined secret. */
     view fun kem_secret_offset(): usize {
         if (this.kem_first) return 0
         return this.scalar_size
@@ -60,9 +87,12 @@ private fun agree(group: uint16, dst: span<uint8>, private_key: span<view uint8>
     return x25519_shared_secret(dst, private_key, peer)
 }
 
-/** RFC 10024 §4.1. Use independent fresh randomness for the ephemeral
- * private key and 64-byte ML-KEM seed. Retain private_key and dk for
- * tls13_hybrid_finish. All buffers must be disjoint and sized exactly. */
+/**
+ * Builds the client's hybrid TLS 1.3 key share and saves the decapsulation key in `dk`.
+ *
+ * Use separate, exactly sized buffers, a fresh ephemeral private key and an independent 64-byte
+ * random seed. On success, keep `private_key` and `dk` for `tls13_hybrid_finish`.
+ */
 nodiscard fun tls13_hybrid_client_share(group: uint16, dst: span<uint8>, dk: span<uint8>,
                                        private_key: span<view uint8>, seed: span<view uint8>): bool {
     val l = layout(group)
@@ -72,9 +102,12 @@ nodiscard fun tls13_hybrid_client_share(group: uint16, dst: span<uint8>, dk: spa
     return mlkem_keygen(dst.subspan(l.kem_offset(), l.ek_size), dk, seed)
 }
 
-/** RFC 10024 §4.2. Write the server share and combined TLS input secret.
- * Use a fresh ephemeral key and 32 independent random bytes as coins.
- * Invalid peer input and local failures leave both destinations untouched. */
+/**
+ * Processes the client's key share and writes the server's share and the combined TLS secret.
+ *
+ * Use a fresh ephemeral key and 32 independent random bytes for `coins`. Errors leave both
+ * destinations unchanged.
+ */
 nodiscard fun tls13_hybrid_server_share(group: uint16, dst: span<uint8>, secret: span<uint8>,
                                        private_key: span<view uint8>, client: span<view uint8>,
                                        coins: span<view uint8>): hybrid_status {
@@ -99,15 +132,19 @@ nodiscard fun tls13_hybrid_server_share(group: uint16, dst: span<uint8>, secret:
         return hybrid_status.illegal_parameter
     }
     val offset = l.point_offset(l.ct_size)
-    for (var i: usize = 0 : i < l.point_size : i += 1) dst[offset + i] = local[i]
-    for (var i: usize = 0 : i < secret.length : i += 1) secret[i] = result[i]
+    for (var i: usize = 0; i < l.point_size; i += 1) dst[offset + i] = local[i]
+    for (var i: usize = 0; i < secret.length; i += 1) secret[i] = result[i]
     secure_zero(result)
     return hybrid_status.success
 }
 
-/** RFC 10024 §4.3. Write the combined input to the TLS 1.3 key schedule.
- * Abort on any error. A correct-length ML-KEM ciphertext retains implicit
- * rejection. Authenticate the transcript before trusting the connection. */
+/**
+ * Combines the server's key share with the client's retained keys to produce the TLS 1.3 input
+ * secret.
+ *
+ * Abort on error. Correctly sized ML-KEM ciphertexts use implicit rejection. Authenticate the
+ * handshake transcript before trusting the connection.
+ */
 nodiscard fun tls13_hybrid_finish(group: uint16, secret: span<uint8>, private_key: span<view uint8>,
                                  dk: span<view uint8>, server: span<view uint8>): hybrid_status {
     val l = layout(group)
@@ -126,7 +163,7 @@ nodiscard fun tls13_hybrid_finish(group: uint16, secret: span<uint8>, private_ke
         secure_zero(result)
         return hybrid_status.internal_error
     }
-    for (var i: usize = 0 : i < secret.length : i += 1) secret[i] = result[i]
+    for (var i: usize = 0; i < secret.length; i += 1) secret[i] = result[i]
     secure_zero(result)
     return hybrid_status.success
 }

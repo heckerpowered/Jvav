@@ -1,105 +1,185 @@
 namespace std.intrinsic
 
-/** Describes a write through a register slice into its immediate parent. */
+/** Specifies how writing a register slice changes the remaining bits of its immediate parent. */
 enum write_mode {
-    /** Keep all bits outside the slice unchanged. This is the default. */
+    /** Leaves all bits outside the slice unchanged. This is the default. */
     preserving,
 
-    /** Clear the parent bits above the slice. */
+    /** Clears all parent register bits above the written slice. */
     zero_extending,
 
-    /** Copy the most significant bit of the result into each higher bit. */
+    /** Fills the parent register above the slice with copies of the result's sign bit. */
     sign_extending,
 
-    /** Leave the parent bits above the slice without a defined value. */
+    /**
+     * Leaves the parent register bits above the slice undefined. Do not rely on their previous
+     * values.
+     */
     undefined_upper
 }
 
-/** The binary operation that produced an operand, if one is available. */
+/**
+ * Identifies the binary operation that produced an operand. Use `none` when the operation is
+ * unavailable.
+ */
 enum operation {
+    /** No binary operation is available for this operand. */
     none,
+    /** Adds the two operands. */
     add,
+    /** Adds the two operands and the incoming carry bit. */
     add_carry,
+    /** Subtracts the right operand from the left operand. */
     subtract,
+    /** Subtracts the right operand and the incoming borrow from the left operand. */
     subtract_borrow,
+    /** Multiplies the two operands. */
     multiply,
+    /** Sets each result bit only when both input bits are set. */
     bit_and,
+    /** Sets each result bit when either input bit is set. */
     bit_or,
+    /** Sets each result bit when the input bits differ. */
     bit_xor,
+    /** Shifts the left operand left by the specified bit count, filling low bits with zeros. */
     shift_left,
+    /** Shifts the left operand right, copying its sign bit into the vacated positions. */
     shift_right,
+    /** Shifts the left operand right, filling high bits with zeros. */
     shift_right_logical,
+    /** Computes the integer quotient of the left operand divided by the right operand. */
     divide,
+    /** Computes the remainder after dividing the left operand by the right operand. */
     remainder,
+    /** Tests whether the left integer value is equal to the right value. */
     equal,
+    /** Tests whether the left integer value is unequal to the right value. */
     not_equal,
+    /** Tests whether the left integer value is less than the right value. */
     less,
+    /** Tests whether the left integer value is less than or equal to the right value. */
     less_equal,
+    /** Tests whether the left integer value is greater than the right value. */
     greater,
+    /** Tests whether the left integer value is greater than or equal to the right value. */
     greater_equal,
+    /** Adds two floating-point values. */
     floating_add,
+    /** Subtracts the right floating-point value from the left. */
     floating_subtract,
+    /** Multiplies two floating-point values. */
     floating_multiply,
+    /** Divides the left floating-point value by the right. */
     floating_divide,
+    /** Tests whether the left floating-point value is equal to the right value. */
     floating_equal,
+    /** Tests whether the left floating-point value is unequal to the right value. */
     floating_not_equal,
+    /** Tests whether the left floating-point value is less than the right value. */
     floating_less,
+    /** Tests whether the left floating-point value is less than or equal to the right value. */
     floating_less_equal,
+    /** Tests whether the left floating-point value is greater than the right value. */
     floating_greater,
+    /** Tests whether the left floating-point value is greater than or equal to the right value. */
     floating_greater_equal
 }
 
+/** Defines how a target completes code generation for a function. */
 architecture architecture {
+    /** Emits the return sequence that ends the generated function. */
     fun finish()
 }
 
+/** Describes a target that keeps operands in registers and spills values to stack slots. */
 architecture register_architecture : architecture {
+    /** Copies the source register into the destination register. */
     fun copy(destination: register[], source: register[])
+    /** Loads the value in a stack slot into the destination register. */
     fun load(destination: register[], slot: stack_slot)
+    /** Saves the source register in a stack slot. */
     fun store(slot: stack_slot, source: register[])
+    /** Loads a constant into the destination register. */
     fun materialize(destination: register[], value: data_type)
 
-    /** Convert a component to the destination width, extending according to the source signedness. */
+    /**
+     * Converts an integer to the destination width. When widening, the source signedness
+     * determines how to fill the high bits.
+     */
     fun convert(destination: operand, source: operand)
+    /** Converts a signed or unsigned integer to a floating-point value. */
     fun to_floating(destination: operand, source: operand)
+    /** Copies `yes` to the destination if the condition is true, or `no` otherwise. */
     fun select(destination: operand, condition: operand, yes: operand, no: operand)
 
-    /** A target supplies the arithmetic operations its programs use. */
+    /** Adds the two operands. */
     fun add(destination: operand, left: operand, right: operand)
+    /** Adds the two operands and the incoming carry bit. */
     fun add_carry(destination: operand, left: operand, right: operand)
+    /** Subtracts the right operand from the left operand. */
     fun subtract(destination: operand, left: operand, right: operand)
+    /** Subtracts the right operand and the incoming borrow from the left operand. */
     fun subtract_borrow(destination: operand, left: operand, right: operand)
+    /** Multiplies the two operands. */
     fun multiply(destination: operand, left: operand, right: operand)
+    /** Computes the integer quotient of the left operand divided by the right operand. */
     fun divide(destination: operand, left: operand, right: operand)
+    /** Computes the remainder after dividing the left operand by the right operand. */
     fun remainder(destination: operand, left: operand, right: operand)
+    /** Sets each result bit only when both input bits are set. */
     fun bit_and(destination: operand, left: operand, right: operand)
+    /** Sets each result bit when either input bit is set. */
     fun bit_or(destination: operand, left: operand, right: operand)
+    /** Sets each result bit when the input bits differ. */
     fun bit_xor(destination: operand, left: operand, right: operand)
+    /** Shifts the left operand left by the specified bit count, filling low bits with zeros. */
     fun shift_left(destination: operand, left: operand, right: operand)
+    /** Shifts the left operand right, copying its sign bit into the vacated positions. */
     fun shift_right(destination: operand, left: operand, right: operand)
+    /** Shifts the left operand right, filling high bits with zeros. */
     fun shift_right_logical(destination: operand, left: operand, right: operand)
 
+    /** Tests whether the left integer value is equal to the right value. */
     fun equal(destination: operand, left: operand, right: operand)
+    /** Tests whether the left integer value is unequal to the right value. */
     fun not_equal(destination: operand, left: operand, right: operand)
+    /** Tests whether the left integer value is less than the right value. */
     fun less(destination: operand, left: operand, right: operand)
+    /** Tests whether the left integer value is less than or equal to the right value. */
     fun less_equal(destination: operand, left: operand, right: operand)
+    /** Tests whether the left integer value is greater than the right value. */
     fun greater(destination: operand, left: operand, right: operand)
+    /** Tests whether the left integer value is greater than or equal to the right value. */
     fun greater_equal(destination: operand, left: operand, right: operand)
 
+    /** Adds two floating-point values. */
     fun floating_add(destination: operand, left: operand, right: operand)
+    /** Subtracts the right floating-point value from the left. */
     fun floating_subtract(destination: operand, left: operand, right: operand)
+    /** Multiplies two floating-point values. */
     fun floating_multiply(destination: operand, left: operand, right: operand)
+    /** Divides the left floating-point value by the right. */
     fun floating_divide(destination: operand, left: operand, right: operand)
+    /** Tests whether the left floating-point value is equal to the right value. */
     fun floating_equal(destination: operand, left: operand, right: operand)
+    /** Tests whether the left floating-point value is unequal to the right value. */
     fun floating_not_equal(destination: operand, left: operand, right: operand)
+    /** Tests whether the left floating-point value is less than the right value. */
     fun floating_less(destination: operand, left: operand, right: operand)
+    /** Tests whether the left floating-point value is less than or equal to the right value. */
     fun floating_less_equal(destination: operand, left: operand, right: operand)
+    /** Tests whether the left floating-point value is greater than the right value. */
     fun floating_greater(destination: operand, left: operand, right: operand)
+    /** Tests whether the left floating-point value is greater than or equal to the right value. */
     fun floating_greater_equal(destination: operand, left: operand, right: operand)
 }
 
+/** Describes a target that evaluates expressions on an operand stack and stores locals in slots. */
 architecture stack_architecture : architecture {
+    /** Pushes the value of a local slot onto the operand stack. */
     fun load(slot: local_slot)
+    /** Pops the top value from the operand stack into a local slot. */
     fun store(slot: local_slot)
+    /** Pushes a 32-bit constant onto the operand stack. */
     fun materialize(value: uint32)
 }

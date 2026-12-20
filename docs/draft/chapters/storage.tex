@@ -1,11 +1,11 @@
 \topic{Storage, access and text}
 \lead{A pointer identifies a location. The object's lifetime, the accessible range and the permissions on that range determine which operations are valid.}
 
-\begin{draftclause}{Handles and records}{storage.handle}
+\begin{draftclause}{Structure declarations and definitions}{storage.handle}
 
-\pnum A declaration of the form \code{struct stream} defines a distinct handle type. Its representation is one native pointer. The declaration is complete. It admits neither a later field list nor construction from fields or integers.
+\pnum A declaration \code{struct H} without a field list declares a structure. The same namespace may contain repeated declarations and at most one definition. The definition applies throughout the compilation. Without a definition, \code{H} is incomplete. Pointers to it can be declared, passed and compared, and \code{sizeof(H*)} is valid. Using \code{H} by value, querying its layout, dereferencing a pointer to it or performing pointer arithmetic with stride \code{sizeof(H)} is ill-formed.
 
-\pnum Handles of the same type can be copied, passed, returned and compared by \code{==} and \code{!=}. A copy designates the same resource. The provider determines validity and release. Copying the handle does not extend the resource's lifetime.
+\pnum After \code{struct H}, the declaration \code{using P = H*} names a pointer type. The types \code{P*} and \code{H**} are identical. Copying a pointer does not extend the lifetime of the object it designates.
 
 \pnum A structure or class takes its initial values in field declaration order. Copying a structure copies its fields. Constructing a \code{class} creates an object with its own identity. Copying a class reference shares that object, including writes to its \code{var} fields. Member access follows \clause{expr.struct}.
 
@@ -16,6 +16,10 @@
 \pnum In \code{T[N]} the positive extent belongs to the type. An explicit initializer must contain zero or exactly \code{N} elements. Passing the array requires a \code{view} or \code{mut} borrow. The array contains contiguous elements indexed from zero. An explicit list initializes the elements in order. An empty brace initializer requests zero initialization. The count \code{a.length} has type \code{usize}. A writable array permits element assignment. An access requires proof that the integer index lies in the half-open interval $[0,N)$.
 
 \pnum For a type with a known object layout, \code{sizeof(T)} is its array stride and \code{alignof(T)} its required alignment, both compile-time \code{usize} values in eight-bit bytes. Padding contributes to the stride. \code{usize} and \code{isize} are respectively unsigned and signed pointer-width integers. \code{uintptr} names the unsigned address type.
+
+\pnum Both \code{sizeof} and \code{alignof} accept an expression. Its static type determines the result without evaluating the expression. A visible value binding takes precedence over a type of the same name. For a fixed array \code{data}, \code{sizeof(data)} counts all bytes in the array and \code{sizeof(data[0])} gives the element stride. For a pointer \code{p}, \code{sizeof(p)} gives the size of the pointer itself and \code{sizeof(*p)} gives the size of the pointed-to object.
+
+\pnum \code{bitint(N)} and \code{ubitint(N)} have the same object layout. Their alignment is the smallest power of two in bytes that holds $N$ bits, capped at 16 bytes. Their stride is the smallest multiple of the alignment that holds $N$ bits. Padding bits do not participate in arithmetic. For example, \code{ubitint(123)} has stride and alignment 16, while \code{bitint(257)} has stride 48 and alignment 16.
 
 \begin{lstlisting}[language=Jvav]
 var bytes: uint8[256] = {}
@@ -62,7 +66,9 @@ pack(1) struct packet {
 
 \pnum Adding or subtracting an integer advances by whole elements within one sequence. The position just past the last element may be formed but cannot be accessed. Subtracting compatible pointers yields their element distance as \code{isize}. Subtraction and ordering require a common sequence. Equality and inequality can compare unrelated compatible addresses. \code{nullptr} supplies a null pointer, which designates no object.
 
-\pnum \code{const T*} restricts writes through that pointer (\clause{expr.struct}). \code{volatile T*} requires explicit unsafe access and preserves each device read or write. A compound assignment reads before writing. Volatility confers no atomicity or synchronization. A conversion must preserve these restrictions.
+\pnum \code{view T*} restricts writes through that pointer (\clause{expr.struct}). \code{volatile T*} requires explicit unsafe access and preserves each device read or write. A compound assignment reads before writing. Volatility confers no atomicity or synchronization. A conversion must preserve these restrictions.
+
+\pnum \code{T* view} prevents reassignment of the pointer itself. \code{view T* view} restricts both the pointer and its pointee. \code{T* view*} points to a read-only pointer slot. A copy of a pointer retains the access restrictions on its pointee.
 
 \pnum \code{void*} can carry an object address but has no element stride. Recovering a typed pointer, converting between addresses and integers, and exposing the representation of a pointer or structure as bytes require \code{unsafe}. A byte view measures the original extent in bytes. A round trip cannot enlarge an extent, restore write permission or revive expired storage.
 

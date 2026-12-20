@@ -1,8 +1,10 @@
+const lakers = require('./lakers');
 const fs = require('node:fs');
 const path = require('node:path');
 const vscode = require('vscode');
 const { LanguageClient, State } = require('vscode-languageclient/node');
 const { registerDebugging } = require('./debug');
+const { mixedTarget, indexMixedProject } = require('./cpp');
 
 let shutdown;
 
@@ -177,6 +179,7 @@ async function activate(context) {
     registerTemplates(context, () => client);
     registerProofs(context, () => client, readFile);
     let stateListener;
+    let headerWatchers = [];
     let executableWatcher;
     let configuration;
 
@@ -186,6 +189,8 @@ async function activate(context) {
     let folders = [];
     let dependencyPatterns = [];
     let watchers = [];
+    let packageWatchers = [];
+    let mixed = [];
     const decoder = new TextDecoder('utf-8');
     let pending = Promise.resolve();
 
@@ -206,9 +211,26 @@ async function activate(context) {
         pending = pending.then(async () => {
             if (!client?.isRunning()) return;
             const roots = folders;
-            const paths = uri ? [uri] : await scanSources();
+            const paths = uri ? new Map() : await scanSources();
+            if (!uri) {
+                for (const root of roots) root.projectFiles = {};
+                await indexPackages(roots, paths);
+            }
+            if (uri?.fsPath.endsWith('.jvav')) paths.set(uri.toString(), uri);
+            for (const { target, compiler } of mixed) {
+                if (uri && !target.includes(uri.fsPath)) continue;
+                try {
+                    for (const file of await indexMixedProject(target, compiler)) {
+                        const binding = vscode.Uri.file(file);
+                        paths.set(binding.toString(), binding);
+                    }
+                } catch (error) {
+                    client?.warn('更新 C++ 声明失败，保留上次成功的索引。' + (error.stderr || error.message));
+                }
+            }
+            if (uri && !paths.size) return;
             const files = [];
-            for (const path of paths) {
+            for (const path of paths.values()) {
                 if (path.scheme === 'file') files.push(await readFile(path));
             }
             if (client.isRunning()) {
@@ -222,13 +244,60 @@ async function activate(context) {
         for (const glob of [pattern, ...dependencyPatterns]) {
             for (const uri of await vscode.workspace.findFiles(glob)) sources.set(uri.toString(), uri);
         }
-        return sources.values();
+        return sources;
+    }
+
+    function updateSource(uri) {
+        // A build script can change the set of files even when no file moved.
+        update(path.basename(uri.fsPath) === 'build.jvav' ? undefined : uri);
+    }
+
+    async function indexPackages(roots, paths) {
+        for (const watcher of packageWatchers) watcher.dispose();
+        packageWatchers = [];
+        if (!vscode.workspace.isTrusted) return;
+        const watched = new Set();
+        const binary = context.asAbsolutePath(process.platform === 'win32' ? 'dist/mamba.exe' : 'dist/mamba');
+        const builds = [...paths.values()].filter(uri => uri.scheme === 'file' && path.basename(uri.fsPath) === 'build.jvav');
+        for (const build of builds) {
+            const root = path.dirname(build.fsPath);
+            const folder = vscode.workspace.getWorkspaceFolder(build);
+            const owner = roots.find(item => item.uri === folder?.uri.toString());
+            if (!owner) continue;
+            try {
+                const compiler = vscode.workspace.getConfiguration('jvav', build).get('compiler.path');
+                const plan = await lakers.metadata(root, binary, compiler);
+                if (!plan.packages.length && !plan.missing.length) continue;
+                const members = [];
+                for (const file of [...plan.sources, ...plan.packages.flatMap(item => item.sources)]) {
+                    if (!file.endsWith('.jvav')) continue;
+                    const uri = vscode.Uri.file(file);
+                    paths.set(uri.toString(), uri);
+                    members.push(uri.toString());
+                }
+                owner.projectFiles[vscode.Uri.file(path.join(root, 'src')).toString()] = members;
+                for (const item of [...plan.packages, ...plan.missing]) watched.add(item.root);
+                for (const item of plan.missing) client?.warn('找不到本地依赖 ' + item.route + '，请检查 ' + item.root);
+            } catch (error) {
+                client?.warn('无法读取 Lakers 项目 ' + root + '。' + (error.stderr || error.message));
+            }
+        }
+        for (const directory of watched) {
+            if (vscode.workspace.getWorkspaceFolder(vscode.Uri.file(directory))) continue;
+            const glob = new vscode.RelativePattern(directory, pattern);
+            const watcher = vscode.workspace.createFileSystemWatcher(glob);
+            watcher.onDidCreate(() => update());
+            watcher.onDidDelete(() => update());
+            watcher.onDidChange(updateSource);
+            packageWatchers.push(watcher);
+        }
     }
 
     function configureDependencies() {
         for (const watcher of watchers) watcher.dispose();
         const directories = new Set();
         folders = [];
+        mixed = [];
         for (const folder of vscode.workspace.workspaceFolders ?? []) {
             if (folder.uri.scheme !== 'file') continue;
             const config = vscode.workspace.getConfiguration('jvav', folder.uri);
@@ -236,6 +305,18 @@ async function activate(context) {
                 .filter(item => typeof item === 'string' && item)
                 .map(item => path.resolve(folder.uri.fsPath, item));
             const dependencies = vscode.workspace.isTrusted ? paths('dependencyPaths') : [];
+            if (vscode.workspace.isTrusted) {
+                try {
+                    const target = mixedTarget(folder.uri.fsPath, config.get('cpp.sources'), config.get('cpp.driver'));
+                    if (target) {
+                        const binary = context.asAbsolutePath(process.platform === 'win32' ? 'dist/mamba.exe' : 'dist/mamba');
+                        const compiler = config.get('compiler.path') || (fs.existsSync(binary) ? binary : 'mamba');
+                        mixed.push({ target, compiler });
+                    }
+                } catch (error) {
+                    void vscode.window.showErrorMessage(error.message);
+                }
+            }
             for (const directory of dependencies) directories.add(directory);
             const uri = file => vscode.Uri.file(file).toString();
             folders.push({
@@ -245,11 +326,14 @@ async function activate(context) {
             });
         }
         dependencyPatterns = [...directories].map(directory => new vscode.RelativePattern(directory, pattern));
-        watchers = [pattern, ...dependencyPatterns].map(glob => {
+        const patterns = [pattern, ...dependencyPatterns];
+        if (mixed.length) patterns.push('**/*.{cpp,cc,cxx,cppm,ixx,cxxm,ccm,mpp}');
+        watchers = patterns.map(glob => {
             const watcher = vscode.workspace.createFileSystemWatcher(glob);
-            watcher.onDidCreate(update);
-            watcher.onDidChange(update);
-            watcher.onDidDelete(update);
+            const membership = uri => update(uri.fsPath.endsWith('.jvav') ? undefined : uri);
+            watcher.onDidCreate(membership);
+            watcher.onDidChange(updateSource);
+            watcher.onDidDelete(membership);
             return watcher;
         });
         update();
@@ -257,13 +341,26 @@ async function activate(context) {
 
     async function stopServer() {
         stateListener?.dispose();
+        for (const watcher of headerWatchers) watcher.dispose();
+        headerWatchers = [];
         const previous = client;
         client = undefined;
         await previous?.dispose();
     }
 
-    async function startServer(command) {
+    async function startServer(command, options) {
+        if (options.cHeaders) {
+            const pattern = '**/*.{h,hh,hpp,hxx,inc,inl,def,c,C,cc,cpp,cxx}';
+            const patterns = [pattern];
+            for (const directory of options.cIncludePaths) {
+                if (!vscode.workspace.getWorkspaceFolder(vscode.Uri.file(directory)))
+                    patterns.push(new vscode.RelativePattern(directory, pattern));
+            }
+            headerWatchers = patterns.map(glob => vscode.workspace.createFileSystemWatcher(glob));
+        }
         client = new LanguageClient('jvav', 'Jvav', { command }, {
+            initializationOptions: options,
+            synchronize: { fileEvents: headerWatchers },
             documentSelector: [{ language: 'jvav', scheme: 'file' }, { language: 'jvav', scheme: 'untitled' }]
         });
         stateListener = client.onDidChangeState(({ newState }) => {
@@ -289,7 +386,7 @@ async function activate(context) {
                     if (rebuilt && error.code === 'ENOENT') return;
                     const action = client?.isRunning() ? '继续使用当前服务' : '改用内置服务';
                     void vscode.window.showWarningMessage(`无法使用 Jvav 服务 ${command}，${action}。\n${error.message}`);
-                    if (!client?.isRunning()) await startServer(bundled);
+                    if (!client?.isRunning()) await startServer(bundled, settings.options);
                     return;
                 }
             }
@@ -297,13 +394,13 @@ async function activate(context) {
             await stopServer();
             if (settings !== configuration) return;
             try {
-                await startServer(command);
+                await startServer(command, settings.options);
             } catch (error) {
                 if (command === bundled) throw error;
                 await stopServer();
                 if (settings !== configuration) return;
                 void vscode.window.showWarningMessage(`Jvav 服务 ${command} 启动失败，改用内置服务。\n${error.message}`);
-                await startServer(bundled);
+                await startServer(bundled, settings.options);
             }
         }).catch(error => {
             void vscode.window.showErrorMessage('无法启动 Jvav 语言服务。\n' + error.message);
@@ -315,8 +412,19 @@ async function activate(context) {
         executableWatcher?.dispose();
         const config = vscode.workspace.getConfiguration('jvav.server');
         const custom = vscode.workspace.isTrusted && config.get('path', '');
-        const settings = { command: custom || bundled };
-        const changed = configuration?.command !== settings.command;
+        const cHeaders = vscode.workspace.isTrusted;
+        const paths = new Set();
+        if (cHeaders) {
+            for (const item of config.get('cIncludePaths', [])) {
+                if (typeof item !== 'string' || !item) continue;
+                if (path.isAbsolute(item)) paths.add(item);
+                else for (const folder of vscode.workspace.workspaceFolders ?? []) {
+                    if (folder.uri.scheme === 'file') paths.add(path.resolve(folder.uri.fsPath, item));
+                }
+            }
+        }
+        const settings = { command: custom || bundled, options: { cHeaders, cIncludePaths: [...paths] } };
+        const changed = JSON.stringify(configuration) !== JSON.stringify(settings);
         configuration = settings;
         if (custom && path.isAbsolute(custom) && config.get('autoRestart', false)) {
             executableWatcher = watchExecutable(custom, () => scheduleServer(settings, true));
@@ -336,14 +444,29 @@ async function activate(context) {
                 return client.sendRequest('jvav/stdlibSource', { uri: uri.toString() }, token);
             }
         }),
-        { dispose: () => watchers.forEach(watcher => watcher.dispose()) },
-        vscode.workspace.onDidChangeWorkspaceFolders(configureDependencies),
+        { dispose: () => [...watchers, ...packageWatchers].forEach(watcher => watcher.dispose()) },
+        vscode.workspace.onDidChangeWorkspaceFolders(() => {
+            configureDependencies();
+            configureServer();
+        }),
+        vscode.workspace.onDidSaveTextDocument(document => {
+            const uri = document.uri;
+            if (!client?.isRunning() || !configuration?.options.cHeaders || uri.scheme !== 'file' ||
+                document.languageId === 'jvav') return;
+            // File watchers cover conventional header names. C++ also accepts
+            // extensionless headers and project-specific include suffixes.
+            if (/\.(h|hh|hpp|hxx|inc|inl|def|c|cc|cpp|cxx)$/i.test(uri.fsPath) &&
+                (vscode.workspace.getWorkspaceFolder(uri) ||
+                 configuration.options.cIncludePaths.some(directory => uri.fsPath.startsWith(directory + path.sep)))) return;
+            void client.sendNotification('workspace/didChangeWatchedFiles', { changes: [{ uri: uri.toString(), type: 2 }] });
+        }),
         vscode.workspace.onDidGrantWorkspaceTrust(() => {
             configureDependencies();
             configureServer();
         }),
         vscode.workspace.onDidChangeConfiguration(event => {
-            if (event.affectsConfiguration('jvav.dependencyPaths') || event.affectsConfiguration('jvav.projectRoots')) configureDependencies();
+            if (event.affectsConfiguration('jvav.dependencyPaths') || event.affectsConfiguration('jvav.projectRoots') ||
+                event.affectsConfiguration('jvav.cpp') || event.affectsConfiguration('jvav.compiler.path')) configureDependencies();
             if (event.affectsConfiguration('jvav.server')) configureServer();
         })
     );

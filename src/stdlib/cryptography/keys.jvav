@@ -1,0 +1,43 @@
+// jvav:target hosted
+namespace std.cryptography
+
+import std.crypto.ed25519
+
+/** Signs messages with Ed25519. Verification requires only a public key. */
+class ed25519 {
+    /** Keeps the shared 32-byte signing seed. Keep it secret and unchanged while in use. */
+    val seed: crypto_bytes
+
+    /** Creates a signing key with a fresh random seed. */
+    nodiscard static fun create(): ed25519 = ed25519(try random_number_generator.get_bytes(32))
+
+    /** Returns the 32-byte encoded public key. Throws invalid_key for a malformed seed. */
+    nodiscard fun public_key(): crypto_bytes {
+        val result = crypto_bytes.create(32)
+        if (!ed25519_public_key(result.writable, this.seed.bytes)) throw crypto_error.invalid_key
+        return result
+    }
+
+    /** Signs UTF-8 text or bytes and returns a 64-byte signature. */
+    nodiscard fun sign_data<T>(data: T): crypto_bytes {
+        val input = as_bytes(data)
+        val result = crypto_bytes.create(64)
+        if (!ed25519_sign(result.writable, this.seed.bytes, input.bytes)) throw crypto_error.invalid_key
+        return result
+    }
+
+    /** Returns false on a malformed public key, invalid signature or message mismatch. */
+    nodiscard static fun verify_data<T>(public_key: crypto_bytes, data: T, signature: crypto_bytes): bool {
+        val input = as_bytes(data)
+        return ed25519_verify(signature.bytes, public_key.bytes, input.bytes)
+    }
+}
+
+/** X25519 key agreement. Authenticate the peer public key through the surrounding protocol. */
+class x25519 {
+    /** Keeps the shared 32-byte private key. Keep it secret and unchanged while in use. */
+    val private_key: crypto_bytes
+
+    /** Generates a new private key with the operating system random source. */
+    nodiscard static fun create(): x25519 = x25519(try random_number_generator.get_bytes(32))
+}

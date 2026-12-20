@@ -86,6 +86,16 @@ namespace mamba::proof {
             if (old_domain != new_domain) return replay(math.differ(old_domain, new_domain));
             if (!old_domain) return { verdict::unknown, language(msg::proof_empty) };
             if (!unrestricted && same_polynomial(a, b)) return { verdict::equivalent, language(msg::proof_same) };
+            if (unrestricted) {
+                if (const auto value = bit_reduction(a); value && value == bit_reduction(b))
+                    return { verdict::equivalent, language(msg::proof_same) };
+                if (const auto value = linear_sequence(a); value && value == linear_sequence(b))
+                    return { verdict::equivalent, language(msg::proof_same) };
+            }
+            if (unrestricted && proved_gcd(a) && proved_gcd(b))
+                return { verdict::equivalent, language(msg::proof_same) };
+            if (equivalent_sum(a, b) || equivalent_sum(b, a))
+                return { verdict::equivalent, language(msg::proof_same) };
             if (const auto left = summation(before, previous)) {
                 if (const auto right = summation(after, current);
                     right && left->count == right->count && left->triangular == right->triangular)

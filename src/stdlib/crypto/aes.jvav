@@ -11,7 +11,7 @@ private constant_time fun product(a: uint8, b: uint8): uint8 {
     var x = a
     var y = b
     var result: uint8 = 0
-    for (var i = 0 : i < 8 : i += 1) {
+    for (var i = 0; i < 8; i += 1) {
         result ^= x & ((uint8)0 - (y & 1))
         x = twice(x)
         y >>= 1
@@ -45,10 +45,10 @@ private constant_time fun undo_substitute(x: uint8): uint8 =
 
 private fun expand(keys: span<uint8>, key: span<view uint8>) {
     val n = key.length
-    for (var i: usize = 0 : i < n : i += 1) keys[i] = key[i]
+    for (var i: usize = 0; i < n; i += 1) keys[i] = key[i]
     var rc: uint8 = 1
-    for (var i = n : i < keys.length : i += 4) {
-        for (var j: usize = 0 : j < 4 : j += 1) {
+    for (var i = n; i < keys.length; i += 4) {
+        for (var j: usize = 0; j < 4; j += 1) {
             var v = keys[i - 4 + j]
             if (i % n == 0) {
                 v = substitute(keys[i - 4 + ((j + 1) & 3)])
@@ -63,7 +63,7 @@ private fun expand(keys: span<uint8>, key: span<view uint8>) {
 }
 
 private fun mix(s: span<uint8>, decrypt: bool) {
-    for (var i: usize = 0 : i < 16 : i += 4) {
+    for (var i: usize = 0; i < 16; i += 4) {
         var a = s[i]
         var b = s[i + 1]
         var c = s[i + 2]
@@ -95,20 +95,20 @@ private fun transform(dst: span<uint8>, keys: span<view uint8>, src: span<view u
     val tmp = span<uint8>(shifted)
     var start: usize = 0
     if (decrypt) start = 16 * rounds
-    for (var i: usize = 0 : i < 16 : i += 1) s[i] = src[i] ^ keys[start + i]
-    for (var r: usize = 1 : r <= rounds : r += 1) {
+    for (var i: usize = 0; i < 16; i += 1) s[i] = src[i] ^ keys[start + i]
+    for (var r: usize = 1; r <= rounds; r += 1) {
         var offset = 16 * r
         if (decrypt) offset = 16 * (rounds - r)
-        for (var i: usize = 0 : i < 16 : i += 1) {
+        for (var i: usize = 0; i < 16; i += 1) {
             val shift = (i & 3) * 4
             if (decrypt) tmp[i] = undo_substitute(s[(i + 16 - shift) & 15])
             else tmp[i] = substitute(s[(i + shift) & 15])
         }
         if (!decrypt && r != rounds) mix(tmp, false)
-        for (var i: usize = 0 : i < 16 : i += 1) s[i] = tmp[i] ^ keys[offset + i]
+        for (var i: usize = 0; i < 16; i += 1) s[i] = tmp[i] ^ keys[offset + i]
         if (decrypt && r != rounds) mix(s, true)
     }
-    for (var i: usize = 0 : i < 16 : i += 1) dst[i] = s[i]
+    for (var i: usize = 0; i < 16; i += 1) dst[i] = s[i]
     secure_zero(tmp)
     secure_zero(s)
 }
@@ -125,8 +125,12 @@ private fun block(dst: span<uint8>, key: span<view uint8>, src: span<view uint8>
     return true
 }
 
-/** Prepare a reusable AES schedule. Supply exactly 176, 208 or 240 bytes
- * for 16, 24 or 32-byte keys respectively. Wipe the schedule after use. */
+/**
+ * Expands an AES key into a reusable schedule of round keys.
+ *
+ * A 16-, 24- or 32-byte key requires exactly 176, 208 or 240 bytes in `schedule`, respectively.
+ * Invalid lengths return `false`. Wipe the schedule when finished.
+ */
 nodiscard fun aes_expand_key(schedule: span<uint8>, key: span<view uint8>): bool {
     if (key.length != 16 && key.length != 24 && key.length != 32) return false
     if (schedule.length != 16 * (key.length / 4 + 7)) return false
@@ -134,8 +138,12 @@ nodiscard fun aes_expand_key(schedule: span<uint8>, key: span<view uint8>): bool
     return true
 }
 
-/** Encrypt one block with a schedule produced by aes_expand_key. The input
- * and output may be the same 16-byte buffer. Keep the schedule separate. */
+/**
+ * Encrypts one 16-byte AES block with the schedule returned by `aes_expand_key`.
+ *
+ * Input and output may share a 16-byte buffer. Store the schedule separately. Invalid lengths
+ * return `false` without writing.
+ */
 nodiscard fun aes_encrypt_expanded(dst: span<uint8>, schedule: span<view uint8>, src: span<view uint8>): bool {
     if (schedule.length != 176 && schedule.length != 208 && schedule.length != 240) return false
     if (dst.length < 16 || src.length != 16) return false
@@ -143,11 +151,20 @@ nodiscard fun aes_encrypt_expanded(dst: span<uint8>, schedule: span<view uint8>,
     return true
 }
 
-/** Encrypts one 16-byte block. The key must be 16, 24 or 32 bytes.
- * Returns false without writing on invalid sizes. Provides no authentication. */
+/**
+ * Encrypts one 16-byte AES block without authentication. Supply a 16-, 24- or 32-byte key.
+ *
+ * **Returns** `true` after writing 16 bytes. A short destination or an invalid input or key
+ * length returns `false` without writing.
+ */
 nodiscard fun aes_encrypt_block(dst: span<uint8>, key: span<view uint8>, src: span<view uint8>): bool =
     block(dst, key, src, false)
 
-/** Decrypts one block with the same size requirements as aes_encrypt_block. */
+/**
+ * Decrypts one 16-byte AES block without checking authenticity. Supply a 16-, 24- or 32-byte key.
+ *
+ * **Returns** `true` after writing 16 bytes. A short destination or an invalid input or key
+ * length returns `false` without writing.
+ */
 nodiscard fun aes_decrypt_block(dst: span<uint8>, key: span<view uint8>, src: span<view uint8>): bool =
     block(dst, key, src, true)

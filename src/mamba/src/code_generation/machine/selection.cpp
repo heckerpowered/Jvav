@@ -153,7 +153,7 @@ namespace mamba::machine {
                     [&](operand_reference operand, operand_property property) { return inspect(operand, property); },
                     [&](std::span<const symbol_id> candidates, std::span<const constant_value> operands) { record(candidates, operands); }
                 };
-                detail::expand_machine(code.context, { machine, std::move(selection), code.cpu_features }, member, { args, count });
+                detail::expand_machine(code.context, { machine, std::move(selection), code.cpu_features, choose_candidate }, member, { args, count });
                 if (!destination) throw std::invalid_argument(language(msg::machine_result, op.hook));
 
                 if (*destination != op.result) {

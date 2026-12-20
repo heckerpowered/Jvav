@@ -3,11 +3,13 @@
 
 \pnum In a global function definition, a nonempty list in angle brackets after the function name gives the \emph{template pattern}. Each item occupies one position. An external declaration must not have a template pattern.
 
+\pnum Each parameter whose type is omitted in a function definition introduces a new unnamed type parameter. These parameters follow the written non-pack patterns in declaration order and precede a trailing pack. A definition with such a parameter is a template even without angle brackets. External functions, interface requirements and operator functions must specify all their parameter types.
+
 \pnum Look up type names in the definition's scope under \clause{basic.import}. A visible type name denotes that type, including a type declared later in the same compilation. Ambiguous lookup or a failed qualified lookup makes the program ill-formed. An unqualified identifier that names no type introduces a type parameter. Further occurrences in the pattern denote the same parameter.
 
 \pnum An item such as \code{N: int} declares a value parameter. Its name must be fresh and its type and identity follow \clause{temp.value}. Literals and enumerators match specified values. Each \code{*} after a type parameter matches one unqualified pointer level.
 
-\pnum A definition in which each item declares a distinct parameter is a \emph{primary template}. Other definitions are \emph{specializations}. Each template has one primary, subject to the constrained overloads in \clause{temp.constraints}. Only the primary introduces a global name (\clause{basic.scope}). An ordinary function must not share that name in the same scope.
+\pnum A definition in which each item declares a distinct parameter is a \emph{primary template}. Other definitions are \emph{specializations}. Each template has one primary, subject to the constrained overloads in \clause{temp.constraints}. Only the primary introduces a global name (\clause{basic.scope}). A function template may share that name with ordinary functions under \clause{expr.overload}.
 
 \pnum Template parameters are in scope in the signature and body. Value parameters are read-only constants. Function parameters and locals must not redeclare a template parameter. Template arguments occupy no function argument positions.
 
@@ -28,7 +30,11 @@ fun max<T>(a: T, b: T): T {
 
 \pnum Look up the primary first. Explicit arguments supply a prefix of its parameters in order. Look up types at the call site. Each value argument must yield a constant before instantiation. Convert it to the declared type under \clause{types.general} and match the converted value. Excess arguments, a wrong argument kind or a failed conversion make the program ill-formed.
 
-\pnum Supply all value parameters explicitly. Deduce remaining types by matching the primary's parameter types against static argument types before call conversions. \code{T} takes the whole type. Each \code{*} in \code{T*} or a longer chain removes one unqualified pointer level. For a function type, match the corresponding parameter types and the result type recursively. Other forms and the expected result of the call do not contribute. Each missing parameter must receive one consistent type.
+\pnum A value parameter \code{N: int} can be deduced from a function parameter of type \code{bitint(N)} or \code{ubitint(N)}. Match the signedness and use the static integer width before argument conversions. A character, a distinct named type or a non-integer does not match. Every occurrence must yield the same width. A return type alone does not determine a width. Supply other value arguments explicitly.
+
+\example{Given \code{fun test<N: int>(x: bitint(N)): bitint(N) = x}, an argument of type \code{bitint(123)} selects \code{test<123>}. An explicit width allows the usual argument conversions after substitution.}
+
+\pnum Deduce remaining types by matching the primary's parameter types against static argument types before call conversions. \code{T} takes the whole type. Each \code{*} in \code{T*} or a longer chain removes one unqualified pointer level. For a function type, match the corresponding parameter types and the result type recursively. Other forms and the expected result of the call do not contribute. Each missing parameter must receive one consistent type.
 
 \example{\code{max(1, 2)} deduces \code{int}. Deductions conflict in \code{max(1, 2.0)}. In \code{max<double>(1, 2.0)}, 1 converts to \code{double} after selection.}
 \end{draftclause}
@@ -136,7 +142,7 @@ fun test_empty<S: sized>(value: S): bool = value.empty()
 
 \begin{draftclause}{Compile-time branches and type identity}{temp.if}
 
-\pnum An \code{if constexpr} must occur in the body of a function template or specialization. In each instance the substituted condition must yield a constant of type \code{bool} independent of function parameter values. The type query \code{\_\_is\_same<T, U>()} takes exactly two type arguments and no function arguments. It is true exactly when the types are identical.
+\pnum An \code{if constexpr} must occur in the body of a function template or specialization. In each instance the substituted condition must yield a constant of type \code{bool} independent of function parameter values. After importing \code{std.meta}, a template can test type identity with the ordinary library call \code{is\_same<T, U>()} (\clause{lib.meta}).
 
 \pnum A true condition selects the first branch. Otherwise it selects the \code{else} branch, if any. An absent selected branch has no effect. Both branches must satisfy the syntax. The discarded branch undergoes no lookup, type checking or instantiation and contributes no return paths, effects or constant evaluation. Both arms of an ordinary \code{if} undergo semantic checking.
 

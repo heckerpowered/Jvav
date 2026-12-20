@@ -1,0 +1,160 @@
+import std.intrinsic.aarch64
+
+// 本例补充的 64 位指令只属于 carnival，均不改写条件标志。
+instruction(carnival) rbit(out dst: general64, in src: general64) {
+    emit<uint32>(0xdac00000 | (src.encoding << 5) | dst.encoding)
+}
+
+instruction(carnival) rev16(out dst: general64, in src: general64) {
+    emit<uint32>(0xdac00400 | (src.encoding << 5) | dst.encoding)
+}
+
+instruction(carnival) rev32(out dst: general64, in src: general64) {
+    emit<uint32>(0xdac00800 | (src.encoding << 5) | dst.encoding)
+}
+
+instruction(carnival) rev(out dst: general64, in src: general64) {
+    emit<uint32>(0xdac00c00 | (src.encoding << 5) | dst.encoding)
+}
+
+instruction(carnival) neg(out dst: general64, in src: general64) {
+    emit<uint32>(0xcb0003e0 | (src.encoding << 16) | dst.encoding)
+}
+
+instruction(carnival) mvn(out dst: general64, in src: general64) {
+    emit<uint32>(0xaa2003e0 | (src.encoding << 16) | dst.encoding)
+}
+
+instruction(carnival) eon(out dst: general64, in lhs: general64, in rhs: general64) {
+    emit<uint32>(0xca200000 | (rhs.encoding << 16) | (lhs.encoding << 5) | dst.encoding)
+}
+
+instruction(carnival) ror(out dst: general64, in src: general64, in shift: ubitint(6)) {
+    emit<uint32>(0x93c00000 | (src.encoding << 16) | (shift << 10) | (src.encoding << 5) | dst.encoding)
+}
+
+// 只改写这笔订单需要的 64 位运算。每次选择都发生在编译期。
+architecture carnival : aarch64 {
+    // 0/1 和 2/3 分别互逆，4 到 11 自逆，12 的逆由旋转位数决定。
+    fun transform(dst: operand, a: operand, b: operand, step: int, shift: int) {
+        if (step == 0) add(dst, dst, a)
+        else if (step == 1) sub(dst, dst, a)
+        else if (step == 2) madd(dst, a, b, dst)
+        else if (step == 3) msub(dst, a, b, dst)
+        else if (step == 4) eor(dst, dst, a)
+        else if (step == 5) eon(dst, dst, b)
+        else if (step == 6) neg(dst, dst)
+        else if (step == 7) mvn(dst, dst)
+        else if (step == 8) rbit(dst, dst)
+        else if (step == 9) rev16(dst, dst)
+        else if (step == 10) rev32(dst, dst)
+        else if (step == 11) rev(dst, dst)
+        else ror(dst, dst, (ubitint(6))shift)
+    }
+
+    fun shuffle(dst: operand, a: operand, b: operand) {
+        if (dst.bit_width != 64) return
+        // 每组最多 15 步，每步四位。plan 和 shift 仅在编译期存在。
+        for (var group = 0; group < 3; group += 1) {
+            val rounds = 12 + target.choose(4)
+            val shift = 1 + target.choose(63)
+            var plan: uint64 = 0
+            for (var i = 0; i < rounds; i += 1) {
+                val step = target.choose(13)
+                plan = (plan << 4) | (uint64)step
+                transform(dst, a, b, step, shift)
+            }
+            for (var i = 0; i < rounds; i += 1) {
+                var step = (int)(plan & 15)
+                plan = plan >> 4
+                if (step < 4) step = step ^ 1
+                transform(dst, a, b, step, 64 - shift)
+            }
+        }
+    }
+
+    override fun add(dst: operand, a: operand, b: operand) {
+        val pick = target.choose(3)
+        if (pick == 0) add(dst, a, b)
+        else if (pick == 1) {
+            sub(dst, a, b)
+            add(dst, dst, b, (ubitint(6))1)
+        } else {
+            sub(dst, b, a)
+            add(dst, dst, a, (ubitint(6))1)
+        }
+        shuffle(dst, a, b)
+    }
+
+    override fun subtract(dst: operand, a: operand, b: operand) {
+        val pick = target.choose(3)
+        if (pick == 0) sub(dst, a, b)
+        else if (pick == 1) {
+            add(dst, a, b)
+            sub(dst, dst, b)
+            sub(dst, dst, b)
+        } else {
+            eor(dst, a, a)
+            sub(dst, dst, b)
+            add(dst, dst, a)
+        }
+        shuffle(dst, a, b)
+    }
+
+    override fun multiply(dst: operand, a: operand, b: operand) {
+        val pick = target.choose(3)
+        if (pick == 0) mul(dst, a, b)
+        else if (pick == 1) {
+            madd(dst, a, b, a)
+            sub(dst, dst, a)
+        } else {
+            msub(dst, a, b, b)
+            sub(dst, b, dst)
+        }
+        shuffle(dst, a, b)
+    }
+
+    override fun materialize(destination: allocatable64, value: uint64) {
+        movz(destination, value[0..<16])
+        // 从随机的高半字开始，沿随机方向补齐另外三段。
+        var index = target.choose(3)
+        val stride = 1 + target.choose(2)
+        for (var i = 0; i < 3; i += 1) {
+            val part = (uint16)(value >> ((index + 1) * 16))
+            movk(destination, part, (ubitint(2))(index + 1))
+            index = (index + stride) % 3
+        }
+    }
+
+    override fun copy(destination: allocatable64, source: allocatable64) {
+        val pick = target.choose(3)
+        if (pick == 0) mov(destination, source)
+        else if (pick == 1) orr(destination, source, source)
+        else and(destination, source, source)
+    }
+
+    // x16 指向 256 个 8 字节的槽，x17 是帧接口预留的临时寄存器。
+    override fun load(destination: allocatable64, slot: stack_slot) {
+        if (target.choose(2) == 0) ldr(destination, slot)
+        else {
+            emit<uint32>(0x91000211 | (slot << 13)) // add x17, x16, #slot*8
+            emit<uint32>(0xf9400220 | destination.encoding) // ldr Xd, [x17]
+        }
+    }
+
+    override fun store(slot: stack_slot, source: allocatable64) {
+        if (target.choose(2) == 0) str(slot, source)
+        else {
+            emit<uint32>(0x91000211 | (slot << 13))
+            emit<uint32>(0xf9000220 | source.encoding) // str Xs, [x17]
+        }
+    }
+
+    override fun finish() {
+        if (target.choose(2) == 0) ret()
+        else {
+            emit<uint32>(0xaa1e03f1) // mov x17, x30
+            emit<uint32>(0xd65f0220) // ret x17
+        }
+    }
+}

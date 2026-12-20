@@ -25,13 +25,13 @@ private constant_time fun block(dst: span<uint8>, key: span<view uint8>, nonce: 
     state[1] = 0x3320646e
     state[2] = 0x79622d32
     state[3] = 0x6b206574
-    for (var i: usize = 0 : i < 32 : i += 1) state[4 + (i >> 2)] |= (uint32)key[i] << (8 * (i & 3))
+    for (var i: usize = 0; i < 32; i += 1) state[4 + (i >> 2)] |= (uint32)key[i] << (8 * (i & 3))
     state[12] = counter
-    for (var i: usize = 0 : i < 12 : i += 1) state[13 + (i >> 2)] |= (uint32)nonce[i] << (8 * (i & 3))
+    for (var i: usize = 0; i < 12; i += 1) state[13 + (i >> 2)] |= (uint32)nonce[i] << (8 * (i & 3))
 
     var x: uint32[16] = {}
-    for (var i: usize = 0 : i < 16 : i += 1) x[i] = state[i]
-    for (var i = 0 : i < 10 : i += 1) {
+    for (var i: usize = 0; i < 16; i += 1) x[i] = state[i]
+    for (var i = 0; i < 10; i += 1) {
         quarter(x[0], x[4], x[8], x[12])
         quarter(x[1], x[5], x[9], x[13])
         quarter(x[2], x[6], x[10], x[14])
@@ -41,21 +41,31 @@ private constant_time fun block(dst: span<uint8>, key: span<view uint8>, nonce: 
         quarter(x[2], x[7], x[8], x[13])
         quarter(x[3], x[4], x[9], x[14])
     }
-    for (var i: usize = 0 : i < 16 : i += 1) {
+    for (var i: usize = 0; i < 16; i += 1) {
         val word = x[i] + state[i]
-        for (var j: usize = 0 : j < 4 : j += 1) dst[4 * i + j] = (uint8)(word >> (8 * j))
+        for (var j: usize = 0; j < 4; j += 1) dst[4 * i + j] = (uint8)(word >> (8 * j))
     }
 }
 
-/** Write one 64-byte IETF ChaCha20 block with a 32-byte key and 12-byte nonce. */
+/**
+ * Generates a single 64-byte IETF ChaCha20 keystream block for `counter`.
+ *
+ * Supply a 32-byte key, a 12-byte nonce and exactly 64 output bytes. Invalid lengths return
+ * `false`.
+ */
 nodiscard fun chacha20_block(dst: span<uint8>, key: span<view uint8>, nonce: span<view uint8>, counter: uint32): bool {
     if (key.length != 32 || nonce.length != 12 || dst.length != 64) return false
     block(dst, key, nonce, counter)
     return true
 }
 
-/** Raw stream operation without authentication. Never reuse a key, nonce
- * and counter range. Reject incorrect sizes and counter wrap before writing. */
+/**
+ * Combines `src` with the ChaCha20 keystream starting at `counter`. The result is not
+ * authenticated.
+ *
+ * Supply a 32-byte key, a 12-byte nonce and equally sized input and output. Never reuse a counter
+ * range with the same key and nonce. Invalid sizes or counter wrap return `false` before writing.
+ */
 nodiscard fun chacha20_xor(dst: span<uint8>, key: span<view uint8>, nonce: span<view uint8>,
                            counter: uint32, src: span<view uint8>): bool {
     if (key.length != 32 || nonce.length != 12 || dst.length != src.length) return false
@@ -66,7 +76,7 @@ nodiscard fun chacha20_xor(dst: span<uint8>, key: span<view uint8>, nonce: span<
         block(span<uint8>(stream), key, nonce, counter + (uint32)(offset >> 6))
         var n = src.length - offset
         if (n > 64) n = 64
-        for (var i: usize = 0 : i < n : i += 1) dst[offset + i] = src[offset + i] ^ stream[i]
+        for (var i: usize = 0; i < n; i += 1) dst[offset + i] = src[offset + i] ^ stream[i]
         offset += n
     }
     secure_zero(span<uint8>(stream))

@@ -6,10 +6,15 @@ import std.crypto.field25519
 import std.crypto.sha2
 
 // Extended Edwards coordinates, x = X/Z, y = Y/Z and XY = ZT.
+/** Represents a point on Edwards25519 in extended coordinates. */
 struct edwards_point {
+    /** Stores the numerator of the affine x coordinate. */
     val x: field_element
+    /** Stores the numerator of the affine y coordinate. */
     val y: field_element
+    /** Stores the common denominator of the affine coordinates. */
     val z: field_element
+    /** Stores the extended coordinate satisfying `x * y = z * t`. */
     val t: field_element
 }
 
@@ -40,7 +45,7 @@ private constant_time fun plus_point(p: edwards_point, q: edwards_point): edward
 
 private constant_time fun scale_point(p: edwards_point, scalar: span<view uint8>): edwards_point {
     var q = neutral()
-    for (var i = 255 : i >= 0 : i -= 1) {
+    for (var i = 255; i >= 0; i -= 1) {
         val bit = ((scalar[(usize)(i >> 3)] >> (i & 7)) & 1) != 0
         val doubled = plus_point(q, q)
         val added = plus_point(doubled, p)
@@ -73,7 +78,7 @@ private fun decode_key(pk: span<view uint8>): edwards_point {
     val x2 = mul(sub(yy, one()), invert(add(one(), mul(curve_d(), yy))))
     // (p + 3)/8 = 2^252 - 2
     var x = one()
-    for (var i = 0 : i < 251 : i += 1) x = mul(square(x), x2)
+    for (var i = 0; i < 251; i += 1) x = mul(square(x), x2)
     x = square(x)
     if (!is_zero(sub(square(x), x2))) {
         val sqrt_minus_one = field_element(1718705420411056, 234908883556509, 2233514472574048, 2117202627021982, 765476049583133)
@@ -93,10 +98,10 @@ private fun decode_key(pk: span<view uint8>): edwards_point {
 private constant_time fun reduce_scalar(dst: span<uint8>, src: span<view uint8>, order: span<view uint8>) {
     var r: uint8[32] = {}
     var trial: uint8[32] = {}
-    for (var t = 511 : t >= 0 : t -= 1) {
+    for (var t = 511; t >= 0; t -= 1) {
         var carry = (uint32)((src[(usize)(t >> 3)] >> (t & 7)) & 1)
         var borrow: uint32 = 0
-        for (var j: usize = 0 : j < 32 : j += 1) {
+        for (var j: usize = 0; j < 32; j += 1) {
             val v = ((uint32)r[j] << 1) | carry
             r[j] = (uint8)v
             carry = v >> 8
@@ -104,24 +109,24 @@ private constant_time fun reduce_scalar(dst: span<uint8>, src: span<view uint8>,
             trial[j] = (uint8)diff
             borrow = diff >> 31
         }
-        for (var j: usize = 0 : j < 32 : j += 1) {
+        for (var j: usize = 0; j < 32; j += 1) {
             r[j] = constant_time_select(borrow == 0, trial[j], r[j])
         }
     }
-    for (var i: usize = 0 : i < 32 : i += 1) dst[i] = r[i]
+    for (var i: usize = 0; i < 32; i += 1) dst[i] = r[i]
 }
 
 private constant_time fun multiply_add(dst: span<uint8>, k: span<view uint8>,
     a: span<view uint8>, r: span<view uint8>) {
     var columns: uint32[64] = {}
-    for (var i: usize = 0 : i < 32 : i += 1) {
+    for (var i: usize = 0; i < 32; i += 1) {
         columns[i] += (uint32)r[i]
-        for (var j: usize = 0 : j < 32 : j += 1) {
+        for (var j: usize = 0; j < 32; j += 1) {
             columns[i + j] += (uint32)k[i] * (uint32)a[j]
         }
     }
     var carry: uint32 = 0
-    for (var i: usize = 0 : i < 64 : i += 1) {
+    for (var i: usize = 0; i < 64; i += 1) {
         val v = columns[i] + carry
         dst[i] = (uint8)v
         carry = v >> 8
@@ -134,7 +139,10 @@ private fun expand_seed(expanded: span<uint8>, seed: span<view uint8>) {
     expanded[31] = (expanded[31] & 63) | 64
 }
 
-/** Derives a 32-byte public key from a 32-byte Ed25519 seed. */
+/**
+ * Derives an Ed25519 public key from a 32-byte seed and writes it to the first 32 bytes of `dst`.
+ * An invalid seed length or a short destination returns `false`.
+ */
 nodiscard fun ed25519_public_key(dst: span<uint8>, seed: span<view uint8>): bool {
     if (dst.length < 32 || seed.length != 32) return false
     var expanded: uint8[64] = {}
@@ -148,10 +156,16 @@ nodiscard fun ed25519_public_key(dst: span<uint8>, seed: span<view uint8>): bool
 // L = 2^252 + 27742317777372353535851937790883648493, little endian.
 private fun group_order(dst: span<uint8>) {
     val order: uint8[32] = {237, 211, 245, 92, 26, 99, 18, 88, 214, 156, 247, 162, 222, 249, 222, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16}
-    for (var i: usize = 0 : i < 32 : i += 1) dst[i] = order[i]
+    for (var i: usize = 0; i < 32; i += 1) dst[i] = order[i]
 }
 
-/** Pure Ed25519 (RFC 8032). Writes R || S from a 32-byte seed. */
+/**
+ * Signs the original message with pure Ed25519 and writes the 64-byte signature as `R` followed
+ * by `S`.
+ *
+ * **Returns** `false` if the seed is not exactly 32 bytes or the output holds fewer than 64
+ * bytes.
+ */
 nodiscard fun ed25519_sign(signature: span<uint8>, seed: span<view uint8>, message: span<view uint8>): bool {
     if (signature.length < 64 || seed.length != 32) return false
     var order: uint8[32] = {}
@@ -169,7 +183,7 @@ nodiscard fun ed25519_sign(signature: span<uint8>, seed: span<view uint8>, messa
     sha512_prefixed(span<uint8>(digest), span<view uint8>(prefix), message)
     reduce_scalar(span<uint8>(challenge), span<view uint8>(digest), span<view uint8>(order))
     multiply_add(span<uint8>(digest), span<view uint8>(challenge), span<view uint8>(expanded), span<view uint8>(nonce))
-    for (var i: usize = 0 : i < 32 : i += 1) signature[i] = prefix[i]
+    for (var i: usize = 0; i < 32; i += 1) signature[i] = prefix[i]
     reduce_scalar(signature.subspan(32, 32), span<view uint8>(digest), span<view uint8>(order))
     secure_zero(span<uint8>(expanded))
     secure_zero(span<uint8>(nonce))
@@ -178,15 +192,19 @@ nodiscard fun ed25519_sign(signature: span<uint8>, seed: span<view uint8>, messa
 }
 
 private fun canonical_scalar(s: span<view uint8>, order: span<view uint8>): bool {
-    for (var i = 31 : i >= 0 : i -= 1) {
+    for (var i = 31; i >= 0; i -= 1) {
         if (s[(usize)i] < order[(usize)i]) return true
         if (s[(usize)i] > order[(usize)i]) return false
     }
     return false
 }
 
-/** Strict verification. Requires a canonical signature, S < L and a
- * canonical, nonidentity public key in the prime-order subgroup. */
+/**
+ * Returns `true` if the 64-byte Ed25519 signature is valid for the original message and 32-byte
+ * public key.
+ *
+ * Requires canonical encodings, `S < L` and a nonidentity public key in the prime-order subgroup.
+ */
 nodiscard fun ed25519_verify(signature: span<view uint8>, pk: span<view uint8>, message: span<view uint8>): bool {
     if (signature.length != 64 || pk.length != 32) return false
     var order: uint8[32] = {}
@@ -200,7 +218,7 @@ nodiscard fun ed25519_verify(signature: span<view uint8>, pk: span<view uint8>, 
     var prefix: uint8[64] = {}
     var challenge: uint8[32] = {}
     var encoded: uint8[32] = {}
-    for (var i: usize = 0 : i < 32 : i += 1) {
+    for (var i: usize = 0; i < 32; i += 1) {
         prefix[i] = signature[i]
         prefix[32 + i] = pk[i]
     }

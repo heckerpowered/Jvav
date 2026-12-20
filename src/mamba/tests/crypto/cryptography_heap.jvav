@@ -1,0 +1,44 @@
+// Observe byte allocations immediately before the provider returns them to libc.
+// Native objects use a larger alignment, so only their separate byte storage is checked.
+namespace std.memory.resource
+
+import std.memory
+import std.runtime
+
+extern "C" unsafe fun malloc(bytes: usize): void*
+extern "C" unsafe fun free(ptr: void*)
+
+var releases: int = 0
+var dirty: int = 0
+var live: int = 0
+
+struct heap {
+    static unsafe noexcept fun allocate(bytes: usize, alignment: usize): void* {
+        if (bytes == 0) return nullptr
+        unsafe {
+            val ptr = malloc(bytes)
+            if (ptr == nullptr || ((uintptr)ptr & (alignment - 1)) != 0) fastfail()
+            live += 1
+            return ptr
+        }
+    }
+
+    static unsafe noexcept fun deallocate(address: void*, bytes: usize, alignment: usize) {
+        if (address == nullptr) return
+        unsafe {
+            if (alignment == 1) {
+                val data = span<view uint8>((view uint8*)address, bytes)
+                for (var i: usize = 0; i < bytes; i += 1) {
+                    if (data[i] != 0) dirty += 1
+                }
+                releases += 1
+            }
+            live -= 1
+            free(address)
+        }
+    }
+}
+
+fun released(): int = releases
+fun remaining(): int = live
+fun dirty_bytes(): int = dirty

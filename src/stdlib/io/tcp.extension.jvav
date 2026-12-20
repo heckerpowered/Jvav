@@ -5,11 +5,23 @@ import std.net.tcp
 import std.net.tcp.device
 import std.memory
 
+/**
+ * Receives up to `dst.length` bytes from the TCP connection. A read can return fewer bytes than
+ * requested.
+ *
+ * **Returns** For a nonempty destination, zero bytes with no error means the peer has finished
+ * sending.
+ */
 nodiscard fun read_some<tcp_socket>(input: tcp_socket, dst: span<uint8>): io_result {
     val part = input.read_some(dst)
     return io_result(part.bytes, part.error)
 }
 
+/**
+ * Sends part or all of `src` over the TCP connection. Check `bytes` even if `error` is zero.
+ *
+ * Use `write_all` when the entire range must be sent.
+ */
 nodiscard fun write_some<tcp_socket>(output: tcp_socket, src: span<view uint8>): io_result {
     val part = output.write_some(src)
     return io_result(part.bytes, part.error)
@@ -17,13 +29,19 @@ nodiscard fun write_some<tcp_socket>(output: tcp_socket, src: span<view uint8>):
 
 // One call owns the storage. A full buffer can be sent before formatting
 // finishes, so failure never implies that the peer received no bytes.
+/** Buffers formatted output for a borrowed TCP connection. */
 struct tcp_print_buffer {
+    /** Identifies the socket that receives buffered bytes. */
     val handle: uintptr
+    /** Points to the start of the borrowed output buffer. */
     val data: uint8*
+    /** Gets the total number of writable bytes in the buffer. */
     val capacity: usize
+    /** Counts the bytes currently buffered, starting at `data`. */
     var used: usize
 }
 
+/** Sends a prefix of `src` over TCP and reports the byte count and error status. */
 unsafe fun write_print_chunk<tcp_print_buffer*>(output: tcp_print_buffer*, src: span<view uint8>): io_result
     unsafe requires __exclusive(output) {
     var sent: usize = 0
@@ -43,13 +61,40 @@ private noexcept fun print_tcp<T...>(client: tcp_socket, newline: bool, items: v
     }
 }
 
-/** Send all formatted bytes before returning. Serialize use of the socket. */
+/**
+ * Sends the values over the TCP connection without adding a newline. No separators are
+ * inserted.
+ *
+ * **Returns** `true` after sending all bytes, or `false` if the socket is closed or sending
+ * fails. Send from one caller at a time.
+ */
 fun print<tcp_socket, T...>(client: tcp_socket, items: view T...): bool =
     print_tcp(client, false, items...)
 
-/** Append a single LF after all items. No separate flush is needed. */
+/**
+ * Sends the values over the TCP connection and appends a line feed (LF). No separators are
+ * inserted.
+ *
+ * **Returns** `true` after sending all bytes, or `false` if the socket is closed or sending
+ * fails. Send from one caller at a time.
+ */
 fun println<tcp_socket, T...>(client: tcp_socket, items: view T...): bool =
     print_tcp(client, true, items...)
 
+/**
+ * Sends the values over the TCP connection without adding a newline. No separators are
+ * inserted.
+ *
+ * **Returns** `true` after sending all bytes, or `false` if the socket is closed or sending
+ * fails. Send from one caller at a time.
+ */
 fun tcp_socket.print<T...>(items: view T...): bool = print(this, items...)
+
+/**
+ * Sends the values over the TCP connection and appends a line feed (LF). No separators are
+ * inserted.
+ *
+ * **Returns** `true` after sending all bytes, or `false` if the socket is closed or sending
+ * fails. Send from one caller at a time.
+ */
 fun tcp_socket.println<T...>(items: view T...): bool = println(this, items...)

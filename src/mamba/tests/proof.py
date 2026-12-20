@@ -391,6 +391,8 @@ fun direction(x: int): int {
     return 0
 }
 fun volume(v: int): int = v.clamp(0, 100)
+fun standard_gcd(x: int, y: int) = gcd(x, y)
+fun unsigned_gcd(x: uint32, y: uint32) = gcd(x, y)
 fun tax(income: int): int = income / 10
 fun add(a: int, b: int): int = a + b
 fun increment(x: int): int = x + 1
@@ -399,10 +401,10 @@ fun euclid(a: uint32, b: uint32): uint32 {
     return euclid(b, a % b)
 }
 unsafe fun clear(data: uint8*, count: usize) {
-    for (var i: usize = 0 : i < count : i += 1) data[i] = 0
+    for (var i: usize = 0; i < count; i += 1) data[i] = 0
 }
-unsafe fun copy(dst: uint8*, src: const uint8*, count: usize) {
-    for (var i: usize = 0 : i < count : i += 1) dst[i] = src[i]
+unsafe fun copy(dst: uint8*, src: view uint8*, count: usize) {
+    for (var i: usize = 0; i < count; i += 1) dst[i] = src[i]
 }""")
     text = analyze("direction", examples)
     assert "result >= -1" in text and "result <= 1" in text and " || " not in text, text
@@ -413,30 +415,160 @@ unsafe fun copy(dst: uint8*, src: const uint8*, count: usize) {
     assert "wraps" in text and "Nondecreasing" not in text and "Idempotent" not in text, text
     text = analyze("add", examples)
     assert "Commutative" in text and "Associative" in text, text
-    for name in ("euclid", "std.math.gcd"):
-        assert "strictly decreases" in analyze(name, examples)
+    assert "strictly decreases" in analyze("euclid", examples)
+    report = analyze("std.math.gcd", examples)
+    assert "gcd<int, int>" in report and "gcd<uint32, uint32>" in report, report
+    assert report.count("strictly decreases") == 2 and report.count("result = gcd(left, right)") == 2, report
     text = analyze("clear", examples)
     assert "Writes exactly data[0, count)" in text and "data[i] == 0" in text and "Reads exactly" not in text, text
     text = analyze("copy", examples)
     assert "Reads exactly src[0, count)" in text and "dst[i] == old(src[i])" in text, text
     loop = """fun f(n: int): int64 requires n >= 0 ensures result >= 0 {
     var total: int64 = 0
-    for (var i = 0 : i < n : i += 1) total += i
+    for (var i = 0; i < n; i += 1) total += i
     return total
 }"""
-    other = loop.replace("for (var i = 0 : i < n : i += 1) total += i",
+    other = loop.replace("for (var i = 0; i < n; i += 1) total += i",
                          "var i = 0\n    while (i < n) { total += (int64)i\n        i += 1 }")
     text = analyze("f", source("loop", loop))
     assert "result == n * (n - 1) / 2" in text and "0 <= i <= n" in text and "terminates" not in text, text
     compare(loop, other, 0)
+    ranged = loop.replace("var i = 0; i < n; i += 1", "i in 0..<n")
+    compare(loop, ranged, 0)
+    assert "n * (n - 1) / 2" in analyze("f", source("ranged", ranged))
     counted = source("counted", """fun f(n: uint32): uint32 requires n <= 100 ensures result <= 4950 {
     var total: uint32 = 0
-    for (var i: uint32 = 0 : i < n : i += 1) total += i
+    for (var i: uint32 = 0; i < n; i += 1) total += i
     return total
 }""")
     assert "n * (n - 1) / 2" in analyze("f", counted)
     compile_source(source("narrow", loop.replace("int64", "int")), status=1)
     compile_source(source("stride", loop.replace("i += 1", "i += 2")), status=1)
+
+
+def discovery():
+    examples = Path(__file__).resolve().parents[3] / "examples" / "discovery"
+    lattice = (examples / "floor_sum.jvav").read_text()
+    euclid = """fun wtf(a: uint32, b: uint32): uint32 {
+    while (b != 0) {
+        val r = a % b
+        a = b
+        b = r
+    }
+    return a
+}"""
+    for version in (lattice, lattice.replace("= 1; i", "= 0; i"),
+                    lattice.replace("var i: uint64 = 1; i < x; i += 1", "i in 1..<x"),
+                    lattice.replace("= 1; i < x; i += 1", "= x - 1; i > 0; i -= 1").replace("s += i * y / x", "val p = y * i\n        s = p / x + s"),
+                    lattice.replace("i < x", "i <= x").replace("s + s", "2 * (s - y)"),
+                    lattice.replace("s + s - (x - 1) * (y - 1) + 1", "2 * s - x * y + y + x")):
+        text = analyze("wtf", source("floor", version))
+        assert "result = gcd(a, b)" in text and "Θ(a)" in text and "ord([b])" in text, text
+        compare(version, euclid, 0, "wtf")
+    for version in (lattice.replace("return a", "return b"), lattice.replace("i += 1", "i += 2"),
+                    lattice.replace("var i: uint64 = 1; i < x; i += 1", "i in 1..x"),
+                    lattice.replace("i < x", "i <= x"), lattice.replace("= 1; i", "= 2; i"),
+                    lattice.replace("i * y / x", "(uint32)(i * y) / x"), lattice.replace(" + 1)", " + 2)"),
+                    lattice.replace("i * y / x", "i * (y / x)"), lattice.replace("uint64", "uint32")):
+        text = analyze("wtf", source("broken", version))
+        assert "result = gcd" not in text, text
+    sums = lattice.replace("): uint32 {", "): uint64 {").replace("return b", "return 0").replace("return a", "return 0")
+    sums = sums.replace("return (uint32)(s + s - (x - 1) * (y - 1) + 1)", "return s")
+    assert "2 * result = -a + a * b - b + gcd(a, b)" in analyze("wtf", source("quotients", sums))
+    assert "2 * result = a * a - a * gcd(a, b)" in analyze("wtf", source("residues", sums.replace("/ x", "% x")))
+    hidden = (examples / "last_batch.jvav").read_text()
+    text = analyze("last_batch", source("permuted", hidden))
+    assert "result = gcd(amber, blue)" in text and "Θ(amber + blue)" in text, text
+    text = compile_source("--analyze", "last_batch", source("wrong_exit", hidden.replace("return rack ^ pocket", "return rack & pocket")), status=3)
+    assert "result = gcd" not in text, text
+    parts = (examples / "bit_reductions.jvav").read_text().split("\n\n")
+    tickets, streak = parts[0], parts[1]
+    assert "Θ(1 + popcount(code))" in analyze("tickets", examples / "bit_reductions.jvav")
+    assert "Θ(1 + bit_length(x))" in analyze("streak", examples / "bit_reductions.jvav")
+    assert "result = popcount(x) % 2" in analyze("rolling", examples / "bit_reductions.jvav")
+    assert "result = bit_length(x)" in analyze("places", examples / "bit_reductions.jvav")
+    assert "result = count_leading_zeros(x)" in analyze("prefix_padding", examples / "bit_reductions.jvav")
+    zeros = analyze("alignment", examples / "bit_reductions.jvav")
+    assert "result = count_trailing_zeros(x)" in zeros and "x == 0 ? 0 : count_trailing_zeros(x)" in zeros
+    compare(tickets.replace("tickets", "f").replace("code", "x"), streak.replace("streak", "f"), 0)
+    text = compile_source("--analyze", "streak", source("inverted", streak.replace("(x & 1) != 0", "(x & 1) == 0")))
+    assert "result = popcount" not in text, text
+    text = analyze("merged", examples / "operations.jvav")
+    assert "Semilattice" in text and "complement(merged(x, y)) == common(complement(x), complement(y))" in text, text
+    assert "merged(x, 0) == merged(0, x) == x" in text and "merged(x, 255) == merged(255, x) == 255" in text, text
+    text = analyze("toggled", examples / "operations.jvav")
+    assert "Semilattice" not in text and "toggled(x, x) == x" not in text, text
+    text = analyze("sub", source("not_a_monoid", "fun sub(x: uint8, y: uint8): uint8 = x - y"))
+    assert "Associative" not in text and "monoid" not in text and "sub(x, x) == x" not in text, text
+    text = analyze("add", source("modular", "fun add(x: uint32, y: uint32): uint32 = x + y"))
+    assert "ℤ/2^32ℤ" in text and "ord([y])" in text, text
+
+    recurrences = examples / "recurrences.jvav"
+    handoff, relay, packets, offsets = recurrences.read_text().split("\n\n")
+    for name in ("handoff", "relay"):
+        text = analyze(name, recurrences)
+        assert "Fibonacci(n) mod 2^64" in text and "Θ(n)" in text, text
+    compare(handoff.replace("handoff", "f"), relay.replace("relay", "f"), 0)
+    assert "Lucas(n) mod 2^64" in analyze("packets", recurrences)
+    text = analyze("offsets", recurrences)
+    assert "Fibonacci" not in text and "u(k + 1) + u(k) + 1" in text, text
+    pell = relay.replace("old + next", "old + 2 * next").replace("uint64", "uint8")
+    assert "Pell(n) mod 2^8" in analyze("relay", source("smaller", pell))
+    for change in ("old * next", "old + next + i", "(uint8)(old + next)"):
+        text = analyze("relay", source("nonlinear", relay.replace("old + next", change)))
+        assert "Fibonacci" not in text and "u(k + 2)" not in text, text
+
+
+def complexity():
+    costs = source("costs", """import std.collections
+import std.memory.allocator
+fun make(n: usize): vector<int> {
+    val values = vector<int>()
+    values.reserve(n)
+    for (var i: usize = 0; i < n; i += 1) values.push_back((int)i)
+    return values
+}
+fun under_reserved(n: usize): vector<int> {
+    val values = vector<int>()
+    values.reserve(n / 2)
+    for (var i: usize = 0; i < n; i += 1) values.push_back((int)i)
+    return values
+}
+fun consume(n: usize) {
+    for (var i: usize = 0; i < n; i += 1) {}
+}
+fun forward(n: usize) = consume(n)
+fun repeat(n: usize) {
+    val pool = allocator<int>()
+    for (var i: usize = 0; i < n; i += 1) {
+        val p = pool.allocate(n)
+        pool.deallocate(p, n)
+    }
+}
+fun scan(n: int, m: int): int {
+    var s = 0
+    for (var i = 0; i < n; i += 1) {
+        for (var j = 0; j < m; j += 1) s += i + j
+    }
+    return s
+}
+fun stuck(n: int) {
+    for (var i = 0; i <= n; i += 1) {}
+}
+fun powers(n: int) {
+    for (var i = 1; i <= n; i *= 2) {}
+}
+""")
+    def fields(name, status=0):
+        text = compile_source("--analyze", name, costs, status=status)
+        return [line.split(":", 1)[1].strip() for line in text.split("Complexity\n")[1].splitlines()]
+    assert fields("make") == ["Θ(n)", "Θ(1)", "Θ(n)", "Θ(1)", "O(n)", "O(n)"]
+    assert fields("under_reserved")[1] == "O(n)"
+    assert fields("forward") == fields("consume") == ["Θ(n)", "Θ(1)", "0", "Θ(1)", "0", "0"]
+    assert fields("repeat") == ["Θ(n)", "Θ(n)", "0", "Θ(1)", "O(n)", "O(n²)"]
+    assert fields("scan")[0] in ("Θ(m * n)", "Θ(n * m)")
+    for name in ("stuck", "powers"):
+        assert fields(name, 3)[0] == "unknown"
 
 
 def resources():
@@ -501,5 +633,7 @@ with tempfile.TemporaryDirectory() as directory:
     polynomial_identities()
     polynomial_analysis()
     properties()
+    discovery()
+    complexity()
     resources()
 print("Function equivalence, contracts, inference, induction and resource diagnostics passed.")

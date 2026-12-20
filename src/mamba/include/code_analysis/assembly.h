@@ -7,6 +7,7 @@
 
 namespace mamba {
     struct compilation_context;
+    struct symbol;
     struct symbol_id;
 
     // The Jvav name is an identifier. The mnemonic retains target punctuation.
@@ -22,6 +23,11 @@ namespace mamba {
     struct assembly_register {
         std::string_view name, role;
     };
+
+    inline constexpr std::string_view register_operand_name = "register_of";
+    // Zero means this instruction or value cannot use a compiler-allocated register.
+    [[nodiscard]] std::size_t register_operand_count(instruction_set target, std::string_view mnemonic);
+    [[nodiscard]] unsigned register_operand_width(const symbol& value);
 
     enum class instruction_storage { argument, local, jvm_slot, global };
 
@@ -46,6 +52,7 @@ namespace mamba {
     [[nodiscard]] bool returns_to_caller(const assembly_expression& code);
     // A terminating sequence occupying the whole body owns the return.
     [[nodiscard]] const assembly_expression* instruction_body(const compilation_context& context, symbol_id function);
+    void check_instruction_safety(compilation_context& context, bool strict);
     [[nodiscard]] bool native_instruction_signature(const compilation_context& context, symbol_id function);
 
     [[nodiscard]] constexpr bool native_instructions(instruction_set target) {

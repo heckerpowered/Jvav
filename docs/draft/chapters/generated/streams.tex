@@ -5,17 +5,22 @@
 // jvav:target hosted
 namespace std.system
 
-enum stream { input, output, error }
-fun standard_input(): stream
-fun standard_output(): stream
-fun standard_error(): stream
+enum stream {
+    input,
+    output,
+    error
+}
+inline fun standard_input(): stream
+inline fun standard_output(): stream
+inline fun standard_error(): stream
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
 // jvav:target provider
 namespace std.system
 
-struct stream
+struct stream_state
+using stream = stream_state*
 
 extern "system" {
     fun jvav_sys_standard_input(): stream

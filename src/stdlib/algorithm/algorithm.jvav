@@ -1,6 +1,10 @@
 namespace std.algorithm
 
-/** Returns the first minimum. Each later item must compare and assign to T. */
+/**
+ * Returns the first occurrence of the smallest value among one or more arguments.
+ *
+ * Each later argument must support comparison with the current minimum and assignment to `T`.
+ */
 constexpr fun min_of<T, Rest...>(first: T, rest: Rest...): T {
     var best = first
     for (item in rest) {
@@ -9,7 +13,11 @@ constexpr fun min_of<T, Rest...>(first: T, rest: Rest...): T {
     return best
 }
 
-/** Returns the first maximum. Each later item must compare and assign to T. */
+/**
+ * Returns the first occurrence of the largest value among one or more arguments.
+ *
+ * Each later argument must support comparison with the current maximum and assignment to `T`.
+ */
 constexpr fun max_of<T, Rest...>(first: T, rest: Rest...): T {
     var best = first
     for (item in rest) {
@@ -18,14 +26,31 @@ constexpr fun max_of<T, Rest...>(first: T, rest: Rest...): T {
     return best
 }
 
-/** Adds from left to right. The result must convert to the first argument's type. */
+/**
+ * Adds the arguments from left to right and returns the sum in the type of the first argument.
+ *
+ * **Example** `sum(2, 3, 4)` returns `9`. A single argument is returned unchanged.
+ */
 constexpr fun sum<T, Rest...>(first: T, rest: Rest...): T = (first + ... + rest)
 
-/** Multiplies from left to right. The result must convert to the first argument's type. */
+/**
+ * Multiplies the arguments from left to right and returns the product in the type of the first
+ * argument.
+ *
+ * **Example** `product(2, 3, 4)` returns `24`. A single argument is returned unchanged.
+ */
 constexpr fun product<T, Rest...>(first: T, rest: Rest...): T = (first * ... * rest)
 
-/** True when every argument is true, including the empty case. Arguments are evaluated before the call. */
+/**
+ * Returns `true` if every argument is true or if there are no arguments.
+ *
+ * All arguments are evaluated before the call, even if the first one is false.
+ */
 constexpr fun all<T...>(items: T...): bool = (... && items)
 
-/** True when at least one argument is true. All arguments are evaluated before the call. */
+/**
+ * Returns `true` if at least one argument is true. An empty call returns `false`.
+ *
+ * All arguments are evaluated before the call, even if the first one is true.
+ */
 constexpr fun any<T...>(items: T...): bool = (... || items)

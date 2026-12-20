@@ -14,7 +14,7 @@ private constant_time noalloc fun ladder(scalar: span<view uint8>, u: field_elem
     var z3 = one()
     var previous = false
 
-    for (var t = 254 : t >= 0 : t -= 1) {
+    for (var t = 254; t >= 0; t -= 1) {
         // Clamp while reading. Bit 255 is skipped, bit 254 is set, and
         // bits 0..2 are clear. No writable copy of the scalar is needed.
         val byte_value = scalar[(usize)(t >> 3)]
@@ -44,9 +44,11 @@ private constant_time noalloc fun ladder(scalar: span<view uint8>, u: field_elem
 }
 
 /**
- * Writes the raw RFC 7748 result, including an all-zero result. Each span
- * supplies its first 32 bytes. Short spans trap and dst may be partly written.
- * The scalar is clamped on read. The u-coordinate is little-endian.
+ * Writes the raw 32-byte X25519 result, including an all-zero result. Use `x25519_shared_secret`
+ * for key agreement.
+ *
+ * Uses the first 32 bytes of each span, clamps the scalar and reads `u` in little-endian order. A
+ * short span traps and may leave partial output.
  */
 constant_time noalloc fun x25519(dst: span<uint8>, scalar: span<view uint8>, u: span<view uint8>) {
     val result = ladder(scalar, from_bytes(u))
@@ -54,8 +56,8 @@ constant_time noalloc fun x25519(dst: span<uint8>, scalar: span<view uint8>, u: 
 }
 
 /**
- * Derives the public key using the base point u = 9. Supply 32 bytes of
- * cryptographically random private key material. Short spans trap.
+ * Derives the X25519 public key from 32 cryptographically random private bytes using base point
+ * `u = 9`. Both spans must hold at least 32 bytes or the call traps.
  */
 constant_time noalloc fun x25519_public_key(dst: span<uint8>, private_key: span<view uint8>) {
     val base = field_element(9, 0, 0, 0, 0)
@@ -63,14 +65,15 @@ constant_time noalloc fun x25519_public_key(dst: span<uint8>, private_key: span<
 }
 
 /**
- * Writes 32 bytes and returns false if they are all zero. Abort the
- * exchange on false. On success, feed the result to the protocol's key
- * derivation function. Each span must hold at least 32 bytes or it traps.
+ * Writes the 32-byte X25519 shared secret for use with the protocol's key derivation function.
+ *
+ * **Returns** `false` for an all-zero result. Abort the exchange in that case. A span shorter
+ * than 32 bytes traps.
  */
 constant_time noalloc nodiscard fun x25519_shared_secret(dst: span<uint8>, private_key: span<view uint8>, peer_public_key: span<view uint8>): bool {
     x25519(dst, private_key, peer_public_key)
     var combined: uint8 = 0
-    for (var i: usize = 0 : i < 32 : i += 1) {
+    for (var i: usize = 0; i < 32; i += 1) {
         combined |= dst[i]
     }
     return combined != 0

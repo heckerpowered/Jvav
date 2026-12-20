@@ -62,31 +62,35 @@ namespace mamba {
             while (end && (static_cast<unsigned char>(text[end]) & 0xc0) == 0x80) --end;
             return std::string(text.substr(0, end)) + "…";
         }
+    }
 
-        std::string describe_instance(const compilation_context& context, symbol_id id, std::string_view source) {
-            const auto& file = context.files[id.file_index];
-            auto title = std::string(context.function_syntax(id).name.text(source));
-            const auto args = file.function_arguments.find(id.index);
-            if (args == file.function_arguments.end()) return title;
-            title += '<';
-            std::size_t count = 0;
-            for (const auto& arg : args->second) {
-                if (count) title += ", ";
-                if (++count > 4 || title.size() >= 72) {
-                    title += "…";
-                    break;
-                }
-                if (arg.read_only) title += "view ";
-                if (const auto* n = std::get_if<std::int32_t>(&arg.value)) title += std::to_string(*n);
-                else if (const auto* n = std::get_if<sized_integer>(&arg.value)) title += brief(n->decimal);
-                else if (const auto* flag = std::get_if<bool>(&arg.value)) title += *flag ? "true" : "false";
-                else if (const auto* n = std::get_if<double>(&arg.value)) title += std::to_string(*n);
-                else if (const auto* text = std::get_if<constant_string>(&arg.value)) title += "\"" + brief(**text) + "\"";
-                else if (arg.scalar) title += context.declarations.scalars[*arg.scalar].name;
-                else title += brief(context.declarations.spelling(arg.type));
+    std::string describe_instance(const compilation_context& context, symbol_id id, std::string_view source) {
+        const auto& file = context.files[id.file_index];
+        auto title = std::string(context.function_syntax(id).name.text(source));
+        const auto args = file.function_arguments.find(id.index);
+        if (args == file.function_arguments.end()) return title;
+        title += '<';
+        std::size_t count = 0;
+        for (const auto& arg : args->second) {
+            if (count) title += ", ";
+            if (++count > 4 || title.size() >= 72) {
+                title += "…";
+                break;
             }
-            return title + ">";
+            if (arg.read_only && !is_pointer(arg.type)) title += "view ";
+            if (const auto* n = std::get_if<std::int32_t>(&arg.value)) title += std::to_string(*n);
+            else if (const auto* n = std::get_if<sized_integer>(&arg.value)) title += brief(n->decimal);
+            else if (const auto* flag = std::get_if<bool>(&arg.value)) title += *flag ? "true" : "false";
+            else if (const auto* n = std::get_if<double>(&arg.value)) title += std::to_string(*n);
+            else if (const auto* text = std::get_if<constant_string>(&arg.value)) title += "\"" + brief(**text) + "\"";
+            else if (arg.scalar) title += context.declarations.scalars[*arg.scalar].name;
+            else title += brief(context.declarations.spelling(arg.type));
+            if (arg.read_only && is_pointer(arg.type)) title += " view";
         }
+        return title + ">";
+    }
+
+    namespace {
         std::string declaration_title(const syntax_node& node, std::string_view text,
                                       std::span<const machine::operand> operands) {
             const auto* fn = std::get_if<function_declaration>(&node.value);
@@ -127,7 +131,10 @@ namespace mamba {
                 if (p.name.length) title += std::string(p.name.text(text)) + ": ";
                 if (p.borrow == borrow_kind::view || p.view_pack) title += "view ";
                 if (p.borrow == borrow_kind::mut) title += "mut ";
+                const bool grouped = p.borrow == borrow_kind::view && pointer_spelling(path_name(p.type.text(text)));
+                if (grouped) title += '(';
                 title += brief(p.type.text(text));
+                if (grouped) title += ')';
                 if (p.pack) title += "...";
                 if (p.default_value) title += " = …";
             }
@@ -165,6 +172,28 @@ namespace mamba {
             }
             return { site.file_index, name, language(label, declaration_title(node, text, operands)) };
         }
+
+        std::string assertion_text(const compilation_context& context, const pack_argument& input, std::string_view name, std::string_view message) {
+            const auto type = input.scalar ? context.declarations.scalars[*input.scalar].name : context.declarations.spelling(input.type);
+            const auto display = type.contains('<') ? std::string_view(type) : short_name(type);
+            std::string result;
+            while (!message.empty()) {
+                if (message.starts_with("{function}")) {
+                    result += name;
+                    message.remove_prefix(sizeof("{function}") - 1);
+                } else if (message.starts_with("{position}")) {
+                    result += std::to_string(input.position);
+                    message.remove_prefix(sizeof("{position}") - 1);
+                } else if (message.starts_with("{type}")) {
+                    result += brief(display);
+                    message.remove_prefix(sizeof("{type}") - 1);
+                } else {
+                    result += message.front();
+                    message.remove_prefix(1);
+                }
+            }
+            return result;
+        }
     }
 
     template_diagnostic explain_template(const compilation_context& context, std::size_t owner,
@@ -180,8 +209,19 @@ namespace mamba {
             result.caller = it->second;
             id = it->second.parent;
         }
+        if (diagnostic.custom_assertion) {
+            if (diagnostic.argument) {
+                const auto& input = *diagnostic.argument;
+                result.message = assertion_text(context, input, input.call.text(source(input.file_index)), diagnostic.message);
+                result.primary = { input.file_index, input.span };
+            } else if (result.caller) {
+                result.primary = { result.caller->file_index, result.caller->call };
+            }
+            return result;
+        }
         if (diagnostic.argument) {
             const auto& arg = *diagnostic.argument;
+            result.primary = { arg.file_index, arg.span };
             const auto type = arg.scalar ? context.declarations.scalars[*arg.scalar].name : context.declarations.spelling(arg.type);
             result.message = language(arg.template_argument ? msg::pack_template_error : msg::pack_argument_error,
                                       std::to_string(arg.position), brief(type), diagnostic.message);

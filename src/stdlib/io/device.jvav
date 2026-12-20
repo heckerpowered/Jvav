@@ -6,55 +6,79 @@ import std.memory
 
 // Process storage belongs to the channel, never to a copy of stream.
 // Only the lock word and immutable capacities are used without the lock.
+/** Stores bytes read ahead from standard input. */
 var input_buffer: uint8[4096] = {}
+/** Stores bytes waiting to be written to standard output. */
 var output_buffer: uint8[4096] = {}
+/** Protects the shared state of standard input. */
 var input_lock: uint32 = 0
+/** Protects the shared state of standard output. */
 var output_lock: uint32 = 0
+/** Serializes writes to standard error. */
 var error_lock: uint32 = 0
+/** Counts the valid bytes in the standard input buffer, including bytes already consumed. */
 var input_size: usize = 0
+/** Stores the byte offset of the next unread input byte. */
 var input_cursor: usize = 0
+/** Counts the bytes waiting in the standard output buffer. */
 var output_size: usize = 0
 
+/** Returns the address of the lock shared by all copies of this stream. */
 inline fun jvav_stream_lock_word(channel: stream): uint32* {
     if (channel == stream.input) return &input_lock
     if (channel == stream.output) return &output_lock
     return &error_lock
 }
 
+/**
+ * Returns the stream's borrowed buffer pointer, or a null pointer if unbuffered. Hold the stream
+ * lock while using the buffer.
+ */
 fun jvav_stream_buffer(channel: stream): uint8* {
     if (channel == stream.input) return &input_buffer[0]
     if (channel == stream.output) return &output_buffer[0]
     return nullptr
 }
 
-/** Borrow only while holding the stream lock. */
+/**
+ * Borrows the output buffer while the caller holds the stream lock. Returns an empty span if no
+ * buffer is available.
+ */
 unsafe fun jvav_stream_output_buffer(channel: stream): span<uint8> {
     if (channel == stream.output) return span<uint8>(output_buffer)
     return span<uint8>(nullptr, 0)
 }
 
+/** Returns the stream buffer capacity in bytes, or zero for an unbuffered stream. */
 fun jvav_stream_capacity(channel: stream): usize {
     if (channel == stream.input) return input_buffer.length
     if (channel == stream.output) return output_buffer.length
     return 0
 }
 
+/** Returns the number of valid bytes in the buffer. The caller must have exclusive access. */
 unsafe fun jvav_stream_size(channel: stream): usize unsafe requires __exclusive(channel) {
     if (channel == stream.input) return input_size
     if (channel == stream.output) return output_size
     return 0
 }
 
+/** Returns the byte offset of the next read. The caller must have exclusive access. */
 unsafe fun jvav_stream_cursor(channel: stream): usize unsafe requires __exclusive(channel) {
     if (channel == stream.input) return input_cursor
     return 0
 }
 
+/**
+ * Sets the valid byte count while the caller has exclusive access. Keep it within the buffer
+ * capacity.
+ */
 unsafe fun jvav_stream_set_size(channel: stream, size: usize) unsafe requires __exclusive(channel) {
     if (channel == stream.input) input_size = size
     if (channel == stream.output) output_size = size
 }
 
+/** Sets the next read position in bytes. Keep it within the valid data and hold exclusive access. */
 unsafe fun jvav_stream_set_cursor(channel: stream, cursor: usize) unsafe requires __exclusive(channel) {
     if (channel == stream.input) input_cursor = cursor
 }

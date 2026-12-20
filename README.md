@@ -13,7 +13,23 @@ This repository contains Mamba and the Jvav standard library, language server an
 
 ## Getting started
 
-Choose a development build from [GitHub Releases](https://github.com/heckerpowered/Jvav/releases) or [build from source](CONTRIBUTING.md#build-from-source).
+On Windows x64, run the [PowerShell installer](docs/website/install.ps1) in Windows PowerShell 5.1 or PowerShell 7. It adds KDJ to the current session and your user PATH.
+
+```powershell
+irm https://jvav.heckerpowered.net/install.ps1 | iex
+```
+
+On Linux x64 or an Apple Silicon Mac, run the [Bash installer](docs/website/install.sh).
+
+```sh
+curl -fsSL https://jvav.heckerpowered.net/install.sh | bash
+```
+
+The Bash installer adds `~/.kdj/current/bin` to your Bash or Zsh startup file. Open a new terminal or run the printed export command.
+
+On all three platforms, use `kdj --version` to see the installed version and `kdj update` to update it. See [KDJ installation](docs/kdj.md#install-and-update) for version selection and PATH options.
+
+For a manual installation, choose a development build from [GitHub Releases](https://github.com/heckerpowered/Jvav/releases) or [build from source](CONTRIBUTING.md#build-from-source).
 
 | Platform | Toolchain | VS Code extension |
 | --- | --- | --- |
@@ -23,7 +39,7 @@ Choose a development build from [GitHub Releases](https://github.com/heckerpower
 
 The [VS Code extension](src/vscode/README.md) includes Mamba and the language server for your platform. To run programs, install a C toolchain for linking. For source debugging, install CodeLLDB as well.
 
-For command-line use, extract the toolchain archive and open a terminal in the extracted directory. The compiler is `bin/mamba` (`bin\mamba.exe` on Windows).
+For a manual installation, extract the toolchain archive and open a terminal in the extracted directory. The examples below use `bin/mamba` (`bin\mamba.exe` on Windows). With either installer, use `mamba` instead.
 
 ### Compile a Jvav file
 
@@ -32,7 +48,7 @@ Save the following function as `MathLib.jvav`. It adds the integers from 1 throu
 ```jvav
 pure fun sum(n: int): int {
     var total = 0
-    for (var i = n : i > 0 : i -= 1) {
+    for (var i = n; i > 0; i -= 1) {
         total += i
     }
     return total
@@ -55,6 +71,20 @@ Add `--progress` to see [how lexing, parsing and binding overlap](docs/lexer.md#
 
 `bin/mamba --analyze billing.remaining billing.jvav` reports proved result relations and other properties. Given two versions of a function, `bin/mamba --compare is_even before.jvav after.jvav` checks the accepted inputs and return values. A difference comes with concrete arguments. See [function analysis](docs/analysis.md) for examples, limits and exit codes.
 
+### Manage a project with Lakers and Helicopter
+
+The KDJ tools `lakers` and `heli` live beside Mamba. Add the toolchain's `bin/` directory to your path. Both commands are native C++ executables and run without Python. With a local CMake build, build the `kdj` target and add the directory containing `project` to your path.
+
+```sh
+lakers new geometry --lib
+lakers new demo
+cd demo
+heli add --path ../geometry
+lakers run
+```
+
+Helicopter adds `app.dependency(path: "../geometry")` to `demo/build.jvav`. The application initially prints a greeting. Define a function under `namespace geometry` in the library and use `import geometry` in the application to call it. Local packages are compiled from their current sources on each build. See [Lakers and Helicopter](docs/kdj.md) for build scripts, lock files, build options and editor integration.
+
 ### Build a project
 
 For a project with several files, put the sources under `MathLib/src/` and save this file as `MathLib/build.jvav`.
@@ -67,7 +97,7 @@ consteval fun build(context: build_context): project {
 }
 ```
 
-Pass the directory or its `build.jvav` to Mamba. The first command checks the project. The second writes `MathLib.class` in the current directory.
+For a project without local dependencies, pass the directory or its `build.jvav` to Mamba. Use `lakers check` or `lakers build` to resolve packages declared by the build script. The first command checks the project. The second writes `MathLib.class` in the current directory.
 
 ```sh
 bin/mamba --project MathLib
@@ -84,6 +114,9 @@ Mamba collects `.jvav` files recursively under `src/` in lexicographic path orde
 | --- | --- |
 | Look up integer types, constant evaluation, the standard library and target architectures | [Working draft](docs/draft/J0001R1.pdf), §§5, 6, 12–17 and 25 |
 | Generate LLVM IR, compile native objects or call C functions | [LLVM backend](docs/llvm.md) |
+| Capture a native crash and inspect every thread's stack and registers | [Native crash dumps](docs/llvm.md#native-crash-dumps) |
+| Use C++ headers, `vector<int>`, `map<string, int>` and `cout` | [C++ header imports](docs/llvm.md#c-header-imports-and-the-stl) · [Sequences](examples/stl/main.jvav) · [Maps and algorithms](examples/cpp-headers/main.jvav) |
+| Call C++ from Jvav and Jvav from C++ in one host build | [Mixed C++ builds](docs/llvm.md#mixed-c-builds) |
 | Write AArch64, x86-64, JVM or MSIL instructions in a function | [Instruction statements](src/stdlib/intrinsic/README.md#instruction-statements) |
 | Build a freestanding program | [Freestanding programs](docs/llvm.md#freestanding-programs) |
 | Emit raw program words or AArch64 objects using Jvav target definitions | [Experimental targets](src/stdlib/intrinsic/README.md#experimental-machine-architectures) |

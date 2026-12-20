@@ -13,7 +13,7 @@ namespace mamba {
 
     // A first-line target selector groups mutually exclusive implementations.
     // Untagged files participate in every target, including editor snapshots.
-    enum class source_target { linux_arm64, linux_x86_64, darwin_arm64, darwin_x86_64, windows, provider };
+    enum class source_target { linux_arm64, linux_x86_64, darwin_arm64, darwin_x86_64, windows, provider, vulkan };
     [[nodiscard]] source_target native_source_target();
     [[nodiscard]] source_target source_target_for(std::string_view machine);
     [[nodiscard]] bool source_enabled(std::string_view text, source_target target);

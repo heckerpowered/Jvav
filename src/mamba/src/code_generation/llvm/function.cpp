@@ -1,4 +1,5 @@
 #include <code_generation/llvm/assembly.h>
+#include <code_generation/native_libraries.h>
 #include <code_generation/llvm/debug_info.h>
 #include <code_generation/llvm/emitter.h>
 #include <code_analysis/binding/exceptions.h>
@@ -7,12 +8,15 @@
 #include <llvm/IR/Attributes.h>
 #include <llvm/IR/CallingConv.h>
 #include <llvm/IR/Intrinsics.h>
+#include <llvm/IR/InlineAsm.h>
 #include <llvm/TargetParser/Triple.h>
 
 #include <algorithm>
 #include <stdexcept>
 
 namespace mamba::codegen {
+    static_assert(max_integer_width == llvm::IntegerType::MAX_INT_BITS);
+
     namespace {
         void apply_abi(auto& function, const llvm::Module& module, external_abi abi, type_symbol result, std::size_t count, auto parameter_type) {
             const llvm::Triple target(module.getTargetTriple());
@@ -61,7 +65,7 @@ namespace mamba::codegen {
         const auto& language = compilation.files.front().syntax.language;
         if (is_integer(type)) return llvm::IntegerType::get(context, integer_width(type));
         if (is_fixed_array(type)) return llvm::ArrayType::get(llvm_type(context, fixed_element(type), compilation), fixed_length(type));
-        if (has_array_storage(type) || is_pointer(type) || is_function_pointer(type) || is_opaque_type(type) || is_class_type(type))
+        if (has_array_storage(type) || is_pointer(type) || is_function_pointer(type) || is_class_type(type))
             return llvm::PointerType::getUnqual(context);
         if (is_enum_type(type)) type = type_symbol::integer;
         switch (type) {
@@ -91,8 +95,15 @@ namespace mamba::codegen {
 
     llvm::Function& declare_function(llvm::Module& module, const compilation_context& compilation, symbol_id id, std::size_t index) {
         const auto& symbol = compilation[id];
-        const auto linkage_name = compilation.function_syntax(id).external() ? std::string(short_name(symbol.name)) : compilation.runtime_name(id, index);
-        if (auto* existing = module.getFunction(linkage_name)) return *existing;
+        const auto* external = compilation.function_syntax(id).external();
+        const auto linkage_name = external && external->dynamic() ? ".jvav.import." + symbol.name
+            : external ? std::string(compilation.external_name(id)) : compilation.runtime_name(id, index);
+        const bool dllimport = external && external->imported && !external->dynamic() &&
+            llvm::Triple(module.getTargetTriple()).isOSWindows() && coff_import_image(external->imported->library);
+        if (auto* existing = module.getFunction(linkage_name)) {
+            if (dllimport) existing->setDLLStorageClass(llvm::GlobalValue::DLLImportStorageClass);
+            return *existing;
+        }
 
         const auto& signature = std::get<function_symbol>(symbol.value);
         auto& context = module.getContext();
@@ -100,7 +111,7 @@ namespace mamba::codegen {
         const auto runtime_parameters = compilation.runtime_parameters(id);
         for (const auto parameter : runtime_parameters) {
             const auto& param = std::get<parameter_symbol>(compilation[parameter].value);
-            parameters.push_back(param.borrow == borrow_kind::none ? llvm_type(context, param.type, compilation) : llvm::PointerType::getUnqual(context));
+            parameters.push_back(!param.by_address() ? llvm_type(context, param.type, compilation) : llvm::PointerType::getUnqual(context));
         }
 
         // A borrowed block can throw at any call site, even when the default
@@ -108,11 +119,12 @@ namespace mamba::codegen {
         if (!signature.is_noexcept() || std::ranges::any_of(compilation.function_syntax(id).parameters, &parameter::inline_block))
             parameters.push_back(llvm::PointerType::getUnqual(context));
         auto* result = llvm_type(context, signature.return_type, compilation);
-        auto* type = llvm::FunctionType::get(result, parameters, false);
+        auto* type = llvm::FunctionType::get(result, parameters, external && external->c_variadic);
         const auto linkage = compilation.function_syntax(id).contracts.file_private && !compilation.closure_layouts
             ? llvm::GlobalValue::InternalLinkage : llvm::GlobalValue::ExternalLinkage;
         auto* function = llvm::Function::Create(type, linkage, linkage_name, module);
-        if (!compilation.function_syntax(id).external() && is_class_type(signature.return_type))
+        if (dllimport) function->setDLLStorageClass(llvm::GlobalValue::DLLImportStorageClass);
+        if (!external && is_class_type(signature.return_type))
             function->addFnAttr("jvav.returns_owned_class");
         if (compilation.function_syntax(id).contracts.constant_time) {
             const llvm::Triple triple(module.getTargetTriple());
@@ -135,10 +147,9 @@ namespace mamba::codegen {
                     function->addParamAttr(i, llvm::Attribute::get(context, "jvav.span"));
             }
         }
-        const auto* external = compilation.function_syntax(id).external();
         apply_abi(*function, module, external ? external->abi : external_abi::c, signature.return_type, runtime_parameters.size(), [&](std::size_t i) {
             const auto& parameter = std::get<parameter_symbol>(compilation[runtime_parameters[i]].value);
-            return parameter.borrow == borrow_kind::none ? parameter.type : pointer_to(type_symbol::void_type);
+            return !parameter.by_address() ? parameter.type : pointer_to(type_symbol::void_type);
         });
         // A Jvav exception returns a status through the native ABI.
         if ((signature.noreturn || signature.inferred_noreturn) && signature.is_noexcept()) function->addFnAttr(llvm::Attribute::NoReturn);
@@ -167,7 +178,7 @@ namespace mamba::codegen {
             const auto& parameter = compilation[id];
             argument.setName(parameter.name);
             const auto& param = std::get<parameter_symbol>(parameter.value);
-            if (param.borrow != borrow_kind::none) {
+            if (param.by_address()) {
                 locals.emplace(id.index, &argument);
             } else {
                 allocate_local(id, param.type);
@@ -176,6 +187,7 @@ namespace mamba::codegen {
             if (debug) debug->declare_local(builder, address(id), id, param.type, argument.getArgNo() + 1);
         }
 
+        std::vector<symbol_id> fields;
         blocks.resize(graph.blocks.size());
         for (std::size_t i = 0; i < graph.blocks.size(); ++i) {
             const auto& block = graph.blocks[i];
@@ -188,9 +200,15 @@ namespace mamba::codegen {
                 if (globals.contains(id.index)) continue;
 
                 const auto& variable = std::get<variable_symbol>(compilation[id].value);
-                allocate_local(id, variable.type.value());
+                if (variable.borrowed_field) fields.push_back(id);
+                else allocate_local(id, variable.type.value());
             }
         }
+        // Field aliases are fixed offsets into enclosing storage. Compute
+        // addresses in declaration order, before branching into the body.
+        std::ranges::sort(fields, {}, &symbol_id::index);
+        for (auto id : fields)
+            locals.emplace(id.index, emit_address(*std::get<variable_symbol>(compilation[id].value).borrowed_field));
         // The CFG can allocate a join before either arm. Symbol indices
         // follow declarations, so exits unwind initialized slots in reverse.
         std::ranges::sort(local_references, std::greater{}, &symbol_id::index);
@@ -271,7 +289,8 @@ namespace mamba::codegen {
         if (is_struct_type(type) || is_fixed_array(type))
             slot->setAlignment(llvm::Align(compilation.declarations.layout_of(type).alignment));
         locals.emplace(id.index, slot);
-        if (is_reference_type(type)) {
+        const auto* parameter = std::get_if<parameter_symbol>(&compilation[id].value);
+        if (is_reference_type(type) && !(parameter && parameter->borrowed_handle())) {
             // Exits can bypass the declaration, or a loop can initialize it again.
             builder.CreateStore(llvm::Constant::getNullValue(storage_type), slot);
             local_references.push_back(id);
@@ -305,11 +324,58 @@ namespace mamba::codegen {
         return globals.at(id.index);
     }
 
+    void function_emitter::emit_bound_instruction(node_id node, const assembly_expression& code) {
+        const auto& op = code.instructions.front();
+        const auto& bindings = file.source.instruction_values;
+        const bool arm = code.target == instruction_set::aarch64;
+        const bool tied = !arm && op.mnemonic != "mov";
+        llvm::SmallVector<llvm::Type*> types;
+        llvm::SmallVector<llvm::Value*> inputs;
+        llvm::Type* result = builder.getVoidTy();
+        std::optional<symbol_id> output;
+        std::string text = op.mnemonic, constraints;
+        bool control = false;
+        for (std::size_t i = 0; i < op.operands.size(); ++i) {
+            text += i ? ", " : " ";
+            const auto binding = bindings.find({node.index, i});
+            if (binding == bindings.end()) {
+                // The binder permits only fixed control register names here.
+                text += op.operands[i];
+                control = true;
+                continue;
+            }
+            const auto id = binding->second;
+            const auto& symbol = compilation[id].value;
+            const auto* param = std::get_if<parameter_symbol>(&symbol);
+            const auto type = param ? param->type : *std::get<variable_symbol>(symbol).type;
+            const auto index = std::to_string(inputs.size() + output.has_value());
+            text += arm && integer_width(type) == 32 ? "${" + index + ":w}" : "$" + index;
+            if (!i) {
+                output = id;
+                result = llvm_type(module.getContext(), type, compilation);
+                constraints = "=r";
+                if (!tied) continue;
+            }
+            if (!constraints.empty()) constraints += ',';
+            constraints += i ? "r" : "0";
+            inputs.push_back(load(id, type));
+            types.push_back(inputs.back()->getType());
+        }
+        if (control) constraints += ",~{memory}";
+        if (tied) constraints += ",~{flags}";
+        auto* signature = llvm::FunctionType::get(result, types, false);
+        auto* instruction = llvm::InlineAsm::get(signature, text, constraints, true, false,
+            arm ? llvm::InlineAsm::AD_ATT : llvm::InlineAsm::AD_Intel);
+        auto* value = builder.CreateCall(instruction, inputs);
+        if (output) store(*output, value);
+    }
+
     void function_emitter::emit_operation(node_id node) {
         if (debug) debug->mark(builder, file.syntax.tree[node].span);
         const auto& syntax = file.syntax.tree[node].value;
         if (const auto* code = std::get_if<assembly_expression>(&syntax)) {
-            assembly.emit(builder, *code);
+            if (code->bound_operands) emit_bound_instruction(node, *code);
+            else assembly.emit(builder, *code);
             return;
         }
         if (const auto* expr = file.expression_for(node); expr && expr->evaluated_void) return;
@@ -318,6 +384,7 @@ namespace mamba::codegen {
             const auto id = file.symbol_for(node).value();
             if (debug && !globals.contains(id.index))
                 debug->declare_local(builder, address(id), id, std::get<variable_symbol>(compilation[id].value).type.value());
+            if (std::get<variable_symbol>(compilation[id].value).borrowed_field) return;
             if (is_fixed_array(type)) {
                 auto* slot = address(id);
                 const auto& items = std::get<array_expression>(file.syntax.tree[declaration->initializer].value).elements;
@@ -387,7 +454,18 @@ namespace mamba::codegen {
         if (const auto* exit = std::get_if<return_terminator>(&terminator)) {
             if (debug) debug->mark(builder, file.syntax.tree[exit->statement].span);
             const auto& statement = std::get<return_statement>(file.syntax.tree[exit->statement].value);
-            if (statement.expression) result = emit_expression(*statement.expression);
+            if (statement.expression) {
+                const auto node = *statement.expression;
+                const auto id = file.symbol_for(node);
+                // Move a local owner out before unwinding. A borrowed parameter or
+                // global needs a separate owning reference across the return.
+                if (id && is_class_type(file.expression_for(node)->type) &&
+                    std::holds_alternative<name_expression>(file.syntax.tree[node].value) &&
+                    std::ranges::find(local_references, *id) != local_references.end()) {
+                    result = builder.CreateLoad(builder.getPtrTy(), address(*id));
+                    builder.CreateStore(llvm::ConstantPointerNull::get(builder.getPtrTy()), address(*id));
+                } else result = emit_expression(node);
+            }
         }
         release_temporaries();
         release_locals();
@@ -397,7 +475,9 @@ namespace mamba::codegen {
 
     llvm::Value* function_emitter::load(symbol_id id, type_symbol type) {
         auto* value = builder.CreateLoad(llvm_type(module.getContext(), type, compilation), address(id), compilation[id].name);
-        if (const auto* param = std::get_if<parameter_symbol>(&compilation[id].value); param && param->borrow != borrow_kind::none)
+        const auto& symbol = compilation[id].value;
+        const auto* param = std::get_if<parameter_symbol>(&symbol);
+        if (param ? param->by_address() : std::get<variable_symbol>(symbol).borrowed_field.has_value())
             value->setAlignment(llvm::Align(1));
         if (is_reference_type(type)) retain(value);
         return value;
@@ -410,7 +490,7 @@ namespace mamba::codegen {
         const auto type = param ? param->type : *std::get<variable_symbol>(symbol).type;
         if (is_reference_type(type)) release(builder.CreateLoad(builder.getPtrTy(), slot));
         auto* write = builder.CreateStore(value, slot);
-        if (param && param->borrow != borrow_kind::none) write->setAlignment(llvm::Align(1));
+        if (param ? param->by_address() : std::get<variable_symbol>(symbol).borrowed_field.has_value()) write->setAlignment(llvm::Align(1));
     }
 
     void function_emitter::retain(llvm::Value* value) {

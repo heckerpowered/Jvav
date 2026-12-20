@@ -1,18 +1,28 @@
 namespace std.memory
 
-/** Copies count bytes. Both ranges must be valid and must not overlap. */
-unsafe fun copy_bytes(dst: uint8*, src: const uint8*, count: usize) {
-    for (var i: usize = 0 : i < count : i += 1) {
+/**
+ * Copies `count` bytes from `src` to `dst`. The two ranges must not overlap.
+ *
+ * Provide readable source bytes and writable destination bytes for the entire range. Use
+ * `move_bytes` if the ranges may overlap.
+ */
+unsafe fun copy_bytes(dst: uint8*, src: view uint8*, count: usize) {
+    for (var i: usize = 0; i < count; i += 1) {
         dst[i] = src[i]
     }
 }
 
-/** Copies count bytes between valid ranges, including overlapping ranges. */
-unsafe fun move_bytes(dst: uint8*, src: const uint8*, count: usize) {
+/**
+ * Copies `count` bytes from `src` to `dst`, preserving the original source bytes during the copy
+ * even if the ranges overlap.
+ *
+ * The source must be readable and the destination writable for the full count.
+ */
+unsafe fun move_bytes(dst: uint8*, src: view uint8*, count: usize) {
     if (dst == src || count == 0) return
     unsafe { __assume(__writable(dst, count) && __readable(src, count)) }
     // Only equality is defined for pointers into unrelated allocations.
-    for (var i: usize = 1 : i < count : i += 1) {
+    for (var i: usize = 1; i < count; i += 1) {
         if (dst == &src[i]) {
             var remaining = count
             while (remaining != 0) {
@@ -23,21 +33,26 @@ unsafe fun move_bytes(dst: uint8*, src: const uint8*, count: usize) {
             return
         }
     }
-    for (var i: usize = 0 : i < count : i += 1) {
+    for (var i: usize = 0; i < count; i += 1) {
         dst[i] = src[i]
     }
 }
 
-/** The destination must contain at least count writable bytes. */
+/** Sets each of the first `count` bytes at `dst` to `value`. The entire range must be writable. */
 unsafe fun fill_bytes(dst: uint8*, value: uint8, count: usize) {
-    for (var i: usize = 0 : i < count : i += 1) {
+    for (var i: usize = 0; i < count; i += 1) {
         dst[i] = value
     }
 }
 
-/** Returns -1, 0 or 1 in unsigned byte order. Both ranges must be readable. */
-unsafe fun compare_bytes(a: const uint8*, b: const uint8*, count: usize): int {
-    for (var i: usize = 0 : i < count : i += 1) {
+/**
+ * Compares the first `count` bytes of two readable ranges in unsigned byte order.
+ *
+ * **Returns** `-1` if the first differing byte in `a` is smaller, `1` if larger, or `0` if all
+ * compared bytes match. A zero count returns `0`.
+ */
+unsafe fun compare_bytes(a: view uint8*, b: view uint8*, count: usize): int {
+    for (var i: usize = 0; i < count; i += 1) {
         if (a[i] < b[i]) return -1
         if (a[i] > b[i]) return 1
     }

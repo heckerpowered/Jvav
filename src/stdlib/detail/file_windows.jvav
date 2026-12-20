@@ -11,7 +11,7 @@ struct memory_range {
 }
 
 extern "system" {
-    fun MultiByteToWideChar(page: uint32, flags: uint32, input: const uint8*, bytes: int, output: uint16*, size: int): int
+    fun MultiByteToWideChar(page: uint32, flags: uint32, input: view uint8*, bytes: int, output: uint16*, size: int): int
     fun CreateFileW(path: uint16*, access: uint32, share: uint32, security: void*, mode: uint32, attributes: uint32, template_file: uintptr): uintptr
     fun GetFileType(handle: uintptr): uint32
     fun GetFileSizeEx(handle: uintptr, bytes: int64*): int
@@ -19,7 +19,7 @@ extern "system" {
     fun MapViewOfFile(mapping: uintptr, access: uint32, high: uint32, low: uint32, bytes: usize): void*
     fun UnmapViewOfFile(address: void*): int
     fun CloseHandle(handle: uintptr): int
-    fun WriteFile(handle: uintptr, data: const uint8*, count: uint32, sent: uint32*, overlapped: void*): int
+    fun WriteFile(handle: uintptr, data: view uint8*, count: uint32, sent: uint32*, overlapped: void*): int
     fun GetLastError(): uint32
     fun GetModuleHandleW(name: uint16*): uintptr
     fun GetProcAddress(module: uintptr, name: uint8*): prefetch
@@ -38,7 +38,7 @@ private noexcept fun open_error(): int {
     }
 }
 
-private unsafe noexcept fun open_path(path: const uint8*, access: uint32, share: uint32, mode: uint32, handle: uintptr*): int {
+private unsafe noexcept fun open_path(path: view uint8*, access: uint32, share: uint32, mode: uint32, handle: uintptr*): int {
     val pool = allocator<uint16>()
     val name = pool.allocate(4096)
     var status = 0
@@ -85,7 +85,7 @@ private unsafe noexcept fun map_file(handle: uintptr, loading: int, data: uint8*
     }
 }
 
-unsafe noexcept fun map_path(path: const uint8*, loading: int, data: uint8**, length: usize*): int {
+unsafe noexcept fun map_path(path: view uint8*, loading: int, data: uint8**, length: usize*): int {
     var handle: uintptr = 0
     unsafe {
         val status = open_path(path, 0x80000000, 5, 3, &handle)
@@ -100,7 +100,7 @@ noexcept fun unmap_file(address: void*, length: usize) {
     unsafe { if (UnmapViewOfFile(address) == 0) fastfail() }
 }
 
-unsafe noexcept fun create_path(path: const uint8*, handle: uintptr*): int {
+unsafe noexcept fun create_path(path: view uint8*, handle: uintptr*): int {
     unsafe { return open_path(path, 0x40000000, 1, 1, handle) }
 }
 
@@ -113,7 +113,7 @@ unsafe noexcept fun close_file(slot: uintptr*): int {
     }
 }
 
-unsafe noexcept fun write_file(handle: uintptr, data: const uint8*, count: usize, sent: usize*): int {
+unsafe noexcept fun write_file(handle: uintptr, data: view uint8*, count: usize, sent: usize*): int {
     var n: uint32 = 0
     unsafe {
         if (WriteFile(handle, data, (uint32)count, &n, nullptr) == 0) return (int)GetLastError()

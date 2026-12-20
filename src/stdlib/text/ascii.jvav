@@ -1,20 +1,33 @@
+/** Returns `true` for an ASCII decimal digit from `0` through `9`. */
 fun ascii_is_digit(code: int): bool = code >= 0x30 && code <= 0x39
+/** Returns `true` for an uppercase ASCII letter from `A` through `Z`. */
 fun ascii_is_upper(code: int): bool = code >= 0x41 && code <= 0x5A
+/** Returns `true` for a lowercase ASCII letter from `a` through `z`. */
 fun ascii_is_lower(code: int): bool = code >= 0x61 && code <= 0x7A
+/** Returns `true` for an uppercase or lowercase ASCII letter. */
 fun ascii_is_alpha(code: int): bool = ascii_is_upper(code) || ascii_is_lower(code)
+/** Returns `true` for an ASCII letter or decimal digit. An underscore returns `false`. */
 fun ascii_is_alnum(code: int): bool = ascii_is_alpha(code) || ascii_is_digit(code)
+/** Recognizes ASCII space, horizontal tab, line feed, vertical tab, form feed and carriage return. */
 fun ascii_is_space(code: int): bool = code == 0x20 || (code >= 0x09 && code <= 0x0D)
 
+/** Returns the lowercase equivalent of an uppercase ASCII letter. Other values are unchanged. */
 fun ascii_to_lower(code: int): int {
     if (ascii_is_upper(code)) return code + 0x20
     return code
 }
 
+/** Returns the uppercase equivalent of a lowercase ASCII letter. Other values are unchanged. */
 fun ascii_to_upper(code: int): int {
     if (ascii_is_lower(code)) return code - 0x20
     return code
 }
 
+/**
+ * Returns the numeric value of a hexadecimal digit, or `-1` for any other character.
+ *
+ * Both `'A'` and `'a'` represent `10`.
+ */
 fun ascii_hex_value(code: int): int {
     if (ascii_is_digit(code)) return code - 0x30
     val upper = ascii_to_upper(code)
@@ -22,4 +35,5 @@ fun ascii_hex_value(code: int): int {
     return -1
 }
 
+/** Returns `true` for an ASCII hexadecimal digit (`0`–`9`, `A`–`F` or `a`–`f`). */
 fun ascii_is_hex_digit(code: int): bool = ascii_hex_value(code) >= 0

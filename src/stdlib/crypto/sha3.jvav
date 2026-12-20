@@ -5,6 +5,10 @@ import std.memory
 // FIPS 202. Lanes are indexed by x + 5*y, least significant byte first.
 // The caller supplies exactly 25 lanes. ML-KEM also uses the permutation
 // directly for its unbounded public rejection sampler.
+/**
+ * Applies the Keccak-f[1600] permutation in place to exactly 25 unsigned 64-bit lanes ordered by
+ * `x + 5*y`.
+ */
 fun keccak_f1600(a: span<uint64>) {
     val rc: uint64[24] = {
         0x0000000000000001, 0x0000000000008082, 0x800000000000808a, 0x8000000080008000,
@@ -22,22 +26,22 @@ fun keccak_f1600(a: span<uint64>) {
     var temp: uint64[25] = {}
     val c = span<uint64>(parity)
     val b = span<uint64>(temp)
-    for (var round: usize = 0 : round < 24 : round += 1) {
-        for (var x: usize = 0 : x < 5 : x += 1) {
+    for (var round: usize = 0; round < 24; round += 1) {
+        for (var x: usize = 0; x < 5; x += 1) {
             c[x] = a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20]
         }
-        for (var x: usize = 0 : x < 5 : x += 1) {
+        for (var x: usize = 0; x < 5; x += 1) {
             val next = c[(x + 1) % 5]
             val delta = c[(x + 4) % 5] ^ (next << 1) ^ (next >> 63)
-            for (var y: usize = 0 : y < 5 : y += 1) {
+            for (var y: usize = 0; y < 5; y += 1) {
                 val i = x + 5 * y
                 val lane = a[i] ^ delta
                 val r = (int)span<view uint8>(rotation)[i]
                 b[y + 5 * ((2 * x + 3 * y) % 5)] = (lane << r) | (lane >> -r)
             }
         }
-        for (var row: usize = 0 : row < 25 : row += 5) {
-            for (var x: usize = 0 : x < 5 : x += 1) {
+        for (var row: usize = 0; row < 25; row += 5) {
+            for (var x: usize = 0; x < 5; x += 1) {
                 a[row + x] = b[row + x] ^ (~b[row + (x + 1) % 5] & b[row + (x + 2) % 5])
             }
         }
@@ -49,7 +53,7 @@ private fun sponge(dst: span<uint8>, data: span<view uint8>, rate: usize, suffix
     var lanes: uint64[25] = {}
     val a = span<uint64>(lanes)
     var pos: usize = 0
-    for (var i: usize = 0 : i < data.length : i += 1) {
+    for (var i: usize = 0; i < data.length; i += 1) {
         a[pos >> 3] ^= (uint64)data[i] << ((pos & 7) * 8)
         pos += 1
         if (pos == rate) {
@@ -60,7 +64,7 @@ private fun sponge(dst: span<uint8>, data: span<view uint8>, rate: usize, suffix
     a[pos >> 3] ^= (uint64)suffix << ((pos & 7) * 8)
     a[(rate >> 3) - 1] ^= (uint64)1 << 63
     pos = rate
-    for (var i: usize = 0 : i < dst.length : i += 1) {
+    for (var i: usize = 0; i < dst.length; i += 1) {
         if (pos == rate) {
             keccak_f1600(a)
             pos = 0
@@ -71,26 +75,54 @@ private fun sponge(dst: span<uint8>, data: span<view uint8>, rate: usize, suffix
 }
 
 // Fixed digests write the indicated prefix. SHAKE fills the entire destination.
+/**
+ * Computes the SHA3-224 digest of `data` and writes it to the first 28 bytes of `dst`.
+ *
+ * A shorter destination traps. Bytes beyond the digest are unchanged.
+ */
 fun sha3_224(dst: span<uint8>, data: span<view uint8>) {
     sponge(dst.subspan(0, 28), data, 144, 6)
 }
 
+/**
+ * Computes the SHA3-256 digest of `data` and writes it to the first 32 bytes of `dst`.
+ *
+ * A shorter destination traps. Bytes beyond the digest are unchanged.
+ */
 fun sha3_256(dst: span<uint8>, data: span<view uint8>) {
     sponge(dst.subspan(0, 32), data, 136, 6)
 }
 
+/**
+ * Computes the SHA3-384 digest of `data` and writes it to the first 48 bytes of `dst`.
+ *
+ * A shorter destination traps. Bytes beyond the digest are unchanged.
+ */
 fun sha3_384(dst: span<uint8>, data: span<view uint8>) {
     sponge(dst.subspan(0, 48), data, 104, 6)
 }
 
+/**
+ * Computes the SHA3-512 digest of `data` and writes it to the first 64 bytes of `dst`.
+ *
+ * A shorter destination traps. Bytes beyond the digest are unchanged.
+ */
 fun sha3_512(dst: span<uint8>, data: span<view uint8>) {
     sponge(dst.subspan(0, 64), data, 72, 6)
 }
 
+/**
+ * Fills `dst` with SHAKE128 output for `data`. The destination length selects the number of
+ * output bytes.
+ */
 fun shake128(dst: span<uint8>, data: span<view uint8>) {
     sponge(dst, data, 168, 31)
 }
 
+/**
+ * Fills `dst` with SHAKE256 output for `data`. The destination length selects the number of
+ * output bytes.
+ */
 fun shake256(dst: span<uint8>, data: span<view uint8>) {
     sponge(dst, data, 136, 31)
 }

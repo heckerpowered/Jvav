@@ -1,0 +1,120 @@
+namespace std.cryptography
+
+import std.meta
+import std.ascii
+import std.crypto
+import std.cryptography.storage
+import std.memory
+import std.runtime
+import std.utf8
+
+/** Describes a failed conversion, key operation or authenticated decryption. */
+enum crypto_error {
+    invalid_hex,
+    invalid_utf8,
+    invalid_length,
+    invalid_key,
+    random_failed,
+    authentication_failed
+}
+
+/**
+ * Owns a fixed number of bytes. Copies share storage. The last owner wipes the allocation
+ * before releasing it. Explicit string conversions create independent, immutable copies.
+ */
+class crypto_bytes {
+    /** Keeps the allocation alive while the byte range is in use. */
+    val storage: crypto_storage
+    /** Borrows the writable bytes. Keep an owner alive for all uses of this range. */
+    val writable: span<uint8>
+    /** Borrows the same storage for read-only algorithms. Keep the owner alive. */
+    val bytes: span<view uint8>
+
+    /** Allocates a zero-filled result of the requested byte length. */
+    nodiscard static fun create(length: usize): crypto_bytes {
+        var data: uint8* = nullptr
+        unsafe {
+            val owner = jvav_crypto_storage(length, &data)
+            return crypto_bytes(owner, span<uint8>(data, length), span<view uint8>(data, length))
+        }
+    }
+
+    /** Encodes text as UTF-8 without a terminator. Embedded zero bytes are preserved. */
+    nodiscard static fun from_utf8(text: string_view): crypto_bytes {
+        val result = create(text.size())
+        val dst = result.writable
+        for (var i: usize = 0; i < text.size(); i += 1) dst[i] = text[i]
+        return result
+    }
+
+    /** Decodes pairs of hexadecimal digits. Throws invalid_hex for any other input. */
+    nodiscard static fun from_hex(text: string_view): crypto_bytes {
+        if ((text.size() & 1) != 0) throw crypto_error.invalid_hex
+        val result = create(text.size() / 2)
+        val dst = result.writable
+        var i: usize = 0
+        while (i < text.size()) {
+            val high = hex_value((int)text[i])
+            i += 1
+            if (i >= text.size()) throw crypto_error.invalid_hex
+            val low = hex_value((int)text[i])
+            if (high < 0 || low < 0) throw crypto_error.invalid_hex
+            dst[i / 2] = (uint8)((high << 4) | low)
+            i += 1
+        }
+        return result
+    }
+
+    /** Copies a fixed byte array into independent storage. */
+    nodiscard static fun from_array<T>(data: view T): crypto_bytes =
+        copy_from(span<view uint8>(data))
+
+    /** Copies a borrowed byte range into independent storage. */
+    nodiscard static fun copy_from(data: span<view uint8>): crypto_bytes {
+        val result = create(data.length)
+        if (data.length != 0) {
+            unsafe { copy_bytes(result.writable.data, data.data, data.length) }
+        }
+        return result
+    }
+
+    /** Returns the number of bytes. */
+    fun size(): usize = this.bytes.length
+
+    /** Returns two lowercase hex digits per byte. */
+    nodiscard fun to_hex(): string {
+        val src = this.bytes
+        if (src.length > ~(usize)0 / 2) fastfail()
+        val result = create(src.length * 2)
+        val dst = result.writable
+        val digits: string_view = "0123456789abcdef"
+        for (var i: usize = 0; i < src.length; i += 1) {
+            dst[2 * i] = digits[(usize)(src[i] >> 4)]
+            dst[2 * i + 1] = digits[(usize)(src[i] & 15)]
+        }
+        unsafe { return string(string_view((view char8*)(view void*)dst.data, dst.length)) }
+    }
+
+    /** Decodes UTF-8. Throws invalid_utf8 if any byte sequence is malformed. */
+    nodiscard fun to_utf8(): string {
+        val src = this.bytes
+        if (!is_valid_utf8(src)) throw crypto_error.invalid_utf8
+        unsafe { return string(string_view((view char8*)(view void*)src.data, src.length)) }
+    }
+
+    /** Compares all bytes for equal-length inputs. Lengths are public. */
+    nodiscard fun fixed_time_equals(other: crypto_bytes): bool =
+        constant_time_equal(this.bytes, other.bytes)
+
+    /** Wipes the shared contents, including through other references to the same bytes. */
+    fun clear() { secure_zero(this.writable) }
+}
+
+/** Reuses an existing crypto_bytes object or copies UTF-8 text or a byte span. */
+nodiscard fun as_bytes<T>(data: T): crypto_bytes {
+    if constexpr (is_same<T, crypto_bytes>()) return data
+    else if constexpr (is_same<T, span<view uint8>>()) return crypto_bytes.copy_from(data)
+    else if constexpr (is_same<T, span<uint8>>()) {
+        unsafe { return crypto_bytes.copy_from(span<view uint8>(data.data, data.length)) }
+    } else return crypto_bytes.from_utf8(data)
+}

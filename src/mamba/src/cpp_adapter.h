@@ -1,0 +1,67 @@
+#pragma once
+
+#include "cpp_headers.h"
+
+namespace mamba::cpp {
+    // The empty type marks an alias or a type parameter awaiting substitution.
+    using cpp_template_uses = std::map<std::string, std::set<std::string>>;
+    extern const std::map<std::string, std::string> scalar_types;
+    std::string scalar(std::string_view type, std::string_view parameter = {});
+
+    struct parameter {
+        std::string name;
+        std::string type; // A Jvav scalar or an owner type parameter (T, T1, ...).
+    };
+
+    struct instance {
+        std::vector<std::string> owner, arguments;
+        auto operator<=>(const instance&) const = default;
+    };
+
+    enum class call_safety { explicit_unsafe, checked, ordered_bounds, representable_magnitudes };
+
+    struct operation {
+        std::string name; // Empty for a constructor.
+        std::string result;
+        std::vector<parameter> parameters;
+        c_origin origin{};
+        bool requires_element = false;
+        // Instantiations selected by Clang. Empty for declared signatures.
+        std::map<instance, std::string> instances;
+        std::size_t declaration = 0; // Byte offset in this revision's generated Jvav.
+        call_safety safety = call_safety::explicit_unsafe;
+    };
+
+    struct binding {
+        std::string name;
+        std::string qualified;
+        std::size_t arity = 0;
+        bool trusted = false;
+        c_origin origin{};
+        std::vector<operation> operations;
+    };
+
+    struct interface {
+        std::vector<binding> classes;
+        std::vector<std::pair<std::string, operation>> functions;
+        std::string iostream;
+    };
+
+    // A catalog contains names, not a dump of the entire C++ standard library.
+    struct catalog {
+        std::map<std::string, std::set<std::string>, std::less<>> paths;
+        std::map<std::string, std::set<std::string>, std::less<>> members;
+        std::string qualify(std::string_view name) const;
+    };
+
+    void read_declarations(cpp_header_environment& environment, const std::string& names, const language_pack& language);
+
+    // The expression probe and the compiled bridge must use the same
+    // overload and the same subscript semantics.
+    std::string invocation(std::string target, const std::string& method,
+        std::span<const std::string> arguments, bool checked = false);
+
+    // Both standard-library profiles and Clang declarations use the same
+    // scalar ABI, exception boundary and reference-counted ownership.
+    void generate_adapter(cpp_header_index& index, interface& api, const cpp_template_uses& arguments);
+}

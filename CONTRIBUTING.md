@@ -19,6 +19,10 @@ For a language design question, cite the [working draft](docs/draft/J0001R1.pdf)
 | Language rules and proposals | [Draft sources and editorial guide](docs/draft/CONTRIBUTING.md) |
 | Lexer, parser, binding and control flow | [Front-end design](docs/lexer.md) and [implementation](src/mamba/src/code_analysis/) |
 | Compiler options and messages | [Command-line driver](src/mamba/src/main.cpp) and [language packs](docs/diagnostics.md) |
+| Project creation, builds and execution | [Lakers](src/lakers/) |
+| Package resolution and lock files | [Helicopter](src/helicopter/) |
+| Shared compiler and workspace interfaces | [Toolchain modules](src/toolchain/) |
+| Package both commands for distribution | [KDJ install rules](CMakeLists.txt) and [release workflow](.github/workflows/ci.yml) |
 | Native code and string ownership | [LLVM backend](docs/llvm.md) and [native Jvav sources](src/stdlib/detail/) |
 | JVM and .NET output | [Managed backends](docs/managed.md) |
 | Library functions written in Jvav | [Standard library](src/stdlib/README.md) |
@@ -49,7 +53,7 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
 cmake --build build --parallel
 ```
 
-With Ninja, the compiler and language server are `build/project` and `build/lsp`. On Windows, both executables have the `.exe` suffix. The compiler embeds [native support written in Jvav](docs/llvm.md#freestanding-programs).
+With Ninja, the compiler and language server are `build/project` and `build/lsp`. The native project and package managers are `build/lakers` and `build/heli`. On Windows, all four executables have the `.exe` suffix. See [KDJ](docs/kdj.md) for individual targets and installation. The compiler embeds [native support written in Jvav](docs/llvm.md#freestanding-programs).
 
 ### Work on the compiler
 

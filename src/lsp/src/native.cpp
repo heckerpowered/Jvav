@@ -184,7 +184,7 @@ namespace jvav {
             if (list.layout->name == "pack" || list.layout->name == "alignas") {
                 parameters.push_back(json::object{ { "label", "bytes" } });
             } else {
-                parameters.push_back(json::object{ { "label", "type" } });
+                parameters.push_back(json::object{ { "label", list.layout->name == "offsetof" ? "type" : "type | expression" } });
                 if (list.layout->name == "offsetof") parameters.push_back(json::object{ { "label", "field" } });
             }
         } else {
@@ -209,7 +209,7 @@ namespace jvav {
         }
         const auto active = parameters.empty() ? 0 : std::min(list.position, parameters.size() - 1);
         json::object item{ { "label", label }, { "parameters", std::move(parameters) }, { "activeParameter", active } };
-        if (list.layout) item["documentation"] = list.layout->description;
+        if (list.layout) item["documentation"] = instructions.localized(list.layout->description);
         return json::object{ { "signatures", json::array{ std::move(item) } }, { "activeSignature", 0 }, { "activeParameter", active } };
     }
 } // namespace jvav

@@ -4,9 +4,15 @@ namespace std.memory.pages
 import std.runtime
 import std.system.posix
 
+/** Gets the number of bytes in a page used by the heap allocator. */
 constexpr val page_bytes: usize = 65536
+/** Gets the number of size classes for small heap allocations. */
 constexpr val bucket_count: usize = 7
 
+/**
+ * Reserves a contiguous writable region of at least `bytes` bytes. Pass a positive size. Failure
+ * stops execution.
+ */
 unsafe noexcept fun map_pages(bytes: usize): void* {
     unsafe {
         val result = __syscall6(mmap_number, 0, bytes, 3, anonymous_private, ~(usize)0, 0)
@@ -15,6 +21,10 @@ unsafe noexcept fun map_pages(bytes: usize): void* {
     }
 }
 
+/**
+ * Releases a region obtained from `map_pages`. Supply the original address and byte count after
+ * all uses end.
+ */
 unsafe noexcept fun unmap_pages(address: void*, bytes: usize) {
     unsafe {
         if (__syscall3(munmap_number, (uintptr)address, bytes, 0) != 0) fastfail()

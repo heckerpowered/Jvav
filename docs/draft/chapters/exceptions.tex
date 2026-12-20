@@ -16,6 +16,8 @@
 \begin{draftclause}{Inferred exception sets}{except.infer}
 \pnum The exception set contains the enumeration values that may escape. A throw of a known member contributes that member. Otherwise a throw contributes every member of its operand type. A call contributes the exceptions from argument evaluation and the callee's set. External calls admit no Jvav exception across the foreign boundary (\issue{O22}).
 
+\pnum A required dynamic import without a fallback also contributes \code{dynamic\_import\_error}. This exception originates on the Jvav side, has no enumeration type and matches a patternless \code{catch} or \code{try?}. With a fallback, include its escaping exceptions instead (\clause{platform.dynamic}).
+
 \pnum Combine contributions by union over reachable paths. Exclude operands skipped by constant short-circuit evaluation. Route each exception to its first matching handler and include the exceptions that escape from that handler. For mutually recursive definitions use the smallest sets satisfying these rules across all files.
 
 \pnum A function with an empty set is \code{noexcept}. A definition explicitly marked \code{noexcept} is ill-formed if its inferred set is nonempty. The specifier has no other effect on propagation or the calling convention.

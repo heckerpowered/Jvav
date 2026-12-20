@@ -1,5 +1,7 @@
 # TLS 1.3 cryptographic primitives
 
+For application code, [`std.cryptography`](../cryptography/README.md) accepts text and binary inputs, allocates results and provides a single import. Use the span APIs below for TLS wire formats and caller-provided buffers.
+
 These native Jvav modules implement the building blocks for HTTPS over [TLS 1.3](https://www.rfc-editor.org/rfc/rfc9846.html). The implementations are experimental. They have functional tests and selected `constant_time` checks. They have no end-to-end timing proof, independent security audit or certification.
 
 Import `std.memory` to construct spans. All sizes below are in bytes. Use `span<uint8>` for destinations and `span<view uint8>` for inputs. Supply separate, live buffers. Check every boolean or status before consuming an output. Use `std.crypto.secure_zero` on sensitive buffers once their contents are no longer needed. Copies in registers or other storage can survive.
@@ -119,6 +121,7 @@ Run from the repository root with an LLVM-enabled Mamba build, a host C linker a
 ```sh
 python3 src/mamba/tests/crypto/verify.py build/project -O2
 python3 src/mamba/tests/crypto/verify_https.py build/project -O2
+python3 src/mamba/tests/crypto/verify_cryptography.py build/project -O2
 ```
 
 The [RFC 8448 §3 example](../../mamba/tests/crypto/rfc8448.json) exercises X25519, transcript hashing, secret derivation, both Finished values and seven encrypted records. It uses published test keys and fixed offsets. It does not parse or validate certificates.

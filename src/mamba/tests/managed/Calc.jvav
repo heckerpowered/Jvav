@@ -15,6 +15,27 @@ fun sum(n: int): int {
     return result
 }
 
+fun range_digits(): int {
+    var result = 0
+    for (i in next()..<next() + 2) result = result * 10 + i
+    return result
+}
+
+constexpr fun range_count(first: int, last: int): int {
+    var count = 0
+    for (i in first..last) {
+        count += 1
+        if (i == last) continue
+    }
+    return count
+}
+
+constexpr {
+    assert(range_count(-2, 2) == 5)
+    assert(range_count(4, 3) == 0)
+    assert(range_count(int.max_value, int.max_value) == 1)
+}
+
 fun scale(d: double, n: int): double {
     var x = d * n + 2
     return x /= 2

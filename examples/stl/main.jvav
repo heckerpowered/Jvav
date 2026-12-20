@@ -1,0 +1,14 @@
+import cpp <vector>
+import cpp <iostream>
+
+fun main(): int {
+    try {
+        val xs: vector<int> = vector<int>()
+        xs.push_back(42)
+        xs.push_back(1 << 3)
+        cout << "value=" << xs[0] << ',' << xs.at(1) << '\n'
+        return 0
+    } catch {
+        return 1
+    }
+}

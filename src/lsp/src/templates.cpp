@@ -61,6 +61,11 @@ namespace jvav {
         return context.files.at(source.file_index).syntax.tree.nodes.at(source.node_index);
     }
 
+    bool analysis::abbreviated_template(template_source source) const {
+        const auto* fn = std::get_if<function_declaration>(&definition(source).value);
+        return fn && !fn->patterns.empty() && std::ranges::all_of(fn->patterns, &template_pattern::implicit);
+    }
+
     std::string analysis::template_header(template_source source) const {
         const auto& node = definition(source);
         const std::string_view text = *files[source.file_index].text;
@@ -125,7 +130,11 @@ namespace jvav {
         bool ambiguous = false;
         const auto& scope = context.files[index].scope;
         const auto fn = context.lookup_call(scope, name, ambiguous);
-        if (fn != context.functions.end()) return template_origin(fn->second);
+        if (fn != context.functions.end()) {
+            for (const auto id : context.function_overloads(fn->second))
+                if (auto origin = template_origin(id)) return origin;
+            return template_origin(fn->second);
+        }
         if (ambiguous) return {};
         const auto record = scope.lookup(record_templates, name, ambiguous);
         if (record != record_templates.end()) return record->second;
@@ -305,6 +314,7 @@ namespace jvav {
                     declare({ loop->element, tree[loop->body].span, binding_kind::pack_item,
                               std::string(loop->element.text(text)) + " in " + std::string(loop->pack.text(text)) });
                 } else if (const auto* local = std::get_if<variable_declaration>(&syntax.value)) {
+                    if (mamba::symbol::implicit_local_name(local->name.text(text))) continue;
                     const auto start = end_of(syntax.span);
                     const auto end = std::max(start, end_of(scopes.back()));
                     const bool immutable = local->keyword == token_kind::val_keyword;
@@ -318,7 +328,8 @@ namespace jvav {
                     const source_span id{ end_of(call->name) - short_id.size(), short_id.size() };
                     bool ambiguous = false;
                     const auto target = context.lookup_call(unit.scope, path, ambiguous);
-                    if (target != context.functions.end()) file.names.push_back({ id, target->second, false });
+                    if (target != context.functions.end() && context.function_overloads(target->second).empty())
+                        file.names.push_back({ id, target->second, false });
                     else if (const auto record = unit.scope.lookup(record_templates, path, ambiguous); record != record_templates.end())
                         file.names.push_back({ id, record->second, false });
                 }
@@ -476,7 +487,7 @@ namespace jvav {
                 const auto word = short_name(call->name.text(*file.text));
                 const source_span span{ end_of(call->name) - word.size(), word.size() };
                 if (const auto id = unit.symbol_for({ j })) {
-                    if (call->method || template_origin(*id)) add(span, *id);
+                    if (call->method || template_origin(*id) || !context.function_overloads(*id).empty()) add(span, *id);
                     if (!call->labels.empty()) {
                         const auto params = label_parameters(*id);
                         call->for_each_bound_label([&](source_span label, std::size_t position) {
@@ -760,11 +771,11 @@ namespace jvav {
                             list = argument_list{ {}, 0, false, id.offset, nullptr, callback };
                         else if (kind == open_parenthesis && operation && operation->name != "union")
                             list = argument_list{ {}, 0, false, id.offset, nullptr, type_symbol::error, operation };
-                        else if (kind == less && (path == "__is_same" || (hit && std::holds_alternative<binding_name>(hit->target) &&
+                        else if (kind == less && hit && std::holds_alternative<binding_name>(hit->target) &&
                             [&] {
                                 const auto binding = std::get<binding_name>(hit->target);
                                 return files[binding.file_index].locals.at(binding.offset).kind == binding_kind::concept_name;
-                            }()))) list = argument_list{ {}, 0, true, id.offset };
+                            }()) list = argument_list{ {}, 0, true, id.offset };
                         else {
                             auto source = lookup_template(index, path);
                             if (hit) {
@@ -772,6 +783,18 @@ namespace jvav {
                                 const auto* fn = target ? std::get_if<function_symbol>(&context[*target].value) : nullptr;
                                 if (fn && (kind == open_parenthesis || context.function_syntax(*target).owner.length))
                                     source = primary_of(hit->target).value_or(template_source{ target->file_index, fn->declaration.index });
+                            }
+                            // A failed method call has no qualified path to look up here.
+                            // Use the binder's candidates without inventing a definition.
+                            if (!hit && kind == open_parenthesis) {
+                                const auto& unresolved = files[index].unresolved_overloads;
+                                if (const auto it = unresolved.find(end_of(id)); it != unresolved.end()) source = it->second;
+                            }
+                            if (!source && kind == open_parenthesis) {
+                                bool ambiguous = false;
+                                const auto fn = context.lookup_call(unit.scope, path, ambiguous);
+                                if (!ambiguous && fn != context.functions.end() && !context.function_overloads(fn->second).empty())
+                                    source = context.function_source(fn->second);
                             }
                             if (source) list = argument_list{ *source, 0, kind == less, id.offset };
                         }
@@ -782,9 +805,14 @@ namespace jvav {
                             const auto gap = text.substr(end_of(id), token.span.offset - end_of(id));
                             const auto* bound = hit ? std::get_if<const assembly_opcode*>(&hit->target) : nullptr;
                             if (bound) list = argument_list{ {}, 0, false, id.offset, *bound };
+                            else if (path == register_operand_name && !stack.empty() && stack.back().list &&
+                                     stack.back().list->accepts_register()) {
+                                list = argument_list{ {}, 0, false, id.offset };
+                                list->register_position = stack.back().list->position;
+                            }
                             else if (statement && !hit && !list && gap.find_first_of("\r\n") == gap.npos) {
                                 // The parser has no instruction node until the closing parenthesis.
-                                if (const auto* op = visible_instruction(index, path))
+                                if (const auto* op = visible_instruction(context.files[index].scope, path))
                                     list = argument_list{ {}, 0, false, id.offset, op };
                             }
                         }
@@ -795,16 +823,11 @@ namespace jvav {
                 stack.push_back({ kind == open_bracket ? close_bracket : close_brace, {} });
             } else if (kind == comma && !stack.empty() && stack.back().list) {
                 ++stack.back().list->position;
+                stack.back().list->argument_label = {};
             } else if (kind == colon && i && tokens[i - 1].kind == identifier && !stack.empty() && stack.back().list) {
                 auto& list = *stack.back().list;
                 if (!list.source || list.template_arguments) continue;
-                const auto* fn = std::get_if<function_declaration>(&definition(*list.source).value);
-                if (!fn) continue;
-                const auto label = tokens[i - 1].span.text(text);
-                const auto& source = *files[list.source->file_index].text;
-                for (std::size_t j = fn->has_receiver(); j < fn->parameters.size(); ++j) {
-                    if (fn->parameters[j].name.text(source) == label) list.position = j - fn->has_receiver();
-                }
+                list.argument_label = tokens[i - 1].span.text(text);
             } else if (kind == semicolon || kind == function_keyword) {
                 stack.clear();
             } else if (kind == greater || kind == close_parenthesis || kind == close_bracket || kind == close_brace) {
@@ -833,6 +856,15 @@ namespace jvav {
     json::value analysis::signature_help(std::size_t index, std::size_t byte) const {
         auto list = arguments_at(index, byte);
         if (!list) return nullptr;
+        if (list->register_position) {
+            json::object item{
+                { "label", register_of.name },
+                { "parameters", json::array{ json::object{ { "label", "name" } } } },
+                { "documentation", json::object{ { "kind", "markdown" }, { "value", instructions.description(register_of) } } }
+            };
+            return json::object{ { "signatures", json::array{ std::move(item) } },
+                                 { "activeSignature", 0 }, { "activeParameter", 0 } };
+        }
         if (list->instruction) return instruction_help(*list->instruction, list->position);
         if (list->layout || is_function_pointer(list->callback)) return native_signature_help(index, *list);
         // Inside '<...>' labels always describe the primary's parameters.
@@ -853,26 +885,31 @@ namespace jvav {
                     return json::object{ { "signatures", json::array{ std::move(item) } },
                         { "activeSignature", 0 }, { "activeParameter", active } };
                 }
-                return nullptr;
             }
-            const auto* builtin = find_instruction("__is_same");
-            const auto active = std::min<std::size_t>(list->position, 1);
-            json::object item{ { "label", builtin->name }, { "documentation", builtin->documentation },
-                               { "parameters", json::array{ json::object{ { "label", "T" } }, json::object{ { "label", "U" } } } } };
-            return json::object{ { "signatures", json::array{ std::move(item) } }, { "activeSignature", 0 }, { "activeParameter", active } };
+            return nullptr;
         }
         json::array signatures;
         auto append = [&](const name_target* selected) {
-            const auto source = selected ? template_origin(*selected).value_or(*list->source) : *list->source;
+            const auto* selected_id = selected ? std::get_if<symbol_id>(selected) : nullptr;
+            const auto source = selected_id && std::holds_alternative<function_symbol>(context[*selected_id].value)
+                ? context.function_source(*selected_id)
+                : selected ? template_origin(*selected).value_or(*list->source) : *list->source;
             const auto& node = definition(source);
             const std::string_view text = *files[source.file_index].text;
             auto label = template_header(source);
+            auto position = list->position;
             json::array params;
             auto add = [&](std::string parameter) {
                 params.push_back(json::object{ { "label", parameter } });
             };
             if (list->template_arguments) {
                 for (const auto& param : patterns(node)) {
+                    if (param.implicit) {
+                        const auto& parameters = std::get<function_declaration>(node.value).parameters;
+                        const auto it = std::ranges::find_if(parameters, [&](const auto& p) { return p.name.offset == param.spelling.offset; });
+                        if (it != parameters.end()) add(std::string(it->name.text(text)));
+                        continue;
+                    }
                     if (std::holds_alternative<function_declaration>(node.value)) {
                         const auto end = end_of(param.value_type.value_or(param.spelling));
                         auto item = std::string(text.substr(param.spelling.offset, end - param.spelling.offset));
@@ -881,8 +918,17 @@ namespace jvav {
                     } else add(pattern_label(param, text));
                 }
             } else if (const auto* fn = std::get_if<function_declaration>(&node.value)) {
-                const auto* id = selected ? std::get_if<symbol_id>(selected) : nullptr;
-                if (id && context.files[id->file_index].function_arguments.contains(id->index)) {
+                if (!list->argument_label.empty()) {
+                    for (std::size_t j = fn->has_receiver(); j < fn->parameters.size(); ++j) {
+                        if (fn->parameters[j].name.text(text) == list->argument_label) position = j - fn->has_receiver();
+                    }
+                }
+                const auto id = selected_id ? std::optional{ *selected_id } : context.files[source.file_index].symbol_for({ source.node_index });
+                if (id && fn->patterns.empty() && !context.function_overloads(*id).empty()) {
+                    label = signature(*id, signature_format::declaration);
+                    const auto& parameters = std::get<function_symbol>(context[*id].value).parameters;
+                    for (auto parameter : std::span(parameters).subspan(fn->has_receiver())) add(signature(parameter));
+                } else if (id && context.files[id->file_index].function_arguments.contains(id->index)) {
                     const auto info = context.files[source.file_index].template_definitions.find(source.node_index);
                     if (info == context.files[source.file_index].template_definitions.end() || !info->second.constrained)
                         label = signature(*id);
@@ -891,6 +937,10 @@ namespace jvav {
                 } else {
                     for (const auto& param : fn->parameters) {
                         if (!param.name.length) continue;
+                        if (param.inferred_type) {
+                            add(std::string(param.name.text(text)));
+                            continue;
+                        }
                         const auto end = param.default_value ? context.files[source.file_index].syntax.tree[*param.default_value].span : param.type;
                         auto item = std::string(text.substr(param.name.offset, end_of(end) - param.name.offset));
                         if (param.pack) item += "...";
@@ -917,10 +967,9 @@ namespace jvav {
                 }
                 label += ")";
             }
-            const auto active = params.empty() ? 0 : std::min(list->position, params.size() - 1);
+            const auto active = params.empty() ? 0 : std::min(position, params.size() - 1);
             json::object item{ { "label", label }, { "parameters", std::move(params) }, { "activeParameter", active } };
-            auto docs = documentation(source.file_index, node.span);
-            if (!docs.empty()) item["documentation"] = json::object{ { "kind", "markdown" }, { "value", std::move(docs) } };
+            attach_documentation(item, source.file_index, node.span);
             if (!std::ranges::contains(signatures, json::value(item))) signatures.push_back(std::move(item));
         };
         if (list->template_arguments) append(nullptr);
@@ -928,6 +977,13 @@ namespace jvav {
             for (const auto& selection : hit->selections) append(&selection);
         } else {
             append(hit ? &hit->target : nullptr);
+            if (const auto primary = context.files[list->source->file_index].symbol_for({ list->source->node_index })) {
+                for (const auto overload : context.function_overloads(*primary)) {
+                    if (overload == *primary) continue;
+                    const name_target candidate = overload;
+                    append(&candidate);
+                }
+            }
             const auto* id = hit ? std::get_if<symbol_id>(&hit->target) : nullptr;
             const bool concrete = hit && (std::holds_alternative<type_symbol>(hit->target) ||
                 (id && context.files[id->file_index].function_arguments.contains(id->index)));
@@ -1011,9 +1067,10 @@ namespace jvav {
         for (std::size_t i = 0; i < arguments.size(); ++i) {
             if (i) result += ", ";
             const auto& arg = arguments[i];
-            if (arg.read_only) result += "view ";
+            if (arg.read_only && !is_pointer(arg.type)) result += "view ";
             if (arg.scalar && std::holds_alternative<std::monostate>(arg.value)) result += decls.scalars[*arg.scalar].name;
             else result += constant_text(arg.type, arg.value);
+            if (arg.read_only && is_pointer(arg.type)) result += " view";
         }
         return result + ">";
     }

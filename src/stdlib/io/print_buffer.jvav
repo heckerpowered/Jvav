@@ -5,11 +5,18 @@ import std.format.integer
 
 // Each descriptor has data, capacity and used. A fixed buffer has no
 // destination for overflow. Streaming devices supply a prefix writer.
+/** Reports an output error without writing when a fixed buffer has no device to receive overflow. */
 unsafe fun write_print_chunk<Buffer>(output: Buffer, src: span<view uint8>): io_result
     unsafe requires __exclusive(output) {
     return io_result(0, -5)
 }
 
+/**
+ * Sends the buffered bytes to the device, then resets `used` to zero on success.
+ *
+ * On failure, some bytes may have been sent even though `used` is unchanged. Retrying the whole
+ * buffer can duplicate output.
+ */
 unsafe fun drain_print_buffer<Buffer>(output: Buffer): bool
     unsafe requires __exclusive(output) {
     unsafe {
@@ -27,6 +34,11 @@ unsafe fun drain_print_buffer<Buffer>(output: Buffer): bool
     }
 }
 
+/**
+ * Writes one byte without converting it to a decimal number.
+ *
+ * The caller needs exclusive access. On failure, a prefix may already have been written.
+ */
 unsafe fun print_value_nolock<Buffer*, char8>(channel: Buffer*, item: char8): bool
     unsafe requires __exclusive(channel) {
     unsafe {
@@ -39,6 +51,11 @@ unsafe fun print_value_nolock<Buffer*, char8>(channel: Buffer*, item: char8): bo
     }
 }
 
+/**
+ * Writes the UTF-8 bytes, including embedded zero bytes, without a trailing newline.
+ *
+ * The caller needs exclusive access. On failure, a prefix may already have been written.
+ */
 unsafe inline fun print_value_nolock<Buffer*, string_view>(channel: Buffer*, item: string_view): bool
     unsafe requires __exclusive(channel) {
     unsafe {
@@ -62,6 +79,11 @@ unsafe inline fun print_value_nolock<Buffer*, string_view>(channel: Buffer*, ite
     }
 }
 
+/**
+ * Writes the digits and sign specified by the integer format.
+ *
+ * The caller needs exclusive access. On failure, a prefix may already have been written.
+ */
 unsafe inline fun print_value_nolock<Buffer*, integer_format>(channel: Buffer*, item: integer_format): bool
     unsafe requires __exclusive(channel) {
     unsafe {
@@ -92,8 +114,13 @@ unsafe inline fun print_value_nolock<Buffer*, integer_format>(channel: Buffer*, 
     }
 }
 
-/** Render into one exclusively borrowed descriptor. The caller commits
- * the final prefix or sends it to the device before reporting success. */
+/**
+ * Writes the values in order, appending a line feed if `newline` is true. Stops at the first
+ * failure.
+ *
+ * Keep exclusive access to the buffer. Commit or send the remaining bytes before reporting
+ * success to the caller.
+ */
 unsafe noexcept inline fun print_buffered<Buffer, T...>(output: Buffer, newline: bool, items: view T...): bool
     unsafe requires __exclusive(output) {
     for (item in items) {

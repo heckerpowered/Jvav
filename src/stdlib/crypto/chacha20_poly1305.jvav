@@ -15,9 +15,13 @@ private fun authenticate(tag: span<uint8>, key: span<view uint8>, nonce: span<vi
     return ok
 }
 
-/** RFC 8439 §2.8. Write ciphertext || 16-byte tag. Supply a 32-byte key,
- * a unique 12-byte nonce per key and exactly plaintext.length + 16 output
- * bytes. Use disjoint spans. Invalid sizes fail without writing. */
+/**
+ * Encrypts `plaintext` with ChaCha20-Poly1305 and authenticates `aad`. Writes the ciphertext
+ * followed by a 16-byte tag.
+ *
+ * Use separate buffers, a 32-byte key and a 12-byte nonce unique to this key. Reserve exactly
+ * `plaintext.length + 16` bytes in `dst`. Invalid sizes return `false` without writing.
+ */
 nodiscard fun chacha20_poly1305_seal(dst: span<uint8>, key: span<view uint8>, nonce: span<view uint8>,
                                      aad: span<view uint8>, plaintext: span<view uint8>): bool {
     if (dst.length < 16 || dst.length - 16 != plaintext.length) return false
@@ -29,8 +33,15 @@ nodiscard fun chacha20_poly1305_seal(dst: span<uint8>, key: span<view uint8>, no
     }
 }
 
-/** Verify before writing. Invalid tags and incorrect lengths return false
- * and leave the destination unchanged. Supply sealed.length - 16 bytes. */
+/**
+ * Verifies the 16-byte ChaCha20-Poly1305 tag and associated data before writing plaintext.
+ *
+ * Use separate buffers, a 32-byte key and a 12-byte nonce unique to this key. Use exactly
+ * `sealed.length - 16` bytes in `dst`.
+ *
+ * **Returns** `false` on an invalid length or authentication failure, leaving `dst` unchanged.
+ * Only use the output on `true`.
+ */
 nodiscard fun chacha20_poly1305_open(dst: span<uint8>, key: span<view uint8>, nonce: span<view uint8>,
                                      aad: span<view uint8>, sealed: span<view uint8>): bool {
     if (sealed.length < 16 || sealed.length - 16 != dst.length) return false

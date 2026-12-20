@@ -7,7 +7,7 @@ import std.memory
 // zeroed by the caller, including the IPv6 flow and scope fields.
 private fun ipv4(text: string_view, start: usize, out: span<uint8>): bool {
     var i = start
-    for (var part: usize = 0 : part < 4 : part += 1) {
+    for (var part: usize = 0; part < 4; part += 1) {
         val first = i
         var n = 0
         while (i < text.size()) {
@@ -92,7 +92,7 @@ private fun endpoint(text: string_view, port: int, out: span<uint8>): int {
     var family = 2
     var length = 16
     if (!ipv4(text, 0, out.subspan(4, 4))) {
-        for (var i: usize = 4 : i < 8 : i += 1) out[i] = 0
+        for (var i: usize = 4; i < 8; i += 1) out[i] = 0
         if (!ipv6(text, out.subspan(8, 16))) return -1
         family = inet6_family
         length = 28
@@ -105,6 +105,10 @@ private fun endpoint(text: string_view, port: int, out: span<uint8>): int {
     return length
 }
 
+/**
+ * Connects to a numeric IPv4 or IPv6 address. On success, stores the connected socket in `handle`
+ * and returns zero.
+ */
 unsafe noexcept fun jvav_tcp_connect(address: string_view, port: int, handle: uintptr*): int {
     var peer: uint8[28] = {}
     val length = endpoint(address, port, span<uint8>(peer))
@@ -112,6 +116,10 @@ unsafe noexcept fun jvav_tcp_connect(address: string_view, port: int, handle: ui
     unsafe { return open_socket(&peer[0], length, handle, nullptr) }
 }
 
+/**
+ * Listens on a numeric address and reports the actual port through `bound_port`. Port zero lets
+ * the system choose.
+ */
 unsafe noexcept fun jvav_tcp_listen(address: string_view, port: int, handle: uintptr*, bound_port: int*): int {
     var local: uint8[28] = {}
     val length = endpoint(address, port, span<uint8>(local))

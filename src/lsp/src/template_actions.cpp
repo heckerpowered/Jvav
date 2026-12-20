@@ -209,6 +209,19 @@ namespace jvav {
                 { "edit", json::object{ { "changes", std::move(changes) } } } });
         };
         if (allowed("quickfix") && editable(file.uri)) suggest_import_fixes(result, index, first, last);
+        if (editable(file.uri) && (allowed("refactor.rewrite") || allowed("quickfix"))) {
+            for (auto member : std::get<compilation_unit>(tree[tree.root].value).members) {
+                const auto span = tree[member].span;
+                if (first < span.offset || last > span.offset + span.length || !std::holds_alternative<function_declaration>(tree[member].value)) continue;
+                const auto id = unit.symbol_for(member);
+                if (!id || !std::holds_alternative<function_symbol>(context[*id].value)) continue;
+                std::vector<std::string_view> sources;
+                for (const auto& input : files) sources.emplace_back(*input.text);
+                if (const auto change = proof::simplify(context, *id, sources))
+                    edit(allowed("refactor.rewrite") ? "refactor.rewrite" : "quickfix", change->title, index, change->range, change->replacement);
+                break;
+            }
+        }
         const auto* hit = file.name_at(first);
         const call_expression* call = nullptr;
         std::size_t call_index = 0;

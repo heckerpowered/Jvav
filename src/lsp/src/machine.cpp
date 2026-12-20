@@ -75,11 +75,11 @@ namespace jvav {
             auto docs = documentation(source, ins.span);
             if (implicit_output) {
                 if (!docs.empty()) docs += "\n\n";
-                docs += "Returns the output as an unsigned integer, or as the first input register's integer type when the widths match.";
+                docs += instructions.localized("Returns the output as an unsigned integer, or as the first input register's integer type when the widths match.");
             }
             if (updates || (outputs && !implicit_output)) {
                 if (!docs.empty()) docs += "\n\n";
-                docs += "Each `out` and `inout` argument must name a distinct writable variable.";
+                docs += instructions.localized("Each `out` and `inout` argument must name a distinct writable variable.");
             }
             if (!docs.empty()) candidate["documentation"] = json::object{ { "kind", "markdown" }, { "value", std::move(docs) } };
             result.push_back(std::move(candidate));
@@ -259,7 +259,7 @@ namespace jvav {
             if (command.stack != stack) continue;
             result.push_back(json::object{
                 { "label", command.name }, { "kind", 3 }, { "labelDetails", json::object{ { "detail", command.parameters } } },
-                { "detail", std::string(command.name) + std::string(command.parameters) }, { "documentation", command.description }
+                { "detail", std::string(command.name) + std::string(command.parameters) }, { "documentation", instructions.localized(command.description) }
             });
         }
         return body;

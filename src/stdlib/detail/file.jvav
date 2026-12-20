@@ -3,7 +3,7 @@ import std.detail.native
 import std.detail.file
 
 // Only successful nonempty mappings transfer ownership to the caller.
-unsafe noexcept fun jvav_open_file_mapping(path: const uint8*, loading: int, data: uint8**, length: usize*, status: int*): object_header* {
+unsafe noexcept fun jvav_open_file_mapping(path: view uint8*, loading: int, data: uint8**, length: usize*, status: int*): object_header* {
     unsafe {
         *data = nullptr
         *length = 0
@@ -22,7 +22,7 @@ private noexcept fun release_file(data: void*, length: usize) {
 }
 
 // Explicit close and the last owner share the same descriptor slot.
-unsafe noexcept fun jvav_create_file(path: const uint8*, slot: uintptr**, status: int*): object_header* {
+unsafe noexcept fun jvav_create_file(path: view uint8*, slot: uintptr**, status: int*): object_header* {
     var handle: uintptr = 0
     unsafe {
         *slot = nullptr
@@ -40,7 +40,7 @@ unsafe noexcept fun jvav_close_output_file(slot: uintptr*): int {
     unsafe { return close_file(slot) }
 }
 
-unsafe noexcept fun jvav_write_file(slot: const uintptr*, data: const uint8*, count: usize, sent: usize*): int {
+unsafe noexcept fun jvav_write_file(slot: view uintptr*, data: view uint8*, count: usize, sent: usize*): int {
     unsafe {
         *sent = 0
         if (*slot == ~(uintptr)0) return -1

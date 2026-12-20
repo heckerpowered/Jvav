@@ -1,18 +1,35 @@
 // jvav:target hosted
 namespace std.io.file.device
 
-/** The last owner unmaps the original range on release. */
+/** Keeps a mapped file range alive until its last owner releases it. */
 class file_mapping
 
 // The path is NUL-terminated. Empty files and failures need no owner.
 // The returned reference owns data, and no argument address escapes.
-extern "C" unsafe fun jvav_open_file_mapping(path: const uint8*, loading: int, data: uint8**, length: usize*, status: int*): file_mapping
+/**
+ * Maps a file named by a zero-terminated path and reports its address, length and status. Keep
+ * the returned owner alive while reading the data. Empty files need no owner.
+ */
+extern "C" unsafe fun jvav_open_file_mapping(path: view uint8*, loading: int, data: uint8**, length: usize*, status: int*): file_mapping
 
+/** Owns an output file and the handle slot shared by its borrowers. */
 class file_owner
 
 // The descriptor slot is borrowed from the returned owner, including after close.
 extern "C" {
-    unsafe fun jvav_create_file(path: const uint8*, slot: uintptr**, status: int*): file_owner
-    unsafe fun jvav_write_file(slot: const uintptr*, data: const uint8*, count: usize, sent: usize*): int
+    /**
+     * Creates an output file and returns its owner. The handle slot remains valid only while the
+     * owner lives.
+     */
+    unsafe fun jvav_create_file(path: view uint8*, slot: uintptr**, status: int*): file_owner
+    /**
+     * Attempts to write up to `count` bytes and reports the number written through `sent`. Check
+     * the returned status before continuing.
+     */
+    unsafe fun jvav_write_file(slot: view uintptr*, data: view uint8*, count: usize, sent: usize*): int
+    /**
+     * Closes the output file referenced by `slot` and returns the close status. The owner still
+     * owns the slot.
+     */
     unsafe fun jvav_close_output_file(slot: uintptr*): int
 }

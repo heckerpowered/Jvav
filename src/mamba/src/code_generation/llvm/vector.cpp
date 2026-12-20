@@ -24,8 +24,7 @@ namespace mamba::codegen {
 
     llvm::Value* function_emitter::emit_vector_element(const subscript_expression& item, const bound_expression& bound,
                                                        const assignment_expression* assignment) {
-        auto* owner = emit_expression(item.array);
-        pending_references.push_back(owner);
+        auto* owner = borrow_handle(item.array);
         auto* index = emit_expression(item.index);
         auto* ptr = builder.getPtrTy();
         auto at = module.getOrInsertFunction("std.detail.native.vector_at", ptr, ptr, index->getType());
@@ -39,17 +38,13 @@ namespace mamba::codegen {
             // The RHS may have grown or cleared the vector through another handle.
             builder.CreateAlignedStore(value, builder.CreateCall(at, { owner, index }), llvm::Align(1));
         }
-        pending_references.pop_back();
-        release(owner);
         return value;
     }
 
     llvm::Value* function_emitter::emit_vector_method(const call_expression& call, type_symbol result) {
         using enum instruction_kind;
-        auto* owner = emit_expression(call.arguments.front());
-        pending_references.push_back(owner);
+        auto* owner = borrow_handle(call.arguments.front());
         auto* argument = call.arguments.size() == 2 ? emit_expression(call.arguments[1]) : nullptr;
-        pending_references.pop_back();
         auto* ptr = builder.getPtrTy();
         auto* word = builder.getIntNTy(integer_width(usize_type));
         llvm::Value* value = nullptr;
@@ -81,7 +76,6 @@ namespace mamba::codegen {
                 break;
             default: llvm_unreachable("unexpected vector operation");
         }
-        release(owner);
         return value;
     }
 

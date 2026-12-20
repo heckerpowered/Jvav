@@ -15,6 +15,10 @@ namespace mamba::proof {
     // admissible assumption. It may contain the obligation being tested.
     [[nodiscard]] bool implied(const compilation_context& context, symbol_id function, node_id site, obligation goal);
 
+    // Prove comparisons with entry parameters from the body and the declared
+    // input domain. These facts can be applied at every call site.
+    [[nodiscard]] std::vector<comparison_contract> result_relations(const compilation_context& context, symbol_id function);
+
     // A partial call must not silently narrow the set of admitted inputs.
     [[nodiscard]] bool defined_preconditions(const compilation_context& context, symbol_id function);
     [[nodiscard]] bool accepts_constants(const compilation_context& context, symbol_id function, std::span<const decimal_bound> values);

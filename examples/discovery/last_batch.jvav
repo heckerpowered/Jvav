@@ -1,0 +1,13 @@
+fun last_batch(amber: uint64, blue: uint64): uint64 {
+    var rack = amber
+    var pocket = blue
+    while (rack != 0 && pocket != 0) {
+        val mask = rack ^ pocket
+        if (rack < pocket) {
+            rack ^= mask
+            pocket ^= mask
+        }
+        rack += ~pocket + 1
+    }
+    return rack ^ pocket
+}

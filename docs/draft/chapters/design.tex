@@ -54,7 +54,7 @@ fun square(x: int): int {
 
 pure fun sum_squares(limit: int): int {
     var total = 0
-    for (var i = 0 : i < limit : i += 1) {
+    for (var i = 0; i < limit; i += 1) {
         total += square(i)
     }
     return total
@@ -583,6 +583,8 @@ architecture tiny8 : register_architecture {
 \pnum In an architecture member or an instruction body, \code{target.supports(f)} has type \code{bool}. The argument must have the target's \code{cpu\_feature} type. The expression is true if and only if the feature is enabled for the translation target.
 
 \example{When translating for an AArch64 target with SVE enabled, \code{target.supports(cpu\_feature.sve)} is true even when the translator runs on a different architecture.}
+
+\pnum During instruction selection or encoding, each evaluation of \code{target.choose(n)} in an architecture member or instruction body selects an \code{int} uniformly from zero through $n-1$. The argument shall be a positive \code{int}. A target property query or a branch fixup shall not evaluate this expression. Every alternative shall preserve the semantics of the operation being translated.
 \end{draftclause}
 
 \clearpage
@@ -679,7 +681,7 @@ instruction(stack32) sub() {
 \begin{lstlisting}[language=Jvav]
 instruction(stack32) constant(in value: uint32) {
     emit<uint8>(0x03)
-    for (var i = 0: i < 4: i += 1) {
+    for (var i = 0; i < 4; i += 1) {
         val byte = (uint8)(value >> (8 * i))
         emit<uint8>(byte)
     }
@@ -912,7 +914,7 @@ memory_write(destination, scalable(16))
 fun exchange(count: int32, x: int64, y: int64): int64 {
     var a = x
     var b = y
-    for (var i = 0: i < count: i += 1) {
+    for (var i = 0; i < count; i += 1) {
         val saved = a
         a = b
         b = saved
@@ -977,7 +979,7 @@ extern "" fun report(value: int64): int64
 
 fun calculate(a: int32, b: int64): int64 {
     var result = b
-    for (var i = 0: i < a: i += 1) {
+    for (var i = 0; i < a; i += 1) {
         result += i
     }
     return report(result)

@@ -41,11 +41,25 @@ namespace jvav {
             const auto name = proof::function_name(context, *id);
             if (!previous) {
                 const auto report = proof::analyze(context, *id);
-                return json::object{
+                json::object result{
                     { "function", name }, { "signature", signature(*id, signature_format::compact, &report) }, { "ensures", strings(report.ensures) },
                     { "properties", strings(report.properties) }, { "observations", strings(report.observations) },
                     { "limitation", report.limitation }
                 };
+                if (!report.mathematics.empty()) {
+                    result["mathematics"] = report.mathematics;
+                    result.at("properties").as_array().emplace_back(report.mathematics);
+                }
+                if (const auto& bounds = report.complexity) {
+                    result["complexity"] = json::object{
+                        { "time", bounds->time }, { "auxiliarySpace", bounds->auxiliary_space },
+                        { "outputSpace", bounds->output_space }, { "stackDepth", bounds->stack_depth },
+                        { "peakHeap", bounds->peak_heap }, { "totalAllocation", bounds->total_allocation }
+                    };
+                    // Existing clients render observations without knowing the structured fields.
+                    result.at("observations").as_array().emplace_back(proof::format_complexity(*bounds));
+                }
+                return result;
             }
 
             // Rebind a separate snapshot. This request never writes a file,
@@ -58,8 +72,8 @@ namespace jvav {
             sources.reserve(files.size());
             for (const auto& file : files) sources.emplace_back(*file.text);
             sources[index] = text;
-            const auto baseline = analyze_sources(sources, {}, unit.syntax.language);
-            const auto original = baseline.find_function(context[*id].name);
+            const auto baseline = analyze_sources(sources, {}, unit.syntax.language, context.c_calls);
+            const auto original = baseline.corresponding_function(context, *id);
             if (!original || original->file_index != index)
                 return comparison_result(name, { proof::verdict::unknown, unit.syntax.language(msg::proof_previous_missing) });
             return comparison_result(name, proof::compare(baseline, *original, context, *id));

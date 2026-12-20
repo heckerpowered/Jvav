@@ -1,0 +1,28 @@
+namespace std.utf8
+
+import std.memory
+
+/** Returns true for well-formed UTF-8, including an empty input or embedded zeros. */
+noalloc noexcept fun is_valid_utf8(data: span<view uint8>): bool {
+    val count = data.length
+    var i: usize = 0
+    while (i < count) {
+        val lead = data[i]
+        i += 1
+        if (lead < 0x80) continue
+        if (lead < 0xc2 || lead > 0xf4) return false
+        var extra: usize = 1
+        if (lead >= 0xf0) extra = 3
+        else if (lead >= 0xe0) extra = 2
+        if (i >= count || extra > count - i) return false
+        val next = data[i]
+        if ((lead == 0xe0 && next < 0xa0) || (lead == 0xed && next >= 0xa0) ||
+            (lead == 0xf0 && next < 0x90) || (lead == 0xf4 && next >= 0x90)) return false
+        while (extra != 0) {
+            if (i >= count || (data[i] & 0xc0) != 0x80) return false
+            i += 1
+            extra -= 1
+        }
+    }
+    return true
+}

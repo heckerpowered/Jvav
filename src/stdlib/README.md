@@ -21,15 +21,28 @@ bin/mamba --emit-jvm MathLib.jvav -o MathLib.class
 
 From a source checkout, use `build/project`. The [managed backend guide](https://github.com/heckerpowered/Jvav/blob/main/docs/managed.md) explains how to call the generated methods from Java or C#.
 
+## Editor documentation
+
+Start each function comment with a short summary of what the caller can do. Name the destination, units or other behavior that distinguishes the overload. The completion list shows this paragraph alone. Use later paragraphs for a small example, the return value, and any failure or retry rules. See [`print` and `println`](io/io.jvav).
+
+The language server uses the diagnostic language for standard library tooltips. English comes from the declaration's `/** ... */` comment. To add a Simplified Chinese translation, put the English text and its translation in the `documentation` object in [zh-CN.json](locales/zh-CN.json). Join wrapped lines with a space and separate paragraphs with `\n\n`. A change to the English text falls back to the original comment until the translation key is updated.
+
+The `instructions` object translates notes and templates from the instruction catalogs. Keep placeholders such as `{opcode}` unchanged. For a worked example, add a target and mnemonic to [usage.json](intrinsic/usage.json). Use Jvav syntax in `example` and translate the English `summary` and `remarks` in `instructions`. Optional `parameters` describe the source operands for signature help. Completion shows the example first and hover keeps the encoding details below it. Rebuild the `lsp` target after editing translations.
+
 ## Modules
+
+[`std.vulkan`](vulkan/shader.jvav) provides stage inputs, outputs, texture sampling and storage buffers for [Vulkan shaders](../../docs/llvm.md#vulkan-shaders). Compile one entry at a time with `--emit-spirv`.
 
 The following functions are declared `constexpr`. They can run during translation or at run time.
 
 | Import | Functions | Contract |
 | --- | --- | --- |
-| [`std.math`](math/integer.jvav) | `min`, `max`, `clamp` | Signed 32-bit integers. `clamp(value, first, second)` accepts either endpoint order and includes both endpoints. |
-| `std.math` | `abs`, `gcd`, `lcm` | Take `int` arguments and return nonnegative `int64` values. `gcd(0, 0)` is zero. Either zero argument makes the LCM zero. |
-| `std.math` | `pow`, `isqrt` | `pow(int, uint32)` uses wrapping 32-bit arithmetic. Any base raised to zero yields one. `isqrt` rounds down and returns −1 for negative inputs. |
+| [`std.math`](math/integer.jvav) | `min`, `max`, `clamp` | Integers and `double` with a common numeric type. `clamp(value, first, second)` accepts either endpoint order and includes both endpoints. |
+| `std.math` | `abs`, `gcd`, `lcm` | Integer results preserve the signedness of the common integer type and have twice its width. The target must support the result width. For example, `abs(int)` returns `int64` and `gcd(ubitint(65), ubitint(65))` returns `ubitint(130)`. `abs(double)` returns `double`. `gcd(0, 0)` is zero. Either zero argument makes the LCM zero. |
+| `std.math` | `pow`, `isqrt` | `pow` accepts an integer or `double` base and a nonnegative integer exponent. It returns the base type, with wrapping integer arithmetic. An exponent of zero yields one in that type. `isqrt` accepts an integer, rounds down and returns −1 for negative inputs. |
+| `std.math` | `floor_div`, `ceil_div`, `floor_mod` | Use the common integer type. Round the quotient down or up. A nonzero floor remainder has the divisor's sign. Division by zero and overflow follow integer arithmetic. |
+| `std.math` | `midpoint`, `is_even`, `is_odd`, `is_square` | The midpoint avoids overflow for finite arguments. Integer midpoints round toward the first argument. The predicates accept integers of any supported width. |
+| [`std.math`](math/floating.jvav) | `pi`, `tau`, `e`, `degrees`, `radians`, `lerp`, `is_nan`, `is_infinite`, `is_finite` | `double` constants, angle conversion, linear interpolation and classification. `lerp(a, b, t)` extrapolates when `t` is outside [0, 1]. |
 | [`std.numeric`](numeric/conversion.jvav) | `sign`, `fits_int`, `saturating_int` | `sign` returns −1, 0 or 1. For an `int64` value, check whether it fits in `int` or clamp it during conversion. |
 | `std.numeric` | `saturating_add`, `saturating_sub`, `saturating_mul` | Clamp the exact result to the signed 32-bit range. |
 | [`std.bit`](bit/bit.jvav) | `popcount`, `count_leading_zeros`, `count_trailing_zeros`, `is_power_of_two` | Operate on `uint32` words. Zero has 32 leading and trailing zeros and is not a power of two. |
@@ -38,6 +51,34 @@ The following functions are declared `constexpr`. They can run during translatio
 | `std.ascii` | `to_lower`, `to_upper`, `hex_value` | Case conversion preserves nonletters. Invalid hexadecimal digits yield −1. |
 | [`std.format`](format/integer.jvav) | `format_int`, `binary`, `octal`, `decimal`, `hexadecimal` | Signed `int64` values use lowercase digits, a minus sign for negative values and no prefix. `format_int(value, base)` accepts bases 2–16 and returns `""` otherwise. |
 | [`std.random`](random/random.jvav) | `xorshift32` | Pass a `uint32` state and keep the returned word for the next call. Zero starts the same sequence as one. Use only for noncryptographic purposes. |
+
+### Mathematics
+
+```jvav
+import std.math
+
+constexpr val pages = ceil_div(513, 256)
+constexpr val index = floor_mod(-1, 24)
+constexpr val center = midpoint(int.min_value, int.max_value)
+
+fun distance(x: double, y: double): double = hypot(x, y)
+fun direction(x: double, y: double): double = degrees(atan2(y, x))
+```
+
+The three constants above evaluate to `3`, `23` and `-1`. Reversing the arguments to `midpoint` in this example yields zero.
+
+The [hosted native functions](math/hosted.jvav) use the platform math library at run time. On Linux, include `-lm` when linking manually. The VS Code extension supplies it automatically. Angles are in radians. Domain errors, overflow, signed zeros and NaNs follow the platform library.
+
+| Operation | Functions |
+| --- | --- |
+| Rounding and remainders | `floor`, `ceil`, `trunc`, `round`, `fmod`, `remainder` |
+| Roots and length | `sqrt`, `cbrt`, `hypot` |
+| Exponentials and logarithms | `exp`, `exp2`, `expm1`, `log`, `log2`, `log10`, `log1p` |
+| Trigonometry | `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2` |
+| Hyperbolic functions | `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh` |
+| Floating-point operations | `copysign`, `nextafter`, `fma` |
+
+`round` breaks ties away from zero. `fmod` truncates the quotient, while `remainder` rounds it to the nearest integer with ties to even. `log` uses base `e`. For small arguments, `log1p(x)` and `expm1(x)` avoid the loss of precision in `log(1 + x)` and `exp(x) - 1`.
 
 ## Extension functions
 
@@ -56,7 +97,8 @@ noalloc fun is_source(path: string_view): bool = path.ends_with(".jvav")
 
 | Import | Receiver | Extensions |
 | --- | --- | --- |
-| `std.math` | `int` | `min`, `max`, `clamp`, `abs`, `gcd`, `lcm`, `pow`, `isqrt` |
+| `std.math` | Signed and unsigned integers of any supported width | `min`, `max`, `clamp`, `abs`, `gcd`, `lcm`, `pow`, `isqrt`, `floor_div`, `ceil_div`, `floor_mod`, `midpoint`, `is_even`, `is_odd`, `is_square` |
+| `std.math` | `double` | `min`, `max`, `clamp`, `abs`, `pow`, `midpoint`, `degrees`, `radians`, `lerp`, `is_nan`, `is_finite`, `is_infinite` and all hosted functions listed above |
 | `std.numeric` | `int` | `sign`, `saturating_add`, `saturating_sub`, `saturating_mul` |
 | `std.numeric` | `int64` | `fits_int`, `saturating_int` |
 | `std.bit` | `uint32` | All bit operations listed above |
@@ -267,6 +309,25 @@ fun update(): int {
 - `size()` returns the element count, `size_bytes()` returns the byte count and `empty()` tests for zero elements. The fields `data` and `length` expose the starting pointer and element count.
 - `s[i]` uses a zero-based `usize` index. `s.subspan(offset, count)` keeps the same element permissions and selects `count` elements starting at `offset`. An empty subspan may start at the end. Out-of-range accesses diagnosed during translation are rejected. Dynamic bounds failures trap.
 
+## Cryptography
+
+Import [`std.cryptography`](cryptography/README.md) for native applications. Pass UTF-8 text or bytes directly and keep the returned `crypto_bytes` object for as long as you need its contents.
+
+```jvav
+import std.cryptography
+
+fun hash_text(text: string): string = sha256.hash_data(text).to_hex()
+
+fun round_trip(text: string): string {
+    val cipher = try aes_gcm.create()
+    val packet = try cipher.encrypt(text)
+    val plaintext = try cipher.decrypt(packet)
+    return try plaintext.to_utf8()
+}
+```
+
+The example creates a fresh AES-256 key for a single round trip. Keep the key separately to decrypt later. See [application examples and error handling](cryptography/README.md) for incremental hashing, HMAC, HKDF, authenticated encryption, signatures and key agreement.
+
 ## Cryptographic primitives
 
 Import [`std.crypto`](crypto/primitives.jvav) on native targets. Import `std.memory` as well to construct byte spans. Treat lengths and storage addresses as public. The caller supplies live, readable inputs and writable destinations.
@@ -296,7 +357,7 @@ import std.memory
 
 constant_time fun first_32_are_zero(data: span<view uint8>): bool {
     var bits: uint8 = 0
-    for (var i: usize = 0 : i < 32 : i += 1) {
+    for (var i: usize = 0; i < 32; i += 1) {
         bits |= data[i]
     }
     return bits == 0
@@ -368,7 +429,7 @@ Import [`std.crypto.mlkem`](crypto/mlkem.jvav) for [FIPS 203](https://csrc.nist.
 
 Size and key check failures return `false` before writing. Callers must check the return value.
 
-The cryptographic implementations are experimental. Only functions marked `constant_time` pass through that checker. No end-to-end timing or memory erasure guarantee is provided. See [native vector tests](crypto/README.md#native-vector-tests) for both suites.
+The cryptographic implementations are experimental. Only functions marked `constant_time` pass through that checker. No end-to-end timing or memory erasure guarantee is provided. See [native vector tests](crypto/README.md#native-vector-tests) for the primitive and application suites.
 
 ### X25519
 
@@ -531,7 +592,7 @@ import std.system
 
 fun main(): int {
     val out = buffered_output(standard_output())
-    for (var i: int = 0 : i < 1000000 : i += 1) {
+    for (var i: int = 0; i < 1000000; i += 1) {
         if (!println(out, i)) return 1
     }
     if (!out.flush()) return 1
@@ -615,12 +676,14 @@ fun print_count(count: int): bool {
 
 | Value | Output |
 | --- | --- |
-| Signed and unsigned 8-, 16-, 32- and 64-bit integers, including `int` and `usize` | Decimal digits with a leading minus sign for negative values |
+| Signed and unsigned integers, including `bitint(N)` and `ubitint(N)` at every width supported by the target | Decimal digits with a leading minus sign for negative values |
 | `bool` | `true` or `false` |
 | `char` or `char8` | One byte, including zero. Use `uint8` to print its numeric value. |
 | `char16` or `char32` | One Unicode scalar encoded as UTF-8. A lone surrogate or an out-of-range value fails. |
 | `string`, `string_view` and their UTF-16 and UTF-32 variants | UTF-8 bytes, preserving embedded zeros. UTF-16 surrogate pairs are decoded together. |
 | `integer_format` | Digits in the requested base |
+
+Pass wide integers directly to `print` or `println` to preserve all their digits. For example, `println((ubitint(129))1 << 128)` writes `340282366920938463463374607431768211456` followed by LF. The explicit base manipulators such as `dec` and `hex` take `int64`.
 
 ### Adding a printer
 
@@ -676,7 +739,7 @@ When native `main` returns normally, the hosted implementation [flushes pending 
 
 - On Linux and macOS for x86-64 and ARM64, [POSIX transfers](io/posix.jvav) use descriptors 0, 1 and 2 with `__syscall3`. [Target files](system/posix/) supply the call numbers as `syscall_number`. The descriptor type is `file_descriptor`. Interrupted calls retry on EINTR. The process retains its signal policy, including SIGPIPE. The Darwin implementation depends on the [kernel ABI](https://github.com/apple-oss-distributions/xnu/blob/main/libsyscall/custom/SYS.h).
 - On Windows, [the device layer](io/windows.jvav) uses [GetStdHandle](https://learn.microsoft.com/en-us/windows/console/getstdhandle) and [GetConsoleMode](https://learn.microsoft.com/en-us/windows/console/getconsolemode) at startup. It transfers bytes through [ReadFile](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-readfile) and [WriteFile](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-writefile).
-- Other targets and builds configured with `MAMBA_USE_STREAM_PROVIDER=ON` use the [provider handle](system/provider.jvav) and [device implementation](io/provider.jvav). A freestanding board can implement the three getters in [stream.h](system/stream.h). The provider owns stable stream objects, storage and synchronous callbacks.
+- Other targets and builds configured with `MAMBA_USE_STREAM_PROVIDER=ON` use the [provider pointer alias](system/provider.jvav) and [device implementation](io/provider.jvav). A freestanding board can implement the three getters in [stream.h](system/stream.h). The provider owns stable stream objects, storage and synchronous callbacks.
 
 The hosted `stream` is an enum. The provider ABI uses a pointer-sized handle. Recompile callers and callees together when switching implementations. Dynamic strings, managed arrays and classes share the Jvav heap.
 

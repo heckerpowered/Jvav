@@ -24,7 +24,7 @@ consteval fun build(context: build_context): project = project("demo")
 
 \begin{draftclause}{Compiler operations}{lib.builtins}
 
-\pnum Memory predicates and assumptions follow \clause{storage.assume}. \code{\_\_is\_same} follows \clause{lib.meta}, \code{\_\_fastfail} follows \clause{lib.bytes} and \code{\_\_syscall3} follows \clause{lib.syscall}. The placeholders \code{T} and \code{enum} below depend on the operation. These reserved names need no import.
+\pnum Memory predicates and assumptions follow \clause{storage.assume}. \code{\_\_fastfail} follows \clause{lib.bytes} and \code{\_\_syscall3} follows \clause{lib.syscall}. The placeholders \code{T} and \code{enum} below depend on the operation. These reserved names need no import.
 
 \pnum \code{\_\_exchange\_acquire} atomically replaces a word with acquire ordering and returns the previous value. \code{\_\_store\_release} atomically stores with release ordering. Both require \code{unsafe} and a live writable four-byte-aligned \code{uint32}. \code{\_\_fence} applies the order indicated by the enumeration position in \clause{atomics.order}.
 
@@ -51,7 +51,13 @@ consteval fun build(context: build_context): project = project("demo")
 
 \pnum Such a function must be non-throwing and take a fixed number of scalar arguments by value. Its result must be scalar or \code{void}. Integer types in the signature may be at most 64 bits wide. The function must not be declared \code{forceinline}.
 
-\pnum A native sequence embedded in ordinary code must fall through and preserve the surrounding computation.
+\pnum The declaration \code{unsafe naked fun} explicitly requires such a complete body. Existing bodies may omit \code{naked}. In strict mode raw instructions require an \code{unsafe} block or a complete instruction body of an \code{unsafe} function. Compatibility mode warns about recognized privileged instructions outside these contexts.
+
+\pnum The operand \code{register\_of(name)} binds an integer value to a compiler-allocated register. A bound instruction forms its own sequence. A bound first operand must designate a writable local. Inputs may also name by-value parameters. The values must have the same width, either 32 or 64 bits. A control-register transfer may name a local directly and requires a 64-bit value and an explicit \code{unsafe} block.
+
+\pnum A native sequence in ordinary code may access physical registers and memory and may transfer control. A physical register need not hold the same value at the start of two separate sequences.
+
+\pnum If execution resumes in ordinary code, the sequence must restore the stack pointer and preserve the state required to resume execution. If the sequence returns directly to the caller, it must satisfy the calling convention of the enclosing function.
 
 \begin{lstlisting}[language=Jvav]
 import std.intrinsic.aarch64

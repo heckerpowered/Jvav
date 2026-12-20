@@ -1,23 +1,46 @@
 namespace std.intrinsic.x86_64
 
-/** Optional x86-64 extensions enabled for the translation target. */
+/**
+ * Identifies optional x86-64 instructions available to the compilation target. Query a feature
+ * with `target.supports(feature)`.
+ */
 enum cpu_feature {
+    /** Enables SSE3 instructions, including horizontal floating-point addition and subtraction. */
     sse3,
+    /** Enables supplemental SSE3 operations such as byte shuffles and packed absolute values. */
     ssse3,
+    /** Enables SSE4.1 operations such as vector blending and dot products. */
     sse4_1,
+    /** Enables SSE4.2 operations such as string comparisons and CRC32C updates. */
     sse4_2,
+    /** Enables AVX instructions for floating-point vectors up to 256 bits wide. */
     avx,
+    /** Enables AVX2 operations on 256-bit integer vectors. */
     avx2,
+    /** Enables the foundation instructions of AVX-512. */
     avx512f,
+    /** Enables AVX-512 operations on 8- and 16-bit vector elements. */
     avx512bw,
+    /** Enables 128- and 256-bit forms of supported AVX-512 instructions. */
     avx512vl,
+    /** Enables fused floating-point multiply-add with a single rounding step. */
     fma,
+    /**
+     * Enables the first set of x86 bit manipulation instructions, including extraction of bit
+     * fields.
+     */
     bmi,
+    /**
+     * Enables the second set of x86 bit manipulation instructions, including parallel bit
+     * extraction and deposit.
+     */
     bmi2,
+    /** Enables the instruction that counts set bits in an integer. */
     popcnt,
+    /** Enables instructions that perform individual AES round operations. */
     aes,
-    /** Intel Virtual Machine Extensions. */
+    /** Indicates that the target supports Intel VMX virtualization instructions. */
     vmx,
-    /** AMD Secure Virtual Machine. */
+    /** Indicates that the target supports AMD SVM virtualization instructions. */
     svm
 }

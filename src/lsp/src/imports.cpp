@@ -55,7 +55,12 @@ namespace jvav {
         auto selected = text.substr(first, last - first);
         if (selected.ends_with("()")) selected.remove_suffix(2);
         if (const auto dot = selected.rfind('.'); dot != selected.npos) {
-            if (selected.substr(0, dot).find_first_not_of(identifier_characters) != selected.npos) return;
+            auto qualifier = selected.substr(0, dot);
+            while (!qualifier.empty()) {
+                const auto part = qualifier.substr(0, qualifier.find('.'));
+                if (part.empty() || part.find_first_not_of(identifier_characters) != part.npos) return;
+                qualifier.remove_prefix(std::min(part.size() + 1, qualifier.size()));
+            }
             first += dot + 1;
         }
         const auto start = text.substr(0, first).find_last_not_of(identifier_characters) + 1;

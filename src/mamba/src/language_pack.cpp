@@ -83,6 +83,12 @@ namespace mamba {
         return {};
     }
 
+    language_pack language_pack::select_locale(std::string_view locale) const {
+        if (locale == "auto") return from_environment();
+        if (auto selected = for_locale(locale)) return *selected;
+        throw std::invalid_argument((*this)(msg::unknown_locale, locale));
+    }
+
     language_pack language_pack::load(const char* path) const {
         try {
             fast_io::native_file_loader mapping(fast_io::mnp::os_c_str(path));

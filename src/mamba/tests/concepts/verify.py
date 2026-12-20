@@ -99,6 +99,12 @@ def request(method, marker=None, offset=0, **params):
             return response["result"]
 
 
+def completion_labels(site, offset=0):
+    result = request("completion", site, offset)
+    items = result["items"] if isinstance(result, dict) else result
+    return {item["label"] for item in items}
+
+
 uri = Path(__file__).resolve().with_name("constraints.jvav").as_uri()
 with subprocess.Popen([server], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
     try:
@@ -114,9 +120,11 @@ with subprocess.Popen([server], stdin=subprocess.PIPE, stdout=subprocess.PIPE) a
         assert len(refs) == examples.count("Weighted<")
         assert len(request("rename", site, newName="Weighable")["changes"][uri]) == len(refs)
         assert request("definition", "rank(Invoice")["range"]["start"]["line"] == 14
-        assert "Selected constrained overload" in request("hover", "rank(Invoice")["contents"]["value"]
-        labels = {entry["label"] for entry in request("completion", site, 2)}
+        assert "选中的约束重载" in request("hover", "rank(Invoice")["contents"]["value"]
+        labels = completion_labels(site)
         assert {"Weighted", "concept", "where"} <= labels
+        filtered = completion_labels(site, 2)
+        assert {"Weighted", "where"} <= filtered and "concept" not in filtered
         sig = request("signatureHelp", "Weighted<Parcel>", 10)
         assert "concept Weighted<T>" in sig["signatures"][0]["label"]
         assert any(item["name"] == "Weighted" for item in request("documentSymbol"))

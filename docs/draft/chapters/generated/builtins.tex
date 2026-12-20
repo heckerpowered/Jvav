@@ -8,7 +8,6 @@ unsafe fun __exchange_acquire(ptr: uint32*, value: uint32): uint32
 __exclusive(resource): bool
 noreturn fun __fastfail(): void
 __fence(order: enum): void
-consteval fun __is_same<T, U>(): bool
 __readable(ptr: T*, count: usize): bool
 unsafe fun __store_release(ptr: uint32*, value: uint32): void
 unsafe fun __syscall3(number: usize, a: usize, b: usize, c: usize): isize

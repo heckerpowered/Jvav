@@ -23,6 +23,9 @@ namespace mamba {
         static std::optional<language_pack> for_locale(std::string_view locale);
         static language_pack from_environment();
 
+        // Resolve --locale, including "auto". Report unsupported tags in this pack.
+        [[nodiscard]] language_pack select_locale(std::string_view locale) const;
+
         // Load a complete binary catalog. The file can be released after return.
         // Errors are reported in the language of the current pack.
         [[nodiscard]] language_pack load(const char* path) const;

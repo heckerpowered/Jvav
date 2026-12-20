@@ -1810,7 +1810,7 @@ cld	CLD	instruction	cld	(ins)	(outs)	[]	[DF]	-	-	-	-
 cldemote	CLDEMOTE	instruction	cldemote $src	(ins i8mem:$src)	(outs)	[]	[]	-	HasCLDEMOTE	-	LLVM features: CLDEMOTE
 clflush	CLFLUSH	instruction	clflush $src	(ins i8mem:$src)	(outs)	[]	[]	-	HasCLFLUSH	-	LLVM features: CLFLUSH
 clflushopt	CLFLUSHOPT	instruction	clflushopt $src	(ins i8mem:$src)	(outs)	[]	[]	-	HasCLFLUSHOPT	-	LLVM features: CLFLUSHOPT
-clgi	CLGI	instruction	clgi	(ins)	(outs)	[]	[]	-	-	-	AMD SVM. Requires SVM support and appropriate execution state.
+clgi	CLGI	instruction	clgi	(ins)	(outs)	[]	[]	-	-	-	Clears the AMD SVM global interrupt flag.
 cli	CLI	instruction	cli	(ins)	(outs)	[EFLAGS]	[EFLAGS]	-	-	-	-
 clr	anonymous_22362	InstAlias	clr{b} $reg	(ins GR8:$src1, GR8:$src2)	(outs GR8:$dst)	[]	[EFLAGS]	$src1 = $dst	NoNDD	(XOR8rr GR8:$reg, GR8:$reg)	-
 clr	anonymous_22363	InstAlias	clr{w} $reg	(ins GR16:$src1, GR16:$src2)	(outs GR16:$dst)	[]	[EFLAGS]	$src1 = $dst	NoNDD	(XOR16rr GR16:$reg, GR16:$reg)	-
@@ -3513,17 +3513,17 @@ insw	INSW	instruction	insw {%dx, $dst|$dst, dx}	(ins dstidx16:$dst)	(outs)	[DX, 
 int	INT	instruction	int $trap	(ins u8imm:$trap)	(outs)	[]	[]	-	-	-	-
 int3	INT3	instruction	int3	(ins)	(outs)	[]	[]	-	-	-	-
 invd	INVD	instruction	invd	(ins)	(outs)	[]	[]	-	-	-	-
-invept	INVEPT64	instruction	invept {$src2, $src1|$src1, $src2}	(ins GR64:$src1, i128mem:$src2)	(outs)	[]	[]	-	In64BitMode	-	Intel VMX. Requires VMX support and appropriate execution state.
-invept	INVEPT64_EVEX	instruction	invept {$src2, $src1|$src1, $src2}	(ins GR64:$src1, i128mem:$src2)	(outs)	[]	[]	-	In64BitMode	-	Intel VMX. Requires VMX support and appropriate execution state.
+invept	INVEPT64	instruction	invept {$src2, $src1|$src1, $src2}	(ins GR64:$src1, i128mem:$src2)	(outs)	[]	[]	-	In64BitMode	-	Invalidates cached translations derived from extended page tables on Intel VMX.
+invept	INVEPT64_EVEX	instruction	invept {$src2, $src1|$src1, $src2}	(ins GR64:$src1, i128mem:$src2)	(outs)	[]	[]	-	In64BitMode	-	Invalidates cached translations derived from extended page tables on Intel VMX.
 invlpg	INVLPG	instruction	invlpg $addr	(ins i8mem:$addr)	(outs)	[]	[]	-	-	-	-
-invlpga	INVLPGA64	instruction	invlpga	(ins)	(outs)	[RAX, ECX]	[]	-	In64BitMode	-	AMD SVM. Requires SVM support and appropriate execution state.
-invlpga	anonymous_23200	InstAlias	invlpga {%rax, %ecx|rax, ecx}	(ins)	(outs)	[RAX, ECX]	[]	-	In64BitMode	(INVLPGA64)	AMD SVM. Requires SVM support and appropriate execution state.
+invlpga	INVLPGA64	instruction	invlpga	(ins)	(outs)	[RAX, ECX]	[]	-	In64BitMode	-	Invalidates an AMD SVM address translation for a virtual address and address space identifier.
+invlpga	anonymous_23200	InstAlias	invlpga {%rax, %ecx|rax, ecx}	(ins)	(outs)	[RAX, ECX]	[]	-	In64BitMode	(INVLPGA64)	Invalidates an AMD SVM address translation for a virtual address and address space identifier.
 invlpgb	INVLPGB64	instruction	invlpgb	(ins)	(outs)	[RAX, EDX]	[]	-	In64BitMode	-	-
 invlpgb	anonymous_20802	InstAlias	invlpgb {%rax, %edx|rax, edx}	(ins)	(outs)	[RAX, EDX]	[]	-	In64BitMode	(INVLPGB64)	-
 invpcid	INVPCID64	instruction	invpcid {$src2, $src1|$src1, $src2}	(ins GR64:$src1, i128mem:$src2)	(outs)	[]	[]	-	In64BitMode	-	-
 invpcid	INVPCID64_EVEX	instruction	invpcid {$src2, $src1|$src1, $src2}	(ins GR64:$src1, i128mem:$src2)	(outs)	[]	[]	-	In64BitMode	-	-
-invvpid	INVVPID64	instruction	invvpid {$src2, $src1|$src1, $src2}	(ins GR64:$src1, i128mem:$src2)	(outs)	[]	[]	-	In64BitMode	-	Intel VMX. Requires VMX support and appropriate execution state.
-invvpid	INVVPID64_EVEX	instruction	invvpid {$src2, $src1|$src1, $src2}	(ins GR64:$src1, i128mem:$src2)	(outs)	[]	[]	-	In64BitMode	-	Intel VMX. Requires VMX support and appropriate execution state.
+invvpid	INVVPID64	instruction	invvpid {$src2, $src1|$src1, $src2}	(ins GR64:$src1, i128mem:$src2)	(outs)	[]	[]	-	In64BitMode	-	Invalidates cached address translations associated with virtual processor identifiers on Intel VMX.
+invvpid	INVVPID64_EVEX	instruction	invvpid {$src2, $src1|$src1, $src2}	(ins GR64:$src1, i128mem:$src2)	(outs)	[]	[]	-	In64BitMode	-	Invalidates cached address translations associated with virtual processor identifiers on Intel VMX.
 inw	anonymous_22522	InstAlias	inw {%dx|dx}	(ins)	(outs)	[DX]	[AX]	-	-	(IN16rr)	-
 inw	anonymous_22525	InstAlias	inw $port	(ins u8imm:$port)	(outs)	[]	[AX]	-	-	(IN16ri u8imm:$port)	-
 iret	IRET16	instruction	iret{w}	(ins)	(outs)	[]	[]	-	-	-	-
@@ -6256,8 +6256,8 @@ shufps	SHUFPSrmi	instruction	shufps {$src3, $src2, $dst|$dst, $src2, $src3}	(ins
 shufps	SHUFPSrri	instruction	shufps {$src3, $src2, $dst|$dst, $src2, $src3}	(ins VR128:$src1, VR128:$src2, u8imm:$src3)	(outs VR128:$dst)	[]	[]	$src1 = $dst	UseSSE1	-	-
 sidt	SIDT64m	instruction	sidt{q} $dst	(ins opaquemem:$dst)	(outs)	[]	[]	-	In64BitMode	-	-
 sidt	anonymous_22313	MnemonicAlias	sidt	-	-	-	-	-	In64BitMode	sidtq	-
-skinit	SKINIT	instruction	skinit	(ins)	(outs)	[EAX]	[]	-	-	-	AMD SKINIT. Privileged execution.
-skinit	anonymous_23192	InstAlias	skinit {%eax|eax}	(ins)	(outs)	[EAX]	[]	-	-	(SKINIT)	AMD SKINIT. Privileged execution.
+skinit	SKINIT	instruction	skinit	(ins)	(outs)	[EAX]	[]	-	-	-	Starts AMD secure initialization. Requires privileged execution.
+skinit	anonymous_23192	InstAlias	skinit {%eax|eax}	(ins)	(outs)	[EAX]	[]	-	-	(SKINIT)	Starts AMD secure initialization. Requires privileged execution.
 sldt	SLDT16m	instruction	sldt{w} $dst	(ins i16mem:$dst)	(outs)	[]	[]	-	-	-	-
 sldt	SLDT16r	instruction	sldt{w} $dst	(ins)	(outs GR16:$dst)	[]	[]	-	-	-	-
 sldt	SLDT32r	instruction	sldt{l} $dst	(ins)	(outs GR32:$dst)	[]	[]	-	-	-	-
@@ -6289,7 +6289,7 @@ ss	SS_PREFIX	instruction	ss	(ins)	(outs)	[]	[]	-	-	-	-
 stac	STAC	instruction	stac	(ins)	(outs)	[]	[EFLAGS]	-	-	-	-
 stc	STC	instruction	stc	(ins)	(outs)	[EFLAGS]	[EFLAGS]	-	-	-	-
 std	STD	instruction	std	(ins)	(outs)	[]	[DF]	-	-	-	-
-stgi	STGI	instruction	stgi	(ins)	(outs)	[]	[]	-	-	-	AMD SVM. Requires SVM support and appropriate execution state.
+stgi	STGI	instruction	stgi	(ins)	(outs)	[]	[]	-	-	-	Sets the AMD SVM global interrupt flag.
 sti	STI	instruction	sti	(ins)	(outs)	[EFLAGS]	[EFLAGS]	-	-	-	-
 stmxcsr	STMXCSR	instruction	stmxcsr $dst	(ins i32mem:$dst)	(outs)	[MXCSR]	[]	-	-	-	-
 stos	anonymous_22382	InstAlias	stos {%al, $dst|$dst, al}	(ins dstidx8:$dst)	(outs)	[AL, EDI, DF]	[EDI]	-	-	(STOSB dstidx8:$dst)	-
@@ -14997,9 +14997,9 @@ vmaxss	VMAXSSrm	codegen	vmaxss {$src2, $src1, $dst|$dst, $src1, $src2}	(ins FR32
 vmaxss	VMAXSSrm_Int	instruction	vmaxss {$src2, $src1, $dst|$dst, $src1, $src2}	(ins VR128:$src1, ssmem:$src2)	(outs VR128:$dst)	[MXCSR]	[]	-	UseAVX	-	-
 vmaxss	VMAXSSrr	codegen	vmaxss {$src2, $src1, $dst|$dst, $src1, $src2}	(ins FR32:$src1, FR32:$src2)	(outs FR32:$dst)	[MXCSR]	[]	-	UseAVX	-	-
 vmaxss	VMAXSSrr_Int	instruction	vmaxss {$src2, $src1, $dst|$dst, $src1, $src2}	(ins VR128:$src1, VR128:$src2)	(outs VR128:$dst)	[MXCSR]	[]	-	UseAVX	-	-
-vmcall	VMCALL	instruction	vmcall	(ins)	(outs)	[]	[]	-	-	-	Intel VMX. Requires VMX support and appropriate execution state.
-vmclear	VMCLEARm	instruction	vmclear $vmcs	(ins i64mem:$vmcs)	(outs)	[]	[]	-	-	-	Intel VMX. Requires VMX support and appropriate execution state.
-vmfunc	VMFUNC	instruction	vmfunc	(ins)	(outs)	[]	[]	-	-	-	Intel VMX. Requires VMX support and appropriate execution state.
+vmcall	VMCALL	instruction	vmcall	(ins)	(outs)	[]	[]	-	-	-	Requests a service from the Intel VMX hypervisor. The hypervisor defines the calling convention.
+vmclear	VMCLEARm	instruction	vmclear $vmcs	(ins i64mem:$vmcs)	(outs)	[]	[]	-	-	-	Marks the specified Intel VMX control structure as clear so it can be launched again.
+vmfunc	VMFUNC	instruction	vmfunc	(ins)	(outs)	[]	[]	-	-	-	Invokes an Intel VMX function enabled for the guest by the hypervisor.
 vminbf16	VMINBF16Z128rm	instruction	vminbf16 {$src2, $src1, $dst|$dst, $src1, $src2}	(ins VR128X:$src1, f128mem:$src2)	(outs VR128X:$dst)	[]	[]	-	HasAVX10_2	-	LLVM features: AVX10_2
 vminbf16	VMINBF16Z128rmb	instruction	vminbf16 {${src2}{1to8}, $src1, $dst|$dst, $src1, ${src2}{1to8}}	(ins VR128X:$src1, f16mem:$src2)	(outs VR128X:$dst)	[]	[]	-	HasAVX10_2	-	LLVM features: AVX10_2
 vminbf16	VMINBF16Z128rmbk	instruction	vminbf16 {${src2}{1to8}, $src1, $dst {${mask}}|$dst {${mask}}, $src1, ${src2}{1to8}}	(ins VR128X:$src0, VK8WM:$mask, VR128X:$src1, f16mem:$src2)	(outs VR128X:$dst)	[]	[]	$src0 = $dst	HasAVX10_2	-	LLVM features: AVX10_2
@@ -15415,10 +15415,10 @@ vminss	VMINSSrm	codegen	vminss {$src2, $src1, $dst|$dst, $src1, $src2}	(ins FR32
 vminss	VMINSSrm_Int	instruction	vminss {$src2, $src1, $dst|$dst, $src1, $src2}	(ins VR128:$src1, ssmem:$src2)	(outs VR128:$dst)	[MXCSR]	[]	-	UseAVX	-	-
 vminss	VMINSSrr	codegen	vminss {$src2, $src1, $dst|$dst, $src1, $src2}	(ins FR32:$src1, FR32:$src2)	(outs FR32:$dst)	[MXCSR]	[]	-	UseAVX	-	-
 vminss	VMINSSrr_Int	instruction	vminss {$src2, $src1, $dst|$dst, $src1, $src2}	(ins VR128:$src1, VR128:$src2)	(outs VR128:$dst)	[MXCSR]	[]	-	UseAVX	-	-
-vmlaunch	VMLAUNCH	instruction	vmlaunch	(ins)	(outs)	[]	[]	-	-	-	Intel VMX. VM entry (launch).
-vmload	VMLOAD64	instruction	vmload	(ins)	(outs)	[RAX]	[]	-	In64BitMode	-	AMD SVM. Requires SVM support and appropriate execution state.
-vmload	anonymous_23196	InstAlias	vmload {%rax|rax}	(ins)	(outs)	[RAX]	[]	-	In64BitMode	(VMLOAD64)	AMD SVM. Requires SVM support and appropriate execution state.
-vmmcall	VMMCALL	instruction	vmmcall	(ins)	(outs)	[]	[]	-	-	-	AMD SVM. Requires SVM support and appropriate execution state.
+vmlaunch	VMLAUNCH	instruction	vmlaunch	(ins)	(outs)	[]	[]	-	-	-	Starts the guest described by the current VMCS. Use VMRESUME after the first successful launch. Requires Intel VMX.
+vmload	VMLOAD64	instruction	vmload	(ins)	(outs)	[RAX]	[]	-	In64BitMode	-	Loads additional processor state from an AMD SVM control block.
+vmload	anonymous_23196	InstAlias	vmload {%rax|rax}	(ins)	(outs)	[RAX]	[]	-	In64BitMode	(VMLOAD64)	Loads additional processor state from an AMD SVM control block.
+vmmcall	VMMCALL	instruction	vmmcall	(ins)	(outs)	[]	[]	-	-	-	Requests a service from the AMD SVM hypervisor. The hypervisor defines the calling convention.
 vmovapd	VMOVAPDYmr	instruction	vmovapd {$src, $dst|$dst, $src}	(ins f256mem:$dst, VR256:$src)	(outs)	[]	[]	-	HasAVX, NoVLX	-	LLVM features: AVX
 vmovapd	VMOVAPDYrm	instruction	vmovapd {$src, $dst|$dst, $src}	(ins f256mem:$src)	(outs VR256:$dst)	[]	[]	-	HasAVX, NoVLX	-	LLVM features: AVX
 vmovapd	VMOVAPDYrr	instruction	vmovapd {$src, $dst|$dst, $src}	(ins VR256:$src)	(outs VR256:$dst)	[]	[]	-	HasAVX, NoVLX	-	LLVM features: AVX
@@ -16178,15 +16178,15 @@ vmpsadbw	VMPSADBWZrrik	instruction	vmpsadbw {$src3, $src2, $src1, $dst {${mask}}
 vmpsadbw	VMPSADBWZrrikz	instruction	vmpsadbw {$src3, $src2, $src1, $dst {${mask}} {z}|$dst {${mask}} {z}, $src1, $src2, $src3}	(ins VK32WM:$mask, VR512:$src1, VR512:$src2, u8imm:$src3)	(outs VR512:$dst)	[]	[]	-	HasAVX10_2	-	LLVM features: AVX10_2
 vmpsadbw	VMPSADBWrmi	instruction	vmpsadbw {$src3, $src2, $src1, $dst|$dst, $src1, $src2, $src3}	(ins VR128:$src1, i128mem:$src2, u8imm:$src3)	(outs VR128:$dst)	[]	[]	-	HasAVX, NoAVX10_2	-	LLVM features: AVX
 vmpsadbw	VMPSADBWrri	instruction	vmpsadbw {$src3, $src2, $src1, $dst|$dst, $src1, $src2, $src3}	(ins VR128:$src1, VR128:$src2, u8imm:$src3)	(outs VR128:$dst)	[]	[]	-	HasAVX, NoAVX10_2	-	LLVM features: AVX
-vmptrld	VMPTRLDm	instruction	vmptrld $vmcs	(ins i64mem:$vmcs)	(outs)	[]	[]	-	-	-	Intel VMX. Requires VMX support and appropriate execution state.
-vmptrst	VMPTRSTm	instruction	vmptrst $vmcs	(ins i64mem:$vmcs)	(outs)	[]	[]	-	-	-	Intel VMX. Requires VMX support and appropriate execution state.
-vmread	VMREAD64mr	instruction	vmread{q} {$src, $dst|$dst, $src}	(ins i64mem:$dst, GR64:$src)	(outs)	[]	[]	-	In64BitMode	-	Intel VMX. Requires VMX support and appropriate execution state.
-vmread	VMREAD64rr	instruction	vmread{q} {$src, $dst|$dst, $src}	(ins GR64:$src)	(outs GR64:$dst)	[]	[]	-	In64BitMode	-	Intel VMX. Requires VMX support and appropriate execution state.
-vmresume	VMRESUME	instruction	vmresume	(ins)	(outs)	[]	[]	-	-	-	Intel VMX. VM entry (resume).
-vmrun	VMRUN64	instruction	vmrun	(ins)	(outs)	[RAX]	[]	-	In64BitMode	-	AMD SVM. VM entry. VMCB address in RAX.
-vmrun	anonymous_23194	InstAlias	vmrun {%rax|rax}	(ins)	(outs)	[RAX]	[]	-	In64BitMode	(VMRUN64)	AMD SVM. VM entry. VMCB address in RAX.
-vmsave	VMSAVE64	instruction	vmsave	(ins)	(outs)	[RAX]	[]	-	In64BitMode	-	AMD SVM. Requires SVM support and appropriate execution state.
-vmsave	anonymous_23198	InstAlias	vmsave {%rax|rax}	(ins)	(outs)	[RAX]	[]	-	In64BitMode	(VMSAVE64)	AMD SVM. Requires SVM support and appropriate execution state.
+vmptrld	VMPTRLDm	instruction	vmptrld $vmcs	(ins i64mem:$vmcs)	(outs)	[]	[]	-	-	-	Selects the Intel VMX control structure to use for subsequent VMCS operations.
+vmptrst	VMPTRSTm	instruction	vmptrst $vmcs	(ins i64mem:$vmcs)	(outs)	[]	[]	-	-	-	Stores the physical address of the current Intel VMX control structure.
+vmread	VMREAD64mr	instruction	vmread{q} {$src, $dst|$dst, $src}	(ins i64mem:$dst, GR64:$src)	(outs)	[]	[]	-	In64BitMode	-	Reads a field from the current Intel VMX control structure.
+vmread	VMREAD64rr	instruction	vmread{q} {$src, $dst|$dst, $src}	(ins GR64:$src)	(outs GR64:$dst)	[]	[]	-	In64BitMode	-	Reads a field from the current Intel VMX control structure.
+vmresume	VMRESUME	instruction	vmresume	(ins)	(outs)	[]	[]	-	-	-	Resumes a previously launched guest using the current VMCS. Requires Intel VMX.
+vmrun	VMRUN64	instruction	vmrun	(ins)	(outs)	[RAX]	[]	-	In64BitMode	-	Starts or resumes an AMD SVM guest using the VMCB whose physical address is in RAX.
+vmrun	anonymous_23194	InstAlias	vmrun {%rax|rax}	(ins)	(outs)	[RAX]	[]	-	In64BitMode	(VMRUN64)	Starts or resumes an AMD SVM guest using the VMCB whose physical address is in RAX.
+vmsave	VMSAVE64	instruction	vmsave	(ins)	(outs)	[RAX]	[]	-	In64BitMode	-	Saves additional processor state to an AMD SVM control block.
+vmsave	anonymous_23198	InstAlias	vmsave {%rax|rax}	(ins)	(outs)	[RAX]	[]	-	In64BitMode	(VMSAVE64)	Saves additional processor state to an AMD SVM control block.
 vmulbf16	VMULBF16Z128rm	instruction	vmulbf16 {$src2, $src1, $dst|$dst, $src1, $src2}	(ins VR128X:$src1, f128mem:$src2)	(outs VR128X:$dst)	[]	[]	-	HasAVX10_2	-	LLVM features: AVX10_2
 vmulbf16	VMULBF16Z128rmb	instruction	vmulbf16 {${src2}{1to8}, $src1, $dst|$dst, $src1, ${src2}{1to8}}	(ins VR128X:$src1, f16mem:$src2)	(outs VR128X:$dst)	[]	[]	-	HasAVX10_2	-	LLVM features: AVX10_2
 vmulbf16	VMULBF16Z128rmbk	instruction	vmulbf16 {${src2}{1to8}, $src1, $dst {${mask}}|$dst {${mask}}, $src1, ${src2}{1to8}}	(ins VR128X:$src0, VK8WM:$mask, VR128X:$src1, f16mem:$src2)	(outs VR128X:$dst)	[]	[]	$src0 = $dst	HasAVX10_2	-	LLVM features: AVX10_2
@@ -16353,10 +16353,10 @@ vmulss	VMULSSrm	codegen	vmulss {$src2, $src1, $dst|$dst, $src1, $src2}	(ins FR32
 vmulss	VMULSSrm_Int	instruction	vmulss {$src2, $src1, $dst|$dst, $src1, $src2}	(ins VR128:$src1, ssmem:$src2)	(outs VR128:$dst)	[MXCSR]	[]	-	UseAVX	-	-
 vmulss	VMULSSrr	codegen	vmulss {$src2, $src1, $dst|$dst, $src1, $src2}	(ins FR32:$src1, FR32:$src2)	(outs FR32:$dst)	[MXCSR]	[]	-	UseAVX	-	-
 vmulss	VMULSSrr_Int	instruction	vmulss {$src2, $src1, $dst|$dst, $src1, $src2}	(ins VR128:$src1, VR128:$src2)	(outs VR128:$dst)	[MXCSR]	[]	-	UseAVX	-	-
-vmwrite	VMWRITE64rm	instruction	vmwrite{q} {$src, $dst|$dst, $src}	(ins i64mem:$src)	(outs GR64:$dst)	[]	[]	-	In64BitMode	-	Intel VMX. Requires VMX support and appropriate execution state.
-vmwrite	VMWRITE64rr	instruction	vmwrite{q} {$src, $dst|$dst, $src}	(ins GR64:$src)	(outs GR64:$dst)	[]	[]	-	In64BitMode	-	Intel VMX. Requires VMX support and appropriate execution state.
-vmxoff	VMXOFF	instruction	vmxoff	(ins)	(outs)	[]	[]	-	-	-	Intel VMX. Requires VMX support and appropriate execution state.
-vmxon	VMXON	instruction	vmxon $vmxon	(ins i64mem:$vmxon)	(outs)	[]	[]	-	-	-	Intel VMX. Requires VMX support and appropriate execution state.
+vmwrite	VMWRITE64rm	instruction	vmwrite{q} {$src, $dst|$dst, $src}	(ins i64mem:$src)	(outs GR64:$dst)	[]	[]	-	In64BitMode	-	Writes a field of the current Intel VMX control structure.
+vmwrite	VMWRITE64rr	instruction	vmwrite{q} {$src, $dst|$dst, $src}	(ins GR64:$src)	(outs GR64:$dst)	[]	[]	-	In64BitMode	-	Writes a field of the current Intel VMX control structure.
+vmxoff	VMXOFF	instruction	vmxoff	(ins)	(outs)	[]	[]	-	-	-	Ends Intel VMX operation on the current logical processor.
+vmxon	VMXON	instruction	vmxon $vmxon	(ins i64mem:$vmxon)	(outs)	[]	[]	-	-	-	Enters Intel VMX operation on the current logical processor.
 vorpd	VORPDYrm	instruction	vorpd {$src2, $src1, $dst|$dst, $src1, $src2}	(ins VR256:$src1, f256mem:$src2)	(outs VR256:$dst)	[]	[]	-	HasAVX, NoVLX	-	LLVM features: AVX
 vorpd	VORPDYrr	instruction	vorpd {$src2, $src1, $dst|$dst, $src1, $src2}	(ins VR256:$src1, VR256:$src2)	(outs VR256:$dst)	[]	[]	-	HasAVX, NoVLX	-	LLVM features: AVX
 vorpd	VORPDZ128rm	instruction	vorpd {$src2, $src1, $dst|$dst, $src1, $src2}	(ins VR128X:$src1, f128mem:$src2)	(outs VR128X:$dst)	[]	[]	-	HasDQI, HasVLX	-	LLVM features: DQI, VLX

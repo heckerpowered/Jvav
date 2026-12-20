@@ -128,6 +128,10 @@ namespace mamba::machine {
         value_id result;
     };
 
+    struct native_sequence {
+        std::string bytes;
+    };
+
     struct native_frame {
         std::vector<std::pair<unsigned, argument_location>> parameters;
         unsigned outgoing_bytes = 0;
@@ -136,7 +140,7 @@ namespace mamba::machine {
         std::vector<relocation> relocations;
     };
 
-    using control = std::variant<store_slot, indexed_load, register_action, symbol_address, thread_fence, label, branch, native_call, system_call>;
+    using control = std::variant<store_slot, indexed_load, register_action, symbol_address, thread_fence, label, branch, native_call, system_call, native_sequence>;
     using selected_step = std::variant<selected_operation, control>;
 
     struct lane_effects {
@@ -165,6 +169,8 @@ namespace mamba::machine {
         }
     };
 
+    std::int32_t choose_candidate(std::int32_t count);
+
     class encoder {
         const compilation_context& context;
         const cpu_feature_set& cpu_features;
@@ -183,6 +189,7 @@ namespace mamba::machine {
         void member(std::string_view name, std::span<const std::uint64_t> arguments);
         void member(std::string_view name, std::initializer_list<std::uint64_t> arguments) { member(name, std::span(arguments)); }
         std::size_t position() const { return image.size(); }
+        void append(std::string_view bytes) { image.append(bytes); }
         std::string take() { return std::exchange(image, {}); }
         void patch(std::size_t offset, std::size_t size, std::string_view bytes);
         void emit(const encoded_hook& hook, std::initializer_list<std::uint64_t> arguments, unsigned below = 0);

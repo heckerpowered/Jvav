@@ -5,27 +5,50 @@ import std.io.device
 import std.memory
 import std.system
 
+/** Owns the allocation behind a byte buffer. Keep a reference while accessing its bytes. */
 class byte_storage
 
+/**
+ * Allocates `capacity` bytes and stores their address in `data`. Keep the returned owner alive
+ * while using the address.
+ */
 extern "C" unsafe fun jvav_io_storage(capacity: usize, data: uint8**): byte_storage
 
-/** Owns fixed-capacity storage. Copies share the read cursor and append position.
- * Keep this object alive while using its bytes. Only the first size bytes hold data. */
+/**
+ * Stores bytes in a fixed-capacity buffer. Copies share the contents, read position and append
+ * position.
+ *
+ * Only the first `size` bytes contain data. Reading advances the cursor without freeing space.
+ * Use `clear()` to reuse the entire buffer.
+ */
 class byte_buffer {
+    /** Keeps the memory backing the buffer alive. */
     val storage: byte_storage
+    /**
+     * Gets the entire storage area, including unused capacity. Keep the buffer alive while using
+     * this view.
+     */
     val bytes: span<uint8>
+    /** Gets the zero-based byte offset of the next read. */
     var cursor: usize
+    /** Gets the number of stored bytes, including those already read. */
     var size: usize
 
+    /** Moves the read position to the beginning without changing the stored bytes. */
     fun rewind() {
         this.cursor = 0
     }
 
+    /** Resets the read position and stored length to zero without releasing or erasing the storage. */
     fun clear() {
         this.cursor = 0
         this.size = 0
     }
 
+    /**
+     * Copies up to `dst.length` unread bytes into `dst` and advances the read position by the
+     * number copied.
+     */
     fun read_some(dst: span<uint8>): io_result {
         val data = this.bytes
         val start = this.cursor
@@ -39,6 +62,10 @@ class byte_buffer {
         return io_result(count, 0)
     }
 
+    /**
+     * Appends as many bytes as fit. If space runs out, `bytes` reports the amount appended and
+     * `error` is `-5`.
+     */
     fun write_some(src: span<view uint8>): io_result {
         val data = this.bytes
         val start = this.size
@@ -54,7 +81,7 @@ class byte_buffer {
     }
 }
 
-/** Allocate an empty byte stream. Reads never discard the stored prefix. */
+/** Creates an empty in-memory byte stream with room for `capacity` bytes. The capacity stays fixed. */
 nodiscard fun memory_buffer(capacity: usize): byte_buffer {
     var data: uint8* = nullptr
     unsafe {
@@ -63,13 +90,24 @@ nodiscard fun memory_buffer(capacity: usize): byte_buffer {
     }
 }
 
-/** Keep one reader per input. All later reads must go through it until the
- * pending bytes are consumed. The caller still owns the input device. */
+/**
+ * Reads ahead from an input device and serves later reads from the cache.
+ *
+ * Use one reader per input until all cached bytes are consumed. The caller remains responsible
+ * for the input device.
+ */
 class buffered_input<Input> {
+    /** Gets the device from which the reader fills its cache. */
     val source: Input
+    /** Stores bytes read ahead from the input device. */
     val buffer: byte_buffer
+    /** Stores an input error until all bytes received with it have been read. */
     var pending_error: int
 
+    /**
+     * Reads from the cache first. Once the cache is empty, reports any deferred error before
+     * reading more data.
+     */
     fun read_some(dst: span<uint8>): io_result {
         val cache = this.buffer
         if (dst.length == 0) return io_result(0, 0)
@@ -94,19 +132,36 @@ class buffered_input<Input> {
 // Resolve the free read_some customization outside the method of the same name.
 private fun refill<Input>(input: Input, dst: span<uint8>): io_result = read_some(input, dst)
 
-/** Read ahead in 4096-byte blocks. Larger transfers bypass an empty cache. */
+/**
+ * Creates a reader with a 4096-byte cache. A request of at least 4096 bytes bypasses an empty
+ * cache.
+ */
 nodiscard fun buffered<Input>(input: Input): buffered_input<Input> =
     buffered_input<Input>(input, memory_buffer(4096), 0)
 
-/** Copies share pending bytes. Serialize access to this writer and flush it
- * before switching writers or releasing the last reference. */
+/**
+ * Collects output bytes and sends them when the buffer fills or `flush()` is called. Copies share
+ * pending data.
+ *
+ * Serialize writes and flush before changing writers or releasing the last reference.
+ */
 class buffered_stream {
+    /** Gets the system stream that receives buffered output. */
     val channel: stream
+    /** Keeps the memory backing the buffer alive. */
     val storage: byte_storage
+    /**
+     * Gets the entire storage area, including unused capacity. Keep the buffer alive while using
+     * this view.
+     */
     val bytes: span<uint8>
+    /** Gets the number of bytes waiting to be written. */
     var used: usize
 
-    /** A failed flush keeps the unsent suffix for a later flush. */
+    /**
+     * Sends buffered bytes to the stream. Returns `true` on success. On failure only unsent bytes
+     * remain for the next flush.
+     */
     nodiscard inline fun flush(): bool {
         val data = this.bytes
         val pending = this.used
@@ -115,6 +170,10 @@ class buffered_stream {
         return result.error == 0
     }
 
+    /**
+     * Appends bytes to the writer and flushes when full. The returned count includes bytes
+     * buffered before a flush failure.
+     */
     fun write_some(src: span<view uint8>): io_result {
         if (src.length == 0) return io_result(0, 0)
         val data = this.bytes
@@ -129,8 +188,11 @@ class buffered_stream {
     }
 }
 
-/** Fully buffer a writable system stream, including newlines. Capacity is
- * in bytes. Zero selects the minimum capacity of one byte. */
+/**
+ * Creates a fully buffered writer for a writable system stream. Newlines do not force a flush.
+ *
+ * Capacity is in bytes and defaults to 131072. Passing zero selects a one-byte buffer.
+ */
 nodiscard fun buffered_output(channel: stream, capacity: usize = 131072): buffered_stream {
     if (capacity == 0) capacity = 1
     if (!jvav_stream_writable(channel)) capacity = 0
@@ -141,8 +203,10 @@ nodiscard fun buffered_output(channel: stream, capacity: usize = 131072): buffer
     }
 }
 
-/** Send the first size bytes after any pending shared stream output.
- * On error, move the unsent suffix to the front and report the sent count. */
+/**
+ * Writes the first `size` bytes after earlier output on the same stream. On failure moves unsent
+ * bytes to the front and reports progress.
+ */
 fun drain_output(channel: stream, data: span<uint8>, size: usize): io_result {
     if (size > data.length) return io_result(0, -1)
     var sent: usize = 0

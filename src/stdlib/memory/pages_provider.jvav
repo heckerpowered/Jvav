@@ -4,9 +4,13 @@ namespace std.memory.pages
 import std.runtime
 
 // A board may replace this namespace to change the arena or supply pages.
+/** Gets the number of bytes in a page used by the heap allocator. */
 constexpr val page_bytes: usize = 4096
+/** Gets the number of size classes for small heap allocations. */
 constexpr val bucket_count: usize = 5
+/** Backs page allocations with storage reserved for the lifetime of the program. */
 var arena: uint64[131072] = {}
+/** Records which pages in the arena are currently allocated. */
 var occupied: uint8[256] = {}
 
 private noexcept fun blocks(bytes: usize): usize {
@@ -14,16 +18,20 @@ private noexcept fun blocks(bytes: usize): usize {
     return (bytes - 1) / page_bytes + 1
 }
 
+/**
+ * Reserves a contiguous writable region of at least `bytes` bytes. Pass a positive size. Failure
+ * stops execution.
+ */
 unsafe noexcept fun map_pages(bytes: usize): void* {
     val needed = blocks(bytes)
     var run: usize = 0
-    for (var i: usize = 0 : i < occupied.length : i += 1) {
+    for (var i: usize = 0; i < occupied.length; i += 1) {
         if (occupied[i] == 0) run += 1
         else run = 0
         if (run == needed) {
             val first = i + 1 - needed
             unsafe {
-                for (var j = first : j <= i : j += 1) occupied[j] = 1
+                for (var j = first; j <= i; j += 1) occupied[j] = 1
                 val start = first * (page_bytes / 8)
                 if (start >= arena.length) fastfail()
                 return (void*)&arena[start]
@@ -33,12 +41,16 @@ unsafe noexcept fun map_pages(bytes: usize): void* {
     fastfail()
 }
 
+/**
+ * Releases a region obtained from `map_pages`. Supply the original address and byte count after
+ * all uses end.
+ */
 unsafe noexcept fun unmap_pages(address: void*, bytes: usize) {
     val count = blocks(bytes)
     unsafe {
         val first = ((uintptr)address - (uintptr)&arena[0]) / page_bytes
         if (first > occupied.length - count) fastfail()
-        for (var i = first : i < first + count : i += 1) {
+        for (var i = first; i < first + count; i += 1) {
             if (i >= occupied.length) fastfail()
             occupied[i] = 0
         }

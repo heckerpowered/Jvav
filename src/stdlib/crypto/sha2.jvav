@@ -1,5 +1,6 @@
 namespace std.crypto.sha2
 
+import std.meta
 import std.memory
 import std.runtime
 
@@ -35,11 +36,11 @@ private fun compress<T>(s: span<T>, block: span<T>) {
     val w = span<T>(schedule)
     val size = (usize)sizeof(T)
     val rounds = 48 + 4 * size
-    for (var i: usize = 0 : i < 16 : i += 1) w[i] = block[i]
-    for (var i: usize = 16 : i < rounds : i += 1) {
+    for (var i: usize = 0; i < 16; i += 1) w[i] = block[i]
+    for (var i: usize = 16; i < rounds; i += 1) {
         val x = w[i - 15]
         val y = w[i - 2]
-        if constexpr (__is_same<T, uint32>()) {
+        if constexpr (is_same<T, uint32>()) {
             val s0 = rotr(x, 7) ^ rotr(x, 18) ^ (x >> 3)
             val s1 = rotr(y, 17) ^ rotr(y, 19) ^ (y >> 10)
             w[i] = w[i - 16] + s0 + w[i - 7] + s1
@@ -57,12 +58,12 @@ private fun compress<T>(s: span<T>, block: span<T>) {
     var f = s[5]
     var g = s[6]
     var h = s[7]
-    for (var i: usize = 0 : i < rounds : i += 1) {
+    for (var i: usize = 0; i < rounds; i += 1) {
         val ch = (e & f) ^ (~e & g)
         val maj = (a & b) ^ (a & c) ^ (b & c)
         var t1 = h + ch + w[i]
         var t2 = maj
-        if constexpr (__is_same<T, uint32>()) {
+        if constexpr (is_same<T, uint32>()) {
             t1 += (T)(k[i] >> 32) + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25))
             t2 += rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)
         } else {
@@ -89,24 +90,36 @@ private fun compress<T>(s: span<T>, block: span<T>) {
 }
 
 /**
- * Use a sha*_init function. Copy a state to fork a transcript. digest writes
- * the current hash without consuming the state. SHA-224/256 messages must
- * be shorter than 2^61 bytes, and SHA-384/512 messages shorter than 2^125.
- * Exceeding the length limit traps before consuming the update.
+ * Accumulates a SHA-2 digest across multiple calls. Start with the initializer for the desired
+ * variant.
+ *
+ * Copy a state to continue hashing two different suffixes. Call `digest` to read the current
+ * result without consuming the state.
  */
 struct sha2_state<T> {
+    /** Stores the eight chaining words for the current hash. */
     var h: T[8]
+    /** Stores the current message block until it can be processed. */
     var block: T[16]
+    /** Stores the low 64 bits of the total input byte count. */
     var length: uint64
+    /** Stores the high 64 bits of the total input byte count. */
     var high: uint64
+    /** Gets the output size of the selected digest in bytes. */
     val digest_size: usize
 
+    /**
+     * Appends `data` to the message being hashed.
+     *
+     * SHA-224 and SHA-256 require fewer than 2^61 message bytes. The SHA-512 family requires
+     * fewer than 2^125 bytes. An oversized update traps before consuming the new input.
+     */
     mut fun update(data: span<view uint8>) {
         val size = (usize)sizeof(T)
         val rate = 16 * size
         val total = this.length + (uint64)data.length
         val high = this.high + (uint64)(total < this.length)
-        if constexpr (__is_same<T, uint32>()) {
+        if constexpr (is_same<T, uint32>()) {
             if (high != 0 || (total >> 61) != 0) fastfail()
         } else {
             if ((high >> 61) != 0) fastfail()
@@ -114,7 +127,7 @@ struct sha2_state<T> {
         val words = span<T>(this.block)
         val state = span<T>(this.h)
         var pos = (usize)this.length % rate
-        for (var i: usize = 0 : i < data.length : i += 1) {
+        for (var i: usize = 0; i < data.length; i += 1) {
             val j = pos / size
             // Each complete block shifts out all bytes of the previous block.
             words[j] = (words[j] << 8) | (T)data[i]
@@ -128,22 +141,28 @@ struct sha2_state<T> {
         this.high = high
     }
 
+    /**
+     * Writes the current hash to the first `digest_size` bytes of `dst` and leaves the state
+     * ready for more input. A shorter destination traps.
+     */
     view fun digest(dst: span<uint8>) {
         var copy = this
         finish<T>(copy, dst.subspan(0, this.digest_size))
         copy.clear()
     }
 
-    /** Wipe the buffered message and chaining words before discarding the
-     * state. Use a fresh initializer to start another hash. */
+    /**
+     * Wipes the buffered input and chaining words before disposal. Start a new hash with a fresh
+     * initializer.
+     */
     mut fun clear() {
-        for (var i: usize = 0 : i < 8 : i += 1) {
+        for (var i: usize = 0; i < 8; i += 1) {
             unsafe {
                 val word = (volatile T*)&this.h[i]
                 *word = (T)0
             }
         }
-        for (var i: usize = 0 : i < 16 : i += 1) {
+        for (var i: usize = 0; i < 16; i += 1) {
             unsafe {
                 val word = (volatile T*)&this.block[i]
                 *word = (T)0
@@ -172,11 +191,11 @@ private fun finish<T>(ctx: mut sha2_state<T>, dst: span<uint8>) {
         }
         if (pos == 14 * size) break
     }
-    if constexpr (__is_same<T, uint64>()) words[14] = (ctx.high << 3) | (ctx.length >> 61)
+    if constexpr (is_same<T, uint64>()) words[14] = (ctx.high << 3) | (ctx.length >> 61)
     else words[14] = (T)(ctx.length >> 29)
     words[15] = (T)(ctx.length << 3)
     compress<T>(state, words)
-    for (var i: usize = 0 : i < dst.length : i += 1) {
+    for (var i: usize = 0; i < dst.length; i += 1) {
         dst[i] = (uint8)(state[i / size] >> (8 * (size - 1 - i % size)))
     }
 }
@@ -186,36 +205,65 @@ private fun initial<T>(a: T, b: T, c: T, d: T, e: T, f: T, g: T, h: T, n: usize)
     return sha2_state<T>({a, b, c, d, e, f, g, h}, {z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z}, 0, 0, n)
 }
 
+/**
+ * Creates a SHA-224 state for hashing a message in parts. Call `update` for each part and
+ * `digest` for the 28-byte result.
+ */
 fun sha224_init(): sha2_state<uint32> =
     initial<uint32>(
         0xc1059ed8, 0x367cd507, 0x3070dd17, 0xf70e5939,
         0xffc00b31, 0x68581511, 0x64f98fa7, 0xbefa4fa4, 28)
 
+/**
+ * Creates a SHA-256 state for hashing a message in parts. Call `update` for each part and
+ * `digest` for the 32-byte result.
+ */
 fun sha256_init(): sha2_state<uint32> =
     initial<uint32>(
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
         0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19, 32)
 
+/**
+ * Creates a SHA-384 state for hashing a message in parts. Call `update` for each part and
+ * `digest` for the 48-byte result.
+ */
 fun sha384_init(): sha2_state<uint64> =
     initial<uint64>(
         0xcbbb9d5dc1059ed8, 0x629a292a367cd507, 0x9159015a3070dd17, 0x152fecd8f70e5939,
         0x67332667ffc00b31, 0x8eb44a8768581511, 0xdb0c2e0d64f98fa7, 0x47b5481dbefa4fa4, 48)
 
+/**
+ * Creates a SHA-512 state for hashing a message in parts. Call `update` for each part and
+ * `digest` for the 64-byte result.
+ */
 fun sha512_init(): sha2_state<uint64> =
     initial<uint64>(
         0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
         0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179, 64)
 
+/**
+ * Creates a SHA-512/224 state for hashing a message in parts. Call `update` for each part and
+ * `digest` for the 28-byte result.
+ */
 fun sha512_224_init(): sha2_state<uint64> =
     initial<uint64>(
         0x8c3d37c819544da2, 0x73e1996689dcd4d6, 0x1dfab7ae32ff9c82, 0x679dd514582f9fcf,
         0x0f6d2b697bd44da8, 0x77e36f7304c48942, 0x3f9d85a86a1d36c8, 0x1112e6ad91d692a1, 28)
 
+/**
+ * Creates a SHA-512/256 state for hashing a message in parts. Call `update` for each part and
+ * `digest` for the 32-byte result.
+ */
 fun sha512_256_init(): sha2_state<uint64> =
     initial<uint64>(
         0x22312194fc2bf72c, 0x9f555fa3c84c64c2, 0x2393b86b6f53b151, 0x963877195940eabd,
         0x96283ee2a88effe3, 0xbe5e1e2553863992, 0x2b0199fc2c85b8aa, 0x0eb72ddc81c52ca2, 32)
 
+/**
+ * Computes the SHA-224 digest of `data` and writes it to the first 28 bytes of `dst`.
+ *
+ * A shorter destination traps. Bytes beyond the digest are unchanged.
+ */
 fun sha224(dst: span<uint8>, data: span<view uint8>) {
     var ctx = sha224_init()
     ctx.update(data)
@@ -223,6 +271,11 @@ fun sha224(dst: span<uint8>, data: span<view uint8>) {
     ctx.clear()
 }
 
+/**
+ * Computes the SHA-256 digest of `data` and writes it to the first 32 bytes of `dst`.
+ *
+ * A shorter destination traps. Bytes beyond the digest are unchanged.
+ */
 fun sha256(dst: span<uint8>, data: span<view uint8>) {
     var ctx = sha256_init()
     ctx.update(data)
@@ -230,6 +283,11 @@ fun sha256(dst: span<uint8>, data: span<view uint8>) {
     ctx.clear()
 }
 
+/**
+ * Computes the SHA-384 digest of `data` and writes it to the first 48 bytes of `dst`.
+ *
+ * A shorter destination traps. Bytes beyond the digest are unchanged.
+ */
 fun sha384(dst: span<uint8>, data: span<view uint8>) {
     var ctx = sha384_init()
     ctx.update(data)
@@ -237,6 +295,11 @@ fun sha384(dst: span<uint8>, data: span<view uint8>) {
     ctx.clear()
 }
 
+/**
+ * Computes the SHA-512 digest of `data` and writes it to the first 64 bytes of `dst`.
+ *
+ * A shorter destination traps. Bytes beyond the digest are unchanged.
+ */
 fun sha512(dst: span<uint8>, data: span<view uint8>) {
     var ctx = sha512_init()
     ctx.update(data)
@@ -244,6 +307,11 @@ fun sha512(dst: span<uint8>, data: span<view uint8>) {
     ctx.clear()
 }
 
+/**
+ * Computes the SHA-512/224 digest of `data` and writes it to the first 28 bytes of `dst`.
+ *
+ * A shorter destination traps. Bytes beyond the digest are unchanged.
+ */
 fun sha512_224(dst: span<uint8>, data: span<view uint8>) {
     var ctx = sha512_224_init()
     ctx.update(data)
@@ -251,6 +319,11 @@ fun sha512_224(dst: span<uint8>, data: span<view uint8>) {
     ctx.clear()
 }
 
+/**
+ * Computes the SHA-512/256 digest of `data` and writes it to the first 32 bytes of `dst`.
+ *
+ * A shorter destination traps. Bytes beyond the digest are unchanged.
+ */
 fun sha512_256(dst: span<uint8>, data: span<view uint8>) {
     var ctx = sha512_256_init()
     ctx.update(data)
@@ -258,7 +331,10 @@ fun sha512_256(dst: span<uint8>, data: span<view uint8>) {
     ctx.clear()
 }
 
-/** SHA-512 of prefix || data without allocating a joined buffer. */
+/**
+ * Writes the 64-byte SHA-512 digest of `prefix` followed by `data` without allocating a combined
+ * buffer.
+ */
 fun sha512_prefixed(dst: span<uint8>, prefix: span<view uint8>, data: span<view uint8>) {
     var ctx = sha512_init()
     ctx.update(prefix)

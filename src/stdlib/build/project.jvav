@@ -1,12 +1,46 @@
 namespace std.build
 
-/** Each flag identifies one managed output format. Both are false for other outputs and checks. */
+/**
+ * Identifies the managed output selected for this build. Both flags are false for other targets
+ * and for checks.
+ */
 struct build_context {
+    /** Indicates whether the build produces Java Virtual Machine bytecode. */
     val jvm: bool
+    /** Indicates whether the build produces .NET intermediate language code. */
     val msil: bool
 }
 
-/** The name supplies the default output stem. Sources live under src/ beside build.jvav. */
+/**
+ * Describes a project built from the `src/` directory beside `build.jvav`. The project name
+ * supplies the default output name.
+ */
 class project {
+    /** Gets the name assigned to the package at construction. */
     val name: string
+    /** Gets the package version. Supplying only a name sets the version to `0.1.0`. */
+    val version: string
+
+    /**
+     * Adds a local source package to the build. Resolve `path` relative to the directory
+     * containing this `build.jvav`.
+     */
+    consteval fun dependency(path: string) {}
+}
+
+/**
+ * Describes a library package. Lakers builds an object file by default. Local dependents compile
+ * the library sources.
+ */
+class library {
+    /** Gets the name assigned to the package at construction. */
+    val name: string
+    /** Gets the package version. Supplying only a name sets the version to `0.1.0`. */
+    val version: string
+
+    /**
+     * Adds a local source package to the build. Resolve `path` relative to the directory
+     * containing this `build.jvav`.
+     */
+    consteval fun dependency(path: string) {}
 }

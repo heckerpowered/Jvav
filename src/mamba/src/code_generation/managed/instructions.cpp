@@ -268,7 +268,7 @@ namespace mamba::managed::vm {
         arity(1);
         bool ambiguous = false;
         const auto found = env.file.source.scope.lookup_function(env.context.functions, args.front(), ambiguous);
-        if (found == env.context.functions.end() || ambiguous) reject(msg::managed_operand);
+        if (found == env.context.functions.end() || ambiguous || !env.context.function_overloads(found->second).empty()) reject(msg::managed_operand);
         const auto id = found->second;
         const auto& syntax = env.context.function_syntax(id);
         const auto& signature = std::get<function_symbol>(env.context[id].value);

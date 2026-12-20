@@ -5,8 +5,8 @@ import std.crypto.chacha20
 import std.crypto.poly1305
 import std.crypto.chacha20_poly1305
 
-unsafe fun run_aead(dst: uint8*, size: usize, key: const uint8*, nk: usize, nonce: const uint8*, nn: usize,
-                    aad: const uint8*, na: usize, src: const uint8*, n: usize, op: int): int {
+unsafe fun run_aead(dst: uint8*, size: usize, key: view uint8*, nk: usize, nonce: view uint8*, nn: usize,
+                    aad: view uint8*, na: usize, src: view uint8*, n: usize, op: int): int {
     unsafe {
         val out = span<uint8>(dst, size)
         val k = span<view uint8>(key, nk)

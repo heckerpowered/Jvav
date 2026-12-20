@@ -43,8 +43,9 @@ namespace mamba::detail {
         }
         if (is_struct_type(left) || is_struct_type(right)) return std::nullopt;
         if (is_fixed_array(left) || is_fixed_array(right)) return std::nullopt;
-        if (is_opaque_type(left) || is_opaque_type(right) || is_class_type(left) || is_class_type(right)) {
-            if (left == right && (operation == double_equals || operation == bang_equals))
+        if (is_class_type(left) || is_class_type(right)) {
+            if (operation != double_equals && operation != bang_equals) return std::nullopt;
+            if (left == right)
                 return bound_operator{ operation, left, boolean };
             return std::nullopt;
         }

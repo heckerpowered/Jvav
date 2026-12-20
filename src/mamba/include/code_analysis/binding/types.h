@@ -2,6 +2,7 @@
 
 #include <code_analysis/parser/syntax_tree.h>
 
+#include <bit>
 #include <charconv>
 #include <cstdint>
 #include <functional>
@@ -12,8 +13,9 @@ namespace mamba {
     enum class type_symbol : std::size_t { integer, boolean, string, real, void_type, register_value, machine_operand, null_pointer, char8, char16, char32,
         string16, string32, string_view, string16_view, string32_view, error };
 
-    // Give every width a stable identity, including before other files bind.
-    constexpr unsigned max_integer_width = 65535;
+    // Match LLVM IntegerType even in the standalone front end and LSP.
+    // The native emitter checks this against the linked LLVM headers.
+    constexpr unsigned max_integer_width = 1u << 23;
     constexpr std::size_t integer_base = static_cast<std::size_t>(type_symbol::error) + 1;
     constexpr std::size_t first_enum_type = integer_base + 2 * max_integer_width;
     // The upper byte counts array dimensions. Length belongs to each array
@@ -73,61 +75,86 @@ namespace mamba {
     }
 
     // Compact, structural type IDs keep independently bound files comparable.
-    // Bits 0..17 hold a scalar or a compact struct index, then a sentinel and two qualifiers per '*'.
-    // A fixed array stores its count above the complete 32-bit element ID.
+    // Each '*' appends two qualifier bits to a chain starting at 1.
+    // Ordinary pointers fit in 32 bits. Wider integers need a separate
+    // 24-bit width/sign index so they cannot alias record or function slots.
     constexpr std::size_t pointer_tag = std::size_t{1} << 31;
-    constexpr std::size_t first_native_type = pointer_tag / 2;
-    constexpr std::size_t first_function_type = first_native_type + first_native_type / 4;
-    constexpr std::size_t first_struct_type = first_native_type + first_native_type / 2;
+    constexpr std::size_t first_function_type = pointer_tag / 8 * 5;
+    constexpr std::size_t first_struct_type = pointer_tag / 4 * 3;
+    static_assert(first_enum_type < first_function_type);
+    constexpr std::size_t compact_struct_base = static_cast<std::size_t>(integer_type(64, true)) + 1;
     constexpr std::size_t compact_function_base = std::size_t{7} << 15;
     constexpr std::size_t fixed_tag = first_machine_record / 2;
-    constexpr std::size_t scalar_mask = (1u << 18) - 1;
+    constexpr unsigned compact_base_bits = 18;
+    constexpr unsigned wide_base_bits = std::bit_width(2 * max_integer_width - 1);
+    constexpr unsigned max_pointer_depth = 6;
+    constexpr unsigned wide_pointer_bits = wide_base_bits + 2 * max_pointer_depth + 1;
+    constexpr std::size_t wide_pointer_tag = std::size_t{1} << wide_pointer_bits;
+    constexpr std::size_t wide_fixed_tag = fixed_tag / 2;
+    static_assert(wide_pointer_tag * 2 < wide_fixed_tag);
     constexpr type_symbol usize_type = integer_type(sizeof(void*) * 8, true);
     constexpr type_symbol isize_type = integer_type(sizeof(void*) * 8);
     constexpr bool is_pointer(type_symbol type) {
         const auto id = static_cast<std::size_t>(type);
-        return id >= pointer_tag && id < fixed_tag;
+        return id >= pointer_tag && id < wide_fixed_tag;
     }
     constexpr bool is_fixed_array(type_symbol type) {
         const auto id = static_cast<std::size_t>(type);
-        return id >= fixed_tag && id < first_machine_record;
+        return id >= wide_fixed_tag && id < first_machine_record;
     }
     constexpr bool is_native_type(type_symbol type) {
         const auto id = static_cast<std::size_t>(type);
-        return (id >= first_native_type && id < first_function_type) || (id >= first_struct_type && id < pointer_tag);
+        return id >= first_struct_type && id < pointer_tag;
     }
     constexpr bool is_function_pointer(type_symbol type) {
         const auto id = static_cast<std::size_t>(type);
         return id >= first_function_type && id < first_struct_type;
     }
     constexpr bool is_struct_type(type_symbol type) {
-        return is_native_type(type) && !is_class_type(type) && static_cast<std::size_t>(type) >= first_struct_type;
+        return is_native_type(type) && !is_class_type(type);
     }
-    constexpr bool is_opaque_type(type_symbol type) { return is_native_type(type) && !is_struct_type(type) && !is_class_type(type); }
     constexpr bool native_memory(type_symbol type) {
         return is_native_type(type) || is_function_pointer(type) || is_pointer(type) || is_fixed_array(type) || type == type_symbol::null_pointer;
     }
+    constexpr type_symbol fixed_array_of(type_symbol element, std::size_t count) {
+        const auto id = static_cast<std::size_t>(element);
+        const auto tag = id >= wide_pointer_tag ? wide_fixed_tag : fixed_tag;
+        const auto bits = tag == fixed_tag ? 32 : wide_pointer_bits;
+        if (!count || count >= (tag >> bits)) return type_symbol::error;
+        return static_cast<type_symbol>(tag | (count << bits) | (id & ((std::size_t{1} << bits) - 1)));
+    }
     constexpr std::size_t fixed_length(type_symbol type) {
-        return (static_cast<std::size_t>(type) - fixed_tag) >> 32;
+        const auto id = static_cast<std::size_t>(type);
+        if (id >= fixed_tag) return (id - fixed_tag) >> 32;
+        return (id - wide_fixed_tag) >> wide_pointer_bits;
     }
     constexpr type_symbol fixed_element(type_symbol type) {
-        return static_cast<type_symbol>(static_cast<std::uint32_t>(type));
+        const auto id = static_cast<std::size_t>(type);
+        if (id >= fixed_tag) return static_cast<type_symbol>(static_cast<std::uint32_t>(id));
+        return static_cast<type_symbol>(wide_pointer_tag | (id & (wide_pointer_tag - 1)));
     }
-    constexpr unsigned qualifiers(type_symbol type) { return (static_cast<std::size_t>(type) >> 18) & 3; }
+    constexpr unsigned qualifiers(type_symbol type) {
+        const auto id = static_cast<std::size_t>(type);
+        return (id >> (id >= wide_pointer_tag ? wide_base_bits : compact_base_bits)) & 3;
+    }
     constexpr bool points_to_const(type_symbol type) { return qualifiers(type) & 1; }
     constexpr bool points_to_volatile(type_symbol type) { return qualifiers(type) & 2; }
     constexpr type_symbol pointee(type_symbol type) {
-        const auto id = static_cast<std::size_t>(type) - pointer_tag;
-        const auto chain = id >> 20;
-        const auto base = id & scalar_mask;
-        if (chain != 1) return static_cast<type_symbol>(pointer_tag | base | (chain << 18));
-        // Compact IDs above the integer range denote records or function slots.
+        const auto id = static_cast<std::size_t>(type);
+        const bool wide = id >= wide_pointer_tag;
+        const auto tag = wide ? wide_pointer_tag : pointer_tag;
+        const auto bits = wide ? wide_base_bits : compact_base_bits;
+        const auto chain = (id - tag) >> (bits + 2);
+        const auto base = id & ((1u << bits) - 1);
+        if (chain != 1) return static_cast<type_symbol>(tag | base | (chain << bits));
+        if (wide) return static_cast<type_symbol>(integer_base + base);
+        // Compact IDs above the addressable scalars denote records or function slots.
         if (base >= compact_function_base) return static_cast<type_symbol>(first_function_type + (base - compact_function_base));
-        return static_cast<type_symbol>(base < first_enum_type ? base : first_struct_type + (base - first_enum_type));
+        return static_cast<type_symbol>(base < compact_struct_base ? base : first_struct_type + (base - compact_struct_base));
     }
 
     constexpr bool is_struct_pointer(type_symbol type) { return is_pointer(type) && is_struct_type(pointee(type)); }
-    constexpr bool is_enum_type(type_symbol type) { return static_cast<std::size_t>(type) >= first_enum_type && static_cast<std::size_t>(type) < first_native_type; }
+    constexpr bool is_enum_type(type_symbol type) { return static_cast<std::size_t>(type) >= first_enum_type && static_cast<std::size_t>(type) < first_function_type; }
     constexpr bool is_machine_record(type_symbol type) { return static_cast<std::size_t>(type) >= first_machine_record && !has_array_storage(type); }
     constexpr bool is_character(type_symbol type) {
         return type == type_symbol::char8 || type == type_symbol::char16 || type == type_symbol::char32;
@@ -164,29 +191,47 @@ namespace mamba {
         return {};
     }
 
-    constexpr bool has_layout(type_symbol type) {
+    constexpr bool has_native_scalar_layout(type_symbol type) {
         const auto bits = integer_width(type);
         return is_pointer(type) || is_function_pointer(type) || type == type_symbol::real || bits == 8 || bits == 16 || bits == 32 || bits == 64;
     }
     constexpr bool function_value_type(type_symbol type) {
-        return type == type_symbol::boolean || has_layout(type) || is_opaque_type(type);
+        return type == type_symbol::boolean || has_native_scalar_layout(type);
+    }
+    constexpr bool has_layout(type_symbol type) {
+        return is_integer(type) || has_native_scalar_layout(type);
+    }
+    // Match LLVM's i8, i16, i32, i64 and i128 ABI alignments. Larger
+    // integers retain i128 alignment even when they span several units.
+    constexpr std::size_t integer_alignment(type_symbol type) {
+        const auto bits = integer_width(type);
+        return bits > 64 ? 16 : std::bit_ceil((bits + 7) / 8);
     }
     constexpr std::size_t stride(type_symbol type) {
         if (is_pointer(type) || is_function_pointer(type)) return sizeof(void*);
-        return type == type_symbol::real ? 8 : integer_width(type) / 8;
+        if (type == type_symbol::real) return sizeof(double);
+        const auto alignment = integer_alignment(type);
+        return ((integer_width(type) + 7) / 8 + alignment - 1) & ~(alignment - 1);
     }
     constexpr type_symbol pointer_to(type_symbol type, unsigned cv = 0) {
         auto id = static_cast<std::size_t>(type);
         if (is_struct_type(type)) {
-            id = first_enum_type + (id - first_struct_type);
+            id = compact_struct_base + (id - first_struct_type);
             if (id >= compact_function_base) return type_symbol::error;
         } else if (is_function_pointer(type)) {
             id = compact_function_base + (id - first_function_type);
-            if (id > scalar_mask) return type_symbol::error;
+            if (id >= (1u << compact_base_bits)) return type_symbol::error;
         } else if (!has_layout(type) && type != type_symbol::void_type) return type_symbol::error;
-        const auto chain = is_pointer(type) ? (id - pointer_tag) >> 18 : 1;
-        if (chain >= (1u << 11)) return type_symbol::error;
-        return static_cast<type_symbol>(pointer_tag | (id & scalar_mask) | ((chain * 4 + cv) << 18));
+        const bool wide = id >= wide_pointer_tag || integer_width(type) > 64;
+        const auto tag = wide ? wide_pointer_tag : pointer_tag;
+        const auto bits = wide ? wide_base_bits : compact_base_bits;
+        const auto chain = is_pointer(type) ? (id - tag) >> bits : 1;
+        if (chain >= (1u << (2 * max_pointer_depth))) return type_symbol::error;
+        if (wide && !is_pointer(type)) {
+            id -= integer_base;
+            if (id >= (1u << bits)) return type_symbol::error;
+        }
+        return static_cast<type_symbol>(tag | (id & ((1u << bits) - 1)) | ((chain * 4 + cv) << bits));
     }
 
     // Operand encoding of the portable fence instruction.

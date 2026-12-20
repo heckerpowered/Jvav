@@ -2,10 +2,17 @@
 #include <code_analysis/binding/evaluation.h>
 #include <messages.h>
 
+#include <random>
 #include <stdexcept>
 #include <utility>
 
 namespace mamba::machine {
+    std::int32_t choose_candidate(std::int32_t count) {
+        // Targets that never request a choice do not seed or advance the engine.
+        static thread_local std::mt19937 engine{ std::random_device{}() };
+        return std::uniform_int_distribution<std::int32_t>(0, count - 1)(engine);
+    }
+
     namespace {
         // Match the integer encodings used by std.intrinsic.aarch64. Check
         // after instruction selection, including prologues and branch fixups.
@@ -118,7 +125,9 @@ namespace mamba::machine {
                 }
             }
         };
-        detail::expand_machine(context, { machine, detail::machine_encoding{ emit_word, apply_effects }, cpu_features }, function, values);
+        // Branches are encoded twice. Their reserved space must not depend on a draw.
+        const auto choose = role == "jump" || role == "jump_if_zero" ? nullptr : choose_candidate;
+        detail::expand_machine(context, { machine, detail::machine_encoding{ emit_word, apply_effects }, cpu_features, choose }, function, values);
         if (hook && (stack.size() != hook->outputs || (hook->outputs && stack.back() != 32))) {
             throw std::invalid_argument(language(msg::machine_stack_effect, role));
         }

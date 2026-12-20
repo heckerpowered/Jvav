@@ -1,5 +1,6 @@
 namespace std.io
 
+import std.meta
 import std.system
 import std.memory
 import std.ascii
@@ -7,7 +8,7 @@ import std.ascii
 // The three public scanning operations hold the stream lock across the
 // entire request. Other devices control their own buffering and lifetime.
 private fun next_byte<Input>(input: Input): int {
-    if constexpr (__is_same<Input, stream>()) {
+    if constexpr (is_same<Input, stream>()) {
         unsafe { return read_byte_nolock(input) }
     } else {
         var byte: uint8[1] = {}
@@ -27,9 +28,9 @@ private fun first_byte<Input>(input: Input): int {
 // Keep reading after overflow so the next request begins at a token boundary.
 // Accumulate the magnitude so that INT64_MIN and UINT64_MAX both fit.
 private fun scan_one<Input, T>(input: Input, value: mut T): int {
-    val signed_type = __is_same<T, int8>() || __is_same<T, int16>() || __is_same<T, int>() || __is_same<T, int64>()
+    constexpr val signed_type = is_one_of<T, int8, int16, int, int64>()
     constexpr {
-        assert(signed_type || __is_same<T, uint8>() || __is_same<T, uint16>() || __is_same<T, uint32>() || __is_same<T, uint64>())
+        assert(signed_type || is_one_of<T, uint8, uint16, uint32, uint64>())
     }
     var code = first_byte(input)
     if (code == -1) return -2
@@ -108,10 +109,15 @@ private noexcept fun scan_items<Input, T...>(input: Input, values: mut T...): in
     return 0
 }
 
-/** Return 0 on success, -1 for I/O failure, -2 for EOF, -3 for invalid
- * input or -4 for overflow. Only previously completed fields are assigned. */
+/**
+ * Reads decimal integers, Boolean values and non-whitespace `char8` characters into the
+ * supplied variables in order. Stops at the first failure and keeps earlier assignments.
+ *
+ * **Returns** `0` on success, `-1` for an I/O error, `-2` for end of input, `-3` for invalid
+ * input or `-4` for overflow.
+ */
 nodiscard fun scan_checked<Input, T...>(input: Input, values: mut T...): int {
-    if constexpr (__is_same<Input, stream>()) {
+    if constexpr (is_same<Input, stream>()) {
         lock_stream(input)
         val status = scan_items(input, values...)
         unlock_stream(input)
@@ -119,7 +125,13 @@ nodiscard fun scan_checked<Input, T...>(input: Input, values: mut T...): int {
     } else return scan_items(input, values...)
 }
 
-/** Scan decimal integers, booleans and non-whitespace char8 values in order. */
+/**
+ * Reads decimal integers, Boolean values and non-whitespace `char8` characters into the
+ * supplied variables in order.
+ *
+ * **Returns** `true` if every value was read. On failure, returns `false` and keeps earlier
+ * assignments. Use `scan_checked` for the error code.
+ */
 nodiscard fun scan<Input, T...>(input: Input, values: mut T...): bool =
     scan_checked(input, values...) == 0
 
@@ -157,7 +169,7 @@ private noexcept fun read_field<Input>(input: Input, dst: span<uint8>, line: boo
 }
 
 private fun read_field_locked<Input>(input: Input, dst: span<uint8>, line: bool): io_result {
-    if constexpr (__is_same<Input, stream>()) {
+    if constexpr (is_same<Input, stream>()) {
         lock_stream(input)
         val part = read_field(input, dst, line)
         unlock_stream(input)
@@ -165,10 +177,24 @@ private fun read_field_locked<Input>(input: Input, dst: span<uint8>, line: bool)
     } else return read_field(input, dst, line)
 }
 
-/** Skip ASCII whitespace and read one token. Error -5 means a truncated prefix. */
+/**
+ * Skips leading ASCII whitespace and reads the next sequence of non-whitespace bytes into
+ * `dst`.
+ *
+ * **Returns** `bytes` is the number of bytes stored. `error` is `0` on success, `-1` on I/O
+ * failure or `-2` at end of input. If `dst` is too small, the rest is discarded and `error`
+ * is `-5`.
+ */
 nodiscard fun scan_token<Input>(input: Input, dst: span<uint8>): io_result =
     read_field_locked(input, dst, false)
 
-/** Read through LF or CRLF, excluding the terminator. Preserve a final unterminated line. */
+/**
+ * Reads one line into `dst` without its LF or CRLF terminator. The last line can end without
+ * a terminator.
+ *
+ * **Returns** `bytes` is the number of bytes stored. `error` is `0` on success, `-1` on I/O
+ * failure or `-2` at end of input. If `dst` is too small, the rest is discarded and `error`
+ * is `-5`.
+ */
 nodiscard fun read_line<Input>(input: Input, dst: span<uint8>): io_result =
     read_field_locked(input, dst, true)

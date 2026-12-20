@@ -2,9 +2,14 @@
 namespace std.crypto.random.device
 
 extern "system" {
+    /** Calls the Windows random number provider to fill `length` bytes. Zero indicates success. */
     fun BCryptGenRandom(algorithm: uintptr, buffer: uint8*, length: uint32, flags: uint32): int
 }
 
+/**
+ * Requests one chunk of random bytes from the system and returns `true` on success. Supply
+ * writable space for `length` bytes, at most 256 per call.
+ */
 unsafe fun random_chunk(dst: uint8*, length: usize): bool {
     // BCRYPT_USE_SYSTEM_PREFERRED_RNG with a null algorithm handle.
     unsafe { return BCryptGenRandom(0, dst, (uint32)length, 2) == 0 }

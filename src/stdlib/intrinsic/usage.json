@@ -1,0 +1,446 @@
+{
+    "aarch64 add": {
+        "summary": "Adds two integers and writes the sum to the first register. Leaves the flags unchanged.",
+        "example": "add(x0, x1, x2)",
+        "remarks": "If `x1 = 2` and `x2 = 3`, `x0` becomes `5`. Use `add(x0, x1, 1)` to add a constant or `add(w0, w1, w2)` for 32 bits. A standalone `add(1, 2)` has no destination register. Use `add(register_of(result), a, b)` to store the sum of two Jvav values in the local variable `result`.",
+        "parameters": [
+            "(dst, lhs, rhs)",
+            "(dst, lhs, imm)",
+            "(dst, lhs, rhs, shift)"
+        ]
+    },
+    "aarch64 adds": {
+        "summary": "Adds two integers and updates the negative, zero, carry and overflow flags.",
+        "example": "adds(w0, w1, w2)",
+        "remarks": "For `0xffffffff + 1` the result in `w0` is zero and both Z and C are set. Use `add` to preserve flags.",
+        "parameters": [
+            "(dst, lhs, rhs)",
+            "(dst, lhs, imm)"
+        ]
+    },
+    "aarch64 and": {
+        "summary": "Keeps only bits set in both sources.",
+        "example": "and(w0, w1, w2)",
+        "remarks": "Combining `0b1100` and `0b1010` gives `0b1000`. Use the second source as a mask.",
+        "parameters": [
+            "(dst, lhs, rhs)"
+        ]
+    },
+    "aarch64 asr": {
+        "summary": "Shifts bits right and repeats the sign bit.",
+        "example": "asr(w0, w1, 1)",
+        "remarks": "If `w1` represents `-7`, `w0` represents `-4`. Signed division by two would truncate to `-3`.",
+        "parameters": [
+            "(dst, src, shift)"
+        ]
+    },
+    "aarch64 b": {
+        "summary": "Jumps to a label in the current instruction sequence.",
+        "example": "b(done)\nlabel(done)\nret()",
+        "remarks": "The assembler computes the distance to `done`. A branch does not save a return address.",
+        "parameters": [
+            "(label)"
+        ]
+    },
+    "aarch64 b.cond": {
+        "summary": "Branches when the condition flags satisfy the chosen condition.",
+        "example": "cmp(x0, x1)\nb_ge(done)\nmov(x0, x1)\nlabel(done)",
+        "remarks": "Use a concrete condition such as `b_ge` for signed greater-than or equal. This sequence keeps the larger signed value in `x0`.",
+        "parameters": [
+            "(label)"
+        ]
+    },
+    "aarch64 cbnz": {
+        "summary": "Branches if the specified register is nonzero.",
+        "example": "label(loop)\nsub(x0, x0, 1)\ncbnz(x0, loop)",
+        "remarks": "Start with a positive count. Each pass decrements `x0` and repeats until it reaches zero.",
+        "parameters": [
+            "(value, label)"
+        ]
+    },
+    "aarch64 cbz": {
+        "summary": "Branches if the specified register is zero. Leaves the flags unchanged.",
+        "example": "cbz(x1, done)\nadd(x0, x0, x1)\nlabel(done)",
+        "remarks": "With `x1 = 0` the addition is skipped. A separate `cmp` is unnecessary.",
+        "parameters": [
+            "(value, label)"
+        ]
+    },
+    "aarch64 cmp": {
+        "summary": "Sets flags for a subtraction without changing either input.",
+        "example": "cmp(x0, x1)\ncset(w2, eq)",
+        "remarks": "The comparison sets Z if `x0 == x1`. The next instruction writes 1 to `w2` for equality and 0 otherwise.",
+        "parameters": [
+            "(lhs, rhs)",
+            "(lhs, imm)"
+        ]
+    },
+    "aarch64 csel": {
+        "summary": "Selects one of two register values using the condition flags.",
+        "example": "cmp(x0, x1)\ncsel(x2, x0, x1, ge)",
+        "remarks": "This stores the larger signed value in `x2`. The first source is selected when `ge` holds.",
+        "parameters": [
+            "(dst, yes, no, condition)"
+        ]
+    },
+    "aarch64 cset": {
+        "summary": "Turns a condition into the integer 1 or 0.",
+        "example": "cmp(x0, x1)\ncset(w2, lt)",
+        "remarks": "Here `lt` tests signed less-than. If `x0 < x1`, `w2` becomes 1. For unsigned comparison use `lo`.",
+        "parameters": [
+            "(dst, condition)"
+        ]
+    },
+    "aarch64 dmb": {
+        "summary": "Orders memory accesses across a barrier.",
+        "example": "dmb(ish)",
+        "remarks": "The `ish` option applies to reads and writes in the inner shareable domain.",
+        "parameters": [
+            "(domain)"
+        ]
+    },
+    "aarch64 eor": {
+        "summary": "Sets a bit when the two input bits differ.",
+        "example": "eor(w0, w1, w2)",
+        "remarks": "Combining `0b1100` and `0b1010` gives `0b0110`. A one in the mask toggles that bit.",
+        "parameters": [
+            "(dst, lhs, rhs)"
+        ]
+    },
+    "aarch64 fadd": {
+        "summary": "Adds two floating-point register values.",
+        "example": "fadd(d0, d1, d2)",
+        "remarks": "This double-precision form stores `d1 + d2` in `d0`. For example, 1.25 plus 2.5 gives 3.75.",
+        "parameters": [
+            "(dst, lhs, rhs)"
+        ]
+    },
+    "aarch64 isb": {
+        "summary": "Synchronizes the instruction stream on the current processor.",
+        "example": "isb()",
+        "remarks": "Following instructions execute with the updated execution context. Use `dmb` for data access ordering."
+    },
+    "aarch64 ldp": {
+        "summary": "Loads two consecutive values into separate registers.",
+        "example": "ldp(x0, x1, [x2])",
+        "remarks": "The first eight bytes at `x2` go to `x0` and the next eight to `x1`. Provide 16 readable bytes.",
+        "parameters": [
+            "(first, second, address)"
+        ]
+    },
+    "aarch64 ldr": {
+        "summary": "Loads a value from memory into a register.",
+        "example": "ldr(x0, [x1, 8])",
+        "remarks": "Reads eight bytes starting at address `x1 + 8`. The offset is in bytes. `x1` stays unchanged. The address must be readable.",
+        "parameters": [
+            "(dst, address)"
+        ]
+    },
+    "aarch64 lsl": {
+        "summary": "Shifts bits left and fills the low positions with zeros.",
+        "example": "lsl(x0, x1, 3)",
+        "remarks": "If `x1 = 5`, `x0` becomes `40`. A constant shift ranges from 0 to 63 for X registers or 0 to 31 for W registers.",
+        "parameters": [
+            "(dst, src, shift)"
+        ]
+    },
+    "aarch64 lsr": {
+        "summary": "Shifts bits right and fills the high positions with zeros.",
+        "example": "lsr(w0, w1, 1)",
+        "remarks": "For `w1 = 0x80000000` the result is `0x40000000`. Use `asr` to repeat the sign bit.",
+        "parameters": [
+            "(dst, src, shift)"
+        ]
+    },
+    "aarch64 madd": {
+        "summary": "Multiplies two registers, then adds a third.",
+        "example": "madd(x0, x1, x2, x3)",
+        "remarks": "Computes `x0 = x1 * x2 + x3`. Inputs 2, 3 and 4 produce 10.",
+        "parameters": [
+            "(dst, lhs, rhs, addend)"
+        ]
+    },
+    "aarch64 mov": {
+        "summary": "Copies a register or loads an encodable constant.",
+        "example": "mov(x0, x1)",
+        "remarks": "The original value in `x1` is preserved. Use `mov(x0, 42)` to load a small constant. Writing `w0` clears the upper half of `x0`. Use `mov(register_of(result), register_of(value))` to copy a by-value parameter into a writable local variable.",
+        "parameters": [
+            "(dst, src)",
+            "(dst, imm)"
+        ]
+    },
+    "aarch64 movk": {
+        "summary": "Replaces one 16-bit field and keeps the rest.",
+        "example": "movz(x0, 0x5678)\nmovk(x0, 0x1234, lsl(16))",
+        "remarks": "The second instruction sets bits 16 through 31. The final value is `0x12345678`. The shift must be a multiple of 16.",
+        "parameters": [
+            "(dst, imm, shift)"
+        ]
+    },
+    "aarch64 movz": {
+        "summary": "Loads a 16-bit immediate and clears the other bits.",
+        "example": "movz(x0, 42)",
+        "remarks": "The result is `x0 = 42` regardless of the previous value. Use `movk` to fill another field.",
+        "parameters": [
+            "(dst, imm)"
+        ]
+    },
+    "aarch64 msub": {
+        "summary": "Subtracts a product from the last operand.",
+        "example": "msub(x0, x1, x2, x3)",
+        "remarks": "Computes `x0 = x3 - x1 * x2`. Inputs 2, 3 and 10 produce 4.",
+        "parameters": [
+            "(dst, lhs, rhs, minuend)"
+        ]
+    },
+    "aarch64 mul": {
+        "summary": "Multiplies the source registers and stores the low half of the product.",
+        "example": "mul(x0, x1, x2)",
+        "remarks": "If `x1 = 6` and `x2 = 7`, `x0` receives `42`. X registers keep 64 bits and W registers keep 32 bits.",
+        "parameters": [
+            "(dst, lhs, rhs)"
+        ]
+    },
+    "aarch64 nop": {
+        "summary": "Executes one instruction without changing registers or memory.",
+        "example": "nop()",
+        "remarks": "Use it as a placeholder. It does not guarantee a fixed delay."
+    },
+    "aarch64 orr": {
+        "summary": "Sets each bit present in either input.",
+        "example": "orr(w0, w1, w2)",
+        "remarks": "Combining `0b1100` and `0b1010` gives `0b1110`. Use this to set selected bits.",
+        "parameters": [
+            "(dst, lhs, rhs)"
+        ]
+    },
+    "aarch64 ret": {
+        "summary": "Returns to the address in the link register `x30` by default.",
+        "example": "add(x0, x0, x1)\nret()",
+        "remarks": "In a complete function taking two 64-bit integers, this returns their sum in `x0`. Restore saved registers and stack space before returning.",
+        "parameters": [
+            "()",
+            "(address)"
+        ]
+    },
+    "aarch64 sdiv": {
+        "summary": "Divides signed integers and truncates toward zero.",
+        "example": "sdiv(x0, x1, x2)",
+        "remarks": "For `x1 = -7` and `x2 = 2` the result is `-3`. The hardware instruction writes zero for a zero divisor.",
+        "parameters": [
+            "(dst, dividend, divisor)"
+        ]
+    },
+    "aarch64 stp": {
+        "summary": "Stores two register values in consecutive memory locations.",
+        "example": "stp(x0, x1, [x2])",
+        "remarks": "Provide 16 writable bytes at `x2`. The first eight receive `x0` and the next eight receive `x1`.",
+        "parameters": [
+            "(first, second, address)"
+        ]
+    },
+    "aarch64 str": {
+        "summary": "Stores a register value in memory.",
+        "example": "str(w0, [x1, 4])",
+        "remarks": "Writes four bytes from `w0` to the writable address `x1 + 4`. The source register is unchanged.",
+        "parameters": [
+            "(src, address)"
+        ]
+    },
+    "aarch64 sub": {
+        "summary": "Subtracts the third operand from the second and writes the difference to the first register.",
+        "example": "sub(x0, x1, 3)",
+        "remarks": "If `x1 = 10`, the result in `x0` is `7`. Use `sub(x0, x1, x2)` to subtract a register.",
+        "parameters": [
+            "(dst, lhs, rhs)",
+            "(dst, lhs, imm)"
+        ]
+    },
+    "aarch64 subs": {
+        "summary": "Subtracts and sets the condition flags from the result.",
+        "example": "subs(x0, x0, 1)",
+        "remarks": "Decrements `x0` in place. The Z flag is set when the new value is zero. A following `b_ne(loop)` branches while it is nonzero.",
+        "parameters": [
+            "(dst, lhs, rhs)",
+            "(dst, lhs, imm)"
+        ]
+    },
+    "aarch64 udiv": {
+        "summary": "Divides unsigned integers and writes the quotient.",
+        "example": "udiv(w0, w1, w2)",
+        "remarks": "For `w1 = 17` and `w2 = 5` the result is `3`. A zero divisor gives zero.",
+        "parameters": [
+            "(dst, dividend, divisor)"
+        ]
+    },
+    "jvm iadd": {
+        "summary": "Adds the two values at the top of the stack and pushes the result.",
+        "example": "iconst_2()\niconst_3()\niadd()\nireturn()",
+        "remarks": "Push 2, then 3. `iadd()` takes its operands from the stack. This function body returns `2 + 3 = 5`."
+    },
+    "jvm iload": {
+        "summary": "Pushes an integer from a local slot onto the JVM operand stack.",
+        "example": "iload(n)\nireturn()",
+        "remarks": "Here `n` is an integer parameter. A slot number can also be used. A `long` or `double` takes two slots."
+    },
+    "jvm imul": {
+        "summary": "Multiplies the two values at the top of the stack and pushes the result.",
+        "example": "iconst_2()\niconst_3()\nimul()\nireturn()",
+        "remarks": "Push 2, then 3. `imul()` takes its operands from the stack. This function body returns `2 * 3 = 6`."
+    },
+    "jvm ireturn": {
+        "summary": "Returns the integer at the top of the JVM operand stack.",
+        "example": "iconst_2()\nireturn()",
+        "remarks": "In an `int` function this sequence returns 2. The return instruction consumes the value."
+    },
+    "jvm isub": {
+        "summary": "Subtracts the top value from the one below it and pushes the result.",
+        "example": "iconst_2()\niconst_3()\nisub()\nireturn()",
+        "remarks": "Push 2, then 3. `isub()` takes its operands from the stack. This function body returns `2 - 3 = -1`."
+    },
+    "msil add": {
+        "summary": "Adds the two values at the top of the stack and pushes the result.",
+        "example": "ldc_i4(2)\nldc_i4(3)\nadd()\nret()",
+        "remarks": "Push 2, then 3. `add()` takes its operands from the stack. This function body returns `2 + 3 = 5`."
+    },
+    "msil ldarg.0": {
+        "summary": "Loads the first argument onto the evaluation stack.",
+        "example": "ldarg_0()\nret()",
+        "remarks": "For a function taking and returning an `int`, this returns the first argument unchanged."
+    },
+    "msil ldc.i4": {
+        "summary": "Pushes a signed 32-bit integer constant onto the evaluation stack.",
+        "example": "ldc_i4(42)\nret()",
+        "remarks": "This returns 42 from an `int` function. Write the dot in `ldc.i4` as an underscore in Jvav."
+    },
+    "msil mul": {
+        "summary": "Multiplies the two values at the top of the stack and pushes the result.",
+        "example": "ldc_i4(2)\nldc_i4(3)\nmul()\nret()",
+        "remarks": "Push 2, then 3. `mul()` takes its operands from the stack. This function body returns `2 * 3 = 6`."
+    },
+    "msil ret": {
+        "summary": "Returns from the current method.",
+        "example": "ldc_i4(42)\nret()",
+        "remarks": "A nonvoid method must leave its result on the evaluation stack for `ret()`. A void method requires an empty stack."
+    },
+    "msil sub": {
+        "summary": "Subtracts the top value from the one below it and pushes the result.",
+        "example": "ldc_i4(2)\nldc_i4(3)\nsub()\nret()",
+        "remarks": "Push 2, then 3. `sub()` takes its operands from the stack. This function body returns `2 - 3 = -1`."
+    },
+    "x86_64 add": {
+        "summary": "Adds the source to the destination and updates the arithmetic flags.",
+        "example": "add(rax, rsi)",
+        "remarks": "If `rax = 2` and `rsi = 3`, `rax` becomes `5`. The old destination is also an input. Use `add(rax, 1)` to increment it. With Jvav variables, `add(register_of(result), value)` adds `value` to the current value of `result`.",
+        "parameters": [
+            "(dst, src)"
+        ]
+    },
+    "x86_64 and": {
+        "summary": "Clears any destination bit for which the mask bit is zero.",
+        "example": "and(eax, 255)",
+        "remarks": "The mask 255 keeps only the low eight bits. For `eax = 0x1234` the result is `0x34`.",
+        "parameters": [
+            "(dst, src)"
+        ]
+    },
+    "x86_64 cmp": {
+        "summary": "Compares the two values by updating flags without storing the difference.",
+        "example": "cmp(rax, rsi)\nje(done)\nmov(rax, rsi)\nlabel(done)",
+        "remarks": "Equal inputs set ZF, so `je(done)` skips the move.",
+        "parameters": [
+            "(lhs, rhs)"
+        ]
+    },
+    "x86_64 imul": {
+        "summary": "Multiplies signed integers.",
+        "example": "imul(rax, rsi)",
+        "remarks": "In this two-operand form `rax` receives the low 64 bits of `rax * rsi`. Inputs 6 and 7 produce 42.",
+        "parameters": [
+            "(dst, src)",
+            "(dst, src, imm)",
+            "(src)"
+        ]
+    },
+    "x86_64 lea": {
+        "summary": "Computes an effective address and stores it in a register without reading memory.",
+        "example": "lea(rax, [rdi + rsi * 8])",
+        "remarks": "If `rdi = 1000` and `rsi = 3`, `rax` receives `1024`. The scale is useful for indexing eight-byte elements.",
+        "parameters": [
+            "(dst, address)"
+        ]
+    },
+    "x86_64 mov": {
+        "summary": "Copies the second operand to the first without changing the flags.",
+        "example": "mov(rax, rdi)",
+        "remarks": "Here `rax` receives the value of `rdi`. Use `mov(rax, qword([rdi]))` to read eight bytes at the address in `rdi`. Use `mov(register_of(result), register_of(value))` to copy a by-value parameter into a writable local variable.",
+        "parameters": [
+            "(dst, src)"
+        ]
+    },
+    "x86_64 or": {
+        "summary": "Sets destination bits selected by the source mask.",
+        "example": "or(eax, 1)",
+        "remarks": "This sets the least significant bit of `eax`. For example, 4 becomes 5 and 5 stays 5.",
+        "parameters": [
+            "(dst, src)"
+        ]
+    },
+    "x86_64 ret": {
+        "summary": "Pops the return address from the stack and returns to the caller.",
+        "example": "mov(rax, rdi)\nadd(rax, rsi)\nret()",
+        "remarks": "This complete System V function body returns the sum of two 64-bit integers. Windows x64 passes them in `rcx` and `rdx`.",
+        "parameters": [
+            "()",
+            "(bytes)"
+        ]
+    },
+    "x86_64 sar": {
+        "summary": "Shifts the destination right and repeats the sign bit.",
+        "example": "sar(eax, 1)",
+        "remarks": "For a signed input of -7 the new value is -4. Negative odd values round down.",
+        "parameters": [
+            "(dst, count)"
+        ]
+    },
+    "x86_64 shl": {
+        "summary": "Shifts the destination left and fills low bits with zeros.",
+        "example": "shl(rax, 3)",
+        "remarks": "Shifting 5 left by three bits produces 40. Bits shifted past the high end are discarded.",
+        "parameters": [
+            "(dst, count)"
+        ]
+    },
+    "x86_64 shr": {
+        "summary": "Shifts the destination right with zero fill.",
+        "example": "shr(eax, 1)",
+        "remarks": "This divides an unsigned value by two, discarding the remainder. For example, 9 becomes 4.",
+        "parameters": [
+            "(dst, count)"
+        ]
+    },
+    "x86_64 sub": {
+        "summary": "Subtracts the source from the destination and updates the arithmetic flags.",
+        "example": "sub(rax, 3)",
+        "remarks": "If `rax = 10`, it becomes `7`. Use `cmp` when only the flags are needed.",
+        "parameters": [
+            "(dst, src)"
+        ]
+    },
+    "x86_64 test": {
+        "summary": "Sets condition flags from a bitwise AND without saving the result.",
+        "example": "test(rax, rax)",
+        "remarks": "Testing a register against itself sets ZF when it is zero. The value of `rax` stays unchanged.",
+        "parameters": [
+            "(lhs, rhs)"
+        ]
+    },
+    "x86_64 xor": {
+        "summary": "Writes the bitwise exclusive OR back to the first operand.",
+        "example": "xor(eax, eax)",
+        "remarks": "A value XOR itself is zero. Writing `eax` also clears the high 32 bits of `rax`.",
+        "parameters": [
+            "(dst, src)"
+        ]
+    }
+}

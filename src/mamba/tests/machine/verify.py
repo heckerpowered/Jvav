@@ -49,7 +49,7 @@ stack = STACK.replace("constant(value) }", """assert(count() == 4)
 start = stack.index("    emit<uint8>(0x03)")
 end = stack.index("    push(uint32)", start)
 stack = stack[:start] + """    emit<uint8>(0x03)
-    for (var i = 0: i < count(): i += 1) {
+    for (var i = 0; i < count(); i += 1) {
         val digit = byte_at(value, i)
         emit<uint8>(digit)
     }
@@ -57,6 +57,8 @@ stack = stack[:start] + """    emit<uint8>(0x03)
 instruction(stack32) zero() { emit<uint8>(0x7f); push(uint32) }
 """
 assert compile_target(stack, entry, extra=helper) == bytes.fromhex("03 78 56 34 12 ff")
+range_stack = stack.replace("var i = 0; i < count(); i += 1", "i in 0..<count()")
+assert compile_target(range_stack, entry, extra=helper) == bytes.fromhex("03 78 56 34 12 ff")
 assert compile_target(stack, "fun main():int {return 0}", extra=helper) == bytes.fromhex("7f ff")
 compile_target(stack.replace("== 4", "== 3"), entry, extra=helper, error="assertion failed")
 compile_target(stack.replace("i += 1", "i += 0"), entry, extra=helper, error="execution limit")

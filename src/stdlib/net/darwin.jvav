@@ -3,13 +3,23 @@ namespace std.net.tcp.device
 
 import std.system.posix
 
+/** Identifies IPv6 addresses in the target system's socket interface. */
 constexpr val inet6_family: int = 30
+/** Gets the byte offset of the family field in a native socket address. */
 constexpr val family_offset: usize = 1
+/** Identifies the socket option that restricts a listener to IPv6. */
 constexpr val ipv6_only: usize = 27
+/** Gets the requested limit on connections waiting to be accepted. */
 constexpr val backlog: usize = 128
+/** Specifies the native socket type and creation flags for TCP. */
 constexpr val stream_flags: usize = 1
+/** Specifies the platform flags passed to each socket send operation. */
 constexpr val send_flags: usize = 0
 
+/**
+ * Prevents descriptor inheritance across exec and suppresses SIGPIPE for this socket. Returns
+ * zero on success.
+ */
 unsafe noexcept fun prepare_socket(fd: uintptr): int {
     var enabled = 1
     unsafe {
@@ -18,6 +28,7 @@ unsafe noexcept fun prepare_socket(fd: uintptr): int {
         return (int)-__syscall6(setsockopt_number, fd, 0xffff, 0x1022, (uintptr)&enabled, 4, 0)
     }
 }
+/** Accepts a pending connection and returns its descriptor or a negative system error. */
 unsafe noexcept fun accept_socket(fd: uintptr): isize {
     unsafe { return __syscall3(accept_number, fd, 0, 0) }
 }

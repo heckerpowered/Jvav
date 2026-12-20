@@ -62,7 +62,8 @@ namespace mamba::detail {
             const auto receiver = factory == context.functions.end() ? type_symbol::error :
                 std::get<function_symbol>(context[factory->second].value).return_type;
             // Only the owner of a class and its factory can supply this rule.
-            if (ambiguous || factory == context.functions.end() || !owns_factory(context, scope, factory->second, receiver) ||
+            if (ambiguous || factory == context.functions.end() || !context.function_overloads(factory->second).empty() ||
+                !owns_factory(context, scope, factory->second, receiver) ||
                 (space != scope.name && !std::ranges::contains(scope.imports, space)) ||
                 !matches(context, batch, receiver, type_symbol::integer, 3) || !contracts.conditions.empty() ||
                 !contracts.ownership.empty() || !contracts.memory.empty()) {

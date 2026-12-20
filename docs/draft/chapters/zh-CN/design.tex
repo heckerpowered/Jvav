@@ -54,7 +54,7 @@ fun square(x: int): int {
 
 pure fun sum_squares(limit: int): int {
     var total = 0
-    for (var i = 0 : i < limit : i += 1) {
+    for (var i = 0; i < limit; i += 1) {
         total += square(i)
     }
     return total
@@ -583,6 +583,8 @@ architecture tiny8 : register_architecture {
 \pnum 在架构成员或指令体中，表达式 \code{target.supports(f)} 的类型为 \code{bool}。实参必须具有该目标的 \code{cpu\_feature} 类型。当且仅当翻译目标启用了该特性时，表达式的值为真。
 
 \example{若翻译目标为已启用 SVE 的 AArch64，即使翻译器运行在其他架构上，\code{target.supports(cpu\_feature.sve)} 的值仍为真。}
+
+\pnum 在指令选择或编码期间，架构成员或指令体中的 \code{target.choose(n)} 每次求值都从 $0$ 到 $n-1$ 等概率选取一个 \code{int} 值。实参须为正的 \code{int} 值。查询目标属性或修补分支时不得对该表达式求值。每个候选实现都须保持被翻译操作的语义。
 \end{draftclause}
 
 \clearpage
@@ -679,7 +681,7 @@ instruction(stack32) sub() {
 \begin{lstlisting}[language=Jvav]
 instruction(stack32) constant(in value: uint32) {
     emit<uint8>(0x03)
-    for (var i = 0: i < 4: i += 1) {
+    for (var i = 0; i < 4; i += 1) {
         val byte = (uint8)(value >> (8 * i))
         emit<uint8>(byte)
     }
@@ -912,7 +914,7 @@ memory_write(destination, scalable(16))
 fun exchange(count: int32, x: int64, y: int64): int64 {
     var a = x
     var b = y
-    for (var i = 0: i < count: i += 1) {
+    for (var i = 0; i < count; i += 1) {
         val saved = a
         a = b
         b = saved
@@ -977,7 +979,7 @@ extern "" fun report(value: int64): int64
 
 fun calculate(a: int32, b: int64): int64 {
     var result = b
-    for (var i = 0: i < a: i += 1) {
+    for (var i = 0; i < a; i += 1) {
         result += i
     }
     return report(result)

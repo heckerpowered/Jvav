@@ -1,8 +1,11 @@
 namespace std.random
 
 /**
- * Advances a xorshift32 sequence. Keep the returned word as the next state.
- * A zero seed starts the same sequence as one. For simulation only.
+ * Returns the next pseudorandom 32-bit value in a xorshift sequence. Pass it back as the next
+ * state.
+ *
+ * **Example** `state = xorshift32(state)` advances by one step. Seeds `0` and `1` start the same
+ * sequence. Use this generator for simulation only.
  */
 constexpr fun xorshift32(state: uint32): uint32 {
     if (state == 0) state = 1
@@ -12,5 +15,11 @@ constexpr fun xorshift32(state: uint32): uint32 {
     return state
 }
 
-/** Returns the next state without modifying the receiver. */
+/**
+ * Returns the next pseudorandom 32-bit value in a xorshift sequence. Pass it back as the next
+ * state.
+ *
+ * **Example** `state = xorshift32(state)` advances by one step. Seeds `0` and `1` start the same
+ * sequence. Use this generator for simulation only.
+ */
 constexpr fun uint32.xorshift32(): uint32 = xorshift32(this)

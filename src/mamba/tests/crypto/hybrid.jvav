@@ -8,8 +8,8 @@ private fun status_code(status: hybrid_status): int {
 }
 
 unsafe fun run_hybrid(group: uint16, dst: uint8*, n: usize, aux: uint8*, count: usize,
-                      key: const uint8*, size: usize, input: const uint8*, len: usize,
-                      coins: const uint8*, op: int): int {
+                      key: view uint8*, size: usize, input: view uint8*, len: usize,
+                      coins: view uint8*, op: int): int {
     unsafe {
         val out = span<uint8>(dst, n)
         val scalar = span<view uint8>(key, size)

@@ -1,43 +1,48 @@
 namespace std.intrinsic.aarch64
 
 // Bracketed addresses specify byte offsets. The encoded field counts elements.
+/** Loads a register from `base + bytes`. The byte offset must be a multiple of the access size. */
 instruction(aarch64) ldr(out dst: general32, in base: address64, in bytes: ubitint(14)) {
     memory_read(base, 4)
     assert((bytes & 3) == 0)
     emit<uint32>(0xb9400000 | ((uint32)bytes << 8) | (base.encoding << 5) | dst.encoding)
 }
 
+/** Loads a register from `base + bytes`. The byte offset must be a multiple of the access size. */
 instruction(aarch64) ldr(out dst: general64, in base: address64, in bytes: ubitint(15)) {
     memory_read(base, 8)
     assert((bytes & 7) == 0)
     emit<uint32>(0xf9400000 | ((uint32)bytes << 7) | (base.encoding << 5) | dst.encoding)
 }
 
+/** Stores `src` at `base + bytes`. The byte offset must be a multiple of the access size. */
 instruction(aarch64) str(in src: general32, in base: address64, in bytes: ubitint(14)) {
     memory_write(base, 4)
     assert((bytes & 3) == 0)
     emit<uint32>(0xb9000000 | ((uint32)bytes << 8) | (base.encoding << 5) | src.encoding)
 }
 
+/** Stores `src` at `base + bytes`. The byte offset must be a multiple of the access size. */
 instruction(aarch64) str(in src: general64, in base: address64, in bytes: ubitint(15)) {
     memory_write(base, 8)
     assert((bytes & 7) == 0)
     emit<uint32>(0xf9000000 | ((uint32)bytes << 7) | (base.encoding << 5) | src.encoding)
 }
 
-/** Read or write a pair of adjacent 64-bit words. The base is a byte address. */
+/** Loads two consecutive 64-bit words from `base` into distinct registers. */
 instruction(aarch64) ldp(out first: general64, out second: general64, in base: address64) {
     memory_read(base, 16)
     distinct(first, second)
     emit<uint32>(0xa9400000 | (second.encoding << 10) | (base.encoding << 5) | first.encoding)
 }
 
+/** Writes `first` and `second` to consecutive 64-bit words starting at `base`. */
 instruction(aarch64) stp(in first: general64, in second: general64, in base: address64) {
     memory_write(base, 16)
     emit<uint32>(0xa9000000 | (second.encoding << 10) | (base.encoding << 5) | first.encoding)
 }
 
-/** The updated base points immediately past the pair. */
+/** Loads two consecutive 64-bit words, then advances `base` by 16 bytes. */
 instruction(aarch64) ldp_post(out first: general64, out second: general64, inout base: general64) {
     memory_read(base, 16)
     distinct(first, base)
@@ -45,30 +50,34 @@ instruction(aarch64) ldp_post(out first: general64, out second: general64, inout
     emit<uint32>(0xa8c10000 | (second.encoding << 10) | (base.encoding << 5) | first.encoding)
 }
 
+/** Loads a 64-bit value from `base + index * 8`. */
 instruction(aarch64) ldr_indexed(out dst: general64, in base: general64, in index: general64) {
     memory_read(base, 8)
     val address = memory_operand(base, index, 8, 0)
     emit<uint32>(0xf8607800 | indexed_address(address) | dst.encoding)
 }
 
+/** Loads a 32-bit value from `base + index * 4`. */
 instruction(aarch64) ldr_word_indexed(out dst: general32, in base: general64, in index: general64) {
     memory_read(base, 4)
     val address = memory_operand(base, index, 4, 0)
     emit<uint32>(0xb8607800 | indexed_address(address) | dst.encoding)
 }
 
-/** The offset counts 64-bit elements. */
+/** Loads a 64-bit value at a constant offset measured in eight-byte elements. */
 instruction(aarch64) ldr_offset(out dst: general64, in base: general64, in offset: ubitint(12)) {
     memory_read(base, 8)
     emit<uint32>(0xf9400000 | (offset << 10) | (base.encoding << 5) | dst.encoding)
 }
 
+/** Advances `base` by eight bytes before loading a 64-bit value from the new address. */
 instruction(aarch64) ldr_pre(out dst: general64, inout base: general64) {
     memory_read(base, 8)
     distinct(dst, base)
     emit<uint32>(0xf8408c00 | (base.encoding << 5) | dst.encoding)
 }
 
+/** Loads a 64-bit value from `base`, then advances `base` by eight bytes. */
 instruction(aarch64) ldr_post(out dst: general64, inout base: general64) {
     memory_read(base, 8)
     distinct(dst, base)

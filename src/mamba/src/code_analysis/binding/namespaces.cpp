@@ -25,7 +25,10 @@ namespace mamba {
             } else {
                 // Keep an access modifier distinct from an identifier such as viewpoint.
                 const auto word = std::string_view(result).substr(argument_start);
-                if (word == "view" || word == "mut") result += ' ';
+                if (word == "view" || word == "mut" || word == "volatile") {
+                    result += ' ';
+                    argument_start = result.size();
+                }
             }
         }
         return result;
@@ -38,6 +41,28 @@ namespace mamba {
 
     std::string_view short_name(std::string_view name) {
         return name.substr(name.rfind('.') + 1);
+    }
+
+    std::string cpp_import_name(std::string_view path) {
+        if (!path.contains('.')) return std::string(path);
+        std::string name = "_cpp_path_";
+        for (const char c : path) {
+            if (c == '.') name += "_n";
+            else if (c == '_') name += "__";
+            else name += c;
+        }
+        return name;
+    }
+
+    std::string cpp_import_spelling(std::string_view local) {
+        constexpr std::string_view prefix = "_cpp_path_";
+        if (!local.starts_with(prefix)) return std::string(local);
+        std::string name;
+        for (std::size_t i = prefix.size(); i < local.size(); ++i) {
+            if (local[i] == '_' && i + 1 < local.size()) name += local[++i] == 'n' ? '.' : '_';
+            else name += local[i];
+        }
+        return name;
     }
 
     std::string_view namespace_scope::imported_namespace(std::string_view qualifier, bool& ambiguous) const {
@@ -93,24 +118,35 @@ namespace mamba {
                 scalars.push_back({ std::move(name), base, decl->kind, decl->lower, decl->upper, index, node.index });
                 continue;
             }
-            if (const auto* handle = std::get_if<native_type_declaration>(&value); handle && handle->name.length) {
-                if (!handle->patterns.empty()) continue;
-                auto name = qualify(space, handle->name.text(source));
-                const auto base = handle->is_class ? first_class_type : handle->fields ? first_struct_type : first_native_type;
+            if (const auto* record = std::get_if<native_type_declaration>(&value); record && record->name.length) {
+                if (!record->patterns.empty()) continue;
+                auto name = qualify(space, record->name.text(source));
+                const auto base = record->is_class ? first_class_type : first_struct_type;
                 const auto type = static_cast<type_symbol>(base + native_types.size());
-                if (!types.emplace(name, type).second) continue;
-                auto& entry = native_types.emplace_back(native_type{ std::move(name), index, node.index, {} });
-                entry.opaque_class = handle->is_class && !handle->fields;
-                entry.is_union = handle->is_union;
-                entry.alignment = handle->alignment;
-                entry.packing = handle->packing;
-                if (handle->fields) {
-                    for (const auto& field : *handle->fields) {
+                const auto [position, inserted] = types.emplace(name, type);
+                auto slot = native_types.size();
+                if (inserted) {
+                    native_types.emplace_back(native_type{ std::move(name), index, node.index, {} });
+                } else {
+                    // Complete the original symbol so earlier pointers retain their identity.
+                    if (base != first_struct_type || record->is_union || !record->fields || !incomplete(position->second)) continue;
+                    slot = static_cast<std::size_t>(position->second) - first_struct_type;
+                    native_types[slot].file_index = index;
+                    native_types[slot].node_index = node.index;
+                }
+                auto& entry = native_types[slot];
+                entry.incomplete = record->forward_declaration();
+                entry.opaque_class = record->is_class && !record->fields;
+                entry.is_union = record->is_union;
+                entry.implicit_copy = record->implicit_copy;
+                entry.alignment = record->alignment;
+                entry.packing = record->packing;
+                if (record->fields) {
+                    for (const auto& field : *record->fields) {
                         const auto target = path_name(field.type.text(source));
                         const auto item = lookup_type(target);
-                        if (!handle->is_class && item == type_symbol::error)
-                            pending.fields.emplace(std::pair{ native_types.size() - 1, entry.fields.size() },
-                                                   pending_types::reference{ index, target });
+                        if (!record->is_class && item == type_symbol::error)
+                            pending.fields.emplace(std::pair{ slot, entry.fields.size() }, pending_types::reference{ index, target });
                         entry.fields.emplace_back(field.name.text(source), item);
                         entry.access.push_back(field.access);
                     }
@@ -129,57 +165,17 @@ namespace mamba {
     }
 
     void declaration_index::resolve_types(pending_types& pending) {
-        // Each alias has one target. Remove it before following the next
-        // link so cycles end at an unresolved type without host recursion.
-        std::vector<std::size_t> chain;
-        auto aliases = std::move(pending.aliases);
-        pending.aliases.clear();
-        while (!aliases.empty()) {
-            chain.clear();
-            auto next = aliases.begin();
-            auto type = type_symbol::error;
-            std::optional<std::size_t> identity;
-            std::optional<pending_types::reference> function;
-            while (next != aliases.end()) {
-                auto link = aliases.extract(next);
-                chain.push_back(link.key());
-                const auto& ref = link.mapped();
-                if (function_type_spelling(ref.target)) {
-                    function = ref;
-                    break;
-                }
-                const auto& scope = pending.scopes[ref.file_index];
-                bool ambiguous = false;
-                const auto found = scope.lookup(types, ref.target, ambiguous);
-                if (found == types.end()) break;
-                const auto target = scalar_names.find(found->first);
-                if (target != scalar_names.end()) {
-                    next = aliases.find(target->second);
-                    if (next != aliases.end()) continue;
-                    if (const auto deferred = pending.aliases.find(target->second); deferred != pending.aliases.end())
-                        function = deferred->second;
-                    const auto& entry = scalars[target->second];
-                    identity = entry.kind == scalar_kind::alias ? entry.alias_of : std::optional{ target->second };
-                }
-                type = found->second;
-                break;
-            }
-            for (const auto id : chain) {
-                if (function) pending.aliases.emplace(id, *function);
-                auto& entry = scalars[id];
-                entry.base = type;
-                entry.alias_of = identity;
-                types.at(entry.name) = type;
-            }
-        }
-        resolve_function_types(pending);
+        resolve_signatures_and_aliases(pending);
         for (const auto& [position, ref] : pending.fields) {
             const auto& scope = pending.scopes[ref.file_index];
             if (scalar(scope, ref.target)) continue;
             bool ambiguous = false;
             const auto field = resolve(scope, ref.target, ambiguous);
-            if (native_field_type(field))
-                native_types[position.first].fields[position.second].second = field;
+            if (native_field_type(field)) {
+                auto& record = native_types[position.first];
+                record.fields[position.second].second = field;
+                if (read_only_alias(scope, ref.target)) record.access[position.second] = field_access::val;
+            }
         }
         resolve_record_layouts();
     }
@@ -248,27 +244,31 @@ namespace mamba {
     }
 
     type_symbol storage_type(std::string_view name, const std::function<type_symbol(std::string_view)>& resolve_base) {
+        // The declaration or template argument owns the outer slot's access.
+        // Reading the slot still produces a copyable pointer value.
+        if (read_only_pointer(name)) name.remove_suffix(4);
         if (name.ends_with(']')) {
             const auto bracket = name.rfind('[');
             if (bracket == name.npos) return type_symbol::error;
+            if (read_only_pointer(name.substr(0, bracket))) return type_symbol::error;
             const auto element = storage_type(name.substr(0, bracket), resolve_base);
             std::size_t count = 0;
             const auto end = name.data() + name.size() - 1;
             const auto parsed = std::from_chars(name.data() + bracket + 1, end, count);
-            if (!native_field_type(element) || static_cast<std::size_t>(element) > std::numeric_limits<std::uint32_t>::max() ||
-                parsed.ec != std::errc{} || parsed.ptr != end ||
-                !count || count >= (fixed_tag >> 32)) return type_symbol::error;
-            return static_cast<type_symbol>(fixed_tag | (count << 32) | static_cast<std::size_t>(element));
+            if (!native_field_type(element) || is_fixed_array(element) || parsed.ec != std::errc{} || parsed.ptr != end) return type_symbol::error;
+            return fixed_array_of(element, count);
         }
         if (!name.ends_with('*')) return resolve_base(name);
         type_symbol type = type_symbol::error;
         while (!name.empty()) {
             unsigned cv = 0;
-            while (name.starts_with("const") || name.starts_with("volatile")) {
-                const unsigned bit = name.starts_with("const") ? 1 : 2;
+            while (name.starts_with("view ") || name.starts_with("volatile ") ||
+                   (type != type_symbol::error && (name.starts_with("view") || name.starts_with("volatile")))) {
+                const unsigned bit = name.starts_with("view") ? 1 : 2;
                 if (cv & bit) return type_symbol::error;
                 cv |= bit;
-                name.remove_prefix(bit == 1 ? 5 : 8);
+                name.remove_prefix(bit == 1 ? 4 : 8);
+                if (name.starts_with(' ')) name.remove_prefix(1);
             }
             const auto star = name.find('*', name.rfind('>') + 1);
             if (star == name.npos) return type_symbol::error;
@@ -297,6 +297,11 @@ namespace mamba {
         return entry->second;
     }
 
+    bool declaration_index::read_only_alias(const namespace_scope& scope, std::string_view name) const {
+        const auto id = named_type(scope, name);
+        return id && scalars[*id].read_only;
+    }
+
     type_symbol declaration_index::resolve(const namespace_scope& scope, std::string_view name, bool& ambiguous) const {
         if (function_type_spelling(name)) {
             const auto found = written_signatures.find({ scope.file_index, std::string(name) });
@@ -304,10 +309,15 @@ namespace mamba {
         }
         if (name.ends_with('?') && scalar(scope, name.substr(0, name.size() - 1))) return type_symbol::error;
         if (name.ends_with('?')) return optional_of(resolve(scope, name.substr(0, name.size() - 1), ambiguous));
+        // When an alias denotes a read-only pointer slot, another '*' must
+        // preserve that permission on the inner slot.
+        if (const auto star = name.find('*'); star != name.npos && read_only_alias(scope, name.substr(0, star)))
+            return resolve(scope, "view " + std::string(name), ambiguous);
         return storage_type(name, [&](std::string_view base) {
             const auto builtin = lookup_type(base);
             if (builtin != type_symbol::error) return builtin;
             if (base != name && scalar(scope, base)) return type_symbol::error;
+            if (name.ends_with(']') && !name.contains('*') && read_only_alias(scope, base)) return type_symbol::error;
             const auto found = scope.lookup(types, base, ambiguous);
             return found == types.end() ? type_symbol::error : found->second;
         });
@@ -318,7 +328,7 @@ namespace mamba {
     }
 
     const native_type& declaration_index::native_definition(type_symbol type) const {
-        const auto base = is_class_type(type) ? first_class_type : is_struct_type(type) ? first_struct_type : first_native_type;
+        const auto base = is_class_type(type) ? first_class_type : first_struct_type;
         return native_types.at(static_cast<std::size_t>(type) - base);
     }
 
@@ -351,11 +361,10 @@ namespace mamba {
             if (is_pointer(type) || is_function_pointer(type)) return { sizeof(void*), alignof(void*) };
             if (type == type_symbol::real) return { sizeof(double), alignof(double) };
             if (!has_layout(type)) return {};
-            const auto size = stride(type);
-            return { size, size == 8 ? alignof(std::uint64_t) : size };
+            return { stride(type), integer_alignment(type) };
         }
         const auto& record = native_definition(type);
-        if (record.recursive || record.invalid_layout) return {};
+        if (record.incomplete || record.recursive || record.invalid_layout) return {};
         if (record.layout.size) return record.layout;
         auto align = [](std::size_t offset, std::size_t alignment) {
             return (offset + alignment - 1) & ~(alignment - 1);
@@ -395,10 +404,13 @@ namespace mamba {
         if (is_fixed_array(type)) return spelling(fixed_element(type)) + "[" + std::to_string(fixed_length(type)) + "]";
         if (is_pointer(type)) {
             std::string cv;
-            if (points_to_const(type)) cv += "const ";
+            if (points_to_const(type)) cv += "view ";
             if (points_to_volatile(type)) cv += "volatile ";
             const auto base = spelling(pointee(type));
-            if (is_pointer(pointee(type)) && !cv.empty()) return base + " " + cv + "*";
+            if (is_pointer(pointee(type)) && !cv.empty()) {
+                cv.pop_back();
+                return base + " " + cv + "*";
+            }
             return cv + base + "*";
         }
         if (is_optional(type)) return spelling(element_type(type)) + "?";

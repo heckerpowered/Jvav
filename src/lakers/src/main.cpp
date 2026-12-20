@@ -1,0 +1,75 @@
+#include "projects.h"
+
+#include <boost/nowide/args.hpp>
+#include <iostream>
+
+namespace {
+    using namespace jvav;
+
+    int execute(const arguments& args) {
+        const auto& command = args.command;
+        if (command == "help") {
+            std::cout << message(msg::lakers_help) << '\n' << message(msg::kdj_help_language) << '\n';
+            return 0;
+        }
+        if (command == "new" || command == "init") {
+            const bool fresh = command == "new";
+            args.require_options({"--lib"}, fresh ? 1 : 0);
+            if (fresh && args.positional.empty()) throw usage_error(message(msg::lakers_directory));
+            auto path = fresh ? args.positional.front() : args.has("--project") ? args.get("--project") : ".";
+            auto root = fs::weakly_canonical(fs::absolute(path_from(path)));
+            if (!root.has_filename()) root = root.parent_path();
+            lakers::create(root, args.has("--lib"), fresh);
+            return 0;
+        }
+        if (command == "clean") {
+            args.require_options({});
+            lakers::clean(args.root());
+            return 0;
+        }
+
+        fs::path report;
+        if (command == "metadata") {
+            args.require_options({"--json"});
+            if (!args.has("--json")) throw usage_error(message(msg::kdj_requires_json, command));
+        } else if (command == "check") {
+            args.require_options({"--locked", "--offline"});
+        } else if (command == "build") {
+            args.require_options({"--locked", "--offline", "--release", "--emit", "--launch", "--output-dir", "--no-debug"});
+            if (args.has("--emit")) output_flag(args.get("--emit"));
+        } else if (command == "run") {
+            args.require_options({"--locked", "--offline", "--release", "--report"});
+            if (args.has("--report")) {
+                report = fs::absolute(path_from(args.get("--report")));
+                if (!fs::is_directory(report.parent_path()) || fs::exists(report) || fs::is_symlink(report))
+                    throw error(message(msg::lakers_report, utf8(report)));
+            }
+        } else throw usage_error(message(msg::kdj_unknown_command, command));
+
+        fs::path root, program;
+        try {
+            root = args.root();
+            helicopter::request options;
+            options.locked = args.has("--locked");
+            options.read_only = options.allow_missing = command == "metadata";
+            options.emit = args.get("--emit");
+            program = lakers::build(helicopter::restore(root, options), args);
+        } catch (...) {
+            lakers::report(report, "build_failed");
+            throw;
+        }
+        if (command == "run") return lakers::run(program, root, args.forwarded, report);
+        return 0;
+    }
+}
+
+int main(int argc, char** argv) try {
+    boost::nowide::args utf8_args(argc, argv);
+    return execute(jvav::parse_arguments(argc, argv, {"--emit", "--output-dir", "--report"}));
+} catch (const jvav::usage_error& e) {
+    std::cerr << "lakers: " << jvav::message(jvav::msg::error) << ": " << e.what() << '\n';
+    return 2;
+} catch (const std::exception& e) {
+    std::cerr << "lakers: " << jvav::message(jvav::msg::error) << ": " << e.what() << '\n';
+    return 1;
+}

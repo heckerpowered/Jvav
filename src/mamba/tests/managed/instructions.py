@@ -49,7 +49,7 @@ fun prefixed(n: int): int {
 }
 fun scopes(n: int): int {
     var total = 0
-    for (var i = 0: i < n: i += 1) {
+    for (var i = 0; i < n; i += 1) {
         iload(total); iload(i); iadd(); istore(total)
     }
     return total
@@ -151,7 +151,7 @@ fun leaveStack(n: int): int {
 }
 fun scopes(n: int): int {
     var total = 0
-    for (var i = 0: i < n: i += 1) {
+    for (var i = 0; i < n; i += 1) {
         ldloc(total); ldloc(i); add(); stloc(total)
     }
     return total

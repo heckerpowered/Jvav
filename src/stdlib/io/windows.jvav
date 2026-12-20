@@ -6,15 +6,23 @@ import std.system
 // Kernel32 owns the standard handles. No host C stream or Jvav provider
 // participates in a transfer. BOOL is a 32-bit integer in the system ABI.
 extern "system" {
+    /** Gets a Windows standard handle selected by `which`. */
     fun GetStdHandle(which: uint32): uintptr
+    /** Reads the console mode flags for a handle. Zero indicates failure. */
     fun GetConsoleMode(handle: uintptr, mode: uint32*): int
+    /** Requests a read from a Windows handle and reports the bytes transferred through `received`. */
     fun ReadFile(handle: uintptr, data: uint8*, count: uint32, received: uint32*, overlapped: void*): int
-    fun WriteFile(handle: uintptr, data: const uint8*, count: uint32, sent: uint32*, overlapped: void*): int
+    /** Requests a write to a Windows handle and reports the bytes transferred through `sent`. */
+    fun WriteFile(handle: uintptr, data: view uint8*, count: uint32, sent: uint32*, overlapped: void*): int
+    /** Returns the calling thread's last Windows error code. */
     fun GetLastError(): uint32
 }
 
+/** Stores the process's standard input handle. */
 val input_handle = GetStdHandle((uint32)-10)
+/** Stores the process's standard output handle. */
 val output_handle = GetStdHandle((uint32)-11)
+/** Stores the process's standard error handle. */
 val error_handle = GetStdHandle((uint32)-12)
 
 private fun available(handle: uintptr): bool = handle != 0 && handle != ~(uintptr)0
@@ -25,15 +33,23 @@ private fun is_console(handle: uintptr): bool {
     unsafe { return GetConsoleMode(handle, &mode) != 0 }
 }
 
+/** Indicates whether standard output was connected to a terminal at initialization. */
 val output_is_terminal = is_console(output_handle)
 
+/** Returns `true` if writing a line feed should flush the stream. */
 fun jvav_stream_line_buffered(channel: stream): bool = channel == stream.output && output_is_terminal
+/** Indicates whether the channel supports reading. */
 fun jvav_stream_readable(channel: stream): bool = channel == stream.input && available(input_handle)
+/** Indicates whether the channel supports writing. */
 fun jvav_stream_writable(channel: stream): bool {
     if (channel == stream.output) return available(output_handle)
     return channel == stream.error && available(error_handle)
 }
 
+/**
+ * Reads up to `count` bytes into `data`. For a nonempty request, zero indicates end of input and
+ * -1 indicates failure.
+ */
 unsafe fun jvav_stream_read(channel: stream, data: uint8*, count: usize): isize {
     if (data == nullptr || !jvav_stream_readable(channel)) return -1
     if (count > 0x7fffffff) count = 0x7fffffff
@@ -48,7 +64,11 @@ unsafe fun jvav_stream_read(channel: stream, data: uint8*, count: usize): isize 
     return -1
 }
 
-unsafe fun jvav_stream_write(channel: stream, data: const uint8*, count: usize): usize {
+/**
+ * Writes up to `count` bytes from `data`. Returns the number accepted, which can be smaller than
+ * requested. Zero indicates no progress.
+ */
+unsafe fun jvav_stream_write(channel: stream, data: view uint8*, count: usize): usize {
     if (data == nullptr || !jvav_stream_writable(channel)) return 0
     var handle = output_handle
     if (channel == stream.error) handle = error_handle

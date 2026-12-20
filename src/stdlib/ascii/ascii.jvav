@@ -1,31 +1,55 @@
 namespace std.ascii
 
+/** Returns `true` for an ASCII code from `0` through `127`, including control characters. */
 constexpr fun is_ascii(code: int): bool = code >= 0 && code <= 0x7f
+/** Returns `true` for an ASCII decimal digit from `0` through `9`. */
 constexpr fun is_digit(code: int): bool = code >= '0' && code <= '9'
+/** Returns `true` for an uppercase ASCII letter from `A` through `Z`. */
 constexpr fun is_upper(code: int): bool = code >= 'A' && code <= 'Z'
+/** Returns `true` for a lowercase ASCII letter from `a` through `z`. */
 constexpr fun is_lower(code: int): bool = code >= 'a' && code <= 'z'
+/** Returns `true` for an uppercase or lowercase ASCII letter. */
 constexpr fun is_alpha(code: int): bool = is_upper(code) || is_lower(code)
+/** Returns `true` for an ASCII letter or decimal digit. An underscore returns `false`. */
 constexpr fun is_alnum(code: int): bool = is_alpha(code) || is_digit(code)
+/** Recognizes ASCII space, horizontal tab, line feed, vertical tab, form feed and carriage return. */
 constexpr fun is_space(code: int): bool = code == ' ' || (code >= '\t' && code <= '\r')
+/** Returns `true` only for a space or a horizontal tab. Line breaks return `false`. */
 constexpr fun is_blank(code: int): bool = code == ' ' || code == '\t'
+/** Returns `true` for an ASCII control code from `0` through `31` or for `127` (DEL). */
 constexpr fun is_control(code: int): bool = (code >= 0 && code < ' ') || code == 0x7f
+/**
+ * Recognizes printable ASCII characters from space through `
+ *
+ * `, including space.
+ */
 constexpr fun is_printable(code: int): bool = code >= ' ' && code <= '~'
+/**
+ * Recognizes printable ASCII characters other than space, from `!` through `
+ *
+ * `.
+ */
 constexpr fun is_graphic(code: int): bool = code >= '!' && code <= '~'
+/** Returns `true` for a visible ASCII character that is neither a letter nor a digit, such as `_`. */
 constexpr fun is_punctuation(code: int): bool = is_graphic(code) && !is_alnum(code)
 
-/** Converts ASCII uppercase letters and leaves all other values unchanged. */
+/** Returns the lowercase equivalent of an uppercase ASCII letter. Other values are unchanged. */
 constexpr fun to_lower(code: int): int {
     if (is_upper(code)) return code + 0x20
     return code
 }
 
-/** Converts ASCII lowercase letters and leaves all other values unchanged. */
+/** Returns the uppercase equivalent of a lowercase ASCII letter. Other values are unchanged. */
 constexpr fun to_upper(code: int): int {
     if (is_lower(code)) return code - 0x20
     return code
 }
 
-/** Returns 0 through 15 for a hexadecimal digit in either case, or -1 otherwise. */
+/**
+ * Returns the numeric value of a hexadecimal digit, or `-1` for any other character.
+ *
+ * Both `'A'` and `'a'` represent `10`.
+ */
 constexpr fun hex_value(code: int): int {
     if (is_digit(code)) return code - '0'
     val upper = to_upper(code)
@@ -33,84 +57,197 @@ constexpr fun hex_value(code: int): int {
     return -1
 }
 
+/** Returns `true` for an ASCII hexadecimal digit (`0`–`9`, `A`–`F` or `a`–`f`). */
 constexpr fun is_hex_digit(code: int): bool = hex_value(code) >= 0
 
+/** Returns `true` for an ASCII code from `0` through `127`, including control characters. */
 constexpr fun int.is_ascii(): bool = is_ascii(this)
+/** Returns `true` for an ASCII code from `0` through `127`, including control characters. */
 constexpr fun char8.is_ascii(): bool = is_ascii(this)
+/** Returns `true` for an ASCII code from `0` through `127`, including control characters. */
 constexpr fun char16.is_ascii(): bool = is_ascii(this)
+/** Returns `true` for an ASCII code from `0` through `127`, including control characters. */
 constexpr fun char32.is_ascii(): bool = is_ascii((int)this)
 
+/** Returns `true` for an ASCII decimal digit from `0` through `9`. */
 constexpr fun int.is_digit(): bool = is_digit(this)
+/** Returns `true` for an ASCII decimal digit from `0` through `9`. */
 constexpr fun char8.is_digit(): bool = is_digit(this)
+/** Returns `true` for an ASCII decimal digit from `0` through `9`. */
 constexpr fun char16.is_digit(): bool = is_digit(this)
+/** Returns `true` for an ASCII decimal digit from `0` through `9`. */
 constexpr fun char32.is_digit(): bool = is_digit((int)this)
 
+/** Returns `true` for an ASCII hexadecimal digit (`0`–`9`, `A`–`F` or `a`–`f`). */
 constexpr fun int.is_hex_digit(): bool = is_hex_digit(this)
+/** Returns `true` for an ASCII hexadecimal digit (`0`–`9`, `A`–`F` or `a`–`f`). */
 constexpr fun char8.is_hex_digit(): bool = is_hex_digit(this)
+/** Returns `true` for an ASCII hexadecimal digit (`0`–`9`, `A`–`F` or `a`–`f`). */
 constexpr fun char16.is_hex_digit(): bool = is_hex_digit(this)
+/** Returns `true` for an ASCII hexadecimal digit (`0`–`9`, `A`–`F` or `a`–`f`). */
 constexpr fun char32.is_hex_digit(): bool = is_hex_digit((int)this)
 
+/** Returns `true` for an uppercase ASCII letter from `A` through `Z`. */
 constexpr fun int.is_upper(): bool = is_upper(this)
+/** Returns `true` for an uppercase ASCII letter from `A` through `Z`. */
 constexpr fun char8.is_upper(): bool = is_upper(this)
+/** Returns `true` for an uppercase ASCII letter from `A` through `Z`. */
 constexpr fun char16.is_upper(): bool = is_upper(this)
+/** Returns `true` for an uppercase ASCII letter from `A` through `Z`. */
 constexpr fun char32.is_upper(): bool = is_upper((int)this)
 
+/** Returns `true` for a lowercase ASCII letter from `a` through `z`. */
 constexpr fun int.is_lower(): bool = is_lower(this)
+/** Returns `true` for a lowercase ASCII letter from `a` through `z`. */
 constexpr fun char8.is_lower(): bool = is_lower(this)
+/** Returns `true` for a lowercase ASCII letter from `a` through `z`. */
 constexpr fun char16.is_lower(): bool = is_lower(this)
+/** Returns `true` for a lowercase ASCII letter from `a` through `z`. */
 constexpr fun char32.is_lower(): bool = is_lower((int)this)
 
+/** Returns `true` for an uppercase or lowercase ASCII letter. */
 constexpr fun int.is_alpha(): bool = is_alpha(this)
+/** Returns `true` for an uppercase or lowercase ASCII letter. */
 constexpr fun char8.is_alpha(): bool = is_alpha(this)
+/** Returns `true` for an uppercase or lowercase ASCII letter. */
 constexpr fun char16.is_alpha(): bool = is_alpha(this)
+/** Returns `true` for an uppercase or lowercase ASCII letter. */
 constexpr fun char32.is_alpha(): bool = is_alpha((int)this)
 
+/** Returns `true` for an ASCII letter or decimal digit. An underscore returns `false`. */
 constexpr fun int.is_alnum(): bool = is_alnum(this)
+/** Returns `true` for an ASCII letter or decimal digit. An underscore returns `false`. */
 constexpr fun char8.is_alnum(): bool = is_alnum(this)
+/** Returns `true` for an ASCII letter or decimal digit. An underscore returns `false`. */
 constexpr fun char16.is_alnum(): bool = is_alnum(this)
+/** Returns `true` for an ASCII letter or decimal digit. An underscore returns `false`. */
 constexpr fun char32.is_alnum(): bool = is_alnum((int)this)
 
+/** Recognizes ASCII space, horizontal tab, line feed, vertical tab, form feed and carriage return. */
 constexpr fun int.is_space(): bool = is_space(this)
+/** Recognizes ASCII space, horizontal tab, line feed, vertical tab, form feed and carriage return. */
 constexpr fun char8.is_space(): bool = is_space(this)
+/** Recognizes ASCII space, horizontal tab, line feed, vertical tab, form feed and carriage return. */
 constexpr fun char16.is_space(): bool = is_space(this)
+/** Recognizes ASCII space, horizontal tab, line feed, vertical tab, form feed and carriage return. */
 constexpr fun char32.is_space(): bool = is_space((int)this)
 
+/** Returns `true` only for a space or a horizontal tab. Line breaks return `false`. */
 constexpr fun int.is_blank(): bool = is_blank(this)
+/** Returns `true` only for a space or a horizontal tab. Line breaks return `false`. */
 constexpr fun char8.is_blank(): bool = is_blank(this)
+/** Returns `true` only for a space or a horizontal tab. Line breaks return `false`. */
 constexpr fun char16.is_blank(): bool = is_blank(this)
+/** Returns `true` only for a space or a horizontal tab. Line breaks return `false`. */
 constexpr fun char32.is_blank(): bool = is_blank((int)this)
 
+/** Returns `true` for an ASCII control code from `0` through `31` or for `127` (DEL). */
 constexpr fun int.is_control(): bool = is_control(this)
+/** Returns `true` for an ASCII control code from `0` through `31` or for `127` (DEL). */
 constexpr fun char8.is_control(): bool = is_control(this)
+/** Returns `true` for an ASCII control code from `0` through `31` or for `127` (DEL). */
 constexpr fun char16.is_control(): bool = is_control(this)
+/** Returns `true` for an ASCII control code from `0` through `31` or for `127` (DEL). */
 constexpr fun char32.is_control(): bool = is_control((int)this)
 
+/**
+ * Recognizes printable ASCII characters from space through `
+ *
+ * `, including space.
+ */
 constexpr fun int.is_printable(): bool = is_printable(this)
+/**
+ * Recognizes printable ASCII characters from space through `
+ *
+ * `, including space.
+ */
 constexpr fun char8.is_printable(): bool = is_printable(this)
+/**
+ * Recognizes printable ASCII characters from space through `
+ *
+ * `, including space.
+ */
 constexpr fun char16.is_printable(): bool = is_printable(this)
+/**
+ * Recognizes printable ASCII characters from space through `
+ *
+ * `, including space.
+ */
 constexpr fun char32.is_printable(): bool = is_printable((int)this)
 
+/**
+ * Recognizes printable ASCII characters other than space, from `!` through `
+ *
+ * `.
+ */
 constexpr fun int.is_graphic(): bool = is_graphic(this)
+/**
+ * Recognizes printable ASCII characters other than space, from `!` through `
+ *
+ * `.
+ */
 constexpr fun char8.is_graphic(): bool = is_graphic(this)
+/**
+ * Recognizes printable ASCII characters other than space, from `!` through `
+ *
+ * `.
+ */
 constexpr fun char16.is_graphic(): bool = is_graphic(this)
+/**
+ * Recognizes printable ASCII characters other than space, from `!` through `
+ *
+ * `.
+ */
 constexpr fun char32.is_graphic(): bool = is_graphic((int)this)
 
+/** Returns `true` for a visible ASCII character that is neither a letter nor a digit, such as `_`. */
 constexpr fun int.is_punctuation(): bool = is_punctuation(this)
+/** Returns `true` for a visible ASCII character that is neither a letter nor a digit, such as `_`. */
 constexpr fun char8.is_punctuation(): bool = is_punctuation(this)
+/** Returns `true` for a visible ASCII character that is neither a letter nor a digit, such as `_`. */
 constexpr fun char16.is_punctuation(): bool = is_punctuation(this)
+/** Returns `true` for a visible ASCII character that is neither a letter nor a digit, such as `_`. */
 constexpr fun char32.is_punctuation(): bool = is_punctuation((int)this)
 
+/** Returns the lowercase equivalent of an uppercase ASCII letter. Other values are unchanged. */
 constexpr fun int.to_lower(): int = to_lower(this)
+/** Returns the lowercase equivalent of an uppercase ASCII letter. Other values are unchanged. */
 constexpr fun char8.to_lower(): char8 = (char8)to_lower(this)
+/** Returns the lowercase equivalent of an uppercase ASCII letter. Other values are unchanged. */
 constexpr fun char16.to_lower(): char16 = (char16)to_lower(this)
+/** Returns the lowercase equivalent of an uppercase ASCII letter. Other values are unchanged. */
 constexpr fun char32.to_lower(): char32 = (char32)to_lower((int)this)
 
+/** Returns the uppercase equivalent of a lowercase ASCII letter. Other values are unchanged. */
 constexpr fun int.to_upper(): int = to_upper(this)
+/** Returns the uppercase equivalent of a lowercase ASCII letter. Other values are unchanged. */
 constexpr fun char8.to_upper(): char8 = (char8)to_upper(this)
+/** Returns the uppercase equivalent of a lowercase ASCII letter. Other values are unchanged. */
 constexpr fun char16.to_upper(): char16 = (char16)to_upper(this)
+/** Returns the uppercase equivalent of a lowercase ASCII letter. Other values are unchanged. */
 constexpr fun char32.to_upper(): char32 = (char32)to_upper((int)this)
 
+/**
+ * Returns the numeric value of a hexadecimal digit, or `-1` for any other character.
+ *
+ * Both `'A'` and `'a'` represent `10`.
+ */
 constexpr fun int.hex_value(): int = hex_value(this)
+/**
+ * Returns the numeric value of a hexadecimal digit, or `-1` for any other character.
+ *
+ * Both `'A'` and `'a'` represent `10`.
+ */
 constexpr fun char8.hex_value(): int = hex_value(this)
+/**
+ * Returns the numeric value of a hexadecimal digit, or `-1` for any other character.
+ *
+ * Both `'A'` and `'a'` represent `10`.
+ */
 constexpr fun char16.hex_value(): int = hex_value(this)
+/**
+ * Returns the numeric value of a hexadecimal digit, or `-1` for any other character.
+ *
+ * Both `'A'` and `'a'` represent `10`.
+ */
 constexpr fun char32.hex_value(): int = hex_value((int)this)

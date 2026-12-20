@@ -30,6 +30,7 @@ namespace mamba {
 
     struct compilation_unit {
         std::vector<node_id> members;
+        std::vector<std::string> link_libraries;
     };
 
     struct namespace_directive {
@@ -53,6 +54,8 @@ namespace mamba {
         bool pack = false;
         std::variant<std::monostate, double, std::string, character_value> literal{};
         std::optional<source_span> default_type{};
+        // An unannotated parameter introduces a type with no source spelling.
+        bool implicit = false;
     };
 
     enum class field_access { val, var, mut_var };
@@ -70,7 +73,6 @@ namespace mamba {
 
     struct native_type_declaration {
         source_span name;
-        // A bare struct is a provider-owned handle. A struct with fields is a value.
         std::optional<std::vector<native_field>> fields;
         bool is_class = false;
         std::vector<template_pattern> patterns{};
@@ -78,6 +80,9 @@ namespace mamba {
         std::size_t alignment = 0;
         std::size_t packing = 0;
         std::vector<source_span> interfaces{};
+        bool implicit_copy = false;
+
+        bool forward_declaration() const { return !fields && !is_class && !is_union; }
     };
 
     struct enum_declaration {
@@ -101,6 +106,7 @@ namespace mamba {
         std::optional<std::size_t> default_from{};
         std::size_t default_nodes = 0;
         bool inline_block = false;
+        bool inferred_type = false;
     };
 
     enum class external_abi { c, system, invalid };
@@ -112,10 +118,25 @@ namespace mamba {
         source_span result;
     };
 
+    enum class import_mode { linked, dynamic, optional };
+
+    struct native_import {
+        std::string library;
+        std::string symbol; // Empty for a block, where each function supplies its own name.
+        import_mode mode = import_mode::linked;
+    };
+
     struct external_declaration {
         // Declarations in the same extern block share the quoted ABI span.
         source_span abi_name;
         external_abi abi;
+        std::shared_ptr<const native_import> imported{};
+        std::optional<node_id> fallback{};
+        std::optional<node_id> forwarded_call{};
+        bool c_variadic = false;
+
+        bool dynamic() const { return imported && imported->mode != import_mode::linked; }
+        bool optional() const { return imported && imported->mode == import_mode::optional; }
     };
 
     enum class evaluation_policy { ordinary, constant_capable, immediate };
@@ -152,7 +173,7 @@ namespace mamba {
     };
     using contract_operand = std::variant<decimal_bound, std::size_t, result_operand, contract_call>;
 
-    enum class instruction_kind { none, same_type, fence, assume, assume_bounds, exclusive, readable, writable, aligned, native_syscall, fastfail, exchange_acquire, store_release, constant_assertion, emit, use_register, supports,
+    enum class instruction_kind { none, fence, assume, assume_bounds, exclusive, readable, writable, aligned, native_syscall, fastfail, exchange_acquire, store_release, constant_assertion, emit, use_register, supports, choose,
         text_construct, text_size, text_bytes, text_empty, text_units, text_boundary, text_slice,
         span_array, span_subspan,
         vector_size, vector_capacity, vector_version, vector_reserve, vector_push, vector_pop, vector_clear,
@@ -265,6 +286,9 @@ namespace mamba {
         constraint_ptr constraint{};
         bool is_lambda = false;
         bool interface_default = false;
+        bool naked = false;
+        bool deduce_result = false;
+        bool expression_body = false;
 
         [[nodiscard]] bool has_receiver() const { return owner.length && !is_static; }
 
@@ -291,7 +315,10 @@ namespace mamba {
             return std::ranges::any_of(parameters, &parameter::requires_constant);
         }
 
-        [[nodiscard]] const node_id* body() const { return std::get_if<node_id>(&implementation); }
+        [[nodiscard]] const node_id* body() const {
+            if (const auto* ext = external()) return ext->fallback ? &*ext->fallback : nullptr;
+            return std::get_if<node_id>(&implementation);
+        }
         [[nodiscard]] const external_declaration* external() const {
             return std::get_if<external_declaration>(&implementation);
         }
@@ -305,6 +332,7 @@ namespace mamba {
         bool requires_constant = false;
         bool iteration_parameter = false;
         source_span block_method{};
+        bool explicit_alias = false;
     };
 
     struct block_statement {
@@ -365,12 +393,21 @@ namespace mamba {
         node_id condition;
     };
 
+    // These two declarations share a type, but evaluate in source order.
+    // Their names are the 'for' keyword and the range delimiter.
+    struct range_initializer {
+        node_id counter;
+        node_id limit;
+    };
+
     struct for_statement {
         node_id initializer;
         node_id condition;
         node_id update;
         node_id body;
         bool discard_update = false;
+        // A closed range exits before incrementing its last value.
+        std::optional<node_id> last_iteration{};
     };
 
     struct break_statement {};
@@ -419,6 +456,7 @@ namespace mamba {
         instruction_set target;
         std::vector<assembly_instruction> instructions;
         bool terminates = false;
+        bool bound_operands = false;
     };
 
     // The enclosing node's span contains the name or the complete literal.
@@ -461,10 +499,11 @@ namespace mamba {
         // and wide strings own the encoded bytes in native code-unit order.
         std::variant<std::uint64_t, wide_integer_literal, character_value, double, bool, source_span, std::string, register_literal> value;
         unsigned string_width = 8;
+        bool c_string = false;
     };
 
-    // The expression has its own function scope. Its postorder range ends
-    // with the return statement, block and synthetic declaration.
+    // The closure has its own function scope. body_nodes counts its
+    // postorder range through the block, excluding the synthetic declaration.
     struct lambda_expression {
         node_id declaration;
         node_id body;
@@ -472,7 +511,11 @@ namespace mamba {
     };
 
     struct array_expression { std::vector<node_id> elements; };
-    struct subscript_expression { node_id array, index; };
+    struct subscript_expression {
+        node_id array, index;
+        // A write-only target need not be readable (e.g. inserting a key).
+        bool assignment_target = false;
+    };
 
     struct parenthesized_expression {
         node_id expression;
@@ -510,6 +553,12 @@ namespace mamba {
         // Implicit calls in a range loop share the source position of 'for'.
         std::string_view protocol_member{};
         bool contract = false;
+        bool optional_import = false;
+        bool forward_import = false;
+        bool trailing_lambda = false;
+
+        std::size_t positional_count() const { return arguments.size() - labels.size() - trailing_lambda; }
+        bool is_trailing_lambda(std::size_t i) const { return trailing_lambda && i + 1 == arguments.size(); }
 
         [[nodiscard]] std::size_t supplied_count() const { return arguments.size() - defaults_used; }
 
@@ -524,7 +573,7 @@ namespace mamba {
 
         void for_each_bound_label(auto visit) const {
             if (evaluation_order.empty()) return;
-            const auto first = supplied_count() - labels.size();
+            const auto first = supplied_count() - labels.size() - trailing_lambda;
             for (std::size_t i = 0; i < labels.size(); ++i)
                 visit(labels[i], evaluation_order[first + i]);
         }
@@ -595,11 +644,12 @@ namespace mamba {
         source_span type;
         bool alignment;
         source_span field{};
+        std::optional<node_id> operand{};
     };
 
     using syntax_value = std::variant<
         compilation_unit, namespace_directive, scalar_declaration, native_type_declaration, enum_declaration, function_declaration, variable_declaration,
-        block_statement, if_statement, match_statement, while_statement, do_while_statement, for_statement, pack_iteration, fold_marker, invalid_pack,
+        block_statement, if_statement, match_statement, while_statement, do_while_statement, for_statement, range_initializer, pack_iteration, fold_marker, invalid_pack,
         break_statement, continue_statement, return_statement, expression_statement,
         name_expression, qualified_name_expression, literal_expression, array_expression, subscript_expression, parenthesized_expression, call_expression,
         throw_statement, noexcept_expression, caught_value, try_expression,

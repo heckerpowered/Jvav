@@ -1,0 +1,56 @@
+fun tickets(code: uint64): int {
+    var left = code
+    var k = 0
+    while (left > 0) {
+        val cut = left & (~left + 1)
+        left ^= cut
+        k += 1
+    }
+    return k
+}
+
+fun streak(x: uint64): int {
+    var s = 0
+    while (x != 0) {
+        if ((x & 1) != 0) s += 1
+        x >>= 1
+    }
+    return s
+}
+
+fun rolling(x: uint64): uint64 {
+    var s: uint64 = 0
+    while (x != 0) {
+        s ^= x & 1
+        x >>= 1
+    }
+    return s
+}
+
+fun places(x: uint64): int {
+    var s = 0
+    while (x != 0) {
+        s += 1
+        x >>= 1
+    }
+    return s
+}
+
+fun prefix_padding(x: uint64): int {
+    var width = 64
+    while (x != 0) {
+        width -= 1
+        x >>= 1
+    }
+    return width
+}
+
+fun alignment(x: uint64): int {
+    if (x == 0) return 64
+    var shift = 0
+    while ((x & 1) == 0) {
+        x >>= 1
+        shift += 1
+    }
+    return shift
+}

@@ -1,35 +1,48 @@
 namespace std.intrinsic.stack32
 
+/** Defines a 32-bit stack machine with 64 operand slots and 256 local slots. */
 architecture stack32 : stack_architecture {
     address_space program: uint8
     address_space data: uint32
     operand_stack = 64
     local_slots = 256
 
+    /** Pushes the value of a local slot onto the operand stack. */
     override fun load(slot: local_slot) { load_local(slot) }
+    /** Pops the top value from the operand stack into a local slot. */
     override fun store(slot: local_slot) { store_local(slot) }
+    /** Pushes a 32-bit constant onto the operand stack. */
     override fun materialize(value: uint32) { constant(value) }
 
+    /** Adds the two operands. */
     fun add() { add() }
+    /** Subtracts the right operand from the left operand. */
     fun subtract() { sub() }
+    /** Sets each result bit only when both input bits are set. */
     fun bit_and() { and() }
+    /** Sets each result bit when either input bit is set. */
     fun bit_or() { or() }
+    /** Sets each result bit when the input bits differ. */
     fun bit_xor() { xor() }
+    /** Emits the return sequence that ends the generated function. */
     override fun finish() { ret() }
 }
 
+/** Pushes the value of a local slot onto the operand stack. */
 instruction(stack32) load_local(in slot: local_slot) {
     emit<uint8>(0x01)
     emit<uint8>(slot)
     push(uint32)
 }
 
+/** Pops the top value from the operand stack into a local slot. */
 instruction(stack32) store_local(out slot: local_slot) {
     pop(uint32)
     emit<uint8>(0x02)
     emit<uint8>(slot)
 }
 
+/** Pushes a 32-bit constant onto the operand stack. */
 instruction(stack32) constant(in value: uint32) {
     emit<uint8>(0x03)
     emit<uint8>(value[0..<8])
@@ -39,6 +52,7 @@ instruction(stack32) constant(in value: uint32) {
     push(uint32)
 }
 
+/** Adds the two operands. */
 instruction(stack32) add() {
     pop(uint32)
     pop(uint32)
@@ -46,6 +60,7 @@ instruction(stack32) add() {
     push(uint32)
 }
 
+/** Subtracts the right operand from the left operand. */
 instruction(stack32) sub() {
     pop(uint32)
     pop(uint32)
@@ -53,6 +68,7 @@ instruction(stack32) sub() {
     push(uint32)
 }
 
+/** Sets each result bit only when both input bits are set. */
 instruction(stack32) and() {
     pop(uint32)
     pop(uint32)
@@ -60,6 +76,7 @@ instruction(stack32) and() {
     push(uint32)
 }
 
+/** Sets each result bit when either input bit is set. */
 instruction(stack32) or() {
     pop(uint32)
     pop(uint32)
@@ -67,6 +84,7 @@ instruction(stack32) or() {
     push(uint32)
 }
 
+/** Sets each result bit when the input bits differ. */
 instruction(stack32) xor() {
     pop(uint32)
     pop(uint32)
@@ -74,6 +92,7 @@ instruction(stack32) xor() {
     push(uint32)
 }
 
+/** Emits the return sequence that ends the generated function. */
 instruction(stack32) ret() {
     pop(uint32)
     emit<uint8>(0xff)

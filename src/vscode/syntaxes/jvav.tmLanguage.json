@@ -135,6 +135,14 @@
         { "name": "variable.parameter.jvav", "match": "\\b[A-Za-z_][A-Za-z_0-9]*\\b(?=\\s*(?:,\\s*[A-Za-z_][A-Za-z_0-9]*\\s*)*->)" },
         { "name": "keyword.operator.lambda.jvav", "match": "->" },
         {
+            "match": "\\b(import)\\s+(cpp)\\s*(<[^>\\r\\n]+>)",
+            "captures": {
+                "1": { "name": "storage.modifier.jvav" },
+                "2": { "name": "entity.name.namespace.jvav" },
+                "3": { "name": "string.quoted.other.jvav" }
+            }
+        },
+        {
             "match": "\\b(namespace|import)\\s+([A-Za-z_][A-Za-z_0-9]*(?:\\s*\\.\\s*[A-Za-z_][A-Za-z_0-9]*)*)",
             "captures": {
                 "1": { "name": "storage.modifier.jvav" },
@@ -151,14 +159,25 @@
         },
         { "name": "storage.type.jvav", "match": "\\bregister\\b(?=\\s*(?:\\[\\s*\\]|(?:\\([^{};]*\\)\\s*)?[A-Za-z_][A-Za-z_0-9]*\\s*[:=]))" },
         { "name": "storage.modifier.jvav", "match": "\\bearly\\b(?=\\s+(?:out|inout)\\b)" },
+        { "name": "storage.modifier.jvav", "match": "\\blink\\b(?=\\s*\")" },
+        { "name": "storage.modifier.jvav", "match": "\\bdynamic\\b(?=\\s+import\\b)" },
         { "name": "storage.modifier.jvav", "match": "\\b(?:in|out|inout|temporary)\\b(?=\\s*(?:\\([^{};]*\\)\\s*)?[A-Za-z_][A-Za-z_0-9]*\\s*:)" },
         { "name": "storage.type.jvav", "match": "\\b(?:fun|enum|struct|class|concept|interface|type|is|var|val)\\b" },
-        { "name": "storage.modifier.jvav", "match": "\\b(?:static|mut|view|volatile|unsafe|public|private|pure|noalloc|isolated|noreturn|nodiscard|where|requires|ensures|noexcept|constexpr|consteval|inline|forceinline|const|extern|namespace|import|override|final)\\b" },
+        { "name": "storage.modifier.jvav", "match": "\\b(?:static|mut|view|volatile|unsafe|public|private|pure|noalloc|isolated|noreturn|nodiscard|where|requires|ensures|noexcept|constexpr|consteval|inline|forceinline|extern|namespace|import|override|final)\\b" },
         { "name": "keyword.operator.pack.jvav", "match": "\\.\\.\\." },
+        {
+            "match": "\\b(for)\\s*(\\()\\s*([A-Za-z_][A-Za-z_0-9]*)\\s+(in)\\b(?!\\s*[:=])",
+            "captures": {
+                "1": { "name": "keyword.control.jvav" },
+                "2": { "name": "punctuation.section.group.begin.jvav" },
+                "3": { "name": "variable.other.constant.jvav" },
+                "4": { "name": "keyword.control.jvav" }
+            }
+        },
         { "name": "keyword.control.jvav", "match": "\\bin\\b(?=\\s+[A-Za-z_][A-Za-z_0-9]*\\s*\\))" },
         { "name": "keyword.control.jvav", "match": "\\b(?:if|else|for|while|do|break|continue|return|discard|try|throw|catch)\\b" },
         { "name": "constant.language.boolean.jvav", "match": "\\b(?:true|false|nullptr)\\b" },
-        { "name": "entity.name.function.call.jvav", "match": "\\b[A-Za-z_][A-Za-z_0-9]*(?=(?:<[^;{}<>\\n]+>)?\\s*\\()" },
+        { "name": "entity.name.function.call.jvav", "match": "\\b[A-Za-z_][A-Za-z_0-9]*(?=(?:<[^;{}<>\\n]+>|\\s*\\?\\.)?\\s*\\()" },
         { "name": "storage.type.primitive.jvav", "match": "\\b(?:bool|char(?:8|16|32)?|double|usize|isize|uintptr|int|u?int(?:8|16|32|64)|u?bitint|string(?:8|16|32)?(?:_view)?|void)\\b" },
         { "name": "variable.parameter.jvav", "match": "\\b[A-Za-z_][A-Za-z_0-9]*(?=\\s*:\\s*[A-Za-z_(])" },
         { "name": "variable.other.readwrite.jvav", "match": "\\b[A-Za-z_][A-Za-z_0-9]*" },

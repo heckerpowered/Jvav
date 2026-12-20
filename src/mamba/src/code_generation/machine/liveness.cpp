@@ -29,8 +29,10 @@ namespace mamba::machine {
                 if (file.source.function_addresses.contains(node.index)) return;
                 const auto& syntax = file.syntax.tree[node].value;
                 if (const auto* var = std::get_if<variable_declaration>(&syntax)) {
-                    visit(var->initializer);
-                    written.insert(file.symbol_for(node).value().index);
+                    const auto id = file.symbol_for(node).value();
+                    if (std::get<variable_symbol>(context[id].value).borrowed_field) address_of(var->initializer);
+                    else visit(var->initializer);
+                    written.insert(id.index);
                 } else if (std::holds_alternative<name_expression>(syntax) || std::holds_alternative<qualified_name_expression>(syntax)) {
                     // An immutable array already has a stable home for its entire scope.
                     if (bound && (is_array_type(bound->type) || is_fixed_array(bound->type))) return;
@@ -79,10 +81,11 @@ namespace mamba::machine {
                         if (binding && !written.contains(binding->index)) incoming.insert(binding->index);
                     }
                     const auto callee = file.symbol_for(node);
+                    const auto* signature = callee ? std::get_if<function_symbol>(&context[*callee].value) : nullptr;
                     for (std::size_t i = 0; i < call->arguments.size(); ++i) {
                         if (call->instruction == instruction_kind::span_array ||
-                            (callee && i < context.function_syntax(*callee).parameters.size() &&
-                             context.function_syntax(*callee).parameters[i].borrow != borrow_kind::none)) {
+                            (signature && i < signature->parameters.size() &&
+                             std::get<parameter_symbol>(context[signature->parameters[i]].value).by_address())) {
                             address_of(call->arguments[i]);
                         } else {
                             visit(call->arguments[i]);

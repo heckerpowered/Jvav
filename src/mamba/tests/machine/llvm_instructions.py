@@ -42,6 +42,26 @@ def check_encodings(compiler, directory):
         }
         fun transfer() { braa(x0, x1) }
         fun pass(a: int64): int64 { mov(w0, 1); adds(x1, x0, 2); return a }
+        fun status(fpsr: int): int {
+            unsafe {
+                mrs(x9, fpsr)
+                orr(x9, x9, 2)
+                msr(fpsr, x9)
+                isb()
+            }
+            return fpsr
+        }
+        fun mixed(a: int64): int64 {
+            add(x0, x0, x1)
+            sub(sp, sp, 16)
+            str(x0, [sp, 8])
+            ldr(x19, [sp, 8])
+            add(sp, sp, 16)
+            cbz(x19, done)
+            add(v0.4s, v0.4s, v1.4s)
+            label(done)
+            return a
+        }
     """
     intel = """
         import std.intrinsic.x86_64
@@ -60,10 +80,20 @@ def check_encodings(compiler, directory):
         fun transfer() { jmp(rax) }
         fun address() { lea(rax, [rip+done]); jmp(rax); label(done); ret() }
         fun pass(a: int64): int64 { xor(eax, eax); mov(r8, rax); add(r8, 2); return a }
+        fun mixed(a: int64): int64 {
+            mov(rax, 1)
+            add(r8, rax)
+            mov([rdi], rax)
+            mul(r8)
+            jnz(done)
+            mov(ebx, eax)
+            label(done)
+            return a
+        }
     """
     cases = [
-        ("aarch64", arm, ("pauth", "lse", "sve"), ("0000018b c0035fd6", "000180d2 00200091 00200091 c0035fd6", "205862b8 0084a14e 4100e0f8 e0e39825 ff0b5fd6", "01081fd7"), ("cc", "x0", "x1")),
-        ("x86_64", intel, ("avx512f", "avx512dq", "avx512vl"), ("4889c8 4801d0 c3", "b808000000 83c008 83c008 c3", "488b04c7 f0480108 62f174d9584702 48d1e0 62f3fd0866ca01 62f2fd49c68c970c000000 c3", "488d0502000000 ffe0 c3"), ("flags", "rax", "r8")),
+        ("aarch64", arm, ("pauth", "lse", "sve"), ("0000018b c0035fd6", "000180d2 00200091 00200091 c0035fd6", "205862b8 0084a14e 4100e0f8 e0e39825 ff0b5fd6", "01081fd7", "29443bd5 29017fb2 29441bd5 df3f03d5"), ("cc", "x0", "x1", "x9", "x19", "v0")),
+        ("x86_64", intel, ("avx512f", "avx512dq", "avx512vl"), ("4889c8 4801d0 c3", "b808000000 83c008 83c008 c3", "488b04c7 f0480108 62f174d9584702 48d1e0 62f3fd0866ca01 62f2fd49c68c970c000000 c3", "488d0502000000 ffe0 c3", "488907 49f7e0 7502 89c3"), ("flags", "rax", "r8", "rdx", "rbx")),
     ]
     for arch, program, features, encodings, clobbers in cases:
         source = directory / (arch + ".jvav")
@@ -79,6 +109,7 @@ def check_encodings(compiler, directory):
             emit(compiler, source, ir, target, features)
             text = ir.read_text()
             assert "naked" in text and "noinline" in text and "asm sideeffect" in text, text
+            assert "${:uid}" in text and "~{memory}" in text, text
             assert all("~{" + register + "}" in text for register in clobbers), text
 
 
@@ -88,15 +119,13 @@ def check_diagnostics(compiler, directory):
         ("aarch64", "add(x0, w1, x2); ret()", "invalid native instruction"),
         ("aarch64", "ptrue(p0.s); ret()", "requires"),
         ("aarch64", "smstart(); smstop(); ret()", "requires CPU feature"),
-        ("aarch64", "add(x0, x0, x1); return 1", "entirely of native"),
-        ("aarch64", "mov(x0, 1); mov(sp, x0); return 1", "entirely of native"),
+        ("aarch64", "add(x0, w1, x2); return 1", "invalid native instruction"),
         ("aarch64", "label(done); label(done); ret()", "invalid label"),
         ("x86_64", "jnz(missing); ret()", "invalid label"),
         ("x86_64", "mov(rax, missing); ret()", "unknown assembly symbol"),
         ("x86_64", "mov(rax, done); label(done); ret()", "unknown assembly symbol"),
         ("x86_64", "lock(); add(rax, 1); ret()", "prefix"),
-        ("x86_64", "mov(rax, 1); add(r8, rax); return 1", "entirely of native"),
-        ("x86_64", "mov(rax, 1); mov([rax], rax); return 1", "entirely of native"),
+        ("x86_64", "jnz(missing); return 1", "invalid label"),
         ("x86_64", "salq(eax, 1); ret()", "invalid native instruction"),
         ("x86_64", "vaddps(ymm0, ymm1, ymm2); ret()", "requires CPU feature"),
         ("x86_64", "vmlaunch(); ret()", "requires CPU feature"),

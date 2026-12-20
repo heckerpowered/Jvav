@@ -36,6 +36,29 @@ namespace mamba::proof {
     [[nodiscard]] comparison compare(const compilation_context& before, symbol_id previous,
                                      const compilation_context& after, symbol_id current);
 
+    // Source-level worst-case growth. Each field can be known independently.
+    // A zero means no storage of that kind, even for a constant-size input.
+    struct complexity_bounds {
+        std::string time;
+        std::string auxiliary_space;
+        std::string output_space;
+        std::string stack_depth;
+        std::string peak_heap;
+        std::string total_allocation;
+    };
+
+    [[nodiscard]] std::string format_complexity(const complexity_bounds& bounds);
+
+    struct rewrite {
+        source_span range;
+        std::string replacement;
+        std::string title;
+    };
+
+    // Edits are relative to this compilation's unmodified sources. Rebind and
+    // compare a candidate before exposing it to the editor.
+    [[nodiscard]] std::optional<rewrite> simplify(const compilation_context& context, symbol_id id, std::span<const std::string_view> sources);
+
     struct report {
         // Display the inferred conditions with redundant bounds removed.
         // Explicit conditions remain on the declaration.
@@ -46,11 +69,14 @@ namespace mamba::proof {
         std::vector<std::string> properties;
         std::vector<std::string> observations;
         std::string limitation;
+        // Absent when none of the six bounds could be established.
+        std::optional<complexity_bounds> complexity;
+        std::string mathematics;
     };
 
     enum class detail_level { hover, full };
 
-    // Hover skips expensive self-comparisons. Neither mode mutates bindings.
+    // Hover uses a smaller analysis budget. Neither mode mutates bindings.
     [[nodiscard]] report analyze(const compilation_context& context, symbol_id id, detail_level level = detail_level::full);
 
     // The source-level name omits implementation keys for private functions

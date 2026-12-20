@@ -22,16 +22,16 @@ private fun roots(dst: span<uint32>) {
         1584, 2298, 2037, 3220, 375, 2549, 2090, 1645, 1063, 319, 2773, 757, 2099, 561, 2466, 2594,
         2804, 1092, 403, 1026, 1143, 2150, 2775, 886, 1722, 1212, 1874, 1029, 2110, 2935, 885, 2154
     }
-    for (var i: usize = 0 : i < 128 : i += 1) dst[i] = z[i]
+    for (var i: usize = 0; i < 128; i += 1) dst[i] = z[i]
 }
 
 private fun ntt(a: span<uint32>, z: span<uint32>) {
     var i: usize = 1
-    for (var step: usize = 128 : step >= 2 : step >>= 1) {
-        for (var start: usize = 0 : start < 256 : start += step * 2) {
+    for (var step: usize = 128; step >= 2; step >>= 1) {
+        for (var start: usize = 0; start < 256; start += step * 2) {
             val root = z[i]
             i += 1
-            for (var j = start : j < start + step : j += 1) {
+            for (var j = start; j < start + step; j += 1) {
                 val t = reduce_q(root * a[j + step])
                 a[j + step] = reduce_q(a[j] + 3329 - t)
                 a[j] = reduce_q(a[j] + t)
@@ -42,23 +42,23 @@ private fun ntt(a: span<uint32>, z: span<uint32>) {
 
 private fun inverse_ntt(a: span<uint32>, z: span<uint32>) {
     var i: usize = 127
-    for (var step: usize = 2 : step <= 128 : step <<= 1) {
-        for (var start: usize = 0 : start < 256 : start += step * 2) {
+    for (var step: usize = 2; step <= 128; step <<= 1) {
+        for (var start: usize = 0; start < 256; start += step * 2) {
             val root = z[i]
             i -= 1
-            for (var j = start : j < start + step : j += 1) {
+            for (var j = start; j < start + step; j += 1) {
                 val t = a[j]
                 a[j] = reduce_q(t + a[j + step])
                 a[j + step] = reduce_q(root * (3329 + a[j + step] - t))
             }
         }
     }
-    for (var j: usize = 0 : j < 256 : j += 1) a[j] = reduce_q(3303 * a[j])
+    for (var j: usize = 0; j < 256; j += 1) a[j] = reduce_q(3303 * a[j])
 }
 
 // Accumulate a product in the 128 quadratic factors of the NTT domain.
 private fun accumulate(acc: span<uint32>, a: span<uint32>, b: span<uint32>, z: span<uint32>) {
-    for (var i: usize = 0 : i < 256 : i += 2) {
+    for (var i: usize = 0; i < 256; i += 2) {
         var gamma = z[64 + (i >> 2)]
         if ((i & 2) != 0) gamma = 3329 - gamma
         val high = reduce_q(a[i + 1] * b[i + 1])
@@ -72,7 +72,7 @@ private fun accumulate(acc: span<uint32>, a: span<uint32>, b: span<uint32>, z: s
 private fun sample_matrix(a: span<uint32>, rho: span<view uint8>, column: usize, row: usize) {
     var state: uint64[25] = {}
     val lanes = span<uint64>(state)
-    for (var i: usize = 0 : i < 32 : i += 1) {
+    for (var i: usize = 0; i < 32; i += 1) {
         lanes[i >> 3] |= (uint64)rho[i] << (8 * (i & 7))
     }
     lanes[4] = (uint64)column | ((uint64)row << 8) | ((uint64)31 << 16)
@@ -82,7 +82,7 @@ private fun sample_matrix(a: span<uint32>, rho: span<view uint8>, column: usize,
         keccak_f1600(lanes)
         var bits: uint64 = 0
         var available = 0
-        for (var j: usize = 0 : j < 168 : j += 1) {
+        for (var j: usize = 0; j < 168; j += 1) {
             val octet = (lanes[j >> 3] >> (8 * (j & 7))) & 255
             bits |= octet << available
             available += 8
@@ -104,13 +104,13 @@ private fun sample_matrix(a: span<uint32>, rho: span<view uint8>, column: usize,
 private fun sample_noise(a: span<uint32>, seed: span<view uint8>, nonce: usize, eta: usize) {
     var input: uint8[33] = {}
     var buffer: uint8[192] = {}
-    for (var i: usize = 0 : i < 32 : i += 1) input[i] = seed[i]
+    for (var i: usize = 0; i < 32; i += 1) input[i] = seed[i]
     input[32] = (uint8)nonce
     shake256(span<uint8>(buffer).subspan(0, 64 * eta), span<view uint8>(input))
     val bytes = span<view uint8>(buffer)
-    for (var i: usize = 0 : i < 256 : i += 1) {
+    for (var i: usize = 0; i < 256; i += 1) {
         var diff: uint32 = 3329
-        for (var j: usize = 0 : j < eta : j += 1) {
+        for (var j: usize = 0; j < eta; j += 1) {
             val x = 2 * eta * i + j
             val y = x + eta
             diff += (uint32)((bytes[x >> 3] >> (x & 7)) & 1)
@@ -128,7 +128,7 @@ private fun pack_poly(dst: span<uint8>, a: span<uint32>, width: usize) {
     var bits: uint32 = 0
     var available: usize = 0
     var offset: usize = 0
-    for (var i: usize = 0 : i < 256 : i += 1) {
+    for (var i: usize = 0; i < 256; i += 1) {
         var v = a[i]
         if (width != 12) v = divide_q((v << width) + 1664) & (((uint32)1 << width) - 1)
         bits |= v << available
@@ -146,7 +146,7 @@ private fun unpack_poly(a: span<uint32>, src: span<view uint8>, width: usize) {
     var bits: uint32 = 0
     var available: usize = 0
     var offset: usize = 0
-    for (var i: usize = 0 : i < 256 : i += 1) {
+    for (var i: usize = 0; i < 256; i += 1) {
         while (available < width) {
             bits |= (uint32)src[offset] << available
             offset += 1
@@ -178,7 +178,7 @@ private fun v_width(k: usize): usize {
 private fun ciphertext_size(k: usize): usize = 32 * (k * u_width(k) + v_width(k))
 
 private fun noise_vector(v: span<uint32>, seed: span<view uint8>, k: usize, z: span<uint32>) {
-    for (var i: usize = 0 : i < k : i += 1) {
+    for (var i: usize = 0; i < k; i += 1) {
         val p = v.subspan(i * 256, 256)
         sample_noise(p, seed, i, eta_one(k))
         ntt(p, z)
@@ -194,7 +194,7 @@ private fun rank(ek_size: usize): usize {
 }
 
 private fun canonical_key(ek: span<view uint8>, k: usize): bool {
-    for (var i: usize = 0 : i < 384 * k : i += 3) {
+    for (var i: usize = 0; i < 384 * k; i += 3) {
         val pair = (uint32)ek[i] | ((uint32)ek[i + 1] << 8) | ((uint32)ek[i + 2] << 16)
         if ((pair & 4095) >= 3329 || (pair >> 12) >= 3329) return false
     }
@@ -206,7 +206,7 @@ private fun matrix_row(acc: span<uint32>, rho: span<view uint8>, v: span<uint32>
                        z: span<uint32>, k: usize, row: usize, transpose: bool) {
     var poly: uint32[256] = {}
     val a = span<uint32>(poly)
-    for (var j: usize = 0 : j < k : j += 1) {
+    for (var j: usize = 0; j < k; j += 1) {
         if (transpose) sample_matrix(a, rho, row, j)
         else sample_matrix(a, rho, j, row)
         accumulate(acc, a, v.subspan(256 * j, 256), z)
@@ -214,9 +214,11 @@ private fun matrix_row(acc: span<uint32>, rho: span<view uint8>, v: span<uint32>
 }
 
 /**
- * Generate a key pair from 64 fresh, uniformly random bytes d || z.
- * Supply disjoint buffers. Exact ek/dk sizes select ML-KEM-512 (800/1632),
- * ML-KEM-768 (1184/2400) or ML-KEM-1024 (1568/3168). Wrong sizes return false.
+ * Generates an ML-KEM encapsulation key and decapsulation key from 64 fresh, uniformly random
+ * bytes (`d` followed by `z`).
+ *
+ * Use separate buffers. The exact `ek` and `dk` sizes in bytes select ML-KEM-512 (800 and 1632),
+ * ML-KEM-768 (1184 and 2400) or ML-KEM-1024 (1568 and 3168). Invalid sizes return `false`.
  */
 nodiscard fun mlkem_keygen(ek: span<uint8>, dk: span<uint8>, seed: span<view uint8>): bool {
     val k = rank(ek.length)
@@ -224,7 +226,7 @@ nodiscard fun mlkem_keygen(ek: span<uint8>, dk: span<uint8>, seed: span<view uin
 
     var input: uint8[33] = {}
     var expanded: uint8[64] = {}
-    for (var i: usize = 0 : i < 32 : i += 1) input[i] = seed[i]
+    for (var i: usize = 0; i < 32; i += 1) input[i] = seed[i]
     input[32] = (uint8)k
     sha3_512(span<uint8>(expanded), span<view uint8>(input))
     val rho = span<view uint8>(expanded).subspan(0, 32)
@@ -240,27 +242,27 @@ nodiscard fun mlkem_keygen(ek: span<uint8>, dk: span<uint8>, seed: span<view uin
     val public_key = span<uint8>(encoded)
     roots(z)
     noise_vector(s, sigma, k, z)
-    for (var i: usize = 0 : i < k : i += 1) {
+    for (var i: usize = 0; i < k; i += 1) {
         pack_poly(dk.subspan(384 * i, 384), s.subspan(256 * i, 256), 12)
         sample_noise(t, sigma, k + i, eta_one(k))
         ntt(t, z)
         matrix_row(t, rho, s, z, k, i, false)
         pack_poly(public_key.subspan(384 * i, 384), t, 12)
     }
-    for (var i: usize = 0 : i < 32 : i += 1) public_key[384 * k + i] = rho[i]
-    for (var i: usize = 0 : i < ek.length : i += 1) {
+    for (var i: usize = 0; i < 32; i += 1) public_key[384 * k + i] = rho[i]
+    for (var i: usize = 0; i < ek.length; i += 1) {
         ek[i] = public_key[i]
         dk[384 * k + i] = public_key[i]
     }
     sha3_256(dk.subspan(768 * k + 32, 32), span<view uint8>(encoded).subspan(0, ek.length))
-    for (var i: usize = 0 : i < 32 : i += 1) dk[768 * k + 64 + i] = seed[32 + i]
+    for (var i: usize = 0; i < 32; i += 1) dk[768 * k + 64 + i] = seed[32 + i]
     secure_zero(span<uint8>(input))
     secure_zero(span<uint8>(expanded))
     return true
 }
 
 private fun add_poly(a: span<uint32>, b: span<uint32>) {
-    for (var i: usize = 0 : i < 256 : i += 1) a[i] = reduce_q(a[i] + b[i])
+    for (var i: usize = 0; i < 256; i += 1) a[i] = reduce_q(a[i] + b[i])
 }
 
 private fun encrypt(ct: span<uint8>, ek: span<view uint8>, m: span<view uint8>,
@@ -278,16 +280,16 @@ private fun encrypt(ct: span<uint8>, ek: span<view uint8>, m: span<view uint8>,
     val dv = v_width(k)
     roots(z)
     noise_vector(y, r, k, z)
-    for (var i: usize = 0 : i < k : i += 1) {
-        for (var j: usize = 0 : j < 256 : j += 1) acc[j] = 0
+    for (var i: usize = 0; i < k; i += 1) {
+        for (var j: usize = 0; j < 256; j += 1) acc[j] = 0
         matrix_row(acc, rho, y, z, k, i, true)
         inverse_ntt(acc, z)
         sample_noise(tmp, r, k + i, 2)
         add_poly(acc, tmp)
         pack_poly(ct.subspan(32 * du * i, 32 * du), acc, du)
     }
-    for (var j: usize = 0 : j < 256 : j += 1) acc[j] = 0
-    for (var i: usize = 0 : i < k : i += 1) {
+    for (var j: usize = 0; j < 256; j += 1) acc[j] = 0
+    for (var i: usize = 0; i < k; i += 1) {
         unpack_poly(tmp, ek.subspan(384 * i, 384), 12)
         accumulate(acc, tmp, y.subspan(256 * i, 256), z)
     }
@@ -311,7 +313,7 @@ private fun decrypt(m: span<uint8>, dk: span<view uint8>, ct: span<view uint8>, 
     val du = u_width(k)
     val dv = v_width(k)
     roots(z)
-    for (var i: usize = 0 : i < k : i += 1) {
+    for (var i: usize = 0; i < k; i += 1) {
         unpack_poly(u, ct.subspan(32 * du * i, 32 * du), du)
         ntt(u, z)
         unpack_poly(s, dk.subspan(384 * i, 384), 12)
@@ -319,15 +321,17 @@ private fun decrypt(m: span<uint8>, dk: span<view uint8>, ct: span<view uint8>, 
     }
     inverse_ntt(acc, z)
     unpack_poly(u, ct.subspan(32 * du * k, 32 * dv), dv)
-    for (var i: usize = 0 : i < 256 : i += 1) acc[i] = reduce_q(u[i] + 3329 - acc[i])
+    for (var i: usize = 0; i < 256; i += 1) acc[i] = reduce_q(u[i] + 3329 - acc[i])
     pack_poly(m, acc, 1)
 }
 
 
 /**
- * Write a ciphertext (768, 1088 or 1568 bytes) and 32-byte shared secret.
- * Supply 32 fresh, uniformly random bytes as coins. Buffers must be disjoint.
- * Returns false before writing for incorrect lengths or a noncanonical key.
+ * Encapsulates a 32-byte shared secret for the recipient and writes the ciphertext to `ct`.
+ *
+ * Use separate buffers and 32 fresh, uniformly random bytes for `coins`. ML-KEM-512, 768 and 1024
+ * require 768, 1088 and 1568 ciphertext bytes respectively. Incorrect sizes or a noncanonical key
+ * return `false` without writing.
  */
 nodiscard fun mlkem_encapsulate(ct: span<uint8>, secret: span<uint8>, ek: span<view uint8>,
                                 coins: span<view uint8>): bool {
@@ -337,11 +341,11 @@ nodiscard fun mlkem_encapsulate(ct: span<uint8>, secret: span<uint8>, ek: span<v
 
     var input: uint8[64] = {}
     var expanded: uint8[64] = {}
-    for (var i: usize = 0 : i < 32 : i += 1) input[i] = coins[i]
+    for (var i: usize = 0; i < 32; i += 1) input[i] = coins[i]
     sha3_256(span<uint8>(input).subspan(32, 32), ek)
     sha3_512(span<uint8>(expanded), span<view uint8>(input))
     encrypt(ct, ek, coins, span<view uint8>(expanded).subspan(32, 32), k)
-    for (var i: usize = 0 : i < 32 : i += 1) secret[i] = expanded[i]
+    for (var i: usize = 0; i < 32; i += 1) secret[i] = expanded[i]
     secure_zero(span<uint8>(input))
     secure_zero(span<uint8>(expanded))
     return true
@@ -349,15 +353,18 @@ nodiscard fun mlkem_encapsulate(ct: span<uint8>, secret: span<uint8>, ek: span<v
 
 private constant_time fun select_secret(dst: span<uint8>, candidate: span<view uint8>,
                                         fallback: span<view uint8>, valid: bool) {
-    for (var i: usize = 0 : i < 32 : i += 1) {
+    for (var i: usize = 0; i < 32; i += 1) {
         dst[i] = constant_time_select(valid, candidate[i], fallback[i])
     }
 }
 
 /**
- * Write a 32-byte shared secret. Buffers must be disjoint. Incorrect lengths
- * or a failed key hash check return false before writing. A ciphertext of
- * the right length always yields a secret, including on implicit rejection.
+ * Derives a 32-byte shared secret from the ciphertext and decapsulation key. Use separate
+ * buffers.
+ *
+ * **Returns** `false` without writing on a length or key hash error. With a valid key, even a
+ * rejected ciphertext of the expected length yields a secret. Success alone does not authenticate
+ * the peer.
  */
 nodiscard fun mlkem_decapsulate(secret: span<uint8>, dk: span<view uint8>, ct: span<view uint8>): bool {
     if (dk.length != 1632 && dk.length != 2400 && dk.length != 3168) return false
@@ -374,7 +381,7 @@ nodiscard fun mlkem_decapsulate(secret: span<uint8>, dk: span<view uint8>, ct: s
     var expanded: uint8[64] = {}
     var expected: uint8[1568] = {}
     decrypt(span<uint8>(input).subspan(0, 32), dk, ct, k)
-    for (var i: usize = 0 : i < 32 : i += 1) input[32 + i] = h[i]
+    for (var i: usize = 0; i < 32; i += 1) input[32 + i] = h[i]
     sha3_512(span<uint8>(expanded), span<view uint8>(input))
     encrypt(span<uint8>(expected).subspan(0, ct.length), ek,
             span<view uint8>(input).subspan(0, 32), span<view uint8>(expanded).subspan(32, 32), k)
@@ -383,8 +390,8 @@ nodiscard fun mlkem_decapsulate(secret: span<uint8>, dk: span<view uint8>, ct: s
     var rejection: uint8[1600] = {}
     var fallback: uint8[32] = {}
     val bytes = span<uint8>(rejection)
-    for (var i: usize = 0 : i < 32 : i += 1) bytes[i] = dk[768 * k + 64 + i]
-    for (var i: usize = 0 : i < ct.length : i += 1) bytes[32 + i] = ct[i]
+    for (var i: usize = 0; i < 32; i += 1) bytes[i] = dk[768 * k + 64 + i]
+    for (var i: usize = 0; i < ct.length; i += 1) bytes[32 + i] = ct[i]
     shake256(span<uint8>(fallback), span<view uint8>(rejection).subspan(0, 32 + ct.length))
     val valid = constant_time_equal(ct, span<view uint8>(expected).subspan(0, ct.length))
     select_secret(secret, span<view uint8>(expanded), span<view uint8>(fallback), valid)

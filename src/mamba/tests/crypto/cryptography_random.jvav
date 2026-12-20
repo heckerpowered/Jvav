@@ -1,0 +1,29 @@
+// Supply a single ACVP random input on request. Without a supplied input, complete the
+// first chunk of a long request and fail after writing partial output on the next call.
+namespace std.crypto.random.device
+
+import std.memory
+import std.runtime
+
+var supplied: uint8[64] = {}
+var available: usize = 0
+
+fun supply(input: span<view uint8>) {
+    val length = input.length
+    if (length > 64) fastfail()
+    for (var i: usize = 0; i < length; i += 1) supplied[i] = input[i]
+    available = length
+}
+
+unsafe fun random_chunk(dst: uint8*, length: usize): bool {
+    unsafe {
+        val output = span<uint8>(dst, length)
+        if (available == length && length <= 64) {
+            for (var i: usize = 0; i < length; i += 1) output[i] = supplied[i]
+            available = 0
+            return true
+        }
+        for (var i: usize = 0; i < length; i += 1) output[i] = 0x5a
+        return length == 256
+    }
+}

@@ -8,8 +8,16 @@
 
 namespace mamba {
     std::string path_name(std::string_view spelling);
+    // In a normalized type name a final view qualifies the pointer slot.
+    // A view followed by another star qualifies that star's pointee instead.
+    inline bool read_only_pointer(std::string_view name) { return name.ends_with("*view"); }
+    inline bool pointer_spelling(std::string_view name) { return name.ends_with('*') || read_only_pointer(name); }
     std::string qualify(std::string_view space, std::string_view name);
     std::string_view short_name(std::string_view name);
+    // Generated C++ declarations share one source namespace. A qualified
+    // spelling gets a distinct local identifier without flattening scopes.
+    std::string cpp_import_name(std::string_view path);
+    std::string cpp_import_spelling(std::string_view local);
 
     inline std::string private_name(std::string_view name, std::size_t file_index) {
         return std::string(name) + "$private" + std::to_string(file_index);
@@ -57,7 +65,11 @@ namespace mamba {
         // precedence over imports. Never use import order to resolve a tie.
         template<class Table>
         auto lookup(const Table& entries, std::string_view path, bool& ambiguous) const {
-            if (path.contains('.')) return entries.find(path);
+            if (path.contains('.')) {
+                const auto exact = entries.find(path);
+                if (exact != entries.end() || !path.starts_with("cpp.") || !path.substr(4).contains('.')) return exact;
+                return entries.find("cpp." + cpp_import_name(path.substr(4)));
+            }
             auto result = entries.find(qualify(name, path));
             if (result != entries.end()) return result;
             for (const auto& imported : imports) {
@@ -105,6 +117,7 @@ namespace mamba {
         std::vector<field_access> access{};
         type_symbol span_pointer = type_symbol::error;
         bool opaque_class = false;
+        bool incomplete = false;
         bool is_union = false;
         std::size_t alignment = 0;
         std::size_t packing = 0;
@@ -114,6 +127,12 @@ namespace mamba {
         type_symbol vector_element = type_symbol::error;
         type_symbol vector_allocator = type_symbol::error;
         bool closure_environment = false;
+        bool implicit_copy = false;
+        // Only the generated binding may assemble or inspect the owner/address pair.
+        bool cpp_object() const {
+            return name.starts_with("cpp.") && fields.size() == 2 &&
+                fields[0].first == "_cpp_owner" && fields[1].first == "_cpp_address";
+        }
         bool operator==(const native_type&) const = default;
     };
 
@@ -131,6 +150,7 @@ namespace mamba {
         // Only aliases of a range or distinct type need a scalar identity.
         std::optional<std::size_t> alias_of{};
         callback_paths callbacks{};
+        bool read_only = false;
         bool distinct() const { return kind == scalar_kind::distinct; }
         bool operator==(const named_scalar&) const = default;
     };
@@ -190,7 +210,8 @@ namespace mamba {
         }
         type_symbol function_type(const function_signature& signature) const;
         type_symbol intern_signature(function_signature signature);
-        void resolve_function_types(pending_types& pending);
+        void resolve_signatures_and_aliases(pending_types& pending);
+        bool read_only_alias(const namespace_scope& scope, std::string_view name) const;
 
         bool operator==(const declaration_index&) const = default;
         void collect(std::size_t index, std::string_view source, const syntax_tree& tree, pending_types& pending);
@@ -198,6 +219,15 @@ namespace mamba {
         type_symbol resolve(const namespace_scope& scope, std::string_view name, bool& ambiguous) const;
         const enumeration& definition(type_symbol type) const;
         const native_type& native_definition(type_symbol type) const;
+        bool borrowed_by_default(type_symbol type) const {
+            if (!is_struct_type(type)) return is_class_type(type);
+            const auto& record = native_definition(type);
+            return !record.implicit_copy && !record.is_union && record.span_pointer == type_symbol::error;
+        }
+        bool incomplete(type_symbol type) const {
+            if (is_fixed_array(type)) type = fixed_element(type);
+            return is_struct_type(type) && native_definition(type).incomplete;
+        }
         type_symbol vector_element(type_symbol type) const {
             return is_class_type(type) ? native_definition(type).vector_element : type_symbol::error;
         }

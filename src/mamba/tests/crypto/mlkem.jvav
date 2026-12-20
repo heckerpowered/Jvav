@@ -2,7 +2,7 @@ import std.crypto.mlkem
 import std.memory
 
 unsafe fun run_kem(dst: uint8*, size: usize, second: uint8*, count: usize,
-                   key: const uint8*, length: usize, extra: const uint8*, n: usize, op: int): int {
+                   key: view uint8*, length: usize, extra: view uint8*, n: usize, op: int): int {
     unsafe {
         val output = span<uint8>(dst, size)
         val input = span<view uint8>(key, length)

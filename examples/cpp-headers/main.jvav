@@ -1,0 +1,20 @@
+import cpp <algorithm>
+import cpp <iostream>
+import cpp <map>
+import cpp <numeric>
+
+fun main(): int {
+    try {
+        unsafe {
+            val scores = map<string, int>()
+            scores["Alice"] = 100
+            scores["Bob"] = clamp(85, 0, 100)
+            val step = gcd(scores["Alice"], scores["Bob"])
+            cout << "Alice " << scores["Alice"] << ", Bob " << scores["Bob"] << endl
+            cout << "Score step " << step << endl
+        }
+        return 0
+    } catch {
+        return 1
+    }
+}

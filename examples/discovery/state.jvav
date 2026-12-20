@@ -1,0 +1,43 @@
+import std.io
+
+struct user_account {
+    mut var enabled: bool
+    mut var score: int
+}
+fun disable(user: mut user_account) {
+    user.enabled = false
+}
+fun reset_score(user: mut user_account) {
+    user.score = 0
+}
+fun enable(user: mut user_account) {
+    user.enabled = true
+}
+fun batch(user: mut user_account) {
+    disable(user)
+    reset_score(user)
+    disable(user)
+}
+
+fun increment(user: mut user_account) {
+    user.score += 1
+}
+
+fun decrement(user: mut user_account) {
+    user.score -= 1
+}
+
+fun flip(user: mut user_account) {
+    user.enabled = !user.enabled
+}
+
+fun mark(user: mut user_account) {
+    user.enabled = false
+    println("disabled")
+}
+
+fun twice(user: mut user_account) {
+    mark(user)
+    reset_score(user)
+    mark(user)
+}

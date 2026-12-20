@@ -4,9 +4,13 @@ import std.io.buffer
 import std.memory
 import std.system
 
+/** Tracks formatted bytes in a fixed block of memory with no overflow destination. */
 struct memory_print_buffer {
+    /** Points to the start of the borrowed output buffer. */
     val data: uint8*
+    /** Gets the total number of writable bytes in the buffer. */
     val capacity: usize
+    /** Counts the bytes currently buffered, starting at `data`. */
     var used: usize
 }
 
@@ -22,22 +26,57 @@ private noexcept fun print_memory<T...>(buffer: byte_buffer, newline: bool, item
     return true
 }
 
+/**
+ * Appends the values to the byte buffer without adding a newline. No separators are
+ * inserted.
+ *
+ * **Returns** `true` on success. If the output does not fit or formatting fails, returns
+ * `false` and leaves `size` unchanged.
+ */
 fun print<byte_buffer, T...>(buffer: byte_buffer, items: view T...): bool =
     print_memory(buffer, false, items...)
 
+/**
+ * Appends the values to the byte buffer and appends a line feed (LF). No separators are
+ * inserted.
+ *
+ * **Returns** `true` on success. If the output does not fit or formatting fails, returns
+ * `false` and leaves `size` unchanged.
+ */
 fun println<byte_buffer, T...>(buffer: byte_buffer, items: view T...): bool =
     print_memory(buffer, true, items...)
 
+/**
+ * Appends the values to the byte buffer without adding a newline. No separators are
+ * inserted.
+ *
+ * **Returns** `true` on success. If the output does not fit or formatting fails, returns
+ * `false` and leaves `size` unchanged.
+ */
 fun byte_buffer.print<T...>(items: view T...): bool = print(this, items...)
+
+/**
+ * Appends the values to the byte buffer and appends a line feed (LF). No separators are
+ * inserted.
+ *
+ * **Returns** `true` on success. If the output does not fit or formatting fails, returns
+ * `false` and leaves `size` unchanged.
+ */
 fun byte_buffer.println<T...>(items: view T...): bool = println(this, items...)
 
+/** Tracks formatted bytes waiting to be written to a stream. */
 struct stream_print_buffer {
+    /** Identifies the stream that receives buffered bytes. */
     val channel: stream
+    /** Points to the start of the borrowed output buffer. */
     val data: uint8*
+    /** Gets the total number of writable bytes in the buffer. */
     val capacity: usize
+    /** Counts the bytes currently buffered, starting at `data`. */
     var used: usize
 }
 
+/** Writes pending bytes to the stream. On failure, keeps the unwritten suffix for the next attempt. */
 unsafe fun drain_print_buffer<stream_print_buffer*>(output: stream_print_buffer*): bool
     unsafe requires __exclusive(output) {
     unsafe {
@@ -60,11 +99,40 @@ private noexcept inline fun print_to_stream_buffer<T...>(buffer: buffered_stream
     }
 }
 
+/**
+ * Writes the values to the buffered stream without adding a newline. No separators are
+ * inserted.
+ *
+ * **Returns** `true` on success, or `false` on failure. Call `flush` to send any bytes still
+ * in the buffer.
+ */
 inline fun print<buffered_stream, T...>(buffer: buffered_stream, items: view T...): bool =
     print_to_stream_buffer(buffer, false, items...)
 
+/**
+ * Writes the values to the buffered stream and appends a line feed (LF). No separators are
+ * inserted.
+ *
+ * **Returns** `true` on success, or `false` on failure. Call `flush` to send any bytes still
+ * in the buffer.
+ */
 inline fun println<buffered_stream, T...>(buffer: buffered_stream, items: view T...): bool =
     print_to_stream_buffer(buffer, true, items...)
 
+/**
+ * Writes the values to the buffered stream without adding a newline. No separators are
+ * inserted.
+ *
+ * **Returns** `true` on success, or `false` on failure. Call `flush` to send any bytes still
+ * in the buffer.
+ */
 inline fun buffered_stream.print<T...>(items: view T...): bool = print(this, items...)
+
+/**
+ * Writes the values to the buffered stream and appends a line feed (LF). No separators are
+ * inserted.
+ *
+ * **Returns** `true` on success, or `false` on failure. Call `flush` to send any bytes still
+ * in the buffer.
+ */
 inline fun buffered_stream.println<T...>(items: view T...): bool = println(this, items...)

@@ -809,6 +809,7 @@ namespace mamba {
             }
         }
         const auto language = compilation.files.empty() ? language_pack{} : compilation.files.front().syntax.language;
+        if (compilation.has_dynamic_imports) throw std::invalid_argument(language(msg::dynamic_import_target));
         if (name.empty() || name.find_first_of(".;[/\\:<>") != std::string_view::npos || name.find('\0') != std::string_view::npos) {
             throw std::invalid_argument(language(msg::managed_name, name));
         }

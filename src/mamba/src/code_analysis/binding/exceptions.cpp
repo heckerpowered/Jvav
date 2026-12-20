@@ -16,7 +16,13 @@ namespace mamba {
         return { first, first + static_cast<std::int32_t>(type.members.size()) - 1 };
     }
 
+    std::int32_t exception_code(const compilation_context& context, exception_value value) {
+        if (value == import_failure) return import_failure_code;
+        return context.declarations.definition(value.type).first_exception + value.ordinal;
+    }
+
     std::string exception_name(const compilation_context& context, exception_value value) {
+        if (value == import_failure) return "dynamic_import_error";
         const auto& type = context.declarations.definition(value.type);
         return type.name + "." + type.members.at(value.ordinal);
     }
@@ -29,9 +35,6 @@ namespace mamba::detail {
         class exception_analysis {
             const compilation_context& context;
             const compilation_unit_result& file;
-            std::int32_t code(exception_value value) const {
-                return context.declarations.definition(value.type).first_exception + value.ordinal;
-            }
 
         public:
             exception_analysis(const compilation_context& context, const compilation_unit_result& file) : context(context), file(file) {}
@@ -61,7 +64,7 @@ namespace mamba::detail {
                         collect(attempt->body, nested);
                         for (const auto& handler : attempt->handlers) {
                             const auto range = exception_pattern(context, file, handler.pattern);
-                            const auto matched = std::erase_if(nested, [&](auto e) { return range.contains(code(e)); });
+                            const auto matched = std::erase_if(nested, [&](auto e) { return range.contains(exception_code(context, e)); });
                             if (matched) pending.push_back(handler.body);
                         }
                         result.insert(nested.begin(), nested.end());
@@ -124,7 +127,7 @@ namespace mamba::detail {
                     if (refined) refined->blocks[id.index].handlers.clear();
                     for (const auto& handler : block.handlers) {
                         const auto range = exception_pattern(context, file, handler.pattern);
-                        if (!std::erase_if(raised, [&](auto e) { return range.contains(code(e)); })) continue;
+                        if (!std::erase_if(raised, [&](auto e) { return range.contains(exception_code(context, e)); })) continue;
                         visit(handler.target);
                         if (refined) refined->blocks[id.index].handlers.push_back(handler);
                     }
@@ -167,6 +170,12 @@ namespace mamba::detail {
                 auto* fn = std::get_if<function_symbol>(&file.symbols[j].value);
                 if (!fn) continue;
                 fn->exceptions.clear();
+                if (context.has_dynamic_imports) {
+                    const auto* declaration = std::get_if<function_declaration>(&file.syntax.tree[fn->declaration].value);
+                    const auto* external = declaration ? declaration->external() : nullptr;
+                    if (external && external->dynamic() && !external->optional() && !external->fallback)
+                        fn->exceptions.insert(import_failure);
+                }
                 if (active && file.flow_for(fn->declaration)) enqueue({ i, j });
             }
         }

@@ -1,9 +1,13 @@
 namespace std.format
 
 /**
- * Formats a signed integer in base 2 through 16, using lowercase digits.
- * Negative values have a leading minus sign. No prefix or padding is added.
- * Returns the empty string for an unsupported base.
+ * Converts a signed integer to a string in base 2 through 16, using lowercase letters and no
+ * prefix or padding.
+ *
+ * **Returns** The digits with a leading minus sign for negative values, or an empty string for an
+ * unsupported base.
+ *
+ * **Example** `format_int(-31, 16)` returns `"-1f"`.
  */
 constexpr fun format_int(value: int64, base: int): string {
     if (base < 2 || base > 16) return ""
@@ -23,22 +27,100 @@ constexpr fun format_int(value: int64, base: int): string {
     return result
 }
 
+/**
+ * Returns the binary string for a signed integer, without a prefix or padding.
+ *
+ * **Example** `binary(-42)` returns `"-101010"`.
+ */
 constexpr fun binary(value: int64): string = format_int(value, 2)
+/**
+ * Returns the octal string for a signed integer, without a prefix or padding.
+ *
+ * **Example** `octal(-42)` returns `"-52"`.
+ */
 constexpr fun octal(value: int64): string = format_int(value, 8)
+/**
+ * Returns the decimal string for a signed integer, without a prefix or padding.
+ *
+ * **Example** `decimal(-42)` returns `"-42"`.
+ */
 constexpr fun decimal(value: int64): string = format_int(value, 10)
+/**
+ * Returns the lowercase hexadecimal string for a signed integer, without a prefix or padding.
+ *
+ * **Example** `hexadecimal(-42)` returns `"-2a"`.
+ */
 constexpr fun hexadecimal(value: int64): string = format_int(value, 16)
 
+/**
+ * Converts a signed integer to a string in base 2 through 16, using lowercase letters and no
+ * prefix or padding.
+ *
+ * **Returns** The digits with a leading minus sign for negative values, or an empty string for an
+ * unsupported base.
+ *
+ * **Example** `format_int(-31, 16)` returns `"-1f"`.
+ */
 constexpr fun int.format_int(base: int): string = format_int(this, base)
+/**
+ * Converts a signed integer to a string in base 2 through 16, using lowercase letters and no
+ * prefix or padding.
+ *
+ * **Returns** The digits with a leading minus sign for negative values, or an empty string for an
+ * unsupported base.
+ *
+ * **Example** `format_int(-31, 16)` returns `"-1f"`.
+ */
 constexpr fun int64.format_int(base: int): string = format_int(this, base)
 
+/**
+ * Returns the binary string for a signed integer, without a prefix or padding.
+ *
+ * **Example** `binary(-42)` returns `"-101010"`.
+ */
 constexpr fun int.binary(): string = binary(this)
+/**
+ * Returns the binary string for a signed integer, without a prefix or padding.
+ *
+ * **Example** `binary(-42)` returns `"-101010"`.
+ */
 constexpr fun int64.binary(): string = binary(this)
 
+/**
+ * Returns the octal string for a signed integer, without a prefix or padding.
+ *
+ * **Example** `octal(-42)` returns `"-52"`.
+ */
 constexpr fun int.octal(): string = octal(this)
+/**
+ * Returns the octal string for a signed integer, without a prefix or padding.
+ *
+ * **Example** `octal(-42)` returns `"-52"`.
+ */
 constexpr fun int64.octal(): string = octal(this)
 
+/**
+ * Returns the decimal string for a signed integer, without a prefix or padding.
+ *
+ * **Example** `decimal(-42)` returns `"-42"`.
+ */
 constexpr fun int.decimal(): string = decimal(this)
+/**
+ * Returns the decimal string for a signed integer, without a prefix or padding.
+ *
+ * **Example** `decimal(-42)` returns `"-42"`.
+ */
 constexpr fun int64.decimal(): string = decimal(this)
 
+/**
+ * Returns the lowercase hexadecimal string for a signed integer, without a prefix or padding.
+ *
+ * **Example** `hexadecimal(-42)` returns `"-2a"`.
+ */
 constexpr fun int.hexadecimal(): string = hexadecimal(this)
+/**
+ * Returns the lowercase hexadecimal string for a signed integer, without a prefix or padding.
+ *
+ * **Example** `hexadecimal(-42)` returns `"-2a"`.
+ */
 constexpr fun int64.hexadecimal(): string = hexadecimal(this)

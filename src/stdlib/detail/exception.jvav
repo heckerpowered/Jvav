@@ -1,0 +1,19 @@
+namespace std.detail.native
+
+import std.io.device
+import std.system
+
+// The wrapper supplies one complete UTF-8 line. Write it directly to the
+// error device so reporting does not depend on print templates or buffering.
+unsafe noexcept fun report_uncaught_exception(message: view uint8*, length: usize)
+    unsafe requires __readable(message, length) {
+    val output = standard_error()
+    var sent: usize = 0
+    while (sent < length) {
+        unsafe {
+            val written = jvav_stream_write(output, &message[sent], length - sent)
+            if (written == 0 || written > length - sent) return
+            sent += written
+        }
+    }
+}

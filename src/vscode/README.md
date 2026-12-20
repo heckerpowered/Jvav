@@ -12,6 +12,52 @@ For a manual installation, download `jvav-vscode-<platform>.vsix` from [GitHub R
 
 For an untitled document, select **Jvav** as the language mode. To associate another file extension with Jvav, map its filename pattern to `jvav` in `files.associations`.
 
+## Import C headers
+
+In a trusted workspace, use `import C "stdio.h"` or `import C "./local.h"`. The server runs external Clang using the same C declaration importer as Mamba. Set `MAMBA_CLANG` in the editor environment to select another Clang executable. Set `jvav.server.cIncludePaths` to a list of include directories for the editor and use matching `-I` options for builds.
+
+The editor and compiler check supported system calls at each use. For example, `discard printf(c"pid=%d\n", getpid())` can be written directly with `stdio.h` and `unistd.h` imported. Unknown formats and raw pointers with unproven storage still require `unsafe`.
+
+For a native library, write `import C "sqlite3.h" link "sqlite3"` or put `link "sqlite3"` on its own line among the imports. Both forms request the library when you run or debug. Use a library name without a linker flag or directory. The linker must be able to find the library.
+
+Type an opening quote after `import C` or a slash inside the path to complete files and directories. Use `./` to search beside the current file. Bare names also search the configured include paths and Clang's system include directories. Header extensions do not change the C language mode.
+
+Complete supported declarations, hover for signatures and use **Go to Definition** to open the original header. Save changes to headers before querying them. The server caches declarations across Jvav edits and tracks included headers for changes. It uses the host SDK and C language mode. For C++ projects, see the mixed build settings below.
+
+## Import C++ headers
+
+In a trusted workspace, type `import cpp <ve` to complete `<vector>`, or use `import cpp "./metrics.hpp"` for a local header. The server uses external Clang++ in C++20 mode. Set `MAMBA_CLANGXX` to select the executable and `jvav.server.cIncludePaths` to add header directories. Use matching `-I` options for command-line builds.
+
+Use any header that Clang++ can include. For example, import `<numeric>` and type `cpp.gc` to find `gcd`. With only system C++ headers imported, try `val n = optional<int>(gcd(84, 42))` from `<optional>` and `<numeric>`, then type `n.` to browse public methods. Complete candidates still need a valid C++ call and a result the bridge can represent.
+
+Hover shows the Jvav signature and C++ spelling when Clang++ supplies a source location. **Go to Definition** opens the original header. The server caches the header index and overload decisions separately. Edits that keep the same call types reuse previous results. Save a changed header, including an extensionless file, to refresh its dependents.
+
+F5 and Ctrl+F5 build a standalone Jvav file with header imports in one compiler invocation. See [C++ header imports and the STL](https://github.com/heckerpowered/Jvav/blob/main/docs/llvm.md#c-header-imports-and-the-stl) for the supported containers and stream operations.
+
+## Mix Jvav and C++
+
+In a trusted workspace, list the files for one mixed executable in `.vscode/settings.json`. Open a listed Jvav file to start the extension. F5 and Ctrl+F5 build these inputs together, leaving other entry points in the folder alone.
+
+```json
+{
+    "jvav.cpp.sources": ["Calculator.jvav", "math.cpp"],
+    "jvav.cpp.driver": "gcc"
+}
+```
+
+For a [named C++ module](https://github.com/heckerpowered/Jvav/blob/main/docs/llvm.md#named-c-modules), replace `math.cpp` with `math.cppm` in the list. Use `export module math;` and export the function definitions. In Jvav, write `import math`. If your interface starts with an explicit global module fragment (`module;`), the clangd integration uses its first active simple angle-bracket include, such as `#include <format>`, to load the callback declarations. Fragments with only quoted or nested include paths can still produce a clangd diagnostic.
+
+The default driver is `clang`. Select `gcc` for a Mamba build configured with GNU C++ and libstdc++. Both drivers use Clang to read declarations. See [mixed builds and compile-time strings](https://github.com/heckerpowered/Jvav/blob/main/docs/llvm.md#compile-time-strings-with-gcc) for toolchain requirements.
+
+Opening the workspace and saving a listed source refresh the generated declarations and compilation database under `.jvav/cpp/`. Keep this directory out of version control. Jvav navigation opens the generated declaration. For clangd, add the following to the workspace's `.clangd` file.
+
+```yaml
+CompileFlags:
+  CompilationDatabase: .jvav/cpp
+```
+
+For Microsoft's C/C++ extension, set `C_Cpp.default.compileCommands` to `${workspaceFolder}/.jvav/cpp/compile_commands.json`. If a save leaves Jvav with errors, C++ keeps the last usable Jvav declarations until those errors are resolved.
+
 ## Run and debug
 
 Open a Jvav file in a trusted window. Press **F5** to build and debug, or **Ctrl+F5** to run in the integrated terminal. Both commands also appear in the editor toolbar. You can start from any source in the project or from `build.jvav` itself. No `launch.json` is required.
@@ -29,9 +75,13 @@ fun main(): int {
 - An individual file in `jvav.projectRoots` runs independently. Outside a build project, a configured source directory groups its files for launch. Otherwise only the active file is compiled. Automatic grouping by `main` and `jvav.dependencyPaths` apply to editor analysis.
 - The extension saves modified inputs before compiling. The program needs a global entry point such as `fun main(): int`. Open **Output → Jvav Build** to see the compile and link commands and their diagnostics.
 
-The bundled Mamba compiler generates native object files. Install a C toolchain for the final link. The default linker driver is `/usr/bin/clang` on macOS, `cc` on Linux and `clang.exe` on Windows. Set `jvav.linker.path` to use another driver. To use a different Mamba build, set `jvav.compiler.path` to its absolute path.
+On Windows x64, Ctrl+F5 builds pure Jvav programs with Mamba's optimized console entry point and `lld-link.exe`. Install LLD on `PATH` or set `MAMBA_LLD_LINK` to its absolute path. This mode omits the default C runtime.
+
+F5 on Windows and both commands on macOS and Linux use a C toolchain for the final link. The default driver is `/usr/bin/clang` on macOS, `cc` on Linux and `clang.exe` on Windows. Setting `jvav.linker.path` selects the object-and-link workflow with that driver, including Ctrl+F5 on Windows. To use a different Mamba build, set `jvav.compiler.path` to its absolute path.
 
 For source debugging, install [CodeLLDB](https://marketplace.visualstudio.com/items?itemName=vadimcn.vscode-lldb). F5 builds with [`-g -O0`](https://github.com/heckerpowered/Jvav/blob/main/docs/llvm.md#command-line). On macOS, install the Xcode Command Line Tools for Clang and `dsymutil`. The **Run and Debug** view also accepts a `jvav` launch configuration with optional `args` and `stopOnEntry`.
+
+Even at `-O0`, Mamba can inline calls such as `println`. The first time the debugger stops on a line where Mamba reported an optimization, the extension shows a warning with the file and line number. Stepping may revisit that line or skip a call. The warning appears at most once per debug session. Older compilers that omit the report still work without the warning.
 
 ## Explore a file
 
@@ -40,7 +90,7 @@ Save this example as `sum.jvav`. Hover over the call to `sum` to see its signatu
 ```jvav
 fun sum(n: int): int {
     var total = 0
-    for (var i = 0 : i < n : i += 1) {
+    for (var i = 0; i < n; i += 1) {
         total += i
     }
     return total
@@ -50,6 +100,7 @@ val answer = sum(10)
 ```
 
 - **Find All References** (Shift+F12) shows where a symbol is used. **Go to Symbol in Editor** lists top-level functions and variables.
+- **Signature Help** lists ordinary overloads with the selected signature first. Hover, F12 and references follow that overload. If no overload matches, you can still inspect the candidate signatures.
 - **Trigger Suggest** offers keywords, types and names visible at the cursor.
 - TextMate provides syntax highlighting. Semantic highlighting distinguishes functions, parameters, variables, read-only bindings, types and enum members. Your theme controls the colors.
 - Mamba reports diagnostics as you edit. The server supports English and Simplified Chinese and uses the client locale when available. See [diagnostic language packs](https://github.com/heckerpowered/Jvav/blob/main/docs/diagnostics.md#default-language) for locale selection and custom translations.
@@ -58,7 +109,10 @@ val answer = sum(10)
 
 Place the cursor inside a function definition and open the editor context menu or Command Palette.
 
-- **Jvav: Analyze Function** opens the analysis output with the signature, proved properties and any limitations. Hover shows the shorter set of result relations. Diagnostics for failed contracts can include concrete inputs and the operation that wrapped.
+- **Jvav: Analyze Function** opens the analysis output with the signature, proved properties and any limitations. Hover uses a smaller budget and can display mathematical identities, loop invariants and counterexamples.
+- **Complexity** shows time, auxiliary space, output space, stack depth, peak heap and total allocation. It appears only when at least one bound is known. A partial report marks the remaining bounds as `unknown`.
+- Open **Quick Fix** or **Refactor** inside a function to see verified rewrites. For example, Mamba can replace a counted sum with a closed form after checking the integer widths and all admitted inputs. The edit is applied only when selected.
+- Hover over a function with two possible integer results to see which condition selects each value. For example, `ensures result == (net >= 9900 ? 0 : 800)` means the fee is 0 at or above 9900 and 800 below it. This shorthand appears only when the compiler proves both cases. It is display notation for inferred contracts.
 - Hover over an integer local or parameter to see what the compiler knows at that point. For example, if `shipping_fee` returns only `0` or `800`, hovering over `val fee = shipping_fee(total)` shows `fee == 0 || fee == 800`. Inside `if (fee == 0)`, a read shows `val fee: int = 0`. In the `else` branch it shows `val fee: int = 800`. Larger sets can appear as bounds. These hints leave the declared type unchanged.
 - Hover names the limits of a narrower integer type. For `val dx: int64 = x` with `x: int`, it shows `val dx: int64` followed by `dx >= int32.min_value && dx <= int32.max_value`. Inside `if (dx >= 0)`, the lower bound becomes `dx >= 0`. Type `int.` to complete either constant, or hover over a limit to see its decimal value.
 - Inside `if (fee == 0)`, the compiler warns that `fee < 9900` is always true and `fee > 9900` is always false. It marks the first statement of an unreachable path. When you hover over `fee` there, the tooltip explains that the displayed value was known at the preceding condition.
@@ -99,7 +153,7 @@ consteval fun sum<T...>(args: T...): int = (0 + ... + args)
 val total = sum(1, 2, 3)
 ```
 
-With editor inlay hints enabled, the call shows the inferred arguments `<int, int, int>` and the compile-time result `= 6`. Hover over the result to see recorded fold steps and function returns. The server uses values computed by Mamba. It leaves runtime results blank. Traces are bounded to 128 steps per expression and 4096 steps per analysis.
+Hover over `sum` at the call site to see the inferred arguments `<int, int, int>`, the compile-time result `6` and any recorded fold steps and function returns. Hover works even when editor inlay hints are hidden. With hints enabled, these arguments and the result also appear inline. For a constant initializer or a constraint query, hover over the declared name or the query to see the computed value. The server leaves runtime results blank. Traces are bounded to 128 steps per expression and 4096 steps per analysis.
 
 - **Jvav: Show Specializations and Instances** lists source definitions and available instances. Select a definition to open its declaration or an instance to visit its first recorded use. CodeLens above the declaration provides the same navigation, reference counts and preview. The row stays hidden when references, specializations and instances are all zero.
 - **Problems** includes links to the chain of calls that first requested a failing instance. For an error in another file, follow the related location from the outer call to the failing expression. Ambiguous selection lists matching candidates.
@@ -113,7 +167,11 @@ Use **Refactor** on a call to insert inferred arguments or generate a full speci
 
 ## Documentation on hover
 
-Place a `/** ... */` comment immediately before a declaration. Hover over its name at the declaration or a use site to see the signature, documentation, namespace and source location. The completion list also displays documentation for individual enum members.
+Place a `/** ... */` comment immediately before a declaration. Hover over its name at the declaration or a use site to see the signature, documentation, namespace and source location. The completion list also displays documentation for functions and individual enum members.
+
+For standard library functions, completion shows the first paragraph. Hover over the function or open Signature Help on a template call to read the full documentation, including examples and return values where provided.
+
+Standard library tooltips and instruction references follow the diagnostic language. In Simplified Chinese, the server uses the bundled translations and falls back to the original English for missing entries. Signatures, operand layouts and the source shown by Go to Definition keep their original spelling.
 
 Hover over an enum type to see its declaration and the first paragraph of its documentation. Hover over a member to see its zero-based position in declaration order, its full documentation and the name of the declaring enum. Reordering the declaration changes these ordinals.
 
@@ -134,6 +192,8 @@ Separate paragraphs with a blank comment line. Use backticks for inline code. Or
 ## Instruction reference
 
 Import `std.intrinsic.aarch64`, `std.intrinsic.x86_64`, `std.intrinsic.jvm` or `std.intrinsic.msil` and type a mnemonic directly in a function. For example, `add(x0, x0, x1)` uses physical AArch64 registers. Completion offers instructions and register names for the imported target. F12 on a branch label or a named local operand such as `temp` in `iload(temp)` opens its declaration.
+
+In an AArch64 or x86-64 instruction that accepts Jvav values, type `regi` to complete `register_of`. For example, `mov(register_of(result), register_of(value))` copies `value` to `result`. Inside the first pair of `register_of` parentheses, completion offers writable integer locals. For the source it also offers read-only locals and by-value parameters. LLVM chooses the registers for this instruction.
 
 Type `__` to select `aarch64`, `x86_64`, `jvm` or `msil`, then narrow the list with a mnemonic. For example, `__x86_64_vmread` shows operand forms and `__msil_ldc_i4` shows the encoding and stack behavior of `ldc.i4`. Hover over an instruction for its signature or operand details. The search term `__vmenter` finds the Intel VMX and AMD SVM entry instructions. The [catalog](https://github.com/heckerpowered/Jvav/blob/main/src/stdlib/intrinsic/README.md) explains the reference data.
 
@@ -158,6 +218,12 @@ Use `["."]` to group all program sources in a folder. Build files stay separate.
 Unsaved edits take precedence over the saved file. Closing a document restores its saved version for analysis. The server publishes diagnostics only for open documents.
 
 The server lexes and parses only files whose contents change. When a function name, signature or symbol ID changes, Mamba reuses existing syntax trees to bind affected files again, including callers that previously could not resolve the function. Adding or removing files can also change file IDs and require rebinding. Purity analysis reuses per-file results and propagates effects through calls within each project.
+
+## Local source packages
+
+In a trusted workspace, projects with `build.jvav` use Lakers for F5 and Ctrl+F5. The extension runs the native Lakers executable next to a configured compiler, then falls back to the bundled executable or `lakers` on PATH. A custom compiler must support `--describe-project` and `--dependency-plan`. Run `heli add --path ../geometry` from the application to include a local library. Mamba evaluates the root and dependency build scripts at compile time to obtain source lists. Editor indexing leaves lock files unchanged. Saving any of these scripts refreshes the dependency graph. Missing dependencies appear in the language server output.
+
+The per-project list takes precedence over folder-wide `jvav.dependencyPaths` when the build script declares dependencies. Manual project roots and standalone sources retain their existing behavior.
 
 ## Index dependencies and import names
 
@@ -196,15 +262,15 @@ Start at the [repository root](https://github.com/heckerpowered/Jvav). Install t
 
 ```sh
 cmake -S . -B build/vsix -G Ninja -DCMAKE_BUILD_TYPE=Release -DMAMBA_LINK_LLVM_STATIC=ON
-cmake --build build/vsix --target project mamba_llvm lsp
+cmake --build build/vsix --target mamba_llvm kdj
 cd src/vscode
 pnpm install --frozen-lockfile --ignore-scripts
 pnpm run package ../../build/vsix/lsp ../../build/vsix/project
 ```
 
-The script takes the server and compiler executable paths in that order. On Windows, append `.exe` to both paths. Relative paths start in `src/vscode`. The script writes a platform-specific VSIX to that directory. When packaging a release toolchain, it includes the notices from the toolchain's `licenses/` directory.
+The script takes the server and compiler executable paths in that order. It bundles `lakers` and `heli` from the compiler directory. On Windows, append `.exe` to both paths. Relative paths start in `src/vscode`. The script writes a platform-specific VSIX to that directory. When packaging a release toolchain, it includes the notices from the toolchain's `licenses/` directory.
 
-For editor-only development, build just the `lsp` target and run `pnpm run package` with no arguments. This uses the server from `build/vsix` and omits the compiler. Running a program with that package requires `jvav.compiler.path` or `mamba` on PATH.
+For editor-only development, build just the `lsp` target and run `pnpm run package` with no arguments. This uses the server from `build/vsix` and omits the compiler. Running a program with that package requires `jvav.compiler.path` or `mamba` on PATH. Projects with `build.jvav` also need `lakers` beside the configured compiler or on PATH.
 
 ## Use the language server with another editor
 
@@ -216,10 +282,10 @@ For cross-file analysis of unopened files, the VS Code extension also sends the 
 {
     reset: boolean,
     files: { uri: string, text?: string }[]
-    folders?: { uri: string, projects?: string[], dependencies?: string[] }[]
+    folders?: { uri: string, projects?: string[], dependencies?: string[], projectFiles?: Record<string, string[]> }[]
 }
 ```
 
-On a full reset, `folders` can replace the workspace folders supplied during initialization. Use absolute URIs for folders, project roots and dependencies.
+The optional `projectFiles` maps a project’s `src/` URI to the exact source URIs of that project and its local packages. On a full reset, `folders` can replace the workspace folders supplied during initialization. Use absolute URIs for folders, project roots and dependencies.
 
 Set `reset` to `true` to replace the entire set of saved files or `false` to update only the listed entries. Omit `text` to remove a saved file. An empty string represents a file with no contents. These updates leave unsaved editor buffers intact.

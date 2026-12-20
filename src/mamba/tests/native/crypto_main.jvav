@@ -1,0 +1,11 @@
+import std.cryptography
+import std.io
+
+fun main(): int {
+    val cipher = try aes_gcm.create()
+    val packet = try cipher.encrypt("你好，Jvav")
+    val plaintext = try cipher.decrypt(packet)
+    val text = try plaintext.to_utf8()
+    if (text != "你好，Jvav") return 2
+    if (!println("Encrypted packet: ", packet.to_hex())) return 3
+}

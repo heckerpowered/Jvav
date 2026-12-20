@@ -70,6 +70,7 @@ namespace mamba {
 
     enum class allocation_effect { none, allocate, deallocate };
     enum class socket_effect { none, probe, read, write, shutdown_write, close };
+    enum class result_state { complete, deferred, deducing, recursive };
 
     struct function_symbol {
         node_id declaration;
@@ -78,6 +79,8 @@ namespace mamba {
         exception_set exceptions{};
         bool noreturn = false;
         bool variadic = false;
+        // A C ellipsis has no parameter symbol, unlike a template pack.
+        bool c_variadic = false;
         bool inferred_pure = false;
         bool inferred_noalloc = false;
         bool inferred_isolated = false;
@@ -89,6 +92,9 @@ namespace mamba {
         std::optional<std::vector<std::size_t>> default_inputs{};
         allocation_effect allocation = allocation_effect::none;
         socket_effect socket = socket_effect::none;
+        result_state result = result_state::complete;
+        // Only overloaded definitions need a separate name for code generation.
+        std::string overload_linkage{};
         [[nodiscard]] bool is_noexcept() const { return exceptions.empty(); }
     };
 
@@ -100,6 +106,10 @@ namespace mamba {
         bool view_type = false;
         std::optional<symbol_id> default_function{};
         bool inline_block = false;
+        bool implicit_borrow = false;
+
+        bool by_address() const { return borrow != borrow_kind::none || (implicit_borrow && is_struct_type(type)); }
+        bool borrowed_handle() const { return implicit_borrow && is_class_type(type); }
     };
 
     struct variable_symbol {
@@ -107,14 +117,24 @@ namespace mamba {
         bool read_only;
         // Absent until the initializer is typed. An invalid annotation is error.
         std::optional<type_symbol> type;
+        // Local aliases retain a source name for tooling but have no storage of their own.
+        std::optional<symbol_id> borrowed_from{};
+        // A field projection keeps its own type and the path into the enclosing record.
+        std::optional<node_id> borrowed_field{};
+        bool reassigned = false;
+
+        bool alias() const { return borrowed_from || borrowed_field; }
     };
 
     struct symbol {
         std::string name;
         source_span name_span;
         std::variant<function_symbol, parameter_symbol, variable_symbol> value;
-        // The opening parenthesis is the private binding site for match.
-        [[nodiscard]] bool is_match_subject() const { return name == "("; }
+        // A match subject, iteration cursor or saved bound has no source name.
+        [[nodiscard]] static bool implicit_local_name(std::string_view name) {
+            return name == "(" || name == "for" || name == ".." || name == "..<";
+        }
+        [[nodiscard]] bool is_implicit_local() const { return implicit_local_name(name); }
 
         // The signature carries the storage type. Keep the source identity for
         // assignment, argument and return checks before lowering.

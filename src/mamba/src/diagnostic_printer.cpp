@@ -130,8 +130,8 @@ bool print_diagnostics(const mamba::compilation_context& compilation, std::size_
         }
         const auto detail = mamba::explain_template(compilation, index, *binding,
             [&](std::size_t i) { return sources[i]; });
-        const auto site = binding->argument ? binding->argument->file_index : index;
-        const auto span = binding->argument ? binding->argument->span : diagnostic.span;
+        const auto site = detail.primary ? detail.primary->file_index : index;
+        const auto span = detail.primary ? detail.primary->span : diagnostic.span;
         print_diagnostic(path(site), sources[site], compilation.files[site], { span, detail.message, diagnostic.severity });
         print_notes(path(index), sources[index], file, binding);
         for (const auto& note : detail.related) {

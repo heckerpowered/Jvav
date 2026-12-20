@@ -4,16 +4,25 @@ import std.crypto
 import std.crypto.sha2
 import std.memory
 
-/** RFC 2104. The state contains keyed hashes and must be kept private.
- * digest writes a full tag and leaves the state ready for more input. */
+/**
+ * Accumulates an HMAC tag across multiple updates. The state contains keyed hashes and must be
+ * kept private.
+ */
 struct hmac_state<T> {
+    /** Stores the keyed inner hash and the message processed so far. */
     var inner: sha2_state<T>
+    /** Stores the keyed outer hash used to finish each tag. */
     var outer: sha2_state<T>
 
+    /** Adds `data` to the message covered by the authentication tag. */
     mut fun update(data: span<view uint8>) {
         this.inner.update(data)
     }
 
+    /**
+     * Writes a full authentication tag to `dst` without consuming the state. Reserve at least
+     * `inner.digest_size` bytes.
+     */
     view fun digest(dst: span<uint8>) {
         var tag: uint8[64] = {}
         this.inner.digest(span<uint8>(tag))
@@ -24,7 +33,7 @@ struct hmac_state<T> {
         secure_zero(span<uint8>(tag))
     }
 
-    /** Wipe both keyed hash states. Discard this instance after clearing it. */
+    /** Wipes the inner and outer keyed hashes. Discard the state after clearing it. */
     mut fun clear() {
         this.inner.clear()
         this.outer.clear()
@@ -41,22 +50,38 @@ private fun keyed<T>(initial: sha2_state<T>, key: span<view uint8>): hmac_state<
         long_key.digest(block)
         long_key.clear()
     } else {
-        for (var i: usize = 0 : i < key.length : i += 1) block[i] = key[i]
+        for (var i: usize = 0; i < key.length; i += 1) block[i] = key[i]
     }
     var inner = initial
     var outer = initial
-    for (var i: usize = 0 : i < rate : i += 1) block[i] ^= 0x36
+    for (var i: usize = 0; i < rate; i += 1) block[i] ^= 0x36
     inner.update(span<view uint8>(pad).subspan(0, rate))
-    for (var i: usize = 0 : i < rate : i += 1) block[i] ^= 0x36 ^ 0x5c
+    for (var i: usize = 0; i < rate; i += 1) block[i] ^= 0x36 ^ 0x5c
     outer.update(span<view uint8>(pad).subspan(0, rate))
     secure_zero(block)
     return hmac_state<T>(inner, outer)
 }
 
+/**
+ * Creates an HMAC-SHA-256 state for `key`. Use `update` to supply message parts and `digest` to
+ * write a 32-byte tag.
+ */
 fun hmac_sha256_init(key: span<view uint8>): hmac_state<uint32> = keyed<uint32>(sha256_init(), key)
+/**
+ * Creates an HMAC-SHA-384 state for `key`. Use `update` to supply message parts and `digest` to
+ * write a 48-byte tag.
+ */
 fun hmac_sha384_init(key: span<view uint8>): hmac_state<uint64> = keyed<uint64>(sha384_init(), key)
+/**
+ * Creates an HMAC-SHA-512 state for `key`. Use `update` to supply message parts and `digest` to
+ * write a 64-byte tag.
+ */
 fun hmac_sha512_init(key: span<view uint8>): hmac_state<uint64> = keyed<uint64>(sha512_init(), key)
 
+/**
+ * Computes the 32-byte HMAC-SHA-256 tag for `data` with `key`. Provide at least 32 writable bytes
+ * in `dst`.
+ */
 fun hmac_sha256(dst: span<uint8>, key: span<view uint8>, data: span<view uint8>) {
     var ctx = hmac_sha256_init(key)
     ctx.update(data)
@@ -64,6 +89,10 @@ fun hmac_sha256(dst: span<uint8>, key: span<view uint8>, data: span<view uint8>)
     ctx.clear()
 }
 
+/**
+ * Computes the 48-byte HMAC-SHA-384 tag for `data` with `key`. Provide at least 48 writable bytes
+ * in `dst`.
+ */
 fun hmac_sha384(dst: span<uint8>, key: span<view uint8>, data: span<view uint8>) {
     var ctx = hmac_sha384_init(key)
     ctx.update(data)
@@ -71,6 +100,10 @@ fun hmac_sha384(dst: span<uint8>, key: span<view uint8>, data: span<view uint8>)
     ctx.clear()
 }
 
+/**
+ * Computes the 64-byte HMAC-SHA-512 tag for `data` with `key`. Provide at least 64 writable bytes
+ * in `dst`.
+ */
 fun hmac_sha512(dst: span<uint8>, key: span<view uint8>, data: span<view uint8>) {
     var ctx = hmac_sha512_init(key)
     ctx.update(data)

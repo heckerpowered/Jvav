@@ -1,7 +1,7 @@
 import std.memory
 import std.crypto.aes
 
-unsafe fun run_aes(dst: uint8*, src: const uint8*, raw: const uint8*, size: usize, decrypt: int): int {
+unsafe fun run_aes(dst: uint8*, src: view uint8*, raw: view uint8*, size: usize, decrypt: int): int {
     unsafe {
         val out = span<uint8>(dst, 16)
         val key = span<view uint8>(raw, size)

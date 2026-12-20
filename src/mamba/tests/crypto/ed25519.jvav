@@ -1,7 +1,7 @@
 import std.crypto.ed25519
 import std.memory
 
-unsafe fun run_ed(dst: uint8*, key: const uint8*, src: const uint8*, length: usize, op: int): int {
+unsafe fun run_ed(dst: uint8*, key: view uint8*, src: view uint8*, length: usize, op: int): int {
     unsafe {
         val input = span<view uint8>(src, length)
         val k = span<view uint8>(key, 32)

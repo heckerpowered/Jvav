@@ -3,7 +3,7 @@
 
 \begin{draftclause}{标准通道}{lib.stream}
 
-\pnum 三个获取函数分别返回标准输入、标准输出和标准错误。同一通道的多次获取及其副本共享锁、游标和缓冲区。通道由系统拥有。本接口不关闭通道，也不将整数转换为句柄。宿主环境使用枚举，外部提供方使用句柄，参与调用的各方须采用同一种表示。
+\pnum 三个获取函数分别返回标准输入、标准输出和标准错误。同一通道的多次获取及其副本共享锁、游标和缓冲区。通道由系统拥有。本接口不关闭通道，也不将整数转换为句柄。宿主环境使用枚举，外部提供方使用指针别名 \code{stream}（即 \code{stream\_state*}），参与调用的各方须采用同一种表示。
 
 \end{draftclause}
 
@@ -27,7 +27,7 @@
 
 \pnum \code{print} 默认使用标准输出，首个流实参可选择通道。每个实参求值一次。打印器按顺序处理各值，不插入分隔符或替换格式占位。全部成功后 \code{println} 追加一个 LF。无输出项时 \code{print} 成功且不写入，\code{println} 写一个 LF。失败返回假，可能已有前缀交付或进入缓冲区。重复整个调用可能导致前缀重复。
 
-\pnum 整数用十进制，布尔值用 \code{true} 或 \code{false}，\code{integer\_format} 遵循 \clause{lib.format}。\code{write\_int} 使用十进制，\code{write\_byte} 输出一个字节。\code{char8} 原样输出一个字节。单个宽字符须表示一个标量。文本以 UTF-8 输出，保留零并将 UTF-16 代理对一起解码。无效基数或无效标量使该项失败。
+\pnum 所有受支持位宽的整数（包括 \code{bitint($N$)} 和 \code{ubitint($N$)}）按十进制输出，不加前导零。零输出为 \code{0}，负数以负号开头。布尔值用 \code{true} 或 \code{false}，\code{integer\_format} 遵循 \clause{lib.format}。\code{write\_int} 使用十进制，\code{write\_byte} 输出一个字节。\code{char8} 原样输出一个字节。单个宽字符须表示一个标量。文本以 UTF-8 输出，保留零并将 UTF-16 代理对一起解码。无效基数或无效标量使该项失败。
 
 \pnum 静态类型对应的 \code{print\_one\_nolock} 专用化提供打印器。缺少支持的类型非良构。打印器不得抛出异常或重新获取锁，并须报告失败。\code{print\_unbuffered\_nolock} 接收有效整数项的确切格式化长度。内置打印器不分配中间字符串。设备等待和锁竞争没有固定时间上界。
 

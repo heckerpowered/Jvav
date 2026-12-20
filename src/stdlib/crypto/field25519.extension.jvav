@@ -2,7 +2,10 @@ namespace std.crypto
 
 import std.crypto.field25519
 
-/** Selects all five limbs without changing their representation. */
+/**
+ * Returns `when_true` if `condition` is true, or `when_false` otherwise. Preserves all five
+ * digits exactly.
+ */
 constant_time noalloc fun constant_time_select<field_element>(condition: bool, when_true: field_element, when_false: field_element): field_element {
     return field_element(
         constant_time_select(condition, when_true.limb0, when_false.limb0),
@@ -12,7 +15,10 @@ constant_time noalloc fun constant_time_select<field_element>(condition: bool, w
         constant_time_select(condition, when_true.limb4, when_false.limb4))
 }
 
-/** Reads and writes both disjoint locations for either value of condition. */
+/**
+ * Exchanges two field elements if `condition` is true. Both locations must be disjoint and are
+ * read and written on every call.
+ */
 constant_time noalloc fun constant_time_swap<field_element>(condition: bool, left: mut field_element, right: mut field_element) {
     val a = left
     val b = right

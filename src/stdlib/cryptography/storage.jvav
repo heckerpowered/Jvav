@@ -1,0 +1,7 @@
+namespace std.cryptography.storage
+
+/** Keeps a zero-initialized byte allocation alive and wipes it on the last release. */
+class crypto_storage
+
+/** Transfers ownership of the allocation at *data to the returned handle. */
+extern "C" unsafe fun jvav_crypto_storage(length: usize, data: uint8**): crypto_storage

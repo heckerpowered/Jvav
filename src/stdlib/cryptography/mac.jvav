@@ -1,0 +1,81 @@
+namespace std.cryptography
+
+import std.crypto.hmac
+import std.crypto.hkdf
+
+/** HMAC-SHA-256 over UTF-8 text or bytes. Keep the key secret. */
+class hmac_sha256 {
+    /** Returns the complete 32-byte tag. */
+    nodiscard static fun hash_data<T>(key: crypto_bytes, data: T): crypto_bytes {
+        val input = as_bytes(data)
+        val result = crypto_bytes.create(32)
+        hmac.hmac_sha256(result.writable, key.bytes, input.bytes)
+        return result
+    }
+
+    /** Checks the entire tag without stopping at the first differing byte. */
+    nodiscard static fun verify_data<T>(key: crypto_bytes, data: T, tag: crypto_bytes): bool {
+        val expected = hash_data(key, data)
+        return expected.fixed_time_equals(tag)
+    }
+}
+
+/** HMAC-SHA-384 over UTF-8 text or bytes. Keep the key secret. */
+class hmac_sha384 {
+    /** Returns the complete 48-byte tag. */
+    nodiscard static fun hash_data<T>(key: crypto_bytes, data: T): crypto_bytes {
+        val input = as_bytes(data)
+        val result = crypto_bytes.create(48)
+        hmac.hmac_sha384(result.writable, key.bytes, input.bytes)
+        return result
+    }
+
+    /** Checks the entire tag without stopping at the first differing byte. */
+    nodiscard static fun verify_data<T>(key: crypto_bytes, data: T, tag: crypto_bytes): bool {
+        val expected = hash_data(key, data)
+        return expected.fixed_time_equals(tag)
+    }
+}
+
+/** HMAC-SHA-512 over UTF-8 text or bytes. Keep the key secret. */
+class hmac_sha512 {
+    /** Returns the complete 64-byte tag. */
+    nodiscard static fun hash_data<T>(key: crypto_bytes, data: T): crypto_bytes {
+        val input = as_bytes(data)
+        val result = crypto_bytes.create(64)
+        hmac.hmac_sha512(result.writable, key.bytes, input.bytes)
+        return result
+    }
+
+    /** Checks the entire tag without stopping at the first differing byte. */
+    nodiscard static fun verify_data<T>(key: crypto_bytes, data: T, tag: crypto_bytes): bool {
+        val expected = hash_data(key, data)
+        return expected.fixed_time_equals(tag)
+    }
+}
+
+/** RFC 5869 Extract and Expand with SHA-256. Use high-entropy input key material. */
+class hkdf_sha256 {
+    /** Derives up to 8160 bytes. Throws invalid_length for larger requests. */
+    nodiscard static fun derive_key(ikm: crypto_bytes, length: usize, salt: crypto_bytes = crypto_bytes.create(0), info: crypto_bytes = crypto_bytes.create(0)): crypto_bytes {
+        if (length > 255 * 32) throw crypto_error.invalid_length
+        val prk = crypto_bytes.create(32)
+        val result = crypto_bytes.create(length)
+        hkdf_extract_sha256(prk.writable, salt.bytes, ikm.bytes)
+        if (!hkdf_expand_sha256(result.writable, prk.bytes, info.bytes)) throw crypto_error.invalid_length
+        return result
+    }
+}
+
+/** RFC 5869 Extract and Expand with SHA-384. Use high-entropy input key material. */
+class hkdf_sha384 {
+    /** Derives up to 12240 bytes. Throws invalid_length for larger requests. */
+    nodiscard static fun derive_key(ikm: crypto_bytes, length: usize, salt: crypto_bytes = crypto_bytes.create(0), info: crypto_bytes = crypto_bytes.create(0)): crypto_bytes {
+        if (length > 255 * 48) throw crypto_error.invalid_length
+        val prk = crypto_bytes.create(48)
+        val result = crypto_bytes.create(length)
+        hkdf_extract_sha384(prk.writable, salt.bytes, ikm.bytes)
+        if (!hkdf_expand_sha384(result.writable, prk.bytes, info.bytes)) throw crypto_error.invalid_length
+        return result
+    }
+}

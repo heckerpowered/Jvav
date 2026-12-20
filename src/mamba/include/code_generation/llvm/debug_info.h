@@ -1,6 +1,6 @@
 #pragma once
 
-#include <code_analysis/compilation.h>
+#include <code_generation/llvm.h>
 
 #include <llvm/IR/DIBuilder.h>
 #include <llvm/IR/IRBuilder.h>
@@ -9,6 +9,8 @@
 #include <unordered_map>
 
 namespace mamba::codegen {
+    void record_optimization(llvm_debug_report& report, const llvm::DebugLoc& location, llvm_debug_change change);
+
     // One instance per source module. Workers never share LLVM metadata.
     class debug_info {
     public:

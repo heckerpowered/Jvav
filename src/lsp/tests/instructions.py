@@ -168,6 +168,46 @@ send("textDocument/didOpen", {"textDocument": {
 change("fun example() { val result = resize(default_size) }")
 query("workspace", "completion", "resize")
 fixes("constant-fix", "default_size")
+
+# Type into one expression, backspace, then accept the suggested import.
+prefix = "namespace app;\r\nimport std.io; // 🐝\r\nfun start() { "
+change(prefix + " }")
+for word in ("v", "vm", "vmla", "vment", "__", "__x86_64_vml"):
+    change(prefix + word + " }")
+    query("typing-" + word, "completion", "{ " + word)
+change(prefix + "vm }")
+query("backspace", "completion", "{ vm")
+change(prefix.replace("fun start", "import std.intrinsic.x86_64;\r\nfun start") + "vmlaunch() }")
+query("accepted", "completion", "{ vmla")
+query("accepted-hover", "hover", "{ vmlaunch")
+
+change("fun main() { val temp = 3; val t =  }")
+change("fun main() { val temp = 3; val t = t }")
+query("initializer", "completion", "val t = t")
+change("fun main() { val temp = 3; val t = temp. }")
+change("fun main() { val temp = 3; val t = temp.sat }")
+query("typing-member", "completion", "temp.sat")
+change("fun main() { val temp = 3; val t = temp.satad }")
+query("typing-extension", "completion", "temp.satad")
+
+change("fun main() {  }")
+change("fun main() { RSz }")
+query("abbreviation", "completion", "{ RSz")
+change("fun main() { resi }")
+query("before-library-edit", "completion", "{ resi")
+send("textDocument/didChange", {"textDocument": {"uri": "file:///library.jvav", "version": 2},
+                                "contentChanges": [{"text": "namespace tools\nfun reset() {}"}]})
+query("after-library-edit", "completion", "{ resi")
+
+# A narrower prefix must still search names omitted from a large response.
+library = "namespace tools\n" + "".join(f"fun value_map_{i:03d}() {{}}\n" for i in range(160))
+send("textDocument/didChange", {"textDocument": {"uri": "file:///library.jvav", "version": 3},
+                                "contentChanges": [{"text": library}]})
+change("fun main() {  }")
+change("fun main() { value_m }")
+query("many-imports", "completion", "{ value_m")
+change("fun main() { value_map_159 }")
+query("last-import", "completion", "{ value_map_159")
 send("shutdown", {}, "end")
 send("exit", {})
 response = subprocess.run([sys.argv[1]], input=b"".join(requests), capture_output=True, check=True, timeout=60)
@@ -292,4 +332,23 @@ assert not items("extension", "fits_int") and replies["extension-fix"][0]["title
 assert "additionalTextEdits" not in items("imported-extension", "saturating_add")[0] and not replies["imported-fix"]
 assert items("workspace", "resize")[0]["additionalTextEdits"][0]["newText"] == "import tools\n"
 assert not items("workspace", "internal_only") and replies["constant-fix"][0]["title"] == "Import tools"
+assert replies["typing-v"]["isIncomplete"] and replies["typing-vm"] == replies["backspace"]
+assert items("typing-vmla", "vmlaunch")[0]["additionalTextEdits"] == [directive]
+assert not items("typing-vmla", "println")
+assert items("typing-vment", "vmlaunch")[0]["filterText"] == "vmenter"
+assert replies["typing-__"]["isIncomplete"]
+replacement = items("typing-__x86_64_vml", "vmlaunch")[0]
+assert replacement["additionalTextEdits"] == [directive]
+assert replacement["textEdit"]["range"] == {"start": {"line": 2, "character": 14}, "end": {"line": 2, "character": 26}}
+assert "additionalTextEdits" not in items("accepted", "vmlaunch")[0]
+assert "vmlaunch" in replies["accepted-hover"]["contents"]["value"]
+assert items("initializer", "temp") and not items("initializer", "t")
+for key in ("typing-member", "typing-extension"):
+    assert items(key, "saturating_add")[0]["additionalTextEdits"][0]["newText"] == "import std.numeric\n"
+for key in ("abbreviation", "before-library-edit"):
+    assert items(key, "resize")[0]["additionalTextEdits"][0]["newText"] == "import tools\n"
+assert not items("after-library-edit", "resize")
+assert replies["many-imports"]["isIncomplete"]
+assert items("many-imports", "value_map_000") and not items("many-imports", "value_map_159")
+assert items("last-import", "value_map_159")[0]["additionalTextEdits"][0]["newText"] == "import tools\n"
 print("Instruction hovers, register suggestions, local labels and imports passed")

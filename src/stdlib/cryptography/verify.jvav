@@ -1,0 +1,60 @@
+namespace std.cryptography
+
+import std.crypto.nist
+import std.crypto.rsa
+
+/** The named NIST curve required by the application or protocol. */
+enum named_curve {
+    p256,
+    p384,
+    p521
+}
+
+/** Verifies DER-encoded ECDSA signatures with uncompressed NIST public keys. */
+class ecdsa {
+    /** Verifies the original message using P-256/SHA-256, P-384/SHA-384 or P-521/SHA-512. */
+    nodiscard static fun verify_data<T>(public_key: crypto_bytes, data: T, signature: crypto_bytes, curve: named_curve = named_curve.p256): bool {
+        val input = as_bytes(data)
+        if (curve == named_curve.p256) return ecdsa_p256_sha256_verify(signature.bytes, public_key.bytes, input.bytes)
+        if (curve == named_curve.p384) return ecdsa_p384_sha384_verify(signature.bytes, public_key.bytes, input.bytes)
+        return ecdsa_p521_sha512_verify(signature.bytes, public_key.bytes, input.bytes)
+    }
+
+    /** Verifies an existing SHA-256, SHA-384 or SHA-512 digest using the curve determined by public key length. */
+    nodiscard static fun verify_hash(public_key: crypto_bytes, digest: crypto_bytes, signature: crypto_bytes): bool =
+        ecdsa_verify_digest(signature.bytes, public_key.bytes, digest.bytes)
+}
+
+/** Hash function used by the RSA signature scheme. */
+enum rsa_hash {
+    sha256,
+    sha384,
+    sha512
+}
+
+/** Choose the expected signature encoding before verifying, without falling back on failure. */
+enum rsa_signature_padding {
+    pss,
+    pkcs1
+}
+
+/** RSA signature verification using a minimally encoded unsigned modulus and public exponent. */
+class rsa_public_key {
+    /** Big-endian modulus, 2048 to 8192 bits. */
+    val modulus: crypto_bytes
+    /** Odd public exponent. */
+    val exponent: uint64
+
+    /** Hashes the original message exactly once and verifies the signature. Defaults to PSS with SHA-256. */
+    nodiscard fun verify_data<T>(data: T, signature: crypto_bytes, hash: rsa_hash = rsa_hash.sha256, padding: rsa_signature_padding = rsa_signature_padding.pss): bool {
+        if (hash == rsa_hash.sha256) return this.verify_hash(sha256.hash_data(data), signature, padding)
+        if (hash == rsa_hash.sha384) return this.verify_hash(sha384.hash_data(data), signature, padding)
+        return this.verify_hash(sha512.hash_data(data), signature, padding)
+    }
+
+    /** Verifies an existing SHA-256, SHA-384 or SHA-512 digest. Returns false on invalid input. */
+    nodiscard fun verify_hash(digest: crypto_bytes, signature: crypto_bytes, padding: rsa_signature_padding = rsa_signature_padding.pss): bool {
+        if (padding == rsa_signature_padding.pss) return rsa_pss_verify_digest(signature.bytes, this.modulus.bytes, this.exponent, digest.bytes)
+        return rsa_pkcs1_verify_digest(signature.bytes, this.modulus.bytes, this.exponent, digest.bytes)
+    }
+}

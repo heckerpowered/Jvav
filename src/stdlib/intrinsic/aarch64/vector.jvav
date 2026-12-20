@@ -1,6 +1,9 @@
 namespace std.intrinsic.aarch64
 
-/** Add four 32-bit lanes modulo 2^32. Each byte address must cover 16 accessible bytes. */
+/**
+ * Adds four pairs of unsigned 32-bit elements modulo `2^32`. Each input and output must cover 16
+ * bytes.
+ */
 instruction(aarch64) neon_add_uint32(in destination: general64, in left: general64, in right: general64, temporary a: vector128, temporary b: vector128) {
     memory_read(left, 16)
     memory_read(right, 16)
@@ -12,13 +15,16 @@ instruction(aarch64) neon_add_uint32(in destination: general64, in left: general
     emit<uint32>(0x3d800000 | (destination.encoding << 5) | a.encoding)
 }
 
-/** Return the number of bytes in a vector at the current SVE vector length. */
+/** Writes the current SVE vector length in bytes to `bytes`. */
 instruction(aarch64) cntb(out bytes: general64) {
     assert(target.supports(cpu_feature.sve))
     emit<uint32>(0x0420e3e0 | bytes.encoding)
 }
 
-/** Each address must cover one current vector length. All 32-bit lanes are active. */
+/**
+ * Adds two SVE vectors of unsigned 32-bit integers element by element. Each address must cover
+ * the current vector length.
+ */
 instruction(aarch64) sve_add_uint32(in destination: general64, in left: general64, in right: general64, temporary a: scalable_vector, temporary b: scalable_vector, temporary active: predicate) {
     memory_read(left, scalable(16))
     memory_read(right, scalable(16))
@@ -32,13 +38,13 @@ instruction(aarch64) sve_add_uint32(in destination: general64, in left: general6
     emit<uint32>(0xe540e000 | mask | (destination.encoding << 5) | a.encoding)
 }
 
-/** Read the streaming vector length in bytes without entering streaming mode. */
+/** Reports the streaming vector length in bytes without switching to streaming mode. */
 instruction(aarch64) rdsvl(out bytes: general64) {
     assert(target.supports(cpu_feature.sme))
     emit<uint32>(0x04bf5820 | bytes.encoding)
 }
 
-/** Clear a private ZA matrix without changing streaming mode. Requires inactive ZA at entry. */
+/** Clears a private ZA matrix without changing streaming mode. ZA must be inactive on entry. */
 instruction(aarch64) clear_streaming_matrix(temporary accumulator: matrix_accumulator) {
     assert(target.supports(cpu_feature.sme))
     assert(accumulator.encoding == 0)
@@ -48,10 +54,11 @@ instruction(aarch64) clear_streaming_matrix(temporary accumulator: matrix_accumu
 }
 
 /**
- * Store one row of the single-precision outer product of two streaming vectors.
- * Each address covers one streaming vector. The row index wraps at the number
- * of 32-bit lanes. Enter with streaming mode and ZA inactive and 64 bytes of
- * stack space available below a 16-byte aligned SP.
+ * Stores one row of the single-precision outer product of two streaming vectors. The row index
+ * wraps at the number of 32-bit lanes.
+ *
+ * Each address must cover a streaming vector. Enter with streaming mode and ZA inactive and
+ * reserve 64 bytes below a 16-byte aligned stack pointer.
  */
 instruction(aarch64) sme_outer_product_row(in destination: general64, in left: general64, in right: general64, in row: matrix_row, temporary a: scalable_vector, temporary b: scalable_vector, temporary active: predicate, temporary accumulator: matrix_accumulator) {
     memory_read(left, scalable(16))

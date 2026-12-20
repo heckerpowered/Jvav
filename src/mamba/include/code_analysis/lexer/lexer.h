@@ -97,7 +97,6 @@ namespace mamba {
         catch_keyword,
         inline_keyword,
         forceinline_keyword,
-        const_keyword,
         constexpr_keyword,
         consteval_keyword,
         extern_keyword,

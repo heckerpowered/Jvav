@@ -3,7 +3,11 @@ namespace std.memory.pages
 
 import std.runtime
 
+/** Gets the number of bytes in a page used by the heap allocator. */
 constexpr val page_bytes: usize = 4096
+/** Gets the number of size classes for small heap allocations. */
 constexpr val bucket_count: usize = 0
+/** Stops execution because this build has no page allocator. */
 unsafe noexcept fun map_pages(bytes: usize): void* { fastfail() }
+/** Stops execution because this build has no page allocator. */
 unsafe noexcept fun unmap_pages(address: void*, bytes: usize) { fastfail() }

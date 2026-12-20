@@ -1,8 +1,8 @@
 import std.memory
 import std.crypto.rsa
 
-unsafe fun run_rsa(sig: const uint8*, n: usize, key: const uint8*, size: usize, exponent: uint64,
-                   src: const uint8*, length: usize, op: int): int {
+unsafe fun run_rsa(sig: view uint8*, n: usize, key: view uint8*, size: usize, exponent: uint64,
+                   src: view uint8*, length: usize, op: int): int {
     unsafe {
         val signature = span<view uint8>(sig, n)
         val modulus = span<view uint8>(key, size)

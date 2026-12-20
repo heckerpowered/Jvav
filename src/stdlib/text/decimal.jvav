@@ -1,3 +1,4 @@
+/** Returns a single decimal digit as text. Values outside `0` through `9` return the empty string. */
 fun std_decimal_digit_text(digit: int): string {
     if (digit == 0) return "0"
     if (digit == 1) return "1"
@@ -12,6 +13,10 @@ fun std_decimal_digit_text(digit: int): string {
     return ""
 }
 
+/**
+ * Returns the decimal representation of a signed integer, including a minus sign for negative
+ * values.
+ */
 fun std_int_to_string(value: int): string {
     var remaining = value
     if (remaining > 0) remaining = -remaining

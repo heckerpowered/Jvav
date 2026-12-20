@@ -39,6 +39,12 @@ namespace mamba {
         scanned_token scan_token(std::string_view input) noexcept {
             const char first = input.front();
             if (first == '\'') return scan_character(input, 0);
+            if (first == 'c' && (input.starts_with("c\"") || input.starts_with("cu\"") || input.starts_with("cU\""))) {
+                const auto prefix = input[1] == '"' ? 1u : 2u;
+                auto result = scan_string(input.substr(prefix));
+                result.length += prefix;
+                return result;
+            }
             if (first == 'u' || first == 'U') {
                 const auto prefix = input.starts_with("u8\"") ? 2u : 1u;
                 if (input.size() > prefix && input[prefix] == '"') {
@@ -131,12 +137,25 @@ namespace mamba {
                     continue;
                 }
 
+                if constexpr (directives_only) {
+                    // Keep an angle header together in the import pre-scan. The
+                    // ordinary lexer still tokenizes comparisons and templates.
+                    const auto n = output.kinds.size();
+                    if (input.front() == '<' && n >= 2 && output.kinds[n - 2] == import_keyword &&
+                        output.kinds.back() == identifier && source.bytes.substr(output.starts.back(), output.lengths.back()) == "cpp") {
+                        const auto end = input.find_first_of(">\r\n");
+                        if (end == input.npos || input[end] != '>') break;
+                        append_token(output, position, { string_literal, end + 1 });
+                        position += end + 1;
+                        continue;
+                    }
+                }
                 const auto item = scan_token(input);
                 append_token(output, position, item);
                 if constexpr (directives_only) {
                     const auto kind = output.kinds.back();
                     if (kind != namespace_keyword && kind != import_keyword && kind != identifier &&
-                        kind != dot && kind != semicolon) break;
+                        kind != dot && kind != semicolon && kind != string_literal) break;
                 }
                 position += item.length;
             }
@@ -217,7 +236,6 @@ namespace mamba {
                     if (name == "while") return while_keyword;
                     if (name == "false") return false_keyword;
                     if (name == "break") return break_keyword;
-                    if (name == "const") return const_keyword;
                     break;
                 case 6:
                     if (name == "static") return static_keyword;

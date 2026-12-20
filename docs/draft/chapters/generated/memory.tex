@@ -16,10 +16,10 @@ struct span<T> {
 \begin{lstlisting}[style=synopsis]
 namespace std.memory
 
-unsafe fun copy_bytes(dst: uint8*, src: const uint8*, count: usize)
-unsafe fun move_bytes(dst: uint8*, src: const uint8*, count: usize)
+unsafe fun copy_bytes(dst: uint8*, src: view uint8*, count: usize)
+unsafe fun move_bytes(dst: uint8*, src: view uint8*, count: usize)
 unsafe fun fill_bytes(dst: uint8*, value: uint8, count: usize)
-unsafe fun compare_bytes(a: const uint8*, b: const uint8*, count: usize): int
+unsafe fun compare_bytes(a: view uint8*, b: view uint8*, count: usize): int
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.runtime}

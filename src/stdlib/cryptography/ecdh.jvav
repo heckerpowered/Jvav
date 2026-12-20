@@ -1,0 +1,56 @@
+// jvav:target hosted
+namespace std.cryptography
+
+import std.crypto.keygen
+import std.crypto.nist
+
+private fun scalar_size(curve: named_curve): usize {
+    if (curve == named_curve.p256) return 32
+    if (curve == named_curve.p384) return 48
+    return 66
+}
+
+/** A NIST ECDH key pair. Use create or from_private_key to derive matching keys. */
+class ecdh {
+    /** Encoded uncompressed point, including the 04 prefix. */
+    val public_key: crypto_bytes
+    /** Secret big-endian scalar. Keep both keys unchanged while in use. */
+    val private_key: crypto_bytes
+
+    /** Creates a fresh ephemeral key pair. Random source or sampling failure throws random_failed. */
+    nodiscard static fun create(curve: named_curve = named_curve.p256): ecdh {
+        val size = scalar_size(curve)
+        val pk = crypto_bytes.create(2 * size + 1)
+        val sk = crypto_bytes.create(size)
+        var ok = false
+        if (curve == named_curve.p256) ok = p256_keygen(pk.writable, sk.writable)
+        else if (curve == named_curve.p384) ok = p384_keygen(pk.writable, sk.writable)
+        else ok = p521_keygen(pk.writable, sk.writable)
+        if (!ok) throw crypto_error.random_failed
+        return ecdh(pk, sk)
+    }
+
+    /** Imports a fixed-width scalar and derives its public key. Invalid scalars throw invalid_key. */
+    nodiscard static fun from_private_key(private_key: crypto_bytes, curve: named_curve = named_curve.p256): ecdh {
+        val pk = crypto_bytes.create(2 * scalar_size(curve) + 1)
+        var ok = false
+        if (curve == named_curve.p256) ok = p256_public_key(pk.writable, private_key.bytes)
+        else if (curve == named_curve.p384) ok = p384_public_key(pk.writable, private_key.bytes)
+        else ok = p521_public_key(pk.writable, private_key.bytes)
+        if (!ok) throw crypto_error.invalid_key
+        return ecdh(pk, private_key)
+    }
+
+    /** Returns the raw x coordinate for key derivation. A malformed peer point throws invalid_key. */
+    nodiscard fun derive_raw_secret(peer_public_key: crypto_bytes): crypto_bytes {
+        val sk = this.private_key
+        if (sk.size() != 32 && sk.size() != 48 && sk.size() != 66) throw crypto_error.invalid_key
+        val result = crypto_bytes.create(sk.size())
+        var ok = false
+        if (sk.size() == 32) ok = p256_shared_secret(result.writable, sk.bytes, peer_public_key.bytes)
+        else if (sk.size() == 48) ok = p384_shared_secret(result.writable, sk.bytes, peer_public_key.bytes)
+        else ok = p521_shared_secret(result.writable, sk.bytes, peer_public_key.bytes)
+        if (!ok) throw crypto_error.invalid_key
+        return result
+    }
+}

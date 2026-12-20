@@ -5,11 +5,20 @@ import std.io.file
 import std.io.file.device
 import std.memory
 
-/** A cursor keeps the mapping alive. Create separate cursors for independent reads. */
+/**
+ * Reads sequentially from a mapped file and keeps the mapping alive. Copies share the read
+ * position.
+ */
 class file_input {
+    /** Gets the mapped file retained by this reader. */
     val file: mapped_file
+    /** Gets or sets the byte offset of the next read, measured from the start of the file. */
     var position: usize
 
+    /**
+     * Copies up to `dst.length` bytes from the current position and advances by the number
+     * copied. At end of file the count is zero.
+     */
     fun read_some(dst: span<uint8>): io_result {
         val owner = this.file
         val data = owner.bytes
@@ -25,10 +34,18 @@ class file_input {
     }
 }
 
-/** Each call starts at byte zero, including on an empty file. */
+/**
+ * Creates a reader at byte offset zero. Create separate readers for independent positions in the
+ * same mapping.
+ */
 nodiscard fun reader(file: mapped_file): file_input = file_input(file, 0)
 
-/** Send the entire mapping directly. Use reader(file) for a persistent position. */
+/**
+ * Copies the entire mapping to `output` starting at byte zero. Use `reader` to keep a position
+ * between calls.
+ *
+ * On failure `offset` and `pending` identify the unsent bytes in the mapping.
+ */
 nodiscard fun transmit<Output, mapped_file>(output: Output, input: mapped_file): transmit_result {
     val data = input.bytes
     unsafe {
@@ -38,6 +55,7 @@ nodiscard fun transmit<Output, mapped_file>(output: Output, input: mapped_file):
     }
 }
 
+/** Writes a prefix of `src` to the file. Check both `bytes` and `error` before writing the rest. */
 nodiscard fun write_some<output_file>(output: output_file, src: span<view uint8>): io_result {
     if (!output.is_open()) return io_result(0, -1)
     var sent: usize = 0
@@ -47,13 +65,19 @@ nodiscard fun write_some<output_file>(output: output_file, src: span<view uint8>
     }
 }
 
+/** Buffers formatted output for a borrowed file handle. */
 struct file_print_buffer {
+    /** Points to the file owner's handle slot. Keep the owner alive during writes. */
     val slot: uintptr*
+    /** Points to the start of the borrowed output buffer. */
     val data: uint8*
+    /** Gets the total number of writable bytes in the buffer. */
     val capacity: usize
+    /** Counts the bytes currently buffered, starting at `data`. */
     var used: usize
 }
 
+/** Writes a prefix of `src` to the file and reports the byte count and error status. */
 unsafe fun write_print_chunk<file_print_buffer*>(output: file_print_buffer*, src: span<view uint8>): io_result
     unsafe requires __exclusive(output) {
     var sent: usize = 0
@@ -73,11 +97,36 @@ private noexcept fun print_file<T...>(file: output_file, newline: bool, items: v
     }
 }
 
+/**
+ * Writes the values to the file without adding a newline. No separators are inserted.
+ *
+ * **Returns** `true` on success, or `false` if the file is closed or a write fails. The file
+ * may already contain part of the output.
+ */
 fun print<output_file, T...>(output: output_file, items: view T...): bool =
     print_file(output, false, items...)
 
+/**
+ * Writes the values to the file and appends a line feed (LF). No separators are inserted.
+ *
+ * **Returns** `true` on success, or `false` if the file is closed or a write fails. The file
+ * may already contain part of the output.
+ */
 fun println<output_file, T...>(output: output_file, items: view T...): bool =
     print_file(output, true, items...)
 
+/**
+ * Writes the values to the file without adding a newline. No separators are inserted.
+ *
+ * **Returns** `true` on success, or `false` if the file is closed or a write fails. The file
+ * may already contain part of the output.
+ */
 fun output_file.print<T...>(items: view T...): bool = print(this, items...)
+
+/**
+ * Writes the values to the file and appends a line feed (LF). No separators are inserted.
+ *
+ * **Returns** `true` on success, or `false` if the file is closed or a write fails. The file
+ * may already contain part of the output.
+ */
 fun output_file.println<T...>(items: view T...): bool = println(this, items...)

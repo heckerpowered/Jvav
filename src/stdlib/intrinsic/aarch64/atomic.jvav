@@ -1,16 +1,27 @@
 namespace std.intrinsic.aarch64
 
+/** Loads an aligned 64-bit value and establishes an exclusive reservation for a later `stxr`. */
 instruction(aarch64) ldxr(out dst: general64, in base: address64) {
     memory_read(base, 8, 8)
     emit<uint32>(0xc85f7c00 | (base.encoding << 5) | dst.encoding)
 }
 
+/**
+ * Attempts to store a 64-bit value at the reserved address. `status` is zero on success and
+ * nonzero if the store failed.
+ */
 instruction(aarch64) stxr(early out status: general32, in value: general64, in base: address64) {
     memory_write(base, 8, 8)
     emit<uint32>(0xc8007c00 | (status.encoding << 16) | (base.encoding << 5) | value.encoding)
 }
 
-/** Compare and exchange two adjacent 64-bit words. The expected pair receives the old contents. */
+/**
+ * Atomically replaces two adjacent 64-bit words if both match the expected pair. The expected
+ * registers receive the old values.
+ *
+ * Requires LSE, a 16-byte aligned address and consecutive register pairs starting at even
+ * indices.
+ */
 instruction(aarch64) casp(inout expected_low: general64, inout expected_high: general64, in new_low: general64, in new_high: general64, in base: address64) {
     memory_read(base, 16, 16)
     memory_write(base, 16, 16)
@@ -22,7 +33,10 @@ instruction(aarch64) casp(inout expected_low: general64, inout expected_high: ge
     emit<uint32>(0x48207c00 | (expected_low.encoding << 16) | (base.encoding << 5) | new_low.encoding)
 }
 
-/** Return the previous value with acquire and release ordering. */
+/**
+ * Atomically adds `amount` to an aligned 64-bit value and writes the old value to `previous`.
+ * Uses acquire and release ordering.
+ */
 instruction(aarch64) fetch_add_acquire_release(early out previous: general64, in base: general64, in amount: general64, temporary sum: allocatable64, temporary status: allocatable32) {
     memory_read(base, 8, 8)
     memory_write(base, 8, 8)

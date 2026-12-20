@@ -81,9 +81,15 @@ namespace mamba::proof {
                !syntax.unsafe_call && syntax.contracts.ownership.empty() && syntax.contracts.memory.empty();
     }
 
+    bool function::concrete() const {
+        // Analyze the bound specialization, never an open template or a
+        // partially expanded copy awaiting its argument bindings.
+        return syntax.patterns.empty() && (!syntax.template_origin || file.function_arguments.contains(id.index));
+    }
+
     bool function::unrestricted_integer_parameters() const {
         if (signature.variadic || syntax.has_receiver() || syntax.has_constant_parameters() ||
-            !syntax.patterns.empty() || syntax.template_origin || !syntax.machine_target.empty() ||
+            !concrete() || !syntax.machine_target.empty() ||
             syntax.contracts.constrains_inputs() || syntax.contracts.declares_safety() ||
             std::ranges::any_of(signature.inferred.conditions, [](const auto& c) { return !c.postcondition; })) return false;
         for (std::size_t i = 0; i < arity(); ++i) {
@@ -275,8 +281,10 @@ namespace mamba::proof {
     }
 
     bit execution::domain(const function& fn, const arguments& inputs, bool inferred, bit active) {
+        // A call to an instantiated template already has a concrete body and
+        // parameter types. Check that body just like any other direct callee.
         if (fn.arity() != inputs.size() || fn.signature.variadic || (fn.syntax.has_receiver() && !fn.syntax.extension) ||
-            fn.syntax.has_constant_parameters() || !fn.syntax.patterns.empty() || fn.syntax.template_origin ||
+            fn.syntax.has_constant_parameters() || !fn.concrete() ||
             !fn.syntax.machine_target.empty() || !fn.syntax.contracts.ownership.empty() ||
             !fn.syntax.contracts.memory.empty()) throw incomplete::unsupported;
         bit valid = 1;
@@ -331,6 +339,16 @@ namespace mamba::proof {
             }
             if (bad) throw incomplete::partial;
         }
+        if (!divisions.empty() && (op == slash || op == percent || op == star)) {
+            auto same = [](const word& a, const word& b) { return a.signed_type == b.signed_type && a.digits == b.digits; };
+            for (const auto& d : divisions) {
+                if (op != star && same(left, d.dividend) && same(right, d.divisor))
+                    return op == slash ? d.quotient : d.remainder;
+                if (op == star && ((same(left, d.quotient) && same(right, d.divisor)) ||
+                                   (same(left, d.divisor) && same(right, d.quotient))))
+                    return math.binary(minus, d.dividend, d.remainder).value;
+            }
+        }
         // Zero/one bits implied by the active path need no multiplier or
         // division logic. Keep the original path predicate on every exit.
         auto constrained = [&](const word& value) {
@@ -369,6 +387,8 @@ namespace mamba::proof {
         const auto id = fn.file.symbol_for(node);
         if (!id) throw incomplete::unsupported;
         const function callee(fn.context, *id);
+        if (bounded_calls && (callee.syntax.external() || !callee.effect_free() || !constant_cost_without_heap(callee)))
+            throw incomplete::unsupported;
         if (call.contract && (callee.syntax.evaluation != evaluation_policy::constant_capable || !callee.effect_free()))
             throw incomplete::unsupported;
         if (goal.kind == check::none && !callee.well_formed()) throw incomplete::invalid;
@@ -416,6 +436,13 @@ namespace mamba::proof {
         auto finish = [&](const word& value) {
             return convert(convert(value, bound->type), bound->converted_type());
         };
+        if (scope.fields && std::holds_alternative<qualified_name_expression>(syntax) &&
+            fn.file.symbol_for(node) == fn.signature.parameters.front() && bound->operation &&
+            bound->operation->operation == dot && bound->operation->operand_type == fn.type(0)) {
+            const auto index = bound->operation->field_index;
+            if (index >= scope.fields->size()) throw incomplete::unsupported;
+            return finish((*scope.fields)[index]);
+        }
         if (fn.is_literal(node) || std::holds_alternative<layout_expression>(syntax))
             return finish(value_of(*bound));
         if (const auto* name = std::get_if<name_expression>(&syntax)) {

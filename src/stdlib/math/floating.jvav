@@ -1,0 +1,41 @@
+namespace std.math
+
+/** The ratio of a circle's circumference to its diameter. */
+constexpr val pi: double = 3.141592653589793
+/** One full turn in radians, equal to `2 * pi`. */
+constexpr val tau: double = 2.0 * pi
+/** The base of the natural logarithm. */
+constexpr val e: double = 2.718281828459045
+
+/** Converts degrees to radians. */
+constexpr fun radians(angle: double): double = angle * (pi / 180.0)
+/** Converts radians to degrees. */
+constexpr fun degrees(angle: double): double = angle * (180.0 / pi)
+
+/** Interpolates from `first` at zero to `second` at one. Values outside that range extrapolate. */
+constexpr fun lerp(first: double, second: double, t: double): double {
+    if (t == 0.0) return first
+    if (t == 1.0) return second
+    if ((first < 0.0) != (second < 0.0)) return (1.0 - t) * first + t * second
+    return first + t * (second - first)
+}
+
+/** Returns `true` for a NaN. */
+constexpr fun is_nan(value: double): bool = value != value
+/** Returns `true` for a finite number, including signed zero. */
+constexpr fun is_finite(value: double): bool = abs(value) <= 1.7976931348623157e308
+/** Returns `true` for positive or negative infinity. */
+constexpr fun is_infinite(value: double): bool = abs(value) > 1.7976931348623157e308
+
+/** Converts degrees to radians. */
+constexpr fun double.radians(): double = radians(this)
+/** Converts radians to degrees. */
+constexpr fun double.degrees(): double = degrees(this)
+/** Interpolates from `first` at zero to `second` at one. Values outside that range extrapolate. */
+constexpr fun double.lerp(second: double, t: double): double = lerp(this, second, t)
+/** Returns `true` for a NaN. */
+constexpr fun double.is_nan(): bool = is_nan(this)
+/** Returns `true` for a finite number, including signed zero. */
+constexpr fun double.is_finite(): bool = is_finite(this)
+/** Returns `true` for positive or negative infinity. */
+constexpr fun double.is_infinite(): bool = is_infinite(this)

@@ -25,6 +25,11 @@ add_library(mamba_messages INTERFACE)
 add_dependencies(mamba_messages mamba_languages)
 target_include_directories(mamba_messages INTERFACE "${language_dir}")
 
+# Share the catalog loader without pulling the compiler into the project tools.
+add_library(mamba_localization OBJECT src/language_pack.cpp)
+target_include_directories(mamba_localization PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(mamba_localization PUBLIC mamba_messages PRIVATE mamba_fast_io)
+
 file(GLOB_RECURSE SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/code_analysis/*.cpp"
 )
@@ -34,7 +39,7 @@ file(GLOB_RECURSE HEADERS CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/include/*.hpp"
 )
 
-add_library(mamba STATIC ${SOURCES} ${HEADERS} src/language_pack.cpp)
+add_library(mamba STATIC ${SOURCES} ${HEADERS})
 set(instruction_tables "${CMAKE_CURRENT_SOURCE_DIR}/../stdlib/intrinsic/reference_only.tsv")
 foreach(target IN ITEMS aarch64 x86_64 jvm msil)
     list(APPEND instruction_tables "${CMAKE_CURRENT_SOURCE_DIR}/../stdlib/intrinsic/${target}/instructions.tsv")
@@ -51,7 +56,7 @@ add_custom_command(OUTPUT "${opcode_index}"
 )
 target_sources(mamba PRIVATE "${opcode_index}")
 target_include_directories(mamba PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_link_libraries(mamba PRIVATE Threads::Threads mamba_messages mamba_fast_io Boost::charconv Boost::multiprecision Boost::nowide)
+target_link_libraries(mamba PRIVATE Threads::Threads mamba_localization mamba_fast_io Boost::charconv Boost::multiprecision Boost::nowide)
 
 # Embed ordinary sources so the driver and editor share a relocatable library.
 # The AArch64 sources are bundled. Custom machines can supply their own sources.
@@ -91,6 +96,9 @@ foreach(module IN ITEMS
     crypto/chacha20 crypto/poly1305 crypto/chacha20_poly1305
     crypto/nist crypto/rsa crypto/hybrid
     crypto/random crypto/random_posix crypto/random_windows crypto/keygen
+    cryptography/storage cryptography/bytes cryptography/hash cryptography/mac
+    cryptography/random cryptography/aead cryptography/keys cryptography/x25519.extension
+    cryptography/ecdh cryptography/verify cryptography/ml_kem
     collections/vector format/integer format/print intrinsic/intrinsic
     intrinsic/architecture intrinsic/aarch64/aarch64 intrinsic/aarch64/abi
     intrinsic/aarch64/atomic intrinsic/aarch64/cpu_feature intrinsic/aarch64/floating
@@ -98,10 +106,10 @@ foreach(module IN ITEMS
     intrinsic/aarch64/branch
     intrinsic/x86_64/cpu_feature intrinsic/jvm/instructions intrinsic/msil/instructions
     memory/pages_posix memory/pages_windows memory/pages_provider
-    math/integer memory/bytes memory/span memory/resource memory/allocator meta/meta net/tcp net/device net/posix net/darwin net/linux net/windows
-    numeric/conversion random/random
+    math/integer math/floating math/hosted memory/bytes memory/span memory/resource memory/allocator meta/meta net/tcp net/device net/posix net/darwin net/linux net/windows
+    numeric/conversion random/random vulkan/shader
     runtime/fastfail io/io io/transfer io/scan io/buffer io/decimal_arm64 io/file io/file_device
-    io/print_buffer io/buffer.extension io/file.extension io/tcp.extension string/view utility/utility
+    io/print_buffer io/buffer.extension io/file.extension io/tcp.extension string/view string/utf8 utility/utility
     io/device io/hosted io/posix io/windows io/provider system/streams system/provider
     system/posix/syscall system/posix/darwin_arm64 system/posix/darwin_x86_64 system/posix/linux_arm64 system/posix/linux_x86_64
 )
@@ -148,9 +156,20 @@ add_library(mamba_machine STATIC
 target_link_libraries(mamba_machine PUBLIC mamba PRIVATE mamba_messages)
 
 add_executable(project src/main.cpp src/project.cpp src/diagnostic_printer.cpp src/progress.cpp)
-target_link_libraries(project PRIVATE mamba mamba_machine mamba_managed mamba_messages mamba_fast_io Boost::nowide)
+add_library(mamba_headers STATIC
+    src/c_headers.cpp
+    src/clang_tools.cpp
+    src/cpp_headers.cpp
+    src/cpp_declarations.cpp
+    src/cpp_expressions.cpp
+    src/cpp_adapter.cpp
+)
+target_include_directories(mamba_headers PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(mamba_headers PUBLIC mamba PRIVATE mamba_messages Boost::process Boost::json Threads::Threads)
+target_link_libraries(project PRIVATE mamba_headers mamba mamba_machine mamba_managed mamba_messages mamba_fast_io Boost::nowide Boost::json)
 
 option(MAMBA_ENABLE_LLVM "Build the native LLVM backend when LLVM is available" ON)
+option(MAMBA_ENABLE_CLANG "Enable mixed Jvav/C++ compilation with matching Clang libraries" ON)
 option(MAMBA_LINK_LLVM_STATIC "Link LLVM components instead of the shared LLVM library" OFF)
 if(MAMBA_ENABLE_LLVM)
     find_program(LLVM_CONFIG_EXECUTABLE llvm-config)
@@ -163,9 +182,14 @@ if(MAMBA_ENABLE_LLVM)
         add_library(mamba_llvm STATIC
             src/code_generation/llvm/assembly.cpp
             src/code_generation/llvm/backend.cpp
+            src/code_generation/llvm/crash_dump.cpp
             src/code_generation/llvm/debug_info.cpp
+            src/code_generation/llvm/dynamic_imports.cpp
             src/code_generation/llvm/lock_retention.cpp
+            src/code_generation/llvm/record_abi.cpp
             src/code_generation/llvm/reference_elision.cpp
+            src/code_generation/llvm/escape.cpp
+            src/code_generation/llvm/spirv.cpp
             src/code_generation/llvm/loop_specialization.cpp
             src/code_generation/llvm/constant_time.cpp
             src/code_generation/llvm/module.cpp
@@ -173,12 +197,13 @@ if(MAMBA_ENABLE_LLVM)
             src/code_generation/llvm/expressions.cpp
             src/code_generation/llvm/vector.cpp
             src/code_generation/llvm/text.cpp
+            src/code_generation/llvm/windows_executable.cpp
             src/code_generation/llvm/x86.cpp
         )
         # Native helpers are ordinary Jvav translation units. Keep their raw
         # ownership interfaces out of the application's namespace.
         set(native_sources "")
-        foreach(module IN ITEMS bytes object text vector buffer file file_posix file_darwin file_linux file_windows)
+        foreach(module IN ITEMS bytes object text vector buffer crypto cpp exception file file_posix file_darwin file_linux file_windows)
             set(source "${CMAKE_CURRENT_SOURCE_DIR}/../stdlib/detail/${module}.jvav")
             set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source}")
             file(READ "${source}" contents)
@@ -187,6 +212,11 @@ if(MAMBA_ENABLE_LLVM)
         file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/native.inc" CONTENT "@native_sources@" @ONLY)
         target_include_directories(mamba_llvm PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
         target_include_directories(mamba_llvm SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
+        find_program(MAMBA_LLD_LINK NAMES lld-link HINTS "${LLVM_TOOLS_BINARY_DIR}")
+        if(MAMBA_LLD_LINK)
+            set_property(SOURCE src/code_generation/llvm/windows_executable.cpp APPEND PROPERTY
+                COMPILE_DEFINITIONS MAMBA_LLD_LINK="${MAMBA_LLD_LINK}")
+        endif()
         if(NOT LLVM_ENABLE_RTTI)
             # The instruction check derives from LLVM's legacy pass classes.
             if(MSVC)
@@ -219,7 +249,68 @@ if(MAMBA_ENABLE_LLVM)
             endif()
         endif()
         target_link_libraries(project PRIVATE mamba_llvm)
+        target_sources(project PRIVATE src/crash_debugger.cpp src/cpp.cpp)
+        target_include_directories(project SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
         target_compile_definitions(project PRIVATE MAMBA_HAS_LLVM=1)
+        if(MAMBA_ENABLE_CLANG)
+            # Clang's C++ API must come from the same installation as LLVM.
+            find_package(Clang CONFIG QUIET PATHS "${LLVM_DIR}/../clang" "${LLVM_INSTALL_PREFIX}/lib/cmake/clang" NO_DEFAULT_PATH)
+            if(TARGET clangTooling)
+                include(cmake/gnu_cpp.cmake)
+                target_sources(project PRIVATE src/cpp_bindings.cpp src/clang_declarations.cpp)
+                target_include_directories(project SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${CLANG_INCLUDE_DIRS})
+                target_compile_definitions(project PRIVATE MAMBA_HAS_CLANG=1
+                    MAMBA_CLANG_VERSION="${LLVM_VERSION_MAJOR}"
+                    MAMBA_CLANGXX="${LLVM_TOOLS_BINARY_DIR}/clang++${CMAKE_EXECUTABLE_SUFFIX}")
+                if(APPLE)
+                    set(mamba_sdk "${CMAKE_OSX_SYSROOT}")
+                    if(NOT IS_DIRECTORY "${mamba_sdk}")
+                        execute_process(COMMAND xcrun --sdk macosx --show-sdk-path
+                            OUTPUT_VARIABLE mamba_sdk OUTPUT_STRIP_TRAILING_WHITESPACE)
+                    endif()
+                    if(IS_DIRECTORY "${mamba_sdk}")
+                        target_compile_definitions(project PRIVATE MAMBA_MACOS_SDK="${mamba_sdk}")
+                    endif()
+                endif()
+                if(NOT LLVM_ENABLE_RTTI)
+                    if(MSVC)
+                        set_source_files_properties(src/clang_declarations.cpp PROPERTIES COMPILE_OPTIONS /GR-)
+                    else()
+                        set_source_files_properties(src/clang_declarations.cpp PROPERTIES COMPILE_OPTIONS -fno-rtti)
+                    endif()
+                endif()
+                if(TARGET clang-cpp AND TARGET LLVM AND NOT MAMBA_LINK_LLVM_STATIC)
+                    target_link_libraries(project PRIVATE clang-cpp LLVM)
+                else()
+                    # Some distributions point even the static Clang archives
+                    # at libLLVM.so. Never load two LLVMs in the same process.
+                    if(TARGET LLVM AND MAMBA_LINK_LLVM_STATIC)
+                        set(clang_llvm_components LLVMSupport LLVMOption LLVMProfileData LLVMCore)
+                        foreach(component IN ITEMS LLVMFrontendDriver LLVMFrontendOpenMP LLVMFrontendOffloading
+                                LLVMFrontendOpenACC LLVMFrontendHLSL LLVMWindowsDriver LLVMWindowsManifest LLVMFrontendAtomic)
+                            if(TARGET ${component})
+                                list(APPEND clang_llvm_components ${component})
+                            endif()
+                        endforeach()
+                        foreach(component IN LISTS CLANG_EXPORTED_TARGETS)
+                            if(TARGET ${component})
+                                get_target_property(kind ${component} TYPE)
+                                if(kind STREQUAL "STATIC_LIBRARY")
+                                    get_target_property(deps ${component} INTERFACE_LINK_LIBRARIES)
+                                    if("LLVM" IN_LIST deps)
+                                        list(REMOVE_ITEM deps LLVM)
+                                        set_property(TARGET ${component} PROPERTY INTERFACE_LINK_LIBRARIES "${deps};${clang_llvm_components}")
+                                    endif()
+                                endif()
+                            endif()
+                        endforeach()
+                    endif()
+                    target_link_libraries(project PRIVATE clangTooling)
+                endif()
+            else()
+                message(STATUS "Clang development libraries not found. Mixed C++ compilation is unavailable.")
+            endif()
+        endif()
     else()
         message(STATUS "LLVM not found. Set LLVM_DIR to enable -c and --emit-llvm. The machine backend remains available.")
     endif()

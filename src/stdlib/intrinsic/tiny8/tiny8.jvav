@@ -1,5 +1,6 @@
 namespace std.intrinsic.tiny8
 
+/** Defines an 8-bit target with four general registers and 14-bit instructions. */
 architecture tiny8 : register_architecture {
     address_space program: ubitint(14)
     address_space data: uint8
@@ -15,98 +16,122 @@ architecture tiny8 : register_architecture {
     register flags: uint8
     register carry = flags[0..<1]
 
+    /** Copies the source register into the destination register. */
     override fun copy(destination: general, source: general) { mov(destination, source) }
+    /** Saves the source register in a stack slot. */
     override fun store(slot: stack_slot, source: general) { save(slot, source) }
+    /** Loads the value in a stack slot into the destination register. */
     override fun load(destination: general, slot: stack_slot) { restore(destination, slot) }
+    /** Loads a constant into the destination register. */
     override fun materialize(destination: general, value: uint8) { immediate(destination, value) }
+    /** Emits the return sequence that ends the generated function. */
     override fun finish() { ret() }
 
+    /** Adds the two operands. */
     override fun add(destination: operand, left: operand, right: operand) {
         copy(destination, left)
         add(destination, right)
     }
 
+    /** Adds the two operands and the incoming carry bit. */
     override fun add_carry(destination: operand, left: operand, right: operand) {
         copy(destination, left)
         adc(destination, right)
     }
 
+    /** Subtracts the right operand from the left operand. */
     override fun subtract(destination: operand, left: operand, right: operand) {
         copy(destination, left)
         sub(destination, right)
     }
 
+    /** Subtracts the right operand and the incoming borrow from the left operand. */
     override fun subtract_borrow(destination: operand, left: operand, right: operand) {
         copy(destination, left)
         sbc(destination, right)
     }
 
+    /** Sets each result bit only when both input bits are set. */
     override fun bit_and(destination: operand, left: operand, right: operand) {
         copy(destination, left)
         and(destination, right)
     }
 
+    /** Sets each result bit when either input bit is set. */
     override fun bit_or(destination: operand, left: operand, right: operand) {
         copy(destination, left)
         or(destination, right)
     }
 
+    /** Sets each result bit when the input bits differ. */
     override fun bit_xor(destination: operand, left: operand, right: operand) {
         copy(destination, left)
         xor(destination, right)
     }
 }
 
+/** Copies the source register into the destination register. */
 instruction(tiny8) mov(out destination: general, in source: general) {
     emit<ubitint(14)>(0x0400 | (destination.encoding << 2) | source.encoding)
 }
 
+/** Saves the source register in a stack slot. */
 instruction(tiny8) save(out slot: stack_slot, in source: general) {
     emit<ubitint(14)>(0x0800 | (source.encoding << 8) | slot)
 }
 
+/** Loads the value in a stack slot into the destination register. */
 instruction(tiny8) restore(out destination: general, in slot: stack_slot) {
     emit<ubitint(14)>(0x0c00 | (destination.encoding << 8) | slot)
 }
 
+/** Loads a constant into the destination register. */
 instruction(tiny8) immediate(out destination: general, in value: uint8) {
     emit<ubitint(14)>(0x1000 | (destination.encoding << 8) | value)
 }
 
+/** Adds the two operands. */
 instruction(tiny8) add(inout destination: general, in source: general) {
     emit<ubitint(14)>(0x1400 | (destination.encoding << 2) | source.encoding)
     invalidate(carry)
 }
 
+/** Adds the two operands and the incoming carry bit. */
 instruction(tiny8) adc(inout destination: general, in source: general) {
     read(carry)
     emit<ubitint(14)>(0x1800 | (destination.encoding << 2) | source.encoding)
     invalidate(carry)
 }
 
+/** Subtracts the right operand from the left operand. */
 instruction(tiny8) sub(inout destination: general, in source: general) {
     emit<ubitint(14)>(0x1c00 | (destination.encoding << 2) | source.encoding)
     invalidate(carry)
 }
 
+/** Subtracts the right operand and the incoming borrow from the left operand. */
 instruction(tiny8) sbc(inout destination: general, in source: general) {
     read(carry)
     emit<ubitint(14)>(0x2000 | (destination.encoding << 2) | source.encoding)
     invalidate(carry)
 }
 
+/** Sets each result bit only when both input bits are set. */
 instruction(tiny8) and(inout destination: general, in source: general) {
     emit<ubitint(14)>(0x2400 | (destination.encoding << 2) | source.encoding)
 }
 
+/** Sets each result bit when either input bit is set. */
 instruction(tiny8) or(inout destination: general, in source: general) {
     emit<ubitint(14)>(0x2800 | (destination.encoding << 2) | source.encoding)
 }
 
+/** Sets each result bit when the input bits differ. */
 instruction(tiny8) xor(inout destination: general, in source: general) {
     emit<ubitint(14)>(0x2c00 | (destination.encoding << 2) | source.encoding)
 }
 
+/** Emits the return sequence that ends the generated function. */
 instruction(tiny8) ret() {
     emit<ubitint(14)>(0x3c00)
 }

@@ -11,7 +11,7 @@ namespace mamba::detail {
         using enum token_kind;
 
         bool word(type_symbol type) {
-            return type == type_symbol::boolean || (is_integer(type) && has_layout(type));
+            return type == type_symbol::boolean || (is_integer(type) && has_native_scalar_layout(type));
         }
 
         bool allowed_binary(token_kind op) {
@@ -243,10 +243,12 @@ namespace mamba::detail {
             }
 
             bool fixed_loop(const for_statement& loop) {
-                const auto* init = std::get_if<variable_declaration>(&tree[loop.initializer].value);
+                const auto* range = std::get_if<range_initializer>(&tree[loop.initializer].value);
+                const auto counter = range ? range->counter : loop.initializer;
+                const auto* init = std::get_if<variable_declaration>(&tree[counter].value);
                 const auto* test = std::get_if<binary_expression>(&tree[loop.condition].value);
                 const auto* step = std::get_if<assignment_expression>(&tree[loop.update].value);
-                const auto local = file.symbol_for(loop.initializer);
+                const auto local = file.symbol_for(counter);
                 if (!init || !test || !step || !local || !constant(init->initializer) || !constant(test->right) ||
                     !std::holds_alternative<name_expression>(tree[test->left].value) ||
                     !std::holds_alternative<name_expression>(tree[step->target].value) ||
@@ -259,8 +261,8 @@ namespace mamba::detail {
                 const bool up = test->operation == less || test->operation == less_equals;
                 if (!up && test->operation != greater && test->operation != greater_equals) return false;
                 if (step->operation != (up ? plus_equals : minus_equals)) return false;
-                // An inclusive test at the last representable value wraps.
-                if (test->operation == less_equals || test->operation == greater_equals) {
+                // A closed range skips the increment on its last iteration.
+                if (!loop.last_iteration && (test->operation == less_equals || test->operation == greater_equals)) {
                     const auto bound = integer_bits(test->right);
                     const auto bits = integer_width(index->type);
                     const auto mask = std::numeric_limits<std::uint64_t>::max() >> (64 - bits);
@@ -269,8 +271,12 @@ namespace mamba::detail {
                 }
                 counters.insert(local->index);
                 updates.insert(loop.update.index);
-                public_uses.push_back({ loop.condition, msg::constant_time_secret_loop });
-                file.constant_time_loops.insert(loop.condition.index);
+                auto record_test = [&](node_id condition) {
+                    public_uses.push_back({ condition, msg::constant_time_secret_loop });
+                    file.constant_time_loops.insert(condition.index);
+                };
+                record_test(loop.condition);
+                if (loop.last_iteration) record_test(*loop.last_iteration);
                 return true;
             }
 
@@ -345,8 +351,13 @@ namespace mamba::detail {
                         if (exit->expression) pending.push_back(*exit->expression);
                         continue;
                     }
+                    if (const auto* range = std::get_if<range_initializer>(&syntax)) {
+                        pending.insert(pending.end(), { range->limit, range->counter });
+                        continue;
+                    }
                     if (const auto* loop = std::get_if<for_statement>(&syntax)) {
                         if (!fixed_loop(*loop)) return reject(span, msg::constant_time_loop);
+                        if (loop->last_iteration) pending.push_back(*loop->last_iteration);
                         pending.insert(pending.end(), { loop->body, loop->update, loop->condition, loop->initializer });
                         continue;
                     }

@@ -1,0 +1,152 @@
+import std.io
+import std.math
+
+// 三人拼单。所有金额都用分，运费按抵扣后的商品金额计算。
+// 一张券只能整张使用或留到下次，超出商品金额的部分不找零。运费不能抵扣。
+using cents = int[0..1000000]
+using coupon = int[0..5000]
+using seat = int[0..2]
+
+// 先扩大乘数的位宽。等两个 int 乘完再转 int64 就太晚了。
+fun line_total(unit_price: int, quantity: int): int64
+    requires unit_price >= 0 && quantity > 0
+    ensures result >= 0
+{
+    val price: int64 = unit_price
+    return price * quantity
+}
+
+// 同一张券可能在导入和结算时各处理一次。
+fun normalize_coupon(raw: int): coupon = raw.clamp(0, 5000)
+
+// 调用方必须证明抵扣额不超过商品金额。
+constexpr fun remaining(total: cents, used: cents): cents
+    requires used <= total
+    = total - used
+
+// 故意不写后置条件。观察编译器能从这两个 return 推出什么。
+constexpr fun shipping_fee(net: cents): int {
+    if (net >= 9900) return 0
+    return 800
+}
+
+// 用运费倒推还差多少钱包邮。这里没有直接比较 net 和 9900。
+fun free_shipping_gap(net: cents): cents
+    ensures result <= 9900
+{
+    val fee = shipping_fee(net)
+    if (fee == 0) return 0
+    return 9900 - net
+}
+
+// 运费只会加在未满 99 元的订单上，所以总价仍然能放进 cents。
+constexpr fun delivered(net: cents): cents = net + shipping_fee(net)
+
+constexpr fun after_discount(total: cents, face: coupon): cents {
+    val used = min(total, face)
+    return remaining(total, used)
+}
+
+constexpr fun with_coupon(total: cents, face: coupon): cents = delivered(after_discount(total, face))
+
+// 强制用券能省多少钱？试着在等号前加上 ensures result >= 0。
+fun one_cent_savings(total: cents): int = delivered(total) - with_coupon(total, 1)
+
+// 净优惠要扣除新增的运费。没有省钱就把券留到下次。
+fun savings(total: cents, face: coupon): cents {
+    val net = after_discount(total, face)
+    val deduction = total - net
+    val extra_fee = shipping_fee(net) - shipping_fee(total)
+    return max(0, deduction - extra_fee)
+}
+
+// 产品规则比较两份独立报价，实现则从原价扣除净优惠。
+fun checkout(total: cents, face: coupon): cents
+    ensures result == min(delivered(total), with_coupon(total, face))
+    = delivered(total) - savings(total, face)
+
+constexpr fun floor_share(due: cents): int = due / 3
+constexpr fun ceiling_share(due: cents): int = (due + 2) / 3
+
+// 编号从 0 开始。均分后余下几分，就让前几位各多付一分。
+fun member_share(due: cents, index: seat): cents
+    ensures result >= floor_share(due) && result <= ceiling_share(due)
+{
+    val base = due / 3
+    val extra = due % 3
+    if (index < extra) return base + 1
+    return base
+}
+
+// 每个人都付得合理，还要保证三笔钱加起来一分不差。
+fun collected(due: cents): cents
+    ensures result == due
+    = member_share(due, 0) + member_share(due, 1) + member_share(due, 2)
+
+// 阶梯积分，第一件送 0 分，第二件送 1 分，以此类推。
+// 积分在订单完成后发放，不抵扣本单金额。
+fun reward_points(quantity: int): int64
+    requires quantity >= 0
+    ensures result >= 0
+{
+    var points: int64 = 0
+    for (i in 0..<quantity) points += i
+    return points
+}
+
+// 只在展示时转换成元，计算和证明始终使用整数。
+private fun print_amount(label: string, amount: cents) {
+    val fraction = amount % 100
+    var separator = "."
+    if (fraction < 10) separator = ".0"
+    println(label, amount / 100, separator, fraction, " 元")
+}
+
+private fun print_quote(unit_price: int, quantity: int, raw_coupon: int) {
+    if (unit_price < 0 || quantity <= 0) {
+        println("商品单价或数量无效")
+        return
+    }
+    val gross = line_total(unit_price, quantity)
+    if (gross > 1000000) {
+        println("商品金额超过单笔上限")
+        return
+    }
+
+    val total: cents = (int)gross
+    val face = normalize_coupon(raw_coupon)
+    val net = after_discount(total, face)
+    val fee = shipping_fee(net)
+    val due = checkout(total, face)
+    println("")
+    print_amount("商品金额 ", total)
+    print_amount("优惠券面额 ", face)
+    print_amount("不用券应付 ", delivered(total))
+    print_amount("用券应付 ", with_coupon(total, face))
+    if (fee == 0) {
+        print_amount("用券后仍包邮，运费 ", fee)
+    } else {
+        print_amount("用券后运费 ", fee)
+        print_amount("距包邮还差 ", free_shipping_gap(net))
+    }
+    val saved = savings(total, face)
+    if (saved == 0) println("保留优惠券")
+    else print_amount("使用优惠券，节省 ", saved)
+
+    print_amount("最终应付 ", due)
+    for (var i = 0; i < 3; i += 1) {
+        print("  第 ", i + 1, " 位")
+        print_amount("支付 ", member_share(due, i))
+    }
+    print_amount("三人合计 ", collected(due))
+    println("拼单奖励 ", reward_points(quantity), " 积分")
+}
+
+fun main(): int {
+    println("正好 99 元时，强制用 1 分券的净优惠为 ", one_cent_savings(9900), " 分")
+    print_quote(3300, 3, 1)     // 少 1 分商品款，多 8 元运费。
+    print_quote(3300, 3, 800)   // 券面额刚好抵消运费，保留券。
+    print_quote(3300, 3, 801)   // 省 1 分，三人付 33.00、33.00、32.99 元。
+    print_quote(3500, 3, 600)   // 用券后刚好 99 元，仍然包邮。
+    return 0
+}

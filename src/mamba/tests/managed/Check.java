@@ -19,6 +19,9 @@ public class Check {
         check(Calc.test(false, true) && Calc.current() == 1);
         check(Calc.next() == 2);
         check(Calc.sum(100) == 5050);
+        check(Calc.range_digits() == 345 && Calc.current() == 4);
+        check(Calc.range_count(4, 3) == 0);
+        check(Calc.range_count(Integer.MAX_VALUE - 1, Integer.MAX_VALUE) == 2);
         check(Calc.wrap_byte(255) == 0);
         check(Calc.extend((byte) -128) == -128L);
         check(Calc.unsigned_half(-1L) == Long.MAX_VALUE);

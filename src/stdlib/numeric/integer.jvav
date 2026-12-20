@@ -1,25 +1,38 @@
+/** Returns the smaller of two signed integers. */
 fun std_int_min(left: int, right: int): int {
     if (left < right) return left
     return right
 }
 
+/** Returns the larger of two signed integers. */
 fun std_int_max(left: int, right: int): int {
     if (left > right) return left
     return right
 }
 
+/** Returns `-1` for a negative integer, `0` for zero and `1` for a positive integer. */
 fun std_int_sign(value: int): int {
     if (value < 0) return -1
     if (value > 0) return 1
     return 0
 }
 
+/**
+ * Returns the sum of two integers, limited to the signed 32-bit range.
+ *
+ * On overflow the result is `2147483647` or `-2147483648`, whichever is closer.
+ */
 fun std_int_saturating_add(left: int, right: int): int {
     if (right > 0 && left > 2147483647 - right) return 2147483647
     if (right < 0 && left < -2147483648 - right) return -2147483648
     return left + right
 }
 
+/**
+ * Returns the difference of two integers, limited to the signed 32-bit range.
+ *
+ * On overflow the result is `2147483647` or `-2147483648`, whichever is closer.
+ */
 fun std_int_saturating_sub(left: int, right: int): int {
     if (right > 0 && left < -2147483648 + right) return -2147483648
     if (right < 0 && left > 2147483647 + right) return 2147483647

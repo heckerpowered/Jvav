@@ -59,7 +59,7 @@ namespace jvav {
         return result;
     }
 
-    void analysis::suggest_closure_parameters(std::size_t index, std::size_t byte, std::map<std::string, symbol_id, std::less<>>& visible) const {
+    void analysis::suggest_closure_locals(std::size_t index, std::size_t byte, std::map<std::string, symbol_id, std::less<>>& visible, const std::function<void(node_id)>& visit) const {
         const auto& unit = context.files[index];
         const auto& tree = unit.syntax.tree;
         const std::string_view text = *files[index].text;
@@ -83,6 +83,7 @@ namespace jvav {
                 const auto name = decl.parameters[i].name.text(text);
                 if (!name.empty()) visible.insert_or_assign(std::string(name), fn.parameters[i]);
             }
+            if (const auto* body = decl.body()) visit(*body);
         }
     }
 

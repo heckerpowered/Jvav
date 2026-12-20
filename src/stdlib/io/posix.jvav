@@ -16,14 +16,22 @@ private fun stdout_is_terminal(): bool {
     }
 }
 
+/** Indicates whether standard output was connected to a terminal at initialization. */
 val output_is_terminal = stdout_is_terminal()
 
+/** Returns `true` if writing a line feed should flush the stream. */
 fun jvav_stream_line_buffered(channel: stream): bool = channel == stream.output && output_is_terminal
+/** Indicates whether the channel supports reading. */
 fun jvav_stream_readable(channel: stream): bool = channel == stream.input
+/** Indicates whether the channel supports writing. */
 fun jvav_stream_writable(channel: stream): bool = channel == stream.output || channel == stream.error
 
 // The native instructions return a byte count or a negative errno. Retry
 // EINTR only. A positive short transfer belongs to the caller.
+/**
+ * Reads up to `count` bytes into `data`. For a nonempty request, zero indicates end of input and
+ * -1 indicates failure.
+ */
 unsafe fun jvav_stream_read(channel: stream, data: uint8*, count: usize): isize {
     if (channel != stream.input || data == nullptr) return -1
     if (count > 0x7fffffff) count = 0x7fffffff
@@ -36,7 +44,11 @@ unsafe fun jvav_stream_read(channel: stream, data: uint8*, count: usize): isize 
     }
 }
 
-unsafe fun jvav_stream_write(channel: stream, data: const uint8*, count: usize): usize {
+/**
+ * Writes up to `count` bytes from `data`. Returns the number accepted, which can be smaller than
+ * requested. Zero indicates no progress.
+ */
+unsafe fun jvav_stream_write(channel: stream, data: view uint8*, count: usize): usize {
     if (data == nullptr || !jvav_stream_writable(channel)) return 0
     var fd: file_descriptor = 1
     if (channel == stream.error) fd = 2

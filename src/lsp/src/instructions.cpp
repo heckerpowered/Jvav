@@ -27,8 +27,6 @@ namespace jvav {
                     "Terminates execution immediately with a trap. Control never returns to the caller."),
             builtin("__fence", "__fence(order: enum): void",
                     "Emits a thread fence. The five enum members select relaxed (no fence), acquire, release, acquire-release and sequentially consistent ordering, in declaration order."),
-            builtin("__is_same", "consteval fun __is_same<T, U>(): bool",
-                    "Returns true at compile time if T and U denote the same type. Takes two type arguments and no value arguments."),
             builtin("__readable", "__readable(ptr: T*, count: usize): bool",
                     "Inside __assume, promises count readable elements starting at a named pointer."),
             builtin("__store_release", "unsafe fun __store_release(ptr: uint32*, value: uint32): void",
@@ -54,17 +52,43 @@ namespace jvav {
         return entry != std::end(catalog) && entry->label == name ? entry : nullptr;
     }
 
+    std::string_view analysis::instruction_catalog::description(const instruction_reference& entry) const {
+        if (entry.callable) return localized(entry.documentation);
+        if (chinese && !entry.chinese_documentation.empty()) return entry.chinese_documentation;
+        return entry.documentation;
+    }
+
+    std::string analysis::instruction_catalog::reference_markdown(const instruction_reference& entry, bool include_encoding) const {
+        const auto usage = chinese && !entry.chinese_usage.empty() ? entry.chinese_usage : entry.usage;
+        std::string result(usage);
+        if (usage.empty() || include_encoding) {
+            if (!usage.empty()) result += chinese ? "\n\n**编码参考**\n\n" : "\n\n**Encoding reference**\n\n";
+            result += "```text\n";
+            result += description(entry);
+            result += "\n```";
+        }
+        return result;
+    }
+
     json::value analysis::instruction_completions(std::size_t index, std::size_t byte, std::string_view prefix, bool statement, json::array items) const {
+        const std::string_view text = *files[index].text;
+        const auto start = byte - prefix.size();
+        const auto end = std::min(text.size(), text.find_first_not_of(identifier_characters, byte));
+        const auto replace = range(index, { start, end - start });
+        return instructions.references(prefix, statement ? &context.files[index].scope : nullptr, import_point(index), replace, std::move(items));
+    }
+
+    json::value analysis::instruction_catalog::references(std::string_view prefix, const mamba::namespace_scope* statement, const import_insertion& insertion, const json::object& replace, json::array items) const {
         for (const auto& entry : builtins) {
             if (!entry.label.starts_with(prefix)) continue;
             items.push_back(json::object{
-                { "label", entry.label }, { "kind", 3 }, { "detail", entry.name }, { "documentation", entry.documentation }
+                { "label", entry.label }, { "kind", 3 }, { "detail", entry.name }, { "documentation", description(entry) }
             });
         }
 
         for (std::string_view target : { "__aarch64_", "__x86_64_", "__jvm_", "__msil_" }) {
             if (target != prefix && target.starts_with(prefix)) {
-                items.push_back(json::object{ { "label", target }, { "kind", 9 }, { "detail", "Instruction reference" } });
+                items.push_back(json::object{ { "label", target }, { "kind", 9 }, { "detail", localized("Instruction reference") } });
             }
         }
 
@@ -73,11 +97,6 @@ namespace jvav {
         constexpr std::size_t limit = 128;
         if (prefix.size() > 2) {
             const auto query = prefix.substr(2);
-            const auto insertion = import_point(index);
-            const std::string_view text = *files[index].text;
-            const auto start = byte - prefix.size();
-            const auto end = std::min(text.size(), text.find_first_not_of(identifier_characters, byte));
-            const auto replace = range(index, { start, end - start });
             std::size_t count = 0;
             for (const auto& entry : catalog) {
                 const auto marker = entry.name.find(' ');
@@ -97,8 +116,8 @@ namespace jvav {
 
                 // Keep the catalog spelling searchable, but insert the
                 // callable Jvav name when this statement can use it.
-                if (const auto* op = statement ? callable_instruction(index, entry) : nullptr) {
-                    auto item = assembly_completion(index, *op, insertion);
+                if (const auto* op = statement ? callable_instruction(*statement, entry) : nullptr) {
+                    auto item = assembly_completion(*statement, *op, insertion);
                     item["filterText"] = filter;
                     item["textEdit"] = json::object{ { "range", replace }, { "newText", op->name } };
                     items.push_back(std::move(item));
@@ -106,8 +125,8 @@ namespace jvav {
                 }
                 items.push_back(json::object{
                     { "label", entry.label }, { "kind", 1 }, { "filterText", filter },
-                    { "detail", std::string(entry.name) + " (reference only)" },
-                    { "documentation", entry.documentation }
+                    { "detail", std::string(entry.name) + std::string(localized(" (reference only)")) },
+                    { "documentation", json::object{ { "kind", "markdown" }, { "value", reference_markdown(entry, false) } } }
                 });
             }
         }

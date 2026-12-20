@@ -1,3 +1,4 @@
+#include "discovery.h"
 #include "induction.h"
 #include "model.h"
 
@@ -41,6 +42,20 @@ namespace mamba::proof {
             if (const auto* n = std::get_if<std::int32_t>(&value)) return *n > 1;
             const auto* n = std::get_if<sized_integer>(&value);
             return n && !n->decimal.starts_with('-') && n->low_bits() > 1;
+        }
+
+        constexpr std::size_t max_relation_parameters = 4;
+
+        // Compare mathematical values after each operation has taken place
+        // at its actual width. One extra sign bit covers unsigned 64-bit inputs.
+        std::optional<comparison_contract> parameter_relation(integers& math, bit domain, const word& result, const word& input, std::size_t index) {
+            const auto value = result.cast(65, true);
+            const auto arg = input.cast(65, true);
+            const bool can_be_less = math.both(domain, math.compare(less, value, arg));
+            const bool can_be_greater = math.both(domain, math.compare(greater, value, arg));
+            if (can_be_less && can_be_greater) return {};
+            const auto op = can_be_less ? less_equals : can_be_greater ? greater_equals : double_equals;
+            return comparison_contract{ true, result_operand{}, op, index };
         }
 
         struct result_facts {
@@ -93,21 +108,18 @@ namespace mamba::proof {
             void relations() {
                 if (!is_integer(fn.signature.return_type)) return;
                 const auto* formula = expression_body(fn);
-                if (inputs.size() > 4) return;
-                // Compare in a widened mathematical domain. Two unsigned
-                // 64-bit addends need 65 value bits and a separate sign.
-                const auto value = result.cast(66, true);
+                if (inputs.size() > max_relation_parameters) return;
                 for (std::size_t i = 0; i < inputs.size(); ++i) {
                     if (!is_integer(fn.type(i))) continue;
+                    if (const auto relation = parameter_relation(math, domain, result, inputs[i], i)) {
+                        add(describe_condition(fn.context, fn.id, *relation));
+                        if (relation->operation == double_equals) continue;
+                    }
+                    if (inputs.size() != 2 || !is_integer(fn.type(1 - i)) || !formula) continue;
+                    // Two unsigned 64-bit addends need 65 value bits and a separate sign.
+                    const auto value = result.cast(66, true);
                     const auto arg = inputs[i].cast(66, true);
                     const auto& name = fn.parameter(i).name;
-                    if (always(math.same(value, arg))) {
-                        add("result == " + name);
-                        continue;
-                    }
-                    if (always(math.compare(greater_equals, value, arg))) add("result >= " + name);
-                    if (always(math.compare(less_equals, value, arg))) add("result <= " + name);
-                    if (inputs.size() != 2 || !is_integer(fn.type(1 - i)) || !formula) continue;
                     const auto other = inputs[1 - i].cast(66, true);
                     const auto& other_name = fn.parameter(1 - i).name;
                     if (formula->operation == minus && fn.file.symbol_for(formula->right) == fn.signature.parameters[i] &&
@@ -121,7 +133,7 @@ namespace mamba::proof {
             // Partition the admitted domain by the result. Never publish a
             // partial enumeration. Four values can induce at most seven
             // distinct nonconstant bit predicates up to complementation.
-            void alternatives(const std::vector<predicate>& tests) {
+            void alternatives(const std::vector<predicate>& tests, detail_level level) {
                 std::vector<bit> functions;
                 for (const auto digit : result.digits) {
                     const bit positive = digit & ~bit{1};
@@ -145,29 +157,38 @@ namespace mamba::proof {
                     return;
                 }
                 const bool boolean = fn.signature.return_type == type_symbol::boolean;
+                auto value_of = [&](bit group) { return result.show(math.witness(group)); };
+                std::string equivalence;
+                for (const auto& test : tests) {
+                    const auto selected = math.both(domain, test.value);
+                    if (!std::ranges::contains(groups, selected)) continue;
+                    if (boolean) {
+                        const auto value = selected == groups.back() ? "result" : "!result";
+                        add(std::string(value) + " == (" + test.text + ")");
+                        return;
+                    }
+                    // The predicate selects exactly one complete result group.
+                    // Only a two-way partition makes the other value unique.
+                    if (level == detail_level::hover && groups.size() == 2) {
+                        const auto other = selected == groups.front() ? groups.back() : groups.front();
+                        std::erase_if(output.conditions, numerical);
+                        add("result == (" + test.text + " ? " + value_of(selected) + " : " + value_of(other) + ")");
+                        return;
+                    }
+                    equivalence = "(result == " + value_of(selected) + ") == (" + test.text + ")";
+                    break;
+                }
                 if (!boolean && endpoint_distance != groups.size() - 1) {
                     // A contiguous set already has a shorter exact interval.
                     std::string choices;
                     for (bit part : groups) {
                         if (!choices.empty()) choices += " || ";
-                        choices += "result == " + result.show(math.witness(part));
+                        choices += "result == " + value_of(part);
                     }
                     std::erase_if(output.conditions, numerical);
                     add(std::move(choices));
                 }
-                for (const auto& test : tests) {
-                    const auto selected = math.both(domain, test.value);
-                    for (auto part : groups) {
-                        if (part != selected) continue;
-                        if (boolean) {
-                            const auto value = part == groups.back() ? "result" : "!result";
-                            add(std::string(value) + " == (" + test.text + ")");
-                        } else {
-                            add("(result == " + result.show(math.witness(part)) + ") == (" + test.text + ")");
-                        }
-                        return;
-                    }
-                }
+                if (!equivalence.empty()) add(std::move(equivalence));
             }
         };
 
@@ -196,35 +217,7 @@ namespace mamba::proof {
             }
         }
 
-        void monotonicity(const function& fn, report& output) {
-            integers math(150000);
-            execution a(math, fn), b(math, fn);
-            const auto x = a.parameters(2, 0), y = b.parameters(2, 1);
-            const auto dx = a.domain(fn, x), dy = b.domain(fn, y);
-            const auto increasing = math.both(math.both(dx, dy), math.compare(less, x.front(), y.front()));
-            if (!increasing) return;
-            const auto first = a.run(x, dx);
-            const auto second = b.run(y, dy);
-            if (!math.both(increasing, math.compare(greater, first, second)))
-                output.properties.emplace_back(fn.language()(msg::proof_nondecreasing));
-            else if (!math.both(increasing, math.compare(less, first, second)))
-                output.properties.emplace_back(fn.language()(msg::proof_nonincreasing));
-        }
-
-        void associative(const function& fn, report& output) {
-            integers math(150000);
-            execution query(math, fn);
-            const auto pair = query.parameters(2, 0);
-            const auto z = query.parameters(2, 1).front();
-            if (query.domain(fn, pair) != 1) return;
-            const auto xy = query.run(pair, 1);
-            const auto yz = query.run({ pair[1], z }, 1);
-            const auto left = query.run({ xy, z }, 1);
-            const auto right = query.run({ pair[0], yz }, 1);
-            if (math.same(left, right)) output.properties.emplace_back(fn.language()(msg::proof_associative));
-        }
-
-        void algebra(integers& math, const function& fn, const arguments& inputs, bit domain, const word& result, report& output) {
+        void algebra(integers& math, const function& fn, const arguments& inputs, bit domain, const word& result, detail_level level, report& output) {
             if (!result.width() || !fn.effect_free()) return;
             if (inputs.size() == 1 && is_integer(fn.type(0)) && is_integer(fn.signature.return_type)) {
                 // Truncation toward zero preserves order for a positive
@@ -233,7 +226,7 @@ namespace mamba::proof {
                     output.properties.emplace_back(fn.language()(msg::proof_nondecreasing));
                     return;
                 }
-                if (fn.type(0) == fn.signature.return_type) {
+                if (level == detail_level::full && fn.type(0) == fn.signature.return_type) {
                     execution second(math, fn);
                     if (!math.both(domain, invert(second.domain(fn, { result })))) {
                         const auto twice = second.run({ result }, domain);
@@ -241,19 +234,39 @@ namespace mamba::proof {
                             output.properties.emplace_back(fn.language()(msg::proof_idempotent));
                     }
                 }
-                monotonicity(fn, output);
             }
-            if (inputs.size() == 2 && fn.type(0) == fn.type(1)) {
-                const arguments reversed{ inputs[1], inputs[0] };
-                execution second(math, fn);
-                if (second.domain(fn, reversed) == domain) {
-                    const auto swapped = second.run(reversed, domain);
-                    if (!math.both(domain, invert(math.same(result, swapped))))
-                        output.properties.emplace_back(fn.language()(msg::proof_commutative));
-                }
-                if (fn.type(0) == fn.signature.return_type && domain == 1) associative(fn, output);
-            }
+            discover(math, fn, inputs, domain, result, level, output);
         }
+    }
+
+    std::vector<comparison_contract> result_relations(const compilation_context& context, symbol_id id) {
+        const function fn(context, id);
+        const auto type = fn.signature.return_type;
+        if (!is_integer(type) || integer_width(type) > 64 || !fn.arity() || fn.arity() > max_relation_parameters || !fn.effect_free()) return {};
+        const auto* scalar = fn.scalar(context[id]);
+        if (scalar && scalar->distinct()) return {};
+        // Spend a symbolic execution during binding only for constrained
+        // integer domains. Unrestricted functions still use flow inference.
+        if (!scalar && !fn.syntax.contracts.constrains_inputs() &&
+            std::ranges::none_of(fn.signature.parameters, [&](symbol_id param) { return context[param].scalar.has_value(); })) return {};
+        if (!fn.well_formed()) return {};
+        std::vector<comparison_contract> proved;
+        try {
+            integers math(60000);
+            execution query(math, fn);
+            const auto inputs = query.parameters();
+            const auto domain = query.domain(fn, inputs, false);
+            if (!domain) return {};
+            const auto result = query.run(inputs, domain);
+            for (std::size_t i = 0; i < inputs.size(); ++i) {
+                if (!is_integer(fn.type(i))) continue;
+                if (auto relation = parameter_relation(math, domain, result, inputs[i], i))
+                    proved.push_back(*relation);
+            }
+        } catch (incomplete) {
+            // Keep only comparisons completed over every admitted input.
+        }
+        return proved;
     }
 
     report analyze(const compilation_context& context, symbol_id id, detail_level level) {
@@ -263,6 +276,9 @@ namespace mamba::proof {
             const function fn(context, id);
             output.conditions = fn.signature.inferred.conditions;
             if (!fn.well_formed()) throw incomplete::invalid;
+            if (!fn.syntax.external() && fn.syntax.body() && fn.file.flow_for(fn.signature.declaration))
+                output.complexity = analyze_complexity(fn, level);
+            if (describe_state(fn, output)) return output;
             if (induction(context, id, output)) {
                 if (!output.ensures.empty()) {
                     std::erase_if(output.conditions, [](const auto& clause) {
@@ -274,7 +290,8 @@ namespace mamba::proof {
             auto polynomial = polynomial_result::unavailable;
             const bool unrestricted = fn.unrestricted_integer_parameters();
             if (unrestricted) polynomial = infer_polynomial(fn, output);
-            integers math(level == detail_level::full ? 150000 : 30000);
+            const bool bounded_pair = fn.arity() == 2 && (fn.parameter(0).scalar || fn.parameter(1).scalar);
+            integers math(level == detail_level::full ? 150000 : bounded_pair ? 70000 : 30000);
             execution query(math, fn);
             arguments inputs;
             bit domain;
@@ -283,6 +300,7 @@ namespace mamba::proof {
                 inputs = query.parameters();
                 domain = query.domain(fn, inputs);
                 if (!domain) {
+                    output.complexity.reset();
                     output.limitation = language(msg::proof_empty);
                     return output;
                 }
@@ -300,11 +318,12 @@ namespace mamba::proof {
             if (result.width()) {
                 result_facts facts{ math, fn, inputs, domain, result, output };
                 if (is_integer(fn.signature.return_type) && !positive_quotient(fn)) facts.bounds();
-                facts.alternatives(query.predicates);
+                facts.alternatives(query.predicates, level);
                 facts.relations();
             }
-            if (level == detail_level::full) algebra(math, fn, inputs, domain, result, output);
+            algebra(math, fn, inputs, domain, result, level, output);
         } catch (incomplete cause) {
+            if (cause == incomplete::invalid || cause == incomplete::partial) output.complexity.reset();
             output.limitation = cause == incomplete::budget && !output.properties.empty()
                 ? language(msg::proof_extra_limit) : limitation(language, cause);
         }

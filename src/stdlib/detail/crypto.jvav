@@ -1,0 +1,25 @@
+import std.detail.native
+import std.crypto
+import std.memory
+import std.memory.allocator
+
+// The region owns the original pointer and length, independently of any
+// slices handed to callers. Its destructor runs on the last release.
+private noexcept fun wipe_and_free(data: void*, length: usize) {
+    val pool = allocator<uint8>()
+    unsafe {
+        secure_zero(span<uint8>((uint8*)data, length))
+        pool.deallocate((uint8*)data, length)
+    }
+}
+
+unsafe noexcept fun jvav_crypto_storage(length: usize, data: uint8**): object_header* {
+    val pool = allocator<uint8>()
+    val bytes = pool.allocate(length)
+    unsafe {
+        *data = bytes
+        if (length == 0) return nullptr
+        fill_bytes(bytes, 0, length)
+        return own_region(bytes, length, wipe_and_free)
+    }
+}

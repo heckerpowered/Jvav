@@ -1,8 +1,8 @@
 import std.memory
 import std.crypto.nist
 
-unsafe fun run_ec(dst: uint8*, length: usize, private_key: const uint8*, size: usize,
-                  peer: const uint8*, n: usize, op: int): int {
+unsafe fun run_ec(dst: uint8*, length: usize, private_key: view uint8*, size: usize,
+                  peer: view uint8*, n: usize, op: int): int {
     unsafe {
         val out = span<uint8>(dst, length)
         val d = span<view uint8>(private_key, size)
@@ -17,8 +17,8 @@ unsafe fun run_ec(dst: uint8*, length: usize, private_key: const uint8*, size: u
 }
 
 
-unsafe fun run_ecdsa(sig: const uint8*, n: usize, key: const uint8*, size: usize,
-                     src: const uint8*, length: usize, op: int): int {
+unsafe fun run_ecdsa(sig: view uint8*, n: usize, key: view uint8*, size: usize,
+                     src: view uint8*, length: usize, op: int): int {
     unsafe {
         val signature = span<view uint8>(sig, n)
         val pk = span<view uint8>(key, size)

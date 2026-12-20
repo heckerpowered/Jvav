@@ -17,7 +17,7 @@ namespace mamba::detail {
 
         void parameters(const file_semantics& owner, substitutions& values, std::span<const parameter> params) {
             for (const auto& p : params) {
-                const auto type = path_name(p.type.text(owner.source));
+                const auto type = parameter_type_name(p, owner.source);
                 bool ambiguous = false;
                 const auto resolved = values.resolve(owner, type, ambiguous);
                 local_value(values, p.name.length ? p.name.text(owner.source) : "this",
@@ -255,8 +255,8 @@ namespace mamba::detail {
         }
         if (condition.application.length) return application(owner, values, condition.application, check);
         if (condition.nodes.empty()) return false;
-        // Use the normal expression binder with a separate result. No calls,
-        // writes, diagnostics or synthesized arguments enter the real body.
+        // Requirements inspect signatures only. A Boolean constraint needs
+        // the value of a call, so select its ordinary template instance.
         compilation_unit_result scratch{};
         scratch.scope = owner.file.scope;
         scratch.syntax.language = owner.file.syntax.language;
@@ -264,7 +264,7 @@ namespace mamba::detail {
         nodes = condition.nodes;
         file_semantics trial{ context, scratch, owner.source };
         trial.templates = this;
-        trial.probing = true;
+        trial.mode = condition.requirements.empty() ? file_semantics::binding_mode::constraint : file_semantics::binding_mode::requirement;
         for (std::size_t i = 0; i < nodes.size(); ++i) {
             const auto* call = std::get_if<call_expression>(&nodes[i].value);
             if (!call || call->method || call->instruction != instruction_kind::none) continue;
@@ -351,6 +351,11 @@ namespace mamba::detail {
             }
             const auto* expression = bind(first, root);
             const auto* value = expression ? std::get_if<bool>(&expression->constant) : nullptr;
+            constant_value evaluated;
+            if (!value && expression && expression->type == boolean) {
+                evaluated = evaluate_constant(scratch, root);
+                value = std::get_if<bool>(&evaluated);
+            }
             if (!value) {
                 check.invalid = true;
                 owner.file.binding_diagnostics.push_back({ node.span, owner.file.syntax.language(msg::constraint_bool) });
@@ -457,7 +462,7 @@ namespace mamba::detail {
             if (i >= call.arguments.size()) return {};
             if (call.uses_default(i)) continue;
             const auto* value = caller.file.expression_for(call.arguments[i]);
-            const auto type = path_name(p.type.text(owner.source));
+            const auto type = parameter_type_name(p, owner.source);
             const auto expected = inner.resolve(owner, type, ambiguous);
             if (!value || ambiguous || expected == error || !conversion_to(value->type, expected)) return {};
         }

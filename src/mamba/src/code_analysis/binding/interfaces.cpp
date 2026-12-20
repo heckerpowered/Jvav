@@ -159,35 +159,51 @@ namespace mamba::detail {
                 if (!match(result, usize_type)) return false;
                 continue;
             }
-            const auto id = context.find_function(method_key(record_name, name));
-            const auto* member = id ? &context.function_syntax(*id) : nullptr;
-            if (!published && !member) {
-                // Record constraints can be needed while publishing signatures,
-                // before function symbols exist. The parsed headers are complete.
+            const auto method = method_key(record_name, name);
+            std::vector<const function_declaration*> candidates;
+            if (const auto group = context.overloads.find(method); group != context.overloads.end()) {
+                for (const auto id : group->second) candidates.push_back(&context.function_syntax(id));
+            } else if (const auto id = context.find_function(method)) {
+                candidates.push_back(&context.function_syntax(*id));
+            } else if (!published) {
+                // Record constraints can be needed before the method index exists.
                 const auto& tree = owner.file.syntax.tree;
                 for (auto node : std::get<compilation_unit>(tree[tree.root].value).members) {
                     const auto* candidate = std::get_if<function_declaration>(&tree[node].value);
                     if (candidate && candidate->owner.length && !candidate->extension && !candidate->interface_default &&
-                        candidate->owner.offset == syntax.name.offset && candidate->name.text(owner.source) == name) {
-                        member = candidate;
-                        break;
-                    }
+                        candidate->owner.offset == syntax.name.offset && candidate->name.text(owner.source) == name)
+                        candidates.push_back(candidate);
                 }
             }
-            if (!member) return false;
-            const auto& fn = *member;
-            if (!fn.has_receiver() || fn.parameters.size() != required.parameters.size() + 1 ||
-                fn.patterns.size() != syntax.patterns.size() || fn.unsafe_call != required.unsafe_call ||
-                (required.declared_noexcept && !fn.declared_noexcept) || (required.declared_pure && !fn.declared_pure) ||
-                (required.receiver_access == borrow_kind::view && fn.receiver_access == borrow_kind::mut)) return false;
-            for (std::size_t i = 0; i < required.parameters.size(); ++i) {
-                const auto& p = required.parameters[i];
-                const auto& q = fn.parameters[i + 1];
-                if (p.borrow != q.borrow || p.requires_constant != q.requires_constant || q.pack ||
-                    !match(path_name(p.type.text(spec.source)), resolve(owner, actual, path_name(q.type.text(owner.source))))) return false;
+            auto satisfies = [&](const function_declaration& fn) {
+                if (!fn.has_receiver() || fn.parameters.size() != required.parameters.size() + 1 ||
+                    fn.patterns.size() != syntax.patterns.size() || fn.unsafe_call != required.unsafe_call ||
+                    (required.declared_noexcept && !fn.declared_noexcept) || (required.declared_pure && !fn.declared_pure) ||
+                    (required.receiver_access == borrow_kind::view && fn.receiver_access == borrow_kind::mut)) return false;
+                for (std::size_t i = 0; i < required.parameters.size(); ++i) {
+                    const auto& p = required.parameters[i];
+                    const auto& q = fn.parameters[i + 1];
+                    if (p.borrow != q.borrow || p.requires_constant != q.requires_constant || q.pack ||
+                        !match(path_name(p.type.text(spec.source)), resolve(owner, actual, path_name(q.type.text(owner.source))))) return false;
+                }
+                return match(result, fn.return_type ? resolve(owner, actual, path_name(fn.return_type->text(owner.source))) : void_type);
+            };
+            if (candidates.size() == 1) {
+                if (!satisfies(*candidates.front())) return false;
+                continue;
             }
-            if (!match(result, fn.return_type ? resolve(owner, actual, path_name(fn.return_type->text(owner.source))) : void_type))
-                return false;
+            // Associated types deduced by a rejected overload must not constrain
+            // the next one. A requirement must identify a unique witness.
+            const auto previous = types;
+            std::optional<substitutions> selected;
+            for (const auto* candidate : candidates) {
+                types = previous;
+                if (!satisfies(*candidate)) continue;
+                if (selected) return false;
+                selected = std::move(types);
+            }
+            if (!selected) return false;
+            types = std::move(*selected);
         }
         for (const auto& assoc : decl.associated) {
             const auto it = types.types.find(assoc.name.text(spec.source));
@@ -335,7 +351,7 @@ namespace mamba::detail {
                 signature.result == error || (signature.result != void_type && (signature.result != body->type || body->scalar))) return {};
             types.types.emplace(path_name(block->span.text(owner.source)), context.declarations.intern_signature(signature));
         }
-        if (caller.probing) {
+        if (caller.probing()) {
             if (!probe || block) return {};
             for (std::size_t i = 1; i < fn.parameters.size(); ++i) {
                 const auto* value = caller.file.expression_for(call.arguments[i]);

@@ -30,7 +30,14 @@ namespace mamba::detail {
         std::unordered_map<std::size_t, std::span<const machine::instruction_form>> instruction_candidates;
 
         template_registry* templates = nullptr;
-        bool probing = false;
+        enum class binding_mode { normal, requirement, constraint };
+        binding_mode mode = binding_mode::normal;
+        bool probing() const { return mode == binding_mode::requirement; }
+        // A constexpr branch can bind a prefix of a function before the
+        // rest of its body is available. Retain only selected return sites.
+        std::unordered_map<std::size_t, std::vector<node_id>> pending_returns{};
+        // An ambiguous path or subscript resolved as a type has no value nodes to bind.
+        std::unordered_map<std::size_t, std::size_t> layout_type_ranges{};
         void bind_defaults(symbol_id function);
         void bind(std::span<const syntax_node> nodes, member_range member, const substitutions* bindings = nullptr,
                   std::optional<node_id> through = {});

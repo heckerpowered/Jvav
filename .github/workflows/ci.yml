@@ -43,7 +43,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-20 llvm-20-dev libzstd-dev libedit-dev zlib1g-dev
+          sudo apt-get install -y clang-20 libclang-20-dev llvm-20-dev libzstd-dev libedit-dev zlib1g-dev
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER=clang-20 -DCMAKE_CXX_COMPILER=clang++-20 \
             -DLLVM_DIR="$(llvm-config-20 --cmakedir)" -DMAMBA_LINK_LLVM_STATIC=ON
@@ -88,15 +88,15 @@ jobs:
             "-DLLVM_DIR=$llvm/lib/cmake/llvm" -DMAMBA_LINK_LLVM_STATIC=ON
 
       # Require LLVM explicitly so a missing backend cannot silently ship.
-      - name: Build compiler and language server
-        run: cmake --build build --config Release --parallel 3 --target project mamba_llvm lsp
+      - name: Build KDJ
+        run: cmake --build build --config Release --parallel 3 --target mamba_llvm kdj
 
       - name: Package toolchain
         shell: bash
         run: |
-          mkdir -p "$TOOLCHAIN"/{bin,licenses} dist
-          cp -R src/stdlib "$TOOLCHAIN/"
-          cp LICENSE "$TOOLCHAIN/"
+          cmake --install build --config Release --component KDJ --prefix "$PWD/$TOOLCHAIN"
+          printf '%s\n' "$JVAV_VERSION" > "$TOOLCHAIN/VERSION"
+          mkdir -p "$TOOLCHAIN/licenses" dist
           cp build/_deps/boost-src/LICENSE_1_0.txt "$TOOLCHAIN/licenses/boost.txt"
           cp build/_deps/fast_io-src/license.txt "$TOOLCHAIN/licenses/fast_io.txt"
           curl -fsSL --retry 3 https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-20.1.8/llvm/LICENSE.TXT \
@@ -104,13 +104,9 @@ jobs:
 
           if [[ "$RUNNER_OS" == Windows ]]; then
             archive="$TOOLCHAIN.zip"
-            cp build/Release/project.exe "$TOOLCHAIN/bin/mamba.exe"
-            cp build/Release/lsp.exe "$TOOLCHAIN/bin/"
             cmake -E tar cf "dist/$archive" --format=zip "$TOOLCHAIN"
           else
             archive="$TOOLCHAIN.tar.gz"
-            cp build/project "$TOOLCHAIN/bin/mamba"
-            cp build/lsp "$TOOLCHAIN/bin/"
             if [[ "$RUNNER_OS" == macOS ]]; then
               cp "$(brew --prefix zstd)/LICENSE" "$TOOLCHAIN/licenses/zstd.txt"
             fi
@@ -211,7 +207,7 @@ jobs:
             echo
             echo "## Downloads"
             echo
-            echo '- **jvav-toolchain** — Mamba compiler, language server and standard library.'
+            echo '- **jvav-toolchain** — Mamba, Lakers, Helicopter, language server and standard library.'
             echo '- **jvav-vscode** — VS Code extension with the Mamba compiler and language server.'
           } > "$RUNNER_TEMP/release.md"
 

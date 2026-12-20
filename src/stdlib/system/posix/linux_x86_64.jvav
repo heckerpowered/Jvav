@@ -2,29 +2,52 @@
 namespace std.system.posix
 
 // Kernel ABI for linux x86_64. No libc symbols are involved.
+/** Identifies the kernel entry for `read` operations on this target. */
 constexpr val read_number: syscall_number = 0
+/** Identifies the kernel entry for `write` operations on this target. */
 constexpr val write_number: syscall_number = 1
+/** Identifies the kernel entry for `ioctl` operations on this target. */
 constexpr val ioctl_number: syscall_number = 16
+/** Identifies the terminal attribute query passed to `ioctl` on this target. */
 constexpr val get_termios_request: uint64 = 0x5401 // TCGETS
+/** Identifies the kernel entry for `mmap` operations on this target. */
 constexpr val mmap_number: syscall_number = 0x9
+/** Identifies the kernel entry for `munmap` operations on this target. */
 constexpr val munmap_number: syscall_number = 0xb
+/** Combines the flags for a private anonymous memory mapping. */
 constexpr val anonymous_private: usize = 0x22
 
+/** Identifies the kernel entry for `close` operations on this target. */
 constexpr val close_number: syscall_number = 3
+/** Identifies the kernel entry for `fstat` operations on this target. */
 constexpr val fstat_number: syscall_number = 5
+/** Identifies the kernel entry for `madvise` operations on this target. */
 constexpr val madvise_number: syscall_number = 28
+/** Identifies the kernel entry for `socket` operations on this target. */
 constexpr val socket_number: syscall_number = 41
+/** Identifies the kernel entry for `connect` operations on this target. */
 constexpr val connect_number: syscall_number = 42
+/** Identifies the kernel entry for `bind` operations on this target. */
 constexpr val bind_number: syscall_number = 49
+/** Identifies the kernel entry for `listen` operations on this target. */
 constexpr val listen_number: syscall_number = 50
+/** Identifies the kernel entry for `getsockname` operations on this target. */
 constexpr val getsockname_number: syscall_number = 51
+/** Identifies the kernel entry for `setsockopt` operations on this target. */
 constexpr val setsockopt_number: syscall_number = 55
+/** Identifies the kernel entry for `accept` operations on this target. */
 constexpr val accept_number: syscall_number = 288
+/** Identifies the kernel entry for `recvfrom` operations on this target. */
 constexpr val recvfrom_number: syscall_number = 45
+/** Identifies the kernel entry for `sendto` operations on this target. */
 constexpr val sendto_number: syscall_number = 44
+/** Identifies the kernel entry for `shutdown` operations on this target. */
 constexpr val shutdown_number: syscall_number = 48
+/** Identifies the kernel entry for `openat` operations on this target. */
 constexpr val openat_number: syscall_number = 257
 
 // Offsets in the kernel stat record for this target.
+/** Gets the byte offset of the file mode in the target's native file status record. */
 constexpr val stat_mode_offset: usize = 24
+/** Gets the byte offset of the file length in the target's native file status record. */
 constexpr val stat_size_offset: usize = 48

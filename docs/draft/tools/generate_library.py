@@ -19,7 +19,7 @@ GROUPS = {
     "build": "build/project",
     "meta": "meta/meta algorithm/algorithm utility/utility functional/functional",
     "collections": "collections/vector",
-    "numbers": "math/integer numeric/conversion bit/bit random/random",
+    "numbers": "math/integer math/floating math/hosted numeric/conversion bit/bit random/random",
     "text": "ascii/ascii string/view",
     "format": "format/integer format/print",
     "primitives": "crypto/primitives crypto/field25519 crypto/field25519.extension crypto/x25519",
@@ -88,7 +88,7 @@ def synopsis(source, *, show_constants=False):
             if depth > scope:
                 body = scope
             continue
-        if re.search(r"\bfun\s|^instruction\(", code) and not show_constants:
+        if re.search(r"\bfun\s|^instruction\(", code):
             line = re.split(r"\s*\{|\s+=(?!=)", line, maxsplit=1)[0].rstrip()
             line = re.sub(r" (unsafe requires|requires|ensures) ",
                           "\n" + "    " * (scope + 1) + r"\1 ", line)
@@ -197,7 +197,7 @@ def inferred(executable, sources):
                 doc = {"uri": (LIBRARY / (module + ".jvav")).as_uri()}
                 send("textDocument/didOpen", {"textDocument": dict(
                     doc, languageId="jvav", version=1, text=source)})
-                signatures = [source.splitlines()[0], ""]
+                signatures = []
                 for number, line in enumerate(source.splitlines()):
                     match = re.match(r"^(?:\w+ )*fun (\w+)\(", line)
                     if not match or line.startswith("private "):
@@ -209,7 +209,8 @@ def inferred(executable, sources):
                     if not block or "fun " + match[1] + "(" not in block[1]:
                         raise ValueError(f"No signature for {module}:{number + 1} ({match[1]})")
                     signatures.append(block[1])
-                output += listing("\n".join(signatures))
+                if signatures:
+                    output += listing(source.splitlines()[0] + "\n\n" + "\n".join(signatures))
                 send("textDocument/didClose", {"textDocument": doc})
             send("shutdown", None, True)
             send("exit", None)
@@ -229,7 +230,7 @@ def main():
     for name, group in groups.items():
         blocks = []
         for module in group.split():
-            code = synopsis(sources[module], show_constants=name == "syscalls")
+            code = synopsis(sources[module], show_constants=name == "syscalls" or module == "math/floating")
             if name == "managed":
                 code += "\n\n" + managed_index(module)
             namespace = re.search(r"^namespace ([\w.]+)$", code, re.M)

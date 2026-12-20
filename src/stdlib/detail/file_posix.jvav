@@ -13,7 +13,7 @@ private noexcept fun open_error(error: int): int {
     return 7
 }
 
-private unsafe noexcept fun open_path(path: const uint8*, flags: usize): isize {
+private unsafe noexcept fun open_path(path: view uint8*, flags: usize): isize {
     unsafe {
         var fd = open_descriptor((uintptr)path, flags)
         while (fd == -4) fd = open_descriptor((uintptr)path, flags)
@@ -46,7 +46,7 @@ private unsafe noexcept fun map_file(fd: usize, loading: int, data: uint8**, len
     }
 }
 
-unsafe noexcept fun map_path(path: const uint8*, loading: int, data: uint8**, length: usize*): int {
+unsafe noexcept fun map_path(path: view uint8*, loading: int, data: uint8**, length: usize*): int {
     unsafe {
         val fd = open_path(path, read_flags)
         if (fd < 0) return open_error((int)-fd)
@@ -62,7 +62,7 @@ noexcept fun unmap_file(address: void*, length: usize) {
     }
 }
 
-unsafe noexcept fun create_path(path: const uint8*, handle: uintptr*): int {
+unsafe noexcept fun create_path(path: view uint8*, handle: uintptr*): int {
     unsafe {
         val fd = open_path(path, create_flags)
         if (fd < 0) return open_error((int)-fd)
@@ -81,7 +81,7 @@ unsafe noexcept fun close_file(slot: uintptr*): int {
     }
 }
 
-unsafe noexcept fun write_file(fd: uintptr, data: const uint8*, count: usize, sent: usize*): int {
+unsafe noexcept fun write_file(fd: uintptr, data: view uint8*, count: usize, sent: usize*): int {
     unsafe {
         var n = __syscall3(write_number, fd, (uintptr)data, count)
         while (n == -4) n = __syscall3(write_number, fd, (uintptr)data, count)

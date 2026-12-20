@@ -1,0 +1,19 @@
+using cents = int[0..1000000]
+using coupon = int[0..5000]
+using half = int[0..2500]
+
+fun take(total: cents, face: coupon): cents {
+    if (face >= total) return 0
+    return total - face
+}
+
+fun small(total: cents, a: half, b: half): cents = take(take(total, a), b)
+fun large(total: cents, a: coupon, b: coupon): cents = take(take(total, a), b)
+
+fun trim(x: int): int {
+    if (x < 0) return 0
+    if (x > 100) return 100
+    return x
+}
+
+fun twice(x: int): int = trim(trim(x))

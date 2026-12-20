@@ -29,7 +29,8 @@ namespace mamba::codegen {
             std::string text;
             std::string constraints;
             std::vector<unsigned> lines;
-            bool intel;
+            bool intel = false;
+            bool calls = false;
         };
 
         std::vector<location> locations;

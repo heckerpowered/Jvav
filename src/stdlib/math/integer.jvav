@@ -1,31 +1,78 @@
 namespace std.math
 
-constexpr fun min(left: int, right: int): int {
-    if (left < right) return left
+import std.meta
+
+private constexpr fun signed_width<N: int>(value: bitint(N)): int = N
+private constexpr fun unsigned_width<N: int>(value: ubitint(N)): int = N
+
+/** A signed or unsigned integer of any supported width, excluding character types. */
+concept integer_number<T>(x: T) = requires { signed_width(x) } || requires { unsigned_width(x) }
+
+/** An integer or a double. */
+concept number<T> = integer_number<T> || is_same<T, double>()
+
+// Return type deduction finds a lossless common integer type, including
+// the extra sign bit needed when neither operand converts to the other.
+private constexpr fun select_number<T, U>(first: bool, left: T, right: U) {
+    if (first) return left
     return right
 }
 
-constexpr fun max(left: int, right: int): int {
-    if (left > right) return left
-    return right
+/** Returns the smaller of two numbers. */
+constexpr fun min<T: number<T>, U: number<U>>(left: T, right: U) {
+    if constexpr (requires { left < right }) {
+        if (left < right) return left
+        return right
+    } else return min(select_number(true, left, right), select_number(false, left, right))
 }
 
-/** Restricts value to the closed interval between the two endpoints, in either order. */
-constexpr fun clamp(value: int, first: int, second: int): int {
-    if (first > second) return min(first, max(second, value))
-    return min(second, max(first, value))
+/** Returns the larger of two numbers. */
+constexpr fun max<T: number<T>, U: number<U>>(left: T, right: U) {
+    if constexpr (requires { left > right }) {
+        if (left > right) return left
+        return right
+    } else return max(select_number(true, left, right), select_number(false, left, right))
 }
 
-/** The magnitude of any int, including 2147483648 for the minimum int. */
-constexpr fun abs(value: int): int64 {
-    if (value < 0) return -(int64)value
-    return value
+/**
+ * Returns the value limited to the closed interval between `first` and `second`. Either endpoint
+ * may come first.
+ *
+ * **Example** `clamp(12, 10, 0)` returns `10`. A value already in the interval is unchanged.
+ */
+constexpr fun clamp<T: number<T>, U: number<U>, V: number<V>>(value: T, first: U, second: V) {
+    return min(max(first, second), max(min(first, second), value))
 }
 
-/** Nonnegative greatest common divisor. The result for two zeros is zero. */
-constexpr fun gcd(left: int, right: int): int64 {
-    var a = abs(left)
-    var b = abs(right)
+// Widen before negation so the most negative signed value has a positive counterpart.
+private constexpr fun signed_abs<Width: int, T>(value: T) {
+    val wide = (bitint(Width))value
+    if (wide < 0) return -wide
+    return wide
+}
+
+private constexpr fun unsigned_abs<Width: int, T>(value: T) = (ubitint(Width))value
+private constexpr fun signed_magnitude<N: int>(value: bitint(N)) = signed_abs<N * 2>(value)
+private constexpr fun unsigned_magnitude<N: int>(value: ubitint(N)) = unsigned_abs<N * 2>(value)
+
+/** Returns the absolute value. Integer results preserve signedness and have twice the input width. */
+constexpr fun abs<T: number<T>>(value: T) {
+    if constexpr (is_same<T, double>()) {
+        if (value == 0.0) return 0.0
+        if (value < 0.0) return -value
+        return value
+    } else if constexpr (requires { signed_width(value) }) return signed_magnitude(value)
+    else return unsigned_magnitude(value)
+}
+
+/**
+ * Returns the greatest common divisor, ignoring signs. The result has twice the common integer width.
+ *
+ * **Example** `gcd(-12, 18)` returns `6`. If both integers are zero, the result is zero.
+ */
+constexpr fun gcd<T: integer_number<T>, U: integer_number<U>>(left: T, right: U) {
+    var a = abs(select_number(true, left, right))
+    var b = abs(select_number(false, left, right))
     while (b != 0) {
         val remainder = a % b
         a = b
@@ -34,44 +81,158 @@ constexpr fun gcd(left: int, right: int): int64 {
     return a
 }
 
-/** Nonnegative least common multiple. Either argument may be zero. */
-constexpr fun lcm(left: int, right: int): int64 {
-    if (left == 0 || right == 0) return 0
-    return abs(left) / gcd(left, right) * abs(right)
+/**
+ * Returns the least common multiple with twice the common integer width. If either input is zero, returns zero.
+ *
+ * **Example** `lcm(4, 6)` returns `12`.
+ */
+constexpr fun lcm<T: integer_number<T>, U: integer_number<U>>(left: T, right: U) {
+    val a = select_number(true, left, right)
+    val b = select_number(false, left, right)
+    if (a == 0) return abs(a)
+    if (b == 0) return abs(b)
+    return abs(a) / gcd(a, b) * abs(b)
 }
 
-/** Integer exponentiation modulo 2^32. A zero exponent always gives one. */
-constexpr fun pow(base: int, exponent: uint32): int {
-    var result = 1
+private constexpr fun multiplicative_identity<T>(): T {
+    if constexpr (is_same<T, double>()) return 1.0
+    else return (T)1
+}
+
+/** Raises a number to a nonnegative integer power. Zero exponents yield one. Integer results wrap at the base width. */
+constexpr fun pow<T: number<T>, E: integer_number<E>>(base: T, exponent: E): T requires exponent >= 0 {
+    var result = multiplicative_identity<T>()
     while (exponent != 0) {
-        if ((exponent & 1) != 0) result *= base
+        // Shifting a one-bit exponent by one would leave it unchanged.
+        if (exponent == (E)1) return result * base
+        if ((exponent & (E)1) != 0) result *= base
         exponent >>= 1
         base *= base
     }
     return result
 }
 
-/** Returns the floor of the square root, or -1 for a negative input. */
-constexpr fun isqrt(value: int): int {
-    if (value < 0) return -1
-    var lower = 0
-    // 46341 is the first positive integer whose square exceeds every int.
-    var upper = 46341
-    while (lower + 1 < upper) {
-        val middle = (lower + upper) / 2
-        if (middle * middle <= value) lower = middle
-        else upper = middle
+/**
+ * Returns the integer part of the square root, or `-1` for a negative number.
+ *
+ * **Example** `isqrt(15)` returns `3` and `isqrt(16)` returns `4`.
+ */
+constexpr fun isqrt<T: integer_number<T>>(value: T): T {
+    if (value < 0) return (T)-1
+    if (value == 0 || value == (T)1) return value
+
+    // Start at the highest power of four that fits. Two single shifts also
+    // work for two-bit integers, whose shift counts are reduced modulo two.
+    var bit = (T)1
+    val quarter = value >> 1 >> 1
+    while (bit <= quarter) bit <<= 2
+    var root = (T)0
+    while (bit != 0) {
+        val trial = root + bit
+        root >>= 1
+        if (value >= trial) {
+            value -= trial
+            root += bit
+        }
+        bit >>= 1
+        bit >>= 1
     }
-    return lower
+    return root
 }
 
-constexpr fun int.min(other: int): int = min(this, other)
-constexpr fun int.max(other: int): int = max(this, other)
-constexpr fun int.clamp(first: int, second: int): int = clamp(this, first, second)
+private constexpr fun rounded_quotient<T: integer_number<T>>(left: T, right: T, up: bool): T {
+    val quotient = left / right
+    if (left % right == 0) return quotient
+    val negative = (left < 0) != (right < 0)
+    if (negative && !up) return quotient - (T)1
+    if (!negative && up) return quotient + (T)1
+    return quotient
+}
 
-constexpr fun int.abs(): int64 = abs(this)
-constexpr fun int.gcd(other: int): int64 = gcd(this, other)
-constexpr fun int.lcm(other: int): int64 = lcm(this, other)
+/** Divides two integers, rounding toward negative infinity. The divisor must be nonzero. */
+constexpr fun floor_div<T: integer_number<T>, U: integer_number<U>>(value: T, divisor: U) {
+    return rounded_quotient(select_number(true, value, divisor), select_number(false, value, divisor), false)
+}
 
-constexpr fun int.pow(exponent: uint32): int = pow(this, exponent)
-constexpr fun int.isqrt(): int = isqrt(this)
+/** Divides two integers, rounding toward positive infinity. The divisor must be nonzero. */
+constexpr fun ceil_div<T: integer_number<T>, U: integer_number<U>>(value: T, divisor: U) {
+    return rounded_quotient(select_number(true, value, divisor), select_number(false, value, divisor), true)
+}
+
+/** Returns the remainder of floor division. A nonzero result has the sign of the divisor. */
+constexpr fun floor_mod<T: integer_number<T>, U: integer_number<U>>(value: T, divisor: U) {
+    val a = select_number(true, value, divisor)
+    val b = select_number(false, value, divisor)
+    val remainder = a % b
+    if (remainder != 0 && (remainder < 0) != (b < 0)) return remainder + b
+    return remainder
+}
+
+/** Returns `true` for odd integers, including negative odd integers. */
+constexpr fun is_odd<T: integer_number<T>>(value: T): bool = (value & (T)1) != 0
+/** Returns `true` for even integers, including zero. */
+constexpr fun is_even<T: integer_number<T>>(value: T): bool = !is_odd(value)
+
+/** Returns `true` if the integer is the square of an integer. */
+constexpr fun is_square<T: integer_number<T>>(value: T): bool {
+    if (value < 0) return false
+    val root = isqrt(value)
+    return root * root == value
+}
+
+private constexpr fun number_midpoint<T: number<T>>(left: T, right: T): T {
+    if constexpr (is_same<T, double>()) {
+        // Sum first when possible to preserve subnormal inputs.
+        val half_max = 8.988465674311579e307
+        if (abs(left) <= half_max && abs(right) <= half_max) return (left + right) * 0.5
+        return left * 0.5 + right * 0.5
+    } else {
+        // One-bit inputs always round to the first operand.
+        if constexpr ((T)2 == (T)0) return left
+        else {
+            val difference = left ^ right
+            val lower = (left & right) + (difference >> 1)
+            if (left > right && is_odd(difference)) return lower + (T)1
+            return lower
+        }
+    }
+}
+
+/** Returns the midpoint without overflowing. Integer ties round toward the first argument. */
+constexpr fun midpoint<T: number<T>, U: number<U>>(first: T, second: U) {
+    return number_midpoint(select_number(true, first, second), select_number(false, first, second))
+}
+
+/** Returns the smaller of two numbers. */
+constexpr fun T.min<T, U>(other: U) where number<T> && number<U> = min(this, other)
+/** Returns the larger of two numbers. */
+constexpr fun T.max<T, U>(other: U) where number<T> && number<U> = max(this, other)
+/** Limits this value to the closed interval between the two endpoints in either order. */
+constexpr fun T.clamp<T, U, V>(first: U, second: V) where number<T> && number<U> && number<V> = clamp(this, first, second)
+
+/** Returns the absolute value. Integer results preserve signedness and have twice the input width. */
+constexpr fun T.abs<T>() where number<T> = abs(this)
+/** Returns the greatest common divisor with twice the common integer width. */
+constexpr fun T.gcd<T, U>(other: U) where integer_number<T> && integer_number<U> = gcd(this, other)
+/** Returns the least common multiple with twice the common integer width. */
+constexpr fun T.lcm<T, U>(other: U) where integer_number<T> && integer_number<U> = lcm(this, other)
+
+/** Raises a number to a nonnegative integer power. Zero exponents yield one. Integer results wrap at the base width. */
+constexpr fun T.pow<T, E>(exponent: E): T where number<T> && integer_number<E> requires exponent >= 0 = pow(this, exponent)
+/** Returns the integer part of the square root, or `-1` for a negative number. */
+constexpr fun T.isqrt<T>(): T where integer_number<T> = isqrt(this)
+
+/** Divides two integers, rounding toward negative infinity. The divisor must be nonzero. */
+constexpr fun T.floor_div<T, U>(divisor: U) where integer_number<T> && integer_number<U> = floor_div(this, divisor)
+/** Divides two integers, rounding toward positive infinity. The divisor must be nonzero. */
+constexpr fun T.ceil_div<T, U>(divisor: U) where integer_number<T> && integer_number<U> = ceil_div(this, divisor)
+/** Returns the remainder of floor division. A nonzero result has the sign of the divisor. */
+constexpr fun T.floor_mod<T, U>(divisor: U) where integer_number<T> && integer_number<U> = floor_mod(this, divisor)
+/** Returns the midpoint without overflowing. Integer ties round toward the first argument. */
+constexpr fun T.midpoint<T, U>(other: U) where number<T> && number<U> = midpoint(this, other)
+/** Returns `true` for even integers, including zero. */
+constexpr fun T.is_even<T>(): bool where integer_number<T> = is_even(this)
+/** Returns `true` for odd integers, including negative odd integers. */
+constexpr fun T.is_odd<T>(): bool where integer_number<T> = is_odd(this)
+/** Returns `true` if the integer is the square of an integer. */
+constexpr fun T.is_square<T>(): bool where integer_number<T> = is_square(this)

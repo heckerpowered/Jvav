@@ -50,6 +50,8 @@ namespace mamba {
             bool is_static;
             bool noreturn;
             std::vector<std::optional<std::size_t>> scalars;
+            std::optional<external_abi> abi{};
+            import_mode mode = import_mode::linked;
 
             bool operator==(const signature&) const = default;
         };
@@ -63,6 +65,10 @@ namespace mamba {
                     const auto& function = std::get<function_symbol>(item.value);
                     const auto& syntax = context.function_syntax(id);
                     signature entry{ id, function.return_type, {}, syntax.unsafe_call, syntax.is_static, function.noreturn, { item.scalar } };
+                    if (const auto* external = syntax.external()) {
+                        entry.abi = external->abi;
+                        if (external->imported) entry.mode = external->imported->mode;
+                    }
                     for (const auto parameter : function.parameters) {
                         const auto& param = std::get<parameter_symbol>(context[parameter].value);
                         entry.scalars.push_back(context[parameter].scalar);
@@ -102,7 +108,8 @@ namespace mamba {
 
     incremental_compilation::~incremental_compilation() = default;
 
-    std::vector<std::size_t> incremental_compilation::update(std::span<const source_revision> sources) {
+    std::vector<std::size_t> incremental_compilation::update(std::span<const source_revision> sources, const c_header_calls& c_calls) {
+        context.c_calls = c_calls;
         exports before;
         std::vector<compilation_unit_result> next(sources.size());
         std::vector<std::size_t> changed;
@@ -132,6 +139,7 @@ namespace mamba {
         }
         context.files = std::move(next);
         context.functions.clear();
+        context.overloads.clear();
         previous->files.resize(sources.size());
         previous->effects.resize(sources.size());
 
@@ -190,6 +198,10 @@ namespace mamba {
         const bool types_changed = declarations != (previous->source_schema ? *previous->source_schema : context.declarations);
         if (has_records) {
             previous->source_schema = declarations;
+            // Aliases still pending here may expose a specialization without
+            // its template name appearing in a consumer's source.
+            for (const auto& [index, ref] : pending.aliases)
+                template_names.emplace(short_name(declarations.scalars[index].name));
             // A non-template factory can expose a generated record without its
             // caller ever spelling the type. Include such signatures by name.
             const auto record_names = template_names;
@@ -240,7 +252,8 @@ namespace mamba {
                 }
             }
             const auto& file = context.files[i];
-            if (!bindings[i] && (types_changed || was_dependent || cached.uses_templates || !file.receiver_calls.empty() || !file.closures.empty() ||
+            // Inferred callback signatures, like closures, are interned during binding.
+            if (!bindings[i] && (types_changed || was_dependent || cached.uses_templates || !file.receiver_calls.empty() || !file.closures.empty() || !file.function_addresses.empty() ||
                 std::ranges::any_of(file.syntax.tree.nodes, [](const auto& node) {
                     if (const auto* fn = std::get_if<function_declaration>(&node.value))
                         return std::ranges::any_of(fn->parameters, [](const auto& p) { return p.default_value.has_value(); });
@@ -254,7 +267,7 @@ namespace mamba {
         }
         for (std::size_t i = 0; i < bindings.size(); ++i)
             if (bindings[i] && !previous->template_names.empty()) templates.collect_records(i, *bindings[i]);
-        templates.publish_records();
+        templates.publish_records(pending);
         exports after;
         for (std::size_t i = 0; i < sources.size(); ++i) {
             if (!bindings[i]) continue;
@@ -262,6 +275,13 @@ namespace mamba {
             after.collect(context, bindings[i]->functions);
         }
         auto names = after.changes_from(before);
+        // These signatures are still pending. In particular, an error in
+        // the old body can become a valid inferred type on this edit.
+        for (const auto& binding : bindings) {
+            if (!binding) continue;
+            for (const auto id : binding->functions)
+                if (context.function_syntax(id).deduce_result) names.insert(context[id].name);
+        }
         // Folded values are embedded in their callers. Invalidate both the
         // removed and introduced names when a source revision changes.
         for (const auto& [name, id] : context.constants)
@@ -280,14 +300,21 @@ namespace mamba {
         for (const auto& file : context.files) {
             for (const auto& ins : file.syntax.machines.instructions) names.insert(qualify(file.scope.name, ins.id.text));
         }
-        // A constant can depend on another exported constant. Invalidate
-        // the transitive consumers even if their function signatures match.
+        // An inferred result or a constant can depend on another export.
+        // Invalidate the transitive consumers before publishing signatures.
         for (bool changed = true; changed;) {
             changed = false;
             for (const auto& [name, id] : old_constants) {
                 if (id.file_index < bindings.size() && !names.contains(name) &&
                     previous->files[id.file_index].affected_by(context, names))
                     changed |= names.insert(name).second;
+            }
+            for (std::size_t i = 0; i < bindings.size(); ++i) {
+                const auto& cached = previous->files[i];
+                if (bindings[i] || !cached.affected_by(context, names)) continue;
+                for (const auto id : cached.functions) {
+                    if (context.function_syntax(id).deduce_result) changed |= names.insert(context[id].name).second;
+                }
             }
         }
         std::vector<std::size_t> rebound;
@@ -321,12 +348,12 @@ namespace mamba {
                     }
                 }
             }
-            detail::publish_functions(context, cached.functions, bindings[i].has_value());
+            detail::publish_functions(context, cached.functions, sources[i].text, bindings[i].has_value());
             detail::publish_constants(context, i, bindings[i].has_value());
         }
 
-        // Signatures are explicit, so rebinding a caller cannot change its
-        // exports. Effects, however, can propagate through arbitrarily many calls.
+        // Resolve deferred signatures and template bodies before propagating
+        // effects through the complete call graph.
         for (const auto i : rebound) templates.collect(i, *bindings[i]);
         templates.publish();
         machine::index_functions(context);
@@ -339,6 +366,7 @@ namespace mamba {
             bindings[i]->bind_machine_members();
             previous->files[i].local_diagnostics = context.files[i].binding_diagnostics.size();
         }
+        detail::bind_native_imports(context);
         detail::publish_closures(context, previous->effects);
         detail::infer_receivers(context);
         detail::plan_inlining(context);

@@ -17,6 +17,7 @@ namespace mamba::detail {
         std::map<std::string, std::vector<node_id>, std::less<>> pending_calls;
         std::size_t next_member_start = 0;
         std::vector<member_range> deferred_members;
+        std::unordered_map<std::size_t, member_range> pending_results;
         std::vector<member_range> machine_members;
         std::vector<member_range> template_members;
         std::vector<symbol_id> functions_with_defaults;
@@ -27,7 +28,6 @@ namespace mamba::detail {
         void resolve_calls();
 
         bool waiting_for_types = false;
-        bool waiting_for_global_lookup = false;
         void bind_parsed_member(std::size_t index, node_id member, std::span<const syntax_node> nodes);
         void bind_remaining(std::size_t index);
         void finish();
@@ -38,28 +38,30 @@ namespace mamba::detail {
         void analyze_member(std::span<const syntax_node> nodes, member_range member) {
             const auto* function = std::get_if<function_declaration>(&nodes[member.root.index].value);
             if (function && !function->body()) return;
+            if (!pending_results.empty())
+                if (const auto id = semantics.file.symbol_for(member.root)) pending_results.erase(id->index);
 
+            const bool lower = function != nullptr;
             semantics.bind(nodes, member);
-            if (function) lower_member(nodes, member);
+            // An inferred callee can append template instances to the file.
+            // A streaming binder still uses the parser's original span.
+            if (lower) {
+                if (!semantics.file.syntax.tree.nodes.empty()) nodes = semantics.file.syntax.tree.nodes;
+                lower_member(nodes, member);
+            }
         }
 
         void lower_member(std::span<const syntax_node> nodes, member_range member) {
             lower_function(semantics.file, nodes, member.root);
             effects.collect(semantics.file, nodes, member);
         }
-
-        void bind_deferred_members(std::span<const syntax_node> nodes) {
-            for (const auto member : deferred_members) {
-                analyze_member(nodes, member);
-            }
-            deferred_members.clear();
-        }
     };
 
     void infer_receivers(compilation_context& context);
     void bind_heap_provider(compilation_context& context);
+    void bind_native_imports(compilation_context& context);
     void bind_loop_specializations(compilation_context& context, const std::function<std::string_view(std::size_t)>& source);
     void finish_bindings(std::span<file_binding*> files);
     void publish_constants(compilation_context& context, std::size_t index, bool diagnose_duplicates = true);
-    void publish_functions(compilation_context& context, std::span<const symbol_id> functions, bool diagnose_duplicates = true);
+    void publish_functions(compilation_context& context, std::span<const symbol_id> functions, std::string_view source, bool diagnose_duplicates = true);
 } // namespace mamba::detail

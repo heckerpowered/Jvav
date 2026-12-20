@@ -1,15 +1,28 @@
 namespace std.memory
 
 /**
- * Borrows length contiguous elements starting at data. The source must
- * outlive every access. Use span<view T> for read-only elements.
- * The compiler checks construction, indexing and subspan(offset, count).
+ * Provides a view of contiguous elements without copying or owning them. Use `span<view T>` for
+ * read-only access.
+ *
+ * Keep the source alive for all uses of this span, its copies and its subspans. Indexes and the
+ * arguments of `subspan(offset, count)` count elements.
  */
 struct span<T> {
+    /** Gets the address of the first element. An empty span may have a null address. */
     val data: T*
+    /**
+     * Returns the number of elements in the span. Valid indexes start at zero and are less than
+     * this count.
+     */
     val length: usize
 
+    /**
+     * Returns the number of elements in the span. Valid indexes start at zero and are less than
+     * this count.
+     */
     view fun size(): usize = this.length
+    /** Returns `true` if the span contains no elements. */
     view fun empty(): bool = this.length == 0
+    /** Returns the total size of the elements in bytes, computed as `length * sizeof(T)`. */
     view fun size_bytes(): usize = this.length * sizeof(T)
 }

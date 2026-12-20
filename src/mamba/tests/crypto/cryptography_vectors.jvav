@@ -1,0 +1,236 @@
+// Reuse the same published vectors as the span APIs. All conversions here are at
+// the test runner's C boundary. The operations under test own their outputs.
+import std.cryptography
+import std.crypto
+import std.crypto.aes_gcm
+import std.crypto.random.device
+import std.crypto.sha2
+import std.crypto.x25519
+import std.memory
+import std.memory.resource
+
+private unsafe fun read_bytes(data: view uint8*, length: usize): crypto_bytes {
+    unsafe { return crypto_bytes.copy_from(span<view uint8>(data, length)) }
+}
+
+private unsafe fun write_bytes(dst: uint8*, length: usize, result: crypto_bytes): int {
+    if (result.size() != length) return 0
+    if (length != 0) {
+        unsafe { copy_bytes(dst, result.bytes.data, length) }
+    }
+    return 1
+}
+
+private fun make_secret(): crypto_bytes {
+    val result = crypto_bytes.create(37)
+    val bytes = result.writable
+    for (var i: usize = 0; i < bytes.length; i += 1) bytes[i] = 0xcc
+    return result
+}
+
+private fun keep_alias(): bool {
+    val before = released()
+    val owner = make_secret()
+    val alias = owner
+    return released() == before && alias.bytes[36] == 0xcc
+}
+
+fun run_lifetime(): int {
+    val before = released()
+    if (!keep_alias()) return 1
+    if (released() != before + 1 || dirty_bytes() != 0) return 2
+    try {
+        val key = crypto_bytes.from_utf8("1234567890123456")
+        val cipher = aes_gcm(key)
+        val packet = cipher.encrypt_with_nonce(crypto_bytes.create(12), "message")
+        if (cipher.decrypt(packet).to_utf8() != "message") return 3
+        val tampered = packet.writable
+        tampered[0] ^= 1
+        val bad = cipher.decrypt(packet)
+        return 4
+    } catch (crypto_error.authentication_failed) { return 0 }
+    catch { return 5 }
+}
+
+fun run_entropy_failure(): int {
+    try {
+        if (random_number_generator.get_bytes(0).size() != 0) return 1
+        try {
+            val bad = random_number_generator.get_bytes(257)
+            return 2
+        } catch (crypto_error.random_failed) {}
+        try {
+            val bad = aes_gcm.create()
+            return 3
+        } catch (crypto_error.random_failed) {}
+        try {
+            val bad = aes_gcm(crypto_bytes.create(32)).encrypt("message")
+            return 4
+        } catch (crypto_error.random_failed) {}
+        try {
+            val bad = aes_ccm.create()
+            return 5
+        } catch (crypto_error.random_failed) {}
+        try {
+            val bad = chacha20_poly1305.create()
+            return 6
+        } catch (crypto_error.random_failed) {}
+        try {
+            val bad = ed25519.create()
+            return 7
+        } catch (crypto_error.random_failed) {}
+        try {
+            val bad = x25519.create()
+            return 8
+        } catch (crypto_error.random_failed) {}
+        try {
+            val bad = ecdh.create()
+            return 9
+        } catch (crypto_error.random_failed) {}
+        try {
+            val bad = ml_kem.create()
+            return 10
+        } catch (crypto_error.random_failed) {}
+        try {
+            val bad = ml_kem_public_key(ml_kem_algorithm.ml_kem_768, crypto_bytes.create(1184)).encapsulate()
+            return 11
+        } catch (crypto_error.random_failed) {}
+        val bytes = crypto_bytes.create(257)
+        try {
+            random_number_generator.fill(bytes.writable)
+            return 12
+        } catch (crypto_error.random_failed) {}
+        if (!bytes.fixed_time_equals(crypto_bytes.create(257))) return 13
+        try {
+            val bad = aes_gcm(crypto_bytes.create(15)).encrypt("message")
+            return 14
+        } catch (crypto_error.invalid_key) {}
+        return 0
+    } catch { return 15 }
+}
+
+// Exercise both imports in the same caller and consume the packet through the span API.
+fun run_interop(): int {
+    try {
+        val key = crypto_bytes.from_utf8("test key 16 byte")
+        val nonce = crypto_bytes.from_hex("112233445566778899aabbcc")
+        supply(nonce.bytes)
+        val cipher = aes_gcm(key)
+        val packet = cipher.encrypt("hello")
+        val raw = packet.bytes
+        if (!constant_time_equal(nonce.bytes, raw.subspan(0, 12))) return 4
+        var buffer: uint8[5] = {}
+        val empty = crypto_bytes.create(0)
+        if (!aes_gcm_open(span<uint8>(buffer), key.bytes, raw.subspan(0, 12), empty.bytes, raw.subspan(12, 21))) return 1
+        var digest: uint8[32] = {}
+        sha256(span<uint8>(digest), span<view uint8>(buffer))
+        val high = sha256.hash_data("hello")
+        if (!constant_time_equal(high.bytes, span<view uint8>(digest))) return 2
+        supply(high.bytes)
+        val exchange = x25519.create()
+        val pk = exchange.public_key()
+        x25519_public_key(span<uint8>(digest), exchange.private_key.bytes)
+        if (!constant_time_equal(span<view uint8>(digest), pk.bytes)) return 3
+        return 0
+    } catch { return 5 }
+}
+
+unsafe fun run_sha(dst: uint8*, size: usize, src: view uint8*, length: usize, op: int): int {
+    unsafe {
+        val data = span<view uint8>(src, length)
+        if (op == 0) return write_bytes(dst, size, sha224.hash_data(data))
+        if (op == 1) return write_bytes(dst, size, sha256.hash_data(data))
+        if (op == 2) return write_bytes(dst, size, sha384.hash_data(data))
+        if (op == 3) return write_bytes(dst, size, sha512.hash_data(data))
+        if (op == 4) return write_bytes(dst, size, sha512_224.hash_data(data))
+        if (op == 5) return write_bytes(dst, size, sha512_256.hash_data(data))
+        if (op == 6) return write_bytes(dst, size, sha3_224.hash_data(data))
+        if (op == 7) return write_bytes(dst, size, sha3_256.hash_data(data))
+        if (op == 8) return write_bytes(dst, size, sha3_384.hash_data(data))
+        if (op == 9) return write_bytes(dst, size, sha3_512.hash_data(data))
+        if (op == 10) return write_bytes(dst, size, shake128.hash_data(data, size))
+        return write_bytes(dst, size, shake256.hash_data(data, size))
+    }
+}
+
+unsafe fun run_ed(dst: uint8*, key: view uint8*, src: view uint8*, length: usize, op: int): int {
+    try {
+        unsafe {
+            val input = span<view uint8>(src, length)
+            val k = read_bytes(key, 32)
+            if (op == 0) return write_bytes(dst, 32, ed25519(k).public_key())
+            if (op == 1) return write_bytes(dst, 64, ed25519(k).sign_data(input))
+            return (int)ed25519.verify_data(k, input, read_bytes(dst, 64))
+        }
+    } catch { return 0 }
+}
+
+private fun curve_for(op: int): named_curve {
+    if (op == 0) return named_curve.p256
+    if (op == 1) return named_curve.p384
+    return named_curve.p521
+}
+
+unsafe fun run_ec(dst: uint8*, length: usize, private_key: view uint8*, size: usize, peer: view uint8*, n: usize, op: int): int {
+    try {
+        unsafe {
+            val pair = ecdh.from_private_key(read_bytes(private_key, size), curve_for(op % 3))
+            if (op < 3) return write_bytes(dst, length, pair.public_key)
+            return write_bytes(dst, length, pair.derive_raw_secret(read_bytes(peer, n)))
+        }
+    } catch { return 0 }
+}
+
+unsafe fun run_ecdsa(sig: view uint8*, n: usize, key: view uint8*, size: usize, src: view uint8*, length: usize, op: int): int {
+    unsafe {
+        val signature = read_bytes(sig, n)
+        val pk = read_bytes(key, size)
+        val input = read_bytes(src, length)
+        if (op == 3) return (int)ecdsa.verify_hash(pk, input, signature)
+        return (int)ecdsa.verify_data(pk, input, signature, curve_for(op))
+    }
+}
+
+unsafe fun run_rsa(sig: view uint8*, n: usize, key: view uint8*, size: usize, exponent: uint64, src: view uint8*, length: usize, op: int): int {
+    unsafe {
+        val signature = read_bytes(sig, n)
+        val pk = rsa_public_key(read_bytes(key, size), exponent)
+        val input = read_bytes(src, length)
+        var hash = rsa_hash.sha256
+        if (op % 3 == 1) hash = rsa_hash.sha384
+        if (op % 3 == 2) hash = rsa_hash.sha512
+        if (op == 0) return (int)pk.verify_data(input, signature)
+        if (op < 3) return (int)pk.verify_data(input, signature, hash)
+        return (int)pk.verify_data(input, signature, hash, rsa_signature_padding.pkcs1)
+    }
+}
+
+private fun parameters(size: usize): ml_kem_algorithm {
+    if (size == 800 || size == 1632) return ml_kem_algorithm.ml_kem_512
+    if (size == 1184 || size == 2400) return ml_kem_algorithm.ml_kem_768
+    return ml_kem_algorithm.ml_kem_1024
+}
+
+unsafe fun run_kem(dst: uint8*, size: usize, second: uint8*, count: usize, key: view uint8*, length: usize, extra: view uint8*, n: usize, op: int): int {
+    try {
+        unsafe {
+            val input = span<view uint8>(key, length)
+            if (op == 0) {
+                supply(input)
+                val pair = ml_kem.create(parameters(size))
+                if (write_bytes(dst, size, pair.public_key.encoded) == 0) return 0
+                return write_bytes(second, count, pair.private_key)
+            }
+            val algorithm = parameters(length)
+            if (op == 1) {
+                supply(span<view uint8>(extra, n))
+                val sent = ml_kem_public_key(algorithm, as_bytes(input)).encapsulate()
+                if (write_bytes(dst, size, sent.ciphertext) == 0) return 0
+                return write_bytes(second, count, sent.shared_secret)
+            }
+            val public_key = ml_kem_public_key(algorithm, as_bytes(input.subspan(length / 2 - 48, length / 2 - 16)))
+            val pair = ml_kem(public_key, as_bytes(input))
+            return write_bytes(dst, size, pair.decapsulate(read_bytes(extra, n)))
+        }
+    } catch { return 0 }
+}

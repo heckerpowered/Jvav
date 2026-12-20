@@ -1,28 +1,52 @@
 namespace std.utility
 
-/** An ordered value with two immutable fields. Both types must be valid struct fields. */
+/**
+ * Stores two immutable values in order. The field types can differ and must be valid structure
+ * fields.
+ */
 struct pair<T, U> {
+    /** Gets the first value in the pair. */
     val first: T
+    /** Gets the second value in the pair. */
     val second: U
 }
 
-/** Deduces both field types independently. */
+/**
+ * Creates a pair and infers each field type separately.
+ *
+ * **Example** `make_pair(42, true)` stores `42` in `first` and `true` in `second`.
+ */
 fun make_pair<T, U>(first: T, second: U): pair<T, U> = pair<T, U>(first, second)
 
-/** A shared mutable slot. Copying a cell reference preserves its identity. */
+/**
+ * Holds a mutable value that all references to this cell share.
+ *
+ * Copying the reference keeps the same cell. Use `make_cell` for a separate one.
+ */
 class cell<T> {
+    /** Gets or sets the value shared by all references to the cell. */
     var value: T
 }
 
-/** Allocates a new cell for each call. */
+/** Creates a new cell initialized with the supplied value. Each call allocates a separate cell. */
 fun make_cell<T>(value: T): cell<T> = cell<T>(value)
 
-/** Replaces the stored value and returns the previous one. This operation is not atomic. */
+/**
+ * Replaces the value in the cell and returns the previous value.
+ *
+ * All references see the change. Concurrent callers must synchronize access because the
+ * replacement is not atomic.
+ */
 fun exchange<T>(slot: cell<T>, replacement: T): T {
     val previous = slot.value
     slot.value = replacement
     return previous
 }
 
-/** Returns the old value. All aliases observe the replacement. This operation is not atomic. */
+/**
+ * Replaces the value in the cell and returns the previous value.
+ *
+ * All references see the change. Concurrent callers must synchronize access because the
+ * replacement is not atomic.
+ */
 fun cell<T>.exchange<T>(replacement: T): T = exchange<T>(this, replacement)

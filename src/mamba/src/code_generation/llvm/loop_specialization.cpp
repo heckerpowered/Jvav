@@ -1,4 +1,5 @@
 #include <code_generation/llvm/loop_specialization.h>
+#include <code_generation/llvm/debug_info.h>
 #include <code_analysis/compilation.h>
 
 #include <llvm/ADT/SmallPtrSet.h>
@@ -23,9 +24,9 @@ namespace mamba::codegen {
         }
 
         // Accept only a single induction variable, a signed exclusive upper
-        // bound and a body containing just the retained receiver and scalar call.
+        // bound and a body containing just the borrowed receiver and scalar call.
         // A checked call must advance on success. Keep its failure edge intact.
-        llvm::PHINode* consecutive_loop(llvm::CallInst& call, llvm::Function* factory, llvm::Function* retain) {
+        llvm::PHINode* consecutive_loop(llvm::CallInst& call, llvm::Function* factory) {
             auto* body = call.getParent();
             auto* header = body->getSinglePredecessor();
             auto* receiver = llvm::dyn_cast<llvm::CallInst>(call.getArgOperand(0));
@@ -36,9 +37,7 @@ namespace mamba::codegen {
             if (!test || test->getPredicate() != llvm::ICmpInst::ICMP_SLT || test->getOperand(0) != index ||
                 test->getNextNode() != header->getTerminator() || !branches_on(header->getTerminator(), test) ||
                 header->getTerminator()->getSuccessor(0) != body) return nullptr;
-            auto* copy = llvm::dyn_cast<llvm::CallInst>(&body->front());
-            if (!copy || copy->getCalledFunction() != retain || copy->arg_size() != 1 || copy->getArgOperand(0) != receiver ||
-                copy->getNextNode() != &call || call.getNextNode() != body->getTerminator()) return nullptr;
+            if (&body->front() != &call || call.getNextNode() != body->getTerminator()) return nullptr;
             if (call.use_empty()) {
                 if (!body->getSingleSuccessor()) return nullptr;
             } else if (!call.hasOneUse() || !branches_on(body->getTerminator(), &call)) return nullptr;
@@ -63,8 +62,6 @@ namespace mamba::codegen {
             header->getTerminator()->setSuccessor(0, batch);
             llvm::IRBuilder<> b(batch);
             auto* receiver = call.getArgOperand(0);
-            auto* copy = llvm::cast<llvm::CallInst>(&scalar->front());
-            b.CreateCall(copy->getCalledFunction(), { receiver });
             auto* next = b.CreateCall(&hook, { receiver, &index, limit });
             next->setAttributes(hook.getAttributes());
             // An invalid result cannot be retried after observable effects.
@@ -90,9 +87,7 @@ namespace mamba::codegen {
         }
     }
 
-    void specialize_counted_loops(llvm::Module& module, const compilation_context& compilation) {
-        auto* retain = module.getFunction("std.detail.native.retain");
-        if (!retain) return;
+    void specialize_counted_loops(llvm::Module& module, const compilation_context& compilation, llvm_debug_report* report) {
         llvm::SmallPtrSet<llvm::Function*, 8> promoted;
         for (const auto& rule : compilation.loop_specializations) {
             auto* target = module.getFunction(compilation.runtime_name(rule.operation, 0));
@@ -109,7 +104,10 @@ namespace mamba::codegen {
             }
             for (auto* call : calls) {
                 if (promoted.insert(call->getFunction()).second) promote_locals(*call->getFunction());
-                if (auto* index = consecutive_loop(*call, factory, retain)) insert_batch(*call, *index, *hook);
+                if (auto* index = consecutive_loop(*call, factory)) {
+                    insert_batch(*call, *index, *hook);
+                    if (report) record_optimization(*report, call->getDebugLoc(), llvm_debug_change::optimized);
+                }
             }
         }
     }

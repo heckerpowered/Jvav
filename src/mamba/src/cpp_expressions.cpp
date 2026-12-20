@@ -1,0 +1,349 @@
+#include "cpp_imports.h"
+#include "clang_ast.h"
+#include "clang_tools.h"
+
+#include <code_analysis/compilation.h>
+#include <messages.h>
+
+#include <algorithm>
+#include <charconv>
+#include <sstream>
+
+namespace mamba {
+    namespace {
+        using cpp::call;
+        using cpp::call_kind;
+        using cpp::resolution;
+
+        struct site {
+            std::size_t file;
+            source_span span;
+            bool statement;
+        };
+
+        using requests = std::map<call, std::vector<site>>;
+
+        std::string scalar_name(type_symbol type) {
+            if (type == type_symbol::char8) return "char";
+            if (type == type_symbol::string) return "string";
+            for (const auto& builtin : builtin_types)
+                if (builtin.type == type && cpp::scalar_types.contains(std::string(builtin.name))) return std::string(builtin.name);
+            return {};
+        }
+
+        void reject(cpp_binding_plan& plan, const site& where, std::string message) {
+            plan.errors.push_back({where.file, where.span.offset, where.span.length, std::move(message)});
+        }
+
+        const cpp::binding* receiver_type(const compilation_context& context, type_symbol type,
+                                         const cpp_binding_plan& plan, call& query) {
+            if (!is_class_type(type)) return nullptr;
+            const auto& record = context.declarations.native_definition(type);
+            if (!record.cpp_object()) return nullptr;
+            auto name = std::string_view(record.name).substr(4);
+            name = name.substr(0, name.find('<'));
+            const auto found = std::ranges::find(plan.api.classes, name, &cpp::binding::name);
+            if (found == plan.api.classes.end()) return nullptr;
+            query.qualified = found->qualified;
+            query.receiver = found->name;
+            const auto& args = context.files[record.file_index].record_arguments;
+            if (const auto it = args.find(type); it != args.end()) {
+                for (const auto& arg : it->second) {
+                    auto scalar = scalar_name(arg.type);
+                    if (scalar.empty()) return nullptr;
+                    query.types.push_back(std::move(scalar));
+                }
+            }
+            return query.types.size() == found->arity ? &*found : nullptr;
+        }
+
+        void collect(const cpp_header_environment& environment, cpp_binding_plan& plan,
+                     const compilation_context& context, std::size_t file_index, std::string_view source,
+                     const language_pack& language, requests& pending) {
+            const auto& file = context.files[file_index];
+            const auto& nodes = file.syntax.tree.nodes;
+            const bool imported = std::ranges::contains(file.scope.imports, "cpp");
+            std::set<std::size_t> statements;
+            for (const auto& node : nodes) {
+                if (const auto* statement = std::get_if<expression_statement>(&node.value))
+                    statements.insert(statement->expression.index);
+            }
+            for (std::size_t i = 0; i < nodes.size(); ++i) {
+                const auto* syntax = std::get_if<call_expression>(&nodes[i].value);
+                if (!syntax || syntax->invoke_value || syntax->implicit_receiver || !syntax->name.length) continue;
+                if (syntax->name.offset + syntax->name.length > source.size()) continue;
+                const auto bound = file.symbol_for({i});
+                if (bound && context.files[bound->file_index].scope.name != "cpp") continue;
+                auto spelling = path_name(syntax->name.text(source));
+                call query{};
+                const cpp::binding* record = nullptr;
+                if (const auto ctor = file.record_constructors.find(i); ctor != file.record_constructors.end()) {
+                    query.kind = call_kind::constructor;
+                    record = receiver_type(context, ctor->second, plan, query);
+                    if (!record || record->trusted) continue;
+                } else if (syntax->method && !syntax->arguments.empty()) {
+                    const auto* self = file.expression_for(syntax->arguments.front());
+                    if (!self) continue;
+                    query.kind = call_kind::method;
+                    query.name = syntax->protocol_member.empty() ? spelling : std::string(syntax->protocol_member);
+                    record = receiver_type(context, self->type, plan, query);
+                    if (!record || !clang_ast::identifier(query.name)) continue;
+                    const auto& members = environment.catalog.members;
+                    const auto owner = members.find(query.qualified);
+                    if (query.name == "_cpp_assign") {
+                        if (syntax->protocol_member.empty() || syntax->arguments.size() != 3 || record->trusted) continue;
+                    } else if (owner == members.end() || !owner->second.contains(query.name)) continue;
+                } else {
+                    if (!syntax->template_arguments.empty() || !syntax->protocol_member.empty()) continue;
+                    if (spelling.starts_with("cpp.")) spelling.erase(0, 4);
+                    else if (!imported) continue;
+                    query.name = cpp_import_name(spelling);
+                    if (!clang_ast::identifier(query.name) || lookup_type(query.name) != type_symbol::error) continue;
+                    if (bound && std::ranges::none_of(plan.applied, [&](const auto& previous) {
+                        return previous.kind == call_kind::function && previous.name == query.name;
+                    })) continue;
+                    query.kind = call_kind::function;
+                    query.qualified = environment.catalog.qualify(spelling);
+                    if (query.qualified.empty()) {
+                        const auto entry = environment.catalog.paths.find(spelling);
+                        if (entry != environment.catalog.paths.end() && entry->second.size() > 1) {
+                            auto example = *entry->second.begin();
+                            for (auto pos = example.find("::"); pos != example.npos; pos = example.find("::", pos + 1))
+                                example.replace(pos, 2, ".");
+                            reject(plan, {file_index, syntax->name, false}, language(msg::cpp_ambiguous, spelling, "cpp." + example));
+                        }
+                        continue;
+                    }
+                    if (environment.catalog.members.contains(query.qualified)) continue;
+                }
+                // Declared methods have named parameters and established safety
+                // contracts. Never use a probe to bypass their type checks.
+                if (record && std::ranges::any_of(record->operations, [&](const cpp::operation& op) {
+                    return op.name == query.name && op.instances.empty();
+                })) continue;
+                const site where{file_index, syntax->name, statements.contains(i)};
+                bool ready = true;
+                for (std::size_t j = syntax->method; j < syntax->arguments.size(); ++j) {
+                    const auto* value = file.expression_for(syntax->arguments[j]);
+                    if (!value || value->type == type_symbol::error) {
+                        ready = false;
+                        break;
+                    }
+                    auto scalar = scalar_name(value->type);
+                    if (scalar.empty()) {
+                        reject(plan, where, language(msg::cpp_abi_type, context.declarations.spelling(value->type)));
+                        ready = false;
+                        break;
+                    }
+                    query.arguments.push_back(std::move(scalar));
+                }
+                if (ready && (plan.initial_api || !plan.applied.contains(query))) pending[std::move(query)].push_back(where);
+            }
+        }
+
+        std::string expression(const call& query) {
+            const auto type = "::" + cpp::specialize(query.qualified, query.types, true);
+            std::vector<std::string> arguments;
+            for (const auto& name : query.arguments)
+                arguments.push_back("std::declval<" + cpp::scalar_types.at(name) + ">()");
+            if (query.kind == call_kind::method)
+                return cpp::invocation("std::declval<" + type + "&>()", query.name, arguments);
+            return cpp::invocation(query.kind == call_kind::constructor ? "new " + type : type, {}, arguments);
+        }
+
+        // All argument types are taken from the semantic model. decltype asks
+        // Clang to perform lookup, deduction, constraints and overload selection
+        // without executing the user's code. One query covers an entire layer
+        // of calls, including overloaded calls with different argument types.
+        void probe(cpp_header_environment& env, const requests& pending, const language_pack& language) {
+            constexpr std::string_view prefix = "jvav_cpp_expression_";
+            std::vector<const call*> batch;
+            std::string text = env.includes + "#include <cstdint>\n#include <string>\n#include <type_traits>\n#include <utility>\n";
+            for (const auto& [query, sites] : pending) {
+                if (env.checked.contains(query)) continue;
+                const auto number = std::to_string(batch.size());
+                batch.push_back(&query);
+                text += "#line 1 \"jvav-call-" + number + "\"\n";
+                if (query.kind == call_kind::constructor) {
+                    const auto type = cpp::specialize(query.qualified, query.types, true);
+                    text += "static_assert(std::is_nothrow_destructible_v<::" + type +
+                        ">, \"C++ objects require an accessible nonthrowing destructor\");\n";
+                }
+                text += "using " + std::string(prefix) + number + " = std::remove_cvref_t<decltype(" + expression(query) + ")>;\n";
+            }
+            if (batch.empty()) return;
+            std::string diagnostics;
+            const auto bytes = run_clang(env.command, clang_query::cpp_expressions,
+                "<import cpp>", language, text, &diagnostics);
+            std::vector<resolution> answers(batch.size());
+            clang_ast::parse_dump(bytes, [&](const auto& node) {
+                const auto name = clang_ast::field(node, "name");
+                if (clang_ast::field(node, "kind") != "TypeAliasDecl" || !name.starts_with(prefix)) return;
+                std::size_t index;
+                const auto last = name.data() + name.size();
+                const auto parsed = std::from_chars(name.data() + prefix.size(), last, index);
+                if (parsed.ec != std::errc{} || parsed.ptr != last || index >= batch.size()) return;
+                auto& answer = answers[index];
+                const auto* type = node.if_contains("type");
+                if (!type || !type->is_object()) return;
+                answer.native_result = clang_ast::field(type->as_object(), "desugaredQualType");
+                if (answer.native_result.empty()) return;
+                answer.result = batch[index]->kind == call_kind::constructor ? "void" : cpp::scalar(answer.native_result);
+            });
+            std::istringstream lines(diagnostics);
+            for (std::string line; std::getline(lines, line);) {
+                if (!line.starts_with("jvav-call-")) continue;
+                const auto marker = line.find("error: ");
+                if (marker == line.npos) continue;
+                std::size_t index;
+                if (std::from_chars(line.data() + 10, line.data() + marker, index).ec != std::errc{} ||
+                    index >= batch.size() || !answers[index].error.empty()) continue;
+                answers[index].error = line.substr(marker + 7);
+            }
+            for (std::size_t i = 0; i < batch.size(); ++i) env.checked.emplace(*batch[i], std::move(answers[i]));
+        }
+
+        cpp::call_safety standard_call(const call& query, std::string_view result) {
+            using enum cpp::call_safety;
+            if (query.qualified == "std::optional" && query.types.size() == 1) {
+                const auto& element = query.types.front();
+                const auto& args = query.arguments;
+                if (query.kind == call_kind::constructor && (args.empty() || args == query.types)) return checked;
+                if (query.kind != call_kind::method) return explicit_unsafe;
+                if (args.empty() && ((query.name == "has_value" && result == "bool") ||
+                    (query.name == "reset" && result == "void") || (query.name == "value" && result == element))) return checked;
+                if (query.name == "value_or" && result == element && args == query.types) return checked;
+                return explicit_unsafe;
+            }
+            if (query.kind != call_kind::function) return explicit_unsafe;
+            if (result != "int" && result != "int64" && result != "uint32" && result != "uint64") return explicit_unsafe;
+            if (!std::ranges::all_of(query.arguments, [&](const auto& arg) { return arg == result; })) return explicit_unsafe;
+            if (query.qualified == "std::clamp" && query.arguments.size() == 3) return ordered_bounds;
+            if (query.arguments.size() != 2) return explicit_unsafe;
+            if (query.qualified == "std::min" || query.qualified == "std::max") return checked;
+            if (query.qualified == "std::gcd") return result.starts_with('u') ? checked : representable_magnitudes;
+            return explicit_unsafe;
+        }
+
+        void expose(cpp_header_environment& env, cpp::interface& api, const call& query, const std::string& result,
+                    const language_pack& language) {
+            cpp::operation op{query.name, result, {}};
+            // A user header can change the selected overload, even for a
+            // familiar short name. Only the system-only probe gets a profile.
+            if (env.system_headers_only) op.safety = standard_call(query, result);
+            const auto& symbols = cpp::locate(env, query.qualified, language);
+            for (std::size_t i = 0; i < query.arguments.size(); ++i)
+                op.parameters.push_back({"arg" + std::to_string(i), query.arguments[i]});
+            if (query.kind == call_kind::function) {
+                op.origin = symbols.declaration;
+                op.origin.identifier = short_name(cpp_import_spelling(query.name));
+                api.functions.emplace_back(query.qualified, std::move(op));
+                return;
+            }
+            auto& record = *std::ranges::find(api.classes, query.receiver, &cpp::binding::name);
+            if (record.origin.path.empty()) {
+                record.origin = symbols.declaration;
+                record.origin.identifier = short_name(cpp_import_spelling(query.receiver));
+            }
+            op.origin = symbols.origin(query.name, query.arguments.size());
+            // Group calls by method and arity, then deduce any varying
+            // parameters independently. In map<int,int>, equal scalar types
+            // do not say whether a parameter represents the key or value.
+            cpp::instance instance{query.types, query.arguments};
+            for (auto& existing : record.operations) {
+                if (existing.name != op.name || existing.parameters.size() != op.parameters.size()) continue;
+                if (existing.safety != op.safety) existing.safety = cpp::call_safety::explicit_unsafe;
+                for (std::size_t i = 0; i < op.parameters.size(); ++i) {
+                    if (existing.parameters[i].type != op.parameters[i].type)
+                        existing.parameters[i].type = "A" + std::to_string(i);
+                }
+                existing.instances.emplace(std::move(instance), result);
+                if (existing.result != result) existing.result.clear();
+                return;
+            }
+            op.instances.emplace(std::move(instance), result);
+            record.operations.push_back(std::move(op));
+        }
+    }
+
+    bool prune_cpp_headers(const cpp_header_environment& environment, cpp_header_index& bindings,
+        const compilation_context& context, std::size_t binding_file) {
+        std::set<std::size_t> selected;
+        const auto mark = [&](symbol_id id) {
+            if (id.file_index != binding_file || !std::holds_alternative<function_symbol>(context[id].value)) return;
+            selected.insert(context.function_syntax(id).name.offset);
+        };
+        for (std::size_t i = 0; i < context.files.size(); ++i) {
+            if (i == binding_file) continue;
+            const auto& file = context.files[i];
+            for (const auto& [node, id] : file.bindings) mark(id);
+            for (const auto& [node, id] : file.function_addresses) mark(id);
+        }
+        auto& api = bindings.plan->api;
+        bool changed = std::erase_if(api.functions, [&](const auto& item) {
+            return !selected.contains(item.second.declaration);
+        }) != 0;
+        for (auto& record : api.classes) {
+            changed |= std::erase_if(record.operations, [&](const auto& op) {
+                return !selected.contains(op.declaration);
+            }) != 0;
+        }
+        if (changed) render_cpp_headers(environment, bindings);
+        return changed;
+    }
+
+    std::span<const cpp_call_error> cpp_call_errors(const cpp_header_index& bindings) {
+        return bindings.plan ? std::span<const cpp_call_error>(bindings.plan->errors) : std::span<const cpp_call_error>{};
+    }
+
+    bool resolve_cpp_calls(cpp_header_environment& env, cpp_header_index& bindings,
+        const compilation_context& context, std::span<const std::string_view> sources, const language_pack& language) {
+        auto& plan = *bindings.plan;
+        plan.errors.clear();
+        requests pending;
+        for (std::size_t i = 0; i < sources.size(); ++i)
+            if (!sources[i].empty()) collect(env, plan, context, i, sources[i], language, pending);
+        if (plan.initial_api) {
+            const bool unchanged = pending.size() == plan.applied.size() && std::ranges::all_of(pending, [&](const auto& item) {
+                return plan.applied.contains(item.first) &&
+                    (!env.checked.at(item.first).result.empty() || std::ranges::all_of(item.second, &site::statement));
+            });
+            if (unchanged) {
+                plan.initial_api.reset();
+                return false;
+            }
+            // A changed overload, removed call or new use as a value can
+            // alter the types of downstream expressions. Start from the
+            // original declarations and reuse only checked Clang answers.
+            plan.api = std::move(*plan.initial_api);
+            plan.initial_api.reset();
+            plan.applied.clear();
+            render_cpp_headers(env, bindings);
+            return true;
+        }
+        if (pending.empty()) {
+            if (env.editor && plan.errors.empty()) env.previous = bindings.plan;
+            return false;
+        }
+        probe(env, pending, language);
+        bool changed = false;
+        for (const auto& [query, sites] : pending) {
+            const auto& answer = env.checked.at(query);
+            auto result = answer.result;
+            if (result.empty() && !answer.native_result.empty() && std::ranges::all_of(sites, &site::statement))
+                result = "void"; // Discard a non-scalar temporary inside C++.
+            if (result.empty() || !answer.error.empty()) {
+                const auto name = query.kind == call_kind::method ? query.qualified + "::" + query.name : query.qualified;
+                const auto reason = !answer.error.empty() ? answer.error : !answer.native_result.empty() ?
+                    language(msg::cpp_abi_type, answer.native_result) : language(msg::cpp_no_overload);
+                for (const auto& where : sites) reject(plan, where, language(msg::cpp_expression, name, reason));
+                continue;
+            }
+            expose(env, plan.api, query, result, language);
+            plan.applied.insert(query);
+            changed = true;
+        }
+        if (changed) render_cpp_headers(env, bindings);
+        return changed;
+    }
+} // namespace mamba

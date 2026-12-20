@@ -3,8 +3,10 @@ namespace std.crypto
 import std.memory
 
 /**
- * Returns when_true if condition holds and when_false otherwise.
- * Both arguments are evaluated. T must be an 8, 16, 32 or 64-bit integer.
+ * Returns `when_true` when `condition` is true and `when_false` otherwise. Both inputs are
+ * evaluated.
+ *
+ * Use an 8-, 16-, 32- or 64-bit integer type for `T`.
  */
 constant_time noalloc fun constant_time_select<T>(condition: bool, when_true: T, when_false: T): T {
     // Negating 0 or 1 gives a mask of all zeros or all ones at width T.
@@ -13,8 +15,10 @@ constant_time noalloc fun constant_time_select<T>(condition: bool, when_true: T,
 }
 
 /**
- * Exchanges two non-overlapping writable integers if condition holds.
- * Reads and writes both locations for either condition.
+ * Exchanges two integers when `condition` is true. Both locations are read and written regardless
+ * of the condition.
+ *
+ * Supply two separate writable values of the same supported integer type.
  */
 constant_time noalloc fun constant_time_swap<T>(condition: bool, left: mut T, right: mut T) {
     val a = left
@@ -25,16 +29,18 @@ constant_time noalloc fun constant_time_swap<T>(condition: bool, left: mut T, ri
 }
 
 /**
- * Compares byte contents. Lengths are public. Equal lengths cause every byte
- * in both spans to be read, including bytes after the first mismatch.
+ * Returns `true` if both byte ranges have the same length and contents.
+ *
+ * Lengths are public. For equal lengths the comparison reads every byte, even after finding a
+ * difference.
  */
 noalloc fun constant_time_equal(left: span<view uint8>, right: span<view uint8>): bool {
     if (left.length != right.length) return false
     var difference: uint8 = 0
-    for (var i: usize = 0 : i < left.length : i += 1) {
+    for (var i: usize = 0; i < left.length; i += 1) {
         unsafe {
-            val a = (const volatile uint8*)&left[i]
-            val b = (const volatile uint8*)&right[i]
+            val a = (view volatile uint8*)&left[i]
+            val b = (view volatile uint8*)&right[i]
             difference |= *a ^ *b
         }
     }
@@ -42,11 +48,13 @@ noalloc fun constant_time_equal(left: span<view uint8>, right: span<view uint8>)
 }
 
 /**
- * Overwrites exactly the supplied bytes using volatile stores. Other copies
- * of the data, including register and stack temporaries, may remain.
+ * Overwrites every byte in `data` with zero using volatile stores.
+ *
+ * This clears only the supplied range. Copies in registers, stack slots or other buffers may
+ * remain.
  */
 noalloc fun secure_zero(data: span<uint8>) {
-    for (var i: usize = 0 : i < data.length : i += 1) {
+    for (var i: usize = 0; i < data.length; i += 1) {
         unsafe {
             val p = (volatile uint8*)&data[i]
             *p = 0

@@ -121,48 +121,28 @@ namespace mamba::codegen {
             return name.size() == 2 && name >= "16" && name <= "31" && name[1] >= '0' && name[1] <= '9';
         }
 
-        // These instructions fall through and keep all values, status flags
-        // and the stack pointer available to the surrounding Jvav code.
-        bool preserves_registers(const assembly_instruction& instruction) {
-            const auto& name = instruction.mnemonic;
-            if (name == "dmb" || name == "dsb" || name == "isb") return true;
-            if (!instruction.operands.empty()) return false;
-            static constexpr std::string_view operations[] = {
-                "nop", "yield", "sev", "sevl", "wfe", "wfi", "sb", "csdb", "ssbb", "pssbb",
-                "pause", "lfence", "sfence", "mfence", "serialize"
-            };
-            return std::ranges::contains(operations, name);
-        }
-
-        // A Jvav statement can use a register between two sequences. Treat each
-        // sequence as a fresh scope, and report its complete write set to LLVM.
-        // Both architectures zero-extend a 32-bit write to the full register.
-        std::string scratch_register(std::string name, const llvm::Triple& triple) {
-            if (triple.isAArch64()) {
-                if (name == "nzcv") return "cc";
+        // LLVM's instruction tables use several names for the same storage.
+        // Report the full register so a narrow write also kills wider live values.
+        std::string clobber_name(const llvm::MCRegisterInfo& registers, llvm::MCRegister reg, bool arm) {
+            auto name = llvm::StringRef(registers.getName(reg)).lower();
+            if (arm) {
+                if (name == "fp") return "x29";
+                if (name == "lr") return "x30";
+                if (name == "sp" || name == "wsp" || name == "xzr" || name == "wzr") return {};
                 if (name.starts_with('w')) name[0] = 'x';
-                static constexpr std::string_view scratch[] = {
-                    "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15"
-                };
-                if (std::ranges::contains(scratch, name)) return name;
-                return {};
+                if (name.size() > 1 && name[1] >= '0' && name[1] <= '9' && std::string_view("bhsdq").contains(name[0])) name[0] = 'v';
+                if (name.starts_with("pn")) name.erase(1, 1);
+                return find_register(instruction_set::aarch64, name) ? name : std::string{};
             }
-            if (name == "eflags") return "flags";
-            if (name.starts_with('e')) name[0] = 'r';
-            if (name.starts_with('r') && name.ends_with('d')) name.pop_back();
-            if (!triple.isOSWindows() && (name == "rdi" || name == "rsi")) return name;
-            static constexpr std::string_view scratch[] = { "rax", "rcx", "rdx", "r8", "r9", "r10", "r11" };
-            if (std::ranges::contains(scratch, name)) return name;
-            return {};
-        }
 
-        bool integer_operation(std::string_view name) {
-            static constexpr std::string_view operations[] = {
-                "mov", "movz", "movn", "movk", "movsxd", "movabs", "add", "adds", "sub", "subs", "inc", "dec", "neg", "negs",
-                "mul", "imul", "madd", "msub", "and", "ands", "or", "orr", "orn", "xor", "eor", "eon", "not", "mvn", "bic", "bics",
-                "ror", "rol", "lsl", "lsr", "asr", "shl", "shr", "sar", "sal", "rbit", "rev", "bswap", "clz", "cls", "popcnt"
-            };
-            return std::ranges::contains(operations, name);
+            // For example, AL, AH, AX and EAX all overlap RAX.
+            for (auto parent : registers.superregs(reg)) {
+                const auto alias = llvm::StringRef(registers.getName(parent)).lower();
+                if (alias.starts_with('r') && find_register(instruction_set::x86_64, alias)) name = alias;
+            }
+            if (name == "rsp" || name == "rip") return {};
+            if (name.starts_with("st") && name.size() == 3) return "st(" + name.substr(2) + ")";
+            return find_register(instruction_set::x86_64, name) ? name : std::string{};
         }
 
         std::string arm_operand(std::string_view operand) {
@@ -190,6 +170,7 @@ namespace mamba::codegen {
             const language_pack& language;
             bool mixed;
             bool intel = false;
+            bool calls = false;
             std::string text;
             std::vector<const assembly_instruction*> lines;
             std::set<std::string> written;
@@ -204,7 +185,6 @@ namespace mamba::codegen {
                 for (std::size_t i = 0; i < code.instructions.size(); ++i) {
                     const auto& instruction = code.instructions[i];
                     if (instruction.mnemonic != "label") continue;
-                    if (mixed) throw source_error(file, instruction.span, language(msg::llvm_assembly_mixed, instruction.mnemonic));
                     const auto& args = instruction.operands;
                     const auto label = std::string(label_prefix) + std::to_string(i);
                     if (args.size() != 1 || find_register(code.target, args.front()) || !labels.emplace(args.front(), label).second)
@@ -265,13 +245,22 @@ namespace mamba::codegen {
                 }
             }
 
-            std::string inline_template() && {
-                if (!text.contains('$')) return std::move(text);
+            std::string inline_template(std::string_view label_prefix) && {
+                const bool local_labels = mixed && text.contains(label_prefix);
+                if (!local_labels && !text.contains('$')) return std::move(text);
                 std::string result;
                 result.reserve(text.size());
-                for (const char c : text) {
-                    if (c == '$') result += '$';
-                    result += c;
+                for (std::string_view rest = text; !rest.empty();) {
+                    if (local_labels && rest.starts_with(label_prefix)) {
+                        // Inlining and loop unrolling can duplicate this sequence.
+                        result += label_prefix;
+                        result += "${:uid}_";
+                        rest.remove_prefix(label_prefix.size());
+                    } else {
+                        if (rest.front() == '$') result += '$';
+                        result += rest.front();
+                        rest.remove_prefix(1);
+                    }
                 }
                 return result;
             }
@@ -307,37 +296,42 @@ namespace mamba::codegen {
             const llvm::SourceMgr& manager;
             assembly_source& source;
 
-            bool check_registers(const llvm::MCInst& instruction, const assembly_instruction& operation, const llvm::Triple& triple) const {
-                if (preserves_registers(operation)) return true;
-                const auto& desc = instructions.get(instruction.getOpcode());
-                if (!integer_operation(operation.mnemonic) || desc.mayLoad() || desc.mayStore() || desc.isTerminator() ||
-                    desc.isCall() || desc.isTrap() || desc.hasUnmodeledSideEffects() || !desc.implicit_uses().empty()) return false;
-
-                // Read tied operands before recording any outputs. In particular,
-                // 'add(rax, 1)' needs an earlier write even though it defines rax.
-                const auto definitions = desc.getNumDefs();
-                if (!definitions || definitions > instruction.getNumOperands()) return false;
-                const bool zero = operation.mnemonic == "xor" && operation.operands.size() == 2 && operation.operands[0] == operation.operands[1];
-                for (unsigned i = definitions; i < instruction.getNumOperands(); ++i) {
-                    const auto& operand = instruction.getOperand(i);
-                    if (operand.isImm()) continue;
-                    if (!operand.isReg()) return false;
-                    const auto name = llvm::StringRef(registers.getName(operand.getReg())).lower();
-                    if (name == "wzr" || name == "xzr" || zero) continue;
-                    if (!source.written.contains(scratch_register(name, triple))) return false;
-                }
-                auto write = [&](llvm::MCRegister reg) {
-                    const auto name = scratch_register(llvm::StringRef(registers.getName(reg)).lower(), triple);
-                    if (name.empty()) return false;
-                    source.written.insert(name);
-                    return true;
+            void record_write(llvm::MCRegister reg, bool arm) const {
+                if (!reg) return;
+                const auto add = [&](llvm::MCRegister part) {
+                    if (auto name = clobber_name(registers, part, arm); !name.empty()) source.written.insert(std::move(name));
                 };
+                // MC can represent a pair or tuple as one physical register.
+                if (llvm::StringRef(registers.getName(reg)).contains('_')) {
+                    for (auto part : registers.subregs(reg)) add(part);
+                } else {
+                    add(reg);
+                }
+            }
+
+            void record_writes(const llvm::MCInst& instruction, const llvm::Triple& triple) const {
+                const auto& desc = instructions.get(instruction.getOpcode());
+                const bool arm = triple.isAArch64();
+                const auto definitions = std::min<unsigned>(desc.getNumDefs(), instruction.getNumOperands());
                 for (unsigned i = 0; i < definitions; ++i) {
                     const auto& operand = instruction.getOperand(i);
-                    if (!operand.isReg() || !write(operand.getReg())) return false;
+                    if (operand.isReg()) record_write(operand.getReg(), arm);
                 }
-                for (const auto reg : desc.implicit_defs()) if (!write(reg)) return false;
-                return true;
+                for (const auto reg : desc.implicit_defs()) record_write(reg, arm);
+                if (!desc.isCall()) return;
+
+                // The instruction names the call target. The callee may also
+                // overwrite volatile registers, including upper vector lanes.
+                source.calls = true;
+                if (arm) {
+                    for (unsigned i = 0; i <= 17; ++i) source.written.insert("x" + std::to_string(i));
+                    source.written.insert("x30");
+                    for (unsigned i = 0; i < 32; ++i) source.written.insert("v" + std::to_string(i));
+                } else {
+                    source.written.insert({ "rax", "rcx", "rdx", "r8", "r9", "r10", "r11" });
+                    if (!triple.isOSWindows()) source.written.insert({ "rsi", "rdi" });
+                    for (unsigned i = 0; i < 16; ++i) source.written.insert("xmm" + std::to_string(i));
+                }
             }
 
             void check_features(const llvm::MCInst& instruction, const assembly_instruction& operation, const llvm::MCSubtargetInfo& target) const {
@@ -374,8 +368,7 @@ namespace mamba::codegen {
                     const auto line = loc.isValid() ? manager.FindLineNumber(loc) : 1;
                     const auto& operation = source.operation(line);
                     check_features(instruction, operation, target);
-                    if (!source.error && source.mixed && !check_registers(instruction, operation, target.getTargetTriple()))
-                        source.error.emplace(source.file, operation.span, source.language(msg::llvm_assembly_mixed, operation.mnemonic));
+                    if (!source.error && source.mixed) record_writes(instruction, target.getTargetTriple());
                 }
                 encoder->encodeInstruction(instruction, bytes, fixups, target);
             }
@@ -478,26 +471,25 @@ namespace mamba::codegen {
                         const bool x86 = code->target == instruction_set::x86_64 && triple.getArch() == llvm::Triple::x86_64;
                         if (!arm && !x86) throw source_error(index, tree[node].span, language(msg::llvm_assembly_target, triple.str()));
 
-                        if (code->terminates && function && code == instruction_body(compilation, *function)) {
-                            bodies.emplace(&graph, code);
-                        } else if (code->terminates) {
-                            const auto& last = code->instructions.back();
-                            throw source_error(index, last.span, language(msg::llvm_assembly_mixed, last.mnemonic));
-                        }
+                        if (code->bound_operands) continue;
+                        const bool complete = code->terminates && function && code == instruction_body(compilation, *function);
+                        if (complete) bodies.emplace(&graph, code);
                         if (sequences.contains(code)) continue;
-                        assembly_source source{ index, language, !code->terminates };
-                        const auto prefix = triple.isOSDarwin() ? "Ljvav_asm_" : ".Ljvav_asm_";
-                        source.render(*code, features, prefix + std::to_string(sequences.size()) + "_");
+                        assembly_source source{ index, language, !complete };
+                        const auto prefix = (triple.isOSDarwin() ? "Ljvav_asm_" : ".Ljvav_asm_") + std::to_string(sequences.size()) + "_";
+                        source.render(*code, features, prefix);
                         check_encoding(source, target);
                         auto& sequence = sequences[code];
                         sequence.intel = source.intel;
+                        sequence.calls = source.calls;
                         sequence.constraints = "~{memory}";
+                        if (!complete) source.written.insert(arm ? "cc" : "flags");
                         for (const auto& name : source.written) sequence.constraints += ",~{" + name + "}";
                         for (const auto* line : source.lines) {
                             locations.push_back({ index, line->span });
                             sequence.lines.push_back(static_cast<unsigned>(locations.size()));
                         }
-                        sequence.text = std::move(source).inline_template();
+                        sequence.text = std::move(source).inline_template(prefix);
                     }
                 }
             };
@@ -532,9 +524,11 @@ namespace mamba::codegen {
         const auto& code = sequences.at(&expression);
         auto& function = *builder.GetInsertBlock()->getParent();
         if (!feature_flags.empty()) function.addFnAttr("target-features", feature_flags);
+        // A raw push or call can use storage below the current stack pointer.
+        if (!function.hasFnAttribute(llvm::Attribute::Naked)) function.addFnAttr(llvm::Attribute::NoRedZone);
         auto* signature = llvm::FunctionType::get(builder.getVoidTy(), false);
         const auto dialect = code.intel ? llvm::InlineAsm::AD_Intel : llvm::InlineAsm::AD_ATT;
-        auto* instruction = llvm::InlineAsm::get(signature, code.text, code.constraints, true, false, dialect);
+        auto* instruction = llvm::InlineAsm::get(signature, code.text, code.constraints, true, code.calls, dialect);
         auto* call = builder.CreateCall(signature, instruction);
         llvm::SmallVector<llvm::Metadata*, 8> lines;
         // LLVM puts an .intel_syntax directive on the first line.

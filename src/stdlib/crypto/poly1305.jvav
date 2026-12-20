@@ -5,11 +5,17 @@ import std.crypto
 
 // Five little-endian limbs in base 2^26. The accumulator may retain
 // a small carry in limb 1 between blocks.
+/** Stores a Poly1305 value in five limbs, least significant first, with 26 bits per digit. */
 struct poly1305_number {
+    /** Stores the digit with weight `2^0`. */
     val a: uint64
+    /** Stores the digit with weight `2^26`. */
     val b: uint64
+    /** Stores the digit with weight `2^52`. */
     val c: uint64
+    /** Stores the digit with weight `2^78`. */
     val d: uint64
+    /** Stores the digit with weight `2^104`. */
     val e: uint64
 }
 
@@ -59,12 +65,12 @@ private constant_time fun finish(tag: span<uint8>, h: poly1305_number, key: span
     val lo = v.a | (v.b << 26) | (v.c << 52)
     val hi = (v.c >> 12) | (v.d << 14) | (v.e << 40)
     var carry: uint32 = 0
-    for (var i: usize = 0 : i < 8 : i += 1) {
+    for (var i: usize = 0; i < 8; i += 1) {
         carry += (uint32)(uint8)(lo >> (8 * i)) + (uint32)key[16 + i]
         tag[i] = (uint8)carry
         carry >>= 8
     }
-    for (var i: usize = 0 : i < 8 : i += 1) {
+    for (var i: usize = 0; i < 8; i += 1) {
         carry += (uint32)(uint8)(hi >> (8 * i)) + (uint32)key[24 + i]
         tag[8 + i] = (uint8)carry
         carry >>= 8
@@ -74,7 +80,7 @@ private constant_time fun finish(tag: span<uint8>, h: poly1305_number, key: span
 private constant_time fun clamped(key: span<view uint8>): poly1305_number {
     var lo: uint64 = 0
     var hi: uint64 = 0
-    for (var i: usize = 0 : i < 8 : i += 1) {
+    for (var i: usize = 0; i < 8; i += 1) {
         lo |= (uint64)key[i] << (8 * i)
         hi |= (uint64)key[8 + i] << (8 * i)
     }
@@ -89,7 +95,7 @@ private fun absorb(start: poly1305_number, r: poly1305_number, src: span<view ui
         if (n > 16) n = 16
         var lo: uint64 = 0
         var hi: uint64 = 0
-        for (var i: usize = 0 : i < n : i += 1) {
+        for (var i: usize = 0; i < n; i += 1) {
             if (i < 8) lo |= (uint64)src[offset + i] << (8 * i)
             else hi |= (uint64)src[offset + i] << (8 * (i - 8))
         }
@@ -107,8 +113,12 @@ private fun absorb(start: poly1305_number, r: poly1305_number, src: span<view ui
     return h
 }
 
-/** RFC 8439 §2.5. Supply a fresh, single-use 32-byte key for each
- * message and exactly 16 bytes for the tag. Never reuse a Poly1305 key. */
+/**
+ * Computes the 16-byte Poly1305 tag for a message. Supply a fresh 32-byte one-time key for each
+ * message.
+ *
+ * Invalid key or tag sizes return `false`. Never reuse a Poly1305 key.
+ */
 nodiscard fun poly1305(tag: span<uint8>, key: span<view uint8>, message: span<view uint8>): bool {
     if (key.length != 32 || tag.length != 16) return false
     val h = absorb(poly1305_number(0, 0, 0, 0, 0), clamped(key), message, false)
@@ -116,7 +126,10 @@ nodiscard fun poly1305(tag: span<uint8>, key: span<view uint8>, message: span<vi
     return true
 }
 
-/** Authenticate the RFC 8439 §2.8 encoding with a 32-byte one-time key. */
+/**
+ * Computes a 16-byte Poly1305 tag over the associated data and ciphertext encoded as specified in
+ * RFC 8439 §2.8. Supply a 32-byte one-time key.
+ */
 nodiscard fun poly1305_aead_tag(tag: span<uint8>, key: span<view uint8>,
                                 aad: span<view uint8>, ciphertext: span<view uint8>): bool {
     if (key.length != 32 || tag.length != 16) return false

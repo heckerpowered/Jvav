@@ -19,14 +19,14 @@ private consteval fun decimal_indices(width: int): string {
     val high = { "Q", "R", "S", "T", "U", "V", "W", "X" }
     var prefix = ""
     var next = ""
-    for (var j: int = 11 - width : j < 8 : j += 1) {
+    for (var j: int = 11 - width; j < 8; j += 1) {
         if (j < 0) return ""
         prefix = prefix + low[j]
         next = next + high[j]
     }
     // Allow a full block to cross into the next hundred. '[' selects LF.
     var result = ""
-    for (var i: int = 0 : i * width < 100 * width + 128 : i += 1) {
+    for (var i: int = 0; i * width < 100 * width + 128; i += 1) {
         if (i == 100) prefix = next
         result = result + prefix + digit_index(i / 10 % 10) + digit_index(i % 10) + "["
     }
@@ -95,12 +95,12 @@ private unsafe noexcept fun write_hundreds<Width: int>(dst: uint8*, first: int, 
     val mask: string_view = decimal_indices(Width)
     val stride = (usize)Width * 100
     var indices: uint8[1228] = {}
-    for (var i: usize = 0 : i < stride + 128 : i += 1) {
+    for (var i: usize = 0; i < stride + 128; i += 1) {
         indices[i] = (uint8)(mask[i] - 'A')
     }
     var value = first / 100
     var prefix: uint64 = 0x3030303030303030
-    for (var shift: int = 0 : value > 0 : shift += 8) {
+    for (var shift: int = 0; value > 0; shift += 8) {
         prefix |= (uint64)(value % 10) << shift
         value /= 10
     }

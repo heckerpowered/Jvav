@@ -8,7 +8,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 include(FetchContent)
 
-set(BOOST_INCLUDE_LIBRARIES charconv json multiprecision nowide uuid)
+set(BOOST_PROCESS_USE_STD_FS ON)
+set(BOOST_INCLUDE_LIBRARIES charconv hash2 json multiprecision nowide process uuid)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 FetchContent_Declare(
@@ -31,3 +32,21 @@ endif()
 
 add_subdirectory(src/mamba)
 add_subdirectory(src/lsp)
+add_subdirectory(src/toolchain)
+add_subdirectory(src/helicopter)
+add_subdirectory(src/lakers)
+
+# Keep the compiler's build-tree name for existing development workflows.
+add_custom_target(kdj)
+add_dependencies(kdj project lsp lakers heli)
+install(PROGRAMS "$<TARGET_FILE:project>" DESTINATION bin
+        RENAME "mamba${CMAKE_EXECUTABLE_SUFFIX}" COMPONENT KDJ)
+install(TARGETS lsp lakers heli RUNTIME DESTINATION bin COMPONENT KDJ)
+if(WIN32)
+    install(PROGRAMS src/toolchain/kdj.cmd DESTINATION bin COMPONENT KDJ)
+    install(FILES docs/website/install.ps1 DESTINATION libexec COMPONENT KDJ)
+elseif(UNIX)
+    install(PROGRAMS docs/website/install.sh DESTINATION bin RENAME kdj COMPONENT KDJ)
+endif()
+install(DIRECTORY src/stdlib DESTINATION . COMPONENT KDJ)
+install(FILES LICENSE DESTINATION . COMPONENT KDJ)

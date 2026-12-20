@@ -10,7 +10,11 @@ Use `--locale` to select a built-in language or `--language-pack` to load a [cus
 build/project --locale zh-CN main.jvav
 build/project --locale en main.jvav
 build/project --language-pack translations/ja.mlang main.jvav
+build/lakers --locale zh-CN --help
+build/heli --locale en --help
 ```
+
+Lakers and Helicopter share Mamba's catalog, environment defaults and language options. A relative language pack path is resolved in the directory where you started the command. The tools pass that absolute path to Mamba even when compiling dependencies in other directories. Custom translations must include the `kdj_`, `lakers_` and `heli_` messages from the current catalog.
 
 The driver processes options from left to right. A language option applies to subsequent command-line errors and to the entire compilation. Use `--locale auto` to restore the environment default. The driver writes diagnostics to standard error through fast_io. LLVM writes IR and object files, including output sent to standard output with `-o -`.
 
@@ -61,6 +65,39 @@ Read the declaration alongside the concrete call to see which form the compiler 
 
 Long call paths show the outermost call and the two calls closest to the error. The omitted count indicates how many intermediate calls were skipped. Up to three candidate declarations are shown. These display limits do not affect template selection.
 
+## Writing a template diagnostic
+
+Inside a `constexpr` block, use `assert(N > 0, "N must be positive")` to report a failed condition at the template call. The one-argument form retains the standard assertion diagnostic and its instantiation trace. An assertion checks the selected body. Use a constraint when a failing condition should remove an overload from consideration.
+
+Pass a function parameter as the third argument to mark the corresponding input, even if the value is only known at run time.
+
+```jvav
+import std.meta
+
+fun validate<T>(value: T) {
+    constexpr {
+        assert(is_same<T, int>(), "{function} expects int for argument {position}, got {type}.", value, zh: "{function} 的第 {position} 个实参必须是 int，实际为 {type}。")
+    }
+}
+
+fun example() {
+    validate(true)
+}
+```
+
+The marker covers `true`. The English diagnostic reads `validate expects int for argument 1, got bool.` The selected message must be a nonempty UTF-8 string literal. Optional `en:` and `zh:` translations override the default message for the corresponding language.
+
+The third argument can also be the current element in a loop over a parameter pack. Direct forwarding preserves the original call name, argument position and type. Positions start at 1 and exclude the method receiver. Without a target, braces in the message are literal.
+
+The standard library uses this feature for unsupported output types. In `println("Error creating file: ", e)` with `e: file_error`, the diagnostic marks `e`. To supply text for the error, pass `describe(e)` as the second argument.
+
+```jvav
+fun describe(e: file_error): string_view {
+    if (e == file_error.already_exists) return "File already exists"
+    return "Unable to create file"
+}
+```
+
 ## Default language
 
 | Caller | Selection |
@@ -86,7 +123,7 @@ Run the language pack compiler from the repository root to create a standalone p
 python3 src/mamba/tools/compile_languages.py --output translations translations/ja.json
 ```
 
-The regular CMake build uses Python 3 to generate both built-in packs and embed them in the compiler. Distributable copies are available under `src/mamba/languages/` in the build directory. Regenerate the corresponding packs whenever a message key or argument count changes.
+The regular CMake build uses Python 3 to generate both built-in packs and embed them in Mamba, Lakers and Helicopter. Distributable copies are available under `src/mamba/languages/` in the build directory. Regenerate the corresponding packs whenever a message key or argument count changes.
 
 ## Binary format
 

@@ -96,7 +96,7 @@ namespace jvav {
                 if (j >= unit.syntax.tree.root.index) continue;
                 const auto* call = std::get_if<call_expression>(&unit.syntax.tree.nodes[j].value);
                 if (call && call->name.offset + call->name.length == hit->span.offset + hit->span.length) {
-                    result += "\n// Compile-time evaluation (return order)\n" + evaluation_trace(index, j, "// ");
+                    result += "\n// " + std::string(instructions.localized("Compile-time evaluation (return order)")) + "\n" + evaluation_trace(index, j, "// ");
                     break;
                 }
             }
@@ -132,24 +132,65 @@ namespace jvav {
                 if (!name.declaration || primary_of(name.target) != primary) continue;
                 const auto source = *template_origin(name.target);
                 declarations.push_back(json::object{ { "label", template_header(source) }, { "location", location(i, name.span) },
-                    { "description", source == *primary ? "Primary template" : "Specialization" } });
+                    { "description", instructions.localized(source == *primary ? "Primary template" : "Specialization") } });
             }
         }
         return json::object{ { "instances", std::move(items) }, { "declarations", std::move(declarations) } };
     }
 
+    std::optional<analysis::expression_hint> analysis::hint_at(std::size_t index, const hint_site& site) const {
+        const auto& unit = context.files[index];
+        const auto& tree = unit.syntax.tree;
+        const auto& node = tree[site.expression];
+        if (site.kind == hint_kind::arguments) {
+            const auto& call = std::get<call_expression>(node.value);
+            const auto id = unit.symbol_for(site.expression);
+            if (!id) return {};
+            const auto& args = context.files[id->file_index].function_arguments;
+            const auto found = args.find(id->index);
+            const auto supplied = call.template_arguments.size();
+            if (found == args.end() || supplied >= found->second.size()) return {};
+            const auto anchor = supplied ? tree[call.template_arguments.back()].span : call.name;
+            return expression_hint{ site.kind, anchor.offset + anchor.length,
+                instance_name("", std::span(found->second).subspan(supplied)), {}, supplied != 0 };
+        }
+
+        const auto* value = unit.expression_for(site.expression);
+        if (!value || std::holds_alternative<std::monostate>(value->constant)) return {};
+        const auto offset = node.span.offset + node.span.length;
+        if (site.kind == hint_kind::constraint) {
+            const auto* result = std::get_if<bool>(&value->constant);
+            if (!result) return {};
+            return expression_hint{ site.kind, offset, *result ? "true" : "false" };
+        }
+        const auto text = std::holds_alternative<call_expression>(node.value)
+            ? constant_text(value->type, value->constant)
+            : constant_text(value->converted_type(), value->converted_constant());
+        return expression_hint{ site.kind, offset, text, evaluation_trace(index, site.expression.index, "") };
+    }
+
     json::array analysis::inlay_hints(std::size_t index, const json::value& requested) const {
         const auto first = byte_offset(index, requested.at("start"));
         const auto last = byte_offset(index, requested.at("end"));
-        const auto& unit = context.files[index];
-        const auto& tree = unit.syntax.tree;
+        const auto& tree = context.files[index].syntax.tree;
         json::array hints;
-        auto add = [&](std::size_t offset, std::string label, bool value, std::string trace = {}) {
-            if (offset < first || offset > last) return;
-            json::object hint{ { "position", range(index, { offset, 0 }).at("start") }, { "paddingLeft", value } };
-            if (!trace.empty()) hint["tooltip"] = label + "\n\nCompile-time evaluation (return order)\n" + trace;
+        for (const auto& site : files[index].hint_sites) {
+            const auto span = tree[site.expression].span;
+            if (span.offset > last || span.offset + span.length < first) continue;
+            const auto info = hint_at(index, site);
+            if (!info || info->offset < first || info->offset > last) continue;
+            const bool value = info->kind != hint_kind::arguments;
+            auto label = value ? "= " + info->text : info->text;
+            if (info->partial_arguments) label = ", " + label.substr(1, label.size() - 2);
+            json::object hint{ { "position", range(index, { info->offset, 0 }).at("start") }, { "paddingLeft", value } };
+            auto tooltip = label;
+            if (!info->trace.empty()) {
+                tooltip += "\n\n";
+                tooltip += instructions.localized("Compile-time evaluation (return order)");
+                tooltip += "\n" + info->trace;
+            }
+            hint["tooltip"] = std::move(tooltip);
             if (label.size() > 100) {
-                if (trace.empty()) hint["tooltip"] = label;
                 auto end = std::size_t{ 96 };
                 while (end && (static_cast<unsigned char>(label[end]) & 0xc0) == 0x80) --end;
                 label.resize(end);
@@ -158,43 +199,6 @@ namespace jvav {
             hint["label"] = std::move(label);
             if (!value) hint["kind"] = 1;
             hints.push_back(std::move(hint));
-        };
-        // Only original calls have a unique source position and caller frame.
-        for (std::size_t j = 0; j < tree.root.index; ++j) {
-            const auto& node = tree.nodes[j];
-            if (node.span.offset > last || node.span.offset + node.span.length < first) continue;
-            if (node.query) {
-                const auto* bound = unit.expression_for({ j });
-                if (bound && std::holds_alternative<bool>(bound->constant))
-                    add(node.span.offset + node.span.length, std::get<bool>(bound->constant) ? "= true" : "= false", true);
-            }
-            if (const auto* var = std::get_if<variable_declaration>(&node.value); var && var->requires_constant) {
-                const auto& expr = tree[var->initializer];
-                const auto* bound = unit.expression_for(var->initializer);
-                if (bound && !std::holds_alternative<std::monostate>(bound->constant) &&
-                    !std::holds_alternative<call_expression>(expr.value) && !std::holds_alternative<literal_expression>(expr.value))
-                    add(expr.span.offset + expr.span.length, "= " + constant_text(bound->converted_type(), bound->converted_constant()),
-                        true, evaluation_trace(index, var->initializer.index, ""));
-            }
-            const auto* call = std::get_if<call_expression>(&node.value);
-            if (!call) continue;
-            const auto id = unit.symbol_for({ j });
-            if (id) {
-                const auto& args = context.files[id->file_index].function_arguments;
-                const auto supplied = call->template_arguments.size();
-                if (auto it = args.find(id->index); it != args.end() && supplied < it->second.size()) {
-                    const auto label = instance_name("", std::span(it->second).subspan(supplied));
-                    if (!supplied) add(call->name.offset + call->name.length, label, false);
-                    else {
-                        const auto span = tree[call->template_arguments.back()].span;
-                        add(span.offset + span.length, ", " + label.substr(1, label.size() - 2), false);
-                    }
-                }
-            }
-            const auto* value = unit.expression_for({ j });
-            if (!value || std::holds_alternative<std::monostate>(value->constant)) continue;
-            if (!id && call->instruction != instruction_kind::same_type && !unit.evaluated.values.contains(j)) continue;
-            add(node.span.offset + node.span.length, "= " + constant_text(value->type, value->constant), true, evaluation_trace(index, j, ""));
         }
         std::ranges::stable_sort(hints, {}, [](const auto& item) {
             const auto& p = item.at("position");
@@ -381,9 +385,22 @@ namespace jvav {
             } else if (const auto* loop = std::get_if<do_while_statement>(&v)) {
                 out += "do "; print(loop->body); out += " while ("; print(loop->condition); out += ")";
             } else if (const auto* loop = std::get_if<for_statement>(&v)) {
-                out += "for ("; print(loop->initializer); out += " : "; print(loop->condition); out += " : ";
-                if (loop->discard_update) out += "discard ";
-                print(loop->update); out += ") "; print(loop->body);
+                if (const auto* range = std::get_if<range_initializer>(&tree[loop->initializer].value)) {
+                    const auto& visit = std::get<block_statement>(tree[loop->body].value).statements;
+                    const auto& item = std::get<variable_declaration>(tree[visit.front()].value);
+                    out += "for (";
+                    out += item.name.text(text);
+                    out += " in ";
+                    print(std::get<variable_declaration>(tree[range->counter].value).initializer);
+                    out += loop->last_iteration ? ".." : "..<";
+                    print(std::get<variable_declaration>(tree[range->limit].value).initializer);
+                    out += ") ";
+                    print(visit.back());
+                } else {
+                    out += "for ("; print(loop->initializer); out += "; "; print(loop->condition); out += "; ";
+                    if (loop->discard_update) out += "discard ";
+                    print(loop->update); out += ") "; print(loop->body);
+                }
             } else if (const auto* attempt = std::get_if<try_expression>(&v)) {
                 auto body = [&](node_id expr) {
                     if (attempt->kind == try_kind::value) out += "{ ";
