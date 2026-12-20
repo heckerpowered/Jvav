@@ -70,6 +70,8 @@ namespace mamba {
     }
 
     std::span<const library_source> all_library_sources() {
+        // Use literal lengths so constant evaluation need not scan the entire library.
+        using namespace std::string_view_literals;
         static constexpr library_source library[] = {
 #include <stdlib.inc>
         };
