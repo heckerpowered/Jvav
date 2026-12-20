@@ -20,6 +20,10 @@ FetchContent_Declare(
 )
 
 FetchContent_MakeAvailable(Boost)
+if(WIN32)
+    # CMake already links the built target. Boost's auto-link names a different archive.
+    target_compile_definitions(boost_process INTERFACE BOOST_PROCESS_NO_LIB)
+endif()
 find_package(Threads REQUIRED)
 
 # Keep the CLI, language server and archives in the top-level build directory.

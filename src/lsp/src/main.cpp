@@ -180,7 +180,7 @@ namespace jvav {
             struct batch {
                 json::value edit;
                 std::vector<json::object> requests;
-                clock::time_point due = clock::now();
+                clock::time_point due;
             };
 
             void replace(std::optional<batch> next) {
@@ -199,7 +199,7 @@ namespace jvav {
 
             void enqueue(const json::object& request) {
                 std::lock_guard lock(mutex);
-                if (!pending) pending.emplace();
+                if (!pending) pending = batch{ {}, {}, clock::now() };
                 pending->requests.push_back(request);
                 wake.notify_one();
             }
