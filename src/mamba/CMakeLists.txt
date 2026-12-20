@@ -125,7 +125,7 @@ foreach(module IN ITEMS
         string(REPLACE "arena: uint64[131072]" "arena: uint64[${arena_words}]" contents "${contents}")
         string(REPLACE "occupied: uint8[256]" "occupied: uint8[${arena_pages}]" contents "${contents}")
     endif()
-    string(APPEND library_entries "{ \"stdlib/${module}.jvav\", R\"jvav(${contents})jvav\" },\n")
+    string(APPEND library_entries "{ \"stdlib/${module}.jvav\", R\"jvav(${contents})jvav\"sv },\n")
 endforeach()
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/stdlib.inc" CONTENT "@library_entries@" @ONLY)
 target_include_directories(mamba PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
