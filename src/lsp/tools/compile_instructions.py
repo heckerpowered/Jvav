@@ -106,9 +106,15 @@ def entries(paths):
         yield prefix + identifier, target + " " + mnemonic, describe(forms), alias, parameters
 
 
+def string_views(values):
+    # String-view literals carry their lengths, so constexpr evaluation never
+    # needs to scan every character in the instruction catalog.
+    return ", ".join(f"{json.dumps(value)}sv" for value in values)
+
+
 if __name__ == "__main__":
     with Path(sys.argv[1]).open("w", encoding="utf-8") as output:
         for *entry, parameters in sorted(entries(map(Path, sys.argv[2:]))):
-            fields = ", ".join(map(json.dumps, entry))
-            signatures = ", ".join(map(json.dumps, parameters))
+            fields = string_views(entry)
+            signatures = string_views(parameters)
             output.write(f"    {{ {fields}, false, {{ {signatures} }} }},\n")

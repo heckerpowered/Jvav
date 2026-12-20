@@ -42,6 +42,7 @@ namespace jvav {
                     "Inside __assume, promises count writable elements starting at a named mutable pointer.")
         };
 
+        using namespace std::string_view_literals;
         constexpr instruction_reference catalog[] = {
 #include "instructions.inc"
         };

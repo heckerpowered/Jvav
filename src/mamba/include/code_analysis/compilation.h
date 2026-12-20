@@ -20,7 +20,11 @@ namespace mamba {
     struct template_source {
         std::size_t file_index;
         std::size_t node_index;
-        bool operator==(const template_source&) const = default;
+
+        // Keep the same ClangCL find workaround as symbol_id (microsoft/STL#6294).
+        constexpr bool operator==(const template_source& other) const noexcept {
+            return file_index == other.file_index && node_index == other.node_index;
+        }
     };
 
     // The argument as written by the caller, before forwarding or expansion.
