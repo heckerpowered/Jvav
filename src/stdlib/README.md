@@ -117,7 +117,7 @@ val previous = exchange(alias, 20)  // previous is 10 and current.value is 20
 
 `std.math`, `std.numeric`, `std.bit`, `std.ascii` and `std.random` use scalar operations and local state. They require no Jvav allocator or I/O provider. `std.atomic` and the portable `std.intrinsic` fence lower to backend operations.
 
-`std.format` uses strings and arrays. For native code, link either `mamba_runtime_freestanding` for a fixed heap or `mamba_runtime` for OS-backed storage. The [runtime guide](../../docs/llvm.md#freestanding-runtime) describes standalone builds and startup.
+`std.format` uses strings and arrays. Mamba compiles their implementation from Jvav into the native object. See [freestanding programs](../../docs/llvm.md#freestanding-programs) for startup and storage options.
 
 ## Typed allocation
 
@@ -144,7 +144,7 @@ The compiler infers receiver access for each specialization of `allocate` and `d
 
 Initialize each element before reading it. Dropping the allocator leaves the storage live. Release each nonempty allocation exactly once with its original pointer and count, after all uses and any element cleanup. A container that reserves four slots and initializes one still passes four to `deallocate`.
 
-`allocate(0)` returns `nullptr` and `deallocate(nullptr, 0)` does nothing. Size overflow, allocation failure and an invalid alignment returned by the provider stop execution. The default implementation uses the native runtime pool. See [native allocation](../../docs/llvm.md#native-allocation) to supply a program-wide heap.
+`allocate(0)` returns `nullptr` and `deallocate(nullptr, 0)` does nothing. Size overflow, allocation failure and an invalid alignment returned by the provider stop execution. The default implementation uses the [Jvav memory pool](memory/resource.jvav). See [native allocation](../../docs/llvm.md#native-allocation) to supply a program-wide heap.
 
 ## Vectors and iteration
 
@@ -180,6 +180,26 @@ Each `map` or `filter` materializes its result. Empty inputs skip the body. A st
 
 For manual traversal, `numbers.iterator()` returns a cursor that keeps the vector alive. Call `has_next()` before `next()`. The latter returns a value and advances the cursor. Reading past the end or using an invalidated cursor stops execution. Copies share a position. Call `iterator()` again to start a separate traversal.
 
+### Making a collection iterable
+
+With `std.collections` in scope, a collection can use the default methods of `concept interface iterable<T>` by providing `iterator()`. The compiler infers the cursor type from its result and the element type from the cursor's `next()`. Both methods and `has_next(): bool` must be instance methods. Each traversal should obtain an independent cursor.
+
+```jvav
+import std.collections
+import std.memory.allocator
+
+class samples {
+    val values: vector<int>
+
+    fun iterator(): vector_iterator<int, allocator<int>> = this.values.iterator()
+    fun size(): usize = this.values.size()
+}
+```
+
+A local `samples` value named `data` now supports `data.map { it * 2 }` and `for (item in data)`. Providing `size(): usize` also lets `map` reserve the output capacity in advance. Listing `class samples : iterable<int>, sized` explicitly requests conformance checking at the declaration. For generic collections the check runs on instantiation.
+
+### Vector storage
+
 - `size()`, `capacity()` and `empty()` report the number of live elements, the number of reserved slots and whether the vector is empty.
 - `reserve(n)` ensures space for at least `n` elements. `push_back(value)` grows the buffer as needed. `pop_back()` removes and returns the last element. `clear()` keeps the reserved space.
 - `v[i]` and `v[i] = value` use zero-based indices. An invalid index or popping an empty vector stops execution. The compiler prevents taking an element address that growth could invalidate.
@@ -188,7 +208,7 @@ Elements must be native values supported by [typed allocation](#typed-allocation
 
 ## Strings and views
 
-The native LLVM backend provides these types directly. They work with the freestanding runtime. No system stream, C library or Unicode database is needed.
+The native LLVM backend provides these types directly. They work in freestanding programs. No system stream, C library or Unicode database is needed.
 
 | Owning type | Read-only view | Code unit | Literal |
 | --- | --- | --- | --- |
@@ -223,7 +243,7 @@ An owning string is immutable. A same-encoding string converts implicitly to a v
 - `==` and `!=` compare exact code units, including embedded zeros. There is no normalization or implicit transcoding. `+` concatenates two same-encoding strings or views and returns an owning string.
 - Import [`std.string_view`](string/view.jvav) for `starts_with`, `ends_with`, `find` and `contains`. They accept strings and views of the same encoding. `find` returns the first matching code-unit offset, or the input size on failure. An empty pattern matches at zero, including on empty input.
 
-Literals and folded text use static storage. Viewing, slicing, indexing, comparing and searching do not allocate at run time. Dynamic concatenation and converting a view to an owning string can allocate. The freestanding runtime uses its fixed arena for these operations. For programs that never allocate, [set the arena size to zero](../../docs/llvm.md#freestanding-runtime). In this mode, a dynamic allocation request stops execution. As with arrays, the native reference counts assume single-threaded use. Managed targets keep their existing UTF-8 source literals and ordinary `string` operations. Wide strings, views and code-unit access currently require LLVM.
+Literals and folded text use static storage. Viewing, slicing, indexing, comparing and searching do not allocate at run time. Dynamic concatenation and converting a view to an owning string can allocate. The freestanding allocator uses its fixed arena for these operations. For programs that never allocate, [set the arena size to zero](../../docs/llvm.md#freestanding-programs). In this mode, a dynamic allocation request stops execution. As with arrays, the native reference counts assume single-threaded use. Managed targets keep their existing UTF-8 source literals and ordinary `string` operations. Wide strings, views and code-unit access currently require LLVM.
 
 ## Borrowing contiguous storage
 
@@ -301,6 +321,55 @@ The compiler rejects short-circuit evaluation, secret indices and shift counts, 
 
 This restriction targets data-dependent control flow and memory access. Actual timing also depends on the generated instructions, processor and execution environment. Review the final machine code and target timing guarantees before relying on these operations for secrets.
 
+### AES and hash functions
+
+Use these native modules with `std.memory`. Destinations are writable `span<uint8>` values and inputs are `span<view uint8>` values. Sizes below are in bytes.
+
+| Import | Operations | Contract |
+| --- | --- | --- |
+| [`std.crypto.aes`](crypto/aes.jvav) | `aes_encrypt_block(dst, key, src)`, `aes_decrypt_block(dst, key, src)` | [FIPS 197](https://csrc.nist.gov/pubs/fips/197/final) single-block operations. Supply exactly 16 input bytes, at least 16 output bytes and a 16, 24 or 32-byte key. Invalid sizes return `false` without writing. For authenticated records use [`std.crypto.aes_gcm`](crypto/aes_gcm.jvav) or [`std.crypto.aes_ccm`](crypto/aes_ccm.jvav) according to the negotiated suite. |
+| [`std.crypto.sha2`](crypto/sha2.jvav) | `sha224`, `sha256`, `sha384`, `sha512`, `sha512_224`, `sha512_256` | [FIPS 180-4](https://csrc.nist.gov/pubs/fips/180-4/upd1/final) digests of 28, 32, 48, 64, 28 and 32 bytes respectively. `sha512_prefixed(dst, prefix, data)` hashes the concatenation of the two inputs. |
+| [`std.crypto.sha3`](crypto/sha3.jvav) | `sha3_224`, `sha3_256`, `sha3_384`, `sha3_512`, `shake128`, `shake256` | [FIPS 202](https://csrc.nist.gov/pubs/fips/202/final) digests of 28, 32, 48 and 64 bytes. Both SHAKE functions fill the entire destination. |
+
+Call a hash function with `(dst, data)` for a single message. A fixed-size digest writes only the indicated prefix of `dst` and traps if it is too short. For incremental SHA-2, start with the corresponding `*_init()` function, call `update(data)` for each fragment and use `digest(dst)` to take a snapshot. SHA-224 and SHA-256 require fewer than 2^61 input bytes. The SHA-512 family requires fewer than 2^125.
+
+### HTTPS cryptography
+
+See the [TLS 1.3 cryptographic primitives](crypto/README.md) for API contracts, wire encodings, sizes, examples and tests. These native modules provide the record algorithms and key derivation for all five cipher suites in [RFC 9846 Appendix B.4](https://www.rfc-editor.org/rfc/rfc9846.html#appendix-B.4). A TLS implementation also needs handshake and record processing, certificate path validation and service identity verification.
+
+| Import | Operations |
+| --- | --- |
+| `std.crypto.random`, `std.crypto.keygen` | OS random bytes and ephemeral X25519, P-256, P-384 and P-521 key pairs on hosted targets |
+| `std.crypto.hmac`, `std.crypto.hkdf`, `std.crypto.tls13` | HMAC, HKDF, staged secret derivation, Finished and record nonces |
+| `std.crypto.aes_gcm`, `std.crypto.aes_ccm`, `std.crypto.chacha20_poly1305` | Authenticated encryption and decryption with suite-specific tags |
+| `std.crypto.nist`, `std.crypto.rsa` | ECDH, ECDSA verification, RSA-PSS and PKCS#1 v1.5 verification |
+| `std.crypto.hybrid` | TLS 1.3 hybrid ECDHE and ML-KEM key shares |
+
+### Ed25519
+
+Import [`std.crypto.ed25519`](crypto/ed25519.jvav) for pure [Ed25519](https://www.rfc-editor.org/rfc/rfc8032.html#section-5.1). Use a 32-byte seed from a cryptographically secure random source and keep it private. The signing input is the original message. The context and prehash variants are unsupported.
+
+- `ed25519_public_key(dst, seed)` writes 32 bytes. `ed25519_sign(signature, seed, message)` writes 64. Both return `false` without writing on a wrong seed size or short destination.
+- `ed25519_verify(signature, pk, message)` returns a boolean. It requires a canonical 64-byte signature with `S < L` and a canonical 32-byte public key in the prime-order subgroup, excluding the identity.
+
+### ML-KEM
+
+Import [`std.crypto.mlkem`](crypto/mlkem.jvav) for [FIPS 203](https://csrc.nist.gov/pubs/fips/203/final). Use disjoint buffers of the exact sizes shown. Obtain fresh independent random bytes for each key generation and encapsulation from a cryptographically secure source. Keep the seed, coins, decapsulation key and shared secret private. The caller supplies randomness because `std.random.xorshift32` is unsuitable for cryptography.
+
+| Parameter set | Encapsulation key `ek` | Decapsulation key `dk` | Ciphertext `ct` | Shared secret |
+| --- | ---: | ---: | ---: | ---: |
+| ML-KEM-512 | 800 | 1632 | 768 | 32 |
+| ML-KEM-768 | 1184 | 2400 | 1088 | 32 |
+| ML-KEM-1024 | 1568 | 3168 | 1568 | 32 |
+
+- `mlkem_keygen(ek, dk, seed)` writes both keys from a 64-byte seed containing `d` followed by `z`.
+- `mlkem_encapsulate(ct, secret, ek, coins)` checks the encoded public coefficients and writes both outputs using 32 random bytes as `coins`.
+- `mlkem_decapsulate(secret, dk, ct)` checks the embedded key hash. For a ciphertext of the expected length it selects the recovered secret or the implicit rejection value internally. A successful return gives no indication of ciphertext validity.
+
+Size and key check failures return `false` before writing. Callers must check the return value.
+
+The cryptographic implementations are experimental. Only functions marked `constant_time` pass through that checker. No end-to-end timing or memory erasure guarantee is provided. See [native vector tests](crypto/README.md#native-vector-tests) for both suites.
+
 ### X25519
 
 Import [`std.crypto.x25519`](crypto/x25519.jvav) for [RFC 7748 X25519](https://www.rfc-editor.org/rfc/rfc7748.html#section-5). Import `std.memory` to construct spans. All three functions take a writable `span<uint8>` destination followed by read-only `span<view uint8>` inputs. Each uses the first 32 bytes of each span. A short span traps and a short destination may have been partially written.
@@ -341,7 +410,7 @@ See the [memory design](../../docs/memory-access.zh-CN.md) for fixed arrays, bor
 
 ## Memory-mapped files
 
-Import [`std.io.file`](io/file.jvav) and link the hosted [`mamba_runtime`](../runtime/src/file.c) on Linux, macOS or Windows with the native LLVM backend. Use `file.open(path)` to open a regular file. The call returns a usable `mapped_file` or throws a `file_error`. Empty files open successfully.
+Import [`std.io.file`](io/file.jvav) on Linux, macOS or Windows with the native LLVM backend. Use `file.open(path)` to open a regular file. The call returns a usable `mapped_file` or throws a `file_error`. Empty files open successfully.
 
 `file` is a class with three static methods. `file.open` and `file.map` return a `mapped_file` that owns the mapping. Its `bytes` field is a `span<uint8>` that you can index and slice without a separate read buffer. Writes use copy-on-write and disappear when the mapping is released. `file.create` returns an `output_file` for writing. The original namespace functions remain available for existing callers.
 
@@ -380,7 +449,7 @@ Use `file.map(path, policy)` to choose when to request file pages. The default f
 On demand leaves paging to the OS. An access can fault in a page, and the OS may use cached data or read ahead. Preloading is a hint and does not pin pages. A failed hint leaves a successful mapping usable. On Windows, [copy-on-write views](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-mapviewoffile) charge commit for the full view even when pages load on demand.
 
 - Paths use 1 to 4095 UTF-8 bytes without embedded zeros. System path limits also apply. File operations report opening failures through `file_error`. Its members are `invalid_path`, `not_found`, `access_denied`, `not_regular`, `too_large`, `open_failed`, `mapping_failed` and `already_exists`.
-- The file owns the mapping through RAII. Copies share ownership. The last reference releases the mapping automatically, including on early return, loop exit and exception propagation. Returning the file transfers a reference to the caller. As with runtime object storage, failure to unmap stops execution.
+- The file owns the mapping through RAII. Copies share ownership. The last reference releases the mapping automatically, including on early return, loop exit and exception propagation. Returning the file transfers a reference to the caller. As with object storage, failure to unmap stops execution.
 - `bytes`, its subspans and pointers borrow the mapped storage. Keep a named `val` file alive while using them. To keep the data beyond this scope, return the file or copy the needed bytes. Keep the underlying file stable while mapped. Truncation or a storage error can cause a fault during access after a successful open.
 
 ## Generic I/O
@@ -410,7 +479,7 @@ fun main(): int {
 | `std.system` | `standard_input()` | `standard_output()`, `standard_error()` |
 | `std.net.tcp` | Connected `tcp_socket` | Connected `tcp_socket` |
 | `std.io.file` | `reader(mapping)` or a whole mapping for `transmit` | `try file.create(path)` |
-| `std.io.buffer` | `memory_buffer(capacity)`, `buffered(input)` | `memory_buffer(capacity)` |
+| `std.io.buffer` | `memory_buffer(capacity)`, `buffered(input)` | `memory_buffer(capacity)`, `buffered_output(channel)` |
 
 ### Scanning fields and lines
 
@@ -450,6 +519,30 @@ fun echo_records(client: tcp_socket): int {
     }
 }
 ```
+
+### Explicit output buffering
+
+Use [`buffered_output(channel)`](io/buffer.jvav) for a sequence of writes to a writable system stream. Each writer owns a 128 KiB buffer. An optional second argument sets its capacity in bytes, with a minimum of one byte. The writer accepts `print`, `println` and byte transfers. Newlines stay buffered even on a terminal.
+
+```jvav
+import std.io
+import std.io.buffer
+import std.system
+
+fun main(): int {
+    val out = buffered_output(standard_output())
+    for (var i: int = 0 : i < 1000000 : i += 1) {
+        if (!println(out, i)) return 1
+    }
+    if (!out.flush()) return 1
+}
+```
+
+On Darwin and Linux AArch64, `-O3` can use the [library's batch implementation](io/decimal_arm64.jvav) for this loop. The [specialization contract](../../docs/llvm.md#library-defined-loop-specialization) preserves the order of writes and the iteration that reports a failure.
+
+Writes that fit in the private buffer take no stream lock. When the buffer fills or you call `out.flush()`, the writer locks the stream, flushes any earlier shared output and sends the private bytes directly to the device. Copies share the same pending bytes. Serialize access to the writer and flush it before writing through another handle or dropping the last reference. Flushing the underlying stream alone cannot send private bytes.
+
+If `out.flush()` fails, retry it to send the remaining suffix. A failed `print` or `println` may already have sent or buffered part of the record. Repeating the whole call can duplicate that prefix.
 
 ### Memory and file streams
 
@@ -583,9 +676,9 @@ When native `main` returns normally, the hosted implementation [flushes pending 
 
 - On Linux and macOS for x86-64 and ARM64, [POSIX transfers](io/posix.jvav) use descriptors 0, 1 and 2 with `__syscall3`. [Target files](system/posix/) supply the call numbers as `syscall_number`. The descriptor type is `file_descriptor`. Interrupted calls retry on EINTR. The process retains its signal policy, including SIGPIPE. The Darwin implementation depends on the [kernel ABI](https://github.com/apple-oss-distributions/xnu/blob/main/libsyscall/custom/SYS.h).
 - On Windows, [the device layer](io/windows.jvav) uses [GetStdHandle](https://learn.microsoft.com/en-us/windows/console/getstdhandle) and [GetConsoleMode](https://learn.microsoft.com/en-us/windows/console/getconsolemode) at startup. It transfers bytes through [ReadFile](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-readfile) and [WriteFile](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-writefile).
-- Other targets and builds configured with `MAMBA_USE_STREAM_PROVIDER=ON` use the [provider handle](system/provider.jvav) and [device declarations](io/provider.jvav). A freestanding board can implement the three getters in [jvav/stream.h](../runtime/include/jvav/stream.h) and link the freestanding archive. The provider owns stable stream objects, storage and synchronous callbacks.
+- Other targets and builds configured with `MAMBA_USE_STREAM_PROVIDER=ON` use the [provider handle](system/provider.jvav) and [device implementation](io/provider.jvav). A freestanding board can implement the three getters in [stream.h](system/stream.h). The provider owns stable stream objects, storage and synchronous callbacks.
 
-The hosted `stream` is an enum. The provider ABI uses a pointer-sized handle. Recompile callers and callees together when switching implementations. Dynamic strings, managed arrays and classes can still introduce dependencies on the object runtime.
+The hosted `stream` is an enum. The provider ABI uses a pointer-sized handle. Recompile callers and callees together when switching implementations. Dynamic strings, managed arrays and classes share the Jvav heap.
 
 ## Blocking TCP
 
@@ -670,20 +763,22 @@ Copies share the same handle. Use the factory functions to create objects and le
 
 ### Linking TCP programs
 
-Use the hosted LLVM target with the [native socket implementation](../runtime/src/tcp.c) in `mamba_runtime`. For example, on Linux or macOS, save either program as `main.jvav` and use a source build with the default output directory.
+Use the hosted LLVM target with the [native socket implementation](net/device.jvav). For example, on Linux or macOS, save either program as `main.jvav` and use a source build with the default output directory.
 
 ```sh
 build/project -c main.jvav -o app.o
-clang app.o build/libmamba_runtime.a -o app
+clang app.o -o app
 ```
 
-On Windows, link `mamba_runtime.lib` and `Ws2_32.lib`. Winsock initialization and cleanup follow socket ownership. The TCP module requires hosted sources and is unavailable with `MAMBA_USE_STREAM_PROVIDER=ON`, the freestanding runtime, JVM or .NET.
+On Windows, link `Kernel32.lib` and `Ws2_32.lib`. Winsock initialization and cleanup follow socket ownership. The TCP module requires hosted sources and is unavailable with `MAMBA_USE_STREAM_PROVIDER=ON`, JVM or .NET.
 
 ## Namespaces and dependencies
 
 `namespace` selects the namespace for the entire file. Multiple files can contribute functions and enums to the same namespace. `import` makes the direct members of a namespace available by short name in that file. Imports do not propagate across files. A function call can use the final component of a directly imported namespace as a qualifier. A receiver, an absolute function path or a matching static member takes priority over this shorthand. The short qualifier must identify a single import.
 
-The command-line driver and language server select platform files before name resolution. A first line such as `// jvav:target linux_x86_64` limits a file to that target. The supported selectors are `linux_arm64`, `linux_x86_64`, `darwin_arm64`, `darwin_x86_64`, `windows`, `provider`, `posix` (the four Linux and Darwin targets) and `hosted` (those four plus Windows). Untagged files are shared. The editor analyzes an open file for another target in a separate snapshot. Duplicate declarations within one target still produce errors.
+Top-level `constexpr val` declarations are available through namespace imports. For example, `import std.system.posix` makes `write_number` available as a constant of type `syscall_number`. Expressions that use the value can fold across source files without a call or a global load.
+
+The command-line driver and language server select platform files before name resolution. A first line such as `// jvav:target linux_x86_64` limits a file to that target. The supported selectors are `arm64` (Darwin and Linux AArch64), `linux_arm64`, `linux_x86_64`, `darwin_arm64`, `darwin_x86_64`, `windows`, `provider`, `linux`, `darwin`, `posix` (the four Linux and Darwin targets) and `hosted` (those four plus Windows). Untagged files are shared. The editor analyzes an open file for another target in a separate snapshot. Duplicate declarations within one target still produce errors.
 
 Before analysis, the command-line driver reads the opening directives and selects bundled sources. An explicit input declaring a bundled namespace supplies that entire namespace in place of the embedded copy. This lets you work on the library without rebuilding the compiler after each source edit. Rebuild to refresh the embedded copies. A qualified call alone does not select a module. Pass project dependencies and experimental machine descriptions explicitly. The C++ `analyze_sources` API continues to use exactly its supplied inputs.
 
@@ -752,8 +847,8 @@ The formatter keeps the remaining value nonpositive so it can handle `-214748364
 
 Library functions use the same name lookup, type checking and calling rules as application code. Implement algorithms in Jvav where the language provides the necessary operations. For example, `std_int_to_string` determines the sign and digit order using arithmetic, control flow and string concatenation.
 
-The native [string runtime](https://github.com/heckerpowered/Jvav/blob/main/src/runtime/src/string.c) manages opaque handles, byte storage, reference counts, concatenation and equality. Jvav code cannot access the underlying bytes directly. Algorithms that need byte access will require bounds and lifetime rules for that access. See [string ownership](https://github.com/heckerpowered/Jvav/blob/main/docs/llvm.md#string-ownership) for the current contract.
+The [native string implementation](detail/text.jvav) manages opaque handles, byte storage, reference counts, concatenation and equality. See [string ownership](../../docs/llvm.md#string-ownership) for the contract.
 
 Keep target-specific operations in a separate namespace so portable modules can be compiled without a host. Register bundled source files in [Mamba's CMake configuration](../mamba/CMakeLists.txt). The driver follows each file's imports.
 
-For specializations connecting independent modules, use a bundled file ending in `.extension.jvav`. The driver includes it only when its namespace and all its imports are already present after ordinary dependency resolution. For example, importing `std.io` alone does not link the TCP runtime.
+For specializations connecting independent modules, use a bundled file ending in `.extension.jvav`. The driver includes it only when its namespace and all its imports are already present after ordinary dependency resolution. For example, importing `std.io` alone does not include the TCP implementation.

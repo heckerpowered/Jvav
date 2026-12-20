@@ -147,6 +147,26 @@ namespace mamba::proof {
         return invert(any);
     }
 
+    decimal_bound integers::extremum(bit domain, const word& value, bool maximum) {
+        if (!domain || !value.width() || value.width() > 64) throw incomplete::invalid;
+        // Prefer the high bit at each position for the maximum, except
+        // that a signed high bit has negative weight.
+        std::uint64_t bits = 0;
+        bool negative = false;
+        for (auto i = value.width(); i > 0; --i) {
+            const bool sign = i == value.width() && value.signed_type;
+            const bool prefer_one = maximum != sign;
+            const auto preferred = both(domain, value.digits[i - 1] ^ !prefer_one);
+            if (preferred) domain = preferred;
+            const bool set = preferred ? prefer_one : !prefer_one;
+            if (sign) negative = set;
+            bits = (bits << 1) | set;
+        }
+        if (!negative) return { bits, false };
+        const auto mask = ~std::uint64_t{} >> (64 - value.width());
+        return { (0 - bits) & mask, true };
+    }
+
     bit integers::compare(token_kind op, const word& a, const word& b) {
         if (a.width() != b.width() || a.signed_type != b.signed_type) throw incomplete::invalid;
         if (op == double_equals || op == bang_equals) return same(a, b) ^ (op == bang_equals);

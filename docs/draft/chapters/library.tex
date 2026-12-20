@@ -23,9 +23,26 @@
 
 \pnum \code{make\_pair} deduces the two immutable field types independently. \code{make\_cell} allocates a fresh shared object. \code{exchange} replaces its value and returns the old one in constant time for fixed-size fields. This operation provides no atomicity.
 
+\pnum In \code{std.functional}, \code{curry(f)} captures a binary function \code{f} by value. Each call to \code{curry(f)(a)} returns a closure that retains its own copy of \code{a}. Calling that closure with \code{b} invokes \code{f(a, b)} once and returns its result (\clause{expr.capture}).
+
 \end{draftclause}
 
 \input{chapters/generated/meta}
+
+\begin{draftclause}{Iteration and collection transformations}{lib.iterable}
+
+\pnum In \code{std.collections}, the associated cursor type of \code{iterable<T>} is the result of \code{iterator()}. A cursor must provide \code{has\_next(): bool} and \code{next(): T}. Array and span cursors traverse increasing indices. Borrowed storage must remain valid throughout traversal.
+
+\pnum For a non-pack source, \code{for (x in source)} evaluates source once and calls \code{iterator()} once. Test \code{has\_next()} before each iteration and exit on false. Otherwise call \code{next()} once, bind its result to the read-only local x for that iteration and execute the body. A \code{continue} resumes at the test. A \code{break} ends the loop.
+
+\pnum An interface default may declare one \code{inline} unary callback. A trailing block contains one expression. Its argument is named \code{it} or the explicit name before the arrow. The callback borrows caller variables synchronously. It may only be invoked directly and cannot be stored or returned. A void callback discards the expression result.
+
+\pnum Both \code{map} and \code{filter} eagerly produce a fresh vector with the default allocator in traversal order. The former collects every transformed value. The latter retains values for which the predicate returns true. For a \code{sized} source, \code{map} first reserves \code{size()} elements. Both \code{for\_each} and \code{forEach} execute one action per element. Empty inputs invoke no callback. An exception stops traversal and propagates to the caller.
+
+\pnum A vector stores elements eligible for native allocation. Its cursor retains the source. Changing the element count invalidates existing cursors. Replacing a value preserves them. Using an invalidated cursor or advancing past the end of a vector stops execution.
+\end{draftclause}
+
+\input{chapters/generated/collections}
 
 \begin{draftclause}{Integer mathematics and conversions}{lib.numbers}
 

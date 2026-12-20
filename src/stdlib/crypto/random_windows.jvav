@@ -1,0 +1,11 @@
+// jvav:target windows
+namespace std.crypto.random.device
+
+extern "system" {
+    fun BCryptGenRandom(algorithm: uintptr, buffer: uint8*, length: uint32, flags: uint32): int
+}
+
+unsafe fun random_chunk(dst: uint8*, length: usize): bool {
+    // BCRYPT_USE_SYSTEM_PREFERRED_RNG with a null algorithm handle.
+    unsafe { return BCryptGenRandom(0, dst, (uint32)length, 2) == 0 }
+}

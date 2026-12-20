@@ -105,7 +105,20 @@ pure fun sum_squares(limit: int): int {
 
 \pnum The caller must establish each \code{requires} condition before entry. The definition may rely on it. The definition must establish each \code{ensures} condition on every normal return. The caller may rely on it after normal return. Conditions neither select overloads nor generate run-time checks. Failure to prove a condition makes the program ill-formed.
 
-\pnum Except for \code{requires true} and the resource clauses of \clause{effect.safety}, conditions are conjunctions of possibly guarded integer comparisons. Operands are decimal integers, entry values of by-value integer parameters and, in postconditions, the return value \code{result}. Widths are at most 64 bits. Comparisons use mathematical integers. Multiple clauses form a conjunction.
+\pnum Except for \code{requires true} and the resource clauses of \clause{effect.safety}, conditions are conjunctions of possibly guarded integer comparisons. Operands include decimal integers, limits of built-in integer types (\clause{types.integer}), entry values of by-value integer parameters and, in postconditions, the return value \code{result}. Widths are at most 64 bits. Comparisons use mathematical integers. Multiple clauses form a conjunction.
+
+\pnum Either operand may be a direct call to a symbolically evaluable \code{constexpr} function with by-value integer parameters and an integer result. Ordinary lookup and imports apply. The arguments may include nested calls. All arguments must be supplied. The call must be defined on every path that evaluates it, including satisfaction of its preconditions. Operations inside the function retain their declared widths and conversions.
+
+\begin{lstlisting}[language=Jvav]
+import std.math
+
+fun average(a: int, b: int): int
+    requires a >= 0 && b >= 0
+    ensures result >= min(a, b) && result <= max(a, b)
+    = (int)(((int64)a + b) / 2)
+\end{lstlisting}
+
+\note{Widening before addition prevents the sum from wrapping. The calls to \code{min} and \code{max} impose no run-time cost.}
 
 \begin{lstlisting}[language=Jvav]
 pure noalloc fun clamp(x: int, lo: int, hi: int): int
@@ -126,20 +139,22 @@ pure noalloc fun clamp(x: int, lo: int, hi: int): int
 
 \pnum An integer divisor must be nonzero for division or remainder to succeed. A fixed array index must lie in the array. A call must satisfy the callee's preconditions after substitution of the arguments. A check in the body can establish any of these facts on the paths that reach the operation.
 
-\pnum A private function with no written precondition acquires outstanding requirements expressible as comparisons of its entry values and constants. A public definition must state or discharge such requirements. A written precondition fixes the domain of admissible inputs, including for a private definition.
+\pnum Ordinary preconditions require an explicit declaration, regardless of the function's visibility. A suggested condition imposes no obligation on callers and supplies no assumption to the definition. In an ordinary function without a precondition, a possibly zero integer divisor alone does not make the definition ill-formed. A provably zero divisor is ill-formed (\clause{expr.integer}).
 
 \pnum The sole precondition \code{requires true} admits every value allowed by the parameter types. The definition must establish the safety conditions above for that domain. This does not require termination or prohibit exceptions.
 
 \begin{lstlisting}[language=Jvav]
 private fun quotient(a: int, b: int): int = a / b
 
+fun divide(a: int, b: int): int requires b != 0 = a / b
+
 fun ratio_or_zero(a: int, b: int): int requires true {
     if (b == 0) return 0
-    return quotient(a, b)
+    return divide(a, b)
 }
 \end{lstlisting}
 
-\example{The call requires \code{b != 0}. The early return establishes it. Removing the early return admits a call with \code{b == 0} and violates the contract.}
+\example{Only \code{divide} requires a nonzero second argument. The early return in \code{ratio\_or\_zero} establishes this condition at the call. Without it, the input \code{(0, 0)} would reach the call and violate the precondition.}
 
 \pnum A precondition comparison may have a guard of the form \code{!enabled ||} or \code{enabled ||}, where \code{enabled} is a by-value Boolean parameter. The comparison applies when the first operand is false. Each guard applies to a single comparison.
 

@@ -1,0 +1,6 @@
+namespace std.functional
+
+/** Captures the operation once. Each first argument produces an independent closure. */
+fun curry<A, B, R>(operation: (A, B) -> R): (A) -> (B) -> R {
+    return { first -> { second -> operation(first, second) } }
+}

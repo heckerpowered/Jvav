@@ -152,9 +152,24 @@ namespace mamba {
         return type > type_symbol::error && static_cast<std::size_t>(type) < first_enum_type && (static_cast<std::size_t>(type) - integer_base) % 2;
     }
 
+    // Range and contract operands store a sign and a 64-bit magnitude.
+    // Form the unsigned maximum without ever shifting by the full width.
+    [[nodiscard]] constexpr std::optional<decimal_bound> integer_limit(type_symbol type, std::string_view member) {
+        const auto width = integer_width(type);
+        if (!width || width > 64) return {};
+        const auto high_bit = std::uint64_t{ 1 } << (width - 1);
+        const bool unsigned_value = is_unsigned_integer(type);
+        if (member == "min_value") return decimal_bound{ unsigned_value ? 0 : high_bit, !unsigned_value };
+        if (member == "max_value") return decimal_bound{ unsigned_value ? high_bit | (high_bit - 1) : high_bit - 1, false };
+        return {};
+    }
+
     constexpr bool has_layout(type_symbol type) {
         const auto bits = integer_width(type);
         return is_pointer(type) || is_function_pointer(type) || type == type_symbol::real || bits == 8 || bits == 16 || bits == 32 || bits == 64;
+    }
+    constexpr bool function_value_type(type_symbol type) {
+        return type == type_symbol::boolean || has_layout(type) || is_opaque_type(type);
     }
     constexpr std::size_t stride(type_symbol type) {
         if (is_pointer(type) || is_function_pointer(type)) return sizeof(void*);

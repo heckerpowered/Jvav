@@ -1,0 +1,93 @@
+// jvav:target posix
+namespace std.detail.file
+
+import std.runtime
+import std.system.posix
+
+private noexcept fun open_error(error: int): int {
+    if (error == 2 || error == 20) return 2
+    if (error == 17) return 8
+    if (error == 13 || error == 1) return 3
+    if (error == name_too_long) return 1
+    if (error == file_overflow) return 5
+    return 7
+}
+
+private unsafe noexcept fun open_path(path: const uint8*, flags: usize): isize {
+    unsafe {
+        var fd = open_descriptor((uintptr)path, flags)
+        while (fd == -4) fd = open_descriptor((uintptr)path, flags)
+        return fd
+    }
+}
+
+private unsafe noexcept fun map_file(fd: usize, loading: int, data: uint8**, length: usize*): int {
+    var info: uint64[32] = {}
+    unsafe {
+        val base = (uintptr)&info[0]
+        val result = __syscall3(fstat_number, fd, base, 0)
+        if (result < 0) return open_error((int)-result)
+        val mode = *(uint16*)(base + stat_mode_offset)
+        if ((mode & 0xf000) != 0x8000) return 4
+        val size = *(int64*)(base + stat_size_offset)
+        if (size < 0) return 5
+        if (size == 0) return 0
+        val bytes = (usize)size
+        val address = __syscall6(mmap_number, 0, bytes, 3, map_flags(loading), fd, 0)
+        if (address < 0) return 6
+        if (address == 0) {
+            discard __syscall3(munmap_number, 0, bytes, 0)
+            return 6
+        }
+        if (loading == 2) discard __syscall3(madvise_number, (uintptr)address, bytes, 3)
+        *data = (uint8*)(uintptr)address
+        *length = bytes
+        return 0
+    }
+}
+
+unsafe noexcept fun map_path(path: const uint8*, loading: int, data: uint8**, length: usize*): int {
+    unsafe {
+        val fd = open_path(path, read_flags)
+        if (fd < 0) return open_error((int)-fd)
+        val status = map_file((usize)fd, loading, data, length)
+        discard __syscall3(close_number, (usize)fd, 0, 0)
+        return status
+    }
+}
+
+noexcept fun unmap_file(address: void*, length: usize) {
+    unsafe {
+        if (__syscall3(munmap_number, (uintptr)address, length, 0) != 0) fastfail()
+    }
+}
+
+unsafe noexcept fun create_path(path: const uint8*, handle: uintptr*): int {
+    unsafe {
+        val fd = open_path(path, create_flags)
+        if (fd < 0) return open_error((int)-fd)
+        *handle = (uintptr)fd
+        return 0
+    }
+}
+
+unsafe noexcept fun close_file(slot: uintptr*): int {
+    unsafe {
+        val fd = *slot
+        if (fd == ~(uintptr)0) return 0
+        // Retrying close could release a reused descriptor.
+        *slot = ~(uintptr)0
+        return (int)-__syscall3(close_number, fd, 0, 0)
+    }
+}
+
+unsafe noexcept fun write_file(fd: uintptr, data: const uint8*, count: usize, sent: usize*): int {
+    unsafe {
+        var n = __syscall3(write_number, fd, (uintptr)data, count)
+        while (n == -4) n = __syscall3(write_number, fd, (uintptr)data, count)
+        if (n < 0) return (int)-n
+        if (n == 0) return -1
+        *sent = (usize)n
+        return 0
+    }
+}

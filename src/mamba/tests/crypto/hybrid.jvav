@@ -1,0 +1,22 @@
+import std.memory
+import std.crypto.hybrid
+
+private fun status_code(status: hybrid_status): int {
+    if (status == hybrid_status.success) return 0
+    if (status == hybrid_status.illegal_parameter) return 1
+    return 2
+}
+
+unsafe fun run_hybrid(group: uint16, dst: uint8*, n: usize, aux: uint8*, count: usize,
+                      key: const uint8*, size: usize, input: const uint8*, len: usize,
+                      coins: const uint8*, op: int): int {
+    unsafe {
+        val out = span<uint8>(dst, n)
+        val scalar = span<view uint8>(key, size)
+        val data = span<view uint8>(input, len)
+        if (op == 0) return (int)!tls13_hybrid_client_share(group, out, span<uint8>(aux, count), scalar, data)
+        if (op == 1) return status_code(tls13_hybrid_server_share(group, out, span<uint8>(aux, count),
+                                                                 scalar, data, span<view uint8>(coins, 32)))
+        return status_code(tls13_hybrid_finish(group, out, scalar, span<view uint8>(aux, count), data))
+    }
+}

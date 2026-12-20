@@ -314,6 +314,14 @@ namespace mamba::managed {
                     case load_static:  out.u1(0xb2); out.u2(fields.at(index)); return;
                     case store_static: out.u1(0xb3); out.u2(fields.at(index)); return;
                     case call:         out.u1(0xb8); out.u2(methods.at(index)); return;
+                    case double_to_bits:
+                    case bits_to_double: {
+                        const auto owner = pool.class_ref("java/lang/Double");
+                        out.u1(0xb8);
+                        out.u2(op == double_to_bits ? pool.member(false, owner, "doubleToRawLongBits", "(D)J") :
+                                                    pool.member(false, owner, "longBitsToDouble", "(J)D"));
+                        return;
+                    }
                     case thread_fence: {
                         const auto order = static_cast<fence_order>(index);
                         const auto name = order == fence_order::acquire ? "acquireFence" :

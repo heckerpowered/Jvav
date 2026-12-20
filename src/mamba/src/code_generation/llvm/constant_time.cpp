@@ -169,6 +169,23 @@ namespace mamba::codegen {
             return x86 ? std::ranges::any_of(x86_ops, matches) : std::ranges::any_of(arm_ops, matches);
         }
 
+        // Windows ARM64 emits unwind directives as target pseudos, not
+        // generic CFI instructions. The corresponding executable prologue
+        // and epilogue instructions must still pass the ordinary checks.
+        bool windows_arm_unwind(const llvm::MachineInstr& op, llvm::StringRef name) {
+            if (!op.isPseudo() || !name.starts_with("SEH_")) return false;
+            if (!op.getFlag(llvm::MachineInstr::FrameSetup) && !op.getFlag(llvm::MachineInstr::FrameDestroy))
+                return false;
+            static constexpr const char* directives[] = {
+                "SEH_StackAlloc", "SEH_SaveFPLR", "SEH_SaveFPLR_X",
+                "SEH_SaveReg", "SEH_SaveReg_X", "SEH_SaveRegP", "SEH_SaveRegP_X",
+                "SEH_SaveFReg", "SEH_SaveFReg_X", "SEH_SaveFRegP", "SEH_SaveFRegP_X",
+                "SEH_SetFP", "SEH_AddFP", "SEH_Nop", "SEH_PrologEnd",
+                "SEH_EpilogStart", "SEH_EpilogEnd"
+            };
+            return std::ranges::any_of(directives, [&](const char* directive) { return name == directive; });
+        }
+
         struct audit_result {
             std::set<std::string> pending;
             std::string error;
@@ -183,12 +200,15 @@ namespace mamba::codegen {
                 if (!checked(fn) || !result.error.empty()) return false;
                 result.pending.erase(fn.getName().str());
                 const auto* instructions = machine.getSubtarget().getInstrInfo();
-                const bool x86 = machine.getTarget().getTargetTriple().isX86();
+                const auto& target = machine.getTarget().getTargetTriple();
+                const bool x86 = target.isX86();
+                const bool windows_arm = target.isOSWindows() && target.isAArch64();
                 std::set<const llvm::BasicBlock*> used;
                 for (const auto& block : machine) {
                     for (const auto& op : block) {
                         if (op.isMetaInstruction()) continue;
                         const auto name = instructions->getName(op.getOpcode());
+                        if (windows_arm && windows_arm_unwind(op, name)) continue;
                         if (op.isInlineAsm()) {
                             // The only accepted inline assembly is the empty
                             // register barrier already checked in linked IR.

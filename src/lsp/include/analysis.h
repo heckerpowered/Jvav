@@ -9,6 +9,7 @@
 #include <memory>
 #include <set>
 #include <span>
+#include <unordered_map>
 
 namespace jvav {
     namespace json = boost::json;
@@ -32,6 +33,9 @@ namespace jvav {
     };
 
     using documents = std::map<std::string, document, std::less<>>;
+
+    // Returns no endpoints for nonintegers and widths above 64 bits.
+    mamba::integer_flow::bounds integer_type_bounds(mamba::type_symbol type);
 
     class analysis {
     public:
@@ -89,7 +93,12 @@ namespace jvav {
             bool operator==(const layout_site&) const = default;
         };
 
-        enum class binding_kind { type, value, pack_item, local };
+        struct closure_site {
+            std::size_t node;
+            bool operator==(const closure_site&) const = default;
+        };
+
+        enum class binding_kind { type, value, pack_item, local, concept_name, closure_parameter };
         struct template_binding {
             mamba::source_span name;
             mamba::source_span scope;
@@ -175,9 +184,11 @@ namespace jvav {
         static constexpr std::string_view supports_description = "True at compile time if the selected target has the requested CPU feature enabled.";
 
         static std::span<const builtin_member> builtin_members(mamba::type_symbol receiver);
+        static std::span<const builtin_member> integer_type_members();
+        std::string integer_member_signature(mamba::type_symbol type, std::string_view name) const;
         static std::string_view address_space_description(std::string_view name);
         static std::string_view machine_signature(std::string_view declaration);
-        using name_target = std::variant<mamba::symbol_id, mamba::type_symbol, scalar_name, enum_member, record_member, field_name, layout_site, binding_name, mamba::template_source, instruction_use, machine_name, machine_overloads, instruction_site, const instruction_command*, contract_parameter, member_access, target_access, const mamba::assembly_opcode*, const mamba::assembly_register*>;
+        using name_target = std::variant<mamba::symbol_id, mamba::type_symbol, scalar_name, enum_member, record_member, field_name, layout_site, closure_site, binding_name, mamba::template_source, instruction_use, machine_name, machine_overloads, instruction_site, const instruction_command*, contract_parameter, member_access, target_access, const mamba::assembly_opcode*, const mamba::assembly_register*>;
 
         struct occurrence {
             mamba::source_span span;
@@ -200,6 +211,7 @@ namespace jvav {
             std::vector<occurrence> names;
             std::vector<mamba::source_span> numbers;
             std::map<std::size_t, template_binding> locals{};
+            std::unordered_map<std::size_t, mamba::symbol_id> capture_sources{};
             // Declaration offset to the distinct concrete types seen so far.
             std::map<std::size_t, std::set<mamba::type_symbol>> parameter_types{};
 
@@ -213,6 +225,11 @@ namespace jvav {
         const mamba::compilation_context& context;
 
         void index_names(std::size_t i);
+        mamba::symbol_id source_binding(mamba::symbol_id id) const;
+        std::optional<mamba::source_span> closure_rename_scope(mamba::symbol_id id) const;
+        void suggest_closure_parameters(std::size_t index, std::size_t byte, std::map<std::string, mamba::symbol_id, std::less<>>& visible) const;
+        std::vector<std::string_view> lambda_parameter_names(std::size_t index, mamba::node_id expression) const;
+        std::string closure_signature(std::size_t index, std::size_t node) const;
         static const layout_builtin* layout_operation(std::string_view name);
         void index_layout(std::size_t index, std::size_t node, const mamba::layout_expression& layout);
         void index_layout_modifiers(std::size_t index, mamba::source_span declaration, mamba::source_span identifier);
@@ -224,6 +241,7 @@ namespace jvav {
         std::vector<std::string_view> callback_parameter_names(const name_target& target) const;
         json::array offset_fields(std::size_t index, std::string_view query) const;
         std::map<std::string, mamba::template_source, std::less<>> record_templates;
+        std::map<std::string, binding_name, std::less<>> concept_names;
         void index_templates(std::size_t index);
         void index_selections(std::size_t index);
         std::span<const mamba::symbol_id> label_parameters(mamba::symbol_id callee) const;
@@ -238,6 +256,7 @@ namespace jvav {
         std::string expanded_source(const name_target& target, bool for_edit = false) const;
         std::vector<name_target> instances(const occurrence& name) const;
         std::optional<mamba::template_source> primary_of(const name_target& target) const;
+        json::value proof_request(std::size_t index, std::size_t byte, const json::value* previous) const;
         json::value template_request(std::size_t index, std::size_t byte, const json::value& params) const;
         json::array inlay_hints(std::size_t index, const json::value& requested) const;
         json::array code_lenses(std::size_t index) const;
@@ -254,7 +273,7 @@ namespace jvav {
             const mamba::assembly_opcode* instruction = nullptr;
             mamba::type_symbol callback = mamba::type_symbol::error;
             const layout_builtin* layout = nullptr;
-            std::size_t expression_end = 0;
+            std::optional<mamba::node_id> callee{};
         };
         json::value native_signature_help(std::size_t index, const argument_list& list) const;
         std::optional<argument_list> arguments_at(std::size_t index, std::size_t byte) const;
@@ -298,7 +317,8 @@ namespace jvav {
         json::object range(std::size_t index, mamba::source_span span) const;
         json::object location(std::size_t index, mamba::source_span span) const;
         enum class signature_format { compact, hover };
-        std::string signature(mamba::symbol_id id, signature_format format = signature_format::compact) const;
+        std::string signature(mamba::symbol_id id, signature_format format = signature_format::compact,
+                              const mamba::proof::report* facts = nullptr) const;
         std::string documentation(std::size_t index, mamba::source_span declaration) const;
         json::value hover(std::size_t index, const occurrence& name) const;
         json::array member_completions(std::size_t index, mamba::type_symbol receiver,

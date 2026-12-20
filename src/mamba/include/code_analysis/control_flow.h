@@ -11,10 +11,16 @@ namespace mamba {
     };
 
     struct end_of_body {};
-    struct unreachable_terminator {};
+    struct unreachable_terminator {
+        // A foreign caller can pass an undeclared enum ordinal to a match.
+        bool trap = false;
+    };
 
     struct jump {
         block_id target;
+        // A folded test has only one successor. Retain its source for
+        // diagnostics without scheduling it for evaluation a second time.
+        std::optional<node_id> folded_condition{};
     };
 
     struct conditional_jump {
@@ -67,6 +73,16 @@ namespace mamba {
         std::vector<basic_block> blocks;
         block_id entry;
         block_id fallthrough;
+
+        // The first statement of an arm follows its enclosing test. Keep
+        // source order for reachability checks after integer propagation.
+        struct statement_boundary {
+            block_id previous;
+            block_id current;
+            node_id statement;
+            node_id last;
+        };
+        std::vector<statement_boundary> boundaries;
 
         // Explicit returns terminate their own blocks. Only normal completion
         // reaches the end of the body, including an implicit void return.

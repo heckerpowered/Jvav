@@ -83,6 +83,8 @@ namespace mamba::detail {
 
             if (std::holds_alternative<name_expression>(syntax) || std::holds_alternative<qualified_name_expression>(syntax)) {
                 record_global(node, effect_kind::read_global);
+            } else if (const auto* selection = std::get_if<match_statement>(&syntax)) {
+                selection->for_each_child([&](node_id child) { pending.push_back(child); });
             } else if (attempt) {
                 for (const auto& handler : attempt->handlers) pending.push_back(handler.body);
                 pending.push_back(attempt->body);
@@ -111,7 +113,7 @@ namespace mamba::detail {
                 const bool raw_view = call->instruction == instruction_kind::text_construct && call->arguments.size() == 2;
                 if (raw_view || call->instruction == instruction_kind::exchange_acquire || call->instruction == instruction_kind::store_release ||
                     call->instruction == instruction_kind::fastfail || call->instruction == instruction_kind::assume_bounds ||
-                    memory_predicate(call->instruction) || call->instruction == instruction_kind::exclusive || call->instruction == instruction_kind::syscall3) {
+                    memory_predicate(call->instruction) || call->instruction == instruction_kind::exclusive || call->instruction == instruction_kind::native_syscall) {
                     sites.push_back({ *function, std::nullopt, call->name, effect_kind::memory });
                 } else if (call->instruction == instruction_kind::fence) {
                     sites.push_back({ *function, std::nullopt, call->name, effect_kind::fence });

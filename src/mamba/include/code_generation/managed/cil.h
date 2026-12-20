@@ -9,7 +9,7 @@ namespace mamba::managed::cil {
 
     // Row numbers in the MemberRef table. The instruction operand includes
     // the table tag, whereas metadata references use coded indices.
-    enum class member_ref : std::uint32_t { concat = 1, equal, unequal, memory_barrier };
+    enum class member_ref : std::uint32_t { concat = 1, equal, unequal, memory_barrier, double_to_bits, bits_to_double };
 
     void compressed(bytes& out, std::size_t value);
     struct metadata_tokens {

@@ -1,0 +1,126 @@
+# TLS 1.3 cryptographic primitives
+
+These native Jvav modules implement the building blocks for HTTPS over [TLS 1.3](https://www.rfc-editor.org/rfc/rfc9846.html). The implementations are experimental. They have functional tests and selected `constant_time` checks. They have no end-to-end timing proof, independent security audit or certification.
+
+Import `std.memory` to construct spans. All sizes below are in bytes. Use `span<uint8>` for destinations and `span<view uint8>` for inputs. Supply separate, live buffers. Check every boolean or status before consuming an output. Use `std.crypto.secure_zero` on sensitive buffers once their contents are no longer needed. Copies in registers or other storage can survive.
+
+## Record protection
+
+| [Cipher suite](https://www.rfc-editor.org/rfc/rfc9846.html#appendix-B.4) | Import | Key | Tag | Hash | Digest |
+| --- | --- | ---: | ---: | --- | ---: |
+| `TLS_AES_128_GCM_SHA256` | [`std.crypto.aes_gcm`](aes_gcm.jvav) | 16 | 16 | SHA-256 | 32 |
+| `TLS_AES_256_GCM_SHA384` | [`std.crypto.aes_gcm`](aes_gcm.jvav) | 32 | 16 | SHA-384 | 48 |
+| `TLS_CHACHA20_POLY1305_SHA256` | [`std.crypto.chacha20_poly1305`](chacha20_poly1305.jvav) | 32 | 16 | SHA-256 | 32 |
+| `TLS_AES_128_CCM_SHA256` | [`std.crypto.aes_ccm`](aes_ccm.jvav) | 16 | 16 | SHA-256 | 32 |
+| `TLS_AES_128_CCM_8_SHA256` | [`std.crypto.aes_ccm`](aes_ccm.jvav) | 16 | 8 | SHA-256 | 32 |
+
+- The function prefixes are `aes_gcm`, `chacha20_poly1305`, `aes_ccm` and `aes_ccm_8`. Call the negotiated suite's `*_seal(dst, key, nonce, aad, plaintext)` to write ciphertext followed by its tag. Supply exactly `plaintext.length + tag_size` bytes.
+- `*_open(dst, key, nonce, aad, sealed)` requires exactly `sealed.length - tag_size` bytes. It verifies the full tag before releasing plaintext. Invalid lengths or authentication failures return `false` without writing.
+- Select [CCM](https://www.rfc-editor.org/rfc/rfc5116.html#section-5.3) or [CCM_8](https://www.rfc-editor.org/rfc/rfc6655.html#section-6.1) from the negotiated suite. The tag size enters the MAC computation. Never truncate a tag or retry authentication with a shorter tag.
+- Use a unique 12-byte nonce for each record under a key. The caller manages sequence numbers, key updates and usage limits. [RFC 9846 §5](https://www.rfc-editor.org/rfc/rfc9846.html#section-5) specifies the five-byte outer header as additional authenticated data (AAD), the inner content type, padding and record size limits.
+
+The following example expects an already encoded TLSInnerPlaintext and its corresponding outer header. The caller must reserve a fresh sequence number for each encryption.
+
+```jvav
+import std.memory
+import std.crypto.tls13
+import std.crypto.aes_gcm
+
+nodiscard fun seal_record(dst: span<uint8>, key: span<view uint8>, iv: span<view uint8>,
+                          sequence: uint64, header: span<view uint8>, inner: span<view uint8>): bool {
+    var nonce: uint8[12] = {}
+    if (header.length != 5 || !tls13_record_nonce(span<uint8>(nonce), iv, sequence)) return false
+    return aes_gcm_seal(dst, key, span<view uint8>(nonce), header, inner)
+}
+```
+
+For lower-level uses, [`std.crypto.aes`](aes.jvav) also exposes `aes_expand_key` and `aes_encrypt_expanded`. Treat the expanded schedule as secret. [`std.crypto.chacha20`](chacha20.jvav) supplies `chacha20_block` and `chacha20_xor` with IETF counters. [`std.crypto.poly1305`](poly1305.jvav) requires a unique 32-byte one-time key per message. Prefer the combined authenticated operations above for records.
+
+## Hashing and key derivation
+
+For a running transcript, feed the encoded handshake messages in protocol order, including their handshake headers. Follow the [transcript rules](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.1) for HelloRetryRequest. Record headers are excluded.
+
+```jvav
+import std.memory
+import std.crypto.sha2
+
+fun hello_hash(dst: span<uint8>, client: span<view uint8>, server: span<view uint8>) {
+    var transcript = sha256_init()
+    transcript.update(client)
+    transcript.update(server)
+    transcript.digest(dst)
+    transcript.clear()
+}
+```
+
+Every [SHA-2](sha2.jvav) variant has a matching `*_init()`. A digest snapshot leaves the state ready for further updates. [`std.crypto.hmac`](hmac.jvav) has the same state operations via `hmac_sha256_init(key)`, `hmac_sha384_init(key)` and `hmac_sha512_init(key)`. Single-message calls take `(dst, key, data)`. Provide at least the full digest length. Compare full tags with `constant_time_equal`. Discard a cleared state.
+
+[`std.crypto.hkdf`](hkdf.jvav) provides [RFC 5869](https://www.rfc-editor.org/rfc/rfc5869.html) Extract and Expand with SHA-256 and SHA-384. For example, `hkdf_extract_sha256(prk, salt, ikm)` writes 32 bytes. `hkdf_expand_sha256(dst, prk, info)` requires a PRK of at least 32 bytes and fills the destination. The limit is 255 digest blocks. An empty salt is allowed.
+
+Use [`std.crypto.tls13`](tls13.jvav) for the [TLS key schedule](https://www.rfc-editor.org/rfc/rfc9846.html#section-7.1). Check each result. The stage secrets and transcript hashes have the suite's full digest length.
+
+| Call | Meaning |
+| --- | --- |
+| `tls13_early_secret(early, psk)` | The length of `early` selects SHA-256 or SHA-384. Pass an empty input when no PSK is used. |
+| `tls13_advance_secret(handshake, early, shared_secret)` | Supply the validated key agreement output. An empty input is reserved for negotiated PSK-only mode. |
+| `tls13_advance_secret(main, handshake, empty)` | Use an empty span in the last argument for the main secret. |
+| `tls13_derive_secret(dst, secret, label, transcript_hash)` | Pass a `string_view` such as `"s hs traffic"` and a full transcript digest. For an empty transcript pass its hash. |
+| `tls13_expand_label_sha256(dst, secret, label, context)` or `tls13_expand_label_sha384(...)` | For other expansions, pass 1–249 ASCII label bytes without the `tls13 ` prefix and up to 255 context bytes. The destination determines the expansion length. |
+| `tls13_traffic_keys(key, iv, secret)` | Supply the traffic secret for one direction, a key buffer matching the negotiated suite and a 12-byte IV buffer. |
+| `tls13_update_traffic_secret(next, current)` | Derive the next application traffic secret for one direction. Follow [KeyUpdate](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.7.3) to switch keys, reset that sequence number and clear the old material. |
+| `tls13_finished(dst, base_key, transcript_hash)` | Write verify_data using the transcript immediately before Finished. |
+| `tls13_verify_finished(received, base_key, transcript_hash)` | Verify the peer's full value. Abort the handshake on failure. |
+| `tls13_record_nonce(dst, iv, sequence)` | Combine the 12-byte write IV with the direction's 64-bit record number in network order. Start at zero with each new traffic key. |
+
+## Randomness and key exchange
+
+[`std.crypto.random`](random.jvav) provides `secure_random(dst)` on hosted targets. It uses [getentropy](https://man7.org/linux/man-pages/man3/getentropy.3.html) on macOS and Linux with a compatible libc, and [BCryptGenRandom](https://learn.microsoft.com/en-us/windows/win32/api/bcrypt/nf-bcrypt-bcryptgenrandom) on Windows. Link `Bcrypt.lib` on Windows. A source failure clears the destination and returns `false`. Do not continue with the zeroed bytes or fall back to `std.random`.
+
+Use [`std.crypto.keygen`](keygen.jvav) for fresh ephemeral key pairs on hosted targets. Keep the private output secret and never reuse it across handshakes. Generation returns `false` without writing either output on a size or source failure, including 16 consecutive invalid NIST scalars.
+
+| Key generation `(pk, private_key)` | Public | Private | Agreement `(dst, private_key, peer)` | Shared |
+| --- | ---: | ---: | --- | ---: |
+| `x25519_keygen` | 32 | 32 | [`x25519_shared_secret`](x25519.jvav) | 32 |
+| `p256_keygen` | 65 | 32 | [`p256_shared_secret`](nist.jvav) | 32 |
+| `p384_keygen` | 97 | 48 | `p384_shared_secret` | 48 |
+| `p521_keygen` | 133 | 66 | `p521_shared_secret` | 66 |
+
+Import `std.crypto.x25519` for X25519 or `std.crypto.nist` for the NIST curves. The latter accept exact-width big-endian scalars, uncompressed points (`04 || X || Y`) and exact output lengths. The corresponding `*_public_key(dst, private_key)` derives a public point. Check the result of key agreement and abort on failure, including an all-zero X25519 result.
+
+### Hybrid groups
+
+[`std.crypto.hybrid`](hybrid.jvav) implements the [RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.html) TLS 1.3 encodings. Sizes are exact. Use these combined secrets only in the TLS key schedule with transcript authentication.
+
+| Group constant | Client share | Server share | EC private | ML-KEM dk | Combined secret |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `x25519_mlkem768` | 1216 | 1120 | 32 | 2400 | 64 |
+| `secp256r1_mlkem768` | 1249 | 1153 | 32 | 2400 | 64 |
+| `secp384r1_mlkem1024` | 1665 | 1665 | 48 | 3168 | 80 |
+
+1. The client calls `tls13_hybrid_client_share(group, dst, dk, private_key, seed)` with a fresh 64-byte seed independent of its EC private key. Retain the two private keys for step 3.
+2. The server calls `tls13_hybrid_server_share(group, dst, secret, private_key, client, coins)` with its own ephemeral EC key and 32 independent fresh random bytes. Send the server share in `dst`.
+3. The client calls `tls13_hybrid_finish(group, secret, private_key, dk, server)`. The last two steps return `hybrid_status`. Continue only on `success`. Abort with the corresponding alert on `illegal_parameter` or `internal_error`. Correct-length ML-KEM ciphertexts retain implicit rejection.
+
+## Signature verification
+
+Use the original signed bytes with the named verification functions. For [TLS CertificateVerify](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.5.2), call `tls13_certificate_verify_input(dst, signer, transcript_hash)` with `tls13_role.server` or `tls13_role.client` according to who signed the message. Hash the transcript up to but excluding CertificateVerify. The output is exactly 130 bytes with SHA-256 or 146 with SHA-384. Pass these bytes to the negotiated signature scheme. For a certificate, verify the DER bytes of TBSCertificate with the issuer's key.
+
+- [`std.crypto.nist`](nist.jvav) provides `ecdsa_p256_sha256_verify`, `ecdsa_p384_sha384_verify` and `ecdsa_p521_sha512_verify` with arguments `(signature, pk, message)`. Supply a DER SEQUENCE of two positive INTEGERs and an uncompressed public point.
+- [`std.crypto.rsa`](rsa.jvav) provides `rsa_pss_sha256_verify`, `rsa_pkcs1_sha256_verify` and their SHA-384 and SHA-512 counterparts. Supply `(signature, modulus, exponent, message)`. The unsigned big-endian modulus must be 2048–8192 bits without leading padding. The public exponent is an odd `uint64` of at least 3. The signature has the modulus byte length. PSS uses MGF1 with the same hash and a digest-length salt. PKCS#1 v1.5 is for certificates only.
+- For prehashed input use `ecdsa_verify_digest`, `rsa_pss_verify_digest` or `rsa_pkcs1_verify_digest` with a SHA-256, SHA-384 or SHA-512 digest as the final argument. Validate the declared algorithm, key type, curve and parameters before dispatch.
+- [`std.crypto.ed25519`](ed25519.jvav) uses the original message with `ed25519_verify(signature, pk, message)`.
+
+The caller remains responsible for X.509 parsing, trust anchors, certificate path and validity checks, and [service identity verification](https://www.rfc-editor.org/rfc/rfc9525.html). These primitives do not establish a TLS session or authenticate a hostname on their own.
+
+## Native vector tests
+
+Run from the repository root with an LLVM-enabled Mamba build, a host C linker and Python 3 on macOS or Linux. The checked-in fixtures run offline. Use `-O0` as well to check the unoptimized build.
+
+```sh
+python3 src/mamba/tests/crypto/verify.py build/project -O2
+python3 src/mamba/tests/crypto/verify_https.py build/project -O2
+```
+
+The [RFC 8448 §3 example](../../mamba/tests/crypto/rfc8448.json) exercises X25519, transcript hashing, secret derivation, both Finished values and seven encrypted records. It uses published test keys and fixed offsets. It does not parse or validate certificates.
+
+The [HTTPS tests](../../mamba/tests/crypto/verify_https.py) include [NIST AES-GCM examples](https://csrc.nist.gov/CSRC/media/Projects/Cryptographic-Standards-and-Guidelines/documents/examples/AES_GCM.pdf), [RFC 8439](https://www.rfc-editor.org/rfc/rfc8439.html), [RFC 4231](https://www.rfc-editor.org/rfc/rfc4231.html), [RFC 5869](https://www.rfc-editor.org/rfc/rfc5869.html), [RFC 8448](https://www.rfc-editor.org/rfc/rfc8448.html), [RFC 5903](https://www.rfc-editor.org/rfc/rfc5903.html), [RFC 6979](https://www.rfc-editor.org/rfc/rfc6979.html), and samples from [NIST CAVP](https://csrc.nist.gov/projects/cryptographic-algorithm-validation-program/digital-signatures) and [NIST ACVP](https://github.com/usnistgov/ACVP-Server/tree/master/gen-val/json-files).

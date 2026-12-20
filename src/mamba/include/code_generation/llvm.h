@@ -19,4 +19,8 @@ namespace mamba {
     // O0 also disables optional machine-code optimizations.
     void emit_llvm(const compilation_context& compilation, llvm_output format, std::string_view output,
         std::string_view target, std::span<const std::string_view> cpu_features, llvm_optimization optimization);
+
+    // Source paths follow the input file order. Files appended by the
+    // compiler have no corresponding path and get no source breakpoints.
+    void emit_llvm(const compilation_context& compilation, llvm_output format, std::string_view output, std::string_view target, std::span<const std::string_view> cpu_features, llvm_optimization optimization, std::span<const std::string> debug_sources);
 } // namespace mamba

@@ -16,7 +16,9 @@ add_executable(lsp
     src/assembly.cpp
     src/main.cpp
     src/analysis.cpp
+    src/proof.cpp
     src/native.cpp
+    src/closures.cpp
     src/templates.cpp
     src/expansion.cpp
     src/template_actions.cpp
@@ -24,4 +26,4 @@ add_executable(lsp
     src/hover.cpp
 )
 target_include_directories(lsp PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_link_libraries(lsp PRIVATE mamba Boost::json)
+target_link_libraries(lsp PRIVATE mamba mamba_messages Boost::json)

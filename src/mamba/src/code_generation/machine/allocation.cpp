@@ -532,10 +532,12 @@ namespace mamba::machine {
 
             void execute(const system_call& call) {
                 spill_registers();
-                std::array<unsigned, 4> slots;
-                for (std::size_t i = 0; i < slots.size(); ++i) slots[i] = stage_argument(call.arguments[i]);
+                std::array<unsigned, 7> slots;
+                for (std::size_t i = 0; i < call.arguments.size(); ++i) slots[i] = stage_argument(call.arguments[i]);
                 spill_registers();
-                output.member("syscall3", { slots[0], slots[1], slots[2], slots[3] });
+                if (call.arguments.size() == 7)
+                    output.member("syscall6", { slots[0], slots[1], slots[2], slots[3], slots[4], slots[5], slots[6] });
+                else output.member("syscall3", { slots[0], slots[1], slots[2], slots[3] });
                 output.member("resume_frame", { code.frame->outgoing_bytes });
                 for (const auto id : call.arguments) consume(id);
                 auto& result = code.values[call.result];

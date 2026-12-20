@@ -1,0 +1,12 @@
+// jvav:target darwin
+namespace std.detail.file
+import std.system.posix
+
+constexpr val name_too_long: int = 63
+constexpr val file_overflow: int = 84
+constexpr val read_flags: usize = 0x01020004
+constexpr val create_flags: usize = 0x01000a01
+fun map_flags(loading: int): usize = 2
+unsafe noexcept fun open_descriptor(path: uintptr, flags: usize): isize {
+    unsafe { return __syscall3(open_number, path, flags, 0x1b6) }
+}

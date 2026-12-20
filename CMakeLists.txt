@@ -31,9 +31,3 @@ endif()
 
 add_subdirectory(src/mamba)
 add_subdirectory(src/lsp)
-add_subdirectory(src/runtime)
-
-if(TARGET mamba_runtime)
-    # Generated programs link the runtime separately from the compiler.
-    add_dependencies(project mamba_runtime mamba_runtime_freestanding)
-endif()

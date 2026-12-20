@@ -1,0 +1,16 @@
+// jvav:target linux
+namespace std.net.tcp.device
+
+import std.system.posix
+
+constexpr val inet6_family: int = 10
+constexpr val family_offset: usize = 0
+constexpr val ipv6_only: usize = 26
+constexpr val backlog: usize = 4096
+constexpr val stream_flags: usize = 0x80001 // SOCK_STREAM | SOCK_CLOEXEC
+constexpr val send_flags: usize = 0x4000 // MSG_NOSIGNAL
+
+unsafe noexcept fun prepare_socket(fd: uintptr): int = 0
+unsafe noexcept fun accept_socket(fd: uintptr): isize {
+    unsafe { return __syscall6(accept_number, fd, 0, 0, 0x80000, 0, 0) }
+}

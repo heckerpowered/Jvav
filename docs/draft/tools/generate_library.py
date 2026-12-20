@@ -17,7 +17,8 @@ SUPPLEMENT = {"text/ascii", "text/decimal", "numeric/integer",
 # Keep declarations in source order within each group. Grouping is editorial.
 GROUPS = {
     "build": "build/project",
-    "meta": "meta/meta algorithm/algorithm utility/utility",
+    "meta": "meta/meta algorithm/algorithm utility/utility functional/functional",
+    "collections": "collections/vector",
     "numbers": "math/integer numeric/conversion bit/bit random/random",
     "text": "ascii/ascii string/view",
     "format": "format/integer format/print",
@@ -83,7 +84,7 @@ def synopsis(source, *, show_constants=False):
             if depth == body:
                 body = None
             continue
-        if line.startswith("private ") or (not scope and re.match(r"(?:constexpr )?(val|var) ", line)):
+        if line.startswith("private ") or (not show_constants and not scope and re.match(r"(?:constexpr )?(val|var) ", line)):
             if depth > scope:
                 body = scope
             continue
@@ -96,7 +97,7 @@ def synopsis(source, *, show_constants=False):
             if depth > scope:
                 body = scope
         if not scope and lines and not lines[-1].startswith("//") and (
-                line.startswith(("struct ", "class ", "architecture ", "enum ", "extern "))
+                line.startswith(("struct ", "class ", "interface ", "concept interface ", "architecture ", "enum ", "extern "))
                 or lines[-1].startswith(("namespace ", "import ")) and not line.startswith("import ")):
             lines.append("")
         lines.append("    " * min(depth, scope) + line)

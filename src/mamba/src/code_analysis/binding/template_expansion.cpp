@@ -14,12 +14,27 @@ namespace mamba::detail {
             std::visit([&]<class T>(T& node) {
                 if constexpr (std::is_same_v<T, function_declaration>) {
                     for (auto& parameter : node.parameters) optional(parameter.default_value);
+                    for (auto& condition : node.contracts.conditions)
+                        for (auto* term : { &condition.left, &condition.right })
+                            if (auto* call = std::get_if<contract_call>(term)) move(call->expression);
                     move(std::get<node_id>(node.implementation));
                     node.patterns.clear();
+                } else if constexpr (std::is_same_v<T, lambda_expression>) {
+                    move(node.declaration);
+                    move(node.body);
                 } else if constexpr (std::is_same_v<T, block_statement>) {
                     for (auto& id : node.statements) move(id);
                 } else if constexpr (std::is_same_v<T, variable_declaration>) {
                     move(node.initializer);
+                } else if constexpr (std::is_same_v<T, match_statement>) {
+                    optional(node.subject);
+                    for (auto& arm : node.arms) {
+                        for (auto& test : arm.tests) move(test);
+                        for (auto& binding : arm.bindings) move(binding);
+                        optional(arm.guard);
+                        move(arm.body);
+                    }
+                    optional(node.fallback);
                 } else if constexpr (std::is_same_v<T, if_statement>) {
                     move(node.condition);
                     move(node.then_branch);
@@ -230,6 +245,12 @@ namespace mamba::detail {
                         }
                         fn->implementation = copy(*fn->body());
                         fn->patterns.clear();
+                    } else if (auto* lambda = std::get_if<lambda_expression>(&node.value)) {
+                        lambda->declaration = copy(lambda->declaration);
+                        const auto& fn = std::get<function_declaration>(tree[lambda->declaration].value);
+                        const auto& block = std::get<block_statement>(tree[*fn.body()].value);
+                        lambda->body = *std::get<return_statement>(tree[block.statements.front()].value).expression;
+                        lambda->body_nodes = lambda->body.index + 1 - begin.index;
                     } else visit_children(node.value, [&](node_id& child) { child = copy(child); });
                     if (auto* branch = std::get_if<if_statement>(&node.value); branch && branch->constant_begin)
                         branch->constant_begin = begin;

@@ -1,0 +1,12 @@
+import std.memory
+import std.crypto.aes
+
+unsafe fun run_aes(dst: uint8*, src: const uint8*, raw: const uint8*, size: usize, decrypt: int): int {
+    unsafe {
+        val out = span<uint8>(dst, 16)
+        val key = span<view uint8>(raw, size)
+        val data = span<view uint8>(src, 16)
+        if (decrypt != 0) return (int)aes_decrypt_block(out, key, data)
+        return (int)aes_encrypt_block(out, key, data)
+    }
+}

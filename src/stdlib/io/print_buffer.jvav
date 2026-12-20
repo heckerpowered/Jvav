@@ -39,10 +39,16 @@ unsafe fun print_value_nolock<Buffer*, char8>(channel: Buffer*, item: char8): bo
     }
 }
 
-unsafe fun print_value_nolock<Buffer*, string_view>(channel: Buffer*, item: string_view): bool
+unsafe inline fun print_value_nolock<Buffer*, string_view>(channel: Buffer*, item: string_view): bool
     unsafe requires __exclusive(channel) {
     unsafe {
         val data = span<uint8>(channel.data, channel.capacity)
+        // A fixed-length copy lets literal output lower to wide stores.
+        if (item.size() <= data.length - channel.used) {
+            val dst = data.subspan(channel.used, item.size())
+            channel.used += copy_utf8(dst, item, 0, false)
+            return true
+        }
         var start: usize = 0
         while (start < item.size()) {
             if (channel.used == data.length && !drain_print_buffer(channel)) return false
@@ -56,22 +62,39 @@ unsafe fun print_value_nolock<Buffer*, string_view>(channel: Buffer*, item: stri
     }
 }
 
-unsafe fun print_value_nolock<Buffer*, integer_format>(channel: Buffer*, item: integer_format): bool
+unsafe inline fun print_value_nolock<Buffer*, integer_format>(channel: Buffer*, item: integer_format): bool
     unsafe requires __exclusive(channel) {
     unsafe {
+        // Reserving the maximum width avoids a separate digit-count pass.
+        val fits_uint32 = ((uint64)item.value >> 32) == 0
+        if (item.base == 10 && fits_uint32 && channel.capacity - channel.used >= 10) {
+            val data = span<uint8>(channel.data, channel.capacity)
+            channel.used += format_decimal(data.subspan(channel.used, 10), (uint32)item.value)
+            return true
+        }
         val size = formatted_size(item)
-        if (size == 0 || size > channel.capacity) return false
+        if (size == 0 || channel.capacity == 0) return false
         if (size > channel.capacity - channel.used && !drain_print_buffer(channel)) return false
         val data = span<uint8>(channel.data, channel.capacity)
-        if (!format_into(data.subspan(channel.used, size), item, 0, true)) return false
-        channel.used += size
+        // Keep ordinary numbers contiguous. A tiny buffer can still emit
+        // successive slices, with the sign only in the first slice.
+        var remaining = size
+        while (remaining > channel.capacity) {
+            val first = remaining == size
+            remaining -= channel.capacity
+            if (!format_into(data, item, remaining, first)) return false
+            channel.used = channel.capacity
+            if (!drain_print_buffer(channel)) return false
+        }
+        if (!format_into(data.subspan(channel.used, remaining), item, 0, remaining == size)) return false
+        channel.used += remaining
         return true
     }
 }
 
 /** Render into one exclusively borrowed descriptor. The caller commits
  * the final prefix or sends it to the device before reporting success. */
-unsafe noexcept fun print_buffered<Buffer, T...>(output: Buffer, newline: bool, items: view T...): bool
+unsafe noexcept inline fun print_buffered<Buffer, T...>(output: Buffer, newline: bool, items: view T...): bool
     unsafe requires __exclusive(output) {
     for (item in items) {
         if (!print_value_nolock(output, item)) return false

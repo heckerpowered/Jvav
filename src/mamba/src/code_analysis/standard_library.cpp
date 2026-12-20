@@ -52,7 +52,10 @@ namespace mamba {
     bool source_enabled(std::string_view source, source_target target) {
         const auto label = selector(source);
         if (label.empty()) return true;
+        if (label == "arm64") return target == linux_arm64 || target == darwin_arm64;
         if (label == "hosted") return target != provider;
+        if (label == "linux") return target == linux_x86_64 || target == linux_arm64;
+        if (label == "darwin") return target == darwin_x86_64 || target == darwin_arm64;
         if (label == "posix") return target != windows && target != provider;
         for (auto [name, candidate] : targets) if (label == name) return target == candidate;
         // Never hide a source on account of an unrecognized comment.

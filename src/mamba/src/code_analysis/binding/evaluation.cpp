@@ -80,7 +80,8 @@ namespace mamba::detail {
             constant_value call(const function_body& file, node_id node, const call_expression& call, frame& locals, unsigned depth,
                                 const frame* outer = nullptr, const function_symbol* enclosing = nullptr) {
                 const auto type = file.expression_for(node)->type;
-                if (iteration_instruction(call.instruction) || vector_instruction(call.instruction))
+                if (iteration_instruction(call.instruction) || vector_instruction(call.instruction) ||
+                    call.instruction == instruction_kind::indexed_iterator)
                     throw failure::dynamic;
                 if (text_instruction(call.instruction)) {
                     const auto receiver = call.arguments.front();
@@ -236,6 +237,23 @@ namespace mamba::detail {
                 }
             }
 
+            constant_value match_value(const function_body& file, const match_statement& selection, frame& locals, unsigned depth) {
+                auto bind = [&](node_id declaration) {
+                    const auto& var = std::get<variable_declaration>(file.syntax.tree[declaration].value);
+                    locals[file.symbol_for(declaration).value().index] = expression(file, var.initializer, locals, depth);
+                };
+                if (selection.subject) bind(*selection.subject);
+                auto test = [&](node_id id) { return std::get<bool>(expression(file, id, locals, depth)); };
+                for (const auto& arm : selection.arms) {
+                    if (!arm.tests.empty() && !std::ranges::any_of(arm.tests, test)) continue;
+                    for (auto field : arm.bindings) bind(field);
+                    if (arm.guard && !test(*arm.guard)) continue;
+                    return expression(file, arm.body, locals, depth);
+                }
+                if (selection.fallback) return expression(file, *selection.fallback, locals, depth);
+                throw failure::operation;
+            }
+
             constant_value value(const function_body& file, node_id node, frame& locals, unsigned depth) {
                 tick(depth);
                 const auto* info = file.expression_for(node);
@@ -246,6 +264,7 @@ namespace mamba::detail {
                 if (dynamic(bound.type) || (bound.operation && dynamic(bound.operation->operand_type))) throw failure::dynamic;
                 if (known(bound.constant) || bound.evaluated_void) return bound.constant;
                 const auto& syntax = file.syntax.tree[node].value;
+                if (const auto* selection = std::get_if<match_statement>(&syntax)) return match_value(file, *selection, locals, depth + 1);
                 if (const auto* attempt = std::get_if<try_expression>(&syntax)) return attempt_value(file, *attempt, locals, depth + 1);
                 if (const auto* array = std::get_if<array_expression>(&syntax)) {
                     auto result = std::make_shared<array_value>();
@@ -269,6 +288,15 @@ namespace mamba::detail {
                     auto select = [&](const constant_value& value) {
                         return bound.operation && bound.operation->operation == token_kind::dot ? unary(*bound.operation, value) : value;
                     };
+                    if (const auto ref = file.source.constant_references.find(node.index);
+                        ref != file.source.constant_references.end()) {
+                        const auto id = ref->second;
+                        const auto& owner = context.files[id.file_index];
+                        const auto& variable = std::get<variable_symbol>(context[id].value);
+                        const auto& decl = std::get<variable_declaration>(owner.syntax.tree[variable.declaration].value);
+                        frame globals;
+                        return expression(owner, decl.initializer, globals, depth + 1);
+                    }
                     if (!file.symbol_for(node)) throw failure::dynamic;
                     const auto id = file.symbol_for(node).value();
                     const auto& owner = context.files[id.file_index];
@@ -385,6 +413,8 @@ namespace mamba::detail {
                             const auto& ret = std::get<return_statement>(file.syntax.tree[exit->statement].value);
                             if (ret.expression) return expression(file, *ret.expression, locals, depth);
                             return {};
+                        } else if (const auto* end = std::get_if<unreachable_terminator>(&block.terminator); end && end->trap) {
+                            throw failure::operation;
                         } else {
                             return {};
                         }
@@ -572,6 +602,7 @@ namespace mamba::detail {
                     } else if (const auto* var = std::get_if<variable_declaration>(&syntax)) {
                         if (!var->requires_constant) continue;
                     } else if (std::holds_alternative<call_expression>(syntax)) {
+                        if (std::get<call_expression>(syntax).contract) continue;
                         if (file.instruction_calls.contains(node.index)) {
                             requests.push_back(node);
                             continue;
@@ -617,6 +648,22 @@ namespace mamba::detail {
                 for (std::size_t i = first; i < end; ++i) {
                     const auto& syntax = nodes[i].value;
                     const auto* bound = file.expression_for({ i });
+                    // A consteval call in a different unit can finish only
+                    // after binding. Import its value before folding parents.
+                    if (const auto ref = source.constant_references.find(i);
+                        ref != source.constant_references.end() && bound && !known(bound->constant)) {
+                        const auto id = ref->second;
+                        const auto& owner = context.files[id.file_index];
+                        const auto& variable = std::get<variable_symbol>(context[id].value);
+                        const auto& decl = std::get<variable_declaration>(owner.syntax.tree[variable.declaration].value);
+                        const auto* initial = owner.expression_for(decl.initializer);
+                        if (initial && known(initial->constant)) {
+                            auto value = *bound;
+                            value.constant = initial->converted_constant();
+                            result.values.emplace(i, std::move(value));
+                        }
+                        continue;
+                    }
                     if (bound && (native_memory(bound->type) || (bound->operation && native_memory(bound->operation->operand_type)))) continue;
                     const bool member = bound && bound->operation && bound->operation->operation == token_kind::dot;
                     if (std::holds_alternative<name_expression>(syntax) || (member && std::holds_alternative<qualified_name_expression>(syntax))) {
@@ -707,7 +754,7 @@ namespace mamba::detail {
                 // Propagate only after the required values exist in every file.
                 for (auto& file : context.files) {
                     const auto& machines = file.syntax.machines;
-                    if (file.evaluated.values.empty() && machines.architectures.empty() && machines.instructions.empty()) continue;
+                    if (file.evaluated.values.empty() && file.constant_references.empty() && machines.architectures.empty() && machines.instructions.empty()) continue;
                     propagate(file, file.evaluated, 0, file.syntax.tree.nodes.size());
                 }
                 while (!pending.empty()) {

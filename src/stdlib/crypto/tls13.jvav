@@ -1,0 +1,171 @@
+namespace std.crypto.tls13
+
+import std.crypto.hkdf
+import std.crypto
+import std.crypto.hmac
+import std.crypto.sha2
+import std.memory
+
+// RFC 9846 §7.1. Encode HkdfLabel explicitly, without trailing NULs.
+private fun expand_label<Label>(dst: span<uint8>, secret: span<view uint8>, label: Label,
+                                context: span<view uint8>, size: usize): bool {
+    val n = label.size()
+    if (secret.length != size || dst.length > 255 * size) return false
+    if (n == 0 || n > 249 || context.length > 255) return false
+    val prefix: string_view = "tls13 "
+    var encoded: uint8[514] = {}
+    val bytes = span<uint8>(encoded)
+    bytes[0] = (uint8)(dst.length >> 8)
+    bytes[1] = (uint8)dst.length
+    bytes[2] = (uint8)(n + 6)
+    for (var i: usize = 0 : i < 6 : i += 1) bytes[3 + i] = prefix[i]
+    for (var i: usize = 0 : i < n : i += 1) {
+        if (label[i] >= 128) return false
+        bytes[9 + i] = label[i]
+    }
+    bytes[9 + n] = (uint8)context.length
+    for (var i: usize = 0 : i < context.length : i += 1) bytes[10 + n + i] = context[i]
+    val info = span<view uint8>(encoded).subspan(0, 10 + n + context.length)
+    if (size == 32) return hkdf_expand_sha256(dst, secret, info)
+    return hkdf_expand_sha384(dst, secret, info)
+}
+
+/** Supply the ASCII label without the "tls13 " prefix. The context for
+ * Derive-Secret is the transcript digest, including for an empty transcript.
+ * For key and IV expansion it is empty. Invalid sizes leave dst unchanged. */
+nodiscard fun tls13_expand_label_sha256(dst: span<uint8>, secret: span<view uint8>,
+                                       label: span<view uint8>, context: span<view uint8>): bool =
+    expand_label(dst, secret, label, context, 32)
+
+nodiscard fun tls13_expand_label_sha384(dst: span<uint8>, secret: span<view uint8>,
+                                       label: span<view uint8>, context: span<view uint8>): bool =
+    expand_label(dst, secret, label, context, 48)
+
+/** RFC 9846 §7.1. Derive a secret from a label and an already hashed
+ * transcript. All three byte spans must have the suite's digest size.
+ * Use Hash("") when the transcript is empty. */
+nodiscard fun tls13_derive_secret(dst: span<uint8>, secret: span<view uint8>, label: string_view,
+                                   transcript_hash: span<view uint8>): bool {
+    val size = secret.length
+    if ((size != 32 && size != 48) || dst.length != size || transcript_hash.length != size) return false
+    return expand_label<string_view>(dst, secret, label, transcript_hash, size)
+}
+
+/** RFC 9846 §7.2. Derive the next application traffic secret for one
+ * direction. Switch keys and reset the record sequence at KeyUpdate. */
+nodiscard fun tls13_update_traffic_secret(dst: span<uint8>, current: span<view uint8>): bool {
+    val size = current.length
+    if ((size != 32 && size != 48) || dst.length != size) return false
+    return expand_label<string_view>(dst, current, "traffic upd", current.subspan(0, 0), size)
+}
+
+/** RFC 9846 §7.3. Derive the record key and 12-byte IV for one direction.
+ * Use disjoint outputs. SHA-256 suites use 16 or 32-byte keys, SHA-384
+ * uses 32. Invalid lengths leave both outputs untouched. */
+nodiscard fun tls13_traffic_keys(key: span<uint8>, iv: span<uint8>, secret: span<view uint8>): bool {
+    val size = secret.length
+    if ((size != 32 && size != 48) || iv.length != 12) return false
+    if (key.length != 32 && !(size == 32 && key.length == 16)) return false
+    val empty = secret.subspan(0, 0)
+    if (!expand_label<string_view>(key, secret, "key", empty, size)) return false
+    return expand_label<string_view>(iv, secret, "iv", empty, size)
+}
+
+/** RFC 9846 §5.3. Supply a 12-byte IV and destination. Each direction
+ * starts at sequence zero under each new traffic key. Never reuse a number. */
+nodiscard fun tls13_record_nonce(dst: span<uint8>, iv: span<view uint8>, sequence: uint64): bool {
+    if (dst.length != 12 || iv.length != 12) return false
+    for (var i: usize = 0 : i < 4 : i += 1) dst[i] = iv[i]
+    for (var i: usize = 0 : i < 8 : i += 1) {
+        dst[4 + i] = iv[4 + i] ^ (uint8)(sequence >> (56 - 8 * i))
+    }
+    return true
+}
+
+// RFC 9846 §7.1. An absent input uses Hash.length zero bytes, whereas
+// an empty transcript is represented by its hash.
+private fun extract(dst: span<uint8>, salt: span<view uint8>, input: span<view uint8>) {
+    val zeros: uint8[48] = {}
+    var ikm = input
+    if (input.length == 0) ikm = span<view uint8>(zeros).subspan(0, dst.length)
+    if (dst.length == 32) hkdf_extract_sha256(dst, salt, ikm)
+    else hkdf_extract_sha384(dst, salt, ikm)
+}
+
+/** Select SHA-256 or SHA-384 with a 32 or 48-byte destination. Pass an
+ * empty PSK for a handshake without a pre-shared key. */
+nodiscard fun tls13_early_secret(dst: span<uint8>, psk: span<view uint8>): bool {
+    if (dst.length != 32 && dst.length != 48) return false
+    val zeros: uint8[48] = {}
+    extract(dst, span<view uint8>(zeros).subspan(0, dst.length), psk)
+    return true
+}
+
+/** Advance early to handshake secret with the validated key agreement
+ * output. Advance handshake to main secret with an empty input. Omit
+ * key agreement in the first step only for explicitly negotiated PSK-only
+ * mode. Never substitute an empty input after a failed key agreement. */
+nodiscard fun tls13_advance_secret(dst: span<uint8>, previous: span<view uint8>,
+                                    input: span<view uint8>): bool {
+    val size = previous.length
+    if ((size != 32 && size != 48) || dst.length != size) return false
+    val empty = previous.subspan(0, 0)
+    var hash: uint8[48] = {}
+    if (size == 32) sha256(span<uint8>(hash), empty)
+    else sha384(span<uint8>(hash), empty)
+    var salt: uint8[48] = {}
+    val out = span<uint8>(salt).subspan(0, size)
+    if (!tls13_derive_secret(out, previous, "derived", span<view uint8>(hash).subspan(0, size))) return false
+    extract(dst, span<view uint8>(salt).subspan(0, size), input)
+    secure_zero(out)
+    return true
+}
+
+enum tls13_role { client, server }
+
+/** RFC 9846 §4.5.2. Build the exact bytes to sign or verify using the
+ * signer's role and the transcript hash immediately before CertificateVerify.
+ * Supply 98 + digest length bytes. Use the original-message signature API. */
+nodiscard fun tls13_certificate_verify_input(dst: span<uint8>, signer: tls13_role,
+                                             transcript_hash: span<view uint8>): bool {
+    val n = transcript_hash.length
+    if ((n != 32 && n != 48) || dst.length != 98 + n) return false
+    var context: string_view = "TLS 1.3, client CertificateVerify"
+    if (signer == tls13_role.server) context = "TLS 1.3, server CertificateVerify"
+    else if (signer != tls13_role.client) return false
+    for (var i: usize = 0 : i < 64 : i += 1) dst[i] = 0x20
+    for (var i: usize = 0 : i < context.size() : i += 1) dst[64 + i] = context[i]
+    dst[97] = 0
+    for (var i: usize = 0 : i < n : i += 1) dst[98 + i] = transcript_hash[i]
+    return true
+}
+
+/** Compute Finished verify_data over the transcript hash *before* the
+ * Finished message. Supply a handshake traffic secret or binder key.
+ * All three lengths must equal the cipher suite digest size. */
+nodiscard fun tls13_finished(dst: span<uint8>, base_key: span<view uint8>,
+                              transcript_hash: span<view uint8>): bool {
+    val size = base_key.length
+    if ((size != 32 && size != 48) || dst.length != size || transcript_hash.length != size) return false
+    var buffer: uint8[48] = {}
+    val out = span<uint8>(buffer).subspan(0, size)
+    if (!expand_label<string_view>(out, base_key, "finished", base_key.subspan(0, 0), size)) return false
+    val key = span<view uint8>(buffer).subspan(0, size)
+    if (size == 32) hmac_sha256(dst, key, transcript_hash)
+    else hmac_sha384(dst, key, transcript_hash)
+    secure_zero(out)
+    return true
+}
+
+/** Compare the full peer Finished value. Abort the handshake on false. */
+nodiscard fun tls13_verify_finished(received: span<view uint8>, base_key: span<view uint8>,
+                                     transcript_hash: span<view uint8>): bool {
+    val size = received.length
+    if (size != 32 && size != 48) return false
+    var expected: uint8[48] = {}
+    val out = span<uint8>(expected).subspan(0, size)
+    if (!tls13_finished(out, base_key, transcript_hash)) return false
+    val ok = constant_time_equal(span<view uint8>(expected).subspan(0, size), received)
+    secure_zero(out)
+    return ok
+}

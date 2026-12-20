@@ -46,6 +46,12 @@ namespace mamba {
         std::string message;
     };
 
+    struct diagnostic_note {
+        std::size_t file_index;
+        source_span span;
+        std::string message;
+    };
+
     struct binding_diagnostic {
         source_span span;
         std::string message;
@@ -56,7 +62,8 @@ namespace mamba {
         std::optional<pack_argument> argument{};
         std::optional<template_source> selected{};
 
-        bool has_context() const { return instance || !candidates.empty() || selected || argument; }
+        std::vector<diagnostic_note> requirements{};
+        bool has_context() const { return instance || !candidates.empty() || selected || argument || !requirements.empty(); }
     };
 
     // An instance shares the original syntax and bindings. Only graphs
@@ -76,6 +83,7 @@ namespace mamba {
         template_source primary;
         // Only the first occurrence of each parameter introduces a name.
         std::vector<source_span> parameters;
+        bool constrained = false;
     };
 
     struct template_argument {
@@ -96,17 +104,45 @@ namespace mamba {
         constant_value result;
     };
 
+    // Possible values at one occurrence of a local or parameter.
+    struct integer_flow {
+        // Bounds are inclusive. A missing endpoint adds no restriction.
+        struct bounds {
+            std::optional<decimal_bound> lower, upper, excluded;
+            // Original type when every path preserves a widened integer.
+            // The endpoints above still include limits inherited from it.
+            type_symbol widened_from = type_symbol::error;
+        };
+        symbol_id symbol;
+        std::variant<decimal_bound, std::vector<decimal_bound>, bounds> values;
+        // Unreachable occurrences describe the input to the enclosing test.
+        bool unreachable = false;
+    };
+
     struct indirect_call {
         type_symbol type;
         std::optional<symbol_id> binding;
         std::optional<std::size_t> field;
     };
 
+    struct closure_capture {
+        symbol_id source;
+        symbol_id parameter;
+    };
+
+    struct closure_info {
+        symbol_id function;
+        std::vector<closure_capture> captures;
+    };
+
     struct compilation_unit_result {
         // Taking an address has no call effects. Keep indirect targets out
         // of the direct call graph, including when a local stores the address.
+        std::unordered_map<std::size_t, symbol_id> constant_references;
         std::unordered_map<std::size_t, symbol_id> function_addresses;
         std::unordered_map<std::size_t, indirect_call> indirect_calls;
+        std::map<std::size_t, closure_info> closures;
+        std::map<std::size_t, callback_paths> native_callbacks;
         struct receiver_call {
             symbol_id callee;
             std::optional<symbol_id> enclosing_receiver;
@@ -117,15 +153,21 @@ namespace mamba {
         std::vector<symbol_id> receiver_writes;
         // Retain successful calls in return order, separately for each source expression.
         std::unordered_map<std::size_t, std::vector<evaluation_step>> evaluation_steps;
+        // Keyed by the byte offset of a local declaration or read in this revision.
+        std::unordered_map<std::size_t, integer_flow> integer_values;
         std::set<std::size_t> address_arguments;
         // Key definitions by syntax node and concrete functions by symbol.
         std::unordered_map<std::size_t, template_definition> template_definitions;
         std::unordered_map<std::size_t, std::vector<template_argument>> function_arguments;
         // The first request for each instance forms an acyclic provenance chain.
         std::unordered_map<std::size_t, instantiation_site> instantiation_sites;
+        using query_scope = std::map<std::string, symbol_id, std::less<>>;
+        std::unordered_map<std::size_t, query_scope> query_scopes;
         std::unordered_map<std::size_t, bool> selected_branches; // copied if constexpr node
         std::unordered_map<std::size_t, type_symbol> substituted_types; // type argument node
         std::map<type_symbol, std::vector<template_argument>> record_arguments;
+        // Visible, unambiguous defaults for completion in this file's namespace.
+        std::map<type_symbol, std::vector<symbol_id>> interface_methods;
         std::map<std::string, type_symbol, std::less<>> record_annotations;
         // A constructor may already select a specialization before all
         // initializer expressions have been supplied in an editor buffer.
@@ -166,7 +208,7 @@ namespace mamba {
         std::set<std::size_t> constant_time_loops;
         bool crypto_primitives = false;
 
-        // Provided only by the bundled hosted standard streams.
+        // Only the bundled stream implementations supply compiler hooks.
         std::optional<symbol_id> main_cleanup;
 
         // Functions, constexpr blocks and the file initializer own graphs.
@@ -260,9 +302,18 @@ namespace mamba {
 
     [[nodiscard]] std::vector<detailed_diagnostic_view> detailed_diagnostics_for(const compilation_unit_result& result);
 
+    namespace detail { struct closure_plan; }
+
     struct compilation_context {
+        std::shared_ptr<const detail::closure_plan> closure_layouts;
         // Callees precede callers. A recursive edge to a later entry keeps its call.
         std::vector<symbol_id> inline_order;
+        struct loop_specialization {
+            symbol_id operation;
+            symbol_id factory;
+            symbol_id batch;
+        };
+        std::vector<loop_specialization> loop_specializations;
         declaration_index declarations;
         std::map<std::string, machine::target, std::less<>> machines;
         std::map<std::string, machine::overload_set, std::less<>> machine_functions;
@@ -270,6 +321,7 @@ namespace mamba {
         std::vector<machine::record_definition> machine_records;
         std::vector<compilation_unit_result> files;
         std::map<std::string, symbol_id, std::less<>> functions;
+        std::map<std::string, symbol_id, std::less<>> constants;
         struct heap_provider {
             symbol_id allocate;
             symbol_id deallocate;
@@ -359,12 +411,6 @@ namespace mamba {
             }
             return found->second;
         }
-    };
-
-    struct diagnostic_note {
-        std::size_t file_index;
-        source_span span;
-        std::string message;
     };
 
     struct template_diagnostic {

@@ -58,5 +58,8 @@ namespace mamba::detail {
 
     void infer_receivers(compilation_context& context);
     void bind_heap_provider(compilation_context& context);
+    void bind_loop_specializations(compilation_context& context, const std::function<std::string_view(std::size_t)>& source);
+    void finish_bindings(std::span<file_binding*> files);
+    void publish_constants(compilation_context& context, std::size_t index, bool diagnose_duplicates = true);
     void publish_functions(compilation_context& context, std::span<const symbol_id> functions, bool diagnose_duplicates = true);
 } // namespace mamba::detail

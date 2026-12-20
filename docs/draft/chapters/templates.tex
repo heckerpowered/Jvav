@@ -24,11 +24,11 @@ fun max<T>(a: T, b: T): T {
 
 \pnum Before deduction, match function arguments using the primary template's parameter names and defaults (\clause{expr.args}). Omitted arguments do not contribute to type deduction. A specialization does not change the names or defaults used at the call site.
 
-\pnum In a call, a \code{<} adjacent to the callee name opens a nonempty template argument list if the next token after the matching \code{>} is \code{(}. Comparisons inside parentheses do not participate in pairing. Otherwise the signs are operators. Angle comparisons in value arguments require parentheses.
+\pnum In a call, a \code{<} adjacent to the callee name opens a nonempty template argument list if the next token after the matching \code{>} is \code{(}. Comparisons inside parentheses do not participate in pairing. In a concept application \code{C<T>} the closing angle may end the expression directly. Otherwise the signs are operators. Angle comparisons in value arguments require parentheses.
 
 \pnum Look up the primary first. Explicit arguments supply a prefix of its parameters in order. Look up types at the call site. Each value argument must yield a constant before instantiation. Convert it to the declared type under \clause{types.general} and match the converted value. Excess arguments, a wrong argument kind or a failed conversion make the program ill-formed.
 
-\pnum Supply all value parameters explicitly. Deduce remaining types by matching the primary's parameter types against static argument types before call conversions. \code{T} takes the whole type. Each \code{*} in \code{T*} or a longer chain removes one unqualified pointer level. Other forms and the expected result do not contribute. Each missing parameter must receive one consistent type.
+\pnum Supply all value parameters explicitly. Deduce remaining types by matching the primary's parameter types against static argument types before call conversions. \code{T} takes the whole type. Each \code{*} in \code{T*} or a longer chain removes one unqualified pointer level. For a function type, match the corresponding parameter types and the result type recursively. Other forms and the expected result of the call do not contribute. Each missing parameter must receive one consistent type.
 
 \example{\code{max(1, 2)} deduces \code{int}. Deductions conflict in \code{max(1, 2.0)}. In \code{max<double>(1, 2.0)}, 1 converts to \code{double} after selection.}
 \end{draftclause}
@@ -57,28 +57,30 @@ constexpr fun scale<int, 0>(x: int): int = 0
 
 \pnum Pattern A is more specialized than B if B matches A and A does not match B. For this comparison, treat distinct parameters of the pattern being matched as distinct unknown types or values. Each equals only itself and retains any surrounding pointer levels. Perform the two matches independently.
 
-\pnum Select the primary if no specialization matches. Otherwise one matching specialization must be more specialized than every other match. Without such a definition the call is ambiguous and the program is ill-formed. The validity of a body does not affect ordering.
+\pnum If no specialization matches, select among the primary and its constrained overloads (\clause{temp.constraints}). Otherwise one matching specialization must be more specialized than every other match. Without such a definition the call is ambiguous and the program is ill-formed. The validity of a body does not affect ordering.
 
 \example{For a primary \code{f<T, U>}, both \code{f<int, U>} and \code{f<T, int>} match \code{f<int, int>}. Neither matches the other. Adding the full specialization \code{f<int, int>} resolves the ambiguity. The partial specialization \code{f<T, T>} accepts only pairs of identical types.}
 \end{draftclause}
 
 \clearpage
-\begin{draftclause}{Requirement expressions, concepts and constrained overloads}{temp.constraints}
+\begin{draftclause}{Concepts and constrained overloads}{temp.constraints}
 
 \pnum \code{requires \{ E \}} is a constant expression of type \code{bool}. Check name lookup, access, types and call resolution for E in the current scope after substitution. E is unevaluated and has no side effects. Any result type is permitted. In particular, \code{requires \{ false \}} is true. A requirement \code{E: R} also requires the exact static type R without implicit conversion. Separate requirements by a newline or semicolon. Check in order until one fails. An empty list or a syntax error makes the program ill-formed.
 
 \pnum An invalid expression, including a call with no match or an ambiguous call, makes its requirement false. Checking a call examines the selected signature without checking the body. Errors in independent declarations remain errors. A successful check neither proves run-time preconditions nor grants permission to perform an unsafe operation.
 
-\pnum A namespace-scope \code{concept} declares a named constraint with positional type parameters. Local parameters in parentheses supply hypothetical objects without constructing them. The definition is a constant boolean expression or a requirement list as shorthand. A concept application \code{C<T>} is a boolean constant expression. Cyclic definitions are ill-formed. Conjunction and disjunction short-circuit from left to right.
+\pnum A namespace-scope \code{concept} declares a named constraint with one or more distinct type parameters supplied explicitly by position. A function template can test value parameters directly in \code{where}. Local parameters in parentheses supply hypothetical objects without constructing them. Requirements can use the static types of function parameters whose values are unknown at compile time. The definition is a constant boolean expression or a requirement list as shorthand. A concept application \code{C<T>} is a boolean constant expression. Cyclic definitions are ill-formed. Conjunction and disjunction short-circuit from left to right.
 
-\pnum When the annotation names a visible concept application, \code{T: C<T>} declares a type parameter T and adds the constraint \code{C<T>}. The form \code{N: int} still declares a value parameter. A function template can append \code{requires (condition)} or \code{requires \{ requirements \}} to the signature. Combine constraints by conjunction. A precondition such as \code{requires x != 0} remains a call contract and never participates in selection.
+\pnum When the annotation names a visible concept application, \code{T: C<T>} declares a type parameter T and adds the constraint \code{C<T>}. The form \code{N: int} still declares a value parameter. A function template can introduce a constant boolean condition with \code{where} after the result type and before any contracts, for example \code{where C<T> \&\& N > 0} or \code{where requires \{ x.size(): int \}}. Combine constraints by conjunction. A precondition such as \code{requires x != 0} remains a call contract and never participates in selection.
 
-\pnum Function templates sharing a deduction pattern and function parameter type sequence may differ in constraints, with at most one unconstrained fallback. Deduce arguments before discarding unsatisfied candidates. Order matching specializations by \clause{temp.order}. For equivalent patterns prefer a strict superset of constraint atoms. Expand conjunctions in named concepts. Identical applications of the same concept share requirements. Separately written requirement expressions are distinct atoms. Do not infer implications between arbitrary boolean formulas. Diagnose ambiguity if no unique best candidate exists and report unsatisfied requirements if none is viable. Errors in a selected body cannot trigger fallback.
+\pnum Function templates sharing a deduction pattern and function parameter type sequence may differ in constraints, with at most one unconstrained fallback. Class and struct templates also accept constraints on type parameters. Deduce arguments before discarding unsatisfied candidates. Order matching specializations by \clause{temp.order}. For equivalent patterns prefer a strict superset of constraint atoms. Expand conjunctions in named concepts. Identical applications of the same concept share requirements. Separately written requirement expressions are distinct atoms. Do not infer implications between arbitrary boolean formulas. Diagnose ambiguity if no unique best candidate exists and report unsatisfied requirements if none is viable. Errors in a selected body cannot trigger fallback.
 
 \begin{lstlisting}[language=Jvav]
 concept Weighted<T>(x: T) = requires { x.weight: int }
 fun weight<T>(x: T): int = 0
 fun weight<T: Weighted<T>>(x: T): int = x.weight
+
+fun positive<N: int>(x: int): int where N > 0 requires x != 0 = x
 
 concept Comparable<T>(a: T, b: T) { a > b: bool }
 fun max<T: Comparable<T>>(a: T, b: T): T {
@@ -86,6 +88,39 @@ fun max<T: Comparable<T>>(a: T, b: T): T {
     return b
 }
 \end{lstlisting}
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{Interfaces and structural matching}{temp.interface}
+
+\pnum A namespace-scope \code{interface} declares instance methods. A method without a body is required. A method with a body supplies a default implementation. An interface may have type parameters. Within it \code{Self} denotes the concrete receiver type.
+
+\pnum A class or struct may list explicitly implemented interfaces after a colon following its name and template parameters. Each interface may occur once. Check the list at declaration for a concrete type and at instantiation for a record template. An ordinary interface requires explicit implementation. A \code{concept interface} also admits implicit satisfaction.
+
+\pnum The receiver must provide each required member. Match its name, arity, passing modes and substituted parameter and result types without implicit conversion. Static methods and interface defaults cannot witness requirements. Safety must agree. Preserve required purity and nonthrowing guarantees.
+
+\pnum A declaration \code{type I: P<T>} introduces an associated type. Deduce I from required member signatures and check P against I. Omitted type arguments may be deduced from these signatures. All deductions must agree. Circular satisfaction fails.
+
+\pnum The expression \code{T is P} is a boolean constant expression. A template parameter \code{T: P} imposes this constraint on T. Interface tests participate in conjunction, disjunction and negation under \clause{temp.constraints}.
+
+\pnum Member lookup first considers the receiver's own members, then defaults from explicitly implemented interfaces, then defaults from satisfied structural interfaces visible at the call site. Multiple matches at the same priority make a call ambiguous. Instantiate only the selected default body and dispatch statically on the concrete receiver.
+
+\begin{lstlisting}[language=Jvav]
+concept interface sized {
+    fun size(): usize
+    fun empty(): bool = size() == 0
+}
+
+struct buffer {
+    val count: usize
+    fun size(): usize = this.count
+}
+
+concept SizedSource<S> = S is sized
+fun test_empty<S: sized>(value: S): bool = value.empty()
+\end{lstlisting}
+
+\note{\code{buffer} can use \code{empty()} without listing \code{sized}. An ordinary interface would require \code{struct buffer : sized}.}
 \end{draftclause}
 
 \begin{draftclause}{Instantiation on demand}{temp.inst}

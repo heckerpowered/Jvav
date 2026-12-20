@@ -1,14 +1,120 @@
 // jvav:target hosted
 namespace std.net.tcp.device
 
-// Addresses are NUL-terminated numeric literals. No pointer escapes a call.
-// Status is zero on success, -1 for invalid input or a positive OS error.
-extern "C" {
-    fun jvav_tcp_connect(address: const uint8*, port: int, handle: uintptr*): int
-    fun jvav_tcp_listen(address: const uint8*, port: int, handle: uintptr*, bound_port: int*): int
-    fun jvav_tcp_accept(listener: uintptr, handle: uintptr*): int
-    fun jvav_tcp_read(handle: uintptr, data: uint8*, count: usize, received: usize*): int
-    fun jvav_tcp_write(handle: uintptr, data: const uint8*, count: usize, sent: usize*): int
-    fun jvav_tcp_shutdown_write(handle: uintptr): int
-    fun jvav_tcp_close(handle: uintptr*): int
+import std.memory
+
+// Parse numeric addresses without a host resolver. The endpoint buffer is
+// zeroed by the caller, including the IPv6 flow and scope fields.
+private fun ipv4(text: string_view, start: usize, out: span<uint8>): bool {
+    var i = start
+    for (var part: usize = 0 : part < 4 : part += 1) {
+        val first = i
+        var n = 0
+        while (i < text.size()) {
+            val c = text[i]
+            if (c < 48 || c > 57) break
+            if (i != first && n == 0) return false
+            n = n * 10 + (int)c - 48
+            if (n > 255) return false
+            i += 1
+        }
+        if (i == first) return false
+        out[part] = (uint8)n
+        if (part == 3) return i == text.size()
+        if (i >= text.size() || text[i] != 46) return false
+        i += 1
+    }
+    return false
+}
+
+private fun hex_digit(c: int): int {
+    if (c >= 48 && c <= 57) return c - 48
+    if (c >= 65 && c <= 70) return c - 55
+    if (c >= 97 && c <= 102) return c - 87
+    return -1
+}
+
+private fun ipv6(text: string_view, out: span<uint8>): bool {
+    var i: usize = 0
+    var used: usize = 0
+    var gap: usize = 17
+    if (text.size() < 2) return false
+    if (text[0] == 58) {
+        if (text[1] != 58) return false
+        gap = 0
+        i = 2
+    }
+    while (i < text.size()) {
+        if (used > 14) return false
+        val first = i
+        var n = 0
+        while (i < text.size()) {
+            val digit = hex_digit((int)text[i])
+            if (digit < 0) break
+            if (i - first == 4) return false
+            n = n * 16 + digit
+            i += 1
+        }
+        if (first == i) return false
+        if (i < text.size() && text[i] == 46) {
+            if (used > 12 || !ipv4(text, first, out.subspan(used, 4))) return false
+            used += 4
+            break
+        }
+        out[used] = (uint8)(n >> 8)
+        out[used + 1] = (uint8)n
+        used += 2
+        if (i >= text.size()) break
+        if (text[i] != 58) return false
+        i += 1
+        if (i >= text.size()) return false
+        if (text[i] == 58) {
+            if (gap != 17) return false
+            gap = used
+            i += 1
+        }
+    }
+    if (gap == 17) return used == 16
+    if (used == 16) return false
+    // Expand the single :: backwards so overlapping suffix bytes survive.
+    var end: usize = 16
+    while (used > gap) {
+        end -= 1
+        used -= 1
+        out[end] = out[used]
+        out[used] = 0
+    }
+    return true
+}
+
+private fun endpoint(text: string_view, port: int, out: span<uint8>): int {
+    if (text.empty() || text.size() > 45) return -1
+    var family = 2
+    var length = 16
+    if (!ipv4(text, 0, out.subspan(4, 4))) {
+        for (var i: usize = 4 : i < 8 : i += 1) out[i] = 0
+        if (!ipv6(text, out.subspan(8, 16))) return -1
+        family = inet6_family
+        length = 28
+    }
+    // Darwin prefixes the family with a length byte. Other targets use a 16-bit family.
+    out[0] = (uint8)(family_offset * (usize)length)
+    out[family_offset] = (uint8)family
+    out[2] = (uint8)(port >> 8)
+    out[3] = (uint8)port
+    return length
+}
+
+unsafe noexcept fun jvav_tcp_connect(address: string_view, port: int, handle: uintptr*): int {
+    var peer: uint8[28] = {}
+    val length = endpoint(address, port, span<uint8>(peer))
+    if (length < 0) return -1
+    unsafe { return open_socket(&peer[0], length, handle, nullptr) }
+}
+
+unsafe noexcept fun jvav_tcp_listen(address: string_view, port: int, handle: uintptr*, bound_port: int*): int {
+    var local: uint8[28] = {}
+    val length = endpoint(address, port, span<uint8>(local))
+    if (length < 0) return -1
+    unsafe { return open_socket(&local[0], length, handle, bound_port) }
 }

@@ -13,18 +13,127 @@ fun oct(value: int64): integer_format = integer_format(value, 8)
 fun dec(value: int64): integer_format = integer_format(value, 10)
 fun hex(value: int64): integer_format = integer_format(value, 16)
 
+private inline fun magnitude(value: int64): uint64 {
+    // Negating the minimum signed value would overflow before the cast.
+    if (value < 0) return (uint64)(-(value + 1)) + 1
+    return (uint64)value
+}
+
+private inline fun decimal_digits(value: uint64): usize {
+    // Strip eight digits at a time, then count the leading block with comparisons.
+    var digits: usize = 1
+    while (value >= 100000000) {
+        value /= 100000000
+        digits += 8
+    }
+    if (value < 10000) {
+        if (value < 100) {
+            if (value < 10) return digits
+            return digits + 1
+        }
+        if (value < 1000) return digits + 2
+        return digits + 3
+    }
+    if (value < 1000000) {
+        if (value < 100000) return digits + 4
+        return digits + 5
+    }
+    if (value < 10000000) return digits + 6
+    return digits + 7
+}
+
 /** Returns the exact byte count including the sign, or zero for an invalid base. */
-fun formatted_size(item: integer_format): usize {
+inline fun formatted_size(item: integer_format): usize {
     val base = item.base
     if (base < 2 || base > 16) return 0
     var remaining = item.value
     var size: usize = 0
     if (remaining < 0) size = 1
+    if (base == 10) return size + decimal_digits(magnitude(remaining))
     do {
         remaining /= base
         size += 1
     } while (remaining != 0)
     return size
+}
+
+// A two-byte span lets the backend combine both stores without assuming
+// alignment or a particular byte order.
+private inline fun write_decimal_pair(dst: span<uint8>, value: uint64) {
+    val pairs: string_view = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+    val index = (usize)(value % 100) * 2
+    val tens = pairs[index]
+    val ones = pairs[index + 1]
+    dst[0] = tens
+    dst[1] = ones
+}
+
+private inline fun write_decimal_quad(dst: span<uint8>, value: uint32) {
+    write_decimal_pair(dst.subspan(0, 2), value / 100)
+    write_decimal_pair(dst.subspan(2, 2), value)
+}
+
+private inline fun write_leading_digits(dst: span<uint8>, value: uint32): usize {
+    if (value < 10) {
+        dst[0] = (uint8)('0' + (int)value)
+        return 1
+    }
+    if (value < 100) {
+        write_decimal_pair(dst, value)
+        return 2
+    }
+    if (value < 1000) {
+        dst[0] = (uint8)('0' + (int)(value / 100))
+        write_decimal_pair(dst.subspan(1, 2), value)
+        return 3
+    }
+    write_decimal_quad(dst, value)
+    return 4
+}
+
+/** Write a decimal uint32 into a ten-byte reservation. Returns the number
+ * of bytes written, or zero if the reservation is smaller than ten bytes. */
+inline fun format_decimal(dst: span<uint8>, value: uint32): usize {
+    if (dst.length < 10) return 0
+    if (value < 10000) return write_leading_digits(dst, value)
+    // Keep the one- and two-digit prefixes separate so the following
+    // pairs can be stored at constant offsets.
+    if (value < 100000) {
+        dst[0] = (uint8)('0' + (int)(value / 10000))
+        write_decimal_quad(dst.subspan(1, 4), value % 10000)
+        return 5
+    }
+    if (value < 1000000) {
+        write_decimal_pair(dst, value / 10000)
+        write_decimal_quad(dst.subspan(2, 4), value % 10000)
+        return 6
+    }
+    if (value < 100000000) {
+        val n = write_leading_digits(dst, value / 10000)
+        write_decimal_quad(dst.subspan(n, 4), value % 10000)
+        return n + 4
+    }
+    val n = write_leading_digits(dst, value / 100000000)
+    write_decimal_quad(dst.subspan(n, 4), value / 10000 % 10000)
+    write_decimal_quad(dst.subspan(n + 4, 4), value % 10000)
+    return n + 8
+}
+
+private inline fun write_decimal(dst: span<uint8>, value: uint64) {
+    // A later slice may still have higher digits in value. Only emit the
+    // low digits that fit this slice, including any leading zeroes.
+    var pos = dst.length
+    while (pos >= 4) {
+        pos -= 4
+        write_decimal_quad(dst.subspan(pos, 4), (uint32)(value % 10000))
+        value /= 10000
+    }
+    if (pos >= 2) {
+        pos -= 2
+        write_decimal_pair(dst.subspan(pos, 2), value)
+        value /= 100
+    }
+    if (pos != 0) dst[0] = (uint8)('0' + (int)(value % 10))
 }
 
 /**
@@ -38,12 +147,10 @@ unsafe fun format_part(dst: uint8*, count: usize, item: integer_format, trailing
 }
 
 /** Fill exactly the reserved slice. Leave trailing low digits for the next slice. */
-fun format_into(dst: span<uint8>, item: integer_format, trailing: usize, first: bool): bool {
+inline fun format_into(dst: span<uint8>, item: integer_format, trailing: usize, first: bool): bool {
     val base = item.base
     if (dst.length == 0 || base < 2 || base > 16) return false
-    // Staying nonpositive keeps the minimum int64 representable.
     var remaining = item.value
-    if (remaining > 0) remaining = -remaining
     while (trailing != 0) {
         remaining /= base
         trailing -= 1
@@ -53,6 +160,12 @@ fun format_into(dst: span<uint8>, item: integer_format, trailing: usize, first: 
         dst[0] = '-'
         begin = 1
     }
+    if (base == 10) {
+        write_decimal(dst.subspan(begin, dst.length - begin), magnitude(remaining))
+        return true
+    }
+    // Staying nonpositive keeps the minimum int64 representable.
+    if (remaining > 0) remaining = -remaining
     var pos = dst.length
     while (pos > begin) {
         pos -= 1

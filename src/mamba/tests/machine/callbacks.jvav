@@ -33,6 +33,7 @@ noexcept fun round_trip(table: callback_table*, another: callback, mode: int): i
         table.apply = plus_one
         table.choose = select
         if (table.apply(41) != 42) return 7
+        table.sum = { a, b, c, d, e, f, g, h, i, j -> a + b + c + d + e + f + g + h + i + j }
     }
     return imported(mode) - 42
 }

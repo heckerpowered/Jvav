@@ -1,5 +1,7 @@
 #include <code_generation/llvm/emitter.h>
+#include <code_generation/llvm/debug_info.h>
 #include <code_generation/llvm/lock_retention.h>
+#include <code_generation/llvm/loop_specialization.h>
 #include <messages.h>
 
 #include <llvm/Bitcode/BitcodeReader.h>
@@ -32,7 +34,7 @@ namespace mamba::codegen {
 
             auto* cleanup = procedure(module, ".jvav.cleanup", llvm::GlobalValue::InternalLinkage);
             llvm::IRBuilder<> builder(llvm::BasicBlock::Create(module.getContext(), "entry", cleanup));
-            auto release = module.getOrInsertFunction("jvav_rt_release", builder.getVoidTy(), builder.getPtrTy());
+            auto release = module.getOrInsertFunction("std.detail.native.release", builder.getVoidTy(), builder.getPtrTy());
             for (auto it = references.rbegin(); it != references.rend(); ++it) {
                 auto* value = builder.CreateLoad(builder.getPtrTy(), *it);
                 builder.CreateCall(release, { value });
@@ -41,7 +43,7 @@ namespace mamba::codegen {
             llvm::appendToGlobalDtors(module, cleanup, 65535);
         }
 
-        addresses declare_globals(llvm::Module& module, const compilation_context& compilation, const compilation_unit_result& file, const compilation_unit& unit) {
+        addresses declare_globals(llvm::Module& module, const compilation_context& compilation, const compilation_unit_result& file, const compilation_unit& unit, debug_info* debug) {
             addresses globals;
             std::vector<llvm::GlobalVariable*> references;
             for (const auto node : unit.members) {
@@ -61,6 +63,7 @@ namespace mamba::codegen {
                 if (is_struct_type(type) || is_fixed_array(type))
                     global->setAlignment(llvm::Align(compilation.declarations.layout_of(type).alignment));
                 if (addressed) global->setVisibility(llvm::GlobalValue::HiddenVisibility);
+                if (debug) debug->declare_global(*global, id, type);
                 globals.emplace(id.index, global);
                 if (is_reference_type(type)) references.push_back(global);
             }
@@ -68,16 +71,20 @@ namespace mamba::codegen {
             return globals;
         }
 
-        void emit_file(llvm::Module& module, const compilation_context& compilation, const native_assembly& assembly, std::size_t index) {
+        void emit_file(llvm::Module& module, const compilation_context& compilation, const native_assembly& assembly, std::size_t index, module_options options) {
             const auto& file = compilation.files[index];
             const auto& tree = file.syntax.tree;
             const auto& unit = std::get<compilation_unit>(tree[tree.root].value);
-            const auto globals = declare_globals(module, compilation, file, unit);
+            std::unique_ptr<debug_info> debug;
+            if (index < options.debug_sources.size())
+                debug = std::make_unique<debug_info>(module, compilation, index, options.debug_sources[index], options.optimized);
+            const auto globals = declare_globals(module, compilation, file, unit, debug.get());
 
             if (const auto* graph = function_body(file).initializer()) {
                 // Keep the initializer visible to the linker until startup owns it.
                 auto* initializer = procedure(module, initializer_name(index), llvm::GlobalValue::ExternalLinkage);
-                function_emitter(*initializer, compilation, file, globals, assembly).emit(*graph);
+                if (debug) debug->begin_function(*initializer, std::nullopt, {}, *graph);
+                function_emitter(*initializer, compilation, file, globals, assembly, debug.get()).emit(*graph);
             }
 
             for (const auto node : unit.members) {
@@ -87,15 +94,17 @@ namespace mamba::codegen {
                 for (const auto instance : compilation.runtime_instances(id)) {
                     auto& function = declare_function(module, compilation, id, instance);
                     if (declaration->external()) continue;
-                    // Keep the private hook alive until main and its defining
-                    // file have been linked into the same module.
-                    if (file.main_cleanup == id) function.setLinkage(llvm::GlobalValue::ExternalLinkage);
+                    // Keep compiler hooks alive until the per-file modules link.
+                    if (file.main_cleanup == id || declaration->contracts.batch) function.setLinkage(llvm::GlobalValue::ExternalLinkage);
                     const auto body = compilation.runtime_body(id, instance);
                     const auto& graph = *body.flow_for(node);
-                    function_emitter(function, compilation, body, globals, assembly).emit(graph, compilation.runtime_parameters(id));
+                    const auto parameters = compilation.runtime_parameters(id);
+                    if (debug) debug->begin_function(function, id, parameters, graph);
+                    function_emitter(function, compilation, body, globals, assembly, debug.get()).emit(graph, parameters);
                     mark_mutex_operations(function, declaration->contracts);
                 }
             }
+            if (debug) debug->finalize();
         }
 
         void emit_main_cleanup(llvm::Module& module, const compilation_context& compilation) {
@@ -167,7 +176,7 @@ namespace mamba::codegen {
 
         using bitcode = llvm::SmallVector<char, 0>;
 
-        void emit_files_in_parallel(llvm::Module& module, const compilation_context& compilation, const native_assembly& assembly) {
+        void emit_files_in_parallel(llvm::Module& module, const compilation_context& compilation, const native_assembly& assembly, module_options options) {
             // LLVM values cannot cross contexts. Only the linking thread touches
             // the destination module. Workers publish complete bitcode buffers.
             const auto triple = module.getTargetTriple();
@@ -177,7 +186,7 @@ namespace mamba::codegen {
                 llvm::Module part("jvav." + std::to_string(index), context);
                 part.setTargetTriple(triple);
                 part.setDataLayout(layout);
-                emit_file(part, compilation, assembly, index);
+                emit_file(part, compilation, assembly, index, options);
 
                 bitcode bytes;
                 llvm::raw_svector_ostream stream(bytes);
@@ -206,20 +215,24 @@ namespace mamba::codegen {
         }
     } // namespace
 
-    void emit_module(llvm::Module& module, const compilation_context& compilation, const native_assembly& assembly) {
+    void emit_module(llvm::Module& module, const compilation_context& compilation, const native_assembly& assembly, module_options options) {
         if (compilation.files.size() == 1) {
-            emit_file(module, compilation, assembly, 0);
+            emit_file(module, compilation, assembly, 0, options);
         } else if (!compilation.files.empty()) {
-            emit_files_in_parallel(module, compilation, assembly);
+            emit_files_in_parallel(module, compilation, assembly, options);
         }
-        // A default may be used in another input file. Once all files are
-        // linked, only the full source function belongs to the external ABI.
+        // Defaults, closure dispatchers and batch rules can introduce cross-file
+        // calls to private functions. Internalize them after linking.
         for (const auto& [name, id] : compilation.functions) {
-            if (!std::get<function_symbol>(compilation[id].value).default_inputs) continue;
+            const auto& contracts = compilation.function_syntax(id).contracts;
+            if (!contracts.batch && !std::get<function_symbol>(compilation[id].value).default_inputs &&
+                !(compilation.closure_layouts && contracts.file_private)) continue;
             for (const auto instance : compilation.runtime_instances(id))
                 declare_function(module, compilation, id, instance).setLinkage(llvm::GlobalValue::InternalLinkage);
         }
         emit_main_cleanup(module, compilation);
+        // Match the resolved scalar operations before inlining erases their identity.
+        if (options.specialize_loops) specialize_counted_loops(module, compilation);
         expand_calls(module, compilation);
         emit_startup(module, compilation.files.size());
     }

@@ -133,6 +133,7 @@ namespace mamba {
             }
             title += ')';
             if (fn->return_type) title += ": " + brief(fn->return_type->text(text));
+            if (fn->constraint) title += " where " + brief(fn->constraint->span.text(text));
             return title;
         }
 
@@ -145,7 +146,9 @@ namespace mamba {
             const auto info = file.template_definitions.find(site.node_index);
             auto label = selected ? msg::selected_overload : msg::candidate_overload;
             if (info != file.template_definitions.end()) {
-                if (info->second.primary == site) label = selected ? msg::selected_primary : msg::template_definition;
+                if (info->second.constrained && info->second.primary == site)
+                    label = selected ? msg::selected_constrained : msg::candidate_template;
+                else if (info->second.primary == site) label = selected ? msg::selected_primary : msg::template_definition;
                 else if (info->second.parameters.empty()) label = selected ? msg::selected_full : msg::candidate_full;
                 else label = selected ? msg::selected_partial : msg::candidate_partial;
             } else if (selected && fn && fn->owner.length) {
@@ -167,7 +170,7 @@ namespace mamba {
     template_diagnostic explain_template(const compilation_context& context, std::size_t owner,
         const binding_diagnostic& diagnostic, const std::function<std::string_view(std::size_t)>& source) {
         const auto& language = context.files[owner].syntax.language;
-        template_diagnostic result{ diagnostic.message, {}, {} };
+        template_diagnostic result{ diagnostic.message, diagnostic.requirements, {} };
         std::vector<symbol_id> calls;
         for (auto id = diagnostic.instance; id; ) {
             const auto& sites = context.files[id->file_index].instantiation_sites;

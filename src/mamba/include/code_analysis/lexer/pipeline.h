@@ -7,6 +7,16 @@
 #include <span>
 
 namespace mamba {
+    enum class pipeline_stage { lexing, parsing, binding, idle };
+
+    // Called from the working thread, outside the lexer scheduling lock.
+    // A transition suspends one stage before entering another on that thread.
+    struct pipeline_observer {
+        virtual void transition(pipeline_stage from, pipeline_stage to, std::size_t completed = 0) = 0;
+    protected:
+        ~pipeline_observer() = default;
+    };
+
     struct lexer_options {
         std::size_t worker_count = 0; // Zero selects the hardware concurrency.
         // Positive target, rounded to a line boundary outside block comments.
@@ -14,6 +24,7 @@ namespace mamba {
         std::size_t chunks_per_file = 8;
         // Admission estimate for in-flight columns. An oversized chunk runs alone.
         std::size_t buffer_budget_bytes = 256 * 1024 * 1024;
+        pipeline_observer* progress = nullptr;
     };
 
     struct lexical_result {

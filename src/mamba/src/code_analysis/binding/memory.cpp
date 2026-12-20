@@ -3,7 +3,9 @@
 #include <code_analysis/binding/operators.h>
 #include <code_analysis/binding/semantics.h>
 #include <messages.h>
+#include <code_analysis/binding/match.h>
 
+#include "../proof/induction.h"
 #include "../proof/verify.h"
 
 #include <boost/multiprecision/cpp_int.hpp>
@@ -22,6 +24,7 @@ namespace mamba {
         using enum token_kind;
         const auto& params = std::get<function_symbol>(context[id].value).parameters;
         auto text = [&](const contract_operand& value) -> std::string {
+            if (const auto* call = std::get_if<contract_call>(&value)) return call->spelling;
             if (const auto* index = std::get_if<std::size_t>(&value)) return context[params[*index]].name;
             if (const auto* n = std::get_if<decimal_bound>(&value)) return (n->negative ? "-" : "") + std::to_string(n->magnitude);
             return "result";
@@ -50,8 +53,9 @@ namespace mamba {
     }
 
     void compilation_context::require_portable_storage() const {
-        const auto native = [](type_symbol type) {
+        const auto native = [&](type_symbol type) {
             while (has_array_storage(type)) type = element_type(type);
+            if (is_struct_type(type) && declarations.native_definition(type).closure_environment) return false;
             return native_memory(type) || (is_text(type) && type != type_symbol::string);
         };
         for (const auto& file : files) {
@@ -73,7 +77,7 @@ namespace mamba {
                 if (const auto* item = std::get_if<subscript_expression>(&node.value);
                     item && file.expression_for(item->array) && is_text(file.expression_for(item->array)->type)) unsupported();
                 if (call && text_instruction(call->instruction)) unsupported();
-                if (std::holds_alternative<layout_expression>(node.value) || (call && (call->instruction == instruction_kind::syscall3 || call->instruction == instruction_kind::fastfail || call->instruction == instruction_kind::assume))) unsupported();
+                if (std::holds_alternative<layout_expression>(node.value) || (call && (call->instruction == instruction_kind::native_syscall || call->instruction == instruction_kind::fastfail || call->instruction == instruction_kind::assume))) unsupported();
             }
         }
     }
@@ -273,6 +277,22 @@ namespace mamba::detail {
             }
         };
 
+        struct socket_transition {
+            key call = none;
+            bool confirmed = false;
+
+            bool operator==(const socket_transition&) const = default;
+
+            void merge(socket_transition other) {
+                call = std::min(call, other.call);
+                confirmed &= other.confirmed;
+            }
+        };
+
+        // Absent means the interval alone is known. An empty set means
+        // that the path excluded every previously possible value.
+        using constant_choices = std::optional<std::vector<decimal_bound>>;
+
         struct fact {
             interval range;
             key below = none; // A strict upper bound, either a count or array.length.
@@ -282,6 +302,10 @@ namespace mamba::detail {
             key origin = none;
             std::vector<std::pair<token_kind, key>> relations;
             std::optional<number_type> excluded;
+            constant_choices constants;
+            // Keep the original integer domain across copies and lossless
+            // widening. The actual range remains available for proofs.
+            type_symbol widened_from = type_symbol::error;
             // Inside a body the linear parameter is a local symbol index.
             std::optional<linear_result> linear;
             std::vector<key> alternatives;
@@ -294,6 +318,18 @@ namespace mamba::detail {
             key resource = none;
             ownership access = ownership::unknown;
             std::optional<allocation> storage{};
+            key acquired_at = none;
+            // A failed close may leave the handle open. Keep attempts
+            // distinct from successful closes, including across aliases.
+            socket_transition closed{};
+            socket_transition write_closed{};
+            key socket_status = none;
+
+            void record_widening(type_symbol from, type_symbol to) {
+                if (widened_from != type_symbol::error || !is_integer(from) || !is_integer(to)) return;
+                if (integer_width(from) < integer_width(to) && (is_unsigned_integer(from) || !is_unsigned_integer(to)))
+                    widened_from = from;
+            }
 
             key untracked_lifetime() const {
                 return links.empty() ? ptr.lifetime : unknown_link_lifetime;
@@ -336,6 +372,14 @@ namespace mamba::detail {
                 if (value.range.lo == limit.lo) ++value.range.lo;
                 if (value.range.hi == limit.lo) --value.range.hi;
             }
+            // Apply the branch before joining paths. A later assignment on
+            // another path can expand the interval past an excluded value.
+            if (value.constants) {
+                std::erase_if(*value.constants, [&](decimal_bound n) {
+                    const auto v = bound_value(n);
+                    return v < value.range.lo || v > value.range.hi || (op == bang_equals && limit.lo == v && limit.hi == v);
+                });
+            }
             if (other.origin != none) {
                 const auto relation = std::pair{ op, other.origin };
                 if (!std::ranges::contains(value.relations, relation)) value.relations.push_back(relation);
@@ -376,6 +420,8 @@ namespace mamba::detail {
                 return { { value, value } };
             }
             if (const auto* index = std::get_if<key>(&term)) return *index < arguments.size() ? arguments[*index] : fact{};
+            // A call must be proved from its definition by the symbolic evaluator.
+            if (std::holds_alternative<contract_call>(term)) return {};
             return result;
         }
 
@@ -388,7 +434,44 @@ namespace mamba::detail {
             return { static_cast<std::uint64_t>(value < 0 ? -value : value), value < 0 };
         }
 
+        // Keep small, complete alternatives across branches and calls. A
+        // singleton needs no allocation until it meets a different value.
+        void join_constants(constant_choices& choices, interval prior, const fact& incoming) {
+            if (!choices && (prior.lo != prior.hi || prior == incoming.range)) return;
+            if (!incoming.constants && incoming.range.lo != incoming.range.hi) {
+                choices.reset();
+                return;
+            }
+            if (!choices) choices.emplace().push_back(literal(prior.lo));
+            auto append = [&](decimal_bound n) {
+                if (!std::ranges::contains(*choices, n)) choices->push_back(n);
+            };
+            if (incoming.constants) {
+                for (const auto n : *incoming.constants) append(n);
+            } else append(literal(incoming.range.lo));
+            if (choices->size() > 4) choices.reset();
+            else std::ranges::sort(*choices, {}, bound_value);
+        }
+
         fact constant(number_type n) { return { { n, n } }; }
+
+        bool proves_comparison(const fact& left, token_kind op, const fact& right) {
+            if ((left.constants && left.constants->empty()) || (right.constants && right.constants->empty())) return false;
+            if (proves(left, op, right)) return true;
+            if (!left.constants && !right.constants) return false;
+
+            // An interval can include gaps, e.g. a fee of either 0 or 800.
+            // A comparison must hold for every remaining pair of choices.
+            auto every = [](const fact& value, auto test) {
+                if (!value.constants) return test(value);
+                return std::ranges::all_of(*value.constants, [&](decimal_bound n) {
+                    return test(constant(bound_value(n)));
+                });
+            };
+            return every(left, [&](const fact& a) {
+                return every(right, [&](const fact& b) { return proves(a, op, b); });
+            });
+        }
 
         fact sized_value(interval length) {
             fact result{ length };
@@ -434,6 +517,7 @@ namespace mamba::detail {
         // only if every return establishes it against the same entry value.
         struct return_facts {
             std::optional<interval> range;
+            constant_choices constants;
             bool nonzero = true;
             bool only_parameters = true;
             std::vector<key> returned;
@@ -451,8 +535,10 @@ namespace mamba::detail {
                             comparisons.push_back({ true, result_operand{}, op, i });
                     }
                     range = result.range;
+                    constants = result.constants;
                     linear = result.linear;
                 } else {
+                    join_constants(constants, *range, result);
                     merge(*range, result.range, {}, false);
                     if (linear != result.linear) linear.reset();
                 }
@@ -508,6 +594,7 @@ namespace mamba::detail {
                 };
                 if (range) {
                     bounds_for(result_operand{}, *range, limits, nonzero, false);
+                    if (constants) output.returned_constants = *constants;
                     for (key i = 0; i < comparisons.size(); ++i) {
                         auto test = comparisons[i];
                         if (i + 1 < comparisons.size() && comparisons[i + 1].right == test.right) {
@@ -573,6 +660,13 @@ namespace mamba::detail {
                         if (const auto id = source.symbol_for({ i })) {
                             for (auto param : std::get<function_symbol>(context[*id].value).parameters) scopes[param.index] = i;
                         }
+                    } else if (const auto* selection = std::get_if<match_statement>(&syntax)) {
+                        if (selection->subject) local(*selection->subject, i);
+                        for (const auto& arm : selection->arms) {
+                            for (auto field : arm.bindings) local(field, arm.body.index);
+                            local(arm.body, arm.body.index);
+                        }
+                        if (selection->fallback) local(*selection->fallback, selection->fallback->index);
                     } else if (const auto* loop = std::get_if<for_statement>(&syntax)) {
                         local(loop->initializer, i);
                         local(loop->body, i);
@@ -602,6 +696,11 @@ namespace mamba::detail {
             }
         };
 
+        struct flow_observations {
+            std::unordered_map<key, integer_flow> integers;
+            std::vector<binding_diagnostic> warnings;
+        };
+
         class memory_checker {
             const compilation_context& context;
             std::span<const std::optional<file_layout>> layouts;
@@ -612,10 +711,13 @@ namespace mamba::detail {
             const language_pack& language;
             std::unordered_set<key> reported;
             unsigned proof_attempts = 0;
+            std::set<std::pair<key, key>> resource_warnings;
             bool diagnosing = false;
             std::optional<symbol_id> current_function;
+            std::optional<proof::sum_loop> sum_loop;
             std::vector<fact> entry_arguments;
             inferred_contracts* collecting = nullptr;
+            flow_observations* observations = nullptr;
             return_facts exits;
 
             // Only ranges cross the call boundary. Origins and addresses use
@@ -666,15 +768,20 @@ namespace mamba::detail {
                 if (!diagnosing || proves(left, op, right)) return true;
                 if (!current_function) return false;
                 const auto& declared = context.function_syntax(*current_function).contracts;
-                if (declared.accepts_all) return false;
+                // Suggestions never discharge an obligation. Without a written
+                // constraint the operation itself decides whether proof is mandatory.
+                if (declared.accepts_all || (!collecting && !declared.constrains_inputs())) return false;
                 const auto a = entry_operand(left);
                 const auto b = entry_operand(right);
                 if (!a || !b || *a == *b || (std::holds_alternative<decimal_bound>(*a) && std::holds_alternative<decimal_bound>(*b)))
                     return false;
                 comparison_contract test{ false, *a, op, *b, tree[where].span, guard ? guard : path_guard(values) };
                 if (collecting) {
-                    auto& out = declared.infer_preconditions() ? collecting->conditions : collecting->missing;
-                    if (!std::ranges::contains(out, test)) out.push_back(test);
+                    if (goal.kind != proof::check::none && supplied.empty() && proof_attempts < 12) {
+                        ++proof_attempts;
+                        if (proof::implied(context, *current_function, where, goal)) return true;
+                    }
+                    if (!std::ranges::contains(collecting->missing, test)) collecting->missing.push_back(test);
                 } else {
                     contract_error(where, msg::missing_precondition, describe_contract(context, *current_function, test), goal);
                 }
@@ -696,7 +803,7 @@ namespace mamba::detail {
                 source.binding_diagnostics.push_back(std::move(diagnostic));
             }
 
-            void contract_error(node_id node, message_id<1> message, const std::string& name, proof::obligation goal = {}) {
+            void contract_error(node_id node, message_id<1> message, std::string_view name, proof::obligation goal = {}) {
                 if (diagnosing && !collecting) report_failure(node, language(message, name), goal);
             }
 
@@ -725,17 +832,18 @@ namespace mamba::detail {
 
             void enter(state& values, node_id owner) {
                 current_function = file.symbol_for(owner);
+                sum_loop = current_function ? proof::summation(context, *current_function) : std::nullopt;
                 entry_arguments.clear();
                 assumptions.clear();
                 if (!current_function) return;
                 const auto& fn = std::get<function_symbol>(context[*current_function].value);
-                // Derive requirements afresh on every pass. Reusing the old
-                // requirements as assumptions would hide their own cause.
+                // Only audited safety requirements can narrow a subsequent
+                // inference pass. Suggested ordinary preconditions never do.
                 const auto& declared = context.function_syntax(*current_function).contracts;
                 assumptions = collecting ? declared.conditions : conditions_for(*current_function);
                 if (collecting)
                     for (const auto& test : collecting->conditions)
-                        if (test.safety || declared.infer_preconditions()) assumptions.push_back(test);
+                        if (test.safety) assumptions.push_back(test);
                 for (auto id : fn.parameters) {
                     auto value = get(values, id.index);
                     const auto& param = std::get<parameter_symbol>(context[id].value);
@@ -748,7 +856,7 @@ namespace mamba::detail {
                     }
                     if ((is_integer(param.type) || param.type == type_symbol::boolean || sequence(param.type)) && param.borrow == borrow_kind::none)
                         value.origin = id.index;
-                    if (param.borrow == borrow_kind::none && (is_enum_type(param.type) || is_opaque_type(param.type) || is_pointer(param.type)))
+                    if (param.borrow == borrow_kind::none && (is_enum_type(param.type) || is_opaque_type(param.type) || is_pointer(param.type) || is_class_type(param.type)))
                         value.resource = id.index;
                     if (!supplied.empty() && value.origin != none)
                         restrict_value(value, double_equals, fact{ supplied[entry_arguments.size()] });
@@ -794,8 +902,29 @@ namespace mamba::detail {
                 return entries;
             }
 
+            void check_unreleased(const state& values, node_id where, key returned, bool normal) {
+                if (!current_function || !diagnosing || collecting) return;
+                const auto& fn = std::get<function_symbol>(context[*current_function].value);
+                const auto& clauses = context.function_syntax(*current_function).contracts.ownership;
+                for (const auto& [id, value] : values) {
+                    if (value.acquired_at == none || value.access == ownership::unknown || value.access == ownership::released) continue;
+                    if (normal && value.resource != none && (returned == value.resource || std::ranges::any_of(clauses, [&](const auto& clause) {
+                        return clause.effect == ownership_effect::acquire && clause.parameter < fn.parameters.size() &&
+                               fn.parameters[clause.parameter].index == value.resource;
+                    }))) continue;
+                    if (!resource_warnings.emplace(where.index, value.acquired_at).second) continue;
+                    const auto origin = value.resource == none ? id : value.resource;
+                    const auto span = where.index == fn.declaration.index ? context[*current_function].name_span : tree[where].span;
+                    binding_diagnostic warning{ span, language(msg::ownership_unbalanced, source.symbols[origin].name),
+                                                diagnostic_severity::warning };
+                    warning.notes.push_back({ tree.nodes[value.acquired_at].span, language(msg::ownership_obtained) });
+                    source.binding_diagnostics.push_back(std::move(warning));
+                }
+            }
+
             void check_return(const state& values, node_id where, const fact& result) {
                 if (!current_function) return;
+                check_unreleased(values, where, result.resource, true);
                 const auto& item = context[*current_function];
                 if (collecting && diagnosing) {
                     const auto type = std::get<function_symbol>(item.value).return_type;
@@ -844,7 +973,7 @@ namespace mamba::detail {
                 for (const auto& test : context.function_syntax(*current_function).contracts.conditions) {
                     if (test.postcondition && !proves(operand(test.left, entry_arguments, result), test.operation,
                                                       operand(test.right, entry_arguments, result)))
-                        contract_error(where, msg::postcondition_failed, item.name, { proof::check::postcondition, &test });
+                        contract_error(where, msg::postcondition_failed, proof::function_name(context, *current_function), { proof::check::postcondition, &test });
                 }
             }
 
@@ -894,6 +1023,38 @@ namespace mamba::detail {
                 result.range = limits(source.symbols[id], t);
                 if (is_fixed_array(t)) result.ptr = { id, { 0, 0 }, fixed_length(t), none, scope(id), false, true };
                 return result;
+            }
+
+            void observe_integer(node_id node, source_span span, const fact& value, bool unreachable = false) const {
+                if (!context.trace_evaluation) return;
+                const auto id = file.symbol_for(node);
+                if (!id || id->file_index != current_function->file_index || !layout.scopes.contains(id->index)) return;
+                const auto type = symbol_type(id->index);
+                if (!is_integer(type) || integer_width(type) > 64) return;
+                const auto base = limits(context[*id], type);
+                const auto range = value.range;
+                if (range.lo > range.hi || !contains(base, range)) return;
+
+                auto record = [&](auto values) {
+                    observations->integers.insert_or_assign(span.offset, integer_flow{ *id, std::move(values), unreachable });
+                };
+                if (value.constants) {
+                    if (value.constants->empty()) return;
+                    if (value.constants->size() == 1) record(value.constants->front());
+                    else record(*value.constants);
+                    return;
+                }
+                if (range.lo == range.hi) {
+                    if (value.excluded != range.lo) record(literal(range.lo));
+                    return;
+                }
+                integer_flow::bounds info;
+                info.widened_from = value.widened_from;
+                if (range.lo > base.lo) info.lower = literal(range.lo);
+                if (range.hi < base.hi) info.upper = literal(range.hi);
+                if (value.excluded && range.lo < *value.excluded && *value.excluded < range.hi)
+                    info.excluded = literal(*value.excluded);
+                if (info.lower || info.upper || info.excluded) record(info);
             }
 
             key length_receiver(node_id node) const {
@@ -990,6 +1151,9 @@ namespace mamba::detail {
                     if (value.resource == id) {
                         value.resource = none;
                         value.access = ownership::unknown;
+                        value.acquired_at = none;
+                        value.closed = {};
+                        value.write_closed = {};
                     }
                     if (value.below == id) value.below = none;
                     if (value.ptr.count == id) value.ptr.count = none;
@@ -1044,7 +1208,7 @@ namespace mamba::detail {
                         type != bound(where).type || !std::holds_alternative<call_expression>(tree[ungroup(where)].value))
                         value.storage.reset();
                 }
-                if (value.resource == none && (is_enum_type(type) || is_opaque_type(type) || is_pointer(type)) &&
+                if (value.resource == none && (is_enum_type(type) || is_opaque_type(type) || is_pointer(type) || is_class_type(type)) &&
                     std::holds_alternative<variable_symbol>(source.symbols[id].value)) value.resource = id;
                 if (value.below == id) value.below = none;
                 if (value.ptr.count == id) value.ptr.count = none;
@@ -1075,52 +1239,75 @@ namespace mamba::detail {
                 p.nonnull = nonnull;
             }
 
+            void join_fact(fact& value, const fact& incoming, interval bounds, bool widen) const {
+                join_constants(value.constants, value.range, incoming);
+                if (value.widened_from != incoming.widened_from) value.widened_from = type_symbol::error;
+                merge(value.range, incoming.range, bounds, widen);
+                join_origins(value, incoming);
+                if (value.resource != incoming.resource) {
+                    value.resource = none;
+                    if (value.access == ownership::held) value.access = ownership::mixed;
+                }
+                if (value.access != incoming.access) value.access = ownership::mixed;
+                value.acquired_at = std::min(value.acquired_at, incoming.acquired_at);
+                value.closed.merge(incoming.closed);
+                value.write_closed.merge(incoming.write_closed);
+                if (value.socket_status != incoming.socket_status) value.socket_status = none;
+                if (!incoming.storage) value.storage.reset();
+                else if (value.storage) value.storage->intersect(*incoming.storage);
+                if (value.linear != incoming.linear) value.linear.reset();
+                if (value.element_lengths && incoming.element_lengths) {
+                    if (widen && value.element_lengths != incoming.element_lengths) value.element_lengths.reset();
+                    else merge(*value.element_lengths, *incoming.element_lengths, {}, false);
+                } else value.element_lengths.reset();
+                if (value.excluded != incoming.excluded) value.excluded.reset();
+                std::erase_if(value.relations, [&](auto relation) { return !std::ranges::contains(incoming.relations, relation); });
+                if (value.below != incoming.below) value.below = none;
+                const auto unknown_lifetime = std::min(value.untracked_lifetime(), incoming.untracked_lifetime());
+                for (auto& [path, link] : value.links) {
+                    const auto it = incoming.links.find(path);
+                    address unknown;
+                    unknown.lifetime = incoming.ptr.lifetime;
+                    join_address(link, it == incoming.links.end() ? unknown : it->second, widen);
+                }
+                for (const auto& [path, link] : incoming.links) {
+                    if (value.links.contains(path)) continue;
+                    auto& prior = value.links[path];
+                    prior.lifetime = value.ptr.lifetime;
+                    join_address(prior, link, widen);
+                }
+                if (!value.links.empty()) value.unknown_link_lifetime = unknown_lifetime;
+                join_address(value.ptr, incoming.ptr, widen);
+            }
+
             // Only facts shared by all predecessors survive. Widen growing
             // loop ranges at the header, then apply the test again on entry.
             bool join(state& old, const state& next, bool widen) const {
                 bool changed = false;
                 for (const auto& [id, value] : next) {
                     if ((value.ptr.lifetime != none || value.ptr.bounded || !value.links.empty() ||
-                         value.access != ownership::unknown) && !old.contains(id)) old.emplace(id, get(old, id));
+                         value.access != ownership::unknown || value.closed.call != none || value.write_closed.call != none) &&
+                        !old.contains(id)) old.emplace(id, get(old, id));
                 }
                 for (auto& [id, value] : old) {
                     const auto incoming = get(next, id);
                     const auto before = value;
-                    merge(value.range, incoming.range, limits(source.symbols[id], symbol_type(id)), widen);
-                    join_origins(value, incoming);
-                    if (value.resource != incoming.resource) {
-                        value.resource = none;
-                        if (value.access == ownership::held) value.access = ownership::mixed;
-                    }
-                    if (value.access != incoming.access) value.access = ownership::mixed;
-                    if (!incoming.storage) value.storage.reset();
-                    else if (value.storage) value.storage->intersect(*incoming.storage);
-                    if (value.linear != incoming.linear) value.linear.reset();
-                    if (value.element_lengths && incoming.element_lengths) {
-                        if (widen && value.element_lengths != incoming.element_lengths) value.element_lengths.reset();
-                        else merge(*value.element_lengths, *incoming.element_lengths, {}, false);
-                    } else value.element_lengths.reset();
-                    if (value.excluded != incoming.excluded) value.excluded.reset();
-                    std::erase_if(value.relations, [&](auto relation) { return !std::ranges::contains(incoming.relations, relation); });
-                    if (value.below != incoming.below) value.below = none;
-                    const auto unknown_lifetime = std::min(value.untracked_lifetime(), incoming.untracked_lifetime());
-                    for (auto& [path, link] : value.links) {
-                        const auto it = incoming.links.find(path);
-                        address unknown;
-                        unknown.lifetime = incoming.ptr.lifetime;
-                        join_address(link, it == incoming.links.end() ? unknown : it->second, widen);
-                    }
-                    for (const auto& [path, link] : incoming.links) {
-                        if (value.links.contains(path)) continue;
-                        auto& prior = value.links[path];
-                        prior.lifetime = value.ptr.lifetime;
-                        join_address(prior, link, widen);
-                    }
-                    if (!value.links.empty()) value.unknown_link_lifetime = unknown_lifetime;
-                    join_address(value.ptr, incoming.ptr, widen);
+                    join_fact(value, incoming, limits(source.symbols[id], symbol_type(id)), widen);
                     changed |= value != before;
                 }
                 return changed;
+            }
+
+            void refine_socket_status(state& values, node_id status, node_id zero) const {
+                if (read(values, zero).range != interval{ 0, 0 }) return;
+                const auto node = ungroup(status);
+                const auto slot = name(node);
+                const auto call = slot == none ? node.index : get(values, slot).socket_status;
+                if (call == none) return;
+                for (auto& [id, value] : values) {
+                    if (value.closed.call == call) value.closed.confirmed = true;
+                    if (value.write_closed.call == call) value.write_closed.confirmed = true;
+                }
             }
 
             void refine(state& values, node_id condition, bool truth) const {
@@ -1158,8 +1345,20 @@ namespace mamba::detail {
                         return;
                     }
                     const auto target = file.symbol_for(condition);
-                    if (!truth || !target) return;
+                    if (!target) return;
                     const auto* fn = std::get_if<function_symbol>(&context[*target].value);
+                    if (fn && fn->socket == socket_effect::probe) {
+                        const auto receiver = name(call->arguments.front());
+                        if (receiver == none) return;
+                        const auto resource = get(values, receiver).resource;
+                        if (resource == none) return;
+                        for (auto& [id, value] : values) {
+                            if (value.resource == resource)
+                                value.closed = truth ? socket_transition{} : socket_transition{ condition.index, true };
+                        }
+                        return;
+                    }
+                    if (!truth) return;
                     if (!fn || fn->parameters.size() != call->arguments.size()) return;
                     // A later argument may overwrite an earlier one. Only
                     // refine stable names in calls with simple arguments.
@@ -1189,6 +1388,10 @@ namespace mamba::detail {
                     const auto inverse = negated(op);
                     if (!inverse) return;
                     op = *inverse;
+                }
+                if (op == double_equals) {
+                    refine_socket_status(values, test->left, test->right);
+                    refine_socket_status(values, test->right, test->left);
                 }
                 if (op == double_equals || op == bang_equals) {
                     auto constrain_null = [&](node_id pointer, node_id other) {
@@ -1498,8 +1701,8 @@ namespace mamba::detail {
                     const auto bounds = domain(comparison_type);
                     if (const auto inverse = negated(op); inverse && is_integer(comparison_type) &&
                         contains(bounds, left.range) && contains(bounds, right.range)) {
-                        if (proves(left, op, right)) return constant(1);
-                        if (proves(left, *inverse, right)) return constant(0);
+                        if (proves_comparison(left, op, right)) return constant(1);
+                        if (proves_comparison(left, *inverse, right)) return constant(0);
                     }
                 }
                 if (op == plus && is_text(output)) {
@@ -1932,14 +2135,17 @@ namespace mamba::detail {
                 return result;
             }
 
-            void set_ownership(state& values, key id, ownership access) const {
+            void set_ownership(state& values, key id, ownership access, key acquisition = none) const {
                 if (id == none) return;
                 auto value = get(values, id);
                 if (value.resource == none) value.resource = id;
-                for (auto& [other, alias] : values)
-                    if (alias.resource == value.resource) alias.access = access;
-                value.access = access;
+                const auto resource = value.resource;
                 values[id] = std::move(value);
+                for (auto& [other, alias] : values) {
+                    if (alias.resource != resource) continue;
+                    alias.access = access;
+                    alias.acquired_at = acquisition;
+                }
             }
 
             void require_ownership(const state& values, node_id node, node_id argument, const fact& captured, bool safety) {
@@ -1968,6 +2174,29 @@ namespace mamba::detail {
                 error(argument, msg::ownership_required);
             }
 
+            void apply_socket(state& values, node_id node, socket_effect effect, const fact& receiver, fact& result) {
+                if (effect == socket_effect::none || effect == socket_effect::probe || receiver.resource == none) return;
+                const bool writing = effect == socket_effect::write || effect == socket_effect::shutdown_write;
+                const bool closed = receiver.closed.call != none;
+                if (diagnosing && !collecting && (closed || (writing && receiver.write_closed.call != none))) {
+                    const auto event = closed ? receiver.closed : receiver.write_closed;
+                    const auto message = closed ? (event.confirmed ? msg::socket_closed : msg::socket_pending) :
+                                                  (event.confirmed ? msg::socket_write_closed : msg::socket_write_pending);
+                    if (resource_warnings.emplace(node.index, event.call).second) {
+                        binding_diagnostic warning{ tree[node].span, language(message), diagnostic_severity::warning };
+                        warning.notes.push_back({ tree.nodes[event.call].span, language(msg::socket_event) });
+                        source.binding_diagnostics.push_back(std::move(warning));
+                    }
+                }
+                if (effect != socket_effect::close && effect != socket_effect::shutdown_write) return;
+                result.socket_status = node.index;
+                for (auto& [id, alias] : values) {
+                    if (alias.resource != receiver.resource) continue;
+                    auto& event = effect == socket_effect::close ? alias.closed : alias.write_closed;
+                    event = { node.index, event.confirmed };
+                }
+            }
+
             void apply_ownership(state& values, const call_expression& call, const function_contracts& contracts,
                                  std::span<const fact> captured) {
                 // Postconditions apply only on normal return, after all arguments
@@ -1986,7 +2215,7 @@ namespace mamba::detail {
                     const auto before = get(values, id).access;
                     const bool acquire = clause.effect == ownership_effect::acquire;
                     if (acquire && (before == ownership::held || before == ownership::mixed)) error(argument, msg::ownership_held);
-                    set_ownership(values, id, acquire ? ownership::held : ownership::released);
+                    set_ownership(values, id, acquire ? ownership::held : ownership::released, acquire ? argument.index : none);
                 }
             }
 
@@ -2122,7 +2351,7 @@ namespace mamba::detail {
                     auto iteration = values;
                     iteration[id] = fact{ domain(symbol_type(id)) };
                     const auto output = evaluate(iteration, body);
-                    if (call.instruction == instruction_kind::sequence_map && output.ptr.lifetime != none)
+                    if (output.ptr.lifetime != none && type(node) != type_symbol::void_type)
                         error(body, msg::address_escape);
                     iteration.erase(id);
                     return iteration;
@@ -2135,6 +2364,16 @@ namespace mamba::detail {
 
             fact invoke(state& values, node_id node, const call_expression& call, std::span<const fact> outer = {}) {
                 if (iteration_instruction(call.instruction)) return iterate(values, node, call);
+                if (call.instruction == instruction_kind::indexed_iterator && is_struct_type(type(node))) {
+                    const auto input = call.arguments.front();
+                    auto cursor = read(values, node);
+                    if (is_fixed_array(type(input))) {
+                        fact storage;
+                        storage.ptr = place(values, input);
+                        store_field(cursor, { 0, 0 }, pointer_to(fixed_element(type(input)), true), storage);
+                    } else store_field(cursor, { 0 }, type(input), evaluate(values, input));
+                    return cursor;
+                }
                 if (vector_instruction(call.instruction)) {
                     for (auto arg : call.arguments) {
                         const auto input = evaluate(values, arg);
@@ -2205,7 +2444,7 @@ namespace mamba::detail {
                 }
                 if (call.instruction == instruction_kind::assume_bounds)
                     return assume_range(values, node, call, tree[node].unsafe_context);
-                if (call.instruction == instruction_kind::syscall3) {
+                if (call.instruction == instruction_kind::native_syscall) {
                     for (auto arg : call.arguments) evaluate(values, arg);
                     invalidate_aliases(values);
                     return read(values, node);
@@ -2301,6 +2540,9 @@ namespace mamba::detail {
                 if (!signature.is_noexcept()) record_exception(values);
                 apply_ownership(values, call, function.contracts, inputs);
                 auto result = read(values, node);
+                if (!signature.inferred.returned_constants.empty() && result.range.lo != result.range.hi)
+                    result.constants = signature.inferred.returned_constants;
+                if (!inputs.empty()) apply_socket(values, node, signature.socket, inputs.front(), result);
                 if (signature.allocation == allocation_effect::allocate) {
                     auto& storage = result.storage.emplace();
                     storage.length = exact_size(inputs[1].range);
@@ -2335,7 +2577,12 @@ namespace mamba::detail {
                 }
                 const auto& returned = signature.inferred.returned_parameters;
                 if (!returned.empty()) {
+                    const auto source_type = [&](key i) {
+                        if (inputs[i].widened_from != type_symbol::error) return inputs[i].widened_from;
+                        return std::get<parameter_symbol>(context[signature.parameters[i]].value).type;
+                    };
                     const auto& first = inputs[returned.front()];
+                    auto from = source_type(returned.front());
                     auto range = first.range;
                     result.origin = first.origin;
                     result.alternatives = first.alternatives;
@@ -2343,17 +2590,34 @@ namespace mamba::detail {
                     for (auto i : returned) {
                         merge(range, inputs[i].range, {}, false);
                         join_origins(result, inputs[i]);
+                        if (from != source_type(i)) from = type_symbol::error;
                         if (inputs[i].linear != result.linear) result.linear.reset();
                     }
+                    result.record_widening(from, signature.return_type);
                     restrict_value(result, double_equals, fact{ range });
                     if (std::ranges::all_of(returned, [&](key i) { return proves(inputs[i], bang_equals, constant(0)); }))
                         restrict_value(result, bang_equals, constant(0));
                 }
+                std::optional<bool> constant_domain;
                 for (const auto& condition : conditions) {
                     if (condition.when_result_true) continue;
                     const auto left = operand(condition.left, inputs, result);
                     const auto right = operand(condition.right, inputs, result);
                     if (!condition.postcondition) {
+                        // Global initializers have no enclosing function to replay.
+                        if (!current_function && diagnosing && (std::holds_alternative<contract_call>(condition.left) ||
+                                                               std::holds_alternative<contract_call>(condition.right))) {
+                            if (!constant_domain) {
+                                std::vector<decimal_bound> constants;
+                                for (const auto& input : inputs) {
+                                    if (input.range.lo != input.range.hi || input.range.lo < -number_type(UINT64_MAX) ||
+                                        input.range.hi > UINT64_MAX) break;
+                                    constants.push_back(literal(input.range.lo));
+                                }
+                                constant_domain = constants.size() == inputs.size() && proof::accepts_constants(context, *target, constants);
+                            }
+                            if (*constant_domain) continue;
+                        }
                         std::optional<contract_guard> guard;
                         if (condition.guard) {
                             const auto& flag = inputs[condition.guard->parameter];
@@ -2421,8 +2685,26 @@ namespace mamba::detail {
                 if (const auto* var = std::get_if<variable_declaration>(&syntax)) {
                     auto value = evaluate(values, var->initializer);
                     const auto id = file.symbol_for(node)->index;
+                    if (const auto* input = file.expression_for(var->initializer)) value.record_widening(input->type, symbol_type(id));
                     if (!is_fixed_array(symbol_type(id))) assign(values, id, value, var->initializer);
+                    if (observations && diagnosing) observe_integer(node, var->name, value);
                     return {};
+                }
+                if (const auto* selection = std::get_if<match_statement>(&syntax)) {
+                    std::optional<fact> result;
+                    analyze_match(*selection, values,
+                        [&](state& path, node_id child) { evaluate(path, child); },
+                        [&](state& path, node_id test, bool truth) { refine(path, test, truth); },
+                        [&](state& into, const state& from) { join(into, from, false); },
+                        [&](state& path, node_id body) {
+                            auto value = evaluate(path, body);
+                            if (!result) {
+                                result = std::move(value);
+                                return;
+                            }
+                            join_fact(*result, value, domain(type(node)), false);
+                        });
+                    return result.value_or(fact{});
                 }
                 if (const auto* attempt = std::get_if<try_expression>(&syntax)) {
                     auto outer = std::exchange(exceptional, std::nullopt);
@@ -2525,6 +2807,9 @@ namespace mamba::detail {
                     if (op->operation == plus) return value;
                     if (op->operation == bang && value.range.lo == value.range.hi) return constant(value.range.lo == 0 ? 1 : 0);
                     if (op->operation == minus && is_integer(type(node)) && integer_width(type(node)) <= 64) {
+                        // The positive magnitude of -2147483648 does not fit
+                        // in int. Binding folds the signed literal at this node.
+                        if (!std::holds_alternative<std::monostate>(bound(node).constant)) return read(values, node);
                         const auto limits = domain(type(node));
                         if (contains(limits, value.range)) {
                             fact result{ wrapped({ -value.range.hi, -value.range.lo }, limits) };
@@ -2541,7 +2826,7 @@ namespace mamba::detail {
                     if (op->operation == open_parenthesis) {
                         const auto from = type(op->operand);
                         const auto to = type(node);
-                        if (is_pointer(to) && (is_integer(from) || (is_pointer(from) && pointee(from) == type_symbol::void_type))) {
+                        if (is_pointer(to) && (is_integer(from) || is_opaque_type(from) || (is_pointer(from) && pointee(from) == type_symbol::void_type))) {
                             if (!tree[node].unsafe_context) error(node, msg::unsafe_required);
                             if (value.ptr.cv & ~qualifiers(to)) error(node, msg::storage_required);
                             if (is_integer(from) && value.range == interval{ 0, 0 }) value.ptr.null = true;
@@ -2578,7 +2863,10 @@ namespace mamba::detail {
                         }
                         if (is_integer(to) && (is_integer(from) || from == type_symbol::boolean)) {
                             const auto limits = domain(to);
-                            if (value.range.lo >= limits.lo && value.range.hi <= limits.hi) return value;
+                            if (contains(limits, value.range)) {
+                                value.record_widening(from, to);
+                                return value;
+                            }
                         }
                     }
                     return read(values, node);
@@ -2632,6 +2920,7 @@ namespace mamba::detail {
                     auto value = evaluate(values, assignment->value);
                     if (assignment->operation != equals)
                         value = calculate(values, node, compound_operation(assignment->operation), before, value, type(node), assignment->value);
+                    else value.record_widening(type(assignment->value), type(node));
                     if (dest.root != none && value.ptr.lifetime != none) {
                         const auto* param = std::get_if<parameter_symbol>(&source.symbols[dest.root].value);
                         if (param && param->borrow != borrow_kind::none) error(node, msg::address_escape);
@@ -2659,7 +2948,10 @@ namespace mamba::detail {
                     }
                     return value;
                 }
-                return read(values, node);
+                auto result = read(values, node);
+                if (observations && diagnosing && std::holds_alternative<name_expression>(syntax))
+                    observe_integer(node, tree[node].span, result);
+                return result;
             }
 
             std::optional<bool> transfer(const basic_block& block, state& values) {
@@ -2671,11 +2963,14 @@ namespace mamba::detail {
                 }
                 if (const auto* raised = std::get_if<throw_terminator>(&block.terminator)) {
                     evaluate(values, raised->expression);
+                    if (block.handlers.empty()) check_unreleased(values, raised->expression, none, false);
                     record_exception(values);
                 }
                 if (const auto* exit = std::get_if<return_terminator>(&block.terminator)) {
                     const auto result = std::get<return_statement>(tree[exit->statement].value).expression;
-                    const auto value = result ? evaluate(values, *result) : fact{};
+                    auto value = result ? evaluate(values, *result) : fact{};
+                    if (sum_loop && result && result->index == sum_loop->result.index)
+                        value.range = { 0, sum_loop->maximum };
                     if (result && value.ptr.lifetime != none) error(*result, msg::address_escape);
                     check_return(values, result.value_or(exit->statement), value);
                 } else if (current_function && std::holds_alternative<end_of_body>(block.terminator)) {
@@ -2684,15 +2979,77 @@ namespace mamba::detail {
                 return {};
             }
 
+            // Syntax nodes are in postorder. Read the last live state without
+            // evaluating folded expressions or executing unreachable code.
+            bool observe_skipped_reads(source_span first, node_id last, const state& values, bool unreachable) const {
+                bool found = false;
+                for (key n = last.index + 1; n > 0; --n) {
+                    const node_id use{ n - 1 };
+                    const auto& syntax = tree[use];
+                    if (syntax.span.offset < first.offset) break;
+                    if (!std::holds_alternative<name_expression>(syntax.value)) continue;
+                    const auto id = file.symbol_for(use);
+                    if (!id || id->file_index != current_function->file_index || !layout.scopes.contains(id->index)) continue;
+                    const auto it = values.find(id->index);
+                    if (it == values.end() || !is_integer(symbol_type(id->index))) continue;
+                    found = true;
+                    observe_integer(use, syntax.span, it->second, unreachable);
+                }
+                return found;
+            }
+
+            void observe_condition(const basic_block& block, const state& values, std::optional<bool> outcome) const {
+                node_id condition;
+                if (const auto* test = std::get_if<conditional_jump>(&block.terminator)) {
+                    if (!outcome) return;
+                    condition = test->condition;
+                } else {
+                    const auto* edge = std::get_if<jump>(&block.terminator);
+                    if (!edge || !edge->folded_condition) return;
+                    const auto* known = std::get_if<bool>(&bound(*edge->folded_condition).constant);
+                    if (!known) return;
+                    // Leave deliberate constant conditions such as while (true) alone.
+                    condition = ungroup(*edge->folded_condition);
+                    if (!observe_skipped_reads(tree[condition].span, condition, values, false)) return;
+                    outcome = *known;
+                }
+                const auto span = tree[condition].span;
+                if (!span.length) return;
+                const auto message = *outcome ? msg::condition_always_true : msg::condition_always_false;
+                observations->warnings.push_back({ span, language(message), diagnostic_severity::warning });
+            }
+
+            void observe_unreachable(node_id owner, const control_flow_graph& graph, const std::vector<std::optional<state>>& entries) const {
+                const auto* original = source.flow_for(owner);
+                for (const auto& boundary : graph.boundaries) {
+                    const auto& block = graph.blocks[boundary.current.index];
+                    if (entries[boundary.current.index] || !entries[boundary.previous.index]) continue;
+                    const auto* edge = std::get_if<jump>(&graph.blocks[boundary.previous.index].terminator);
+                    if (!block.reachable && !(edge && edge->folded_condition)) continue;
+                    const auto first = tree[boundary.statement].span;
+                    if (!first.length) continue;
+                    // Lowering already diagnosed statements dead in the original graph.
+                    if (original && original->blocks[boundary.current.index].reachable)
+                        observations->warnings.push_back({ first, language(msg::unreachable), diagnostic_severity::warning });
+                    if (!context.trace_evaluation) continue;
+
+                    auto prior = boundary.previous;
+                    if (block.predecessors.size() == 1 && entries[block.predecessors.front().index])
+                        prior = block.predecessors.front();
+                    observe_skipped_reads(first, boundary.last, *entries[prior.index], true);
+                }
+            }
+
         public:
             memory_checker(const compilation_context& context, std::span<const std::optional<file_layout>> layouts,
                            key index, const evaluation_result& result)
                 : context(context), layouts(layouts), layout(*layouts[index]), source(layout.source),
                   file(source, result), tree(file.syntax.tree), language(file.syntax.language) {}
 
-            inferred_contracts infer(node_id owner) {
+            inferred_contracts infer(node_id owner, flow_observations& flow) {
                 inferred_contracts result;
                 collecting = &result;
+                if (!std::get<function_declaration>(tree[owner].value).template_origin) observations = &flow;
                 exits = {};
                 run(owner);
                 if (!result.conditions.empty() || !result.owned_parameters.empty()) {
@@ -2744,6 +3101,10 @@ namespace mamba::detail {
 
             void run(node_id owner) {
                 proof_attempts = 0;
+                if (observations) {
+                    observations->integers.clear();
+                    observations->warnings.clear();
+                }
                 calls.clear();
                 indexed_extents.clear();
                 assumed_comparisons.clear();
@@ -2779,7 +3140,12 @@ namespace mamba::detail {
                     visited[i] = true;
                 }
                 diagnosing = true;
-                for (key i = 0; i < blocks.size(); ++i) if (entries[i]) transfer(blocks[i], *entries[i]);
+                for (key i = 0; i < blocks.size(); ++i) {
+                    if (!entries[i]) continue;
+                    const auto outcome = transfer(blocks[i], *entries[i]);
+                    if (observations) observe_condition(blocks[i], *entries[i], outcome);
+                }
+                if (observations) observe_unreachable(owner, *graph, entries);
             }
         };
     }
@@ -2794,12 +3160,14 @@ namespace mamba::detail {
             std::vector<key> callers;
             bool queued = true;
             key revisions = 0;
+            flow_observations observations;
         };
         std::vector<work_item> work;
         std::vector<std::optional<file_layout>> layouts(context.files.size());
         std::vector<std::unordered_map<key, key>> by_symbol(context.files.size());
         for (key i = 0; i < context.files.size(); ++i) {
             auto& source = context.files[i];
+            source.integer_values.clear();
             for (auto& item : source.symbols)
                 if (auto* fn = std::get_if<function_symbol>(&item.value)) fn->inferred = {};
             if (source.syntax.has_errors()) continue;
@@ -2837,7 +3205,7 @@ namespace mamba::detail {
             auto& source = context.files[item.id.file_index];
             auto& fn = std::get<function_symbol>(source.symbols[item.id.index].value);
             memory_checker checker(context, layouts, item.id.file_index, source.evaluated);
-            auto inferred = checker.infer(item.owner);
+            auto inferred = checker.infer(item.owner, item.observations);
             if (fn.inferred == inferred) continue;
             fn.inferred = std::move(inferred);
             // Recursive arithmetic can tighten an interval one unit at a time.
@@ -2850,9 +3218,16 @@ namespace mamba::detail {
                 pending.push_back(caller);
             }
         }
+        // A callee may have changed while its callers kept the same bindings.
+        // Publish only the last pass over each caller, never a specialized call.
+        for (auto& item : work) {
+            auto& source = context.files[item.id.file_index];
+            source.integer_values.merge(item.observations.integers);
+            for (auto& warning : item.observations.warnings) source.binding_diagnostics.push_back(std::move(warning));
+        }
         const auto has_contract = [&](symbol_id id) {
             const auto& fn = std::get<function_symbol>(context[id].value);
-            return context[id].scalar || !fn.inferred.conditions.empty() || !fn.inferred.missing.empty() ||
+            return context[id].scalar || !fn.inferred.conditions.empty() ||
                    !context.function_syntax(id).contracts.conditions.empty() || !context.function_syntax(id).contracts.ownership.empty() ||
                    std::ranges::any_of(fn.parameters, [&](symbol_id param) { return context[param].scalar.has_value(); });
         };
@@ -2860,6 +3235,21 @@ namespace mamba::detail {
             if (!layouts[file_index]) continue;
             auto& source = context.files[file_index];
             const auto& tree = source.syntax.tree;
+            for (const auto& item : source.symbols) {
+                const auto* fn = std::get_if<function_symbol>(&item.value);
+                if (!fn || fn->default_inputs) continue;
+                const auto* decl = std::get_if<function_declaration>(&tree[fn->declaration].value);
+                if (!decl || !decl->patterns.empty()) continue;
+                const auto& conditions = decl->contracts.conditions;
+                const auto call = std::ranges::find_if(conditions, [](const auto& test) {
+                    return !test.postcondition && (std::holds_alternative<contract_call>(test.left) ||
+                                                   std::holds_alternative<contract_call>(test.right));
+                });
+                if (call == conditions.end()) continue;
+                const auto id = source.symbol_for(fn->declaration);
+                if (id && !proof::defined_preconditions(context, *id))
+                    source.binding_diagnostics.push_back({ call->span, source.syntax.language(msg::contract_domain) });
+            }
             // Skip a second traversal for bodies with no obligations.
             std::unordered_set<key> owners;
             key first = 0;
@@ -2881,11 +3271,12 @@ namespace mamba::detail {
                         if (std::holds_alternative<function_declaration>(syntax)) needed |= has_contract(*id);
                     }
                     if (call) {
-                        needed |= source.indirect_calls.contains(i) || call->instruction == instruction_kind::syscall3 ||
+                        needed |= source.indirect_calls.contains(i) || call->instruction == instruction_kind::native_syscall ||
                                   call->instruction == instruction_kind::assume || call->instruction == instruction_kind::assume_bounds;
                         if (auto id = source.symbol_for({ i }); id && std::holds_alternative<function_symbol>(context[*id].value)) {
                             const auto& callee = context.function_syntax(*id);
-                            needed |= has_contract(*id) || callee.unsafe_call || std::ranges::any_of(callee.parameters, [](const auto& p) { return p.borrow != borrow_kind::none; });
+                            needed |= has_contract(*id) || std::get<function_symbol>(context[*id].value).socket != socket_effect::none ||
+                                      callee.unsafe_call || std::ranges::any_of(callee.parameters, [](const auto& p) { return p.borrow != borrow_kind::none; });
                         }
                     }
                     if (needed) {

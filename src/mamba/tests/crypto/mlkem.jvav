@@ -1,0 +1,14 @@
+import std.crypto.mlkem
+import std.memory
+
+unsafe fun run_kem(dst: uint8*, size: usize, second: uint8*, count: usize,
+                   key: const uint8*, length: usize, extra: const uint8*, n: usize, op: int): int {
+    unsafe {
+        val output = span<uint8>(dst, size)
+        val input = span<view uint8>(key, length)
+        if (op == 0) return (int)mlkem_keygen(output, span<uint8>(second, count), input)
+        val data = span<view uint8>(extra, n)
+        if (op == 1) return (int)mlkem_encapsulate(output, span<uint8>(second, count), input, data)
+        return (int)mlkem_decapsulate(output, input, data)
+    }
+}

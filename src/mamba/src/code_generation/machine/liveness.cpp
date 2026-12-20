@@ -1,4 +1,5 @@
 #include <code_generation/machine/liveness.h>
+#include <code_analysis/binding/match.h>
 
 namespace mamba::machine {
     namespace {
@@ -35,10 +36,21 @@ namespace mamba::machine {
                     if (bound && (is_array_type(bound->type) || is_fixed_array(bound->type))) return;
                     const auto id = file.symbol_for(node).value().index;
                     if (!written.contains(id)) incoming.insert(id);
+                } else if (const auto* selection = std::get_if<match_statement>(&syntax)) {
+                    auto scan = [&](auto& definitions, node_id child) {
+                        block_access{ context, file, incoming, definitions, addressed }.visit(child);
+                    };
+                    mamba::detail::analyze_match(*selection, written, scan, [](auto&, node_id, bool) {},
+                        [](auto& into, const auto& from) {
+                            std::erase_if(into, [&](auto id) { return !from.contains(id); });
+                        }, scan);
                 } else if (const auto* group = std::get_if<parenthesized_expression>(&syntax)) {
                     visit(group->expression);
                 } else if (const auto* unary = std::get_if<unary_expression>(&syntax)) {
-                    if (unary->operation == token_kind::ampersand) address_of(unary->operand);
+                    if (unary->operation == token_kind::ampersand ||
+                        (unary->operation == token_kind::dot && bound && bound->operation &&
+                         is_struct_type(bound->operation->operand_type) && bound->category == value_category::lvalue))
+                        address_of(unary->operand);
                     else visit(unary->operand);
                 } else if (const auto* binary = std::get_if<binary_expression>(&syntax)) {
                     visit(binary->left);

@@ -34,14 +34,6 @@ namespace mamba::detail {
             std::size_t keep;
         };
 
-        // Warn where source order crosses from reachable to unreachable code.
-        // For the first statement of a branch, compare with the enclosing test.
-        struct statement_boundary {
-            block_id previous;
-            block_id current;
-            node_id statement;
-        };
-
         class lowerer {
         public:
             lowerer(compilation_unit_result& file, std::span<const syntax_node> nodes, node_id owner) :
@@ -71,7 +63,6 @@ namespace mamba::detail {
             bool compile_time;
             control_flow_graph graph{};
             std::unordered_map<std::size_t, loop_destinations> loops;
-            std::vector<statement_boundary> boundaries;
             std::vector<catch_target> handlers;
             std::vector<node_id> owners;
 
@@ -110,7 +101,7 @@ namespace mamba::detail {
             }
 
             void report_unreachable_statements() {
-                for (const auto& boundary : boundaries) {
+                for (const auto& boundary : graph.boundaries) {
                     if (!graph.blocks[boundary.previous.index].reachable) continue;
                     if (graph.blocks[boundary.current.index].reachable) continue;
 
@@ -134,7 +125,7 @@ namespace mamba::detail {
                         tail = lower_sequence(block->statements, current, previous);
                         continue;
                     }
-                    if (current != previous) boundaries.push_back({ previous, current, statement });
+                    if (current != previous) graph.boundaries.push_back({ previous, current, statement, statements.back() });
                     tail = lower_statement(statement, current);
                     previous = current;
                 }
@@ -151,6 +142,7 @@ namespace mamba::detail {
             std::optional<block_id> lower_statement(node_id node, block_id start) {
                 const auto& statement = nodes[node.index].value;
                 if (const auto* branch = std::get_if<if_statement>(&statement)) return lower_if(*branch, start);
+                if (const auto* selection = std::get_if<match_statement>(&statement)) return lower_match(*selection, start);
                 if (const auto* loop = std::get_if<while_statement>(&statement)) return lower_while(node, *loop, start);
                 if (const auto* loop = std::get_if<do_while_statement>(&statement)) return lower_do_while(node, *loop, start);
                 if (const auto* loop = std::get_if<for_statement>(&statement)) return lower_for(node, *loop, start);
@@ -220,6 +212,48 @@ namespace mamba::detail {
                 return join;
             }
 
+            block_id lower_match(const match_statement& selection, block_id start) {
+                const auto keep = owners.size();
+                if (selection.subject) lower_statement(*selection.subject, start);
+                const auto join = new_block();
+                auto next = start;
+                for (const auto& arm : selection.arms) {
+                    const auto body = new_block();
+                    const auto success = arm.tests.empty() ? next : arm.guard ? new_block() : body;
+                    const auto miss = new_block();
+                    // All labels in a group share one guard. If it fails,
+                    // skip the rest of the group and try the next arm.
+                    for (const auto test : arm.tests) {
+                        const auto failure = test.index == arm.tests.back().index ? miss : new_block();
+                        lower_condition(next, test, success, failure);
+                        next = failure;
+                    }
+                    const auto before_fields = owners.size();
+                    for (auto binding : arm.bindings) lower_statement(binding, success);
+                    if (arm.guard) {
+                        const auto failed = owners.size() == before_fields ? miss : new_block();
+                        lower_condition(success, *arm.guard, body, failed);
+                        if (failed != miss) connect(leave_scope(failed, before_fields), miss);
+                    } else if (success != body) connect(success, body);
+                    const auto tail = lower_body(arm.body, body, start);
+                    if (tail) connect(leave_scope(*tail, before_fields), join);
+                    owners.resize(before_fields);
+                    next = miss;
+                }
+                if (selection.fallback) {
+                    connect(lower_body(*selection.fallback, next, start), join);
+                } else if (selection.subject) {
+                    const auto& subject = std::get<variable_declaration>(nodes[selection.subject->index].value);
+                    const auto* input = file.expression_for(subject.initializer);
+                    if (input && (input->type == type_symbol::boolean || is_enum_type(input->type)))
+                        graph.blocks[next.index].terminator = unreachable_terminator{ true };
+                    else connect(next, join);
+                } else connect(next, join);
+                const auto tail = leave_scope(join, keep);
+                owners.resize(keep);
+                return tail;
+            }
+
             block_id lower_while(node_id node, const while_statement& loop, block_id start) {
                 const auto test = new_block();
                 const auto body = new_block();
@@ -228,7 +262,7 @@ namespace mamba::detail {
 
                 connect(start, test);
                 lower_condition(test, loop.condition, body, exit);
-                connect(lower_body(loop.body, body, start), test);
+                connect(lower_body(loop.body, body, test), test);
                 return exit;
             }
 
@@ -259,7 +293,7 @@ namespace mamba::detail {
 
                 connect(initializer, test);
                 lower_condition(test, loop.condition, body, exit);
-                connect(lower_body(loop.body, body, start), update);
+                connect(lower_body(loop.body, body, test), update);
                 graph.blocks[update.index].operations.push_back(loop.update);
                 if (const auto* value = file.expression_for(loop.update); value && value->noreturn)
                     graph.blocks[update.index].terminator = unreachable_terminator{};
@@ -291,7 +325,7 @@ namespace mamba::detail {
                         continue;
                     }
                     if (const auto* value = std::get_if<bool>(&bound->constant)) {
-                        connect(block, *value ? yes : no);
+                        graph.blocks[block.index].terminator = jump{ *value ? yes : no, node };
                         continue;
                     }
 
@@ -466,7 +500,7 @@ namespace mamba::detail {
                 if (!known) continue;
                 // Keep the original graph for subsequent incremental revisions.
                 if (!graph) graph = &result.flows.emplace(owner.index, *original).first->second;
-                graph->blocks[i].terminator = jump{ *known ? branch->if_true : branch->if_false };
+                graph->blocks[i].terminator = jump{ *known ? branch->if_true : branch->if_false, branch->condition };
             }
             if (!graph) return;
             for (auto& block : graph->blocks) {

@@ -1,0 +1,22 @@
+// jvav:target posix
+namespace std.memory.pages
+
+import std.runtime
+import std.system.posix
+
+constexpr val page_bytes: usize = 65536
+constexpr val bucket_count: usize = 7
+
+unsafe noexcept fun map_pages(bytes: usize): void* {
+    unsafe {
+        val result = __syscall6(mmap_number, 0, bytes, 3, anonymous_private, ~(usize)0, 0)
+        if (result <= 0) fastfail()
+        return (void*)(uintptr)result
+    }
+}
+
+unsafe noexcept fun unmap_pages(address: void*, bytes: usize) {
+    unsafe {
+        if (__syscall3(munmap_number, (uintptr)address, bytes, 0) != 0) fastfail()
+    }
+}

@@ -21,6 +21,13 @@ namespace jvav {
     }
 
     type_symbol analysis::binding_type(const name_target& target) const {
+        if (const auto* local = std::get_if<binding_name>(&target)) {
+            const auto& file = files[local->file_index];
+            const auto kind = file.locals.at(local->offset).kind;
+            if (kind != binding_kind::local && kind != binding_kind::closure_parameter) return type_symbol::error;
+            const auto types = file.parameter_types.find(local->offset);
+            if (types != file.parameter_types.end() && types->second.size() == 1) return *types->second.begin();
+        }
         if (const auto* id = std::get_if<symbol_id>(&target)) {
             const auto& symbol = context[*id].value;
             if (const auto* param = std::get_if<parameter_symbol>(&symbol)) return param->type;
@@ -36,7 +43,7 @@ namespace jvav {
     std::optional<analysis::name_target> analysis::indirect_target(std::size_t index, std::size_t node, const call_expression& call) const {
         const auto& unit = context.files[index];
         const auto bound = unit.indirect_calls.find(node);
-        if (bound != unit.indirect_calls.end() && bound->second.binding) return *bound->second.binding;
+        if (bound != unit.indirect_calls.end() && bound->second.binding) return source_binding(*bound->second.binding);
         if (!call.method || call.arguments.empty()) return {};
         const auto* receiver = unit.expression_for(call.arguments.front());
         if (!receiver) return {};
@@ -109,6 +116,16 @@ namespace jvav {
         // Follow the declaration at this call site, never another alias of the type.
         std::size_t owner;
         source_span annotation;
+        std::vector<std::string_view> initializer_names;
+        if (const auto* local = std::get_if<binding_name>(&target)) {
+            const auto& tree = context.files[local->file_index].syntax.tree;
+            for (std::size_t i = 0; i < tree.root.index; ++i) {
+                const auto* decl = std::get_if<variable_declaration>(&tree.nodes[i].value);
+                if (decl && decl->name.offset == local->offset && decl->keyword == token_kind::val_keyword)
+                    return lambda_parameter_names(local->file_index, decl->initializer);
+            }
+            return {};
+        }
         if (const auto* field = std::get_if<field_name>(&target)) {
             const auto& record = std::get<native_type_declaration>(definition(field->owner).value);
             if (!record.fields || field->ordinal >= record.fields->size()) return {};
@@ -126,7 +143,8 @@ namespace jvav {
             } else if (const auto* variable = std::get_if<variable_symbol>(&symbol)) {
                 const auto& tree = context.files[owner].syntax.tree;
                 const auto& decl = std::get<variable_declaration>(tree[variable->declaration].value);
-                if (!decl.type) return {};
+                if (variable->read_only) initializer_names = lambda_parameter_names(owner, decl.initializer);
+                if (!decl.type) return initializer_names;
                 annotation = *decl.type;
             } else return {};
         } else return {};
@@ -143,8 +161,9 @@ namespace jvav {
         }
         const auto& types = context.files[owner].syntax.tree.function_types;
         const auto fn = std::ranges::find_if(types, [&](const auto& type) { return type.span.offset == annotation.offset; });
-        if (fn == types.end()) return {};
-        std::vector<std::string_view> result(fn->parameters.size());
+        if (fn == types.end()) return initializer_names;
+        auto result = std::move(initializer_names);
+        result.resize(fn->parameters.size());
         const auto& source = files[owner];
         for (std::size_t i = 0; i < result.size(); ++i) {
             const auto offset = fn->parameters[i].offset;
@@ -170,13 +189,13 @@ namespace jvav {
             }
         } else {
             const auto& source = files[index];
-            const auto* hit = list.expression_end ? nullptr : source.name_at(list.name_offset);
-            if (!hit && !list.expression_end) return nullptr;
-            const auto end = hit ? hit->span.offset + hit->span.length : list.expression_end;
-            label = std::string_view(*source.text).substr(list.name_offset, end - list.name_offset);
-            const auto extra_bytes = label.size() - (source.utf16_offset(end) - source.utf16_offset(list.name_offset));
+            const auto* hit = list.callee ? nullptr : source.name_at(list.name_offset);
+            if (!hit && !list.callee) return nullptr;
+            const auto span = hit ? hit->span : context.files[index].syntax.tree[*list.callee].span;
+            label = span.text(*source.text);
+            const auto extra_bytes = label.size() - (source.utf16_offset(span.offset + span.length) - source.utf16_offset(span.offset));
             const auto& fn = context.declarations.signature(list.callback);
-            const auto names = hit ? callback_parameter_names(hit->target) : std::vector<std::string_view>{};
+            const auto names = hit ? callback_parameter_names(hit->target) : lambda_parameter_names(index, *list.callee);
             label += fn.abi == external_abi::system ? ": extern \"system\" (" : ": (";
             for (std::size_t i = 0; i < fn.parameters.size(); ++i) {
                 if (i) label += ", ";

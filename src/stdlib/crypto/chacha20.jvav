@@ -1,0 +1,74 @@
+namespace std.crypto.chacha20
+
+import std.crypto
+import std.memory
+
+// RFC 8439 §2.1. Each call operates on four distinct words.
+private constant_time fun quarter(a: mut uint32, b: mut uint32, c: mut uint32, d: mut uint32) {
+    a += b
+    d ^= a
+    d = (d << 16) | (d >> 16)
+    c += d
+    b ^= c
+    b = (b << 12) | (b >> 20)
+    a += b
+    d ^= a
+    d = (d << 8) | (d >> 24)
+    c += d
+    b ^= c
+    b = (b << 7) | (b >> 25)
+}
+
+private constant_time fun block(dst: span<uint8>, key: span<view uint8>, nonce: span<view uint8>, counter: uint32) {
+    var state: uint32[16] = {}
+    state[0] = 0x61707865
+    state[1] = 0x3320646e
+    state[2] = 0x79622d32
+    state[3] = 0x6b206574
+    for (var i: usize = 0 : i < 32 : i += 1) state[4 + (i >> 2)] |= (uint32)key[i] << (8 * (i & 3))
+    state[12] = counter
+    for (var i: usize = 0 : i < 12 : i += 1) state[13 + (i >> 2)] |= (uint32)nonce[i] << (8 * (i & 3))
+
+    var x: uint32[16] = {}
+    for (var i: usize = 0 : i < 16 : i += 1) x[i] = state[i]
+    for (var i = 0 : i < 10 : i += 1) {
+        quarter(x[0], x[4], x[8], x[12])
+        quarter(x[1], x[5], x[9], x[13])
+        quarter(x[2], x[6], x[10], x[14])
+        quarter(x[3], x[7], x[11], x[15])
+        quarter(x[0], x[5], x[10], x[15])
+        quarter(x[1], x[6], x[11], x[12])
+        quarter(x[2], x[7], x[8], x[13])
+        quarter(x[3], x[4], x[9], x[14])
+    }
+    for (var i: usize = 0 : i < 16 : i += 1) {
+        val word = x[i] + state[i]
+        for (var j: usize = 0 : j < 4 : j += 1) dst[4 * i + j] = (uint8)(word >> (8 * j))
+    }
+}
+
+/** Write one 64-byte IETF ChaCha20 block with a 32-byte key and 12-byte nonce. */
+nodiscard fun chacha20_block(dst: span<uint8>, key: span<view uint8>, nonce: span<view uint8>, counter: uint32): bool {
+    if (key.length != 32 || nonce.length != 12 || dst.length != 64) return false
+    block(dst, key, nonce, counter)
+    return true
+}
+
+/** Raw stream operation without authentication. Never reuse a key, nonce
+ * and counter range. Reject incorrect sizes and counter wrap before writing. */
+nodiscard fun chacha20_xor(dst: span<uint8>, key: span<view uint8>, nonce: span<view uint8>,
+                           counter: uint32, src: span<view uint8>): bool {
+    if (key.length != 32 || nonce.length != 12 || dst.length != src.length) return false
+    if ((uint64)src.length > (((uint64)1 << 32) - (uint64)counter) * 64) return false
+    var stream: uint8[64] = {}
+    var offset: usize = 0
+    while (offset < src.length) {
+        block(span<uint8>(stream), key, nonce, counter + (uint32)(offset >> 6))
+        var n = src.length - offset
+        if (n > 64) n = 64
+        for (var i: usize = 0 : i < n : i += 1) dst[offset + i] = src[offset + i] ^ stream[i]
+        offset += n
+    }
+    secure_zero(span<uint8>(stream))
+    return true
+}

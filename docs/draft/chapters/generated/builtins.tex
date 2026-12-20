@@ -12,5 +12,7 @@ consteval fun __is_same<T, U>(): bool
 __readable(ptr: T*, count: usize): bool
 unsafe fun __store_release(ptr: uint32*, value: uint32): void
 unsafe fun __syscall3(number: usize, a: usize, b: usize, c: usize): isize
+unsafe fun __syscall6(number: usize, a: usize, b: usize, c: usize, d: usize, e: usize,
+    f: usize): isize
 __writable(ptr: T*, count: usize): bool
 \end{lstlisting}

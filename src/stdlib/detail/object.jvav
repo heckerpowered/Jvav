@@ -1,0 +1,133 @@
+namespace std.detail.native
+
+import std.memory.resource
+import std.memory
+import std.runtime
+
+// The LLVM literal and class layouts start with these four native words.
+// A zero allocation size marks a literal in read-only storage.
+struct object_header {
+    var bytes: usize
+    var references: usize
+    var length: usize
+    var child_stride: usize
+}
+
+constexpr val region_tag: usize = ~(usize)0
+constexpr val vector_tag: usize = ~(usize)0 - 1
+
+unsafe noexcept fun payload(owner: object_header*): uint8* {
+    unsafe { return (uint8*)((uintptr)owner + sizeof(object_header)) }
+}
+
+private unsafe noexcept fun allocate_object(bytes: usize, length: usize, stride: usize): object_header* {
+    unsafe {
+        val p = (object_header*)heap.allocate(bytes, alignof(object_header))
+        if (p == nullptr || (uintptr)p % alignof(object_header) != 0) fastfail()
+        p.bytes = bytes
+        p.references = 1
+        p.length = length
+        p.child_stride = stride
+        return p
+    }
+}
+
+unsafe noexcept fun allocate_elements(length: usize, stride: usize, child_stride: usize): object_header* {
+    if (stride == 0 || length > (~(usize)0 - sizeof(object_header)) / stride) fastfail()
+    unsafe { return allocate_object(sizeof(object_header) + length * stride, length, child_stride) }
+}
+
+unsafe noexcept fun new_class(bytes: usize, children: usize): object_header* {
+    if (bytes < sizeof(object_header) || children > (bytes - sizeof(object_header)) / sizeof(object_header*)) fastfail()
+    unsafe {
+        val owner = allocate_object(bytes, children, sizeof(object_header*))
+        // A throwing initializer may leave some handles unassigned.
+        fill_bytes(payload(owner), 0, children * sizeof(object_header*))
+        return owner
+    }
+}
+
+unsafe noexcept fun new_array(count: int, stride: uint64, references: int): object_header* {
+    if (count < 0 || stride >= (uint64)vector_tag) fastfail()
+    var child_stride: usize = 0
+    if (references != 0) {
+        if (stride < (uint64)sizeof(object_header*)) fastfail()
+        child_stride = (usize)stride
+    }
+    unsafe { return allocate_elements((usize)count, (usize)stride, child_stride) }
+}
+
+unsafe noexcept fun array_length(owner: object_header*): int {
+    if (owner == nullptr) return 0
+    unsafe { return (int)owner.length }
+}
+
+unsafe noexcept fun array_at(owner: object_header*, index: int, stride: uint64): uint8* {
+    unsafe {
+        if (owner == nullptr || index < 0 || (usize)index >= owner.length) fastfail()
+        return (uint8*)((uintptr)payload(owner) + (usize)index * (usize)stride)
+    }
+}
+
+using destructor = (void*, usize) -> void
+
+struct region {
+    var data: void*
+    var length: usize
+    var destroy: destructor
+}
+
+unsafe noexcept fun own_region(data: void*, length: usize, destroy: destructor): object_header* {
+    unsafe {
+        val owner = allocate_elements(1, sizeof(region), region_tag)
+        val r = (region*)(void*)payload(owner)
+        r.data = data
+        r.length = length
+        r.destroy = destroy
+        return owner
+    }
+}
+
+unsafe noexcept fun retain(owner: object_header*) {
+    unsafe {
+        if (owner == nullptr || owner.bytes == 0) return
+        if (owner.references == ~(usize)0) fastfail()
+        owner.references += 1
+    }
+}
+
+private unsafe noexcept fun drop_reference(owner: object_header*): bool {
+    unsafe {
+        if (owner == nullptr || owner.bytes == 0) return false
+        owner.references -= 1
+        return owner.references == 0
+    }
+}
+
+unsafe noexcept fun release(owner: object_header*) {
+    unsafe {
+        if (drop_reference(owner)) destroy_object(owner)
+    }
+}
+
+// Keep recursive destruction off the common path of a temporary borrow.
+private unsafe noexcept fun destroy_object(owner: object_header*) {
+    unsafe {
+        val step = owner.child_stride
+        if (step == region_tag) {
+            val r = (region*)(void*)payload(owner)
+            r.destroy(r.data, r.length)
+        } else if (step == vector_tag) {
+            vector_destroy(owner)
+        } else if (step != 0) {
+            var i = owner.length
+            while (i != 0) {
+                i -= 1
+                val slot = (object_header**)((uintptr)payload(owner) + i * step)
+                val child = *slot
+                if (drop_reference(child)) destroy_object(child)
+            }
+        }
+        heap.deallocate((void*)owner, owner.bytes, alignof(object_header))
+    }
+}

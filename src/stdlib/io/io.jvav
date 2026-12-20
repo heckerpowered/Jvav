@@ -289,31 +289,31 @@ unsafe fun print_value_nolock<stream, integer_format>(channel: stream, item: int
     return true
 }
 
-unsafe fun print_value_nolock<Output, int8>(channel: Output, item: int8): bool
+unsafe inline fun print_value_nolock<Output, int8>(channel: Output, item: int8): bool
     unsafe requires __exclusive(channel) {
     return print_value_nolock(channel, dec(item))
 }
-unsafe fun print_value_nolock<Output, int16>(channel: Output, item: int16): bool
+unsafe inline fun print_value_nolock<Output, int16>(channel: Output, item: int16): bool
     unsafe requires __exclusive(channel) {
     return print_value_nolock(channel, dec(item))
 }
-unsafe fun print_value_nolock<Output, int>(channel: Output, item: int): bool
+unsafe inline fun print_value_nolock<Output, int>(channel: Output, item: int): bool
     unsafe requires __exclusive(channel) {
     return print_value_nolock(channel, dec(item))
 }
-unsafe fun print_value_nolock<Output, int64>(channel: Output, item: int64): bool
+unsafe inline fun print_value_nolock<Output, int64>(channel: Output, item: int64): bool
     unsafe requires __exclusive(channel) {
     return print_value_nolock(channel, dec(item))
 }
-unsafe fun print_value_nolock<Output, uint8>(channel: Output, item: uint8): bool
+unsafe inline fun print_value_nolock<Output, uint8>(channel: Output, item: uint8): bool
     unsafe requires __exclusive(channel) {
     return print_value_nolock(channel, dec(item))
 }
-unsafe fun print_value_nolock<Output, uint16>(channel: Output, item: uint16): bool
+unsafe inline fun print_value_nolock<Output, uint16>(channel: Output, item: uint16): bool
     unsafe requires __exclusive(channel) {
     return print_value_nolock(channel, dec(item))
 }
-unsafe fun print_value_nolock<Output, uint32>(channel: Output, item: uint32): bool
+unsafe inline fun print_value_nolock<Output, uint32>(channel: Output, item: uint32): bool
     unsafe requires __exclusive(channel) {
     return print_value_nolock(channel, dec(item))
 }

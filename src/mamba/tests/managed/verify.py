@@ -37,7 +37,7 @@ def verify(directory, compiler, ilverify, references):
         shutil.copy(HERE / name, directory)
     (directory / "NuGet.Config").write_text("<configuration><packageSources><clear /></packageSources></configuration>")
     (directory / "Boundary.jvav").write_bytes(boundary_cases().encode())
-    sources = [HERE / "Calc.jvav", HERE / "Extra.jvav", DECIMAL, "Boundary.jvav"]
+    sources = [HERE / "Calc.jvav", HERE / "Extra.jvav", HERE / "Closures.jvav", DECIMAL, "Boundary.jvav"]
     run(compiler, "--emit-jvm", *sources)
     run("javac", "-encoding", "UTF-8", "Check.java")
     run("java", "-Xverify:all", "Check")

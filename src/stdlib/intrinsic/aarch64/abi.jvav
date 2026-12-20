@@ -188,6 +188,13 @@ architecture aarch64_native : aarch64 {
 }
 
 architecture aarch64_linux : aarch64_native {
+    fun syscall6(number: stack_slot, first: stack_slot, second: stack_slot, third: stack_slot, fourth: stack_slot, fifth: stack_slot, sixth: stack_slot) {
+        pass_argument(fourth, 3, 64, 0, 0)
+        pass_argument(fifth, 4, 64, 0, 0)
+        pass_argument(sixth, 5, 64, 0, 0)
+        syscall3(number, first, second, third)
+    }
+
     fun syscall3(number: stack_slot, first: stack_slot, second: stack_slot, third: stack_slot) {
         pass_argument(first, 0, 64, 0, 0)
         pass_argument(second, 1, 64, 0, 0)
@@ -206,6 +213,13 @@ architecture aarch64_darwin : aarch64_native {
     override fun external_page_relocation(): uint32 { return 5 }   // ARM64_RELOC_GOT_LOAD_PAGE21
     override fun external_offset_relocation(): uint32 { return 6 } // ARM64_RELOC_GOT_LOAD_PAGEOFF12
     override fun initializer_relocation(): uint32 { return 0 }    // ARM64_RELOC_UNSIGNED
+
+    fun syscall6(number: stack_slot, first: stack_slot, second: stack_slot, third: stack_slot, fourth: stack_slot, fifth: stack_slot, sixth: stack_slot) {
+        pass_argument(fourth, 3, 64, 0, 0)
+        pass_argument(fifth, 4, 64, 0, 0)
+        pass_argument(sixth, 5, 64, 0, 0)
+        syscall3(number, first, second, third)
+    }
 
     fun syscall3(number: stack_slot, first: stack_slot, second: stack_slot, third: stack_slot) {
         pass_argument(first, 0, 64, 0, 0)

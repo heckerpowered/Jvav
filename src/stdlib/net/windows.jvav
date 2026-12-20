@@ -1,0 +1,120 @@
+// jvav:target windows
+namespace std.net.tcp.device
+
+constexpr val inet6_family: int = 23
+constexpr val family_offset: usize = 0
+
+extern "system" {
+    fun WSAStartup(version: uint32, data: uint64*): int
+    fun WSACleanup(): int
+    fun WSAGetLastError(): int
+    fun WSASocketW(family: int, kind: int, protocol: int, info: void*, group: uint32, flags: uint32): uintptr
+    fun SetHandleInformation(handle: uintptr, mask: uint32, flags: uint32): int
+    fun GetLastError(): uint32
+    fun connect(fd: uintptr, address: uint8*, length: int): int
+    fun bind(fd: uintptr, address: uint8*, length: int): int
+    fun listen(fd: uintptr, backlog: int): int
+    fun getsockname(fd: uintptr, address: uint8*, length: int*): int
+    fun setsockopt(fd: uintptr, level: int, option: int, value: int*, length: int): int
+    fun accept(fd: uintptr, address: void*, length: int*): uintptr
+    fun recv(fd: uintptr, data: uint8*, bytes: int, flags: int): int
+    fun send(fd: uintptr, data: const uint8*, bytes: int, flags: int): int
+    fun shutdown(fd: uintptr, mode: int): int
+    fun closesocket(fd: uintptr): int
+}
+
+// Each socket holds one Winsock reference. An accepted connection can
+// outlive the listener, and the embedding process may also use Winsock.
+private noexcept fun start_network(): int {
+    var data: uint64[64] = {}
+    unsafe { return WSAStartup(0x0202, &data[0]) }
+}
+
+private noexcept fun fail_socket(fd: uintptr, status: int): int {
+    unsafe {
+        if (fd != ~(uintptr)0) discard closesocket(fd)
+        discard WSACleanup()
+        return status
+    }
+}
+
+unsafe noexcept fun jvav_tcp_close(handle: uintptr*): int {
+    unsafe {
+        if (*handle == ~(uintptr)0) return 0
+        var status = 0
+        if (closesocket(*handle) != 0) {
+            status = WSAGetLastError()
+            if (status != 10038) return status
+        }
+        *handle = ~(uintptr)0
+        discard WSACleanup()
+        return status
+    }
+}
+
+unsafe noexcept fun open_socket(peer: uint8*, length: int, handle: uintptr*, bound: int*): int {
+    val status = start_network()
+    if (status != 0) return status
+    var family = 2
+    if (length == 28) family = inet6_family
+    unsafe {
+        val fd = WSASocketW(family, 1, 6, nullptr, 0, 128)
+        if (fd == ~(uintptr)0) return fail_socket(fd, WSAGetLastError())
+        if (SetHandleInformation(fd, 1, 0) == 0) return fail_socket(fd, (int)GetLastError())
+        if (bound == nullptr) {
+            if (connect(fd, peer, length) != 0) return fail_socket(fd, WSAGetLastError())
+        } else {
+            var enabled = 1
+            if (family == inet6_family && setsockopt(fd, 41, 27, &enabled, 4) != 0)
+                return fail_socket(fd, WSAGetLastError())
+            var size = length
+            if (bind(fd, peer, length) != 0 || listen(fd, 0x7fffffff) != 0 ||
+                getsockname(fd, peer, &size) != 0) return fail_socket(fd, WSAGetLastError())
+            if (size < 4) return fail_socket(fd, -1)
+            __assume(__readable(peer, 4))
+            *bound = (int)peer[2] * 256 + (int)peer[3]
+        }
+        *handle = fd
+        return 0
+    }
+}
+
+unsafe noexcept fun jvav_tcp_accept(listener: uintptr, handle: uintptr*): int {
+    val status = start_network()
+    if (status != 0) return status
+    unsafe {
+        val fd = accept(listener, nullptr, nullptr)
+        if (fd == ~(uintptr)0) return fail_socket(fd, WSAGetLastError())
+        if (SetHandleInformation(fd, 1, 0) == 0) return fail_socket(fd, (int)GetLastError())
+        *handle = fd
+        return 0
+    }
+}
+
+unsafe noexcept fun jvav_tcp_read(handle: uintptr, data: uint8*, count: usize, received: usize*): int {
+    if (count > 0x7fffffff) count = 0x7fffffff
+    unsafe {
+        val n = recv(handle, data, (int)count, 0)
+        if (n < 0) return WSAGetLastError()
+        *received = (usize)n
+        return 0
+    }
+}
+
+unsafe noexcept fun jvav_tcp_write(handle: uintptr, data: const uint8*, count: usize, sent: usize*): int {
+    if (count > 0x7fffffff) count = 0x7fffffff
+    unsafe {
+        val n = send(handle, data, (int)count, 0)
+        if (n < 0) return WSAGetLastError()
+        if (n == 0 && count != 0) return 10054
+        *sent = (usize)n
+        return 0
+    }
+}
+
+noexcept fun jvav_tcp_shutdown_write(handle: uintptr): int {
+    unsafe {
+        if (shutdown(handle, 1) != 0) return WSAGetLastError()
+        return 0
+    }
+}

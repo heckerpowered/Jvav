@@ -1,10 +1,17 @@
 #include <code_generation/llvm.h>
+#include <code_analysis/flow/closures.h>
+#include <code_analysis/standard_library.h>
+#include <llvm/ADT/StringSet.h>
+#include <llvm/Linker/Linker.h>
+#include <llvm/Transforms/Utils/ModuleUtils.h>
+#include <algorithm>
 #include <messages.h>
 
 #include <code_generation/llvm/assembly.h>
 #include <code_generation/llvm/constant_time.h>
 #include <code_generation/llvm/emitter.h>
 #include <code_generation/llvm/lock_retention.h>
+#include <code_generation/llvm/reference_elision.h>
 
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/SmallString.h>
@@ -31,6 +38,80 @@
 
 namespace mamba::codegen {
     namespace {
+        // Build the implementation in a separate name scope. Only definitions
+        // required by this program cross the module boundary, including calls
+        // from generated retain/release operations and opaque I/O owners.
+        void link_native_library(llvm::Module& module, const llvm::TargetMachine& target,
+                                 std::span<const std::string_view> features, source_target platform,
+                                 const language_pack& language) {
+            const auto needed = [](const llvm::Function& fn) {
+                const auto name = fn.getName();
+                return fn.isDeclaration() && !fn.use_empty() &&
+                    (name.starts_with("std.detail.native.") || name == "jvav_io_storage" ||
+                     name == "jvav_open_file_mapping" || name == "jvav_create_file" ||
+                     name == "jvav_close_output_file" || name == "jvav_write_file");
+            };
+            const bool freestanding = platform == source_target::provider;
+            if (!freestanding && !std::ranges::any_of(module, needed)) return;
+
+            static constexpr library_source native[] = {
+#include <native.inc>
+            };
+            std::vector<library_source> files;
+            std::vector<std::string_view> sources;
+            auto append = [&](library_source file) {
+                files.push_back(file);
+                sources.push_back(file.text);
+            };
+            for (const auto& file : native)
+                if (source_enabled(file.text, platform)) append(file);
+            for (const auto& file : standard_library_for(sources, {}, platform)) append(file);
+            const auto library = analyze_sources(sources, {}, language);
+            for (std::size_t i = 0; i < files.size(); ++i) {
+                for (const auto& error : diagnostics_for(library.files[i])) {
+                    if (error.severity == diagnostic_severity::error)
+                        throw std::runtime_error(std::string(files[i].path) + ": " + std::string(error.description));
+                }
+            }
+            auto part = std::make_unique<llvm::Module>("jvav.native", module.getContext());
+            part->setTargetTriple(module.getTargetTriple());
+            part->setDataLayout(module.getDataLayout());
+            const native_assembly assembly(library, target, features);
+            emit_module(*part, library, assembly);
+
+            // Code generation may introduce byte operations after IR linking.
+            // Keep a weak definition for each unless the board supplies one.
+            const auto byte_operation = [](llvm::StringRef name) {
+                return name == "memcpy" || name == "memmove" || name == "memset" || name == "memcmp";
+            };
+            if (freestanding) {
+                for (auto& fn : *part) {
+                    if (!byte_operation(fn.getName())) continue;
+                    auto callee = module.getOrInsertFunction(fn.getName(), fn.getFunctionType());
+                    llvm::appendToCompilerUsed(module, { llvm::cast<llvm::GlobalValue>(callee.getCallee()) });
+                }
+            }
+
+            // Reuse the program's heap, including an application-supplied
+            // std.memory.resource, instead of creating a second allocator.
+            for (auto& fn : *part) {
+                if (fn.isDeclaration() || fn.hasLocalLinkage()) continue;
+                auto* existing = module.getFunction(fn.getName());
+                if (!existing) continue;
+                if (existing->getFunctionType() != fn.getFunctionType())
+                    throw std::runtime_error(language(msg::link_failed));
+                if (!existing->isDeclaration()) fn.deleteBody();
+            }
+            if (llvm::Linker::linkModules(module, std::move(part), llvm::Linker::Flags::LinkOnlyNeeded,
+                [&](llvm::Module& linked, const llvm::StringSet<>& names) {
+                    for (auto& fn : linked)
+                        if (!fn.isDeclaration() && names.contains(fn.getName()))
+                            fn.setLinkage(freestanding && byte_operation(fn.getName())
+                                ? llvm::GlobalValue::WeakAnyLinkage : llvm::GlobalValue::InternalLinkage);
+                })) throw std::runtime_error(language(msg::link_failed));
+            if (std::ranges::any_of(module, needed)) throw std::runtime_error(language(msg::link_failed));
+        }
+
         bool initialize_targets() {
             // Static distributions may contain only the host backend.
             const bool native = !llvm::InitializeNativeTarget() && !llvm::InitializeNativeTargetAsmPrinter() && !llvm::InitializeNativeTargetAsmParser();
@@ -227,6 +308,7 @@ namespace mamba::codegen {
             if (level == llvm::OptimizationLevel::O0) {
                 canonicalize_lock_operations(module, functions);
             } else {
+                elide_local_references(module, functions);
                 auto pipeline = builder.buildPerModuleDefaultPipeline(level);
                 pipeline.run(module, modules);
             }
@@ -281,8 +363,14 @@ namespace mamba {
         emit_llvm(compilation, format, output, target_name, cpu_features, llvm_optimization::unspecified);
     }
 
-    void emit_llvm(const compilation_context& compilation, llvm_output format, std::string_view output,
+    void emit_llvm(const compilation_context& source, llvm_output format, std::string_view output,
         std::string_view target_name, std::span<const std::string_view> cpu_features, llvm_optimization optimization) {
+        emit_llvm(source, format, output, target_name, cpu_features, optimization, {});
+    }
+
+    void emit_llvm(const compilation_context& source, llvm_output format, std::string_view output, std::string_view target_name, std::span<const std::string_view> cpu_features, llvm_optimization optimization, std::span<const std::string> debug_sources) {
+        const auto lowered = detail::lower_closures(source);
+        const auto& compilation = lowered ? *lowered : source;
         compilation.require_portable_calls();
         for (const auto& file : compilation.files) {
             for (const auto& diagnostic : diagnostics_for(file)) {
@@ -311,7 +399,9 @@ namespace mamba {
             compilation.require_portable_storage();
         }
         const codegen::native_assembly assembly(compilation, *target, cpu_features);
-        codegen::emit_module(module, compilation, assembly);
+        const bool specialize_loops = optimization == llvm_optimization::O3;
+        codegen::emit_module(module, compilation, assembly, { specialize_loops, settings.ir != llvm::OptimizationLevel::O0, debug_sources });
+        codegen::link_native_library(module, *target, cpu_features, source_target_for(target_name), language);
 
         codegen::verify_module(module, language);
         codegen::prepare_module(module, *target, settings.ir, optimization);

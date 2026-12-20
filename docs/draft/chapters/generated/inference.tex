@@ -16,6 +16,7 @@ pure constexpr noalloc isolated noexcept fun clamp(value: int, first: int,
     ensures result == value || result == first || result == second
 pure constexpr noalloc isolated noexcept fun abs(value: int): int64
     ensures result >= 0
+    ensures result >= value
 pure constexpr noalloc isolated noexcept fun gcd(left: int, right: int): int64
     ensures result >= 0
 pure constexpr noalloc isolated noexcept fun lcm(left: int, right: int): int64
@@ -29,6 +30,7 @@ namespace std.numeric
 
 pure constexpr noalloc isolated noexcept fun sign(value: int): int
     ensures result >= -1 && result <= 1
+    ensures (result == -1) == (value < 0)
 pure constexpr noalloc isolated noexcept fun fits_int(value: int64): bool
     ensures !result || value >= -2147483648
     ensures !result || value <= 2147483647
@@ -42,8 +44,11 @@ pure constexpr noalloc isolated noexcept fun saturating_mul(left: int, right: in
 namespace std.bit
 
 pure constexpr noalloc isolated noexcept fun popcount(value: uint32): int
+    ensures result >= 0 && result <= 32
 pure constexpr noalloc isolated noexcept fun count_leading_zeros(value: uint32): int
+    ensures result >= 0 && result <= 32
 pure constexpr noalloc isolated noexcept fun count_trailing_zeros(value: uint32): int
+    ensures result >= 0 && result <= 32
 pure constexpr noalloc isolated noexcept fun is_power_of_two(value: uint32): bool
     ensures !result || value >= 1
 pure constexpr noalloc isolated noexcept fun rotate_left(value: uint32,
@@ -89,7 +94,9 @@ pure constexpr noalloc isolated noexcept fun is_punctuation(code: int): bool
     ensures !result || code >= 33
     ensures !result || code <= 126
 pure constexpr noalloc isolated noexcept fun to_lower(code: int): int
+    ensures result >= code
 pure constexpr noalloc isolated noexcept fun to_upper(code: int): int
+    ensures result <= code
 pure constexpr noalloc isolated noexcept fun hex_value(code: int): int
     ensures result >= -1 && result <= 15
 pure constexpr noalloc isolated noexcept fun is_hex_digit(code: int): bool

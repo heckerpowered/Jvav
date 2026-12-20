@@ -1,0 +1,241 @@
+namespace std.crypto.rsa
+
+import std.memory
+import std.crypto
+import std.crypto.sha2
+
+// RFC 8017 RSAVP1. All operands, including exponent bits, are public.
+// These variable-length operations are for verification only. Limbs are
+// in little-endian order with one spare limb for the final subtraction.
+private fun load(dst: span<uint32>, src: span<view uint8>) {
+    for (var i: usize = 0 : i < src.length : i += 1) {
+        dst[i >> 2] |= (uint32)src[src.length - 1 - i] << (8 * (i & 3))
+    }
+}
+
+private fun less(a: span<uint32>, b: span<uint32>): bool {
+    var i = a.length
+    while (i != 0) {
+        i -= 1
+        if (a[i] != b[i]) return a[i] < b[i]
+    }
+    return false
+}
+
+private fun reduce_once(x: span<uint32>, n: span<uint32>) {
+    if (less(x, n)) return
+    var borrow: uint64 = 0
+    for (var i: usize = 0 : i < n.length : i += 1) {
+        val v = (uint64)x[i] - (uint64)n[i] - borrow
+        x[i] = (uint32)v
+        borrow = v >> 63
+    }
+}
+
+// Replace a with a*b/R mod n. The temporary permits squaring in place.
+// q cancels the low word at each step. The final value is below 2*n.
+private fun multiply(a: span<uint32>, b: span<uint32>, n: span<uint32>, factor: uint32) {
+    var scratch: uint32[257] = {}
+    val t = span<uint32>(scratch).subspan(0, n.length)
+    for (var i: usize = 0 : i < n.length : i += 1) {
+        var carry: uint64 = 0
+        for (var j: usize = 0 : j < n.length : j += 1) {
+            val v = (uint64)a[j] * (uint64)b[i] + (uint64)t[j] + carry
+            t[j] = (uint32)v
+            carry = v >> 32
+        }
+        val q = t[0] * factor
+        carry = ((uint64)q * (uint64)n[0] + (uint64)t[0]) >> 32
+        for (var j: usize = 1 : j < n.length : j += 1) {
+            val v = (uint64)q * (uint64)n[j] + (uint64)t[j] + carry
+            t[j - 1] = (uint32)v
+            carry = v >> 32
+        }
+        t[n.length - 1] = (uint32)carry
+    }
+    reduce_once(t, n)
+    for (var i: usize = 0 : i < n.length : i += 1) a[i] = t[i]
+}
+
+private fun recover(dst: span<uint8>, signature: span<view uint8>, modulus: span<view uint8>,
+                    exponent: uint64): bool {
+    val size = modulus.length
+    if (size < 256 || size > 1024 || signature.length != size) return false
+    if (modulus[0] == 0 || (size == 256 && modulus[0] < 128)) return false
+    if ((modulus[size - 1] & 1) == 0 || exponent < 3 || (exponent & 1) == 0) return false
+    var mod_words: uint32[257] = {}
+    var base_words: uint32[257] = {}
+    var result_words: uint32[257] = {}
+    val width = (size + 3) / 4 + 1
+    val n = span<uint32>(mod_words).subspan(0, width)
+    val base = span<uint32>(base_words).subspan(0, width)
+    val result = span<uint32>(result_words).subspan(0, width)
+    load(n, modulus)
+    load(base, signature)
+    if (!less(base, n)) return false
+
+    var inverse: uint32 = 1
+    for (var i = 0 : i < 5 : i += 1) inverse *= 2 - n[0] * inverse
+    // Convert only the base to Montgomery form. Each multiply into the
+    // ordinary accumulator cancels the base's factor of R.
+    for (var i: usize = 0 : i < 32 * width : i += 1) {
+        var carry: uint32 = 0
+        for (var j: usize = 0 : j < width : j += 1) {
+            val limb = base[j]
+            base[j] = (limb << 1) | carry
+            carry = limb >> 31
+        }
+        reduce_once(base, n)
+    }
+    result[0] = 1
+    var e = exponent
+    while (e != 0) {
+        if ((e & 1) != 0) multiply(result, base, n, -inverse)
+        e >>= 1
+        if (e != 0) multiply(base, base, n, -inverse)
+    }
+    for (var i: usize = 0 : i < size : i += 1) dst[size - 1 - i] = (uint8)(result[i >> 2] >> (8 * (i & 3)))
+    return true
+}
+
+// Compare the entire EMSA-PKCS1-v1_5 encoding, including the DER NULL
+// parameter and the exact SHA-2 DigestInfo lengths (RFC 8017 §9.2).
+private fun pkcs1(em: span<view uint8>, digest: span<view uint8>): bool {
+    val size = digest.length
+    var algorithm: uint8 = 1
+    if (size == 48) algorithm = 2
+    if (size == 64) algorithm = 3
+    val prefix: uint8[19] = {
+        0x30, (uint8)(size + 17), 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01,
+        0x65, 0x03, 0x04, 0x02, algorithm, 0x05, 0, 0x04, (uint8)size
+    }
+    val separator = em.length - size - 20
+    if (em[0] != 0 || em[1] != 1 || separator < 10 || em[separator] != 0) return false
+    for (var i: usize = 2 : i < separator : i += 1) {
+        if (em[i] != 0xff) return false
+    }
+    return constant_time_equal(em.subspan(separator + 1, 19), span<view uint8>(prefix)) &&
+           constant_time_equal(em.subspan(em.length - size, size), digest)
+}
+
+// EMSA-PSS-VERIFY, RFC 8017 §9.1.2. TLS uses MGF1 with the same
+// hash as the signature and a salt exactly as long as its digest.
+private fun pss<T>(encoded: span<view uint8>, first: uint8, digest: span<view uint8>,
+                   initial: sha2_state<T>): bool {
+    val size = digest.length
+    var unused: usize = 1
+    var top = first
+    while (top < 128) {
+        unused += 1
+        top <<= 1
+    }
+    var start: usize = 0
+    if (unused == 8) {
+        if (encoded[0] != 0) return false
+        start = 1
+        unused = 0
+    }
+    val em = encoded.subspan(start, encoded.length - start)
+    val mask = (uint8)(255 >> unused)
+    if (em[em.length - 1] != 0xbc || (em[0] & ~mask) != 0) return false
+    val db_len = em.length - size - 1
+    val hash = em.subspan(db_len, size)
+    var data: uint8[1024] = {}
+    var block: uint8[64] = {}
+    var counter: uint8[4] = {}
+    val db = span<uint8>(data).subspan(0, db_len)
+    val pad = span<uint8>(block)
+    var offset: usize = 0
+    while (offset < db_len) {
+        // At most 32 digest blocks for an 8192-bit key.
+        counter[3] = (uint8)(offset / size)
+        var mgf = initial
+        mgf.update(hash)
+        mgf.update(span<view uint8>(counter))
+        mgf.digest(pad)
+        var n = db_len - offset
+        if (n > size) n = size
+        for (var i: usize = 0 : i < n : i += 1) db[offset + i] = em[offset + i] ^ pad[i]
+        offset += n
+    }
+    db[0] &= mask
+    val separator = db_len - size - 1
+    for (var i: usize = 0 : i < separator : i += 1) {
+        if (db[i] != 0) return false
+    }
+    if (db[separator] != 1) return false
+    val zeros: uint8[8] = {}
+    var check = initial
+    check.update(span<view uint8>(zeros))
+    check.update(digest)
+    check.update(span<view uint8>(data).subspan(separator + 1, size))
+    check.digest(pad)
+    return constant_time_equal(span<view uint8>(block).subspan(0, size), hash)
+}
+
+/** Verify a TLS-profile RSA-PSS signature over a SHA-256/384/512 digest.
+ * Supply an unsigned minimal big-endian modulus (2048..8192 bits), odd
+ * public exponent and a signature of exactly the modulus byte length. */
+nodiscard fun rsa_pss_verify_digest(signature: span<view uint8>, modulus: span<view uint8>,
+                                    exponent: uint64, digest: span<view uint8>): bool {
+    if (digest.length != 32 && digest.length != 48 && digest.length != 64) return false
+    var buffer: uint8[1024] = {}
+    if (!recover(span<uint8>(buffer), signature, modulus, exponent)) return false
+    val em = span<view uint8>(buffer).subspan(0, modulus.length)
+    if (digest.length == 32) return pss<uint32>(em, modulus[0], digest, sha256_init())
+    if (digest.length == 48) return pss<uint64>(em, modulus[0], digest, sha384_init())
+    return pss<uint64>(em, modulus[0], digest, sha512_init())
+}
+
+/** Verify a certificate signature with PKCS#1 v1.5 and a SHA-256/384/512
+ * digest. This scheme is not valid for TLS 1.3 CertificateVerify. */
+nodiscard fun rsa_pkcs1_verify_digest(signature: span<view uint8>, modulus: span<view uint8>,
+                                      exponent: uint64, digest: span<view uint8>): bool {
+    if (digest.length != 32 && digest.length != 48 && digest.length != 64) return false
+    var buffer: uint8[1024] = {}
+    if (!recover(span<uint8>(buffer), signature, modulus, exponent)) return false
+    return pkcs1(span<view uint8>(buffer).subspan(0, modulus.length), digest)
+}
+
+// These entry points hash the original signed bytes exactly once.
+nodiscard fun rsa_pss_sha256_verify(signature: span<view uint8>, modulus: span<view uint8>,
+                                    exponent: uint64, message: span<view uint8>): bool {
+    var digest: uint8[32] = {}
+    sha256(span<uint8>(digest), message)
+    return rsa_pss_verify_digest(signature, modulus, exponent, span<view uint8>(digest))
+}
+
+nodiscard fun rsa_pss_sha384_verify(signature: span<view uint8>, modulus: span<view uint8>,
+                                    exponent: uint64, message: span<view uint8>): bool {
+    var digest: uint8[48] = {}
+    sha384(span<uint8>(digest), message)
+    return rsa_pss_verify_digest(signature, modulus, exponent, span<view uint8>(digest))
+}
+
+nodiscard fun rsa_pss_sha512_verify(signature: span<view uint8>, modulus: span<view uint8>,
+                                    exponent: uint64, message: span<view uint8>): bool {
+    var digest: uint8[64] = {}
+    sha512(span<uint8>(digest), message)
+    return rsa_pss_verify_digest(signature, modulus, exponent, span<view uint8>(digest))
+}
+
+nodiscard fun rsa_pkcs1_sha256_verify(signature: span<view uint8>, modulus: span<view uint8>,
+                                      exponent: uint64, message: span<view uint8>): bool {
+    var digest: uint8[32] = {}
+    sha256(span<uint8>(digest), message)
+    return rsa_pkcs1_verify_digest(signature, modulus, exponent, span<view uint8>(digest))
+}
+
+nodiscard fun rsa_pkcs1_sha384_verify(signature: span<view uint8>, modulus: span<view uint8>,
+                                      exponent: uint64, message: span<view uint8>): bool {
+    var digest: uint8[48] = {}
+    sha384(span<uint8>(digest), message)
+    return rsa_pkcs1_verify_digest(signature, modulus, exponent, span<view uint8>(digest))
+}
+
+nodiscard fun rsa_pkcs1_sha512_verify(signature: span<view uint8>, modulus: span<view uint8>,
+                                      exponent: uint64, message: span<view uint8>): bool {
+    var digest: uint8[64] = {}
+    sha512(span<uint8>(digest), message)
+    return rsa_pkcs1_verify_digest(signature, modulus, exponent, span<view uint8>(digest))
+}

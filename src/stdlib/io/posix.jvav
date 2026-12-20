@@ -10,8 +10,8 @@ private fun stdout_is_terminal(): bool {
     var settings: uint64[9] = {}
     unsafe {
         val address = (uintptr)&settings[0]
-        var result = __syscall3(ioctl_number(), 1, get_termios_request(), address)
-        while (result == -4) result = __syscall3(ioctl_number(), 1, get_termios_request(), address)
+        var result = __syscall3(ioctl_number, 1, get_termios_request, address)
+        while (result == -4) result = __syscall3(ioctl_number, 1, get_termios_request, address)
         return result == 0
     }
 }
@@ -29,8 +29,8 @@ unsafe fun jvav_stream_read(channel: stream, data: uint8*, count: usize): isize 
     if (count > 0x7fffffff) count = 0x7fffffff
     unsafe {
         val address = (uintptr)data
-        var n = __syscall3(read_number(), 0, address, count)
-        while (n == -4) n = __syscall3(read_number(), 0, address, count)
+        var n = __syscall3(read_number, 0, address, count)
+        while (n == -4) n = __syscall3(read_number, 0, address, count)
         if (n < 0) return -1
         return n
     }
@@ -43,8 +43,8 @@ unsafe fun jvav_stream_write(channel: stream, data: const uint8*, count: usize):
     if (count > 0x7fffffff) count = 0x7fffffff
     unsafe {
         val address = (uintptr)data
-        var n = __syscall3(write_number(), (uint64)fd, address, count)
-        while (n == -4) n = __syscall3(write_number(), (uint64)fd, address, count)
+        var n = __syscall3(write_number, (uint64)fd, address, count)
+        while (n == -4) n = __syscall3(write_number, (uint64)fd, address, count)
         if (n < 0) return 0
         return (usize)n
     }

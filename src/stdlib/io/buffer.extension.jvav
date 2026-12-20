@@ -2,6 +2,7 @@ namespace std.io
 
 import std.io.buffer
 import std.memory
+import std.system
 
 struct memory_print_buffer {
     val data: uint8*
@@ -29,3 +30,41 @@ fun println<byte_buffer, T...>(buffer: byte_buffer, items: view T...): bool =
 
 fun byte_buffer.print<T...>(items: view T...): bool = print(this, items...)
 fun byte_buffer.println<T...>(items: view T...): bool = println(this, items...)
+
+struct stream_print_buffer {
+    val channel: stream
+    val data: uint8*
+    val capacity: usize
+    var used: usize
+}
+
+unsafe fun drain_print_buffer<stream_print_buffer*>(output: stream_print_buffer*): bool
+    unsafe requires __exclusive(output) {
+    unsafe {
+        val result = drain_output(output.channel, span<uint8>(output.data, output.capacity), output.used)
+        output.used -= result.bytes
+        return result.error == 0
+    }
+}
+
+private noexcept inline fun print_to_stream_buffer<T...>(buffer: buffered_stream, newline: bool, items: view T...): bool {
+    val data = buffer.bytes
+    var output = stream_print_buffer(buffer.channel, data.data, data.length, buffer.used)
+    if (data.length == 0 || output.used > data.length) return false
+    unsafe {
+        var ok = print_buffered(&output, newline, items...)
+        if (ok && output.used == data.length) ok = drain_print_buffer(&output)
+        // Overflow can already have sent a prefix, even if a later item failed.
+        buffer.used = output.used
+        return ok
+    }
+}
+
+inline fun print<buffered_stream, T...>(buffer: buffered_stream, items: view T...): bool =
+    print_to_stream_buffer(buffer, false, items...)
+
+inline fun println<buffered_stream, T...>(buffer: buffered_stream, items: view T...): bool =
+    print_to_stream_buffer(buffer, true, items...)
+
+inline fun buffered_stream.print<T...>(items: view T...): bool = print(this, items...)
+inline fun buffered_stream.println<T...>(items: view T...): bool = println(this, items...)

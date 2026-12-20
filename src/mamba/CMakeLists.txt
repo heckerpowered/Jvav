@@ -74,25 +74,49 @@ else()
 endif()
 target_compile_definitions(mamba PRIVATE MAMBA_STREAM_TARGET=${stream_target})
 
+set(MAMBA_FREESTANDING_HEAP_BYTES 1048576 CACHE STRING "Static storage in bytes, zero or a multiple of 4096")
+if(NOT MAMBA_FREESTANDING_HEAP_BYTES MATCHES "^(0|[1-9][0-9]*)$")
+    message(FATAL_ERROR "Expected a nonnegative integer for MAMBA_FREESTANDING_HEAP_BYTES")
+endif()
+math(EXPR remainder "${MAMBA_FREESTANDING_HEAP_BYTES} % 4096")
+if(remainder)
+    message(FATAL_ERROR "MAMBA_FREESTANDING_HEAP_BYTES must be a multiple of 4096")
+endif()
 set(library_entries "")
 foreach(module IN ITEMS
-    algorithm/algorithm ascii/ascii atomic/atomic bit/bit build/project
+    algorithm/algorithm ascii/ascii atomic/atomic bit/bit build/project functional/functional
     crypto/primitives crypto/field25519 crypto/field25519.extension crypto/x25519
+    crypto/aes crypto/sha2 crypto/sha3 crypto/ed25519 crypto/mlkem
+    crypto/hmac crypto/hkdf crypto/tls13 crypto/aes_gcm crypto/aes_ccm
+    crypto/chacha20 crypto/poly1305 crypto/chacha20_poly1305
+    crypto/nist crypto/rsa crypto/hybrid
+    crypto/random crypto/random_posix crypto/random_windows crypto/keygen
     collections/vector format/integer format/print intrinsic/intrinsic
     intrinsic/architecture intrinsic/aarch64/aarch64 intrinsic/aarch64/abi
     intrinsic/aarch64/atomic intrinsic/aarch64/cpu_feature intrinsic/aarch64/floating
     intrinsic/aarch64/integer intrinsic/aarch64/memory intrinsic/aarch64/system intrinsic/aarch64/vector
     intrinsic/aarch64/branch
     intrinsic/x86_64/cpu_feature intrinsic/jvm/instructions intrinsic/msil/instructions
-    math/integer memory/bytes memory/span memory/resource memory/allocator meta/meta net/tcp net/device numeric/conversion random/random
-    runtime/fastfail io/io io/transfer io/scan io/buffer io/file io/file_device
+    memory/pages_posix memory/pages_windows memory/pages_provider
+    math/integer memory/bytes memory/span memory/resource memory/allocator meta/meta net/tcp net/device net/posix net/darwin net/linux net/windows
+    numeric/conversion random/random
+    runtime/fastfail io/io io/transfer io/scan io/buffer io/decimal_arm64 io/file io/file_device
     io/print_buffer io/buffer.extension io/file.extension io/tcp.extension string/view utility/utility
     io/device io/hosted io/posix io/windows io/provider system/streams system/provider
     system/posix/syscall system/posix/darwin_arm64 system/posix/darwin_x86_64 system/posix/linux_arm64 system/posix/linux_x86_64
 )
     set(source "${CMAKE_CURRENT_SOURCE_DIR}/../stdlib/${module}.jvav")
+    if(module STREQUAL "memory/pages_provider" AND MAMBA_FREESTANDING_HEAP_BYTES EQUAL 0)
+        set(source "${CMAKE_CURRENT_SOURCE_DIR}/../stdlib/memory/pages_disabled.jvav.in")
+    endif()
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source}")
     file(READ "${source}" contents)
+    if(module STREQUAL "memory/pages_provider" AND MAMBA_FREESTANDING_HEAP_BYTES)
+        math(EXPR arena_words "${MAMBA_FREESTANDING_HEAP_BYTES} / 8")
+        math(EXPR arena_pages "${MAMBA_FREESTANDING_HEAP_BYTES} / 4096")
+        string(REPLACE "arena: uint64[131072]" "arena: uint64[${arena_words}]" contents "${contents}")
+        string(REPLACE "occupied: uint8[256]" "occupied: uint8[${arena_pages}]" contents "${contents}")
+    endif()
     string(APPEND library_entries "{ \"stdlib/${module}.jvav\", R\"jvav(${contents})jvav\" },\n")
 endforeach()
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/stdlib.inc" CONTENT "@library_entries@" @ONLY)
@@ -123,7 +147,7 @@ add_library(mamba_machine STATIC
 )
 target_link_libraries(mamba_machine PUBLIC mamba PRIVATE mamba_messages)
 
-add_executable(project src/main.cpp src/project.cpp src/diagnostic_printer.cpp)
+add_executable(project src/main.cpp src/project.cpp src/diagnostic_printer.cpp src/progress.cpp)
 target_link_libraries(project PRIVATE mamba mamba_machine mamba_managed mamba_messages mamba_fast_io Boost::nowide)
 
 option(MAMBA_ENABLE_LLVM "Build the native LLVM backend when LLVM is available" ON)
@@ -139,7 +163,10 @@ if(MAMBA_ENABLE_LLVM)
         add_library(mamba_llvm STATIC
             src/code_generation/llvm/assembly.cpp
             src/code_generation/llvm/backend.cpp
+            src/code_generation/llvm/debug_info.cpp
             src/code_generation/llvm/lock_retention.cpp
+            src/code_generation/llvm/reference_elision.cpp
+            src/code_generation/llvm/loop_specialization.cpp
             src/code_generation/llvm/constant_time.cpp
             src/code_generation/llvm/module.cpp
             src/code_generation/llvm/function.cpp
@@ -148,6 +175,17 @@ if(MAMBA_ENABLE_LLVM)
             src/code_generation/llvm/text.cpp
             src/code_generation/llvm/x86.cpp
         )
+        # Native helpers are ordinary Jvav translation units. Keep their raw
+        # ownership interfaces out of the application's namespace.
+        set(native_sources "")
+        foreach(module IN ITEMS bytes object text vector buffer file file_posix file_darwin file_linux file_windows)
+            set(source "${CMAKE_CURRENT_SOURCE_DIR}/../stdlib/detail/${module}.jvav")
+            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source}")
+            file(READ "${source}" contents)
+            string(APPEND native_sources "{ \"stdlib/detail/${module}.jvav\", R\"jvav(${contents})jvav\" },\n")
+        endforeach()
+        file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/native.inc" CONTENT "@native_sources@" @ONLY)
+        target_include_directories(mamba_llvm PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
         target_include_directories(mamba_llvm SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
         if(NOT LLVM_ENABLE_RTTI)
             # The instruction check derives from LLVM's legacy pass classes.
@@ -171,6 +209,14 @@ if(MAMBA_ENABLE_LLVM)
         else()
             llvm_map_components_to_libnames(LLVM_LIBRARIES core support ${native_components} codegen passes transformutils linker bitreader bitwriter MC MCParser Object)
             target_link_libraries(mamba_llvm PRIVATE ${LLVM_LIBRARIES})
+            if(APPLE AND MAMBA_LINK_LLVM_STATIC)
+                # Homebrew's static LLVM still references shared zstd and Z3.
+                # Resolve zstd locally and drop unused dylibs from the shipped CLI.
+                if(TARGET zstd::libzstd_static)
+                    target_link_libraries(project PRIVATE zstd::libzstd_static)
+                endif()
+                target_link_options(project PRIVATE "LINKER:-dead_strip,-dead_strip_dylibs")
+            endif()
         endif()
         target_link_libraries(project PRIVATE mamba_llvm)
         target_compile_definitions(project PRIVATE MAMBA_HAS_LLVM=1)

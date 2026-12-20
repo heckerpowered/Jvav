@@ -4,13 +4,12 @@
 
 namespace mamba {
     namespace {
-        // A callback has one native entry address and no hidden parameters.
-        // Each source parameter must have a direct ABI representation.
+        // Only the source signature participates in function type identity.
         type_symbol component(const declaration_index& declarations, const namespace_scope& scope, std::string_view name) {
             bool ambiguous = false;
             const auto type = declarations.resolve(scope, name, ambiguous);
             if (ambiguous || declarations.scalar(scope, name)) return type_symbol::error;
-            if (has_layout(type) || is_opaque_type(type) || type == type_symbol::boolean || type == type_symbol::void_type) return type;
+            if (function_value_type(type) || type == type_symbol::void_type) return type;
             return type_symbol::error;
         }
 
@@ -25,16 +24,27 @@ namespace mamba {
                 if (type == type_symbol::error || type == type_symbol::void_type) return type_symbol::error;
                 signature.parameters.push_back(type);
             }
-            const auto id = static_cast<type_symbol>(first_function_type + declarations.signatures.size());
-            const auto [entry, inserted] = declarations.signature_types.try_emplace(signature, id);
-            if (inserted) declarations.signatures.push_back(std::move(signature));
-            return entry->second;
+            return declarations.intern_signature(std::move(signature));
         }
     }
 
     type_symbol declaration_index::function_type(const function_signature& signature) const {
         const auto found = signature_types.find(signature);
         return found == signature_types.end() ? type_symbol::error : found->second;
+    }
+
+    type_symbol declaration_index::intern_signature(function_signature signature) {
+        const auto id = static_cast<type_symbol>(first_function_type + signatures.size());
+        const auto [entry, inserted] = signature_types.try_emplace(signature, id);
+        if (inserted) signatures.push_back(std::move(signature));
+        return entry->second;
+    }
+
+    callback_paths declaration_index::callback_requirements(const namespace_scope& scope, const std::string& spelling) const {
+        if (spelling.starts_with("extern\"")) return { {} };
+        if (const auto alias = named_type(scope, spelling)) return scalars[*alias].callbacks;
+        const auto found = written_callbacks.find({ scope.file_index, spelling });
+        return found == written_callbacks.end() ? callback_paths{} : found->second;
     }
 
     void declaration_index::resolve_function_types(pending_types& pending) {
@@ -45,6 +55,16 @@ namespace mamba {
                 const auto type = intern(*this, pending.scopes[ref.file_index], ref);
                 if (type == type_symbol::error) return false;
                 written_signatures.emplace(std::pair{ ref.file_index, ref.spelling }, type);
+                callback_paths paths;
+                auto append = [&](std::size_t position, const std::string& component) {
+                    for (auto& path : callback_requirements(pending.scopes[ref.file_index], component)) {
+                        path.insert(path.begin(), position);
+                        paths.push_back(std::move(path));
+                    }
+                };
+                append(0, ref.result);
+                for (std::size_t i = 0; i < ref.parameters.size(); ++i) append(i + 1, ref.parameters[i]);
+                if (!paths.empty()) written_callbacks.emplace(std::pair{ ref.file_index, ref.spelling }, std::move(paths));
                 return true;
             });
             if (!progress) break;
@@ -54,6 +74,7 @@ namespace mamba {
                 if (found == written_signatures.end()) return false;
                 auto& scalar = scalars[alias.first];
                 scalar.base = found->second;
+                scalar.callbacks = callback_requirements(pending.scopes[ref.file_index], ref.target);
                 types.at(scalar.name) = found->second;
                 return true;
             });

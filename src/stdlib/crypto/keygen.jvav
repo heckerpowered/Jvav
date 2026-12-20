@@ -1,0 +1,52 @@
+// jvav:target hosted
+namespace std.crypto.keygen
+
+import std.memory
+import std.crypto
+import std.crypto.random
+import std.crypto.nist
+import std.crypto.x25519
+
+/** Generate a fresh X25519 key pair in disjoint 32-byte buffers. Check
+ * the result before using either output. The private bytes are clamped
+ * by the X25519 operations on use. */
+nodiscard fun x25519_keygen(pk: span<uint8>, private_key: span<uint8>): bool {
+    if (pk.length != 32 || private_key.length != 32) return false
+    var raw: uint8[32] = {}
+    if (!secure_random(span<uint8>(raw))) return false
+    x25519_public_key(pk, span<view uint8>(raw))
+    for (var i: usize = 0 : i < 32 : i += 1) private_key[i] = raw[i]
+    secure_zero(span<uint8>(raw))
+    return true
+}
+
+private fun generate(pk: span<uint8>, private_key: span<uint8>, size: usize): bool {
+    if (pk.length != 1 + 2 * size || private_key.length != size) return false
+    var raw: uint8[66] = {}
+    val bytes = span<uint8>(raw).subspan(0, size)
+    // The public key operations check 1 <= scalar < order before writing.
+    // Bound retries in case a faulty provider keeps returning invalid keys.
+    for (var attempt = 0 : attempt < 16 : attempt += 1) {
+        if (!secure_random(bytes)) return false
+        if (size == 66) bytes[0] &= 1
+        val scalar = span<view uint8>(raw).subspan(0, size)
+        var ok = false
+        if (size == 32) ok = p256_public_key(pk, scalar)
+        else if (size == 48) ok = p384_public_key(pk, scalar)
+        else ok = p521_public_key(pk, scalar)
+        if (ok) {
+            for (var i: usize = 0 : i < size : i += 1) private_key[i] = bytes[i]
+            secure_zero(bytes)
+            return true
+        }
+    }
+    secure_zero(bytes)
+    return false
+}
+
+/** Generate an ephemeral NIST ECDH key pair. Supply disjoint buffers
+ * of 65/32, 97/48 or 133/66 bytes for public/private output. Invalid
+ * lengths, OS errors and 16 rejected samples leave both unchanged. */
+nodiscard fun p256_keygen(pk: span<uint8>, private_key: span<uint8>): bool = generate(pk, private_key, 32)
+nodiscard fun p384_keygen(pk: span<uint8>, private_key: span<uint8>): bool = generate(pk, private_key, 48)
+nodiscard fun p521_keygen(pk: span<uint8>, private_key: span<uint8>): bool = generate(pk, private_key, 66)

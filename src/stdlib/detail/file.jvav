@@ -1,0 +1,51 @@
+// jvav:target hosted
+import std.detail.native
+import std.detail.file
+
+// Only successful nonempty mappings transfer ownership to the caller.
+unsafe noexcept fun jvav_open_file_mapping(path: const uint8*, loading: int, data: uint8**, length: usize*, status: int*): object_header* {
+    unsafe {
+        *data = nullptr
+        *length = 0
+        *status = map_path(path, loading, data, length)
+        if (*status != 0 || *length == 0) return nullptr
+        return own_region((void*)*data, *length, unmap_file)
+    }
+}
+
+private noexcept fun release_file(data: void*, length: usize) {
+    unsafe {
+        val owner = (object_header*)data
+        discard close_file((uintptr*)(void*)payload(owner))
+        release(owner)
+    }
+}
+
+// Explicit close and the last owner share the same descriptor slot.
+unsafe noexcept fun jvav_create_file(path: const uint8*, slot: uintptr**, status: int*): object_header* {
+    var handle: uintptr = 0
+    unsafe {
+        *slot = nullptr
+        *status = create_path(path, &handle)
+        if (*status != 0) return nullptr
+        val owner = allocate_elements(1, sizeof(uintptr), 0)
+        val address = (uintptr*)(void*)payload(owner)
+        *address = handle
+        *slot = address
+        return own_region((void*)owner, 0, release_file)
+    }
+}
+
+unsafe noexcept fun jvav_close_output_file(slot: uintptr*): int {
+    unsafe { return close_file(slot) }
+}
+
+unsafe noexcept fun jvav_write_file(slot: const uintptr*, data: const uint8*, count: usize, sent: usize*): int {
+    unsafe {
+        *sent = 0
+        if (*slot == ~(uintptr)0) return -1
+        if (count == 0) return 0
+        if (count > 0x7fffffff) count = 0x7fffffff
+        return write_file(*slot, data, count, sent)
+    }
+}

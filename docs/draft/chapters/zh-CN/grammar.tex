@@ -10,7 +10,7 @@ unit       = { ";" } [ "namespace" path { ";" } ]
              { "import" path { ";" } } { global | action | ";" }
 path       = name { "." name }
 global     = [ visibility ] function | binding | external
-           | enum | named | structure | class | conceptDecl
+           | enum | named | structure | class | conceptDecl | interfaceDecl
 enum       = "enum" name "{" name { "," name } [ "," ] "}"
 visibility = "public" | "private"
 function   = { specifier } ( header | opHeader ) [ constraint ] { contract }
@@ -24,12 +24,6 @@ decl       = { inlining | "noexcept" | "nodiscard" | "unsafe" } header
              { precondition }
 header     = "fun" [ receiver "." ] name [ patterns ]
              "(" [ parameters ] ")" [ typeClause ]
-conceptDecl = "concept" name patterns [ "(" [ parameters ] ")" ]
-              ( "=" expression | requirements )
-constraint = "requires" ( "(" expression ")" | requirements )
-requirements = "{" requirement { separator requirement } [ separator ] "}"
-requirement = expression [ ":" type ]
-separator  = ";" | lineBreak
 receiver   = path [ templateArgs ]
 patterns   = "<" pattern { "," pattern } ">"
 pattern    = ( name typeClause | type ) [ "..." ] | literal
@@ -84,8 +78,18 @@ instructionStatement = name "(" [ targetOperands ] ")"
 handler    = catchHead block
 catchHead  = "catch" [ "(" ( name ":" path | path "." name ) ")" ]
 selection  = "if" [ "constexpr" ] expression body [ [ ";" ] "else" body ]
+           | matchHead "{" arm { arm } "}"
+matchHead  = "match" [ "(" expression ")" ]
+labels     = ( alternatives | unpack ) [ "if" expression ] | "else"
+alternatives = label { "," label }
+label      = expression [ ( ".." | "..<" ) expression ]
+unpack     = "val" "{" fieldBind { "," fieldBind } [ "," ] "}"
+fieldBind  = name [ ":" name ]
+arm        = labels "->" body
+valueMatch = matchHead "{" valueArm { valueArm } "}"
+valueArm   = labels "->" expression
 iteration  = "while" expression body
-           | "for" "(" name "in" name ")" body
+           | "for" "(" name "in" expression ")" body
            | "do" statement "while" expression
            | "for" "(" statement ":" expression ":"
                    [ "discard" ] expression ")" body
@@ -95,19 +99,23 @@ iteration  = "while" expression body
 
 \pnum 语句边界遵循 \clause{lex.syntax}。\code{body} 中的单个分号表示空体。\code{for} 的循环头用冒号分隔各部分。
 
+\pnum 上下文名称 \code{match} 后可以直接跟左花括号，或先跟圆括号括起的主体表达式，再在右圆括号所在行跟左花括号。语句开头的匹配采用语句形式，其他表达式位置采用 \code{valueMatch}。各分支按语句的规则分隔。\code{else ->} 引入最后一个分支，优先于下述结合规则。
+
 \pnum \code{else} 与最近的尚未匹配的 \code{if} 结合（\clause{stmt.selection}）。第一分支与 \code{else} 之间至多有一个分号，包括表示空体的分号。
 \end{draftclause}
 
-\begin{draftclause}{类型别名、具名标量与函数契约}{grammar.contract}
+\begin{draftclause}{类型别名、具名标量、约束与契约}{grammar.contract}
 
 \begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
-structure  = "struct" name [ [ patterns ] "{" member { member } "}" ]
+structure  = "struct" name [ [ patterns ] [ bases ] "{" { member } "}" ]
            | layout { layout } "struct" name "{" member { member } "}"
            | { layout } "union" name "{" alternative { alternative } "}"
 layout     = ( "pack" | "alignas" ) "(" digits ")"
 alternative = "var" name typeClause [ "," ]
 member     = ( field | "mut" "var" name typeClause ) [ "," ] | method
-class      = "class" name [ [ patterns ] "{" classItem { classItem } "}" ]
+class      = "class" name [ [ patterns ] [ bases ] "{" { classItem } "}" ]
+bases      = ":" interfaceId { "," interfaceId }
+interfaceId = path [ templateArgs ]
 classItem  = field [ "," ] | method
 field      = ( "var" | "val" ) name typeClause
 method     = { specifier | "view" | "mut" | "static" }
@@ -117,7 +125,26 @@ named      = "distinct" name "=" scalar
            | "using" name "=" ( path | bitType | functionType )
            | "using" name "=" scalar "[" [ bound ] ".." [ bound ] "]"
 scalar     = name | bitType
-bound      = [ "-" ] digits
+bound      = [ "-" ] digits | typeLimit
+typeLimit  = name "." ( "min_value" | "max_value" )
+interfaceDecl = [ "concept" ] "interface" name [ patterns ]
+                "{" { associated | required | method | blockMethod | ";" } "}"
+associated = "type" name ":" interfaceId
+required   = { specifier | "view" | "mut" } "fun" name
+             "(" [ parameters ] ")" [ typeClause ]
+blockMethod = "fun" name [ patterns ] "(" "inline" name ":" functionType ")"
+              [ typeClause ] ( block | "=" expression )
+\end{lstlisting}
+\clausebreak
+\begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
+conceptDecl = "concept" name "<" name { "," name } ">"
+              [ "(" [ localParam { "," localParam } ] ")" ]
+              ( "=" fallback | requirements )
+localParam = name ":" type
+constraint = "where" fallback
+requirements = "{" requirement { separator requirement } [ separator ] "}"
+requirement = expression [ ":" type ]
+separator  = ";" | lineBreak
 contract   = precondition | "ensures" post { "&&" post }
 precondition = "requires" ( "true" | pre { "&&" pre } )
            | "unsafe" "requires" safety { "&&" safety }
@@ -128,14 +155,19 @@ safety     = pre | predicate "(" name "," ( name | digits ) ")"
 predicate  = "__readable" | "__writable" | "__aligned"
 guarded    = [ [ "!" ] name "||" ] relation
 relation   = term compareOp term
-term       = name | bound
+term       = name | bound | contractCall
+contractCall = path "(" [ contractArg { "," contractArg } [ "," ] ] ")"
+contractArg = [ name ":" ] contractValue
+contractValue = name | digits | typeLimit | contractCall
+              | "(" contractValue ")"
+              | ( "+" | "-" ) contractValue
 \end{lstlisting}
 
 \pnum 成员函数的修饰符遵循 \clause{expr.method}。\code{static}、\code{view} 和 \code{mut} 合计至多出现一次。
 
 \pnum 类型别名和具名标量见 \clause{types.named}。函数契约见 \clause{effect.limits}、\clause{effect.return}、\clause{effect.contract}、\clause{effect.inference} 和 \clause{effect.safety}。
 
-\pnum \code{distinct} 和 \code{using} 仅在引入具名标量或类型别名声明时具有特殊含义。\code{requires} 的约束及表达式形式见 \clause{temp.constraints}。其余函数头后的 \code{requires} 和 \code{ensures} 引入契约。
+\pnum \code{distinct} 和 \code{using} 仅在引入具名标量或类型别名声明时具有特殊含义。\code{where} 引入模板约束。表达式位置的 \code{requires} 后接要求列表（\clause{temp.constraints}）。函数头后的 \code{requires} 和 \code{ensures} 引入契约。
 \end{draftclause}
 
 \topic{表达式语法}
@@ -169,17 +201,23 @@ integerType = "int" | "int8" | "int16" | "int32" | "int64"
             | "uint8" | "uint16" | "uint32" | "uint64" | bitType
 postfix     = primary { "[" expression [ "..<" expression ] "]"
                       | "(" [ arguments ] ")"
-                      | "." name [ [ templateArgs ] "(" [ arguments ] ")" ] }
-primary     = "requires" requirements | path templateArgs
+                      | "." name [ [ templateArgs ] "(" [ arguments ] ")"
+                                 | trailingBlock ] }
+trailingBlock = "{" [ name "->" ] expression [ ";" ] "}"
+primary     = valueMatch
+            | "requires" requirements | path templateArgs | path "is" interfaceId
             | literal | ( "sizeof" | "alignof" ) "(" type ")"
             | "offsetof" "(" type "," path ")"
             | "(" [ expression op ] "..." op name ")"
             | "(" name op "..." [ op expression ] ")"
             | "noexcept" "(" expression ")"
             | path [ [ templateArgs ] "(" [ arguments ] ")" ]
-            | "(" expression ")" | "{" elements "}"
+            | "(" expression ")" | "{" elements "}" | closure
 op          = compareOp | "+" | "-" | "*" | "/" | "%" | "<<" | ">>"
             | "&" | "|" | "^" | "&&" | "||"
+\end{lstlisting}
+\clausebreak
+\begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
 templateArgs = "<" templateArg { "," templateArg } ">"
 templateArg = [ "view" | "mut" ] type | expression | name "..."
 arguments   = argument { "," argument } [ "," ]
@@ -190,6 +228,17 @@ floating    = ( digits "." [ digits ] | "." digits ) [ exponent ]
             | digits exponent
 exponent    = ( "e" | "E" ) [ "+" | "-" ] digits
 \end{lstlisting}
+\end{draftclause}
+
+\begin{draftclause}{闭包表达式}{grammar.closure}
+
+\begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
+closure     = "{" [ formals ] "->" expression [ ";" ] "}"
+formals     = formal { "," formal }
+formal      = name [ ":" type ]
+\end{lstlisting}
+
+\pnum \code{->} 的两个字符必须相邻。无形参的闭包也必须写出箭头。在表达式位置，\code{\{ x, y \}} 是数组字面量（\clause{expr.array}），\code{\{ x, y -> x + y \}} 是闭包表达式（\clause{expr.closure}）。
 \end{draftclause}
 
 \begin{draftclause}{分组}{expr}

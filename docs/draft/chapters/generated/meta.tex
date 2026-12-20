@@ -43,3 +43,10 @@ fun make_cell<T>(value: T): cell<T>
 fun exchange<T>(slot: cell<T>, replacement: T): T
 fun cell<T>.exchange<T>(replacement: T): T
 \end{lstlisting}
+\Needspace{6\baselineskip}
+\phantomsection\label{libns:std.functional}
+\begin{lstlisting}[style=synopsis]
+namespace std.functional
+
+fun curry<A, B, R>(operation: (A, B) -> R): (A) -> (B) -> R
+\end{lstlisting}

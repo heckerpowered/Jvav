@@ -7,6 +7,7 @@
 #include <bit>
 #include <boost/charconv/from_chars.hpp>
 #include <cmath>
+#include <cctype>
 #include <initializer_list>
 #include <set>
 #include <tuple>
@@ -16,6 +17,37 @@ namespace mamba::detail {
     using enum type_symbol;
 
     namespace {
+        const function_type_syntax* function_pattern(const file_semantics& owner, std::string_view spelling) {
+            if (!function_type_spelling(spelling)) return nullptr;
+            for (const auto& pattern : owner.file.syntax.tree.function_types)
+                if (path_name(pattern.span.text(owner.source)) == spelling) return &pattern;
+            return nullptr;
+        }
+
+        // Deduction follows the parsed signature, including the result of a
+        // higher-order function. Repeated occurrences must agree.
+        std::optional<type_symbol> deduce_component(const file_semantics& owner, std::string_view name, type_symbol actual, std::string_view parameter) {
+            if (const auto* fn = function_pattern(owner, name)) {
+                if (!is_function_pointer(actual)) return {};
+                const auto& signature = owner.context.declarations.signature(actual);
+                if (signature.parameters.size() != fn->parameters.size()) return {};
+                auto result = deduce_component(owner, path_name(fn->result.text(owner.source)), signature.result, parameter);
+                for (std::size_t i = 0; i < fn->parameters.size(); ++i) {
+                    const auto part = deduce_component(owner, path_name(fn->parameters[i].text(owner.source)), signature.parameters[i], parameter);
+                    if (!part) continue;
+                    if (result && result != part) return error;
+                    result = part;
+                }
+                return result;
+            }
+            while (name.ends_with('*')) {
+                actual = is_pointer(actual) && !qualifiers(actual) ? pointee(actual) : error;
+                name.remove_suffix(1);
+            }
+            if (name == parameter) return actual;
+            return {};
+        }
+
         bool type_access(std::string_view& name, const substitutions* bindings) {
             const bool view = name.starts_with("view ");
             if (view || name.starts_with("mut ")) name.remove_prefix(view ? 5 : 4);
@@ -109,9 +141,27 @@ namespace mamba::detail {
     }
 
     type_symbol substitutions::resolve(const file_semantics& owner, std::string_view name, bool& ambiguous) const {
+        if (const auto found = types.find(name); found != types.end()) return found->second;
+        if (const auto* fn = function_pattern(owner, name)) {
+            if (fn->abi == external_abi::invalid) return error;
+            auto component = [&](source_span part) {
+                const auto spelling = path_name(part.text(owner.source));
+                const auto type = resolve(owner, spelling, ambiguous);
+                if (ambiguous || scalar(owner, spelling)) return error;
+                if (type == void_type || function_value_type(type)) return type;
+                return error;
+            };
+            function_signature signature{ fn->abi, {}, component(fn->result) };
+            if (signature.result == error) return error;
+            for (const auto parameter : fn->parameters) {
+                const auto type = component(parameter);
+                if (type == error || type == void_type) return error;
+                signature.parameters.push_back(type);
+            }
+            return owner.context.declarations.intern_signature(std::move(signature));
+        }
         if (owner.templates && name.contains('<')) return owner.templates->record_type(owner, name, this, ambiguous);
         if (name.ends_with('?')) return optional_of(resolve(owner, name.substr(0, name.size() - 1), ambiguous));
-        if (const auto found = types.find(name); found != types.end()) return found->second;
         const auto& declarations = owner.context.declarations;
         if (name.find_first_of("*[(") == name.npos) return declarations.resolve(owner.file.scope, name, ambiguous);
         auto spelling = specialize_dimension(*this, name);
@@ -160,6 +210,7 @@ namespace mamba::detail {
         owner.templates = this;
         auto& file = owner.file;
         const auto& tree = file.syntax.tree;
+        owners[index] = &binding;
         // Function signatures can name a record defined in a later file.
         for (const auto node : std::get<compilation_unit>(tree[tree.root].value).members) {
             const auto& value = tree[node].value;
@@ -214,8 +265,15 @@ namespace mamba::detail {
             diagnose(caller.file, call.name, msg::record_template, name);
             return error;
         }
-        const auto* selected = select(group, actual);
+        constraint_check failure;
+        const auto* selected = select(group, actual, &failure);
         if (!selected) {
+            if (!failure.failed.empty()) {
+                diagnose(caller.file, call.name, msg::constraint_failure, name, failure.failed);
+                if (failure.note) caller.file.binding_diagnostics.back().requirements.push_back(std::move(*failure.note));
+                caller.file.binding_diagnostics.back().candidates.push_back(definition_site);
+                return error;
+            }
             diagnose(caller.file, call.name, msg::template_ambiguous, name);
             for (const auto& spec : group.specializations) {
                 if (matches(spec.patterns, actual))
@@ -422,6 +480,7 @@ namespace mamba::detail {
         context.declarations.native_types[index] = std::move(record);
         auto& arguments = owner.file.record_arguments[instance];
         for (const auto& arg : actual) arguments.push_back({ arg.type, arg.scalar, arg.value, arg.read_only });
+        if (published) validate_implementations(instance);
         return instance;
     }
 
@@ -472,7 +531,14 @@ namespace mamba::detail {
             auto name = qualify(file.scope.name, local);
             const symbol_id id{ index, file.symbols.size() };
             definition origin{ id, &binding, range, fn.name };
-            if (fn.extension) {
+            if (fn.interface_default) {
+                name = method_key(qualify(file.scope.name, fn.owner.text(semantics.source)), local);
+                defaults.try_emplace(name, origin);
+                template_definition info{ { index, range.root.index }, {} };
+                for (const auto& pattern : std::span(fn.patterns).subspan(1))
+                    info.parameters.push_back(pattern.spelling);
+                file.template_definitions.emplace(range.root.index, std::move(info));
+            } else if (fn.extension) {
                 auto key = extension_name(origin, fn);
                 if (key.empty()) continue;
                 name = qualify(file.scope.name, key);
@@ -492,7 +558,7 @@ namespace mamba::detail {
             file.symbols[id.index].value = std::move(signature);
             semantics.bind_defaults(id);
 
-            add_definition(origin, fn.patterns, fn.parameters);
+            if (!fn.interface_default) add_definition(origin, fn.patterns, fn.parameters);
         }
     }
 
@@ -504,6 +570,7 @@ namespace mamba::detail {
         const auto local = origin.name.text(semantics.source);
         const auto name = origin.record ? qualify(file.scope.name, local) : context[origin.id].name;
         candidate entry{ origin, {} };
+        if (!origin.record) entry.constraint = context.function_syntax(origin.id).constraint;
         std::set<std::string, std::less<>> parameters;
         std::set<std::string, std::less<>> value_parameters;
         bool primary = true;
@@ -514,10 +581,20 @@ namespace mamba::detail {
             item.pack = syntax.pack;
             if (origin.record && syntax.default_type) item.default_type = path_name(syntax.default_type->text(semantics.source));
             bool ambiguous = false;
-            if (syntax.value_type) {
+            const auto annotation = syntax.value_type ? path_name(syntax.value_type->text(semantics.source)) : std::string{};
+            const auto open = annotation.find('<');
+            if (syntax.value_type && file.scope.lookup(interfaces, annotation.substr(0, open), ambiguous) != interfaces.end()) {
+                valid &= !ambiguous && !text.empty() && !item.pack && parameters.insert(text).second;
+                item.parameter = text;
+                entry.interfaces.emplace_back(text, *syntax.value_type);
+            } else if (open != annotation.npos && file.scope.lookup(concepts, annotation.substr(0, open), ambiguous) != concepts.end()) {
+                valid &= !ambiguous && !text.empty() && !item.pack && parameters.insert(text).second;
+                item.parameter = text;
+                entry.bounds.push_back(*syntax.value_type);
+            } else if (syntax.value_type) {
                 item.parameter = text;
                 value_parameters.insert(text);
-                const auto spelling = path_name(syntax.value_type->text(semantics.source));
+                const auto& spelling = annotation;
                 item.inferred = spelling == "auto";
                 item.type = item.inferred ? void_type :
                     spelling.contains('<') && !origin.record ? record_type(semantics, spelling, nullptr, ambiguous) :
@@ -614,11 +691,44 @@ namespace mamba::detail {
             if (parameter.empty() || !introduced.insert(parameter).second) continue;
             info.parameters.push_back({ patterns[i].spelling.offset, parameter.size() });
         }
+        info.constrained = entry.constrained();
         file.template_definitions.emplace(origin.range.root.index, std::move(info));
         auto& group = (origin.record ? records : families)[name];
         if (!primary) group.specializations.push_back(std::move(entry));
-        else if (group.primary) diagnose(file, origin.name, msg::duplicate_declaration, local);
-        else group.primary = std::move(entry);
+        else if (!group.primary) group.primary = std::move(entry);
+        else if (origin.record || (!entry.constrained() && !group.primary->constrained()))
+            diagnose(file, origin.name, msg::duplicate_declaration, local);
+        else {
+            // A single deduction signature is shared by all constrained forms.
+            const auto& base = *group.primary;
+            const auto& other = context.function_syntax(base.declaration.id);
+            auto normalize = [](const candidate& candidate, const parameter& p) {
+                auto text = path_name(p.type.text(candidate.declaration.owner->semantics.source));
+                for (std::size_t i = 0; i < candidate.patterns.size(); ++i) {
+                    const auto& name = candidate.patterns[i].parameter;
+                    if (name.empty()) continue;
+                    auto part = [](char ch) { return std::isalnum(static_cast<unsigned char>(ch)) || ch == '_'; };
+                    for (std::size_t pos = 0; (pos = text.find(name, pos)) != text.npos; ) {
+                        const auto end = pos + name.size();
+                        if ((!pos || !part(text[pos - 1])) && (end == text.size() || !part(text[end])))
+                            text.replace(pos, name.size(), "$" + std::to_string(i));
+                        ++pos;
+                    }
+                }
+                return text;
+            };
+            if (!std::ranges::equal(base.patterns, entry.patterns, [](const pattern& a, const pattern& b) {
+                    return a.type == b.type && a.pack == b.pack && a.inferred == b.inferred;
+                }) || !std::ranges::equal(other.parameters, params, [&](const parameter& a, const parameter& b) {
+                    return a.borrow == b.borrow && a.pack == b.pack && a.requires_constant == b.requires_constant &&
+                           normalize(base, a) == normalize(entry, b);
+                })) {
+                diagnose(file, origin.name, msg::constraint_signature, local);
+                return;
+            }
+            if (!entry.constrained()) std::swap(*group.primary, entry);
+            group.overloads.push_back(std::move(entry));
+        }
     }
 
     void template_registry::publish() {
@@ -628,9 +738,17 @@ namespace mamba::detail {
             diagnose(origin.owner->semantics.file, origin.name, msg::duplicate_declaration, name);
         }
         publish(families);
+        published = true;
+        std::vector<type_symbol> concrete;
+        for (const auto& [name, type] : context.declarations.types)
+            if (is_struct_type(type) || is_class_type(type)) concrete.push_back(type);
+        for (const auto& [name, group] : records)
+            for (const auto& [args, type] : group.records) if (type != error) concrete.push_back(type);
+        for (auto type : concrete) validate_implementations(type);
     }
 
     void template_registry::publish_records() {
+        validate_concepts();
         publish(records);
         // A non-template record can have a field whose type is a specialization
         // declared in another file. Resolve it after all families are visible.
@@ -842,6 +960,61 @@ namespace mamba::detail {
         return false;
     }
 
+    // Use the arguments already known at a call to type a closure. Leave
+    // unknown results for its body. Only the subsequent full deduction may
+    // select a definition, report conflicts or instantiate a function.
+    std::optional<function_signature> template_registry::closure_signature(file_semantics& caller, const call_expression& call, symbol_id id, std::size_t argument, const substitutions* bindings) {
+        const auto family = families.find(context[id].name);
+        if (family == families.end() || !family->second.primary) return {};
+        const auto& primary = *family->second.primary;
+        const auto& owner = primary.declaration.owner->semantics;
+        const auto& fn = context.function_syntax(primary.declaration.id);
+        const auto positional = call.arguments.size() - call.labels.size();
+        auto parameter = [&](std::size_t i) -> std::string {
+            if (i >= positional) {
+                const auto label = call.labels[i - positional].text(caller.source);
+                i = 0;
+                while (i < fn.parameters.size() && fn.parameters[i].name.text(owner.source) != label) ++i;
+            }
+            if (i >= fn.parameters.size()) return {};
+            return path_name(fn.parameters[i].type.text(owner.source));
+        };
+        const auto spelling = parameter(argument);
+        const auto* signature = function_pattern(owner, spelling);
+        substitutions known;
+        for (std::size_t i = 0; i < primary.patterns.size(); ++i) {
+            const auto& pattern = primary.patterns[i];
+            if (pattern.pack || pattern.type != error) continue;
+            if (i < call.template_arguments.size()) {
+                known.types[pattern.parameter] = template_type(caller, call.template_arguments[i], bindings).type;
+                continue;
+            }
+            for (std::size_t j = 0; j < call.arguments.size(); ++j) {
+                if (j == argument) continue;
+                const auto* value = caller.file.expression_for(call.arguments[j]);
+                if (!value || value->type == error || value->type == null_pointer) continue;
+                if (auto type = deduce_component(owner, parameter(j), value->type, pattern.parameter)) {
+                    known.types[pattern.parameter] = *type;
+                    break;
+                }
+            }
+        }
+        auto resolve = [&](source_span span) {
+            bool ambiguous = false;
+            const auto type = known.resolve(owner, path_name(span.text(owner.source)), ambiguous);
+            return ambiguous ? error : type;
+        };
+        if (!signature) {
+            bool ambiguous = false;
+            const auto type = known.resolve(owner, spelling, ambiguous);
+            if (!ambiguous && is_function_pointer(type)) return context.declarations.signature(type);
+            return {};
+        }
+        function_signature result{ signature->abi, {}, resolve(signature->result) };
+        for (const auto part : signature->parameters) result.parameters.push_back(resolve(part));
+        return result;
+    }
+
     std::optional<template_registry::arguments> template_registry::deduce(
         file_semantics& caller, const call_expression& call, const candidate& primary, const substitutions* bindings) {
         const auto id = primary.declaration.id;
@@ -934,14 +1107,11 @@ namespace mamba::detail {
                 auto name = path_name(fn.parameters[j].type.text(primary.declaration.owner->semantics.source));
                 const auto* expr = caller.file.expression_for(call.arguments[j]);
                 if (!expr || expr->type == error) return {};
-                auto type = expr->type;
-                while (name.ends_with('*')) {
-                    type = is_pointer(type) && !qualifiers(type) ? pointee(type) : error;
-                    name.pop_back();
-                }
-                if (name != param.parameter) continue;
+                const auto deduced = deduce_component(primary.declaration.owner->semantics, name, expr->type, param.parameter);
+                if (!deduced) continue;
+                const auto type = *deduced;
                 const auto span = caller.file.syntax.tree[call.arguments[j]].span;
-                if (type == error || type == null_pointer || type == void_type) {
+                if (type == error || type == null_pointer || (type == void_type && !is_function_pointer(expr->type))) {
                     diagnose(caller.file, span.length ? span : call.name, msg::template_no_type,
                              argument_label(j), param.parameter, fn.parameters[j].type.text(primary.declaration.owner->semantics.source),
                              type_name(context.declarations, { expr->type, expr->scalar }));
@@ -965,27 +1135,6 @@ namespace mamba::detail {
         return result;
     }
 
-    const template_registry::candidate* template_registry::select(const family& group, const arguments& actual) {
-        const candidate* selected = &*group.primary;
-        std::vector<const candidate*> viable;
-        for (const auto& spec : group.specializations) {
-            if (matches(spec.patterns, actual)) viable.push_back(&spec);
-        }
-        if (!viable.empty()) {
-            const auto best = std::ranges::find_if(viable, [&](const auto* a) {
-                return std::ranges::all_of(viable, [&](const auto* b) {
-                    return a == b || (matches(b->patterns, a->patterns) && !matches(a->patterns, b->patterns));
-                });
-            });
-            if (best == viable.end()) {
-                return {};
-            }
-            selected = *best;
-        }
-
-        return selected;
-    }
-
     std::optional<symbol_id> template_registry::instantiate(file_semantics& caller, const call_expression& call,
                                                              symbol_id primary, const substitutions* bindings) {
         const auto key = context[primary].name;
@@ -1000,17 +1149,23 @@ namespace mamba::detail {
         return instantiate_selected(caller, call, primary, bindings, std::move(*actual));
     }
 
-    type_symbol template_registry::mapped_vector(file_semantics& caller, source_span site, type_symbol element) {
-        auto it = records.find("std.collections.vector");
+    type_symbol template_registry::indexed_iterator(type_symbol receiver) {
+        const auto element = context.declarations.indexed_element(receiver);
+        if (element == error) return error;
+        const bool array = is_array_type(receiver);
+        auto it = records.find(array ? "std.collections.array_iterator" : "std.collections.span_iterator");
         if (it == records.end() || !it->second.primary) return error;
-        arguments actual(1);
-        actual.front().type = element;
-        if (!complete_record_arguments(*it->second.primary, actual)) return error;
-        const auto type = instantiate_record(it->second, it->first, std::move(actual));
-        if (type == error) return error;
-        const auto allocator = context.declarations.native_definition(type).vector_allocator;
-        if (!is_struct_type(allocator) || !context.declarations.native_definition(allocator).fields.empty()) return error;
-        return prepare_vector(caller, site, type) ? type : error;
+        arguments args(array ? 2 : 1);
+        args.back().type = element;
+        if (array) args.front().type = receiver;
+        if (it->second.primary->patterns.size() != args.size()) return error;
+        const auto type = instantiate_record(it->second, it->first, std::move(args));
+        if (array ? !is_class_type(type) : !is_struct_type(type)) return error;
+        const auto& fields = context.declarations.native_definition(type).fields;
+        if (fields.size() != 2 || fields[1].second != (array ? integer : usize_type)) return error;
+        if (array ? fields[0].second != receiver :
+            context.declarations.span_pointer(fields[0].second) != pointer_to(element, true)) return error;
+        return type;
     }
 
     bool template_registry::prepare_vector(file_semantics& caller, source_span site, type_symbol type) {
@@ -1080,19 +1235,22 @@ namespace mamba::detail {
             return {};
         }
 
-        const auto* selected = select(group, actual);
+        constraint_check failure;
+        std::vector<template_source> candidates;
+        const auto* selected = select(group, actual, &failure, &candidates);
         if (!selected) {
-            diagnose(caller.file, call.name, msg::template_ambiguous, name);
-            for (const auto& spec : group.specializations) {
-                if (matches(spec.patterns, actual))
-                    caller.file.binding_diagnostics.back().candidates.push_back({ spec.declaration.id.file_index, spec.declaration.range.root.index });
+            if (!failure.failed.empty()) {
+                diagnose(caller.file, call.name, msg::constraint_failure, name, failure.failed);
+                if (failure.note) caller.file.binding_diagnostics.back().requirements.push_back(std::move(*failure.note));
             }
+            else diagnose(caller.file, call.name, group.overloads.empty() ? msg::template_ambiguous : msg::constraint_ambiguous, name);
+            caller.file.binding_diagnostics.back().candidates = std::move(candidates);
             return {};
         }
         substitutions captured;
         matches(selected->patterns, actual, &captured);
         const auto& origin = selected->declaration;
-        if (origin.id != primary) {
+        if (origin.id != primary && std::ranges::none_of(group.overloads, [&](const auto& c) { return &c == selected; })) {
             substitutions original;
             matches(group.primary->patterns, actual, &original);
             const auto& base = context.function_syntax(primary);
@@ -1164,7 +1322,7 @@ namespace mamba::detail {
         const auto id = origin.owner->declare_instance(origin.id, linkage, captured);
         instantiation_site site{ caller.file.scope.file_index, call.name, active_instance };
         const auto& syntax = context.function_syntax(origin.id);
-        if (!group.specializations.empty() || syntax.extension)
+        if (!group.specializations.empty() || !group.overloads.empty() || selected->constrained() || syntax.extension)
             site.selection = template_source{ origin.id.file_index, origin.range.root.index };
         file.instantiation_sites.emplace(id.index, site);
         for (auto i = first_error; i < file.binding_diagnostics.size(); ++i) file.binding_diagnostics[i].instance = id;

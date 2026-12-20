@@ -124,7 +124,7 @@ namespace mamba::machine {
     };
 
     struct system_call {
-        std::array<value_id, 4> arguments; // Number followed by three words.
+        std::vector<value_id> arguments; // Number followed by three or six words.
         value_id result;
     };
 

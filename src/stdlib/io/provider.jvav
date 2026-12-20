@@ -6,21 +6,77 @@ import std.memory
 
 // The system provider owns the stream. Access its mutable state only while
 // holding its lock or when the caller guarantees exclusive access.
-extern "system" {
-    fun jvav_stream_lock_word(channel: stream): uint32*
-    fun jvav_stream_buffer(channel: stream): uint8*
-    fun jvav_stream_capacity(channel: stream): usize
-    fun jvav_stream_line_buffered(channel: stream): bool
-    fun jvav_stream_readable(channel: stream): bool
-    fun jvav_stream_writable(channel: stream): bool
+using read_callback = extern "system" (stream, uint8*, usize) -> isize
+using write_callback = extern "system" (stream, const uint8*, usize) -> usize
 
-    unsafe fun jvav_stream_size(channel: stream): usize unsafe requires __exclusive(channel)
-    unsafe fun jvav_stream_cursor(channel: stream): usize unsafe requires __exclusive(channel)
-    unsafe fun jvav_stream_set_size(channel: stream, size: usize) unsafe requires __exclusive(channel)
-    unsafe fun jvav_stream_set_cursor(channel: stream, cursor: usize) unsafe requires __exclusive(channel)
+// Matches system/stream.h. A borrowed stream is one pointer to this record.
+struct stream_layout {
+    var lock: uint32
+    val buffer: uint8*
+    val capacity: usize
+    var size: usize
+    var cursor: usize
+    val line_buffered: bool
+    val read: read_callback
+    val write: write_callback
+}
 
-    fun jvav_stream_read(channel: stream, data: uint8*, count: usize): isize
-    fun jvav_stream_write(channel: stream, data: const uint8*, count: usize): usize
+private fun state(channel: stream): stream_layout* {
+    unsafe { return (stream_layout*)(void*)channel }
+}
+
+fun jvav_stream_lock_word(channel: stream): uint32* {
+    unsafe { return &state(channel).lock }
+}
+fun jvav_stream_buffer(channel: stream): uint8* {
+    unsafe { return state(channel).buffer }
+}
+fun jvav_stream_capacity(channel: stream): usize {
+    unsafe { return state(channel).capacity }
+}
+fun jvav_stream_line_buffered(channel: stream): bool {
+    unsafe { return state(channel).line_buffered }
+}
+fun jvav_stream_readable(channel: stream): bool {
+    unsafe { return state(channel).read != nullptr }
+}
+fun jvav_stream_writable(channel: stream): bool {
+    unsafe { return state(channel).write != nullptr }
+}
+
+unsafe fun jvav_stream_size(channel: stream): usize unsafe requires __exclusive(channel) {
+    unsafe { return state(channel).size }
+}
+unsafe fun jvav_stream_cursor(channel: stream): usize unsafe requires __exclusive(channel) {
+    unsafe { return state(channel).cursor }
+}
+unsafe fun jvav_stream_set_size(channel: stream, size: usize) unsafe requires __exclusive(channel) {
+    unsafe { state(channel).size = size }
+}
+unsafe fun jvav_stream_set_cursor(channel: stream, cursor: usize) unsafe requires __exclusive(channel) {
+    unsafe { state(channel).cursor = cursor }
+}
+
+unsafe fun jvav_stream_read(channel: stream, data: uint8*, count: usize): isize {
+    if (data == nullptr || !jvav_stream_readable(channel)) return -1
+    if (count > (~(usize)0 >> 1)) count = ~(usize)0 >> 1
+    unsafe {
+        val receive = state(channel).read
+        val n = receive(channel, data, count)
+        if (n < 0 || (usize)n > count) return -1
+        return n
+    }
+}
+
+unsafe fun jvav_stream_write(channel: stream, data: const uint8*, count: usize): usize {
+    if (data == nullptr || !jvav_stream_writable(channel)) return 0
+    if (count > (~(usize)0 >> 1)) count = ~(usize)0 >> 1
+    unsafe {
+        val send = state(channel).write
+        val n = send(channel, data, count)
+        if (n > count) return 0
+        return n
+    }
 }
 
 /** The provider guarantees stable storage of capacity bytes under the lock. */

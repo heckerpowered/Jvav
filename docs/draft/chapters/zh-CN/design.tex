@@ -105,7 +105,20 @@ pure fun sum_squares(limit: int): int {
 
 \pnum \code{requires} 要求调用方在调用前证明条件，函数入口可使用该条件。\code{ensures} 要求定义在每次正常返回时证明条件，调用方可在正常返回后使用该条件。条件不参与重载选择，不生成运行时检查。无法证明时程序不合规。
 
-\pnum 除 \code{requires true} 及 \clause{effect.safety} 中的资源条款外，条件由可带守卫的整数比较取合取得到。操作数为十进制整数、按值传入的整数形参的入口值或后置条件中的返回值 \code{result}。位宽至多 64 位。比较按数学整数进行。重复的子句取合取。
+\pnum 除 \code{requires true} 及 \clause{effect.safety} 中的资源条款外，条件由可带守卫的整数比较取合取得到。操作数可以是十进制整数、内建整数类型的极值（\clause{types.integer}）、按值传入的整数形参的入口值或后置条件中的返回值 \code{result}。位宽至多 64 位。比较按数学整数进行。重复的子句取合取。
+
+\pnum 比较的任一侧也可以直接调用支持符号求值的 \code{constexpr} 函数。函数的形参须为按值传入的整数，返回值须为整数。名字查找和导入遵循普通调用规则。实参可包含嵌套调用，所有实参均须显式提供。每条执行该调用的路径都须满足被调用函数的前置条件，并保证调用有定义。函数内部运算仍遵循各自的位宽和转换规则。
+
+\begin{lstlisting}[language=Jvav]
+import std.math
+
+fun average(a: int, b: int): int
+    requires a >= 0 && b >= 0
+    ensures result >= min(a, b) && result <= max(a, b)
+    = (int)(((int64)a + b) / 2)
+\end{lstlisting}
+
+\note{先拓宽再相加可以避免和发生回绕。契约中的 \code{min} 和 \code{max} 调用没有运行时开销。}
 
 \begin{lstlisting}[language=Jvav]
 pure noalloc fun clamp(x: int, lo: int, hi: int): int
@@ -126,20 +139,22 @@ pure noalloc fun clamp(x: int, lo: int, hi: int): int
 
 \pnum 整数除法与取余要求除数非零，定长数组的下标必须落在数组内。调用时须将实参代入被调用函数的前置条件并证明条件成立。函数体内的检查可在到达操作的路径上证明这些事实。
 
-\pnum 私有函数没有显式前置条件时，若尚未满足的要求可以用形参入口值和常量之间的比较表达，则这些要求成为该函数的前置条件。公开函数须显式声明这些要求或在函数体内满足它们。只要写出前置条件，允许的输入范围就由声明确定，私有函数也遵循这条规则。
+\pnum 公开函数和私有函数的普通前置条件都须显式声明。建议的条件既不约束调用方，也不能作为函数体内的假设。普通函数未声明前置条件时，无须在编译期证明整数除数非零。若能证明执行到该操作时除数为零，则程序不合规（\clause{expr.integer}）。
 
 \pnum \code{requires true} 必须是唯一的前置条件。它允许形参类型所能表示的所有输入。函数定义须在这个范围内证明上述安全条件。此声明不保证函数终止，也不禁止抛出异常。
 
 \begin{lstlisting}[language=Jvav]
 private fun quotient(a: int, b: int): int = a / b
 
+fun divide(a: int, b: int): int requires b != 0 = a / b
+
 fun ratio_or_zero(a: int, b: int): int requires true {
     if (b == 0) return 0
-    return quotient(a, b)
+    return divide(a, b)
 }
 \end{lstlisting}
 
-\example{调用 \code{quotient} 要求 \code{b != 0}。提前返回满足了该要求。删去提前返回后，\code{b == 0} 时也会执行调用，违反契约。}
+\example{只有 \code{divide} 要求第二个实参非零。\code{ratio\_or\_zero} 中的提前返回保证了调用时满足这个条件。删去提前返回后，输入 \code{(0, 0)} 会到达调用点，违反前置条件。}
 
 \pnum 前置条件中的比较可以带有 \code{!enabled ||} 或 \code{enabled ||} 形式的守卫，其中 \code{enabled} 是按值传入的布尔形参。仅当左操作数为假时才要求比较成立。每个守卫只约束紧随其后的一个比较。
 

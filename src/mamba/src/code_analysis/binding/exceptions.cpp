@@ -53,6 +53,8 @@ namespace mamba::detail {
                             }
                         }
                         pending.insert(pending.end(), call->arguments.begin(), call->arguments.end());
+                    } else if (const auto* selection = std::get_if<match_statement>(&value)) {
+                        selection->for_each_child([&](node_id child) { pending.push_back(child); });
                     } else if (const auto* attempt = std::get_if<try_expression>(&value)) {
                         if (attempt->kind == try_kind::forced || attempt->kind == try_kind::optional) continue;
                         exception_set nested;
@@ -215,7 +217,9 @@ namespace mamba::detail {
                 const auto* fn = std::get_if<function_symbol>(&symbol.value);
                 if (!fn || fn->is_noexcept()) continue;
                 const auto& declaration = std::get<function_declaration>(tree[fn->declaration].value);
-                if (declaration.declared_noexcept || !declaration.machine_target.empty()) {
+                if (declaration.is_lambda) {
+                    file.binding_diagnostics.push_back({ symbol.name_span, language(msg::lambda_throw) });
+                } else if (declaration.declared_noexcept || !declaration.machine_target.empty()) {
                     file.binding_diagnostics.push_back({ symbol.name_span, language(msg::noexcept_violation, symbol.name, exception_name(context, *fn->exceptions.begin())) });
                 }
             }

@@ -54,10 +54,44 @@ namespace mamba::proof {
         return item.scalar ? &context.declarations.scalars.at(*item.scalar) : nullptr;
     }
 
+    bool function::is_literal(node_id node) const {
+        const auto& value = file.syntax.tree[node].value;
+        if (std::holds_alternative<literal_expression>(value)) return true;
+        const auto* bound = file.expression_for(node);
+        if (!bound || !is_integer(bound->type) || std::holds_alternative<std::monostate>(bound->constant)) return false;
+        // A type limit has no receiver to evaluate. Do not skip a field
+        // access or a call merely because it has a known result.
+        if (std::holds_alternative<qualified_name_expression>(value)) return !file.symbol_for(node) && !bound->operation;
+        // The magnitude in -2147483648 is not a positive int literal.
+        const auto* unary = std::get_if<unary_expression>(&value);
+        return unary && unary->operation == minus && std::holds_alternative<literal_expression>(file.syntax.tree[unary->operand].value);
+    }
+
+    bool function::well_formed() const {
+        // Editors can contain unrelated incomplete modules. Check each
+        // participating source, including every callee we actually evaluate.
+        auto error = [](const auto& item) { return item.severity == diagnostic_severity::error; };
+        return file.syntax.lexical.diagnostics.empty() && !std::ranges::any_of(file.syntax.syntax_diagnostics, error) &&
+               !std::ranges::any_of(file.binding_diagnostics, error);
+    }
+
     bool function::effect_free() const {
         return signature.inferred_pure && signature.inferred_isolated && signature.inferred_noalloc &&
                signature.is_noexcept() && signature.allocation == allocation_effect::none &&
                !syntax.unsafe_call && syntax.contracts.ownership.empty() && syntax.contracts.memory.empty();
+    }
+
+    bool function::unrestricted_integer_parameters() const {
+        if (signature.variadic || syntax.has_receiver() || syntax.has_constant_parameters() ||
+            !syntax.patterns.empty() || syntax.template_origin || !syntax.machine_target.empty() ||
+            syntax.contracts.constrains_inputs() || syntax.contracts.declares_safety() ||
+            std::ranges::any_of(signature.inferred.conditions, [](const auto& c) { return !c.postcondition; })) return false;
+        for (std::size_t i = 0; i < arity(); ++i) {
+            const auto& param = std::get<parameter_symbol>(parameter(i).value);
+            if (param.borrow != borrow_kind::none || param.view_type || param.default_function || scalar(parameter(i)) ||
+                !is_integer(param.type) || integer_width(param.type) > 64) return false;
+        }
+        return true;
     }
 
     word constant(type_symbol type, std::uint64_t bits) {
@@ -81,11 +115,25 @@ namespace mamba::proof {
         return value.show(model);
     }
 
+    arguments concrete_inputs(arguments inputs, const diagram::model& model) {
+        for (auto& input : inputs)
+            for (auto& digit : input.digits) digit = model[digit];
+        return inputs;
+    }
+
     std::vector<argument> inputs_for(const function& fn, const arguments& inputs, const diagram::model& model) {
         std::vector<argument> result;
         for (std::size_t i = 0; i < inputs.size(); ++i)
             result.push_back({ fn.parameter(i).name, display(inputs[i], model, fn.type(i)) });
         return result;
+    }
+
+    std::string_view function_name(const compilation_context& context, symbol_id id) {
+        const auto& syntax = context.function_syntax(id);
+        std::string_view name = context[id].name;
+        if (syntax.contracts.file_private) name = name.substr(0, name.rfind("$private"));
+        if (syntax.extension || syntax.owner.length) name = name.substr(name.rfind('$') + 1);
+        return short_name(name.substr(0, name.find('$')));
     }
 
     std::string format_arguments(const std::vector<argument>& inputs) {
@@ -95,6 +143,40 @@ namespace mamba::proof {
             result += input.name + " = " + input.value;
         }
         return result;
+    }
+
+    std::vector<arguments> boundary_inputs(const function& fn) {
+        if (fn.arity() > 8) return {};
+        std::vector<arguments> cases;
+        arguments small, high, low;
+        for (std::size_t i = 0; i < fn.arity(); ++i) {
+            const auto type = fn.type(i);
+            if (type != type_symbol::boolean && (!is_integer(type) || integer_width(type) > 64)) return {};
+            const auto one = constant(type, 1);
+            const auto top = std::uint64_t{1} << (one.width() - 1);
+            small.push_back(one);
+            low.push_back(constant(type, one.signed_type ? top : 0));
+            high.push_back(constant(type, one.signed_type ? top - 1 : top | (top - 1)));
+        }
+        cases.push_back(small);
+        for (std::size_t i = 0; i < fn.arity(); ++i) {
+            for (auto value : {std::uint64_t{0}, ~std::uint64_t{0}}) {
+                auto test = small;
+                test[i] = constant(fn.type(i), value);
+                cases.push_back(std::move(test));
+            }
+        }
+        cases.push_back(low);
+        cases.push_back(high);
+        for (std::size_t i = 0; i < fn.arity(); ++i) {
+            auto test = small;
+            test[i] = high[i];
+            cases.push_back(std::move(test));
+            test = small;
+            test[i] = low[i];
+            cases.push_back(std::move(test));
+        }
+        return cases;
     }
 
     std::string_view spelling(token_kind operation) {
@@ -130,8 +212,9 @@ namespace mamba::proof {
         return left.show(model) + " " + std::string(spelling(operation)) + " " + right.show(model);
     }
 
-    execution::execution(integers& math, const function& fn, obligation goal, node_id site)
-        : math(math), root(fn), goal(goal), site(site) {}
+    execution::execution(integers& math, const function& fn, obligation goal, node_id site,
+                         std::vector<binding_note>* trace)
+        : math(math), root(fn), goal(goal), site(site), trace(trace) {}
 
     arguments execution::parameters(unsigned copies, unsigned copy) {
         if (root.arity() > 32 || !copies || copy >= copies) throw incomplete::budget;
@@ -146,27 +229,40 @@ namespace mamba::proof {
         return inputs;
     }
 
-    bit execution::condition(const comparison_contract& clause, const arguments& inputs, const word* result) {
+    bit execution::condition(const function& owner, const comparison_contract& clause, const arguments& inputs, bit active, const word* result) {
+        bit skip = 0;
+        if (clause.guard) {
+            if (clause.guard->parameter >= inputs.size()) throw incomplete::invalid;
+            skip = boolean_value(inputs[clause.guard->parameter]) ^ clause.guard->when_true;
+        }
+        if (clause.when_result_true) {
+            if (!result) throw incomplete::invalid;
+            skip = math.either(skip, invert(boolean_value(*result)));
+        }
+        active = math.both(active, invert(skip));
+        if (!active) return 1;
         auto operand = [&](const contract_operand& term) {
             if (const auto* n = std::get_if<decimal_bound>(&term)) return mathematical(math, *n);
             if (const auto* i = std::get_if<std::size_t>(&term)) {
                 if (*i >= inputs.size()) throw incomplete::invalid;
                 return inputs[*i].cast(65, true);
             }
+            if (const auto* call = std::get_if<contract_call>(&term)) {
+                // Resolve names in the declaration's file and read the original
+                // parameters, even if the body has since assigned to them.
+                if (++contract_depth > 12) throw incomplete::cycle;
+                path entry{ {}, active, {} };
+                for (std::size_t i = 0; i < inputs.size(); ++i)
+                    entry.locals.emplace(owner.signature.parameters.at(i).index, inputs[i]);
+                const auto value = evaluate({ owner, inputs, 1, result }, entry, call->expression, 0);
+                --contract_depth;
+                if (!value.width()) throw incomplete::invalid;
+                return value.cast(65, true);
+            }
             if (!result || !result->width()) throw incomplete::invalid;
             return result->cast(65, true);
         };
-        auto test = math.compare(clause.operation, operand(clause.left), operand(clause.right));
-        if (clause.guard) {
-            if (clause.guard->parameter >= inputs.size()) throw incomplete::invalid;
-            const auto flag = boolean_value(inputs[clause.guard->parameter]);
-            test = math.either(flag ^ clause.guard->when_true, test);
-        }
-        if (clause.when_result_true) {
-            if (!result) throw incomplete::invalid;
-            test = math.either(invert(boolean_value(*result)), test);
-        }
-        return test;
+        return math.either(skip, math.compare(clause.operation, operand(clause.left), operand(clause.right)));
     }
 
     bit execution::in_range(const named_scalar& range, const word& value) {
@@ -178,8 +274,8 @@ namespace mamba::proof {
         return valid;
     }
 
-    bit execution::domain(const function& fn, const arguments& inputs) {
-        if (fn.arity() != inputs.size() || fn.signature.variadic || fn.syntax.has_receiver() ||
+    bit execution::domain(const function& fn, const arguments& inputs, bool inferred, bit active) {
+        if (fn.arity() != inputs.size() || fn.signature.variadic || (fn.syntax.has_receiver() && !fn.syntax.extension) ||
             fn.syntax.has_constant_parameters() || !fn.syntax.patterns.empty() || fn.syntax.template_origin ||
             !fn.syntax.machine_target.empty() || !fn.syntax.contracts.ownership.empty() ||
             !fn.syntax.contracts.memory.empty()) throw incomplete::unsupported;
@@ -194,11 +290,11 @@ namespace mamba::proof {
         }
         auto require = [&](const auto& clauses) {
             for (const auto& clause : clauses) {
-                if (!clause.postcondition) valid = math.both(valid, condition(clause, inputs));
+                if (!clause.postcondition) valid = math.both(valid, condition(fn, clause, inputs, math.both(active, valid)));
             }
         };
         require(fn.syntax.contracts.conditions);
-        require(fn.signature.inferred.conditions);
+        if (inferred) require(fn.signature.inferred.conditions);
         return valid;
     }
 
@@ -235,15 +331,32 @@ namespace mamba::proof {
             }
             if (bad) throw incomplete::partial;
         }
-        auto result = math.binary(op, left, right);
+        // Zero/one bits implied by the active path need no multiplier or
+        // division logic. Keep the original path predicate on every exit.
+        auto constrained = [&](const word& value) {
+            auto simplified = value;
+            for (auto& digit : simplified.digits) {
+                if (digit < 2) continue;
+                const auto possible = math.both(active, digit);
+                if (!possible || possible == active) digit = possible != 0;
+            }
+            return simplified;
+        };
+        const bool specialize = active != 1 && (op == star || op == slash || op == percent);
+        auto result = specialize ? math.binary(op, constrained(left), constrained(right)) : math.binary(op, left, right);
         if (result.value.width() == 1)
             remember_comparison(scope, op, left, right, result.value.digits.front());
         has_arithmetic |= op == plus || op == minus || op == star || op == slash || op == shift_left;
         if (result.overflow) {
             if (auto event = math.both(active, result.overflow)) {
                 may_wrap = true;
-                if (!scope.depth && wraps.size() < 16)
-                    wraps.push_back({ scope.fn.file.syntax.tree[node].span, event, op, left, right, result.value });
+                if (!scope.depth && wraps.empty()) {
+                    const auto& step = wraps.emplace_back(scope.fn.file.syntax.tree[node].span, event, op, left, right, result.value);
+                    if (trace) {
+                        const auto model = math.witness(event);
+                        trace->push_back({ step.span, root.language()(msg::proof_wrap, step.describe(model), step.result.show(model)) });
+                    }
+                }
             }
         }
         return std::move(result.value);
@@ -256,6 +369,9 @@ namespace mamba::proof {
         const auto id = fn.file.symbol_for(node);
         if (!id) throw incomplete::unsupported;
         const function callee(fn.context, *id);
+        if (call.contract && (callee.syntax.evaluation != evaluation_policy::constant_capable || !callee.effect_free()))
+            throw incomplete::unsupported;
+        if (goal.kind == check::none && !callee.well_formed()) throw incomplete::invalid;
         arguments actual(call.arguments.size());
         for (std::size_t step = 0; step < actual.size(); ++step) {
             const auto i = call.parameter_at(step);
@@ -266,13 +382,18 @@ namespace mamba::proof {
         }
         if (at(scope, node, check::precondition)) {
             observed = true;
-            if (auto bad = math.both(state.active, invert(condition(*goal.condition, actual))))
+            if (auto bad = math.both(state.active, invert(condition(callee, *goal.condition, actual, state.active))))
                 throw failure{ bad, {} };
         }
-        if (math.both(state.active, invert(domain(callee, actual)))) throw incomplete::partial;
+        if (math.both(state.active, invert(domain(callee, actual, true, state.active)))) throw incomplete::partial;
         // Never assume a callee's postconditions or purity in place of its body.
         if (scope.depth >= 12) throw incomplete::cycle;
-        return execute({ callee, actual, scope.depth + 1 }, state.active);
+        auto result = execute({ callee, actual, scope.depth + 1 }, state.active);
+        if (trace && !scope.depth && result.width() && trace->size() < 6) {
+            const auto value = display(result, math.witness(state.active), callee.signature.return_type);
+            trace->push_back({ fn.file.syntax.tree[node].span, root.language()(msg::proof_returned, callee.name(), value) });
+        }
+        return result;
     }
 
     word execution::evaluate(const frame& scope, path& state, node_id node, unsigned depth) {
@@ -295,9 +416,13 @@ namespace mamba::proof {
         auto finish = [&](const word& value) {
             return convert(convert(value, bound->type), bound->converted_type());
         };
-        if (std::holds_alternative<literal_expression>(syntax) || std::holds_alternative<layout_expression>(syntax))
+        if (fn.is_literal(node) || std::holds_alternative<layout_expression>(syntax))
             return finish(value_of(*bound));
-        if (std::holds_alternative<name_expression>(syntax)) {
+        if (const auto* name = std::get_if<name_expression>(&syntax)) {
+            if (name->contract_result) {
+                if (!scope.contract_result) throw incomplete::invalid;
+                return finish(*scope.contract_result);
+            }
             const auto slot = local_id(fn, node);
             const auto value = state.locals.find(slot);
             if (value == state.locals.end()) throw incomplete::unsupported;
@@ -390,6 +515,10 @@ namespace mamba::proof {
             }
             if (auto branch = std::get_if<conditional_jump>(&block.terminator)) {
                 const auto test = boolean_value(evaluate(scope, current, branch->condition, 0));
+                if (trace && !scope.depth && trace->size() < 6) {
+                    const auto condition = test ? "true" : "false";
+                    trace->push_back({ fn.file.syntax.tree[branch->condition].span, root.language()(msg::proof_branch, condition) });
+                }
                 const auto yes = math.both(current.active, test);
                 const auto no = math.both(current.active, invert(test));
                 if (no && yes) pending.push_back({ branch->if_false, no, current.locals });
@@ -411,7 +540,7 @@ namespace mamba::proof {
                 check_range(scope, *expr, current.active, value);
                 if (at(scope, *expr, check::postcondition)) {
                     observed = true;
-                    const auto valid = condition(*goal.condition, scope.inputs, &value);
+                    const auto valid = condition(fn, *goal.condition, scope.inputs, current.active, &value);
                     if (auto bad = math.both(current.active, invert(valid))) throw failure{ bad, value };
                 }
             } else if (type != type_symbol::void_type) {

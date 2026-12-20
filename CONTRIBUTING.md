@@ -19,7 +19,7 @@ For a language design question, cite the [working draft](docs/draft/J0001R1.pdf)
 | Language rules and proposals | [Draft sources and editorial guide](docs/draft/CONTRIBUTING.md) |
 | Lexer, parser, binding and control flow | [Front-end design](docs/lexer.md) and [implementation](src/mamba/src/code_analysis/) |
 | Compiler options and messages | [Command-line driver](src/mamba/src/main.cpp) and [language packs](docs/diagnostics.md) |
-| Native code and string ownership | [LLVM backend](docs/llvm.md) and [runtime](src/runtime/) |
+| Native code and string ownership | [LLVM backend](docs/llvm.md) and [native Jvav sources](src/stdlib/detail/) |
 | JVM and .NET output | [Managed backends](docs/managed.md) |
 | Library functions written in Jvav | [Standard library](src/stdlib/README.md) |
 | Editor features | [Language server](src/lsp/) and [VS Code extension](src/vscode/README.md) |
@@ -49,7 +49,7 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
 cmake --build build --parallel
 ```
 
-With Ninja, the compiler and language server are `build/project` and `build/lsp`. On Windows, both executables have the `.exe` suffix. The build includes the `mamba_runtime_freestanding` archive. On Unix and Windows it also builds the hosted `mamba_runtime` archive, including when LLVM is disabled. To build only the freestanding runtime with a C toolchain, see the [standalone build instructions](docs/llvm.md#freestanding-runtime).
+With Ninja, the compiler and language server are `build/project` and `build/lsp`. On Windows, both executables have the `.exe` suffix. The compiler embeds [native support written in Jvav](docs/llvm.md#freestanding-programs).
 
 ### Work on the compiler
 
@@ -69,7 +69,7 @@ Choose checks that exercise the behavior you changed. The [LLVM guide](docs/llvm
 python3 src/mamba/tests/managed/verify.py build/project
 ```
 
-For editor changes, follow the [VSIX packaging instructions](src/vscode/README.md#build-the-extension). For website changes, use the [local preview](docs/website/README.md#local-preview). Neither requires building the native backend.
+For editor changes, follow the [VSIX packaging instructions](src/vscode/README.md#build-the-extension). You can build a server-only package for editor work. To test running and debugging, include the compiler with its LLVM backend. For website changes, use the [local preview](docs/website/README.md#local-preview).
 
 ## Submit a pull request
 
@@ -82,3 +82,15 @@ When a change affects a documented command, example or language rule, update the
 Successful pushes to `main` publish development builds titled `Jvav 0.1.N` and tagged `v0.1.N`. If the workflows on `main` change before publication, the older build remains available as workflow artifacts. The next release lists changes since the previous release. Write commit subjects in English for this changelog.
 
 The patch number `N` is the CI run number, shared with the VSIX. Reruns keep the same number. Other branches and pull requests also use run numbers, so releases can skip numbers.
+
+## Publish the VS Code extension
+
+Each platform builds a VSIX with the same Mamba and language server binaries as its toolchain archive. CI extracts the tools, starts the server and compiles a sample before uploading the package.
+
+Marketplace publishing is off by default. To enable it for the upstream repository, a maintainer must complete these steps once.
+
+1. In [Marketplace publisher management](https://marketplace.visualstudio.com/manage), open or create the publisher with ID `jvav`.
+2. Add a [Trusted Publishing policy](https://code.visualstudio.com/api/working-with-extensions/publishing-extension#publish-with-github-actions-and-trusted-publishing) for owner `heckerpowered`, repository `Jvav` and workflow `ci.yml`. Leave the environment empty.
+3. Set the [repository Actions variable](https://github.com/heckerpowered/Jvav/settings/variables/actions) `JVAV_PUBLISH_MARKETPLACE` to `true`.
+
+On the next successful push to `main`, CI verifies the three VSIX checksums from the GitHub release and publishes them under `jvav.jvav` using OIDC. If an upload fails, rerun the failed job. It skips platforms already published for that version and stops if `main` has advanced.

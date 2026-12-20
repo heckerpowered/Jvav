@@ -256,6 +256,10 @@ val estimate: double = area
 64 & \code{int64} & \code{uint64} \\
 \end{drafttable}
 
+\pnum For a name \code{T} of a built-in integer type of at most 64 bits, \code{T.min\_value} and \code{T.max\_value} are compile-time constants of type \code{T}. They denote its least and greatest representable values, respectively.
+
+\example{\code{int.min\_value} and \code{int32.min\_value} both denote $-2147483648$. The value of \code{uint64.max\_value} is $18446744073709551615$.}
+
 \example{\code{bitint(123)} has 122 value bits and a sign bit. The types \code{ubitint(16)} and \code{uint16} are identical.}
 \end{draftclause}
 
@@ -265,7 +269,7 @@ val estimate: double = area
 
 \pnum Without an interval, \code{using} gives an existing type another name. The target may be a built-in type name, a qualified name, a function type (\clause{types.function}) or another alias. Alias chains must be acyclic. An alias preserves the identity and value constraints of its target.
 
-\pnum With an interval, \code{using} declares a closed interval over a built-in integer of at most 64 bits. An omitted decimal endpoint denotes the corresponding extreme of that type. At least one endpoint must appear. The interval must be nonempty and within the underlying domain.
+\pnum With an interval, \code{using} declares a closed interval over a built-in integer of at most 64 bits. Each endpoint may be a decimal integer or a limit of a built-in integer type (\clause{types.integer}). An omitted endpoint denotes the corresponding extreme of the underlying type. At least one endpoint must appear. The interval must be nonempty and within the underlying domain.
 
 \pnum A range value can stand for its underlying integer. Initialization, assignment, argument passing and return into a range additionally require static proof of membership. Arithmetic produces ordinary integers. Distinct types and ranges preserve representation and initially apply to by-value scalar bindings and function results.
 
@@ -304,7 +308,7 @@ val progress: Percentage = 50
 
 \begin{draftclause}{Parameters and results}{expr.call}
 
-\pnum Parameter names must be distinct. Each parameter has an explicit type. Assignment to a by-value scalar parameter changes only the binding for that invocation.
+\pnum Parameter names must be distinct. A function declaration specifies each parameter type. A closure expression may obtain parameter types from its context (\clause{expr.closure}). Assignment to a by-value scalar parameter changes only the binding for that invocation.
 
 \pnum The result type defaults to \code{void}. A function with a non-\code{void} result must return a value on every path that completes normally.
 
@@ -372,9 +376,9 @@ val start = point.origin()
 
 \pnum The type \code{(A, B) -> R} describes a function that takes two arguments by value and returns a result of type \code{R}. An empty parameter list is written \code{()}. The arrow associates to the right. The two characters of \code{->} must be adjacent.
 
-\pnum The ordered parameter types, result type and calling convention determine the type. A parameter name in a function type serves as documentation. The default convention is \code{extern "C"}. The spelling \code{extern ""} denotes the same convention. The convention \code{extern "system"} is distinct even on a target that uses the same calling sequence (\clause{platform.ffi}).
+\pnum The ordered parameter types, result type and calling convention determine the type. A parameter name in a function type serves as documentation. For a native callback the default convention is C, spelled \code{extern "C"} or \code{extern ""}. The convention \code{extern "system"} is distinct even on a target that uses the same calling sequence (\clause{platform.ffi}).
 
-\pnum A parameter type must be \code{bool}, \code{double}, an integer of width 8, 16, 32 or 64, a raw pointer, a handle or a function type. The result type may also be \code{void}. A function value occupies one native function pointer. It carries no captured bindings.
+\pnum A parameter type must be \code{bool}, \code{double}, an integer of width 8, 16, 32 or 64, a raw pointer, a handle or a function type. The result type may also be \code{void}. A function value can carry captured bindings (\clause{expr.capture}). An explicit \code{extern} requires a native callback (\clause{platform.abi}).
 
 \begin{lstlisting}[language=Jvav]
 using unary = (value: int) -> int
@@ -394,7 +398,7 @@ fun step(direction: int): unary {
 
 \pnum A function name in a value expression designates the function's entry point. The function must have a fixed signature representable by a function type, no receiver, no borrow or constant parameters and no escaping exceptions. A function template, instruction or function declared \code{unsafe}, \code{consteval} or \code{forceinline} cannot supply a function value. A precondition or an explicit memory or ownership contract cannot be discarded this way.
 
-\pnum A Jvav definition takes the convention of its expected function type, if any. An external declaration retains its declared convention. A function value already bound to a type retains that type. Values of the same function type support equality and inequality. A null function value compares equal to \code{nullptr}.
+\pnum A Jvav definition takes the convention of its expected function type, if any. An external declaration retains its declared convention. A function value already bound to a type retains that type. Native callbacks of the same type support equality and inequality. A null function value compares equal to \code{nullptr}.
 
 \pnum In an indirect call, evaluate the function expression once, then each argument once in source order. Supply exactly one positional argument convertible to each parameter type. A null target stops execution before control can pass to a function.
 
@@ -419,6 +423,51 @@ hooks.done(0)
 \pnum Match arguments to parameters under \clause{expr.args}. Each argument and default must be convertible to the corresponding parameter type.
 
 \pnum A \code{void} call can form an expression statement. For a call through a function value, see \clause{expr.indirect}.
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{Closure expressions}{expr.closure}
+
+\pnum A closure expression creates a function value at run time. The \code{->} separates the parameters from a single expression. A trailing semicolon is optional (\clause{grammar.closure}).
+
+\pnum A binding, assignment, argument or return context can supply a function type. Its arity and explicit parameter types must match the closure. It supplies omitted parameter types. The body must yield a value convertible to the expected result.
+
+\pnum In a template call, explicit template arguments and deductions from other arguments can supply parameter types (\clause{temp.deduct}). The body can then determine the result type. Evaluation order is unchanged.
+
+\pnum Without such a context, specify all parameter types and deduce the result type from the body. Every signature must satisfy \clause{types.function}.
+
+\pnum Capture occurs at creation (\clause{expr.capture}). Each call evaluates the body once (\clause{expr.indirect}). No exception may escape the body (\clause{except.infer}).
+
+\begin{lstlisting}[language=Jvav]
+fun add(x: int): (int) -> int = { y -> x + y }
+val f: (int) -> (int) -> int = { x -> { y -> x + y } }
+val sum = { x: int, y: int -> x + y }
+val answer = { -> 42 }
+\end{lstlisting}
+
+\example{\code{add(2)(3)} and \code{f(2)(3)} yield 5. The result type of \code{f} supplies the inner signature. The types of \code{sum} and \code{answer} are \code{(int, int) -> int} and \code{() -> int}.}
+\end{draftclause}
+
+\begin{draftclause}{Capture by value}{expr.capture}
+
+\pnum A parameter hides an outer binding of the same name. A closure takes a read-only copy of each enclosing local or parameter it uses, including uses in nested closures.
+
+\pnum The body accesses global bindings at execution time without capturing them.
+
+\pnum Permitted captures are Booleans, enumerators, numbers under \clause{types.function}, functions and structures whose fields permit capture. A closure cannot capture a borrow, pointer, union, reference, view, array or itself, even indirectly.
+
+\pnum Copies, arguments and results retain captures beyond the original scope. A closure with captures is local to Jvav. It cannot supply a native callback (\clause{platform.abi}), be compared or have its address taken.
+
+\begin{lstlisting}[language=Jvav]
+fun snapshot(): () -> int {
+    var n = 3
+    val read = { -> n }
+    n = 8
+    return read
+}
+\end{lstlisting}
+
+\example{The call \code{snapshot()()} yields 3. The assignment to \code{n} leaves the captured value unchanged.}
 \end{draftclause}
 
 \clearpage
@@ -713,6 +762,49 @@ constexpr val hundreds = digit(2)
 \pnum An \code{if} statement executes its first branch if the condition is true. Otherwise it executes the \code{else} branch if present. Each branch has its own scope, even without braces.
 
 \pnum An \code{else} binds to the nearest unmatched \code{if} permitted by the enclosing block structure.
+
+\pnum A \code{match} with a subject evaluates the parenthesized expression once into a read-only local. Labels are compared in source order with \code{==}. A range \code{a..b} includes both endpoints. The range \code{a..<b} excludes the upper endpoint. The subject is first compared with the lower bound using \code{>=}. Only success evaluates and compares the upper bound. Without a subject, each label is a \code{bool} condition. Ranges and destructuring require a subject.
+
+\pnum A successful label skips the remaining labels in the arm. Only then is the optional \code{if} guard evaluated, once. The guard must have type \code{bool}. A false guard resumes selection at the next arm. Only the first matching arm whose guard succeeds executes. Each arm has its own scope. If no arm matches, the final \code{else} arm executes if present. A \code{break} or \code{continue} still targets the enclosing loop.
+
+\pnum For a structure value, \code{val \{ x, y: v \}} reads fields \code{x} and \code{y} by name, introducing read-only locals \code{x} and \code{v} in that order. Other fields may be omitted. A field may appear only once. Ordinary member access and local declaration rules apply. Fields are read only on reaching the arm. The guard and body can use these bindings. An unguarded destructuring arm covers all values and must come last.
+
+\pnum A \code{bool} or enumeration subject requires unguarded constant labels for every value or an \code{else} arm. Repeated constant labels within an arm and constant labels already covered by an earlier unguarded arm are ill-formed. Execution stops if a foreign enum ordinal matches no arm and there is no \code{else}.
+
+\pnum A match expression may occur in an initializer, argument, operand or return value. Each arm contains one expression. Only the selected expression is evaluated. The first arm determines the result type and each later arm must convert implicitly to that type. For a directly returned match each arm converts to the function result type. A result cannot be \code{void}. A match expression requires an \code{else} unless it covers every Boolean or enumeration value or ends in unguarded destructuring. An unmatched statement may continue with the next statement.
+
+\clausebreak
+\begin{lstlisting}[language=Jvav]
+enum State { ready, busy, stopped }
+
+fun delay(state: State, retry: bool): int = match (state) {
+    State.ready -> 0
+    State.busy if retry -> 10
+    State.busy, State.stopped -> -1
+}
+
+fun grade(score: int): int {
+    val band = match (score) {
+        90..100 -> 2
+        60..<90 -> 1
+        else -> 0
+    }
+    return match {
+        score < 0, score > 100 -> -1
+        else -> band
+    }
+}
+
+struct Point {
+    val x: int
+    val y: int
+}
+
+fun axis(p: Point): int = match (p) {
+    val { x, y: height } if x == 0 -> height
+    val { x } -> x
+}
+\end{lstlisting}
 \end{draftclause}
 
 \begin{draftclause}{Iteration statements}{stmt.iteration}
@@ -786,6 +878,8 @@ fun main(): int {
 \pnum A call uses the calling convention of its declaration. Visibility controls name lookup in Jvav and leaves the calling convention unchanged.
 
 \pnum The parameter list has fixed length. Each parameter has type \code{bool}, \code{double}, a signed or unsigned integer of width 32 or 64, a raw pointer, a handle (\clause{storage.handle}) or a function type (\clause{types.function}). The result may also be \code{void}.
+
+\pnum A native callback consists of a single function address supplied by a named function (\clause{expr.indirect}) or a closure without captures. A function value must be a native callback if it crosses a foreign interface, occupies a native field or has a type with explicit \code{extern}. This also applies to function values passed to or returned by such a callback.
 
 \pnum The declaration must match the linked definition. In C, \code{bool} corresponds to \code{\_Bool}, \code{double} to \code{double} and an integer to an integer of the same width and signedness.
 

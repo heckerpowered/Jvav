@@ -1,12 +1,37 @@
 # Jvav for VS Code
 
-Edit `.jvav` files with syntax highlighting, diagnostics, completion and navigation powered by the [Mamba compiler](https://github.com/heckerpowered/Jvav). The extension includes the Jvav language server. You can use the editor features without installing the compiler separately.
+Write, run and debug [Jvav](https://jvav.heckerpowered.net/) in VS Code. Each release includes the Mamba compiler and the Jvav language server for your platform. Open a `.jvav` file to get diagnostics, completion, automatic imports and navigation.
+
+[Language tour](https://jvav.heckerpowered.net/tour/) · [Source code](https://github.com/heckerpowered/Jvav) · [Report an issue](https://github.com/heckerpowered/Jvav/issues)
 
 ## Install
 
-1. Download `jvav-vscode-<platform>.vsix` from [GitHub Releases](https://github.com/heckerpowered/Jvav/releases). Choose `linux-x64` for Linux x64, `macos-arm64` for Apple Silicon or `windows-x64` for Windows x64.
-2. In VS Code 1.85 or later, open the **Extensions** view, select **… → Install from VSIX…** and choose the downloaded file.
-3. Open a `.jvav` file or select **Jvav** as the language mode for an untitled document. To associate another file extension with Jvav, map its filename pattern to `jvav` in `files.associations`.
+Use VS Code 1.85 or later on Linux x64, macOS arm64 or Windows x64. In the **Extensions** view, search for `@id:jvav.jvav` and select **Install**. VS Code selects the package for the machine that runs the extension.
+
+For a manual installation, download `jvav-vscode-<platform>.vsix` from [GitHub Releases](https://github.com/heckerpowered/Jvav/releases). Choose `linux-x64`, `macos-arm64` or `windows-x64`, then use **Extensions → … → Install from VSIX…**.
+
+For an untitled document, select **Jvav** as the language mode. To associate another file extension with Jvav, map its filename pattern to `jvav` in `files.associations`.
+
+## Run and debug
+
+Open a Jvav file in a trusted window. Press **F5** to build and debug, or **Ctrl+F5** to run in the integrated terminal. Both commands also appear in the editor toolbar. You can start from any source in the project or from `build.jvav` itself. No `launch.json` is required.
+
+For example, save the following program as `main.jvav`. Click the gutter beside `return` and press F5. The **Variables** view shows `answer` with the value 42. Press F5 again to continue.
+
+```jvav
+fun main(): int {
+    val answer = 17 + 25
+    return answer - 42
+}
+```
+
+- A [build file](https://github.com/heckerpowered/Jvav/blob/main/README.md#build-a-project) owns its sibling `src/` tree. Mamba builds that project with `--project` and excludes nested projects.
+- An individual file in `jvav.projectRoots` runs independently. Outside a build project, a configured source directory groups its files for launch. Otherwise only the active file is compiled. Automatic grouping by `main` and `jvav.dependencyPaths` apply to editor analysis.
+- The extension saves modified inputs before compiling. The program needs a global entry point such as `fun main(): int`. Open **Output → Jvav Build** to see the compile and link commands and their diagnostics.
+
+The bundled Mamba compiler generates native object files. Install a C toolchain for the final link. The default linker driver is `/usr/bin/clang` on macOS, `cc` on Linux and `clang.exe` on Windows. Set `jvav.linker.path` to use another driver. To use a different Mamba build, set `jvav.compiler.path` to its absolute path.
+
+For source debugging, install [CodeLLDB](https://marketplace.visualstudio.com/items?itemName=vadimcn.vscode-lldb). F5 builds with [`-g -O0`](https://github.com/heckerpowered/Jvav/blob/main/docs/llvm.md#command-line). On macOS, install the Xcode Command Line Tools for Clang and `dsymutil`. The **Run and Debug** view also accepts a `jvav` launch configuration with optional `args` and `stopOnEntry`.
 
 ## Explore a file
 
@@ -28,6 +53,19 @@ val answer = sum(10)
 - **Trigger Suggest** offers keywords, types and names visible at the cursor.
 - TextMate provides syntax highlighting. Semantic highlighting distinguishes functions, parameters, variables, read-only bindings, types and enum members. Your theme controls the colors.
 - Mamba reports diagnostics as you edit. The server supports English and Simplified Chinese and uses the client locale when available. See [diagnostic language packs](https://github.com/heckerpowered/Jvav/blob/main/docs/diagnostics.md#default-language) for locale selection and custom translations.
+
+## Analyze a function
+
+Place the cursor inside a function definition and open the editor context menu or Command Palette.
+
+- **Jvav: Analyze Function** opens the analysis output with the signature, proved properties and any limitations. Hover shows the shorter set of result relations. Diagnostics for failed contracts can include concrete inputs and the operation that wrapped.
+- Hover over an integer local or parameter to see what the compiler knows at that point. For example, if `shipping_fee` returns only `0` or `800`, hovering over `val fee = shipping_fee(total)` shows `fee == 0 || fee == 800`. Inside `if (fee == 0)`, a read shows `val fee: int = 0`. In the `else` branch it shows `val fee: int = 800`. Larger sets can appear as bounds. These hints leave the declared type unchanged.
+- Hover names the limits of a narrower integer type. For `val dx: int64 = x` with `x: int`, it shows `val dx: int64` followed by `dx >= int32.min_value && dx <= int32.max_value`. Inside `if (dx >= 0)`, the lower bound becomes `dx >= 0`. Type `int.` to complete either constant, or hover over a limit to see its decimal value.
+- Inside `if (fee == 0)`, the compiler warns that `fee < 9900` is always true and `fee > 9900` is always false. It marks the first statement of an unreachable path. When you hover over `fee` there, the tooltip explains that the displayed value was known at the preceding condition.
+- For `fun divide(a: int, b: int): int = a / b`, hover over `divide` or the divisor `b` to see the suggestion `requires b != 0`. It appears outside the signature and imposes no obligation on callers. Declare `requires true` to check that the function handles every permitted input, including zero.
+- **Jvav: Compare Function with Previous Version** compares an edited document with its last saved text. For a saved or untitled document, choose a previous source file. Keep the original namespace and function name. The editor sends the old text to the local server and keeps the current buffer intact.
+
+The comparison reports equivalent, different or unknown. A difference includes the arguments and both outcomes. The command uses the current workspace dependencies for both versions and ignores stale replies if the document changes during analysis.
 
 ## Templates
 
@@ -154,17 +192,19 @@ Automatic restart defaults to off. When enabled, the extension watches the custo
 
 ## Build the extension
 
-Start at the [repository root](https://github.com/heckerpowered/Jvav). Install the [compiler build prerequisites](https://github.com/heckerpowered/Jvav/blob/main/CONTRIBUTING.md#build-from-source), Node.js 22 or later and pnpm. LLVM is optional. The repository's CI uses Node.js 24 and pnpm 10.
+Start at the [repository root](https://github.com/heckerpowered/Jvav). Install the [compiler build prerequisites](https://github.com/heckerpowered/Jvav/blob/main/CONTRIBUTING.md#build-from-source) including LLVM, Node.js 22 or later and pnpm 10. CI uses Node.js 24.
 
 ```sh
-cmake -S . -B build/vsix -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build/vsix --target lsp
+cmake -S . -B build/vsix -G Ninja -DCMAKE_BUILD_TYPE=Release -DMAMBA_LINK_LLVM_STATIC=ON
+cmake --build build/vsix --target project mamba_llvm lsp
 cd src/vscode
 pnpm install --frozen-lockfile --ignore-scripts
-pnpm run package
+pnpm run package ../../build/vsix/lsp ../../build/vsix/project
 ```
 
-The packaging script copies `lsp` (`lsp.exe` on Windows) from `build/vsix` and writes a platform-specific VSIX to `src/vscode`. To use another build directory, pass the path to the server executable as the first argument to `pnpm run package`. Relative paths start in `src/vscode`.
+The script takes the server and compiler executable paths in that order. On Windows, append `.exe` to both paths. Relative paths start in `src/vscode`. The script writes a platform-specific VSIX to that directory. When packaging a release toolchain, it includes the notices from the toolchain's `licenses/` directory.
+
+For editor-only development, build just the `lsp` target and run `pnpm run package` with no arguments. This uses the server from `build/vsix` and omits the compiler. Running a program with that package requires `jvav.compiler.path` or `mamba` on PATH.
 
 ## Use the language server with another editor
 

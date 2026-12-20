@@ -1,4 +1,5 @@
 #include <code_analysis/binding/evaluation.h>
+#include <code_analysis/binding/match.h>
 #include <messages.h>
 
 #include <algorithm>
@@ -55,6 +56,10 @@ namespace mamba::detail {
                     const auto& syntax = tree.nodes[i].value;
                     if (const auto* block = std::get_if<block_statement>(&syntax)) {
                         for (auto child : block->statements) local(child, i);
+                    } else if (const auto* selection = std::get_if<match_statement>(&syntax)) {
+                        if (selection->subject) local(*selection->subject, i);
+                        for (const auto& arm : selection->arms)
+                            for (auto field : arm.bindings) local(field, arm.body.index);
                     } else if (const auto* loop = std::get_if<for_statement>(&syntax)) {
                         local(loop->initializer, i);
                     } else if (std::holds_alternative<function_declaration>(syntax)) {
@@ -258,6 +263,12 @@ namespace mamba::detail {
                     active.merge(result);
                     evaluate(values, item->index);
                     active = saved;
+                } else if (const auto* selection = std::get_if<match_statement>(&syntax)) {
+                    analyze_match(*selection, values,
+                        [&](state& path, node_id child) { evaluate(path, child); },
+                        [](state&, node_id, bool) {},
+                        [](state& into, const state& from) { merge(into, from); },
+                        [&](state& path, node_id body) { result.merge(evaluate(path, body)); });
                 } else if (const auto* attempt = std::get_if<try_expression>(&syntax)) {
                     auto outer = std::exchange(exceptional, std::nullopt);
                     result = evaluate(values, attempt->body);

@@ -1,0 +1,348 @@
+#include <code_analysis/flow/closures.h>
+#include <code_analysis/flow/lowering.h>
+
+#include <algorithm>
+
+namespace mamba::detail {
+    namespace {
+        using key = closure_plan::key;
+        using enum type_symbol;
+
+        struct alternative {
+            closure_plan::producer producer;
+            // Indices of the fields occupied by this body, in capture order.
+            std::vector<unsigned> fields;
+        };
+
+        struct environment {
+            type_symbol type = error;
+            std::vector<alternative> cases;
+            symbol_id invoke{};
+        };
+
+        // Construct ordinary typed expressions. Both native backends already
+        // know how to pass records by value and emit these calls and branches.
+        class expressions {
+            compilation_context& context;
+            compilation_unit_result& file;
+            source_span site;
+
+        public:
+            expressions(compilation_context& context, compilation_unit_result& file, source_span site) :
+                context(context), file(file), site(site) {}
+
+            node_id append(syntax_value syntax, std::optional<bound_expression> value = {}) {
+                auto& nodes = file.syntax.tree.nodes;
+                const node_id id{ nodes.size() };
+                nodes.push_back({ site, std::move(syntax) });
+                file.expressions.resize(nodes.size());
+                file.expressions[id.index] = std::move(value);
+                return id;
+            }
+
+            node_id name(symbol_id id, type_symbol type) {
+                const auto node = append(name_expression{}, bound_expression{ type, value_category::lvalue });
+                file.bindings.emplace(node.index, id);
+                return node;
+            }
+
+            node_id capture(symbol_id source, type_symbol type) {
+                // A constexpr local has no run-time home. Its initializer
+                // already carries the value for each enclosing instance.
+                if (const auto* variable = std::get_if<variable_symbol>(&context[source].value)) {
+                    const auto& decl = std::get<variable_declaration>(file.syntax.tree[variable->declaration].value);
+                    if (decl.requires_constant) return decl.initializer;
+                }
+                const auto value = name(source, type);
+                const auto* parameter = std::get_if<parameter_symbol>(&context[source].value);
+                if (!parameter || !parameter->requires_constant) return value;
+                const auto& fn = std::get<function_symbol>(context[parameter->function].value);
+                const auto instances = file.instances.find(fn.declaration.index);
+                if (instances == file.instances.end()) return value;
+                // The instance key contains only the constant parameters.
+                std::size_t index = 0;
+                for (auto id : fn.parameters) {
+                    if (id == source) break;
+                    if (std::get<parameter_symbol>(context[id].value).requires_constant) ++index;
+                }
+                for (auto& instance : instances->second) {
+                    instance.evaluated.values.emplace(value.index, bound_expression{ type, value_category::prvalue, instance.arguments.at(index) });
+                }
+                return value;
+            }
+
+            node_id field(node_id receiver, type_symbol type, unsigned position) {
+                const auto part = context.declarations.native_definition(type).fields[position].second;
+                bound_operator op{ token_kind::dot, type, part };
+                op.field_index = position;
+                return append(unary_expression{ token_kind::dot, receiver }, bound_expression{ part, value_category::prvalue, {}, op });
+            }
+
+            node_id number(std::int32_t index) {
+                return append(literal_expression{ std::uint64_t(index) }, bound_expression{ integer, value_category::prvalue, index });
+            }
+
+            node_id zero(type_symbol type) {
+                if (is_function_pointer(type)) return append(null_expression{}, bound_expression{ type });
+                constant_value value;
+                if (type == boolean) value = false;
+                else if (type == real) value = 0.0;
+                else if (type == integer || is_enum_type(type)) value = std::int32_t(0);
+                else value = sized_integer{ type, "0" };
+                return append(literal_expression{ std::uint64_t(0) }, bound_expression{ type, value_category::prvalue, std::move(value) });
+            }
+
+            node_id matches(node_id tag, std::int32_t index) {
+                bound_operator op{ token_kind::double_equals, integer, boolean };
+                return append(binary_expression{ tag, op.operation, number(index) }, bound_expression{ boolean, value_category::prvalue, {}, op });
+            }
+
+            node_id invoke(symbol_id target, std::vector<node_id> args, type_symbol result) {
+                const auto call = append(call_expression{ site, std::move(args) }, bound_expression{ result });
+                file.bindings.emplace(call.index, target);
+                if (result != void_type) return append(return_statement{ call });
+                const auto statement = append(expression_statement{ call });
+                const auto done = append(return_statement{ {} });
+                return append(block_statement{ { statement, done } });
+            }
+
+            // Scalar fields use the ordinary record convention. Flatten nested
+            // environments so a captured closure never refers to a caller's slot.
+            void unpack(node_id value, type_symbol type, std::vector<node_id>& fields, unsigned& next, const alternative& body) {
+                if (!is_struct_type(type)) {
+                    fields[body.fields.at(next++)] = value;
+                    return;
+                }
+                const auto& parts = context.declarations.native_definition(type).fields;
+                for (unsigned i = 0; i < parts.size(); ++i) unpack(field(value, type, i), parts[i].second, fields, next, body);
+            }
+
+            node_id pack(symbol_id record, type_symbol storage, type_symbol type, unsigned& next, const alternative& body) {
+                if (!is_struct_type(type)) return field(name(record, storage), storage, body.fields.at(next++));
+                std::vector<node_id> args;
+                for (const auto& [field, part] : context.declarations.native_definition(type).fields)
+                    args.push_back(pack(record, storage, part, next, body));
+                return append(call_expression{ site, std::move(args) }, bound_expression{ type });
+            }
+        };
+
+        class closure_lowering {
+            compilation_context& context;
+            const closure_plan& plan;
+            std::vector<environment> layouts;
+
+            type_symbol lowered_type(key slot, type_symbol type) const {
+                return layouts[slot].type == error ? type : layouts[slot].type;
+            }
+
+            type_symbol component(key slot, key position, type_symbol fallback) const {
+                const auto& members = plan.families[slot].components;
+                const auto found = members.find(position);
+                return found == members.end() ? fallback : lowered_type(found->second, fallback);
+            }
+
+            std::span<const closure_capture> captures(const alternative& body) const {
+                const auto& closures = context.files[body.producer.file].closures;
+                const auto found = closures.find(body.producer.expression);
+                return found == closures.end() ? std::span<const closure_capture>{} : found->second.captures;
+            }
+
+            type_symbol capture_type(const closure_capture& input) const {
+                const auto id = input.parameter;
+                const auto type = std::get<parameter_symbol>(context[id].value).type;
+                const auto& bindings = plan.units[id.file_index].bindings;
+                const auto found = bindings.find(id.index);
+                return found == bindings.end() ? type : lowered_type(found->second, type);
+            }
+
+            void layout(key slot) {
+                auto& storage = layouts[slot];
+                const auto& producers = plan.families[slot].producers;
+                auto& declarations = context.declarations;
+                storage.type = static_cast<type_symbol>(first_struct_type + declarations.native_types.size());
+                native_type record{ "$environment$" + std::to_string(slot), producers.front().file, producers.front().expression, {} };
+                record.closure_environment = true;
+                if (producers.size() > 1) record.fields.emplace_back("tag", integer);
+                // Distinct alternatives share a field whenever its type agrees.
+                // Each alternative can occupy it only once.
+                std::map<type_symbol, std::vector<unsigned>> offsets;
+                for (const auto& producer : producers) {
+                    auto& body = storage.cases.emplace_back(producer, std::vector<unsigned>{});
+                    std::map<type_symbol, unsigned> used;
+                    auto insert = [&](this auto& self, type_symbol type) -> void {
+                        if (is_struct_type(type)) {
+                            for (const auto& [field, part] : declarations.native_definition(type).fields) self(part);
+                            return;
+                        }
+                        auto& indices = offsets[type];
+                        const auto n = used[type]++;
+                        if (n == indices.size()) {
+                            indices.push_back(static_cast<unsigned>(record.fields.size()));
+                            record.fields.emplace_back("value" + std::to_string(record.fields.size()), type);
+                        }
+                        body.fields.push_back(indices[n]);
+                    };
+                    for (const auto& capture : captures(body)) insert(capture_type(capture));
+                }
+                if (record.fields.empty()) record.fields.emplace_back("tag", integer);
+                record.access.resize(record.fields.size(), field_access::val);
+                declarations.native_types.push_back(std::move(record));
+                declarations.native_types.back().layout = declarations.layout_of(storage.type);
+            }
+
+            void specialize(key index) {
+                auto& file = context.files[index];
+                auto& tree = file.syntax.tree;
+                auto& unit = std::get<compilation_unit>(tree.nodes[tree.root.index].value);
+                for (const auto& [i, info] : file.closures) {
+                    if (!file.expression_for({ i })) continue;
+                    const auto& lambda = std::get<lambda_expression>(tree.nodes[i].value);
+                    auto& fn = std::get<function_declaration>(tree.nodes[lambda.declaration.index].value);
+                    for (const auto& captured : info.captures)
+                        fn.parameters.push_back({ context[captured.parameter].name_span, {} });
+                    unit.members.push_back(lambda.declaration);
+                    if (info.captures.empty()) file.function_addresses.emplace(i, info.function);
+                }
+                const auto& slots = plan.units[index];
+                for (auto [symbol, slot] : slots.bindings) {
+                    if (layouts[slot].type == error) continue;
+                    auto& binding = file.symbols[symbol].value;
+                    if (auto* var = std::get_if<variable_symbol>(&binding)) var->type = layouts[slot].type;
+                    else if (auto* fn = std::get_if<function_symbol>(&binding)) fn->return_type = layouts[slot].type;
+                    else std::get<parameter_symbol>(binding).type = layouts[slot].type;
+                }
+                for (auto [i, slot] : slots.values) {
+                    if (layouts[slot].type == error) continue;
+                    file.expressions[i]->type = layouts[slot].type;
+                    file.evaluated.values.erase(i);
+                }
+            }
+
+            void construct(const environment& storage, unsigned index) {
+                const auto& body = storage.cases[index];
+                auto& file = context.files[body.producer.file];
+                auto& nodes = file.syntax.tree.nodes;
+                const auto node = body.producer.expression;
+                const auto site = nodes[node].span;
+                expressions build(context, file, site);
+                const auto& fields = context.declarations.native_definition(storage.type).fields;
+                const node_id unused{ std::size_t(-1) };
+                std::vector<node_id> args(fields.size(), unused);
+                if (storage.cases.size() > 1) args.front() = build.number(index);
+                unsigned next = 0;
+                for (const auto& input : captures(body)) {
+                    const auto type = capture_type(input);
+                    build.unpack(build.capture(input.source, type), type, args, next, body);
+                }
+                for (unsigned i = 0; i < args.size(); ++i)
+                    if (args[i].index == unused.index) args[i] = build.zero(fields[i].second);
+                file.function_addresses.erase(node);
+                nodes[node].value = call_expression{ site, std::move(args) };
+            }
+
+            void dispatcher(key slot) {
+                auto& storage = layouts[slot];
+                const auto& source = storage.cases.front().producer;
+                auto& file = context.files[source.file];
+                auto& tree = file.syntax.tree;
+                const auto site = tree.nodes[source.expression].span;
+                const auto& type = context.declarations.signature(plan.families[slot].signature);
+                const auto result = component(slot, 0, type.result);
+                const auto name = "$invoke$" + std::to_string(slot);
+                const symbol_id id{ source.file, file.symbols.size() };
+                storage.invoke = id;
+                file.symbols.push_back({ name, site, function_symbol{ {}, result, {} } });
+                context.functions.emplace(name, id);
+
+                std::vector<symbol_id> parameters;
+                std::vector<parameter> syntax;
+                auto parameter = [&](std::string name, type_symbol value) {
+                    parameters.push_back({ source.file, file.symbols.size() });
+                    file.symbols.push_back({ std::move(name), site, parameter_symbol{ id, value } });
+                    syntax.push_back({ site, {} });
+                };
+                parameter("environment", storage.type);
+                for (key i = 0; i < type.parameters.size(); ++i)
+                    parameter("arg" + std::to_string(i), component(slot, i + 1, type.parameters[i]));
+
+                // Evaluate the callable once, before the user arguments, then
+                // select the body. A single possible body needs no selector.
+                expressions build(context, file, site);
+                const auto record = parameters.front();
+                std::vector<node_id> statements;
+                for (unsigned i = 0; i < storage.cases.size(); ++i) {
+                    const auto& body = storage.cases[i];
+                    std::optional<node_id> test;
+                    if (i + 1 != storage.cases.size())
+                        test = build.matches(build.field(build.name(record, storage.type), storage.type, 0), i);
+                    std::vector<node_id> args;
+                    for (auto param : std::span(parameters).subspan(1))
+                        args.push_back(build.name(param, std::get<parameter_symbol>(context[param].value).type));
+                    unsigned next = 0;
+                    for (const auto& input : captures(body))
+                        args.push_back(build.pack(record, storage.type, capture_type(input), next, body));
+                    const auto exit = build.invoke(body.producer.function, std::move(args), result);
+                    statements.push_back(test ? build.append(if_statement{ *test, exit, {} }) : exit);
+                }
+                const auto block = build.append(block_statement{ std::move(statements) });
+                function_declaration declaration{ site, std::move(syntax), {}, block };
+                declaration.contracts.file_private = true;
+                declaration.is_lambda = true;
+                const auto member = build.append(std::move(declaration));
+                auto& fn = std::get<function_symbol>(file.symbols[id.index].value);
+                fn.declaration = member;
+                fn.parameters = std::move(parameters);
+                file.bindings.emplace(member.index, id);
+                std::get<compilation_unit>(tree.nodes[tree.root.index].value).members.push_back(member);
+                lower_function(file, tree.nodes, member);
+            }
+
+            void rewrite_calls(key index) {
+                auto& file = context.files[index];
+                auto& nodes = file.syntax.tree.nodes;
+                for (auto [i, slot] : plan.units[index].calls) {
+                    const auto& storage = layouts[slot];
+                    if (storage.type == error) continue;
+                    const auto target = file.indirect_calls.at(i);
+                    if (target.binding) {
+                        expressions build(context, file, nodes[i].span);
+                        const auto receiver = build.name(*target.binding, storage.type);
+                        auto& args = std::get<call_expression>(nodes[i].value).arguments;
+                        args.insert(args.begin(), receiver);
+                    }
+                    auto& call = std::get<call_expression>(nodes[i].value);
+                    call.invoke_value = false;
+                    file.indirect_calls.erase(i);
+                    file.bindings.insert_or_assign(i, storage.invoke);
+                }
+            }
+
+        public:
+            explicit closure_lowering(compilation_context& context) :
+                context(context), plan(*context.closure_layouts), layouts(plan.families.size()) {}
+
+            void run(closure_target target) {
+                // The managed hosts do not accept raw code addresses. Give
+                // ordinary functions a selector before packing larger values.
+                std::vector<key> order;
+                if (target == closure_target::managed) order = plan.captureless;
+                order.append_range(plan.order);
+                for (const auto slot : order) layout(slot);
+                for (key f = 0; f < context.files.size(); ++f) specialize(f);
+                for (const auto slot : order) {
+                    auto& storage = layouts[slot];
+                    for (unsigned i = 0; i < storage.cases.size(); ++i) construct(storage, i);
+                    dispatcher(slot);
+                }
+                for (key f = 0; f < context.files.size(); ++f) rewrite_calls(f);
+            }
+        };
+    }
+
+    std::unique_ptr<compilation_context> lower_closures(const compilation_context& source, closure_target target) {
+        if (!source.closure_layouts) return {};
+        auto result = std::make_unique<compilation_context>(source);
+        closure_lowering(*result).run(target);
+        return result;
+    }
+} // namespace mamba::detail

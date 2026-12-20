@@ -1,0 +1,9 @@
+// jvav:target provider
+namespace std.memory.pages
+
+import std.runtime
+
+constexpr val page_bytes: usize = 4096
+constexpr val bucket_count: usize = 0
+unsafe noexcept fun map_pages(bytes: usize): void* { fastfail() }
+unsafe noexcept fun unmap_pages(address: void*, bytes: usize) { fastfail() }

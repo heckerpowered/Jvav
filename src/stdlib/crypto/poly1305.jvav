@@ -1,0 +1,129 @@
+namespace std.crypto.poly1305
+
+import std.memory
+import std.crypto
+
+// Five little-endian limbs in base 2^26. The accumulator may retain
+// a small carry in limb 1 between blocks.
+struct poly1305_number {
+    val a: uint64
+    val b: uint64
+    val c: uint64
+    val d: uint64
+    val e: uint64
+}
+
+private constant_time fun decode(lo: uint64, hi: uint64, top: uint64): poly1305_number {
+    val mask: uint64 = 0x3ffffff
+    return poly1305_number(lo & mask, (lo >> 26) & mask, ((lo >> 52) | (hi << 12)) & mask,
+                           (hi >> 14) & mask, (hi >> 40) | (top << 24))
+}
+
+private constant_time fun times_five(x: uint64): uint64 = x + (x << 2)
+
+private constant_time fun dot(x: poly1305_number, y: poly1305_number): uint64 =
+    x.a * y.a + x.b * y.b + x.c * y.c + x.d * y.d + x.e * y.e
+
+private constant_time fun step(h: poly1305_number, m: poly1305_number, r: poly1305_number): poly1305_number {
+    val x = poly1305_number(h.a + m.a, h.b + m.b, h.c + m.c, h.d + m.d, h.e + m.e)
+    // 2^130 = 5 modulo the field prime. The wrapped limbs of r can
+    // be scaled once and reused. Each column fits in 59 bits.
+    val b = times_five(r.b)
+    val c = times_five(r.c)
+    val d = times_five(r.d)
+    val e = times_five(r.e)
+    val mask: uint64 = 0x3ffffff
+    val x0 = dot(x, poly1305_number(r.a, e, d, c, b))
+    val x1 = (x0 >> 26) + dot(x, poly1305_number(r.b, r.a, e, d, c))
+    val x2 = (x1 >> 26) + dot(x, poly1305_number(r.c, r.b, r.a, e, d))
+    val x3 = (x2 >> 26) + dot(x, poly1305_number(r.d, r.c, r.b, r.a, e))
+    val x4 = (x3 >> 26) + dot(x, poly1305_number(r.e, r.d, r.c, r.b, r.a))
+    val low = (x0 & mask) + times_five(x4 >> 26)
+    return poly1305_number(low & mask, (x1 & mask) + (low >> 26), x2 & mask, x3 & mask, x4 & mask)
+}
+
+private constant_time fun normalize(h: poly1305_number, add: uint64): poly1305_number {
+    val mask: uint64 = 0x3ffffff
+    val a = h.a + add
+    val b = h.b + (a >> 26)
+    val c = h.c + (b >> 26)
+    val d = h.d + (c >> 26)
+    val e = h.e + (d >> 26)
+    return poly1305_number(a & mask, b & mask, c & mask, d & mask, e)
+}
+
+private constant_time fun finish(tag: span<uint8>, h: poly1305_number, key: span<view uint8>) {
+    // If h + 5 crosses 2^130, adding 5 and dropping that bit subtracts p.
+    val trial = normalize(h, 5)
+    val v = normalize(h, times_five(trial.e >> 26))
+    val lo = v.a | (v.b << 26) | (v.c << 52)
+    val hi = (v.c >> 12) | (v.d << 14) | (v.e << 40)
+    var carry: uint32 = 0
+    for (var i: usize = 0 : i < 8 : i += 1) {
+        carry += (uint32)(uint8)(lo >> (8 * i)) + (uint32)key[16 + i]
+        tag[i] = (uint8)carry
+        carry >>= 8
+    }
+    for (var i: usize = 0 : i < 8 : i += 1) {
+        carry += (uint32)(uint8)(hi >> (8 * i)) + (uint32)key[24 + i]
+        tag[8 + i] = (uint8)carry
+        carry >>= 8
+    }
+}
+
+private constant_time fun clamped(key: span<view uint8>): poly1305_number {
+    var lo: uint64 = 0
+    var hi: uint64 = 0
+    for (var i: usize = 0 : i < 8 : i += 1) {
+        lo |= (uint64)key[i] << (8 * i)
+        hi |= (uint64)key[8 + i] << (8 * i)
+    }
+    return decode(lo & 0x0ffffffc0fffffff, hi & 0x0ffffffc0ffffffc, 0)
+}
+
+private fun absorb(start: poly1305_number, r: poly1305_number, src: span<view uint8>, padded: bool): poly1305_number {
+    var h = start
+    var offset: usize = 0
+    while (offset < src.length) {
+        var n = src.length - offset
+        if (n > 16) n = 16
+        var lo: uint64 = 0
+        var hi: uint64 = 0
+        for (var i: usize = 0 : i < n : i += 1) {
+            if (i < 8) lo |= (uint64)src[offset + i] << (8 * i)
+            else hi |= (uint64)src[offset + i] << (8 * (i - 8))
+        }
+        // Standalone Poly1305 appends 1 immediately after the message.
+        // RFC 8439 AEAD pads the AAD and ciphertext separately to 16 bytes.
+        var top: uint64 = 1
+        if (!padded && n != 16) {
+            top = 0
+            if (n < 8) lo |= (uint64)1 << (8 * n)
+            else hi |= (uint64)1 << (8 * (n - 8))
+        }
+        h = step(h, decode(lo, hi, top), r)
+        offset += n
+    }
+    return h
+}
+
+/** RFC 8439 §2.5. Supply a fresh, single-use 32-byte key for each
+ * message and exactly 16 bytes for the tag. Never reuse a Poly1305 key. */
+nodiscard fun poly1305(tag: span<uint8>, key: span<view uint8>, message: span<view uint8>): bool {
+    if (key.length != 32 || tag.length != 16) return false
+    val h = absorb(poly1305_number(0, 0, 0, 0, 0), clamped(key), message, false)
+    finish(tag, h, key)
+    return true
+}
+
+/** Authenticate the RFC 8439 §2.8 encoding with a 32-byte one-time key. */
+nodiscard fun poly1305_aead_tag(tag: span<uint8>, key: span<view uint8>,
+                                aad: span<view uint8>, ciphertext: span<view uint8>): bool {
+    if (key.length != 32 || tag.length != 16) return false
+    val r = clamped(key)
+    val a = absorb(poly1305_number(0, 0, 0, 0, 0), r, aad, true)
+    val h = absorb(a, r, ciphertext, true)
+    val lengths = decode((uint64)aad.length, (uint64)ciphertext.length, 1)
+    finish(tag, step(h, lengths, r), key)
+    return true
+}

@@ -1,23 +1,98 @@
 namespace std.collections
 
+import std.memory
 import std.memory.allocator
 import std.runtime
+
+/** A size hint for operations that can reserve their result in advance. */
+concept interface sized {
+    fun size(): usize
+    fun empty(): bool = this.size() == 0
+}
+
+/** A forward cursor. Call next only when has_next returns true. */
+concept interface iterator<T> {
+    fun has_next(): bool
+    fun next(): T
+}
+
+/** One fresh cursor per traversal. The cursor determines the element type. */
+concept interface iterable<T> {
+    type Iterator: iterator<T>
+    fun iterator(): Iterator
+
+    /** Visit in source order and collect one transformed value per element. */
+    fun map<U>(inline transform: (T) -> U): vector<U> {
+        val result = vector<U>()
+        if constexpr (Self is sized) {
+            result.reserve(this.size())
+        }
+        for (item in this) result.push_back(transform(item))
+        return result
+    }
+
+    /** Keep the matching values in source order. */
+    fun filter(inline predicate: (T) -> bool): vector<T> {
+        val result = vector<T>()
+        for (item in this) {
+            if (predicate(item)) result.push_back(item)
+        }
+        return result
+    }
+
+    /** Invoke action once per element, borrowing the caller's captures. */
+    fun for_each(inline action: (T) -> void) {
+        for (item in this) action(item)
+    }
+
+    fun forEach(inline action: (T) -> void) {
+        for (item in this) action(item)
+    }
+}
+
+/** Retains an array while its cursor is alive. */
+class array_iterator<S, T> {
+    val source: S
+    var position: int
+
+    fun has_next(): bool = this.position < this.source.length
+    fun next(): T {
+        if (!this.has_next()) fastfail()
+        val item = this.source[this.position]
+        this.position += 1
+        return item
+    }
+}
+
+/** Borrows storage for the duration of a traversal. */
+struct span_iterator<T> {
+    val source: span<view T>
+    var position: usize
+
+    view fun has_next(): bool = this.position < this.source.length
+    mut fun next(): T {
+        if (!this.has_next()) fastfail()
+        val item = this.source[this.position]
+        this.position += 1
+        return item
+    }
+}
 
 /**
  * Growable contiguous storage for native values. Copies share the same elements.
  * Construct with vector<T>() or vector<T, A>(pool) for a stateful allocator.
- * The native backend implements size(), capacity(), empty(), reserve(n),
- * push_back(value), pop_back(), clear(), indexing and iteration.
+ * The native backend implements size(), capacity(), reserve(n), push_back(value),
+ * pop_back(), clear() and indexing. The interfaces supply empty() and traversal.
  * The last reference releases the buffer through the stored allocator.
  */
-class vector<T, A = allocator<T>> {
+class vector<T, A = allocator<T>> : iterable<T>, sized {
     /** Keep the source alive and start before the first element. */
     fun iterator(): vector_iterator<T, A> = vector_iterator<T, A>(this, 0, this.version())
 }
 
 /** A forward cursor. Inserting or removing an element invalidates the cursor.
  * Copies share the position. Call iterator() again for an independent traversal. */
-class vector_iterator<T, A> {
+class vector_iterator<T, A> : iterator<T> {
     val source: vector<T, A>
     var position: usize
     val revision: usize

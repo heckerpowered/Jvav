@@ -213,6 +213,46 @@ namespace jvav {
             file.names.push_back({ name, binding_name{ index, name.offset }, true });
         };
 
+        for (const auto& decl : tree.concepts) {
+            if (!decl.name.length || !decl.condition) continue;
+            const source_span scope{ decl.name.offset, end_of(decl.condition->span) - decl.name.offset };
+            declare({ decl.name, scope, binding_kind::concept_name, "concept " + std::string(scope.text(text)) });
+            std::map<std::string_view, source_span> parameters;
+            for (const auto& pattern : decl.patterns) {
+                const auto name = pattern.spelling;
+                parameters.emplace(name.text(text), name);
+                declare({ name, scope, binding_kind::type, std::string(name.text(text)) });
+            }
+            for (const auto& param : decl.parameters) {
+                parameters.emplace(param.name.text(text), param.name);
+                declare({ param.name, scope, binding_kind::value,
+                    std::string(param.name.text(text)) + ": " + std::string(param.type.text(text)) });
+            }
+            for (const auto& part : parts(text, scope)) {
+                if (part.kind != token_kind::identifier) continue;
+                const auto it = parameters.find(part.span.text(text));
+                if (it != parameters.end() && it->second.offset < part.span.offset)
+                    file.names.push_back({ part.span, binding_name{ index, it->second.offset }, false });
+            }
+        }
+        // Concept applications are also visible in detached requirements and
+        // incomplete declarations with no instantiated function body.
+        if (!concept_names.empty() && text.contains('<')) {
+            const auto tokens = parts(text, { 0, text.size() });
+            for (std::size_t i = 0; i + 1 < tokens.size(); ++i) {
+                const auto& token = tokens[i];
+                if (token.kind != token_kind::identifier || tokens[i + 1].kind != token_kind::less) continue;
+                auto first = i;
+                while (first >= 2 && tokens[first - 1].kind == token_kind::dot &&
+                       tokens[first - 2].kind == token_kind::identifier) first -= 2;
+                const source_span path{ tokens[first].span.offset, end_of(token.span) - tokens[first].span.offset };
+                bool ambiguous = false;
+                const auto it = unit.scope.lookup(concept_names, path_name(path.text(text)), ambiguous);
+                if (!ambiguous && it != concept_names.end() && it->second != binding_name{ index, token.span.offset })
+                    file.names.push_back({ token.span, it->second, false });
+            }
+        }
+
         // Keep source scopes available even when nobody instantiates this
         // template. Copies of a loop body must not duplicate its occurrences.
         std::size_t first = 0;
@@ -233,7 +273,8 @@ namespace jvav {
                 const auto parameter = std::ranges::find(introduced, span.offset, &source_span::offset);
                 if (parameter != introduced.end()) {
                     const auto id = *parameter;
-                    const auto kind = pattern.value_type ? binding_kind::value : binding_kind::type;
+                    const auto kind = pattern.value_type && !pattern.value_type->text(text).contains('<')
+                        ? binding_kind::value : binding_kind::type;
                     auto detail = pattern.value_type ? pattern_label(pattern, text) : std::string(id.text(text)) + (pattern.pack ? "..." : "");
                     declare({ id, node.span, kind, std::move(detail), pattern.pack });
                 } else if (span.length) {
@@ -253,6 +294,13 @@ namespace jvav {
                 while (scopes.size() > 1 && syntax.span.offset < scopes.back().offset) scopes.pop_back();
                 if (std::holds_alternative<block_statement>(syntax.value) || std::holds_alternative<for_statement>(syntax.value)) {
                     scopes.push_back(syntax.span);
+                } else if (const auto* lambda = std::get_if<lambda_expression>(&syntax.value)) {
+                    const auto& decl = std::get<function_declaration>(tree[lambda->declaration].value);
+                    for (const auto& param : decl.parameters) {
+                        auto detail = std::string(param.name.text(text));
+                        if (param.type.length) detail += ": " + std::string(param.type.text(text));
+                        declare({ param.name, syntax.span, binding_kind::closure_parameter, std::move(detail), false, false });
+                    }
                 } else if (const auto* loop = std::get_if<pack_iteration>(&syntax.value)) {
                     declare({ loop->element, tree[loop->body].span, binding_kind::pack_item,
                               std::string(loop->element.text(text)) + " in " + std::string(loop->pack.text(text)) });
@@ -408,6 +456,16 @@ namespace jvav {
             const auto& syntax = tree.nodes[j];
             const auto* bound = unit.expression_for({ j });
             if (!bound) continue;
+            if (const auto closure = unit.closures.find(j); closure != unit.closures.end()) {
+                const auto& decl = context.function_syntax(closure->second.function);
+                const auto& fn = std::get<function_symbol>(context[closure->second.function].value);
+                add(decl.name, closure_site{ j });
+                for (std::size_t i = 0; i < std::min(decl.parameters.size(), fn.parameters.size()); ++i) {
+                    const auto type = binding_type(fn.parameters[i]);
+                    if (type != type_symbol::error) file.parameter_types[decl.parameters[i].name.offset].insert(type);
+                }
+                continue;
+            }
             if (const auto address = unit.function_addresses.find(j); address != unit.function_addresses.end()) {
                 const auto word = short_name(syntax.span.text(text));
                 add({ end_of(syntax.span) - word.size(), word.size() }, address->second);
@@ -425,8 +483,19 @@ namespace jvav {
                             if (position < params.size()) add(label, params[position]);
                         });
                     }
-                } else if (const auto target = indirect_target(index, j, *call)) {
+                } else if (auto target = indirect_target(index, j, *call)) {
+                    // All instantiations refer to one local declaration, even
+                    // when each copy has a different concrete callback type.
+                    if (const auto* id = std::get_if<symbol_id>(&*target); id && id->file_index == index) {
+                        const auto offset = context[*id].name_span.offset;
+                        if (file.locals.contains(offset)) {
+                            const auto type = binding_type(*target);
+                            if (is_function_pointer(type)) file.parameter_types[offset].insert(type);
+                            *target = binding_name{ index, offset };
+                        }
+                    }
                     add(span, *target);
+                    if (span.length) sites.at(span.offset).indirect_call = true;
                 } else if (const auto it = unit.record_constructors.find(j); it != unit.record_constructors.end()) {
                     add(span, it->second);
                 } else if (is_struct_type(bound->type) || is_class_type(bound->type)) add(span, bound->type);
@@ -460,6 +529,7 @@ namespace jvav {
         std::set<std::string_view> seen;
         for (auto it = file.locals.rbegin(); it != file.locals.rend(); ++it) {
             const auto& binding = it->second;
+            if (binding.kind == binding_kind::concept_name) continue;
             if (binding.name.offset >= byte) continue;
             if (!contains(binding.scope, byte)) {
                 const auto end = end_of(binding.scope);
@@ -662,7 +732,7 @@ namespace jvav {
             if (kind == unterminated_character || kind == unterminated_string) return {};
             if (kind == less || kind == open_parenthesis) {
                 std::optional<argument_list> list;
-                if (kind == open_parenthesis && i && (tokens[i - 1].kind == close_parenthesis || tokens[i - 1].kind == close_bracket)) {
+                if (kind == open_parenthesis && i && (tokens[i - 1].kind == close_parenthesis || tokens[i - 1].kind == close_bracket || tokens[i - 1].kind == close_brace)) {
                     // The callee can be an expression, as in factory()(value).
                     const auto end = end_of(tokens[i - 1].span);
                     for (std::size_t j = 0; j < tree.root.index; ++j) {
@@ -670,7 +740,7 @@ namespace jvav {
                         if (end_of(span) != end) continue;
                         const auto* value = unit.expression_for({ j });
                         if (value && is_function_pointer(value->type))
-                            list = argument_list{ {}, 0, false, span.offset, nullptr, value->type, nullptr, end };
+                            list = argument_list{ {}, 0, false, span.offset, nullptr, value->type, nullptr, node_id{ j } };
                     }
                 } else if (kind == open_parenthesis && i && tokens[i - 1].kind == greater && closed) {
                     list = argument_list{ closed->source, 0, false, closed->name_offset };
@@ -690,7 +760,11 @@ namespace jvav {
                             list = argument_list{ {}, 0, false, id.offset, nullptr, callback };
                         else if (kind == open_parenthesis && operation && operation->name != "union")
                             list = argument_list{ {}, 0, false, id.offset, nullptr, type_symbol::error, operation };
-                        else if (path == "__is_same" && kind == less) list = argument_list{ {}, 0, true, id.offset };
+                        else if (kind == less && (path == "__is_same" || (hit && std::holds_alternative<binding_name>(hit->target) &&
+                            [&] {
+                                const auto binding = std::get<binding_name>(hit->target);
+                                return files[binding.file_index].locals.at(binding.offset).kind == binding_kind::concept_name;
+                            }()))) list = argument_list{ {}, 0, true, id.offset };
                         else {
                             auto source = lookup_template(index, path);
                             if (hit) {
@@ -749,8 +823,8 @@ namespace jvav {
         const auto parameters = patterns(definition(*list.source));
         if (parameters.empty()) return {};
         const auto& param = parameters[std::min(list.position, parameters.size() - 1)];
-        if (!param.value_type) return {};
         const auto index = list.source->file_index;
+        if (!param.value_type || param.value_type->text(*files[index].text).contains('<')) return {};
         bool ambiguous = false;
         return context.declarations.resolve(context.files[index].scope,
             path_name(param.value_type->text(*files[index].text)), ambiguous);
@@ -766,6 +840,21 @@ namespace jvav {
         const auto* hit = files[index].name_at(list->name_offset);
         if (!list->source) {
             if (!list->template_arguments) return nullptr;
+            if (const auto* local = hit ? std::get_if<binding_name>(&hit->target) : nullptr) {
+                const auto& file = files[local->file_index];
+                const auto& binding = file.locals.at(local->offset);
+                for (const auto& decl : context.files[local->file_index].syntax.tree.concepts) {
+                    if (decl.name.offset != local->offset || decl.patterns.empty()) continue;
+                    json::array params;
+                    for (const auto& p : decl.patterns)
+                        params.push_back(json::object{ { "label", p.spelling.text(*file.text) } });
+                    const auto active = std::min(list->position, params.size() - 1);
+                    json::object item{ { "label", binding.detail }, { "parameters", std::move(params) } };
+                    return json::object{ { "signatures", json::array{ std::move(item) } },
+                        { "activeSignature", 0 }, { "activeParameter", active } };
+                }
+                return nullptr;
+            }
             const auto* builtin = find_instruction("__is_same");
             const auto active = std::min<std::size_t>(list->position, 1);
             json::object item{ { "label", builtin->name }, { "documentation", builtin->documentation },
@@ -794,7 +883,9 @@ namespace jvav {
             } else if (const auto* fn = std::get_if<function_declaration>(&node.value)) {
                 const auto* id = selected ? std::get_if<symbol_id>(selected) : nullptr;
                 if (id && context.files[id->file_index].function_arguments.contains(id->index)) {
-                    label = signature(*id);
+                    const auto info = context.files[source.file_index].template_definitions.find(source.node_index);
+                    if (info == context.files[source.file_index].template_definitions.end() || !info->second.constrained)
+                        label = signature(*id);
                     const auto& parameters = std::get<function_symbol>(context[*id].value).parameters;
                     for (auto parameter : std::span(parameters).subspan(fn->has_receiver() ? 1 : 0)) add(signature(parameter));
                 } else {
@@ -845,7 +936,15 @@ namespace jvav {
                 for (std::size_t i = 0; i < files.size(); ++i) {
                     for (const auto& [node, info] : context.files[i].template_definitions) {
                         const template_source source{ i, node };
-                        if (info.primary != *list->source || source == *list->source) continue;
+                        if (source == *list->source) continue;
+                        if (info.primary != *list->source) {
+                            const auto* fn = std::get_if<function_declaration>(&definition(source).value);
+                            const auto* base = std::get_if<function_declaration>(&definition(*list->source).value);
+                            if (!fn || !base || info.primary != source) continue;
+                            const auto id = context.files[i].symbol_for({ node });
+                            const auto other = context.files[list->source->file_index].symbol_for({ list->source->node_index });
+                            if (!id || !other || context[*id].name != context[*other].name) continue;
+                        }
                         const name_target candidate = source;
                         append(&candidate);
                     }

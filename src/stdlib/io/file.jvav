@@ -2,6 +2,7 @@
 namespace std.io.file
 
 import std.memory
+import std.memory.allocator
 import std.io.file.device
 
 /** automatic requests population where MAP_POPULATE is available. */
@@ -36,8 +37,8 @@ class file {
      * Throws file_error on failure. Empty files have a valid zero-length span.
      */
     nodiscard static fun map(path: string_view, loading: file_loading): mapped_file {
-        var name: uint8[4096] = {}
-        if (!copy_path(span<uint8>(name), path)) throw file_error.invalid_path
+        val pool = allocator<uint8>()
+        val name = try copy_path(path, pool)
 
         var mode = 0
         if (loading == file_loading.on_demand) mode = 1
@@ -46,7 +47,8 @@ class file {
         var length: usize = 0
         var status = 0
         unsafe {
-            val owner = jvav_open_file_mapping(&name[0], mode, &data, &length, &status)
+            val owner = jvav_open_file_mapping(name, mode, &data, &length, &status)
+            pool.deallocate(name, path.size() + 1)
             if (status != 0) throw file_status_error(status)
             return mapped_file(span<uint8>(data, length), owner)
         }
@@ -54,12 +56,13 @@ class file {
 
     /** Create a new file without replacing any existing path. Throws file_error. */
     nodiscard static fun create(path: string_view): output_file {
-        var name: uint8[4096] = {}
-        if (!copy_path(span<uint8>(name), path)) throw file_error.invalid_path
+        val pool = allocator<uint8>()
+        val name = try copy_path(path, pool)
         var slot: uintptr* = nullptr
         var status = 0
         unsafe {
-            val owner = jvav_create_file(&name[0], &slot, &status)
+            val owner = jvav_create_file(name, &slot, &status)
+            pool.deallocate(name, path.size() + 1)
             if (status != 0) throw file_status_error(status)
             return output_file(owner, slot)
         }
@@ -82,18 +85,22 @@ nodiscard fun output_file.close(): int {
     unsafe { return jvav_close_output_file(this.slot) }
 }
 
-private fun copy_path(dst: span<uint8>, path: string_view): bool {
-    if (path.empty() || path.size() >= dst.length) return false
+// Keep the maximum path off the stack so Windows needs no stack probe.
+private fun copy_path(path: string_view, pool: allocator<uint8>): uint8* {
+    if (path.empty() || path.size() >= 4096) throw file_error.invalid_path
     for (var i: usize = 0 : i < path.size() : i += 1) {
-        val byte = path[i]
-        if (byte == 0) return false
-        dst[i] = byte
+        if (path[i] == 0) throw file_error.invalid_path
     }
-    dst[path.size()] = 0
-    return true
+    val dst = pool.allocate(path.size() + 1)
+    unsafe {
+        val bytes = span<uint8>(dst, path.size() + 1)
+        for (var i: usize = 0 : i < path.size() : i += 1) bytes[i] = path[i]
+        bytes[path.size()] = 0
+    }
+    return dst
 }
 
-// file_status in the hosted runtime has a stable integer ABI. Jvav exception
+// The file implementation uses stable status values. Jvav exception
 // codes are assigned per compilation and must stay on this side of the call.
 private fun file_status_error(status: int): file_error {
     if (status == 1) return file_error.invalid_path

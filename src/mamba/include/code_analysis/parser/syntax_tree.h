@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -41,6 +42,9 @@ namespace mamba {
         std::uint32_t unit;
     };
     // A bare name is classified after all files have published their types.
+    struct constraint_expression;
+    using constraint_ptr = std::shared_ptr<const constraint_expression>;
+
     struct template_pattern {
         source_span spelling;
         std::optional<source_span> value_type;
@@ -73,6 +77,7 @@ namespace mamba {
         bool is_union = false;
         std::size_t alignment = 0;
         std::size_t packing = 0;
+        std::vector<source_span> interfaces{};
     };
 
     struct enum_declaration {
@@ -95,6 +100,7 @@ namespace mamba {
         std::optional<node_id> default_value{};
         std::optional<std::size_t> default_from{};
         std::size_t default_nodes = 0;
+        bool inline_block = false;
     };
 
     enum class external_abi { c, system, invalid };
@@ -139,21 +145,25 @@ namespace mamba {
         bool when_true;
         bool operator==(const contract_guard&) const = default;
     };
-    using contract_operand = std::variant<decimal_bound, std::size_t, result_operand>;
+    struct contract_call {
+        node_id expression;
+        std::string spelling;
+        bool operator==(const contract_call& other) const { return expression.index == other.expression.index && spelling == other.spelling; }
+    };
+    using contract_operand = std::variant<decimal_bound, std::size_t, result_operand, contract_call>;
 
-    enum class instruction_kind { none, same_type, fence, assume, assume_bounds, exclusive, readable, writable, aligned, syscall3, fastfail, exchange_acquire, store_release, constant_assertion, emit, use_register, supports,
+    enum class instruction_kind { none, same_type, fence, assume, assume_bounds, exclusive, readable, writable, aligned, native_syscall, fastfail, exchange_acquire, store_release, constant_assertion, emit, use_register, supports,
         text_construct, text_size, text_bytes, text_empty, text_units, text_boundary, text_slice,
         span_array, span_subspan,
-        vector_size, vector_capacity, vector_empty, vector_version, vector_reserve, vector_push, vector_pop, vector_clear,
-        sequence_map, sequence_filter, sequence_for_each };
+        vector_size, vector_capacity, vector_version, vector_reserve, vector_push, vector_pop, vector_clear,
+        indexed_iterator, trailing_block };
 
     constexpr bool vector_instruction(instruction_kind kind) {
         return kind >= instruction_kind::vector_size && kind <= instruction_kind::vector_clear;
     }
 
     constexpr bool iteration_instruction(instruction_kind kind) {
-        return kind == instruction_kind::sequence_map || kind == instruction_kind::sequence_filter ||
-               kind == instruction_kind::sequence_for_each;
+        return kind == instruction_kind::trailing_block;
     }
 
     constexpr bool memory_predicate(instruction_kind kind) {
@@ -197,6 +207,11 @@ namespace mamba {
         }
     };
 
+    struct batch_specialization {
+        source_span operation;
+        source_span factory;
+    };
+
     struct function_contracts {
         bool noalloc = false;
         bool isolated = false;
@@ -208,14 +223,16 @@ namespace mamba {
         std::vector<memory_requirement> memory;
         std::vector<ownership_contract> ownership;
         bool constant_time = false;
+        std::optional<batch_specialization> batch;
 
         bool declares_safety() const {
             return !memory.empty() || std::ranges::any_of(conditions, [](const auto& c) { return c.safety; }) ||
                 std::ranges::any_of(ownership, [](const auto& c) { return c.effect == ownership_effect::unsafe_require; });
         }
 
-        bool infer_preconditions() const {
-            return file_private && !accepts_all && std::ranges::none_of(conditions, [](const auto& c) { return !c.postcondition && !c.safety; });
+        bool constrains_inputs() const {
+            return std::ranges::any_of(conditions, [](const auto& c) { return !c.postcondition && !c.safety; }) ||
+                   std::ranges::any_of(ownership, [](const auto& c) { return c.effect == ownership_effect::require; });
         }
     };
 
@@ -245,6 +262,9 @@ namespace mamba {
         borrow_kind receiver_access = borrow_kind::none;
         bool extension = false;
         bool is_static = false;
+        constraint_ptr constraint{};
+        bool is_lambda = false;
+        bool interface_default = false;
 
         [[nodiscard]] bool has_receiver() const { return owner.length && !is_static; }
 
@@ -284,6 +304,7 @@ namespace mamba {
         node_id initializer;
         bool requires_constant = false;
         bool iteration_parameter = false;
+        source_span block_method{};
     };
 
     struct block_statement {
@@ -298,6 +319,40 @@ namespace mamba {
         std::optional<node_id> else_branch;
         // First condition node for an if constexpr, absent for ordinary if.
         std::optional<node_id> constant_begin{};
+    };
+
+    enum class match_form { statement, value, result };
+
+    struct match_arm {
+        // Tests are Boolean expressions in source order. A destructuring
+        // arm has bindings instead of tests and always reaches its guard.
+        std::vector<node_id> tests;
+        std::vector<node_id> bindings;
+        std::optional<node_id> guard;
+        node_id body;
+    };
+
+    struct match_statement {
+        match_form form;
+        std::optional<node_id> subject;
+        std::vector<match_arm> arms;
+        std::optional<node_id> fallback;
+
+        [[nodiscard]] bool has_total_arm() const {
+            return fallback || (!arms.empty() && !arms.back().bindings.empty() && !arms.back().guard);
+        }
+
+        template<class Visit>
+        void for_each_child(Visit visit) const {
+            if (subject) visit(*subject);
+            for (const auto& arm : arms) {
+                for (auto test : arm.tests) visit(test);
+                for (auto binding : arm.bindings) visit(binding);
+                if (arm.guard) visit(*arm.guard);
+                visit(arm.body);
+            }
+            if (fallback) visit(*fallback);
+        }
     };
 
     struct while_statement {
@@ -370,6 +425,7 @@ namespace mamba {
     struct name_expression {
         bool template_argument = false;
         bool expand = false;
+        bool contract_result = false;
     };
     struct fold_marker {};
     struct invalid_pack {
@@ -405,6 +461,14 @@ namespace mamba {
         // and wide strings own the encoded bytes in native code-unit order.
         std::variant<std::uint64_t, wide_integer_literal, character_value, double, bool, source_span, std::string, register_literal> value;
         unsigned string_width = 8;
+    };
+
+    // The expression has its own function scope. Its postorder range ends
+    // with the return statement, block and synthetic declaration.
+    struct lambda_expression {
+        node_id declaration;
+        node_id body;
+        std::size_t body_nodes;
     };
 
     struct array_expression { std::vector<node_id> elements; };
@@ -443,6 +507,9 @@ namespace mamba {
         // visits explicit arguments in source order, then omitted defaults.
         std::vector<std::size_t> evaluation_order{};
         std::size_t defaults_used = 0;
+        // Implicit calls in a range loop share the source position of 'for'.
+        std::string_view protocol_member{};
+        bool contract = false;
 
         [[nodiscard]] std::size_t supplied_count() const { return arguments.size() - defaults_used; }
 
@@ -493,6 +560,19 @@ namespace mamba {
         source_span operator_span{};
         bool field_placement = false;
         bool expanded_fold = false;
+
+        [[nodiscard]] std::string_view operator_text(std::string_view source) const {
+            // Generated comparisons point to a label or range delimiter.
+            switch (operation) {
+                case token_kind::double_equals: return "==";
+                case token_kind::greater_equals: return ">=";
+                case token_kind::less_equals: return "<=";
+                case token_kind::less: return "<";
+                case token_kind::double_ampersand: return "&&";
+                default: break;
+            }
+            return operator_span.text(source);
+        }
     };
 
     struct assignment_expression {
@@ -519,17 +599,48 @@ namespace mamba {
 
     using syntax_value = std::variant<
         compilation_unit, namespace_directive, scalar_declaration, native_type_declaration, enum_declaration, function_declaration, variable_declaration,
-        block_statement, if_statement, while_statement, do_while_statement, for_statement, pack_iteration, fold_marker, invalid_pack,
+        block_statement, if_statement, match_statement, while_statement, do_while_statement, for_statement, pack_iteration, fold_marker, invalid_pack,
         break_statement, continue_statement, return_statement, expression_statement,
         name_expression, qualified_name_expression, literal_expression, array_expression, subscript_expression, parenthesized_expression, call_expression,
         throw_statement, noexcept_expression, caught_value, try_expression,
         unary_expression, binary_expression, assignment_expression, error_expression, null_expression, layout_expression,
-        assembly_expression, default_argument>;
+        assembly_expression, default_argument, lambda_expression>;
 
     struct syntax_node {
         source_span span;
         syntax_value value;
         bool unsafe_context = false;
+        constraint_ptr query{};
+    };
+
+    // Unevaluated expressions have their own postorder numbering. They must
+    // never enter lowering, effect collection or the caller's evaluation tree.
+    struct constraint_expression {
+        source_span span{};
+        source_span application{};
+        source_span subject{};
+        std::vector<syntax_node> nodes;
+        struct requirement {
+            node_id expression;
+            std::optional<source_span> type;
+        };
+        std::vector<requirement> requirements;
+    };
+
+    struct interface_declaration {
+        source_span name;
+        bool structural;
+        std::vector<template_pattern> patterns{};
+        std::vector<parameter> associated{};
+        std::vector<function_declaration> requirements{};
+        std::vector<node_id> defaults{};
+    };
+
+    struct concept_declaration {
+        source_span name;
+        std::vector<template_pattern> patterns;
+        std::vector<parameter> parameters;
+        constraint_ptr condition;
     };
 
     // Ownership is a compile-time fact. Never lower it to a test of the lock word.
@@ -556,6 +667,8 @@ namespace mamba {
     }
 
     struct syntax_tree {
+        std::vector<concept_declaration> concepts{};
+        std::vector<interface_declaration> interfaces{};
         std::vector<syntax_node> nodes;
         // The root ends the parsed source. Instantiation appends copies
         // after this boundary and adds them to the unit's member list.

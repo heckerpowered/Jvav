@@ -18,7 +18,7 @@ namespace mamba::detail {
     struct substitutions;
 
     struct file_semantics {
-        const compilation_context& context;
+        compilation_context& context;
         compilation_unit_result& file;
         std::string_view source;
 
@@ -30,6 +30,7 @@ namespace mamba::detail {
         std::unordered_map<std::size_t, std::span<const machine::instruction_form>> instruction_candidates;
 
         template_registry* templates = nullptr;
+        bool probing = false;
         void bind_defaults(symbol_id function);
         void bind(std::span<const syntax_node> nodes, member_range member, const substitutions* bindings = nullptr,
                   std::optional<node_id> through = {});

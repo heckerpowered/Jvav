@@ -2,7 +2,29 @@
 namespace std.system.posix
 
 // Kernel ABI for linux x86_64. No libc symbols are involved.
-consteval fun read_number(): syscall_number = 0
-consteval fun write_number(): syscall_number = 1
-consteval fun ioctl_number(): syscall_number = 16
-consteval fun get_termios_request(): uint64 = 0x5401 // TCGETS
+constexpr val read_number: syscall_number = 0
+constexpr val write_number: syscall_number = 1
+constexpr val ioctl_number: syscall_number = 16
+constexpr val get_termios_request: uint64 = 0x5401 // TCGETS
+constexpr val mmap_number: syscall_number = 0x9
+constexpr val munmap_number: syscall_number = 0xb
+constexpr val anonymous_private: usize = 0x22
+
+constexpr val close_number: syscall_number = 3
+constexpr val fstat_number: syscall_number = 5
+constexpr val madvise_number: syscall_number = 28
+constexpr val socket_number: syscall_number = 41
+constexpr val connect_number: syscall_number = 42
+constexpr val bind_number: syscall_number = 49
+constexpr val listen_number: syscall_number = 50
+constexpr val getsockname_number: syscall_number = 51
+constexpr val setsockopt_number: syscall_number = 55
+constexpr val accept_number: syscall_number = 288
+constexpr val recvfrom_number: syscall_number = 45
+constexpr val sendto_number: syscall_number = 44
+constexpr val shutdown_number: syscall_number = 48
+constexpr val openat_number: syscall_number = 257
+
+// Offsets in the kernel stat record for this target.
+constexpr val stat_mode_offset: usize = 24
+constexpr val stat_size_offset: usize = 48

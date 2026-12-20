@@ -1,0 +1,12 @@
+import std.crypto.ed25519
+import std.memory
+
+unsafe fun run_ed(dst: uint8*, key: const uint8*, src: const uint8*, length: usize, op: int): int {
+    unsafe {
+        val input = span<view uint8>(src, length)
+        val k = span<view uint8>(key, 32)
+        if (op == 0) return (int)ed25519_public_key(span<uint8>(dst, 32), k)
+        if (op == 1) return (int)ed25519_sign(span<uint8>(dst, 64), k, input)
+        return (int)ed25519_verify(span<view uint8>(dst, 64), k, input)
+    }
+}

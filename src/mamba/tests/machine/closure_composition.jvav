@@ -1,0 +1,35 @@
+fun caller(operation: (int) -> int, x: int): int = operation(x)
+fun offset(delta: int): (int) -> int = { x -> x + delta }
+fun twice(x: int): int = x * 2
+
+fun choose(use_offset: bool, value: int): (int) -> int {
+    if (use_offset) return { n -> value + n }
+    return { n -> value - n }
+}
+
+fun nested(n: int): (int) -> (int) -> int = { a -> { b -> a + b + n } }
+fun compose(f: (int) -> int, g: (int) -> int): (int) -> int = { x -> f(g(x)) }
+
+fun main(): int {
+    var x = 20
+    val snapshot = { -> x }
+    x = 30
+    if (snapshot() != 20) return 1
+
+    var f = offset(5)
+    val original = f
+    f = { x -> x * 2 }
+    if (original(1) != 6) return 2
+    if (f(1) != 2) return 3
+
+    val multi = { x: int, y: int -> x * y }
+    if (multi(6, 7) != 42) return 4
+    if (caller(offset(2), 40) != 42) return 5
+    if (caller(twice, 21) != 42) return 6
+    if (choose(true, 40)(2) != 42) return 7
+    if (choose(false, 44)(2) != 42) return 8
+    if (nested(1)(20)(21) != 42) return 9
+    val pipeline = compose(offset(2), twice)
+    if (pipeline(20) != 42) return 10
+    return 0
+}

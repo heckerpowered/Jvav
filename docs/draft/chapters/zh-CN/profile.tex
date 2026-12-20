@@ -256,6 +256,10 @@ val estimate: double = area
 64 & \code{int64} & \code{uint64} \\
 \end{drafttable}
 
+\pnum 对于位宽至多为 64 的内建整数类型名 \code{T}，\code{T.min\_value} 和 \code{T.max\_value} 是类型为 \code{T} 的编译期常量，分别表示该类型能表示的最小值和最大值。
+
+\example{\code{int.min\_value} 和 \code{int32.min\_value} 均表示 $-2147483648$。\code{uint64.max\_value} 的值为 $18446744073709551615$。}
+
 \example{\code{bitint(123)} 有 122 个数值位和一个符号位。\code{ubitint(16)} 与 \code{uint16} 是同一类型。}
 \end{draftclause}
 
@@ -265,7 +269,7 @@ val estimate: double = area
 
 \pnum 不带区间的 \code{using} 为已有类型引入别名。右侧可以是内置类型名、限定名、函数类型（\clause{types.function}）或另一个别名。别名链不得形成循环。别名与目标类型具有相同的类型身份和取值约束。
 
-\pnum 带区间的 \code{using} 声明闭区间。底层类型是至多 64 位的内置整数类型。省略的十进制端点取底层类型对应的极值。至少写出一个端点，区间必须非空且在底层类型范围内。
+\pnum 带区间的 \code{using} 声明闭区间。底层类型是至多 64 位的内置整数类型。端点可以是十进制整数或内建整数类型的极值（\clause{types.integer}）。省略的端点取底层类型对应的极值。至少写出一个端点，区间必须非空且在底层类型范围内。
 
 \pnum 范围值可作为底层整数使用。初始化、赋值、传参及返回时，转换到范围类型还须静态证明值位于区间内。算术产生普通整数。\code{distinct} 类型和范围类型均沿用底层表示，首版限于按值传递的标量绑定和函数结果。
 
@@ -304,7 +308,7 @@ val progress: Percentage = 50
 
 \begin{draftclause}{形参与返回值}{expr.call}
 
-\pnum 形参名必须互不相同。每个形参都有显式类型。对按值传递的标量形参赋值只改变本次调用中的绑定。
+\pnum 形参名必须互不相同。函数声明须显式指定每个形参的类型。闭包表达式可从上下文取得形参类型（\clause{expr.closure}）。对按值传递的标量形参赋值只改变本次调用中的绑定。
 
 \pnum 省略返回类型等同于指定 \code{void}。返回类型为非 \code{void} 的函数必须在每条正常结束的路径上返回一个值。
 
@@ -372,9 +376,9 @@ val start = point.origin()
 
 \pnum 类型 \code{(A, B) -> R} 表示函数按值接收两个实参并返回类型为 \code{R} 的结果。空形参列表写作 \code{()}。箭头右结合。\code{->} 的两个字符必须相邻。
 
-\pnum 形参类型及其顺序、返回类型和调用约定共同决定函数类型。函数类型中的形参名仅供说明。默认调用约定为 \code{extern "C"}，也可写作 \code{extern ""}。\code{extern "system"} 是独立的调用约定，即使目标平台对两者采用相同的调用序列（\clause{platform.ffi}）。
+\pnum 形参类型及其顺序、返回类型和调用约定共同决定函数类型。函数类型中的形参名仅供说明。原生回调默认使用 C 调用约定，写作 \code{extern "C"} 或 \code{extern ""}。\code{extern "system"} 是独立的调用约定，即使目标平台对两者采用相同的调用序列（\clause{platform.ffi}）。
 
-\pnum 形参类型必须是 \code{bool}、\code{double}、位宽为 8、16、32 或 64 的整数、原始指针、句柄或函数类型。返回类型还可以是 \code{void}。一个函数值占用一个原生函数指针的存储空间，不携带捕获的绑定。
+\pnum 形参类型必须是 \code{bool}、\code{double}、位宽为 8、16、32 或 64 的整数、原始指针、句柄或函数类型。返回类型还可以是 \code{void}。函数值可以携带捕获的绑定（\clause{expr.capture}）。显式指定 \code{extern} 时，函数值必须是原生回调（\clause{platform.abi}）。
 
 \begin{lstlisting}[language=Jvav]
 using unary = (value: int) -> int
@@ -394,7 +398,7 @@ fun step(direction: int): unary {
 
 \pnum 在值表达式中，函数名指称函数入口。该函数的签名必须固定且能用函数类型表示，不得有接收者、借用形参、编译期常量形参或逸出的异常。函数模板、指令以及声明为 \code{unsafe}、\code{consteval} 或 \code{forceinline} 的函数不能用作函数值。函数具有前置条件、显式内存契约或所有权契约时，也不能用这种方式省略相应的约束。
 
-\pnum 若上下文要求特定的函数类型，Jvav 定义的函数采用该类型的调用约定。外部函数保留声明指定的调用约定。已经确定类型的函数值保留其类型。同类型的函数值可以比较相等或不等。空函数值与 \code{nullptr} 相等。
+\pnum 若上下文要求特定的函数类型，Jvav 定义的函数采用该类型的调用约定。外部函数保留声明指定的调用约定。已经确定类型的函数值保留其类型。同类型的原生回调可以比较相等或不等。空函数值与 \code{nullptr} 相等。
 
 \pnum 间接调用先对函数表达式求值一次，再按源码顺序对各实参分别求值一次。每个形参必须恰好对应一个位置实参，且实参必须能转换为相应的形参类型。若目标为空函数值，执行在转入函数前终止。
 
@@ -419,6 +423,51 @@ hooks.done(0)
 \pnum 按 \clause{expr.args} 确定实参与形参的对应关系。每个实参和默认值必须能转换为相应形参的类型。
 
 \pnum 返回类型为 \code{void} 的调用能构成表达式语句。通过函数值调用的规则见 \clause{expr.indirect}。
+\end{draftclause}
+
+\clearpage
+\begin{draftclause}{闭包表达式}{expr.closure}
+
+\pnum 闭包表达式在运行时创建一个函数值。花括号内的 \code{->} 将形参列表与闭包体分开。闭包体只含一个表达式。末尾可加分号，不影响结果（\clause{grammar.closure}）。
+
+\pnum 预期函数类型可由绑定声明、赋值目标、调用的对应形参或返回类型提供。形参数量和显式指定的形参类型必须与之匹配。省略的类型取自对应形参。闭包体的结果必须能转换为预期返回类型。
+
+\pnum 调用函数模板时，显式模板实参和从其他实参推导出的类型可以确定闭包的形参类型（\clause{temp.deduct}）。若返回类型仍未确定，可从闭包体推导。推导不改变求值顺序。
+
+\pnum 若无预期函数类型，每个形参都必须显式指定类型。闭包体的类型决定返回类型。两种情况下，签名都必须符合 \clause{types.function}。
+
+\pnum 创建闭包时取得捕获值（\clause{expr.capture}）。每次调用按 \clause{expr.indirect} 对闭包体求值一次。闭包体的副作用发生在调用时。异常不得从闭包体逸出（\clause{except.infer}）。
+
+\begin{lstlisting}[language=Jvav]
+fun add(x: int): (int) -> int = { y -> x + y }
+val f: (int) -> (int) -> int = { x -> { y -> x + y } }
+val sum = { x: int, y: int -> x + y }
+val answer = { -> 42 }
+\end{lstlisting}
+
+\example{\code{add(2)(3)} 和 \code{f(2)(3)} 的结果均为 5。\code{f} 的外层返回类型为内层闭包提供预期类型。\code{sum} 和 \code{answer} 的类型分别为 \code{(int, int) -> int} 和 \code{() -> int}。}
+\end{draftclause}
+
+\begin{draftclause}{按值捕获}{expr.capture}
+
+\pnum 闭包形参在闭包体内隐藏外层同名绑定。创建闭包时，为它使用的每个外层局部变量或形参保存一份只读副本。即使只有最内层的闭包体使用某个值，中间每层闭包也都捕获该值。
+
+\pnum 对全局绑定的访问发生在闭包体执行时。全局绑定不参与捕获。
+
+\pnum 闭包可以捕获布尔值、枚举值、\clause{types.function} 允许的数值、函数值以及所有字段均可捕获的结构体。不得捕获借用形参、原始指针、联合体、引用、视图或数组。捕获值不得直接或间接包含闭包自身。
+
+\pnum 复制、传递或返回闭包时，保留其捕获值。原绑定离开作用域后，这些值仍然有效。带捕获的闭包只可在 Jvav 内使用。它不能用作原生回调（\clause{platform.abi}），也不得对它进行比较或取址。
+
+\begin{lstlisting}[language=Jvav]
+fun snapshot(): () -> int {
+    var n = 3
+    val read = { -> n }
+    n = 8
+    return read
+}
+\end{lstlisting}
+
+\example{\code{snapshot()()} 的结果为 3。对 \code{n} 赋值不影响已捕获的值。}
 \end{draftclause}
 
 \clearpage
@@ -714,6 +763,49 @@ constexpr val hundreds = digit(2)
 \pnum 条件为真时，\code{if} 语句执行第一个分支。否则，若有 \code{else} 分支，则执行该分支。每个分支各有独立的作用域，即使省略花括号也如此。
 
 \pnum 在外围块结构允许的范围内，\code{else} 与最近的尚未匹配的 \code{if} 结合。
+
+\pnum 有主体的 \code{match} 将圆括号中的表达式求值一次，保存为只读局部量。按书写顺序用 \code{==} 比较各匹配项。区间 \code{a..b} 包含两端，\code{a..<b} 不包含上界。先比较主体是否大于等于下界，成立时才求值并比较上界。无主体的 \code{match} 把每一项直接用作 \code{bool} 条件，不允许区间或解构。
+
+\pnum 同一分支中一项命中即跳过其余项。若有 \code{if} 守卫，此时才求值一次。守卫须为 \code{bool}。若为假，继续检查下一分支。只执行首个匹配且守卫通过的分支。各分支有独立作用域。未命中时执行末尾的 \code{else} 分支（若有）。\code{break} 和 \code{continue} 仍以外围循环为目标。
+
+\pnum 对结构体值，\code{val \{ x, y: v \}} 按名读取字段 \code{x} 和 \code{y}，依次引入只读局部量 \code{x} 和 \code{v}。可以省略其他字段。每个字段只能列出一次，遵循通常的成员访问和局部量声明规则。仅在到达该分支时读取字段。绑定在守卫和分支体中可见。无守卫的解构覆盖全部值，必须位于最后。
+
+\pnum 匹配 \code{bool} 或枚举时，须用无守卫的常量项覆盖所有值，或给出 \code{else}。同一分支中重复的常量值及先前无守卫分支已覆盖的常量值均不合法。外部传入的枚举序号若未命中任何分支且没有 \code{else}，则执行终止。
+
+\pnum 匹配表达式可以出现在初始化、实参、运算数和返回值等位置。各分支各含一个表达式，只有选中的表达式求值。首个分支确定结果类型，其余分支必须能隐式转换到该类型。直接返回匹配结果时，各分支分别按函数的返回类型转换。结果不能为 \code{void}。除完整的布尔或枚举匹配及末尾无守卫的解构外，匹配表达式必须有 \code{else}。语句形式未匹配时可继续执行下一条语句。
+
+\clausebreak
+\begin{lstlisting}[language=Jvav]
+enum State { ready, busy, stopped }
+
+fun delay(state: State, retry: bool): int = match (state) {
+    State.ready -> 0
+    State.busy if retry -> 10
+    State.busy, State.stopped -> -1
+}
+
+fun grade(score: int): int {
+    val band = match (score) {
+        90..100 -> 2
+        60..<90 -> 1
+        else -> 0
+    }
+    return match {
+        score < 0, score > 100 -> -1
+        else -> band
+    }
+}
+
+struct Point {
+    val x: int
+    val y: int
+}
+
+fun axis(p: Point): int = match (p) {
+    val { x, y: height } if x == 0 -> height
+    val { x } -> x
+}
+\end{lstlisting}
 \end{draftclause}
 
 \begin{draftclause}{迭代语句}{stmt.iteration}
@@ -787,6 +879,8 @@ fun main(): int {
 \pnum 调用采用声明指定的调用约定。可见性只影响 Jvav 中的名字查找，不改变调用约定。
 
 \pnum 形参数量固定。每个形参的类型为 \code{bool}、\code{double}、位宽为 32 或 64 的有符号或无符号整数、原始指针、句柄（\clause{storage.handle}）或函数类型（\clause{types.function}）。返回类型还可以是 \code{void}。
+
+\pnum 原生回调由一个函数地址构成。该地址由符合 \clause{expr.indirect} 的具名函数或无捕获的闭包提供。若函数值通过外部接口传递、存入原生字段或其类型显式指定了 \code{extern}，则该值必须是原生回调。传给此类回调的函数值及其返回的函数值也须满足此要求。
 
 \pnum 声明必须与链接时的定义相匹配。在 C 中，\code{bool} 对应 \code{\_Bool}，\code{double} 对应 \code{double}，整数对应位宽和符号性均相同的整数。
 

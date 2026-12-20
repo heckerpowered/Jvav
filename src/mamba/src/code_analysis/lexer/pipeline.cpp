@@ -151,7 +151,9 @@ namespace mamba::detail {
         void work() noexcept {
             try {
                 while (auto* slot = acquire_chunk()) {
+                    if (options.progress) options.progress->transition(pipeline_stage::idle, pipeline_stage::lexing);
                     auto tokens = lex(slot->request.source);
+                    if (options.progress) options.progress->transition(pipeline_stage::lexing, pipeline_stage::idle, slot->request.source.bytes.size());
                     publish(*slot, std::move(tokens));
                 }
             } catch (...) {
@@ -261,8 +263,15 @@ namespace mamba::detail {
 
             auto& pending = files[index].pending_token;
             token_cursor cursor(chunk, pending, eof_offset);
+            if (options.progress) options.progress->transition(pipeline_stage::idle, pipeline_stage::parsing);
             consume(index, cursor);
+            const bool carried = pending.has_value();
             pending = cursor.take_pending_token();
+            if (options.progress) {
+                // One lookahead token can cross several chunk boundaries.
+                const auto consumed = cursor.kinds.size() + carried - pending.has_value();
+                options.progress->transition(pipeline_stage::parsing, pipeline_stage::idle, consumed);
+            }
         }
     };
 } // namespace mamba::detail

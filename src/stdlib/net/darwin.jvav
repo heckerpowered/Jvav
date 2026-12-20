@@ -1,0 +1,23 @@
+// jvav:target darwin
+namespace std.net.tcp.device
+
+import std.system.posix
+
+constexpr val inet6_family: int = 30
+constexpr val family_offset: usize = 1
+constexpr val ipv6_only: usize = 27
+constexpr val backlog: usize = 128
+constexpr val stream_flags: usize = 1
+constexpr val send_flags: usize = 0
+
+unsafe noexcept fun prepare_socket(fd: uintptr): int {
+    var enabled = 1
+    unsafe {
+        val status = __syscall3(fcntl_number, fd, 2, 1) // F_SETFD, FD_CLOEXEC
+        if (status < 0) return (int)-status
+        return (int)-__syscall6(setsockopt_number, fd, 0xffff, 0x1022, (uintptr)&enabled, 4, 0)
+    }
+}
+unsafe noexcept fun accept_socket(fd: uintptr): isize {
+    unsafe { return __syscall3(accept_number, fd, 0, 0) }
+}

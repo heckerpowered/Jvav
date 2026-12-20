@@ -1,0 +1,60 @@
+struct Parcel { val weight: int }
+struct Voucher { val price: int }
+struct Invoice { val weight: int, val price: int }
+
+concept Weighted<T>(x: T) = requires { x.weight: int }
+concept Priced<T>(x: T) { x.price: int }
+concept Item<T> = Weighted<T> && Priced<T>
+concept Comparable<T>(a: T, b: T) {
+    a > b: bool
+    a < b: bool
+}
+concept Summable<T, U>(x: T, y: U) = requires { x + y }
+concept Constructible<T> = requires { T(1): T }
+
+constexpr fun rank<T: Item<T>>(x: T): int = 2
+constexpr fun rank<T: Weighted<T>>(x: T): int = 1
+constexpr fun rank<T>(x: T): int = 0
+constexpr fun max<T: Comparable<T>>(a: T, b: T): T {
+    if (a > b) return a
+    return b
+}
+constexpr fun weight<T>(x: T): int {
+    if constexpr (requires { x.weight: int }) return x.weight
+    else return 0
+}
+constexpr fun price<T>(x: T): int where requires { x.price: int } = x.price
+constexpr fun price<T>(x: T): int = 0
+constexpr fun checked<N: int>(x: int): int where N > 0 requires x != 0 = x
+fun sink(x: int) { }
+fun Parcel.read(): int = this.weight
+fun deferred<T>(x: T): int = x.missing
+constexpr val verified = Weighted<Parcel>
+
+constexpr {
+    assert(verified)
+    assert(requires { false })
+    assert(requires { 1 + 2: int; false: bool })
+    assert(!requires { 1: double })
+    assert(!requires { 1 + "bad" })
+    assert(requires { sink(1): void })
+    assert(!requires { sink("bad") })
+    assert(requires { deferred(1): int })
+    assert(requires { Parcel(3).read(): int })
+    assert(!requires { max(Parcel(1), Parcel(2)) })
+    assert(!Weighted<Voucher>)
+    assert(Constructible<Parcel>)
+    assert(Summable<int, int>)
+    assert(!Summable<int, Parcel>)
+    assert(Comparable<int> && !Comparable<Voucher>)
+    assert(Item<Invoice> && !Item<Parcel>)
+    assert(rank(Invoice(1, 2)) == 2)
+    assert(rank(Parcel(2)) == 1)
+    assert(rank(Voucher(2)) == 0)
+    assert(max(4, 7) == 7)
+    assert(weight(Parcel(5)) == 5)
+    assert(weight(Voucher(5)) == 0)
+    assert(price(Voucher(9)) == 9)
+    assert(price(Parcel(9)) == 0)
+    assert(checked<2>(9) == 9)
+}

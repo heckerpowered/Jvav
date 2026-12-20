@@ -39,5 +39,6 @@ int main(void) {
     if (rc) return rc;
     if (table.tag != 7 || table.apply(41) != 42) return 11;
     if (table.choose(true) != table.apply || table.choose(false)(43) != 42) return 12;
+    if (table.sum(1, 2, 3, 4, 5, 6, 7, 8, 9, 10) != 55) return 13;
     return 0;
 }

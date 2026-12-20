@@ -22,8 +22,11 @@ function notices(inputs) {
 }
 
 async function pack() {
-    const executable = process.platform === 'win32' ? 'lsp.exe' : 'lsp';
-    const server = process.argv[2] || path.resolve('../../build/vsix', executable);
+    const windows = process.platform === 'win32';
+    const serverName = windows ? 'lsp.exe' : 'lsp';
+    const compilerName = windows ? 'mamba.exe' : 'mamba';
+    const server = process.argv[2] || path.resolve('../../build/vsix', serverName);
+    const compiler = process.argv[3];
     const bundle = await esbuild.build({
         entryPoints: ['extension.js'],
         outfile: 'dist/extension.js',
@@ -34,16 +37,33 @@ async function pack() {
         metafile: true
     });
     const llvmLicense = fs.readFileSync('../stdlib/intrinsic/LLVM-LICENSE.txt', 'utf8');
-    fs.writeFileSync('dist/ThirdPartyNotices.txt', notices(Object.keys(bundle.metafile.inputs)) + '\nLLVM instruction data\n' + llvmLicense);
-    fs.copyFileSync(server, path.join('dist', executable));
+    const licenses = [notices(Object.keys(bundle.metafile.inputs)), 'LLVM', llvmLicense];
+    // A checkout shared with WSL can contain tools from both hosts.
+    for (const name of windows ? ['lsp', 'mamba'] : ['lsp.exe', 'mamba.exe']) {
+        fs.rmSync(path.join('dist', name), { force: true });
+    }
+    const bundled = path.join('dist', compilerName);
+    if (compiler) {
+        fs.copyFileSync(compiler, bundled);
+        const directory = path.resolve(path.dirname(compiler), '../licenses');
+        if (fs.existsSync(directory)) {
+            for (const name of fs.readdirSync(directory).sort()) {
+                if (name.endsWith('.txt') && name !== 'llvm.txt') licenses.push(name, fs.readFileSync(path.join(directory, name), 'utf8'));
+            }
+        }
+    } else {
+        // A previous local package may have included the compiler.
+        fs.rmSync(bundled, { force: true });
+    }
+    fs.writeFileSync('dist/ThirdPartyNotices.txt', licenses.join('\n\n'));
+    fs.copyFileSync('../../LICENSE', 'dist/LICENSE.txt');
+    fs.copyFileSync(server, path.join('dist', serverName));
     fs.copyFileSync('node_modules/vscode-languageclient/lib/node/terminateProcess.sh', 'dist/terminateProcess.sh');
     await vsce.createVSIX({
         target: process.platform + '-' + process.arch,
         version: process.env.JVAV_VERSION,
         updatePackageJson: false,
-        dependencies: false,
-        skipLicense: true,
-        allowMissingRepository: true
+        dependencies: false
     });
 }
 

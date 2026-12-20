@@ -1,0 +1,446 @@
+namespace std.crypto.nist
+
+import std.memory
+import std.crypto
+import std.crypto.sha2
+
+// P-256, P-384 and P-521 have a = -3 and cofactor 1. A common layout
+// keeps all operations on secret scalars fixed-size. Limbs are little
+// endian. External coordinates and scalars use fixed-width big endian.
+struct ec_integer {
+    var words: uint32[17]
+}
+
+struct ec_modulus {
+    val n: ec_integer
+    val factor: uint32
+    val one: ec_integer
+    val r2: ec_integer
+}
+
+struct ec_point {
+    val x: ec_integer
+    val y: ec_integer
+    val z: ec_integer
+}
+
+struct ec_curve {
+    val field: ec_modulus
+    val order: ec_modulus
+    val b: ec_integer
+    val generator: ec_point
+}
+
+private constant_time fun small(x: uint32): ec_integer {
+    val z: uint32 = 0
+    return ec_integer({x, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z})
+}
+
+private constant_time fun is_zero(x: ec_integer): bool {
+    var bits: uint32 = 0
+    for (var i: usize = 0 : i < 17 : i += 1) bits |= x.words[i]
+    return bits == 0
+}
+
+private constant_time fun choose(bit: bool, a: ec_integer, b: ec_integer): ec_integer {
+    var out = small(0)
+    for (var i: usize = 0 : i < 17 : i += 1) {
+        out.words[i] = constant_time_select(bit, a.words[i], b.words[i])
+    }
+    return out
+}
+
+private constant_time fun less(a: ec_integer, b: ec_integer): bool {
+    var borrow: uint64 = 0
+    for (var i: usize = 0 : i < 17 : i += 1) {
+        borrow = ((uint64)a.words[i] - (uint64)b.words[i] - borrow) >> 63
+    }
+    return borrow != 0
+}
+
+private constant_time fun subtract(a: ec_integer, b: ec_integer, n: view ec_integer): ec_integer {
+    var out = small(0)
+    var borrow: uint64 = 0
+    for (var i: usize = 0 : i < 17 : i += 1) {
+        val v = (uint64)a.words[i] - (uint64)b.words[i] - borrow
+        out.words[i] = (uint32)v
+        borrow = v >> 63
+    }
+    val mask = -(uint32)borrow
+    var carry: uint64 = 0
+    for (var i: usize = 0 : i < 17 : i += 1) {
+        val v = (uint64)out.words[i] + (uint64)(n.words[i] & mask) + carry
+        out.words[i] = (uint32)v
+        carry = v >> 32
+    }
+    return out
+}
+
+// Inputs below 2*n need at most one conditional subtraction. All moduli
+// have at most 521 bits, leaving 23 headroom bits in the top limb.
+private constant_time fun reduce_once(x: ec_integer, n: view ec_integer): ec_integer =
+    subtract(x, n, n)
+
+private constant_time fun add(a: ec_integer, b: ec_integer, n: view ec_integer): ec_integer {
+    var sum = small(0)
+    var carry: uint64 = 0
+    for (var i: usize = 0 : i < 17 : i += 1) {
+        val v = (uint64)a.words[i] + (uint64)b.words[i] + carry
+        sum.words[i] = (uint32)v
+        carry = v >> 32
+    }
+    return reduce_once(sum, n)
+}
+
+private constant_time fun triple(x: ec_integer, n: view ec_integer): ec_integer =
+    add(add(x, x, n), x, n)
+
+// Montgomery product a*b/R, R = 2^544. Each iteration adds a*b[i],
+// cancels the low limb with q*n, then drops that limb. The running
+// value stays below a+n, so the final carry fits in the high limb.
+private constant_time fun product(a: ec_integer, b: ec_integer, m: view ec_modulus): ec_integer {
+    var t = small(0)
+    for (var i: usize = 0 : i < 17 : i += 1) {
+        var carry: uint64 = 0
+        for (var j: usize = 0 : j < 17 : j += 1) {
+            val v = (uint64)a.words[j] * (uint64)b.words[i] + (uint64)t.words[j] + carry
+            t.words[j] = (uint32)v
+            carry = v >> 32
+        }
+        val top = (uint32)carry
+        val q = t.words[0] * m.factor
+        carry = ((uint64)q * (uint64)m.n.words[0] + (uint64)t.words[0]) >> 32
+        for (var j: usize = 1 : j < 17 : j += 1) {
+            val v = (uint64)q * (uint64)m.n.words[j] + (uint64)t.words[j] + carry
+            t.words[j - 1] = (uint32)v
+            carry = v >> 32
+        }
+        t.words[16] = top + (uint32)carry
+    }
+    return reduce_once(t, m.n)
+}
+
+private fun modulus(n: ec_integer): ec_modulus {
+    // Newton iteration doubles the number of correct low bits each time.
+    var inverse: uint32 = 1
+    for (var i = 0 : i < 5 : i += 1) inverse *= 2 - n.words[0] * inverse
+    var one = small(1)
+    for (var i = 0 : i < 544 : i += 1) one = add(one, one, n)
+    var r2 = one
+    for (var i = 0 : i < 544 : i += 1) r2 = add(r2, r2, n)
+    return ec_modulus(n, -inverse, one, r2)
+}
+
+private constant_time fun encode(x: ec_integer, m: view ec_modulus): ec_integer = product(x, m.r2, m)
+private constant_time fun decode(x: ec_integer, m: view ec_modulus): ec_integer = product(x, small(1), m)
+
+// Fermat inversion for the prime field and the prime group order.
+private constant_time fun reciprocal(x: ec_integer, m: view ec_modulus): ec_integer {
+    val exponent = subtract(m.n, small(2), m.n)
+    var result = m.one
+    for (var i: usize = 0 : i < 17 : i += 1) {
+        val word = exponent.words[16 - i]
+        for (var j: usize = 0 : j < 32 : j += 1) {
+            val squared = product(result, result, m)
+            val bit = ((word >> (31 - j)) & 1) != 0
+            result = choose(bit, product(squared, x, m), squared)
+        }
+    }
+    return result
+}
+
+// RFC 5903 §3 constants in big-endian word order. The shorter curves
+// are zero-extended to the common internal representation.
+private fun integer(a: uint32, b: uint32, c: uint32, d: uint32, e: uint32, f: uint32,
+                    g: uint32, h: uint32, i: uint32, j: uint32, k: uint32, l: uint32,
+                    m: uint32, n: uint32, o: uint32, p: uint32, q: uint32): ec_integer =
+    ec_integer({q, p, o, n, m, l, k, j, i, h, g, f, e, d, c, b, a})
+
+private fun curve(p: ec_integer, b: ec_integer, order: ec_integer, x: ec_integer, y: ec_integer): ec_curve {
+    val field = modulus(p)
+    val base = ec_point(encode(x, field), encode(y, field), field.one)
+    return ec_curve(field, modulus(order), encode(b, field), base)
+}
+
+private fun p256(): ec_curve =
+    curve(
+        integer(0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0xffffffff, 0x00000001, 0,
+                0, 0, 0xffffffff, 0xffffffff, 0xffffffff),
+        integer(0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0x5ac635d8, 0xaa3a93e7, 0xb3ebbd55,
+                0x769886bc, 0x651d06b0, 0xcc53b0f6, 0x3bce3c3e, 0x27d2604b),
+        integer(0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0xffffffff, 0, 0xffffffff,
+                0xffffffff, 0xbce6faad, 0xa7179e84, 0xf3b9cac2, 0xfc632551),
+        integer(0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0x6b17d1f2, 0xe12c4247, 0xf8bce6e5,
+                0x63a440f2, 0x77037d81, 0x2deb33a0, 0xf4a13945, 0xd898c296),
+        integer(0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0x4fe342e2, 0xfe1a7f9b, 0x8ee7eb4a,
+                0x7c0f9e16, 0x2bce3357, 0x6b315ece, 0xcbb64068, 0x37bf51f5))
+
+private fun p384(): ec_curve =
+    curve(
+        integer(0, 0, 0, 0, 0, 0xffffffff,
+                0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,
+                0xfffffffe, 0xffffffff, 0, 0, 0xffffffff),
+        integer(0, 0, 0, 0, 0, 0xb3312fa7,
+                0xe23ee7e4, 0x988e056b, 0xe3f82d19, 0x181d9c6e, 0xfe814112, 0x0314088f,
+                0x5013875a, 0xc656398d, 0x8a2ed19d, 0x2a85c8ed, 0xd3ec2aef),
+        integer(0, 0, 0, 0, 0, 0xffffffff,
+                0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xc7634d81,
+                0xf4372ddf, 0x581a0db2, 0x48b0a77a, 0xecec196a, 0xccc52973),
+        integer(0, 0, 0, 0, 0, 0xaa87ca22,
+                0xbe8b0537, 0x8eb1c71e, 0xf320ad74, 0x6e1d3b62, 0x8ba79b98, 0x59f741e0,
+                0x82542a38, 0x5502f25d, 0xbf55296c, 0x3a545e38, 0x72760ab7),
+        integer(0, 0, 0, 0, 0, 0x3617de4a,
+                0x96262c6f, 0x5d9e98bf, 0x9292dc29, 0xf8f41dbd, 0x289a147c, 0xe9da3113,
+                0xb5f0b8c0, 0x0a60b1ce, 0x1d7e819d, 0x7a431d7c, 0x90ea0e5f))
+
+private fun p521(): ec_curve =
+    curve(
+        integer(0x000001ff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,
+                0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,
+                0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff),
+        integer(0x00000051, 0x953eb961, 0x8e1c9a1f, 0x929a21a0, 0xb68540ee, 0xa2da725b,
+                0x99b315f3, 0xb8b48991, 0x8ef109e1, 0x56193951, 0xec7e937b, 0x1652c0bd,
+                0x3bb1bf07, 0x3573df88, 0x3d2c34f1, 0xef451fd4, 0x6b503f00),
+        integer(0x000001ff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,
+                0xffffffff, 0xffffffff, 0xfffffffa, 0x51868783, 0xbf2f966b, 0x7fcc0148,
+                0xf709a5d0, 0x3bb5c9b8, 0x899c47ae, 0xbb6fb71e, 0x91386409),
+        integer(0x000000c6, 0x858e06b7, 0x0404e9cd, 0x9e3ecb66, 0x2395b442, 0x9c648139,
+                0x053fb521, 0xf828af60, 0x6b4d3dba, 0xa14b5e77, 0xefe75928, 0xfe1dc127,
+                0xa2ffa8de, 0x3348b3c1, 0x856a429b, 0xf97e7e31, 0xc2e5bd66),
+        integer(0x00000118, 0x39296a78, 0x9a3bc004, 0x5c8a5fb4, 0x2c7d1bd9, 0x98f54449,
+                0x579b4468, 0x17afbd17, 0x273e662c, 0x97ee7299, 0x5ef42640, 0xc550b901,
+                0x3fad0761, 0x353c7086, 0xa272c240, 0x88be9476, 0x9fd16650))
+
+// (u + v)(s + t) - us - vt = ut + vs in the field.
+private constant_time fun cross(u: view ec_integer, v: view ec_integer, s: view ec_integer, t: view ec_integer,
+                                us: view ec_integer, vt: view ec_integer, m: view ec_modulus): ec_integer {
+    val left = add(u, v, m.n)
+    val right = add(s, t, m.n)
+    return subtract(product(left, right, m), add(us, vt, m.n), m.n)
+}
+
+private constant_time fun coordinates(xy: view ec_integer, yz: view ec_integer, sum: view ec_integer,
+                                      diff: view ec_integer, d: view ec_integer, e: view ec_integer,
+                                      m: view ec_modulus): ec_point {
+    val x = subtract(product(xy, sum, m), product(yz, d, m), m.n)
+    val y = add(product(sum, diff, m), product(d, e, m), m.n)
+    val z = add(product(yz, diff, m), product(xy, e, m), m.n)
+    return ec_point(x, y, z)
+}
+
+// Homogeneous coordinates (X/Z, Y/Z). Complete addition for a = -3
+// (Renes, Costello and Batina, Algorithm 4) also handles doubling,
+// opposite points and the identity (0:1:0) with the same operations.
+private constant_time fun plus(a: view ec_point, b: view ec_point, m: view ec_modulus,
+                               coefficient: view ec_integer): ec_point {
+    val xx = product(a.x, b.x, m)
+    val yy = product(a.y, b.y, m)
+    val zz = product(a.z, b.z, m)
+    val xy = cross(a.x, a.y, b.x, b.y, xx, yy, m)
+    val yz = cross(a.y, a.z, b.y, b.z, yy, zz, m)
+    val xz = cross(a.x, a.z, b.x, b.z, xx, zz, m)
+    val c = triple(subtract(xz, product(coefficient, zz, m), m.n), m.n)
+    val sum = add(yy, c, m.n)
+    val diff = subtract(yy, c, m.n)
+    val d = triple(subtract(subtract(product(coefficient, xz, m), triple(zz, m.n), m.n), xx, m.n), m.n)
+    val e = triple(subtract(xx, zz, m.n), m.n)
+    return coordinates(xy, yz, sum, diff, d, e, m)
+}
+
+private constant_time fun scale(p: view ec_point, scalar: ec_integer, curve: view ec_curve): ec_point {
+    var result = ec_point(small(0), curve.field.one, small(0))
+    for (var i: usize = 0 : i < 17 : i += 1) {
+        val word = scalar.words[16 - i]
+        for (var j: usize = 0 : j < 32 : j += 1) {
+            val bit = ((word >> (31 - j)) & 1) != 0
+            val doubled = plus(result, result, curve.field, curve.b)
+            val added = plus(doubled, p, curve.field, curve.b)
+            result = ec_point(choose(bit, added.x, doubled.x), choose(bit, added.y, doubled.y),
+                              choose(bit, added.z, doubled.z))
+        }
+    }
+    return result
+}
+
+private fun read_integer(src: span<view uint8>): ec_integer {
+    var x = small(0)
+    val limbs = span<uint32>(x.words)
+    for (var i: usize = 0 : i < src.length : i += 1) {
+        limbs[i >> 2] |= (uint32)src[src.length - 1 - i] << (8 * (i & 3))
+    }
+    return x
+}
+
+private fun write_integer(dst: span<uint8>, x: ec_integer) {
+    val limbs = span<view uint32>(x.words)
+    for (var i: usize = 0 : i < dst.length : i += 1) {
+        dst[dst.length - 1 - i] = (uint8)(limbs[i >> 2] >> (8 * (i & 3)))
+    }
+}
+
+private constant_time fun valid_scalar(x: ec_integer, curve: view ec_curve): bool =
+    (!is_zero(x)) & less(x, curve.order.n)
+
+// TLS only permits uncompressed points. For these cofactor-one groups
+// a finite point with canonical coordinates on the curve has full order.
+private fun read_point(src: span<view uint8>, curve: ec_curve, size: usize): ec_point {
+    val m = curve.field
+    val infinity = ec_point(small(0), m.one, small(0))
+    if (src.length != 1 + size * 2 || src[0] != 4) return infinity
+    val u = read_integer(src.subspan(1, size))
+    val v = read_integer(src.subspan(1 + size, size))
+    if (!less(u, m.n) || !less(v, m.n)) return infinity
+    val x = encode(u, m)
+    val y = encode(v, m)
+    val cube = product(product(x, x, m), x, m)
+    val rhs = add(subtract(cube, triple(x, m.n), m.n), curve.b, m.n)
+    if (!is_zero(subtract(product(y, y, m), rhs, m.n))) return infinity
+    return ec_point(x, y, m.one)
+}
+
+private fun public_key(dst: span<uint8>, private_key: span<view uint8>, curve: ec_curve, size: usize): bool {
+    if (private_key.length != size || dst.length != 1 + 2 * size) return false
+    val d = read_integer(private_key)
+    if (!valid_scalar(d, curve)) return false
+    val p = scale(curve.generator, d, curve)
+    val m = curve.field
+    val inv = reciprocal(p.z, m)
+    dst[0] = 4
+    write_integer(dst.subspan(1, size), decode(product(p.x, inv, m), m))
+    write_integer(dst.subspan(1 + size, size), decode(product(p.y, inv, m), m))
+    return true
+}
+
+private fun shared_secret(dst: span<uint8>, private_key: span<view uint8>, peer: span<view uint8>,
+                          curve: ec_curve, size: usize): bool {
+    if (private_key.length != size || dst.length != size) return false
+    val d = read_integer(private_key)
+    if (!valid_scalar(d, curve)) return false
+    val point = read_point(peer, curve, size)
+    if (is_zero(point.z)) return false
+    val p = scale(point, d, curve)
+    val m = curve.field
+    write_integer(dst, decode(product(p.x, reciprocal(p.z, m), m), m))
+    return true
+}
+
+/** Supply a big-endian private scalar in [1, order) with exactly 32, 48
+ * or 66 bytes. Output is an uncompressed point of 65, 97 or 133 bytes.
+ * Incorrect lengths and invalid scalars return false without writing. */
+nodiscard fun p256_public_key(dst: span<uint8>, private_key: span<view uint8>): bool =
+    public_key(dst, private_key, p256(), 32)
+
+nodiscard fun p384_public_key(dst: span<uint8>, private_key: span<view uint8>): bool =
+    public_key(dst, private_key, p384(), 48)
+
+nodiscard fun p521_public_key(dst: span<uint8>, private_key: span<view uint8>): bool =
+    public_key(dst, private_key, p521(), 66)
+
+/** ECDH with an uncompressed peer point. The output is the fixed-width
+ * big-endian x coordinate, for use in the protocol KDF. Failure leaves
+ * dst untouched. Never continue a handshake after false. */
+nodiscard fun p256_shared_secret(dst: span<uint8>, private_key: span<view uint8>, peer: span<view uint8>): bool =
+    shared_secret(dst, private_key, peer, p256(), 32)
+
+nodiscard fun p384_shared_secret(dst: span<uint8>, private_key: span<view uint8>, peer: span<view uint8>): bool =
+    shared_secret(dst, private_key, peer, p384(), 48)
+
+nodiscard fun p521_shared_secret(dst: span<uint8>, private_key: span<view uint8>, peer: span<view uint8>): bool =
+    shared_secret(dst, private_key, peer, p521(), 66)
+
+// A signature consists of two minimally encoded positive DER INTEGERs.
+// Zero is a failure sentinel, since neither r nor s may be zero.
+private fun signature_integer(der: span<view uint8>, offset: mut usize, size: usize): ec_integer {
+    if (der.length - offset < 3 || der[offset] != 2) return small(0)
+    var n = (usize)der[offset + 1]
+    offset += 2
+    if (n == 0 || n > size + 1 || n > der.length - offset) return small(0)
+    if (der[offset] >= 128) return small(0)
+    if (der[offset] == 0) {
+        if (n == 1 || der[offset + 1] < 128) return small(0)
+        offset += 1
+        n -= 1
+    }
+    if (n > size) return small(0)
+    val x = read_integer(der.subspan(offset, n))
+    offset += n
+    return x
+}
+
+private fun verify(signature: span<view uint8>, pk: span<view uint8>, digest: span<view uint8>,
+                   curve: ec_curve, size: usize): bool {
+    if (signature.length < 8 || signature.length > 139 || signature[0] != 0x30) return false
+    var offset: usize = 2
+    if (signature[1] == 0x81) {
+        if (signature[2] < 128 || (usize)signature[2] != signature.length - 3) return false
+        offset = 3
+    } else if (signature[1] >= 128 || (usize)signature[1] != signature.length - 2) return false
+    val r = signature_integer(signature, offset, size)
+    if (!valid_scalar(r, curve)) return false
+    val s = signature_integer(signature, offset, size)
+    if (!valid_scalar(s, curve) || offset != signature.length) return false
+    val q = read_point(pk, curve, size)
+    if (is_zero(q.z)) return false
+
+    // FIPS 186-5 §6.4.2. SHA-2 outputs longer than the group order's
+    // bit length are truncated on the right. P-521 takes all SHA-512 bits.
+    var length = digest.length
+    if (length > size) length = size
+    val order = curve.order
+    val z = reduce_once(read_integer(digest.subspan(0, length)), order.n)
+    val w = reciprocal(encode(s, order), order)
+    // One ordinary operand cancels the Montgomery factor in w.
+    val u = product(z, w, order)
+    val v = product(r, w, order)
+    val left = scale(curve.generator, u, curve)
+    val right = scale(q, v, curve)
+    val point = plus(left, right, curve.field, curve.b)
+    if (is_zero(point.z)) return false
+    val field = curve.field
+    val x = product(point.x, reciprocal(point.z, field), field)
+    val reduced = reduce_once(decode(x, field), order.n)
+    return is_zero(subtract(reduced, r, order.n))
+}
+
+/** Verify a DER signature over an already computed SHA-256, SHA-384 or
+ * SHA-512 digest. The uncompressed public key length selects the curve.
+ * Check the certificate's declared curve and signature algorithm separately. */
+nodiscard fun ecdsa_verify_digest(signature: span<view uint8>, pk: span<view uint8>,
+                                  digest: span<view uint8>): bool {
+    if (digest.length != 32 && digest.length != 48 && digest.length != 64) return false
+    if (pk.length == 65) return verify(signature, pk, digest, p256(), 32)
+    if (pk.length == 97) return verify(signature, pk, digest, p384(), 48)
+    if (pk.length == 133) return verify(signature, pk, digest, p521(), 66)
+    return false
+}
+
+/** Verify a DER signature over the original message using the indicated
+ * TLS 1.3 curve and hash pair. Supply the uncompressed public point. */
+nodiscard fun ecdsa_p256_sha256_verify(signature: span<view uint8>, pk: span<view uint8>,
+                                       message: span<view uint8>): bool {
+    if (pk.length != 65) return false
+    var digest: uint8[32] = {}
+    sha256(span<uint8>(digest), message)
+    return ecdsa_verify_digest(signature, pk, span<view uint8>(digest))
+}
+
+nodiscard fun ecdsa_p384_sha384_verify(signature: span<view uint8>, pk: span<view uint8>,
+                                       message: span<view uint8>): bool {
+    if (pk.length != 97) return false
+    var digest: uint8[48] = {}
+    sha384(span<uint8>(digest), message)
+    return ecdsa_verify_digest(signature, pk, span<view uint8>(digest))
+}
+
+nodiscard fun ecdsa_p521_sha512_verify(signature: span<view uint8>, pk: span<view uint8>,
+                                       message: span<view uint8>): bool {
+    if (pk.length != 133) return false
+    var digest: uint8[64] = {}
+    sha512(span<uint8>(digest), message)
+    return ecdsa_verify_digest(signature, pk, span<view uint8>(digest))
+}

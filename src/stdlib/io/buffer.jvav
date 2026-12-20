@@ -1,7 +1,9 @@
 namespace std.io.buffer
 
 import std.io
+import std.io.device
 import std.memory
+import std.system
 
 class byte_storage
 
@@ -95,3 +97,69 @@ private fun refill<Input>(input: Input, dst: span<uint8>): io_result = read_some
 /** Read ahead in 4096-byte blocks. Larger transfers bypass an empty cache. */
 nodiscard fun buffered<Input>(input: Input): buffered_input<Input> =
     buffered_input<Input>(input, memory_buffer(4096), 0)
+
+/** Copies share pending bytes. Serialize access to this writer and flush it
+ * before switching writers or releasing the last reference. */
+class buffered_stream {
+    val channel: stream
+    val storage: byte_storage
+    val bytes: span<uint8>
+    var used: usize
+
+    /** A failed flush keeps the unsent suffix for a later flush. */
+    nodiscard inline fun flush(): bool {
+        val data = this.bytes
+        val pending = this.used
+        val result = drain_output(this.channel, data, pending)
+        this.used = pending - result.bytes
+        return result.error == 0
+    }
+
+    fun write_some(src: span<view uint8>): io_result {
+        if (src.length == 0) return io_result(0, 0)
+        val data = this.bytes
+        val start = this.used
+        if (start >= data.length) return io_result(0, -1)
+        var count = data.length - start
+        if (count > src.length) count = src.length
+        unsafe { move_bytes(&data[start], src.data, count) }
+        this.used = start + count
+        if (this.used == data.length && !this.flush()) return io_result(count, -1)
+        return io_result(count, 0)
+    }
+}
+
+/** Fully buffer a writable system stream, including newlines. Capacity is
+ * in bytes. Zero selects the minimum capacity of one byte. */
+nodiscard fun buffered_output(channel: stream, capacity: usize = 131072): buffered_stream {
+    if (capacity == 0) capacity = 1
+    if (!jvav_stream_writable(channel)) capacity = 0
+    var data: uint8* = nullptr
+    unsafe {
+        val owner = jvav_io_storage(capacity, &data)
+        return buffered_stream(channel, owner, span<uint8>(data, capacity), 0)
+    }
+}
+
+/** Send the first size bytes after any pending shared stream output.
+ * On error, move the unsent suffix to the front and report the sent count. */
+fun drain_output(channel: stream, data: span<uint8>, size: usize): io_result {
+    if (size > data.length) return io_result(0, -1)
+    var sent: usize = 0
+    lock_stream(channel)
+    val ready = flush_nolock(channel)
+    if (ready) {
+        while (sent < size) {
+            var n: usize = 0
+            unsafe { n = jvav_stream_write(channel, &data[sent], size - sent) }
+            if (n == 0 || n > size - sent) break
+            sent += n
+        }
+    }
+    unlock_stream(channel)
+    if (sent != 0 && sent < size) {
+        unsafe { move_bytes(data.data, &data[sent], size - sent) }
+    }
+    if (!ready || sent != size) return io_result(sent, -1)
+    return io_result(sent, 0)
+}

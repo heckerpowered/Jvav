@@ -2,7 +2,30 @@
 namespace std.system.posix
 
 // Kernel ABI for darwin arm64. No libc symbols are involved.
-consteval fun read_number(): syscall_number = 3
-consteval fun write_number(): syscall_number = 4
-consteval fun ioctl_number(): syscall_number = 54
-consteval fun get_termios_request(): uint64 = 0x40487413 // TIOCGETA
+constexpr val read_number: syscall_number = 3
+constexpr val write_number: syscall_number = 4
+constexpr val ioctl_number: syscall_number = 54
+constexpr val get_termios_request: uint64 = 0x40487413 // TIOCGETA
+constexpr val mmap_number: syscall_number = 0xc5
+constexpr val munmap_number: syscall_number = 0x49
+constexpr val anonymous_private: usize = 0x1002
+
+constexpr val close_number: syscall_number = 6
+constexpr val fstat_number: syscall_number = 339
+constexpr val madvise_number: syscall_number = 75
+constexpr val socket_number: syscall_number = 97
+constexpr val connect_number: syscall_number = 98
+constexpr val bind_number: syscall_number = 104
+constexpr val listen_number: syscall_number = 106
+constexpr val getsockname_number: syscall_number = 32
+constexpr val setsockopt_number: syscall_number = 105
+constexpr val accept_number: syscall_number = 30
+constexpr val recvfrom_number: syscall_number = 29
+constexpr val sendto_number: syscall_number = 133
+constexpr val shutdown_number: syscall_number = 134
+constexpr val open_number: syscall_number = 5
+constexpr val fcntl_number: syscall_number = 92
+
+// Offsets in the kernel stat record for this target.
+constexpr val stat_mode_offset: usize = 4
+constexpr val stat_size_offset: usize = 96

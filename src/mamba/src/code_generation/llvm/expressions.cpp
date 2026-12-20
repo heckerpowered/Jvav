@@ -210,6 +210,7 @@ namespace mamba::codegen {
             return builder.CreateSub(code, builder.getInt32(compilation.declarations.definition(bound.type).first_exception));
         }
         if (const auto* attempt = std::get_if<try_expression>(&syntax)) return emit_try(*attempt, bound.type);
+        if (const auto* selection = std::get_if<match_statement>(&syntax)) return emit_match(*selection, bound.type);
         if (const auto* item = std::get_if<subscript_expression>(&syntax)) {
             if (is_text(file.expression_for(item->array)->type)) return emit_text_unit(*item);
             return emit_subscript(*item, bound.type);
@@ -241,7 +242,8 @@ namespace mamba::codegen {
         if (const auto* call = std::get_if<call_expression>(&syntax)) {
             if (const auto target = file.source.indirect_calls.find(node.index); target != file.source.indirect_calls.end())
                 return emit_indirect(*call, target->second);
-            if (iteration_instruction(call->instruction)) return emit_iteration(*call, bound.type);
+            if (call->instruction == instruction_kind::indexed_iterator) return emit_indexed_iterator(*call, bound.type);
+            if (iteration_instruction(call->instruction)) return emit_call(node, *call);
             if (vector_instruction(call->instruction))
                 return emit_vector_method(*call, bound.type);
             if (bound.scalar && !file.symbol_for(node)) return emit_expression(call->arguments.front());
@@ -311,17 +313,17 @@ namespace mamba::codegen {
     llvm::Value* function_emitter::emit_array(type_symbol type, std::size_t count, const std::function<llvm::Value*(std::size_t)>& element) {
         auto* storage = llvm_type(module.getContext(), type, compilation);
         auto* stride = llvm::ConstantExpr::getSizeOf(storage);
-        auto make = module.getOrInsertFunction("jvav_rt_array", builder.getPtrTy(), builder.getInt32Ty(), builder.getInt64Ty(), builder.getInt32Ty());
+        auto make = module.getOrInsertFunction("std.detail.native.new_array", builder.getPtrTy(), builder.getInt32Ty(), builder.getInt64Ty(), builder.getInt32Ty());
         auto* array = builder.CreateCall(make, { builder.getInt32(count), stride, builder.getInt32(is_reference_type(type)) });
         if (!count) return array;
         pending_references.push_back(array);
-        auto at = module.getOrInsertFunction("jvav_rt_array_at", builder.getPtrTy(), builder.getPtrTy(), builder.getInt32Ty(), builder.getInt64Ty());
+        auto at = module.getOrInsertFunction("std.detail.native.array_at", builder.getPtrTy(), builder.getPtrTy(), builder.getInt32Ty(), builder.getInt64Ty());
         auto* data = builder.CreateCall(at, { array, builder.getInt32(0), stride });
-        // The runtime releases every child, including slots whose initializer
+        // The array releases every child, including slots whose initializer
         // was skipped when an earlier element raised an exception.
         if (is_reference_type(type) && (exception_output || !handlers.empty())) {
             auto* bytes = builder.CreateMul(stride, builder.getInt64(count));
-            builder.CreateMemSet(data, builder.getInt8(0), bytes, llvm::Align(1));
+            builder.CreateMemSetInline(data, llvm::Align(1), builder.getInt8(0), bytes);
         }
         for (std::size_t i = 0; i < count; ++i) {
             auto* value = element(i);
@@ -335,7 +337,7 @@ namespace mamba::codegen {
     const function_emitter::class_layout& function_emitter::layout_for(type_symbol type) {
         if (const auto found = class_layouts.find(type); found != class_layouts.end()) return found->second;
         const auto& fields = compilation.declarations.native_definition(type).fields;
-        // Four native words match jvav_object. Keep owned handles together so
+        // Four native words match object_header. Keep owned handles together so
         // the runtime can release them in reverse order without a type table.
         std::vector<llvm::Type*> storage(4, builder.getIntNTy(integer_width(usize_type)));
         std::vector<unsigned> indices(fields.size());
@@ -359,7 +361,7 @@ namespace mamba::codegen {
         const auto& layout = layout_for(type);
         const auto bytes = module.getDataLayout().getTypeAllocSize(layout.storage).getFixedValue();
         auto* word = builder.getIntNTy(integer_width(usize_type));
-        auto make = module.getOrInsertFunction("jvav_rt_class", builder.getPtrTy(), word, word);
+        auto make = module.getOrInsertFunction("std.detail.native.new_class", builder.getPtrTy(), word, word);
         auto* object = builder.CreateCall(make, { llvm::ConstantInt::get(word, bytes), llvm::ConstantInt::get(word, layout.references) });
         pending_references.push_back(object);
         // Initialization order follows the source even when layout differs.
@@ -388,7 +390,7 @@ namespace mamba::codegen {
     }
 
     llvm::Value* function_emitter::emit_length(llvm::Value* array) {
-        auto length = module.getOrInsertFunction("jvav_rt_array_length", builder.getInt32Ty(), builder.getPtrTy());
+        auto length = module.getOrInsertFunction("std.detail.native.array_length", builder.getInt32Ty(), builder.getPtrTy());
         auto* result = builder.CreateCall(length, { array });
         release(array);
         return result;
@@ -400,7 +402,7 @@ namespace mamba::codegen {
         auto* index = emit_expression(item.index);
         pending_references.pop_back();
         auto* storage = llvm_type(module.getContext(), type, compilation);
-        auto at = module.getOrInsertFunction("jvav_rt_array_at", builder.getPtrTy(), builder.getPtrTy(), builder.getInt32Ty(), builder.getInt64Ty());
+        auto at = module.getOrInsertFunction("std.detail.native.array_at", builder.getPtrTy(), builder.getPtrTy(), builder.getInt32Ty(), builder.getInt64Ty());
         auto* slot = builder.CreateCall(at, { array, index, llvm::ConstantExpr::getSizeOf(storage) });
         auto* result = builder.CreateAlignedLoad(storage, slot, llvm::Align(1));
         if (is_reference_type(type)) retain(result);
@@ -486,6 +488,62 @@ namespace mamba::codegen {
         builder.SetInsertPoint(done);
     }
 
+    llvm::Value* function_emitter::emit_match(const match_statement& selection, type_symbol type) {
+        auto bind = [&](node_id node) {
+            const auto id = file.symbol_for(node).value();
+            const auto storage = std::get<variable_symbol>(compilation[id].value).type.value();
+            llvm::IRBuilder<> entry(&function.getEntryBlock(), function.getEntryBlock().begin());
+            auto* slot = entry.CreateAlloca(llvm_type(module.getContext(), storage, compilation));
+            locals.insert_or_assign(id.index, slot);
+            if (is_reference_type(storage)) {
+                // An arm may be skipped or throw. The full expression owns
+                // this slot, including views taken by a result or guard.
+                entry.CreateStore(llvm::ConstantPointerNull::get(builder.getPtrTy()), slot);
+                temporary_owners.push_back(slot);
+            }
+            emit_operation(node);
+        };
+        if (selection.subject) bind(*selection.subject);
+        auto block = [&](const char* name) { return llvm::BasicBlock::Create(builder.getContext(), name, &function); };
+        auto* join = block("match.end");
+        llvm::IRBuilder<> phi(join);
+        auto* result = phi.CreatePHI(llvm_type(module.getContext(), type, compilation), selection.arms.size() + 1);
+        auto finish = [&](node_id body) {
+            auto* value = emit_expression(body);
+            result->addIncoming(value, builder.GetInsertBlock());
+            builder.CreateBr(join);
+        };
+        for (const auto& arm : selection.arms) {
+            auto* miss = block("match.next");
+            if (!arm.tests.empty()) {
+                auto* hit = block("match.hit");
+                for (const auto test : arm.tests) {
+                    auto* failure = test.index == arm.tests.back().index ? miss : block("match.test");
+                    auto* condition = emit_expression(test);
+                    builder.CreateCondBr(condition, hit, failure);
+                    builder.SetInsertPoint(failure);
+                }
+                builder.SetInsertPoint(hit);
+            }
+            for (auto field : arm.bindings) bind(field);
+            if (arm.guard) {
+                auto* body = block("match.body");
+                auto* guard = emit_expression(*arm.guard);
+                builder.CreateCondBr(guard, body, miss);
+                builder.SetInsertPoint(body);
+            }
+            finish(arm.body);
+            builder.SetInsertPoint(miss);
+        }
+        if (selection.fallback) finish(*selection.fallback);
+        else {
+            builder.CreateIntrinsic(llvm::Intrinsic::trap, llvm::ArrayRef<llvm::Type*>{}, {});
+            builder.CreateUnreachable();
+        }
+        builder.SetInsertPoint(join);
+        return result;
+    }
+
     llvm::Value* function_emitter::emit_try(const try_expression& attempt, type_symbol type) {
         const bool optional = attempt.kind == try_kind::optional;
         const bool forced = attempt.kind == try_kind::forced;
@@ -538,10 +596,10 @@ namespace mamba::codegen {
         return result;
     }
 
-    // The two kernels agree on the first three arguments on each CPU.
+    // The two kernels agree on the argument registers on each CPU.
     // Darwin reports errno with carry set and can overwrite a second result
     // register. Tie that register to its input and normalize errors to -errno.
-    static llvm::Value* emit_syscall3(llvm::IRBuilder<>& builder, llvm::Module& module,
+    static llvm::Value* emit_syscall(llvm::IRBuilder<>& builder, llvm::Module& module,
                                       const language_pack& language, llvm::ArrayRef<llvm::Value*> arguments) {
         const llvm::Triple triple(module.getTargetTriple());
         const bool arm = triple.getArch() == llvm::Triple::aarch64;
@@ -552,20 +610,89 @@ namespace mamba::codegen {
 
         auto* word = builder.getInt64Ty();
         auto* pair = llvm::StructType::get(builder.getContext(), { word, word });
-        auto* signature = llvm::FunctionType::get(pair, { word, word, word, word }, false);
+        const bool six = arguments.size() == 7;
+        llvm::SmallVector<llvm::Type*, 7> parameters(arguments.size(), word);
+        auto* signature = llvm::FunctionType::get(pair, parameters, false);
         llvm::InlineAsm* instruction;
         if (arm) {
             instruction = llvm::InlineAsm::get(signature,
                 darwin ? "svc #0x80\n\tcneg x0, x0, cs" : "svc #0",
-                darwin ? "={x0},={x1},{x16},0,1,{x2},~{memory},~{cc}"
-                       : "={x0},={x1},{x8},0,1,{x2},~{memory},~{cc}", true);
+                std::string(darwin ? "={x0},={x1},{x16}" : "={x0},={x1},{x8}") +
+                    (six ? ",0,1,{x2},{x3},{x4},{x5}" : ",0,1,{x2}") + ",~{memory},~{cc}", true);
         } else {
             instruction = llvm::InlineAsm::get(signature,
                 darwin ? "syscall\n\tjnc 1f\n\tnegq %rax\n1:" : "syscall",
-                "={rax},={rdx},0,{rdi},{rsi},1,~{rcx},~{r11},~{memory},~{flags}", true);
+                six ? "={rax},={rdx},0,{rdi},{rsi},1,{r10},{r8},{r9},~{rcx},~{r11},~{memory},~{flags}"
+                    : "={rax},={rdx},0,{rdi},{rsi},1,~{rcx},~{r11},~{memory},~{flags}", true);
         }
         auto* result = builder.CreateCall(signature, instruction, arguments);
         return builder.CreateExtractValue(result, 0);
+    }
+
+    llvm::Value* function_emitter::emit_indexed_iterator(const call_expression& call, type_symbol result) {
+        const auto input = call.arguments.front();
+        const auto type = file.expression_for(input)->type;
+        if (is_array_type(type)) {
+            auto* cursor = emit_class(result, call.arguments);
+            auto* position = builder.CreateStructGEP(layout_for(result).storage, cursor, layout_for(result).indices[1]);
+            builder.CreateAlignedStore(builder.getInt32(0), position, llvm::Align(1));
+            return cursor;
+        }
+        auto* storage = llvm_type(module.getContext(), result, compilation);
+        auto* cursor = llvm::Constant::getNullValue(storage);
+        llvm::Value* view;
+        if (is_fixed_array(type)) {
+            auto* span = llvm_type(module.getContext(), compilation.declarations.native_definition(result).fields[0].second, compilation);
+            view = builder.CreateInsertValue(llvm::Constant::getNullValue(span), emit_address(input), 0);
+            view = builder.CreateInsertValue(view, builder.getIntN(integer_width(usize_type), fixed_length(type)), 1);
+        } else view = emit_expression(input);
+        return builder.CreateInsertValue(cursor, view, record_element(storage, 0));
+    }
+
+    // A synchronous block borrows caller slots. Its entry and the addresses
+    // it uses travel together and cannot outlive the enclosing call.
+    llvm::Value* function_emitter::emit_block(const call_expression& call, type_symbol callback) {
+        const auto item = call.arguments.front();
+        const auto body = call.arguments.back();
+        const auto id = file.symbol_for(item).value();
+        const auto& signature = compilation.declarations.signature(callback);
+        auto* input = llvm_type(module.getContext(), signature.parameters.front(), compilation);
+        auto* result = llvm_type(module.getContext(), signature.result, compilation);
+        auto* ptr = builder.getPtrTy();
+        auto* type = llvm::FunctionType::get(result, { ptr, input, ptr }, false);
+        auto* entry = llvm::Function::Create(type, llvm::GlobalValue::InternalLinkage, "block.invoke", module);
+        function_emitter nested(*entry, compilation, file, globals, assembly);
+        nested.builder.SetInsertPoint(llvm::BasicBlock::Create(module.getContext(), "entry", entry));
+        nested.exception_output = entry->getArg(2);
+        nested.builder.CreateStore(builder.getInt32(0), nested.exception_output);
+        nested.allocate_local(id, signature.parameters.front());
+        nested.builder.CreateStore(entry->getArg(1), nested.address(id));
+
+        std::set<std::size_t> captures;
+        auto capture = [&](std::optional<symbol_id> symbol) {
+            if (symbol && symbol->file_index == id.file_index && locals.contains(symbol->index)) captures.insert(symbol->index);
+        };
+        for (auto i = item.index + 1; i <= body.index; ++i) {
+            capture(file.symbol_for({ i }));
+            if (auto it = file.source.indirect_calls.find(i); it != file.source.indirect_calls.end()) capture(it->second.binding);
+        }
+        llvm::IRBuilder<> prologue(&function.getEntryBlock(), function.getEntryBlock().begin());
+        auto* environment = prologue.CreateAlloca(ptr, builder.getInt32(captures.size() + 1), "block.environment");
+        builder.CreateStore(entry, environment);
+        unsigned offset = 1;
+        for (auto index : captures) {
+            auto* slot = builder.CreateConstGEP1_64(ptr, environment, offset);
+            builder.CreateStore(locals.at(index), slot);
+            auto* address = nested.builder.CreateConstGEP1_64(ptr, entry->getArg(0), offset++);
+            nested.locals.emplace(index, nested.builder.CreateLoad(ptr, address));
+        }
+        auto* value = nested.emit_expression(body);
+        if (result->isVoidTy() && is_reference_type(file.expression_for(body)->converted_type())) nested.release(value);
+        nested.release_temporaries();
+        nested.release_locals();
+        if (result->isVoidTy()) nested.builder.CreateRetVoid();
+        else nested.builder.CreateRet(value);
+        return environment;
     }
 
     llvm::Value* function_emitter::callback_address(const call_expression& call, const indirect_call& target) {
@@ -596,6 +723,20 @@ namespace mamba::codegen {
     llvm::Value* function_emitter::emit_indirect(const call_expression& call, const indirect_call& target) {
         // Resolve the callee before evaluating arguments, which can replace a
         // field or global storing the callback. Only load its address once.
+        if (target.binding) {
+            const auto* param = std::get_if<parameter_symbol>(&compilation[*target.binding].value);
+            if (param && param->inline_block) {
+                auto* environment = builder.CreateLoad(builder.getPtrTy(), address(*target.binding));
+                auto* entry = builder.CreateLoad(builder.getPtrTy(), environment);
+                const auto& signature = compilation.declarations.signature(target.type);
+                auto* result = llvm_type(module.getContext(), signature.result, compilation);
+                auto* input = emit_expression(call.arguments.front());
+                auto* type = llvm::FunctionType::get(result, { builder.getPtrTy(), input->getType(), builder.getPtrTy() }, false);
+                auto* invocation = builder.CreateCall(type, entry, { environment, input, exception_address() });
+                check_exception();
+                return invocation;
+            }
+        }
         auto* callee = callback_address(call, target);
         const auto& signature = compilation.declarations.signature(target.type);
         llvm::SmallVector<llvm::Type*, 4> parameters;
@@ -617,10 +758,10 @@ namespace mamba::codegen {
     }
 
     llvm::Value* function_emitter::emit_call(node_id node, const call_expression& call, std::span<llvm::Value* const> inputs) {
-        if (call.instruction == instruction_kind::syscall3) {
+        if (call.instruction == instruction_kind::native_syscall) {
             llvm::SmallVector<llvm::Value*, 4> words;
             for (auto arg : call.arguments) words.push_back(emit_expression(arg));
-            return emit_syscall3(builder, module, file.syntax.language, words);
+            return emit_syscall(builder, module, file.syntax.language, words);
         }
         if (text_instruction(call.instruction)) return emit_text_call(node, call);
         if (call.instruction == instruction_kind::exchange_acquire || call.instruction == instruction_kind::store_release) {
@@ -670,34 +811,51 @@ namespace mamba::codegen {
         for (std::size_t step = 0; step < call.arguments.size(); ++step) {
             const auto i = call.parameter_at(step);
             if (parameters[i].requires_constant) continue;
-            const auto copy = file.syntax.tree.copied_argument(call.arguments[i]);
+            const auto& parameter = std::get<parameter_symbol>(compilation[
+                std::get<function_symbol>(compilation[*id].value).parameters[i]].value);
+            if (parameter.inline_block) {
+                arguments[i] = emit_block(call, parameter.type);
+                continue;
+            }
+            const auto arg = iteration_instruction(call.instruction)
+                ? std::get<variable_declaration>(file.syntax.tree[call.arguments.front()].value).initializer : call.arguments[i];
+            const auto copy = file.syntax.tree.copied_argument(arg);
             if (copy) arguments[i] = inputs.empty() ? arguments[*copy] : inputs[*copy];
             else if (const auto* evaluate = file.syntax.tree.default_call(call, i))
                 arguments[i] = emit_call(call.arguments[i], *evaluate, arguments);
-            else arguments[i] = parameters[i].borrow == borrow_kind::none ? emit_expression(call.arguments[i]) : emit_address(call.arguments[i]);
-            if (parameters[i].borrow == borrow_kind::none && is_reference_type(file.expression_for(call.arguments[i])->converted_type())) {
+            else if (parameter.borrow == borrow_kind::none) arguments[i] = emit_expression(arg);
+            else if (iteration_instruction(call.instruction) && file.expression_for(arg)->category != value_category::lvalue) {
+                auto* value = emit_expression(arg);
+                llvm::IRBuilder<> entry(&function.getEntryBlock(), function.getEntryBlock().begin());
+                auto* temporary = entry.CreateAlloca(value->getType());
+                builder.CreateStore(value, temporary);
+                arguments[i] = temporary;
+            } else arguments[i] = emit_address(arg);
+            if (parameter.borrow == borrow_kind::none && is_reference_type(file.expression_for(arg)->converted_type())) {
                 if (copy) retain(arguments[i]);
                 pending_references.push_back(arguments[i]);
             }
         }
         arguments.erase(std::remove(arguments.begin(), arguments.end(), nullptr), arguments.end());
         pending_references.resize(live);
-        const bool can_throw = !std::get<function_symbol>(compilation[*id].value).is_noexcept();
+        const bool can_throw = iteration_instruction(call.instruction) || !std::get<function_symbol>(compilation[*id].value).is_noexcept();
         if (can_throw) arguments.push_back(exception_address());
         // The call must agree with the declaration on both convention and integer extension.
         auto* instruction = builder.CreateCall(&target, arguments);
         instruction->setCallingConv(target.getCallingConv());
         instruction->setAttributes(target.getAttributes());
-        if (can_throw) {
-            auto* code = builder.CreateLoad(builder.getInt32Ty(), exception_address());
-            auto* success = llvm::BasicBlock::Create(builder.getContext(), "call.ok", &function);
-            auto* failure = llvm::BasicBlock::Create(builder.getContext(), "call.failed", &function);
-            builder.CreateCondBr(builder.CreateIsNull(code), success, failure);
-            builder.SetInsertPoint(failure);
-            propagate(code);
-            builder.SetInsertPoint(success);
-        }
+        if (can_throw) check_exception();
         return instruction;
+    }
+
+    void function_emitter::check_exception() {
+        auto* code = builder.CreateLoad(builder.getInt32Ty(), exception_address());
+        auto* success = llvm::BasicBlock::Create(builder.getContext(), "call.ok", &function);
+        auto* failure = llvm::BasicBlock::Create(builder.getContext(), "call.failed", &function);
+        builder.CreateCondBr(builder.CreateIsNull(code), success, failure);
+        builder.SetInsertPoint(failure);
+        propagate(code);
+        builder.SetInsertPoint(success);
     }
 
     llvm::Value* function_emitter::emit_assignment(const assignment_expression& assignment, const bound_expression& bound) {
@@ -754,12 +912,12 @@ namespace mamba::codegen {
         auto* present = llvm::BasicBlock::Create(builder.getContext(), "some", &function);
         auto* absent = llvm::BasicBlock::Create(builder.getContext(), "none", &function);
         auto* join = llvm::BasicBlock::Create(builder.getContext(), "optional.end", &function);
-        auto length = module.getOrInsertFunction("jvav_rt_array_length", builder.getInt32Ty(), builder.getPtrTy());
+        auto length = module.getOrInsertFunction("std.detail.native.array_length", builder.getInt32Ty(), builder.getPtrTy());
         builder.CreateCondBr(builder.CreateIsNull(builder.CreateCall(length, { optional })), absent, present);
         builder.SetInsertPoint(present);
         const auto item = element_type(file.expression_for(binary.left)->type);
         auto* storage = llvm_type(builder.getContext(), item, compilation);
-        auto at = module.getOrInsertFunction("jvav_rt_array_at", builder.getPtrTy(), builder.getPtrTy(), builder.getInt32Ty(), builder.getInt64Ty());
+        auto at = module.getOrInsertFunction("std.detail.native.array_at", builder.getPtrTy(), builder.getPtrTy(), builder.getInt32Ty(), builder.getInt64Ty());
         auto* address = builder.CreateCall(at, { optional, builder.getInt32(0), llvm::ConstantExpr::getSizeOf(storage) });
         auto* value = builder.CreateAlignedLoad(storage, address, llvm::Align(1));
         if (is_reference_type(item)) retain(value);

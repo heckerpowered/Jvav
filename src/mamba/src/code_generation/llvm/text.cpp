@@ -7,7 +7,7 @@ namespace mamba::codegen {
         auto& context = module.getContext();
         if (bytes.empty()) return llvm::Constant::getNullValue(llvm_type(context, type, compilation));
 
-        // Match jvav_object. A zero allocation size marks immortal storage. Keep the
+        // Match object_header. A zero allocation size marks immortal storage. Keep the
         // length explicit, since a zero byte is ordinary text in every encoding.
         auto* word = builder.getIntNTy(integer_width(usize_type));
         auto* size = llvm::ConstantInt::get(word, bytes.size());
@@ -31,8 +31,8 @@ namespace mamba::codegen {
         if (value->getType()->isStructTy()) return value;
         auto* ptr = builder.getPtrTy();
         auto* word = builder.getIntNTy(integer_width(usize_type));
-        auto data = module.getOrInsertFunction("jvav_rt_string_data", ptr, ptr);
-        auto bytes = module.getOrInsertFunction("jvav_rt_string_bytes", word, ptr);
+        auto data = module.getOrInsertFunction("std.detail.native.string_data", ptr, ptr);
+        auto bytes = module.getOrInsertFunction("std.detail.native.string_bytes", word, ptr);
         auto* view = llvm::PoisonValue::get(llvm_type(builder.getContext(), type_symbol::string_view, compilation));
         auto* start = builder.CreateInsertValue(view, builder.CreateCall(data, { value }), 0);
         return builder.CreateInsertValue(start, builder.CreateCall(bytes, { value }), 1);
@@ -66,7 +66,7 @@ namespace mamba::codegen {
             auto* data = is_fixed_array(source) ? emit_address(receiver) : emit_expression(receiver);
             auto* count = is_fixed_array(source) ? llvm::ConstantInt::get(word, fixed_length(source)) : emit_expression(call.arguments.back());
             auto* unit = llvm::ConstantInt::get(word, stride(text_unit(result)));
-            auto validate = module.getOrInsertFunction("jvav_rt_view_bytes", word, ptr, word, word);
+            auto validate = module.getOrInsertFunction("std.detail.native.view_bytes", word, ptr, word, word);
             auto* length = builder.CreateCall(validate, { data, count, unit });
             auto* view = llvm::PoisonValue::get(llvm_type(builder.getContext(), result, compilation));
             return builder.CreateInsertValue(builder.CreateInsertValue(view, data, 0), length, 1);
@@ -80,7 +80,7 @@ namespace mamba::codegen {
             llvm::Value* length;
             if (input->getType()->isStructTy()) length = builder.CreateExtractValue(input, 1);
             else {
-                auto bytes = module.getOrInsertFunction("jvav_rt_string_bytes", word, ptr);
+                auto bytes = module.getOrInsertFunction("std.detail.native.string_bytes", word, ptr);
                 length = builder.CreateCall(bytes, { input });
             }
             if (input->getType()->isPointerTy()) release(input);
@@ -95,7 +95,7 @@ namespace mamba::codegen {
         auto* bytes = builder.CreateExtractValue(view, 1);
         llvm::Value* value;
         if (op == text_construct) {
-            auto copy = module.getOrInsertFunction("jvav_rt_string", ptr, ptr, builder.getInt64Ty());
+            auto copy = module.getOrInsertFunction("std.detail.native.new_string", ptr, ptr, builder.getInt64Ty());
             value = builder.CreateCall(copy, { data, builder.CreateZExtOrTrunc(bytes, builder.getInt64Ty()) });
         } else {
             // Slice receivers are converted to views during binding.
@@ -104,13 +104,13 @@ namespace mamba::codegen {
             auto* first = emit_expression(call.arguments[1]);
             if (op == text_slice) {
                 auto* end = emit_expression(call.arguments[2]);
-                auto slice = module.getOrInsertFunction("jvav_rt_slice", ptr, ptr, word, word, word, word);
+                auto slice = module.getOrInsertFunction("std.detail.native.slice", ptr, ptr, word, word, word, word);
                 auto* start = builder.CreateCall(slice, { data, bytes, first, end, width });
                 auto* length = builder.CreateMul(builder.CreateSub(end, first), width);
                 return builder.CreateInsertValue(builder.CreateInsertValue(view, start, 0), length, 1);
             }
             if (owns_receiver) pending_references.pop_back();
-            auto check = module.getOrInsertFunction("jvav_rt_boundary", builder.getInt32Ty(), ptr, word, word, word);
+            auto check = module.getOrInsertFunction("std.detail.native.boundary", builder.getInt32Ty(), ptr, word, word, word);
             value = builder.CreateIsNotNull(builder.CreateCall(check, { data, bytes, first, width }));
         }
         if (input->getType()->isPointerTy()) release(input);
@@ -123,13 +123,13 @@ namespace mamba::codegen {
         auto* result_type = join ? static_cast<llvm::Type*>(ptr) : builder.getInt32Ty();
         llvm::Value* result;
         if (left->getType()->isPointerTy() && right->getType()->isPointerTy()) {
-            auto helper = module.getOrInsertFunction(join ? "jvav_rt_concat" : "jvav_rt_equal", result_type, ptr, ptr);
+            auto helper = module.getOrInsertFunction(join ? "std.detail.native.concat" : "std.detail.native.equal", result_type, ptr, ptr);
             result = builder.CreateCall(helper, { left, right });
         } else {
             auto* word = builder.getIntNTy(integer_width(usize_type));
             auto* a = as_text_view(left);
             auto* b = as_text_view(right);
-            auto helper = module.getOrInsertFunction(join ? "jvav_rt_join" : "jvav_rt_equal_bytes", result_type, ptr, word, ptr, word);
+            auto helper = module.getOrInsertFunction(join ? "std.detail.native.join" : "std.detail.native.equal_bytes", result_type, ptr, word, ptr, word);
             result = builder.CreateCall(helper, {
                 builder.CreateExtractValue(a, 0), builder.CreateExtractValue(a, 1),
                 builder.CreateExtractValue(b, 0), builder.CreateExtractValue(b, 1)

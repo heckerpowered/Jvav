@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <ranges>
 
 namespace mamba::detail {
     namespace {
@@ -347,6 +348,18 @@ namespace mamba::detail {
                     if (const auto* loop = std::get_if<for_statement>(&syntax)) {
                         if (!fixed_loop(*loop)) return reject(span, msg::constant_time_loop);
                         pending.insert(pending.end(), { loop->body, loop->update, loop->condition, loop->initializer });
+                        continue;
+                    }
+                    if (const auto* selection = std::get_if<match_statement>(&syntax)) {
+                        if (selection->form == match_form::value) return reject(span, msg::constant_time_control);
+                        if (selection->fallback) pending.push_back(*selection->fallback);
+                        for (const auto& arm : std::views::reverse(selection->arms)) {
+                            pending.push_back(arm.body);
+                            if (arm.guard) pending.push_back(*arm.guard);
+                            pending.insert(pending.end(), arm.bindings.rbegin(), arm.bindings.rend());
+                            pending.insert(pending.end(), arm.tests.rbegin(), arm.tests.rend());
+                        }
+                        if (selection->subject) pending.push_back(*selection->subject);
                         continue;
                     }
                     if (const auto* branch = std::get_if<if_statement>(&syntax)) {

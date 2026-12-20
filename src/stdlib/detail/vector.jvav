@@ -1,0 +1,136 @@
+namespace std.detail.native
+
+import std.memory
+import std.runtime
+
+using allocate_elements_fn = (void*, usize) -> void*
+using free_elements_fn = (void*, void*, usize) -> void
+
+struct vector_storage {
+    var state: void*
+    var allocate: allocate_elements_fn
+    var deallocate: free_elements_fn
+    var data: uint8*
+    var stride: usize
+    var alignment: usize
+    var size: usize
+    var capacity: usize
+    var version: usize
+    var resizing: bool
+}
+
+private unsafe noexcept fun storage(owner: object_header*): vector_storage* {
+    unsafe {
+        if (owner == nullptr || owner.child_stride != vector_tag) fastfail()
+        val v = (vector_storage*)(void*)payload(owner)
+        if (v.resizing) fastfail()
+        return v
+    }
+}
+
+unsafe noexcept fun new_vector(stride: usize, alignment: usize, state_bytes: usize, state_alignment: usize,
+                              allocate: allocate_elements_fn, deallocate: free_elements_fn): object_header* {
+    if (stride == 0 || alignment == 0 || state_alignment == 0 || (state_alignment & (state_alignment - 1)) != 0) fastfail()
+    if (state_alignment > ~(usize)0 - sizeof(vector_storage) ||
+        state_bytes > ~(usize)0 - sizeof(vector_storage) - state_alignment) fastfail()
+    unsafe {
+        val bytes = sizeof(vector_storage) + state_alignment - 1 + state_bytes
+        val owner = allocate_elements(bytes, 1, vector_tag)
+        val v = (vector_storage*)(void*)payload(owner)
+        // Allocator state stays at a stable address across buffer growth.
+        v.state = (void*)(((uintptr)v + sizeof(vector_storage) + state_alignment - 1) & ~(state_alignment - 1))
+        v.allocate = allocate
+        v.deallocate = deallocate
+        v.data = nullptr
+        v.stride = stride
+        v.alignment = alignment
+        v.size = 0
+        v.capacity = 0
+        v.version = 0
+        v.resizing = false
+        return owner
+    }
+}
+
+unsafe noexcept fun vector_allocator(owner: object_header*): void* {
+    unsafe { return storage(owner).state }
+}
+unsafe noexcept fun vector_size(owner: object_header*): usize {
+    unsafe { return storage(owner).size }
+}
+unsafe noexcept fun vector_capacity(owner: object_header*): usize {
+    unsafe { return storage(owner).capacity }
+}
+unsafe noexcept fun vector_version(owner: object_header*): usize {
+    unsafe { return storage(owner).version }
+}
+
+unsafe noexcept fun vector_reserve(owner: object_header*, count: usize) {
+    unsafe {
+        val v = storage(owner)
+        if (count <= v.capacity) return
+        if (count > ~(usize)0 / v.stride) fastfail()
+        v.resizing = true
+        val next = (uint8*)v.allocate(v.state, count)
+        if (next == nullptr || (uintptr)next % v.alignment != 0) fastfail()
+        if (v.data != nullptr) {
+            copy_bytes(next, v.data, v.size * v.stride)
+            v.deallocate(v.state, (void*)v.data, v.capacity)
+        }
+        v.data = next
+        v.capacity = count
+        v.resizing = false
+    }
+}
+
+unsafe noexcept fun vector_at(owner: object_header*, index: usize): uint8* {
+    unsafe {
+        val v = storage(owner)
+        if (index >= v.size) fastfail()
+        return (uint8*)((uintptr)v.data + index * v.stride)
+    }
+}
+
+unsafe noexcept fun vector_append(owner: object_header*): uint8* {
+    unsafe {
+        val v = storage(owner)
+        if (v.size == v.capacity) {
+            val limit = ~(usize)0 / v.stride
+            if (v.size == limit) fastfail()
+            var next: usize = 1
+            if (v.capacity > limit / 2) next = limit
+            else if (v.capacity != 0) next = v.capacity * 2
+            vector_reserve(owner, next)
+        }
+        val address = (uintptr)v.data + v.size * v.stride
+        v.version += 1
+        v.size += 1
+        return (uint8*)address
+    }
+}
+
+unsafe noexcept fun vector_pop(owner: object_header*): uint8* {
+    unsafe {
+        val v = storage(owner)
+        if (v.size == 0) fastfail()
+        v.version += 1
+        v.size -= 1
+        return (uint8*)((uintptr)v.data + v.size * v.stride)
+    }
+}
+
+unsafe noexcept fun vector_clear(owner: object_header*) {
+    unsafe {
+        val v = storage(owner)
+        if (v.size != 0) v.version += 1
+        v.size = 0
+    }
+}
+
+unsafe noexcept fun vector_destroy(owner: object_header*) {
+    unsafe {
+        val v = storage(owner)
+        v.resizing = true
+        if (v.data != nullptr) v.deallocate(v.state, (void*)v.data, v.capacity)
+    }
+}

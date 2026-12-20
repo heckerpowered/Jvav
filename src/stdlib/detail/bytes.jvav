@@ -1,0 +1,44 @@
+// jvav:target provider
+// LLVM may introduce these calls after IR linking. Volatile byte operations
+// keep the optimizer from replacing an implementation with a call to itself.
+unsafe noexcept fun memcpy(dst: volatile uint8*, src: const uint8*, count: usize): volatile uint8* {
+    unsafe {
+        __assume(__writable(dst, count) && __readable(src, count))
+        for (var i: usize = 0 : i < count : i += 1) dst[i] = src[i]
+    }
+    return dst
+}
+
+unsafe noexcept fun memmove(dst: volatile uint8*, src: const uint8*, count: usize): volatile uint8* {
+    unsafe {
+        if ((uintptr)dst < (uintptr)src) return memcpy(dst, src, count)
+        if ((uintptr)dst != (uintptr)src) {
+            __assume(__writable(dst, count) && __readable(src, count))
+            for (var i = count : i != 0 : i -= 1) {
+                val index = i - 1
+                __assume(index < count)
+                dst[index] = src[index]
+            }
+        }
+    }
+    return dst
+}
+
+unsafe noexcept fun memset(dst: volatile uint8*, value: int, count: usize): volatile uint8* {
+    unsafe {
+        __assume(__writable(dst, count))
+        for (var i: usize = 0 : i < count : i += 1) dst[i] = (uint8)value
+    }
+    return dst
+}
+
+unsafe noexcept fun memcmp(a: const volatile uint8*, b: const volatile uint8*, count: usize): int {
+    unsafe {
+        __assume(__readable(a, count) && __readable(b, count))
+        for (var i: usize = 0 : i < count : i += 1) {
+            val difference = (int)a[i] - (int)b[i]
+            if (difference != 0) return difference
+        }
+    }
+    return 0
+}

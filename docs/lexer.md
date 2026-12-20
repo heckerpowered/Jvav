@@ -150,6 +150,26 @@ Each file has a queue of result slots in source order. A worker fills one chunk 
 
 Suppose chunks finish in the order `2 → 0 → 1`. Chunk 2 stays in its slot. The parser can start when chunk 0 is published. If lookahead reaches the end of chunk 0 before chunk 1 is ready, only parsing for that file pauses. Once chunk 1 is published, the parser can consume chunks 1 and 2 in succession.
 
+### Watching the pipeline
+
+Run `build/project --progress a.jvav b.jvav` from a source checkout. The panel covers the front end, including imported library sources. A terminal with cursor control and at least 79 columns and 14 rows refreshes approximately every 80 ms. Short compilations and redirected standard error produce a single summary per analysis. Diagnostics follow the panel. Generated code and analysis reports on standard output remain separate.
+
+The three lanes share one time axis from the start of analysis through binding. Each marked cell indicates some activity during that interval. The durations at the right measure wall time with at least one worker in that stage. Each throughput divides completed work by that stage's active time. The `busy` percentage measures the fraction of pipeline time with activity. The three percentages can add up to more than 100%.
+
+| Stage | Work counted |
+| --- | --- |
+| Lexing | Source bytes in scanned chunks |
+| Parsing | Tokens consumed when a chunk returns, excluding EOF and any token saved for lookahead |
+| Binding | Top-level members processed during parsing or after the type index becomes available |
+
+A parser can hand a member to the binder before the file is complete. The worker switches from Parsing to Binding for that call and switches back on return. Other workers may concurrently scan later chunks or parse other files. The `deferred` count reports members processed after waiting for type lookup. Further semantic checks are timed separately as `Checks`. During streaming the panel shows active worker counts. Once binding ends it shows each stage's peak.
+
+The `All 3` lane marks intervals that contained simultaneous activity in all three stages. The `2+ stages` total includes these intervals. Both use measured stage transitions before rounding to display columns. Sequential stages may share a column even when the overlap duration is zero. These measurements describe instrumented work intervals, including scheduling delays. Enabling progress adds timing and synchronization overhead.
+
+For a short compilation, run `build/project --progress=replay a.jvav b.jvav`. After front-end analysis, Mamba replays the pipeline over approximately three seconds. The header shows the time scale and position in the original pipeline. The footer shows the measured front-end and subsequent check times. The three-second playback is excluded from both. Press any key in an interactive terminal to skip to the summary. If standard error is redirected or the terminal cannot redraw the panel, only the summary is printed and there is no playback delay.
+
+During playback, `done` compares each stage's completed bytes, tokens or members with its actual final count. The count can reach 100% while the binder is still resolving dependencies. Worker counts and throughput follow the recorded samples. The timeline uses a fixed horizontal scale so that concurrent intervals line up throughout playback. The final panel switches back to `busy` percentages and peak worker counts. The recorder retains up to 256 evenly spaced samples, reducing the sampling rate for longer compilations. Short bursts may fall between frames, but the duration totals still use the original transitions.
+
 ### Delivering tokens
 
 The worker that publishes the first outstanding chunk delivers all consecutive ready chunks in source order. It releases the scheduler mutex during the callback and keeps the current chunk at the head of the queue so no second worker can deliver tokens for that file.
@@ -307,6 +327,8 @@ Branches implement short-circuit evaluation of `&&` and `||` in conditions. For 
 
 Traversing successor edges from `entry` determines the `reachable` flag of each block. The graph retains unreachable blocks and their predecessors to help locate the corresponding source statements. A group of connected blocks remains unreachable if no path leads to it from the entry. The command-line compiler and language server report unreachable code as a warning. Warnings alone leave the command-line exit status successful.
 
+Integer flow analysis can rule out additional paths. Once the incoming ranges have stabilized, the compiler warns about conditions it can prove always true or always false and points to the first unreachable statement. For example, inside `if (fee == 0)`, the test `fee > 9900` always fails. Hover in the unreachable arm can still show the value known at the test. Statements in that arm contribute no facts to later code.
+
 An explicit `return` ends the current path. Only paths that reach the end of the function naturally enter `fallthrough`. For a non-`void` function, any such path produces an error at the function name. An unconditional loop without a reachable `break` produces no missing-return diagnostic. Semantic binding reports type errors in individual `return` statements.
 
 ## 11. Purity checking
@@ -375,18 +397,22 @@ Use comparisons between integer parameters, decimal literals and, in postconditi
 
 An `unsafe fun` can specify `unsafe requires` alongside ordinary `requires`. Only the former allows the caller to take responsibility for an unproven condition in an `unsafe` block. A known contradiction remains an error. The compiler can infer safety requirements from bounded pointer accesses, simple integer assumptions and calls that forward parameters. An opaque unsafe function without a complete safety contract still requires an explicit block. See [memory access and ownership](memory-access.zh-CN.md#谁承担安全前提).
 
-A `private fun` is visible in its defining file. Without a written precondition it inherits outstanding requirements on entry parameters from integer division, remainder, fixed array indexing and calls. Functions are public by default. A public definition must state such a requirement or handle the input itself. Any written precondition fixes the accepted domain. Use `requires true` to admit every well-typed input.
+A `private fun` is visible in its defining file. Public and private functions acquire ordinary preconditions only through explicit `requires` clauses. A hover suggestion leaves the signature and the caller's obligations unchanged. Explicit callee preconditions, range conversions, memory bounds and safety requirements still need proof.
 
 ```jvav
 private fun quotient(a: int, b: int): int = a / b
 
+fun divide(a: int, b: int): int requires b != 0 = a / b
+
 fun ratio_or_zero(a: int, b: int): int requires true {
     if (b == 0) return 0
-    return quotient(a, b)
+    return divide(a, b)
 }
 ```
 
-The inferred precondition of `quotient` is `b != 0`. The return on zero establishes it at the call. A guard such as `requires !enabled || b != 0` applies to the comparison immediately after `||`. Integer division and remainder with a known zero divisor are errors even without a contract. With `requires true`, an unknown divisor also needs proof.
+Hovering over `quotient` or its divisor can suggest `requires b != 0`. Only `divide` declares that requirement. The early return in `ratio_or_zero` proves it at the call. A guard such as `requires !enabled || b != 0` applies to the comparison immediately after `||`.
+
+Integer division and remainder with a known zero divisor are errors even without a contract. An ordinary function with no precondition may use a divisor whose value is unknown at compile time. Writing `requires true` explicitly admits every value of the parameter types and requires proof that the divisor cannot be zero on any path that reaches the operation.
 
 ### Inferred postconditions
 

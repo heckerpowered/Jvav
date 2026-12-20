@@ -1,21 +1,127 @@
 namespace std.memory.resource
 
-extern "C" {
-    unsafe noexcept fun jvav_default_allocate(bytes: usize, alignment: usize): void*
-    unsafe noexcept fun jvav_default_deallocate(address: void*, bytes: usize, alignment: usize)
+import std.memory.pages
+import std.runtime
+
+// Only pages with available slots are linked. A dedicated large allocation
+// uses the same header but never enters a list. The heap is single threaded.
+struct page {
+    var previous: page*
+    var next: page*
+    var recycled: slot*
+    var live: usize
+    var capacity: usize
+    var bytes: usize
+    var bucket: usize
 }
 
-/** The native program's storage provider. Supply this namespace to replace both methods. */
+union slot {
+    var owner: page*
+    var next: slot*
+}
+
+var available: page*[7] = {}
+
+private unsafe noexcept fun insert_page(p: page*) {
+    unsafe {
+        val bucket = p.bucket
+        if (bucket >= available.length) fastfail()
+        p.previous = nullptr
+        p.next = available[bucket]
+        if (p.next != nullptr) p.next.previous = p
+        available[bucket] = p
+    }
+}
+
+private unsafe noexcept fun remove_page(p: page*) {
+    unsafe {
+        val bucket = p.bucket
+        if (bucket >= available.length) fastfail()
+        if (p.previous == nullptr) available[bucket] = p.next
+        else p.previous.next = p.next
+        if (p.next != nullptr) p.next.previous = p.previous
+    }
+}
+
+private unsafe noexcept fun reserve_slot(bytes: usize): slot* {
+    var bucket: usize = 0
+    var stride: usize = 64
+    while (bucket < bucket_count && stride < bytes) {
+        bucket += 1
+        stride *= 2
+    }
+    unsafe {
+        if (bucket == bucket_count) {
+            if (bytes > ~(usize)0 - sizeof(page)) fastfail()
+            val size = sizeof(page) + bytes
+            val p = (page*)map_pages(size)
+            p.bucket = bucket
+            p.bytes = size
+            val item = (slot*)((uintptr)p + sizeof(page))
+            item.owner = p
+            return item
+        }
+        if (bucket >= available.length) fastfail()
+        var p = available[bucket]
+        if (p == nullptr) {
+            p = (page*)map_pages(page_bytes)
+            p.bucket = bucket
+            p.bytes = page_bytes
+            p.capacity = (page_bytes - sizeof(page)) / stride
+            p.live = 0
+            p.recycled = nullptr
+            insert_page(p)
+        }
+        var item = p.recycled
+        if (item == nullptr) item = (slot*)((uintptr)p + sizeof(page) + p.live * stride)
+        else p.recycled = item.next
+        p.live += 1
+        if (p.live == p.capacity) remove_page(p)
+        item.owner = p
+        return item
+    }
+}
+
+/** Replace this namespace to supply both allocation methods. */
 struct heap {
-    /** Return uninitialized storage or stop execution. Zero bytes returns nullptr.
-     * Alignment in bytes must be a nonzero power of two. */
+    /** Return aligned uninitialized storage, or nullptr for zero bytes. */
     static unsafe noexcept fun allocate(bytes: usize, alignment: usize): void* {
-        unsafe { return jvav_default_allocate(bytes, alignment) }
+        if (alignment == 0 || (alignment & (alignment - 1)) != 0) fastfail()
+        if (bytes == 0) return nullptr
+        var extra = sizeof(slot)
+        if (alignment > alignof(slot)) extra += sizeof(slot*) + alignment - 1
+        if (bytes > ~(usize)0 - extra) fastfail()
+        unsafe {
+            val item = reserve_slot(bytes + extra)
+            val start = (uintptr)item + sizeof(slot)
+            if (alignment <= alignof(slot)) return (void*)start
+            val address = (start + sizeof(slot*) + alignment - 1) & ~(alignment - 1)
+            val saved = (slot**)(address - sizeof(slot*))
+            *saved = item
+            return (void*)address
+        }
     }
 
-    /** Release a live allocation once with the original byte count and alignment.
-     * A null pointer with zero bytes requires no work. */
+    /** Release once with the original byte count and alignment. */
     static unsafe noexcept fun deallocate(address: void*, bytes: usize, alignment: usize) {
-        unsafe { jvav_default_deallocate(address, bytes, alignment) }
+        if (address == nullptr) return
+        unsafe {
+            var item = (slot*)((uintptr)address - sizeof(slot))
+            if (alignment > alignof(slot)) item = *(slot**)((uintptr)address - sizeof(slot*))
+            val p = item.owner
+            if (p.bucket == bucket_count) {
+                unmap_pages((void*)p, p.bytes)
+                return
+            }
+            if (p.live == p.capacity) insert_page(p)
+            p.live -= 1
+            if (p.live == 0) {
+                remove_page(p)
+                unmap_pages((void*)p, p.bytes)
+                return
+            }
+            item.next = p.recycled
+            p.recycled = item
+        }
     }
 }

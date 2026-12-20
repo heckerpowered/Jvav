@@ -1,0 +1,22 @@
+import std.crypto.sha2
+import std.crypto.sha3
+import std.memory
+
+unsafe fun run_sha(dst: uint8*, size: usize, src: const uint8*, length: usize, op: int) {
+    unsafe {
+        val out = span<uint8>(dst, size)
+        val data = span<view uint8>(src, length)
+        if (op == 0) sha224(out, data)
+        if (op == 1) sha256(out, data)
+        if (op == 2) sha384(out, data)
+        if (op == 3) sha512(out, data)
+        if (op == 4) sha512_224(out, data)
+        if (op == 5) sha512_256(out, data)
+        if (op == 6) sha3_224(out, data)
+        if (op == 7) sha3_256(out, data)
+        if (op == 8) sha3_384(out, data)
+        if (op == 9) sha3_512(out, data)
+        if (op == 10) shake128(out, data)
+        if (op == 11) shake256(out, data)
+    }
+}

@@ -8,6 +8,9 @@ public class Check {
 
     public static void main(String[] args) {
         double nan = Double.NaN;
+        check(Calc.closure_sum(20, 21) == 42);
+        check(Double.doubleToRawLongBits(Calc.closure_double(-0.0)) == Long.MIN_VALUE);
+        check(Double.isNaN(Calc.closure_double(nan)));
         check(Calc.current() == 11);
         check(Calc.other() == 17);
         Calc.reset();

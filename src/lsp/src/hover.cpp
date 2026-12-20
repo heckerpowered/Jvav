@@ -1,4 +1,5 @@
 #include <analysis.h>
+#include <messages.h>
 
 #include <algorithm>
 #include <iterator>
@@ -7,6 +8,10 @@ namespace jvav {
     using namespace mamba;
 
     namespace {
+        std::string number(decimal_bound n) {
+            return (n.negative ? "-" : "") + std::to_string(n.magnitude);
+        }
+
         std::string builtin_description(type_symbol type) {
             if (is_text(type)) {
                 const auto encoding = "UTF-" + std::to_string(integer_width(text_unit(type)));
@@ -24,11 +29,8 @@ namespace jvav {
                 std::string result = unsigned_value ? "An unsigned " : "A signed ";
                 result += std::to_string(width) + "-bit integer";
                 result += unsigned_value ? "." : " in two's complement representation.";
-                if (width <= 64) {
-                    const auto high_bit = std::uint64_t{1} << (width - 1);
-                    const auto minimum = unsigned_value ? "0" : "-" + std::to_string(high_bit);
-                    const auto maximum = unsigned_value ? high_bit | (high_bit - 1) : high_bit - 1;
-                    result += "\n\nValues range from `" + minimum + "` through `" + std::to_string(maximum) + "`, inclusive.";
+                if (const auto bounds = integer_type_bounds(type); bounds.lower && bounds.upper) {
+                    result += "\n\nValues range from `" + number(*bounds.lower) + "` through `" + number(*bounds.upper) + "`, inclusive.";
                 } else {
                     result += unsigned_value ? "\n\nAll bits contribute to the value." : "\n\nThe width includes the sign bit.";
                 }
@@ -81,6 +83,52 @@ namespace jvav {
             return result;
         }
 
+        void append_integer_flow(std::string& code, const symbol& item, const integer_flow& flow) {
+            if (const auto* value = std::get_if<decimal_bound>(&flow.values)) {
+                // Keep a known parameter value distinct from a declared default.
+                code += std::holds_alternative<variable_symbol>(item.value) ? " = " : "\n    " + item.name + " == ";
+                code += number(*value);
+                return;
+            }
+            const auto* choices = std::get_if<std::vector<decimal_bound>>(&flow.values);
+            std::string_view separator = "\n    ";
+            auto append = [&](std::string_view op, std::string_view value) {
+                code += separator;
+                code += item.name;
+                code += op;
+                code += value;
+                separator = choices ? " || " : " && ";
+            };
+            if (choices) {
+                for (auto n : *choices) append(" == ", number(n));
+                return;
+            }
+            const auto& bounds = std::get<integer_flow::bounds>(flow.values);
+            auto range_type = bounds.widened_from;
+            // A pair of guards can establish a full-width range without a cast.
+            if (bounds.lower && bounds.upper && range_type == type_symbol::error) {
+                for (const auto width : { 8u, 16u, 32u }) {
+                    const auto candidate = integer_type(width, !bounds.lower->negative);
+                    const auto limits = integer_type_bounds(candidate);
+                    if (bounds.lower == limits.lower && bounds.upper == limits.upper) {
+                        range_type = candidate;
+                        break;
+                    }
+                }
+            }
+            // Only a type name can qualify a limit in an expression.
+            const auto builtin = std::ranges::find(builtin_types, range_type, &builtin_type::type);
+            auto endpoint = [&](decimal_bound value, std::string_view member) {
+                if (builtin == std::end(builtin_types) || integer_limit(range_type, member) != value) return number(value);
+                // Spell out the width even when the source used the alias int.
+                const auto type = range_type == type_symbol::integer ? "int32" : builtin->name;
+                return std::string(type) + "." + std::string(member);
+            };
+            if (bounds.lower) append(" >= ", endpoint(*bounds.lower, "min_value"));
+            if (bounds.upper) append(" <= ", endpoint(*bounds.upper, "max_value"));
+            if (bounds.excluded) append(" != ", number(*bounds.excluded));
+        }
+
         std::string source_label(std::string_view uri, std::size_t line) {
             const auto name = uri.substr(uri.rfind('/') + 1);
             auto label = "`" + std::string(name) + ":" + std::to_string(line) + "`";
@@ -88,6 +136,13 @@ namespace jvav {
             return "[" + label + "](<" + std::string(uri) + "#L" + std::to_string(line) + ">)";
         }
     } // namespace
+
+    std::string analysis::integer_member_signature(type_symbol type, std::string_view name) const {
+        const auto value = integer_limit(type, name);
+        if (!value) return {};
+        const auto spelling = context.declarations.spelling(type);
+        return "constexpr val " + spelling + "." + std::string(name) + ": " + spelling + " = " + number(*value);
+    }
 
     std::string analysis::documentation(std::size_t index, source_span declaration) const {
         const auto& comments = context.files[index].syntax.lexical.comments;
@@ -161,7 +216,8 @@ namespace jvav {
                     if (instantiated) {
                         code = template_header(*selected);
                         describe(selected->file_index, definition(*selected).span, context[*id].name_span);
-                        origin = (specialized ? "Selected specialization · " : "Primary template · ") + origin;
+                        origin = (specialized ? "Selected specialization · " :
+                            it->second.constrained ? "Selected constrained overload · " : "Primary template · ") + origin;
                         append_signature();
                     }
                 }
@@ -174,8 +230,31 @@ namespace jvav {
             if (const auto* var = std::get_if<variable_symbol>(&item.value)) declaration = tree[var->declaration].span;
             if (instantiated) origin = "Instantiated signature";
             else describe(id->file_index, declaration, item.name_span);
+            const auto& values = context.files[index].integer_values;
+            if (const auto it = values.find(name.span.offset); it != values.end() && it->second.symbol == *id) {
+                append_integer_flow(code, item, it->second);
+                if (it->second.unreachable) add_detail(context.files[index].syntax.language(msg::unreachable_value));
+            }
+            // Keep advisory conditions out of callable signatures. At a use
+            // of a parameter, show only the suggestion for that operation.
+            auto suggest = [&](symbol_id owner, const comparison_contract& condition) {
+                const auto contract = "`" + describe_contract(context, owner, condition) + "`";
+                add_detail(context.files[index].syntax.language(msg::suggested_precondition, contract));
+            };
+            if (const auto* fn = std::get_if<function_symbol>(&item.value)) {
+                for (const auto& condition : fn->inferred.missing) suggest(*id, condition);
+            } else if (const auto* param = std::get_if<parameter_symbol>(&item.value); param && param->function.file_index == index) {
+                const auto& owner = std::get<function_symbol>(context[param->function].value);
+                for (const auto& condition : owner.inferred.missing) {
+                    if (name.span.offset >= condition.span.offset && name.span.offset < condition.span.offset + condition.span.length)
+                        suggest(param->function, condition);
+                }
+            }
             const auto type = binding_type(*id);
             if (is_function_pointer(type) && !code.contains("->")) add_detail("`" + declarations.spelling(type) + "`");
+        } else if (const auto* closure = std::get_if<closure_site>(&name.target)) {
+            code = closure_signature(index, closure->node);
+            origin = "Jvav · Closure";
         } else if (const auto* query = std::get_if<layout_site>(&name.target)) {
             code = query->operation->signature;
             description = query->operation->description;
@@ -196,6 +275,8 @@ namespace jvav {
                 case binding_kind::type: description = binding.pack ? "Template type parameter pack" : "Template type parameter"; break;
                 case binding_kind::value: description = binding.pack ? "Compile-time value pack" : "Compile-time value parameter"; break;
                 case binding_kind::pack_item: description = "Each iteration preserves the static type of the current pack element."; break;
+                case binding_kind::concept_name: description = "Concept · compile-time constraint"; break;
+                case binding_kind::closure_parameter: description = "Closure parameter"; break;
                 case binding_kind::local: break;
             }
         } else if (const auto* source = std::get_if<template_source>(&name.target)) {
@@ -230,12 +311,17 @@ namespace jvav {
         } else if (const auto* access = std::get_if<member_access>(&name.target)) {
             const auto* member = access->member;
             if (!member) return nullptr;
-            code = (member->method() ? "fun " : "val ") + member->signature();
             description = member->description;
-            if (access->receiver == type_symbol::error) origin = "Jvav · Parameter pack";
-            else if (is_array_type(access->receiver)) origin = "Jvav · Array";
-            else if (access->receiver == type_symbol::register_value) origin = "Jvav · Register";
-            else origin = "Jvav · Operand";
+            if (is_integer(access->receiver)) {
+                code = integer_member_signature(access->receiver, member->name);
+                origin = "Jvav · Built-in type";
+            } else {
+                code = (member->method() ? "fun " : "val ") + member->signature();
+                if (access->receiver == type_symbol::error) origin = "Jvav · Parameter pack";
+                else if (is_array_type(access->receiver)) origin = "Jvav · Array";
+                else if (access->receiver == type_symbol::register_value) origin = "Jvav · Register";
+                else origin = "Jvav · Operand";
+            }
         } else if (const auto* part = std::get_if<target_access>(&name.target)) {
             if (*part == target_access::incomplete) return nullptr;
             if (*part == target_access::receiver) {
@@ -352,10 +438,15 @@ namespace jvav {
         if (const auto* id = std::get_if<symbol_id>(&name.target); id && id->file_index == index &&
             std::holds_alternative<parameter_symbol>(context[*id].value)) parameter = context[*id].name_span.offset;
         if (parameter && files[index].parameter_types.contains(*parameter)) {
-            if (!description.empty()) description += "\n\n";
-            description += "Types in current instances";
-            for (const auto type : files[index].parameter_types.at(*parameter))
-                description += " `" + declarations.spelling(type) + "`";
+            const auto& types = files[index].parameter_types.at(*parameter);
+            const auto* local = std::get_if<binding_name>(&name.target);
+            if (local && local->file_index == index && files[index].locals.at(*parameter).kind == binding_kind::closure_parameter && types.size() == 1 && !code.contains(':')) {
+                code += ": " + declarations.spelling(*types.begin());
+            } else {
+                if (!description.empty()) description += "\n\n";
+                description += "Types in current instances";
+                for (const auto type : types) description += " `" + declarations.spelling(type) + "`";
+            }
         }
         if (!code.empty()) append_signature();
         if (message.empty()) return nullptr;

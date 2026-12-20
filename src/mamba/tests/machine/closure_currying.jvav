@@ -1,0 +1,29 @@
+import std.functional
+
+fun adder<T>(seed: T): (T) -> T = { value -> seed + value }
+fun add(x: int, y: int): int = x + y
+fun greater_than(x: int, y: int64): bool = (int64)x > y
+fun shifted(delta: int): (int, int) -> int = { x, y -> delta + x + y }
+fun transform<A, B>(operation: (A) -> B, value: A): B = operation(value)
+var saved = 0
+fun store_sum(a: int, b: int) { saved = a + b }
+
+fun main(): int {
+    val sum = curry(add)
+    val plus_two = sum(2)
+    val plus_four = sum(4)
+    if (plus_two(3) != 5) return 1
+    if (plus_four(3) != 7) return 2
+    if (curry(add)(1)(41) != 42) return 3
+    val below_two = curry(greater_than)(2)
+    if (!below_two((int64)1)) return 4
+    if (below_two((int64)2)) return 5
+    if (adder(40)(2) != 42) return 6
+    if (curry(shifted(2))(20)(20) != 42) return 7
+    val offset = 2
+    if (!transform({ x -> x > offset }, 40)) return 8
+    if (transform(value: 40, operation: { x -> x + offset }) != 42) return 9
+    curry(store_sum)(40)(2)
+    if (saved != 42) return 10
+    return 0
+}

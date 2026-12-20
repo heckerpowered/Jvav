@@ -1,0 +1,132 @@
+namespace std.crypto.hybrid
+
+import std.memory
+import std.crypto
+import std.crypto.mlkem
+import std.crypto.x25519
+import std.crypto.nist
+
+// RFC 10024 §7, TLS NamedGroup values.
+constexpr val x25519_mlkem768: uint16 = 0x11ec
+constexpr val secp256r1_mlkem768: uint16 = 0x11eb
+constexpr val secp384r1_mlkem1024: uint16 = 0x11ed
+
+enum hybrid_status { success, illegal_parameter, internal_error }
+
+// X25519MLKEM768 has ML-KEM first in both key shares and the combined
+// secret. The two NIST groups put the traditional component first.
+struct hybrid_layout {
+    val point_size: usize
+    val scalar_size: usize
+    val ek_size: usize
+    val ct_size: usize
+    val dk_size: usize
+    val kem_first: bool
+
+    view fun kem_offset(): usize {
+        if (this.kem_first) return 0
+        return this.point_size
+    }
+
+    view fun point_offset(kem_size: usize): usize {
+        if (this.kem_first) return kem_size
+        return 0
+    }
+
+    view fun kem_secret_offset(): usize {
+        if (this.kem_first) return 0
+        return this.scalar_size
+    }
+}
+
+private fun layout(group: uint16): hybrid_layout {
+    if (group == x25519_mlkem768) return hybrid_layout(32, 32, 1184, 1088, 2400, true)
+    if (group == secp256r1_mlkem768) return hybrid_layout(65, 32, 1184, 1088, 2400, false)
+    if (group == secp384r1_mlkem1024) return hybrid_layout(97, 48, 1568, 1568, 3168, false)
+    return hybrid_layout(0, 0, 0, 0, 0, false)
+}
+
+private fun public_share(group: uint16, dst: span<uint8>, private_key: span<view uint8>): bool {
+    if (group == secp256r1_mlkem768) return p256_public_key(dst, private_key)
+    if (group == secp384r1_mlkem1024) return p384_public_key(dst, private_key)
+    x25519_public_key(dst, private_key)
+    return true
+}
+
+private fun agree(group: uint16, dst: span<uint8>, private_key: span<view uint8>,
+                  peer: span<view uint8>): bool {
+    if (group == secp256r1_mlkem768) return p256_shared_secret(dst, private_key, peer)
+    if (group == secp384r1_mlkem1024) return p384_shared_secret(dst, private_key, peer)
+    return x25519_shared_secret(dst, private_key, peer)
+}
+
+/** RFC 10024 §4.1. Use independent fresh randomness for the ephemeral
+ * private key and 64-byte ML-KEM seed. Retain private_key and dk for
+ * tls13_hybrid_finish. All buffers must be disjoint and sized exactly. */
+nodiscard fun tls13_hybrid_client_share(group: uint16, dst: span<uint8>, dk: span<uint8>,
+                                       private_key: span<view uint8>, seed: span<view uint8>): bool {
+    val l = layout(group)
+    if (l.point_size == 0 || private_key.length != l.scalar_size || seed.length != 64) return false
+    if (dk.length != l.dk_size || dst.length != l.point_size + l.ek_size) return false
+    if (!public_share(group, dst.subspan(l.point_offset(l.ek_size), l.point_size), private_key)) return false
+    return mlkem_keygen(dst.subspan(l.kem_offset(), l.ek_size), dk, seed)
+}
+
+/** RFC 10024 §4.2. Write the server share and combined TLS input secret.
+ * Use a fresh ephemeral key and 32 independent random bytes as coins.
+ * Invalid peer input and local failures leave both destinations untouched. */
+nodiscard fun tls13_hybrid_server_share(group: uint16, dst: span<uint8>, secret: span<uint8>,
+                                       private_key: span<view uint8>, client: span<view uint8>,
+                                       coins: span<view uint8>): hybrid_status {
+    val l = layout(group)
+    if (l.point_size == 0 || private_key.length != l.scalar_size || coins.length != 32 ||
+        dst.length != l.point_size + l.ct_size || secret.length != l.scalar_size + 32)
+        return hybrid_status.internal_error
+    if (client.length != l.point_size + l.ek_size) return hybrid_status.illegal_parameter
+
+    var point: uint8[97] = {}
+    val local = span<uint8>(point).subspan(0, l.point_size)
+    if (!public_share(group, local, private_key)) return hybrid_status.internal_error
+    val peer = client.subspan(l.point_offset(l.ek_size), l.point_size)
+    val ek = client.subspan(l.kem_offset(), l.ek_size)
+    var combined: uint8[80] = {}
+    val result = span<uint8>(combined)
+    val dh = result.subspan(l.point_offset(32), l.scalar_size)
+    val kem = result.subspan(l.kem_secret_offset(), 32)
+    if (!agree(group, dh, private_key, peer) ||
+        !mlkem_encapsulate(dst.subspan(l.kem_offset(), l.ct_size), kem, ek, coins)) {
+        secure_zero(result)
+        return hybrid_status.illegal_parameter
+    }
+    val offset = l.point_offset(l.ct_size)
+    for (var i: usize = 0 : i < l.point_size : i += 1) dst[offset + i] = local[i]
+    for (var i: usize = 0 : i < secret.length : i += 1) secret[i] = result[i]
+    secure_zero(result)
+    return hybrid_status.success
+}
+
+/** RFC 10024 §4.3. Write the combined input to the TLS 1.3 key schedule.
+ * Abort on any error. A correct-length ML-KEM ciphertext retains implicit
+ * rejection. Authenticate the transcript before trusting the connection. */
+nodiscard fun tls13_hybrid_finish(group: uint16, secret: span<uint8>, private_key: span<view uint8>,
+                                 dk: span<view uint8>, server: span<view uint8>): hybrid_status {
+    val l = layout(group)
+    if (l.point_size == 0 || private_key.length != l.scalar_size ||
+        dk.length != l.dk_size || secret.length != l.scalar_size + 32) return hybrid_status.internal_error
+    if (server.length != l.point_size + l.ct_size) return hybrid_status.illegal_parameter
+    val peer = server.subspan(l.point_offset(l.ct_size), l.point_size)
+    val ct = server.subspan(l.kem_offset(), l.ct_size)
+    var combined: uint8[80] = {}
+    val result = span<uint8>(combined)
+    if (!agree(group, result.subspan(l.point_offset(32), l.scalar_size), private_key, peer)) {
+        secure_zero(result)
+        return hybrid_status.illegal_parameter
+    }
+    if (!mlkem_decapsulate(result.subspan(l.kem_secret_offset(), 32), dk, ct)) {
+        secure_zero(result)
+        return hybrid_status.internal_error
+    }
+    for (var i: usize = 0 : i < secret.length : i += 1) secret[i] = result[i]
+    secure_zero(result)
+    return hybrid_status.success
+}

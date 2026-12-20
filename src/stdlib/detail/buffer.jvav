@@ -1,0 +1,14 @@
+import std.detail.native
+import std.memory
+
+// Transfer one owned handle to std.io.buffer. Recycled storage must not
+// expose bytes from an earlier allocation.
+unsafe noexcept fun jvav_io_storage(capacity: usize, data: uint8**): object_header* {
+    unsafe {
+        val owner = allocate_elements(capacity, 1, 0)
+        val start = payload(owner)
+        fill_bytes(start, 0, capacity)
+        *data = start
+        return owner
+    }
+}

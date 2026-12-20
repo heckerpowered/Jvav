@@ -6,6 +6,32 @@
 
 \pnum A summary can relate a result to one or more input values, give a set of alternatives, bound a sequence length or express implications of a true predicate. An implication cannot be reversed. For example, a successful representability test narrows the input on its true branch. These summaries may use formulas outside the source grammar for explicit contracts. See \clause{lib.facts}.
 
+\note{Let $x$ and $y$ be \code{int} inputs widened to \code{int64} before computing $r=x^2+y^2$. If the sum fits, $r\geq 2xy$ follows from $(x-y)^2\geq 0$. For $x=y=-2^{31}$ the sum wraps to $-2^{63}$. The relation $r\equiv x^2+y^2\pmod{2^{64}}$ still holds. It gives no guarantee that $r$ is nonnegative.}
+
+\pnum A result test may narrow the entry values in either direction of a proved equivalence. The relation applies to the argument values at the call. A subsequent assignment to the caller's variable does not change those values.
+
+\begin{lstlisting}[language=Jvav]
+fun shipping_fee(total: int): int {
+    if (total >= 9900) return 0
+    return 800
+}
+\end{lstlisting}
+
+\note{The only possible fees are 0 and 800. A fee of 0 implies that the original total was at least 9900. Conversely, every such total gives a fee of 0.}
+
+\pnum A loop invariant holds at the first test and is preserved by every step that reaches the next test. A proof of termination by descent must establish a strict decrease in a well-founded order on every continuing step. A guarantee on normal returns alone gives no such proof.
+
+\note{For an \code{int} parameter $n\geq 0$, let $i$ start at zero and advance by one while $i<n$. Adding each $i$ to an initially zero \code{int64} accumulator gives $i(i-1)/2$ at the test and $n(n-1)/2$ on exit. These formulas use mathematical integers. The bound fits the accumulator. An \code{int} accumulator could wrap.}
+
+\clausebreak
+\pnum A counterexample to a postcondition must satisfy the entry requirements and reach a normal return that violates the postcondition. An unsuccessful proof does not by itself establish that such an input exists.
+
+\note{For two nonnegative \code{int} arguments $a=b=2^{30}$, evaluating \code{(a + b) / 2} wraps the sum to $-2^{31}$. The result $-2^{30}$ violates \code{ensures result >= 0}. A diagnostic may choose any such counterexample. The arguments need not be minimal.}
+
+\pnum Comparison of two implementations must account for the admitted inputs, normal results, effects and exceptional or nonterminating behavior. Equality on a sample of inputs or only on the intersection of two different input domains does not establish equivalence.
+
+\note{An analysis may report idempotence, monotonicity, commutativity or associativity by comparing multiple applications on their admitted domains. Each application must meet its own preconditions. These reports introduce no declaration specifiers.}
+
 \end{draftclause}
 
 \begin{draftclause}{Safety and resource contracts}{effect.safety}
@@ -15,5 +41,7 @@
 \pnum An ordinary call must prove the safety obligations. In \code{unsafe} the caller can take responsibility for an unproved safety condition. Known contradictions are errors. This does not discharge ordinary \code{requires} clauses. External headers may express requirements but cannot claim postconditions.
 
 \pnum \code{\_\_exclusive(h)} describes exclusive access to a resource identified by a by-value pointer, enumeration or handle parameter. A requirement demands that access on entry. \code{ensures \_\_exclusive(h)} establishes it on normal return and \code{ensures !\_\_exclusive(h)} releases it. A parameter admits at most one exclusive access condition at entry and one at exit. Copies naming the same tracked resource share its state. A second acquisition while held or a use requiring exclusive access after release is invalid.
+
+\note{An access requirement can bound the permitted region without identifying every access. For a loop that writes zero once to each element with index $0\leq i<n$, a stronger summary can state both the written region and the value of every element on normal return. A release that can fail requires a check of its result or the resource state before retrying.}
 
 \end{draftclause}

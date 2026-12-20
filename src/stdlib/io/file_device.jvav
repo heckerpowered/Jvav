@@ -1,7 +1,7 @@
 // jvav:target hosted
 namespace std.io.file.device
 
-/** The runtime unmaps the original range on the last release. */
+/** The last owner unmaps the original range on release. */
 class file_mapping
 
 // The path is NUL-terminated. Empty files and failures need no owner.

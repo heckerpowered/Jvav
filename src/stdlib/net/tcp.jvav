@@ -23,40 +23,27 @@ struct tcp_transfer {
     val error: int
 }
 
-// Reserve one byte for the terminator, including for a sliced string view.
-private fun copy_address(dst: span<uint8>, address: string_view): bool {
-    if (address.empty() || address.size() >= dst.length) return false
-    for (var i: usize = 0 : i < address.size() : i += 1) {
-        if (address[i] == 0) return false
-        dst[i] = address[i]
-    }
-    dst[address.size()] = 0
-    return true
-}
-
 /** Block until connected to a numeric IPv4 or IPv6 address. Ports are in host order. */
 nodiscard fun tcp_connect(address: string_view, port: int): tcp_socket {
-    var text: uint8[46] = {}
-    if (port < 1 || port > 65535 || !copy_address(span<uint8>(text), address)) {
+    if (port < 1 || port > 65535) {
         return tcp_socket(~(uintptr)0, -1)
     }
     var handle = ~(uintptr)0
     unsafe {
-        val status = jvav_tcp_connect(&text[0], port, &handle)
+        val status = jvav_tcp_connect(address, port, &handle)
         return tcp_socket(handle, status)
     }
 }
 
 /** Bind one address family. Port zero requests an available port from the OS. */
 nodiscard fun tcp_listen(address: string_view, port: int): tcp_listener {
-    var text: uint8[46] = {}
-    if (port < 0 || port > 65535 || !copy_address(span<uint8>(text), address)) {
+    if (port < 0 || port > 65535) {
         return tcp_listener(~(uintptr)0, 0, -1)
     }
     var handle = ~(uintptr)0
     var bound_port = 0
     unsafe {
-        val status = jvav_tcp_listen(&text[0], port, &handle, &bound_port)
+        val status = jvav_tcp_listen(address, port, &handle, &bound_port)
         return tcp_listener(handle, bound_port, status)
     }
 }
@@ -111,7 +98,7 @@ nodiscard fun tcp_socket.write_all(src: span<view uint8>): tcp_transfer {
 /** Send UTF-8 bytes including embedded zeros, without a terminator or newline. */
 nodiscard fun tcp_socket.write_text(text: string_view): tcp_transfer {
     if (!this.is_open()) return tcp_transfer(0, -1)
-    var chunk: uint8[4096] = {}
+    var chunk: uint8[2048] = {}
     var sent: usize = 0
     while (sent < text.size()) {
         var count: usize = 0

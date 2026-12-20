@@ -11,6 +11,7 @@ permissions:
 
 env:
   JVAV_VERSION: 0.1.${{ github.run_number }}
+  PNPM_VERSION: 10.34.10
 
 jobs:
   build:
@@ -25,10 +26,13 @@ jobs:
         include:
           - runner: ubuntu-24.04
             platform: linux-x64
+            target: linux-x64
           - runner: macos-15
             platform: macos-arm64
+            target: darwin-arm64
           - runner: windows-2025
             platform: windows-x64
+            target: win32-x64
 
     steps:
       - uses: actions/checkout@v6
@@ -47,11 +51,12 @@ jobs:
       - name: Configure macOS
         if: runner.os == 'macOS'
         run: |
-          brew install llvm@20
+          brew install llvm@20 zstd
           llvm="$(brew --prefix llvm@20)"
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER="$llvm/bin/clang" -DCMAKE_CXX_COMPILER="$llvm/bin/clang++" \
             -DCMAKE_OSX_SYSROOT="$(xcrun --sdk macosx --show-sdk-path)" \
+            -Dzstd_STATIC_LIBRARY="$(brew --prefix zstd)/lib/libzstd.a" \
             -DLLVM_DIR="$llvm/lib/cmake/llvm" -DMAMBA_LINK_LLVM_STATIC=ON
 
       - name: Configure Windows
@@ -83,13 +88,13 @@ jobs:
             "-DLLVM_DIR=$llvm/lib/cmake/llvm" -DMAMBA_LINK_LLVM_STATIC=ON
 
       # Require LLVM explicitly so a missing backend cannot silently ship.
-      - name: Build compiler, runtime and language server
-        run: cmake --build build --config Release --parallel 3 --target project mamba_llvm mamba_runtime mamba_runtime_freestanding lsp
+      - name: Build compiler and language server
+        run: cmake --build build --config Release --parallel 3 --target project mamba_llvm lsp
 
       - name: Package toolchain
         shell: bash
         run: |
-          mkdir -p "$TOOLCHAIN"/{bin,lib,licenses} dist
+          mkdir -p "$TOOLCHAIN"/{bin,licenses} dist
           cp -R src/stdlib "$TOOLCHAIN/"
           cp LICENSE "$TOOLCHAIN/"
           cp build/_deps/boost-src/LICENSE_1_0.txt "$TOOLCHAIN/licenses/boost.txt"
@@ -101,16 +106,15 @@ jobs:
             archive="$TOOLCHAIN.zip"
             cp build/Release/project.exe "$TOOLCHAIN/bin/mamba.exe"
             cp build/Release/lsp.exe "$TOOLCHAIN/bin/"
-            cp build/Release/mamba_runtime.lib build/Release/mamba_runtime_freestanding.lib "$TOOLCHAIN/lib/"
             cmake -E tar cf "dist/$archive" --format=zip "$TOOLCHAIN"
-            echo "LSP=../../$TOOLCHAIN/bin/lsp.exe" >> "$GITHUB_ENV"
           else
             archive="$TOOLCHAIN.tar.gz"
             cp build/project "$TOOLCHAIN/bin/mamba"
             cp build/lsp "$TOOLCHAIN/bin/"
-            cp build/libmamba_runtime.a build/libmamba_runtime_freestanding.a "$TOOLCHAIN/lib/"
+            if [[ "$RUNNER_OS" == macOS ]]; then
+              cp "$(brew --prefix zstd)/LICENSE" "$TOOLCHAIN/licenses/zstd.txt"
+            fi
             tar -czf "dist/$archive" "$TOOLCHAIN"
-            echo "LSP=../../$TOOLCHAIN/bin/lsp" >> "$GITHUB_ENV"
           fi
           echo "TOOLCHAIN_ARCHIVE=$archive" >> "$GITHUB_ENV"
 
@@ -121,11 +125,20 @@ jobs:
       - name: Package VS Code extension
         working-directory: src/vscode
         shell: bash
+        env:
+          EXE: ${{ runner.os == 'Windows' && '.exe' || '' }}
         run: |
-          npm install --global pnpm@10
+          npm install --global "pnpm@$PNPM_VERSION"
           pnpm install --frozen-lockfile --ignore-scripts
-          pnpm run package "$LSP"
-          cp *.vsix "../../dist/$VSIX"
+          pnpm run package "../../$TOOLCHAIN/bin/lsp$EXE" "../../$TOOLCHAIN/bin/mamba$EXE"
+          cp "jvav-${{ matrix.target }}-$JVAV_VERSION.vsix" "../../dist/$VSIX"
+
+      - name: Check the tools inside the VSIX
+        shell: bash
+        run: |
+          python=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then python=python; fi
+          "$python" src/vscode/check-package.py "dist/$VSIX" "$TOOLCHAIN" "${{ matrix.target }}" "$JVAV_VERSION"
 
       - name: Upload Mamba toolchain
         uses: actions/upload-artifact@v7
@@ -198,8 +211,8 @@ jobs:
             echo
             echo "## Downloads"
             echo
-            echo '- **jvav-toolchain** — Mamba compiler, language server, runtime and standard library.'
-            echo '- **jvav-vscode** — VS Code extension with a built-in language server.'
+            echo '- **jvav-toolchain** — Mamba compiler, language server and standard library.'
+            echo '- **jvav-vscode** — VS Code extension with the Mamba compiler and language server.'
           } > "$RUNNER_TEMP/release.md"
 
       - name: Publish this commit's packages
@@ -238,3 +251,48 @@ jobs:
           latest=false
           if [[ "$head" == "$GITHUB_SHA" ]]; then latest=true; fi
           gh release edit "$tag" --draft=false --latest="$latest"
+
+  marketplace:
+    name: Publish VS Code extension
+    needs: release
+    if: github.repository == 'heckerpowered/Jvav' && vars.JVAV_PUBLISH_MARKETPLACE == 'true'
+    runs-on: ubuntu-24.04
+    concurrency: jvav-marketplace
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - name: Install the pinned publishing tools
+        working-directory: src/vscode
+        run: |
+          npm install --global "pnpm@$PNPM_VERSION"
+          pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Fetch the published release for the current main commit
+        id: packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          if [[ "$head" != "$GITHUB_SHA" ]]; then
+            echo "::notice::Skipping Marketplace upload because main has moved on."
+            exit 0
+          fi
+          gh release download "v$JVAV_VERSION" --pattern 'jvav-vscode-*.vsix' --pattern SHA256SUMS --dir dist
+          cd dist
+          packages=(jvav-vscode-{linux-x64,macos-arm64,windows-x64}.vsix)
+          sha256sum "${packages[@]}" > actual
+          grep '  jvav-vscode-.*\.vsix$' SHA256SUMS | diff -u - actual
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Publish all three platforms with Marketplace Trusted Publishing
+        if: steps.packages.outputs.ready == 'true'
+        working-directory: src/vscode
+        run: pnpm exec vsce publish --oidc --skip-duplicate --packagePath ../../dist/jvav-vscode-{linux-x64,macos-arm64,windows-x64}.vsix

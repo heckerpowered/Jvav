@@ -47,6 +47,10 @@ def check_calls(root, machine_only):
     fixtures = [
         ("callbacks", "round_trip", [HERE / "callbacks.c"]),
         ("currying", "main", []),
+        ("generic_currying", "main", []),
+        ("closures", "main", []),
+        ("closure_composition", "main", []),
+        ("closure_currying", "main", []),
     ]
     for name, entry, caller in fixtures:
         source = HERE / (name + ".jvav")
@@ -64,6 +68,10 @@ def check_calls(root, machine_only):
             for flags in ([], ["-O2"]):
                 compile_object(obj, "-c", *flags, source)
                 execute(obj, *caller)
+            if name == "closure_currying":
+                ir = root / "curry.ll"
+                compile_object(ir, "--emit-llvm", source)
+                assert not re.search(r"call .*@(malloc|calloc|realloc|jvav_rt_)", ir.read_text())
 
 
 def check_lookup(root, machine_only):
@@ -75,6 +83,8 @@ using operation = (arg: int) -> int
 struct table { var apply: (int) -> int }
 fun inc(x: int): int = x + 1
 fun dec(x: int): int = x - 1
+fun offset(n: int): operation = { x -> x + n }
+fun run(op: operation, x: int): int = op(x)
 """)
     user = root / "user.jvav"
     user.write_text("""import operations
@@ -92,6 +102,11 @@ fun main(): int {
     if (callbacks.apply(41) != 42) return 6
     val again: (int) -> int = callbacks.apply
     if ((again)(41) != 42) return 7
+    val first = offset(2)
+    if (run(first, 40) != 42) return 8
+    if (run(inc, 41) != 42) return 9
+    val extra = 3
+    if (run({ n -> n + extra }, 39) != 42) return 10
     return 0
 }
 """)
@@ -171,6 +186,20 @@ def check_diagnostics(root):
         ("pure fun f(op: () -> int): int = op()", "pure function"),
         ("noalloc fun f(op: () -> int): int = op()", "noalloc"),
         ("isolated fun f(op: () -> int): int = op()", "isolated"),
+        ("fun f() { val bad = { x -> x } }", "cannot infer the type of 'x'"),
+        ("fun f(): (int) -> int = { a, b -> a }", "expected 1 closure parameter"),
+        ("fun f(): (int) -> int = { x: bool -> 1 }", "closure parameter 'x' has type bool"),
+        ("fun f(): (int) -> int = { x -> x > 0 }", "expected int for the return value"),
+        ("fun f(x: int): (int) -> int = { n -> x = n }", "read-only variable"),
+        ("fun f(x: view int): () -> int = { -> x }", "cannot capture borrowed parameter"),
+        ("fun f(x: int*): () -> int* = { -> x }", "cannot capture 'x'"),
+        ('using callback = extern "C" (int) -> int\nfun f(n: int): callback = { x -> n + x }', "native function pointer"),
+        ('extern "" fun use(f: (int) -> int): int\nfun f(n: int): int = use({ x -> x + n })', "native function pointer"),
+        ('using callback = extern "" () -> int\nfun f(n: int): () -> callback = { -> { -> n } }', "native function pointer"),
+        ("fun f(n: int): bool { val saved = { -> n }; return saved != nullptr }", "cannot be compared"),
+        ("struct table { val apply: () -> int }\nfun f(n: int) { val t = table({ -> n }) }", "native function pointer"),
+        ("fun f(n: int) { var op = { -> n }; val saved = op; op = { -> saved() } }", "its own environment"),
+        ("enum fault { e }\nfun fail(): int { throw fault.e }\nfun f(): () -> int = { -> fail() }", "escape from this closure"),
         ("enum fault { error }\nfun bad(): int { throw fault.error }\nval ref = bad", "function value"),
     ]
     for modifier in ("consteval", "unsafe", "forceinline"):
@@ -195,4 +224,4 @@ with tempfile.TemporaryDirectory() as directory:
     check_lookup(root, options.machine_only)
     check_windows(root, options.machine_only)
     check_diagnostics(root)
-print("Native callbacks, function selection, layout and diagnostics passed")
+print("Native callbacks, closures, currying, layout and diagnostics passed")

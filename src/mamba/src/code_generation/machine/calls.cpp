@@ -35,8 +35,10 @@ namespace mamba::machine {
         for (const auto& [name, field] : record.fields) {
             if (is_struct_type(field) || is_fixed_array(field)) return {};
             const auto scalar = register_type(field);
-            if (scalar == type_symbol::error || scalar == type_symbol::real) return {};
-            components.push_back(scalar);
+            if (scalar == type_symbol::error) return {};
+            // The private record convention returns every component through
+            // a general register. Preserve the bits of a floating field.
+            components.push_back(scalar == type_symbol::real ? integer_type(64, true) : scalar);
         }
         return components;
     }

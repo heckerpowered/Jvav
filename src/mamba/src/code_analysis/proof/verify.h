@@ -11,6 +11,14 @@ namespace mamba::proof {
         const named_scalar* range = nullptr;
     };
 
+    // During inference a previous summary of the caller is not an
+    // admissible assumption. It may contain the obligation being tested.
+    [[nodiscard]] bool implied(const compilation_context& context, symbol_id function, node_id site, obligation goal);
+
+    // A partial call must not silently narrow the set of admitted inputs.
+    [[nodiscard]] bool defined_preconditions(const compilation_context& context, symbol_id function);
+    [[nodiscard]] bool accepts_constants(const compilation_context& context, symbol_id function, std::span<const decimal_bound> values);
+
     // Only a completed proof may remove a diagnostic. A refutation adds
     // source-located evidence to the same diagnostic for CLI and LSP clients.
     [[nodiscard]] bool verify(const compilation_context& context, symbol_id function, node_id site,

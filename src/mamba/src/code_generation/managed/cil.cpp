@@ -166,6 +166,8 @@ namespace mamba::managed::cil {
                 case load_static:  out.u1(0x7e); out.u4(0x04000001 + index); return;
                 case store_static: out.u1(0x80); out.u4(0x04000001 + index); return;
                 case thread_fence: return call_member(out, member_ref::memory_barrier);
+                case double_to_bits: return call_member(out, member_ref::double_to_bits);
+                case bits_to_double: return call_member(out, member_ref::bits_to_double);
                 case call:         out.u1(0x28); out.u4(0x06000001 + index); return;
                 case duplicate:    return out.u1(0x25);
                 case discard:      return out.u1(0x26);

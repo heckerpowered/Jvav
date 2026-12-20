@@ -56,7 +56,7 @@
             }
         },
         {
-            "match": "\\b(struct|class|union)\\s+([A-Za-z_][A-Za-z_0-9]*)\\b(?=\\s*(?:<|\\{|$))",
+            "match": "\\b(struct|class|union|interface|concept)\\s+([A-Za-z_][A-Za-z_0-9]*)\\b(?=\\s*(?:<|:|\\{|$))",
             "captures": {
                 "1": { "name": "storage.type.jvav" },
                 "2": { "name": "entity.name.type.struct.jvav" }
@@ -125,12 +125,15 @@
             }
         },
         {
-            "match": "(:|->)\\s*(?:[A-Za-z_][A-Za-z_0-9]*\\s*\\.\\s*)*([A-Za-z_][A-Za-z_0-9]*)\\b(?=\\s*(?:[*;,){]|=(?!=)|$))",
+            "match": "(:|(?<=\\))\\s*->)\\s*(?:[A-Za-z_][A-Za-z_0-9]*\\s*\\.\\s*)*([A-Za-z_][A-Za-z_0-9]*)\\b(?=\\s*(?:[*;,){]|->|=(?!=)|$))",
             "captures": {
                 "1": { "name": "punctuation.separator.type.jvav" },
                 "2": { "name": "entity.name.type.jvav" }
             }
         },
+        { "name": "keyword.control.jvav", "match": "\\belse\\b(?=\\s*->)|\\bmatch\\b(?=\\s*(?:\\(.*\\)\\s*)?\\{)" },
+        { "name": "variable.parameter.jvav", "match": "\\b[A-Za-z_][A-Za-z_0-9]*\\b(?=\\s*(?:,\\s*[A-Za-z_][A-Za-z_0-9]*\\s*)*->)" },
+        { "name": "keyword.operator.lambda.jvav", "match": "->" },
         {
             "match": "\\b(namespace|import)\\s+([A-Za-z_][A-Za-z_0-9]*(?:\\s*\\.\\s*[A-Za-z_][A-Za-z_0-9]*)*)",
             "captures": {
@@ -149,8 +152,8 @@
         { "name": "storage.type.jvav", "match": "\\bregister\\b(?=\\s*(?:\\[\\s*\\]|(?:\\([^{};]*\\)\\s*)?[A-Za-z_][A-Za-z_0-9]*\\s*[:=]))" },
         { "name": "storage.modifier.jvav", "match": "\\bearly\\b(?=\\s+(?:out|inout)\\b)" },
         { "name": "storage.modifier.jvav", "match": "\\b(?:in|out|inout|temporary)\\b(?=\\s*(?:\\([^{};]*\\)\\s*)?[A-Za-z_][A-Za-z_0-9]*\\s*:)" },
-        { "name": "storage.type.jvav", "match": "\\b(?:fun|enum|struct|class|var|val)\\b" },
-        { "name": "storage.modifier.jvav", "match": "\\b(?:static|mut|view|volatile|unsafe|public|private|pure|noalloc|isolated|noreturn|nodiscard|requires|ensures|noexcept|constexpr|consteval|inline|forceinline|const|extern|namespace|import|override|final)\\b" },
+        { "name": "storage.type.jvav", "match": "\\b(?:fun|enum|struct|class|concept|interface|type|is|var|val)\\b" },
+        { "name": "storage.modifier.jvav", "match": "\\b(?:static|mut|view|volatile|unsafe|public|private|pure|noalloc|isolated|noreturn|nodiscard|where|requires|ensures|noexcept|constexpr|consteval|inline|forceinline|const|extern|namespace|import|override|final)\\b" },
         { "name": "keyword.operator.pack.jvav", "match": "\\.\\.\\." },
         { "name": "keyword.control.jvav", "match": "\\bin\\b(?=\\s+[A-Za-z_][A-Za-z_0-9]*\\s*\\))" },
         { "name": "keyword.control.jvav", "match": "\\b(?:if|else|for|while|do|break|continue|return|discard|try|throw|catch)\\b" },

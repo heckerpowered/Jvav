@@ -97,6 +97,7 @@ namespace jvav {
         const auto* binding = std::get_if<binding_name>(&name.target);
         const auto* field = std::get_if<field_name>(&name.target);
         std::optional<source_span> scope;
+        auto scope_file = field ? field->owner.file_index : index;
         if (binding) {
             const auto& local = files[binding->file_index].locals.at(binding->offset);
             if (local.label_target && replacement && find_register(*local.label_target, replacement->as_string())) return nullptr;
@@ -112,6 +113,10 @@ namespace jvav {
             const auto* param = std::get_if<parameter_symbol>(&context[*id].value);
             if (param) {
                 if (const auto owner = template_origin(param->function)) scope = definition(*owner).span;
+            }
+            if (!scope) {
+                scope = closure_rename_scope(*id);
+                if (scope) scope_file = id->file_index;
             }
             if (!scope) {
                 // Named VM slots share the source declaration. Limit the
@@ -154,7 +159,7 @@ namespace jvav {
                     if (replacement && word != old && spelling == word) {
                         if (family && hit.declaration && context.files[i].scope.name == context.files[family->file_index].scope.name &&
                             (primary_of(hit.target) || std::holds_alternative<type_symbol>(hit.target))) return nullptr;
-                        if (scope && i == (field ? field->owner.file_index : index) && hit.span.offset >= scope->offset &&
+                        if (scope && i == scope_file && hit.span.offset >= scope->offset &&
                             hit.span.offset < scope->offset + scope->length) return nullptr;
                     }
                     continue;

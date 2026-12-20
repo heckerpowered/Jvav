@@ -2,6 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vscode = require('vscode');
 const { LanguageClient, State } = require('vscode-languageclient/node');
+const { registerDebugging } = require('./debug');
 
 let shutdown;
 
@@ -100,11 +101,81 @@ function registerTemplates(context, getClient) {
     );
 }
 
+function registerProofs(context, getClient, readFile) {
+    const output = vscode.window.createOutputChannel('Jvav 分析');
+    context.subscriptions.push(output);
+
+    async function previousVersion(document) {
+        if (document.uri.scheme === 'file' && document.isDirty) {
+            const saved = await readFile(document.uri);
+            if (saved.text !== undefined) return { text: saved.text, label: '上次保存' };
+        }
+        const selected = await vscode.window.showOpenDialog({
+            canSelectMany: false, openLabel: '选择旧版源码', filters: { Jvav: ['jvav'] }
+        });
+        if (!selected) return;
+        const file = await readFile(selected[0]);
+        if (file.text === undefined) throw new Error('无法读取旧版源码。');
+        return { text: file.text, label: selected[0].fsPath };
+    }
+
+    function register(command, compare) {
+        return vscode.commands.registerCommand(command, async () => {
+            const editor = vscode.window.activeTextEditor;
+            if (!editor || editor.document.languageId !== 'jvav') return;
+            const client = getClient();
+            if (!client?.isRunning()) return vscode.window.showInformationMessage('Jvav 语言服务尚未就绪。');
+            const { document } = editor;
+            const version = document.version;
+            const { line, character } = editor.selection.active;
+            const params = { textDocument: { uri: document.uri.toString(), version }, position: { line, character } };
+            const current = () => getClient() === client && !document.isClosed && document.version === version;
+            try {
+                const baseline = compare ? await previousVersion(document) : undefined;
+                if (!current() || (compare && !baseline)) return;
+                if (baseline) params.previousText = baseline.text;
+                const method = compare ? 'jvav/compareFunction' : 'jvav/analyzeFunction';
+                const result = await client.sendRequest(method, params);
+                if (!current()) return;
+                if (!result) return vscode.window.showInformationMessage('请将光标放在函数定义内。');
+                output.clear();
+                if (compare) {
+                    const status = { equivalent: '等价', different: '不等价', unknown: '未能证明' }[result.status];
+                    output.appendLine(result.function + '  ·  ' + status);
+                    output.appendLine('旧版  ' + baseline.label);
+                    output.appendLine('新版  ' + document.fileName);
+                    output.appendLine(result.explanation);
+                    if (result.counterexample) {
+                        const { inputs, before, after } = result.counterexample;
+                        output.appendLine('反例  ' + result.function + '(' +
+                            inputs.map(input => input.name + ' = ' + input.value).join(', ') + ')');
+                        output.appendLine('旧版  ' + before);
+                        output.appendLine('新版  ' + after);
+                    }
+                } else {
+                    output.appendLine(result.signature);
+                    for (const fact of result.ensures) output.appendLine('    ensures ' + fact);
+                    output.appendLine('');
+                    for (const line of [...result.properties, ...result.observations]) output.appendLine(line);
+                    if (result.limitation) output.appendLine(result.limitation);
+                }
+                output.show(true);
+            } catch (error) {
+                if (current()) void vscode.window.showErrorMessage('Jvav 函数分析失败。\n' + error.message);
+            }
+        });
+    }
+
+    context.subscriptions.push(register('jvav.analyzeFunction', false), register('jvav.compareFunction', true));
+}
+
 async function activate(context) {
+    const stopDebugging = registerDebugging(context);
     const executable = process.platform === 'win32' ? 'lsp.exe' : 'lsp';
     const bundled = context.asAbsolutePath('dist/' + executable);
     let client;
     registerTemplates(context, () => client);
+    registerProofs(context, () => client, readFile);
     let stateListener;
     let executableWatcher;
     let configuration;
@@ -256,7 +327,7 @@ async function activate(context) {
     shutdown = async () => {
         configuration = undefined;
         executableWatcher?.dispose();
-        await pending;
+        await Promise.all([pending, stopDebugging()]);
         await stopServer();
     };
     context.subscriptions.push(

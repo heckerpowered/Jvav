@@ -1,0 +1,165 @@
+// jvav:target arm64
+namespace std.io.buffer
+
+import std.io
+import std.format.integer
+import std.memory
+import std.intrinsic.aarch64
+
+// Printable indices relative to 'A'. Slots 0..7 and 16..23 hold the
+// current and next eight-digit prefixes, including leading zeroes.
+private consteval fun digit_index(n: int): string {
+    val digits = { "I", "J", "K", "L", "M", "N", "O", "P", "Y", "Z" }
+    if (n < 0 || n >= digits.length) return ""
+    return digits[n]
+}
+
+private consteval fun decimal_indices(width: int): string {
+    val low = { "A", "B", "C", "D", "E", "F", "G", "H" }
+    val high = { "Q", "R", "S", "T", "U", "V", "W", "X" }
+    var prefix = ""
+    var next = ""
+    for (var j: int = 11 - width : j < 8 : j += 1) {
+        if (j < 0) return ""
+        prefix = prefix + low[j]
+        next = next + high[j]
+    }
+    // Allow a full block to cross into the next hundred. '[' selects LF.
+    var result = ""
+    for (var i: int = 0 : i * width < 100 * width + 128 : i += 1) {
+        if (i == 100) prefix = next
+        result = result + prefix + digit_index(i / 10 % 10) + digit_index(i % 10) + "["
+    }
+    return result
+}
+
+// x0..x7 are the arguments in order. Only caller-saved registers are used.
+// The first and last blocks may overlap an adjacent block. All other
+// destinations are 128-byte aligned, even across a decimal carry.
+private unsafe noexcept fun write_blocks(dst: uint8*, indices: uint8*, stride: usize, last: uint8*, prefix: uint64, low: uint64, high: uint64, bias: uint64) {
+    mov(x9, x0)
+    mov(v0.d[1], x5)
+    mov(v1.d[1], x6)
+    mov(x10, 0x3030303030303030)
+    label(hundred)
+    rev(x11, x4)
+    mov(v0.d[0], x11)
+    // Bias ASCII digits to 246..255 so an integer increment propagates
+    // decimal carries. Wrapped bytes are zero, other bytes need -6 after
+    // masking to one nibble. Restore ASCII for the following prefix.
+    add(x4, x4, x7)
+    add(x4, x4, 1)
+    and(x11, x4, 0x8080808080808080)
+    lsr(x11, x11, 7)
+    and(x4, x4, 0x0f0f0f0f0f0f0f0f)
+    add(x11, x11, x11, lsl(1))
+    add(x4, x4, x10)
+    sub(x4, x4, x11, lsl(1))
+    rev(x11, x4)
+    mov(v1.d[0], x11)
+    label(block)
+    sub(x12, x0, x9)
+    add(x12, x1, x12)
+    ldp(q16, q17, [x12])
+    ldp(q18, q19, [x12, 32])
+    ldp(q20, q21, [x12, 64])
+    ldp(q22, q23, [x12, 96])
+    tbl(v16.16b, {v0.16b, v1.16b}, v16.16b)
+    tbl(v17.16b, {v0.16b, v1.16b}, v17.16b)
+    tbl(v18.16b, {v0.16b, v1.16b}, v18.16b)
+    tbl(v19.16b, {v0.16b, v1.16b}, v19.16b)
+    tbl(v20.16b, {v0.16b, v1.16b}, v20.16b)
+    tbl(v21.16b, {v0.16b, v1.16b}, v21.16b)
+    tbl(v22.16b, {v0.16b, v1.16b}, v22.16b)
+    tbl(v23.16b, {v0.16b, v1.16b}, v23.16b)
+    stp(q16, q17, [x0])
+    stp(q18, q19, [x0, 32])
+    stp(q20, q21, [x0, 64])
+    stp(q22, q23, [x0, 96])
+    cmp(x0, x3)
+    b_eq(done)
+    and(x0, x0, -128)
+    add(x0, x0, 128)
+    cmp(x0, x3)
+    csel(x0, x0, x3, lo)
+    sub(x12, x0, x9)
+    cmp(x12, x2)
+    b_lo(block)
+    add(x9, x9, x2)
+    b(hundred)
+    label(done)
+    ret()
+}
+
+private unsafe noexcept fun write_hundreds<Width: int>(dst: uint8*, first: int, groups: usize) {
+    val mask: string_view = decimal_indices(Width)
+    val stride = (usize)Width * 100
+    var indices: uint8[1228] = {}
+    for (var i: usize = 0 : i < stride + 128 : i += 1) {
+        indices[i] = (uint8)(mask[i] - 'A')
+    }
+    var value = first / 100
+    var prefix: uint64 = 0x3030303030303030
+    for (var shift: int = 0 : value > 0 : shift += 8) {
+        prefix |= (uint64)(value % 10) << shift
+        value /= 10
+    }
+    unsafe {
+        val last = (uint8*)((uintptr)dst + groups * stride - 128)
+        write_blocks(dst, &indices[0], stride, last, prefix, 0x3736353433323130, 0x0a3938, 0xc6c6c6c6c6c6c6c6)
+    }
+}
+
+// Reserve whole lines only. An exact fill, including its flush and failure
+// edge, belongs to the original scalar call. No bytes are sent here.
+private unsafe noexcept inline fun append_lines<Width: int>(buffer: buffered_stream, first: int, limit: int): int {
+    val width = (usize)Width
+    val data = buffer.bytes
+    val start = buffer.used
+    if (start >= data.length) return first
+    var available = (data.length - start - 1) / width
+    if (available > (usize)(limit - first)) available = (usize)(limit - first)
+    val skip = (usize)first % 100
+    if (skip != 0 || available < 100) {
+        var count: usize = 100 - skip
+        if (count > available) count = available
+        if (count < 4) return first
+        val offset = skip * width
+        var scratch: uint8[1100] = {}
+        val bytes = count * width
+        if (bytes > data.length - start) return first
+        if (offset >= scratch.length || 100 * width > scratch.length) return first
+        unsafe {
+            write_hundreds<Width>(&scratch[0], first - (int)skip, 1)
+            val tail = data.subspan(start, bytes)
+            copy_bytes(tail.data, &scratch[offset], tail.length)
+        }
+        buffer.used = start + count * width
+        return first + (int)count
+    }
+    val groups = available / 100
+    val count = groups * 100
+    unsafe { write_hundreds<Width>(&data[start], first, groups) }
+    buffer.used = start + count * width
+    return first + (int)count
+}
+
+private inline fun stop_before(limit: int, boundary: int): int {
+    if (limit < boundary) return limit
+    return boundary
+}
+
+private unsafe noexcept inline fun try_write_integer_lines(buffer: buffered_stream, first: int, limit: int): int
+    batch_for(std.io.println, buffered_output) {
+    if (first < 100 || limit - first < 100) return first
+    unsafe {
+        if (first < 1000) return append_lines<4>(buffer, first, stop_before(limit, 1000))
+        if (first < 10000) return append_lines<5>(buffer, first, stop_before(limit, 10000))
+        if (first < 100000) return append_lines<6>(buffer, first, stop_before(limit, 100000))
+        if (first < 1000000) return append_lines<7>(buffer, first, stop_before(limit, 1000000))
+        if (first < 10000000) return append_lines<8>(buffer, first, stop_before(limit, 10000000))
+        if (first < 100000000) return append_lines<9>(buffer, first, stop_before(limit, 100000000))
+        if (first < 1000000000) return append_lines<10>(buffer, first, stop_before(limit, 1000000000))
+        return append_lines<11>(buffer, first, limit)
+    }
+}

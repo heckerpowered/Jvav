@@ -67,15 +67,20 @@
   \label{par:\clauseid:\theclauseparagraph}%
   \llap{\sffamily\fontsize{7.5}{9}\selectfont\color{paragraphgray}\theclauseparagraph\hspace{3mm}}%
   \ignorespaces}
+% Long clauses may break at a paragraph boundary without restarting the
+% paragraph counter or detaching a note from its example.
+\newcommand{\clausebody}{%
+  \noindent\hspace*{\bodyinset}%
+  \begin{minipage}[t]{\dimexpr\linewidth-\bodyinset\relax}%
+  \bodyspacing\ignorespaces}
+\newcommand{\clausebreak}{\end{minipage}\par\allowbreak\clausebody}
 % Keep the heading on the page grid. Tables, listings and notes inherit the narrower line width.
 \newenvironment{draftclause}[2]{%
   \def\clauseid{#2}%
-  \par\addvspace{11pt}\refstepcounter{subsection}\label{clause:#2}%
+  \par\addvspace{11pt}\noindent\refstepcounter{subsection}\label{clause:#2}%
   {\sffamily\bfseries\fontsize{14.5}{17}\selectfont\textcolor{blueink}{\thesubsection}\enspace #1%
    \hfill{\normalfont\ttfamily\small\color{slate}[#2]}\par}\nopagebreak
-  \noindent\hspace*{\bodyinset}%
-  \begin{minipage}[t]{\dimexpr\linewidth-\bodyinset\relax}%
-  \bodyspacing\ignorespaces
+  \clausebody
 }{\end{minipage}\par}
 \newcommand{\example}[1]{\par{\sffamily\bfseries\small\color{slate}\draftexample}\enspace #1\par}
 \newcommand{\note}[1]{\par\addvspace{8pt}\begingroup
@@ -89,7 +94,7 @@
   \renewcommand{\arraystretch}{1.28}\setlength\tabcolsep{6pt}%
   \tabularx{\linewidth}{@{}#1@{}}\toprule}{\bottomrule\endtabularx\endgroup\par}
 \lstdefinelanguage{Jvav}{
-  morekeywords={constant_time,operator,unsafe,volatile,sizeof,alignof,offsetof,alignas,pack,union,nullptr,fun,extern,enum,struct,namespace,import,public,private,if,else,return,val,var,while,for,do,break,continue,pure,noalloc,isolated,noreturn,nodiscard,discard,distinct,using,requires,ensures,noexcept,throw,try,catch,inline,forceinline,constexpr,consteval,static,mut,view,defer,context,transition,true,false},
+  morekeywords={constant_time,operator,unsafe,volatile,sizeof,alignof,offsetof,alignas,pack,union,class,interface,concept,type,is,where,in,nullptr,fun,extern,enum,struct,namespace,import,public,private,if,else,match,return,val,var,while,for,do,break,continue,pure,noalloc,isolated,noreturn,nodiscard,discard,distinct,using,requires,ensures,noexcept,throw,try,catch,inline,forceinline,constexpr,consteval,static,mut,view,defer,context,transition,true,false},
   morecomment=[l]{//},morecomment=[s]{/*}{*/},commentstyle=\color{slate},
   morekeywords=[2]{char,char8,char16,char32,string8,string16,string32,string_view,string8_view,string16_view,string32_view,usize,isize,uintptr,int,int8,int16,int32,int64,uint8,uint16,uint32,uint64,bitint,ubitint,double,bool,string,void},morestring=[b]",sensitive=true}
 \lstset{basicstyle=\ttfamily\fontsize{10}{13.1}\selectfont\color{ink},

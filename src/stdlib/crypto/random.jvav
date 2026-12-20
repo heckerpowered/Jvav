@@ -1,0 +1,25 @@
+// jvav:target hosted
+namespace std.crypto.random
+
+import std.memory
+import std.crypto
+import std.crypto.random.device
+
+/** Obtain fresh bytes from the operating system. An empty request succeeds.
+ * On failure wipe the entire destination and return false. Do not use it. */
+nodiscard fun secure_random(dst: span<uint8>): bool {
+    var offset: usize = 0
+    while (offset < dst.length) {
+        // getentropy accepts at most 256 bytes per call.
+        var n = dst.length - offset
+        if (n > 256) n = 256
+        unsafe {
+            if (!random_chunk(&dst[offset], n)) {
+                secure_zero(dst)
+                return false
+            }
+        }
+        offset += n
+    }
+    return true
+}

@@ -9,7 +9,7 @@
 
 Jvav is a programming language under active development. Its open-source compiler, **Mamba**, implements a subset of the [working draft](#language-specification).
 
-This repository contains Mamba and the Jvav standard library, native runtime, language server and VS Code extension.
+This repository contains Mamba and the Jvav standard library, language server and VS Code extension.
 
 ## Getting started
 
@@ -21,7 +21,9 @@ Choose a development build from [GitHub Releases](https://github.com/heckerpower
 | macOS Apple Silicon | `jvav-toolchain-macos-arm64.tar.gz` | `jvav-vscode-macos-arm64.vsix` |
 | Windows x64 | `jvav-toolchain-windows-x64.zip` | `jvav-vscode-windows-x64.vsix` |
 
-Extract the toolchain archive and open a terminal in the extracted directory. The compiler is `bin/mamba` (`bin\mamba.exe` on Windows). The [VS Code extension](src/vscode/README.md) bundles its own language server and can be installed separately.
+The [VS Code extension](src/vscode/README.md) includes Mamba and the language server for your platform. To run programs, install a C toolchain for linking. For source debugging, install CodeLLDB as well.
+
+For command-line use, extract the toolchain archive and open a terminal in the extracted directory. The compiler is `bin/mamba` (`bin\mamba.exe` on Windows).
 
 ### Compile a Jvav file
 
@@ -46,6 +48,12 @@ bin/mamba --emit-msil MathLib.jvav -o MathLib.dll
 ```
 
 With the class on the Java class path or the DLL referenced by a C# project, `MathLib.sum(10)` returns `55`. See the [managed backend guide](docs/managed.md) for calling conventions and examples in both languages.
+
+Add `--progress` to see [how lexing, parsing and binding overlap](docs/lexer.md#watching-the-pipeline). For fast compilations, `bin/mamba --progress=replay MathLib.jvav` plays the measured pipeline back over three seconds. Press any key to skip to the summary. Both modes write to standard error. The compiler stays quiet by default on successful checks without diagnostics.
+
+### Analyze a function or check a refactor
+
+`bin/mamba --analyze billing.remaining billing.jvav` reports proved result relations and other properties. Given two versions of a function, `bin/mamba --compare is_even before.jvav after.jvav` checks the accepted inputs and return values. A difference comes with concrete arguments. See [function analysis](docs/analysis.md) for examples, limits and exit codes.
 
 ### Build a project
 
@@ -77,7 +85,7 @@ Mamba collects `.jvav` files recursively under `src/` in lexicographic path orde
 | Look up integer types, constant evaluation, the standard library and target architectures | [Working draft](docs/draft/J0001R1.pdf), §§5, 6, 12–17 and 25 |
 | Generate LLVM IR, compile native objects or call C functions | [LLVM backend](docs/llvm.md) |
 | Write AArch64, x86-64, JVM or MSIL instructions in a function | [Instruction statements](src/stdlib/intrinsic/README.md#instruction-statements) |
-| Build the freestanding runtime | [Freestanding runtime](docs/llvm.md#freestanding-runtime) |
+| Build a freestanding program | [Freestanding programs](docs/llvm.md#freestanding-programs) |
 | Emit raw program words or AArch64 objects using Jvav target definitions | [Experimental targets](src/stdlib/intrinsic/README.md#experimental-machine-architectures) |
 | Use Jvav functions from Java or C# | [JVM and .NET backends](docs/managed.md) |
 | Query types at compile time, fold argument packs or use pairs and cells | [Template utilities](src/stdlib/README.md#template-utilities) |

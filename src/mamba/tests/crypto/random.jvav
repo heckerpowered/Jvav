@@ -1,0 +1,32 @@
+import std.memory
+import std.crypto.random
+import std.crypto.keygen
+import std.crypto.nist
+import std.crypto.x25519
+
+unsafe fun run_random(dst: uint8*, size: usize): int {
+    unsafe { return (int)secure_random(span<uint8>(dst, size)) }
+}
+
+unsafe fun run_keygen(pk: uint8*, n: usize, key: uint8*, size: usize, op: int): int {
+    unsafe {
+        val public_key = span<uint8>(pk, n)
+        val scalar = span<uint8>(key, size)
+        if (op == 0) return (int)x25519_keygen(public_key, scalar)
+        if (op == 1) return (int)p256_keygen(public_key, scalar)
+        if (op == 2) return (int)p384_keygen(public_key, scalar)
+        return (int)p521_keygen(public_key, scalar)
+    }
+}
+
+unsafe fun run_agreement(dst: uint8*, key: const uint8*, size: usize, pk: const uint8*, n: usize, op: int): int {
+    unsafe {
+        val out = span<uint8>(dst, size)
+        val d = span<view uint8>(key, size)
+        val peer = span<view uint8>(pk, n)
+        if (op == 0) return (int)x25519_shared_secret(out, d, peer)
+        if (op == 1) return (int)p256_shared_secret(out, d, peer)
+        if (op == 2) return (int)p384_shared_secret(out, d, peer)
+        return (int)p521_shared_secret(out, d, peer)
+    }
+}

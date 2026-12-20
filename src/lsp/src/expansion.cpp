@@ -163,6 +163,11 @@ namespace jvav {
         for (std::size_t j = 0; j < tree.root.index; ++j) {
             const auto& node = tree.nodes[j];
             if (node.span.offset > last || node.span.offset + node.span.length < first) continue;
+            if (node.query) {
+                const auto* bound = unit.expression_for({ j });
+                if (bound && std::holds_alternative<bool>(bound->constant))
+                    add(node.span.offset + node.span.length, std::get<bool>(bound->constant) ? "= true" : "= false", true);
+            }
             if (const auto* var = std::get_if<variable_declaration>(&node.value); var && var->requires_constant) {
                 const auto& expr = tree[var->initializer];
                 const auto* bound = unit.expression_for(var->initializer);
@@ -319,6 +324,55 @@ namespace jvav {
                 if (stmt->discarded) out += "discard ";
                 if (stmt->requires_constant) out += "constexpr ";
                 print(stmt->expression);
+            } else if (const auto* selection = std::get_if<match_statement>(&v)) {
+                const auto returned = selection->form == match_form::result;
+                if (returned) out += "return ";
+                out += "match";
+                if (selection->subject) {
+                    const auto& subject = std::get<variable_declaration>(tree[*selection->subject].value);
+                    out += " ("; print(subject.initializer); out += ")";
+                }
+                out += " {";
+                auto arm_body = [&](node_id body) {
+                    out += " -> ";
+                    if (returned) body = *std::get<return_statement>(tree[body].value).expression;
+                    print(body);
+                };
+                ++indent;
+                for (const auto& arm : selection->arms) {
+                    line();
+                    for (const auto test : arm.tests) {
+                        if (test.index != arm.tests.front().index) out += ", ";
+                        if (!selection->subject) {
+                            print(test);
+                            continue;
+                        }
+                        const auto& op = std::get<binary_expression>(tree[test].value);
+                        if (op.operation == token_kind::double_equals) print(op.right);
+                        else {
+                            print(std::get<binary_expression>(tree[op.left].value).right);
+                            out += op.operator_span.text(text);
+                            print(std::get<binary_expression>(tree[op.right].value).right);
+                        }
+                    }
+                    if (!arm.bindings.empty()) {
+                        out += "val { ";
+                        for (auto binding : arm.bindings) {
+                            if (binding.index != arm.bindings.front().index) out += ", ";
+                            const auto& var = std::get<variable_declaration>(tree[binding].value);
+                            const auto field = std::get<unary_expression>(tree[var.initializer].value).operator_span;
+                            out += field.text(text);
+                            if (field.offset != var.name.offset) { out += ": "; out += var.name.text(text); }
+                        }
+                        out += " }";
+                    }
+                    if (arm.guard) { out += " if "; print(*arm.guard); }
+                    arm_body(arm.body);
+                }
+                if (selection->fallback) { line(); out += "else"; arm_body(*selection->fallback); }
+                --indent;
+                line();
+                out += "}";
             } else if (const auto* branch = std::get_if<if_statement>(&v)) {
                 out += "if ("; print(branch->condition); out += ") "; print(branch->then_branch);
                 if (branch->else_branch) { out += " else "; print(*branch->else_branch); }
@@ -362,7 +416,7 @@ namespace jvav {
             } else if (const auto* query = std::get_if<noexcept_expression>(&v)) {
                 out += "noexcept("; print(query->operand); out += ")";
             } else if (const auto* op = std::get_if<binary_expression>(&v)) {
-                out += "("; print(op->left); out += " "; out += op->operator_span.text(text); out += " "; print(op->right); out += ")";
+                out += "("; print(op->left); out += " "; out += op->operator_text(text); out += " "; print(op->right); out += ")";
             } else if (const auto* assign = std::get_if<assignment_expression>(&v)) {
                 print(assign->target); out += " "; out += assign->operator_span.text(text); out += " "; print(assign->value);
             } else if (const auto* call = std::get_if<call_expression>(&v)) {

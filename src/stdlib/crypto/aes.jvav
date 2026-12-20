@@ -1,0 +1,153 @@
+namespace std.crypto.aes
+
+import std.memory
+import std.crypto
+
+// FIPS 197. Multiplication modulo x^8 + x^4 + x^3 + x + 1.
+private constant_time fun twice(x: uint8): uint8 =
+    (x << 1) ^ (((uint8)0 - (x >> 7)) & 0x1b)
+
+private constant_time fun product(a: uint8, b: uint8): uint8 {
+    var x = a
+    var y = b
+    var result: uint8 = 0
+    for (var i = 0 : i < 8 : i += 1) {
+        result ^= x & ((uint8)0 - (y & 1))
+        x = twice(x)
+        y >>= 1
+    }
+    return result
+}
+
+// x^254 computes the inverse and leaves zero at zero. No S-box loads.
+private constant_time fun inverse(x: uint8): uint8 {
+    val x2 = product(x, x)
+    val x3 = product(x2, x)
+    val x6 = product(x3, x3)
+    val x12 = product(x6, x6)
+    val x15 = product(x12, x3)
+    val x30 = product(x15, x15)
+    val x60 = product(x30, x30)
+    val x120 = product(x60, x60)
+    val x240 = product(x120, x120)
+    return product(product(x240, x12), x2)
+}
+
+private constant_time fun substitute(x: uint8): uint8 {
+    val y = inverse(x)
+    return y ^ ((y << 1) | (y >> 7)) ^ ((y << 2) | (y >> 6)) ^
+        ((y << 3) | (y >> 5)) ^ ((y << 4) | (y >> 4)) ^ 0x63
+}
+
+private constant_time fun undo_substitute(x: uint8): uint8 =
+    inverse(((x << 1) | (x >> 7)) ^ ((x << 3) | (x >> 5)) ^
+            ((x << 6) | (x >> 2)) ^ 0x05)
+
+private fun expand(keys: span<uint8>, key: span<view uint8>) {
+    val n = key.length
+    for (var i: usize = 0 : i < n : i += 1) keys[i] = key[i]
+    var rc: uint8 = 1
+    for (var i = n : i < keys.length : i += 4) {
+        for (var j: usize = 0 : j < 4 : j += 1) {
+            var v = keys[i - 4 + j]
+            if (i % n == 0) {
+                v = substitute(keys[i - 4 + ((j + 1) & 3)])
+                if (j == 0) v ^= rc
+            } else if (n == 32 && i % n == 16) {
+                v = substitute(v)
+            }
+            keys[i + j] = keys[i - n + j] ^ v
+        }
+        if (i % n == 0) rc = twice(rc)
+    }
+}
+
+private fun mix(s: span<uint8>, decrypt: bool) {
+    for (var i: usize = 0 : i < 16 : i += 4) {
+        var a = s[i]
+        var b = s[i + 1]
+        var c = s[i + 2]
+        var d = s[i + 3]
+        // Pre-multiply by the square of MixColumns for the inverse.
+        if (decrypt) {
+            val ac = twice(twice(a ^ c))
+            val bd = twice(twice(b ^ d))
+            a ^= ac
+            b ^= bd
+            c ^= ac
+            d ^= bd
+        }
+        val total = a ^ b ^ c ^ d
+        s[i] = a ^ total ^ twice(a ^ b)
+        s[i + 1] = b ^ total ^ twice(b ^ c)
+        s[i + 2] = c ^ total ^ twice(c ^ d)
+        s[i + 3] = d ^ total ^ twice(d ^ a)
+    }
+}
+
+// The schedule is shared across all blocks of a record. Keep the raw
+// block operation private so both entry points check sizes before writing.
+private fun transform(dst: span<uint8>, keys: span<view uint8>, src: span<view uint8>, decrypt: bool) {
+    val rounds = keys.length / 16 - 1
+    var state: uint8[16] = {}
+    var shifted: uint8[16] = {}
+    val s = span<uint8>(state)
+    val tmp = span<uint8>(shifted)
+    var start: usize = 0
+    if (decrypt) start = 16 * rounds
+    for (var i: usize = 0 : i < 16 : i += 1) s[i] = src[i] ^ keys[start + i]
+    for (var r: usize = 1 : r <= rounds : r += 1) {
+        var offset = 16 * r
+        if (decrypt) offset = 16 * (rounds - r)
+        for (var i: usize = 0 : i < 16 : i += 1) {
+            val shift = (i & 3) * 4
+            if (decrypt) tmp[i] = undo_substitute(s[(i + 16 - shift) & 15])
+            else tmp[i] = substitute(s[(i + shift) & 15])
+        }
+        if (!decrypt && r != rounds) mix(tmp, false)
+        for (var i: usize = 0 : i < 16 : i += 1) s[i] = tmp[i] ^ keys[offset + i]
+        if (decrypt && r != rounds) mix(s, true)
+    }
+    for (var i: usize = 0 : i < 16 : i += 1) dst[i] = s[i]
+    secure_zero(tmp)
+    secure_zero(s)
+}
+
+private fun block(dst: span<uint8>, key: span<view uint8>, src: span<view uint8>, decrypt: bool): bool {
+    if (key.length != 16 && key.length != 24 && key.length != 32) return false
+    if (dst.length < 16 || src.length != 16) return false
+    var expanded: uint8[240] = {}
+    val size = 16 * (key.length / 4 + 7)
+    val keys = span<uint8>(expanded).subspan(0, size)
+    expand(keys, key)
+    transform(dst, span<view uint8>(expanded).subspan(0, size), src, decrypt)
+    secure_zero(keys)
+    return true
+}
+
+/** Prepare a reusable AES schedule. Supply exactly 176, 208 or 240 bytes
+ * for 16, 24 or 32-byte keys respectively. Wipe the schedule after use. */
+nodiscard fun aes_expand_key(schedule: span<uint8>, key: span<view uint8>): bool {
+    if (key.length != 16 && key.length != 24 && key.length != 32) return false
+    if (schedule.length != 16 * (key.length / 4 + 7)) return false
+    expand(schedule, key)
+    return true
+}
+
+/** Encrypt one block with a schedule produced by aes_expand_key. The input
+ * and output may be the same 16-byte buffer. Keep the schedule separate. */
+nodiscard fun aes_encrypt_expanded(dst: span<uint8>, schedule: span<view uint8>, src: span<view uint8>): bool {
+    if (schedule.length != 176 && schedule.length != 208 && schedule.length != 240) return false
+    if (dst.length < 16 || src.length != 16) return false
+    transform(dst, schedule, src, false)
+    return true
+}
+
+/** Encrypts one 16-byte block. The key must be 16, 24 or 32 bytes.
+ * Returns false without writing on invalid sizes. Provides no authentication. */
+nodiscard fun aes_encrypt_block(dst: span<uint8>, key: span<view uint8>, src: span<view uint8>): bool =
+    block(dst, key, src, false)
+
+/** Decrypts one block with the same size requirements as aes_encrypt_block. */
+nodiscard fun aes_decrypt_block(dst: span<uint8>, key: span<view uint8>, src: span<view uint8>): bool =
+    block(dst, key, src, true)

@@ -22,6 +22,9 @@ namespace mamba {
         machine::declarations machines;
         bool has_constant_evaluation = false;
         bool has_exception_syntax = false;
+        // Scalar ranges and contracts store evaluated bounds instead of
+        // expression nodes. Keep the source names for editor requests.
+        std::vector<qualified_name_expression> integer_bound_names;
 
         void warn_reserved_identifier(const token& identifier);
         [[nodiscard]] bool has_errors() const;

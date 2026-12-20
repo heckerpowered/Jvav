@@ -1,0 +1,15 @@
+// jvav:target linux
+namespace std.detail.file
+import std.system.posix
+
+constexpr val name_too_long: int = 36
+constexpr val file_overflow: int = 75
+constexpr val read_flags: usize = 0x80900
+constexpr val create_flags: usize = 0x800c1
+fun map_flags(loading: int): usize {
+    if (loading == 1) return 2
+    return 0x8002
+}
+unsafe noexcept fun open_descriptor(path: uintptr, flags: usize): isize {
+    unsafe { return __syscall6(openat_number, (usize)-100, path, flags, 0x1b6, 0, 0) }
+}

@@ -1,0 +1,22 @@
+import std.functional
+
+fun plus(a: int, b: int): int = a + b
+fun shifted_by(delta: int): (int, int) -> int = { x, y -> x + y + delta }
+
+fun closure_sum(x: int, y: int): int {
+    val add_x = curry(plus)(x)
+    val add_y = curry(shifted_by(1))(y)
+    return add_y(add_x(0))
+}
+
+fun retained(value: double, use_value: bool): () -> double = { -> choose_value(value, use_value) }
+
+fun choose_value(value: double, use_value: bool): double {
+    if (use_value) return value
+    return 0.0
+}
+
+fun closure_double(value: double): double {
+    val read = retained(value, true)
+    return read()
+}

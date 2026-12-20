@@ -277,7 +277,7 @@ namespace jvav {
                     if (const auto file = library.find(uri); file != library.end()) result = *file->second.text;
                 } else if (name == "textDocument/hover" || name == "textDocument/definition" ||
                            name == "textDocument/references" || name == "textDocument/completion" ||
-                           name == "jvav/templateExpansion" ||
+                           name == "jvav/templateExpansion" || name == "jvav/analyzeFunction" || name == "jvav/compareFunction" ||
                            name == "textDocument/inlayHint" || name == "textDocument/codeLens" ||
                            name == "textDocument/codeAction" || name == "textDocument/prepareRename" ||
                            name == "textDocument/rename" || name == "textDocument/signatureHelp" ||
@@ -285,6 +285,13 @@ namespace jvav {
                     const auto& params = message.at("params");
                     const auto uri = string_from(params.at("textDocument").at("uri"));
                     if (inputs.contains(uri) || library.contains(uri)) {
+                        if (name == "jvav/analyzeFunction" || name == "jvav/compareFunction") {
+                            const auto* version = params.at("textDocument").as_object().if_contains("version");
+                            const auto file = inputs.find(uri);
+                            if (version && file != inputs.end() && file->second.editor &&
+                                file->second.editor->version != version->to_number<std::int64_t>())
+                                return fail(id, -32801, "Document changed before analysis");
+                        }
                         const auto key = scope_for(uri);
                         if (!workspaces.contains(key)) refresh(key);
                         result = workspaces.at(key).snapshot.request(name, params);

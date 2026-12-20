@@ -1,0 +1,136 @@
+namespace std.detail.native
+
+import std.memory
+import std.runtime
+
+// Handles store byte counts, including for UTF-16 and UTF-32. A null handle
+// denotes the empty string. Input ranges are borrowed for the duration of a call.
+unsafe noexcept fun string_data(value: object_header*): uint8* {
+    if (value == nullptr) return nullptr
+    unsafe { return payload(value) }
+}
+
+unsafe noexcept fun string_bytes(value: object_header*): usize {
+    if (value == nullptr) return 0
+    unsafe { return value.length }
+}
+
+unsafe noexcept fun join(left: const uint8*, a: usize, right: const uint8*, b: usize): object_header* {
+    if (a == 0 && b == 0) return nullptr
+    if (b > ~(usize)0 - a) fastfail()
+    unsafe {
+        val owner = allocate_elements(a + b, 1, 0)
+        val data = payload(owner)
+        if (a != 0) copy_bytes(data, left, a)
+        if (b != 0) copy_bytes((uint8*)((uintptr)data + a), right, b)
+        return owner
+    }
+}
+
+unsafe noexcept fun new_string(data: const uint8*, length: uint64): object_header* {
+    if (length > (uint64)~(usize)0) fastfail()
+    unsafe { return join(data, (usize)length, nullptr, 0) }
+}
+
+unsafe noexcept fun concat(left: object_header*, right: object_header*): object_header* {
+    unsafe {
+        if (left == nullptr) {
+            retain(right)
+            return right
+        }
+        if (right == nullptr) {
+            retain(left)
+            return left
+        }
+        return join(payload(left), left.length, payload(right), right.length)
+    }
+}
+
+unsafe noexcept fun equal_bytes(left: const uint8*, a: usize, right: const uint8*, b: usize): int {
+    if (a != b) return 0
+    if (left == right || a == 0) return 1
+    unsafe { return (int)(compare_bytes(left, right, a) == 0) }
+}
+
+unsafe noexcept fun equal(left: object_header*, right: object_header*): int {
+    if (left == right) return 1
+    if (left == nullptr || right == nullptr) return 0
+    unsafe { return equal_bytes(payload(left), left.length, payload(right), right.length) }
+}
+
+private unsafe noexcept fun validate_utf8(data: const uint8*, count: usize) {
+    var i: usize = 0
+    unsafe {
+        __assume(__readable(data, count))
+        while (i < count) {
+            val lead = data[i]
+            i += 1
+            if (lead < 0x80) continue
+            if (lead < 0xc2 || lead > 0xf4) fastfail()
+            var extra: usize = 1
+            if (lead >= 0xf0) extra = 3
+            else if (lead >= 0xe0) extra = 2
+            if (i >= count || extra > count - i) fastfail()
+            val next = data[i]
+            if ((lead == 0xe0 && next < 0xa0) || (lead == 0xed && next >= 0xa0) ||
+                (lead == 0xf0 && next < 0x90) || (lead == 0xf4 && next >= 0x90)) fastfail()
+            while (extra != 0) {
+                if (i >= count || (data[i] & 0xc0) != 0x80) fastfail()
+                i += 1
+                extra -= 1
+            }
+        }
+    }
+}
+
+// Byte copies preserve native byte order without assuming aligned input.
+private unsafe noexcept fun read16(data: const uint8*, i: usize): uint16 {
+    var unit: uint16 = 0
+    unsafe { copy_bytes((uint8*)&unit, (const uint8*)((uintptr)data + i * 2), 2) }
+    return unit
+}
+
+unsafe noexcept fun view_bytes(data: const uint8*, count: usize, width: usize): usize {
+    if (data == nullptr && count != 0) fastfail()
+    if (width != 1 && width != 2 && width != 4) fastfail()
+    if (count > ~(usize)0 / width) fastfail()
+    unsafe {
+        if (width == 1) validate_utf8(data, count)
+        else if (width == 2) {
+            var trailing = false
+            for (var i: usize = 0 : i < count : i += 1) {
+                val unit = read16(data, i)
+                if (trailing != ((unit & 0xfc00) == 0xdc00)) fastfail()
+                trailing = (unit & 0xfc00) == 0xd800
+            }
+            if (trailing) fastfail()
+        } else {
+            for (var i: usize = 0 : i < count : i += 1) {
+                var unit: uint32 = 0
+                copy_bytes((uint8*)&unit, (const uint8*)((uintptr)data + i * 4), 4)
+                if (unit > 0x10ffff || (unit >= 0xd800 && unit <= 0xdfff)) fastfail()
+            }
+        }
+    }
+    return count * width
+}
+
+unsafe noexcept fun boundary(data: const uint8*, bytes: usize, index: usize, width: usize): int {
+    if (width == 0) fastfail()
+    val count = bytes / width
+    if (index >= count) return (int)(index == count)
+    unsafe {
+        __assume(__readable(data, count))
+        if (width == 1) return (int)((data[index] & 0xc0) != 0x80)
+        if (width == 2) return (int)((read16(data, index) & 0xfc00) != 0xdc00)
+    }
+    return 1
+}
+
+unsafe noexcept fun slice(data: const uint8*, bytes: usize, first: usize, end: usize, width: usize): const uint8* {
+    unsafe {
+        if (first > end || boundary(data, bytes, first, width) == 0 || boundary(data, bytes, end, width) == 0) fastfail()
+        if (first == 0) return data
+        return (const uint8*)((uintptr)data + first * width)
+    }
+}

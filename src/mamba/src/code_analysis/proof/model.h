@@ -17,22 +17,38 @@ namespace mamba::proof {
         const compilation_unit_result& file;
 
         function(const compilation_context& compilation, symbol_id symbol);
-        const std::string& name() const { return context[id].name; }
+        std::string_view name() const { return function_name(context, id); }
         const symbol& parameter(std::size_t i) const { return context[signature.parameters.at(i)]; }
         type_symbol type(std::size_t i) const { return std::get<parameter_symbol>(parameter(i).value).type; }
         const language_pack& language() const { return file.syntax.language; }
         const named_scalar* scalar(const symbol& item) const;
+        bool is_literal(node_id node) const;
         std::size_t arity() const { return signature.parameters.size(); }
+        bool well_formed() const;
         bool effect_free() const;
+        bool unrestricted_integer_parameters() const;
     };
 
     using arguments = std::vector<word>;
     std::string display(const word& value, const diagram::model& model, type_symbol type);
+    arguments concrete_inputs(arguments inputs, const diagram::model& model);
     std::vector<argument> inputs_for(const function& fn, const arguments& inputs, const diagram::model& model);
+    // Concrete boundary cases are a last chance to refute a claim.
+    // Passing these cases never establishes a universal fact.
+    std::vector<arguments> boundary_inputs(const function& fn);
     std::string_view spelling(token_kind operation);
     std::string limitation(const language_pack& language, incomplete cause);
     word constant(type_symbol type, std::uint64_t bits);
     word convert(const word& value, type_symbol type);
+    bool same_polynomial(const function& before, const function& after);
+    bool polynomial_bound(const function& fn, node_id site, const comparison_contract& clause, const function* helper);
+    enum class polynomial_result { unavailable, exact, may_wrap };
+    polynomial_result infer_polynomial(const function& fn, report& output);
+    struct linear_check {
+        bool proved = false;
+        arguments candidate;
+    };
+    linear_check linear_postcondition(const function& fn, node_id site, const comparison_contract& clause);
 
     struct failure {
         bit predicate;
@@ -64,16 +80,21 @@ namespace mamba::proof {
             const function& fn;
             const arguments& inputs;
             std::size_t depth;
+            const word* contract_result = nullptr;
         };
 
         integers& math;
         const function& root;
         std::size_t remaining_blocks = 512;
         std::size_t remaining_expressions = 8192;
+        unsigned contract_depth = 0;
         obligation goal;
         node_id site;
+        // Set only for a replay with concrete arguments. A diagnostic can
+        // then describe the actual path without retaining every symbolic path.
+        std::vector<binding_note>* trace;
 
-        bit condition(const comparison_contract& clause, const arguments& inputs, const word* result = nullptr);
+        bit condition(const function& owner, const comparison_contract& clause, const arguments& inputs, bit active, const word* result = nullptr);
         bit in_range(const named_scalar& range, const word& value);
         bool at(const frame& scope, node_id node, check kind) const;
         void check_range(const frame& scope, node_id node, bit active, const word& result);
@@ -89,9 +110,10 @@ namespace mamba::proof {
         bool may_wrap = false;
         std::vector<wrap> wraps;
         std::vector<predicate> predicates;
-        execution(integers& math, const function& fn, obligation goal = {}, node_id site = {});
+        execution(integers& math, const function& fn, obligation goal = {}, node_id site = {},
+                  std::vector<binding_note>* trace = nullptr);
         arguments parameters(unsigned copies = 1, unsigned copy = 0);
-        bit domain(const function& fn, const arguments& inputs);
+        bit domain(const function& fn, const arguments& inputs, bool inferred = true, bit active = 1);
         word run(const arguments& inputs, bit domain);
     };
 } // namespace mamba::proof

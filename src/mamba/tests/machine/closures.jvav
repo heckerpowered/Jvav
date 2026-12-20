@@ -1,0 +1,49 @@
+fun add(x: int): (int) -> int = { y -> x + y }
+
+fun apply(operation: (int) -> int, value: int): int = operation(value)
+
+struct pair { var first: int, val second: int }
+struct handler { val apply: (int) -> int }
+var global = 0
+fun save(value: int) { global = value }
+fun remember(value: int): () -> void = { -> save(value) }
+fun scale(factor: double): (double) -> double = { value -> factor * value }
+fun fixed_offset(constexpr delta: int): (int) -> int {
+    constexpr val twice = 2 * delta
+    return { value -> value + delta + twice }
+}
+
+fun retain(a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int, i: int): () -> int = { -> a + b + c + d + e + f + g + h + i }
+
+fun main(): int {
+    val plus_two = add(2)
+    val plus_four = add(4)
+    if (plus_two(3) != 5) return 1
+    if (plus_four(3) != 7) return 2
+    if (add(2)(40) != 42) return 3
+
+    val product = { x: int, y: int -> x * y }
+    if (product(6, 7) != 42) return 4
+    val nested: (int) -> (int) -> int = { x -> { y -> x + y } }
+    if (nested(7)(12) != 19) return 5
+    val shift = 11
+    if (apply({ x -> shift + x }, 31) != 42) return 6
+
+    var point = pair(10, 11)
+    val snapshot = { -> point.first + point.second }
+    point.first = 100
+    if (snapshot() != 21) return 7
+    val set = remember(42)
+    val read = { -> global }
+    if (read() != 0) return 8
+    set()
+    if (read() != 42) return 9
+    if (scale(3.0)(14.0) != 42.0) return 10
+    val wide = retain(1, 2, 3, 4, 5, 6, 7, 8, 9)
+    if (wide() != 45) return 11
+    if (fixed_offset(1)(39) != 42) return 12
+    if (fixed_offset(2)(36) != 42) return 13
+    val callback = handler({ value -> value + 1 })
+    if (callback.apply(41) != 42) return 14
+    return 0
+}

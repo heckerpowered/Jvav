@@ -113,8 +113,14 @@ namespace mamba {
         bool invalid_layout = false;
         type_symbol vector_element = type_symbol::error;
         type_symbol vector_allocator = type_symbol::error;
+        bool closure_environment = false;
         bool operator==(const native_type&) const = default;
     };
+
+    // An explicit foreign convention constrains a use of a function type,
+    // including higher-order parameters and results. An empty path denotes
+    // the value itself, 0 selects its result and n+1 selects parameter n.
+    using callback_paths = std::vector<std::vector<std::size_t>>;
 
     struct named_scalar {
         std::string name;
@@ -124,6 +130,7 @@ namespace mamba {
         std::size_t file_index, node_index;
         // Only aliases of a range or distinct type need a scalar identity.
         std::optional<std::size_t> alias_of{};
+        callback_paths callbacks{};
         bool distinct() const { return kind == scalar_kind::distinct; }
         bool operator==(const named_scalar&) const = default;
     };
@@ -176,10 +183,13 @@ namespace mamba {
         std::vector<function_signature> signatures;
         std::map<function_signature, type_symbol> signature_types;
         std::map<std::pair<std::size_t, std::string>, type_symbol> written_signatures;
+        std::map<std::pair<std::size_t, std::string>, callback_paths> written_callbacks;
+        callback_paths callback_requirements(const namespace_scope& scope, const std::string& spelling) const;
         const function_signature& signature(type_symbol type) const {
             return signatures.at(static_cast<std::size_t>(type) - first_function_type);
         }
         type_symbol function_type(const function_signature& signature) const;
+        type_symbol intern_signature(function_signature signature);
         void resolve_function_types(pending_types& pending);
 
         bool operator==(const declaration_index&) const = default;
@@ -191,8 +201,8 @@ namespace mamba {
         type_symbol vector_element(type_symbol type) const {
             return is_class_type(type) ? native_definition(type).vector_element : type_symbol::error;
         }
-        type_symbol iteration_element(type_symbol type) const {
-            auto element = vector_element(type);
+        type_symbol indexed_element(type_symbol type) const {
+            auto element = type_symbol::error;
             if (is_array_type(type)) element = element_type(type);
             else if (is_fixed_array(type)) element = fixed_element(type);
             else if (const auto p = span_pointer(type); p != type_symbol::error) element = pointee(p);

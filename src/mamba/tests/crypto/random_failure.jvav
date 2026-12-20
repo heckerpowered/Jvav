@@ -1,0 +1,28 @@
+// The source loader uses this test device in place of the host device.
+// Complete a 256-byte chunk, then simulate failure on the short tail.
+// For 32-byte requests simulate a provider stuck on invalid scalars.
+namespace std.crypto.random.device
+
+import std.memory
+import std.crypto.random
+import std.crypto.keygen
+
+unsafe fun random_chunk(dst: uint8*, length: usize): bool {
+    unsafe {
+        val output = span<uint8>(dst, length)
+        if (length == 32) {
+            for (var i: usize = 0 : i < length : i += 1) output[i] = 0
+            return true
+        }
+        for (var i: usize = 0 : i < length : i += 1) output[i] = 0x5a
+        return length == 256
+    }
+}
+
+unsafe fun run_failure(dst: uint8*, length: usize): int {
+    unsafe { return (int)secure_random(span<uint8>(dst, length)) }
+}
+
+unsafe fun run_invalid_samples(pk: uint8*, secret: uint8*): int {
+    unsafe { return (int)p256_keygen(span<uint8>(pk, 65), span<uint8>(secret, 32)) }
+}

@@ -1,0 +1,124 @@
+// jvav:target windows
+namespace std.detail.file
+
+import std.runtime
+import std.memory.allocator
+
+using prefetch = extern "system" (uintptr, usize, void*, uint32) -> int
+struct memory_range {
+    val address: void*
+    val bytes: usize
+}
+
+extern "system" {
+    fun MultiByteToWideChar(page: uint32, flags: uint32, input: const uint8*, bytes: int, output: uint16*, size: int): int
+    fun CreateFileW(path: uint16*, access: uint32, share: uint32, security: void*, mode: uint32, attributes: uint32, template_file: uintptr): uintptr
+    fun GetFileType(handle: uintptr): uint32
+    fun GetFileSizeEx(handle: uintptr, bytes: int64*): int
+    fun CreateFileMappingW(handle: uintptr, security: void*, access: uint32, high: uint32, low: uint32, name: void*): uintptr
+    fun MapViewOfFile(mapping: uintptr, access: uint32, high: uint32, low: uint32, bytes: usize): void*
+    fun UnmapViewOfFile(address: void*): int
+    fun CloseHandle(handle: uintptr): int
+    fun WriteFile(handle: uintptr, data: const uint8*, count: uint32, sent: uint32*, overlapped: void*): int
+    fun GetLastError(): uint32
+    fun GetModuleHandleW(name: uint16*): uintptr
+    fun GetProcAddress(module: uintptr, name: uint8*): prefetch
+    fun GetCurrentProcess(): uintptr
+}
+
+private noexcept fun open_error(): int {
+    unsafe {
+        val error = GetLastError()
+        if (error == 2 || error == 3) return 2
+        if (error == 80 || error == 183) return 8
+        if (error == 5 || error == 32) return 3
+        if (error == 123 || error == 206 || error == 161) return 1
+        if (error == 223) return 5
+        return 7
+    }
+}
+
+private unsafe noexcept fun open_path(path: const uint8*, access: uint32, share: uint32, mode: uint32, handle: uintptr*): int {
+    val pool = allocator<uint16>()
+    val name = pool.allocate(4096)
+    var status = 0
+    unsafe {
+        if (MultiByteToWideChar(65001, 8, path, -1, name, 4096) == 0) status = 1
+        else {
+            *handle = CreateFileW(name, access, share, nullptr, mode, 128, 0)
+            if (*handle == ~(uintptr)0) status = open_error()
+        }
+        pool.deallocate(name, 4096)
+        return status
+    }
+}
+
+private unsafe noexcept fun preload(address: void*, bytes: usize) {
+    // Resolve the optional Windows 8 API only when preloading is requested.
+    var kernel: uint16[13] = {107,101,114,110,101,108,51,50,46,100,108,108,0}
+    var name: uint8[22] = {80,114,101,102,101,116,99,104,86,105,114,116,117,97,108,77,101,109,111,114,121,0}
+    var range = memory_range(address, bytes)
+    unsafe {
+        val module = GetModuleHandleW(&kernel[0])
+        if (module == 0) return
+        val request = GetProcAddress(module, &name[0])
+        if (request != nullptr) discard request(GetCurrentProcess(), 1, (void*)&range, 0)
+    }
+}
+
+private unsafe noexcept fun map_file(handle: uintptr, loading: int, data: uint8**, length: usize*): int {
+    var size: int64 = 0
+    unsafe {
+        if (GetFileType(handle) != 1) return 4
+        if (GetFileSizeEx(handle, &size) == 0) return open_error()
+        if (size < 0) return 5
+        if (size == 0) return 0
+        val mapping = CreateFileMappingW(handle, nullptr, 8, 0, 0, nullptr)
+        if (mapping == 0) return 6
+        val address = MapViewOfFile(mapping, 1, 0, 0, (usize)size)
+        discard CloseHandle(mapping)
+        if (address == nullptr) return 6
+        if (loading == 2) preload(address, (usize)size)
+        *data = (uint8*)address
+        *length = (usize)size
+        return 0
+    }
+}
+
+unsafe noexcept fun map_path(path: const uint8*, loading: int, data: uint8**, length: usize*): int {
+    var handle: uintptr = 0
+    unsafe {
+        val status = open_path(path, 0x80000000, 5, 3, &handle)
+        if (status != 0) return status
+        val result = map_file(handle, loading, data, length)
+        discard CloseHandle(handle)
+        return result
+    }
+}
+
+noexcept fun unmap_file(address: void*, length: usize) {
+    unsafe { if (UnmapViewOfFile(address) == 0) fastfail() }
+}
+
+unsafe noexcept fun create_path(path: const uint8*, handle: uintptr*): int {
+    unsafe { return open_path(path, 0x40000000, 1, 1, handle) }
+}
+
+unsafe noexcept fun close_file(slot: uintptr*): int {
+    unsafe {
+        if (*slot == ~(uintptr)0) return 0
+        if (CloseHandle(*slot) == 0) return (int)GetLastError()
+        *slot = ~(uintptr)0
+        return 0
+    }
+}
+
+unsafe noexcept fun write_file(handle: uintptr, data: const uint8*, count: usize, sent: usize*): int {
+    var n: uint32 = 0
+    unsafe {
+        if (WriteFile(handle, data, (uint32)count, &n, nullptr) == 0) return (int)GetLastError()
+        *sent = (usize)n
+        if (n == 0) return -1
+        return 0
+    }
+}

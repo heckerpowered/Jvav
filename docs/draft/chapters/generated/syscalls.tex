@@ -13,30 +13,116 @@ using file_descriptor = int
 // jvav:target linux_arm64
 namespace std.system.posix
 
-consteval fun read_number(): syscall_number = 63
-consteval fun write_number(): syscall_number = 64
+constexpr val read_number: syscall_number = 63
+constexpr val write_number: syscall_number = 64
+constexpr val ioctl_number: syscall_number = 29
+constexpr val get_termios_request: uint64 = 0x5401
+constexpr val mmap_number: syscall_number = 0xde
+constexpr val munmap_number: syscall_number = 0xd7
+constexpr val anonymous_private: usize = 0x22
+constexpr val close_number: syscall_number = 57
+constexpr val fstat_number: syscall_number = 80
+constexpr val madvise_number: syscall_number = 233
+constexpr val socket_number: syscall_number = 198
+constexpr val connect_number: syscall_number = 203
+constexpr val bind_number: syscall_number = 200
+constexpr val listen_number: syscall_number = 201
+constexpr val getsockname_number: syscall_number = 204
+constexpr val setsockopt_number: syscall_number = 208
+constexpr val accept_number: syscall_number = 242
+constexpr val recvfrom_number: syscall_number = 207
+constexpr val sendto_number: syscall_number = 206
+constexpr val shutdown_number: syscall_number = 210
+constexpr val openat_number: syscall_number = 56
+constexpr val stat_mode_offset: usize = 16
+constexpr val stat_size_offset: usize = 48
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
 // jvav:target linux_x86_64
 namespace std.system.posix
 
-consteval fun read_number(): syscall_number = 0
-consteval fun write_number(): syscall_number = 1
+constexpr val read_number: syscall_number = 0
+constexpr val write_number: syscall_number = 1
+constexpr val ioctl_number: syscall_number = 16
+constexpr val get_termios_request: uint64 = 0x5401
+constexpr val mmap_number: syscall_number = 0x9
+constexpr val munmap_number: syscall_number = 0xb
+constexpr val anonymous_private: usize = 0x22
+constexpr val close_number: syscall_number = 3
+constexpr val fstat_number: syscall_number = 5
+constexpr val madvise_number: syscall_number = 28
+constexpr val socket_number: syscall_number = 41
+constexpr val connect_number: syscall_number = 42
+constexpr val bind_number: syscall_number = 49
+constexpr val listen_number: syscall_number = 50
+constexpr val getsockname_number: syscall_number = 51
+constexpr val setsockopt_number: syscall_number = 55
+constexpr val accept_number: syscall_number = 288
+constexpr val recvfrom_number: syscall_number = 45
+constexpr val sendto_number: syscall_number = 44
+constexpr val shutdown_number: syscall_number = 48
+constexpr val openat_number: syscall_number = 257
+constexpr val stat_mode_offset: usize = 24
+constexpr val stat_size_offset: usize = 48
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
 // jvav:target darwin_arm64
 namespace std.system.posix
 
-consteval fun read_number(): syscall_number = 3
-consteval fun write_number(): syscall_number = 4
+constexpr val read_number: syscall_number = 3
+constexpr val write_number: syscall_number = 4
+constexpr val ioctl_number: syscall_number = 54
+constexpr val get_termios_request: uint64 = 0x40487413
+constexpr val mmap_number: syscall_number = 0xc5
+constexpr val munmap_number: syscall_number = 0x49
+constexpr val anonymous_private: usize = 0x1002
+constexpr val close_number: syscall_number = 6
+constexpr val fstat_number: syscall_number = 339
+constexpr val madvise_number: syscall_number = 75
+constexpr val socket_number: syscall_number = 97
+constexpr val connect_number: syscall_number = 98
+constexpr val bind_number: syscall_number = 104
+constexpr val listen_number: syscall_number = 106
+constexpr val getsockname_number: syscall_number = 32
+constexpr val setsockopt_number: syscall_number = 105
+constexpr val accept_number: syscall_number = 30
+constexpr val recvfrom_number: syscall_number = 29
+constexpr val sendto_number: syscall_number = 133
+constexpr val shutdown_number: syscall_number = 134
+constexpr val open_number: syscall_number = 5
+constexpr val fcntl_number: syscall_number = 92
+constexpr val stat_mode_offset: usize = 4
+constexpr val stat_size_offset: usize = 96
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
 // jvav:target darwin_x86_64
 namespace std.system.posix
 
-consteval fun read_number(): syscall_number = 0x02000003
-consteval fun write_number(): syscall_number = 0x02000004
+constexpr val read_number: syscall_number = 0x02000003
+constexpr val write_number: syscall_number = 0x02000004
+constexpr val ioctl_number: syscall_number = 0x02000036
+constexpr val get_termios_request: uint64 = 0x40487413
+constexpr val mmap_number: syscall_number = 0x20000c5
+constexpr val munmap_number: syscall_number = 0x2000049
+constexpr val anonymous_private: usize = 0x1002
+constexpr val close_number: syscall_number = 0x2000006
+constexpr val fstat_number: syscall_number = 0x2000153
+constexpr val madvise_number: syscall_number = 0x200004b
+constexpr val socket_number: syscall_number = 0x2000061
+constexpr val connect_number: syscall_number = 0x2000062
+constexpr val bind_number: syscall_number = 0x2000068
+constexpr val listen_number: syscall_number = 0x200006a
+constexpr val getsockname_number: syscall_number = 0x2000020
+constexpr val setsockopt_number: syscall_number = 0x2000069
+constexpr val accept_number: syscall_number = 0x200001e
+constexpr val recvfrom_number: syscall_number = 0x200001d
+constexpr val sendto_number: syscall_number = 0x2000085
+constexpr val shutdown_number: syscall_number = 0x2000086
+constexpr val open_number: syscall_number = 0x2000005
+constexpr val fcntl_number: syscall_number = 0x200005c
+constexpr val stat_mode_offset: usize = 4
+constexpr val stat_size_offset: usize = 96
 \end{lstlisting}

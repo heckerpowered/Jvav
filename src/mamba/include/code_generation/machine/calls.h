@@ -6,6 +6,7 @@ namespace mamba::machine {
     struct argument_layout {
         std::vector<argument_location> locations;
         unsigned stack_bytes = 0;
+        bool indirect_result = false;
     };
 
     // Metadata members belong to the selected architecture. A caller and

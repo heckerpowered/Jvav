@@ -334,6 +334,8 @@ architecture aarch64_native : aarch64 {
 }
 
 architecture aarch64_linux : aarch64_native {
+    fun syscall6(number: stack_slot, first: stack_slot, second: stack_slot,
+        third: stack_slot, fourth: stack_slot, fifth: stack_slot, sixth: stack_slot)
     fun syscall3(number: stack_slot, first: stack_slot, second: stack_slot,
         third: stack_slot)
 }
@@ -347,6 +349,8 @@ architecture aarch64_darwin : aarch64_native {
     override fun external_page_relocation(): uint32
     override fun external_offset_relocation(): uint32
     override fun initializer_relocation(): uint32
+    fun syscall6(number: stack_slot, first: stack_slot, second: stack_slot,
+        third: stack_slot, fourth: stack_slot, fifth: stack_slot, sixth: stack_slot)
     fun syscall3(number: stack_slot, first: stack_slot, second: stack_slot,
         third: stack_slot)
     override fun argument_size(bits: uint32): uint32

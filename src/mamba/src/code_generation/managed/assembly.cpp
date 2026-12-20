@@ -127,7 +127,7 @@ namespace mamba::managed {
                                   type.scalar == metadata_type::primitive::native_integer ? "IntPtr" : names[element(type.type)];
                 const auto index = std::ranges::find(primitives, name) - primitives.begin();
                 if (index == primitives.size()) primitives.push_back(name);
-                return 0x01000004 + index; // TypeRef after Object, String and Thread
+                return 0x01000005 + index; // TypeRef after Object, String, Thread and BitConverter
             }
 
             void write_method(bytes& section, const module& program, const method& body) {
@@ -179,10 +179,10 @@ namespace mamba::managed {
                 // StandAloneSig, optional TypeSpec, Assembly and AssemblyRef.
                 rows.u8(0x0000000900020457ULL | (array_specs.empty() ? 0 : 1ULL << 27));
                 rows.u8(0); // no sort order promised
-                rows.u4(1); rows.u4(3 + primitives.size()); rows.u4(2);
+                rows.u4(1); rows.u4(4 + primitives.size()); rows.u4(2);
                 rows.u4(program.fields.size());
                 rows.u4(program.methods.size());
-                rows.u4(4); rows.u4(standalone_signatures.size() / 4);
+                rows.u4(6); rows.u4(standalone_signatures.size() / 4);
                 if (!array_specs.empty()) rows.u4(array_specs.size());
                 rows.u4(1); rows.u4(1);
 
@@ -199,6 +199,9 @@ namespace mamba::managed {
                 rows.u2((1 << 2) | 2); // TypeRef 3, System.Threading.Thread
                 rows.u4(text("Thread"));
                 rows.u4(text("System.Threading"));
+                rows.u2((1 << 2) | 2); // TypeRef 4, System.BitConverter
+                rows.u4(text("BitConverter"));
+                rows.u4(system);
                 for (const auto name : primitives) {
                     rows.u2((1 << 2) | 2);
                     rows.u4(text(name));
@@ -214,6 +217,12 @@ namespace mamba::managed {
                 rows.u2((3 << 3) | 1); // MemberRefParent: TypeRef 3
                 rows.u4(text("MemoryBarrier"));
                 rows.u4(blob(signature(void_type, {}).bytes));
+                rows.u2((4 << 3) | 1);
+                rows.u4(text("DoubleToInt64Bits"));
+                rows.u4(blob(signature(integer_type(64), std::array{ real }).bytes));
+                rows.u2((4 << 3) | 1);
+                rows.u4(text("Int64BitsToDouble"));
+                rows.u4(blob(signature(real, std::array{ integer_type(64) }).bytes));
                 rows.append(standalone_signatures.bytes);
                 for (const auto type : array_specs) {
                     bytes sig;

@@ -1,0 +1,53 @@
+namespace std.crypto.hkdf
+
+import std.memory
+import std.crypto
+import std.crypto.hmac
+
+/** RFC 5869 Extract. An empty salt has the same effect as HashLen zeros.
+ * Supply at least 32 bytes for SHA-256 or 48 bytes for SHA-384. */
+fun hkdf_extract_sha256(prk: span<uint8>, salt: span<view uint8>, ikm: span<view uint8>) {
+    hmac_sha256(prk, salt, ikm)
+}
+
+fun hkdf_extract_sha384(prk: span<uint8>, salt: span<view uint8>, ikm: span<view uint8>) {
+    hmac_sha384(prk, salt, ikm)
+}
+
+private fun expand<T>(dst: span<uint8>, keyed: mut hmac_state<T>, info: span<view uint8>) {
+    val size = keyed.inner.digest_size
+    var tag: uint8[48] = {}
+    var counter: uint8[1] = {1}
+    var offset: usize = 0
+    while (offset < dst.length) {
+        var mac = keyed
+        if (offset != 0) mac.update(span<view uint8>(tag).subspan(0, size))
+        mac.update(info)
+        mac.update(span<view uint8>(counter))
+        mac.digest(span<uint8>(tag))
+        mac.clear()
+        var n = dst.length - offset
+        if (n > size) n = size
+        for (var i: usize = 0 : i < n : i += 1) dst[offset + i] = span<view uint8>(tag)[i]
+        offset += n
+        counter[0] += 1
+    }
+    secure_zero(span<uint8>(tag))
+    keyed.clear()
+}
+
+/** RFC 5869 Expand. The output length is dst.length. Use disjoint spans.
+ * A short PRK or a request exceeding 255 digest blocks fails without writing. */
+nodiscard fun hkdf_expand_sha256(dst: span<uint8>, prk: span<view uint8>, info: span<view uint8>): bool {
+    if (prk.length < 32 || dst.length > 255 * 32) return false
+    var keyed = hmac_sha256_init(prk)
+    expand<uint32>(dst, keyed, info)
+    return true
+}
+
+nodiscard fun hkdf_expand_sha384(dst: span<uint8>, prk: span<view uint8>, info: span<view uint8>): bool {
+    if (prk.length < 48 || dst.length > 255 * 48) return false
+    var keyed = hmac_sha384_init(prk)
+    expand<uint64>(dst, keyed, info)
+    return true
+}

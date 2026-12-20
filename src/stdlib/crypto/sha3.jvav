@@ -1,0 +1,96 @@
+namespace std.crypto.sha3
+
+import std.memory
+
+// FIPS 202. Lanes are indexed by x + 5*y, least significant byte first.
+// The caller supplies exactly 25 lanes. ML-KEM also uses the permutation
+// directly for its unbounded public rejection sampler.
+fun keccak_f1600(a: span<uint64>) {
+    val rc: uint64[24] = {
+        0x0000000000000001, 0x0000000000008082, 0x800000000000808a, 0x8000000080008000,
+        0x000000000000808b, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
+        0x000000000000008a, 0x0000000000000088, 0x0000000080008009, 0x000000008000000a,
+        0x000000008000808b, 0x800000000000008b, 0x8000000000008089, 0x8000000000008003,
+        0x8000000000008002, 0x8000000000000080, 0x000000000000800a, 0x800000008000000a,
+        0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008
+    }
+    val rotation: uint8[25] = {
+         0,  1, 62, 28, 27, 36, 44,  6, 55, 20,  3, 10, 43,
+        25, 39, 41, 45, 15, 21,  8, 18,  2, 61, 56, 14
+    }
+    var parity: uint64[5] = {}
+    var temp: uint64[25] = {}
+    val c = span<uint64>(parity)
+    val b = span<uint64>(temp)
+    for (var round: usize = 0 : round < 24 : round += 1) {
+        for (var x: usize = 0 : x < 5 : x += 1) {
+            c[x] = a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20]
+        }
+        for (var x: usize = 0 : x < 5 : x += 1) {
+            val next = c[(x + 1) % 5]
+            val delta = c[(x + 4) % 5] ^ (next << 1) ^ (next >> 63)
+            for (var y: usize = 0 : y < 5 : y += 1) {
+                val i = x + 5 * y
+                val lane = a[i] ^ delta
+                val r = (int)span<view uint8>(rotation)[i]
+                b[y + 5 * ((2 * x + 3 * y) % 5)] = (lane << r) | (lane >> -r)
+            }
+        }
+        for (var row: usize = 0 : row < 25 : row += 5) {
+            for (var x: usize = 0 : x < 5 : x += 1) {
+                a[row + x] = b[row + x] ^ (~b[row + (x + 1) % 5] & b[row + (x + 2) % 5])
+            }
+        }
+        a[0] ^= span<view uint64>(rc)[round]
+    }
+}
+
+private fun sponge(dst: span<uint8>, data: span<view uint8>, rate: usize, suffix: uint8) {
+    var lanes: uint64[25] = {}
+    val a = span<uint64>(lanes)
+    var pos: usize = 0
+    for (var i: usize = 0 : i < data.length : i += 1) {
+        a[pos >> 3] ^= (uint64)data[i] << ((pos & 7) * 8)
+        pos += 1
+        if (pos == rate) {
+            keccak_f1600(a)
+            pos = 0
+        }
+    }
+    a[pos >> 3] ^= (uint64)suffix << ((pos & 7) * 8)
+    a[(rate >> 3) - 1] ^= (uint64)1 << 63
+    pos = rate
+    for (var i: usize = 0 : i < dst.length : i += 1) {
+        if (pos == rate) {
+            keccak_f1600(a)
+            pos = 0
+        }
+        dst[i] = (uint8)(a[pos >> 3] >> ((pos & 7) * 8))
+        pos += 1
+    }
+}
+
+// Fixed digests write the indicated prefix. SHAKE fills the entire destination.
+fun sha3_224(dst: span<uint8>, data: span<view uint8>) {
+    sponge(dst.subspan(0, 28), data, 144, 6)
+}
+
+fun sha3_256(dst: span<uint8>, data: span<view uint8>) {
+    sponge(dst.subspan(0, 32), data, 136, 6)
+}
+
+fun sha3_384(dst: span<uint8>, data: span<view uint8>) {
+    sponge(dst.subspan(0, 48), data, 104, 6)
+}
+
+fun sha3_512(dst: span<uint8>, data: span<view uint8>) {
+    sponge(dst.subspan(0, 64), data, 72, 6)
+}
+
+fun shake128(dst: span<uint8>, data: span<view uint8>) {
+    sponge(dst, data, 168, 31)
+}
+
+fun shake256(dst: span<uint8>, data: span<view uint8>) {
+    sponge(dst, data, 136, 31)
+}

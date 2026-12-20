@@ -13,6 +13,9 @@ void Check(bool value) {
 }
 
 double nan = double.NaN;
+Check(Calc.closure_sum(20, 21) == 42);
+Check(BitConverter.DoubleToInt64Bits(Calc.closure_double(-0.0)) == long.MinValue);
+Check(double.IsNaN(Calc.closure_double(nan)));
 Check(Calc.current() == 11);
 Check(Calc.other() == 17);
 Calc.reset();

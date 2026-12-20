@@ -23,9 +23,26 @@
 
 \pnum \code{make\_pair} 分别推导两个只读字段的类型。\code{make\_cell} 分配新的共享对象。\code{exchange} 替换其值并返回旧值，对固定大小的字段耗时常数，不提供原子性。
 
+\pnum 在 \code{std.functional} 中，\code{curry(f)} 按值捕获二元函数 \code{f}。每次求值 \code{curry(f)(a)} 都返回一个独立保存 \code{a} 的闭包。以 \code{b} 调用该闭包时，执行一次 \code{f(a, b)} 并返回其结果（\clause{expr.capture}）。
+
 \end{draftclause}
 
 \input{chapters/generated/meta}
+
+\begin{draftclause}{迭代与集合变换}{lib.iterable}
+
+\pnum \code{std.collections} 中的 \code{iterable<T>} 以 \code{iterator()} 的返回类型作为关联类型。游标必须提供 \code{has\_next(): bool} 和 \code{next(): T}。数组和 \code{span} 提供按索引递增的游标。借用存储必须在整个遍历期间有效。
+
+\pnum 对非形参包的 \code{for (x in source)}，只求值一次 source 并调用一次 \code{iterator()}。每次先调用 \code{has\_next()}，若为假则结束。否则调用一次 \code{next()}，将结果绑定为本轮只读变量 x，再执行循环体。\code{continue} 返回条件检查，\code{break} 结束循环。
+
+\pnum 接口默认方法可声明一个 \code{inline} 单参数回调。尾随块由一个表达式组成。用 \code{it} 或箭头前的显式名字引用实参。回调同步借用调用方变量，只能直接调用，不能保存或返回。返回类型为 \code{void} 时丢弃表达式结果。
+
+\pnum \code{map} 和 \code{filter} 立即按遍历顺序产生使用默认分配器的新向量。前者收集每次变换的结果，后者保留谓词为真的原值。若源满足 \code{sized}，\code{map} 先按 \code{size()} 预留空间。\code{for\_each} 和 \code{forEach} 对每个元素执行一次操作。空序列不执行回调。异常终止遍历并向调用方传播。
+
+\pnum 向量只存储支持原生分配的元素。游标持有源向量的引用。改变元素个数会使已有游标失效，替换元素值不会。使用失效游标或在向量末尾继续取值会停止执行。
+\end{draftclause}
+
+\input{chapters/generated/collections}
 
 \begin{draftclause}{整数数学与转换}{lib.numbers}
 

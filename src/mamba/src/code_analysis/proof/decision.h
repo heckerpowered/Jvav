@@ -87,6 +87,7 @@ namespace mamba::proof {
         word select(bit test, const word& a, const word& b);
         bit same(const word& a, const word& b);
         bit zero(const word& x);
+        decimal_bound extremum(bit domain, const word& value, bool maximum);
         bit compare(token_kind op, const word& a, const word& b);
         arithmetic negate(const word& x);
         arithmetic binary(token_kind op, const word& a, const word& b);

@@ -11,7 +11,7 @@
 namespace mamba::managed {
     enum class opcode {
         null_reference, trap, constant, small_integer, load, store, load_static, store_static, call, thread_fence,
-        new_array, load_element, store_element, array_length,
+        new_array, load_element, store_element, array_length, double_to_bits, bits_to_double,
         duplicate, discard, to_double, widen, narrow, normalize, negate, complement, logical_not,
         add, subtract, multiply, divide, modulo, left_shift, right_shift, bit_and, bit_or, bit_xor,
         equal, unequal, less, less_equal, greater, greater_equal,

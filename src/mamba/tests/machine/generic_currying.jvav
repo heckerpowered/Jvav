@@ -1,0 +1,32 @@
+// R is the result type. Jvav infers the function type F and the argument
+// types A and B as it checks each call.
+struct curried<R, F> {
+    val operation: F
+}
+
+struct partial<R, F, A> {
+    val operation: F
+    val first: A
+}
+
+fun curry<R, F>(operation: F): curried<R, F> = curried<R, F>(operation)
+
+fun curried<R, F>.invoke<R, F, A>(first: A): partial<R, F, A> = partial<R, F, A>(this.operation, first)
+fun partial<R, F, A>.invoke<R, F, A, B>(second: B): R = this.operation(this.first, second)
+
+fun add(x: int, y: int): int = x + y
+fun greater_than(x: int, y: int64): bool = (int64)x > y
+
+fun main(): int {
+    val sum = curry<int>(add)
+    val plus_two = sum.invoke(2)
+    val plus_four = sum.invoke(4)
+    if (plus_two.invoke(3) != 5) return 1
+    if (plus_four.invoke(3) != 7) return 2
+
+    val greater = curry<bool>(greater_than)
+    val below_two = greater.invoke(2)
+    if (!below_two.invoke((int64)1)) return 3
+    if (below_two.invoke((int64)2)) return 4
+    return 0
+}

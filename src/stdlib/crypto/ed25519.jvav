@@ -1,0 +1,214 @@
+namespace std.crypto.ed25519
+
+import std.memory
+import std.crypto
+import std.crypto.field25519
+import std.crypto.sha2
+
+// Extended Edwards coordinates, x = X/Z, y = Y/Z and XY = ZT.
+struct edwards_point {
+    val x: field_element
+    val y: field_element
+    val z: field_element
+    val t: field_element
+}
+
+private constant_time fun neutral(): edwards_point = edwards_point(zero(), one(), one(), zero())
+
+private constant_time fun base_point(): edwards_point {
+    val x = field_element(1738742601995546, 1146398526822698, 2070867633025821, 562264141797630, 587772402128613)
+    val y = field_element(1801439850948184, 1351079888211148, 450359962737049, 900719925474099, 1801439850948198)
+    return edwards_point(x, y, one(), mul(x, y))
+}
+
+// d = -121665/121666 in the field.
+private constant_time fun curve_d(): field_element =
+    field_element(929955233495203, 466365720129213, 1662059464998953, 2033849074728123, 1442794654840575)
+
+private constant_time fun plus_point(p: edwards_point, q: edwards_point): edwards_point {
+    val a = mul(sub(p.y, p.x), sub(q.y, q.x))
+    val b = mul(add(p.y, p.x), add(q.y, q.x))
+    val c = mul(mul(p.t, q.t), add(curve_d(), curve_d()))
+    val zz = mul(p.z, q.z)
+    val d = add(zz, zz)
+    val e = sub(b, a)
+    val f = sub(d, c)
+    val g = add(d, c)
+    val h = add(b, a)
+    return edwards_point(mul(e, f), mul(g, h), mul(f, g), mul(e, h))
+}
+
+private constant_time fun scale_point(p: edwards_point, scalar: span<view uint8>): edwards_point {
+    var q = neutral()
+    for (var i = 255 : i >= 0 : i -= 1) {
+        val bit = ((scalar[(usize)(i >> 3)] >> (i & 7)) & 1) != 0
+        val doubled = plus_point(q, q)
+        val added = plus_point(doubled, p)
+        q = edwards_point(
+            constant_time_select(bit, added.x, doubled.x),
+            constant_time_select(bit, added.y, doubled.y),
+            constant_time_select(bit, added.z, doubled.z),
+            constant_time_select(bit, added.t, doubled.t))
+    }
+    return q
+}
+
+private constant_time fun encode_point(dst: span<uint8>, p: edwards_point) {
+    val inv = invert(p.z)
+    val x = mul(p.x, inv)
+    to_bytes(dst, mul(p.y, inv))
+    dst[31] |= (uint8)((x.limb0 & 1) << 7)
+}
+
+private fun is_zero(x: field_element): bool =
+    (x.limb0 | x.limb1 | x.limb2 | x.limb3 | x.limb4) == 0
+
+private fun is_neutral(p: edwards_point): bool = is_zero(p.x) && is_zero(sub(p.y, p.z))
+
+// Decode a public key. The identity is also the failure sentinel, since
+// verification requires a nonidentity point in the prime-order subgroup.
+private fun decode_key(pk: span<view uint8>): edwards_point {
+    val y = from_bytes(pk)
+    val yy = square(y)
+    val x2 = mul(sub(yy, one()), invert(add(one(), mul(curve_d(), yy))))
+    // (p + 3)/8 = 2^252 - 2
+    var x = one()
+    for (var i = 0 : i < 251 : i += 1) x = mul(square(x), x2)
+    x = square(x)
+    if (!is_zero(sub(square(x), x2))) {
+        val sqrt_minus_one = field_element(1718705420411056, 234908883556509, 2233514472574048, 2117202627021982, 765476049583133)
+        x = mul(x, sqrt_minus_one)
+    }
+    if (!is_zero(sub(square(x), x2))) return neutral()
+    if ((x.limb0 & 1) != (uint64)(pk[31] >> 7)) x = sub(zero(), x)
+    val q = edwards_point(x, y, one(), mul(x, y))
+    var encoded: uint8[32] = {}
+    encode_point(span<uint8>(encoded), q)
+    if (!constant_time_equal(span<view uint8>(encoded), pk)) return neutral()
+    return q
+}
+
+// At each bit the previous residue is below L. Doubling and inserting
+// the new bit needs at most one conditional subtraction of L.
+private constant_time fun reduce_scalar(dst: span<uint8>, src: span<view uint8>, order: span<view uint8>) {
+    var r: uint8[32] = {}
+    var trial: uint8[32] = {}
+    for (var t = 511 : t >= 0 : t -= 1) {
+        var carry = (uint32)((src[(usize)(t >> 3)] >> (t & 7)) & 1)
+        var borrow: uint32 = 0
+        for (var j: usize = 0 : j < 32 : j += 1) {
+            val v = ((uint32)r[j] << 1) | carry
+            r[j] = (uint8)v
+            carry = v >> 8
+            val diff = (uint32)r[j] - (uint32)order[j] - borrow
+            trial[j] = (uint8)diff
+            borrow = diff >> 31
+        }
+        for (var j: usize = 0 : j < 32 : j += 1) {
+            r[j] = constant_time_select(borrow == 0, trial[j], r[j])
+        }
+    }
+    for (var i: usize = 0 : i < 32 : i += 1) dst[i] = r[i]
+}
+
+private constant_time fun multiply_add(dst: span<uint8>, k: span<view uint8>,
+    a: span<view uint8>, r: span<view uint8>) {
+    var columns: uint32[64] = {}
+    for (var i: usize = 0 : i < 32 : i += 1) {
+        columns[i] += (uint32)r[i]
+        for (var j: usize = 0 : j < 32 : j += 1) {
+            columns[i + j] += (uint32)k[i] * (uint32)a[j]
+        }
+    }
+    var carry: uint32 = 0
+    for (var i: usize = 0 : i < 64 : i += 1) {
+        val v = columns[i] + carry
+        dst[i] = (uint8)v
+        carry = v >> 8
+    }
+}
+
+private fun expand_seed(expanded: span<uint8>, seed: span<view uint8>) {
+    sha512(expanded, seed)
+    expanded[0] &= 248
+    expanded[31] = (expanded[31] & 63) | 64
+}
+
+/** Derives a 32-byte public key from a 32-byte Ed25519 seed. */
+nodiscard fun ed25519_public_key(dst: span<uint8>, seed: span<view uint8>): bool {
+    if (dst.length < 32 || seed.length != 32) return false
+    var expanded: uint8[64] = {}
+    expand_seed(span<uint8>(expanded), seed)
+    encode_point(dst, scale_point(base_point(), span<view uint8>(expanded)))
+    secure_zero(span<uint8>(expanded))
+    return true
+}
+
+
+// L = 2^252 + 27742317777372353535851937790883648493, little endian.
+private fun group_order(dst: span<uint8>) {
+    val order: uint8[32] = {237, 211, 245, 92, 26, 99, 18, 88, 214, 156, 247, 162, 222, 249, 222, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16}
+    for (var i: usize = 0 : i < 32 : i += 1) dst[i] = order[i]
+}
+
+/** Pure Ed25519 (RFC 8032). Writes R || S from a 32-byte seed. */
+nodiscard fun ed25519_sign(signature: span<uint8>, seed: span<view uint8>, message: span<view uint8>): bool {
+    if (signature.length < 64 || seed.length != 32) return false
+    var order: uint8[32] = {}
+    group_order(span<uint8>(order))
+    var expanded: uint8[64] = {}
+    var digest: uint8[64] = {}
+    var prefix: uint8[64] = {}
+    var nonce: uint8[32] = {}
+    var challenge: uint8[32] = {}
+    expand_seed(span<uint8>(expanded), seed)
+    sha512_prefixed(span<uint8>(digest), span<view uint8>(expanded).subspan(32, 32), message)
+    reduce_scalar(span<uint8>(nonce), span<view uint8>(digest), span<view uint8>(order))
+    encode_point(span<uint8>(prefix), scale_point(base_point(), span<view uint8>(nonce)))
+    encode_point(span<uint8>(prefix).subspan(32, 32), scale_point(base_point(), span<view uint8>(expanded)))
+    sha512_prefixed(span<uint8>(digest), span<view uint8>(prefix), message)
+    reduce_scalar(span<uint8>(challenge), span<view uint8>(digest), span<view uint8>(order))
+    multiply_add(span<uint8>(digest), span<view uint8>(challenge), span<view uint8>(expanded), span<view uint8>(nonce))
+    for (var i: usize = 0 : i < 32 : i += 1) signature[i] = prefix[i]
+    reduce_scalar(signature.subspan(32, 32), span<view uint8>(digest), span<view uint8>(order))
+    secure_zero(span<uint8>(expanded))
+    secure_zero(span<uint8>(nonce))
+    secure_zero(span<uint8>(digest))
+    return true
+}
+
+private fun canonical_scalar(s: span<view uint8>, order: span<view uint8>): bool {
+    for (var i = 31 : i >= 0 : i -= 1) {
+        if (s[(usize)i] < order[(usize)i]) return true
+        if (s[(usize)i] > order[(usize)i]) return false
+    }
+    return false
+}
+
+/** Strict verification. Requires a canonical signature, S < L and a
+ * canonical, nonidentity public key in the prime-order subgroup. */
+nodiscard fun ed25519_verify(signature: span<view uint8>, pk: span<view uint8>, message: span<view uint8>): bool {
+    if (signature.length != 64 || pk.length != 32) return false
+    var order: uint8[32] = {}
+    group_order(span<uint8>(order))
+    val s = signature.subspan(32, 32)
+    if (!canonical_scalar(s, span<view uint8>(order))) return false
+    val a = decode_key(pk)
+    if (is_neutral(a) || !is_neutral(scale_point(a, span<view uint8>(order)))) return false
+
+    var digest: uint8[64] = {}
+    var prefix: uint8[64] = {}
+    var challenge: uint8[32] = {}
+    var encoded: uint8[32] = {}
+    for (var i: usize = 0 : i < 32 : i += 1) {
+        prefix[i] = signature[i]
+        prefix[32 + i] = pk[i]
+    }
+    sha512_prefixed(span<uint8>(digest), span<view uint8>(prefix), message)
+    reduce_scalar(span<uint8>(challenge), span<view uint8>(digest), span<view uint8>(order))
+    val ka = scale_point(a, span<view uint8>(challenge))
+    val negative = edwards_point(sub(zero(), ka.x), ka.y, ka.z, sub(zero(), ka.t))
+    val expected = plus_point(scale_point(base_point(), s), negative)
+    encode_point(span<uint8>(encoded), expected)
+    return constant_time_equal(span<view uint8>(encoded), signature.subspan(0, 32))
+}

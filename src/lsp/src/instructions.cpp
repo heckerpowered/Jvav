@@ -36,6 +36,8 @@ namespace jvav {
                     "Requires an unsafe context and a writable, 4-byte-aligned word."),
             builtin("__syscall3", "unsafe fun __syscall3(number: usize, a: usize, b: usize, c: usize): isize",
                     "Issues a native three-argument system call. Use the target kernel ABI. Errors return negative errno."),
+            builtin("__syscall6", "unsafe fun __syscall6(number: usize, a: usize, b: usize, c: usize, d: usize, e: usize, f: usize): isize",
+                    "Issues a native six-argument system call. Errors return negative errno."),
             builtin("__writable", "__writable(ptr: T*, count: usize): bool",
                     "Inside __assume, promises count writable elements starting at a named mutable pointer.")
         };

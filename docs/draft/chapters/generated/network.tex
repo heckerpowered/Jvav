@@ -5,7 +5,7 @@
 // jvav:target hosted
 namespace std.net.tcp
 import std.memory
-import std.net.device
+import std.net.tcp.device
 
 class tcp_socket {
     var handle: uintptr
@@ -14,7 +14,7 @@ class tcp_socket {
 
 class tcp_listener {
     var handle: uintptr
-    val port: uint32
+    val port: int
     val error: int
 }
 
@@ -36,20 +36,14 @@ nodiscard fun tcp_socket.close(): int
 nodiscard fun tcp_listener.close(): int
 \end{lstlisting}
 \Needspace{6\baselineskip}
-\phantomsection\label{libns:std.net.device}
+\phantomsection\label{libns:std.net.tcp.device}
 \begin{lstlisting}[style=synopsis]
 // jvav:target hosted
-namespace std.net.device
+namespace std.net.tcp.device
+import std.memory
 
-extern "C" {
-    fun jvav_tcp_connect(address: const uint8*, port: uint32, handle: uintptr*): int
-    fun jvav_tcp_listen(address: const uint8*, port: uint32, handle: uintptr*,
-        bound_port: uint32*): int
-    fun jvav_tcp_accept(listener: uintptr, handle: uintptr*): int
-    fun jvav_tcp_read(handle: uintptr, data: uint8*, count: usize, received: usize*): int
-    fun jvav_tcp_write(handle: uintptr, data: const uint8*, count: usize,
-        sent: usize*): int
-    fun jvav_tcp_shutdown_write(handle: uintptr): int
-    fun jvav_tcp_close(handle: uintptr*): int
-}
+unsafe noexcept fun jvav_tcp_connect(address: string_view, port: int,
+    handle: uintptr*): int
+unsafe noexcept fun jvav_tcp_listen(address: string_view, port: int, handle: uintptr*,
+    bound_port: int*): int
 \end{lstlisting}

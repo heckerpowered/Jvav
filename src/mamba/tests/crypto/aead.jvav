@@ -1,0 +1,29 @@
+import std.memory
+import std.crypto.aes_gcm
+import std.crypto.aes_ccm
+import std.crypto.chacha20
+import std.crypto.poly1305
+import std.crypto.chacha20_poly1305
+
+unsafe fun run_aead(dst: uint8*, size: usize, key: const uint8*, nk: usize, nonce: const uint8*, nn: usize,
+                    aad: const uint8*, na: usize, src: const uint8*, n: usize, op: int): int {
+    unsafe {
+        val out = span<uint8>(dst, size)
+        val k = span<view uint8>(key, nk)
+        val iv = span<view uint8>(nonce, nn)
+        val header = span<view uint8>(aad, na)
+        val input = span<view uint8>(src, n)
+        if (op == 0) return (int)aes_gcm_seal(out, k, iv, header, input)
+        if (op == 1) return (int)aes_gcm_open(out, k, iv, header, input)
+        if (op == 2) return (int)chacha20_poly1305_seal(out, k, iv, header, input)
+        if (op == 3) return (int)chacha20_poly1305_open(out, k, iv, header, input)
+        if (op == 4) return (int)chacha20_block(out, k, iv, 1)
+        if (op == 5) return (int)poly1305(out, k, input)
+        if (op == 6) return (int)chacha20_xor(out, k, iv, 0xffffffff, input)
+        if (op == 7) return (int)aes_ccm_seal(out, k, iv, header, input)
+        if (op == 8) return (int)aes_ccm_open(out, k, iv, header, input)
+        if (op == 9) return (int)aes_ccm_8_seal(out, k, iv, header, input)
+        if (op == 10) return (int)aes_ccm_8_open(out, k, iv, header, input)
+        return 0
+    }
+}

@@ -52,6 +52,8 @@ namespace mamba {
         std::vector<comparison_contract> missing;
         // Every normal exit copies one of these entry values.
         std::vector<std::size_t> returned_parameters;
+        // Present only when a small set covers every normal integer return.
+        std::vector<decimal_bound> returned_constants;
         std::optional<linear_result> linear;
         std::optional<length_result> length;
         // Declared bounds and audited, inferred accesses. Distinct writable ranges must be exclusive.
@@ -63,6 +65,7 @@ namespace mamba {
     };
 
     enum class allocation_effect { none, allocate, deallocate };
+    enum class socket_effect { none, probe, read, write, shutdown_write, close };
 
     struct function_symbol {
         node_id declaration;
@@ -81,6 +84,7 @@ namespace mamba {
         // the enclosing call. An empty capture list still denotes a default.
         std::optional<std::vector<std::size_t>> default_inputs{};
         allocation_effect allocation = allocation_effect::none;
+        socket_effect socket = socket_effect::none;
         [[nodiscard]] bool is_noexcept() const { return exceptions.empty(); }
     };
 
@@ -91,6 +95,7 @@ namespace mamba {
         borrow_kind borrow = borrow_kind::none;
         bool view_type = false;
         std::optional<symbol_id> default_function{};
+        bool inline_block = false;
     };
 
     struct variable_symbol {
@@ -104,6 +109,9 @@ namespace mamba {
         std::string name;
         source_span name_span;
         std::variant<function_symbol, parameter_symbol, variable_symbol> value;
+        // The opening parenthesis is the private binding site for match.
+        [[nodiscard]] bool is_match_subject() const { return name == "("; }
+
         // The signature carries the storage type. Keep the source identity for
         // assignment, argument and return checks before lowering.
         std::optional<std::size_t> scalar{};

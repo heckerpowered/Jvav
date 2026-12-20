@@ -7,11 +7,10 @@ namespace std.io.device
 import std.system
 import std.memory
 
-fun jvav_stream_lock_word(channel: stream): uint32*
+inline fun jvav_stream_lock_word(channel: stream): uint32*
 fun jvav_stream_buffer(channel: stream): uint8*
 unsafe fun jvav_stream_output_buffer(channel: stream): span<uint8>
 fun jvav_stream_capacity(channel: stream): usize
-fun jvav_stream_line_buffered(channel: stream): bool
 unsafe fun jvav_stream_size(channel: stream): usize
     unsafe requires __exclusive(channel)
 unsafe fun jvav_stream_cursor(channel: stream): usize
@@ -28,24 +27,35 @@ namespace std.io.device
 import std.system
 import std.memory
 
-extern "system" {
-    fun jvav_stream_lock_word(channel: stream): uint32*
-    fun jvav_stream_buffer(channel: stream): uint8*
-    fun jvav_stream_capacity(channel: stream): usize
-    fun jvav_stream_line_buffered(channel: stream): bool
-    fun jvav_stream_readable(channel: stream): bool
-    fun jvav_stream_writable(channel: stream): bool
-    unsafe fun jvav_stream_size(channel: stream): usize
-        unsafe requires __exclusive(channel)
-    unsafe fun jvav_stream_cursor(channel: stream): usize
-        unsafe requires __exclusive(channel)
-    unsafe fun jvav_stream_set_size(channel: stream, size: usize)
-        unsafe requires __exclusive(channel)
-    unsafe fun jvav_stream_set_cursor(channel: stream, cursor: usize)
-        unsafe requires __exclusive(channel)
-    fun jvav_stream_read(channel: stream, data: uint8*, count: usize): isize
-    fun jvav_stream_write(channel: stream, data: const uint8*, count: usize): usize
+using read_callback = extern "system" (stream, uint8*, usize) -> isize
+using write_callback = extern "system" (stream, const uint8*, usize) -> usize
+
+struct stream_layout {
+    var lock: uint32
+    val buffer: uint8*
+    val capacity: usize
+    var size: usize
+    var cursor: usize
+    val line_buffered: bool
+    val read: read_callback
+    val write: write_callback
 }
+fun jvav_stream_lock_word(channel: stream): uint32*
+fun jvav_stream_buffer(channel: stream): uint8*
+fun jvav_stream_capacity(channel: stream): usize
+fun jvav_stream_line_buffered(channel: stream): bool
+fun jvav_stream_readable(channel: stream): bool
+fun jvav_stream_writable(channel: stream): bool
+unsafe fun jvav_stream_size(channel: stream): usize
+    unsafe requires __exclusive(channel)
+unsafe fun jvav_stream_cursor(channel: stream): usize
+    unsafe requires __exclusive(channel)
+unsafe fun jvav_stream_set_size(channel: stream, size: usize)
+    unsafe requires __exclusive(channel)
+unsafe fun jvav_stream_set_cursor(channel: stream, cursor: usize)
+    unsafe requires __exclusive(channel)
+unsafe fun jvav_stream_read(channel: stream, data: uint8*, count: usize): isize
+unsafe fun jvav_stream_write(channel: stream, data: const uint8*, count: usize): usize
 unsafe fun jvav_stream_output_buffer(channel: stream): span<uint8>
 \end{lstlisting}
 \Needspace{6\baselineskip}
@@ -55,6 +65,7 @@ namespace std.io.device
 import std.system
 import std.system.posix
 
+fun jvav_stream_line_buffered(channel: stream): bool
 fun jvav_stream_readable(channel: stream): bool
 fun jvav_stream_writable(channel: stream): bool
 unsafe fun jvav_stream_read(channel: stream, data: uint8*, count: usize): isize
@@ -68,12 +79,14 @@ import std.system
 
 extern "system" {
     fun GetStdHandle(which: uint32): uintptr
+    fun GetConsoleMode(handle: uintptr, mode: uint32*): int
     fun ReadFile(handle: uintptr, data: uint8*, count: uint32, received: uint32*,
         overlapped: void*): int
     fun WriteFile(handle: uintptr, data: const uint8*, count: uint32, sent: uint32*,
         overlapped: void*): int
     fun GetLastError(): uint32
 }
+fun jvav_stream_line_buffered(channel: stream): bool
 fun jvav_stream_readable(channel: stream): bool
 fun jvav_stream_writable(channel: stream): bool
 unsafe fun jvav_stream_read(channel: stream, data: uint8*, count: usize): isize

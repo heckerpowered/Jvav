@@ -178,7 +178,7 @@ python3 src/mamba/tests/machine/instructions.py build/project --lse --emulator /
 | JVM | [Instructions](jvm/instructions.tsv) · [Reading the table](jvm/README.md) | Encodings, operands, variable lengths and stack transitions |
 | MSIL | [Instructions](msil/instructions.tsv) · [Reading the table](msil/README.md) | Encodings, operands, flow control and evaluation stack behavior |
 
-Mamba reserves names beginning with `__`. The language server provides signatures and documentation for `__assume` and its memory predicates, the compatibility form `__assume_bounds`, `__exchange_acquire`, `__fastfail`, `__fence`, `__is_same`, `__store_release` and `__syscall3`.
+Mamba reserves names beginning with `__`. The language server provides signatures and documentation for `__assume` and its memory predicates, the compatibility form `__assume_bounds`, `__exchange_acquire`, `__fastfail`, `__fence`, `__is_same`, `__store_release`, `__syscall3` and `__syscall6`.
 
 The language server indexes the tables at build time. A completion marked “reference only” has no callable declaration. Searching `__vmenter` finds [Intel VMX](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html) `vmlaunch` and `vmresume`, and [AMD SVM](https://www.amd.com/en/search/documentation/hub.html) `vmrun`. The search term has no encoding of its own. The index includes privileged instructions regardless of the machine running the editor.
 

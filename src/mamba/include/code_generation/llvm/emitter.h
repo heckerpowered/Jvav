@@ -7,7 +7,13 @@
 
 namespace mamba::codegen {
     class native_assembly;
-    void emit_module(llvm::Module& module, const compilation_context& compilation, const native_assembly& assembly);
+    class debug_info;
+    struct module_options {
+        bool specialize_loops = false;
+        bool optimized = false;
+        std::span<const std::string> debug_sources{};
+    };
+    void emit_module(llvm::Module& module, const compilation_context& compilation, const native_assembly& assembly, module_options options = {});
     llvm::Type* llvm_type(llvm::LLVMContext& context, type_symbol type, const compilation_context& compilation);
     llvm::Function& declare_function(llvm::Module& module, const compilation_context& compilation, symbol_id id, std::size_t index);
     void apply_callback_abi(llvm::CallInst& call, const function_signature& signature);
@@ -18,7 +24,7 @@ namespace mamba::codegen {
 
     class function_emitter {
     public:
-        function_emitter(llvm::Function& function, const compilation_context& compilation, function_body file, const addresses& globals, const native_assembly& assembly);
+        function_emitter(llvm::Function& function, const compilation_context& compilation, function_body file, const addresses& globals, const native_assembly& assembly, debug_info* debug = nullptr);
 
         void emit(const control_flow_graph& graph, std::span<const symbol_id> parameters = {});
 
@@ -30,6 +36,7 @@ namespace mamba::codegen {
         function_body file;
         const addresses& globals;
         const native_assembly& assembly;
+        debug_info* debug;
         addresses locals;
         std::vector<symbol_id> local_references;
         std::vector<llvm::BasicBlock*> blocks;
@@ -48,6 +55,7 @@ namespace mamba::codegen {
         llvm::Value* exception_address();
         void propagate(llvm::Value* code);
         llvm::Value* emit_try(const try_expression& attempt, type_symbol type);
+        llvm::Value* emit_match(const match_statement& selection, type_symbol type);
         void allocate_local(symbol_id id, type_symbol type);
         void release_locals();
         void emit_operation(node_id node);
@@ -83,7 +91,9 @@ namespace mamba::codegen {
         llvm::Value* emit_class(type_symbol type, std::span<const node_id> arguments);
         llvm::Value* create_vector(type_symbol type, llvm::Value* allocator);
         llvm::Value* emit_vector_method(const call_expression& call, type_symbol result);
-        llvm::Value* emit_iteration(const call_expression& call, type_symbol result);
+        llvm::Value* emit_indexed_iterator(const call_expression& call, type_symbol result);
+        llvm::Value* emit_block(const call_expression& call, type_symbol callback);
+        void check_exception();
         llvm::Value* emit_vector_element(const subscript_expression& item, const bound_expression& bound,
                                          const assignment_expression* assignment = nullptr);
         llvm::Value* class_field_slot(llvm::Value* object, const bound_operator& field);

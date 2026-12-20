@@ -1,0 +1,26 @@
+// jvav:target windows
+namespace std.memory.pages
+
+import std.runtime
+
+extern "system" {
+    fun VirtualAlloc(address: void*, size: usize, mode: uint32, protection: uint32): void*
+    fun VirtualFree(address: void*, size: usize, mode: uint32): int
+}
+
+constexpr val page_bytes: usize = 65536
+constexpr val bucket_count: usize = 7
+
+unsafe noexcept fun map_pages(bytes: usize): void* {
+    unsafe {
+        val address = VirtualAlloc(nullptr, bytes, 0x3000, 4)
+        if (address == nullptr) fastfail()
+        return address
+    }
+}
+
+unsafe noexcept fun unmap_pages(address: void*, bytes: usize) {
+    unsafe {
+        if (VirtualFree(address, 0, 0x8000) == 0) fastfail()
+    }
+}
