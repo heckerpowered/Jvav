@@ -1,4 +1,4 @@
-#include <instructions.h>
+#include <analysis.h>
 
 #include <algorithm>
 #include <string>
@@ -54,8 +54,7 @@ namespace jvav {
         return entry != std::end(catalog) && entry->label == name ? entry : nullptr;
     }
 
-    boost::json::value instruction_completions(std::string_view prefix, boost::json::array items) {
-        namespace json = boost::json;
+    json::value analysis::instruction_completions(std::size_t index, std::size_t byte, std::string_view prefix, bool statement, json::array items) const {
         for (const auto& entry : builtins) {
             if (!entry.label.starts_with(prefix)) continue;
             items.push_back(json::object{
@@ -74,6 +73,12 @@ namespace jvav {
         constexpr std::size_t limit = 128;
         if (prefix.size() > 2) {
             const auto query = prefix.substr(2);
+            const auto insertion = import_point(index);
+            const std::string_view text = *files[index].text;
+            const auto start = byte - prefix.size();
+            const auto end = std::min(text.size(), text.find_first_not_of(identifier_characters, byte));
+            const auto replace = range(index, { start, end - start });
+            std::size_t count = 0;
             for (const auto& entry : catalog) {
                 const auto marker = entry.name.find(' ');
                 const auto target = entry.name.substr(0, marker);
@@ -84,17 +89,26 @@ namespace jvav {
                 }
                 const bool alias = !search.empty() && entry.alias.starts_with(search);
                 if (!entry.label.starts_with(prefix) && !mnemonic.starts_with(query) && !alias) continue;
+                if (count++ == limit) break;
                 auto filter = std::string(prefix);
                 if (alias && !mnemonic.starts_with(search)) filter += entry.alias.substr(search.size());
                 else if (mnemonic.starts_with(query)) filter += mnemonic.substr(query.size());
                 else filter = entry.label;
 
+                // Keep the catalog spelling searchable, but insert the
+                // callable Jvav name when this statement can use it.
+                if (const auto* op = statement ? callable_instruction(index, entry) : nullptr) {
+                    auto item = assembly_completion(index, *op, insertion);
+                    item["filterText"] = filter;
+                    item["textEdit"] = json::object{ { "range", replace }, { "newText", op->name } };
+                    items.push_back(std::move(item));
+                    continue;
+                }
                 items.push_back(json::object{
                     { "label", entry.label }, { "kind", 1 }, { "filterText", filter },
                     { "detail", std::string(entry.name) + " (reference only)" },
                     { "documentation", entry.documentation }
                 });
-                if (items.size() == limit) break;
             }
         }
         return json::object{ { "isIncomplete", true }, { "items", std::move(items) } };

@@ -1212,18 +1212,30 @@ namespace jvav {
                 result.push_back(json::object{ { "label", name }, { "kind", 2 }, { "detail", signature(id) } });
             }
         }
-        std::set<std::string_view> seen;
+        const auto& scope = context.files[index].scope;
+        const auto insertion = import_point(index);
+        const auto declared = result.size();
         for (const auto& [key, id] : context.functions) {
             const auto& fn = context.function_syntax(id);
             if (!fn.extension || fn.template_origin || std::get<function_symbol>(context[id].value).default_inputs) continue;
             const auto name = fn.name.text(*files[id.file_index].text);
-            if (!seen.insert(name).second) continue;
+            if (std::ranges::any_of(std::span(result.data(), declared), [&](const auto& item) {
+                return item.at("label").as_string() == name && item.at("kind").template to_number<int>() == 2;
+            })) continue;
             bool ambiguous = false;
-            const auto target = context.lookup_extension(context.files[index].scope, receiver, scalar, name, ambiguous);
-            if (!target || std::ranges::any_of(result, [&](const auto& item) {
-                    return item.at("label").as_string() == name && item.at("kind").template to_number<int>() == 2;
-                })) continue;
-            result.push_back(json::object{ { "label", name }, { "kind", 2 }, { "detail", signature(*target) } });
+            const auto target = context.lookup_extension(scope, receiver, scalar, name, ambiguous);
+            if (ambiguous || (target && *target != id)) continue;
+            json::object item{ { "label", name }, { "kind", 2 } };
+            if (!target) {
+                const auto& space = context.files[id.file_index].scope.name;
+                if (fn.contracts.file_private || space.empty() || space == scope.name || std::ranges::contains(scope.imports, space)) continue;
+                auto candidate = scope;
+                candidate.imports.push_back(space);
+                if (context.lookup_extension(candidate, receiver, scalar, name, ambiguous) != id || ambiguous) continue;
+                insertion.attach(item, space);
+            }
+            item["detail"] = signature(id);
+            result.push_back(std::move(item));
         }
         return result;
     }
@@ -1307,7 +1319,7 @@ namespace jvav {
         const auto prefix = text.substr(0, byte);
         const auto start = prefix.find_last_of("\r\n") + 1;
         const auto line = prefix.substr(start);
-        const auto word = line.substr(line.find_last_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") + 1);
+        const auto word = line.substr(line.find_last_not_of(identifier_characters) + 1);
         const auto first = line.find_first_not_of(" \t", line.rfind(';') + 1);
         const auto header = first == line.npos ? std::string_view{} : line.substr(first);
         const bool importing = header.starts_with("import ") || header.starts_with("import\t");
@@ -1397,7 +1409,7 @@ namespace jvav {
             const auto parent = path_name(path.substr(0, segment));
             if (!parent.empty() && !parent.ends_with('.')) return result;
             const auto offset = byte - (path.size() - segment);
-            const auto suffix = text.substr(byte).find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_");
+            const auto suffix = text.substr(byte).find_first_not_of(identifier_characters);
             const auto end = suffix == text.npos ? text.size() : byte + suffix;
             const auto replacement = range(index, { offset, end - offset });
             const auto current = parent + std::string(text.substr(offset, end - offset));
@@ -1537,40 +1549,33 @@ namespace jvav {
             }
             return result;
         }
-        if (word.starts_with("__")) return instruction_completions(word);
+        if (word.starts_with("__") && statement != word) return instruction_completions(index, byte, word, false);
         if (machine_body && call != call_context::feature_query) suggest_records(result, machine_body->machine_target);
 
-        std::size_t insertion = 0;
-        for (const auto node : std::get<compilation_unit>(tree[tree.root].value).members) {
-            if (!std::holds_alternative<namespace_directive>(tree[node].value)) break;
-            insertion = end_of(tree[node].span);
-            if (insertion < text.size() && text[insertion] == ';') ++insertion;
-        }
-        const auto newline = text.contains("\r\n") ? "\r\n" : "\n";
-        auto suggestion = [&](const auto& entries, std::string_view path, int kind, std::string_view detail) -> std::optional<json::object> {
-            const auto name = short_name(path);
+        const auto insertion = import_point(index);
+        // An empty namespace means the name is already visible. Reject a
+        // candidate if importing it would leave the short name ambiguous.
+        auto import_for = [&](const auto& entries, std::string_view path) -> std::optional<std::string_view> {
             bool ambiguous = false;
-            const auto found = unit.scope.lookup(entries, name, ambiguous);
-            json::object item{ { "label", name }, { "kind", kind }, { "detail", detail } };
+            const auto found = unit.scope.lookup(entries, short_name(path), ambiguous);
             if (ambiguous || (found != entries.end() && found->first != path)) return {};
-            if (found == entries.end() && !std::ranges::contains(unit.scope.imports, path.substr(0, path.rfind('.')))) {
-                if (!path.contains('.')) return {};
-                const auto space = path.substr(0, path.rfind('.'));
-                auto directive = "import " + std::string(space);
-                item["labelDetails"] = json::object{ { "description", space } };
-                if (insertion == 0) directive += newline;
-                else directive.insert(0, newline);
-                item["additionalTextEdits"] = json::array{ json::object{
-                    { "range", range(index, { insertion, 0 }) }, { "newText", directive }
-                } };
-            }
+            if (found != entries.end()) return std::string_view{};
+            const auto dot = path.rfind('.');
+            if (dot == path.npos) return {};
+            return path.substr(0, dot);
+        };
+        auto suggestion = [&](const auto& entries, std::string_view path, int kind, std::string_view detail) -> std::optional<json::object> {
+            const auto space = import_for(entries, path);
+            if (!space) return {};
+            json::object item{ { "label", short_name(path) }, { "kind", kind }, { "detail", detail } };
+            if (!space->empty()) insertion.attach(item, *space);
             return item;
         };
         auto suggest = [&](const auto& entries, std::string_view path, int kind, std::string_view detail) {
             if (auto item = suggestion(entries, path, kind, detail)) result.push_back(std::move(*item));
         };
 
-        auto suggest_members = [&](type_symbol type, const json::value* edits = nullptr) {
+        auto suggest_members = [&](type_symbol type, std::string_view space = {}) {
             if (!is_enum_type(type)) return;
             const auto& entry = declarations.definition(type);
             const auto& node = context.files[entry.file_index].syntax.tree.nodes.at(entry.node_index);
@@ -1579,7 +1584,7 @@ namespace jvav {
                 json::object item{ { "label", entry.members[i] }, { "kind", 20 }, { "detail", entry.name } };
                 auto docs = documentation(entry.file_index, decl.members[i]);
                 if (!docs.empty()) item["documentation"] = json::object{ { "kind", "markdown" }, { "value", std::move(docs) } };
-                if (edits) item["additionalTextEdits"] = *edits;
+                if (!space.empty()) insertion.attach(item, space);
                 result.push_back(std::move(item));
             }
         };
@@ -1592,14 +1597,15 @@ namespace jvav {
             const auto mode = declarations.types.find(path);
             const auto typed = path_name(prefix.substr(argument->offset));
             if (mode != declarations.types.end() && typed.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.") == typed.npos) {
-                suggest(declarations.types, path, 13, path);
                 const auto dot = typed.rfind('.');
-                if (dot == typed.npos) return result;
+                if (dot == typed.npos) {
+                    suggest(declarations.types, path, 13, path);
+                    return result;
+                }
                 const auto qualifier = typed.substr(0, dot);
-                if (qualifier == short_name(path) && !result.empty()) {
-                    auto type = std::move(result.back());
+                if (qualifier == short_name(path)) {
                     result.clear();
-                    suggest_members(mode->second, type.as_object().if_contains("additionalTextEdits"));
+                    if (const auto space = import_for(declarations.types, path)) suggest_members(mode->second, *space);
                     return result;
                 }
                 result.clear();
@@ -1653,30 +1659,20 @@ namespace jvav {
                 suggest(record_templates, path, record.is_class ? 7 : 22, template_header(source));
             }
             for (const auto& entry : declarations.enums) {
-                if (short_name(entry.name) == "cpu_feature") {
-                    if (machine_body && entry.name != features) continue;
-                    if (!machine_body) {
-                        bool ambiguous = false;
-                        if (unit.scope.lookup(declarations.types, "cpu_feature", ambiguous) == declarations.types.end()) continue;
-                    }
-                }
+                if (machine_body && short_name(entry.name) == "cpu_feature" && entry.name != features) continue;
                 suggest(declarations.types, entry.name, 13, entry.name);
             }
         }
         auto suggest_enum_members = [&](std::string_view path) {
             const auto found = declarations.types.find(path);
             if (found == declarations.types.end()) return;
-            suggest(declarations.types, path, 13, path);
-            if (result.empty()) return;
-            auto item = std::move(result.back());
-            result.clear();
-            suggest_members(found->second, item.as_object().if_contains("additionalTextEdits"));
+            if (const auto space = import_for(declarations.types, path)) suggest_members(found->second, *space);
         };
         auto suggest_namespace = [&](const std::string& qualifier, bool calls_only) {
             const bool absolute = declarations.namespaces.contains(qualifier);
             bool ambiguous = false;
             const auto space = absolute ? std::string_view(qualifier) : unit.scope.imported_namespace(qualifier, ambiguous);
-            if (space.empty()) return;
+            if (space.empty() && (ambiguous || qualifier.empty() || qualifier.contains('.'))) return;
             const auto owner = std::string(space) + ".";
             auto belongs = [&](std::string_view path) {
                 return path.starts_with(owner) && path.size() == owner.size() + short_name(path).size();
@@ -1685,13 +1681,24 @@ namespace jvav {
                 const auto& fn = context.function_syntax(id);
                 if (fn.is_lambda || fn.owner.length || fn.template_origin || std::get<function_symbol>(context[id].value).default_inputs || (fn.contracts.file_private && id.file_index != index)) continue;
                 const auto name = std::string_view(path).substr(0, path.find('$'));
-                if (!belongs(name)) continue;
+                const auto owner_end = name.rfind('.');
+                if (owner_end == name.npos) continue;
+                const auto module = name.substr(0, owner_end);
+                if (space.empty()) {
+                    if (short_name(module) != qualifier || module == unit.scope.name) continue;
+                } else if (module != space) continue;
+                json::object item{ { "label", short_name(name) }, { "kind", 3 }, { "detail", signature(id) } };
                 if (!absolute) {
+                    auto scope = unit.scope;
+                    if (space.empty()) {
+                        scope.imports.emplace_back(module);
+                        insertion.attach(item, module);
+                    }
                     bool conflict = false;
-                    const auto selected = context.lookup_call(unit.scope, qualify(qualifier, short_name(name)), conflict);
-                    if (selected == context.functions.end() || selected->second != id) continue;
+                    const auto selected = context.lookup_call(scope, qualify(qualifier, short_name(name)), conflict);
+                    if (conflict || selected == context.functions.end() || selected->second != id) continue;
                 }
-                result.push_back(json::object{ { "label", short_name(name) }, { "kind", 3 }, { "detail", signature(id) } });
+                result.push_back(std::move(item));
             }
             if (!absolute) return;
             auto add = [&](std::string_view path, int kind) {
@@ -1727,6 +1734,24 @@ namespace jvav {
             else if (const auto it = unit.scope.lookup(record_templates, qualifier, ambiguous); it != record_templates.end())
                 suggest_methods(result, it->first, true);
         };
+        auto suggest_unimported_members = [&](std::string_view qualifier, bool calls_only) {
+            if (qualifier.empty() || qualifier.contains('.') || declarations.namespaces.contains(qualifier)) return;
+            auto methods = [&](const auto& entries, std::string_view path) {
+                const auto space = import_for(entries, path);
+                if (!space || space->empty()) return;
+                const auto first = result.size();
+                suggest_methods(result, path, true);
+                for (auto i = first; i < result.size(); ++i) insertion.attach(result[i].as_object(), *space);
+            };
+            for (const auto& [path, type] : declarations.types) {
+                if (short_name(path) != qualifier) continue;
+                if (!calls_only && is_enum_type(type)) suggest_enum_members(path);
+                if (is_struct_type(type) || is_class_type(type)) methods(declarations.types, path);
+            }
+            for (const auto& [path, source] : record_templates) {
+                if (short_name(path) == qualifier) methods(record_templates, path);
+            }
+        };
         if ((type_operand || in_template) && !value_type && (separator == prefix.npos || prefix[separator] != '.')) {
             if (layout_operand && active->layout->name == "offsetof") {
                 result.clear();
@@ -1747,6 +1772,7 @@ namespace jvav {
                 result.clear();
                 suggest_namespace(qualifier, true);
                 suggest_static(qualifier);
+                suggest_unimported_members(qualifier, true);
                 return result;
             }
             if (const auto* name = std::get_if<qualified_name_expression>(&syntax.value)) {
@@ -1773,6 +1799,7 @@ namespace jvav {
                 } else if (!ambiguous) {
                     suggest_namespace(qualifier, false);
                     suggest_static(qualifier);
+                    if (type == type_symbol::error) suggest_unimported_members(qualifier, false);
                 }
                 return result;
             }
@@ -1926,6 +1953,7 @@ namespace jvav {
             if (is_machine_record(receiver) || !builtin_members(receiver).empty()) return member_completions(index, receiver);
         }
 
+        if (word.starts_with("__")) return instruction_completions(index, byte, word, instruction_scope);
         if (slot && instruction_scope) {
             json::array operands;
             for (const auto& [name, id] : visible) {
@@ -1943,6 +1971,9 @@ namespace jvav {
         }
         if (machine_body && !visible.contains("target")) {
             result.push_back(json::object{ { "label", "target" }, { "kind", 6 }, { "detail", supports_signature } });
+        }
+        for (const auto& [path, id] : context.constants) {
+            if (id.file_index != index && !visible.contains(short_name(path))) suggest(context.constants, path, 21, signature(id));
         }
         for (const auto& [path, id] : context.functions) {
             const auto& fn = context.function_syntax(id);
@@ -1980,7 +2011,7 @@ namespace jvav {
             describe_callback(entry, binding_type(id));
             result.push_back(std::move(entry));
         }
-        if (word == "_") return instruction_completions(word, std::move(result));
+        if (word == "_") return instruction_completions(index, byte, word, false, std::move(result));
         if (instruction_scope && statement == word && suggest_assembly(result, index, word, insertion))
             return json::object{ { "isIncomplete", true }, { "items", std::move(result) } };
         return result;

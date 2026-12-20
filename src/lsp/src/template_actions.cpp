@@ -208,6 +208,7 @@ namespace jvav {
             result.push_back(json::object{ { "title", title }, { "kind", kind },
                 { "edit", json::object{ { "changes", std::move(changes) } } } });
         };
+        if (allowed("quickfix") && editable(file.uri)) suggest_import_fixes(result, index, first, last);
         const auto* hit = file.name_at(first);
         const call_expression* call = nullptr;
         std::size_t call_index = 0;

@@ -41,6 +41,14 @@ def query(key, operation, after=None, trigger=None, **options):
     send("textDocument/" + operation, params, key)
 
 
+def fixes(key, word, kind="quickfix"):
+    before = source[:source.index(word)]
+    line = before.count("\n")
+    start = len(before.split("\n")[-1].encode("utf-16-le")) // 2
+    span = {"start": {"line": line, "character": start}, "end": {"line": line, "character": start + len(word)}}
+    query(key, "codeAction", range=span, context={"diagnostics": [], "only": [kind]})
+
+
 send("initialize", {"locale": "en"}, "init")
 send("initialized", {})
 programs = {
@@ -114,6 +122,52 @@ query("reference", "hover", "invokedyn")
 query("restricted", "completion", "invokedyn")
 change("import std.intrinsic.aarch64\nfun test() { // add\n    ret()\n}")
 query("comment", "completion", "// add")
+change("fun example() {\n    vm\n}")
+query("empty", "completion", "    ")
+query("first-letter", "completion", "    v")
+query("short-vm", "completion", "    vm")
+change("fun example() { ret() }")
+query("choose-target", "completion", "ret")
+change("fun example() { vmlaunch() }")
+fixes("plain-fix", "vmlaunch")
+fixes("no-refactor", "vmlaunch", "refactor")
+change("namespace demo;\r\nimport std.io; // 🐝\r\nfun example() { __x86_64_vmlaunch() }")
+query("reference-call", "completion", "__x86_64_vml")
+fixes("reference-fix", "__x86_64_vmlaunch")
+change("import std.intrinsic.x86_64\nfun example() { __x86_64_vmlaunch() }")
+fixes("rename-only", "__x86_64_vmlaunch")
+change("fun example() { __jvm_invokedynamic() }")
+query("unsupported", "completion", "__jvm_invokedyn")
+fixes("unsupported-fix", "__jvm_invokedynamic")
+change("fun example() { val code = __x86_64_vmlaunch() }")
+query("non-statement", "completion", "__x86_64_vml")
+change("fun example() { __fence() }")
+query("builtin", "completion", "__fenc")
+change("fun example() { val order = memory_order.release }")
+query("unimported-enum", "completion", "memory_order.", ".")
+fixes("enum-fix", "memory_order")
+change("fun example(memory_order: int) { val order = memory_order.release }")
+query("shadowed-enum", "completion", "memory_order.", ".")
+change("fun example() { val feature = cpu_feature.vmx }")
+query("platform-enum", "completion", "cpu_feature.", ".")
+change("fun example() { val input = file.open() }")
+query("static-method", "completion", "file.", ".")
+change("fun example() { io.println(1) }")
+query("short-namespace", "completion", "io.", ".")
+fixes("namespace-fix", "io.println")
+change("// jvav:target hosted\nfun example(value: int) { val answer = value.saturating_add(2) }")
+query("extension", "completion", "value.", ".")
+fixes("extension-fix", "saturating_add")
+change("import std.numeric\nfun example(value: int) { val answer = value.saturating_add(2) }")
+query("imported-extension", "completion", "value.", ".")
+fixes("imported-fix", "saturating_add")
+send("textDocument/didOpen", {"textDocument": {
+    "uri": "file:///library.jvav", "languageId": "jvav", "version": 1,
+    "text": "namespace tools\nconstexpr val default_size = 3\nfun resize(n: int): int = n\nprivate fun internal_only() {}"
+}})
+change("fun example() { val result = resize(default_size) }")
+query("workspace", "completion", "resize")
+fixes("constant-fix", "default_size")
 send("shutdown", {}, "end")
 send("exit", {})
 response = subprocess.run([sys.argv[1]], input=b"".join(requests), capture_output=True, check=True, timeout=60)
@@ -207,4 +261,35 @@ assert "bootstrap" in diagnostics[unavailable][0]["message"]
 assert "bootstrap" in replies["reference"]["contents"]["value"]
 assert not items("restricted", "invokedynamic")
 assert not items("comment", "add")
+assert replies["empty"]["isIncomplete"] and replies["first-letter"]["isIncomplete"]
+assert items("short-vm", "vmlaunch")[0]["additionalTextEdits"][0]["newText"] == "import std.intrinsic.x86_64\n"
+assert {item["labelDetails"]["description"] for item in items("choose-target", "ret")} >= {
+    "std.intrinsic.x86_64", "std.intrinsic.aarch64", "std.intrinsic.msil"
+}
+assert replies["plain-fix"][0]["title"] == "Import std.intrinsic.x86_64"
+assert not replies["no-refactor"]
+converted = items("reference-call", "vmlaunch")[0]
+assert converted["filterText"] == "__x86_64_vmlaunch" and not items("reference-call", "__x86_64_vmlaunch")
+assert converted["textEdit"] == {
+    "newText": "vmlaunch", "range": {"start": {"line": 2, "character": 16}, "end": {"line": 2, "character": 33}}
+}
+directive = converted["additionalTextEdits"][0]
+assert directive["newText"] == "\r\nimport std.intrinsic.x86_64;"
+assert directive["range"]["start"] == directive["range"]["end"] == {"line": 1, "character": 20}
+assert replies["reference-fix"][0]["edit"]["changes"][URI] == [converted["textEdit"], directive]
+assert [edit["newText"] for edit in replies["rename-only"][0]["edit"]["changes"][URI]] == ["vmlaunch"]
+assert items("unsupported", "__jvm_invokedynamic") and not items("unsupported", "invokedynamic")
+assert not replies["unsupported-fix"] and not items("non-statement", "vmlaunch")
+assert "additionalTextEdits" not in items("builtin", "__fence")[0]
+assert items("unimported-enum", "release")[0]["additionalTextEdits"][0]["newText"] == "import std.atomic\n"
+assert replies["enum-fix"][0]["title"] == "Import std.atomic" and not items("shadowed-enum", "release")
+assert items("platform-enum", "vmx")[0]["labelDetails"]["description"] == "std.intrinsic.x86_64"
+assert items("static-method", "open")[0]["additionalTextEdits"][0]["newText"] == "import std.io.file\n"
+assert items("short-namespace", "println")[0]["additionalTextEdits"][0]["newText"] == "import std.io\n"
+assert replies["namespace-fix"][0]["title"] == "Import std.io"
+assert items("extension", "saturating_add")[0]["additionalTextEdits"][0]["range"]["start"]["line"] == 1
+assert not items("extension", "fits_int") and replies["extension-fix"][0]["title"] == "Import std.numeric"
+assert "additionalTextEdits" not in items("imported-extension", "saturating_add")[0] and not replies["imported-fix"]
+assert items("workspace", "resize")[0]["additionalTextEdits"][0]["newText"] == "import tools\n"
+assert not items("workspace", "internal_only") and replies["constant-fix"][0]["title"] == "Import tools"
 print("Instruction hovers, register suggestions, local labels and imports passed")

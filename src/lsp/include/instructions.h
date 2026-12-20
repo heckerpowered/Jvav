@@ -1,6 +1,5 @@
 #pragma once
 
-#include <boost/json.hpp>
 #include <array>
 #include <string_view>
 
@@ -17,5 +16,4 @@ namespace jvav {
 
     // The returned entry belongs to the immutable, embedded catalog.
     const instruction_reference* find_instruction(std::string_view name);
-    boost::json::value instruction_completions(std::string_view prefix, boost::json::array items = {});
 } // namespace jvav

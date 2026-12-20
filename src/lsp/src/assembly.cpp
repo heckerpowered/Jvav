@@ -190,43 +190,71 @@ namespace jvav {
         return {};
     }
 
-    bool analysis::suggest_assembly(json::array& items, std::size_t index, std::string_view word, std::size_t insertion) const {
+    const assembly_opcode* analysis::callable_instruction(std::size_t index, const instruction_reference& entry) const {
+        const auto& scope = context.files[index].scope;
+        const auto split = entry.name.find(' ');
+        if (split == entry.name.npos) return nullptr;
+        const auto owner = entry.name.substr(0, split);
+        const bool visible = std::ranges::any_of(targets, [&](auto target) { return imported(scope, target); });
+        for (const auto target : targets) {
+            if (platform(target) != owner) continue;
+            const auto* op = find_opcode(target, entry.name.substr(split + 1));
+            if (!op || op->restriction) return nullptr;
+            if (visible && visible_instruction(index, op->name) != op) return nullptr;
+            return op;
+        }
+        return nullptr;
+    }
+
+    json::object analysis::assembly_completion(std::size_t index, const assembly_opcode& op, const import_insertion& insertion) const {
+        const auto space = assembly_namespace(op.target);
+        json::object item{
+            { "label", op.name }, { "kind", 3 }, { "detail", assembly_signature(op) },
+            { "documentation", json::object{ { "kind", "markdown" }, { "value", assembly_documentation(op) } } }
+        };
+        if (imported(context.files[index].scope, op.target)) item["labelDetails"] = json::object{ { "description", space } };
+        else insertion.attach(item, space);
+        return item;
+    }
+
+    bool analysis::suggest_assembly(json::array& items, std::size_t index, std::string_view word, const import_insertion& insertion) const {
         const auto& scope = context.files[index].scope;
         const bool visible = std::ranges::any_of(targets, [&](auto target) { return imported(scope, target); });
-        if (!visible && word.size() < 3) return false;
+        if (!visible && word.empty()) return true;
         if (visible && label.label.starts_with(word))
             items.push_back(json::object{ { "label", label.label }, { "kind", 3 }, { "detail", label.name }, { "documentation", label.documentation } });
 
-        // Ask the client for a narrower prefix instead of serializing
-        // thousands of operand tables on every keystroke.
+        // Interleave the sorted ranges so a short prefix cannot hide the
+        // exact match for another target behind a long list of variants.
         constexpr std::size_t limit = 96;
-        std::size_t count = 0;
+        std::vector<std::span<const assembly_opcode>> matches;
         for (const auto target : targets) {
             if (visible && !imported(scope, target)) continue;
-            const auto space = assembly_namespace(target);
-            for (const auto& op : assembly_opcodes(target)) {
-                const bool alias = target == instruction_set::x86_64 && word.starts_with("vment") &&
-                    (op.name == "vmlaunch" || op.name == "vmresume" || op.name == "vmrun");
-                if (op.restriction || (!op.name.starts_with(word) && !alias)) continue;
-                if (++count > limit) return true;
-                json::object item{
-                    { "label", op.name }, { "kind", 3 }, { "detail", assembly_signature(op) },
-                    { "labelDetails", json::object{ { "description", space } } },
-                    { "documentation", json::object{ { "kind", "markdown" }, { "value", assembly_documentation(op) } } }
-                };
-                if (alias) item["filterText"] = "vmenter";
-                if (!visible) {
-                    const auto newline = files[index].text->contains("\r\n") ? "\r\n" : "\n";
-                    auto directive = "import " + std::string(space);
-                    if (insertion == 0) directive += newline;
-                    else directive.insert(0, newline);
-                    item["additionalTextEdits"] = json::array{ json::object{
-                        { "range", range(index, { insertion, 0 }) }, { "newText", directive }
-                    } };
+            const auto codes = assembly_opcodes(target);
+            const auto first = std::ranges::lower_bound(codes, word, {}, &assembly_opcode::name);
+            matches.emplace_back(first, codes.end());
+            if (target == instruction_set::x86_64 && word.starts_with("vment") && std::string_view("vmenter").starts_with(word)) {
+                for (const auto name : { "vmlaunch", "vmresume", "vmrun" }) {
+                    const auto* op = find_instruction_name(target, name);
+                    if (!op || op->restriction) continue;
+                    auto item = assembly_completion(index, *op, insertion);
+                    item["filterText"] = "vmenter";
+                    items.push_back(std::move(item));
                 }
-                items.push_back(std::move(item));
             }
         }
-        return false;
+        std::size_t count = 0;
+        for (;;) {
+            const auto previous = count;
+            for (auto& codes : matches) {
+                while (!codes.empty() && codes.front().restriction) codes = codes.subspan(1);
+                if (codes.empty() || !codes.front().name.starts_with(word)) continue;
+                if (count == limit) return true;
+                items.push_back(assembly_completion(index, codes.front(), insertion));
+                codes = codes.subspan(1);
+                ++count;
+            }
+            if (count == previous) return std::string_view("vment").starts_with(word);
+        }
     }
 } // namespace jvav

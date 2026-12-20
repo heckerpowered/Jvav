@@ -14,6 +14,7 @@ add_executable(lsp
     "${instruction_index}"
     src/instructions.cpp
     src/assembly.cpp
+    src/imports.cpp
     src/main.cpp
     src/analysis.cpp
     src/proof.cpp

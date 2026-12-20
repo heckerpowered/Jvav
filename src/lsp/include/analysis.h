@@ -48,6 +48,8 @@ namespace jvav {
         json::value request(std::string_view method, const json::value& params) const;
 
     private:
+        static constexpr std::string_view identifier_characters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_";
+
         struct scalar_name {
             std::size_t index;
             bool operator==(const scalar_name&) const = default;
@@ -261,6 +263,13 @@ namespace jvav {
         json::array inlay_hints(std::size_t index, const json::value& requested) const;
         json::array code_lenses(std::size_t index) const;
         json::array code_actions(std::size_t index, const json::value& params) const;
+        struct import_insertion {
+            json::object range;
+            std::string before, after;
+            void attach(json::object& item, std::string_view space) const;
+        };
+        import_insertion import_point(std::size_t index) const;
+        void suggest_import_fixes(json::array& result, std::size_t index, std::size_t first, std::size_t last) const;
         json::value rename(std::size_t index, const occurrence& name, const json::value* replacement) const;
         std::string instance_name(std::string_view name, std::span<const mamba::template_argument> arguments) const;
         std::optional<mamba::template_source> lookup_template(std::size_t index, std::string_view name) const;
@@ -298,7 +307,10 @@ namespace jvav {
         static json::value instruction_help(const mamba::assembly_opcode& op, std::size_t position);
         static std::string assembly_documentation(const mamba::assembly_opcode& op);
         static std::string assembly_signature(const mamba::assembly_opcode& op);
-        bool suggest_assembly(json::array& items, std::size_t index, std::string_view word, std::size_t insertion) const;
+        json::object assembly_completion(std::size_t index, const mamba::assembly_opcode& op, const import_insertion& insertion) const;
+        const mamba::assembly_opcode* callable_instruction(std::size_t index, const instruction_reference& entry) const;
+        bool suggest_assembly(json::array& items, std::size_t index, std::string_view word, const import_insertion& insertion) const;
+        json::value instruction_completions(std::size_t index, std::size_t byte, std::string_view prefix, bool statement, json::array items = {}) const;
         std::optional<mamba::instruction_slot> suggest_operands(json::array& items, std::size_t index, std::size_t byte, std::string_view statement, std::string_view word) const;
         enum class instruction_position { outside, body, argument };
         instruction_position suggest_instruction_syntax(json::array& result, std::size_t index, std::string_view before_word) const;
