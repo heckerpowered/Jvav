@@ -7,7 +7,7 @@
 #include <span>
 
 namespace mamba {
-    enum class llvm_output { ir, object, windows_executable };
+    enum class llvm_output { ir, object, windows_executable, posix_executable };
     enum class llvm_optimization { unspecified, O0, O1, O2, O3, Os, Oz };
 
     struct llvm_runtime_options {

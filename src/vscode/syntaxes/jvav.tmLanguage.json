@@ -161,6 +161,7 @@
         { "name": "storage.modifier.jvav", "match": "\\bearly\\b(?=\\s+(?:out|inout)\\b)" },
         { "name": "storage.modifier.jvav", "match": "\\blink\\b(?=\\s*\")" },
         { "name": "storage.modifier.jvav", "match": "\\bdynamic\\b(?=\\s+import\\b)" },
+        { "name": "storage.modifier.jvav", "match": "\\b(?:constant_time|naked)\\b(?=\\s+(?:fun|static|noalloc|isolated|noreturn|nodiscard|unsafe|constexpr|consteval|pure|noexcept|inline|forceinline|constant_time|naked)\\b)" },
         { "name": "storage.modifier.jvav", "match": "\\b(?:in|out|inout|temporary)\\b(?=\\s*(?:\\([^{};]*\\)\\s*)?[A-Za-z_][A-Za-z_0-9]*\\s*:)" },
         { "name": "storage.type.jvav", "match": "\\b(?:fun|enum|struct|class|concept|interface|type|is|var|val)\\b" },
         { "name": "storage.modifier.jvav", "match": "\\b(?:static|mut|view|volatile|unsafe|public|private|pure|noalloc|isolated|noreturn|nodiscard|where|requires|ensures|noexcept|constexpr|consteval|inline|forceinline|extern|namespace|import|override|final)\\b" },

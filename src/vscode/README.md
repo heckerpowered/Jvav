@@ -75,7 +75,7 @@ fun main(): int {
 - An individual file in `jvav.projectRoots` runs independently. Outside a build project, a configured source directory groups its files for launch. Otherwise only the active file is compiled. Automatic grouping by `main` and `jvav.dependencyPaths` apply to editor analysis.
 - The extension saves modified inputs before compiling. The program needs a global entry point such as `fun main(): int`. Open **Output → Jvav Build** to see the compile and link commands and their diagnostics.
 
-On Windows x64, Ctrl+F5 builds pure Jvav programs with Mamba's optimized console entry point and `lld-link.exe`. Install LLD on `PATH` or set `MAMBA_LLD_LINK` to its absolute path. This mode omits the default C runtime.
+On Windows x64, Ctrl+F5 builds pure Jvav programs with Mamba's optimized console entry point and embedded LLD. Set `MAMBA_LLD_LINK` to an absolute executable path to override the linker. This mode omits the default C runtime.
 
 F5 on Windows and both commands on macOS and Linux use a C toolchain for the final link. The default driver is `/usr/bin/clang` on macOS, `cc` on Linux and `clang.exe` on Windows. Setting `jvav.linker.path` selects the object-and-link workflow with that driver, including Ctrl+F5 on Windows. To use a different Mamba build, set `jvav.compiler.path` to its absolute path.
 

@@ -79,6 +79,15 @@ bin/mamba --emit-msil MathLib.jvav -o MathLib.dll
 
 With the class on the Java class path or the DLL referenced by a C# project, `MathLib.sum(10)` returns `55`. See the [managed backend guide](docs/managed.md) for calling conventions and examples in both languages.
 
+For a native program with a global `main()`, use `-o` to link an executable. Omit `--target` to build for the host, or select a [cross-compilation target](docs/llvm.md#native-executables).
+
+```sh
+mamba main.jvav -o app
+mamba --target aarch64_linux main.jvav -o app-linux
+mamba --target x86_64_darwin main.jvav -o app-macos
+mamba --target aarch64_windows main.jvav -o app.exe
+```
+
 Add `--progress` to see [how lexing, parsing and binding overlap](docs/lexer.md#watching-the-pipeline). For fast compilations, `bin/mamba --progress=replay MathLib.jvav` plays the measured pipeline back over three seconds. Press any key to skip to the summary. Both modes write to standard error. The compiler stays quiet by default on successful checks without diagnostics.
 
 ### Analyze a function or check a refactor
