@@ -43,7 +43,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-20 libclang-20-dev llvm-20-dev lld-20 liblld-20-dev libzstd-dev libedit-dev zlib1g-dev
+          sudo apt-get install -y clang-20 libclang-20-dev llvm-20-dev lld-20 liblld-20-dev libpolly-20-dev libzstd-dev libedit-dev zlib1g-dev
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER=clang-20 -DCMAKE_CXX_COMPILER=clang++-20 \
             -DLLVM_DIR="$(llvm-config-20 --cmakedir)" -DMAMBA_LINK_LLVM_STATIC=ON -DMAMBA_REQUIRE_LLD=ON
