@@ -13,6 +13,8 @@ namespace mamba {
     struct llvm_runtime_options {
         // Process-wide crash collection. Enable once, on the executable's main module.
         bool crash_dump = false;
+        // Supply a process entry for a single file containing only top-level statements.
+        bool script = false;
     };
 
     // Use the same ABI for external header parsing and object emission.

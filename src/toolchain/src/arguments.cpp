@@ -35,12 +35,22 @@ namespace jvav {
         return command;
     }
 
-    arguments parse_arguments(int argc, char** argv, std::initializer_list<std::string_view> values) {
+    arguments parse_arguments(int argc, char** argv, std::initializer_list<std::string_view> values, invocation mode) {
         selected = {};
         arguments result;
         bool help = false;
         for (int i = 1; i < argc; ++i) {
             std::string arg = argv[i];
+            if (mode == invocation::script && (!arg.starts_with('-') || arg == "--")) {
+                if (arg == "--") ++i;
+                if (i == argc) throw usage_error(message(msg::jvav_file));
+                result.command = "run";
+                result.positional.emplace_back(argv[i]);
+                ++i;
+                if (i < argc && std::string_view(argv[i]) == "--") ++i;
+                result.forwarded.assign(argv + i, argv + argc);
+                break;
+            }
             if (arg == "--") {
                 if (result.command != "run" && i + 1 < argc) throw usage_error(message(msg::kdj_forwarded_args));
                 result.forwarded.assign(argv + i + 1, argv + argc);
@@ -59,6 +69,11 @@ namespace jvav {
             const auto key = arg.substr(0, equal);
             std::string value;
             const bool language_option = key == "--locale" || key == "--language-pack";
+            if (mode == invocation::script && !language_option) {
+                if (arg != "--version") throw usage_error(message(msg::unknown_option, key));
+                result.command = "version";
+                return result;
+            }
             if (language_option || key == "--project" || std::ranges::find(values, key) != values.end()) {
                 if (equal != arg.npos) value = arg.substr(equal + 1);
                 else if (++i < argc && !std::string_view(argv[i]).starts_with("--")) value = argv[i];
@@ -70,7 +85,7 @@ namespace jvav {
             } else if (equal != arg.npos) throw usage_error(message(msg::kdj_unexpected_value, key));
             result.options[key] = std::move(value);
         }
-        if (help) result.command = "help";
+        if (help || (mode == invocation::script && result.command.empty())) result.command = "help";
         if (result.command.empty()) throw usage_error(message(msg::kdj_missing_command));
         return result;
     }

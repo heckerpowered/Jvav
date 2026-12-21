@@ -2,7 +2,7 @@
 
 #include <csignal>
 #include <cstdint>
-#include <iostream>
+#include <boost/nowide/iostream.hpp>
 
 namespace jvav::lakers {
     void report(const fs::path& file, const std::string& status, json::object details) {
@@ -40,7 +40,7 @@ namespace jvav::lakers {
 
     int run(const fs::path& program, const fs::path& root, const strings& args, const fs::path& report_path) {
         const auto name = utf8(program.filename());
-        std::cerr << message(msg::lakers_launch, name) << '\n';
+        boost::nowide::cerr << message(msg::lakers_launch, name) << '\n';
         // The terminal delivers Ctrl+C to both processes. Keep Lakers alive to
         // write the report while the child handles the signal normally.
         auto previous = std::signal(SIGINT, [](int) { interrupted = 1; });
@@ -80,16 +80,16 @@ namespace jvav::lakers {
 #endif
         if (stopped) {
             report(report_path, "interrupted");
-            std::cerr << message(msg::lakers_interrupted) << '\n';
+            boost::nowide::cerr << message(msg::lakers_interrupted) << '\n';
             return 130;
         }
         if (reason.empty()) {
             report(report_path, "exited", {{"exitCode", code}});
-            std::cerr << message(msg::lakers_exited, name, std::to_string(code)) << '\n';
+            boost::nowide::cerr << message(msg::lakers_exited, name, std::to_string(code)) << '\n';
         } else {
             report(report_path, crashed ? "crashed" : "terminated", {{field, reason}});
             if (reason == "SIGSEGV") reason = message(msg::lakers_segv);
-            std::cerr << message(crashed ? msg::lakers_crashed : msg::lakers_terminated, name, reason) << '\n';
+            boost::nowide::cerr << message(crashed ? msg::lakers_crashed : msg::lakers_terminated, name, reason) << '\n';
         }
         return result.code;
     }

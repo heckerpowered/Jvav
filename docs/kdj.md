@@ -77,7 +77,16 @@ cmake --build build --config Release --target kdj
 cmake --install build --config Release --component KDJ --prefix "$PWD/build/kdj"
 ```
 
-The installation includes `bin/mamba`, `bin/lsp`, `bin/lakers`, `bin/heli` and `stdlib/`. On Windows the executables have the `.exe` suffix.
+The installation includes `bin/jvav`, `bin/mamba`, `bin/lsp`, `bin/lakers`, `bin/heli` and `stdlib/`. On Windows the executables have the `.exe` suffix.
+
+## Run a script
+
+Use `jvav file.jvav` for a single source file. Top-level statements run once, before an optional global `main()`. The runner preserves the working directory, passes arguments after the filename to the process and returns its exit code. It does not read `build.jvav` or change project locks. Use `mamba file.jvav` to check the same file without executing it.
+
+```sh
+jvav --locale en hello.jvav
+jvav hello.jvav -- first second
+```
 
 ## Create an application and a library
 

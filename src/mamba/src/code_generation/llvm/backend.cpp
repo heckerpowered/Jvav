@@ -466,7 +466,7 @@ namespace mamba {
         }
         const codegen::native_assembly assembly(compilation, *target, cpu_features);
         const bool specialize_loops = optimization == llvm_optimization::O3;
-        codegen::emit_module(module, compilation, assembly, { specialize_loops, settings.ir != llvm::OptimizationLevel::O0, debug_sources, report, runtime.crash_dump });
+        codegen::emit_module(module, compilation, assembly, { specialize_loops, settings.ir != llvm::OptimizationLevel::O0, debug_sources, report, runtime.crash_dump, runtime.script });
         codegen::promote_local_classes(module);
         codegen::link_native_library(module, *target, cpu_features, source_target_for(target_name), language, executable);
 

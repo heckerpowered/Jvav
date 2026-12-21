@@ -7,7 +7,7 @@
 #include <string>
 
 #include <boost/nowide/utf/utf.hpp>
-#include <fast_io.h>
+#include "console.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -16,7 +16,7 @@
 #endif
 
 namespace {
-    using fast_io::io::perrln;
+    using mamba::console::perrln;
     using fast_io::mnp::os_c_str;
     using fast_io::mnp::strvw;
 

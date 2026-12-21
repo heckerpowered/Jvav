@@ -35,7 +35,9 @@ namespace jvav {
         fs::path root() const;
     };
 
-    arguments parse_arguments(int argc, char** argv, std::initializer_list<std::string_view> values);
+    enum class invocation { subcommand, script };
+    arguments parse_arguments(int argc, char** argv, std::initializer_list<std::string_view> values,
+                              invocation mode = invocation::subcommand);
 
     // Each CLI selects its language while parsing, before resolving any projects.
     const mamba::language_pack& command_language();
@@ -85,7 +87,10 @@ namespace jvav {
         int signal;
     };
 
+    fs::path tool_directory();
     fs::path compiler();
+    json::object build_executable(const fs::path& root, const fs::path& output, strings command,
+                                  bool debug, bool editor);
     std::string environment(const char* name);
     process_result launch(const fs::path& executable, const strings& args, const fs::path& cwd);
     void invoke(const fs::path& executable, const strings& args, const fs::path& cwd);

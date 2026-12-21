@@ -47,10 +47,14 @@ namespace jvav {
         return value ? value : "";
     }
 
+    fs::path tool_directory() {
+        return bp::ext::exe(bp::current_pid()).parent_path();
+    }
+
     fs::path compiler() {
         auto custom = environment("JVAV_COMPILER");
         if (!custom.empty()) return executable_path(path_from(custom));
-        const auto bin = bp::ext::exe(bp::current_pid()).parent_path();
+        const auto bin = tool_directory();
 #ifdef _WIN32
         constexpr const char* names[] = { "mamba.exe", "project.exe" };
 #else

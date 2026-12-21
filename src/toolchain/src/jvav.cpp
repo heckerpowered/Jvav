@@ -1,0 +1,44 @@
+#include "toolchain.h"
+
+#include <boost/nowide/args.hpp>
+#include <boost/nowide/iostream.hpp>
+
+namespace {
+    using namespace jvav;
+
+    int execute(const arguments& args) {
+        if (args.command == "help") {
+            boost::nowide::cout << message(msg::jvav_help) << '\n';
+            return 0;
+        }
+        if (args.command == "version") {
+            const auto version = tool_directory().parent_path() / "VERSION";
+            boost::nowide::cout << "Jvav " << (fs::is_regular_file(version) ? read_file(version) : "development\n");
+            return 0;
+        }
+
+        const auto source = fs::absolute(path_from(args.positional.front()));
+        if (source.extension() != ".jvav") throw usage_error(message(msg::jvav_file));
+        const auto cwd = fs::current_path();
+        temporary_directory stage;
+#ifdef _WIN32
+        const auto program = stage.path() / "script.exe";
+#else
+        const auto program = stage.path() / "script";
+#endif
+        auto command = compiler_command({"--script", "-O0", utf8(source)});
+        build_executable(cwd, program, std::move(command), false, false);
+        return launch(program, args.forwarded, cwd).code;
+    }
+}
+
+int main(int argc, char** argv) try {
+    boost::nowide::args utf8_args(argc, argv);
+    return execute(jvav::parse_arguments(argc, argv, {}, jvav::invocation::script));
+} catch (const jvav::usage_error& e) {
+    boost::nowide::cerr << "jvav: " << jvav::message(jvav::msg::error) << ": " << e.what() << '\n';
+    return 2;
+} catch (const std::exception& e) {
+    boost::nowide::cerr << "jvav: " << jvav::message(jvav::msg::error) << ": " << e.what() << '\n';
+    return 1;
+}

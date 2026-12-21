@@ -31,7 +31,7 @@
 #include <variant>
 #include <vector>
 
-#include <fast_io.h>
+#include "console.h"
 
 #ifdef MAMBA_HAS_LLVM
 #include "crash_debugger.h"
@@ -41,8 +41,8 @@
 
 namespace {
     namespace msg = mamba::msg;
-    using fast_io::io::perrln;
-    using fast_io::io::println;
+    using mamba::console::perrln;
+    using mamba::console::println;
     using fast_io::mnp::os_c_str;
 
     struct machine_output {
@@ -96,6 +96,7 @@ namespace {
         bool describe = false;
         bool sources_only = false;
         bool script_only = false;
+        bool script = false;
         bool json = false;
         const output_format* format = nullptr;
         mamba::llvm_optimization optimization = mamba::llvm_optimization::unspecified;
@@ -172,6 +173,8 @@ namespace {
                 result.dependency_plan = argv[i];
             } else if (argument == "--describe-project") {
                 result.describe = true;
+            } else if (argument == "--script") {
+                result.script = true;
             } else if (argument == "--script-only") {
                 result.script_only = true;
             } else if (argument == "--sources-only") {
@@ -205,6 +208,10 @@ namespace {
         if ((result.mode != analysis_mode::none && result.format) ||
             (result.mode == analysis_mode::compare && result.sources.size() < 2))
             throw std::invalid_argument(language(msg::proof_usage));
+        if (result.script && (result.sources.size() != 1 || !result.build_file.empty() ||
+            result.mode != analysis_mode::none || result.output.empty() || result.output == "-" ||
+            (result.format && result.format->option != "-c")))
+            throw std::invalid_argument(language(msg::jvav_file));
         if (result.describe != result.json || (result.sources_only && !result.describe) ||
             (result.script_only && (!result.describe || result.sources_only || !result.dependency_plan.empty())) ||
             (result.describe && !result.output.empty()) ||
@@ -769,7 +776,7 @@ namespace {
 #ifdef MAMBA_HAS_LLVM
             if (cpp) {
                 const auto paths = arguments.debug ? std::span<const std::string>(arguments.sources) : std::span<const std::string>{};
-                cpp->finish(compilation, arguments.output, arguments.optimization, paths, { arguments.crash_dump }, bindings.adapter);
+                cpp->finish(compilation, arguments.output, arguments.optimization, paths, { arguments.crash_dump, arguments.script }, bindings.adapter);
                 return EXIT_SUCCESS;
             }
             if (!arguments.shader_stage.empty()) {
@@ -787,7 +794,7 @@ namespace {
                 if (arguments.debug && arguments.output != "-" && request && std::string_view(request) == "1")
                     report.emplace();
                 mamba::emit_llvm(compilation, *format, arguments.output.string(), arguments.native_target,
-                    arguments.cpu_features, arguments.optimization, paths, report ? &*report : nullptr, { arguments.crash_dump });
+                    arguments.cpu_features, arguments.optimization, paths, report ? &*report : nullptr, { arguments.crash_dump, arguments.script });
                 const auto* elf_request = std::getenv("MAMBA_ELF_LIBRARIES");
                 std::vector<std::string> libraries;
                 if (*format == mamba::llvm_output::object && arguments.output != "-" && elf_request && std::string_view(elf_request) == "1") {

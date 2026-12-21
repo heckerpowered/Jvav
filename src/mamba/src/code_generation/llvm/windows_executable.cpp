@@ -7,6 +7,7 @@
 #include <llvm/Object/COFFImportFile.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/Program.h>
+#include <llvm/Support/Path.h>
 #include <llvm/Transforms/IPO/Internalize.h>
 
 #include <cstdlib>
@@ -34,6 +35,15 @@ namespace mamba::codegen {
 
         std::string linker(const language_pack& language) {
             if (auto* path = std::getenv("MAMBA_LLD_LINK"); path && *path) return path;
+#ifdef _WIN32
+            // The install directory can move after the release build.
+            const auto executable = llvm::sys::fs::getMainExecutable("mamba.exe", nullptr);
+            if (!executable.empty()) {
+                llvm::SmallString<256> bundled(llvm::sys::path::parent_path(executable));
+                llvm::sys::path::append(bundled, "lld-link.exe");
+                if (llvm::sys::fs::is_regular_file(bundled)) return bundled.str().str();
+            }
+#endif
 #ifdef MAMBA_LLD_LINK
             if (fs::is_regular_file(MAMBA_LLD_LINK)) return MAMBA_LLD_LINK;
 #endif

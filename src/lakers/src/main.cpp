@@ -1,7 +1,7 @@
 #include "projects.h"
 
 #include <boost/nowide/args.hpp>
-#include <iostream>
+#include <boost/nowide/iostream.hpp>
 
 namespace {
     using namespace jvav;
@@ -9,7 +9,7 @@ namespace {
     int execute(const arguments& args) {
         const auto& command = args.command;
         if (command == "help") {
-            std::cout << message(msg::lakers_help) << '\n' << message(msg::kdj_help_language) << '\n';
+            boost::nowide::cout << message(msg::lakers_help) << '\n' << message(msg::kdj_help_language) << '\n';
             return 0;
         }
         if (command == "new" || command == "init") {
@@ -67,9 +67,9 @@ int main(int argc, char** argv) try {
     boost::nowide::args utf8_args(argc, argv);
     return execute(jvav::parse_arguments(argc, argv, {"--emit", "--output-dir", "--report"}));
 } catch (const jvav::usage_error& e) {
-    std::cerr << "lakers: " << jvav::message(jvav::msg::error) << ": " << e.what() << '\n';
+    boost::nowide::cerr << "lakers: " << jvav::message(jvav::msg::error) << ": " << e.what() << '\n';
     return 2;
 } catch (const std::exception& e) {
-    std::cerr << "lakers: " << jvav::message(jvav::msg::error) << ": " << e.what() << '\n';
+    boost::nowide::cerr << "lakers: " << jvav::message(jvav::msg::error) << ": " << e.what() << '\n';
     return 1;
 }
