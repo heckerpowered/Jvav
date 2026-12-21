@@ -82,9 +82,18 @@ jobs:
           $targets = Get-Content -Raw $exports
           $targets -replace 'C:[^";\r\n]*diaguids\.lib', $dia.Replace('\', '/') | Set-Content $exports
 
+          # LLVMWindowsManifest in the COFF driver was built with LIBXML_STATIC.
+          vcpkg install "libxml2[core]:x64-windows-static"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $xml = "$env:VCPKG_INSTALLATION_ROOT/installed/x64-windows-static"
+          $library = Get-ChildItem "$xml/lib/*xml2*.lib" | Select-Object -First 1
+          if (!$library) { throw "Static libxml2 not found" }
+          Copy-Item "$xml/share/libxml2/copyright" "$env:RUNNER_TEMP/libxml2.txt"
+
           $env:CXXFLAGS = "/utf-8 /DNOMINMAX /bigobj"
           cmake -S . -B build -A x64 -T ClangCL `
             -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
+            "-DLIBXML2_INCLUDE_DIR=$xml/include/libxml2" "-DLIBXML2_LIBRARY=$($library.FullName)" `
             "-DLLVM_DIR=$llvm/lib/cmake/llvm" -DMAMBA_LINK_LLVM_STATIC=ON -DMAMBA_REQUIRE_LLD=ON
 
       # Require LLVM explicitly so a missing backend cannot silently ship.
@@ -103,6 +112,7 @@ jobs:
             -o "$TOOLCHAIN/licenses/llvm.txt"
 
           if [[ "$RUNNER_OS" == Windows ]]; then
+            cp "$RUNNER_TEMP/libxml2.txt" "$TOOLCHAIN/licenses/libxml2.txt"
             archive="$TOOLCHAIN.zip"
             cmake -E tar cf "dist/$archive" --format=zip "$TOOLCHAIN"
           else
