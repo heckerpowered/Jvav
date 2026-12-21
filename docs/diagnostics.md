@@ -14,9 +14,9 @@ build/lakers --locale zh-CN --help
 build/heli --locale en --help
 ```
 
-Lakers and Helicopter share Mamba's catalog, environment defaults and language options. A relative language pack path is resolved in the directory where you started the command. The tools pass that absolute path to Mamba even when compiling dependencies in other directories. Custom translations must include the `kdj_`, `lakers_` and `heli_` messages from the current catalog.
+The `jvav` runner, Lakers and Helicopter share Mamba's catalog, environment defaults and language options. A relative language pack path is resolved in the directory where you started the command. The tools pass that absolute path to Mamba even when compiling dependencies in other directories. Custom translations must include the `jvav_`, `kdj_`, `lakers_` and `heli_` messages from the current catalog.
 
-The driver processes options from left to right. A language option applies to subsequent command-line errors and to the entire compilation. Use `--locale auto` to restore the environment default. The driver writes diagnostics to standard error through fast_io. LLVM writes IR and object files, including output sent to standard output with `-o -`.
+The driver processes options from left to right. A language option applies to subsequent command-line errors and to the entire compilation. Use `--locale auto` to restore the environment default. The driver writes diagnostics to standard error. On Windows, console text uses Unicode and redirected diagnostics use UTF-8. LLVM writes IR and object files, including output sent to standard output with `-o -`.
 
 ## Command-line output
 

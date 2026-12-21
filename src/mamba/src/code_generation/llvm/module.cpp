@@ -113,6 +113,26 @@ namespace mamba::codegen {
             if (debug) debug->finalize();
         }
 
+        void emit_script_entry(llvm::Module& module, const language_pack& language) {
+            auto* main = module.getFunction("main");
+            if (main) {
+                if (main->isDeclaration() || !main->arg_empty() || main->isVarArg() ||
+                    !(main->getReturnType()->isIntegerTy(32) || main->getReturnType()->isVoidTy()))
+                    throw std::invalid_argument(language(msg::jvav_entry));
+                if (main->getReturnType()->isIntegerTy(32)) return;
+                main->setName(".jvav.script.main");
+                main->setLinkage(llvm::GlobalValue::InternalLinkage);
+            }
+
+            // Top-level statements already run in the module constructor.
+            auto& context = module.getContext();
+            auto* type = llvm::FunctionType::get(llvm::Type::getInt32Ty(context), false);
+            auto* entry = llvm::Function::Create(type, llvm::GlobalValue::ExternalLinkage, "main", module);
+            llvm::IRBuilder<> ir(llvm::BasicBlock::Create(context, "entry", entry));
+            if (main) ir.CreateCall(main);
+            ir.CreateRet(ir.getInt32(0));
+        }
+
         void emit_main_cleanup(llvm::Module& module, const compilation_context& compilation) {
             auto* main = module.getFunction("main");
             for (const auto& file : compilation.files) {
@@ -310,6 +330,7 @@ namespace mamba::codegen {
         expand_calls(module, compilation, options.report);
         lower_record_abi(module, compilation);
         emit_main_wrapper(module, compilation);
+        if (options.script) emit_script_entry(module, compilation.files.at(0).syntax.language);
         emit_native_libraries(module, compilation.native_libraries);
         if (options.crash_dump) emit_crash_dump(module, compilation.files.at(0).syntax.language);
         emit_startup(module, compilation.files.size());

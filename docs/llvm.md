@@ -157,7 +157,7 @@ For a pure Jvav program, specify an output path with `-o`. On Windows x64 the ho
 build/project --target x86_64_windows src/mamba/tests/machine/hello.jvav -o hello.exe
 ```
 
-The compiler needs LLVM with the X86 backend and the `lld-link` executable. Set `MAMBA_LLD_LINK` to an absolute path to override the configured linker. Mamba also searches `PATH`. The standard library's Windows imports are generated directly, so the example needs neither a Windows SDK nor MinGW.
+The compiler needs LLVM with the X86 backend and the `lld-link` executable. Windows KDJ releases include `lld-link.exe` beside Mamba. Set `MAMBA_LLD_LINK` to an absolute path to override the configured linker. Mamba also searches `PATH`. The standard library's Windows imports are generated directly, so the example needs neither a Windows SDK nor MinGW.
 
 The entry point initializes globals, calls the global parameterless `main`, runs cleanup and calls `ExitProcess`. An `int` result becomes the process status and a `void` result yields zero. Executables default to `-O2`, remove unreachable definitions and omit debug information. Explicit optimization levels still apply.
 

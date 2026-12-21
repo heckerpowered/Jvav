@@ -16,6 +16,8 @@ namespace mamba::codegen {
         std::span<const std::string> debug_sources{};
         llvm_debug_report* report = nullptr;
         bool crash_dump = false;
+        // Supply a process entry for a single file containing only top-level statements.
+        bool script = false;
     };
     void emit_module(llvm::Module& module, const compilation_context& compilation, const native_assembly& assembly, module_options options = {});
     llvm::Type* llvm_type(llvm::LLVMContext& context, type_symbol type, const compilation_context& compilation);

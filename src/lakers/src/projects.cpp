@@ -1,8 +1,7 @@
 #include "projects.h"
 
 #include <algorithm>
-#include <iostream>
-#include <regex>
+#include <boost/nowide/iostream.hpp>
 
 namespace jvav::lakers {
     void create(const fs::path& root, bool library, bool fresh) {
@@ -36,25 +35,22 @@ fun main(): int {
         }
         if (!fs::exists(root / ".gitignore")) create_file(root / ".gitignore", "/.lakers/\n");
         create_file(script, description);
-        std::cerr << message(library ? msg::lakers_created_library : msg::lakers_created_project, name, utf8(root)) << '\n';
+        boost::nowide::cerr << message(library ? msg::lakers_created_library : msg::lakers_created_project, name, utf8(root)) << '\n';
     }
 
     namespace {
 #ifdef _WIN32
         constexpr bool windows = true;
         constexpr auto host = "amd64-win32";
-        constexpr auto driver = "clang.exe";
 #else
         constexpr bool windows = false;
 #ifdef __APPLE__
-        constexpr auto driver = "/usr/bin/clang";
 #ifdef __aarch64__
         constexpr auto host = "arm64-darwin";
 #else
         constexpr auto host = "x86_64-darwin";
 #endif
 #else
-        constexpr auto driver = "cc";
 #ifdef __aarch64__
         constexpr auto host = "aarch64-linux";
 #else
@@ -96,37 +92,6 @@ fun main(): int {
             return windows ? ".exe" : "";
         }
 
-        json::object link_program(const fs::path& root, const fs::path& output, strings command,
-                                  bool debug, bool editor, const std::string& linker) {
-            auto object = output.parent_path() / (windows ? "main.obj" : "main.o");
-            if (object == output) object = output.parent_path() / "input.o";
-            command.insert(command.end(), {"-c", "-o", utf8(object)});
-#ifdef __linux__
-            constexpr bool elf = true;
-#else
-            constexpr bool elf = false;
-#endif
-            auto result = compiler_report(command, root, editor && debug, elf);
-            strings link{utf8(object), "-o", utf8(output)};
-            if (windows && debug) link.push_back("-Wl,/DEBUG");
-            if (elf) {
-                if (const auto* libraries = result.if_contains("jvavElfLibraries")) {
-                    static const std::regex flag("-l:?[a-zA-Z0-9_][a-zA-Z0-9_.+-]*");
-                    for (const auto& item : libraries->as_array()) {
-                        auto library = text(item);
-                        if (!std::regex_match(library, flag)) throw error(message(msg::lakers_link_option, library));
-                        link.push_back(std::move(library));
-                    }
-                }
-                link.push_back("-lm");
-            }
-            invoke(path_from(linker.empty() ? driver : linker), link, root);
-#ifdef __APPLE__
-            if (debug) invoke("/usr/bin/dsymutil", {utf8(output), "-o", utf8(output) + ".dSYM"}, root);
-#endif
-            return result;
-        }
-
         fs::path emit(const helicopter::project& project, strings command, const arguments& args) {
             const auto& root = project.root;
             const bool library = text(project.description.at("kind")) == "library";
@@ -149,10 +114,9 @@ fun main(): int {
             temporary_directory stage(directory);
             const auto output = stage.path() / name;
             const auto program = directory / name;
-            const auto linker = environment("JVAV_LINKER");
             json::object result;
-            if (kind == "executable" && !mixed && (!windows || debug || !linker.empty())) {
-                result = link_program(root, output, command, debug, editor, linker);
+            if (kind == "executable" && !mixed) {
+                result = build_executable(root, output, std::move(command), debug, editor);
             } else {
                 if (kind != "executable") command.push_back(output_flag(kind));
                 command.insert(command.end(), {"-o", utf8(output)});
@@ -183,8 +147,8 @@ fun main(): int {
             if (editor) {
                 const auto* files = result.if_contains("jvavDebugOptimizations");
                 json::object response{{"program", utf8(program)}, {"optimizations", files ? *files : json::value(json::object{})}};
-                std::cout << json::serialize(response) << '\n';
-            } else if (args.command == "build") std::cout << utf8(program) << '\n';
+                boost::nowide::cout << json::serialize(response) << '\n';
+            } else if (args.command == "build") boost::nowide::cout << utf8(program) << '\n';
             return program;
         }
     }
@@ -222,7 +186,7 @@ fun main(): int {
                 for (auto& item : plan.at("packages").as_array())
                     item.as_object()["sources"] = dependencies.at(text(item.at("name")));
             }
-            std::cout << json::serialize(plan) << '\n';
+            boost::nowide::cout << json::serialize(plan) << '\n';
             return {};
         }
         return emit(graph.root, std::move(command), args);

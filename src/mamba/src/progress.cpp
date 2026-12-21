@@ -6,7 +6,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
-#include <cstdio>
+#include <boost/nowide/iostream.hpp>
 #include <cstdlib>
 #include <format>
 #include <mutex>
@@ -293,8 +293,7 @@ namespace {
                 for (auto pos = frame.find('\n'); pos != std::string::npos; pos = frame.find('\n', pos + 4))
                     frame.insert(pos, "\033[K");
             }
-            std::fwrite(frame.data(), 1, frame.size(), stderr);
-            std::fflush(stderr);
+            boost::nowide::cerr << frame << std::flush;
             displayed = true;
         }
 

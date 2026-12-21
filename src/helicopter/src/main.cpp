@@ -1,7 +1,7 @@
 #include "helicopter.h"
 
 #include <boost/nowide/args.hpp>
-#include <iostream>
+#include <boost/nowide/iostream.hpp>
 
 namespace {
     using namespace jvav;
@@ -14,10 +14,10 @@ namespace {
             const auto route = chain.empty() ? label : chain + " -> " + label;
             if (why.empty()) {
                 const bool first = visited.insert(node.name).second;
-                std::cout << std::string(depth * 2, ' ') << label << (first ? "\n" : " (*)\n");
+                boost::nowide::cout << std::string(depth * 2, ' ') << label << (first ? "\n" : " (*)\n");
                 if (!first) return;
             } else if (node.name == why) {
-                std::cout << route << '\n';
+                boost::nowide::cout << route << '\n';
                 return;
             }
             for (const auto& key : node.dependencies) self(self, graph.packages.at(key), route, depth + 1);
@@ -28,7 +28,7 @@ namespace {
     int execute(const arguments& args) {
         const auto& command = args.command;
         if (command == "help") {
-            std::cout << message(msg::heli_help) << '\n' << message(msg::kdj_help_language) << '\n';
+            boost::nowide::cout << message(msg::heli_help) << '\n' << message(msg::kdj_help_language) << '\n';
             return 0;
         }
         request options;
@@ -62,11 +62,11 @@ namespace {
             if (!restore(root, query).packages.contains(name)) throw error(message(msg::heli_missing, name));
         }
         const auto graph = restore(root, options);
-        if (command == "resolve") std::cout << json::serialize(graph.plan()) << '\n';
+        if (command == "resolve") boost::nowide::cout << json::serialize(graph.plan()) << '\n';
         else if (command == "tree" || command == "why") {
             if (command == "why" && !graph.packages.contains(name)) throw error(message(msg::heli_missing, name));
             show(graph, name);
-        } else std::cerr << message(msg::heli_count, std::to_string(graph.order.size())) << '\n';
+        } else boost::nowide::cerr << message(msg::heli_count, std::to_string(graph.order.size())) << '\n';
         return 0;
     }
 }
@@ -75,9 +75,9 @@ int main(int argc, char** argv) try {
     boost::nowide::args utf8_args(argc, argv);
     return execute(jvav::parse_arguments(argc, argv, {"--path"}));
 } catch (const jvav::usage_error& e) {
-    std::cerr << "heli: " << jvav::message(jvav::msg::error) << ": " << e.what() << '\n';
+    boost::nowide::cerr << "heli: " << jvav::message(jvav::msg::error) << ": " << e.what() << '\n';
     return 2;
 } catch (const std::exception& e) {
-    std::cerr << "heli: " << jvav::message(jvav::msg::error) << ": " << e.what() << '\n';
+    boost::nowide::cerr << "heli: " << jvav::message(jvav::msg::error) << ": " << e.what() << '\n';
     return 1;
 }

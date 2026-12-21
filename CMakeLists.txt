@@ -42,10 +42,10 @@ add_subdirectory(src/lakers)
 
 # Keep the compiler's build-tree name for existing development workflows.
 add_custom_target(kdj)
-add_dependencies(kdj project lsp lakers heli)
+add_dependencies(kdj project lsp lakers heli jvav)
 install(PROGRAMS "$<TARGET_FILE:project>" DESTINATION bin
         RENAME "mamba${CMAKE_EXECUTABLE_SUFFIX}" COMPONENT KDJ)
-install(TARGETS lsp lakers heli RUNTIME DESTINATION bin COMPONENT KDJ)
+install(TARGETS lsp lakers heli jvav RUNTIME DESTINATION bin COMPONENT KDJ)
 if(WIN32)
     install(PROGRAMS src/toolchain/kdj.cmd DESTINATION bin COMPONENT KDJ)
     install(FILES docs/website/install.ps1 DESTINATION libexec COMPONENT KDJ)

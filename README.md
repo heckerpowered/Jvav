@@ -41,6 +41,20 @@ The [VS Code extension](src/vscode/README.md) includes Mamba and the language se
 
 For a manual installation, extract the toolchain archive and open a terminal in the extracted directory. The examples below use `bin/mamba` (`bin\mamba.exe` on Windows). With either installer, use `mamba` instead.
 
+### Run a single file
+
+Save this script as `hello.jvav`.
+
+```jvav
+import std.io
+
+println("Hello, Jvav!")
+```
+
+Run `jvav hello.jvav` from the directory containing the file. The runner compiles into a temporary directory, starts the program and removes its build files when it exits. It also accepts a parameterless `main` returning `int` or `void`. Windows x64 releases include the linker for native Jvav scripts. Linux and macOS require a host C linker.
+
+Use `jvav --help` for the command syntax or `jvav --version` for the installed release.
+
 ### Compile a Jvav file
 
 Save the following function as `MathLib.jvav`. It adds the integers from 1 through `n` using only local state.
