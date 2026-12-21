@@ -1,6 +1,6 @@
 # LLVM backend
 
-Use the LLVM backend to inspect a program's intermediate representation or compile it to a native object file. To produce an executable, [link the object file](#external-functions) with the libraries your program uses.
+Use the LLVM backend to inspect intermediate representation, compile a native object file or [build an executable](#native-executables) for the host or another target.
 
 ## Build requirements
 
@@ -21,6 +21,8 @@ This limit describes the IR type. Compiling operations on very wide values can r
 | Command | Result |
 | --- | --- |
 | `build/project main.jvav math.jvav` | Run front-end analysis and report diagnostics. |
+| `build/project main.jvav -o app` | Build and link a native executable for the host. |
+| `build/project --target aarch64_linux main.jvav -o app` | Build and link a Linux ARM64 executable. |
 | `build/project --target x86_64_windows main.jvav -o main.exe` | Build a Windows x64 console executable with Jvav startup and LLD. |
 | `build/project main.jvav math.cpp -o app` | Build and link a mixed executable for the host. |
 | `build/project --target x86_64_windows Calculator.jvav math.cppm -o calculator.exe` | Cross-compile a mixed executable with MinGW-w64. |
@@ -149,15 +151,41 @@ The unattended mode saves native state for later inspection with `--crash-report
 
 **Protect crash data.** Memory, registers and debugger output can contain credentials, private user data and other sensitive information. Allow enough disk space, restrict access to the files and review them before sharing.
 
-## Windows x64 executables
+## Native executables
 
-For a pure Jvav program, specify an output path with `-o`. On Windows x64 the host target is implicit. On other hosts add `--target x86_64_windows`. With no output path or format Mamba still checks the source.
+Use `mamba main.jvav -o app` for the host. Add `--target` to select the operating system and architecture. A pure Jvav executable needs a global parameterless `main()` returning `int` or `void`. The program returns the integer result or zero for `void`. Executable builds default to `-O2`. With no output path or format, `mamba main.jvav` only checks the source.
+
+| System | x64 | ARM64 | Output |
+| --- | --- | --- | --- |
+| Windows | `x86_64_windows` | `aarch64_windows` | PE console program |
+| Linux | `x86_64_linux` | `aarch64_linux` | ELF executable |
+| macOS | `x86_64_darwin` | `aarch64_darwin` | Mach-O executable |
+
+For example, build [hello.jvav](../src/mamba/tests/machine/hello.jvav) for three different machines from a single installation.
 
 ```sh
-build/project --target x86_64_windows src/mamba/tests/machine/hello.jvav -o hello.exe
+mamba --target aarch64_windows src/mamba/tests/machine/hello.jvav -o hello.exe
+mamba --target x86_64_linux src/mamba/tests/machine/hello.jvav -o hello-linux
+mamba --target aarch64_darwin src/mamba/tests/machine/hello.jvav -o hello-macos
 ```
 
-The compiler needs LLVM with the X86 backend and the `lld-link` executable. Windows KDJ releases include `lld-link.exe` beside Mamba. Set `MAMBA_LLD_LINK` to an absolute path to override the configured linker. Mamba also searches `PATH`. The standard library's Windows imports are generated directly, so the example needs neither a Windows SDK nor MinGW.
+Mamba generates target code with LLVM and stages the object and linked image beside the destination. It replaces the output only after the linker succeeds. Use `-c` to link separately when a program needs a custom SDK, startup files or third-party libraries. Cross-compiling foreign headers still requires the target headers. [Mixed C++ builds](#mixed-c-builds) use their own driver and target selection.
+
+KDJ embeds the [LLVM LLD](https://lld.llvm.org/) drivers in Mamba. A source build without those libraries looks for `ld.lld`, `ld64.lld` or `lld-link` on `PATH`. Keep LLVM and LLD versions aligned. See [building KDJ](kdj.md#build-from-source) for configuration.
+
+### Linux
+
+Mamba emits an architecture-specific `_start` and checks the generated ELF object's undefined symbols. Programs that use only Jvav code and direct system calls link statically. Their entry calls the Jvav startup wrapper, then passes the result to `exit_group`.
+
+Programs with system imports use the target's glibc loader and `__libc_start_main`. Mamba writes temporary ELF interface stubs for known functions in `libc.so.6`, `libm.so.6` and `libdl.so.2`. The target machine must provide the loader and the imported symbols. The stubs contain no implementations. Use `-c` and a target toolchain for additional libraries, other C runtimes or versioned symbol requirements.
+
+### macOS
+
+Mamba links a Mach-O executable for macOS 11 or newer and requests an ad hoc signature from LLD. A temporary text-based stub describes the supported exports of `/usr/lib/libSystem.B.dylib`. The target supplies the actual library. A program using additional frameworks or symbols needs a separate link with the appropriate SDK.
+
+### Windows executables
+
+The standard library's Windows import libraries are generated for the selected architecture, so the example needs neither a Windows SDK nor MinGW. Set `MAMBA_LLD_LINK` to an absolute executable path to override the embedded COFF driver.
 
 The entry point initializes globals, calls the global parameterless `main`, runs cleanup and calls `ExitProcess`. An `int` result becomes the process status and a `void` result yields zero. Executables default to `-O2`, remove unreachable definitions and omit debug information. Explicit optimization levels still apply.
 

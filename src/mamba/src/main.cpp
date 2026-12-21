@@ -72,6 +72,7 @@ namespace {
     };
 
     constexpr output_format windows_executable{ "", ".exe", mamba::llvm_output::windows_executable };
+    constexpr output_format posix_executable{ "", "", mamba::llvm_output::posix_executable };
 
     constexpr optimization_option optimizations[] = {
         { "-O0", mamba::llvm_optimization::O0 },
@@ -545,12 +546,15 @@ namespace {
         // An output path requests a final executable only when no intermediate
         // format was selected. Keep bare source invocations as checks.
         if (!mixed && !arguments.format && arguments.mode == analysis_mode::none &&
-            !arguments.output.empty() && arguments.output != "-" &&
-            (arguments.native_target == "x86_64_windows" ||
-             (arguments.native_target.empty() && mamba::native_source_target() == mamba::source_target::windows))) {
-            arguments.format = &windows_executable;
-            arguments.native_target = "x86_64_windows";
-            if (arguments.debug) throw std::invalid_argument(language(msg::windows_debug));
+            !arguments.output.empty() && arguments.output != "-") {
+            if (target == mamba::source_target::provider)
+                throw std::invalid_argument(language(msg::llvm_target, arguments.native_target));
+            if (target == mamba::source_target::windows) {
+                if (arguments.debug) throw std::invalid_argument(language(msg::windows_debug));
+                arguments.format = &windows_executable;
+            } else {
+                arguments.format = &posix_executable;
+            }
             if (arguments.optimization == mamba::llvm_optimization::unspecified)
                 arguments.optimization = mamba::llvm_optimization::O2;
         }

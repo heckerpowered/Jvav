@@ -79,6 +79,8 @@ cmake --install build --config Release --component KDJ --prefix "$PWD/build/kdj"
 
 The installation includes `bin/jvav`, `bin/mamba`, `bin/lsp`, `bin/lakers`, `bin/heli` and `stdlib/`. On Windows the executables have the `.exe` suffix.
 
+For [cross-compilation with Mamba](llvm.md#native-executables), KDJ release builds use `-DMAMBA_REQUIRE_LLD=ON`. The compiler embeds LLVM's ELF, Mach-O and COFF linkers. A source build can select a matching LLD package with `-DLLD_DIR=/path/to/lib/cmake/lld`. With the release toolchain's LLVM 20.1.8, CMake can also build the linker libraries from pinned upstream sources when the development package is missing.
+
 ## Run a script
 
 Use `jvav file.jvav` for a single source file. Top-level statements run once, before an optional global `main()`. The runner preserves the working directory, passes arguments after the filename to the process and returns its exit code. It does not read `build.jvav` or change project locks. Use `mamba file.jvav` to check the same file without executing it.

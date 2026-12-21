@@ -14,7 +14,7 @@
 #include <code_generation/llvm/escape.h>
 #include <code_generation/llvm/lock_retention.h>
 #include <code_generation/llvm/reference_elision.h>
-#include "windows_executable.h"
+#include "executable.h"
 #include <llvm/Transforms/IPO/GlobalDCE.h>
 
 #include <llvm/ADT/DenseMap.h>
@@ -49,7 +49,7 @@ namespace mamba::codegen {
         // from generated retain/release operations and opaque I/O owners.
         void link_native_library(llvm::Module& module, const llvm::TargetMachine& target,
                                  std::span<const std::string_view> features, source_target platform,
-                                 const language_pack& language, bool windows_executable) {
+                                 const language_pack& language, bool standalone_bytes) {
             const auto needed = [](const llvm::Function& fn) {
                 const auto name = fn.getName();
                 return fn.isDeclaration() && !fn.use_empty() &&
@@ -57,7 +57,7 @@ namespace mamba::codegen {
                      name == "jvav_cpp_region" || name == "jvav_open_file_mapping" || name == "jvav_create_file" ||
                      name == "jvav_close_output_file" || name == "jvav_write_file");
             };
-            const bool freestanding = platform == source_target::provider || windows_executable;
+            const bool freestanding = platform == source_target::provider || standalone_bytes;
             if (!freestanding && !std::ranges::any_of(module, needed)) return;
 
             static constexpr library_source native[] = {
@@ -74,7 +74,7 @@ namespace mamba::codegen {
                 if (std::string_view(file.path) == "stdlib/detail/exception.jvav" &&
                     !module.getFunction("std.detail.native.report_uncaught_exception")) continue;
                 if (source_enabled(file.text, platform) ||
-                    (windows_executable && std::string_view(file.path) == "stdlib/detail/bytes.jvav")) append(file);
+                    (standalone_bytes && std::string_view(file.path) == "stdlib/detail/bytes.jvav")) append(file);
             }
             for (const auto& file : standard_library_for(sources, {}, platform)) append(file);
             const auto library = analyze_sources(sources, {}, language);
@@ -286,7 +286,7 @@ namespace mamba::codegen {
         }
 
         void prepare_module(llvm::Module& module, llvm::TargetMachine& target, llvm::OptimizationLevel level,
-            llvm_optimization optimization, llvm_debug_report* report, bool windows_executable, const language_pack& language) {
+            llvm_optimization optimization, llvm_debug_report* report, bool executable, const language_pack& language) {
             // WeakVH becomes null when an instruction is erased, even if its
             // uses were replaced. Keep the original line across that rewrite.
             struct source_instruction {
@@ -345,10 +345,10 @@ namespace mamba::codegen {
                 pipeline.run(module, modules);
             }
 
-            if (windows_executable) {
+            if (executable) {
                 // Once the normal Jvav pipeline has simplified the individual
-                // functions, close the program over its Windows entry point.
-                prepare_windows_executable(module, language);
+                // functions, close the program over its process entry point.
+                prepare_executable(module, language);
                 modules.clear();
                 functions.clear();
                 call_graph.clear();
@@ -447,8 +447,15 @@ namespace mamba {
         if (runtime.crash_dump && source_target_for(target_name) == source_target::provider)
             throw std::invalid_argument(language(msg::crash_dump_option));
         const auto settings = codegen::settings_for(optimization);
-        const bool executable = format == llvm_output::windows_executable;
+        const bool windows = format == llvm_output::windows_executable;
+        const bool executable = windows || format == llvm_output::posix_executable;
         auto target = codegen::native_target(target_name, host_triple, cpu_features, settings.codegen, executable, language);
+        const auto& triple = target->getTargetTriple();
+        if (executable) {
+            const bool supported_arch = triple.getArch() == llvm::Triple::x86_64 || triple.getArch() == llvm::Triple::aarch64;
+            const bool supported_os = windows ? triple.isOSWindows() : triple.isOSLinux() || triple.isMacOSX();
+            if (!supported_arch || !supported_os) throw std::invalid_argument(language(msg::llvm_target, triple.str()));
+        }
         llvm::LLVMContext context;
         llvm::Module module("jvav", context);
 #if LLVM_VERSION_MAJOR >= 21
@@ -468,13 +475,13 @@ namespace mamba {
         const bool specialize_loops = optimization == llvm_optimization::O3;
         codegen::emit_module(module, compilation, assembly, { specialize_loops, settings.ir != llvm::OptimizationLevel::O0, debug_sources, report, runtime.crash_dump, runtime.script });
         codegen::promote_local_classes(module);
-        codegen::link_native_library(module, *target, cpu_features, source_target_for(target_name), language, executable);
+        codegen::link_native_library(module, *target, cpu_features, source_target_for(target_name), language, executable && !triple.isMacOSX());
 
         codegen::verify_module(module, language);
         codegen::prepare_module(module, *target, settings.ir, optimization, report, executable, language);
         if (runtime.crash_dump) {
             // A fault may interrupt any instruction, including in a leaf function.
-            // Include linked runtime code and the generated Windows entry point.
+            // Include linked runtime code and the generated entry wrapper.
             for (auto& function : module) {
                 if (function.isDeclaration() || function.hasFnAttribute(llvm::Attribute::Naked)) continue;
                 function.setUWTableKind(llvm::UWTableKind::Async);
@@ -486,7 +493,7 @@ namespace mamba {
         llvm::SmallVector<char, 0> bytes;
         if (format != llvm_output::ir) codegen::emit_object(module, *target, bytes, assembly, language);
         if (executable) {
-            codegen::link_windows_executable(bytes, output, compilation.native_libraries, language);
+            codegen::link_executable(*target, bytes, output, compilation.native_libraries, language);
             return;
         }
         auto error = llvm::writeToOutput(llvm::StringRef(output), [&](llvm::raw_ostream& stream) -> llvm::Error {

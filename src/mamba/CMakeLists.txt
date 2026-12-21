@@ -185,11 +185,13 @@ if(MAMBA_ENABLE_LLVM)
             src/code_generation/llvm/crash_dump.cpp
             src/code_generation/llvm/debug_info.cpp
             src/code_generation/llvm/dynamic_imports.cpp
+            src/code_generation/llvm/executable.cpp
             src/code_generation/llvm/lock_retention.cpp
             src/code_generation/llvm/record_abi.cpp
             src/code_generation/llvm/reference_elision.cpp
             src/code_generation/llvm/escape.cpp
             src/code_generation/llvm/spirv.cpp
+            src/code_generation/llvm/posix_executable.cpp
             src/code_generation/llvm/loop_specialization.cpp
             src/code_generation/llvm/constant_time.cpp
             src/code_generation/llvm/module.cpp
@@ -212,15 +214,7 @@ if(MAMBA_ENABLE_LLVM)
         file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/native.inc" CONTENT "@native_sources@" @ONLY)
         target_include_directories(mamba_llvm PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
         target_include_directories(mamba_llvm SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
-        find_program(MAMBA_LLD_LINK NAMES lld-link HINTS "${LLVM_TOOLS_BINARY_DIR}")
-        if(MAMBA_LLD_LINK)
-            if(WIN32)
-                file(REAL_PATH "${MAMBA_LLD_LINK}" linker_binary)
-                install(PROGRAMS "${linker_binary}" DESTINATION bin RENAME lld-link.exe COMPONENT KDJ)
-            endif()
-            set_property(SOURCE src/code_generation/llvm/windows_executable.cpp APPEND PROPERTY
-                COMPILE_DEFINITIONS MAMBA_LLD_LINK="${MAMBA_LLD_LINK}")
-        endif()
+        include(cmake/lld.cmake)
         if(NOT LLVM_ENABLE_RTTI)
             # The instruction check derives from LLVM's legacy pass classes.
             if(MSVC)
@@ -241,7 +235,7 @@ if(MAMBA_ENABLE_LLVM)
         if(TARGET LLVM AND NOT MAMBA_LINK_LLVM_STATIC)
             target_link_libraries(mamba_llvm PRIVATE LLVM)
         else()
-            llvm_map_components_to_libnames(LLVM_LIBRARIES core support ${native_components} codegen passes transformutils linker bitreader bitwriter MC MCParser Object)
+            llvm_map_components_to_libnames(LLVM_LIBRARIES core support ${native_components} codegen passes transformutils linker bitreader bitwriter MC MCParser Object InterfaceStub)
             target_link_libraries(mamba_llvm PRIVATE ${LLVM_LIBRARIES})
             if(APPLE AND MAMBA_LINK_LLVM_STATIC)
                 # Homebrew's static LLVM still references shared zstd and Z3.
