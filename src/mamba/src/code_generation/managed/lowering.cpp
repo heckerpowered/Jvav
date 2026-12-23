@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <iterator>
 #include <span>
 #include <stdexcept>
@@ -80,34 +81,7 @@ namespace mamba::managed {
                     emit(opcode::small_integer, integer, 0);
                     emit(opcode::store_element, integer);
                 }
-                for (const auto& block : graph.blocks) {
-                    if (!block.reachable) continue;
-                    for (const auto node : block.operations) {
-                        if (!std::holds_alternative<variable_declaration>(file.syntax.tree[node].value)) continue;
-                        const auto id = file.symbol_for(node).value();
-                        if (globals.contains(id.index)) continue;
-                        slots.emplace(id.index, body.parameters.size() + body.locals.size());
-                        body.locals.push_back(host_type(context, std::get<variable_symbol>(context[id].value).type.value()));
-                    }
-                }
-
-                body.labels = graph.blocks.size();
-                emit(opcode::jump, void_type, graph.entry.index);
-                for (std::size_t i = 0; i < graph.blocks.size(); ++i) {
-                    const auto& block = graph.blocks[i];
-                    if (!block.reachable) continue;
-                    handlers.clear();
-                    for (const auto& target : block.handlers) handlers.push_back({ target.pattern, target.target.index, 0 });
-                    // A transfer to the very next block is simple fallthrough.
-                    if (body.code.back().op == opcode::jump && body.code.back().index == i) body.code.pop_back();
-                    emit(opcode::label, void_type, i);
-                    for (const auto node : block.operations) statement(node);
-                    if (!block.operations.empty() && std::holds_alternative<unreachable_terminator>(block.terminator)) {
-                        const auto& last = file.syntax.tree[block.operations.back()].value;
-                        if (const auto* sequence = std::get_if<assembly_expression>(&last); sequence && sequence->terminates) continue;
-                    }
-                    terminate(block.terminator);
-                }
+                blocks(graph, {});
                 if (scratch) {
                     // Reuse one caller-owned status cell across loop iterations.
                     body.code.insert(body.code.begin(), {
@@ -136,6 +110,103 @@ namespace mamba::managed {
             // Types below the expression currently being evaluated. An
             // exceptional edge must drop exactly the abandoned operands.
             std::vector<type_symbol> operands;
+
+            struct destination {
+                std::optional<std::size_t> slot;
+                type_symbol type = void_type;
+                bool optional = false;
+            };
+            struct loop {
+                std::size_t exit;
+                std::size_t resume;
+                std::size_t keep;
+                destination result;
+            };
+            std::unordered_map<std::size_t, loop> loops;
+            std::vector<handler> chains;
+
+            void discard_until(std::size_t keep) {
+                for (auto i = operands.size(); i > keep; --i) emit(opcode::discard, operands[i - 1]);
+            }
+
+            void yield(node_id node, destination result) {
+                expression(node, operands.size());
+                if (result.slot) {
+                    if (result.optional) wrap_optional(result.type, operands.size());
+                    emit(opcode::store, result.type, *result.slot);
+                } else if (const auto type = file.expression_for(node)->converted_type(); type != void_type) {
+                    emit(opcode::discard, type);
+                }
+            }
+
+            void transfer(node_id node) {
+                const auto& syntax = file.syntax.tree[node].value;
+                if (const auto* raised = std::get_if<throw_statement>(&syntax)) return terminate(throw_terminator{ raised->expression });
+                if (std::holds_alternative<return_statement>(syntax)) return terminate(return_terminator{ node });
+                const auto& target = loops.at(file.source.loop_targets.at(node.index).index);
+                const auto* exit = std::get_if<break_statement>(&syntax);
+                if (exit && exit->expression) yield(*exit->expression, target.result);
+                discard_until(target.keep);
+                emit(opcode::jump, void_type, exit ? target.exit : target.resume);
+            }
+
+            void blocks(const control_flow_graph& graph, std::optional<destination> result) {
+                for (const auto& block : graph.blocks) {
+                    if (!block.reachable) continue;
+                    for (const auto node : block.operations) {
+                        if (!std::holds_alternative<variable_declaration>(file.syntax.tree[node].value)) continue;
+                        const auto id = file.symbol_for(node).value();
+                        if (globals.contains(id.index)) continue;
+                        slots.emplace(id.index, body.parameters.size() + body.locals.size());
+                        body.locals.push_back(host_type(context, std::get<variable_symbol>(context[id].value).type.value()));
+                    }
+                }
+
+                const auto outer = handlers;
+                const auto base = body.labels;
+                body.labels += graph.blocks.size();
+                for (const auto& target : graph.loops) {
+                    loops.emplace(target.owner.index, loop{ base + target.exit.index, base + target.resume.index, operands.size(), target.yields ? result.value_or(destination{}) : destination{} });
+                }
+                emit(opcode::jump, void_type, base + graph.entry.index);
+                for (std::size_t i = 0; i < graph.blocks.size(); ++i) {
+                    const auto& block = graph.blocks[i];
+                    if (!block.reachable || (result && i == graph.fallthrough.index)) continue;
+                    handlers.clear();
+                    for (const auto& target : block.handlers) handlers.push_back({ target.pattern, base + target.target.index, operands.size() });
+                    handlers.insert(handlers.end(), outer.begin(), outer.end());
+                    if (body.code.back().op == opcode::jump && body.code.back().index == base + i) body.code.pop_back();
+                    emit(opcode::label, void_type, base + i);
+                    for (const auto node : block.operations) statement(node);
+                    if (block.yielded) yield(*block.yielded, result.value_or(destination{}));
+                    if (std::holds_alternative<unreachable_terminator>(block.terminator)) {
+                        if (block.loop_exit) {
+                            transfer(*block.loop_exit);
+                            continue;
+                        }
+                        if (!block.operations.empty()) {
+                            const auto& last = file.syntax.tree[block.operations.back()].value;
+                            if (const auto* sequence = std::get_if<assembly_expression>(&last); sequence && sequence->terminates) continue;
+                        }
+                    }
+                    terminate(block.terminator, base);
+                }
+                handlers = outer;
+                for (const auto& target : graph.loops) loops.erase(target.owner.index);
+                if (result) emit(opcode::label, void_type, base + graph.fallthrough.index);
+            }
+
+            void control_value(node_id node, const control_expression& control, const bound_expression& value) {
+                if (control.kind == control_kind::transfer) return transfer(control.statement);
+                destination result{ {}, value.type, value.optional_exit };
+                if (value.type != void_type) result.slot = local(value.type);
+                if (result.optional) {
+                    empty_value(value.type);
+                    emit(opcode::store, value.type, *result.slot);
+                }
+                blocks(*file.flow_for(node), result);
+                if (result.slot) emit(opcode::load, result.type, *result.slot);
+            }
 
             std::size_t local(type_symbol type) {
                 const auto slot = body.parameters.size() + body.locals.size();
@@ -170,6 +241,7 @@ namespace mamba::managed {
                 emit(opcode::load, integer, exception_slot());
                 emit(opcode::store_element, integer);
                 if (is_reference_type(body.result)) emit(opcode::null_reference);
+                else if (body.result == single) scalar(single, 0.0f);
                 else if (body.result == real) scalar(real, 0.0);
                 else if (body.result != void_type) emit(opcode::small_integer, body.result, 0);
                 emit(opcode::ret, body.result);
@@ -226,6 +298,52 @@ namespace mamba::managed {
                 emit(opcode::label, void_type, join);
             }
 
+            void empty_value(type_symbol type) {
+                emit(opcode::small_integer, integer, 0);
+                emit(opcode::new_array, element_type(type));
+            }
+
+            void unwrap_value(type_symbol type, bool checked, bool safe) {
+                if (checked || safe) {
+                    const auto present = body.labels++;
+                    emit(opcode::duplicate, type);
+                    emit(opcode::array_length);
+                    emit(opcode::if_true, integer, present);
+                    emit(opcode::discard, type);
+                    if (safe) {
+                        const auto& chain = chains.back();
+                        discard_until(chain.keep);
+                        emit(opcode::jump, void_type, chain.label);
+                    } else {
+                        scalar(integer, exception_code(context, empty_optional));
+                        propagate();
+                    }
+                    emit(opcode::label, void_type, present);
+                }
+                emit(opcode::small_integer, integer, 0);
+                emit(opcode::load_element, element_type(type));
+            }
+
+            void safe_access(node_id node, type_symbol type, std::size_t depth) {
+                const auto skipped = body.labels++;
+                const auto done = body.labels++;
+                chains.push_back({ {}, skipped, operands.size() });
+                expression(node, depth);
+                chains.pop_back();
+                if (type != void_type && !is_optional(file.expression_for(node)->converted_type())) wrap_optional(type, depth);
+                emit(opcode::jump, void_type, done);
+                emit(opcode::label, void_type, skipped);
+                if (type != void_type) empty_value(type);
+                emit(opcode::label, void_type, done);
+            }
+
+            void wrap_optional(type_symbol type, std::size_t depth) {
+                const auto item = element_type(type);
+                const auto value = local(item);
+                emit(opcode::store, item, value);
+                array_literal(type, 1, depth, [&](std::size_t) { emit(opcode::load, item, value); });
+            }
+
             void emit_try(const try_expression& attempt, type_symbol type, std::size_t depth) {
                 const bool optional = attempt.kind == try_kind::optional;
                 const bool forced = attempt.kind == try_kind::forced;
@@ -239,12 +357,7 @@ namespace mamba::managed {
                 handlers.insert(handlers.begin(), targets.begin(), targets.end());
                 expression(attempt.body, depth);
                 handlers.erase(handlers.begin(), handlers.begin() + targets.size());
-                if (optional) {
-                    const auto item = element_type(type);
-                    const auto value = local(item);
-                    emit(opcode::store, item, value);
-                    array_literal(type, 1, depth, [&](std::size_t) { emit(opcode::load, item, value); });
-                }
+                if (optional) wrap_optional(type, depth);
                 emit(opcode::jump, void_type, join);
                 for (std::size_t i = 0; i < count; ++i) {
                     emit(opcode::label, void_type, targets[i].label);
@@ -253,8 +366,7 @@ namespace mamba::managed {
                         continue;
                     }
                     if (optional) {
-                        emit(opcode::small_integer, integer, 0);
-                        emit(opcode::new_array, element_type(type));
+                        empty_value(type);
                     } else {
                         const auto& arm = attempt.handlers[i];
                         if (arm.binding) {
@@ -287,16 +399,16 @@ namespace mamba::managed {
                 }
                 if (const auto* expr = file.expression_for(node); expr && expr->evaluated_void) return;
                 if (const auto* var = std::get_if<variable_declaration>(&file.syntax.tree[node].value)) {
-                    expression(var->initializer);
+                    expression(var->initializer, operands.size());
                     access(file.symbol_for(node).value(), file.expression_for(var->initializer)->converted_type(), true);
                     return;
                 }
-                expression(node);
+                expression(node, operands.size());
                 const auto type = file.expression_for(node)->converted_type();
                 if (type != void_type) emit(opcode::discard, type);
             }
 
-            void terminate(const block_terminator& terminator) {
+            void terminate(const block_terminator& terminator, std::size_t base = 0) {
                 if (const auto* end = std::get_if<unreachable_terminator>(&terminator)) {
                     if (end->trap) return emit(opcode::trap);
                     // A verifier sees a void call that could return. Close its
@@ -306,25 +418,36 @@ namespace mamba::managed {
                     return emit(opcode::jump, void_type, stop);
                 }
                 if (const auto* raised = std::get_if<throw_terminator>(&terminator)) {
-                    expression(raised->expression);
+                    expression(raised->expression, operands.size());
                     const auto type = file.expression_for(raised->expression)->type;
                     scalar(integer, context.declarations.definition(type).first_exception);
                     emit(opcode::add, integer);
                     return propagate();
                 }
                 if (const auto* edge = std::get_if<jump>(&terminator)) {
-                    emit(opcode::jump, void_type, edge->target.index);
+                    emit(opcode::jump, void_type, base + edge->target.index);
                     return;
                 }
                 if (const auto* branch = std::get_if<conditional_jump>(&terminator)) {
-                    expression(branch->condition);
-                    emit(opcode::if_true, boolean, branch->if_true.index);
-                    emit(opcode::jump, void_type, branch->if_false.index);
+                    expression(branch->condition, operands.size());
+                    emit(opcode::if_true, boolean, base + branch->if_true.index);
+                    emit(opcode::jump, void_type, base + branch->if_false.index);
                     return;
                 }
                 if (const auto* exit = std::get_if<return_terminator>(&terminator)) {
                     const auto& result = std::get<return_statement>(file.syntax.tree[exit->statement].value);
-                    if (result.expression) expression(*result.expression);
+                    if (result.expression) expression(*result.expression, operands.size());
+                    if (!operands.empty()) {
+                        // A nested return abandons the surrounding expression.
+                        // Save its value while clearing the caller's operands.
+                        if (body.result == void_type) discard_until(0);
+                        else {
+                            const auto slot = local(body.result);
+                            emit(opcode::store, body.result, slot);
+                            discard_until(0);
+                            emit(opcode::load, body.result, slot);
+                        }
+                    }
                 }
                 emit(opcode::ret, body.result);
             }
@@ -368,7 +491,213 @@ namespace mamba::managed {
                 const bool to_wide = integer_width(operation.result_type) > 32;
                 if (from_wide && !to_wide) emit(opcode::narrow);
                 if (!from_wide && to_wide) emit(opcode::widen, source);
+                if (operation.bit_projection() && operation.result_type == boolean) {
+                    emit(opcode::small_integer, integer, 1);
+                    emit(opcode::bit_and, integer);
+                }
                 // The enclosing expression normalizes the result to its exact width.
+            }
+
+            void assign_bits(const assignment_expression& assignment, const bound_expression& bound, const bound_operator& field, std::size_t depth) {
+                if (field.operation != open_bracket) throw std::invalid_argument(file.syntax.language(msg::managed_record));
+                const auto storage = std::get<unary_expression>(file.syntax.tree[assignment.target].value).operand;
+                const auto id = file.symbol_for(storage);
+                if (!id || !std::holds_alternative<name_expression>(file.syntax.tree[storage].value))
+                    throw std::invalid_argument(file.syntax.language(msg::managed_record));
+                const auto word = field.bit_storage;
+                const auto result = bound.type;
+                const auto width = result == boolean ? 1u : integer_width(result);
+                const auto bits = integer_width(word);
+                if (bits > 64) throw std::invalid_argument(file.syntax.language(msg::managed_record));
+                body.max_stack = std::max(body.max_stack, 2 * (depth + 3));
+                const auto saved = local(result);
+                if (bound.operation) {
+                    expression(assignment.target, depth);
+                    if (assignment.postfix) {
+                        emit(opcode::duplicate, result);
+                        emit(opcode::store, result, saved);
+                    }
+                    operands.push_back(result);
+                }
+                expression(assignment.value, depth + bound.operation.has_value());
+                if (bound.operation) {
+                    operands.pop_back();
+                    binary_operator(*bound.operation);
+                    if (width != 32 && width != 64) emit(opcode::normalize, result);
+                }
+                if (!assignment.postfix) {
+                    emit(opcode::duplicate, result);
+                    emit(opcode::store, result, saved);
+                }
+                if (bits > 32 && width <= 32) emit(opcode::widen, integer);
+                const auto mask = UINT64_MAX >> (64 - width);
+                scalar(word, sized_integer{ word, std::to_string(mask) });
+                emit(opcode::bit_and, word);
+                if (field.bit_offset) {
+                    emit(opcode::small_integer, integer, field.bit_offset);
+                    emit(opcode::left_shift, word);
+                }
+                if (width < bits) {
+                    access(*id, word, false);
+                    scalar(word, sized_integer{ word, std::to_string(~(mask << field.bit_offset)) });
+                    emit(opcode::bit_and, word);
+                    emit(opcode::bit_or, word);
+                }
+                if (bits != 32 && bits != 64) emit(opcode::normalize, word);
+                access(*id, word, true);
+                emit(opcode::load, result, saved);
+            }
+
+            void to_floating(type_symbol from, type_symbol to) {
+                if (from == to) return;
+                const auto op = to == single ? opcode::to_float : opcode::to_double;
+                if (from != integer_type(64, true)) return emit(op, from);
+
+                // JVM long is signed. In the upper half, fold the low bit
+                // into the new low bit so halfway cases still round correctly.
+                const auto high = body.labels++;
+                const auto done = body.labels++;
+                emit(opcode::duplicate, from);
+                emit(opcode::small_integer, capture_word, 0);
+                emit(opcode::less, capture_word);
+                emit(opcode::if_true, boolean, high);
+                emit(op, capture_word);
+                emit(opcode::jump, void_type, done);
+                emit(opcode::label, void_type, high);
+                const auto input = local(from);
+                emit(opcode::store, from, input);
+                emit(opcode::load, from, input);
+                emit(opcode::small_integer, integer, 1);
+                emit(opcode::right_shift, from);
+                emit(opcode::load, from, input);
+                emit(opcode::small_integer, from, 1);
+                emit(opcode::bit_and, from);
+                emit(opcode::bit_or, from);
+                emit(op, capture_word);
+                emit(opcode::duplicate, to);
+                emit(opcode::add, to);
+                emit(opcode::label, void_type, done);
+            }
+
+            void floating_constant(type_symbol type, double value) {
+                if (type == single) scalar(type, static_cast<float>(value));
+                else scalar(type, value);
+            }
+
+            void limit(type_symbol type, std::string_view member) {
+                const auto bound = *integer_limit(type, member);
+                scalar(type, sized_integer{ type, (bound.negative ? "-" : "") + std::to_string(bound.magnitude) });
+            }
+
+            // Only convert values inside the VM instruction's defined range.
+            // as? branches to failure, while as saturates and maps NaN to zero.
+            void to_integer(type_symbol from, type_symbol to, std::optional<std::size_t> failure) {
+                const auto width = integer_width(to);
+                if (width > 64) throw std::invalid_argument(file.syntax.language(msg::managed_integer_width, std::to_string(width)));
+                const auto input = local(from);
+                emit(opcode::store, from, input);
+                const auto low = failure ? *failure : body.labels++;
+                const auto high = failure ? *failure : body.labels++;
+                const auto done = body.labels++;
+                const auto upper = std::ldexp(1.0, static_cast<int>(width - !is_unsigned_integer(to)));
+                emit(opcode::load, from, input);
+                floating_constant(from, is_unsigned_integer(to) ? 0 : -upper);
+                emit(opcode::greater_equal, from);
+                emit(opcode::if_false, boolean, low);
+                emit(opcode::load, from, input);
+                floating_constant(from, upper);
+                emit(opcode::less, from);
+                emit(opcode::if_false, boolean, high);
+                const auto truncate = width > 32 ? opcode::truncate_i64 : opcode::truncate_i32;
+                if (is_unsigned_integer(to) && (width == 32 || width == 64)) {
+                    const auto positive = body.labels++;
+                    emit(opcode::load, from, input);
+                    floating_constant(from, upper / 2);
+                    emit(opcode::less, from);
+                    emit(opcode::if_true, boolean, positive);
+                    emit(opcode::load, from, input);
+                    floating_constant(from, upper / 2);
+                    emit(opcode::subtract, from);
+                    emit(truncate, from);
+                    limit(integer_type(width), "min_value");
+                    emit(opcode::bit_or, to);
+                    emit(opcode::jump, void_type, done);
+                    emit(opcode::label, void_type, positive);
+                }
+                emit(opcode::load, from, input);
+                emit(truncate, from);
+                if (!failure) {
+                    emit(opcode::jump, void_type, done);
+                    emit(opcode::label, void_type, high);
+                    limit(to, "max_value");
+                    emit(opcode::jump, void_type, done);
+                    emit(opcode::label, void_type, low);
+                    if (!is_unsigned_integer(to)) {
+                        const auto nan = body.labels++;
+                        emit(opcode::load, from, input);
+                        floating_constant(from, 0);
+                        emit(opcode::less, from);
+                        emit(opcode::if_false, boolean, nan);
+                        limit(to, "min_value");
+                        emit(opcode::jump, void_type, done);
+                        emit(opcode::label, void_type, nan);
+                    }
+                    emit(opcode::small_integer, to, 0);
+                }
+                emit(opcode::label, void_type, done);
+            }
+
+            void convert_number(type_symbol from, type_symbol to, std::optional<std::size_t> failure = {}) {
+                if (is_floating(to)) return to_floating(from, to);
+                if (is_floating(from)) return to_integer(from, to, failure);
+                integer_cast({ open_parenthesis, from, to });
+                const auto bits = integer_width(to);
+                if (failure && bits && bits != 32 && bits != 64) emit(opcode::normalize, to);
+            }
+
+            void numeric_cast(const bound_operator& operation, std::size_t depth) {
+                const auto from = operation.operand_type == boolean ? integer_type(1, true) : operation.operand_type;
+                const auto to = operation.checked ? element_type(operation.result_type) : operation.result_type;
+                body.max_stack = std::max(body.max_stack, 2 * depth + 6);
+                if (!operation.checked) return convert_number(from, to);
+
+                // An exact conversion must round-trip without saturation or a
+                // change of sign. An unordered floating comparison admits NaN.
+                const auto failed = body.labels++;
+                const auto success = body.labels++;
+                const auto done = body.labels++;
+                const auto input = local(from);
+                const auto output = local(to);
+                emit(opcode::store, from, input);
+                emit(opcode::load, from, input);
+                convert_number(from, to, failed);
+                emit(opcode::store, to, output);
+                if (is_integer(from) && is_integer(to) && is_unsigned_integer(from) != is_unsigned_integer(to)) {
+                    const bool check_result = is_unsigned_integer(from);
+                    const auto type = check_result ? to : from;
+                    emit(opcode::load, type, check_result ? output : input);
+                    emit(opcode::small_integer, type, 0);
+                    emit(opcode::less, type);
+                    emit(opcode::if_true, boolean, failed);
+                }
+                if (is_floating(from) && is_floating(to)) {
+                    emit(opcode::load, from, input);
+                    emit(opcode::load, from, input);
+                    emit(opcode::unequal, from);
+                    emit(opcode::if_true, boolean, success);
+                }
+                emit(opcode::load, to, output);
+                convert_number(to, from, failed);
+                emit(opcode::load, from, input);
+                emit(opcode::equal, from);
+                emit(opcode::if_false, boolean, failed);
+                emit(opcode::label, void_type, success);
+                emit(opcode::load, to, output);
+                wrap_optional(operation.result_type, depth);
+                emit(opcode::jump, void_type, done);
+                emit(opcode::label, void_type, failed);
+                empty_value(operation.result_type);
+                emit(opcode::label, void_type, done);
             }
 
             // depth counts live values below this expression. Two words per
@@ -379,15 +708,28 @@ namespace mamba::managed {
                 while (std::holds_alternative<std::monostate>(file.expression_for(node)->constant)) {
                     const auto* binary = std::get_if<binary_expression>(&file.syntax.tree[node].value);
                     if (!binary) break;
+                    const auto& operation = file.expression_for(node)->operation;
+                    if (operation && is_optional(operation->operand_type) && binary->operation != coalesce) break;
                     parents.push_back(node);
                     node = binary->left;
                 }
-                value(node, *file.expression_for(node), depth);
+                const auto& input = *file.expression_for(node);
+                if (input.narrowed_from != error) {
+                    auto original = input;
+                    original.type = input.narrowed_from;
+                    original.narrowed_from = error;
+                    original.constant = {};
+                    original.conversion = implicit_conversion::identity;
+                    value(node, original, depth);
+                    unwrap_value(original.type, false, false);
+                } else value(node, input, depth);
                 for (;;) {
                     const auto& current = *file.expression_for(node);
                     const auto bits = integer_width(current.type);
                     if (bits && bits != 32 && bits != 64) emit(opcode::normalize, current.type);
-                    if (current.conversion == implicit_conversion::integer_to_double) emit(opcode::to_double, current.type);
+                    if (current.conversion == implicit_conversion::optional_wrap) wrap_optional(current.converted_type(), depth);
+                    if (current.conversion == implicit_conversion::integer_to_float || current.conversion == implicit_conversion::float_to_double ||
+                        current.conversion == implicit_conversion::integer_to_double) to_floating(current.type, current.converted_type());
                     if (current.conversion == implicit_conversion::integer_width_change && bits <= 32 && integer_width(current.converted_type()) > 32) {
                         emit(opcode::widen, current.type);
                     }
@@ -489,7 +831,10 @@ namespace mamba::managed {
                 array_literal(storage, args.size(), depth, [&](std::size_t i) {
                     expression(args[i], depth + 3);
                     const auto type = file.expression_for(args[i])->type;
-                    if (type == real) emit(opcode::double_to_bits);
+                    if (is_floating(type)) {
+                        if (type == single) emit(opcode::to_double, single);
+                        emit(opcode::double_to_bits);
+                    }
                     else if (integer_width(type) <= 32) emit(opcode::widen, type);
                 });
             }
@@ -498,7 +843,10 @@ namespace mamba::managed {
                 if (!has_array_storage(host_type(context, field.operand_type))) return;
                 scalar(integer, static_cast<std::int32_t>(field.field_index));
                 emit(opcode::load_element, capture_word);
-                if (field.result_type == real) emit(opcode::bits_to_double);
+                if (is_floating(field.result_type)) {
+                    emit(opcode::bits_to_double);
+                    if (field.result_type == single) emit(opcode::to_float, real);
+                }
                 else if (integer_width(field.result_type) <= 32) emit(opcode::narrow);
             }
 
@@ -521,7 +869,16 @@ namespace mamba::managed {
                     return constant_array_literal(bound.type, **array, depth, emitted);
                 }
                 if (!std::holds_alternative<std::monostate>(bound.constant)) return scalar(bound.type, bound.constant);
-                if (std::holds_alternative<caught_value>(syntax)) {
+                if (std::holds_alternative<null_expression>(syntax) && is_optional(bound.type)) {
+                    empty_value(bound.type);
+                } else if (const auto* comparison = std::get_if<binary_expression>(&syntax); comparison && bound.operation && is_optional(bound.operation->operand_type)) {
+                    const auto operand = file.expression_for(comparison->left)->type == null_pointer ? comparison->right : comparison->left;
+                    expression(operand, depth);
+                    emit(opcode::array_length);
+                    if (comparison->operation == double_equals) emit(opcode::logical_not, boolean);
+                } else if (const auto* control = std::get_if<control_expression>(&syntax)) {
+                    control_value(node, *control, bound);
+                } else if (std::holds_alternative<caught_value>(syntax)) {
                     emit(opcode::load, integer, exception_slot());
                     scalar(integer, context.declarations.definition(bound.type).first_exception);
                     emit(opcode::subtract, integer);
@@ -591,6 +948,8 @@ namespace mamba::managed {
                     emit(opcode::call, bound.type, functions.at(context.runtime_name(id, file.callee_index(node))));
                     if (can_throw) check_status(bound.type);
                 } else if (const auto* assignment = std::get_if<assignment_expression>(&syntax)) {
+                    const auto& target_op = file.expression_for(assignment->target)->operation;
+                    if (target_op && target_op->bit_projection()) return assign_bits(*assignment, bound, *target_op, depth);
                     const auto id = file.symbol_for(assignment->target).value();
                     if (bound.operation) {
                         access(id, bound.type, false);
@@ -606,12 +965,15 @@ namespace mamba::managed {
                     emit(opcode::duplicate, bound.type);
                     access(id, bound.type, true);
                 } else if (const auto* unary = std::get_if<unary_expression>(&syntax)) {
+                    if (unary->operation == safe_chain) return safe_access(unary->operand, bound.type, depth);
                     expression(unary->operand, depth);
                     switch (unary->operation) {
+                        case safe_unwrap:
+                        case unwrap: return unwrap_value(bound.operation->operand_type, bound.throws_empty, unary->operation == safe_unwrap);
                         case dot:
                             if (is_struct_type(bound.operation->operand_type)) return captured_field(*bound.operation);
                             return emit(opcode::array_length);
-                        case open_parenthesis:
+                        case open_parenthesis: return numeric_cast(*bound.operation, depth);
                         case open_bracket: return integer_cast(*bound.operation);
                         case plus:  return;
                         case minus: return emit(opcode::negate, bound.type);

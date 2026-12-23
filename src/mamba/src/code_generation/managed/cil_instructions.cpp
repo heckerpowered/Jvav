@@ -31,7 +31,7 @@ namespace mamba::managed::vm {
 
         bool matches_element(std::string_view suffix, metadata_type type) {
             if (type.reference()) return suffix == "ref";
-            if (type.scalar == metadata_type::primitive::single) return suffix == "r4";
+            if (type.type == single) return suffix == "r4";
             if (type.scalar == metadata_type::primitive::native_integer) return suffix == "i";
             const auto element = type.type;
             if (element == real) return suffix == "r8";
@@ -232,10 +232,10 @@ namespace mamba::managed::vm {
             if (name == "calli") pop(pointer);
             for (auto it = op.parameters.rbegin(); it != op.parameters.rend(); ++it) pop(*it);
             if (op.tail_call && !stack.values.empty()) mismatch();
-            if (op.lowered.type != void_type) push(representation(op.lowered.type));
+            if (op.lowered.type != void_type) push(env.representation(op.lowered.type));
             return;
         }
-        if (name == "ldstr") return push(representation(string));
+        if (name == "ldstr") return push(env.representation(string));
         if (name.starts_with("ldc.i4") || name == "sizeof") return push(kind::i32);
         if (name == "ldc.i8") return push(kind::i64);
         // Both System.Single and System.Double use the CLI's F stack type.
@@ -285,10 +285,10 @@ namespace mamba::managed::vm {
         }
         if (name == "box" || name == "unbox" || name == "unbox.any" || name == "isinst" || name == "castclass") {
             const auto target = std::get<metadata_type>(op.encoded.operand);
-            if (name == "box") pop(representation(target));
+            if (name == "box") pop(env.representation(target));
             else pop(kind::reference);
             if (name == "unbox") return push({ kind::address, target });
-            if (name == "unbox.any") return push(representation(target));
+            if (name == "unbox.any") return push(env.representation(target));
             return push({ kind::reference, target });
         }
         if (name == "initobj" || name == "ldobj" || name == "stobj" || name == "cpobj") {
@@ -299,9 +299,9 @@ namespace mamba::managed::vm {
             };
             if (name == "ldobj") {
                 read();
-                return push(representation(target));
+                return push(env.representation(target));
             }
-            if (name == "stobj") pop(representation(target));
+            if (name == "stobj") pop(env.representation(target));
             if (name == "cpobj") read();
             pop({ kind::address, target });
             return;
@@ -311,8 +311,8 @@ namespace mamba::managed::vm {
             const auto address = pop();
             if (address.category != kind::address && (stored || address.category != kind::readonly_address)) mismatch();
             if (!matches_element(name.substr(6), address.type)) mismatch();
-            if (!stored) return push(representation(address.type));
-            if (*stored != representation(address.type) && !(address.type.reference() && stored->category == kind::null_reference)) mismatch();
+            if (!stored) return push(env.representation(address.type));
+            if (*stored != env.representation(address.type) && !(address.type.reference() && stored->category == kind::null_reference)) mismatch();
             return;
         }
         if (name == "ldlen") {
@@ -323,15 +323,15 @@ namespace mamba::managed::vm {
             const auto stored = name.starts_with("stelem") ? std::optional{ pop() } : std::nullopt;
             const auto index = pop();
             if (index.category != kind::i32 && index.category != kind::native_integer) mismatch();
-            if (name == "newarr") return push(representation(std::get<metadata_type>(op.encoded.operand).array()));
+            if (name == "newarr") return push(env.representation(std::get<metadata_type>(op.encoded.operand).array()));
             const auto element = array();
             if (const auto* type = std::get_if<metadata_type>(&op.encoded.operand)) {
                 if (*type != element) mismatch();
             } else if (!matches_element(name.substr(7), element)) mismatch();
             if (name == "ldelema") return push({ op.readonly_address ? kind::readonly_address : kind::address, element });
             if (stored) {
-                if (*stored != representation(element) && !(element.reference() && stored->category == kind::null_reference)) mismatch();
-            } else push(representation(element));
+                if (*stored != env.representation(element) && !(element.reference() && stored->category == kind::null_reference)) mismatch();
+            } else push(env.representation(element));
             return;
         }
         env.reject(op.source, msg::managed_opcode);

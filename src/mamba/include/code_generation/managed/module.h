@@ -12,7 +12,7 @@ namespace mamba::managed {
     enum class opcode {
         null_reference, trap, constant, small_integer, load, store, load_static, store_static, call, thread_fence,
         new_array, load_element, store_element, array_length, double_to_bits, bits_to_double,
-        duplicate, discard, to_double, widen, narrow, normalize, negate, complement, logical_not,
+        duplicate, discard, to_float, to_double, truncate_i32, truncate_i64, widen, narrow, normalize, negate, complement, logical_not,
         add, subtract, multiply, divide, modulo, left_shift, right_shift, bit_and, bit_or, bit_xor,
         equal, unequal, less, less_equal, greater, greater_equal,
         label, jump, if_true, if_false, ret, explicit_instruction
@@ -37,10 +37,10 @@ namespace mamba::managed {
     };
     struct pool_literal { std::size_t index; };
     struct array_shape { type_symbol type; unsigned dimensions; };
-    // System.Single and System.IntPtr are metadata operands only. Their
-    // array dimensions use the same representation as a declared element.
+    // System.IntPtr is a metadata operand. Array dimensions use the same
+    // representation as a declared element.
     struct metadata_type {
-        enum class primitive { declared, single, native_integer };
+        enum class primitive { declared, native_integer };
         type_symbol type;
         primitive scalar;
 

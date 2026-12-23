@@ -45,6 +45,9 @@ namespace mamba::managed::cil {
                     out.u1(0x20);
                     out.u4(static_cast<std::uint32_t>(number->low_bits()));
                 }
+            } else if (const auto* number = std::get_if<float>(&value)) {
+                out.u1(0x22); // ldc.r4
+                out.u4(std::bit_cast<std::uint32_t>(*number));
             } else if (const auto* number = std::get_if<double>(&value)) {
                 out.u1(0x23); // ldc.r8
                 out.u8(std::bit_cast<std::uint64_t>(*number));
@@ -171,9 +174,12 @@ namespace mamba::managed::cil {
                 case call:         out.u1(0x28); out.u4(0x06000001 + index); return;
                 case duplicate:    return out.u1(0x25);
                 case discard:      return out.u1(0x26);
+                case to_float:
                 case to_double:
                     if (is_unsigned_integer(type)) out.u1(0x76); // conv.r.un
-                    return out.u1(0x6c);
+                    return out.u1(op == to_float ? 0x6b : 0x6c);
+                case truncate_i32: return out.u1(0x69);
+                case truncate_i64: return out.u1(0x6a);
                 case narrow: return out.u1(0x69); // conv.i4
                 case widen: return out.u1(is_unsigned_integer(type) ? 0x6e : 0x6a);
                 case normalize: {
@@ -207,8 +213,8 @@ namespace mamba::managed::cil {
                 case less:    return extended(out, is_unsigned_integer(type) ? 0x05 : 0x04);
                 case greater: return extended(out, is_unsigned_integer(type) ? 0x03 : 0x02);
                 // Inverting an unordered comparison also excludes NaN.
-                case less_equal:    extended(out, type == real || is_unsigned_integer(type) ? 0x03 : 0x02); return invert(out);
-                case greater_equal: extended(out, type == real || is_unsigned_integer(type) ? 0x05 : 0x04); return invert(out);
+                case less_equal:    extended(out, is_floating(type) || is_unsigned_integer(type) ? 0x03 : 0x02); return invert(out);
+                case greater_equal: extended(out, is_floating(type) || is_unsigned_integer(type) ? 0x05 : 0x04); return invert(out);
                 case label:    return out.mark(index);
                 case jump:     return out.branch(0x38, index);
                 case if_false: return out.branch(0x39, index);

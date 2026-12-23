@@ -17,7 +17,7 @@ def boundary_cases():
     increments = "a += 1\n" * 2500
     return (
         "fun wide(a: int): int {\n" + variables + "return v274\n}\n"
-        "fun far(a: int): int { if a > 0 {\n" + increments + "}\nreturn a }\n"
+        "fun far(a: int): int { var a = a\nif a > 0 {\n" + increments + "}\nreturn a }\n"
         'fun chars(): string { return "Hello\0世界𐐀" }\n'
     )
 

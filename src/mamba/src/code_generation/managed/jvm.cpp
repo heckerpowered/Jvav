@@ -20,6 +20,7 @@ namespace mamba::managed {
             switch (type) {
                 case integer:   return "I";
                 case boolean:   return "Z";
+                case single:    return "F";
                 case real:      return "D";
                 case string:    return "Ljava/lang/String;";
                 case void_type: return "V";
@@ -86,6 +87,8 @@ namespace mamba::managed {
                         entry.u1(3);
                         entry.u4(static_cast<std::uint32_t>(number->low_bits()));
                     }
+                } else if (const auto* number = std::get_if<float>(&value)) {
+                    return float_literal(std::bit_cast<std::uint32_t>(*number));
                 } else if (const auto* number = std::get_if<double>(&value)) {
                     entry.u1(6);
                     entry.u8(std::bit_cast<std::uint64_t>(*number));
@@ -142,7 +145,7 @@ namespace mamba::managed {
         };
 
         void local(code& out, bool store, type_symbol type, std::size_t slot) {
-            const auto load = type == real ? 0x18 : is_reference_type(type) ? 0x19 : integer_width(type) > 32 ? 0x16 : 0x15;
+            const auto load = type == single ? 0x17 : type == real ? 0x18 : is_reference_type(type) ? 0x19 : integer_width(type) > 32 ? 0x16 : 0x15;
             if (slot > UINT8_MAX) out.u1(0xc4); // wide
             out.u1(load + (store ? 0x21 : 0));
             if (slot > UINT8_MAX) out.u2(slot);
@@ -171,10 +174,10 @@ namespace mamba::managed {
             }
         }
 
-        void compare(code& out, opcode op, bool floating, bool against_zero) {
-            // dcmpg orders NaN above both operands for < and <=. dcmpl
-            // orders it below for > and >=, so ordered tests always fail.
-            if (floating) out.u1(op == opcode::less || op == opcode::less_equal ? 0x98 : 0x97);
+        void compare(code& out, opcode op, type_symbol type, bool against_zero) {
+            // cmpg orders NaN above both operands for < and <=. cmpl orders
+            // it below for > and >=, so ordered comparisons always fail.
+            if (is_floating(type)) out.u1((type == single ? 0x95 : 0x97) + (op == opcode::less || op == opcode::less_equal));
             switch (op) {
                 case opcode::equal:         out.u1(against_zero ? 0x99 : 0x9f); break;
                 case opcode::unequal:       out.u1(against_zero ? 0x9a : 0xa0); break;
@@ -264,7 +267,7 @@ namespace mamba::managed {
                 }
                 struct encoding { char descriptor; unsigned atype, load; };
                 static constexpr encoding primitives[] = {
-                    { 'Z', 4, 0x33 }, { 'C', 5, 0x34 }, { 'D', 7, 0x31 },
+                    { 'Z', 4, 0x33 }, { 'C', 5, 0x34 }, { 'F', 6, 0x30 }, { 'D', 7, 0x31 },
                     { 'B', 8, 0x33 }, { 'S', 9, 0x35 }, { 'I', 10, 0x2e }, { 'J', 11, 0x2f }
                 };
                 for (const auto& entry : primitives) {
@@ -283,7 +286,7 @@ namespace mamba::managed {
                 const auto bits = integer_width(type);
                 const bool long_value = bits > 32;
                 const bool wide = type == real || long_value;
-                const auto arithmetic = type == real ? 3 : long_value ? 1 : 0;
+                const auto arithmetic = type == real ? 3 : type == single ? 2 : long_value ? 1 : 0;
                 auto unsigned_operation = [&](std::string_view name, std::string_view signature) {
                     const auto owner = pool.class_ref(long_value ? "java/lang/Long" : "java/lang/Integer");
                     out.u1(0xb8);
@@ -334,12 +337,15 @@ namespace mamba::managed {
                     }
                     case duplicate:    return out.u1(wide ? 0x5c : 0x59);
                     case discard:      return out.u1(wide ? 0x58 : 0x57);
+                    case to_float:
                     case to_double:
-                        if (bits == 32 && is_unsigned_integer(type)) {
-                            unsigned_operation("toUnsignedLong", "(I)J");
-                            return out.u1(0x8a);
-                        }
-                        return out.u1(0x87);
+                        if (type == single) return out.u1(0x8d); // f2d
+                        if (type == real) return out.u1(0x90); // d2f
+                        if (bits == 32 && is_unsigned_integer(type)) unsigned_operation("toUnsignedLong", "(I)J");
+                        if (long_value || (bits == 32 && is_unsigned_integer(type))) return out.u1(op == to_float ? 0x89 : 0x8a);
+                        return out.u1(op == to_float ? 0x86 : 0x87);
+                    case truncate_i32: return out.u1(type == single ? 0x8b : 0x8e);
+                    case truncate_i64: return out.u1(type == single ? 0x8c : 0x8f);
                     case narrow: return out.u1(0x88); // l2i
                     case widen:
                         if (bits == 32 && is_unsigned_integer(type)) return unsigned_operation("toUnsignedLong", "(I)J");
@@ -366,7 +372,7 @@ namespace mamba::managed {
                         return out.u1(0x6c + arithmetic);
                     case modulo:
                         if (is_unsigned_integer(type)) return unsigned_operation("remainderUnsigned", long_value ? "(JJ)J" : "(II)I");
-                        return out.u1(0x70 + long_value);
+                        return out.u1(0x70 + arithmetic);
                     case left_shift:   return out.u1(0x78 + long_value);
                     case right_shift:  return out.u1((is_unsigned_integer(type) ? 0x7c : 0x7a) + long_value);
                     case bit_and:      return out.u1(0x7e + long_value);
@@ -384,7 +390,7 @@ namespace mamba::managed {
                         } else if (long_value) {
                             out.u1(0x94); // lcmp
                         }
-                        return compare(out, op, type == real, wide || is_unsigned_integer(type));
+                        return compare(out, op, type, is_floating(type) || long_value || is_unsigned_integer(type));
                     case label: return out.mark(index);
                     case if_true:
                     case if_false:

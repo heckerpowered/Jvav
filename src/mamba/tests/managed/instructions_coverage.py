@@ -18,7 +18,7 @@ fun pair(a: int, b: int): int {{ return a + b }}
 UNSUPPORTED = {
     "jvm": {
         "jsr": "jsr(done)", "jsr_w": "jsr_w(done)", "ret": "ret(0)", "ret_w": "ret_w(0)",
-        "freturn": "fconst_1(); freturn()", "getfield": "getfield(field_value)", "putfield": "putfield(field_value)",
+        "getfield": "getfield(field_value)", "putfield": "putfield(field_value)",
         "new": "new(string)", "invokevirtual": "invokevirtual(pair)", "invokespecial": "invokespecial(pair)",
         "invokeinterface": "invokeinterface(pair)", "invokedynamic": "invokedynamic(pair)",
     },
@@ -44,7 +44,7 @@ def jvm_sample(row):
         "int": "iconst_1()", "long": "lconst_1()", "float": "fconst_1()", "double": "dconst_1()", "ref": 'ldc("ok")',
         "A": "iconst_1()", "B": "iconst_1()", "X": "lconst_1()", "Y": "lconst_1()",
     }
-    types = {"int": "int", "long": "int64", "double": "double", "ref": "string"}
+    types = {"int": "int", "long": "int64", "float": "float", "double": "double", "ref": "string"}
 
     def push(signature):
         return [constants[t] for t in signature.split() if t != "-"]
@@ -67,10 +67,7 @@ def jvm_sample(row):
         index = int(name[-1]) if name[-1].isdigit() else 0
         operand = "" if row["operands"] == "-" else "0, 1" if kind == "INCREMENT" else "0"
         body = []
-        if value != "float":
-            params = ", ".join([f"v{i}: int" for i in range(index)] + ["n: " + types[value]])
-        elif kind == "LOAD":
-            body = ["fconst_1()", f"fstore({index})"]
+        params = ", ".join([f"v{i}: int" for i in range(index)] + ["n: " + types[value]])
         if kind == "STORE":
             body += push(value)
         body.append(f"{op}({operand})")
@@ -198,6 +195,7 @@ class Probe {
             for (int i = 0; i < types.length; ++i) {
                 if (types[i] == int.class) values[i] = 1;
                 if (types[i] == long.class) values[i] = 1L;
+                if (types[i] == float.class) values[i] = 1.0f;
                 if (types[i] == double.class) values[i] = 1.0;
                 if (types[i] == String.class) values[i] = "ok";
             }

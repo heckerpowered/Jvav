@@ -23,6 +23,7 @@ namespace mamba::managed::vm {
             if (element == boolean || element == integer_type(8)) return 'b';
             if (element == char16 || element == integer_type(16, true)) return 'c';
             if (element == integer_type(16)) return 's';
+            if (element == single) return 'f';
             if (element == real) return 'd';
             return integer_width(element) > 32 ? 'l' : 'i';
         }
@@ -69,13 +70,13 @@ namespace mamba::managed::vm {
             const auto access = increment ? slot_access::increment : row.kind == "LOAD" ? slot_access::load : slot_access::store;
             const auto expected = increment ? kind::i32 : category(row.kind == "LOAD" ? row.push : row.pop);
             const auto type = local(slot, slot_space::jvm, access, static_cast<std::int32_t>(delta), expected);
-            if (type != void_type && representation(type).category != expected) reject(msg::managed_slot);
+            if (type != void_type && env.representation(type).category != expected) reject(msg::managed_slot);
             return;
         }
         if (row.kind == "RETURN") {
             const auto result = env.body.result;
             if ((result == void_type) != (row.pop == "-")) reject(msg::managed_return);
-            if (result != void_type && representation(result).category != category(row.pop)) reject(msg::managed_return);
+            if (result != void_type && env.representation(result).category != category(row.pop)) reject(msg::managed_return);
             return finish();
         }
         if (row.kind == "BRANCH") return branch(row.operands == "offset:i16" ? 2 : 4, !name.starts_with("goto"));
@@ -164,10 +165,7 @@ namespace mamba::managed::vm {
                 switch (integer(args[0], 32)) {
                     case 4: element = boolean; break;
                     case 5: element = char16; break;
-                    case 6:
-                        // JVM single precision has no Jvav scalar declaration.
-                        op.encoded.operand = immediate{ 6, 1 };
-                        return;
+                    case 6: element = single; break;
                     case 7: element = real; break;
                     case 8: element = integer_type(8); break;
                     case 9: element = integer_type(16); break;
@@ -197,41 +195,30 @@ namespace mamba::managed::vm {
         if (name == "athrow") return pop(kind::null_reference);
         if (const auto* shape = std::get_if<array_shape>(&op.encoded.operand)) {
             for (unsigned i = 0; i < shape->dimensions; ++i) pop(kind::i32);
-            return push(representation(shape->type));
+            return push(env.representation(shape->type));
         }
         if (name == "ldc" || name == "ldc_w" || name == "ldc2_w") {
             if (std::holds_alternative<immediate>(op.encoded.operand)) return push(kind::f32);
             if (std::holds_alternative<metadata_type>(op.encoded.operand)) return push(kind::class_object);
-            return push(representation(op.lowered.type));
-        }
-        if (name == "newarray") {
-            pop(kind::i32);
-            return push(kind::float_array);
+            return push(env.representation(op.lowered.type));
         }
         if (name == "arraylength") {
-            if (!stack.values.empty() && stack.values.back().category == kind::float_array) pop();
-            else array();
+            array();
             return push(kind::i32);
         }
         if (row.kind == "ARRAY_LOAD" || row.kind == "ARRAY_STORE") {
             const auto stored = row.kind == "ARRAY_STORE" ? std::optional{ pop() } : std::nullopt;
             pop(kind::i32);
-            if (name.front() == 'f') {
-                pop(kind::float_array);
-                if (!stored) return push(kind::f32);
-                if (stored->category != kind::f32) mismatch();
-                return;
-            }
             const auto element = array().type;
             if (array_family(element) != name.front()) mismatch();
             if (stored) {
-                if (*stored != representation(element) && !(is_reference_type(element) && stored->category == kind::null_reference)) mismatch();
-            } else push(representation(element));
+                if (*stored != env.representation(element) && !(is_reference_type(element) && stored->category == kind::null_reference)) mismatch();
+            } else push(env.representation(element));
             return;
         }
         if (name == "checkcast" || name == "instanceof") {
             pop(kind::reference);
-            if (name == "checkcast") return push(representation(std::get<metadata_type>(op.encoded.operand)));
+            if (name == "checkcast") return push(env.representation(std::get<metadata_type>(op.encoded.operand)));
             return push(kind::i32);
         }
 

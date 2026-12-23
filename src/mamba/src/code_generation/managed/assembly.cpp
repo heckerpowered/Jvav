@@ -25,6 +25,7 @@ namespace mamba::managed {
                 case void_type: return 0x01;
                 case boolean:   return 0x02;
                 case integer:   return 0x08;
+                case single:    return 0x0c;
                 case real:      return 0x0d;
                 case string:    return 0x0e;
                 default: throw std::logic_error("invalid CIL type");
@@ -36,7 +37,6 @@ namespace mamba::managed {
                 sig.u1(0x1d); // ELEMENT_TYPE_SZARRAY
                 type = type.element();
             }
-            if (type.scalar == metadata_type::primitive::single) return sig.u1(0x0c);
             if (type.scalar == metadata_type::primitive::native_integer) return sig.u1(0x18);
             sig.u1(element(type.type));
         }
@@ -122,10 +122,9 @@ namespace mamba::managed {
                 }
                 if (type == string) return 0x01000002;
                 static constexpr std::string_view names[] = {
-                    "", "", "Boolean", "Char", "SByte", "Byte", "Int16", "UInt16", "Int32", "UInt32", "Int64", "UInt64", "", "Double"
+                    "", "", "Boolean", "Char", "SByte", "Byte", "Int16", "UInt16", "Int32", "UInt32", "Int64", "UInt64", "Single", "Double"
                 };
-                const auto name = type.scalar == metadata_type::primitive::single ? "Single" :
-                                  type.scalar == metadata_type::primitive::native_integer ? "IntPtr" : names[element(type.type)];
+                const auto name = type.scalar == metadata_type::primitive::native_integer ? "IntPtr" : names[element(type.type)];
                 const auto index = std::ranges::find(primitives, name) - primitives.begin();
                 if (index == primitives.size()) primitives.push_back(name);
                 return 0x01000005 + index; // TypeRef after Object, String, Thread and BitConverter

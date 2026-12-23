@@ -5,6 +5,7 @@ fun other(): int { return counter + sum(3) }
 constexpr fun square(x: int): int { return x * x }
 
 consteval fun power_of_two(bits: int): int {
+    var bits = bits
     var value = 1
     while bits > 0 {
         value *= 2
@@ -34,12 +35,13 @@ fun shifted(x: bitint(13), n: int64): bitint(13) { return x >> n }
 fun shifted_unsigned(x: ubitint(13), n: uint64): ubitint(13) { return x >> n }
 fun rotate_part(x: uint64, n: int): uint8 { return (x >> n)[0..<8] }
 fun field(x: int64): uint8 { return x[32..<48][4..<12] }
-fun sign_extend(x: uint64): int64 { return (int64)(int8)x }
+fun sign_extend(x: uint64): int64 { return x as int8 as int64 }
 fun quotient(x: int64, y: int64): int64 requires y != 0 { return x / y }
 fun residue(x: int64, y: int64): int64 requires y != 0 { return x % y }
 fun unsigned_residue(x: uint64, y: uint64): uint64 requires y != 0 { return x % y }
 
 constexpr fun update_bits(x: uint8, n: int): uint8 {
+    var x = x
     x <<= n
     x >>= 1
     x %= 7
@@ -47,7 +49,7 @@ constexpr fun update_bits(x: uint8, n: int): uint8 {
 }
 
 consteval fun high_bits(x: bitint(123)): uint8 {
-    return (uint8)(x >> 115)
+    return (x >> 115) as uint8
 }
 
 constexpr {
@@ -56,16 +58,82 @@ constexpr {
     assert(-2147483648 % -1 == 0)
     assert(-17 % 5 == -2)
     assert(1 << 1 + 2 == 8)
-    assert(((ubitint(123))1 << 122)[120..<123] == 4)
+    assert((1 as ubitint(123) << 122)[120..<123] == 4)
     assert(high_bits(-1) == 255)
-    assert((int8)255 == -1)
-    assert((int8)127 + 1 == -128)
-    assert((bitint(13))-4096 >> -1 == -1)
-    assert((int8)255 >> 1 == -1)
-    assert((uint8)255 >> 1 == 127)
-    assert(((uint8)1 << 8) == 1)
-    assert((int8)-128 / -1 == -128)
-    assert((int8)-128 % -1 == 0)
-    assert((uint8)-1 == 255)
+    assert(255 as int8 == -1)
+    assert(127 as int8 + 1 == -128)
+    assert(-4096 as bitint(13) >> -1 == -1)
+    assert(255 as int8 >> 1 == -1)
+    assert(255 as uint8 >> 1 == 127)
+    assert((1 as uint8 << 8) == 1)
+    assert(-128 as int8 / -1 == -128)
+    assert(-128 as int8 % -1 == 0)
+    assert(-1 as uint8 == 255)
     assert(update_bits(255, 9) == 1)
+}
+
+fun mix_f32(x: float, y: int16): float = x * 1.5f + y
+fun guarded_f32(n: int, f: float): float {
+    if (n < 0 || n > 42) return f
+    return n + f
+}
+fun exact_f64(n: int64): double requires n == 9007199254740994 = n
+fun constant_exit(): int {
+    val n = while (true) { val value = false ? break : 41; break value + 1 }
+    return n
+}
+fun widen_f32(x: float): double = x + 0.25
+fun ordered_f32(x: float, y: float): bool = x <= y || x >= y
+fun at_f32(x: float): float = { 2.5f, x }[1]
+fun to_int(x: double): int = x as int
+fun to_u64(x: double): uint64 = x as uint64
+fun from_u64(x: uint64): double = x as double
+fun from_i64(x: int64): float = x as float
+fun checked_int(x: float): int? = x as? int
+fun checked_float(x: int): float? = x as? float
+fun checked_real(x: double): float? = x as? float
+fun checked_long(x: uint64): double? = x as? double
+fun checked_byte(x: int): int = (x as? uint8 ?: 0) as int
+fun checked_bits(x: int): int = (x as? bitint(13) ?: 0) as int
+
+fun present_int(x: int?): bool = x != null && x > 0
+fun fallback(x: int?): int = x ?: 42
+fun attempt_float(x: float?): float = try? x!! ?: 3.5f
+fun must_int(x: int?): int = try { 1 + x!! } catch { 7 }
+fun make_int(x: int): int? {
+    if (x < 0) return null
+    return x
+}
+fun nested_optional(x: int?): int?? = x
+fun find_value(n: int): int? = for (i in 0..<n) {
+    if (i < 3) continue
+    if (i == 4) break i
+}
+fun value_loop(n: int): int = 1 + while (true) {
+    if (n < 0) break 3
+    break n
+}
+fun return_or_left(n: int?): int = 1 + (n ?: return 7)
+fun value_block(n: int): int {
+    val a = do { val first = n + 1; first * 2 }
+    return if (a > 1) { val b = a - 1; b * 2 } else { 0 }
+}
+
+fun expression_exit(n: int?): int = while (true) {
+    val x = n ?: break 42
+    break x
+}
+fun only_exits(flag: bool): int = while (true) {
+    val x = if (flag) { break 42 } else { break 17 }
+}
+fun nested_continue(): int {
+    var total = 0
+    for (i in 0..<5) {
+        val value = i < 2 ? continue : i
+        total += value
+    }
+    return total
+}
+fun value_or_return(flag: bool): int {
+    val x: int = if (flag) return 42 else return 17
 }

@@ -21,10 +21,12 @@ namespace mamba::managed::vm {
         throw source_error(file.source.scope.file_index, source.span, file.syntax.language(msg::managed_instruction, source.mnemonic, reason));
     }
 
-    value representation(metadata_type type) {
+    value environment::representation(metadata_type type) const {
         if (type.reference()) return { kind::reference, type };
         if (type.scalar == metadata_type::primitive::native_integer) return { kind::native_integer };
-        if (type.scalar == metadata_type::primitive::single || type.type == real) return { kind::f64 };
+        // CIL uses the same evaluation-stack category for R4 and R8.
+        if (type.type == single && target == managed_target::jvm) return { kind::f32 };
+        if (is_floating(type.type)) return { kind::f64 };
         return { integer_width(type.type) > 32 ? kind::i64 : kind::i32 };
     }
 
@@ -102,12 +104,12 @@ namespace mamba::managed::vm {
         }
         if (spelling.contains('[') || spelling.contains(']')) reject(msg::managed_operand);
         metadata_type result;
-        if (env.target == managed_target::dotnet && spelling == "System.Single") result.scalar = metadata_type::primitive::single;
+        if (env.target == managed_target::dotnet && spelling == "System.Single") result = single;
         else if (env.target == managed_target::dotnet && spelling == "System.IntPtr") result.scalar = metadata_type::primitive::native_integer;
         else {
             bool ambiguous = false;
             const auto type = env.context.declarations.resolve(env.file.source.scope, spelling, ambiguous);
-            if (ambiguous || (type != string && type != boolean && type != real && !is_enum_type(type) &&
+            if (ambiguous || (type != string && type != boolean && !is_floating(type) && !is_enum_type(type) &&
                 (!is_integer(type) || integer_width(type) > 64))) reject(msg::managed_operand);
             result = type;
         }
@@ -213,7 +215,7 @@ namespace mamba::managed::vm {
             // word of a long or double, which cannot itself be addressed.
             std::size_t physical = 0, logical = 0;
             while (physical < *requested && logical < count + env.body.locals.size()) {
-                physical += representation(slot_type(logical++)).words();
+                physical += env.representation(slot_type(logical++)).words();
             }
             if (physical > *requested) reject(msg::managed_slot);
             if (logical == count + env.body.locals.size()) {
@@ -297,7 +299,7 @@ namespace mamba::managed::vm {
             const auto type = std::get<parameter_symbol>(env.context[parameter].value).type;
             require_unrestricted_value(env.context[parameter]);
             if (name == "jmp" && type != env.body.parameters[op.parameters.size()]) reject(msg::managed_operand);
-            op.parameters.push_back(representation(type));
+            op.parameters.push_back(env.representation(type));
         }
         return { opcode::call, signature.return_type, method->second };
     }
@@ -354,17 +356,17 @@ namespace mamba::managed::vm {
         switch (op.lowered.op) {
             case opcode::label: return;
             case opcode::ret:
-                if (type != void_type) pop(representation(type));
+                if (type != void_type) pop(env.representation(type));
                 if (!stack.values.empty()) env.reject(op.source, msg::managed_return);
                 return;
             case opcode::new_array:
                 pop(kind::i32);
-                return push(representation(array_of(type)));
-            case opcode::load_static: return push(representation(type));
-            case opcode::store_static: return pop(representation(type));
+                return push(env.representation(array_of(type)));
+            case opcode::load_static: return push(env.representation(type));
+            case opcode::store_static: return pop(env.representation(type));
             case opcode::call:
                 for (auto it = op.parameters.rbegin(); it != op.parameters.rend(); ++it) pop(*it);
-                if (type != void_type) push(representation(type));
+                if (type != void_type) push(env.representation(type));
                 return;
             default: break;
         }
@@ -372,8 +374,8 @@ namespace mamba::managed::vm {
             if (access->temporary) return temporary(*access);
             switch (access->access) {
                 case slot_access::increment: return;
-                case slot_access::load: return push(representation(type));
-                case slot_access::store: return pop(representation(type));
+                case slot_access::load: return push(env.representation(type));
+                case slot_access::store: return pop(env.representation(type));
                 case slot_access::address: return push({ kind::address, type });
             }
         }

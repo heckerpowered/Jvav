@@ -15,6 +15,10 @@ var counter = 0
 fun sum(a: int, b: int): int { iload_0(); iload_1(); iadd(); ireturn() }
 fun wide(a: int64, b: int): int64 { lload_0(); iload_2(); i2l(); ladd(); lreturn() }
 fun twice(x: double): double { dload(x); dup2(); dadd(); dreturn() }
+fun two_f32(x: float): float {
+    iconst_1(); newarray(float); dup(); iconst_0(); fload(x); fastore()
+    iconst_0(); faload(); dup(); fadd(); freturn()
+}
 fun literal(): int64 { ldc2_w(0x12345678abcdef); lreturn() }
 fun floating(): double { ldc(2.5); f2d(); ldc2_w(3.0); dmul(); dreturn() }
 fun text(): string { ldc_w("世界𐐀"); areturn() }
@@ -98,6 +102,10 @@ var counter = 0
 fun sum(a: int, b: int): int { ldarg_0(); ldarg_1(); add(); ret() }
 fun wide(a: int64, b: int): int64 { ldarg_0(); ldarg_1(); conv_i8(); add(); ret() }
 fun twice(x: double): double { ldarg(x); dup(); add(); ret() }
+fun two_f32(x: float): float {
+    ldc_i4_1(); newarr(float); dup(); ldc_i4_0(); ldarg(x); stelem_r4()
+    ldc_i4_0(); ldelem_r4(); dup(); add(); ret()
+}
 fun literal(): int64 { ldc_i8(0x12345678abcdef); ret() }
 fun floating(): double { ldc_r4(2.5); conv_r8(); ldc_r8(3.0); mul(); ret() }
 fun text(): string { ldstr("世界𐐀"); ret() }
@@ -190,7 +198,7 @@ fun paired(a: int, b: int): int { return 10 + choose(a) + choose(b) }
 
 CHECKS = [
     "Calc.sum(18, 24) == 42", "Calc.wide(4294967296L, 3) == 4294967299L",
-    "Calc.twice(1.25) == 2.5", "Calc.literal() == 0x12345678abcdefL", "Calc.floating() == 7.5",
+    "Calc.twice(1.25) == 2.5", "Calc.two_f32(1.25f) == 2.5f", "Calc.literal() == 0x12345678abcdefL", "Calc.floating() == 7.5",
     "Calc.mixed(41) == 342", "Calc.viaCall(1) == 1001", "Calc.current() == 19", "Calc.arrayValue(29) == 29",
     "Calc.loop(9) == 45", "Calc.loop(0) == 0", "Calc.choose(-1) == 101", "Calc.choose(0) == 42", "Calc.choose(5) == -1",
     "Calc.sparse(-42) == 1", "Calc.sparse(60000) == 2", "Calc.sparse(0) == 0", "Calc.paired(0, -1) == 153",

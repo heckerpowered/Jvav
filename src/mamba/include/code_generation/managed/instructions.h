@@ -16,6 +16,7 @@ namespace mamba::managed::vm {
         bool visible(const syntax_tree& tree, node_id declaration, std::size_t use);
     };
 
+    struct value;
     struct environment {
         managed_target target;
         const compilation_context& context;
@@ -27,6 +28,7 @@ namespace mamba::managed::vm {
         const std::map<std::string, std::size_t>& functions;
         method& body;
 
+        value representation(metadata_type type) const;
         [[noreturn]] void reject(const assembly_instruction& source, message_id<0> reason) const;
         [[noreturn]] void reject(const assembly_instruction& source, const std::string& reason) const;
     };
@@ -37,7 +39,7 @@ namespace mamba::managed::vm {
     // JVM category-2 values occupy two words. A CIL native integer is
     // distinct from the fixed-width integers even on a 64-bit host.
     enum class kind {
-        i32, i64, f32, f64, native_integer, reference, null_reference, float_array, class_object,
+        i32, i64, f32, f64, native_integer, reference, null_reference, class_object,
         address, readonly_address, typed_reference, method_pointer, type_handle, field_handle, method_handle
     };
     struct value {
@@ -46,13 +48,12 @@ namespace mamba::managed::vm {
         std::size_t method = 0; // Checked function identity for indirect calls.
         bool operator==(const value&) const = default;
 
-        bool reference() const { return category == kind::reference || category == kind::null_reference || category == kind::float_array || category == kind::class_object; }
+        bool reference() const { return category == kind::reference || category == kind::null_reference || category == kind::class_object; }
         bool integral() const { return category == kind::i32 || category == kind::i64 || category == kind::native_integer; }
         bool numeric() const { return integral() || category == kind::f32 || category == kind::f64; }
         unsigned words() const { return category == kind::i64 || category == kind::f64 ? 2 : 1; }
     };
 
-    value representation(metadata_type type);
 
     struct operation {
         const assembly_instruction& source;
