@@ -1,0 +1,267 @@
+namespace std.algorithm
+
+import std.collections
+import std.random
+import std.runtime
+
+// Indexed algorithms use half-open intervals. Prefer the container's own
+// exchange so a vector can reorder elements that cannot be copied.
+private fun extent<C>(items: view C): usize {
+    if constexpr (requires { items.size() }) return items.size()
+    else return items.length as usize
+}
+
+private fun element_at<C>(items: view C, index: usize) {
+    if constexpr (requires { items.size() }) return items[index]
+    else {
+        val i = index as int
+        if (i < 0 || i >= items.length) fastfail()
+        return items[i]
+    }
+}
+
+private fun less_at<C>(items: view C, a: usize, b: usize): bool {
+    if constexpr (requires { items.swap_at(a, b) }) return collection_less(items[a], items[b])
+    else return collection_less(element_at(items, a), element_at(items, b))
+}
+
+private fun exchange_at<C>(items: mut C, a: usize, b: usize) {
+    if (a == b) return
+    if constexpr (requires { items.swap_at(a, b) }) items.swap_at(a, b)
+    else if constexpr (requires { items.size() }) {
+        val saved = items[a]
+        items[a] = items[b]
+        items[b] = saved
+    } else {
+        val i = a as int
+        val j = b as int
+        if (i < 0 || j < 0 || i >= items.length || j >= items.length) fastfail()
+        val saved = items[i]
+        items[i] = items[j]
+        items[j] = saved
+    }
+}
+
+private fun reverse_range<C>(items: mut C, first: usize, end: usize) {
+    var left = first
+    var right = end
+    while (left < right) {
+        right -= 1
+        if (left == right) break
+        exchange_at(items, left, right)
+        left += 1
+    }
+}
+
+/** Appends the elements in order and empties the source, preserving its allocation.
+ * The two vectors must be distinct. */
+fun move<T, A, B>(source: mut vector<T, A>, destination: mut vector<T, B>) {
+    if constexpr (typeof(A) == typeof(B)) {
+        if (source == destination) fastfail()
+    }
+    val start = destination.size()
+    if (source.size() > usize.max_value - start) fastfail()
+    val end = start + source.size()
+    destination.reserve(end)
+    while (!source.empty()) destination.push_back(source.pop_back())
+    reverse_range(destination, start, end)
+}
+
+/** Reverses the entire indexed range in place. */
+fun reverse<C>(items: mut C) { reverse_range(items, 0, extent(items)) }
+
+/** Rotates left by count modulo the size. Empty inputs are unchanged. */
+fun rotate<C>(items: mut C, count: usize) {
+    val n = extent(items)
+    if (n < 2) return
+    val pivot = count % n
+    if (pivot == 0) return
+    reverse_range(items, 0, pivot)
+    reverse_range(items, pivot, n)
+    reverse_range(items, 0, n)
+}
+
+/** Fisher-Yates shuffle for simulation. Pass the returned state to the next call.
+ * The range must fit in uint32. Zero selects the same stream as one. */
+fun shuffle<C>(items: mut C, seed: uint32): uint32 {
+    var n = extent(items)
+    if (n > uint32.max_value) fastfail()
+    var state = seed
+    while (n > 1) {
+        // xorshift32 visits the nonzero words. Reject the incomplete last block.
+        val bound = n as uint32
+        val limit = uint32.max_value - uint32.max_value % bound
+        do { state = xorshift32(state) } while (state > limit)
+        n -= 1
+        exchange_at(items, n, ((state - 1) % bound) as usize)
+    }
+    return state
+}
+
+private fun sift_down<C>(items: mut C, start: usize, end: usize) {
+    var root = start
+    while (root < end / 2) {
+        var child = root * 2 + 1
+        if (child + 1 < end && less_at(items, child, child + 1)) child += 1
+        if (!less_at(items, root, child)) break
+        exchange_at(items, root, child)
+        root = child
+    }
+}
+
+/** Sorts the smallest min(count, size) elements into the prefix. The suffix
+ * has unspecified order. Uses constant extra storage and a bounded max-heap. */
+fun partial_sort<C>(items: mut C, count: usize) {
+    val n = extent(items)
+    val k = count < n ? count : n
+    if (k == 0) return
+    var parent = k / 2
+    while (parent > 0) {
+        parent -= 1
+        sift_down(items, parent, k)
+    }
+    for (var i = k; i < n; i += 1) {
+        if (less_at(items, i, 0)) {
+            exchange_at(items, 0, i)
+            sift_down(items, 0, k)
+        }
+    }
+    var end = k
+    while (end > 1) {
+        end -= 1
+        exchange_at(items, 0, end)
+        sift_down(items, 0, end)
+    }
+}
+
+/** In-place ascending heapsort. Equal items may change order. */
+fun sort<C>(items: mut C) { partial_sort(items, extent(items)) }
+
+/** Returns the first matching index, or the range length if absent. */
+fun find<C, T>(items: view C, value: T): usize {
+    val n = extent(items)
+    for (var i: usize = 0; i < n; i += 1) {
+        if (element_at(items, i) == value) return i
+    }
+    return n
+}
+
+/** Insertion position before equal values in an ascending range. */
+fun lower_bound<C, T>(items: view C, value: T): usize {
+    var lo: usize = 0
+    var hi = extent(items)
+    while (lo < hi) {
+        val mid = lo + (hi - lo) / 2
+        if (collection_less(element_at(items, mid), value)) lo = mid + 1
+        else hi = mid
+    }
+    return lo
+}
+
+/** Insertion position after equal values in an ascending range. */
+fun upper_bound<C, T>(items: view C, value: T): usize {
+    var lo: usize = 0
+    var hi = extent(items)
+    while (lo < hi) {
+        val mid = lo + (hi - lo) / 2
+        if (collection_less(value, element_at(items, mid))) hi = mid
+        else lo = mid + 1
+    }
+    return lo
+}
+
+/** Tests membership by ordering equivalence in an ascending range. */
+fun binary_search<C, T>(items: view C, value: T): bool {
+    val i = lower_bound(items, value)
+    return i < extent(items) && !collection_less(value, element_at(items, i))
+}
+
+private fun permute<C>(items: mut C, forward: bool): bool {
+    val n = extent(items)
+    if (n < 2) return false
+    var cut = n - 1
+    while (cut > 0) {
+        val before = cut - 1
+        if (forward ? less_at(items, before, cut) : less_at(items, cut, before)) {
+            var j = n - 1
+            while (!(forward ? less_at(items, before, j) : less_at(items, j, before))) j -= 1
+            exchange_at(items, before, j)
+            reverse_range(items, cut, n)
+            return true
+        }
+        cut -= 1
+    }
+    reverse(items)
+    return false
+}
+
+/** Advances lexicographically. Wraps to the first permutation and returns false at the end. */
+fun next_permutation<C>(items: mut C): bool = permute(items, true)
+/** Steps backwards. Wraps to the last permutation and returns false at the beginning. */
+fun prev_permutation<C>(items: mut C): bool = permute(items, false)
+
+// Bottom-up mergesort. Move indices during comparison so each key is
+// computed once and equal keys retain their original order.
+private fun ordered_indices<K, A>(keys: vector<K, A>): vector<usize> {
+    val n = keys.size()
+    var order = vector<usize>()
+    var scratch = vector<usize>()
+    order.reserve(n)
+    scratch.reserve(n)
+    for (var i: usize = 0; i < n; i += 1) order.push_back(i)
+    var width: usize = 1
+    while (width < n) {
+        scratch.clear()
+        var start: usize = 0
+        while (start < n) {
+            val mid = n - start < width ? n : start + width
+            val end = n - mid < width ? n : mid + width
+            var left = start
+            var right = mid
+            while (left < mid || right < end) {
+                if (right < end && (left == mid || collection_less(keys[order[right]], keys[order[left]]))) {
+                    scratch.push_back(order[right])
+                    right += 1
+                } else {
+                    scratch.push_back(order[left])
+                    left += 1
+                }
+            }
+            start = end
+        }
+        val previous = order
+        order = scratch
+        scratch = previous
+        if (width > n / 2) break
+        width *= 2
+    }
+    return order
+}
+
+private fun reorder<C>(items: mut C, order: vector<usize>) {
+    // Each cycle names the old positions in the desired new order.
+    for (var i: usize = 0; i < order.size(); i += 1) {
+        var j = i
+        while (order[j] != i) {
+            val next = order[j]
+            exchange_at(items, j, next)
+            order[j] = j
+            j = next
+        }
+        order[j] = j
+    }
+}
+
+/** Stable ascending sort. Allocates linear auxiliary storage. */
+fun stable_sort<T, A>(items: mut vector<T, A>) {
+    val order = ordered_indices(items)
+    reorder(items, order)
+}
+
+/** Stable ascending sort by a key computed once per element, in input order. */
+fun sort_by<T, A, K, F: (T) -> K>(items: mut vector<T, A>, key: F) {
+    val keys = vector<K>()
+    keys.reserve(items.size())
+    for (item in items) keys.push_back(key(item))
+    reorder(items, ordered_indices(keys))
+}

@@ -1,0 +1,702 @@
+"""Lazy value cursors, stored closures and callback ownership."""
+
+
+def verify(run, reject):
+    run("""
+import std.collections
+import std.sequence
+var visits = 0
+var transforms = 0
+fun accepted(x: int, threshold: int): bool {
+    visits += 1
+    return x > threshold
+}
+fun times(x: int, factor: int): int {
+    transforms += 1
+    return x * factor
+}
+fun main(): int {
+    val values = vector<int>()
+    for (var i = 0; i < 30; i += 1) values.push_back(i)
+    var threshold = 2
+    var factor = 3
+    val lazy = values.as_sequence().filter { accepted(it, threshold) }.map { times(it, factor) }.take(2)
+    threshold = 100
+    factor = 30
+    if (visits != 0 || transforms != 0) return 1
+    for (x in lazy.take(0)) return 2
+    if (visits != 0 || transforms != 0) return 3
+    var a = lazy.iterator()
+    if (!a.has_next() || !a.has_next() || visits != 4 || transforms != 0) return 4
+    var b = a
+    if (a.next() != 9 || a.next() != 12 || a.has_next()) return 5
+    if (visits != 5 || transforms != 2) return 6
+    if (b.next() != 9 || b.next() != 12 || b.has_next()) return 7
+    if (visits != 6 || transforms != 4) return 8
+    val result = lazy.to_vector()
+    if (result.size() != 2 || result[0] != 9 || result[1] != 12) return 9
+    if (visits != 11 || transforms != 6) return 10
+    return 0
+}
+""")
+    run("""
+import std.sequence
+fun build(offset: int) {
+    val x = offset + 1
+    val y = offset + 2
+    return range(0, 3).map { value -> value + offset + x + y }
+}
+fun main(): int {
+    val a = build(1)
+    val b = build(3)
+    var x = a.iterator()
+    var y = b.iterator()
+    if (x.next() != 6 || y.next() != 12 || x.next() != 7) return 1
+    val both = a.map() { it * 2 }.to_vector()
+    if (both[2] != 16) return 2
+    return 0
+}
+""")
+    run("""
+import std.sequence
+noalloc fun sum(low: int, factor: int, plus: int, more: int): int {
+    val s = range(1, 7).filter { it > low }.map { it * factor + plus + more }.take(2)
+    var total = 0
+    for (value in s) total += value
+    return total
+}
+fun main(): int = sum(2, 3, 1, 2) - 27
+""")
+    run("""
+import std.sequence
+fun make(offset: int) = { x: int -> x + offset }
+noalloc fun sum(offset: int): int {
+    val add = make(offset)
+    val scale = { x: int -> add(x) * offset }
+    val s = range(1, 3).map(scale)
+    var total = 0
+    for (value in s) total += value
+    return total
+}
+fun main(): int = sum(2) - 14
+""")
+    run("""
+import std.sequence
+struct Holder<F>(val callback: F) {
+    fun run(x: int): int = this.callback(x)
+}
+fun store<F: (int) -> int>(f: F): Holder<F> = Holder<F>(f)
+noalloc fun compute(delta: int): int {
+    val f = { x: int -> x + delta }
+    val a = store(f)
+    val b = store() { it * delta }
+    if (typeof(a) == typeof(b)) return 1
+    if (typeof(a) != typeof(store(f))) return 2
+    return a.run(2) + b.run(2) - 11
+}
+fun main(): int = compute(3)
+""")
+    run("""
+import std.sequence
+fun choose(n: int, first: bool): (int) -> int {
+    var a = n
+    val f = { x: int -> x + a + n }
+    a = 100
+    if (first) return f
+    return { x -> x * n }
+}
+fun build(n: int, first: bool): sequence<int, map_cursor<int, int, int_cursor, unary_function<int, int>>> {
+    return range(2, 4).map(choose(n, first))
+}
+fun main(): int {
+    val a = build(3, true).to_vector()
+    val b = build(3, false).to_vector()
+    if (a[0] != 8 || b[0] != 6) return 1
+    return 0
+}
+""")
+    reject("""
+import std.collections
+import std.sequence
+noalloc fun sum(): int {
+    val s = range(0, 3).map() { vector<int>().size() as int + it }
+    var total = 0
+    for (x in s) total += x
+    return total
+}
+""", "cannot prove noalloc")
+    reject("""
+fun apply<F: (int) -> bool>(f: F): bool = f(1)
+fun main(): int {
+    val f = { x: int -> x * 2 }
+    if (apply(f)) return 1
+    return 0
+}
+""", "Unsatisfied requirement")
+    run("""
+import std.sequence
+fun plus(x: int): int = x + 1
+fun main(): int {
+    val factor = 2
+    val b = 5
+    val c = 6
+    val a = range(1, 4).map() { it * factor }.map() { it + b + c + factor }.map(plus).to_vector()
+    if (a[0] != 16 || a[2] != 20) return 1
+    return 0
+}
+""")
+    run("""
+import std.sequence
+fun even(n: int): bool = n % 2 == 0
+fun twice(n: int): int = n * 2
+fun main(): int {
+    val a = range(1, 9).filter(even).map(twice).to_vector()
+    if (a.size() != 4 || a[3] != 16) return 1
+    val b = range(0, 3).map() { it + 1 }.filter() { it > 1 }.to_vector()
+    if (b.size() != 2 || b[1] != 3) return 2
+    return 0
+}
+""")
+    run("""
+import std.sequence
+struct Above(val min: int) {
+    operator ()(item: int): bool = item > this.min
+}
+struct Scale(val factor: int) {
+    operator ()(item: int): int = item * this.factor
+}
+noalloc fun test(low: int, factor: int): int {
+    val s = range(1, 7).filter_by(Above(low)).map_by<int, Scale>(Scale(factor)).take(2)
+    var total = 0
+    for (x in s) total += x
+    return total
+}
+fun main(): int {
+    if (test(2, 3) != 21) return 1
+    return 0
+}
+""")
+    run("""
+import std.collections
+import std.sequence
+struct Keep(val keep: bool) {
+    operator ()(item: int?): bool = this.keep
+}
+fun main(): int {
+    val v = vector<int?>()
+    v.push_back(null)
+    v.push_back(2)
+    var cursor = v.as_sequence().filter_by(Keep(true)).iterator()
+    if (!cursor.has_next() || cursor.next().has_value || (cursor.next() ?: 0) != 2) return 1
+    return 0
+}
+""")
+    run("""
+import std.collections
+import std.sequence
+var drops = 0
+class Item(val id: int) { ~Item() { drops += 1 } }
+fun run(): int {
+    val v = vector<Item>()
+    v.push_back(Item(3))
+    v.push_back(Item(1))
+    v.push_back(Item(5))
+    val limit = 2
+    val lazy = v.as_sequence().filter { it.id > limit }
+    var a = lazy.iterator()
+    if (!a.has_next()) return 1
+    v[0] = Item(0)
+    if (drops != 0) return 2
+    var b = a
+    if (a.next().id != 3 || b.next().id != 3) return 3
+    val result = lazy.map { it.id }.to_vector()
+    if (result.size() != 1 || result[0] != 5) return 4
+    return 0
+}
+fun main(): int {
+    val value = run()
+    if (value != 0) return value
+    if (drops != 4) return 5
+    return 0
+}
+""")
+    run("""
+import std.collections
+import std.sequence
+import std.memory.allocator
+var drops = 0
+class Item(val id: int) { ~Item() { drops += 1 } }
+fun build(): sequence<Item, vector_cursor<Item, allocator<Item>>> {
+    val v = vector<Item>()
+    v.push_back(Item(1))
+    v.push_back(Item(2))
+    return v.as_sequence()
+}
+fun run(): int {
+    val lazy = build()
+    if (drops != 0) return 1
+    val output = lazy.map() { it }.to_vector()
+    if (output.size() != 2 || output[1].id != 2 || drops != 0) return 2
+    return 0
+}
+fun main(): int {
+    val status = run()
+    if (status != 0) return status
+    if (drops != 2) return 3
+    return 0
+}
+""")
+    run("""
+var drops = 0
+class Item(val id: int) { ~Item() { drops += 1 } }
+fun run(): int {
+    val project: (Item) -> int = { x: Item -> x.id }
+    val a = Item(7)
+    if (project(a) != 7 || drops != 0) return 1
+    if (project(Item(9)) != 9) return 2
+    if (drops != 1) return 3
+    return 0
+}
+fun main(): int {
+    val status = run()
+    if (status != 0) return status
+    if (drops != 2) return 4
+    return 0
+}
+""")
+    reject("""
+import std.sequence
+fun f(view x: int): int {
+    val s = range(1, 5).map { it + x }
+    return 0
+}
+""", "cannot capture borrowed parameter")
+    run("""
+import std.collections
+import std.sequence
+var calls = 0
+fun scale(value: int, factor: int): int {
+    calls += 1
+    return value * factor
+}
+fun main(): int {
+    val v = vector<int>()
+    v.push_back(1)
+    v.push_back(2)
+    v.push_back(3)
+    var factor = 3
+    val a = v.filter { it > 1 }.map { x -> scale(x, factor) }
+    if (calls != 2 || a.size() != 2 || a[0] != 6) return 1
+    val b = v.as_sequence().filter { it > 1 }.map { x -> scale(x, factor) }
+    factor = 4
+    if (calls != 2) return 2
+    var total = 0
+    b.take(1).for_each { total += it }
+    if (calls != 3 || total != 6) return 3
+    val c = b.to_vector().map { it - 1 }
+    if (calls != 5 || c.size() != 2 || c[1] != 8) return 4
+    return 0
+}
+""")
+    run("""
+import std.collections
+import std.sequence
+fun main(): int {
+    val numbers: int[3] = {1, -1, 20}
+    var total = 0
+    numbers.filter { it > 0 }.map { it * 2 }.for_each { total += it }
+    if (total != 42) return 1
+    val v = vector<int>()
+    v.push_back(1)
+    v.push_back(2)
+    v.for_each { a -> v.for_each { b -> total += a * b } }
+    if (total != 51) return 2
+    val both = v.map { a -> range(1, 3).map { b -> a * b }.to_vector() }
+    if (both.size() != 2 || both[1][1] != 4) return 3
+    return 0
+}
+""")
+    run("""
+import std.collections
+struct Source(val value: int) {
+    fun map<U, F: (int) -> U>(transform: F): U = transform(this.value)
+    fun filter<P: (int) -> bool>(predicate: P): bool = predicate(this.value)
+}
+noalloc fun main(): int {
+    val n = 4
+    val x = Source(2)
+    if (!x.filter { it < n }) return 1
+    return x.map { i -> i * n } - 8
+}
+""")
+    run("""
+import std.collections
+import std.sequence
+var visits = 0
+fun count(x: int): int {
+    visits += 1
+    return x % 3
+}
+fun main(): int {
+    val s = range(0, 100).filter { it > 1 }.map { count(it) }.take(5)
+    val v: vector<int> = s.to<vector>()
+    if (visits != 5 || v.size() != 5 || v[0] != 2 || v[4] != 0) return 1
+    val l: list<int> = s.to<list>()
+    if (visits != 10 || l.size() != 5 || l.front() != 2 || l.back() != 0) return 2
+    val d: deque<int> = s.to<deque>()
+    if (visits != 15 || d.size() != 5 || d.pop_front() != 2 || d.back() != 0) return 3
+    val h: hash_set<int> = s.to<hash_set>()
+    if (visits != 20 || h.size() != 3 || !h.contains(1)) return 4
+    if (!s.take(0).to<vector>().empty() || visits != 20) return 5
+    val old = s.to_vector()
+    if (old[0] != 2 || visits != 25) return 6
+    return 0
+}
+""")
+    run("""
+import std.collections
+import std.sequence
+fun main(): int {
+    val s = range(1, 6).map { it % 3 }
+    val q = s.to<queue>()
+    val lifo = s.to<stack>()
+    val pq = s.to<priority_queue>()
+    val flat = s.to<flat_set>()
+    val tree = s.to<set>()
+    if (q.pop() != 1 || lifo.pop() != 2 || pq.pop() != 2) return 1
+    if (flat.size() != 3 || tree.size() != 3 || tree.at(0) != 0) return 2
+    return 0
+}
+""")
+    run("""
+import std.collections
+import std.sequence
+var drops = 0
+class Item(val value: int) { ~Item() { drops += 1 } }
+fun run(): int {
+    val s = range(1, 4).map { Item(it) }.take(2)
+    val a = s.to<vector>()
+    val b = s.to<list>()
+    if (drops != 0 || a[1].value != 2 || b.front().value != 1) return 1
+    return 0
+}
+fun main(): int {
+    val status = run()
+    if (status != 0) return status
+    return drops - 4
+}
+""")
+    run(["""
+namespace sinks
+import std.collections
+class Sink<T> {
+    val values = vector<T>()
+    fun push_back(value: T) { this.values.push_back(value) }
+}
+""", """
+import std.sequence
+import sinks
+fun forward<C<class T>, T, I>(items: sequence<T, I>): C<T> = items.to<C>()
+fun main(): int {
+    val s = range(0, 4).map { it > 1 }
+    val out: Sink<bool> = forward<Sink>(s)
+    if (out.values.size() != 4 || out.values[0] || !out.values[2]) return 1
+    return 0
+}
+"""])
+    run("""
+import std.collections
+import std.sequence
+struct Bucket<T> {
+    var size: int = 0
+    mut fun push_back(value: T) { this.size += 1 }
+}
+fun main(): int {
+    val s = range(1, 6).to<Bucket>()
+    return s.size - 5
+}
+""")
+    run("""
+struct Record<A, B>(val key: A, val value: B)
+fun create<C<class K, class V>, T, U>(first: T, second: U): C<T, U> = C<T, U>(first, second)
+fun main(): int {
+    val result = create<Record>(3, true)
+    if (!result.value) return 1
+    return result.key - 3
+}
+""")
+    run("""
+import std.collections
+import std.sequence
+fun collect<A<class T>, B<class T>, T, I>(items: sequence<T, I>): int {
+    val all = items.to<A>()
+    val unique = items.to<B>()
+    if (all.size() != 6 || unique.size() != 3) return 1
+    return 0
+}
+fun main(): int = collect<vector, hash_set>(range(0, 6).map { it % 3 })
+""")
+    reject("""
+fun create<C<class E, class E>>(): int = 0
+fun main(): int = 0
+""", "duplicate type parameter name")
+    reject("""
+fun create<C<_>>(): int = 0
+fun main(): int = 0
+""", "template list")
+    for destination in ("int", "vector<int>", "map"):
+        reject("""
+import std.collections
+import std.sequence
+fun main(): int {
+    val items = range(0, 3).to<""" + destination + """>()
+    return 0
+}
+""", "expects a class or struct template")
+    reject("""
+import std.sequence
+class Invalid<T> { val count: int = 0 }
+fun main(): int {
+    val items = range(1, 3).to<Invalid>()
+    return 0
+}
+""", "push_back, insert or push")
+    # Shared terminals, lazy cursors, capture lifetimes and independent traversals.
+    run("""
+import std.sequence
+import std.collections
+fun main(): int {
+    val s = range(1, 6)
+    if ((s.first() ?: 0) != 1 || (s.last() ?: 0) != 5 || s.count() != 5 || s.sum() != 15) return 1
+    if (s.single() != null || (s.take(1).single() ?: 0) != 1 || s.take(0).first() != null) return 2
+    if (!s.any { it == 2 } || s.all { it > 2 } || !s.none { it > 5 }) return 3
+    if (!s.contains(4) || (s.find { it > 2 } ?: 0) != 3) return 4
+    if ((s.average() ?: 0.0) != 3.0 || s.count { it > 2 } != 3) return 5
+    if ((s.reduce { a, b -> a + b } ?: 0) != 15) return 6
+    if (s.fold(2) { a, b -> a + b } != 17) return 7
+    val m = s.group_by { it % 2 }
+    if (m[1].size() != 3 || m[0][1] != 4) return 8
+    val a = s.associate_by { it % 2 }
+    if (a[1] != 5 || a[0] != 4) return 9
+    val p = s.partition { it > 3 }
+    if (p.first.size() != 2 || p.second.size() != 3) return 10
+    if (s.join_to_string("-") != "1-2-3-4-5") return 11
+    return 0
+}
+""")
+    run("""
+import std.sequence
+import std.collections
+fun main(): int {
+    val s = range(1, 1)
+    if (s.first() != null || s.last() != null || s.single() != null || s.average() != null || s.sum() != 0) return 1
+    if (s.reduce { a, b -> a + b } != null) return 2
+    if (s.any { true } || !s.all { false } || !s.none { true }) return 3
+    if (s.join_to_string() != "") return 4
+    return 0
+}
+""")
+    run("""
+import std.collections
+fun main(): int {
+    val v = vector<int>()
+    v.push_back(2)
+    v.push_back(3)
+    val m = v.group_by { it % 2 }
+    if (m[0][0] != 2 || !v.contains(3) || v.count() != 2 || !v.any { it == 3 }) return 1
+    if (v.sum() != 5 || (v.first() ?: 0) != 2) return 2
+    return 0
+}
+""")
+    run("""
+import std.sequence
+import std.collections
+var reads = 0
+fun read(i: int): int {
+    reads += 1
+    return i
+}
+noalloc fun compute(offset: int): int {
+    val s = range(0, 100).map { read(it) }.drop(2).drop_while { it < offset }.take_while { it < 10 }
+    var cursor = s.iterator()
+    if (!cursor.has_next() || !cursor.has_next() || reads != 4 || cursor.next() != 3) return 1
+    if (!s.any { it == 5 } || reads != 10) return 2
+    val z = range(0, 4).zip(range(1, 8)).map { it.first + it.second }
+    if (z.fold(0) { a, b -> a + b } != 16) return 3
+    val n = range(0, 5).flat_map { range(0, it) }.sum()
+    if (n != 10) return 4
+    return 0
+}
+fun main(): int = compute(3)
+""")
+    run("""
+import std.collections
+import std.sequence
+var visits = 0
+fun visit(x: int): int { visits += 1
+    return x
+}
+fun maybe(n: int): int? {
+    if (n % 2 == 0) return n
+    return null
+}
+fun main(): int {
+    val s = range(0, 100).map { visit(it) }.drop(1).drop_while { it < 3 }.take_while { it < 6 }
+    if (visits != 0 || s.sum() != 12 || visits != 7) return 1
+    val v = s.map_indexed { i, x -> x + (i as int) }.to_vector()
+    if (v.size() != 3 || v[2] != 7) return 2
+    val a = range(1, 7).map_not_null { maybe(it) }.to_vector()
+    if (a.size() != 3 || a[2] != 6) return 3
+    val b = range(3, 5).concat(range(1, 3)).zip(range(1, 4)).to_vector()
+    if (b.size() != 3 || b[2].first != 1 || b[2].second != 3) return 4
+    val d = range(0, 12).map { it % 3 }.distinct()
+    if (d.count() != 3 || d.sum() != 3 || d.to_vector()[1] != 1) return 5
+    val e = range(2, 12).distinct_by { it % 3 }
+    if (e.sum() != 9) return 6
+    return 0
+}
+""")
+    run("""
+import std.collections
+import std.sequence
+var reads = 0
+fun read(x: int): int {
+    reads += 1
+    return x
+}
+fun main(): int {
+    val x = range(1, 8).map { read(it) }.windowed(3)
+    val a = x.take(1).to_vector()
+    if (reads != 3 || a[0][2] != 3) return 1
+    val b = x.to_vector()
+    if (b.size() != 5 || b[1][0] != 2 || b[4][2] != 7) return 2
+    val c = range(1, 8).chunked(3).to_vector()
+    if (c.size() != 3 || c[2].size() != 1 || c[2][0] != 7) return 3
+    val d = range(0, 8).windowed(2, 3, true).to_vector()
+    if (d.size() != 3 || d[2][0] != 6) return 4
+    return 0
+}
+""")
+    run("""
+import std.collections
+import std.sequence
+fun main(): int {
+    val a = range(1, 5).to<list>().as_sequence()
+    var x = a.iterator()
+    var y = a.iterator()
+    if (x.next() != 1 || x.next() != 2 || y.next() != 1 || a.sum() != 10) return 1
+    if (range(1, 5).to<deque>().as_sequence().sum() != 10) return 2
+    if (range(1, 5).to<hash_set>().as_sequence().sum() != 10) return 3
+    val v = range(1, 5).to<vector>()
+    if (v.as_sequence().sum() != 10) return 4
+    val arr = {1, 2, 3}
+    if (arr.as_sequence().sum() != 6) return 5
+    return 0
+}
+""")
+    run("""
+import std.sequence
+import std.collections
+fun main(): int {
+    val s = range(1, 5)
+    if (s.to<queue>().as_sequence().sum() != 10 || s.to<stack>().as_sequence().sum() != 10) return 1
+    if (s.to<set>().as_sequence().sum() != 10 || s.to<flat_set>().as_sequence().sum() != 10) return 2
+    if (s.to<priority_queue>().as_sequence().sum() != 10) return 3
+    val h = s.associate_by { it % 2 }
+    if (h.as_sequence().map { it.second }.sum() != 7) return 4
+    val b = bit_set(8)
+    b.set(3)
+    if (b.as_sequence().count { it } != 1) return 5
+    return 0
+}
+""")
+    run("""
+import std.collections
+import std.sequence
+fun main(): int {
+    val v = range(0, 4).flat_map { range(0, it) }.to_vector()
+    if (v.size() != 6 || v[2] != 1 || v[5] != 2) return 1
+    val p = range(1, 4).zip(range(2, 5)).map { it.first + it.second }
+    if (p.sum() != 15) return 2
+    return 0
+}
+""")
+    run("""
+import std.collections
+import std.sequence
+fun main(): int {
+    val s = range(0, 4).map { range(0, it).to_vector() }.flatten()
+    if (s.sum() != 4 || s.count() != 6) return 1
+    val t = range(0, 4).flat_map { range(0, it).to_vector() }
+    if (t.count() != 6 || t.sum() != 4) return 2
+    return 0
+}
+""")
+    run("""
+import std.collections
+import std.sequence
+var reads = 0
+fun key(x: int): int {
+    reads += 1
+    return x % 2
+}
+fun main(): int {
+    val s = range(1, 6).sorted_by { key(it) }
+    if (reads != 0 || s.take(0).count() != 0 || reads != 0) return 1
+    if ((s.first() ?: 0) != 2 || reads != 5) return 2
+    if (s.join_to_string("") != "24135" || reads != 10) return 3
+    if (s.sorted().reversed().join_to_string("") != "54321") return 4
+    if (range(1, 6).sorted_by(key).join_to_string("") != "24135") return 5
+    return 0
+}
+""")
+    run("""
+import std.sequence
+import std.collections
+fun odd(i: int): bool = (i % 2) == 1
+fun twice(i: int): int = i * 2
+fun indexed(i: usize, x: int): int = i as int + x
+fun main(): int {
+    val a = range(1, 10).drop_while(odd).take_while(odd).sum()
+    if (a != 0) return 1
+    if (range(0, 5).map_indexed(indexed).sum() != 20) return 2
+    if (range(0, 3).distinct_by(twice).sum() != 3) return 3
+    return 0
+}
+""")
+    run("""
+import std.sequence
+import std.collections
+fun main(): int {
+    val v = vector<uint64>()
+    v.push_back(0)
+    v.push_back(uint64.max_value)
+    if (v.as_sequence().join_to_string("|") != "0|18446744073709551615") return 1
+    if (range(0, 2).map { it == 0 }.join_to_string() != "true, false") return 2
+    val a = vector<string>()
+    a.push_back("甲")
+    a.push_back("乙")
+    if (a.as_sequence().join_to_string("，") != "甲，乙") return 3
+    return 0
+}
+""")
+    run("""
+import std.sequence
+import std.collections
+var drops = 0
+class Item(val id: int) { ~Item() { drops += 1 } }
+fun run(): int {
+    val s = range(0, 8).map { Item(it) }.distinct_by { it.id % 4 }
+    val a = s.windowed(2).take(2).to_vector()
+    if (a.size() != 2 || a[1][0].id != 1 || drops != 0) return 1
+    val b = s.sorted_by { 10 - it.id }.to_vector()
+    if (b[0].id != 3 || drops != 4) return 2
+    return 0
+}
+fun main(): int {
+    val x = run()
+    if (x != 0) return x
+    if (drops != 11) return 3
+    return 0
+}
+""")

@@ -6,6 +6,7 @@ namespace std.bit
  * **Example** `popcount(13)` returns `3` because the binary representation is `1101`.
  */
 constexpr fun popcount(value: uint32): int {
+    var value = value
     var count = 0
     while (value != 0) {
         value &= value - 1
@@ -19,6 +20,7 @@ constexpr fun popcount(value: uint32): int {
  * `32`.
  */
 constexpr fun count_leading_zeros(value: uint32): int {
+    var value = value
     var count = 32
     while (value != 0) {
         value >>= 1
@@ -35,6 +37,7 @@ constexpr fun count_leading_zeros(value: uint32): int {
  */
 constexpr fun count_trailing_zeros(value: uint32): int {
     if (value == 0) return 32
+    var value = value
     var count = 0
     while ((value & 1) == 0) {
         value >>= 1

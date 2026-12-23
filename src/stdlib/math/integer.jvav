@@ -8,8 +8,8 @@ private constexpr fun unsigned_width<N: int>(value: ubitint(N)): int = N
 /** A signed or unsigned integer of any supported width, excluding character types. */
 concept integer_number<T>(x: T) = requires { signed_width(x) } || requires { unsigned_width(x) }
 
-/** An integer or a double. */
-concept number<T> = integer_number<T> || is_same<T, double>()
+/** An integer or a floating-point value. */
+concept number<T> = integer_number<T> || is_same<T, float>() || is_same<T, double>()
 
 // Return type deduction finds a lossless common integer type, including
 // the extra sign bit needed when neither operand converts to the other.
@@ -46,20 +46,20 @@ constexpr fun clamp<T: number<T>, U: number<U>, V: number<V>>(value: T, first: U
 
 // Widen before negation so the most negative signed value has a positive counterpart.
 private constexpr fun signed_abs<Width: int, T>(value: T) {
-    val wide = (bitint(Width))value
+    val wide = value as bitint(Width)
     if (wide < 0) return -wide
     return wide
 }
 
-private constexpr fun unsigned_abs<Width: int, T>(value: T) = (ubitint(Width))value
+private constexpr fun unsigned_abs<Width: int, T>(value: T) = value as ubitint(Width)
 private constexpr fun signed_magnitude<N: int>(value: bitint(N)) = signed_abs<N * 2>(value)
 private constexpr fun unsigned_magnitude<N: int>(value: ubitint(N)) = unsigned_abs<N * 2>(value)
 
 /** Returns the absolute value. Integer results preserve signedness and have twice the input width. */
 constexpr fun abs<T: number<T>>(value: T) {
-    if constexpr (is_same<T, double>()) {
-        if (value == 0.0) return 0.0
-        if (value < 0.0) return -value
+    if constexpr (is_same<T, float>() || is_same<T, double>()) {
+        if (value == 0) return 0 as T
+        if (value < 0) return -value
         return value
     } else if constexpr (requires { signed_width(value) }) return signed_magnitude(value)
     else return unsigned_magnitude(value)
@@ -94,18 +94,15 @@ constexpr fun lcm<T: integer_number<T>, U: integer_number<U>>(left: T, right: U)
     return abs(a) / gcd(a, b) * abs(b)
 }
 
-private constexpr fun multiplicative_identity<T>(): T {
-    if constexpr (is_same<T, double>()) return 1.0
-    else return (T)1
-}
-
 /** Raises a number to a nonnegative integer power. Zero exponents yield one. Integer results wrap at the base width. */
 constexpr fun pow<T: number<T>, E: integer_number<E>>(base: T, exponent: E): T requires exponent >= 0 {
-    var result = multiplicative_identity<T>()
+    var base = base
+    var exponent = exponent
+    var result = 1 as T
     while (exponent != 0) {
         // Shifting a one-bit exponent by one would leave it unchanged.
-        if (exponent == (E)1) return result * base
-        if ((exponent & (E)1) != 0) result *= base
+        if (exponent == 1 as E) return result * base
+        if ((exponent & 1 as E) != 0) result *= base
         exponent >>= 1
         base *= base
     }
@@ -118,15 +115,16 @@ constexpr fun pow<T: number<T>, E: integer_number<E>>(base: T, exponent: E): T r
  * **Example** `isqrt(15)` returns `3` and `isqrt(16)` returns `4`.
  */
 constexpr fun isqrt<T: integer_number<T>>(value: T): T {
-    if (value < 0) return (T)-1
-    if (value == 0 || value == (T)1) return value
+    if (value < 0) return -1 as T
+    if (value == 0 || value == 1 as T) return value
 
     // Start at the highest power of four that fits. Two single shifts also
     // work for two-bit integers, whose shift counts are reduced modulo two.
-    var bit = (T)1
+    var bit = 1 as T
     val quarter = value >> 1 >> 1
     while (bit <= quarter) bit <<= 2
-    var root = (T)0
+    var value = value
+    var root = 0 as T
     while (bit != 0) {
         val trial = root + bit
         root >>= 1
@@ -144,8 +142,8 @@ private constexpr fun rounded_quotient<T: integer_number<T>>(left: T, right: T, 
     val quotient = left / right
     if (left % right == 0) return quotient
     val negative = (left < 0) != (right < 0)
-    if (negative && !up) return quotient - (T)1
-    if (!negative && up) return quotient + (T)1
+    if (negative && !up) return quotient - 1 as T
+    if (!negative && up) return quotient + 1 as T
     return quotient
 }
 
@@ -169,7 +167,7 @@ constexpr fun floor_mod<T: integer_number<T>, U: integer_number<U>>(value: T, di
 }
 
 /** Returns `true` for odd integers, including negative odd integers. */
-constexpr fun is_odd<T: integer_number<T>>(value: T): bool = (value & (T)1) != 0
+constexpr fun is_odd<T: integer_number<T>>(value: T): bool = (value & 1 as T) != 0
 /** Returns `true` for even integers, including zero. */
 constexpr fun is_even<T: integer_number<T>>(value: T): bool = !is_odd(value)
 
@@ -180,19 +178,24 @@ constexpr fun is_square<T: integer_number<T>>(value: T): bool {
     return root * root == value
 }
 
+private constexpr fun half_maximum<T>(): T {
+    if constexpr (is_same<T, float>()) return 1.7014117331926443e38f
+    else return 8.988465674311579e307
+}
+
 private constexpr fun number_midpoint<T: number<T>>(left: T, right: T): T {
-    if constexpr (is_same<T, double>()) {
+    if constexpr (is_same<T, float>() || is_same<T, double>()) {
         // Sum first when possible to preserve subnormal inputs.
-        val half_max = 8.988465674311579e307
-        if (abs(left) <= half_max && abs(right) <= half_max) return (left + right) * 0.5
-        return left * 0.5 + right * 0.5
+        constexpr val half_max = half_maximum<T>()
+        if (abs(left) <= half_max && abs(right) <= half_max) return (left + right) * 0.5f
+        return left * 0.5f + right * 0.5f
     } else {
         // One-bit inputs always round to the first operand.
-        if constexpr ((T)2 == (T)0) return left
+        if constexpr (2 as T == 0 as T) return left
         else {
             val difference = left ^ right
             val lower = (left & right) + (difference >> 1)
-            if (left > right && is_odd(difference)) return lower + (T)1
+            if (left > right && is_odd(difference)) return lower + 1 as T
             return lower
         }
     }

@@ -8,7 +8,7 @@ namespace std.random
  * sequence. Use this generator for simulation only.
  */
 constexpr fun xorshift32(state: uint32): uint32 {
-    if (state == 0) state = 1
+    var state: uint32 = state == 0 ? 1 : state
     state ^= state << 13
     state ^= state >> 17
     state ^= state << 5

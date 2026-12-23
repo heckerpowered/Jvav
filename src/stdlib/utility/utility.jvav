@@ -1,5 +1,8 @@
 namespace std.utility
 
+/** Result of a three-way comparison. Unordered operands satisfy no ordering relation. */
+enum ordering { less, equal, greater, unordered }
+
 /**
  * Stores two immutable values in order. The field types can differ and must be valid structure
  * fields.

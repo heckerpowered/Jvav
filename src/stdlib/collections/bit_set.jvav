@@ -1,0 +1,100 @@
+namespace std.collections
+
+import std.bit
+import std.memory.allocator
+import std.runtime
+
+/** Default bit storage. Use basic_bit_set<A>(length, pool) for a custom word allocator. */
+using bit_set = basic_bit_set<allocator<uint32>>
+using bit_iterator = basic_bit_iterator<allocator<uint32>>
+
+/**
+ * Packs a fixed number of bits into 32-bit words. All bits start clear.
+ * Indices run from zero to size() exclusive. Invalid indices stop execution.
+ * Iteration visits every bit in ascending index order, including clear bits.
+ */
+class basic_bit_set<A = allocator<uint32>> : iterable<bool>, sized {
+    private val length: usize
+    private val words: vector<uint32, A>
+
+    basic_bit_set(length: usize) : this(length, A())
+    basic_bit_set(length: usize, pool: A) {
+        this.words = vector<uint32, A>(move pool)
+        this.length = length
+        if (length != 0) {
+            val count = (length - 1) / 32 + 1
+            this.words.reserve(count)
+            for (var i: usize = 0; i < count; i += 1) this.words.push_back(0)
+        }
+    }
+
+    fun size(): usize = this.length
+    /** True for zero length. Use none() to check for all clear bits. */
+    fun empty(): bool = this.length == 0
+    fun iterator(): basic_bit_iterator<A> = basic_bit_iterator<A>(this)
+
+    private fun mask(index: usize): uint32 {
+        if (index >= this.length) fastfail()
+        return (1 as uint32) << ((index % 32) as int)
+    }
+
+    fun test(index: usize): bool = (this.words[index / 32] & this.mask(index)) != 0
+    operator [](index: usize): bool = this.test(index)
+    operator []=(index: usize, value: bool) {
+        if (value) this.set(index)
+        else this.reset(index)
+    }
+
+    fun set(index: usize) {
+        val bit = this.mask(index)
+        val word = index / 32
+        this.words[word] = this.words[word] | bit
+    }
+
+    fun reset(index: usize) {
+        val bit = this.mask(index)
+        val word = index / 32
+        this.words[word] = this.words[word] & ~bit
+    }
+
+    fun flip(index: usize) {
+        val bit = this.mask(index)
+        val word = index / 32
+        this.words[word] = this.words[word] ^ bit
+    }
+
+    /** Resets every bit without changing the length. */
+    fun clear() {
+        for (var i: usize = 0; i < this.words.size(); i += 1) this.words[i] = 0
+    }
+
+    /** Returns the number of set bits. */
+    fun count(): usize {
+        var total: usize = 0
+        for (var i: usize = 0; i < this.words.size(); i += 1) total += popcount(this.words[i]) as usize
+        return total
+    }
+
+    fun any(): bool {
+        for (var i: usize = 0; i < this.words.size(); i += 1) {
+            if (this.words[i] != 0) return true
+        }
+        return false
+    }
+
+    fun none(): bool = !this.any()
+    fun all(): bool = this.count() == this.length
+}
+
+/** Reads the current value of each bit when visited. */
+class basic_bit_iterator<A = allocator<uint32>>(private val source: basic_bit_set<A>) : iterator<bool> {
+    private var position: usize = 0
+
+    fun has_next(): bool = this.position < this.source.size()
+    fun next(): bool {
+        if (!this.has_next()) fastfail()
+        val value = this.source[this.position]
+        this.position += 1
+        return value
+    }
+}

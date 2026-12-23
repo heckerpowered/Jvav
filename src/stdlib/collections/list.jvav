@@ -1,0 +1,164 @@
+namespace std.collections
+
+import std.memory.allocator
+import std.runtime
+
+/** Allocation unit for list<T>. Only the list owns nodes. Links borrow their neighbours. */
+struct list_node<T>(var value: T, var previous: list_node<T>*, var following: list_node<T>*)
+
+/**
+ * A doubly linked list. Each node stays at its address until removed. End operations take
+ * constant time. Indexed operations walk from the nearer end. Structural edits invalidate
+ * iterators. Invalid indices and empty pops stop execution.
+ */
+class list<T, A = allocator<list_node<T>>>(private var pool: A) : iterable<T>, sized {
+    list() : this(A())
+
+    private var head: list_node<T>* = null
+    private var tail: list_node<T>* = null
+    private var length: usize = 0
+    private var revision: usize = 0
+    private var editing: bool = false
+
+    // Allocators and element lifecycle methods may call back into the list.
+    // A nested edit could free a node while an outer operation still uses it.
+    private fun begin_edit() {
+        if (this.editing) fastfail()
+        this.editing = true
+    }
+
+    fun size(): usize = this.length
+    fun empty(): bool = this.length == 0
+    fun front(): T = this[0]
+    fun back(): T = this[this.length - 1]
+
+    private fun locate(index: usize): list_node<T>* {
+        if (index >= this.length) fastfail()
+        unsafe {
+            if (index < this.length / 2) {
+                var node = this.head
+                for (var i: usize = 0; i < index; i += 1) node = node.following
+                return node
+            }
+            var node = this.tail
+            for (var i = this.length - 1; i > index; i -= 1) node = node.previous
+            return node
+        }
+    }
+
+    operator [](index: usize): T {
+        val node = this.locate(index)
+        unsafe { return node.value }
+    }
+
+    operator []=(index: usize, move value: T) {
+        val node = this.locate(index)
+        this.begin_edit()
+        unsafe { node.value = move value }
+        this.editing = false
+    }
+
+    private fun connect(before: list_node<T>*, after: list_node<T>*) {
+        unsafe {
+            if (before == null) this.head = after
+            else before.following = after
+            if (after == null) this.tail = before
+            else after.previous = before
+        }
+    }
+
+    /** Inserts before index. Passing size() appends. */
+    fun insert(index: usize, move value: T) {
+        var after: list_node<T>* = null
+        var before = this.tail
+        if (index != this.length) {
+            after = this.locate(index)
+            before = unsafe after.previous
+        }
+        this.begin_edit()
+        val node = this.pool.allocate(1)
+        unsafe {
+            if (node == null || node as uintptr % alignof(list_node<T>) != 0) fastfail()
+            allocator<list_node<T>>().construct_at(node, list_node<T>(move value, null, null))
+        }
+        this.connect(before, node)
+        this.connect(node, after)
+        this.length += 1
+        this.revision += 1
+        this.editing = false
+    }
+
+    /** Unlinks a node and transfers its element to the caller. */
+    fun remove_at(index: usize): T {
+        val node = this.locate(index)
+        this.begin_edit()
+        unsafe {
+            this.connect(node.previous, node.following)
+            this.length -= 1
+            this.revision += 1
+            // Both links are non-owning. Moving the value ends the last live field.
+            val value = move node.value
+            this.pool.deallocate(node, 1)
+            this.editing = false
+            return value
+        }
+    }
+
+    fun push_front(move value: T) { this.insert(0, move value) }
+    fun push_back(move value: T) { this.insert(this.length, move value) }
+    fun pop_front(): T = this.remove_at(0)
+    fun pop_back(): T = this.remove_at(this.length - 1)
+
+    fun clear() {
+        if (this.empty()) return
+        this.begin_edit()
+        var node = this.head
+        this.head = null
+        this.tail = null
+        this.length = 0
+        this.revision += 1
+        unsafe {
+            while (node != null) {
+                val following = node.following
+                allocator<list_node<T>>().destroy_at(node)
+                this.pool.deallocate(node, 1)
+                node = following
+            }
+        }
+        this.editing = false
+    }
+
+    ~list() { this.clear() }
+
+    fun version(): usize = this.revision
+    /** Borrows the first node for traversal. Never write the links or use a removed node. */
+    unsafe fun first_node(): list_node<T>* = this.head
+    fun iterator(): list_iterator<T, A> = list_iterator<T, A>(this)
+}
+
+/** Keeps the list alive and checks for invalidation before following a link. */
+class list_iterator<T, A = allocator<list_node<T>>> : iterator<T> {
+    private val source: list<T, A>
+    private var position: list_node<T>*
+    private val revision: usize
+
+    list_iterator(items: list<T, A>) {
+        this.source = items
+        this.position = unsafe items.first_node()
+        this.revision = items.version()
+    }
+
+    fun has_next(): bool {
+        if (this.source.version() != this.revision) fastfail()
+        return this.position != null
+    }
+
+    fun next(): T {
+        if (!this.has_next()) fastfail()
+        val node = this.position
+        unsafe {
+            this.position = node.following
+            return node.value
+        }
+    }
+}

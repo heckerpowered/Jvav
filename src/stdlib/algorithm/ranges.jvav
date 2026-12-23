@@ -1,0 +1,128 @@
+namespace std.algorithm
+
+import std.collections
+import std.runtime
+
+/** Stops at the first match. Returns size() if no item matches. */
+fun find_if<T, A, P: (T) -> bool>(items: vector<T, A>, predicate: P): usize {
+    var i: usize = 0
+    for (item in items) {
+        if (predicate(item)) return i
+        i += 1
+    }
+    return i
+}
+
+/** Counts matching items in one traversal. */
+fun count_if<T, A, P: (T) -> bool>(items: vector<T, A>, predicate: P): usize {
+    var total: usize = 0
+    for (item in items) if (predicate(item)) total += 1
+    return total
+}
+
+/** Writes the same value to each position in the indexed range. */
+fun fill<C, T>(items: mut C, value: T) {
+    if constexpr (requires { items.size() }) {
+        for (var i: usize = 0; i < items.size(); i += 1) items[i] = value
+    } else {
+        for (var i = 0; i < items.length; i += 1) items[i] = value
+    }
+}
+
+/** Appends a copy of each source item. Source and destination must be distinct. */
+fun copy<C, D>(source: C, destination: mut D) {
+    for (item in source) destination.push_back(item)
+}
+
+/** Applies transform in input order and returns a new vector. */
+fun transform<T, A, U, F: (T) -> U>(items: vector<T, A>, operation: F): vector<U> {
+    val result = vector<U>()
+    result.reserve(items.size())
+    for (item in items) result.push_back(operation(item))
+    return result
+}
+
+// The prefix contains retained elements in source order. Exchanged items
+// move only into the already examined part of the range.
+private fun partition_prefix<T, A, P>(items: mut vector<T, A>, predicate: P, keep_matches: bool): usize {
+    var out: usize = 0
+    for (var i: usize = 0; i < items.size(); i += 1) {
+        if (predicate(items[i]) == keep_matches) {
+            if (i != out) items.swap_at(i, out)
+            out += 1
+        }
+    }
+    return out
+}
+
+/** Moves matches to the front and returns their count. The suffix can change order. */
+fun partition<T, A, P: (T) -> bool>(items: mut vector<T, A>, predicate: P): usize =
+    partition_prefix(items, predicate, true)
+
+private fun trim_tail<T, A>(items: mut vector<T, A>, end: usize): usize {
+    val removed = items.size() - end
+    while (items.size() > end) discard items.pop_back()
+    return removed
+}
+
+/** Removes matches in place, preserving the order of survivors. Returns the number removed. */
+fun remove_if<T, A, P: (T) -> bool>(items: mut vector<T, A>, predicate: P): usize {
+    val end = partition_prefix(items, predicate, false)
+    return trim_tail(items, end)
+}
+
+/** Keeps the first element of each adjacent run of equal values. Returns the number removed. */
+fun unique<T, A>(items: mut vector<T, A>): usize {
+    if (items.empty()) return 0
+    var out: usize = 1
+    for (var i: usize = 1; i < items.size(); i += 1) {
+        if (!(items[i] == items[out - 1])) {
+            if (i != out) items.swap_at(i, out)
+            out += 1
+        }
+    }
+    return trim_tail(items, out)
+}
+
+enum merge_policy { both, either, left_only, common, unmatched }
+
+private fun merge_ordered<T, A, B>(left: vector<T, A>, right: vector<T, B>, policy: merge_policy): vector<T> {
+    val output = vector<T>()
+    var a: usize = 0
+    var b: usize = 0
+    while (a < left.size() || b < right.size()) {
+        if (b == right.size() || (a < left.size() && collection_less(left[a], right[b]))) {
+            if (policy != merge_policy.common) output.push_back(left[a])
+            a += 1
+        } else if (a == left.size() || collection_less(right[b], left[a])) {
+            if (policy != merge_policy.left_only && policy != merge_policy.common) output.push_back(right[b])
+            b += 1
+        } else {
+            // For a stable merge all equivalent left items precede the right run.
+            if (policy != merge_policy.left_only && policy != merge_policy.unmatched) output.push_back(left[a])
+            a += 1
+            if (policy != merge_policy.both) b += 1
+        }
+    }
+    return output
+}
+
+/** Stable merge of two ascending vectors. Equal items from left precede those from right. */
+fun merge<T, A, B>(left: vector<T, A>, right: vector<T, B>): vector<T> =
+    merge_ordered(left, right, merge_policy.both)
+
+/** Ascending multiset union. Keeps the greater of the two multiplicities. */
+fun set_union<T, A, B>(left: vector<T, A>, right: vector<T, B>): vector<T> =
+    merge_ordered(left, right, merge_policy.either)
+
+/** Ascending multiset difference. Each right item cancels at most one left item. */
+fun set_difference<T, A, B>(left: vector<T, A>, right: vector<T, B>): vector<T> =
+    merge_ordered(left, right, merge_policy.left_only)
+
+/** Ascending multiset intersection. Keeps the lesser of the two multiplicities. */
+fun set_intersection<T, A, B>(left: vector<T, A>, right: vector<T, B>): vector<T> =
+    merge_ordered(left, right, merge_policy.common)
+
+/** Ascending multiset symmetric difference. Keeps the unmatched copies from either side. */
+fun set_symmetric_difference<T, A, B>(left: vector<T, A>, right: vector<T, B>): vector<T> =
+    merge_ordered(left, right, merge_policy.unmatched)

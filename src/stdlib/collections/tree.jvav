@@ -1,0 +1,298 @@
+namespace std.collections
+
+import std.utility
+import std.memory.allocator
+import std.runtime
+
+/** Allocation unit of an ordered map. Indices survive vector growth. A missing link is usize.max_value. */
+struct tree_node<K, V>(val key: K, var value: V, var parent: usize, var left: usize,
+                       var right: usize, var red: bool, var count: usize)
+
+/**
+ * Red-black tree ordered by a stable strict weak ordering under <. Each node counts
+ * its subtree so lookup by rank and lower_bound take logarithmic time. Insertion and
+ * removal invalidate iterators. Replacing a value preserves the key and iterator positions.
+ */
+class map<K, V, A = allocator<tree_node<K, V>>> : iterable<pair<K, V>>, sized {
+    private val nodes: vector<tree_node<K, V>, A>
+    private var root: usize = usize.max_value
+
+    map() : this(A())
+    map(pool: A) { this.nodes = vector<tree_node<K, V>, A>(move pool) }
+
+    fun size(): usize = this.nodes.size()
+    fun empty(): bool = this.nodes.empty()
+    fun reserve(count: usize) { this.nodes.reserve(count) }
+    fun clear() {
+        this.root = usize.max_value
+        this.nodes.clear()
+    }
+
+    fun iterator(): tree_iterator<K, V, A> {
+        var first = this.root
+        if (first != usize.max_value) first = this.minimum(first)
+        return tree_iterator<K, V, A>(this.nodes, first, this.nodes.version())
+    }
+
+    private fun minimum(start: usize): usize {
+        var node = start
+        while (this.nodes[node].left != usize.max_value) node = this.nodes[node].left
+        return node
+    }
+
+    private fun count(node: usize): usize {
+        if (node == usize.max_value) return 0
+        return this.nodes[node].count
+    }
+
+    private fun recount(node: usize) {
+        this.nodes[node].count = 1 + this.count(this.nodes[node].left) + this.count(this.nodes[node].right)
+    }
+
+    private fun recount_path(start: usize) {
+        var node = start
+        while (node != usize.max_value) {
+            this.recount(node)
+            node = this.nodes[node].parent
+        }
+    }
+
+    /** Returns the number of keys strictly smaller than key. */
+    fun lower_bound(view key: K): usize {
+        var node = this.root
+        var rank: usize = 0
+        while (node != usize.max_value) {
+            if (collection_less<K>(this.nodes[node].key, key)) {
+                rank += 1 + this.count(this.nodes[node].left)
+                node = this.nodes[node].right
+            } else node = this.nodes[node].left
+        }
+        return rank
+    }
+
+    /** Returns the pair at a zero-based sorted position. Invalid positions stop execution. */
+    fun entry_at(index: usize): pair<K, V> {
+        var rank = index
+        var node = this.root
+        while (node != usize.max_value) {
+            val left = this.count(this.nodes[node].left)
+            if (rank == left) return pair<K, V>(this.nodes[node].key, this.nodes[node].value)
+            if (rank < left) node = this.nodes[node].left
+            else {
+                rank -= left + 1
+                node = this.nodes[node].right
+            }
+        }
+        fastfail()
+    }
+
+    private fun find(view key: K): usize {
+        var node = this.root
+        while (node != usize.max_value) {
+            if (collection_less<K>(key, this.nodes[node].key)) node = this.nodes[node].left
+            else if (collection_less<K>(this.nodes[node].key, key)) node = this.nodes[node].right
+            else return node
+        }
+        return usize.max_value
+    }
+
+    fun contains(view key: K): bool = this.find(key) != usize.max_value
+
+    /** Returns an absent optional for a missing key. Reading a missing key with [] stops execution. */
+    fun get(view key: K): V? {
+        val node = this.find(key)
+        if (node == usize.max_value) return null
+        return this.nodes[node].value
+    }
+
+    operator [](view key: K): V = this.nodes[this.find(key)].value
+    operator []=(move key: K, move value: V) { discard this.put(move key, move value) }
+
+    private fun red(node: usize): bool = node != usize.max_value && this.nodes[node].red
+
+    private fun child(node: usize, right: bool): usize {
+        if (right) return this.nodes[node].right
+        return this.nodes[node].left
+    }
+
+    private fun attach(parent: usize, right: bool, node: usize) {
+        if (parent == usize.max_value) this.root = node
+        else if (right) this.nodes[parent].right = node
+        else this.nodes[parent].left = node
+        if (node != usize.max_value) this.nodes[node].parent = parent
+    }
+
+    private fun replace_branch(old: usize, node: usize) {
+        val parent = this.nodes[old].parent
+        this.attach(parent, parent != usize.max_value && this.nodes[parent].right == old, node)
+    }
+
+    // Promote the selected child. Only these two subtree sizes change.
+    private fun rotate(node: usize, right_child: bool) {
+        val pivot = this.child(node, right_child)
+        this.replace_branch(node, pivot)
+        this.attach(node, right_child, this.child(pivot, !right_child))
+        this.attach(pivot, !right_child, node)
+        this.recount(node)
+        this.recount(pivot)
+    }
+
+    private fun repair_insert(inserted: usize) {
+        var node = inserted
+        while (this.red(this.nodes[node].parent)) {
+            var parent = this.nodes[node].parent
+            val grand = this.nodes[parent].parent
+            val right = this.nodes[grand].right == parent
+            val uncle = this.child(grand, !right)
+            if (this.red(uncle)) {
+                this.nodes[parent].red = false
+                this.nodes[uncle].red = false
+                this.nodes[grand].red = true
+                node = grand
+            } else {
+                if (node == this.child(parent, !right)) {
+                    this.rotate(parent, !right)
+                    parent = node
+                }
+                this.nodes[parent].red = false
+                this.nodes[grand].red = true
+                this.rotate(grand, right)
+                break
+            }
+        }
+        this.nodes[this.root].red = false
+    }
+
+    /** Returns true for insertion and false for replacement of an equivalent key's value. */
+    fun put(move key: K, move value: V): bool {
+        var parent = usize.max_value
+        var node = this.root
+        var right = false
+        while (node != usize.max_value) {
+            parent = node
+            right = collection_less<K>(this.nodes[node].key, key)
+            if (!right && !collection_less<K>(key, this.nodes[node].key)) {
+                this.nodes[node].value = move value
+                return false
+            }
+            node = this.child(node, right)
+        }
+        val index = this.size()
+        this.nodes.push_back(tree_node<K, V>(move key, move value, parent, usize.max_value, usize.max_value, true, 1))
+        this.attach(parent, right, index)
+        this.recount_path(parent)
+        this.repair_insert(index)
+        return true
+    }
+
+    // The deficient subtree can be empty, so carry its parent separately.
+    private fun repair_remove(start: usize, owner: usize) {
+        var node = start
+        var parent = owner
+        while (node != this.root && !this.red(node)) {
+            val side = this.nodes[parent].left == node
+            var sibling = this.child(parent, side)
+            if (this.red(sibling)) {
+                this.nodes[sibling].red = false
+                this.nodes[parent].red = true
+                this.rotate(parent, side)
+                sibling = this.child(parent, side)
+            }
+            if (!this.red(this.child(sibling, side)) && !this.red(this.child(sibling, !side))) {
+                this.nodes[sibling].red = true
+                node = parent
+                parent = this.nodes[node].parent
+            } else {
+                if (!this.red(this.child(sibling, side))) {
+                    this.nodes[this.child(sibling, !side)].red = false
+                    this.nodes[sibling].red = true
+                    this.rotate(sibling, !side)
+                    sibling = this.child(parent, side)
+                }
+                this.nodes[sibling].red = this.nodes[parent].red
+                this.nodes[parent].red = false
+                this.nodes[this.child(sibling, side)].red = false
+                this.rotate(parent, side)
+                return
+            }
+        }
+        if (node != usize.max_value) this.nodes[node].red = false
+    }
+
+    // Once unlinked, fill the gap with the last node and redirect all links to it.
+    private fun release_node(index: usize) {
+        val last = this.size() - 1
+        if (index != last) {
+            val parent = this.nodes[last].parent
+            val right = parent != usize.max_value && this.nodes[parent].right == last
+            this.nodes.swap_at(index, last)
+            this.attach(parent, right, index)
+            val a = this.nodes[index].left
+            val b = this.nodes[index].right
+            if (a != usize.max_value) this.nodes[a].parent = index
+            if (b != usize.max_value) this.nodes[b].parent = index
+        }
+        discard this.nodes.pop_back()
+    }
+
+    /** Removes an equivalent key and reports whether it was present. */
+    fun remove(view key: K): bool {
+        val node = this.find(key)
+        if (node == usize.max_value) return false
+        val left = this.nodes[node].left
+        val right = this.nodes[node].right
+        var parent = this.nodes[node].parent
+        var child = left
+        var removed_red = this.red(node)
+        if (left == usize.max_value || right == usize.max_value) {
+            if (left == usize.max_value) child = right
+            this.replace_branch(node, child)
+        } else {
+            // Transplant the successor without copying either key or value.
+            val next = this.minimum(right)
+            removed_red = this.red(next)
+            child = this.nodes[next].right
+            parent = this.nodes[next].parent
+            if (parent == node) parent = next
+            else {
+                this.replace_branch(next, child)
+                this.attach(next, true, right)
+            }
+            this.replace_branch(node, next)
+            this.attach(next, false, left)
+            this.nodes[next].red = this.red(node)
+        }
+        this.recount_path(parent)
+        if (!removed_red) this.repair_remove(child, parent)
+        this.release_node(node)
+        return true
+    }
+}
+
+/** Walks the tree in ascending order without an auxiliary stack. */
+class tree_iterator<K, V, A>(private val nodes: vector<tree_node<K, V>, A>, private var position: usize,
+                             private val revision: usize) : iterator<pair<K, V>> {
+    fun has_next(): bool {
+        if (this.nodes.version() != this.revision) fastfail()
+        return this.position != usize.max_value
+    }
+
+    fun next(): pair<K, V> {
+        if (!this.has_next()) fastfail()
+        val current = this.position
+        var node = current
+        if (this.nodes[node].right != usize.max_value) {
+            node = this.nodes[node].right
+            while (this.nodes[node].left != usize.max_value) node = this.nodes[node].left
+            this.position = node
+        } else {
+            var parent = this.nodes[node].parent
+            while (parent != usize.max_value && this.nodes[parent].right == node) {
+                node = parent
+                parent = this.nodes[node].parent
+            }
+            this.position = parent
+        }
+        return pair<K, V>(this.nodes[current].key, this.nodes[current].value)
+    }
+}

@@ -1,0 +1,577 @@
+namespace std.sequence
+
+import std.collections
+import std.algorithm
+import std.runtime
+import std.utility
+import std.format
+
+/**
+ * Owns a callback whose concrete type was erased to a function signature.
+ * Large erased captures may need heap storage. Lambdas passed directly to
+ * filter and map keep their concrete types and skip this wrapper.
+ */
+struct unary_function<T, R> {
+    // A function pointer field cannot carry a capture environment. Only the
+    // typed constructor writes this field, so the cast recovers its exact type.
+    private val target: object
+
+    unary_function(callback: (T) -> R) { this.target = callback }
+
+    fun callback(): (T) -> R = this.target as (T) -> R
+
+    operator ()(item: T): R {
+        val call = this.callback()
+        return call(item)
+    }
+}
+
+/**
+ * A lazy traversal described by an initial value cursor. Each iterator() call
+ * copies the cursor and starts an independent traversal. Custom cursors must
+ * copy their position by value. Never supply a shared, mutable class iterator.
+ */
+struct sequence<T, I>(private val initial: I) : iterable<T> {
+    fun iterator(): I = this.initial
+
+    /** Stores the predicate and tests values on demand, as in filter { it > 0 }. */
+    fun filter<P: (T) -> bool>(predicate: P) {
+        if constexpr (typeof(P) == typeof((T) -> bool)) {
+            return this.filter_by(unary_function<T, bool>(predicate))
+        } else {
+            return this.filter_by<P>(predicate)
+        }
+    }
+
+    /** Stores a callable struct by value and calls it once per examined item. */
+    fun filter_by<P>(predicate: P): sequence<T, filter_cursor<T, I, P>> =
+        sequence<T, filter_cursor<T, I, P>>(filter_cursor<T, I, P>(this.initial, predicate, null))
+
+    /** Transforms each requested item. Calling has_next alone does not run this transform. */
+    fun map<U, F: (T) -> U>(transform: F) {
+        if constexpr (typeof(F) == typeof((T) -> U)) {
+            return this.map_by<U, unary_function<T, U>>(unary_function<T, U>(transform))
+        } else {
+            return this.map_by<U, F>(transform)
+        }
+    }
+
+    /** Supplies the result type U and a concrete callable F, without function erasure. */
+    fun map_by<U, F>(transform: F): sequence<U, map_cursor<T, U, I, F>> =
+        sequence<U, map_cursor<T, U, I, F>>(map_cursor<T, U, I, F>(this.initial, transform))
+
+    /** Yields at most count items. Zero never probes the source. */
+    fun take(count: usize): sequence<T, take_cursor<T, I>> =
+        sequence<T, take_cursor<T, I>>(take_cursor<T, I>(this.initial, count))
+
+    /** Skips items only when the result is traversed. */
+    fun drop(count: usize): sequence<T, drop_cursor<T, I>> =
+        sequence<T, drop_cursor<T, I>>(drop_cursor<T, I>(this.initial, count))
+
+    /** Stops permanently at the first failed test, consuming that item. */
+    fun take_while<P: (T) -> bool>(predicate: P) {
+        if constexpr (typeof(P) == typeof((T) -> bool)) {
+            return prefix(this, unary_function<T, bool>(predicate), false)
+        } else return prefix(this, predicate, false)
+    }
+
+    /** Skips the longest matching prefix. The first nonmatch is yielded. */
+    fun drop_while<P: (T) -> bool>(predicate: P) {
+        if constexpr (typeof(P) == typeof((T) -> bool)) {
+            return prefix(this, unary_function<T, bool>(predicate), true)
+        } else return prefix(this, predicate, true)
+    }
+
+    /** Passes the zero-based index before the item. */
+    fun map_indexed<U, F: (usize, T) -> U>(transform: F) {
+        if constexpr (typeof(F) == typeof((usize, T) -> U)) {
+            return indexed<U, T, I, binary_function<usize, T, U>>(this, binary_function<usize, T, U>(transform))
+        } else return indexed<U, T, I, F>(this, transform)
+    }
+
+    /** Drops absent results and evaluates the transform once per input. */
+    fun map_not_null<R, F: (T) -> R>(transform: F) = present_items(this.map<R, F>(transform))
+
+    /** Joins successive inner traversals, exhausting each before requesting the next. */
+    fun flatten() {
+        if constexpr (requires { flatten_items(this) }) return flatten_items(this)
+        else return flatten_vectors(this)
+    }
+
+    fun flat_map<R, F: (T) -> R>(transform: F) = this.map<R, F>(transform).flatten()
+
+    /** Ends with the shorter input. Probes the left iterator first. */
+    fun zip<U, J>(other: sequence<U, J>): sequence<pair<T, U>, zip_cursor<T, U, I, J>> =
+        sequence<pair<T, U>, zip_cursor<T, U, I, J>>(zip_cursor<T, U, I, J>(this.initial, other.iterator()))
+
+    /** Does not probe the second input until the first is exhausted. */
+    fun concat<J>(other: sequence<T, J>): sequence<T, concat_cursor<T, I, J>> =
+        sequence<T, concat_cursor<T, I, J>>(concat_cursor<T, I, J>(this.initial, other.iterator()))
+
+    /** Keeps the first occurrence of each hashable value. */
+    fun distinct() = this.distinct_by { it }
+
+    /** Remembers one key per distinct value encountered on this traversal. */
+    fun distinct_by<K, F: (T) -> K>(key: F) {
+        if constexpr (typeof(F) == typeof((T) -> K)) {
+            return by_key<K, T, I, unary_function<T, K>>(this, unary_function<T, K>(key))
+        } else return by_key<K, T, I, F>(this, key)
+    }
+
+    /** Returns independent chunks, including any final short chunk. */
+    fun chunked(size: usize) = this.windowed(size, size, true)
+
+    /** Returns complete sliding windows with stride one. */
+    fun windowed(size: usize) = this.windowed(size, 1, false)
+    fun windowed(size: usize, step: usize) = this.windowed(size, step, false)
+
+    /** Emits a snapshot at each start less than the input length when partial is true.
+     * A zero size or step stops execution. */
+    fun windowed(size: usize, step: usize, partial: bool): sequence<vector<T>, window_cursor<T, I>> {
+        if (size == 0 || step == 0) fastfail()
+        return sequence<vector<T>, window_cursor<T, I>>(window_cursor<T, I>(this.initial, size, step, partial, null, false))
+    }
+
+    /** Defers the full stable sort until the first probe of each traversal. */
+    fun sorted() = buffered(this, natural_order<T>(false))
+
+    /** Reads the entire source on the first probe and visits it backwards. */
+    fun reversed() = buffered(this, natural_order<T>(true))
+
+    /** Stable order with one key evaluation per input item on each traversal. */
+    fun sorted_by<K, F: (T) -> K>(key: F) {
+        if constexpr (typeof(F) == typeof((T) -> K)) {
+            return buffered(this, erased_key_order<T, K>(unary_function<T, K>(key)))
+        } else return buffered(this, key_order<T, F>(key))
+    }
+
+    // Keep the concrete predicate type for short-circuit calls so allocation
+    // analysis can follow the callback without erasing it to a function pointer.
+    fun find<P: (T) -> bool>(predicate: P): T? {
+        for (item in this) if (predicate(item)) return item
+        return null
+    }
+
+    fun any<P: (T) -> bool>(predicate: P): bool = this.find(predicate).has_value
+    fun none<P: (T) -> bool>(predicate: P): bool = !this.any(predicate)
+
+    fun all<P: (T) -> bool>(predicate: P): bool {
+        for (item in this) if (!predicate(item)) return false
+        return true
+    }
+
+    fun count<P: (T) -> bool>(predicate: P): usize {
+        var total: usize = 0
+        for (item in this) if (predicate(item)) total += 1
+        return total
+    }
+
+    /** Folds left, returning initial unchanged if there are no items. */
+    fun fold<U, F: (U, T) -> U>(initial: U, combine: F): U {
+        var result = initial
+        for (item in this) result = combine(result, item)
+        return result
+    }
+
+    /** Uses the first item as the seed and returns null on empty input. */
+    fun reduce<F: (T, T) -> T>(combine: F): T? {
+        var cursor = this.iterator()
+        if (!cursor.has_next()) return null
+        var result = cursor.next()
+        while (cursor.has_next()) result = combine(result, cursor.next())
+        return result
+    }
+
+    fun join_to_string(): string = this.join_to_string(", ")
+
+    /** Joins strings or integers. Map other values to strings before joining. */
+    fun join_to_string(separator: string): string {
+        val parts = vector<string>()
+        for (item in this) {
+            if constexpr (typeof(T) == typeof(string)) parts.push_back(item)
+            else if constexpr (typeof(T) == typeof(bool)) parts.push_back(item ? "true" : "false")
+            else if constexpr (typeof(T) == typeof(uint64)) {
+                // The quotient always fits in int64, including for uint64.max_value.
+                if (item > int64.max_value as uint64) {
+                    parts.push_back(decimal((item / 10) as int64) + decimal((item % 10) as int64))
+                } else parts.push_back(decimal(item as int64))
+            } else parts.push_back(decimal(item))
+        }
+        if (parts.empty()) return ""
+        // Merge adjacent runs to avoid repeatedly copying a growing prefix.
+        var n = parts.size()
+        while (n > 1) {
+            var out: usize = 0
+            for (var i: usize = 0; i < n; i += 2) {
+                if (i + 1 < n) parts[out] = parts[i] + separator + parts[i + 1]
+                else parts[out] = parts[i]
+                out += 1
+            }
+            n = out
+        }
+        return parts[0]
+    }
+
+    /**
+     * Collects this traversal into a fresh C<T> using its default constructor.
+     * Tries push_back, insert, then push. The destination determines iteration
+     * order and whether duplicates are retained.
+     */
+    fun to<C<class>>(): C<T> {
+        var items = C<T>()
+        for (item in this) {
+            if constexpr (requires { items.push_back(item) }) {
+                items.push_back(item)
+            } else if constexpr (requires { items.insert(item) }) {
+                items.insert(item)
+            } else if constexpr (requires { items.push(item) }) {
+                items.push(item)
+            } else {
+                constexpr {
+                    assert(false, "The destination must accept elements with push_back, insert or push.", zh: "目标容器必须支持用 push_back、insert 或 push 添加元素。")
+                }
+            }
+        }
+        return items
+    }
+
+    /** Traverses the sequence now and returns a new vector in traversal order. */
+    fun to_vector(): vector<T> = this.to<vector>()
+}
+
+/** Buffers one matching item so repeated has_next calls do not consume more input. */
+struct filter_cursor<T, I, P>(private var source: I, private val predicate: P,
+                            private var pending: T?) {
+    mut fun has_next(): bool {
+        if (this.pending.has_value) return true
+        while (this.source.has_next()) {
+            val item = this.source.next()
+            if ((this.predicate)(item)) {
+                this.pending = item
+                return true
+            }
+        }
+        return false
+    }
+
+    mut fun next(): T {
+        if (!this.has_next()) fastfail()
+        val item = this.pending ?: fastfail()
+        this.pending = null
+        return item
+    }
+}
+
+/** A value cursor that transforms items as next requests them. */
+struct map_cursor<T, U, I, F>(private var source: I, private val transform: F) {
+    mut fun has_next(): bool = this.source.has_next()
+    mut fun next(): U = (this.transform)(this.source.next())
+}
+
+/** A bounded value cursor. Reading past the end stops execution. */
+struct take_cursor<T, I>(private var source: I, private var remaining: usize) {
+    mut fun has_next(): bool = this.remaining > 0 && this.source.has_next()
+    mut fun next(): T {
+        if (!this.has_next()) fastfail()
+        this.remaining -= 1
+        return this.source.next()
+    }
+}
+
+/** Copies share the vector and keep independent positions. */
+struct vector_cursor<T, A>(private val source: vector<T, A>, private var index: usize,
+                           private val revision: usize) {
+    view fun has_next(): bool {
+        if (this.source.version() != this.revision) fastfail()
+        return this.index < this.source.size()
+    }
+
+    mut fun next(): T {
+        if (!this.has_next()) fastfail()
+        val item = this.source[this.index]
+        this.index += 1
+        return item
+    }
+}
+
+/**
+ * Keeps the vector alive without copying its elements. The version is captured
+ * now. Structural edits invalidate this sequence and its cursors. Replacing an
+ * element is visible until that element has been read or buffered.
+ */
+fun vector<T, A>.as_sequence<T, A>(): sequence<T, vector_cursor<T, A>> =
+    sequence<T, vector_cursor<T, A>>(vector_cursor<T, A>(this, 0, this.version()))
+
+/** A counted integer cursor that does not require a backing collection. */
+struct int_cursor(private var current: int, private val end: int) {
+    view fun has_next(): bool = this.current < this.end
+    mut fun next(): int {
+        if (!this.has_next()) fastfail()
+        val value = this.current
+        this.current += 1
+        return value
+    }
+}
+
+/** Visits integers from first inclusive to end exclusive. Empty when first >= end. */
+fun range(first: int, end: int): sequence<int, int_cursor> =
+    sequence<int, int_cursor>(int_cursor(first, end))
+
+/** Creates a fresh iterator per traversal, including for collections with shared class iterators. */
+concept interface sequence_source<T> {
+    type Cursor: iterator<T>
+    fun iterator(): Cursor
+
+    fun sequence_view(): sequence<T, source_cursor<T, Self, Cursor>> =
+        sequence<T, source_cursor<T, Self, Cursor>>(source_cursor<T, Self, Cursor>(this, null))
+}
+
+fun S.as_sequence<S>() where S is sequence_source = this.sequence_view()
+
+struct source_cursor<T, S, I>(private val source: S, private var current: I?) {
+    mut fun has_next(): bool {
+        var cursor = this.current ?: this.source.iterator()
+        val more = cursor.has_next()
+        this.current = cursor
+        return more
+    }
+
+    mut fun next(): T {
+        var cursor = this.current ?: this.source.iterator()
+        val item = cursor.next()
+        this.current = cursor
+        return item
+    }
+}
+
+struct drop_cursor<T, I>(private var source: I, private var remaining: usize) {
+    mut fun has_next(): bool {
+        while (this.remaining > 0 && this.source.has_next()) {
+            discard this.source.next()
+            this.remaining -= 1
+        }
+        return this.source.has_next()
+    }
+
+    mut fun next(): T {
+        if (!this.has_next()) fastfail()
+        return this.source.next()
+    }
+}
+
+private fun prefix<T, I, P>(s: sequence<T, I>, predicate: P, drop: bool): sequence<T, prefix_cursor<T, I, P>> =
+    sequence<T, prefix_cursor<T, I, P>>(prefix_cursor<T, I, P>(s.iterator(), predicate, drop, false, null))
+
+struct prefix_cursor<T, I, P>(private var source: I, private val predicate: P,
+                             private val drop: bool, private var ended: bool, private var pending: T?) {
+    mut fun has_next(): bool {
+        if (this.pending.has_value) return true
+        if (this.ended) return this.drop && this.source.has_next()
+        while (this.source.has_next()) {
+            val item = this.source.next()
+            if (!(this.predicate)(item)) this.ended = true
+            if (this.ended == this.drop) {
+                this.pending = item
+                return true
+            }
+            if (this.ended) return false
+        }
+        return false
+    }
+
+    mut fun next(): T {
+        if (!this.has_next()) fastfail()
+        if (!this.pending.has_value) return this.source.next()
+        val item = this.pending ?: fastfail()
+        this.pending = null
+        return item
+    }
+}
+
+struct binary_function<A, B, R> {
+    private val target: object
+    binary_function(callback: (A, B) -> R) { this.target = callback }
+    operator ()(a: A, b: B): R {
+        val call = this.target as (A, B) -> R
+        return call(a, b)
+    }
+}
+
+private fun indexed<U, T, I, F>(s: sequence<T, I>, transform: F): sequence<U, indexed_cursor<T, U, I, F>> =
+    sequence<U, indexed_cursor<T, U, I, F>>(indexed_cursor<T, U, I, F>(s.iterator(), transform, 0))
+
+struct indexed_cursor<T, U, I, F>(private var source: I, private val transform: F, private var index: usize) {
+    mut fun has_next(): bool = this.source.has_next()
+    mut fun next(): U {
+        val value = (this.transform)(this.index, this.source.next())
+        this.index += 1
+        return value
+    }
+}
+
+private fun present_items<T, I>(s: sequence<T?, I>): sequence<T, present_cursor<T, I>> =
+    sequence<T, present_cursor<T, I>>(present_cursor<T, I>(s.iterator(), null))
+
+struct present_cursor<T, I>(private var source: I, private var pending: T?) {
+    mut fun has_next(): bool {
+        while (!this.pending.has_value && this.source.has_next()) this.pending = this.source.next()
+        return this.pending.has_value
+    }
+
+    mut fun next(): T {
+        if (!this.has_next()) fastfail()
+        val item = this.pending ?: fastfail()
+        this.pending = null
+        return item
+    }
+}
+
+struct zip_cursor<T, U, I, J>(private var left: I, private var right: J) {
+    mut fun has_next(): bool = this.left.has_next() && this.right.has_next()
+    mut fun next(): pair<T, U> {
+        if (!this.has_next()) fastfail()
+        return make_pair(this.left.next(), this.right.next())
+    }
+}
+
+struct concat_cursor<T, I, J>(private var left: I, private var right: J) {
+    mut fun has_next(): bool = this.left.has_next() || this.right.has_next()
+    mut fun next(): T {
+        if (this.left.has_next()) return this.left.next()
+        return this.right.next()
+    }
+}
+
+private fun flatten_items<T, J, I>(s: sequence<sequence<T, J>, I>): sequence<T, flat_cursor<T, I, J>> =
+    sequence<T, flat_cursor<T, I, J>>(flat_cursor<T, I, J>(s.iterator(), null))
+
+private fun flatten_vectors<T, A, I>(s: sequence<vector<T, A>, I>): sequence<T, flat_cursor<T, I, vector_iterator<T, A>>> =
+    sequence<T, flat_cursor<T, I, vector_iterator<T, A>>>(flat_cursor<T, I, vector_iterator<T, A>>(s.iterator(), null))
+
+struct flat_cursor<T, I, J>(private var source: I, private var current: J?) {
+    mut fun has_next(): bool {
+        while (true) {
+            if (!this.current.has_value) {
+                if (!this.source.has_next()) return false
+                this.current = this.source.next().iterator()
+            }
+            var inner = this.current ?: fastfail()
+            val more = inner.has_next()
+            if (more) {
+                this.current = inner
+                return true
+            }
+            this.current = null
+        }
+    }
+
+    mut fun next(): T {
+        if (!this.has_next()) fastfail()
+        var inner = this.current ?: fastfail()
+        val item = inner.next()
+        this.current = inner
+        return item
+    }
+}
+
+private fun by_key<K, T, I, F>(s: sequence<T, I>, key: F): sequence<T, distinct_cursor<T, K, I, F>> =
+    sequence<T, distinct_cursor<T, K, I, F>>(distinct_cursor<T, K, I, F>(s.iterator(), key, null, null))
+
+struct distinct_cursor<T, K, I, F>(private var source: I, private val key: F,
+                                   private var seen: hash_set<K>?, private var pending: T?) {
+    mut fun has_next(): bool {
+        if (this.pending.has_value) return true
+        while (this.source.has_next()) {
+            val item = this.source.next()
+            val keys = this.seen ?: hash_set<K>()
+            this.seen = keys
+            if (keys.insert((this.key)(item))) {
+                this.pending = item
+                return true
+            }
+        }
+        return false
+    }
+
+    mut fun next(): T {
+        if (!this.has_next()) fastfail()
+        val item = this.pending ?: fastfail()
+        this.pending = null
+        return item
+    }
+}
+
+struct window_cursor<T, I>(private var source: I, private val width: usize, private val step: usize,
+                           private val partial: bool, private var buffer: deque<T>?, private var ready: bool) {
+    mut fun has_next(): bool {
+        if (this.ready) return true
+        val items = this.buffer ?: deque<T>()
+        // Delay the slide until the next probe so take(1) reads just one window.
+        if (this.buffer.has_value) {
+            var skip = this.step
+            while (skip != 0 && !items.empty()) {
+                discard items.pop_front()
+                skip -= 1
+            }
+            while (skip != 0 && this.source.has_next()) {
+                discard this.source.next()
+                skip -= 1
+            }
+        }
+        this.buffer = items
+        while (items.size() < this.width && this.source.has_next()) items.push_back(this.source.next())
+        this.ready = items.size() == this.width || (this.partial && !items.empty())
+        return this.ready
+    }
+
+    mut fun next(): vector<T> {
+        if (!this.has_next()) fastfail()
+        val items = this.buffer ?: fastfail()
+        val result = vector<T>()
+        result.reserve(items.size())
+        for (var i: usize = 0; i < items.size(); i += 1) result.push_back(items[i])
+        this.ready = false
+        return result
+    }
+}
+
+struct natural_order<T>(private val backwards: bool) {
+    fun apply(items: mut vector<T>) {
+        if (this.backwards) reverse(items)
+        else stable_sort(items)
+    }
+}
+
+struct key_order<T, F>(private val key: F) {
+    fun apply(items: mut vector<T>) { sort_by(items, this.key) }
+}
+
+struct erased_key_order<T, K>(private val key: unary_function<T, K>) {
+    fun apply(items: mut vector<T>) {
+        sort_by(items, this.key.callback())
+    }
+}
+
+private fun buffered<T, I, F>(s: sequence<T, I>, order: F): sequence<T, order_cursor<T, I, F>> =
+    sequence<T, order_cursor<T, I, F>>(order_cursor<T, I, F>(s.iterator(), order, null, 0))
+
+struct order_cursor<T, I, F>(private val source: I, private val order: F,
+                            private var values: vector<T>?, private var position: usize) {
+    mut fun has_next(): bool {
+        if (!this.values.has_value) {
+            val items = sequence<T, I>(this.source).to_vector()
+            this.order.apply(items)
+            this.values = items
+        }
+        val items = this.values ?: fastfail()
+        return this.position < items.size()
+    }
+
+    mut fun next(): T {
+        if (!this.has_next()) fastfail()
+        val items = this.values ?: fastfail()
+        val index = this.position
+        this.position += 1
+        return items[index]
+    }
+}

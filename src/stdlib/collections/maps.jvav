@@ -1,0 +1,317 @@
+namespace std.collections
+
+import std.utility
+import std.memory.allocator
+import std.runtime
+
+/** Orders owning strings lexicographically by code unit. Other types use their < operator. */
+fun collection_less<T>(view a: T, view b: T): bool {
+    if constexpr (typeof(T) == typeof(string) || typeof(T) == typeof(string16) || typeof(T) == typeof(string32)) {
+        for (var i: usize = 0; i < a.size(); i += 1) {
+            val x = a[i]
+            if (i >= b.size()) return false
+            val y = b[i]
+            if (x != y) return x < y
+        }
+        return a.size() < b.size()
+    } else return a < b
+}
+
+/** Iterates without exposing the underlying mutable vector. */
+class entry_iterator<T, A = allocator<T>>(private val cursor: vector_iterator<T, A>) : iterator<T> {
+    fun has_next(): bool = this.cursor.has_next()
+    fun next(): T = this.cursor.next()
+}
+
+/** Storage for hash_map and flat_map. Replacing a value leaves the key in place. */
+struct map_entry<K, V>(val first: K, var second: V)
+
+/** Yields immutable snapshots of entries in storage order. */
+class map_iterator<K, V, A>(private val entries: vector<map_entry<K, V>, A>,
+                            private val revision: usize) : iterator<pair<K, V>> {
+    private var position: usize = 0
+
+    fun has_next(): bool {
+        if (this.entries.version() != this.revision) fastfail()
+        return this.position < this.entries.size()
+    }
+
+    fun next(): pair<K, V> {
+        if (!this.has_next()) fastfail()
+        val index = this.position
+        this.position += 1
+        return pair<K, V>(this.entries[index].first, this.entries[index].second)
+    }
+}
+
+/**
+ * Stores unique keys with expected constant-time lookup. Equal keys must have equal
+ * hash_code() results. Keep equality and hash codes stable while keys are stored.
+ * Iteration yields pairs in unspecified order. Adding or removing keys invalidates
+ * iterators. Replacing a value preserves the original key and iterator positions.
+ */
+class hash_map<K, V, A = allocator<map_entry<K, V>>, B = allocator<usize>> : iterable<pair<K, V>>, sized {
+    private val entries: vector<map_entry<K, V>, A>
+    // Each bucket is a dense index plus one. Zero ends a probe and the largest
+    // word marks a deletion. Rebuilds reuse the same bucket allocator.
+    private val buckets: vector<usize, B>
+    private var used: usize = 0
+
+    hash_map() : this(A(), B())
+    hash_map(pool: A) : this(move pool, B())
+    hash_map(pool: A, indices: B) {
+        this.entries = vector<map_entry<K, V>, A>(move pool)
+        this.buckets = vector<usize, B>(move indices)
+    }
+
+    fun size(): usize = this.entries.size()
+    fun empty(): bool = this.entries.empty()
+    fun iterator(): map_iterator<K, V, A> = map_iterator<K, V, A>(this.entries, this.entries.version())
+
+    private fun probe(view key: K): usize {
+        val mask = this.buckets.size() - 1
+        var slot = key.hash_code() & mask
+        var vacancy = this.buckets.size()
+        while (true) {
+            val index = this.buckets[slot]
+            if (index == 0) return vacancy == this.buckets.size() ? slot : vacancy
+            if (index == usize.max_value) {
+                if (vacancy == this.buckets.size()) vacancy = slot
+            } else if (this.entries[index - 1].first == key) return slot
+            slot = (slot + 1) & mask
+        }
+    }
+
+    private fun index_of(view key: K): usize {
+        if (this.empty()) return this.size()
+        val index = this.buckets[this.probe(key)]
+        if (index == 0 || index == usize.max_value) return this.size()
+        return index - 1
+    }
+
+    private fun rebuild(count: usize) {
+        this.buckets.reserve(count)
+        this.buckets.clear()
+        for (var i: usize = 0; i < count; i += 1) this.buckets.push_back(0)
+        val mask = count - 1
+        for (var i: usize = 0; i < this.size(); i += 1) {
+            var slot = this.entries[i].first.hash_code() & mask
+            while (this.buckets[slot] != 0) slot = (slot + 1) & mask
+            this.buckets[slot] = i + 1
+        }
+        this.used = this.size()
+    }
+
+    /** Reserves room for at least count live entries, discarding old deletion markers. */
+    fun reserve(count: usize) {
+        if (count < this.size()) return
+        var capacity: usize = 8
+        while (count > capacity - capacity / 4) {
+            if (capacity > usize.max_value / 2) fastfail()
+            capacity *= 2
+        }
+        if (capacity < this.buckets.size()) capacity = this.buckets.size()
+        if (capacity != this.buckets.size() || this.used != this.size()) this.rebuild(capacity)
+        this.entries.reserve(count)
+    }
+
+    fun contains(view key: K): bool = this.index_of(key) != this.size()
+
+    /** Returns an absent optional for a missing key. Reading a missing key with [] stops execution. */
+    fun get(view key: K): V? {
+        val index = this.index_of(key)
+        if (index == this.size()) return null
+        return this.entries[index].second
+    }
+
+    operator [](view key: K): V = this.entries[this.index_of(key)].second
+    operator []=(move key: K, move value: V) { discard this.put(move key, move value) }
+
+    /** Inserts or replaces a value. Returns true only when a new key was added. */
+    fun put(move key: K, move value: V): bool {
+        if (this.buckets.empty()) this.rebuild(8)
+        var slot = this.probe(key)
+        val index = this.buckets[slot]
+        if (index != 0 && index != usize.max_value) {
+            this.entries[index - 1].second = move value
+            return false
+        }
+        // Keep at least one empty bucket, including after repeated insert/erase.
+        val capacity = this.buckets.size()
+        if (index == 0 && this.used >= capacity - capacity / 4) {
+            if (this.size() <= capacity / 2) this.rebuild(capacity)
+            else {
+                if (capacity > usize.max_value / 2) fastfail()
+                this.rebuild(capacity * 2)
+            }
+            slot = this.probe(key)
+        }
+        this.entries.push_back(map_entry<K, V>(move key, move value))
+        if (this.buckets[slot] == 0) this.used += 1
+        this.buckets[slot] = this.size()
+        return true
+    }
+
+    /** Removes a key if present and reports whether it was found. */
+    fun remove(view key: K): bool {
+        if (this.empty()) return false
+        val slot = this.probe(key)
+        val entry = this.buckets[slot]
+        if (entry == 0 || entry == usize.max_value) return false
+        // Locate the last entry before changing the probe chain. Its value
+        // can then move into the hole even if the value cannot be copied.
+        if (entry != this.size()) {
+            val last = this.size() - 1
+            val moved = this.probe(this.entries[last].first)
+            this.entries.swap_at(entry - 1, last)
+            this.buckets[moved] = entry
+        }
+        this.buckets[slot] = usize.max_value
+        discard this.entries.pop_back()
+        return true
+    }
+
+    fun clear() {
+        this.entries.clear()
+        this.buckets.clear()
+        this.used = 0
+    }
+}
+
+/**
+ * Stores key/value pairs in ascending key order. Keys must have a stable strict
+ * weak ordering under <. Lookup takes logarithmic comparisons. Inserting and
+ * erasing keys can move a linear number of pairs and invalidate all iterators.
+ */
+class flat_map<K, V, A = allocator<map_entry<K, V>>> : iterable<pair<K, V>>, sized {
+    private val entries: vector<map_entry<K, V>, A>
+
+    flat_map() : this(A())
+    flat_map(pool: A) { this.entries = vector<map_entry<K, V>, A>(move pool) }
+
+    fun size(): usize = this.entries.size()
+    fun empty(): bool = this.entries.empty()
+    fun reserve(count: usize) { this.entries.reserve(count) }
+    fun clear() { this.entries.clear() }
+    fun iterator(): map_iterator<K, V, A> = map_iterator<K, V, A>(this.entries, this.entries.version())
+
+    /** Index of the first key not less than key, or size() if none exists. */
+    fun lower_bound(view key: K): usize {
+        var first: usize = 0
+        var end = this.size()
+        while (first < end) {
+            val middle = first + (end - first) / 2
+            if (collection_less<K>(this.entries[middle].first, key)) first = middle + 1
+            else end = middle
+        }
+        return first
+    }
+
+    /** Returns the pair at a zero-based sorted position. Invalid positions stop execution. */
+    fun entry_at(index: usize): pair<K, V> =
+        pair<K, V>(this.entries[index].first, this.entries[index].second)
+
+    private fun matches(index: usize, view key: K): bool =
+        index < this.size() && !collection_less<K>(key, this.entries[index].first)
+
+    fun contains(view key: K): bool = this.matches(this.lower_bound(key), key)
+
+    /** Returns an absent optional for a missing key. Reading a missing key with [] stops execution. */
+    fun get(view key: K): V? {
+        val index = this.lower_bound(key)
+        if (!this.matches(index, key)) return null
+        return this.entries[index].second
+    }
+
+    operator [](view key: K): V {
+        val index = this.lower_bound(key)
+        if (!this.matches(index, key)) fastfail()
+        return this.entries[index].second
+    }
+
+    operator []=(move key: K, move value: V) { discard this.put(move key, move value) }
+
+    /** Returns true on insertion. An equivalent key retains its identity and receives the new value. */
+    fun put(move key: K, move value: V): bool {
+        val index = this.lower_bound(key)
+        if (this.matches(index, key)) {
+            this.entries[index].second = move value
+            return false
+        }
+        val end = this.size()
+        this.entries.push_back(map_entry<K, V>(move key, move value))
+        for (var i = end; i > index; i -= 1) this.entries.swap_at(i, i - 1)
+        return true
+    }
+
+    /** Removes the equivalent key if present. */
+    fun remove(view key: K): bool {
+        val index = this.lower_bound(key)
+        if (!this.matches(index, key)) return false
+        for (var i = index + 1; i < this.size(); i += 1) this.entries.swap_at(i - 1, i)
+        discard this.entries.pop_back()
+        return true
+    }
+}
+
+/** Visits keys in the same order as the underlying map. */
+class key_iterator<T, C = map_iterator<T, bool, allocator<map_entry<T, bool>>>>(private val cursor: C) : iterator<T> {
+    fun has_next(): bool = this.cursor.has_next()
+    fun next(): T = this.cursor.next().first
+}
+
+/** Distinct keys with the same hash and equality requirements as hash_map. */
+class hash_set<T, A = allocator<map_entry<T, bool>>, B = allocator<usize>> : iterable<T>, sized {
+    private val items: hash_map<T, bool, A, B>
+    hash_set() : this(A())
+    hash_set(pool: A) { this.items = hash_map<T, bool, A, B>(move pool) }
+    hash_set(pool: A, indices: B) { this.items = hash_map<T, bool, A, B>(move pool, move indices) }
+
+    fun size(): usize = this.items.size()
+    fun empty(): bool = this.items.empty()
+    fun reserve(count: usize) { this.items.reserve(count) }
+    fun clear() { this.items.clear() }
+    fun contains(view value: T): bool = this.items.contains(value)
+    /** Returns false if an equivalent value is already present. */
+    fun insert(move value: T): bool = this.items.put(move value, true)
+    fun remove(view value: T): bool = this.items.remove(value)
+    fun iterator(): key_iterator<T, map_iterator<T, bool, A>> = key_iterator<T, map_iterator<T, bool, A>>(this.items.iterator())
+}
+
+/** Distinct keys in a sorted array. Insertions and removals can shift a linear number of keys. */
+class flat_set<T, A = allocator<map_entry<T, bool>>> : iterable<T>, sized {
+    private val items: flat_map<T, bool, A>
+    flat_set() : this(A())
+    flat_set(pool: A) { this.items = flat_map<T, bool, A>(move pool) }
+
+    fun size(): usize = this.items.size()
+    fun empty(): bool = this.items.empty()
+    fun reserve(count: usize) { this.items.reserve(count) }
+    fun clear() { this.items.clear() }
+    fun contains(view value: T): bool = this.items.contains(value)
+    /** Returns false if an equivalent value is already present. */
+    fun insert(move value: T): bool = this.items.put(move value, true)
+    fun remove(view value: T): bool = this.items.remove(value)
+    fun lower_bound(view value: T): usize = this.items.lower_bound(value)
+    fun at(index: usize): T = this.items.entry_at(index).first
+    fun iterator(): key_iterator<T, map_iterator<T, bool, A>> = key_iterator<T, map_iterator<T, bool, A>>(this.items.iterator())
+}
+
+/** Distinct keys in a red-black tree. Lookup, insertion, removal and rank take logarithmic time. */
+class set<T, A = allocator<tree_node<T, bool>>> : iterable<T>, sized {
+    private val items: map<T, bool, A>
+    set() : this(A())
+    set(pool: A) { this.items = map<T, bool, A>(move pool) }
+
+    fun size(): usize = this.items.size()
+    fun empty(): bool = this.items.empty()
+    fun reserve(count: usize) { this.items.reserve(count) }
+    fun clear() { this.items.clear() }
+    fun contains(view value: T): bool = this.items.contains(value)
+    /** Returns false if an equivalent value is already present. */
+    fun insert(move value: T): bool = this.items.put(move value, true)
+    fun remove(view value: T): bool = this.items.remove(value)
+    fun lower_bound(view value: T): usize = this.items.lower_bound(value)
+    fun at(index: usize): T = this.items.entry_at(index).first
+    fun iterator(): key_iterator<T, tree_iterator<T, bool, A>> = key_iterator<T, tree_iterator<T, bool, A>>(this.items.iterator())
+}

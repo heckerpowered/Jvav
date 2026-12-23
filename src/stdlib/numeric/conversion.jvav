@@ -22,7 +22,7 @@ constexpr fun fits_int(value: int64): bool = value >= -2147483648 && value <= 21
 constexpr fun saturating_int(value: int64): int {
     if (value < -2147483648) return -2147483648
     if (value > 2147483647) return 2147483647
-    return (int)value
+    return value as int
 }
 
 /**
@@ -30,21 +30,21 @@ constexpr fun saturating_int(value: int64): int {
  *
  * On overflow the result is `2147483647` or `-2147483648`, whichever is closer.
  */
-constexpr fun saturating_add(left: int, right: int): int = saturating_int((int64)left + right)
+constexpr fun saturating_add(left: int, right: int): int = saturating_int(left as int64 + right)
 
 /**
  * Returns the difference of two integers, limited to the signed 32-bit range.
  *
  * On overflow the result is `2147483647` or `-2147483648`, whichever is closer.
  */
-constexpr fun saturating_sub(left: int, right: int): int = saturating_int((int64)left - right)
+constexpr fun saturating_sub(left: int, right: int): int = saturating_int(left as int64 - right)
 
 /**
  * Returns the product of two integers, limited to the signed 32-bit range.
  *
  * On overflow the result is `2147483647` or `-2147483648`, whichever is closer.
  */
-constexpr fun saturating_mul(left: int, right: int): int = saturating_int((int64)left * right)
+constexpr fun saturating_mul(left: int, right: int): int = saturating_int(left as int64 * right)
 
 /** Returns `-1` for a negative integer, `0` for zero and `1` for a positive integer. */
 constexpr fun int.sign(): int = sign(this)

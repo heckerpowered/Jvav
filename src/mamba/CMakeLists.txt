@@ -109,7 +109,7 @@ foreach(platform IN ITEMS linux darwin android ios uefi)
 endforeach()
 set(library_entries "")
 foreach(module IN ITEMS
-    algorithm/algorithm ascii/ascii atomic/atomic bit/bit build/project functional/functional
+    algorithm/algorithm algorithm/ordering algorithm/ranges ascii/ascii atomic/atomic bit/bit build/project functional/functional
     crypto/primitives crypto/field25519 crypto/field25519.extension crypto/x25519
     crypto/aes crypto/sha2 crypto/sha3 crypto/ed25519 crypto/mlkem
     crypto/hmac crypto/hkdf crypto/tls13 crypto/aes_gcm crypto/aes_ccm
@@ -119,7 +119,8 @@ foreach(module IN ITEMS
     cryptography/storage cryptography/bytes cryptography/hash cryptography/mac
     cryptography/random cryptography/aead cryptography/keys cryptography/x25519.extension
     cryptography/ecdh cryptography/verify cryptography/ml_kem
-    collections/vector format/integer format/print intrinsic/intrinsic
+    collections/vector collections/maps collections/tree collections/queues collections/list collections/bit_set sequence/sequence
+    format/integer format/print intrinsic/intrinsic
     intrinsic/architecture intrinsic/aarch64/aarch64 intrinsic/aarch64/abi
     intrinsic/aarch64/atomic intrinsic/aarch64/cpu_feature intrinsic/aarch64/floating
     intrinsic/aarch64/integer intrinsic/aarch64/memory intrinsic/aarch64/system intrinsic/aarch64/vector
@@ -129,7 +130,7 @@ foreach(module IN ITEMS
     math/integer math/floating math/hosted memory/bytes memory/span memory/resource memory/allocator memory/indirect meta/meta net/tcp net/device net/posix net/darwin net/linux net/windows
     async/async coroutine/coroutine numeric/conversion random/random vulkan/shader
     runtime/fastfail io/io io/transfer io/scan io/buffer io/decimal_arm64 io/file io/file_device
-    io/print_buffer io/buffer.extension io/file.extension io/tcp.extension string/view string/utf8 utility/utility
+    io/print_buffer io/buffer.extension io/file.extension io/tcp.extension string/view string/utf8 utility/utility utility/hash
     io/device io/hosted io/posix io/windows io/provider system/streams system/provider
     system/arguments_posix system/arguments_windows system/android/errno system/ios/errno
     ${windows_modules} ${system_modules} system/uefi/status

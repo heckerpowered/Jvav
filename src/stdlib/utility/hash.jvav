@@ -1,0 +1,64 @@
+namespace std.utility
+
+import std.math
+
+/**
+ * A hash for use with equality-based containers. Equal keys must have equal
+ * codes. The code need only remain stable while the key is in a container.
+ */
+concept interface Hashable {
+    /** Returns the hash code of this value. */
+    fun hash_code(): usize
+}
+
+/** Returns the low machine word of an integer as a hash code. */
+inline fun T.hash_code<T>(): usize where integer_number<T> = this as usize
+/** Returns one for true and zero for false. */
+inline fun bool.hash_code(): usize = this ? 1 : 0
+/** Returns the numeric UTF-8 code unit. */
+inline fun char8.hash_code(): usize = this as usize
+/** Returns the numeric UTF-16 code unit. */
+inline fun char16.hash_code(): usize = this as usize
+/** Returns the numeric UTF-32 code unit. */
+inline fun char32.hash_code(): usize = this as usize
+
+/** Hashes the binary representation, treating both signed zeros alike. */
+inline fun double.hash_code(): usize {
+    if (this == 0.0) return 0
+    var value = this
+    unsafe { return *(&value as uint64*) as usize }
+}
+
+/** Hashes the exact value after widening to double. */
+inline fun float.hash_code(): usize = (this as double).hash_code()
+
+private fun hash_text<Text>(text: Text): usize {
+    var result: usize = 0
+    for (i in 0..<text.size()) result = result * 31 + (text[i] as usize)
+    return result
+}
+
+/** Hashes the UTF-8 code units in order. */
+fun string.hash_code(): usize = hash_text(this)
+/** Hashes the UTF-16 code units in order. */
+fun string16.hash_code(): usize = hash_text(this)
+/** Hashes the UTF-32 code units in order. */
+fun string32.hash_code(): usize = hash_text(this)
+/** Hashes a borrowed sequence of UTF-8 code units. */
+fun string_view.hash_code(): usize = hash_text(this)
+/** Hashes a borrowed sequence of UTF-16 code units. */
+fun string16_view.hash_code(): usize = hash_text(this)
+/** Hashes a borrowed sequence of UTF-32 code units. */
+fun string32_view.hash_code(): usize = hash_text(this)
+
+// The compiler provides the base component. Select only this declaration's
+// own fields, including private storage, without hashing padding or addresses.
+private fun hash_fields<T>(value: view T, seed: usize): usize {
+    var result = seed
+    for constexpr (field in typeof(T).all_fields) {
+        if constexpr (!field.is_static && field.declaring_type == typeof(T)) {
+            unsafe { result = result * 31 + field.get(value).hash_code() }
+        }
+    }
+    return result
+}

@@ -3,6 +3,7 @@ namespace std.collections
 import std.memory
 import std.memory.allocator
 import std.runtime
+import std.utility
 
 /**
  * Exposes an element count so callers can check for an empty collection or reserve space before a
@@ -78,12 +79,114 @@ concept interface iterable<T> {
         for (item in this) action(item)
     }
 
-    /**
-     * Calls `action` once per element in traversal order. The action borrows its captures for the
-     * duration of the call.
-     */
-    fun forEach(inline action: (T) -> void) {
-        for (item in this) action(item)
+    /** Returns null for an empty traversal. Stops after the first item. */
+    fun first(): T? {
+        for (item in this) return item
+        return null
+    }
+
+    /** Returns null for an empty traversal. */
+    fun last(): T? {
+        var result: T? = null
+        for (item in this) result = item
+        return result
+    }
+
+    /** Returns the sole item or null. Never reads more than two items. */
+    fun single(): T? {
+        var result: T? = null
+        for (item in this) {
+            if (result.has_value) return null
+            result = item
+        }
+        return result
+    }
+
+    /** Stops at the first match, or returns null when there is none. */
+    fun find(inline predicate: (T) -> bool): T? {
+        for (item in this) if (predicate(item)) return item
+        return null
+    }
+
+    fun any(inline predicate: (T) -> bool): bool {
+        for (item in this) if (predicate(item)) return true
+        return false
+    }
+
+    fun all(inline predicate: (T) -> bool): bool {
+        for (item in this) if (!predicate(item)) return false
+        return true
+    }
+
+    fun none(inline predicate: (T) -> bool): bool {
+        for (item in this) if (predicate(item)) return false
+        return true
+    }
+
+    fun contains(value: T): bool {
+        for (item in this) if (item == value) return true
+        return false
+    }
+
+    fun count(): usize {
+        if constexpr (Self is sized) return this.size()
+        var total: usize = 0
+        for (item in this) total += 1
+        return total
+    }
+
+    fun count(inline predicate: (T) -> bool): usize {
+        var total: usize = 0
+        for (item in this) if (predicate(item)) total += 1
+        return total
+    }
+
+    /** Adds numeric items in traversal order with zero as the initial value. */
+    fun sum(): T {
+        var total: T = 0
+        for (item in this) total += item
+        return total
+    }
+
+    /** Accumulates in double precision and returns null for empty input. */
+    fun average(): double? {
+        var total: double = 0.0
+        var n: usize = 0
+        for (item in this) {
+            total += item as double
+            n += 1
+        }
+        if (n == 0) return null
+        return total / (n as double)
+    }
+
+    /** Preserves traversal order within each group. */
+    fun group_by<K>(inline key: (T) -> K): hash_map<K, vector<T>> {
+        val groups = hash_map<K, vector<T>>()
+        for (item in this) {
+            val k = key(item)
+            if (!groups.contains(k)) groups[k] = vector<T>()
+            groups[k].push_back(item)
+        }
+        return groups
+    }
+
+    /** The last item for a key wins. */
+    fun associate_by<K>(inline key: (T) -> K): hash_map<K, T> {
+        val result = hash_map<K, T>()
+        for (item in this) result[key(item)] = item
+        return result
+    }
+
+    /** Returns the matches first and the other items second, both in input order. */
+    fun partition(inline predicate: (T) -> bool): pair<vector<T>, vector<T>> {
+        val yes = vector<T>()
+        val no = vector<T>()
+        for (item in this) {
+            if (predicate(item)) yes.push_back(item)
+            else no.push_back(item)
+        }
+        return make_pair(yes, no)
     }
 }
 
@@ -145,15 +248,176 @@ struct span_iterator<T> {
 
 /**
  * Stores elements contiguously and grows as values are appended. Copies of a vector reference
- * share the same collection.
+ * share the same collection. Inserting an element copies its value. For a class, that value
+ * is a reference to the same object.
  *
  * **Example** Create an empty collection with `vector<int>()` and append a value with
  * `push_back(42)`. Pass an allocator to `vector<T, A>(pool)` to supply storage.
  *
- * The last reference releases the buffer through the stored allocator. Adding or removing
- * elements invalidates outstanding iterators.
+ * The last reference destroys the elements, releases the buffer through the stored allocator
+ * and then destroys that allocator. Adding or removing elements invalidates outstanding iterators.
  */
-class vector<T, A = allocator<T>> : iterable<T>, sized {
+class vector<T, A = allocator<T>>(private var pool: A) : iterable<T>, sized {
+    vector() : this(A())
+
+    // Only [0, length) contains live elements. For a class, T is a handle.
+    private var data: T* = null
+    private var length: usize = 0
+    private var reserved: usize = 0
+    private var revision: usize = 0
+    private var resizing: bool = false
+
+    private fun check_access() {
+        if (this.resizing) fastfail()
+    }
+
+    /** Returns the live element count. */
+    fun size(): usize {
+        this.check_access()
+        return this.length
+    }
+
+    /** Returns the number of elements that fit before the next allocation. */
+    fun capacity(): usize {
+        this.check_access()
+        return this.reserved
+    }
+
+    /** Changes on insertion and removal, including a nonempty clear. */
+    fun version(): usize {
+        this.check_access()
+        return this.revision
+    }
+
+    private noexcept fun allocate_slots(count: usize): T* {
+        // Older handle allocators expose untyped reference slots.
+        if constexpr (typeof(this.pool.allocate(count)) == typeof(void**)) {
+            if constexpr (sizeof(T) != sizeof(void*)) fastfail()
+            unsafe { return this.pool.allocate(count) as void* as T* }
+        } else {
+            return this.pool.allocate(count)
+        }
+    }
+
+    private noexcept fun release_slots() {
+        if (this.data == null) return
+        unsafe {
+            if constexpr (typeof(this.pool.allocate(this.reserved)) == typeof(void**)) {
+                this.pool.deallocate(this.data as void* as void**, this.reserved)
+            } else {
+                this.pool.deallocate(this.data, this.reserved)
+            }
+        }
+    }
+
+    /** Reserves at least count slots without changing the size or iterator positions. */
+    fun reserve(count: usize) {
+        this.check_access()
+        if (count <= this.reserved) return
+        if (count > usize.max_value / sizeof(T)) fastfail()
+        this.resizing = true
+        val next = this.allocate_slots(count)
+        unsafe {
+            if (next == null || next as uintptr % alignof(T) != 0) fastfail()
+            val slots = allocator<T>()
+            val source = span<T>(this.data, this.length)
+            val destination = span<T>(next, count)
+            for (var i: usize = 0; i < this.length; i += 1) {
+                val old = &source[i]
+                slots.construct_at(&destination[i], move old[0])
+            }
+        }
+        this.release_slots()
+        this.data = next
+        this.reserved = count
+        this.resizing = false
+    }
+
+    /** Appends a value. Growth doubles capacity until the maximum representable size. */
+    fun push_back(move value: T) {
+        this.check_access()
+        if (this.length == this.reserved) {
+            val limit = usize.max_value / sizeof(T)
+            if (this.length == limit) fastfail()
+            if (this.reserved == 0) this.reserve(1)
+            else if (this.reserved > limit / 2) this.reserve(limit)
+            else this.reserve(this.reserved * 2)
+        }
+        this.resizing = true
+        unsafe {
+            val slots = span<T>(this.data, this.reserved)
+            allocator<T>().construct_at(&slots[this.length], move value)
+        }
+        this.length += 1
+        this.revision += 1
+        this.resizing = false
+    }
+
+    /** Transfers the last element to the caller. An empty vector stops execution. */
+    fun pop_back(): T {
+        this.check_access()
+        if (this.length == 0) fastfail()
+        this.resizing = true
+        this.length -= 1
+        this.revision += 1
+        val last = unsafe &span<T>(this.data, this.reserved)[this.length]
+        val result = unsafe move last[0]
+        this.resizing = false
+        return result
+    }
+
+    /** Borrows a live element. Growth and structural changes invalidate the loan. */
+    operator [](index: usize): mut ref T {
+        this.check_access()
+        if (index >= this.length) fastfail()
+        unsafe { return ref span<T>(this.data, this.length)[index] }
+    }
+
+    /** Replaces a live element without invalidating iterators. */
+    operator []=(index: usize, move value: T) {
+        this.check_access()
+        if (index >= this.length) fastfail()
+        unsafe { span<T>(this.data, this.length)[index] = move value }
+    }
+
+    /** Exchanges two live elements without copying them or invalidating iterators. */
+    fun swap_at(first: usize, second: usize) {
+        this.check_access()
+        if (first >= this.length || second >= this.length) fastfail()
+        if (first == second) return
+        this.resizing = true
+        unsafe {
+            val data = span<T>(this.data, this.length)
+            val a = &data[first]
+            val b = &data[second]
+            val value = move a[0]
+            val slots = allocator<T>()
+            slots.construct_at(a, move b[0])
+            slots.construct_at(b, move value)
+        }
+        this.resizing = false
+    }
+
+    /** Destroys elements in reverse order and keeps the reserved storage. */
+    fun clear() {
+        this.check_access()
+        if (this.length == 0) return
+        this.resizing = true
+        this.revision += 1
+        val slots = allocator<T>()
+        while (this.length != 0) {
+            this.length -= 1
+            unsafe { slots.destroy_at(&span<T>(this.data, this.reserved)[this.length]) }
+        }
+        this.resizing = false
+    }
+
+    ~vector() {
+        this.clear()
+        this.resizing = true
+        this.release_slots()
+    }
+
     /**
      * Returns a fresh iterator positioned before the first element. Calling this method again
      * starts an independent traversal.
