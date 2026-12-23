@@ -1,0 +1,48 @@
+namespace stdlib_tests.io
+
+import std.io
+import std.io.buffer
+import std.memory
+import std.testing
+
+[test]
+fun scatter_ranges_borrow_live_strings_across_array_writes() {
+    val left = "left"
+    val right = "right"
+    var parts: io_scatter[2] = {}
+    parts[0] = io_scatter(string_view(left).as_bytes())
+    parts[1] = io_scatter(string_view(right).as_bytes())
+    assert_true(parts[0].bytes.length == 4)
+    assert_true(parts[1].bytes.length == 5)
+    assert_true(parts[0].bytes[0] == 0x6c)
+    assert_true(parts[1].bytes[4] == 0x74)
+}
+
+[test]
+fun failed_print_keeps_the_published_buffer_prefix() {
+    val buffer = memory_buffer(4)
+    assert_true(print(buffer, "12"))
+    assert_false(println(buffer, "34"))
+    assert_true(buffer.size == 2)
+    assert_true(print(buffer, "34"))
+    var number = 0
+    assert_true(scan(buffer, number))
+    assert_equals(1234, number)
+}
+
+[test]
+fun partial_write_reports_progress_and_rewind_preserves_bytes() {
+    val buffer = memory_buffer(2)
+    val source: uint8[3] = { 10, 20, 30 }
+    val written = buffer.write_some(span<view uint8>(source))
+    assert_true(written.bytes == 2)
+    assert_equals(-5, written.error)
+    var byte: uint8[1] = {}
+    assert_true(buffer.read_some(span<uint8>(byte)).bytes == 1)
+    assert_true(byte[0] == 10)
+    buffer.rewind()
+    assert_true(buffer.read_some(span<uint8>(byte)).bytes == 1)
+    assert_true(byte[0] == 10)
+    buffer.clear()
+    assert_true(buffer.size == 0 && buffer.cursor == 0)
+}

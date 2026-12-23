@@ -1,0 +1,38 @@
+namespace stdlib_tests.sequence
+
+import std.sequence
+import std.testing
+
+var visits = 0
+
+private fun even(value: int): bool {
+    visits += 1
+    return value % 2 == 0
+}
+
+[test]
+fun take_stops_the_filter_after_the_last_requested_match() {
+    val values = range(1, 100).filter { even(it) }.take(2)
+    assert_equals(0, visits)
+    var cursor = values.iterator()
+    assert_true(cursor.has_next())
+    assert_true(cursor.has_next())
+    assert_equals(2, visits)
+    assert_equals(2, cursor.next())
+    assert_equals(4, cursor.next())
+    assert_false(cursor.has_next())
+    assert_equals(4, visits)
+}
+
+[test]
+fun chunked_keeps_the_partial_tail_and_windowed_drops_it() {
+    val values = range(1, 6)
+    val chunks = values.chunked(2).to_vector()
+    assert_true(chunks.size() == 3)
+    assert_true(chunks[2].size() == 1)
+    assert_equals(5, chunks[2][0])
+    val windows = values.windowed(2, 2).to_vector()
+    assert_true(windows.size() == 2)
+    assert_equals(3, windows[1][0])
+    assert_equals(4, windows[1][1])
+}

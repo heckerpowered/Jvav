@@ -1,0 +1,46 @@
+namespace stdlib_tests.collections
+
+import std.collections
+import std.testing
+
+[test]
+fun vector_reserve_keeps_existing_iterator_position() {
+    val values = vector<string>()
+    values.push_back("first")
+    values.push_back("second")
+    val cursor = values.iterator()
+    assert_equals("first", cursor.next())
+    values.reserve(values.capacity() + 1)
+    assert_true(values.size() == 2)
+    assert_equals("second", cursor.next())
+    assert_false(cursor.has_next())
+}
+
+[test]
+fun deque_preserves_logical_order_across_wrap_and_growth() {
+    val items = deque<int>()
+    for (var i = 0; i < 8; i += 1) items.push_back(i)
+    for (var i = 0; i < 5; i += 1) assert_equals(i, items.pop_front())
+    for (var i = 8; i < 32; i += 1) items.push_back(i)
+    items.push_front(4)
+    assert_equals(31, items.pop_back())
+    for (var i = 4; i < 31; i += 1) assert_equals(i, items.pop_front())
+    assert_true(items.empty())
+}
+
+[test]
+fun hash_map_replacement_and_removal_preserve_other_keys() {
+    val entries = hash_map<int, string>()
+    assert_true(entries.put(1, "one"))
+    assert_true(entries.put(2, "two"))
+    assert_true(entries.put(3, "three"))
+    assert_false(entries.put(2, "updated"))
+    assert_true(entries.size() == 3)
+    assert_true(entries.remove(1))
+    assert_false(entries.remove(1))
+    assert_false(entries.contains(1))
+    assert_equals("updated", entries[2])
+    assert_equals("three", entries[3])
+    assert_true(entries.put(1, "again"))
+    assert_equals("again", entries[1])
+}
