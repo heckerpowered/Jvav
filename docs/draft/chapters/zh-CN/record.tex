@@ -6,13 +6,13 @@
 \question{O01}{源文本}{允许哪些源码编码？如何规范化含非 ASCII 字符的标识符？字符串字面量和注释中可以出现哪些字节序列？}
 \question{O02}{语法}{还有哪些位置可以使用分隔符？如何区分状态转移结果与块？}
 \question{O03}{数值类型}{浮点运算如何对结果舍入并处理特殊值？}
-\question{O04}{对象身份与所有权}{对象身份和存储期由什么决定？复制和析构如何影响资源？移动后对象身份是否保留？以 \code{move} 传入实参时，谁负责析构？程序能观察哪些操作？实现可以省略哪些操作？}
+\question{O04}{对象身份与所有权}{超出 \clause{access.move} 的范围时，自引用和外部可观察的地址如何限制搬移和存储复用？}
 \end{draftclause}
 
 \begin{draftclause}{程序结构}{open.program}
 
 \question{O05}{模块与初始化}{导入如何使公开名字跨模块可见？入口点由什么决定？在初始化式执行前读取变量会发生什么？}
-\question{O06}{声明}{保留哪些值类别？按 \clause{access.param.mut}，可变形参能接受哪些临时对象和转换后的实参？}
+\question{O06}{声明}{还需要哪些值类别？根据 \clause{access.param.mut}，转换后的哪些实参可保留可写权限？}
 \question{O07}{求值顺序}{除 \clause{expr.args} 规定的调用顺序外，操作数和赋值目标按何种顺序求值？转移的计算与应用之间有怎样的先后关系？}
 \question{O08}{副作用}{\code{transition fun} 如何约束调用？内存分配、可变借用、间接调用和请求延迟计算的结果如何影响所在函数的纯度？}
 \end{draftclause}
@@ -22,8 +22,8 @@
 
 \begin{draftclause}{访问与身份}{open.access}
 
-\question{O09}{借用}{借用、再借用或临时对象的生存期由什么决定？哪些别名能与可变路径共存？移动后哪些借用仍然有效？闭包或延迟计算能将视图保留多久？}
-\question{O10}{修饰符}{字段、形参、结果、泛型声明和可调用类型上允许哪些修饰符组合？何时需要考虑顺序？如何将等价组合规范化？}
+\question{O09}{借用}{再借用时哪些重叠别名可以共存？通过延迟计算借用时，在 \clause{access.source} 之外还需要哪些规则？}
+\question{O10}{修饰符}{泛型声明和可调用类型还需要哪些修饰符组合？如何规范化等价的组合？}
 \question{O11}{转移的根对象}{调用如何将对象绑定为转移的根对象？类型系统如何区分输入与结果？在嵌套调用中或有多个候选对象时，如何选择根对象？}
 \question{O12}{有效性与重放}{哪些写入使保存的转移失效？分量被读取、仅被写入或既不在读集也不在写集，对结论有何影响？复用存储或应用过期结果时会发生什么？}
 \end{draftclause}
@@ -49,9 +49,9 @@
 
 \begin{draftclause}{语言与平台接口}{open.platform}
 
-\question{O21}{语言设施}{继承、分派和运算符遵循哪些规则？带类型信息的变换何时发生？如何处理生成的名字、宏卫生性和副作用？}
+\question{O21}{语言设施}{继承和多态记录采用何种布局和外部 ABI？被重写的声明给出不同默认实参时，通过派生类型调用如何省略该实参？带类型信息的变换如何保留名称和副作用？}
 \question{O22}{库与外部调用}{错误和副作用如何跨接口传递？除直接调用外，指针生存期、资源所有权和函数类型的兼容性由什么决定？}
-\question{O23}{诊断与符合性}{哪些违规情形必须给出诊断？如何区分程序错误与尚未支持的特性？符合性声明适用哪些限制和扩展规则？}
+\question{O23}{诊断与符合性}{哪些违规须诊断？何时诊断必然失败的可选值访问？如何区分不支持的特性和程序错误？符合性声明适用哪些限制？}
 \question{O24}{失败与终止}{哪些失败和陷阱可被观察？资源限制与不终止如何影响程序行为？何时可以省略、重复纯计算或调整纯计算的顺序？}
 \end{draftclause}
 
@@ -64,9 +64,13 @@
 
 \pnum 行注释和块注释分隔词法单元。判断 \code{return} 语句是否带有操作数时，注释中的物理换行仍然计入（\clause{lex.comment}、\clause{lex.syntax}）。
 
-\pnum 十进制浮点字面量具有 \code{double} 类型，可以包含指数部分（\clause{lex.float}）。
+\pnum \code{float} 和 \code{double} 支持无损隐式转换。\code{as}、\code{as?}、\code{is} 和 \code{!is} 表达转换和类型测试（\clause{expr.cast}）。转换运算符可为隐式或 \code{explicit}（\clause{expr.conversion}）。
 
-\pnum 三段式 \code{for} 循环头以分号分隔各部分。\code{for} 语句可遍历半开或闭整数区间（\clause{stmt.iteration}）。
+\pnum 枚举成员可携带数据并声明方法（\clause{dcl.enum}）。匹配成功的成员提供已收窄的接收者（\clause{stmt.selection}）。可选值可嵌套，支持 \code{?:}、\code{!!} 和安全访问（\clause{except.optional}）。
+
+\pnum 结构体和类支持成员访问控制、继承、类型名构造、字段默认初始化、\code{init} 块和析构函数（\clause{storage.construct}、\clause{class.access}、\clause{access.dtor}）。普通接口支持运行时分派（\clause{temp.dynamic}）。
+
+\pnum 选择和循环可以产生值。\code{break} 可向外围循环提供结果（\clause{expr.control}、\clause{expr.loop}）。编译期循环可展开范围、形参包和反射查询（\clause{temp.for}、\clause{temp.reflect}）。
 \end{draftclause}
 
 \begin{draftclause}{函数}{revision.functions}
@@ -75,7 +79,7 @@
 
 \pnum 函数调用允许命名实参和运行时默认表达式。显式实参按源码顺序求值，随后按形参声明顺序求值所需的默认表达式（\clause{expr.args}）。
 
-\pnum 二元算术运算符可以为结构体定义重载（\clause{expr.operator}）。在 \code{constant\_time} 函数中，选定的重载必须通过恒定时间检查（\clause{expr.constant.time}）。
+\pnum 可以为结构体和类定义前缀及二元运算符重载（\clause{expr.operator}）。在 \code{constant\_time} 函数中，选定的重载必须通过恒定时间检查（\clause{expr.constant.time}）。
 
 \pnum 关键字 \code{static} 可在结构体或类中声明无需对象即可调用的成员函数（\clause{expr.method}）。
 
@@ -96,7 +100,7 @@
 
 \pnum 第 \ref{topic:25} 节提出目标架构契约、指令编码、直接调用指令（\clause{arch.call}）以及函数间调用的规则（\clause{arch.abi}、\clause{arch.linkage}）。
 
-\pnum 第 \ref{topic:18} 至 \ref{topic:24} 节讨论形参访问、所有权与析构、具有指定根对象的状态转移、延迟求值、上下文形参与值的表示。第 \ref{topic:28} 至 \ref{topic:30} 节沿用 J0001 的问题编号。
+\pnum 第 \ref{topic:18}–\ref{topic:24} 节讨论锁保留、状态转移、延迟求值、上下文形参和值表示。第 \ref{topic:28}–\ref{topic:30} 节保留 J0001 的问题标识符。
 
 \pnum 锁保留提案允许线程在两个相邻临界区之间持续持有互斥锁，两个锁凭证的生存期均不延长（\clause{thread.lock.retention}）。
 \end{draftclause}

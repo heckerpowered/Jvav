@@ -4,7 +4,7 @@
 \lead{函数可以返回结果，也可以传播异常。只要推导出的异常集合为空，调用方就能依赖这项保证，即使定义中省略了 \code{noexcept}。}
 
 \begin{draftclause}{抛出与传播}{except.throw}
-\pnum \code{throw} 的操作数必须具有枚举类型。该语句对操作数求值一次，抛出所得的值。若求值本身抛出异常，则传播求值时抛出的异常。
+\pnum \code{throw} 的操作数必须具有无载荷的枚举类型。该语句对操作数求值一次，抛出所得的值。若求值本身抛出异常，则传播求值时抛出的异常。
 
 \pnum 抛出异常后，执行转入匹配的处理器（\clause{except.handle}），跳过当前路径上在此之前尚未执行的操作。若本次调用中没有匹配的处理器，调用将同一异常值传给调用方。普通调用无需标记。已经发生的副作用仍然有效。
 
@@ -16,7 +16,7 @@
 \begin{draftclause}{异常集合的推导}{except.infer}
 \pnum 异常集合包含可能向外传播的枚举值。若抛出的值是已知的枚举成员，则计入该成员。否则计入操作数类型的全部成员。调用引入实参求值可能产生的异常和被调用函数的异常集合。外部调用不允许 Jvav 异常跨越外部接口（\issue{O22}）。
 
-\pnum 没有备用实现的非可选动态导入还引入 \code{dynamic\_import\_error}。此异常在 Jvav 一侧产生，不属于枚举类型，可由无模式的 \code{catch} 或 \code{try?} 处理。有备用实现时，改为计入该实现可能传播的异常（\clause{platform.dynamic}）。
+\pnum 无兜底的必需动态导入在解析失败时产生 \code{dynamic\_import\_error}（\clause{platform.dynamic}）。有兜底时计入兜底的逃逸异常。可能失败的 \code{!!}、可选载荷访问或 \code{as} 运行时向下转换计入相应的检查异常。这些运行时异常可由无模式的 \code{catch} 或 \code{try?} 处理。已证明成功的检查不计入该异常。
 
 \pnum 对可达路径上的异常集合取并集。常量短路求值跳过的操作数不参与推导。每个异常交由首个匹配的处理器处理，计入从该处理器向外传播的异常。对于相互递归的定义，跨文件取满足这些规则的最小异常集合。
 
@@ -39,7 +39,7 @@
 
 \pnum 若没有匹配的处理器，则继续在外一层受保护块中查找。同一受保护块的处理器不相互保护。受保护块正常完成时，跳过其全部处理器。
 
-\pnum 在产生值的 \code{try} 表达式中，每个块包含一个表达式。受保护表达式决定结果类型。各处理器的结果必须可转换为该类型。语句形式的 \code{try} 允许使用普通语句块。
+\pnum 产生值的受保护块和处理块可含多条语句，以末尾表达式为结果。适用 \clause{expr.control} 的共同结果规则。语句形式的 \code{try} 允许普通语句块。
 
 \begin{lstlisting}[language=Jvav]
 enum input_error { negative, too_large }
@@ -60,10 +60,32 @@ pure fun bounded(n: int): int {
 \example{\code{bounded} 的异常集合为空。移除最后一个处理器后，\code{input\_error.too\_large} 可以向外传播。此时再给函数加上 \code{noexcept}，该定义就非良构。}
 \end{draftclause}
 
-\begin{draftclause}{可选结果与强制求值}{except.optional}
-\pnum 对于类型为 \code{T} 的整数、\code{double}、\code{bool}、字符串或枚举操作数，\code{try?} 产生一个 \code{T?} 值。成功时它包含所得结果，发生异常时它为空。表达式 \code{x ?? y} 对 \code{x} 求值一次。若其中有值，则使用该值。否则才对 \code{y} 求值，并将结果转换为 \code{T}。\code{y} 产生的异常照常传播。
+\begin{draftclause}{可选值与检查访问}{except.optional}
 
-\pnum 表达式 \code{try! e} 在成功时给出 \code{e} 的结果。若 \code{e} 抛出异常，则引发 Jvav 处理器无法捕获的失败。两种形式都只对操作数求值一次，均不捕获陷阱。
+\pnum \code{T?} 为空或包含一个类型为 \code{T} 的值。所存载荷须有有限布局。\code{void} 不能作为载荷。按载荷类型复制、移动和析构有值的载荷。可选性本身无需单独分配。\code{T??} 区分外层为空与外层有值且内层为空。
 
-\pnum 常量求值期间也适用异常处理规则。若异常逃逸出强制常量求值或文件初始化过程，则程序非良构。
+\pnum 类型为 \code{T} 的值可隐式包装为有值的 \code{T?}。\code{null} 根据目标类型表示空的可选值或空指针。\code{x.has\_value} 恰在 \code{x} 有值时为真。将可选值与 \code{null} 比较可测试是否为空。需要消歧时对字面量使用 \code{as}。
+
+\begin{lstlisting}[language=Jvav]
+fun distinct_states(): bool {
+    val empty: int? = null
+    val outer: int?? = empty
+    val address: int*? = null as int*
+    return outer.has_value && !outer!!.has_value && address.has_value
+}
+\end{lstlisting}
+
+\example{\code{address} 包含一个空指针。若仅用 \code{null} 初始化，则外层可选值为空。}
+
+\pnum 初始化、赋值、传参、返回和运算符匹配均无 \code{T?} 到 \code{T} 的隐式转换。重载可以直接接受可选值。在已证明稳定表达式有值的路径上，读取时可以采用载荷类型。分支、短路运算、提前退出、契约或成功的检查都可提供证明。写入、别名修改或调用可能使事实失效时须重新证明。
+
+\clausebreak
+\pnum 后缀 \code{x!!} 对 \code{x} 求值一次，立即检查并解包一层。可选接收者的普通成员访问在访问载荷成员时检查是否有值。两种操作在无值时均抛出可捕获异常。已证明有值时无需运行时检查。
+
+\pnum \code{x ?: y} 对 \code{x} 求值一次。有值时产生载荷并跳过 \code{y}，无值时才求值 \code{y}。兜底分支可以转移控制（\clause{expr.control}）。选择只检查是否有值。已求值操作数的异常正常传播。
+
+\pnum \code{?.}、\code{?[i]} 和 \code{?.(args)} 开始或延续安全访问链。接收者为空时跳过后续访问、下标、实参及条件写入的右操作数。有值时执行普通访问、写权限及范围检查。后续普通成员访问可延续链。括号结束链。已有的可选结果不因安全访问链再增加一层。
+
+\clausebreak
+\pnum \code{try? e} 对 \code{e} 求值一次，成功时产生有值的结果，发生可捕获异常时产生空值。\code{try! e} 对 \code{e} 求值一次，将逃逸异常转为不可捕获的失败。两者均不捕获陷阱。常量求值期间也适用异常处理。异常逃出必需的常量求值或文件初始化式时程序不合式。
 \end{draftclause}

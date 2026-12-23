@@ -26,9 +26,55 @@ constexpr fun all<T...>(items: T...): bool
 constexpr fun any<T...>(items: T...): bool
 \end{lstlisting}
 \Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+namespace std.algorithm
+import std.collections
+import std.random
+import std.runtime
+
+fun move<T, A, B>(source: mut vector<T, A>, destination: mut vector<T, B>)
+fun reverse<C>(items: mut C)
+fun rotate<C>(items: mut C, count: usize)
+fun shuffle<C>(items: mut C, seed: uint32): uint32
+fun partial_sort<C>(items: mut C, count: usize)
+fun sort<C>(items: mut C)
+fun find<C, T>(items: view C, value: T): usize
+fun lower_bound<C, T>(items: view C, value: T): usize
+fun upper_bound<C, T>(items: view C, value: T): usize
+fun binary_search<C, T>(items: view C, value: T): bool
+fun next_permutation<C>(items: mut C): bool
+fun prev_permutation<C>(items: mut C): bool
+fun stable_sort<T, A>(items: mut vector<T, A>)
+fun sort_by<T, A, K, F: (T) -> K>(items: mut vector<T, A>, key: F)
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+namespace std.algorithm
+import std.collections
+import std.runtime
+
+fun find_if<T, A, P: (T) -> bool>(items: vector<T, A>, predicate: P): usize
+fun count_if<T, A, P: (T) -> bool>(items: vector<T, A>, predicate: P): usize
+fun fill<C, T>(items: mut C, value: T)
+fun copy<C, D>(source: C, destination: mut D)
+fun transform<T, A, U, F: (T) -> U>(items: vector<T, A>, operation: F): vector<U>
+fun partition<T, A, P: (T) -> bool>(items: mut vector<T, A>, predicate: P): usize
+fun remove_if<T, A, P: (T) -> bool>(items: mut vector<T, A>, predicate: P): usize
+fun unique<T, A>(items: mut vector<T, A>): usize
+
+enum merge_policy { both, either, left_only, common, unmatched }
+fun merge<T, A, B>(left: vector<T, A>, right: vector<T, B>): vector<T>
+fun set_union<T, A, B>(left: vector<T, A>, right: vector<T, B>): vector<T>
+fun set_difference<T, A, B>(left: vector<T, A>, right: vector<T, B>): vector<T>
+fun set_intersection<T, A, B>(left: vector<T, A>, right: vector<T, B>): vector<T>
+fun set_symmetric_difference<T, A, B>(left: vector<T, A>, right: vector<T, B>): vector<T>
+\end{lstlisting}
+\Needspace{6\baselineskip}
 \phantomsection\label{libns:std.utility}
 \begin{lstlisting}[style=synopsis]
 namespace std.utility
+
+enum ordering { less, equal, greater, unordered }
 
 struct pair<T, U> {
     val first: T
@@ -42,6 +88,28 @@ class cell<T> {
 fun make_cell<T>(value: T): cell<T>
 fun exchange<T>(slot: cell<T>, replacement: T): T
 fun cell<T>.exchange<T>(replacement: T): T
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+namespace std.utility
+import std.math
+
+concept interface Hashable {
+    fun hash_code(): usize
+}
+inline fun T.hash_code<T>(): usize where integer_number<T>
+inline fun bool.hash_code(): usize
+inline fun char8.hash_code(): usize
+inline fun char16.hash_code(): usize
+inline fun char32.hash_code(): usize
+inline fun double.hash_code(): usize
+inline fun float.hash_code(): usize
+fun string.hash_code(): usize
+fun string16.hash_code(): usize
+fun string32.hash_code(): usize
+fun string_view.hash_code(): usize
+fun string16_view.hash_code(): usize
+fun string32_view.hash_code(): usize
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.functional}

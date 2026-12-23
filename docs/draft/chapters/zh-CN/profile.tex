@@ -9,7 +9,7 @@
 \textbf{节次} & \textbf{部分} & \textbf{内容} \\\midrule
 02–11 & 语言规则 & 声明、表达式、执行、存储、纯度与异常。 \\
 12–17 & 标准库 & 接口、行为、目标平台与资料性附录。\\
-18–25 & 设计提案 & 访问、状态转移、延迟求值、上下文形参、值与目标架构。 \\
+18–25 & 设计提案 & 锁保留、状态转移、延迟求值、上下文形参、值与目标架构。 \\
 26–27 & 语法 & 声明、语句和表达式的产生式。 \\
 28–31 & 决策记录 & 未决问题与本次修订的变更。 \\
 \end{drafttable}
@@ -109,9 +109,48 @@ fun publish() {
 
 \begin{draftclause}{枚举}{dcl.enum}
 
-\pnum \code{enum} 声明引入一个独立类型，包含一个或多个具名值。同一枚举中的成员名必须互不相同。表达式 \code{color.red} 指称枚举 \code{color} 的成员 \code{red}。
+\pnum \code{enum} 引入一个独立类型，包含一个或多个名称互不相同的成员。\code{color.red} 选取 \code{color} 的 \code{red}。若所有成员都只有名称，各枚举项均为常量。这种枚举的同类型值支持相等和不等比较。枚举与整数或其他枚举之间均无隐式转换。
 
-\pnum 枚举成员是常量。同一枚举类型的值可以比较相等或不等。枚举与整数之间以及不同枚举之间均无隐式转换。
+\pnum 有载荷的枚举为和类型。每个成员是独立类型。单一匿名分量声明字段 \code{it}。两个或更多分量须全部具名。成员可声明实例方法。用载荷实参构造成员。无载荷的成员无需括号。所属和类型没有直接构造函数。
+
+\begin{lstlisting}[language=Jvav]
+enum message {
+    quit,
+    write(string),
+    shift(x: int, y: int) {
+        fun is_origin(): bool = x == 0 && y == 0
+    }
+}
+
+fun size(msg: view message): int = match (msg) {
+    message.quit -> 0
+    message.write -> it.size() as int
+    message.shift if is_origin() -> 0
+    message.shift -> this.x + y
+}
+\end{lstlisting}
+
+\example{最后一支的 \code{this} 具有类型 \code{message.shift}。第二支的 \code{it} 表示字符串载荷（\clause{stmt.selection}）。}
+
+\clausebreak
+\pnum 用成员构造式推导绑定时，\code{val} 和 \code{var} 都保留成员类型。赋值不能改变该类型。成员可隐式转换到所属枚举。需先后存入不同成员时，声明枚举类型。反方向使用类型测试、收窄或转换（\clause{expr.cast}）。
+
+\pnum 泛型枚举的成员仅依赖其载荷和方法用到的模板形参。需要完整枚举类型时，可由目标类型或其他分支补全实参。能一致确定实参时，同一枚举的不同成员以所属枚举为共同类型。
+
+\begin{lstlisting}[language=Jvav]
+enum result<T, E> { ok(T), err(E) }
+fun outcome(ready: bool): result<int, string> {
+    val success = result.ok(42)
+    val failure = result.err("later")
+    return ready ? success : failure
+}
+\end{lstlisting}
+
+\example{\code{success} 仅依赖 \code{int}，\code{failure} 仅依赖 \code{string}。}
+
+\pnum 和类型具有值语义。只构造、复制、移动和析构活跃成员的载荷。默认表示含标签和对齐满足各成员要求且能容纳最大载荷的存储。可利用载荷的无效表示编码标签。和类型本身无需隐式分配，不保证 C 布局。
+
+\pnum 成员、记录、数组或可选值构成按值包含环时不合式。每种存储的载荷须有有限大小。类引用和显式间接存储可以打断环（\clause{storage.layout}、\clause{lib.indirect}）。
 \end{draftclause}
 
 \topic{词法结构}
@@ -134,7 +173,7 @@ noalloc    isolated   noreturn   nodiscard  discard    static
 
 \pnum 关键字 \code{mut} 引入可写借用。形参 \code{view T} 引入只读借用。对于指针，\code{view T*} 限定所指对象，\code{view (T*)} 只读借用指针本身。
 
-\pnum 标识符 \code{public}、\code{private}、\code{using}、\code{distinct}、\code{class}、\code{union}、\code{pack}、\code{alignas}、\code{view}、\code{operator}、\code{constant\_time}、\code{volatile}、\code{requires} 和 \code{ensures} 在相应声明位置具有特殊含义。表达式中还有 \code{nullptr}、\code{sizeof}、\code{alignof} 和 \code{offsetof} 等写法。
+\pnum 上下文标识符仅在相应结构中有特殊含义，包括 \code{public}、\code{private}、\code{protected}、\code{internal}、\code{friend}、\code{using}、\code{distinct}、\code{class}、\code{interface}、\code{concept}、\code{union}、\code{pack}、\code{alignas}、\code{view}、\code{ref}、\code{move}、\code{delete}、\code{default}、\code{init}、\code{virtual}、\code{abstract}、\code{override}、\code{final}、\code{operator}、\code{explicit}、\code{constant\_time}、\code{volatile}、\code{requires} 和 \code{ensures}。表达式形式包括 \code{null}、\code{as}、\code{is}、\code{match}、\code{sizeof}、\code{alignof}、\code{offsetof} 和 \code{typeof}。
 \end{draftclause}
 
 \begin{draftclause}{词法单元的边界}{lex}
@@ -161,7 +200,7 @@ noalloc    isolated   noreturn   nodiscard  discard    static
 
 \pnum 行末的运算符要求表达式继续。圆括号内的表达式可跨行。圆括号外，只有 \code{.}、\code{\&\&} 和 \code{||} 可以在新行开头接续左侧表达式。
 
-\pnum \code{return} 的操作数须在同一行开始。单独的 \code{return;} 不带操作数。
+\pnum \code{return} 或 \code{break} 的操作数须从关键字所在行开始。关键字后立即换行时，该跳转没有操作数。
 
 \example{\code{val n = read(); use(n)} 在同一行写了两条语句。}
 \end{draftclause}
@@ -189,11 +228,11 @@ noalloc    isolated   noreturn   nodiscard  discard    static
 
 \begin{draftclause}{浮点字面量}{lex.float}
 
-\pnum 浮点字面量的类型为 \code{double}。它采用十进制，含有小数点或指数，或两者兼有。有效数部分至少含一位数字。
+\pnum 后缀为 \code{f} 或 \code{F} 的浮点字面量具有 \code{float} 类型，其余浮点字面量具有 \code{double} 类型。它采用十进制，含有小数点或指数，或两者兼有。有效数部分至少含一位数字。
 
 \pnum 指数由 \code{e} 或 \code{E}、可选的正负号和至少一位数字组成。有效数乘以 10 的相应次幂即为字面量的精确值。
 
-\pnum 精确值舍入到最近的 binary64 值，恰好居中时取尾数为偶数的值。溢出的字面量非良构。
+\pnum 精确值舍入到字面量所属格式中最近的可表示值，恰好居中时取尾数为偶数的值。溢出的字面量非良构。
 
 \example{\code{.5}、\code{0.50} 和 \code{5e-1} 表示同一个值。\code{-2.} 中的负号是一元运算符。}
 \end{draftclause}
@@ -220,7 +259,7 @@ noalloc    isolated   noreturn   nodiscard  discard    static
 
 \begin{draftclause}{变量声明}{stmt.decl}
 
-\pnum 每个变量声明都含有初始化式。用 \code{var} 声明的变量可以重新赋值，用 \code{val} 声明的变量不得重新赋值。
+\pnum 局部变量和文件级变量须有初始化式。\code{val} 固定所存的值，\code{var} 允许重新赋值。通过绑定访问所存值的规则见 \clause{types.access}，字段初始化见 \clause{storage.construct}。
 
 \pnum 若声明省略类型，则变量的类型与初始化式的类型相同。否则，初始化式必须能转换为所声明的类型（\clause{types.general}）。
 
@@ -236,6 +275,7 @@ val estimate: double = area
 \begin{drafttable}{P{.18\linewidth}Y}
 \textbf{类型} & \textbf{值与限制} \\\midrule
 \code{int} & 32 位有符号整数类型 \code{int32}（\clause{types.integer}）。 \\
+\code{float} & 单精度二进制浮点值，采用 binary32 格式。 \\
 \code{double} & 双精度二进制浮点值，采用 binary64 格式。 \\
 \code{bool} & 取值为 \code{true} 或 \code{false}。条件必须具有此类型。 \\
 \code{string} & 不可变的字节序列。判等时比较长度和内容。 \\
@@ -269,7 +309,7 @@ val estimate: double = area
 
 \begin{draftclause}{类型别名与具名标量}{types.named}
 
-\pnum 每个 \code{distinct} 声明为内置整数或 \code{double} 引入独立的类型身份。用类型名调用单参数构造式，实参须能隐式转换为底层类型。同一类型的值可以复制、判等和判不等。显式转换为底层类型可取出原值。
+\pnum 每个 \code{distinct} 声明为内置整数或浮点类型引入独立的类型身份。用类型名调用单参数构造式，实参须能隐式转换为底层类型。同一类型的值可以复制、判等和判不等。显式转换为底层类型可取出原值。
 
 \pnum 不带区间的 \code{using} 为已有类型引入别名。右侧使用与类型标注相同的类型语法，包括指针、固定数组、函数类型和模板实例。例如，\code{using Buffer = uint8[16]} 为含十六个元素的固定数组引入别名。别名链不得形成循环。别名与目标类型具有相同的类型身份和取值约束。
 
@@ -289,20 +329,22 @@ val progress: Percentage = 50
 
 \begin{draftclause}{隐式转换}{types.general}
 
-\pnum 初始化、赋值、实参传递和返回允许恒等转换。若目标整数类型的取值范围包含源类型的取值范围，则允许隐式转换。对于整数常量，只要目标类型能表示其值，就允许转换。
+\pnum 初始化、赋值、传参和返回允许恒等转换。目标整数范围包含源整数范围时允许隐式转换。整数常量的值在目标范围内时也允许转换。内置整数不能用作 \code{bool} 条件。
 
-\pnum 位宽不超过 32 的整数可以隐式转换为 \code{double}。上述转换均保持原值。
+\pnum \code{float} 可隐式转换为 \code{double}。整数仅在该处所有可能取值均可精确表示时才能隐式转换为浮点类型。按有符号和无符号类型的完整取值范围计算，binary32 的上限分别为 25 位和 24 位，binary64 分别为 54 位和 53 位。常量或已证明的范围可独立于声明位宽确定精确性。
 
-\example{\code{uint8} 的值可转换为 \code{int16}。\code{int8} 变量的值可能为负，不能隐式转换为 \code{uint16}。}
+\pnum 两个浮点操作数的算术运算使用较宽的格式。整数与浮点数混合运算时，将整数转换到已有浮点操作数的类型。若不能证明无损，须显式转换。不得为使该转换成立而隐式扩大两个操作数的类型。
 
-\example{整数不能用作条件，因为它不能转换为 \code{bool}。}
+\example{\code{int16} 与 \code{float} 相加得到 \code{float}。取值未受限的 \code{int32} 与 \code{float} 相加不合式。常量 16777216 和 16777218 可精确转换为 \code{float}，16777217 不可。}
+
+\pnum 其他转换包括成员转入枚举（\clause{dcl.enum}）、类和接口转换（\clause{class.dispatch}、\clause{class.variance}）、类型擦除（\clause{types.object}）、包装为可选值（\clause{except.optional}）和转换运算符（\clause{expr.conversion}）。仅有构造函数不提供隐式转换。
 \end{draftclause}
 
 \begin{draftclause}{名字查找}{stmt.block}
 
 \pnum 每个块引入一个作用域。名字查找向外逐层进行，直到所在文件，再按 \clause{basic.import} 继续查找。在声明变量的文件内，变量名从初始化式之后起可见。
 
-\pnum 在同一作用域内两次声明同一名字的程序非良构，但属于同一重载集（\clause{expr.overload}）或同一模板（\clause{temp.decl}）的声明除外。局部变量不得隐藏外层作用域中可见的变量。
+\pnum 局部绑定可以遮蔽同一作用域或外层作用域的变量。先解析初始化式，再引入新绑定。新绑定的类型和权限可以不同。遮蔽不结束原绑定的生存期（\clause{access.owner}）。其他同一作用域内的同名声明须属于同一重载集（\clause{expr.overload}）或模板（\clause{temp.decl}），或属于允许的重复声明。
 
 \example{两个同级的块可以各自声明名为 \code{area} 的变量。一个块中的声明在另一个块中不可见。}
 \end{draftclause}
@@ -312,11 +354,11 @@ val progress: Percentage = 50
 
 \begin{draftclause}{形参与返回值}{expr.call}
 
-\pnum 形参名必须互不相同。函数定义可省略无默认值的按值形参的类型。每处省略各引入一个独立的类型形参（\clause{temp.deduct}）。闭包表达式可从上下文取得形参类型（\clause{expr.closure}）。对按值传递的标量形参赋值只改变本次调用中的绑定。
+\pnum 形参名须互不相同。函数定义中每个既无默认实参又无显式类型的普通形参都引入独立的类型形参（\clause{temp.deduct}）。闭包可从上下文获得形参类型（\clause{expr.closure}）。普通形参授予只读权限（\clause{access.param}）。声明为 \code{ref T} 或 \code{mut ref T} 的结果按 \clause{access.source} 借用存储。
 
 \pnum 函数定义省略返回类型时，从该函数的所有返回语句推导，忽略嵌套闭包及编译期舍弃的分支。每个模板实例分别推导。若没有返回语句带操作数，返回类型为 \code{void}。同时存在带操作数和不带操作数的返回语句时，程序非良构。返回类型为非 \code{void} 的函数必须在每条正常结束的路径上返回一个值。
 
-\pnum 返回操作数必须按 \clause{types.general} 的隐式转换规则具有公共类型。若各操作数的具名标量类型相同，则保留该类型。否则范围类型取其底层类型，独立类型必须相同。整数类型不同时，取能覆盖所有操作数类型的最小位宽，任一操作数有符号时须保留符号位。若有操作数为 \code{double}，所有操作数都必须能转换到 \code{double}。对象指针合并所指类型的限定符，所指类型不同时取 \code{void}。空指针取其余指针的类型，只有空指针时取 \code{void*}。若不存在公共类型，程序非良构。
+\pnum 返回操作数须按 \clause{types.general} 具有共同类型。保留相同的具名标量类型，否则采用区间的底层类型。独立类型须一致。整数取覆盖全部操作数类型的最小位宽，任一类型有符号时采用有符号类型。若有浮点操作数，其余操作数须能精确转换到已有的最宽浮点格式。对象指针合并限定符，目标类型不同时采用 \code{void} 并遵守 \clause{types.identity}。\code{null} 遵循上下文。枚举成员适用 \clause{dcl.enum}，不返回的分支适用 \clause{expr.control}。不存在共同类型时不合式。
 
 \pnum 递归调用需要尚未标注的返回类型时，须先有返回语句确定类型。之后的返回语句必须保持该类型。否则，定义须显式标注返回类型。
 
@@ -340,7 +382,7 @@ fun choose(flag: bool, left: int, right: uint32) {
 
 \begin{draftclause}{结构体形参与字段访问}{expr.struct}
 
-\pnum 对于带字段列表的结构体类型 \code{S}，形参 \code{x: S} 接收副本。\code{x: view S} 和 \code{x: mut S} 在调用期间借用调用方的对象。借用实参必须指称类型恰为 \code{S} 的可寻址存储。可写借用要求存储可写。借用及由其派生的地址不得超出本次调用的生存期。
+\pnum 对于结构体 \code{S}，\code{x: S} 接收值，\code{x: view S} 借用该值供读取，\code{x: mut S} 要求存储可写。借用可以指向派生结构体的基类子对象，无需复制（\clause{class.dispatch}）。调用返回的引用继续受 \clause{access.source} 约束。
 
 \pnum \code{val} 字段只读。通过可写路径访问结构体时，\code{var} 字段可写。声明为 \code{mut var} 的结构体字段还可通过只读路径写入，包括 \code{view S} 形参、运行时 \code{val} 绑定和类型为 \code{view S*} 的指针。此例外只适用于选中的字段，保留易失限定，也不提供同步保证。
 
@@ -364,9 +406,9 @@ struct Counter {
 \end{draftclause}
 
 \begin{draftclause}{成员函数}{expr.method}
-\pnum 成员函数声明在结构体或类中。用 \code{static} 声明的成员函数是静态成员函数，其余成员函数是实例成员函数。
+\pnum 结构体、类、枚举成员和接口可声明方法。用 \code{static} 声明的方法没有接收者，其他方法为实例方法。
 
-\pnum 在实例调用 \code{x.f(args)} 中，\code{x} 是接收者。函数体内可用 \code{this} 指称接收者。未限定的字段名和同一类型内的实例成员函数调用可使用隐式接收者。结构体接收者在调用期间借用可寻址存储（\clause{expr.struct}）。
+\pnum 在 \code{x.f(args)} 中，\code{x} 是接收者。方法体内的 \code{this} 表示该接收者。未限定的字段或实例方法名可以使用隐式接收者。结构体接收者在调用期间借用存储（\clause{expr.struct}）。方法选择和虚分派见 \clause{class.dispatch}。
 
 \pnum \code{view fun} 可通过只读或可写接收者调用。\code{mut fun} 要求接收者可写，即使函数体没有写操作。需要可写接收者的位置不得使用只读接收者。
 
@@ -388,11 +430,11 @@ val start = point.origin()
 
 \begin{draftclause}{函数类型}{types.function}
 
-\pnum 类型 \code{(A, B) -> R} 表示函数按值接收两个实参并返回类型为 \code{R} 的结果。空形参列表写作 \code{()}。箭头右结合。\code{->} 的两个字符必须相邻。
+\pnum 类型 \code{(A, B) -> R} 表示函数按值接收两个实参并返回类型为 \code{R} 的结果。空形参列表写作 \code{()}。箭头右结合，\code{->} 的两个字符必须相邻。要让函数值本身可空，先用圆括号括住函数类型，再加 \code{?}。给定 \code{using F = (int) -> int}，\code{F?} 与 \code{((int) -> int)?} 表示同一类型。
 
 \pnum 形参类型及其顺序、返回类型和调用约定共同决定函数类型。函数类型中的形参名仅供说明。原生回调默认使用 C 调用约定，写作 \code{extern "C"} 或 \code{extern ""}。\code{extern "system"} 是独立的调用约定，即使目标平台对两者采用相同的调用序列（\clause{platform.ffi}）。
 
-\pnum 形参类型必须是 \code{bool}、\code{double}、位宽为 8、16、32 或 64 的整数、原始指针或函数类型。返回类型还可以是 \code{void}。函数值可以携带捕获的绑定（\clause{expr.capture}）。显式指定 \code{extern} 时，函数值必须是原生回调（\clause{platform.abi}）。
+\pnum 函数值可以携带捕获的绑定（\clause{expr.capture}）。原生回调（\clause{platform.abi}）接受 \code{bool}、\code{float}、\code{double}、宽度为 8、16、32 或 64 的整数、原始指针和原生回调。结果允许使用相同类型或 \code{void}。显式 \code{extern} 要求使用这样的原生签名。Jvav 函数值还允许类引用、其他 Jvav 函数值和上述非 \code{void} 类型的可选形式。在 \code{(int?) -> int?} 中，参数与结果都是可选值，函数本身必定存在。函数类型转换遵循 \clause{class.variance}。
 
 \begin{lstlisting}[language=Jvav]
 using unary = (value: int) -> int
@@ -412,11 +454,11 @@ fun step(direction: int): unary {
 
 \pnum 在值表达式中，函数名指称函数入口。该函数的签名必须固定且能用函数类型表示，不得有接收者、借用形参、编译期常量形参或逸出的异常。函数模板、指令以及声明为 \code{unsafe}、\code{consteval} 或 \code{forceinline} 的函数不能用作函数值。函数具有前置条件、显式内存契约或所有权契约时，也不能用这种方式省略相应的约束。
 
-\pnum 若函数名有重载，绑定、赋值、实参或返回语境必须给出函数类型，且恰有一个普通函数定义与之匹配。匹配形参类型和返回类型时不进行隐式转换。
+\pnum 重载名称用于绑定、赋值、传参、返回或显式 \code{as} 转换时，上下文须提供恰好选中一个普通定义的函数类型。通过所选函数值调用之前，先按签名完成重载决议（\clause{class.variance}）。
 
-\pnum 若上下文要求特定的函数类型，Jvav 定义的函数采用该类型的调用约定。外部函数保留声明指定的调用约定。已经确定类型的函数值保留其类型。同类型的原生回调可以比较相等或不等。空函数值与 \code{nullptr} 相等。
+\pnum 若有预期的函数类型，Jvav 定义采用其调用约定。外部声明保留声明的约定。已有类型的函数值保留其调用约定。同类型的原生回调支持相等和不等比较。空函数指针与 \code{null} 相等。
 
-\pnum 间接调用先对函数表达式求值一次，再按源码顺序对各实参分别求值一次。每个形参必须恰好对应一个位置实参，且实参必须能转换为相应的形参类型。若目标为空函数值，执行在转入函数前终止。
+\pnum 间接调用先对函数表达式求值一次，再按源码顺序对各实参分别求值一次。每个形参必须恰好对应一个位置实参，且实参必须能转换为相应的形参类型。若目标为空函数指针，执行在转入函数前终止。若 \code{f} 具有可选函数类型且为空，\code{f?.(x)} 跳过 \code{x} 的求值（\clause{except.optional}）。已证明 \code{f} 有值时可以直接调用 \code{f(x)}。
 
 \pnum 若形参或返回类型为原始指针，间接调用须位于 \code{unsafe} 中。间接调用是非纯的，可能分配存储或访问外部状态。取得函数值本身不会调用该函数。
 
@@ -451,11 +493,13 @@ hooks.done(0)
 
 \pnum 对每个普通候选函数，分别按 \clause{expr.args} 匹配位置实参、具名实参和省略的实参。每个显式实参必须能进行相应的转换或借用。依赖语境的函数值必须与对应形参兼容（\clause{expr.indirect}、\clause{expr.closure}）。
 
-\pnum 每个显式实参的匹配从优到劣依次为类型完全相同、其他一般隐式转换、整数到 \code{double} 的转换、依赖已知值落在目标类型范围内的整数转换。匹配具名实参后，按实参在源码中的顺序逐一比较。
+\pnum 各实参的匹配优先级依次为类型精确匹配、其他标准隐式转换、整数到浮点数的无损转换、要求已知取值在目标范围内的整数转换、用户定义转换。匹配标签后按实参源码顺序比较。
 
 \pnum 若一个候选在每个实参上的匹配都不差于另一个候选，且至少有一个更优，则该候选更优。若每个实参的匹配等级都相同，优先选择省略实参较少的候选。存在可行的普通候选时，必须有一个候选优于其余所有可行候选。预期返回类型、声明顺序和契约是否成立均不能消除歧义。
 
-\pnum 一个函数模板及其专用化和约束重载可与普通函数同名。显式给出模板实参时选择模板。否则，仅在没有可行的普通候选时才进行模板推导（\clause{temp.deduct}）。没有匹配定义的调用非良构。只对选中的定义求值默认实参并检查调用契约。
+\pnum 命名空间作用域中，一个主函数模板及其专用化和约束重载可与普通函数同名。同一类型可以声明多个同名的主方法模板，要求推导签名不同。仅更改模板形参名或函数形参名不能区分签名。每个主方法模板有自己的专用化和约束。专用化须根据模板实参和替换后的函数签名确定唯一的主模板。
+
+\pnum 显式给出模板实参时选择模板。否则，只有在没有可行的普通候选时才进行推导（\clause{temp.deduct}）。实例调用从接收者取得所属类型的实参。静态调用中，所属类型的实参排在方法实参之前，如 \code{A<T>} 的 \code{f<U>} 可写作 \code{A.f<int, bool>(true)}。对各主模板独立匹配实参。代换后的可行签名与继承的重载一同按前述转换和省略实参规则排序。须有唯一最佳定义。只对该定义求值默认实参并检查调用契约。
 
 \begin{lstlisting}[language=Jvav]
 fun code(n: int64) = 1
@@ -463,13 +507,23 @@ fun small() = code(3)
 fun code(n: int) = 2
 fun code(flag: bool) = 3
 val transform: (bool) -> int = code
+
+struct Scale() {
+    fun f<T>(x: T): T = x
+    fun f<T>(x: T, n: int): T = x * n
+}
+val answer = Scale().f(n: 2, x: 21)
 \end{lstlisting}
 
-\example{尽管完全匹配的定义出现在调用之后，\code{small()} 仍返回 2。\code{transform} 的类型选中最后一个定义。若两个候选的形参类型列表分别为 \code{(int, int64)} 和 \code{(int64, int)}，传入两个 \code{int} 就会产生歧义。}
+\example{尽管完全匹配的定义出现在调用之后，\code{small()} 仍返回 2。\code{transform} 的类型选中 \code{code} 的布尔重载。两个具名实参选中第二个方法模板，\code{answer} 为 42。若两个候选的形参类型列表分别为 \code{(int, int64)} 和 \code{(int64, int)}，传入两个 \code{int} 就会产生歧义。}
 \end{draftclause}
 
 \clearpage
 \begin{draftclause}{闭包表达式}{expr.closure}
+
+\pnum 当闭包直接初始化未标注类型的 \code{val}，作为推导返回类型的函数的表达式体，或被推导为模板类型实参时，若捕获布局静态已知，该闭包具有独立的具体类型。不同闭包表达式即使签名和捕获相同，具体类型也不同。复制保留类型及创建时捕获的值。函数模板形参 \code{F: (T) -> U} 保留实参的具体类型并要求其满足指定签名。该签名为闭包提供形参类型，还可从结果推导 \code{U}。转换为显式函数签名会保留已捕获的值。
+
+\pnum 具体类型的闭包还可接受及返回字段均可按值捕获的简单结构体。该结构体的布局须能直接表示，不得含借用字段、隐含的生存期操作，也不得要求间接返回。签名约束和类型查询可描述此类调用。转换为擦除具体类型的函数值时仍须满足函数类型的限制。
 
 \pnum 闭包表达式在运行时创建一个函数值。花括号内的 \code{->} 将形参列表与闭包体分开。闭包体是独立的语句作用域（\clause{grammar.closure}）。
 
@@ -477,7 +531,7 @@ val transform: (bool) -> int = code
 
 \pnum 调用的最后一个形参为函数类型时，相应闭包可以紧跟在实参列表的右括号之后，左花括号与右括号须在同一行。若无其他显式实参，可以省略圆括号。\code{apply(2) \{ x -> x + 1 \}} 在安全上下文中等价于 \code{apply(2, \{ x -> x + 1 \})}。尾随闭包可以跟在具名实参之后，仍绑定到最后一个形参。省略箭头时，使用隐式形参 \code{it} 的闭包接收一个实参，否则不接收实参。原生回调的捕获限制仍然适用（\clause{platform.abi}）。
 
-\pnum 尾随闭包继承调用处显式的 \code{unsafe} 块。其他闭包不继承外层的 \code{unsafe}，需要在闭包体内显式标注不安全操作。
+\pnum 尾随闭包继承调用处显式的 \code{unsafe} 上下文。其他闭包不继承外层的 \code{unsafe}，需要在闭包体内显式标注不安全操作。
 
 \pnum 预期函数类型可由绑定声明、赋值目标、调用的对应形参或返回类型提供。形参数量和显式指定的形参类型必须与之匹配。省略的类型取自对应形参。闭包体的结果必须能转换为预期返回类型。
 
@@ -494,7 +548,7 @@ val sum = { x: int, y: int -> x + y }
 val answer = { -> 42 }
 \end{lstlisting}
 
-\example{\code{add(2)(3)} 和 \code{f(2)(3)} 的结果均为 5。\code{f} 的外层返回类型为内层闭包提供预期类型。\code{sum} 和 \code{answer} 的类型分别为 \code{(int, int) -> int} 和 \code{() -> int}。}
+\example{\code{add(2)(3)} 和 \code{f(2)(3)} 的结果均为 5。\code{f} 的外层返回类型为内层闭包提供预期类型。\code{sum} 和 \code{answer} 的调用签名分别为 \code{(int, int) -> int} 和 \code{() -> int}。}
 \end{draftclause}
 
 \begin{draftclause}{按值捕获}{expr.capture}
@@ -503,7 +557,7 @@ val answer = { -> 42 }
 
 \pnum 对全局绑定的访问发生在闭包体执行时。全局绑定不参与捕获。
 
-\pnum 闭包可以捕获布尔值、枚举值、\clause{types.function} 允许的数值、函数值以及所有字段均可捕获的结构体。不得捕获借用形参、原始指针、联合体、引用、视图或数组。捕获值不得直接或间接包含闭包自身。
+\pnum 闭包可捕获 \clause{types.function} 中的布尔值和数值、无载荷的枚举值、函数，以及载荷允许捕获的可选值。结构体的每个字段都须允许捕获，且复制和析构均无需运行用户代码。闭包不能直接或间接捕获借用、指针、联合体、引用、视图、数组或自身。
 
 \pnum 复制、传递或返回闭包时，保留其捕获值。原绑定离开作用域后，这些值仍然有效。带捕获的闭包只可在 Jvav 内使用。它不能用作原生回调（\clause{platform.abi}），也不得对它进行比较或取址。
 
@@ -524,7 +578,7 @@ fun snapshot(): () -> int {
 
 \pnum 调用已声明的函数时，位置实参从第一个显式形参起依次对应。形如 \code{x: e} 的\emph{命名实参}将表达式 \code{e} 传给名为 \code{x} 的形参。所有位置实参必须先于命名实参。命名实参之间的顺序不限。\code{x = e} 仍为赋值表达式。
 
-\pnum 每个实参必须对应一个形参，同一形参不得接收两个实参。接收者、形参包和包展开不得指定实参名。内建操作、指令和按字段构造的值只接受位置实参。
+\pnum 每个实参必须对应一个形参，同一形参不得接收两个实参。接收者、形参包和包展开不得指定实参名。构造函数遵循 \clause{storage.construct}。内建操作和指令只接受位置实参。
 
 \pnum 按值传递的非包形参可在类型后写 \code{= e} 以指定默认值。后续形参仍可要求显式实参。省略实参的每个固定形参都必须有默认值。显式实参取代该形参的默认值。
 
@@ -670,56 +724,92 @@ constexpr { assert(square(3) == 9) }
 
 \begin{draftclause}{优先级与结合性}{expr.general}
 
-\pnum 优先级自上而下递减。前缀运算符和赋值运算符从右向左结合。同一行中的其他二元运算符均从左向右结合。
+\pnum 优先级自上而下递减。前缀运算符、\code{?:}、条件选择和赋值自右向左结合。同一行的其他二元运算符自左向右结合。
 
-\begin{drafttable}{P{.19\linewidth}P{.285\linewidth}Y}
-\textbf{层级} & \textbf{运算符} & \textbf{内置操作数与结果} \\\midrule
-后缀 & \code{[a..<b]} \code{[i]} \code{.} & 取位片、读取元素或选取成员。 \\
-前缀 & \code{(T)  +  -  !  \textasciitilde{}} & 整数转换、数值取正或取负、布尔取反、整数按位取反。 \\
-乘除 & \code{*  /  \%} & 乘法和除法接受数值。取余只接受整数。 \\
-加减 & \code{+  -} & 操作数为数值。两个字符串之间的 \code{+} 表示拼接。 \\
-移位 & \code{<<  >>} & 两个操作数均为整数，结果类型与左操作数相同。 \\
-比较 & \code{==  !=  <  <=  >  >=} & 判等要求操作数具有共同类型。大小比较要求操作数为数值。 \\
-合取 & \code{\&  \&\&} & \code{\&} 对整数或布尔值求与，两侧均求值。\code{\&\&} 为布尔短路与。 \\
-析取 & \code{|  \textasciicircum{}  ||} & \code{|} 和 \code{\textasciicircum{}} 对整数或布尔值求或、异或，两侧均求值。\code{||} 为布尔短路或。 \\
-赋值 & \code{=  +=  -=  *=  /=  \%=  <<=  >>=  \&=  |=  \textasciicircum{}=} & 左操作数须可写。 \\
+\begin{drafttable}{P{.19\linewidth}P{.315\linewidth}Y}
+\textbf{层次} & \textbf{运算符} & \textbf{含义} \\\midrule
+后缀 & \code{() [] . ?. ?[i] !! ++ --} & 调用、访问、检查或更新。 \\
+前缀 & \code{+ - ! \textasciitilde{} \& * ++ --} \code{unsafe} & 一元运算或不安全上下文。 \\
+转换 & \code{as as?} & \clause{expr.cast} \\
+乘性 & \code{* / \%} & 取余要求整数。 \\
+加性 & \code{+ -} & 数字运算或字符串拼接。 \\
+移位 & \code{<< >>} & 结果采用左侧类型。 \\
+比较 & \code{== != < <= > >=} \code{<=> is !is} & 比较或类型测试。 \\
+合取 & \code{\& \&\&} & 仅 \code{\&\&} 短路。 \\
+析取 & \code{| \textasciicircum{} ||} & 仅 \code{||} 短路。 \\
+空值合并 & \code{?:} & \clause{except.optional} \\
+条件选择 & \code{? :} & \clause{expr.control} \\
+赋值 & \code{= += -= *= /= \%=} \code{<<= >>= \&= |= \textasciicircum{}=} & \clause{expr.assign} \\
 \end{drafttable}
 \end{draftclause}
 
 \begin{draftclause}{操作数类型与求值}{expr.eval}
 
-\pnum 除移位外，内置二元运算符要求两个操作数具有共同类型。类型不同时，若另一操作数的类型能表示整数常量的值，则该常量可采用该类型。否则，一方的类型必须能隐式转换为另一方的类型（\clause{types.general}）。比较的结果为 \code{bool}。
+\pnum 除移位外，内置算术和比较使用共同操作数类型。整数常量的值在另一整数操作数类型的范围内时可采用该类型。其他情形适用 \clause{types.general} 和 \clause{expr.conversion}。普通比较产生 \code{bool}。
 
-\pnum 非短路布尔运算符对两个操作数都求值。对于 \code{\&\&}，当且仅当左操作数为真时才对右操作数求值。对于 \code{||}，当且仅当左操作数为假时才对右操作数求值。即使某个操作数永远不会被求值，两个操作数也都必须满足类型规则。
+\pnum 两个操作数均须类型正确。\code{\&\&} 的左操作数为假或 \code{||} 的左操作数为真时，跳过右操作数。其他条件求值见 \clause{expr.control} 和 \clause{except.optional}。
 \end{draftclause}
 
 \clearpage
-\begin{draftclause}{运算符函数}{expr.operator}
+\begin{draftclause}{运算符声明}{expr.operator}
 
-\pnum 顶层的 \code{operator fun} 定义（\clause{grammar.operator}）为二元 \code{+}、\code{-}、\code{*} 或 \code{/} 定义重载。运算符函数必须声明两个按值传递的形参，且显式声明非 \code{void} 的返回类型。至少一个形参必须具有结构体类型。不得声明接收者、模板形参、参数包、默认实参或 \code{constexpr} 形参。
+\pnum 命名空间和类型均可声明 \code{operator}（\clause{grammar.operator}）。按源码顺序将操作数声明为带类型的形参。类型内的 \code{[]}、\code{[]=} 和 \code{()} 可以使用隐式接收者。命名空间作用域须显式声明接收者。运算符模板和约束遵循 \clause{temp.decl} 和 \clause{temp.constraints}。
 
-\pnum 运算符记号与按顺序排列的两个形参类型共同构成查找和判定唯一性时使用的名字（\clause{basic.scope}）。类型别名指称其所代表的类型。形参名、返回类型、说明符和契约均不能区分重载。运算符函数通过运算符语法调用，不能作为函数值引用。
+\pnum 前缀运算符接受一个操作数，二元运算符接受两个操作数。至少一个操作数须涉及用户类型。除 \code{<=>} 外的比较和逻辑非 \code{!} 返回 \code{bool}。普通赋值、取地址、短路逻辑、成员选择、可选值操作和条件选择保留内置语义。
 
-\pnum 对于这四个二元运算符，若任一操作数具有结构体类型，则在隐式转换前，以运算符记号、左操作数类型和右操作数类型依次组成的名字精确查找。按 \clause{basic.import} 先查找当前命名空间，再查找直接导入的命名空间。首个存在匹配项的层级必须恰有一个可见的匹配定义。若没有匹配项，则表达式非良构。其余用法仍遵循内置运算规则。
-
-\pnum 分组遵循 \clause{expr.general}。选定的运算等同于一次直接调用，左右操作数依次作为位置实参，先左后右各求值一次（\clause{expr.args}）。表达式的类型为声明的返回类型。调用必须满足选定定义的契约。调用方受恒定时间检查时，还须遵循 \clause{expr.constant.time}。
-
-\pnum 复合赋值按 \clause{expr.assign} 使用相应的二元运算，对目标只求值一次。复合赋值运算符本身不能重载。
+\pnum 按 \clause{expr.overload} 将可见的类型内声明和命名空间声明纳入同一候选集。声明位置不提供优先级。精确匹配优先于转换。无法消除歧义时不合式。操作数顺序有意义。交换顺序须有适用于该顺序的声明。
 
 \begin{lstlisting}[language=Jvav]
-import std.crypto.field25519
-
-constant_time operator fun -(a: field_element,
-    b: field_element): field_element = sub(a, b)
-constant_time operator fun *(a: field_element,
-    b: field_element): field_element = mul(a, b)
-constant_time operator fun /(a: field_element,
-    b: field_element): field_element = a * invert(b)
-
-constant_time fun ratio(x: field_element,
-    y: field_element): field_element = (x - y) / y
+struct vector2(val x: double, val y: double) {
+    operator *(v: vector2, s: double): vector2 = vector2(v.x * s, v.y * s)
+    operator *(s: double, v: vector2): vector2 = v * s
+}
 \end{lstlisting}
-\example{本例使用 \clause{lib.primitives} 中的函数。由于 \code{invert} 对零返回零，本例的 \code{/} 重载在除数表示零时返回零。内置整数除法仍遵循 \clause{expr.integer}。}
+
+\example{第二个方法体中的 \code{v * s} 调用第一个重载。}
+
+\pnum 结合规则见 \clause{expr.general}。按源码顺序对每个操作数求值一次。适用所选声明的形参、结果、契约规则和调用上下文的限制。用运算符语法调用声明。
+
+\pnum 存在适用的显式重载时优先于派生操作。\code{==} 通过取反提供 \code{!=}。算术、位运算和移位运算符按 \clause{expr.assign} 提供相应的复合赋值。不能由复合赋值反推二元运算，也不能由加减推导 \code{++} 或 \code{--}。
+\end{draftclause}
+
+\begin{draftclause}{相等与排序}{expr.compare}
+
+\pnum 以 \code{= default} 结尾的显式 \code{operator ==} 定义先比较基类，再按声明顺序比较实例字段。遇到首个不等分量时停止。每个比较都须可用，失败时指出基类或字段。对模板在实例化比较时检查此要求。
+
+\pnum 排序须有声明。用户定义的 \code{<=>} 返回 \code{ordering}。\code{less} 使 \code{<} 和 \code{<=} 成立，\code{equal} 使 \code{<=} 和 \code{>=} 成立，\code{greater} 使 \code{>} 和 \code{>=} 成立，\code{unordered} 使四个关系均为假。其他派生关系均为假。字段顺序不提供隐式排序，\code{<=>} 不提供相等运算符。
+\end{draftclause}
+
+\begin{draftclause}{转换运算符}{expr.conversion}
+
+\pnum \code{operator(x: A): B} 定义 \code{A} 到 \code{B} 的转换。未声明 \code{explicit} 时允许隐式转换。两种形式都参与 \code{as} 和 \code{as?}。同一隐式转换可用于初始化、赋值、传参、返回及内置运算符匹配。一次隐式转换序列至多经过一个用户定义转换。精确匹配优先，转换有歧义时不合式。
+
+\begin{lstlisting}[language=Jvav]
+struct meters(val value: double) {
+    operator(x: double): meters = meters(x)
+    explicit operator(x: meters): double = x.value
+}
+\end{lstlisting}
+
+\example{\code{val distance: meters = 2.5} 调用第一个运算符。\code{distance as double} 调用第二个。}
+
+\pnum \code{as} 和 \code{as?} 选择同一转换运算符。\code{as} 传播转换异常。\code{as?} 在处理范围外对源表达式求值一次，随后按 \code{try?} 规则（\clause{except.optional}）处理转换抛出的可捕获异常。若运算符返回引用，\code{as?} 将所引用的值复制到可选结果中。转换或该次复制抛出的可捕获异常产生空值，不向外传播。
+\end{draftclause}
+
+\begin{draftclause}{下标读写和调用}{expr.subscript}
+
+\pnum \code{operator []} 接受一个或多个下标进行读取。\code{operator []=} 接受下标及其后的待存值。写入时优先采用适用的 \code{[]=}，其次才通过 \code{[]} 返回的引用写入。没有 \code{[]=} 时，\code{[]} 须通过 \code{mut ref} 提供可写位置才能写入。仅有 \code{[]=} 不能读取。\code{operator ()} 处理调用语法。
+
+\pnum 复合赋值、自增或自减对接收者和每个下标只求值一次，读取旧值、执行运算，再将新值存回同一位置。配对的读写运算符可以表示紧凑存储的位，无需暴露对该位的引用。
+
+\pnum 取地址或借用元素须有实际存储。指向结构体元素的可写引用允许 \code{points[i].x = 42}。读取产生独立结构体值时，即使定义了写运算符，该赋值也不合式。调用方可以修改独立变量后将其赋回。
+\end{draftclause}
+
+\begin{draftclause}{通过解引用查找成员}{expr.deref}
+
+\pnum \code{p.member} 从 \code{p} 开始查找。\code{(*p).member} 先显式解引用一次，再开始查找。每步考虑当前类型的成员、内置操作和扩展。仅在找不到该名称时，才能经返回 \code{ref T} 或 \code{mut ref T} 的一元 \code{operator *} 继续查找。按值返回的结果只参与显式解引用。
+
+\pnum 在首个包含该名称的层次停止。该层的权限检查或实参匹配失败时不再继续搜索。歧义和循环均不合式。每一步保留显式解引用的权限和生存期。此规则仅用于成员查找。\code{p = x} 替换包装对象，\code{*p = x} 向显式解引用一层后的位置赋值。
 \end{draftclause}
 
 \begin{draftclause}{整数算术}{expr.integer}
@@ -733,15 +823,24 @@ constant_time fun ratio(x: field_element,
 \example{\code{-17 \% 5} 的值为 $-2$。有符号整数类型的最小值除以 $-1$，所得商仍为该最小值，余数为零。}
 \end{draftclause}
 
-\begin{draftclause}{整数强制转换}{expr.cast}
+\begin{draftclause}{类型测试与显式转换}{expr.cast}
 
-\pnum 在 \code{(T)x} 中，\code{T} 必须指明整数类型，\code{x} 必须具有整数类型或 \code{bool} 类型。若该形式也可解析为带圆括号的名字后接二元运算符，则按强制转换解析。
+\pnum \code{x as T} 转换为 \code{T}。\code{x as? T} 成功时产生有值的 \code{T?}，检查失败时产生空值。先对 \code{x} 求值一次，再检查。源表达式求值的异常正常传播。编译期已知的检查失败也是 \code{as?} 的合法空结果。\code{T(...)} 表示构造。
 
-\pnum 显式转换 \code{bool} 时，先将 \code{false} 视为整数 0，将 \code{true} 视为整数 1，再转换为 \code{T}。布尔值不能隐式转换为整数。
+\pnum 用 \code{as} 转为浮点格式时舍入到最近值，中点取偶。浮点数转整数时先向零截断，再限制在目标范围内。正、负无穷分别得到上界、下界。NaN 得到零。
 
-\pnum 转换结果为 \code{T} 中与 \code{x} 的值模 $2^N$ 同余的唯一值，其中 $N$ 为 \code{T} 的位宽。缩窄转换保留低 $N$ 位。拓宽转换对有符号源操作数作符号扩展，对无符号源操作数作零扩展。
+\pnum 用 \code{as} 显式进行整数转换时，结果为目标类型中与源值模 $2^N$ 同余的唯一值，$N$ 为目标位宽。缩窄时保留低 $N$ 位。拓宽时有符号数作符号扩展，无符号数作零扩展。\code{bool} 转为整数时，\code{false} 取零，\code{true} 取一。
 
-\example{\code{(uint8)-1} 的值为 255，\code{(int8)255} 的值为 $-1$。}
+\pnum 数值 \code{as?} 要求能精确表示实际值。非整数值、无穷和 NaN 均不能精确转换为整数。负零可转换为整数零。浮点类型之间保留零和无穷的符号。NaN 仍为 NaN，不保证保留载荷位。
+
+\example{\code{3.75 as int} 得到 3。\code{3.75 as? int}、\code{300 as? uint8} 和 \code{16777217 as? float} 为空。\code{42.0 as? int} 包含 42。\code{-1 as uint8} 得到 255。}
+
+\clausebreak
+\pnum \code{x is T} 按 \code{x} 的实际类型或活跃成员测试是否属于 \code{T}。\code{x !is T} 对该测试取反。两者均不调用用户定义转换。模板约束的 \code{T is I} 测试见 \clause{temp.interface}。成功的测试可收窄稳定表达式在该路径上的静态类型（\clause{except.optional}）。
+
+\pnum 运行时转换可以恢复派生类型或实际对象实现的其他接口。转换使用完整的运行时类型身份（\clause{types.identity}），保留类的对象身份。\code{as} 的运行时类型检查失败时抛出可捕获异常。构造值结果所需的复制操作也可能抛出异常。源表达式求值完成后，\code{as?} 对这两类可捕获的失败都返回无值。
+
+\pnum 用 \code{as} 或 \code{as?} 重解释裸指针须处于 \code{unsafe} 中。检查形式验证对齐和可核实的存储范围。失败时返回空值。成功不能证明存在活跃的目标类型对象。调用方仍须保证访问有效。两种形式都不提升权限或延长生存期。
 \end{draftclause}
 
 \begin{draftclause}{移位与位区间}{expr.bits}
@@ -752,14 +851,16 @@ constant_time fun ratio(x: field_element,
 
 \pnum 左移以零填充低位。右移时，若 \code{x} 具有有符号类型，则以原符号位填充高位，否则以零填充。移出范围的位丢弃。
 
-\pnum 在 \code{x[a..<b]} 中，\code{x} 必须具有整数类型。端点必须是确定表达式类型时已知的整数常量，且满足 $0\le a<b\le N$。结果为位宽为 $b-a$ 的无符号整数。结果的第 $i$ 位取自 \code{x} 的第 $a+i$ 位。对 \code{x} 只求值一次。
+\pnum 整数的位下标和切片端点须为确定表达式类型时已知的整数常量。\code{x[i]} 要求 $0\le i<N$，结果为 \code{bool}，第 $i$ 位为一时为真。\code{x[a..<b]} 要求 $0\le a<b\le N$，结果为位宽 $b-a$ 的无符号整数，其第 $i$ 位取自 \code{x} 的第 $a+i$ 位。\code{x[a..b]} 包含右端点，等价于 \code{x[a..<(b + 1)]}。
 
-\example{若 \code{x} 为 \code{0xABCD}，则 \code{x[4..<12]} 的类型为 \code{uint8}，值为 \code{0xBC}。}
+\pnum 对 \code{x} 只求值一次。若 \code{x} 是可写的整数存储，则可对选中的位赋值。按目标类型执行通常的赋值转换，写回时保留其余各位的当前值。选中的位没有独立地址，不能绑定到 \code{ref}。命名位域见 \clause{storage.bits}。
+
+\example{若 \code{x} 为 \code{0xABCD}，则 \code{x[4..<12]} 和 \code{x[4..11]} 的类型均为 \code{uint8}，值均为 \code{0xBC}。执行 \code{x[0] = false} 后，\code{x} 为 \code{0xABCC}。}
 \end{draftclause}
 
 \begin{draftclause}{赋值}{expr.assign}
 
-\pnum 简单赋值将源值转换为目标类型。复合赋值将相应的二元运算符作用于目标的旧值和右操作数。运算结果必须具有目标类型。
+\pnum 普通赋值把源转换到目标类型。已初始化的结构体见 \clause{access.copy} 和 \clause{access.move}。构造期间对未初始化字段的首次赋值遵循 \clause{storage.construct}。无显式复合赋值重载时，对目标只求值一次，对旧值和右操作数应用相应的二元运算符，再存入结果。下标存储见 \clause{expr.subscript}。
 
 \pnum 赋值将结果存入目标，并以所存的值作为表达式的值。可写的解引用和下标位置（\clause{storage.access}）以及可写的结构体字段可作赋值目标（\clause{expr.struct}）。圆括号保留值和值类别，但加括号的表达式不能作赋值目标。
 
@@ -771,17 +872,17 @@ constant_time fun ratio(x: field_element,
 \clearpage
 \begin{draftclause}{数组字面量与下标}{expr.array}
 
-\pnum 本条规定动态数组。定长存储见 \clause{storage.array}。数组按下标顺序存放同一类型的元素。记号 \code{T[]} 表示元素类型为 \code{T} 的数组类型。数组的长度在创建时确定，之后保持不变。长度不参与类型标识。
+\pnum 数组是由同一类型的元素组成的有序序列。动态数组 \code{T[]} 的长度在创建时确定，与类型无关。后缀从左到右依次生效。\code{T?[]} 的元素为可选值，\code{T[]?} 表示可选数组，\code{T[][]} 的元素为数组。定长数组（\clause{storage.array}）也遵循这一顺序。\code{T?[2]} 的两个元素可以分别为空。\code{T[2]?} 要么为空，要么同时包含两个元素。
 
 \pnum 数组字面量由花括号括起的一个或多个表达式组成，表达式之间用逗号分隔。末尾可加逗号。语句起始处的左花括号引入块。数组字面量出现在表达式位置。
 
-\pnum 各元素的类型中须有唯一的非 \code{void} 类型 \code{T}，使各类型均可隐式转换为 \code{T}（\clause{types.general}）。依赖整数常量取值的转换不参与推导。数组类型为 \code{T[]}。
+\pnum 在能产生值的各元素中，须能确定唯一的非 \code{void} 类型 \code{T}，使各元素类型均可隐式转换为 \code{T}（\clause{types.general}）。依赖整数常量取值的转换不参与推导。同一带数据枚举的不同成员类型可以取所属枚举为共同类型。数组类型为 \code{T[]}。
 
-\pnum 按从左至右的顺序对各元素求值一次，分别转换为 \code{T}。
+\pnum 按从左至右的顺序对各元素求值一次，直接初始化对应位置。若求值提前退出初始化过程，按逆序析构已经初始化的前缀。数组的生命周期结束时，从末元素到首元素依次析构。
 
-\example{无论元素如何排列，\code{\{ (uint32)1, 2, (int64)3 \}} 的类型均为 \code{int64[]}。\code{uint32} 和 \code{int} 均可隐式转换为 \code{int64}。}
+\example{无论元素如何排列，\code{\{ 1 as uint32, 2, 3 as int64 \}} 的类型均为 \code{int64[]}。\code{uint32} 和 \code{int} 均可隐式转换为 \code{int64}。}
 
-\pnum \code{a.length} 是类型为 \code{int} 的元素个数。对 \code{a[i]} 求值时，先对 \code{a} 求值一次，再对 \code{i} 求值一次并将其转换为 \code{int}。下标从零开始。结果是所选元素的值，不能作为赋值目标。
+\pnum 对动态数组，\code{a.length} 是类型为 \code{int} 的元素个数。对 \code{a[i]} 求值时，先对 \code{a} 求值一次，再对 \code{i} 求值一次并将其转换为 \code{int}。下标从零开始。可只读借用所选元素。取得独立的值须满足复制条件。该下标表达式不能作为赋值目标。
 
 \pnum 有效下标满足 \code{0 <= i \&\& i < a.length}。若长度和下标均为已知常量，越界使程序非良构。运行时下标越界时，求值失败，不读取元素。
 
@@ -817,15 +918,20 @@ constexpr val hundreds = digit(2)
 
 \pnum 在外围块结构允许的范围内，\code{else} 与最近的尚未匹配的 \code{if} 结合。
 
-\pnum 有主体的 \code{match} 将圆括号中的表达式求值一次，保存为只读局部量。按书写顺序用 \code{==} 比较各匹配项。区间 \code{a..b} 包含两端，\code{a..<b} 不包含上界。先比较主体是否大于等于下界，成立时才求值并比较上界。无主体的 \code{match} 把每一项直接用作 \code{bool} 条件，不允许区间或解构。
+\pnum \code{match} 对括号内的主体只求值一次。匹配等同于依次进行 \code{if} 测试，沿用相同的复制、移动、权限和生存期规则。成员标签测试活跃成员，值标签按源码顺序用 \code{==} 比较。\code{a..b} 为闭区间，\code{a..<b} 不含上端点。先测试下界，仅成功时求值上界。没有主体时，标签须为 \code{bool} 条件。范围和解构须有主体。
 
 \pnum 同一分支中一项命中即跳过其余项。若有 \code{if} 守卫，此时才求值一次。守卫须为 \code{bool}。若为假，继续检查下一分支。只执行首个匹配且守卫通过的分支。各分支有独立作用域。未命中时执行末尾的 \code{else} 分支（若有）。\code{break} 和 \code{continue} 仍以外围循环为目标。
 
+\clausebreak
 \pnum 对结构体值，\code{val \{ x, y: v \}} 按名读取字段 \code{x} 和 \code{y}，依次引入只读局部量 \code{x} 和 \code{v}。可以省略其他字段。每个字段只能列出一次，遵循通常的成员访问和局部量声明规则。仅在到达该分支时读取字段。绑定在守卫和分支体中可见。无守卫的解构覆盖全部值，必须位于最后。
 
-\pnum 匹配 \code{bool} 或枚举时，须用无守卫的常量项覆盖所有值，或给出 \code{else}。同一分支中重复的常量值及先前无守卫分支已覆盖的常量值均不合法。外部传入的枚举序号若未命中任何分支且没有 \code{else}，则执行终止。
+\pnum 主体为 \code{bool} 或枚举时，语句和表达式均须穷尽。只有无守卫的标签计入覆盖。\code{else} 覆盖剩余值。重复的无守卫标签和已被完全覆盖的分支不合式。外部枚举序号未匹配任何分支且没有 \code{else} 时，执行停止。
 
-\pnum 匹配表达式可以出现在初始化、实参、运算数和返回值等位置。各分支各含一个表达式，只有选中的表达式求值。首个分支确定结果类型，其余分支必须能隐式转换到该类型。直接返回匹配结果时，各分支分别按函数的返回类型转换。结果不能为 \code{void}。除完整的布尔或枚举匹配及末尾无守卫的解构外，匹配表达式必须有 \code{else}。语句形式未匹配时可继续执行下一条语句。
+\pnum \code{match} 表达式须穷尽。整数或字符串等开放取值集合须有兜底分支。结果类型遵循 \clause{expr.control}。开放取值集合的语句形式未匹配时可继续执行后续语句。
+
+\pnum 匹配和类型中一个成员的分支向守卫和分支体提供类型已收窄的 \code{this}。可省略 \code{this.} 访问实例字段和方法。局部名称优先。内层匹配可遮蔽外层接收者。事先声明的 \code{ref outer = this} 按 \clause{access.source} 保留有效借用。
+
+\pnum 模式 \code{val message.shift(a, \_)} 先测试成员，再按顺序绑定分量。分量数量须一致。名称引入守卫和分支体可见的只读局部量。\code{\_} 省略相应绑定。后续改写主体时，与改写矛盾的事实失效，与相应的 \code{if} 相同。
 
 \clausebreak
 \begin{lstlisting}[language=Jvav]
@@ -857,6 +963,25 @@ struct Point {
 fun axis(p: Point): int = match (p) {
     val { x, y: height } if x == 0 -> height
     val { x } -> x
+}
+\end{lstlisting}
+\end{draftclause}
+
+\begin{draftclause}{控制流表达式的值}{expr.control}
+
+\pnum \code{condition ? a : b} 对 \code{bool} 条件求值一次，只求值选中的分支，真时为 \code{a}，假时为 \code{b}。产生值的 \code{if} 须有 \code{else}。产生值的 \code{match} 遵循 \clause{stmt.selection}。产生值的 \code{try} 的受保护块和处理块适用相同的结果规则。
+
+\pnum 作为分支的块按顺序执行语句，以末尾表达式的值为结果。独立块表达式写作 \code{do \{ ... \}}。后接 \code{while} 时按 \clause{stmt.iteration} 构成循环。单独的花括号保留数组和闭包表达式用途。
+
+\pnum \code{never} 是无正常结果的表达式的类型。\code{return}、\code{throw}、\code{break}、\code{continue} 及不能正常返回的调用转移控制，不向所在表达式提供值。\code{never} 分支不限制共同结果类型。没有分支能正常完成时，结果为 \code{never}。
+
+\pnum 需要值时，每个能正常完成的分支都须提供与预期类型或推导出的共同类型兼容的值（\clause{expr.call}、\clause{dcl.enum}、\clause{types.general}）。结果类型不得依赖分支顺序或优化。语句可以丢弃结果。
+
+\begin{lstlisting}[language=Jvav]
+fun difference(a: int, b: int): int = do {
+    val high = a > b ? a : b
+    val low = if (a < b) a else b
+    high - low
 }
 \end{lstlisting}
 \end{draftclause}
@@ -898,9 +1023,28 @@ fun sum_except(limit: int, skip: int): int {
 \end{drafttable}
 \end{draftclause}
 
+\begin{draftclause}{循环的结果}{expr.loop}
+
+\pnum \code{for}、\code{while} 或 \code{do … while} 表达式的结果取决于可达的正常出口。计入以此循环为目标的 \code{break} 和自然结束。返回、抛出异常和以其他循环为目标的 \code{break} 不向本循环提供结果。可达性判定与优化无关。
+
+\pnum 若每个正常出口都提供值，结果为这些值的共同类型 \code{T}。若只有部分出口提供值，结果为 \code{T?}，无值出口产生空的可选值。有正常出口且均无值时为 \code{void}。没有正常出口时为 \code{never}。
+
+\begin{lstlisting}[language=Jvav]
+fun find(n: int): int? = for (i in 0..<n) {
+    if (i == 4) break i
+}
+fun take(n: int): int = while (true) {
+    if (n < 0) break 0
+    break n
+}
+\end{lstlisting}
+
+\example{\code{find(4)} 为空，\code{find(5)} 包含 4，\code{take(-1)} 返回整数 0。}
+\end{draftclause}
+
 \begin{draftclause}{跳转语句}{stmt.jump}
 
-\pnum \code{break} 和 \code{continue} 必须位于循环内，二者均作用于最内层循环。\code{break} 直接退出循环，不执行更新。\code{continue} 按 \clause{stmt.iteration} 的规定继续执行。
+\pnum \code{break} 和 \code{continue} 以最内层外围循环为目标。\code{break} 退出且不执行更新。\code{break expression} 对操作数求值一次，将结果交给循环。\code{continue} 按 \clause{stmt.iteration} 继续。跳转本身的类型为 \code{never}（\clause{expr.control}）。
 
 \pnum \code{return} 语句必须位于函数内。当且仅当返回类型为非 \code{void} 时，该语句带有操作数（\clause{lex.syntax}）。\code{void} 函数也能通过执行至函数体末尾而返回。
 \end{draftclause}
@@ -912,12 +1056,13 @@ fun sum_except(limit: int, skip: int): int {
 
 \pnum 支持 C 头文件导入的原生实现可接受 \code{import C "header.h"}。头文件名须为不含转义序列的非空普通字符串。各头文件提供的声明共享命名空间 \code{C}。导入该命名空间后，可按通常的名字查找规则使用受支持的声明。头文件不提供链接所需的函数实现。
 
-\pnum 实现可为系统头文件中的特定声明提供带检查的绑定。若实现能静态证明某次直接调用满足全部安全前置条件，则这次调用可省略 \code{unsafe} 块。绑定取决于原始声明及其签名，仅函数名相同不足以获得该绑定。各实参表达式仍须满足自身的安全要求。
+\pnum 实现可为系统头文件中的特定声明提供带检查的绑定。若实现能静态证明某次直接调用满足全部安全前置条件，则这次调用可省略 \code{unsafe}。绑定取决于原始声明及其签名，仅函数名相同不足以获得该绑定。各实参表达式仍须满足自身的安全要求。
 
 \pnum 若 C 结构体标签 \code{H} 与导入的普通标识符重名，普通标识符保留原名。结构体优先采用直接为其命名的 \code{typedef} 别名。指针别名不参与选择。若无可用别名，则采用 \code{struct\_H}，必要时在末尾追加下划线直至名称唯一。
 
 \pnum 若导入的 C 头文件只声明了结构体而未提供定义，则导入为不完整结构体（\clause{storage.handle}）。各级指针保持不变。若名称 \code{H} 未变，则 \code{H*} 仍为 \code{H*}，\code{H**} 仍为 \code{H**}。任一导入的头文件提供的完整定义均可补全该结构体。
 
+\clausebreak
 \pnum 支持 C++ 头文件导入的宿主实现可接受 \code{import cpp <vector>} 和 \code{import cpp "./metrics.hpp"}。尖括号内的 \code{headerName} 是非空的头文件名，不含空白、双引号、反斜杠或尖括号，按 C++ 包含路径查找。双引号内的路径遵循 C 头文件名规则，并优先相对于导入文件所在目录查找。凡配置的宿主 C++ 编译器可包含的文件，均可按此方式导入，文件名和扩展名不受额外限制。文件中含有实现无法表示的声明，本身不导致导入失败。
 
 \pnum 支持的声明进入命名空间 \code{cpp}。可在 \code{cpp} 后用点号代替 C++ 作用域解析运算符书写限定名，例如 \code{cpp.std.gcd(a, b)}。短名无歧义时可直接使用。实现规定支持的实参和结果类型。若一项操作要求不受支持的转换，则该操作在使用处非良构。仅因导入了声明，未使用的重载无需提供定义。
@@ -930,6 +1075,7 @@ fun sum_except(limit: int, skip: int): int {
 
 \pnum 导入 \code{<iostream>} 后，若 \code{<<} 的左操作数为 \code{cpp.ostream}，则将受支持的右操作数写入该流，结果表示同一个流。因此 \code{cout << x << y} 依次写入 \code{x} 和 \code{y}。整数移位规则保持不变。
 
+\clausebreak
 \pnum \code{link "库名"} 请求在原生程序的最终链接阶段使用指定库。独立指令与导入指令可交错出现，均须位于可选的命名空间指令之后、所有声明和语句之前。也可在 \code{import C "头文件"} 的同一行追加一个 \code{link} 子句，其效果等同于在该导入之后紧接一条独立指令。其他位置的 \code{link} 仍可用作标识符。
 
 \pnum 库名使用 \clause{platform.import} 规定的无前缀、无转义双引号库文件名。链接指令不引入名字，也不改变头文件的查找方式。仅导入头文件不隐含链接请求。
@@ -945,6 +1091,7 @@ import C "sqlite3.h"
 link "sqlite3"
 \end{lstlisting}
 
+\clausebreak
 \pnum \code{extern} 引入以引号括起的调用约定名和一个函数头或一组置于块中的函数头。外部函数在本次编译中没有函数体。动态导入可另行提供备用实现（\clause{platform.dynamic}）。
 
 \pnum 外部声明块不引入作用域。块的调用约定适用于块内的每个函数。内联说明符只适用于紧随其后的函数头（\clause{expr.inline}）。
@@ -1014,11 +1161,11 @@ extern "C" dynamic import "plugin.dll" {
 }
 
 fun points(x: int): int {
-    return score?.(x) ?? sum(x, 1)
+    return score?.(x) ?: sum(x, 1)
 }
 \end{lstlisting}
 
-\pnum 可选导入必须用 \code{f?.(args)} 调用。解析失败时跳过所有实参（包括默认实参）。返回类型为 \code{void} 时调用直接结束。对于整数、\code{bool} 或 \code{double} 返回类型 \code{T}，调用结果为 \code{T?}，解析失败时为空，成功时包含原生返回值（\clause{except.optional}）。其他返回类型不得用于可选导入。
+\pnum 可选导入必须用 \code{f?.(args)} 调用。解析失败时跳过所有实参（包括默认实参）。返回类型为 \code{void} 时调用直接结束。对于有可选表示且外部函数允许的非 \code{void} 返回类型 \code{T}，调用结果为 \code{T?}，解析失败时为空，成功时包含原生返回值（\clause{except.optional}）。若返回引用，成功时将所引用的值复制到可选结果中。其他返回类型不得用于可选导入。
 
 \pnum 非可选导入按通常规则对实参求值一次。仅当加载或查找失败时，才在形参作用域内执行 \code{else} 块，或将形参依次传给具名备用函数。该函数须具有相同的形参类型和返回类型，且安全要求须兼容。具名转发不得形成循环。没有备用实现时，解析失败引发动态导入异常（\clause{except.infer}）。
 
@@ -1029,15 +1176,15 @@ fun points(x: int): int {
 
 \pnum 调用采用声明指定的调用约定。可见性只影响 Jvav 中的名字查找，不改变调用约定。
 
-\pnum 每个形参的类型为 \code{bool}、\code{double}、位宽为 8、16、32 或 64 的有符号或无符号整数、原始指针或函数类型（\clause{types.function}）。返回类型还可以是 \code{void}。
+\pnum 每个形参的类型为 \code{bool}、\code{float}、\code{double}、位宽为 8、16、32 或 64 的有符号或无符号整数、原始指针或函数类型（\clause{types.function}）。返回类型还可以是 \code{void}。
 
-\pnum 链接时解析的外部函数还可按值传入和返回目标 C ABI 支持的固定布局记录。实现按目标约定选择寄存器、栈或副本地址。动态导入的记录须经指针传递。
+\pnum 在目标 C ABI 支持的情况下，链接时绑定的外部函数还可以按值接收和返回固定布局的记录。目标约定决定使用寄存器、栈存储还是副本的地址。\code{ref} 或 \code{mut ref} 形参和结果传递所指存储的地址，记录类型也遵循此规则。返回引用须满足 \clause{access.source}。动态导入通过指针传递记录。
 
-\pnum 链接时解析的外部函数可在至少一个固定形参后以 \code{, ...} 结束形参列表。不得使用默认值、具名实参或取得该函数的地址。调用须置于 \code{unsafe} 块内，除非头文件绑定（\clause{platform.ffi}）也验证了可变实参。例如，\code{printf} 的绑定可根据格式字面量核对实参数量和提升后的类型，并要求证明字符串以零结尾。附加实参可为指针、函数指针、空指针、上述整数、\code{bool} 或 \code{double}。\code{bool} 和不足 32 位的整数提升为 \code{int}。调用方须保证提升后的类型与被调用方读取的类型匹配。
+\pnum 链接时解析的外部函数可在至少一个固定形参后以 \code{, ...} 结束形参列表。不得使用默认值、具名实参或取得该函数的地址。调用须处于 \code{unsafe} 上下文中，除非头文件绑定（\clause{platform.ffi}）也验证了可变实参。例如，\code{printf} 的绑定可根据格式字面量核对实参数量和提升后的类型，并要求证明字符串以零结尾。附加实参可为指针、函数指针、空指针、上述整数、\code{bool}、\code{float} 或 \code{double}。\code{float} 提升为 \code{double}。\code{bool} 和不足 32 位的整数提升为 \code{int}。调用方须保证提升后的类型与被调用方读取的类型匹配。
 
 \pnum 原生回调由一个函数地址构成。该地址由符合 \clause{expr.indirect} 的具名函数或无捕获的闭包提供。若函数值通过外部接口传递、存入原生字段或其类型显式指定了 \code{extern}，则该值必须是原生回调。传给此类回调的函数值及其返回的函数值也须满足此要求。
 
-\pnum 声明必须与链接时的定义相匹配。在 C 中，\code{bool} 对应 \code{\_Bool}，\code{double} 对应 \code{double}，整数对应位宽和符号性均相同的整数。
+\pnum 声明必须与链接时的定义相匹配。在 C 中，\code{bool} 对应 \code{\_Bool}，\code{float} 对应 \code{float}，\code{double} 对应 \code{double}，整数对应位宽和符号性均相同的整数。
 
 \pnum 在链接时，目标平台的命名约定作用于显式指定的原生符号（\clause{platform.import}），省略时作用于非限定函数名。运行时查找见 \clause{platform.dynamic}。外部函数调用遵循 \clause{expr.name}。
 \end{draftclause}

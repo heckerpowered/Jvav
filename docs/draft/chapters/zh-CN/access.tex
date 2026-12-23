@@ -1,0 +1,141 @@
+\begin{draftclause}{绑定、访问路径与所有权}{types.access}
+
+\pnum 绑定保存一个值。访问路径指定存储位置，并限定沿该路径可以进行的读写操作。借用在有限的生存期内允许访问。所有者负责结束所存值的生存期。
+
+\pnum \code{val} 固定所存的值，\code{var} 允许替换它。两者都引入独立绑定。结构体副本有自己的字段。复制类引用仍指向同一对象。复制指针保留目标访问权限。
+
+\pnum 当访问路径允许时，仍可以通过固定的类引用写入可变成员。固定结构体内保存的类引用也适用这条规则。要替换引用本身，必须能写入保存它的存储。
+
+\begin{lstlisting}[language=Jvav]
+class counter(var n: int)
+fun example(): int {
+    var a = counter(1)
+    val b = a
+    ref r = a
+    b.n += 1
+    a = counter(7)
+    return b.n + r.n
+}
+\end{lstlisting}
+
+\example{结果为 9。\code{b} 保留第一个对象，\code{r} 读取 \code{a} 当前保存的内容。}
+\end{draftclause}
+
+\begin{draftclause}{只读与禁止逃逸}{access.view}
+
+\pnum \code{view} 授予只读访问权限并禁止借用逃逸。被调函数不得将借用保存在全局存储、生存期更长的字段或逃逸闭包中。复制指向同一对象的句柄仍受此限制。投影、保留对象身份的转换及转交借用的调用均须保留该限制。对于选择表达式，能产生结果的每条路径都须允许所请求的访问。被调函数可以在来源生存期内返回已声明的借用（\clause{access.source}）。
+
+\pnum 借用本身无需复制。类型支持时，可以构造独立的值。经其他路径进行的合法修改可通过视图观察到。两次读取的结果可能不同。
+
+\pnum 实现可以通过寄存器传值，也可以沿用现有存储。它必须保留可观察的对象身份、地址、别名关系、生存期及构造与析构的效果。
+\end{draftclause}
+
+\begin{draftclause}{写权限}{access.mut}
+
+\pnum 访问路径可以只授予来源的部分权限。建立别名、传递实参或返回引用均不得扩大权限。写权限本身不保证独占所有权或线程同步。
+
+\pnum 可见的 \code{mut var} 字段允许通过指向外围对象的只读路径写入，包括运行期的 \code{val} 结构体、\code{view} 形参和只读指针。例外仅适用于该字段。访问控制、生存期、内存安全与禁止逃逸的要求仍然适用。
+\end{draftclause}
+
+\begin{draftclause}{引用}{types}
+
+\pnum \code{ref r = x} 建立 \code{x} 所在存储的只读别名。\code{mut ref r = x} 要求写权限并建立可写别名。两种别名始终绑定同一存储。通过可写别名进行的赋值、复合赋值和自增作用于原存储。替换其中的类引用后，别名指向新保存的对象。
+
+\pnum \code{ref} 是上下文关键字。引用声明不带 \code{val} 或 \code{var}。\code{ref} 和 \code{mut ref} 可用于形参、局部别名、结构体字段或返回值。引用本身不能作为模板实参。允许引用普通类型形参所指定的类型。取地址表达式 \code{\&x} 产生指针。
+
+\pnum 引用字段只初始化一次。复制保留目标，移动转移引用关系。两种操作都不复制目标，也不增加目标的持有计数。析构外围值不会析构目标。通过只读路径访问 \code{mut ref} 字段时只能读取目标。各别名必须遵守 \clause{storage.safety} 的借用规则。
+\end{draftclause}
+
+\begin{draftclause}{普通形参与借用形参}{access.param}
+
+\pnum 普通形参 \code{x: T} 授予只读访问权限。结构体实参按 \clause{access.copy} 和 \clause{access.move} 提供一个值。类实参提供对象引用，来源权限允许时被调函数可以保留该引用。\code{x: view T} 按 \clause{access.view} 借用实参。
+
+\pnum \code{ref x: T} 以只读方式借用存储位置。对应实参写作 \code{ref 表达式}。返回的引用可以读出值，也可以直接绑定别名。独立复制产生的值仅通过其内部的引用继续依赖来源存储。
+\end{draftclause}
+
+\begin{draftclause}{可写形参}{access.param.mut}
+
+\pnum \code{x: mut T} 允许修改实参对象。对类而言，这项权限作用于对象，调用方的引用槽位保持不变。\code{mut ref x: T} 允许写入存储位置本身，实参必须指称可写存储并带有 \code{ref}。替换完整值要求槽位类型相同。借用基类子对象或擦除类型（\clause{types.object}）不会授予这项权限。
+
+\begin{lstlisting}[language=Jvav]
+fun replace<T>(mut ref target: T, value: T) {
+    target = value
+}
+fun update(): int {
+    var n = 1
+    replace(ref n, 4)
+    return n
+}
+\end{lstlisting}
+
+\pnum 调用方可见的写入属于副作用（\clause{effect.general}）。纯函数依 \clause{effect.local} 修改私有局部状态的权限不包括这种写入。
+\end{draftclause}
+
+\begin{draftclause}{返回引用的来源}{access.source}
+
+\pnum 返回 \code{ref T} 或 \code{mut ref T} 的函数使用 \code{return ref 表达式}。结果借用所选位置，其生存期和权限受提供存储的接收者或实参限制。返回指向函数结束时失效的局部对象的引用是非良构的。
+
+\pnum \code{ensures result from x} 指定允许的来源。\code{this} 表示接收者。来源包含其字段与元素。不同位置上的值相等不足以证明来源关系。\code{from} 仅在 \code{ensures result} 之后用作上下文关键字。
+
+\pnum \code{from (a, b)} 允许两个来源中的任一个。\code{from (condition ? a : b)} 只允许条件选中的分支。每次使用引用时，根据调用处已知事实仍有可能的各个来源都必须有效。
+
+\begin{lstlisting}[language=Jvav]
+fun select<T>(ref a: T, ref b: T, condition: bool): ref T
+    ensures result from (condition ? a : b)
+{
+    if (condition) return ref a
+    return ref b
+}
+\end{lstlisting}
+
+\pnum 每条正常返回路径都必须满足声明的关系。函数体能确定该关系时可省略声明。重写必须满足所有继承的来源关系。模块接口携带已验证的关系。外部绑定必须说明所保证的关系。无法证明安全的调用要求 \code{unsafe}，该标记不延长生存期。
+
+\pnum 局部引用直接绑定临时对象时，该对象存活到引用所在作用域结束。经过函数调用仍能确定提供存储的临时对象时也适用这条规则。实参转换若在临时存储中构造可选值或枚举，指向该存储的借用受临时对象生存期限制，即使原实参生存期更长。来源被移动、生存期结束或所指存储失效后，不得再使用引用。例如，向量重新分配存储后，原分配中的元素引用失效。
+\end{draftclause}
+
+\begin{draftclause}{所有者与存储}{access.owner}
+
+\pnum 每个结构体值的生存期由其存储决定。除 \clause{access.move} 规定的情况外，所有者必须对构造完成的值执行一次析构。多个类引用可以共享一个对象。最后一个所有者释放对象时触发析构。借用本身不取得所有权。
+
+\pnum 存储选择必须保持所有权的可观察效果。可观察行为一致时，同一源程序可以使用局部存储、独占转移或引用计数实现。优化不得改变重载选择、类型检查或借用的有效性。
+\end{draftclause}
+
+\begin{draftclause}{复制构造与替换}{access.copy}
+
+\pnum 结构体 \code{buffer} 可以定义 \code{buffer(view source: buffer)}。复制构造函数默认可隐式调用。加上 \code{explicit} 后，复制需要显式构造，例如 \code{buffer(x)}。
+
+\pnum 默认复制构造函数按构造顺序复制基类及各字段。自定义析构函数或移动构造函数会阻止隐式生成复制构造函数。自定义复制构造函数给出自己的行为。复制类引用不会调用所指类的构造函数。
+
+\pnum \code{= default} 请求生成实现，\code{= delete} 禁止指定操作。删除其中一项不改变另一项的生成规则。自动生成复制或移动构造函数要求基类与全部字段都支持相应操作。\code{default} 和 \code{delete} 是上下文关键字。
+
+\pnum 赋值通过复制或移动构造准备替换值。准备失败时旧值保持不变。准备成功后析构旧值，替换值占用其存储。未初始化字段的首次赋值遵循 \clause{storage.construct}。
+\end{draftclause}
+
+\begin{draftclause}{破坏性移动与直接构造}{access.move}
+
+\pnum \code{move x} 消耗所拥有的值。成功后源绑定的生存期结束，不得再读取、赋值或析构。仍将使用与移动冲突的借用时，移动是非良构的。\code{move} 是上下文关键字。
+
+\pnum 移动构造函数 \code{buffer(move source: buffer)} 隐含 \code{noexcept}。未声明移动构造函数时，默认移动转移基类和字段。单独定义析构函数或复制构造函数不阻止生成移动构造函数。移动后不调用源对象的析构函数。
+
+\pnum 返回表达式直接构造同类型结果时，必须使用最终结果存储，即使该类型不可复制和移动。返回局部拥有值时优先使用结果存储，其次尝试合法的移动，最后尝试合法的复制。借用形参不参与隐式移动。
+
+\begin{lstlisting}[language=Jvav]
+struct latch {
+    latch() {}
+    latch(view source: latch) = delete
+    latch(move source: latch) = delete
+}
+fun make_latch(): latch = latch()
+\end{lstlisting}
+\end{draftclause}
+
+\begin{draftclause}{析构与异常展开}{access.dtor}
+
+\pnum 类或结构体 \code{guard} 可以声明一个带函数体、无参数且无返回值的 \code{\textasciitilde{}guard()}。析构名省略模板实参。析构函数隐含 \code{noexcept}，异常不得从中传播出去。
+
+\pnum 正常退出、返回、循环跳转和异常展开时，各作用域按初始化完成顺序的逆序释放仍存活的拥有值。完整对象先执行最派生类型的析构函数体，再按构造逆序析构字段，最后析构基类。各级基类沿用同一规则。
+
+\pnum 构造失败时，只按逆序析构已完成初始化的子对象。未完成构造的对象本身不执行析构函数。被委托的构造函数正常完成后，对象已构造完成，即使随后委托方的函数体执行失败，也要析构整个对象。构造和析构期间的调用遵循 \clause{class.dispatch}。
+
+\example{通过析构释放锁的守卫即使被后续绑定遮蔽，也会持锁到所有者离开作用域。锁保留提案见 \clause{thread.lock.retention}。}
+\end{draftclause}

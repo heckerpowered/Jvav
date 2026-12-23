@@ -26,7 +26,7 @@ pure fun fare(distance: int, rate: int): int {
 
 \begin{draftclause}{局部修改}{effect.local}
 
-\pnum 纯函数可以对自身可写的局部变量和形参赋值。每次调用都有独立的绑定，递归调用也如此。
+\pnum 纯函数可以对自身可写的局部变量和按值传入的形参赋值。每次调用都有独立的绑定，递归调用也如此。通过接收者、别名或 \code{mut var} 字段写入调用方的存储会产生可观察的副作用，即使只读路径允许该写入（\clause{expr.struct}）。
 \end{draftclause}
 
 \begin{draftclause}{可达性}{effect.analysis}
@@ -43,7 +43,7 @@ pure fun fare(distance: int, rate: int): int {
 
 \begin{draftclause}{调用与递归}{effect.checking}
 
-\pnum 若对非纯函数的调用可达，则调用方也是非纯函数。这一规则同样适用于跨文件调用和相互递归的函数之间的调用。
+\pnum 若对非纯函数的调用可达，则调用方也是非纯函数。这一规则同样适用于跨文件调用和相互递归的函数之间的调用。虚调用须考虑所有可能的实现（\clause{class.dispatch}）。通过 \code{super} 或 \code{super<I>} 调用时，检查选中的函数体，包括该函数体内的虚调用。
 
 \pnum 纯函数可以递归调用。终止性不属于纯度要求。
 
@@ -115,7 +115,7 @@ import std.math
 fun average(a: int, b: int): int
     requires a >= 0 && b >= 0
     ensures result >= min(a, b) && result <= max(a, b)
-    = (int)(((int64)a + b) / 2)
+    = ((a as int64 + b) / 2) as int
 \end{lstlisting}
 
 \note{先拓宽再相加可以避免和发生回绕。契约中的 \code{min} 和 \code{max} 调用没有运行时开销。}
@@ -168,130 +168,7 @@ fun ratio_or_zero(a: int, b: int): int requires true {
 \addtocontents{toc}{\protect\continuedcontents}
 \partnameforpages{设计提案}
 
-\topic{访问与生存期}
-\lead{绑定决定名字能否重新赋值。访问路径限定对所指对象的操作。}
-
-\begin{draftclause}{访问路径}{types.access}
-
-\pnum 下表列出拟议的访问形式。普通形参省略访问修饰符时适用 \clause{access.param}。
-
-\begin{drafttable}{P{.21\linewidth}YY}
-\textbf{写法} & \textbf{含义} & \textbf{限制} \\\midrule
-\code{T} & 类型为 \code{T} 的值。 & 值的表示方式不赋予额外的访问权限。 \\
-\code{view T} & 对对象的只读借用。 & 借用不得超出允许的生存期。 \\
-\code{mut T} & 允许修改对象的路径。 & 遵循生存期、别名和副作用的相关规则。 \\
-\end{drafttable}
-\end{draftclause}
-
-\begin{draftclause}{视图的生存期}{access.view}
-
-\pnum 保留视图的计算必须遵守借用的生存期限制，即使计算发生在调用返回之后也如此。
-
-\pnum 视图无需单独复制其指称的对象。若另一条路径允许修改该对象，则仅凭视图无法保证连续多次读取能观察到相同的值。
-
-\example{函数借用文档以测量其宽度。若返回宽度，借用可随调用结束。若返回仍需读取该文档的延迟计算，则该计算会保留借用。}
-
-\pnum 别名、临时对象的生存期和再借用的规则尚未确定，见 \issue{O09}。
-\end{draftclause}
-
-\begin{draftclause}{访问限制}{access.mut}
-
-\pnum 在生存期允许的情况下，可变路径能提供只读视图。接收方不能仅凭该视图取得写权限。
-
-\pnum 获准修改对象既不意味着独占该对象的所有权，也不意味着操作已同步。
-\end{draftclause}
-
-\begin{draftclause}{修饰符组合}{types}
-
-\pnum 在拟议设计中，\code{view mut T} 非良构，因为两个修饰符施加的访问要求互不相容。名为 \code{View} 的类型没有特殊地位。
-
-\pnum 访问修饰符与状态转移、延迟求值和上下文形参可以如何组合，尚未确定，见 \issue{O10}。
-\end{draftclause}
-
-\clearpage
-{\color{blueink}\meta{\currentpart}\hfill\meta{\draftsection}\par}
-{\draftheadingfont\fontsize{28}{32}\selectfont 形参的访问权限\par}
-\lead{函数可以读取各个实参。形参声明指明函数可以修改哪些实参。}
-
-\begin{draftclause}{只读形参}{access.param}
-
-\pnum 按拟议的普通形参规则，\code{x: T} 与 \code{x: view T} 声明相同的只读访问权限。标量和类类型的对象均适用这一默认规则。
-
-\pnum 对只读形参赋值或复合赋值均非良构。函数不得通过该形参修改对象，也不得将该形参传给要求可变访问的形参。
-
-\begin{lstlisting}[language=Jvav]
-fun next(value: int): int {
-    var local = value
-    local += 1
-    return local
-}
-\end{lstlisting}
-
-\example{即使调用方传入变量，在 \code{next} 中写 \code{value = 0} 或 \code{value += 1} 均非良构。将形参写成 \code{value: view int} 时也有同样的限制。}
-
-\note{本提案取代 \clause{expr.call} 中允许对标量形参的局部绑定赋值的规则。局部变量的赋值规则保持不变。}
-\end{draftclause}
-
-\begin{draftclause}{可变形参}{access.param.mut}
-
-\pnum 形参 \code{x: mut T} 指称调用方提供的对象。实参必须允许修改。通过 \code{x} 赋值会写入该对象。在整个调用期间，形参始终指称同一对象。
-
-\begin{lstlisting}[language=Jvav]
-fun increment(value: mut int) {
-    value += 1
-}
-
-var count = 10
-increment(count)
-\end{lstlisting}
-
-\example{调用结束后，\code{count} 的值为 11。若函数的形参为 \code{n: int}，则该函数不能调用 \code{increment(n)}，因为这次调用要求通过 \code{n} 写入。}
-
-\pnum 调用方可见的写入属于副作用（\clause{effect.general}）。\clause{effect.local} 允许的局部修改不包括这类写入。
-\end{draftclause}
-
-\clearpage
-{\color{blueink}\meta{\currentpart}\hfill\meta{\draftsection}\par}
-{\draftheadingfont\fontsize{28}{32}\selectfont 所有权与析构\par}
-\lead{一个对象可以有多个名字，只有一个所有者。}
-
-\begin{draftclause}{所有者与别名}{access.owner}
-
-\pnum 在本提案中，所有权是所有者与对象之间的关系。同一对象的类型不因拥有或借用而改变。
-
-\pnum 通过构造类类型的对象来初始化局部绑定时，该绑定拥有所构造的对象。直接用这个名字初始化另一个名字时，后者成为别名。别名的生存期不得超出对象的生存期。
-
-\pnum \code{view} 和 \code{mut} 均不转移所有权。仅凭可变路径不得移走或析构对象。
-\end{draftclause}
-
-\begin{draftclause}{所有权转移}{access.move}
-
-\pnum 在暂定写法 \code{val b = move a} 中，\code{a} 必须拥有该对象。表达式 \code{move a} 将析构责任转移给 \code{b}。若 \code{a} 是局部 \code{val} 绑定，则随后读取 \code{a} 或再次移走其值均非良构。
-
-\begin{lstlisting}[language=Jvav]
-val source = file("data.bin")
-{
-    val reader = source
-    inspect(reader)
-}
-val input = move source
-\end{lstlisting}
-
-\example{假定这些声明出现在块内，且 \code{inspect} 不保留借用。退出内层块时，别名的生存期结束。转移后由 \code{input} 负责关闭文件。}
-
-\pnum 移动是否保留对象身份、已有借用是否仍然有效以及如何处理以 \code{move} 传入的实参，尚未确定（\issue{O04}、\issue{O09}）。
-\end{draftclause}
-
-\begin{draftclause}{退出作用域时的析构}{access.dtor}
-
-\pnum 类 \code{T} 的析构函数暂写作 \code{\textasciitilde{}T()}。退出作用域时，仍由该作用域内的局部绑定拥有的对象按初始化完成的逆序各析构一次。因 \code{return}、\code{break}、\code{continue} 或异常传播而退出的作用域也适用这条规则。析构函数的异常集合必须为空（\clause{except.infer}）。
-
-\example{局部锁凭证在析构时释放锁。若凭证始终持有该锁且留在原作用域中，即使程序从未读取凭证，也会一直持锁到退出作用域。多个凭证先后持有同一把互斥锁的情形见 \clause{thread.lock.retention}。}
-\end{draftclause}
-
-\clearpage
-{\color{blueink}\meta{\currentpart}\hfill\meta{\draftsection}\par}
-{\draftheadingfont\fontsize{28}{32}\selectfont 相邻临界区\par}
+\topic{锁保留}
 \lead{两次调用各自构造和析构锁凭证，调用线程仍可连续持锁。}
 
 \begin{draftclause}{锁保留}{thread.lock.retention}
@@ -682,7 +559,7 @@ instruction(stack32) sub() {
 instruction(stack32) constant(in value: uint32) {
     emit<uint8>(0x03)
     for (var i = 0; i < 4; i += 1) {
-        val byte = (uint8)(value >> (8 * i))
+        val byte = (value >> (8 * i)) as uint8
         emit<uint8>(byte)
     }
     push(uint32)
@@ -747,7 +624,7 @@ assert(base_encoding(address) == base.encoding)
 \begin{lstlisting}[language=Jvav]
 override fun add(destination: operand, left: operand, right: operand) {
     if (right.is_constant && right.constant <= 4095) {
-        add(destination, left, (ubitint(12))right.constant)
+        add(destination, left, right.constant as ubitint(12))
         return
     }
     add(destination, left, right)

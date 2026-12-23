@@ -26,7 +26,7 @@ pure fun fare(distance: int, rate: int): int {
 
 \begin{draftclause}{Local mutation}{effect.local}
 
-\pnum A pure function may assign to its own writable local variables and parameters. Each invocation has its own bindings, including each recursive invocation.
+\pnum A pure function may assign to its own writable local variables and value parameters. Each invocation has its own bindings, including each recursive invocation. A write to the caller's storage through a receiver, an alias or a \code{mut var} field is observable even when read-only access permits the write (\clause{expr.struct}).
 \end{draftclause}
 
 \begin{draftclause}{Reachability}{effect.analysis}
@@ -43,7 +43,7 @@ pure fun fare(distance: int, rate: int): int {
 
 \begin{draftclause}{Calls and recursion}{effect.checking}
 
-\pnum A reachable call to an impure function makes the caller impure. This rule applies across file boundaries and to calls within a group of mutually recursive functions.
+\pnum A reachable call to an impure function makes the caller impure. This rule applies across file boundaries and to calls within a group of mutually recursive functions. A virtual call accounts for every possible implementation (\clause{class.dispatch}). A call through \code{super} or \code{super<I>} checks the selected body, including any virtual calls it makes.
 
 \pnum Recursion is permitted. A pure function need not terminate.
 
@@ -115,7 +115,7 @@ import std.math
 fun average(a: int, b: int): int
     requires a >= 0 && b >= 0
     ensures result >= min(a, b) && result <= max(a, b)
-    = (int)(((int64)a + b) / 2)
+    = ((a as int64 + b) / 2) as int
 \end{lstlisting}
 
 \note{Widening before addition prevents the sum from wrapping. The calls to \code{min} and \code{max} impose no run-time cost.}
@@ -168,130 +168,7 @@ fun ratio_or_zero(a: int, b: int): int requires true {
 \addtocontents{toc}{\protect\continuedcontents}
 \partnameforpages{Proposals}
 
-\topic{Access and lifetime}
-\lead{A binding determines whether a name can be reassigned. An access path determines which operations are permitted on the object it designates.}
-
-\begin{draftclause}{Access paths}{types.access}
-
-\pnum The table lists the proposed forms of access. For ordinary parameters without an access modifier, see \clause{access.param}.
-
-\begin{drafttable}{P{.21\linewidth}YY}
-\textbf{Form} & \textbf{Meaning} & \textbf{Restriction} \\\midrule
-\code{T} & A value of type \code{T}. & Its representation grants no additional access. \\
-\code{view T} & A read-only borrow of an object. & The borrow must remain within its permitted lifetime. \\
-\code{mut T} & A path that permits modification of an object. & Rules for lifetimes, aliases and side effects apply. \\
-\end{drafttable}
-\end{draftclause}
-
-\begin{draftclause}{Lifetime of a view}{access.view}
-
-\pnum A computation that retains a view must respect the lifetime of the borrow, even if the computation takes place after the call returns.
-
-\pnum A view requires no independent copy of its referent. If another path permits modification of the object, a view alone gives no guarantee that successive reads observe the same value.
-
-\example{A function borrows a document to measure its width. Returning the width permits the borrow to end with the call. Returning a deferred computation that still reads the document retains the borrow.}
-
-\pnum The rules for aliases, temporary lifetimes and reborrowing remain open under \issue{O09}.
-\end{draftclause}
-
-\begin{draftclause}{Access restrictions}{access.mut}
-
-\pnum A mutable path can supply a read-only view when the lifetimes permit it. A recipient cannot derive write access from the view alone.
-
-\pnum Permission to modify an object implies neither exclusive ownership nor synchronization.
-\end{draftclause}
-
-\begin{draftclause}{Modifier combinations}{types}
-
-\pnum The proposed form \code{view mut T} is ill-formed because the two modifiers impose incompatible access requirements. A type named \code{View} has no special status.
-
-\pnum The permitted combinations of access modifiers with transitions, deferred evaluation and context parameters remain open under \issue{O10}.
-\end{draftclause}
-
-\clearpage
-{\color{blueink}\meta{\currentpart}\hfill\meta{\draftsection}\par}
-{\draftheadingfont\fontsize{28}{32}\selectfont Parameter access\par}
-\lead{A function can read each argument. The declaration identifies the arguments it can modify.}
-
-\begin{draftclause}{Read-only parameters}{access.param}
-
-\pnum In the proposed rules for ordinary parameters, \code{x: T} and \code{x: view T} declare the same read-only access. This default applies to scalars as well as objects of class type.
-
-\pnum Assignment to a read-only parameter, including compound assignment, is ill-formed. The function must not modify the object through that parameter or pass it on as a mutable argument.
-
-\begin{lstlisting}[language=Jvav]
-fun next(value: int): int {
-    var local = value
-    local += 1
-    return local
-}
-\end{lstlisting}
-
-\example{Both \code{value = 0} and \code{value += 1} are ill-formed in \code{next}, even if the caller supplies a variable. The same restriction applies to \code{value: view int}.}
-
-\note{This proposal replaces the rule in \clause{expr.call} that permits assignment to a local scalar parameter binding. It leaves assignment to local variables unchanged.}
-\end{draftclause}
-
-\begin{draftclause}{Mutable parameters}{access.param.mut}
-
-\pnum A parameter declared \code{x: mut T} designates the object supplied by the caller. The argument must permit modification. Assignment through \code{x} writes to that object. The parameter designates the same object throughout the call.
-
-\begin{lstlisting}[language=Jvav]
-fun increment(value: mut int) {
-    value += 1
-}
-
-var count = 10
-increment(count)
-\end{lstlisting}
-
-\example{After the call, \code{count} holds 11. A function with a parameter \code{n: int} cannot call \code{increment(n)}. The call would require write access through \code{n}.}
-
-\pnum A write visible to the caller is a side effect (\clause{effect.general}). The permission for local mutation in \clause{effect.local} does not cover such a write.
-\end{draftclause}
-
-\clearpage
-{\color{blueink}\meta{\currentpart}\hfill\meta{\draftsection}\par}
-{\draftheadingfont\fontsize{28}{32}\selectfont Ownership and destruction\par}
-\lead{An object can have several names and a single owner.}
-
-\begin{draftclause}{Owners and aliases}{access.owner}
-
-\pnum In this proposal, ownership is a relation between an owner and an object. Owning and borrowing the same object leave its type unchanged.
-
-\pnum A local binding initialized by constructing an object of class type owns that object. Initializing another name from the first name alone creates an alias. The alias must not outlive the object.
-
-\pnum Neither \code{view} nor \code{mut} transfers ownership. A mutable path alone gives no permission to move from the object or to destroy it.
-\end{draftclause}
-
-\begin{draftclause}{Transfer of ownership}{access.move}
-
-\pnum In the working notation \code{val b = move a}, \code{a} must own the object. The expression \code{move a} transfers responsibility for destruction to \code{b}. If \code{a} is a local \code{val} binding, reading it or moving from it again is ill-formed.
-
-\begin{lstlisting}[language=Jvav]
-val source = file("data.bin")
-{
-    val reader = source
-    inspect(reader)
-}
-val input = move source
-\end{lstlisting}
-
-\example{Assume these declarations occur in a block and \code{inspect} retains no borrow. Leaving the inner block ends the alias. The transfer leaves \code{input} responsible for closing the file.}
-
-\pnum Object identity across a move, the validity of outstanding borrows and the treatment of a moved argument remain open (\issue{O04}, \issue{O09}).
-\end{draftclause}
-
-\begin{draftclause}{Destruction on scope exit}{access.dtor}
-
-\pnum The working notation for the destructor of a class \code{T} is \code{\textasciitilde{}T()}. On leaving a scope, objects still owned by its local bindings are destroyed once, in reverse order of completed initialization. This rule also applies to scopes exited by \code{return}, \code{break}, \code{continue} or exception propagation. Destructors must have an empty exception set (\clause{except.infer}).
-
-\example{A local guard owns a lock and releases it in its destructor. If the guard remains in scope and retains ownership, the lock stays held until scope exit even when the guard is never read. For successive guards on the same mutex, see \clause{thread.lock.retention}.}
-\end{draftclause}
-
-\clearpage
-{\color{blueink}\meta{\currentpart}\hfill\meta{\draftsection}\par}
-{\draftheadingfont\fontsize{28}{32}\selectfont Adjacent critical sections\par}
+\topic{Lock retention}
 \lead{Two calls can each create and destroy a guard while the calling thread holds the mutex continuously.}
 
 \begin{draftclause}{Lock retention}{thread.lock.retention}
@@ -682,7 +559,7 @@ instruction(stack32) sub() {
 instruction(stack32) constant(in value: uint32) {
     emit<uint8>(0x03)
     for (var i = 0; i < 4; i += 1) {
-        val byte = (uint8)(value >> (8 * i))
+        val byte = (value >> (8 * i)) as uint8
         emit<uint8>(byte)
     }
     push(uint32)
@@ -747,7 +624,7 @@ assert(base_encoding(address) == base.encoding)
 \begin{lstlisting}[language=Jvav]
 override fun add(destination: operand, left: operand, right: operand) {
     if (right.is_constant && right.constant <= 4095) {
-        add(destination, left, (ubitint(12))right.constant)
+        add(destination, left, right.constant as ubitint(12))
         return
     }
     add(destination, left, right)

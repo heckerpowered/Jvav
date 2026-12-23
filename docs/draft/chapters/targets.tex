@@ -9,14 +9,43 @@
 
 \end{draftclause}
 
+\begin{draftclause}{Conditional compilation}{lib.target.conditional}
+
+\pnum Within a selected file, a directive starts with \code{\#} at the first nonblank position of a line outside a comment. It ends at the next line break or the end of the file. Selection precedes import discovery, parsing and name lookup.
+
+\pnum A group consists of \code{\#if}, zero or more \code{\#elif} directives, an optional \code{\#else} and a matching \code{\#endif}. Groups may nest. The first true condition selects its branch. If none is true, the final alternative, if present, is selected. Within an unselected branch only the structure of conditional groups is significant.
+
+\pnum Conditions have type \code{bool}. Expressions admit boolean, signed 64-bit integer and string values, parentheses, \code{!}, relational and equality operators, \code{\&\&} and \code{||}. Both operands of a comparison have the same type. Boolean operands admit only equality and inequality. Logical operators short-circuit.
+
+\pnum A selected \code{\#define} introduces a name for subsequent directives in the file. The name can be followed by an expression, optionally preceded by \code{=}. The default value is \code{true}. Redefinition requires prior removal by \code{\#undef}. The expression \code{defined(name)} tests presence even when the value is false. Evaluating an unbound name is ill-formed. These definitions do not substitute source tokens.
+
+\pnum The reserved prefix \code{target.} provides the boolean properties \code{windows}, \code{linux}, \code{darwin}, \code{posix}, \code{hosted}, \code{provider}, \code{x86\_64}, \code{aarch64}, \code{jvm}, \code{msil}, \code{vulkan}, \code{debug} and \code{release}. Managed and shader targets clear native platform and architecture properties. The build profile is independent of optimization.
+
+\pnum A selected \code{\#error} makes the program ill-formed. A selected \code{\#warning} requests a warning. Each directive supplies a diagnostic message.
+
+\end{draftclause}
+
 \begin{draftclause}{Project description}{lib.build}
 
-\pnum In project mode a separately translated \code{build.jvav} imports \code{std.build} and defines the non-template entry below. The argument is passed by value. The flags select JVM or MSIL output. Both are false for other outputs and checks. The returned name supplies the default output stem. It must be nonempty, contain no control characters or reserved filename characters and end in neither a period nor a space.
+\pnum In project mode a separately translated \code{build.jvav} imports \code{std.build} and defines a non-template function \code{build} taking a \code{build\_context} by value and returning a \code{project} or \code{library}.
 
 \begin{lstlisting}[language=Jvav]
-consteval fun build(context: build_context): project = project("demo")
+fun build(context: build_context): project = project("demo")
 \end{lstlisting}
+
+\pnum The read-only flags of \code{build\_context} map onto one \code{uint16} (\clause{storage.bits}). Bits 0 through 10 in order are \code{jvm}, \code{msil}, \code{windows}, \code{linux}, \code{darwin}, \code{aarch64}, \code{x86\_64}, \code{release}, \code{android}, \code{ios}, \code{uefi}.
+
+\pnum An ordinary build function executes on the host in the package directory before source discovery. A \code{consteval} build function is evaluated during translation. In either case the context describes the requested output. For JVM or MSIL output all native platform flags are false. The \code{release} flag records the requested build profile.
+
+\pnum An implementation may reuse a successful result of an ordinary build function for the same script and context while its inputs remain unchanged. Reuse skips execution of the build function but still performs source discovery. A call to \code{rerun\_always} on the returned object prevents reuse of the result.
+
+\pnum Calls to \code{rerun\_if\_changed} on the returned object designate files or directory trees, with relative paths resolved from the package directory. Calls to \code{rerun\_if\_env\_changed} designate environment variables, distinguishing an absent variable from an empty value. In the absence of either kind of call, the package files are the default inputs.
+
+\pnum The returned object's name supplies the default output stem. It must be nonempty, contain no control characters or reserved filename characters and end in neither a period nor a space. Construction takes a name and an optional version, which defaults to \code{0.1.0}. Each object starts with an empty dependency list. Calls to \code{dependency} on the returned object determine its dependencies in call order.
+
 \pnum Source discovery collects regular \code{.jvav} files recursively under the sibling \code{src} directory in sorted path order. It omits nested project directories. At least one source is required.
+
+\pnum Calls to \code{define} on the returned object supply initial directive definitions to each source file of that package. These definitions do not propagate between packages. The build script itself uses the host conditions. Its \code{build\_context} describes the requested output.
 
 \end{draftclause}
 
@@ -55,9 +84,7 @@ consteval fun build(context: build_context): project = project("demo")
 
 \pnum The operand \code{register\_of(name)} binds an integer value to a compiler-allocated register. A bound instruction forms its own sequence. A bound first operand must designate a writable local. Inputs may also name by-value parameters. The values must have the same width, either 32 or 64 bits. A control-register transfer may name a local directly and requires a 64-bit value and an explicit \code{unsafe} block.
 
-\pnum A native sequence in ordinary code may access physical registers and memory and may transfer control. A physical register need not hold the same value at the start of two separate sequences.
-
-\pnum If execution resumes in ordinary code, the sequence must restore the stack pointer and preserve the state required to resume execution. If the sequence returns directly to the caller, it must satisfy the calling convention of the enclosing function.
+\pnum A native sequence in ordinary code may access registers and memory and may transfer control. Physical register values need not persist across sequences. Before ordinary code resumes, the sequence must restore the stack pointer and any other state needed to continue. A direct return to the caller must satisfy the calling convention of the enclosing function.
 
 \begin{lstlisting}[language=Jvav]
 import std.intrinsic.aarch64

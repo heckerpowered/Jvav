@@ -9,7 +9,7 @@
 \textbf{Sections} & \textbf{Part} & \textbf{Scope} \\\midrule
 02–11 & Language rules & Declarations, expressions, execution, storage, purity and exceptions. \\
 12–17 & Standard library & Interfaces, behavior, target profiles and informative material. \\
-18–25 & Proposals & Access, transitions, deferred evaluation, context parameters, values and target architectures. \\
+18–25 & Proposals & Lock retention, transitions, deferred evaluation, context parameters, values and target architectures. \\
 26–27 & Syntax & Productions for declarations, statements and expressions. \\
 28–31 & Decision record & Open questions and changes in this revision. \\
 \end{drafttable}
@@ -109,9 +109,48 @@ fun publish() {
 
 \begin{draftclause}{Enumerations}{dcl.enum}
 
-\pnum An \code{enum} declaration introduces a distinct type with one or more named values. Their names must be unique within the enumeration. The expression \code{color.red} denotes the member \code{red} of the enumeration \code{color}.
+\pnum An \code{enum} introduces a distinct type with one or more uniquely named cases. \code{color.red} selects \code{red} of \code{color}. If every case is a bare name the enumerators are constants. Values of the same such enumeration support equality and inequality. Neither integers nor other enumerations convert implicitly to or from the enumeration.
 
-\pnum Enumerators are constants. Values of the same enumeration support equality and inequality. There is no implicit conversion between an enumeration and an integer or between distinct enumerations.
+\pnum An enumeration with a payload is a sum type. Each case is an independent type. A single unnamed component declares the field \code{it}. Two or more components require field names. A case may declare instance methods. Construct a case with its payload arguments. A case without a payload needs no parentheses. The enclosing sum has no direct constructor.
+
+\begin{lstlisting}[language=Jvav]
+enum message {
+    quit,
+    write(string),
+    shift(x: int, y: int) {
+        fun is_origin(): bool = x == 0 && y == 0
+    }
+}
+
+fun size(msg: view message): int = match (msg) {
+    message.quit -> 0
+    message.write -> it.size() as int
+    message.shift if is_origin() -> 0
+    message.shift -> this.x + y
+}
+\end{lstlisting}
+
+\example{\code{this} in the last arm has type \code{message.shift}. \code{it} in the second arm names the string payload (\clause{stmt.selection}).}
+
+\clausebreak
+\pnum A binding inferred from a case construction has the case type for both \code{val} and \code{var}. Assignment cannot change that type. Each case converts implicitly to its enclosing enumeration. To store different cases in succession, declare the enumeration type. For the reverse direction use a test, narrowing or a cast (\clause{expr.cast}).
+
+\pnum A case of a generic enumeration depends only on the template parameters used by its payload and methods. When a complete enumeration type is required, the target type or other branches may supply missing arguments. Different cases of the same enumeration have that enumeration as their common type when the arguments can be determined consistently.
+
+\begin{lstlisting}[language=Jvav]
+enum result<T, E> { ok(T), err(E) }
+fun outcome(ready: bool): result<int, string> {
+    val success = result.ok(42)
+    val failure = result.err("later")
+    return ready ? success : failure
+}
+\end{lstlisting}
+
+\example{\code{success} depends on \code{int} alone and \code{failure} on \code{string} alone.}
+
+\pnum A sum has value semantics. Only the active payload is constructed, copied, moved and destroyed. The default representation has a tag and suitably aligned storage for the largest payload. Invalid payload representations may encode the tag. The sum itself requires no implicit allocation and has no guaranteed C layout.
+
+\pnum A by-value cycle of cases, records, arrays or optional values is ill-formed. Every stored payload must have finite size. Class references and explicitly indirect storage can break a cycle (\clause{storage.layout}, \clause{lib.indirect}).
 \end{draftclause}
 
 \topic{Lexical structure}
@@ -134,7 +173,7 @@ noalloc    isolated   noreturn   nodiscard  discard    static
 
 \pnum Identifiers are case-sensitive. The keyword \code{mut} introduces a mutable borrow. In a parameter declaration, \code{view T} borrows a value for reading. For a pointer, \code{view T*} qualifies the pointee and \code{view (T*)} borrows the pointer itself.
 
-\pnum The identifiers \code{public}, \code{private}, \code{using}, \code{distinct}, \code{class}, \code{union}, \code{pack}, \code{alignas}, \code{view}, \code{operator}, \code{constant\_time}, \code{volatile}, \code{requires} and \code{ensures} have special meanings in the corresponding declaration positions. Expression forms include \code{nullptr}, \code{sizeof}, \code{alignof} and \code{offsetof}.
+\pnum Contextual identifiers have special meanings only in the corresponding constructs. These include \code{public}, \code{private}, \code{protected}, \code{internal}, \code{friend}, \code{using}, \code{distinct}, \code{class}, \code{interface}, \code{concept}, \code{union}, \code{pack}, \code{alignas}, \code{view}, \code{ref}, \code{move}, \code{delete}, \code{default}, \code{init}, \code{virtual}, \code{abstract}, \code{override}, \code{final}, \code{operator}, \code{explicit}, \code{constant\_time}, \code{volatile}, \code{requires} and \code{ensures}. Expression forms include \code{null}, \code{as}, \code{is}, \code{match}, \code{sizeof}, \code{alignof}, \code{offsetof} and \code{typeof}.
 \end{draftclause}
 
 \begin{draftclause}{Token boundaries}{lex}
@@ -161,7 +200,7 @@ noalloc    isolated   noreturn   nodiscard  discard    static
 
 \pnum Expressions can span lines after operators and inside parentheses. Outside parentheses, only \code{.}, \code{\&\&} and \code{||} can continue a left operand on a new line.
 
-\pnum A return operand must start on the same line as \code{return}. The statement \code{return;} has none.
+\pnum The operand of \code{return} or \code{break} must start on the same line as the keyword. A line break immediately after either keyword leaves it without an operand.
 
 \example{\code{val n = read(); use(n)} places two statements on one line.}
 \end{draftclause}
@@ -189,11 +228,11 @@ Hexadecimal & \code{0x} or \code{0X} & \code{0x2A} \\
 
 \begin{draftclause}{Floating-point literals}{lex.float}
 
-\pnum A floating-point literal has type \code{double}. It contains a decimal point, an exponent or both. Its significand contains at least one decimal digit. A leading zero leaves the base unchanged.
+\pnum A floating-point literal has type \code{float} with suffix \code{f} or \code{F} and \code{double} otherwise. It contains a decimal point, an exponent or both. Its significand contains at least one decimal digit. A leading zero leaves the base unchanged.
 
 \pnum An exponent consists of \code{e} or \code{E}, an optional sign and one or more decimal digits. It scales the significand by the indicated power of ten.
 
-\pnum The exact value rounds to the nearest binary64 value, with ties to even. A literal that overflows is ill-formed.
+\pnum The exact value rounds to the nearest value in the literal’s format, with ties to even. A literal that overflows is ill-formed.
 
 \example{\code{.5}, \code{0.50} and \code{5e-1} denote the same value. In \code{-2.}, the minus sign is a unary operator.}
 \end{draftclause}
@@ -220,7 +259,7 @@ Hexadecimal & \code{0x} or \code{0X} & \code{0x2A} \\
 
 \begin{draftclause}{Variable declarations}{stmt.decl}
 
-\pnum Every variable requires an initializer. A \code{val} binding is read-only. A \code{var} binding permits reassignment.
+\pnum A local or file variable requires an initializer. A \code{val} fixes its stored value. A \code{var} permits reassignment. For access through the binding see \clause{types.access}. For field initialization see \clause{storage.construct}.
 
 \pnum If the declaration omits the type, the variable has the type of its initializer. Otherwise, the initializer must be convertible to the declared type (\clause{types.general}).
 
@@ -236,6 +275,7 @@ val estimate: double = area
 \begin{drafttable}{P{.18\linewidth}Y}
 \textbf{Type} & \textbf{Values and restrictions} \\\midrule
 \code{int} & The signed 32-bit type \code{int32} (\clause{types.integer}). \\
+\code{float} & A binary32 floating-point value. \\
 \code{double} & A binary64 floating-point value. \\
 \code{bool} & Either \code{true} or \code{false}. A condition must have this type. \\
 \code{string} & Immutable byte sequence. Equality compares length and contents. \\
@@ -269,7 +309,7 @@ val estimate: double = area
 
 \begin{draftclause}{Type aliases and named scalars}{types.named}
 
-\pnum Each \code{distinct} declaration gives a built-in integer or \code{double} a separate identity. Its name constructs a value from one argument implicitly convertible to the underlying type. Values of the same identity support copying, equality and inequality. An explicit cast to the underlying type extracts the original value.
+\pnum Each \code{distinct} declaration gives a built-in integer or floating-point type a separate identity. Its name constructs a value from one argument implicitly convertible to the underlying type. Values of the same identity support copying, equality and inequality. An explicit cast to the underlying type extracts the original value.
 
 \pnum Without an interval, \code{using} gives an existing type another name. The right operand is a type as in a type annotation, including a pointer, a fixed array, a function type or a specialization. For example, \code{using Buffer = uint8[16]} names a sixteen-element array. Alias chains must be acyclic. An alias preserves the identity and value constraints of its target.
 
@@ -289,20 +329,22 @@ val progress: Percentage = 50
 
 \begin{draftclause}{Implicit conversions}{types.general}
 
-\pnum Initialization, assignment, argument passing and return permit the identity conversion. An integer converts implicitly to another integer type if the destination range contains the source range. An integer constant also converts if its value lies in the destination range.
+\pnum Initialization, assignment, argument passing and return permit the identity conversion. An integer converts implicitly to another integer type if the destination range contains the source range. An integer constant also converts if its value is in the destination range. A built-in integer cannot serve as a \code{bool} condition.
 
-\pnum An integer of width at most 32 converts implicitly to \code{double}. These conversions preserve the value.
+\pnum \code{float} converts implicitly to \code{double}. An integer converts implicitly to a floating-point type only if every possible value at that point is exactly representable. For the entire range of a signed or unsigned type, the limits are respectively 25 and 24 bits for binary32, 54 and 53 bits for binary64. A constant or a proven range may establish exactness independently of the declared width.
 
-\example{A \code{uint8} value converts to \code{int16}. A variable of type \code{int8} cannot implicitly convert to \code{uint16} because its value may be negative.}
+\pnum Arithmetic on two floating-point operands uses the wider format. A mixed operation converts the integer to the existing floating-point operand's type. If that conversion is not provably lossless, an explicit conversion is required. The operation does not silently widen both operands to permit the conversion.
 
-\example{An integer cannot serve as a condition because it has no conversion to \code{bool}.}
+\example{An \code{int16} plus a \code{float} produces a \code{float}. An unrestricted \code{int32} plus a \code{float} is ill-formed. The constants 16777216 and 16777218 convert exactly to \code{float} but 16777217 does not.}
+
+\pnum Additional conversions include case injection (\clause{dcl.enum}), class and interface conversions (\clause{class.dispatch}, \clause{class.variance}), type erasure (\clause{types.object}), optional injection (\clause{except.optional}) and conversion operators (\clause{expr.conversion}). A constructor alone provides no implicit conversion.
 \end{draftclause}
 
 \begin{draftclause}{Name lookup}{stmt.block}
 
 \pnum Each block introduces a scope. Lookup proceeds outwards to the file, then follows \clause{basic.import}. A variable enters scope in its own file after its initializer.
 
-\pnum Two declarations of the same name in one scope are ill-formed unless they belong to one overload set (\clause{expr.overload}) or template (\clause{temp.decl}). A local variable must not hide a visible variable in an enclosing scope.
+\pnum A local binding may shadow a variable in the same or an enclosing scope. Resolve its initializer before introducing the new binding. The new type and permissions may differ. Shadowing does not end the old lifetime (\clause{access.owner}). Otherwise declarations of the same name in one scope must belong to one overload set (\clause{expr.overload}) or template (\clause{temp.decl}) or be permitted redeclarations.
 
 \example{Two sibling blocks can each declare their own \code{area}.}
 \end{draftclause}
@@ -312,11 +354,11 @@ val progress: Percentage = 50
 
 \begin{draftclause}{Parameters and results}{expr.call}
 
-\pnum Parameter names must be distinct. A function definition can omit the type of a by-value parameter without a default. Each such omission introduces an independent type parameter (\clause{temp.deduct}). A closure expression may obtain parameter types from its context (\clause{expr.closure}). Assignment to a by-value scalar parameter changes only the binding for that invocation.
+\pnum Parameter names must be distinct. Each ordinary parameter of a function definition without a default or an explicit type introduces a separate type parameter (\clause{temp.deduct}). A closure may obtain parameter types from context (\clause{expr.closure}). Ordinary parameters grant read-only access (\clause{access.param}). A result declared \code{ref T} or \code{mut ref T} borrows storage under \clause{access.source}.
 
 \pnum When a definition omits its result type, deduce it from all returns of that function, excluding nested closures and discarded compile-time branches. Deduction takes place separately for each template instance. If no return has an operand, the result is \code{void}. Mixing a return with an operand and a return without one is ill-formed. A non-\code{void} function must return a value on each path that completes normally.
 
-\pnum Return operands must have a common type under the implicit conversions of \clause{types.general}. Preserve a common named scalar type. Otherwise use the underlying types of ranges. Distinct types must match. For integers of different types, use the smallest width that covers all operand types, with a sign bit if any operand is signed. If an operand has type \code{double}, every operand must convert to \code{double}. For object pointers combine the pointee qualifiers and use \code{void} as the pointee if the pointee types differ. A null pointer takes the other pointer type or, by itself, \code{void*}. If no common type exists, the program is ill-formed.
+\pnum Return operands must have a common type under \clause{types.general}. Preserve a common named scalar type, otherwise use the underlying types of ranges. Distinct types must match. For integers use the smallest width covering all operand types, signed if any operand is signed. If any operand is floating-point, require exact conversion of the rest to the widest floating-point format present. For object pointers combine qualifiers and use \code{void} for differing pointee types, subject to \clause{types.identity}. \code{null} follows its context. Apply \clause{dcl.enum} to cases and \clause{expr.control} to nonreturning branches. Absence of a common type is ill-formed.
 
 \pnum A recursive call that needs an unannotated result must follow a return that establishes its type. Later returns must preserve that type. Otherwise the definition must specify its result type.
 
@@ -340,7 +382,7 @@ fun choose(flag: bool, left: int, right: uint32) {
 
 \begin{draftclause}{Structure parameters and field access}{expr.struct}
 
-\pnum For a structure type \code{S} with a field list, \code{x: S} receives a copy. The parameters \code{x: view S} and \code{x: mut S} borrow the caller's object for the duration of the call. The argument must designate addressable storage of exactly type \code{S}. A mutable borrow requires writable storage. The borrow and addresses derived from it must not outlive the call.
+\pnum For a structure \code{S}, \code{x: S} receives a value. \code{x: view S} borrows for reading and \code{x: mut S} requires writable storage. A borrow can refer to the base subobject of a derived structure without copying it (\clause{class.dispatch}). A reference returned from the call remains subject to \clause{access.source}.
 
 \pnum A \code{val} field is read-only. A \code{var} field is writable through a writable path to the structure. A structure field declared \code{mut var} is also writable through a read-only path, including a \code{view S} parameter, a run-time \code{val} binding or a pointer of type \code{view S*}. This exception applies only to the selected field. It preserves volatile qualification and does not provide synchronization.
 
@@ -364,9 +406,9 @@ struct Counter {
 \end{draftclause}
 
 \begin{draftclause}{Member functions}{expr.method}
-\pnum A member function is declared inside a structure or class. A member function declared with \code{static} is a static member function. All other member functions are instance member functions.
+\pnum Structures, classes, enumeration cases and interfaces may declare methods. A method declared with \code{static} has no receiver. Other methods are instance methods.
 
-\pnum In an instance call \code{x.f(args)}, \code{x} is the receiver. The body can refer to it as \code{this}. An unqualified field name or sibling instance call can use the implicit receiver. A structure receiver borrows addressable storage for the call (\clause{expr.struct}).
+\pnum In \code{x.f(args)}, \code{x} is the receiver. In the method body, \code{this} designates that receiver. An unqualified field or instance method name can use the implicit receiver. A structure receiver borrows storage for the call (\clause{expr.struct}). Method selection and virtual dispatch follow \clause{class.dispatch}.
 
 \pnum A \code{view fun} accepts a read-only or writable receiver. A \code{mut fun} requires a writable receiver, even when the body performs no writes. A read-only receiver cannot be used where a writable receiver is required.
 
@@ -388,11 +430,11 @@ val start = point.origin()
 
 \begin{draftclause}{Function types}{types.function}
 
-\pnum The type \code{(A, B) -> R} describes a function that takes two arguments by value and returns a result of type \code{R}. An empty parameter list is written \code{()}. The arrow associates to the right. The two characters of \code{->} must be adjacent.
+\pnum The type \code{(A, B) -> R} describes a function that takes two arguments by value and returns a result of type \code{R}. Write \code{()} for an empty parameter list. The arrow associates to the right. Its two characters must be adjacent. To make a function value optional, enclose its type in parentheses before applying \code{?}. Given \code{using F = (int) -> int}, the types \code{F?} and \code{((int) -> int)?} are identical.
 
 \pnum The ordered parameter types, result type and calling convention determine the type. A parameter name in a function type serves as documentation. For a native callback the default convention is C, spelled \code{extern "C"} or \code{extern ""}. The convention \code{extern "system"} is distinct even on a target that uses the same calling sequence (\clause{platform.ffi}).
 
-\pnum A parameter type must be \code{bool}, \code{double}, an integer of width 8, 16, 32 or 64, a raw pointer or a function type. The result type may also be \code{void}. A function value can carry captured bindings (\clause{expr.capture}). An explicit \code{extern} requires a native callback (\clause{platform.abi}).
+\pnum A function value can carry captured bindings (\clause{expr.capture}). Native callbacks (\clause{platform.abi}) accept \code{bool}, \code{float}, \code{double}, integers of width 8, 16, 32 or 64, raw pointers and native callbacks. The same types and \code{void} are permitted as results. An explicit \code{extern} requires this native signature. A Jvav function value additionally permits class references, other Jvav function values and optional forms of the permitted non-void types. In \code{(int?) -> int?} the argument and result are optional and the function itself is required. Function type conversions follow \clause{class.variance}.
 
 \begin{lstlisting}[language=Jvav]
 using unary = (value: int) -> int
@@ -412,11 +454,11 @@ fun step(direction: int): unary {
 
 \pnum A function name in a value expression designates the function's entry point. The function must have a fixed signature representable by a function type, no receiver, no borrow or constant parameters and no escaping exceptions. A function template, instruction or function declared \code{unsafe}, \code{consteval} or \code{forceinline} cannot supply a function value. A precondition or an explicit memory or ownership contract cannot be discarded this way.
 
-\pnum For an overloaded name, the binding, assignment, argument or return context must supply a function type with exactly one matching ordinary definition. Match the parameter and result types without implicit conversions.
+\pnum For an overloaded name, a binding, assignment, argument, return or explicit \code{as} conversion must supply a function type that selects exactly one ordinary definition. Resolve the overload by signature before any call through the selected value (\clause{class.variance}).
 
-\pnum A Jvav definition takes the convention of its expected function type, if any. An external declaration retains its declared convention. A function value already bound to a type retains that type. Native callbacks of the same type support equality and inequality. A null function value compares equal to \code{nullptr}.
+\pnum A Jvav definition takes the convention of its expected function type, if any. An external declaration retains its declared convention. A function value already bound to a type retains its calling convention. Native callbacks of the same type support equality and inequality. A null function pointer compares equal to \code{null}.
 
-\pnum In an indirect call, evaluate the function expression once, then each argument once in source order. Supply exactly one positional argument convertible to each parameter type. A null target stops execution before control can pass to a function.
+\pnum In an indirect call, evaluate the function expression once, then each argument once in source order. Supply exactly one positional argument convertible to each parameter type. A null target stops execution before control can pass to a function. When \code{f} has optional function type, \code{f?.(x)} skips \code{x} on absence (\clause{except.optional}). A proof of presence permits \code{f(x)}.
 
 \pnum An indirect call with a raw pointer parameter or result requires \code{unsafe}. An indirect call is impure and may allocate or access external state. Obtaining the function value alone does not call the function.
 
@@ -451,11 +493,14 @@ hooks.done(0)
 
 \pnum Consider each ordinary candidate independently. Match positional arguments, labels and omitted arguments under \clause{expr.args}. Each supplied argument must admit the corresponding conversion or borrow. A context-dependent function value must be compatible with its parameter (\clause{expr.indirect}, \clause{expr.closure}).
 
-\pnum Rank each supplied argument, from best to worst, by exact type match, other ordinary implicit conversion, integer conversion to \code{double}, then integer conversion requiring a known value that fits. Compare arguments in source order after matching their labels.
+\pnum Rank each supplied argument by exact type match, other standard implicit conversion, lossless integer conversion to floating point, integer conversion requiring a known value that fits, then a user-defined conversion. Compare arguments in source order after matching labels.
 
 \pnum A candidate is better if no argument ranks worse and at least one ranks better. For equal ranks on every argument, prefer fewer omitted arguments. If any ordinary candidate is viable, one must be better than every other viable candidate. The expected result type, declaration order and contract satisfaction do not break a tie.
 
-\pnum One function template with its specializations and constrained overloads may share the name. Explicit template arguments select the template. Otherwise use template deduction only if no ordinary candidate is viable (\clause{temp.deduct}). A call with no matching definition is ill-formed. Evaluate defaults and check call contracts only for the selected definition.
+\clausebreak
+\pnum At namespace scope one primary function template with its specializations and constrained overloads may share the name. A type may declare several primary method templates of the same name with different deduction signatures. Renaming template or function parameters alone does not distinguish signatures. Each primary has its own specializations and constraints. A specialization must identify a unique primary by its template arguments and substituted function signature.
+
+\pnum Explicit template arguments select templates. Otherwise attempt deduction only if no ordinary candidate is viable (\clause{temp.deduct}). An instance supplies the enclosing type arguments. For a static call they precede the method arguments, as in \code{A.f<int, bool>(true)} for \code{A<T>} and \code{f<U>}. Match each primary independently. Rank viable signatures after substitution by the same conversion and omission rules, including inherited overloads. Require a unique best definition. Only that definition supplies defaults and call contracts.
 
 \begin{lstlisting}[language=Jvav]
 fun code(n: int64) = 1
@@ -463,13 +508,22 @@ fun small() = code(3)
 fun code(n: int) = 2
 fun code(flag: bool) = 3
 val transform: (bool) -> int = code
+
+struct Scale() {
+    fun f<T>(x: T): T = x
+    fun f<T>(x: T, n: int): T = x * n
+}
+val answer = Scale().f(n: 2, x: 21)
 \end{lstlisting}
 
-\example{\code{small()} yields 2 even though the exact match appears later. The type of \code{transform} selects the last definition. With parameter lists \code{(int, int64)} and \code{(int64, int)}, a call with two \code{int} arguments would be ambiguous.}
+\example{\code{small()} yields 2 even though the exact match appears later. The type of \code{transform} selects the Boolean overload of \code{code}. The two named arguments select the second method template and \code{answer} is 42. With parameter lists \code{(int, int64)} and \code{(int64, int)}, a call with two \code{int} arguments would be ambiguous.}
 \end{draftclause}
 
-\clearpage
 \begin{draftclause}{Closure expressions}{expr.closure}
+
+\pnum When a closure directly initializes an unannotated \code{val}, supplies the expression body of a function with a deduced result, or is deduced as a template type argument, a statically known capture layout gives it a concrete type. Distinct closure expressions have distinct concrete types even if their signatures and captures agree. Copies preserve the type and the values captured at creation. A function template parameter \code{F: (T) -> U} retains the concrete type of its argument and requires that signature. The signature supplies contextual parameter types and may deduce \code{U} from the result. A conversion to an explicit function signature preserves the capture values.
+
+\pnum A concrete closure may also take and return a plain structure whose fields can be captured by value. This requires a directly representable layout without borrowed fields, hidden lifetime operations or an indirect result. A signature constraint and a type query may describe such a call. Conversion to an erased function type remains subject to the function type restrictions.
 
 \pnum A closure expression creates a function value at run time. The \code{->} separates the parameters from a sequence of statements in a new scope (\clause{grammar.closure}).
 
@@ -477,7 +531,7 @@ val transform: (bool) -> int = code
 
 \pnum A closure for the last function-typed parameter may follow the argument list. Its opening brace must be on the same line as the closing parenthesis. If there are no other explicit arguments, the parentheses may be omitted. In a safe context, \code{apply(2) \{ x -> x + 1 \}} is equivalent to \code{apply(2, \{ x -> x + 1 \})}. A trailing closure may follow named arguments and still binds to the final parameter. Without an arrow, a body using the implicit parameter \code{it} takes one argument, otherwise none. Native callback restrictions still apply (\clause{platform.abi}).
 
-\pnum A trailing closure inherits the explicit \code{unsafe} block enclosing its call. Other closures require their own \code{unsafe} block for unsafe operations.
+\pnum A trailing closure inherits the explicit \code{unsafe} context of its call. Other closures require their own \code{unsafe} context for unsafe operations.
 
 \pnum A binding, assignment, argument or return context can supply a function type. Its arity and explicit parameter types must match the closure. It supplies omitted parameter types. The body must yield a value convertible to the expected result.
 
@@ -494,7 +548,7 @@ val sum = { x: int, y: int -> x + y }
 val answer = { -> 42 }
 \end{lstlisting}
 
-\example{\code{add(2)(3)} and \code{f(2)(3)} yield 5. The result type of \code{f} supplies the inner signature. The types of \code{sum} and \code{answer} are \code{(int, int) -> int} and \code{() -> int}.}
+\example{\code{add(2)(3)} and \code{f(2)(3)} yield 5. The result type of \code{f} supplies the inner signature. The call signatures of \code{sum} and \code{answer} are \code{(int, int) -> int} and \code{() -> int}.}
 \end{draftclause}
 
 \begin{draftclause}{Capture by value}{expr.capture}
@@ -503,7 +557,7 @@ val answer = { -> 42 }
 
 \pnum The body accesses global bindings at execution time without capturing them.
 
-\pnum Permitted captures are Booleans, enumerators, numbers under \clause{types.function}, functions and structures whose fields permit capture. A closure cannot capture a borrow, pointer, union, reference, view, array or itself, even indirectly.
+\pnum A closure can capture Boolean and numeric values under \clause{types.function}, enumerators without payloads, functions, and optional values whose payloads permit capture. A structure qualifies when every field permits capture and copying and destruction require no user code. A closure cannot capture a borrow, pointer, union, reference, view, array or itself, even indirectly.
 
 \pnum Copies, arguments and results retain captures beyond the original scope. A closure with captures is local to Jvav. It cannot supply a native callback (\clause{platform.abi}), be compared or have its address taken.
 
@@ -524,7 +578,7 @@ fun snapshot(): () -> int {
 
 \pnum Positional arguments match successive explicit parameters of a declared function. They must precede all \emph{named arguments} \code{x: e}, which supply \code{e} for parameter \code{x} in any order. The expression \code{x = e} remains an assignment.
 
-\pnum Each argument must match a distinct parameter. Receivers, packs and pack expansions cannot have labels. Built-ins, instructions and fieldwise construction accept only positional arguments.
+\pnum Each argument must match a distinct parameter. Receivers, packs and pack expansions cannot have labels. Constructors follow \clause{storage.construct}. Built-ins and instructions accept only positional arguments.
 
 \pnum A by-value parameter other than a pack may specify a default \code{= e} after its type. Only parameters with defaults may be omitted. Later parameters may be required.
 
@@ -537,6 +591,7 @@ fun snapshot(): () -> int {
 \begin{lstlisting}[language=Jvav]
 fun area(width: int, height: int = width, scale: int = 1): int
     = width * height * scale
+
 val square = area(5)
 val scaled = area(5, scale: 2)
 val rectangle = area(height: 4, width: 3)
@@ -669,56 +724,92 @@ constexpr { assert(square(3) == 9) }
 
 \begin{draftclause}{Precedence and associativity}{expr.general}
 
-\pnum Precedence decreases from top to bottom. Prefix operators and assignments group from right to left. All other binary operators in a row group from left to right.
+\pnum Precedence decreases from top to bottom. Prefix operators, \code{?:}, conditional selection and assignments group from right to left. Other binary operators in one row group from left to right.
 
-\begin{drafttable}{P{.19\linewidth}P{.285\linewidth}Y}
-\textbf{Level} & \textbf{Operators} & \textbf{Built-in operand and result rules} \\\midrule
-Postfix & \code{[a..<b]} \code{[i]} \code{.} & Bit slice, element or member access. \\
-Prefix & \code{(T)  +  -  !  \textasciitilde{}} & Cast, sign, negation or complement. \\
-Product & \code{*  /  \%} & Numbers. \code{\%} requires integers. \\
-Sum & \code{+  -} & Numbers or string concatenation. \\
-Shift & \code{<<  >>} & Integers. Result has the left type. \\
-Comparison & \code{==  !=  <  <=  >  >=} & Ordering requires numbers. \\
-Conjunction & \code{\&  \&\&} & AND. Only \code{\&\&} short-circuits. \\
-Disjunction & \code{|  \textasciicircum{}  ||} & OR or XOR. Only \code{||} short-circuits. \\
-Assignment & \code{=  +=  -=  *=  /=  \%=  <<=  >>=  \&=  |=  \textasciicircum{}=} & A writable destination. \\
+\begin{drafttable}{P{.19\linewidth}P{.315\linewidth}Y}
+\textbf{Level} & \textbf{Operators} & \textbf{Meaning} \\\midrule
+Postfix & \code{() [] . ?. ?[i] !! ++ --} & Call, access, check or update. \\
+Prefix & \code{+ - ! \textasciitilde{} \& * ++ --} \code{unsafe} & Unary operation or unsafe context. \\
+Conversion & \code{as as?} & \clause{expr.cast} \\
+Product & \code{* / \%} & Remainder requires integers. \\
+Sum & \code{+ -} & Numbers or string concatenation. \\
+Shift & \code{<< >>} & Result has the left type. \\
+Comparison & \code{== != < <= > >=} \code{<=> is !is} & Comparison or type test. \\
+Conjunction & \code{\& \&\&} & Only \code{\&\&} short-circuits. \\
+Disjunction & \code{| \textasciicircum{} ||} & Only \code{||} short-circuits. \\
+Fallback & \code{?:} & \clause{except.optional} \\
+Conditional & \code{? :} & \clause{expr.control} \\
+Assignment & \code{= += -= *= /= \%=} \code{<<= >>= \&= |= \textasciicircum{}=} & \clause{expr.assign} \\
 \end{drafttable}
 \end{draftclause}
 
 \begin{draftclause}{Operand types and evaluation}{expr.eval}
 
-\pnum Except for shifts, built-in binary operators require a common type. An integer constant may take the other operand’s type if its value fits. Otherwise one type must convert implicitly to the other (\clause{types.general}). Comparisons yield \code{bool}.
+\pnum Except for shifts, built-in arithmetic and comparisons use a common operand type. An integer constant may take the other integer operand's type if its value fits. Otherwise apply \clause{types.general} and \clause{expr.conversion}. Ordinary comparisons yield \code{bool}.
 
-\pnum Both operands must be well-typed. Only \code{\&\&} with a false left operand and \code{||} with a true left operand skip the right operand.
+\pnum Both operands must be well-typed. \code{\&\&} skips the right operand on a false left operand and \code{||} on a true one. For other conditional evaluation see \clause{expr.control} and \clause{except.optional}.
 \end{draftclause}
 
 \clearpage
-\begin{draftclause}{Operator functions}{expr.operator}
+\begin{draftclause}{Operator declarations}{expr.operator}
 
-\pnum A top-level \code{operator fun} definition (\clause{grammar.operator}) defines a binary \code{+}, \code{-}, \code{*} or \code{/}. It must declare two by-value parameters and an explicit result type other than \code{void}. At least one parameter must have structure type. A receiver, template parameters, packs, defaults and \code{constexpr} parameters are excluded.
+\pnum A namespace or a type can declare an \code{operator} (\clause{grammar.operator}). Supply the operands as typed parameters in source order. Inside a type, \code{[]}, \code{[]=} and \code{()} may use the implicit receiver. At namespace scope declare the receiver explicitly. Operator templates and constraints follow \clause{temp.decl} and \clause{temp.constraints}.
 
-\pnum The operator token and the ordered pair of parameter types form the name for uniqueness and visibility (\clause{basic.scope}). Aliases denote their underlying types. Parameter names, the result type, specifiers and contracts do not distinguish overloads. An operator function is invoked by operator syntax and cannot be named as a function value.
+\pnum A prefix operator takes one operand and a binary operator two. At least one operand must involve a user type. Comparisons other than \code{<=>} and negation \code{!} yield \code{bool}. Plain assignment, address-of, short-circuit logic, member selection, optional operations and conditional selection retain their built-in meanings.
 
-\pnum If either operand of one of these four binary operators has structure type, look up the token with the exact operand types in source order, before implicit conversion. Search the current namespace, then directly imported namespaces, applying \clause{basic.import} to this name. The first level with a match must supply exactly one visible definition. No match makes the expression ill-formed. All other uses retain their built-in rules.
-
-\pnum Grouping follows \clause{expr.general}. The selected operation is a direct call with the left and right operands as positional arguments. Evaluate each once, left before right (\clause{expr.args}). The declared result type is the type of the expression. The call must satisfy the selected definition's contracts, including the restrictions of \clause{expr.constant.time} in a checked caller.
-
-\pnum Compound assignment uses the corresponding binary operation under \clause{expr.assign}. It evaluates the destination once. A compound assignment operator cannot itself be overloaded.
+\pnum Combine visible type and namespace declarations in one candidate set under \clause{expr.overload}. Declaration location gives no priority. Exact matches precede conversions. An unresolved tie is ill-formed. The order of the operands matters. Interchanging them requires a suitable declaration for that order.
 
 \begin{lstlisting}[language=Jvav]
-import std.crypto.field25519
-
-constant_time operator fun -(a: field_element,
-    b: field_element): field_element = sub(a, b)
-constant_time operator fun *(a: field_element,
-    b: field_element): field_element = mul(a, b)
-constant_time operator fun /(a: field_element,
-    b: field_element): field_element = a * invert(b)
-
-constant_time fun ratio(x: field_element,
-    y: field_element): field_element = (x - y) / y
+struct vector2(val x: double, val y: double) {
+    operator *(v: vector2, s: double): vector2 = vector2(v.x * s, v.y * s)
+    operator *(s: double, v: vector2): vector2 = v * s
+}
 \end{lstlisting}
-\example{These definitions use \clause{lib.primitives}. The overload of \code{/} returns zero when the divisor represents zero because \code{invert} maps zero to zero. Built-in integer division retains the rules of \clause{expr.integer}.}
+
+\example{In the second body \code{v * s} calls the first overload.}
+
+\pnum Grouping follows \clause{expr.general}. Evaluate each operand once in source order. Apply the selected definition's parameter and result rules, its contracts and the restrictions of the calling context. A declaration is invoked by operator syntax.
+
+\pnum Prefer an applicable explicit overload to a derived operation. \code{==} supplies \code{!=} by negation. Arithmetic, bitwise and shift operators supply the corresponding compound assignments under \clause{expr.assign}. A compound assignment does not supply a binary operator. Neither addition nor subtraction supplies \code{++} or \code{--}.
+\end{draftclause}
+
+\begin{draftclause}{Equality and ordering}{expr.compare}
+
+\pnum An explicit \code{operator ==} definition ending in \code{= default} compares the base first and then the instance fields in declaration order. Stop at the first unequal component. Each comparison must be available. A failure identifies the base or field. For a template check this requirement when instantiating the comparison.
+
+\pnum Ordering requires a declaration. A user-defined \code{<=>} returns \code{ordering}. \code{less} makes \code{<} and \code{<=} true, \code{equal} makes \code{<=} and \code{>=} true, \code{greater} makes \code{>} and \code{>=} true and \code{unordered} makes all four false. All other derived relations are false. Field order provides no implicit ordering and \code{<=>} provides no equality operator.
+\end{draftclause}
+
+\begin{draftclause}{Conversion operators}{expr.conversion}
+
+\pnum \code{operator(x: A): B} defines a conversion from \code{A} to \code{B}. It is implicit unless declared \code{explicit}. Both forms participate in \code{as} and \code{as?}. The same implicit conversion can serve initialization, assignment, argument passing, return and matching of a built-in operator. A single implicit conversion sequence may contain at most one user-defined conversion. Exact matches take precedence and ambiguous conversions are ill-formed.
+
+\begin{lstlisting}[language=Jvav]
+struct meters(val value: double) {
+    operator(x: double): meters = meters(x)
+    explicit operator(x: meters): double = x.value
+}
+\end{lstlisting}
+
+\example{\code{val distance: meters = 2.5} invokes the first operator. \code{distance as double} invokes the second.}
+
+\pnum Both \code{as} and \code{as?} select the same conversion operator. \code{as} propagates conversion exceptions. \code{as?} evaluates the source once outside the handler, then handles catchable exceptions from the conversion as in \code{try?} (\clause{except.optional}). If the operator returns a reference, \code{as?} copies the referenced value into its optional result. An exception from the conversion or this copy yields an empty result and does not escape.
+\end{draftclause}
+
+\begin{draftclause}{Indexed reads, writes and calls}{expr.subscript}
+
+\pnum \code{operator []} reads one or more indices. \code{operator []=} receives the indices followed by the value to store. A write uses an applicable \code{[]=} in preference to writing through a reference from \code{[]}. A write without \code{[]=} requires \code{[]} to supply a writable location by \code{mut ref}. \code{[]=} alone supplies no read. \code{operator ()} handles call syntax.
+
+\pnum A compound assignment, increment or decrement evaluates the receiver and each index once, reads the old value, performs the operation and stores the new value at the same position. A pair of read and write operators can represent a packed bit without exposing a reference to it.
+
+\pnum Taking an address or borrowing an element requires actual storage. A writable reference to a structure element permits \code{points[i].x = 42}. If the read produces an independent structure value that assignment is ill-formed, even with a write operator. The caller may update a separate variable and assign it back.
+\end{draftclause}
+
+\begin{draftclause}{Member lookup through dereference}{expr.deref}
+
+\pnum \code{p.member} starts lookup on \code{p}. \code{(*p).member} explicitly dereferences once before starting lookup. At each step consider the current type's members, built-in operations and extensions. Only when that name is absent may lookup continue through a unary \code{operator *} returning \code{ref T} or \code{mut ref T}. A value result participates only in explicit dereference.
+
+\pnum Stop at the first level containing the name. Failure of access or argument matching there does not resume the search. Ambiguity and cycles are ill-formed. Each step preserves the permissions and lifetime of an explicit dereference. This rule applies only to member lookup. \code{p = x} replaces the wrapper and \code{*p = x} assigns through one explicit dereference.
 \end{draftclause}
 
 \begin{draftclause}{Integer arithmetic}{expr.integer}
@@ -732,15 +823,24 @@ constant_time fun ratio(x: field_element,
 \example{\code{-17 \% 5} yields $-2$. For the least signed value divided by $-1$, the quotient is that same value and the remainder is zero.}
 \end{draftclause}
 
-\begin{draftclause}{Integer casts}{expr.cast}
+\begin{draftclause}{Type tests and explicit conversions}{expr.cast}
 
-\pnum In \code{(T)x}, \code{T} must name an integer type and \code{x} must have integer type or type \code{bool}. If the same tokens can form a parenthesized name followed by a binary operator, the cast takes precedence.
+\pnum \code{x as T} converts to \code{T}. \code{x as? T} supplies a present \code{T?} on success and an empty one on a failed check. Evaluate \code{x} once before the check. An exception from that evaluation propagates normally. A failure known at compile time is a valid empty result of \code{as?}. \code{T(...)} denotes construction.
 
-\pnum An explicit cast from \code{bool} uses the integer value 0 for \code{false} and 1 for \code{true} before conversion to \code{T}. No implicit conversion from \code{bool} to an integer is provided.
+\pnum A conversion by \code{as} to a floating-point format rounds to nearest with ties to even. Conversion of a floating-point value to an integer truncates toward zero and clamps to the target range. Positive and negative infinity give the upper and lower bounds respectively. NaN gives zero.
 
-\pnum The result is the unique value of \code{T} congruent to the value of \code{x} modulo $2^N$, where $N$ is the width of \code{T}. Narrowing retains the low $N$ bits. Widening extends the sign of a signed operand and fills the high bits of an unsigned operand with zeros.
+\pnum An explicit integer conversion by \code{as} yields the unique target value congruent to the source modulo $2^N$, with $N$ the target width. Narrowing retains the low $N$ bits. Widening sign-extends a signed operand and zero-extends an unsigned operand. Conversion from \code{bool} to an integer uses zero for \code{false} and one for \code{true}.
 
-\example{\code{(uint8)-1} yields 255. The value of \code{(int8)255} is $-1$.}
+\pnum A numeric \code{as?} requires exact representation of the actual value. Fractional values, infinities and NaNs cannot convert exactly to integers. Negative zero converts to integer zero. Between floating-point types the signs of zero and infinity are preserved. A NaN remains a NaN without a guarantee on its payload.
+
+\example{\code{3.75 as int} gives 3. \code{3.75 as? int}, \code{300 as? uint8} and \code{16777217 as? float} are empty. \code{42.0 as? int} contains 42. \code{-1 as uint8} gives 255.}
+
+\clausebreak
+\pnum \code{x is T} tests the actual type or active case of \code{x} for membership in \code{T}. \code{x !is T} negates that test. Neither invokes a user-defined conversion. This is distinct from testing a template constraint with \code{T is I} (\clause{temp.interface}). A successful test can refine the static view of a stable expression (\clause{except.optional}).
+
+\pnum A runtime conversion can recover a derived type or another interface implemented by the actual object. It uses the complete runtime identity (\clause{types.identity}) and preserves class identity. A failed runtime type check in \code{as} throws a catchable exception. A copy needed for a value result can also throw. Either failure yields an empty result in \code{as?} after source evaluation.
+
+\pnum Reinterpreting a raw pointer by \code{as} or \code{as?} requires \code{unsafe}. The checked form tests alignment and verifiable bounds of the storage. Failure yields an empty result. Success cannot establish that a live object of the target type exists. The caller remains responsible for valid access. Neither form increases permissions or extends a lifetime.
 \end{draftclause}
 
 \begin{draftclause}{Shifts and bit intervals}{expr.bits}
@@ -751,14 +851,16 @@ constant_time fun ratio(x: field_element,
 
 \pnum A left shift fills low bits with zeros. A right shift fills high bits with copies of the original sign bit for a signed operand and with zeros for an unsigned operand. Bits shifted out of range are discarded.
 
-\pnum In \code{x[a..<b]}, \code{x} must have integer type. The bounds must be integer constants known when determining the type of the expression and must satisfy $0\le a<b\le N$. The result is an unsigned integer of width $b-a$. Bit $i$ of the result is bit $a+i$ of \code{x}. The operand \code{x} is evaluated once.
+\pnum A bit index or slice bound must be an integer constant known when determining the type of the expression. For \code{x[i]}, $0\le i<N$ is required. The result is a \code{bool}, true if bit $i$ is set. For \code{x[a..<b]}, $0\le a<b\le N$ is required. The result is an unsigned integer of width $b-a$. Bit $i$ of the result is bit $a+i$ of \code{x}. The slice \code{x[a..b]} includes its upper bound and is equivalent to \code{x[a..<(b + 1)]}.
 
-\example{If \code{x} is \code{0xABCD}, then \code{x[4..<12]} has type \code{uint8} and value \code{0xBC}.}
+\pnum Evaluate \code{x} once. If it designates writable integer storage, the selection can be assigned to. Apply the usual assignment conversions to the selected type and preserve the current value of every other bit at the time of the store. The selection has no independent address and cannot bind to a \code{ref}. For named bit fields see \clause{storage.bits}.
+
+\example{If \code{x} is \code{0xABCD}, both \code{x[4..<12]} and \code{x[4..11]} have type \code{uint8} and value \code{0xBC}. After \code{x[0] = false}, \code{x} is \code{0xABCC}.}
 \end{draftclause}
 
 \begin{draftclause}{Assignment}{expr.assign}
 
-\pnum Simple assignment converts the source to the destination type. Compound assignment applies the corresponding binary operator to the old value and the right operand. The result must have the destination type.
+\pnum Simple assignment converts the source to the destination type. For an initialized structure see \clause{access.copy} and \clause{access.move}. The first assignment to an uninitialized field during construction follows \clause{storage.construct}. In the absence of an explicit compound overload, evaluate the destination once, apply the corresponding binary operator to the old value and the right operand and store the result. For indexed storage see \clause{expr.subscript}.
 
 \pnum Assignment stores the result and yields the stored value. Writable dereferences and indexed storage (\clause{storage.access}) can be assignment targets, as can writable structure fields (\clause{expr.struct}). Parentheses preserve value and category, but a parenthesized expression cannot be an assignment target.
 
@@ -770,19 +872,19 @@ constant_time fun ratio(x: field_element,
 \clearpage
 \begin{draftclause}{Array literals and subscripts}{expr.array}
 
-\pnum This clause covers dynamic arrays. For fixed storage see \clause{storage.array}. An array is an ordered sequence of elements of one type. The notation \code{T[]} denotes the type of an array with element type \code{T}. Each array has a fixed length determined at creation. The length is independent of the type.
+\pnum An array holds elements of one type in order. A dynamic array \code{T[]} has a fixed length independent of its type. Read suffixes from left to right. In \code{T?[]} each element is optional. In \code{T[]?} the array is optional. The elements of \code{T[][]} are arrays. Similarly, \code{T?[2]} holds two optional elements and \code{T[2]?} holds both elements or neither (\clause{storage.array}).
 
-\pnum An array literal encloses one or more expressions in braces. Commas separate expressions. A trailing comma is permitted. An opening brace at the start of a statement introduces a block. An array literal occurs in expression position.
+\pnum An array literal encloses one or more comma-separated expressions in braces and permits a trailing comma. At the start of a statement, a brace opens a block. Use a literal in expression position.
 
-\pnum Among the types of the elements, there must be a unique type \code{T} other than \code{void} to which every element type converts implicitly (\clause{types.general}). A conversion that depends on the value of an integer constant does not participate in this choice. The result has type \code{T[]}.
+\pnum Among the elements that produce a value, there must be a unique non-\code{void} type \code{T} to which each element type converts implicitly (\clause{types.general}). A conversion that depends on the value of an integer constant does not participate in this choice. Distinct cases of a single data enumeration can supply their common enumeration type. The result has type \code{T[]}.
 
-\pnum Each element is evaluated once, from left to right, and converted to \code{T}.
+\pnum Each element is evaluated once, from left to right, and initializes its final slot. If evaluation exits the initializer early, the completed prefix is destroyed in reverse order. When the array's lifetime ends, its elements are destroyed from last to first.
 
-\example{The array \code{\{ (uint32)1, 2, (int64)3 \}} has type \code{int64[]} in any order. Both \code{uint32} and \code{int} convert implicitly to \code{int64}.}
+\example{The array \code{\{ 1 as uint32, 2, 3 as int64 \}} has type \code{int64[]} in any order. Both \code{uint32} and \code{int} convert implicitly to \code{int64}.}
 
-\pnum The expression \code{a.length} gives the element count as an \code{int}. In \code{a[i]}, evaluation of \code{a} precedes evaluation of \code{i}. Each is evaluated once. The index converts to \code{int}. Indexing starts at zero. The result is the value of the selected element and cannot be an assignment target.
+\pnum For a dynamic array, \code{a.length} is the element count as an \code{int}. In \code{a[i]}, evaluate \code{a} then \code{i} once each. Convert \code{i} to \code{int} and index from zero. A read may borrow the element. An independent value requires a permitted copy. The subscript is read-only.
 
-\pnum A valid index satisfies \code{0 <= i \&\& i < a.length}. If both the length and the index are known constants, an out-of-range index makes the program ill-formed. At run time, an out-of-range access fails before it reads an element.
+\pnum An index must satisfy \code{0 <= i \&\& i < a.length}. An invalid index makes the program ill-formed when both operands are constant. Otherwise the access fails before reading the element.
 
 \begin{lstlisting}[language=Jvav]
 fun pick(row: int, column: int): int {
@@ -804,7 +906,7 @@ consteval fun digit(n: int): int {
 constexpr val hundreds = digit(2)
 \end{lstlisting}
 
-\example{The value of \code{hundreds} is 100. The call \code{digit(4)} goes out of bounds during constant evaluation and makes the program ill-formed.}
+\example{\code{hundreds} is 100. The out-of-bounds constant call \code{digit(4)} is ill-formed.}
 \end{draftclause}
 
 \topic{Statements and control flow}
@@ -816,15 +918,20 @@ constexpr val hundreds = digit(2)
 
 \pnum An \code{else} binds to the nearest unmatched \code{if} permitted by the enclosing block structure.
 
-\pnum A \code{match} with a subject evaluates the parenthesized expression once into a read-only local. Labels are compared in source order with \code{==}. A range \code{a..b} includes both endpoints. The range \code{a..<b} excludes the upper endpoint. The subject is first compared with the lower bound using \code{>=}. Only success evaluates and compares the upper bound. Without a subject, each label is a \code{bool} condition. Ranges and destructuring require a subject.
+\pnum A \code{match} evaluates its parenthesized subject once. Match as for successive \code{if} tests, preserving the same copying, movement, permissions and lifetimes. A case label tests the active case. Value labels compare with \code{==} in source order. \code{a..b} is closed and \code{a..<b} excludes the upper endpoint. Test the lower bound first and evaluate the upper bound only on success. Without a subject, labels must be \code{bool} conditions. Ranges and destructuring require a subject.
 
 \pnum A successful label skips the remaining labels in the arm. Only then is the optional \code{if} guard evaluated, once. The guard must have type \code{bool}. A false guard resumes selection at the next arm. Only the first matching arm whose guard succeeds executes. Each arm has its own scope. If no arm matches, the final \code{else} arm executes if present. A \code{break} or \code{continue} still targets the enclosing loop.
 
+\clausebreak
 \pnum For a structure value, \code{val \{ x, y: v \}} reads fields \code{x} and \code{y} by name, introducing read-only locals \code{x} and \code{v} in that order. Other fields may be omitted. A field may appear only once. Ordinary member access and local declaration rules apply. Fields are read only on reaching the arm. The guard and body can use these bindings. An unguarded destructuring arm covers all values and must come last.
 
-\pnum A \code{bool} or enumeration subject requires unguarded constant labels for every value or an \code{else} arm. Repeated constant labels within an arm and constant labels already covered by an earlier unguarded arm are ill-formed. Execution stops if a foreign enum ordinal matches no arm and there is no \code{else}.
+\pnum A \code{bool} or enumeration subject requires exhaustive coverage in a statement as well as in an expression. Only unguarded labels count. \code{else} covers the remaining values. Repeated unguarded labels and arms already completely covered are ill-formed. Execution stops if a foreign enumeration ordinal matches no arm and there is no \code{else}.
 
-\pnum A match expression may occur in an initializer, argument, operand or return value. Each arm contains one expression. Only the selected expression is evaluated. The first arm determines the result type and each later arm must convert implicitly to that type. For a directly returned match each arm converts to the function result type. A result cannot be \code{void}. A match expression requires an \code{else} unless it covers every Boolean or enumeration value or ends in unguarded destructuring. An unmatched statement may continue with the next statement.
+\pnum A match expression requires an exhaustive selection. For an open set such as integers or strings include a fallback arm. Result types follow \clause{expr.control}. An unmatched statement for an open set can fall through.
+
+\pnum An arm matching one case of a sum supplies a narrowed \code{this} to its guard and body. Instance fields and methods are available without \code{this.}. Local names take precedence. A nested match can hide the outer receiver. A prior \code{ref outer = this} retains a valid borrow subject to \clause{access.source}.
+
+\pnum A pattern \code{val message.shift(a, \_)} tests the case before binding the components in order. Arity must match. Names introduce read-only locals visible in the guard and body. \code{\_} omits a binding. A subsequent change of the subject invalidates any facts it contradicts, just as in the corresponding \code{if}.
 
 \clausebreak
 \begin{lstlisting}[language=Jvav]
@@ -856,6 +963,25 @@ struct Point {
 fun axis(p: Point): int = match (p) {
     val { x, y: height } if x == 0 -> height
     val { x } -> x
+}
+\end{lstlisting}
+\end{draftclause}
+
+\begin{draftclause}{Values of control expressions}{expr.control}
+
+\pnum \code{condition ? a : b} evaluates the \code{bool} condition once and then evaluates just the selected arm, \code{a} for true and \code{b} for false. A value-producing \code{if} requires an \code{else}. A value-producing \code{match} follows \clause{stmt.selection}. The protected block and handlers of a value-producing \code{try} use the same result rules.
+
+\pnum A block used as a branch executes its statements in order and yields the value of its final expression. A standalone block expression is written \code{do \{ ... \}}. A following \code{while} forms a loop under \clause{stmt.iteration}. Braces alone retain their use in array and closure expressions.
+
+\pnum \code{never} is the type of an expression with no normal result. \code{return}, \code{throw}, \code{break}, \code{continue} and calls that cannot return normally transfer control without supplying a value to the surrounding expression. Branches of type \code{never} do not constrain the common result. If no branch can complete normally the result is \code{never}.
+
+\pnum Where a value is required, every normally completing branch supplies a value compatible with the expected type or with a common inferred type (\clause{expr.call}, \clause{dcl.enum}, \clause{types.general}). The result cannot depend on branch order or optimization. A statement can discard the result.
+
+\begin{lstlisting}[language=Jvav]
+fun difference(a: int, b: int): int = do {
+    val high = a > b ? a : b
+    val low = if (a < b) a else b
+    high - low
 }
 \end{lstlisting}
 \end{draftclause}
@@ -897,9 +1023,28 @@ Iterable & Obtain the iterator & Next call to \code{has\_next()} \\
 \end{drafttable}
 \end{draftclause}
 
+\begin{draftclause}{Results of loops}{expr.loop}
+
+\pnum A \code{for}, \code{while} or \code{do … while} expression takes its result from reachable normal exits. Count breaks targeting this loop and natural termination. A return, a throw and a break targeting a different loop supply no result to this loop. Determine reachability independently of optimization.
+
+\pnum If every normal exit supplies a value, the result is their common type \code{T}. If some supply a value and some do not, the result is \code{T?}. An exit without a value then yields an empty optional. With normal exits but no values the result is \code{void}. Without normal exits it is \code{never}.
+
+\begin{lstlisting}[language=Jvav]
+fun find(n: int): int? = for (i in 0..<n) {
+    if (i == 4) break i
+}
+fun take(n: int): int = while (true) {
+    if (n < 0) break 0
+    break n
+}
+\end{lstlisting}
+
+\example{\code{find(4)} has no value, \code{find(5)} contains 4 and \code{take(-1)} returns the integer 0.}
+\end{draftclause}
+
 \begin{draftclause}{Jump statements}{stmt.jump}
 
-\pnum A \code{break} or \code{continue} requires an enclosing loop. Both apply to the innermost loop. A \code{break} exits without an update. A \code{continue} resumes as specified in \clause{stmt.iteration}.
+\pnum \code{break} and \code{continue} target the innermost enclosing loop. \code{break} exits without an update. \code{break expression} evaluates the operand once and supplies its result to the loop. A \code{continue} resumes as in \clause{stmt.iteration}. The transfer itself has type \code{never} (\clause{expr.control}).
 
 \pnum A \code{return} statement requires an enclosing function. It takes an operand exactly when the result type differs from \code{void} (\clause{lex.syntax}). A \code{void} function can also fall through.
 \end{draftclause}
@@ -911,12 +1056,13 @@ Iterable & Obtain the iterator & Next call to \code{has\_next()} \\
 
 \pnum A native implementation supporting C header imports accepts \code{import C "header.h"}. The header name must be a nonempty ordinary string without escapes. Declarations from the headers share namespace \code{C}. Importing that namespace makes the supported declarations available under ordinary lookup rules. The program must link the required function definitions separately.
 
-\pnum An implementation may provide checked bindings for specific declarations in system headers. A direct call to such a declaration may omit the \code{unsafe} block if the implementation statically establishes all safety preconditions of that call. The binding depends on the original declaration and its signature. Matching a function name alone is insufficient. Argument expressions retain their own safety requirements.
+\pnum An implementation may provide checked bindings for specific declarations in system headers. A direct call to such a declaration may omit \code{unsafe} if the implementation statically establishes all safety preconditions of that call. The binding depends on the original declaration and its signature. Matching a function name alone is insufficient. Argument expressions retain their own safety requirements.
 
 \pnum If a C structure tag \code{H} conflicts with an imported ordinary identifier, the ordinary identifier retains its name. The structure takes an available \code{typedef} name for the structure itself. Pointer aliases are ineligible. If no such name is available, its name is \code{struct\_H} with enough trailing underscores to make it unique.
 
 \pnum A C structure declared without a definition is imported as an incomplete structure (\clause{storage.handle}). All levels of indirection are preserved. For an unchanged name \code{H}, C \code{H*} maps to \code{H*} and \code{H**} to \code{H**}. A definition in any imported header completes the structure.
 
+\clausebreak
 \pnum A hosted implementation supporting C++ header imports accepts \code{import cpp <vector>} and \code{import cpp "./metrics.hpp"}. A \code{headerName} between angle brackets is a nonempty header name containing no whitespace, double quotes, backslashes or angle brackets. Lookup uses the C++ include path. A quoted name follows the C header name rules and is sought first relative to the importing file. A file that the configured host C++ compiler can include is eligible for import regardless of its name or suffix. The presence of declarations that the implementation cannot represent does not by itself invalidate an import.
 
 \pnum Supported declarations enter namespace \code{cpp}. A qualified C++ path can be written after \code{cpp} with dots in place of scope resolution operators, as in \code{cpp.std.gcd(a, b)}. Where the short name is unambiguous, the program may use it directly. The implementation specifies the supported argument and result types. An operation that requires an unsupported conversion is ill-formed at its use. An unused overload need not have a definition solely because its declaration was imported.
@@ -929,6 +1075,7 @@ Iterable & Obtain the iterator & Next call to \code{has\_next()} \\
 
 \pnum With \code{<iostream>} imported, if the left operand of \code{<<} has type \code{cpp.ostream}, the expression writes the supported right operand to that stream and returns the same stream. Thus \code{cout << x << y} writes \code{x} followed by \code{y}. Integer shift rules are unchanged.
 
+\clausebreak
 \pnum \code{link "name"} requests a library at the final native link. Standalone directives may be interleaved with imports after the optional namespace directive and before all declarations and statements. A single \code{link} clause on the same line as \code{import C "header.h"} has the same effect as a standalone directive immediately following that import. Elsewhere \code{link} remains available as an identifier.
 
 \pnum The name is a double-quoted library filename without a prefix or escapes as specified in \clause{platform.import}. A link directive introduces no names and does not affect header lookup. A header import alone implies no library request.
@@ -944,6 +1091,7 @@ import C "sqlite3.h"
 link "sqlite3"
 \end{lstlisting}
 
+\clausebreak
 \pnum \code{extern} introduces a quoted calling convention and a function header or block of headers. An external function has no body in the compilation. A dynamic import may supply a separate fallback (\clause{platform.dynamic}).
 
 \pnum An external block introduces no scope. Its convention applies to all its functions. An inlining specifier applies only to the header that follows it (\clause{expr.inline}).
@@ -1013,11 +1161,11 @@ extern "C" dynamic import "plugin.dll" {
 }
 
 fun points(x: int): int {
-    return score?.(x) ?? sum(x, 1)
+    return score?.(x) ?: sum(x, 1)
 }
 \end{lstlisting}
 
-\pnum An optional import requires \code{f?.(args)}. If resolution fails, skip all arguments, including defaults. A \code{void} call then completes without effect. For an integer, \code{bool} or \code{double} result \code{T}, the call produces a \code{T?}, empty on resolution failure and containing the native result on success (\clause{except.optional}). Other result types are ill-formed for optional imports.
+\pnum An optional import requires \code{f?.(args)}. If resolution fails, skip all arguments, including defaults. A \code{void} call then completes without effect. For a permitted non-\code{void} external result \code{T} with an optional representation, the call produces a \code{T?}, empty on resolution failure and containing the native result on success (\clause{except.optional}). For a reference result, copy the referenced value into the optional on success. Other result types are ill-formed for optional imports.
 
 \pnum A required import evaluates arguments once as usual. Only failure to load the library or find the symbol executes the \code{else} block in parameter scope or passes the parameters in order to the named fallback. Its parameter and result types shall match and its safety requirements shall be compatible. Named forwarding shall not form a cycle. Without a fallback, resolution failure raises a dynamic import exception (\clause{except.infer}).
 
@@ -1028,15 +1176,15 @@ fun points(x: int): int {
 
 \pnum A call uses the calling convention of its declaration. Visibility controls name lookup in Jvav and leaves the calling convention unchanged.
 
-\pnum Each parameter has type \code{bool}, \code{double}, a signed or unsigned integer of width 8, 16, 32 or 64, a raw pointer or a function type (\clause{types.function}). The result may also be \code{void}.
+\pnum Each parameter has type \code{bool}, \code{float}, \code{double}, a signed or unsigned integer of width 8, 16, 32 or 64, a raw pointer or a function type (\clause{types.function}). The result may also be \code{void}.
 
-\pnum A linked external function may also take and return fixed-layout records by value where supported by the target C ABI. The target convention determines whether the implementation uses registers, stack storage or the address of a copy. Dynamic imports pass records through pointers.
+\pnum A linked external function may also take and return fixed-layout records by value where supported by the target C ABI. The target convention determines whether the implementation uses registers, stack storage or the address of a copy. A \code{ref} or \code{mut ref} parameter or result passes the address of the designated storage, including for a record. A reference result follows \clause{access.source}. Dynamic imports pass records through pointers.
 
-\pnum A linked external declaration may end its parameter list with \code{, ...} after at least one fixed parameter. Defaults, named arguments and taking its address are ill-formed. A call requires an \code{unsafe} block unless a checked header binding (\clause{platform.ffi}) verifies the variable arguments as well. For example, a binding for \code{printf} may check a literal format against the number and promoted types of the arguments and require proof of string termination. Additional arguments may be pointers, function pointers, null pointers, integers of the widths above, \code{bool} or \code{double}. A \code{bool} or integer narrower than 32 bits promotes to \code{int}. The caller must match each promoted type to the type the callee reads.
+\pnum A linked external declaration may end its parameter list with \code{, ...} after at least one fixed parameter. Defaults, named arguments and taking its address are ill-formed. A call requires an \code{unsafe} context unless a checked header binding (\clause{platform.ffi}) verifies the variable arguments as well. For example, a binding for \code{printf} may check a literal format against the number and promoted types of the arguments and require proof of string termination. Additional arguments may be pointers, function pointers, null pointers, integers of the widths above, \code{bool}, \code{float} or \code{double}. A \code{float} promotes to \code{double}. A \code{bool} or integer narrower than 32 bits promotes to \code{int}. The caller must match each promoted type to the type the callee reads.
 
 \pnum A native callback consists of a single function address supplied by a named function (\clause{expr.indirect}) or a closure without captures. A function value must be a native callback if it crosses a foreign interface, occupies a native field or has a type with explicit \code{extern}. This also applies to function values passed to or returned by such a callback.
 
-\pnum The declaration must match the linked definition. In C, \code{bool} corresponds to \code{\_Bool}, \code{double} to \code{double} and an integer to an integer of the same width and signedness.
+\pnum The declaration must match the linked definition. In C, \code{bool} corresponds to \code{\_Bool}, \code{float} to \code{float}, \code{double} to \code{double} and an integer to an integer of the same width and signedness.
 
 \pnum For link-time references, the target's naming convention applies to the explicit native symbol (\clause{platform.import}) if present and otherwise to the unqualified function name. For run-time lookup see \clause{platform.dynamic}. Calls follow \clause{expr.name}.
 \end{draftclause}

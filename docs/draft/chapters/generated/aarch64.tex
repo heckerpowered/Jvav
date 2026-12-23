@@ -42,39 +42,41 @@ architecture aarch64 : register_architecture {
     register sp: uint64 = 31
     register xzr: uint64 = 31
     register nzcv: ubitint(4)
-    register(write_mode.zero_extending) w0 = x0[0..<32]
-    register(write_mode.zero_extending) w1 = x1[0..<32]
-    register(write_mode.zero_extending) w2 = x2[0..<32]
-    register(write_mode.zero_extending) w3 = x3[0..<32]
-    register(write_mode.zero_extending) w4 = x4[0..<32]
-    register(write_mode.zero_extending) w5 = x5[0..<32]
-    register(write_mode.zero_extending) w6 = x6[0..<32]
-    register(write_mode.zero_extending) w7 = x7[0..<32]
-    register(write_mode.zero_extending) w8 = x8[0..<32]
-    register(write_mode.zero_extending) w9 = x9[0..<32]
-    register(write_mode.zero_extending) w10 = x10[0..<32]
-    register(write_mode.zero_extending) w11 = x11[0..<32]
-    register(write_mode.zero_extending) w12 = x12[0..<32]
-    register(write_mode.zero_extending) w13 = x13[0..<32]
-    register(write_mode.zero_extending) w14 = x14[0..<32]
-    register(write_mode.zero_extending) w15 = x15[0..<32]
-    register(write_mode.zero_extending) w16 = x16[0..<32]
-    register(write_mode.zero_extending) w17 = x17[0..<32]
-    register(write_mode.zero_extending) w18 = x18[0..<32]
-    register(write_mode.zero_extending) w19 = x19[0..<32]
-    register(write_mode.zero_extending) w20 = x20[0..<32]
-    register(write_mode.zero_extending) w21 = x21[0..<32]
-    register(write_mode.zero_extending) w22 = x22[0..<32]
-    register(write_mode.zero_extending) w23 = x23[0..<32]
-    register(write_mode.zero_extending) w24 = x24[0..<32]
-    register(write_mode.zero_extending) w25 = x25[0..<32]
-    register(write_mode.zero_extending) w26 = x26[0..<32]
-    register(write_mode.zero_extending) w27 = x27[0..<32]
-    register(write_mode.zero_extending) w28 = x28[0..<32]
-    register(write_mode.zero_extending) w29 = x29[0..<32]
-    register(write_mode.zero_extending) w30 = x30[0..<32]
-    register(write_mode.zero_extending) wsp = sp[0..<32]
-    register(write_mode.zero_extending) wzr = xzr[0..<32]
+    register fpcr: uint64 = 0xda20
+    register fpsr: uint64 = 0xda21
+    register(write_mode.zero_extending) w0
+    register(write_mode.zero_extending) w1
+    register(write_mode.zero_extending) w2
+    register(write_mode.zero_extending) w3
+    register(write_mode.zero_extending) w4
+    register(write_mode.zero_extending) w5
+    register(write_mode.zero_extending) w6
+    register(write_mode.zero_extending) w7
+    register(write_mode.zero_extending) w8
+    register(write_mode.zero_extending) w9
+    register(write_mode.zero_extending) w10
+    register(write_mode.zero_extending) w11
+    register(write_mode.zero_extending) w12
+    register(write_mode.zero_extending) w13
+    register(write_mode.zero_extending) w14
+    register(write_mode.zero_extending) w15
+    register(write_mode.zero_extending) w16
+    register(write_mode.zero_extending) w17
+    register(write_mode.zero_extending) w18
+    register(write_mode.zero_extending) w19
+    register(write_mode.zero_extending) w20
+    register(write_mode.zero_extending) w21
+    register(write_mode.zero_extending) w22
+    register(write_mode.zero_extending) w23
+    register(write_mode.zero_extending) w24
+    register(write_mode.zero_extending) w25
+    register(write_mode.zero_extending) w26
+    register(write_mode.zero_extending) w27
+    register(write_mode.zero_extending) w28
+    register(write_mode.zero_extending) w29
+    register(write_mode.zero_extending) w30
+    register(write_mode.zero_extending) wsp
+    register(write_mode.zero_extending) wzr
     register z0: scalable(128) = 0
     register v0 = z0[0..<128]
     register d0 = v0[0..<64]
@@ -221,6 +223,7 @@ architecture aarch64 : register_architecture {
     val vector128 = { v16, v17, v18, v19, v20, v21, v22, v23 }
     val scalable_vector = { z16, z17, z18, z19, z20, z21, z22, z23 }
     val predicate = { p0, p1, p2, p3 }
+    val floating_point_system = { fpcr, fpsr }
     val matrix_accumulator = { za }
     val matrix_row = { w12, w13, w14, w15 }
     struct memory_operand {
@@ -230,6 +233,7 @@ architecture aarch64 : register_architecture {
         val displacement: int32
     }
     fun indexed_address(address: memory_operand): uint32
+    fun logical_immediate(value: uint64, width: uint32): uint32
     override fun copy(destination: allocatable32, source: allocatable32)
     override fun copy(destination: allocatable64, source: allocatable64)
     override fun load(destination: allocatable32, slot: stack_slot)

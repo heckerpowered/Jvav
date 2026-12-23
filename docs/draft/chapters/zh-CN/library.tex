@@ -21,10 +21,30 @@
 
 \pnum \code{min\_of} 和 \code{max\_of} 保留首次出现的极值，后续元素须可比较并可赋给累加变量。\code{sum} 与 \code{product} 从左归约。四者均要求首个实参，返回其类型。对 $n$ 个值执行 $n-1$ 次比较或算术运算。\code{all} 与 \code{any} 按顺序合并已求值的实参，空包结果分别为真和假。
 
+\pnum 在 \code{std.algorithm} 中，\code{sort} 对可索引范围原地进行堆排序。\code{partial\_sort} 将最小的若干元素按升序排列在开头，个数取请求长度与输入长度中的较小者。两者均不保证稳定性。对向量的 \code{stable\_sort} 和 \code{sort\_by} 保持等价元素的相对次序并使用线性辅助空间。按输入次序对每项提取一次键。比较使用 \code{collection\_less}。
+
+\pnum 对升序输入，\code{lower\_bound} 和 \code{upper\_bound} 分别返回等价元素之前和之后的位置。\code{binary\_search} 判断是否存在等价元素。\code{find} 和 \code{find\_if} 未找到时返回范围长度。\code{unique} 移除相邻重复项。它与 \code{remove\_if} 均缩短向量并返回移除个数。自由函数 \code{partition} 将匹配项移到前面并返回匹配个数。
+
+\pnum 对两个升序向量中分别出现 $m,n$ 次的等价元素，\code{merge}、\code{set\_union}、\code{set\_intersection}、\code{set\_difference} 和 \code{set\_symmetric\_difference} 分别产生 $m+n$、$\max(m,n)$、$\min(m,n)$、$\max(m-n,0)$ 和 $|m-n|$ 份。结果为新的升序向量。
+
 \pnum \code{make\_pair} 分别推导两个只读字段的类型。\code{make\_cell} 分配新的共享对象。\code{exchange} 替换其值并返回旧值，对固定大小的字段耗时常数，不提供原子性。
 
 \pnum 在 \code{std.functional} 中，\code{curry(f)} 按值捕获二元函数 \code{f}。每次求值 \code{curry(f)(a)} 都返回一个独立保存 \code{a} 的闭包。以 \code{b} 调用该闭包时，执行一次 \code{f(a, b)} 并返回其结果（\clause{expr.capture}）。
 
+\end{draftclause}
+
+\begin{draftclause}{相等和哈希}{lib.hash}
+
+\pnum \code{std.utility} 的结构约束 \code{Hashable} 要求 \code{hash\_code(): usize}。类型可直接提供该操作。标准库为整数、布尔值、字符、浮点数、字符串及字符串视图提供相应操作。相等的键须产生相同的哈希值。键在哈希容器内时其哈希值须保持稳定。普通变量存储值不附加此要求。
+
+\pnum 结构体可声明 \code{fun hash\_code(): usize = default}。先计算基类的哈希，再按声明顺序调用各实例字段的哈希操作。计入私有字段，排除填充、静态字段和实现引入的存储地址。相等和哈希须分别声明。
+
+\begin{lstlisting}[language=Jvav]
+struct point(val x: int, val y: int) {
+    operator ==(a: point, b: point): bool = default
+    fun hash_code(): usize = default
+}
+\end{lstlisting}
 \end{draftclause}
 
 \input{chapters/generated/meta}
@@ -37,24 +57,44 @@
 
 \pnum 接口默认方法可声明一个 \code{inline} 单参数回调。尾随块由一个表达式组成。用 \code{it} 或箭头前的显式名字引用实参。回调同步借用调用方变量，只能直接调用，不能保存或返回。返回类型为 \code{void} 时丢弃表达式结果。
 
-\pnum \code{map} 和 \code{filter} 立即按遍历顺序产生使用默认分配器的新向量。前者收集每次变换的结果，后者保留谓词为真的原值。若源满足 \code{sized}，\code{map} 先按 \code{size()} 预留空间。\code{for\_each} 和 \code{forEach} 对每个元素执行一次操作。空序列不执行回调。异常终止遍历并向调用方传播。
+\pnum \code{iterable<T>} 的默认方法 \code{map} 和 \code{filter} 立即按遍历顺序产生使用默认分配器的新向量。前者收集每次变换的结果，后者保留谓词为真的原值。若源满足 \code{sized}，\code{map} 先按 \code{size()} 预留空间。\code{for\_each} 对每个元素执行一次操作。空序列不执行回调。异常终止遍历并向调用方传播。
 
-\pnum 向量只存储支持原生分配的元素。游标持有源向量的引用。改变元素个数会使已有游标失效，替换元素值不会。使用失效游标或在向量末尾继续取值会停止执行。
+\pnum 向量保存原生值和拥有引用。复制元素时复制结构体值或类引用。重新分配缓冲区时移动存活的元素，指向旧存储的借用随之失效。移除元素使对相应槽位的借用失效。通过别名操作或在求值实参期间也遵循这些规则。游标持有来源容器。改变元素个数使原有游标失效，替换元素值保留游标。使用失效游标或越过末尾会终止执行。
+
+\pnum 向量持有一个分配器实例。传入的分配器遵循一般的构造、复制和移动规则。有字段的分配器须显式传入，无字段的分配器可以使用可访问的默认构造方式。分配器和元素均不得含借用字段。扩容期间分配器的地址保持不变。最后一个引用释放时，先逆序析构剩余元素，再通过该分配器释放缓冲区，最后析构分配器。
+
+\pnum 双端队列 \code{deque} 用环形缓冲区存放元素。\code{queue} 按插入顺序移除和遍历元素，\code{stack} 按插入顺序的逆序移除和遍历元素。\code{priority\_queue} 移除最大元素，按堆的存储顺序遍历。\code{list} 插入和删除时保持其余节点的地址不变。即使节点地址不变，结构变更也会使原有游标失效。
+
+\pnum 有序容器 \code{map} 和 \code{set} 使用记录子树大小的红黑树，\code{flat\_map} 和 \code{flat\_set} 使用有序数组。两种实现均按键的升序遍历。\code{lower\_bound(k)} 返回严格小于 \code{k} 的键数。\code{entry\_at} 和 \code{at} 的有序位置从零开始。拥有所有权的字符串按码元的字典序比较，其他键须在 \code{<} 下保持稳定的严格弱序。
+
+\pnum \code{hash\_map} 和 \code{hash\_set} 的遍历顺序未指定。相等的键须有相同的哈希值。存储期间，键的相等关系和哈希值须保持稳定。所有映射在替换值时均保留原键。移动实参会转移所有权。按值查询和遍历要求结果可复制。
+
+\pnum 每个分配器按其存储类型的元素个数分配空间。链表每次分配一个节点。树和有序数组分别批量分配节点和条目。哈希容器分别持有条目和桶数组的分配器。\code{bit\_set} 使用默认分配器存储 32 位字。\code{basic\_bit\_set<A>} 接受类型为 \code{A} 的字分配器。
+
+\pnum 在 \code{std.sequence} 中，\code{range(first, end)} 从 \code{first} 开始递增遍历整数，不含 \code{end}。向量的 \code{as\_sequence()} 保留向量并记录其版本。结构修改会使后续对源的访问失效。每次调用 \code{iterator()} 都会开始一次独立遍历。筛选游标可在 \code{has\_next()} 中预读并缓存一个匹配项。映射游标在 \code{next()} 请求元素时执行变换。\code{take(n)} 产出 \code{n} 个元素后停止读取源。带尾随块的调用根据接收者类型选择方法。序列的 \code{filter \{ it > 0 \}} 和 \code{map \{ it * 2 \}} 保存闭包，遍历时才执行。保留空实参列表的写法具有相同行为。\code{to\_vector()} 立即遍历序列并收集结果。
+
+\pnum 调用 \code{to<C>()} 以空实参列表构造新的 \code{C<T>}，其中 \code{T} 是序列元素类型。遍历一次序列，按 \code{push\_back}、\code{insert}、\code{push} 的顺序选择第一个可用操作，逐个传入元素。目标容器决定遍历顺序和重复元素的处理方式。\code{to\_vector()} 等价于 \code{to<vector>()}。
+
+\pnum 其他可迭代来源在每次遍历首次请求时提供新迭代器。\code{drop} 跳过指定项数。\code{drop\_while} 跳过匹配前缀并保留首个不匹配项。\code{take\_while} 消耗首个不匹配项后停止。\code{map\_indexed} 从零开始编号。\code{map\_not\_null} 跳过缺失的结果。\code{zip} 随较短序列结束。\code{concat} 先访问左序列。\code{flatten} 依次遍历内层序列或向量。\code{flat\_map} 先逐项转换再展开。
+
+\pnum 每次遍历 \code{distinct} 或 \code{distinct\_by} 时分别记录已产出的键。窗口和分块均为独立的向量。宽度或步长为零时停止执行。\code{chunked} 保留不足一块的末尾项。\code{windowed} 默认步长为一，只保留完整窗口。\code{sorted}、\code{sorted\_by} 和 \code{reversed} 在首次探测时缓存整个输入。
+
+\pnum 输入为空时，\code{first}、\code{last}、\code{single}、\code{find}、\code{reduce} 和 \code{average} 返回空可选值。\code{single} 遇到第二项也返回空可选值。\code{fold} 从显式初值开始，\code{reduce} 从首项开始。\code{group\_by} 保留组内次序。\code{associate\_by} 保留每个键的最后一项。成员方法 \code{partition} 返回两个各自保持输入次序的向量，匹配项在第一个向量中。
 \end{draftclause}
 
 \input{chapters/generated/collections}
 
 \begin{draftclause}{数学与转换}{lib.numbers}
 
-\pnum \code{std.math} 中的 \code{integer\_number} 包括受支持的有符号和无符号整数，不含字符类型。\code{number} 还包括 \code{double}。自由函数和对应扩展函数遵循相同的规则。
+\pnum \code{std.math} 中的 \code{integer\_number} 包括受支持的有符号和无符号整数，不含字符类型。\code{number} 还包括 \code{float} 和 \code{double}。自由函数和对应扩展函数遵循相同的规则。
 
 \pnum \code{min} 和 \code{max} 分别取较小和较大的数。\code{clamp} 将值限制在两端点形成的闭区间内，端点可按任意顺序给出。结果类型按返回类型推导规则取实参的公共类型。
 
-\pnum 对于 $N$ 位整数，\code{abs} 在取负前拓宽到 $2N$ 位，保留符号性。\code{gcd} 和 \code{lcm} 对两个整数取非负结果，以实参的公共整数类型为基础，按同一规则拓宽。目标须支持结果位宽。两个零的最大公约数为零，任一实参为零时最小公倍数为零。\code{abs} 对 \code{double} 返回 \code{double}。
+\pnum 对于 $N$ 位整数，\code{abs} 在取负前拓宽到 $2N$ 位，保留符号性。\code{gcd} 和 \code{lcm} 对两个整数取非负结果，以实参的公共整数类型为基础，按同一规则拓宽。目标须支持结果位宽。两个零的最大公约数为零，任一实参为零时最小公倍数为零。对浮点实参，\code{abs} 保留其类型。
 
 \example{最小 \code{int} 的绝对值是类型为 \code{int64} 的 $2^{31}$。两个 \code{ubitint(65)} 实参的最小公倍数类型为 \code{ubitint(130)}。}
 
-\pnum \code{pow} 的底数为整数或 \code{double}，指数为非负整数。结果类型与底数相同，整数运算按底数位宽回绕。指数为零时，即使底数为零也返回转换为底数类型的一。\code{isqrt} 保留输入的整数类型，对非负平方根向下取整，负输入返回 $-1$。
+\pnum \code{pow} 的底数为整数或浮点数，指数为非负整数。结果类型与底数相同，整数运算按底数位宽回绕。指数为零时，即使底数为零也返回转换为底数类型的一。\code{isqrt} 保留输入的整数类型，对非负平方根向下取整，负输入返回 $-1$。
 
 \pnum \code{floor\_div} 将整数商向负无穷取整，\code{ceil\_div} 向正无穷取整。除数 $b$ 非零时，\code{floor\_mod} 返回 $a-b\lfloor a/b\rfloor$，非零结果与 $b$ 同号。三个函数均采用公共整数类型，溢出和除零遵循 \clause{expr.integer}。
 
@@ -132,6 +172,22 @@
 
 \pnum \code{fastfail()} 调用 \code{\_\_fastfail()} 立即触发陷阱，不展开栈、不执行清理，也不刷新待写输出。
 
+\end{draftclause}
+
+\begin{draftclause}{间接存储的值}{lib.indirect}
+
+\pnum \code{std.memory} 的 \code{indirect<T>} 持有单独存储的 \code{T}。复制按 \code{T} 的复制规则构造独立的值。移动转移存储的所有权。析构销毁活跃的值并释放存储。通过持有者借用时该存储须保持有效。
+
+\pnum 一元 \code{*} 依接收者权限返回 \code{ref T} 或 \code{mut ref T}。成员查找遵循 \clause{expr.deref}。包装类型的布局不依赖 \code{T} 的大小。构造所存值须有完整布局。
+
+\begin{lstlisting}[language=Jvav]
+enum list {
+    end,
+    cons(head: int, tail: indirect<list>)
+}
+\end{lstlisting}
+
+\example{导入 \code{std.memory} 后该载荷具有有限大小。将尾部字段改为 \code{tail: list?} 仍会形成按值包含环。}
 \end{draftclause}
 
 \input{chapters/generated/memory}

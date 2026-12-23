@@ -9,6 +9,10 @@
 
 \pnum An item such as \code{N: int} declares a value parameter. Its name must be fresh and its type and identity follow \clause{temp.value}. Literals and enumerators match specified values. Each \code{*} after a type parameter matches one unqualified pointer level.
 
+\pnum In a function template, \code{C<class E>} declares a parameter for a class or structure template. Each \code{class} denotes one type parameter and accepts any type, including a primitive or structure type. Its optional name is local to the inner list. Names within that list shall be distinct. Thus \code{C<class>} and \code{C<class E>} are equivalent, and \code{C<class K, class V>} requires two type arguments.
+
+\pnum Supply the template name explicitly at the call site. Lookup occurs in the caller's scope. Each application of \code{C} uses the declared number of type arguments. Additional parameters of the supplied template may use their defaults. For example, given \code{fun make<C<class>, T>(): C<T> = C<T>()}, the call \code{make<vector, int>()} constructs a \code{vector<int>}.
+
 \pnum A definition in which each item declares a distinct parameter is a \emph{primary template}. Other definitions are \emph{specializations}. Each template has one primary, subject to the constrained overloads in \clause{temp.constraints}. Only the primary introduces a global name (\clause{basic.scope}). A function template may share that name with ordinary functions under \clause{expr.overload}.
 
 \pnum Template parameters are in scope in the signature and body. Value parameters are read-only constants. Function parameters and locals must not redeclare a template parameter. Template arguments occupy no function argument positions.
@@ -99,17 +103,17 @@ fun max<T: Comparable<T>>(a: T, b: T): T {
 \clearpage
 \begin{draftclause}{Interfaces and structural matching}{temp.interface}
 
-\pnum A namespace-scope \code{interface} declares instance methods. A method without a body is required. A method with a body supplies a default implementation. An interface may have type parameters. Within it \code{Self} denotes the concrete receiver type.
+\pnum A namespace-scope \code{interface} declares instance methods. A method without a body is a requirement. A body provides a default implementation. An interface may have type parameters and multiple base interfaces. \code{Self} denotes the concrete receiver type.
 
-\pnum A class or struct may list explicitly implemented interfaces after a colon following its name and template parameters. Each interface may occur once. Check the list at declaration for a concrete type and at instantiation for a record template. An ordinary interface requires explicit implementation. A \code{concept interface} also admits implicit satisfaction.
+\pnum A class or structure lists its explicit interfaces once each in its base list. Check the list at declaration for a concrete type and at instantiation for a template. Ordinary interfaces require explicit implementation and can serve both as constraints and as runtime types (\clause{temp.dynamic}). A \code{concept interface} permits structural matching and only supplies a compile-time constraint.
 
-\pnum The receiver must provide each required member. Match its name, arity, passing modes and substituted parameter and result types without implicit conversion. Static methods and interface defaults cannot witness requirements. Safety must agree. Preserve required purity and nonthrowing guarantees.
+\pnum An ordinary interface requires a public implementation satisfying \clause{class.override}. Each structural requirement selects a public instance method with the required name, arity, passing modes and substituted parameter and result types. No implicit conversion is applied. Overloaded requirements are checked separately. A method template must satisfy the requirement for every permitted argument. Compare its template parameters by position. Static methods and interface defaults cannot witness structural requirements. Preserve safety, purity and nonthrowing guarantees.
 
 \pnum A declaration \code{type I: P<T>} introduces an associated type. Deduce I from required member signatures and check P against I. Omitted type arguments may be deduced from these signatures. All deductions must agree. Circular satisfaction fails.
 
 \pnum The expression \code{T is P} is a boolean constant expression. A template parameter \code{T: P} imposes this constraint on T. Interface tests participate in conjunction, disjunction and negation under \clause{temp.constraints}.
 
-\pnum Member lookup first considers the receiver's own members, then defaults from explicitly implemented interfaces, then defaults from satisfied structural interfaces visible at the call site. Multiple matches at the same priority make a call ambiguous. Instantiate only the selected default body and dispatch statically on the concrete receiver.
+\pnum Member lookup considers the receiver's own and inherited members, then defaults from explicitly implemented interfaces, then defaults from satisfied structural interfaces visible at the call site. Resolve a conflict between ordinary defaults by an explicit override. Equally ranked structural defaults are ambiguous. Instantiate the selected body on demand.
 
 \begin{lstlisting}[language=Jvav]
 concept interface sized {
@@ -129,6 +133,144 @@ fun test_empty<S: sized>(value: S): bool = value.empty()
 \note{\code{buffer} can use \code{empty()} without listing \code{sized}. An ordinary interface would require \code{struct buffer : sized}.}
 \end{draftclause}
 
+\begin{draftclause}{Runtime use of interfaces}{temp.dynamic}
+
+\pnum A value of an implementing type can be used through an ordinary interface. A class reference preserves the object's identity. A structure retains its value semantics. A borrow continues to designate the same storage. Calls through the interface obey \clause{class.dispatch}. Tests and conversions follow \clause{expr.cast}.
+
+\pnum Check each use of an associated type or \code{Self} separately. A call that depends on an unknown concrete type and cannot be checked statically is ill-formed. Other members remain usable.
+
+\begin{lstlisting}[language=Jvav]
+interface shape { fun area(): int }
+class square(val side: int) : shape {
+    override fun area(): int = side * side
+}
+fun measure(s: shape): int = s.area()
+fun as_square(s: shape): square? = s as? square
+\end{lstlisting}
+
+\example{\code{measure(square(3))} returns 9. A successful \code{as\_square} designates the original object.}
+\end{draftclause}
+
+\begin{draftclause}{Inheritance and dispatch}{class.dispatch}
+
+\pnum A class may derive from one class and a structure from one structure. Both may implement several ordinary interfaces. Inheritance must be acyclic. A type can be extended unless declared \code{final}. An \code{abstract} type may leave methods without an implementation. Direct construction of an abstract type is ill-formed. A concrete type must provide all required implementations.
+
+\pnum A derived class reference converts to a base class reference while preserving identity. A \code{ref} or \code{view} borrow of a derived structure may designate its base subobject. Lookup uses the declared type of the borrow. Inheritance alone does not permit an implicit copy of this subobject into an independent base value in initialization, assignment, argument passing or return. An explicit base copy requires an accessible, viable copy constructor.
+
+\begin{lstlisting}[language=Jvav]
+struct point2d(val x: int, val y: int)
+struct point3d(x: int, y: int, val z: int) : point2d(x, y)
+
+fun use_point() {
+    val p = point3d(1, 2, 3)
+    val copy = point2d(p)
+    ref part: point2d = p
+}
+\end{lstlisting}
+
+\example{\code{copy} has its own two fields. \code{part} borrows two fields of \code{p}. The declaration \code{val copy: point2d = p} would be ill-formed.}
+
+\clausebreak
+\pnum An ordinary method uses static dispatch. A \code{virtual} or \code{abstract} method, its overrides and an ordinary interface instance method without its own template parameters use virtual dispatch. The selected implementation is the final override for the receiver's actual type. A direct call is permitted when it preserves that result and all observable effects.
+
+\pnum \code{super.f(...)} selects the base implementation. \code{super<I>.f(...)} selects the default implementation from interface \code{I}. These selections bypass virtual dispatch for the specified call. Calls in the selected body follow their own dispatch rules.
+
+\pnum During construction and destruction the current layer limits virtual dispatch on the object, including calls through other functions. Access to a field before initialization or a call without a concrete implementation at that layer is ill-formed. Construction and unwinding follow \clause{storage.construct} and \clause{access.dtor}.
+
+\clausebreak
+\pnum A virtual method may use its enclosing type's template parameters. A method with its own template parameters uses static dispatch and cannot be \code{virtual}, \code{abstract} or \code{override}. An ordinary interface shall supply its body. A structural interface may require such a method without a body. A call to an inherited method template binds the enclosing type parameters from the declaring base or interface. Only the method's own parameters take explicit template arguments at the call site (\clause{expr.overload}).
+
+\begin{lstlisting}[language=Jvav]
+interface reader<out T> {
+    fun read(): T
+    fun read_as<U>(): U = read() as U
+}
+class box<T>(val value: T) : reader<T> {
+    override fun read(): T = value
+}
+fun read_number(r: reader<int>): double = r.read_as<double>()
+\end{lstlisting}
+
+\example{\code{read\_as<double>} is selected statically. Its call of \code{read()} dispatches on the receiver.}
+\end{draftclause}
+
+\begin{draftclause}{Overriding}{class.override}
+
+\pnum Implementation of an interface method and replacement of a virtual method require \code{override}. A \code{final override} admits no further override. A method cannot hide a nonvirtual method of the same signature. Distinct overloads participate in lookup together with inherited overloads. Fields cannot be overridden.
+
+\pnum An override must preserve arity, parameter order and passing modes. Types may vary as specified in \clause{class.variance}. A single override can satisfy several virtual declarations. It must satisfy each of them independently.
+
+\pnum The receiver's static type determines the overload set, argument names and defaults. The overriding declaration may rename parameters. It inherits defaults and must not redeclare them. Conflicting inherited defaults are tracked by \issue{O21}. Virtual dispatch selects the implementation after binding the arguments. It does not repeat overload resolution.
+
+\begin{lstlisting}[language=Jvav]
+class food {}
+class meat : food() {}
+class vegetable : food() {}
+class animal {
+    virtual fun eat(portion: meat) {}
+    virtual fun eat(greens: vegetable) {}
+}
+class dog : animal() {
+    override fun eat(item: food) {}
+}
+\end{lstlisting}
+
+\example{Given \code{val d = dog()} and \code{val a: animal = d}, the calls \code{a.eat(portion: meat())}, \code{a.eat(greens: vegetable())} and \code{d.eat(item: food())} all execute \code{dog.eat}.}
+
+\clausebreak
+\pnum An override must preserve visibility, \code{pure}, \code{view} and \code{noexcept} guarantees and must not enlarge the escaping exception set. It inherits the contracts of each overridden declaration. Preconditions may be weakened and postconditions strengthened. The implementation must satisfy all inherited guarantees, including restrictions on the sources of returned borrows.
+\end{draftclause}
+
+\begin{draftclause}{Variance}{class.variance}
+
+\pnum Template arguments are invariant unless specified otherwise. Only an ordinary interface may declare a covariant type parameter \code{out T} or a contravariant type parameter \code{in T}. The former permits output positions, the latter input positions. A position that both accepts and supplies a value requires invariance. Nested input positions reverse variance.
+
+\pnum A safe reference conversion from \code{D} to \code{B} permits conversion from \code{producer<D>} to \code{producer<B>} for \code{producer<out T>} and from \code{consumer<B>} to \code{consumer<D>} for \code{consumer<in T>}. Each argument must satisfy its own direction. The full type identity of the object is preserved.
+
+\pnum A function used in place of another or an overriding method may accept a wider parameter type and supply a narrower result. Require safe subtype conversions in the corresponding directions. A \code{mut ref} target must have the same type. Slicing, numeric conversions and user-defined conversions cannot establish variance.
+\end{draftclause}
+
+\begin{draftclause}{Values and borrows of object}{types.object}
+
+\pnum \code{object} is a universal type. Values of scalar, structure, class, enumeration, array and function types can be held or borrowed through it, subject to their respective lifetime and copy requirements. No base declaration or additional header in the original value is required. Type erasure preserves the actual type, value semantics and class identity.
+
+\pnum Storing a value in an owning \code{object} requires an accessible and usable copy constructor or a copyable built-in value, even on move, direct construction, assignment or insertion into a container. Copying constructs a copy of the stored value. Through a borrow of a polymorphic base, this uses the complete object's actual type. A class reference continues to designate the same object. Releasing the stored value follows \clause{access.dtor}.
+
+\pnum Borrowing through \code{view object}, \code{ref object} or \code{mut ref object} does not require copying or owning the payload. It preserves the storage, permissions and lifetime of the source. An owning copy requires the same checks as direct storage, including when a callee makes the copy. A writable borrow of a concrete value cannot replace that value with an \code{object}. Replacing the entire slot requires actual \code{object} storage.
+
+\pnum \code{object} has no built-in equality, inequality, hash operation or string conversion. Overload resolution uses the static operand types. It cannot use the runtime types of two erased values to discover an operator.
+
+\begin{lstlisting}[language=Jvav]
+fun read_int(x: view object): int = (x as? int) ?: 0
+\end{lstlisting}
+
+\example{Given \code{val a: object = 42} and \code{val b: object = 42}, \code{read\_int(a)} returns 42. Without a visible applicable equality operator, \code{a == b} is ill-formed.}
+
+\note{A trial representation uses one word for a shared type descriptor and one for a small inline value, an existing reference or an address of independent storage. Size, alignment and the semantics of moving the value constrain inline storage. Dynamic allocation is subject to \code{noalloc}. This representation does not prescribe an external ABI.}
+\end{draftclause}
+
+\begin{draftclause}{Runtime identity and erased pointers}{types.identity}
+
+\pnum The declaring package, module, declaration and complete template arguments, including value arguments, determine type identity. Uses of the same instance across modules must agree for \code{is}, \code{as} and \code{as?}. Equal names or layouts of independent declarations do not make the types identical. Interoperation requires compatible binary interfaces.
+
+\pnum \code{object*} designates \code{object} storage from which the type of the payload can be determined. \code{void*} carries an untyped address. Both have the size of a single pointer. Converting between them requires an explicit cast in \code{unsafe} in either direction. The address, stored type, permissions and lifetime are unchanged.
+
+\pnum An access through the converted \code{object*} requires valid and correctly aligned \code{object} storage. Converting an address by way of \code{void*} does not create that storage or supply missing type information (\clause{storage.access}).
+
+\begin{lstlisting}[language=Jvav]
+fun round_trip(): bool {
+    var value: object = 42
+    val p: object* = &value
+    unsafe {
+        val raw = p as void*
+        val restored = raw as object*
+        return (*restored) is int
+    }
+}
+\end{lstlisting}
+\end{draftclause}
+
+
 \begin{draftclause}{Instantiation on demand}{temp.inst}
 
 \pnum Translation checks the syntax, pattern and association with a primary for every definition. Once a call determines all template arguments, select one definition under \clause{temp.order}. Instantiate only that definition. Substitute types in type positions and values in constant positions and value expressions. Look up other names in the selected definition's scope.
@@ -142,7 +284,7 @@ fun test_empty<S: sized>(value: S): bool = value.empty()
 
 \begin{draftclause}{Compile-time branches and type identity}{temp.if}
 
-\pnum An \code{if constexpr} must occur in the body of a function template or specialization. In each instance the substituted condition must yield a constant of type \code{bool} independent of function parameter values. After importing \code{std.meta}, a template can test type identity with the ordinary library call \code{is\_same<T, U>()} (\clause{lib.meta}).
+\pnum The condition of \code{if constexpr} must yield a compile-time \code{bool}, after substitution when applicable. Importing \code{std.meta} permits a test of type identity with \code{is\_same<T, U>()} (\clause{lib.meta}).
 
 \pnum A true condition selects the first branch. Otherwise it selects the \code{else} branch, if any. An absent selected branch has no effect. Both branches must satisfy the syntax. The discarded branch undergoes no lookup, type checking or instantiation and contributes no return paths, effects or constant evaluation. Both arms of an ordinary \code{if} undergo semantic checking.
 
@@ -187,7 +329,7 @@ fun label<S: string>(): string = S
 
 \pnum A pattern after a structure name declares a primary, full specialization or partial specialization under \clause{temp.decl}. Specify all arguments explicitly. Select a unique definition under \clause{temp.order} before substituting field types. A specialization may change the number, names, order and types of the fields.
 
-\pnum The same primary and ordered arguments identify the same type. Different instances are distinct even with identical layouts. Constructor arguments correspond to the selected fields in declaration order. Ordinary field storage rules apply. Recursive containment by value is ill-formed.
+\pnum The same primary and ordered arguments identify the same type. Different instances are distinct even with identical layouts. Construction follows \clause{storage.construct}. Ordinary field storage rules apply. Recursive containment by value is ill-formed.
 
 \begin{lstlisting}[language=Jvav]
 struct Pair<T, U> { val first: T, val second: U }
@@ -203,11 +345,13 @@ fun first(p: Pair<int, double>): int = p.first
 
 \pnum The last pattern may declare a type pack \code{T...} or a value pack \code{N: int...}. A pack may be empty. A final function parameter \code{args: T...} declares a separate parameter for each type in the pack. Deduce omitted types from the corresponding arguments, preserving order and duplicates. Explicit types constrain only the corresponding prefix.
 
+\pnum Each parameter in \code{args: view T...} borrows under \clause{access.view}. A pointer retains its pointee access permissions. A copy of a borrowed address must not outlive its permitted sources.
+
 \pnum A final parameter \code{args: mut T...} declares one mutable borrow per element. Each argument must satisfy the borrow requirements for its substituted type. The borrows must be mutually disjoint. An assignment through an element updates the corresponding argument.
 
 \pnum In a function or template argument list, \code{args...} inserts the elements in order at that position. An empty pack inserts zero elements. The expression \code{args.length} is a compile-time constant of type \code{int}. A pack has no runtime array representation. An unexpanded pack cannot serve as one value or type.
 
-\pnum A \code{for (x in args)} statement instantiates its body once per element in order. Each iteration has a fresh block scope. The name \code{x} denotes the current element with its own type. An empty pack instantiates no body. The original call evaluates its arguments once. Ordinary statements execute when invoked. A \code{return} exits the enclosing function. Expansion itself supplies no target for \code{break} or \code{continue}.
+\pnum A \code{for (x in args)} statement expands once per argument in order under \clause{temp.for}. The name \code{x} denotes each element with its own type. The original call evaluates its arguments once. Their values can be supplied at runtime.
 
 \begin{lstlisting}[language=Jvav]
 fun forward<T...>(args: T...): int = count(args...)
@@ -219,6 +363,57 @@ fun total<T...>(args: T...): int {
     return result
 }
 \end{lstlisting}
+\end{draftclause}
+
+\begin{draftclause}{Compile-time iteration}{temp.for}
+
+\pnum \code{for constexpr (name in source)} expands a range of integers, a parameter pack or the result of a reflection query. The iteration sequence must be known at compile time. Each iteration in sequence instantiates the body in a fresh scope. An empty sequence instantiates no body. The rule also applies to \code{for (x in args)} for a function parameter pack.
+
+\pnum In a constant range the binding is a compile-time constant. In a type pack it denotes the current type. In a sequence of descriptors it denotes the current descriptor. Successive iterations may have different types. The expanded statements can still execute at runtime.
+
+\pnum \code{break}, \code{break expression}, \code{continue} and \code{return} follow \clause{stmt.jump}. A transfer known at compile time to occur prevents instantiation of the statements it skips. A required \code{break} stops further iterations. A required \code{continue} skips the rest of that iteration. A transfer depending on a runtime condition does not suppress instantiation.
+
+\begin{lstlisting}[language=Jvav]
+fun prefix_sum(n: int): int {
+    var total = 0
+    for constexpr (i in 0..<8) {
+        if constexpr (i == 4) break
+        if (i >= n) break
+        total += i
+    }
+    return total
+}
+\end{lstlisting}
+
+\example{Only the iterations with \code{i} from 0 through 3 instantiate the addition. \code{prefix\_sum(2)} returns 1 and \code{prefix\_sum(8)} returns 6.}
+\end{draftclause}
+
+\begin{draftclause}{Compile-time reflection}{temp.reflect}
+
+\pnum \code{typeof(T)} denotes a compile-time descriptor of the specified type, retaining the complete arguments of a template instance. \code{typeof(expr)} checks the expression without evaluating it and describes its static type. Neither form queries the runtime type of a value. \code{T.fields} retains its ordinary meaning in static member lookup.
+
+\pnum A type descriptor supplies \code{name}, \code{size}, \code{alignment}, the direct base \code{base}, implemented \code{interfaces} and \code{template\_arguments}. Its \code{fields}, \code{methods} and \code{constructors} contain the declarations visible at the query site, including grants under \clause{class.friend}. \code{all\_fields}, \code{all\_methods} and \code{all\_constructors} omit the visibility filter. A sequence supplies \code{length} and supports \clause{temp.for}.
+
+\pnum Fields include inherited and static fields. Enumerate bases first and each type's fields in declaration order. Methods include inherited methods, method templates and each distinct overload. Enumerate each template declaration once, independently of its instantiations. An override replaces its overridden declarations and occurs once even when it overrides several. A base descriptor retains the original declarations. Constructors belong to the queried type alone. An implicit field constructor is visible if each field requiring an explicit argument is accessible.
+
+\clausebreak
+\pnum Field descriptors provide \code{name}, \code{type}, \code{declaring\_type}, \code{is\_static} and \code{is\_mutable}. Method descriptors provide \code{name}, \code{return\_type}, \code{parameters}, \code{declaring\_type}, \code{is\_virtual} and \code{is\_static}. Parameter descriptors provide \code{name}, \code{type} and \code{has\_default}. An access-controlled declaration reports \code{visibility}.
+
+\pnum Resolve \code{field.get(obj)}, \code{field.set(obj, value)}, \code{method.invoke(obj, args...)} and \code{constructor.invoke(args...)} at compile time as the corresponding field access, call or construction. Omit the receiver of a static method. A method template accepts explicit or deduced arguments to \code{invoke} under the ordinary call rules. A type query on its uninstantiated signature requires a type determined independently of the method's own template parameters. Preserve ordinary evaluation, effects and virtual dispatch. Querying metadata requires no \code{unsafe} and grants no access by itself. No runtime member table or name string is required for a query alone.
+
+\pnum Check access at the operation. Explicit \code{unsafe} may bypass visibility for reflected access. It does not change ordinary named member lookup, type checking, write permissions, borrowing or lifetimes. An initialized \code{val} cannot be assigned by reflection.
+
+\begin{lstlisting}[language=Jvav]
+fun print_fields<T>(obj: view T) {
+    for constexpr (field in typeof(T).fields) {
+        if constexpr (!field.is_static) {
+            println(field.name, " = ", field.get(obj))
+        }
+    }
+}
+\end{lstlisting}
+
+\example{With \code{println} in scope the calls print the visible instance fields of \code{T}. Field selection occurs at compile time. The reads and output occur when \code{print\_fields} runs.}
 \end{draftclause}
 
 \begin{draftclause}{Fold expressions}{temp.fold}
@@ -243,11 +438,11 @@ consteval fun product<N: int...>(): int = (1 * ... * N)
 \clearpage
 \begin{draftclause}{Classes, objects and class templates}{temp.class}
 
-\pnum A \code{class} declares a named reference type. Each successful construction creates a fresh object with distinct identity. Supply an initializer for every field in declaration order. References are non-null. Initialization, assignment and argument passing of references preserve object identity. The object remains valid while reachable through a usable reference.
+\pnum A \code{class} declares a named reference type. Each fieldwise construction creates a fresh object with distinct identity (\clause{storage.construct}). References are non-null. Initialization, assignment and argument passing of references preserve object identity. The object remains valid while reachable through a usable reference.
 
-\pnum Field names must be unique within a class. Only construction may initialize a \code{val} field. Any reference may modify a \code{var} field. A binding \code{val b = a} prevents reassignment of b while permitting writes to mutable fields through b. For references of the same class type, \code{==} compares identity and \code{!=} negates that result. A class reference is ineligible as a value template argument.
+\pnum Field names must be unique within a class. A \code{val} field is initialized only during construction. A \code{var} field may be written through a writable path. \code{val b = a} fixes the reference stored in \code{b}, preserving the original permissions on the object. Without an overload, \code{==} compares references of the same class type by identity and \code{!=} negates that result. A class reference cannot be a value template argument.
 
-\pnum Class templates use the instance identity, specialization selection and field substitution rules of \clause{temp.struct}. The primary and each specialization must all be classes. Distinct instances have no implicit conversion between them. The selected fields are accessible outside the class. Object allocation and access to mutable state are subject to \clause{effect.pure}.
+\pnum Class templates use the identity, specialization and substitution rules of \clause{temp.struct}. The primary and each specialization must be classes. Class template parameters are invariant. The base list can pass through or fix template arguments. Allocation and access to mutable state are subject to \clause{effect.pure}.
 
 \begin{lstlisting}[language=Jvav]
 class Box<T> { var value: T }

@@ -4,7 +4,7 @@
 \lead{A function can return a value or propagate an exception. Its callers can rely on an empty exception set even when the definition omits \code{noexcept}.}
 
 \begin{draftclause}{Throwing and propagation}{except.throw}
-\pnum The operand of \code{throw} must have enumeration type. The statement evaluates the operand once and raises the resulting value. If evaluation itself raises an exception, that exception propagates instead.
+\pnum The operand of \code{throw} must have enumeration type without payloads. The statement evaluates the operand once and raises the resulting value. If evaluation itself raises an exception, that exception propagates instead.
 
 \pnum Raising an exception abandons the remaining operations on the current path up to the matching handler (\clause{except.handle}). If no handler matches in this invocation, the call propagates the same value to the caller. An ordinary call needs no marker. Side effects already performed remain in effect.
 
@@ -16,7 +16,7 @@
 \begin{draftclause}{Inferred exception sets}{except.infer}
 \pnum The exception set contains the enumeration values that may escape. A throw of a known member contributes that member. Otherwise a throw contributes every member of its operand type. A call contributes the exceptions from argument evaluation and the callee's set. External calls admit no Jvav exception across the foreign boundary (\issue{O22}).
 
-\pnum A required dynamic import without a fallback also contributes \code{dynamic\_import\_error}. This exception originates on the Jvav side, has no enumeration type and matches a patternless \code{catch} or \code{try?}. With a fallback, include its escaping exceptions instead (\clause{platform.dynamic}).
+\pnum A required dynamic import without a fallback contributes \code{dynamic\_import\_error} on resolution failure (\clause{platform.dynamic}). With a fallback include its escaping exceptions. A potentially failing \code{!!}, access to an optional payload or checked runtime downcast by \code{as} contributes its check exception. These runtime exceptions match a patternless \code{catch} or \code{try?}. A proven successful check has no such contribution.
 
 \pnum Combine contributions by union over reachable paths. Exclude operands skipped by constant short-circuit evaluation. Route each exception to its first matching handler and include the exceptions that escape from that handler. For mutually recursive definitions use the smallest sets satisfying these rules across all files.
 
@@ -39,7 +39,7 @@
 
 \pnum If no handler matches, continue the search in the next enclosing protected block. The handlers of a block do not protect one another. On normal completion of the protected block, skip all its handlers.
 
-\pnum In a value-producing \code{try}, each block contains one expression. The protected expression determines the result type. Each handler result must be convertible to that type. A statement-form \code{try} permits ordinary statement blocks.
+\pnum Value-producing protected blocks and handlers may contain several statements and yield a final expression. Apply the common result rules of \clause{expr.control}. A statement-form \code{try} permits ordinary statement blocks.
 
 \begin{lstlisting}[language=Jvav]
 enum input_error { negative, too_large }
@@ -60,10 +60,32 @@ pure fun bounded(n: int): int {
 \example{The set of \code{bounded} is empty. Removing its last handler lets \code{input\_error.too\_large} escape. Adding \code{noexcept} to the shortened definition makes it ill-formed.}
 \end{draftclause}
 
-\begin{draftclause}{Optional results and forced evaluation}{except.optional}
-\pnum For an integer, \code{double}, \code{bool}, string or enumeration operand of type \code{T}, \code{try?} produces a \code{T?} containing the result on success and an empty value on exception. In \code{x ?? y}, evaluate \code{x} once. Use its contained value if present. Otherwise evaluate \code{y} and convert its result to \code{T}. Exceptions from \code{y} propagate normally.
+\begin{draftclause}{Optional values and checked access}{except.optional}
 
-\pnum The expression \code{try! e} gives the result of \code{e} on success. An exception from \code{e} causes a failure that a Jvav handler cannot catch. Both forms evaluate their operand once. Neither form catches traps.
+\pnum \code{T?} is empty or contains one value of type \code{T}. A stored payload must be a value with finite layout. \code{void} cannot be a payload. Copy, move and destroy a present payload according to its type. Optionality alone does not require a separate allocation. \code{T??} distinguishes an empty outer optional from a present outer optional with an empty payload.
 
-\pnum Exception handling also applies during constant evaluation. An exception escaping a required constant evaluation or a file initializer makes the program ill-formed.
+\pnum A value of type \code{T} implicitly supplies a present \code{T?}. A contextual \code{null} denotes an empty optional or a null pointer of the target type. \code{x.has\_value} is true exactly when \code{x} is present. Comparing an optional with \code{null} tests absence. Use \code{as} to disambiguate a literal when needed.
+
+\begin{lstlisting}[language=Jvav]
+fun distinct_states(): bool {
+    val empty: int? = null
+    val outer: int?? = empty
+    val address: int*? = null as int*
+    return outer.has_value && !outer!!.has_value && address.has_value
+}
+\end{lstlisting}
+
+\example{\code{address} contains a null pointer. Initializing it with \code{null} alone would make the outer optional empty.}
+
+\pnum There is no implicit conversion from \code{T?} to \code{T} for initialization, assignment, arguments, return or operator matching. An overload can accept the optional directly. On a path proving that a stable expression is present, reading it can use the payload type. A branch, short-circuit operation, early exit, contract or successful check can supply the proof. A write, alias mutation or call that may invalidate the fact requires renewed proof.
+
+\clausebreak
+\pnum The postfix \code{x!!} evaluates \code{x} once and checks and unwraps one layer immediately. Ordinary member access on an optional receiver checks for a value at the access to a payload member. Both operations throw a catchable exception on absence. A proven presence needs no runtime check.
+
+\pnum \code{x ?: y} evaluates \code{x} once. If present, it yields the payload and skips \code{y}. Otherwise it evaluates \code{y}. A fallback can transfer control (\clause{expr.control}). The selection tests presence alone. An exception from the evaluated operand propagates normally.
+
+\pnum \code{?.}, \code{?[i]} and \code{?.(args)} start or continue a safe chain. An absent receiver skips the remaining accesses, indices, arguments and the right operand of a conditional write. On a present receiver apply ordinary access, write and bounds checks. A subsequent plain member access can continue the chain. Parentheses end it. An optional result acquires no additional layer merely from the chain.
+
+\clausebreak
+\pnum \code{try? e} evaluates \code{e} once and supplies a present result on success or an empty result on a catchable exception. \code{try! e} evaluates \code{e} once and turns an escaping exception into an uncatchable failure. Neither catches traps. Handling applies during constant evaluation. An exception escaping required constant evaluation or a file initializer makes the program ill-formed.
 \end{draftclause}

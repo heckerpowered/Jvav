@@ -15,6 +15,7 @@ namespace std.system.posix
 
 constexpr val read_number: syscall_number = 63
 constexpr val write_number: syscall_number = 64
+constexpr val writev_number: syscall_number = 66
 constexpr val ioctl_number: syscall_number = 29
 constexpr val get_termios_request: uint64 = 0x5401
 constexpr val mmap_number: syscall_number = 0xde
@@ -44,6 +45,7 @@ namespace std.system.posix
 
 constexpr val read_number: syscall_number = 0
 constexpr val write_number: syscall_number = 1
+constexpr val writev_number: syscall_number = 20
 constexpr val ioctl_number: syscall_number = 16
 constexpr val get_termios_request: uint64 = 0x5401
 constexpr val mmap_number: syscall_number = 0x9
@@ -73,6 +75,7 @@ namespace std.system.posix
 
 constexpr val read_number: syscall_number = 3
 constexpr val write_number: syscall_number = 4
+constexpr val writev_number: syscall_number = 121
 constexpr val ioctl_number: syscall_number = 54
 constexpr val get_termios_request: uint64 = 0x40487413
 constexpr val mmap_number: syscall_number = 0xc5
@@ -103,6 +106,7 @@ namespace std.system.posix
 
 constexpr val read_number: syscall_number = 0x02000003
 constexpr val write_number: syscall_number = 0x02000004
+constexpr val writev_number: syscall_number = 0x02000079
 constexpr val ioctl_number: syscall_number = 0x02000036
 constexpr val get_termios_request: uint64 = 0x40487413
 constexpr val mmap_number: syscall_number = 0x20000c5

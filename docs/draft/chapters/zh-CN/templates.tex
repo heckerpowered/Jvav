@@ -9,6 +9,10 @@
 
 \pnum 形如 \code{N: int} 的项声明值形参。其名字必须是新标识符，其类型和值的身份遵循 \clause{temp.value}。字面量及枚举项匹配给定的值。类型形参后可以带一个或多个 \code{*}，逐层匹配无修饰的指针。
 
+\pnum 在函数模板中，\code{C<class E>} 声明一个接收类模板或结构体模板的形参。内层列表中的每个 \code{class} 声明一个类型形参，可接受包括基础类型和结构体类型在内的任意类型。形参名可省略，其作用域限于该内层列表。同一列表中的名字不得重复。因此，\code{C<class>} 与 \code{C<class E>} 等价，\code{C<class K, class V>} 则要求两个类型实参。
+
+\pnum 调用时须显式给出模板名，按调用方作用域查找。函数内每次使用 \code{C} 时，所给类型实参的数量须与声明一致。所传模板的其余形参可使用默认值。例如，给定 \code{fun make<C<class>, T>(): C<T> = C<T>()}，调用 \code{make<vector, int>()} 会构造 \code{vector<int>}。
+
 \pnum 若每一项都单独声明一个新形参，该定义是\emph{主模板}。其余定义是\emph{专用化}。每个模板必须恰有一个主模板，但函数模板可依 \clause{temp.constraints} 声明约束重载。只有主模板引入全局名字（\clause{basic.scope}）。函数模板可按 \clause{expr.overload} 与普通函数同名。
 
 \pnum 模板形参在函数签名和函数体中可见。值形参是只读常量。函数形参和局部变量不得与模板形参同名。模板实参不占用函数实参的位置。
@@ -99,17 +103,17 @@ fun max<T: Comparable<T>>(a: T, b: T): T {
 \clearpage
 \begin{draftclause}{接口与结构匹配}{temp.interface}
 
-\pnum 命名空间作用域中的 \code{interface} 声明一组实例方法。无函数体的方法是必需成员。有函数体的方法提供默认实现。接口可以带类型形参。在接口内，\code{Self} 指代具体接收者类型。
+\pnum 命名空间作用域的 \code{interface} 声明实例方法。没有方法体的方法提出要求，有方法体的方法提供默认实现。接口可有类型形参，也可继承多个接口。\code{Self} 表示接收者的具体类型。
 
-\pnum 类或结构体在名称及模板形参之后用冒号列出显式实现的接口。每个接口至多列出一次。对非模板类型在声明时检查，对类型模板在实例化时检查。普通接口要求显式实现。\code{concept interface} 还允许类型隐式满足接口。
+\pnum 类或结构体在基类列表中各列出一次显式实现的接口。具体类型在声明时检查该列表，模板在实例化时检查。普通接口要求显式实现，既可用作约束，也可用作运行时类型（\clause{temp.dynamic}）。\code{concept interface} 允许结构匹配，仅提供编译期约束。
 
-\pnum 必需成员须由接收者自身提供。按名字、形参数目、传递方式及代入后的形参和返回类型匹配，不作隐式转换。静态方法和接口默认方法不能满足必需成员。安全调用要求必须一致，声明的纯度及不抛出要求必须得到保留。
+\pnum 普通接口要求公开实现满足 \clause{class.override}。每项结构要求都须匹配一个公开实例方法，名称、参数个数、传递方式以及代换后的形参和结果类型均须一致，不应用隐式转换。同名重载逐项检查。方法模板须对要求允许的所有实参成立，模板形参按位置比较。静态方法和接口默认实现不能满足结构要求。实现须保持安全性、纯度和不抛出保证。
 
 \pnum \code{type I: P<T>} 声明关联类型。从必需成员签名中推导 I，再以 I 检查接口 P。未指定的类型实参可以由这些签名推导。所有推导结果必须一致，不得循环依赖自身。
 
 \pnum \code{T is P} 是布尔常量表达式。模板形参 \code{T: P} 等价于对 T 施加该约束。接口判断可参与 \clause{temp.constraints} 的合取、析取和否定。
 
-\pnum 查找成员时先选类型自身的成员，再选显式实现接口的默认方法，最后选调用点可见且满足条件的结构接口默认方法。同一优先级有多个匹配则调用有歧义。只实例化所选默认方法的函数体，按具体接收者类型静态分派。
+\pnum 成员查找先考虑接收者自身和继承的成员，再考虑显式实现的接口提供的默认方法，最后考虑调用点可见且满足结构约束的接口提供的默认方法。普通接口的默认实现冲突须显式重写解决。同级结构接口默认实现同时匹配时有歧义。按需实例化所选方法体。
 
 \begin{lstlisting}[language=Jvav]
 concept interface sized {
@@ -129,6 +133,144 @@ fun test_empty<S: sized>(value: S): bool = value.empty()
 \note{\code{buffer} 无须列出 \code{sized} 即可使用 \code{empty()}。若将声明改成普通接口，则须写 \code{struct buffer : sized}。}
 \end{draftclause}
 
+\begin{draftclause}{接口的运行时使用}{temp.dynamic}
+
+\pnum 实现类型的值可以通过普通接口使用。类引用保留对象身份，结构体保留值语义，借用继续指向同一存储。通过接口发起的调用遵循 \clause{class.dispatch}，类型测试和转换遵循 \clause{expr.cast}。
+
+\pnum 对关联类型或 \code{Self} 的使用逐项检查。若调用依赖未知的具体类型且无法静态检查，则该调用不合式。其他成员仍可使用。
+
+\begin{lstlisting}[language=Jvav]
+interface shape { fun area(): int }
+class square(val side: int) : shape {
+    override fun area(): int = side * side
+}
+fun measure(s: shape): int = s.area()
+fun as_square(s: shape): square? = s as? square
+\end{lstlisting}
+
+\example{\code{measure(square(3))} 返回 9。\code{as\_square} 成功时，结果指向原对象。}
+\end{draftclause}
+
+\begin{draftclause}{继承与分派}{class.dispatch}
+
+\pnum 类可继承一个类，结构体可继承一个结构体。两者均可实现多个普通接口。继承关系不得成环。未声明 \code{final} 的类型允许派生。\code{abstract} 类型可留有未实现的方法。直接构造抽象类型不合式。具体类型须提供全部必需的实现。
+
+\pnum 派生类引用可转换为基类引用并保留对象身份。对派生结构体的 \code{ref} 或 \code{view} 借用可指向其基类子对象。成员查找使用借用的声明类型。初始化、赋值、传参或返回时，不能仅凭继承关系隐式复制该子对象以获得独立的基类值。显式复制基类部分须有可访问且可用的复制构造函数。
+
+\begin{lstlisting}[language=Jvav]
+struct point2d(val x: int, val y: int)
+struct point3d(x: int, y: int, val z: int) : point2d(x, y)
+
+fun use_point() {
+    val p = point3d(1, 2, 3)
+    val copy = point2d(p)
+    ref part: point2d = p
+}
+\end{lstlisting}
+
+\example{\code{copy} 自有两个字段，\code{part} 借用 \code{p} 的两个字段。写成 \code{val copy: point2d = p} 则不合式。}
+
+\clausebreak
+\pnum 普通方法静态分派。\code{virtual} 或 \code{abstract} 方法、它们的重写及普通接口中不声明自身模板形参的实例方法采用虚分派。所选实现为接收者实际类型上的最终重写。直接调用能保持该结果和全部可观察效果时，允许直接调用。
+
+\pnum \code{super.f(...)} 选择基类实现，\code{super<I>.f(...)} 选择接口 \code{I} 的默认实现。指定的这次调用跳过虚分派。所选方法体中的调用各自遵循相应的分派规则。
+
+\pnum 构造或析构期间，对该对象的虚分派以当前层为上限，包括经其他函数发起的调用。访问尚未初始化的字段或调用当前层尚无具体实现的方法不合式。构造与展开见 \clause{storage.construct} 和 \clause{access.dtor}。
+
+\clausebreak
+\pnum 虚方法可使用所属类型的模板形参。声明自身模板形参的方法采用静态分派，不能声明为 \code{virtual}、\code{abstract} 或 \code{override}。普通接口须为这类方法提供方法体，结构接口可以只提出要求。调用继承的方法模板时，从声明该方法的基类型或接口确定所属类型的模板实参。调用点显式给出的模板实参只对应方法自身的形参（\clause{expr.overload}）。
+
+\begin{lstlisting}[language=Jvav]
+interface reader<out T> {
+    fun read(): T
+    fun read_as<U>(): U = read() as U
+}
+class box<T>(val value: T) : reader<T> {
+    override fun read(): T = value
+}
+fun read_number(r: reader<int>): double = r.read_as<double>()
+\end{lstlisting}
+
+\example{\code{read\_as<double>} 静态选定，其中的 \code{read()} 按接收者虚分派。}
+\end{draftclause}
+
+\begin{draftclause}{重写}{class.override}
+
+\pnum 实现接口方法和重写虚方法须写 \code{override}。\code{final override} 禁止进一步重写。方法不得隐藏同签名的非虚方法。不同签名的重载与继承的重载共同参与查找。字段不可重写。
+
+\pnum 重写须保留形参数量、顺序和传递方式。类型可按 \clause{class.variance} 变化。同一重写可同时满足多个虚方法声明，须分别满足每一个声明的要求。
+
+\pnum 接收者的静态类型决定重载集、实参名称和默认值。重写声明可更改形参名，继承默认值且不得重新声明默认值。继承的默认值冲突见 \issue{O21}。虚分派在实参绑定后选择实现，不重新进行重载决议。
+
+\begin{lstlisting}[language=Jvav]
+class food {}
+class meat : food() {}
+class vegetable : food() {}
+class animal {
+    virtual fun eat(portion: meat) {}
+    virtual fun eat(greens: vegetable) {}
+}
+class dog : animal() {
+    override fun eat(item: food) {}
+}
+\end{lstlisting}
+
+\example{给定 \code{val d = dog()} 和 \code{val a: animal = d}，调用 \code{a.eat(portion: meat())}、\code{a.eat(greens: vegetable())} 和 \code{d.eat(item: food())} 均执行 \code{dog.eat}。}
+
+\clausebreak
+\pnum 重写须保留可见范围及 \code{pure}、\code{view}、\code{noexcept} 保证，不得扩大逃逸异常集合。重写继承每个被重写声明的契约。可放宽前置条件，加强后置条件。实现须满足全部继承的保证，包括返回借用的来源限制。
+\end{draftclause}
+
+\begin{draftclause}{变体}{class.variance}
+
+\pnum 模板实参默认不变。只有普通接口可声明协变类型形参 \code{out T} 或逆变类型形参 \code{in T}。前者允许输出位置，后者允许输入位置。同时接收和提供值的位置要求不变。嵌套的输入位置反转变体方向。
+
+\pnum 若 \code{D} 到 \code{B} 有安全的引用转换，\code{producer<out T>} 允许 \code{producer<D>} 转为 \code{producer<B>}，\code{consumer<in T>} 允许 \code{consumer<B>} 转为 \code{consumer<D>}。每个实参须分别满足其方向要求。对象的完整类型身份保留。
+
+\pnum 函数替代和方法重写允许更宽的形参类型和更窄的结果类型。相应方向上须有安全的子类型转换。\code{mut ref} 目标的类型须一致。切片、数值转换和用户定义转换均不能建立变体关系。
+\end{draftclause}
+
+\begin{draftclause}{object 的值与借用}{types.object}
+
+\pnum \code{object} 是通用类型。满足相应的生存期和复制要求时，可通过它持有或借用标量、结构体、类、枚举、数组和函数类型的值。原类型无需声明基类或为此添加对象头。类型擦除保留实际类型、值语义和类对象身份。
+
+\pnum 将值存入持有型 \code{object} 须有可访问且可用的复制构造函数或可复制的内置值，即使采用移动、直接构造、赋值或容器插入也如此。复制时构造所存值的副本。通过多态基类借用取得副本时，按完整对象的实际类型复制。类引用继续指向同一对象。释放所存值遵循 \clause{access.dtor}。
+
+\pnum 通过 \code{view object}、\code{ref object} 或 \code{mut ref object} 借用无需复制或持有载荷。借用保留来源的存储、权限和生存期。产生持有型副本时须执行与直接存入相同的检查，包括由被调用方复制的情形。对具体值的可写借用不能将该值替换成 \code{object}。替换整个槽位要求来源本身就是 \code{object} 存储。
+
+\pnum \code{object} 不提供内置的相等、不等、哈希或字符串转换操作。重载决议采用操作数的静态类型，不能按两个已擦除值的运行时类型查找运算符。
+
+\begin{lstlisting}[language=Jvav]
+fun read_int(x: view object): int = (x as? int) ?: 0
+\end{lstlisting}
+
+\example{给定 \code{val a: object = 42} 和 \code{val b: object = 42}，\code{read\_int(a)} 返回 42。若无可见且适用的相等运算符，\code{a == b} 不合式。}
+
+\note{试行表示用一个机器字指向共享的类型描述，另一字保存内联小值、已有引用或独立存储地址。大小、对齐及移动语义限制能否内联。动态分配受 \code{noalloc} 约束。此表示不规定外部 ABI。}
+\end{draftclause}
+
+\begin{draftclause}{运行时身份和擦除指针}{types.identity}
+
+\pnum 类型身份由所属包、模块、声明和包含值实参的完整模板实参决定。同一实例跨模块使用时，\code{is}、\code{as} 和 \code{as?} 的判断须一致。独立声明的名称或布局相同不能使其成为同一类型。互操作须有兼容的二进制接口。
+
+\pnum \code{object*} 指向可取得载荷类型的 \code{object} 存储。\code{void*} 保存无类型地址。两者均占一个指针大小。二者之间的双向转换都须在 \code{unsafe} 中显式进行。地址、所存类型、权限和生存期保持不变。
+
+\pnum 通过转换所得 \code{object*} 访问时须有有效且正确对齐的 \code{object} 存储。经 \code{void*} 转换地址不能创建该存储或补充缺失的类型信息（\clause{storage.access}）。
+
+\begin{lstlisting}[language=Jvav]
+fun round_trip(): bool {
+    var value: object = 42
+    val p: object* = &value
+    unsafe {
+        val raw = p as void*
+        val restored = raw as object*
+        return (*restored) is int
+    }
+}
+\end{lstlisting}
+\end{draftclause}
+
+
 \begin{draftclause}{按需实例化}{temp.inst}
 
 \pnum 翻译时检查每个定义的语法、模板模式及其与主模板的归属关系。调用确定完整模板实参后，按 \clause{temp.order} 选择一个定义。先按约束剔除不可行的候选，只实例化所选定义。将类型代入类型位置，将值代入常量位置及值表达式。其余名字按该定义所在的作用域查找。
@@ -142,7 +284,7 @@ fun test_empty<S: sized>(value: S): bool = value.empty()
 
 \begin{draftclause}{编译期分支与类型判断}{temp.if}
 
-\pnum \code{if constexpr} 只能出现在函数模板或其专用化的函数体中。每次实例化时，替换模板实参后的条件必须能求得 \code{bool} 常量。条件不得依赖本次函数调用的形参值。导入 \code{std.meta} 后，模板可调用标准库函数 \code{is\_same<T, U>()} 判断两个类型是否相同（\clause{lib.meta}）。
+\pnum \code{if constexpr} 的条件须为编译期 \code{bool}，需要替换时按替换后的条件判断。导入 \code{std.meta} 后可以用 \code{is\_same<T, U>()} 测试类型身份（\clause{lib.meta}）。
 
 \pnum 条件为真时选择第一分支，否则选择 \code{else} 分支。若所选分支不存在，该语句不执行任何操作。两个分支均须符合语法。未选分支不进行名字查找、类型检查或实例化，也不参与返回路径、副作用和常量求值的判定。普通 \code{if} 的两个分支均须通过语义检查。
 
@@ -187,7 +329,7 @@ fun label<S: string>(): string = S
 
 \pnum 结构体名后的模板模式按 \clause{temp.decl} 引入主模板、全特化或偏特化。使用者显式给出完整实参列表。按 \clause{temp.order} 选定唯一定义后才代入字段类型。专用化可以改变字段的数量、名字、顺序和类型。
 
-\pnum 同一主模板与相同的有序实参确定同一类型。不同实例即使具有相同布局也属于不同类型。构造实参与所选定义的字段按声明顺序对应。字段类型必须满足普通结构体的存储规则，按值递归包含自身的实例非良构。
+\pnum 同一主模板与相同的有序实参确定同一类型。不同实例即使具有相同布局也属于不同类型。构造遵循 \clause{storage.construct}。字段类型必须满足普通结构体的存储规则，按值递归包含自身的实例非良构。
 
 \begin{lstlisting}[language=Jvav]
 struct Pair<T, U> { val first: T, val second: U }
@@ -203,11 +345,13 @@ fun first(p: Pair<int, double>): int = p.first
 
 \pnum 模板模式列表的末项可以用 \code{T...} 声明类型形参包，或用 \code{N: int...} 声明值形参包。包可以为空。函数形参列表的末项 \code{args: T...} 为类型包的每一项声明一个独立形参。省略类型实参时按对应函数实参逐项推导，保留顺序和重复项。显式给出的类型前缀只约束对应位置。
 
+\pnum \code{args: view T...} 中每个形参按 \clause{access.view} 借用。指针保留对所指对象的访问权限。借用地址的副本的生存期不得超出允许的来源。
+
 \pnum 末尾形参 \code{args: mut T...} 为每一项声明一个可变借用。各实参必须满足替换后相应类型的借用要求，且各借用的存储范围不得重叠。通过包中某一项赋值会更新对应的实参。
 
 \pnum 在函数实参或模板实参列表中，\code{args...} 在原位置依次插入各项。空包插入零项。\code{args.length} 是类型为 \code{int} 的编译期常量。包本身没有运行时数组表示。未展开的包不能用作单个值或类型。
 
-\pnum \code{for (x in args)} 按声明顺序为每一项分别实例化循环体。每次都有独立的块作用域，\code{x} 指称当前项并保留其类型。空包不实例化循环体。原调用的实参各求值一次。循环体内的普通语句在调用时执行，\code{return} 从外围函数返回。展开本身不为 \code{break} 或 \code{continue} 引入跳转目标。
+\pnum \code{for (x in args)} 语句按 \clause{temp.for} 依次为各实参展开一次。名称 \code{x} 表示当前元素，保留其类型。原调用只对各实参求值一次。各值可在运行时提供。
 
 \begin{lstlisting}[language=Jvav]
 fun forward<T...>(args: T...): int = count(args...)
@@ -219,6 +363,57 @@ fun total<T...>(args: T...): int {
     return result
 }
 \end{lstlisting}
+\end{draftclause}
+
+\begin{draftclause}{编译期循环}{temp.for}
+
+\pnum \code{for constexpr (name in source)} 展开整数范围、形参包或反射查询结果。迭代序列须在编译期确定。按顺序为每一项在独立作用域内实例化循环体。空序列不实例化循环体。遍历函数形参包的 \code{for (x in args)} 也适用此规则。
+
+\pnum 遍历常量范围时，绑定为编译期常量。遍历类型包时，绑定表示当前类型。遍历描述序列时，绑定表示当前描述。各次迭代的类型可以不同。展开所得的语句仍可在运行时执行。
+
+\pnum \code{break}、\code{break expression}、\code{continue} 和 \code{return} 遵循 \clause{stmt.jump}。编译期确定必达的跳转阻止被跳过的语句实例化。必达的 \code{break} 阻止后续迭代的实例化。必达的 \code{continue} 跳过本次迭代的剩余部分。依赖运行时条件的跳转不抑制实例化。
+
+\begin{lstlisting}[language=Jvav]
+fun prefix_sum(n: int): int {
+    var total = 0
+    for constexpr (i in 0..<8) {
+        if constexpr (i == 4) break
+        if (i >= n) break
+        total += i
+    }
+    return total
+}
+\end{lstlisting}
+
+\example{仅 \code{i} 从 0 到 3 的迭代实例化加法。\code{prefix\_sum(2)} 返回 1，\code{prefix\_sum(8)} 返回 6。}
+\end{draftclause}
+
+\begin{draftclause}{编译期反射}{temp.reflect}
+
+\pnum \code{typeof(T)} 表示指定类型的编译期描述，保留模板实例的完整实参。\code{typeof(expr)} 检查表达式而不求值，描述其静态类型。两种形式均不查询值的运行时类型。\code{T.fields} 保留静态成员查找的通常含义。
+
+\pnum 类型描述提供 \code{name}、\code{size}、\code{alignment}、直接基类 \code{base}、实现的 \code{interfaces} 和 \code{template\_arguments}。\code{fields}、\code{methods}、\code{constructors} 包含查询点可见的声明，包括按 \clause{class.friend} 授权的声明。\code{all\_fields}、\code{all\_methods}、\code{all\_constructors} 取消可见性过滤。序列提供 \code{length}，并支持 \clause{temp.for}。
+
+\pnum 字段包含继承字段和静态字段。先枚举基类，同一类型内按声明顺序枚举。方法包含继承的方法、方法模板和每个不同的重载。每个方法模板声明只列一次，与实例化次数无关。重写取代被重写的声明，同时重写多个声明也只列一次。基类描述保留原声明。构造函数仅限所查询类型自身。隐式字段构造函数的可见性要求所有必须显式传参的字段均可访问。
+
+\clausebreak
+\pnum 字段描述提供 \code{name}、\code{type}、\code{declaring\_type}、\code{is\_static} 和 \code{is\_mutable}。方法描述提供 \code{name}、\code{return\_type}、\code{parameters}、\code{declaring\_type}、\code{is\_virtual} 和 \code{is\_static}。形参描述提供 \code{name}、\code{type} 和 \code{has\_default}。具有访问控制的声明提供 \code{visibility}。
+
+\pnum \code{field.get(obj)}、\code{field.set(obj, value)}、\code{method.invoke(obj, args...)} 和 \code{constructor.invoke(args...)} 在编译期解析为相应的字段访问、调用或构造。静态方法省略接收者。对方法模板调用 \code{invoke} 时，可按普通调用规则显式指定或推导模板实参。查询未实例化签名中的类型时，该类型须能独立于方法自身的模板形参确定。保留普通求值规则、副作用和虚分派。查询元数据无需 \code{unsafe}，本身不授予访问权限。仅作查询无需运行时成员表或名称字符串。
+
+\pnum 在操作位置检查访问权限。显式 \code{unsafe} 可绕过反射访问的可见性检查，不改变普通具名成员查找、类型检查、写权限、借用或生存期。不能用反射改写已初始化的 \code{val}。
+
+\begin{lstlisting}[language=Jvav]
+fun print_fields<T>(obj: view T) {
+    for constexpr (field in typeof(T).fields) {
+        if constexpr (!field.is_static) {
+            println(field.name, " = ", field.get(obj))
+        }
+    }
+}
+\end{lstlisting}
+
+\example{当 \code{println} 可见时，各调用输出 \code{T} 的可见实例字段。编译期完成字段选择。字段读取和输出发生在执行 \code{print\_fields} 时。}
 \end{draftclause}
 
 \begin{draftclause}{折叠表达式}{temp.fold}
@@ -243,11 +438,11 @@ consteval fun product<N: int...>(): int = (1 * ... * N)
 \clearpage
 \begin{draftclause}{类、对象与类模板}{temp.class}
 
-\pnum \code{class} 声明具名引用类型。每次成功构造产生具有独立身份的新对象。按字段声明顺序接收初值，所有字段均须初始化。引用非空；构造、赋值和传参不隐式复制对象。对象在仍有可用引用时必须保持有效。
+\pnum \code{class} 声明具名引用类型。每次成功的逐字段构造产生具有独立身份的新对象（\clause{storage.construct}）。引用非空；构造、赋值和传参不隐式复制对象。对象在仍有可用引用时必须保持有效。
 
-\pnum 字段名在类内唯一。\code{val} 字段只能在构造时初始化，\code{var} 字段可以通过任一引用修改。声明 \code{val b = a} 限制对 b 本身的重新赋值，仍允许通过 b 修改对象的可写字段。对同一类类型的两个引用，\code{==} 比较对象身份，\code{!=} 取其反。类引用不得作为值模板实参。
+\pnum 类内字段名须唯一。\code{val} 字段只在构造期间初始化。通过可写路径可以写入 \code{var} 字段。\code{val b = a} 固定 \code{b} 保存的引用，保留对对象的原有权限。无重载时，同一类的引用用 \code{==} 比较对象身份，\code{!=} 取反。类引用不能用作值模板实参。
 
-\pnum 类模板遵循 \clause{temp.struct} 的实例身份、专用化选择和字段替换规则。主模板与专用化必须同为类。不同实例间没有隐式转换。选定的字段在类外也可访问。对象分配和可变状态访问受 \clause{effect.pure} 的限制。
+\pnum 类模板采用 \clause{temp.struct} 的身份、特化与替换规则。主模板与各特化均须为类。类模板形参不变。基类列表可以传递或固定模板实参。分配和访问可变状态受 \clause{effect.pure} 约束。
 
 \begin{lstlisting}[language=Jvav]
 class Box<T> { var value: T }

@@ -1,4 +1,4 @@
-\ProvidesPackage{jvavdraft}[2026/12/16 Jvav working draft]
+\ProvidesPackage{jvavdraft}[2026/12/22 Jvav working draft]
 \RequirePackage[margin=25mm,top=23mm,bottom=24mm,headheight=16pt,headsep=17pt,footskip=32pt]{geometry}
 \RequirePackage{amsmath,fontspec,booktabs,tabularx,ragged2e,fancyhdr,tikz,listings,needspace,hyperref,bookmark}
 \setmainfont{SourceSerifPro}[Extension=.otf,UprightFont=*-Regular,ItalicFont=*-RegularIt,BoldFont=*-Semibold,BoldItalicFont=*-SemiboldIt]
@@ -14,13 +14,13 @@
 \definecolor{mist}{HTML}{F1F5FB}
 \definecolor{rulegray}{HTML}{CAD4E3}
 \hypersetup{pdftitle={Jvav Language Specification — Working Draft J0001R1},
-  pdfauthor={Jvav},pdfsubject={Revision 1, 16 December 2026},
+  pdfauthor={Jvav},pdfsubject={Revision 1, 22 December 2026},
   colorlinks=true,linkcolor=blueink,urlcolor=blueink,bookmarksopen=true,bookmarksdepth=1}
 \newcommand{\drafttitle}{Language Specification}
 \newcommand{\draftsubject}{Programming language}
 \newcommand{\draftstatus}{Working draft}
 \newcommand{\draftrevision}{Revision 1}
-\newcommand{\draftdate}{16 December 2026}
+\newcommand{\draftdate}{22 December 2026}
 \newcommand{\draftcontents}{Contents}
 \newcommand{\draftsection}{Section \twodigits{\value{section}}}
 \newcommand{\draftexample}{Example}
@@ -94,9 +94,9 @@
   \renewcommand{\arraystretch}{1.28}\setlength\tabcolsep{6pt}%
   \tabularx{\linewidth}{@{}#1@{}}\toprule}{\bottomrule\endtabularx\endgroup\par}
 \lstdefinelanguage{Jvav}{
-  morekeywords={constant_time,operator,unsafe,volatile,sizeof,alignof,offsetof,alignas,pack,union,class,interface,concept,type,is,where,in,nullptr,fun,extern,enum,struct,namespace,import,public,private,if,else,match,return,val,var,while,for,do,break,continue,pure,noalloc,isolated,noreturn,nodiscard,discard,distinct,using,requires,ensures,noexcept,throw,try,catch,inline,forceinline,constexpr,consteval,static,mut,view,defer,context,transition,true,false},
+  morekeywords={constant_time,operator,unsafe,volatile,sizeof,alignof,offsetof,alignas,pack,union,class,interface,concept,type,is,where,in,null,as,ref,move,delete,default,from,explicit,typeof,fun,extern,enum,struct,namespace,import,public,private,protected,internal,friend,init,override,super,virtual,abstract,final,dynamic,if,else,match,return,val,var,while,for,do,break,continue,pure,noalloc,isolated,noreturn,nodiscard,discard,distinct,using,requires,ensures,noexcept,throw,try,catch,inline,forceinline,constexpr,consteval,static,mut,view,defer,context,transition,true,false},
   morecomment=[l]{//},morecomment=[s]{/*}{*/},commentstyle=\color{slate},
-  morekeywords=[2]{char,char8,char16,char32,string8,string16,string32,string_view,string8_view,string16_view,string32_view,usize,isize,uintptr,int,int8,int16,int32,int64,uint8,uint16,uint32,uint64,bitint,ubitint,double,bool,string,void},morestring=[b]",sensitive=true}
+  morekeywords=[2]{char,char8,char16,char32,string8,string16,string32,string_view,string8_view,string16_view,string32_view,usize,isize,uintptr,int,int8,int16,int32,int64,uint8,uint16,uint32,uint64,bitint,ubitint,float,double,bool,string,void,never,object},morestring=[b]",sensitive=true}
 \lstset{basicstyle=\ttfamily\fontsize{10}{13.1}\selectfont\color{ink},
   keywordstyle=\color{blueink}\bfseries,keywordstyle=[2]\color{sea},
   stringstyle=\color{sea},showstringspaces=false,keepspaces=true,columns=fullflexible,

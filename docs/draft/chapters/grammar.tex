@@ -12,12 +12,16 @@ unit       = { ";" } [ "namespace" path { ";" } ]
 importSpec = path | "C" string [ link ] | "cpp" ( string | "<" headerName ">" )
 link       = "link" string
 path       = name { "." name }
-global     = [ visibility ] function | binding | external
-           | enum | named | structure | class | conceptDecl | interfaceDecl
-enum       = "enum" name "{" name { "," name } [ "," ] "}"
+global     = [ visibility ] ( function | binding | enum | named | record
+                            | conceptDecl | interfaceDecl ) | external
+enum       = "enum" name [ patterns ] "{" variant { "," variant } [ "," ] "}"
+variant    = name [ "(" payload ")" ] [ "{" { method | ";" } "}" ]
+payload    = type | fieldParam { "," fieldParam } [ "," ]
+fieldParam = name typeClause
 visibility = "public" | "private"
 function   = { specifier } ( header | opHeader ) [ constraint ] { contract }
-             ( block | "=" expression )
+             definition
+definition = block | "=" ( expression | "default" )
 specifier  = inlining | "pure" | "noexcept" | "constexpr" | "consteval"
            | "noalloc" | "isolated" | "noreturn" | "nodiscard" | "unsafe"
            | "constant_time" | "naked"
@@ -28,19 +32,25 @@ external   = "extern" string [ "import" string ]
              ( dynDecl | "{" { dynDecl | ";" } "}" )
 dynDecl    = decl [ "else" ( path | block ) ]
 decl       = { inlining | "noexcept" | "nodiscard" | "unsafe" } header
-             { precondition }
+             { precondition | resultSource }
 header     = "fun" [ receiver "." ] name [ patterns ]
-             "(" [ parameters [ "," "..." ] ] ")" [ typeClause ]
+             "(" [ parameters [ "," "..." ] ] ")" [ resultType ]
+resultType = ":" [ reference ] type
+reference  = [ "mut" ] "ref"
 receiver   = path [ templateArgs ]
 patterns   = "<" pattern { "," pattern } ">"
 pattern    = ( name typeClause | type ) [ "..." ] | literal
+           | name "<" classParam { "," classParam } ">"
+classParam = "class" [ name ]
 literal    = [ "-" ] ( integer | floating ) | character | string
-           | "true" | "false" | "nullptr"
+           | "true" | "false" | "null"
 \end{lstlisting}
 \clausebreak
 \begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
-type       = ( baseType | pointerType ) [ "[" digits "]" ]
-           | functionType
+type       = ( baseType | pointerType ) { suffix } [ extent [ "?" { suffix } ] ]
+           | functionType | "(" functionType ")" "?" { "?" }
+suffix     = "[]" | "?"
+extent     = "[" ( digits | name ) "]"
 baseType   = path [ templateArgs ] | bitType
 qualifier  = "view" | "volatile"
 pointerType = { qualifier } baseType "*" { { qualifier } "*" } [ "view" ]
@@ -50,10 +60,14 @@ input      = [ name ":" ] type
 parameters = parameter { "," parameter } [ "," ]
 parameter  = [ "constexpr" ] name [ typeClause [ "..." | "=" expression ] ]
            | name ":" ( "view" | "mut" ) type [ "..." ]
+           | "view" name typeClause
            | name ":" "view" "(" pointerType ")"
-typeClause = ":" type [ "?" ]
-bitType    = ( "bitint" | "ubitint" ) "(" ( digits | name ) ")"
+           | reference name typeClause | "inline" name ":" functionType
+typeClause = ":" type
+bitType    = ( "bitint" | "ubitint" ) "(" width ")"
+width      = ( digits | name ) [ ( "+" | "-" | "*" | "/" | "%" ) ( digits | name ) ]
 binding    = kind name [ typeClause ] "=" ( expression | "{" "}" )
+alias      = reference name [ typeClause ] "=" expression
 kind       = [ "constexpr" ] "val" | "var"
 \end{lstlisting}
 
@@ -61,19 +75,24 @@ kind       = [ "constexpr" ] "val" | "var"
 
 \pnum Visibility follows \clause{basic.scope}. External declarations follow \clause{platform.ffi}. Only a linked external function may use \code{, ...} after its fixed parameters (\clause{platform.abi}).
 
-\pnum Patterns follow \clause{temp.decl}. An external declaration must omit \code{patterns}. A named width must denote an integer template value parameter. See \clause{temp.deduct} for argument lists and comparisons and \clause{temp.if} for compile-time branches.
+\pnum Patterns follow \clause{temp.decl}. Only function templates may use the \code{classParam} form. An external declaration must omit \code{patterns}. A named width must denote an integer template value parameter. See \clause{temp.deduct} for argument lists and comparisons and \clause{temp.if} for compile-time branches.
 \end{draftclause}
 
 \begin{draftclause}{Operator function headers}{grammar.operator}
 
 \begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
-opHeader   = "operator" "fun" arithmetic "(" operand ","
-             operand [ "," ] ")" typeClause
-arithmetic = "+" | "-" | "*" | "/"
-operand    = name typeClause
+opHeader   = "operator" opName [ patterns ] "(" [ parameters ] ")"
+             [ resultType ]
+           | [ "explicit" ] "operator" [ patterns ] "(" parameter ")" typeClause
+opName     = unaryOp | binaryOp | compoundOp | "[" "]" [ "=" ] | "(" ")"
+unaryOp    = "+" | "-" | "!" | "~" | "*" | "++" | "--"
+binaryOp   = "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>"
+           | compareOp | "<=>"
+compoundOp = "+=" | "-=" | "*=" | "/=" | "%=" | "<<=" | ">>="
+           | "&=" | "|=" | "^="
 \end{lstlisting}
 
-\pnum The contextual identifier \code{operator} introduces an operator function only immediately before \code{fun} in a top-level function header. Visibility and function specifiers precede \code{operator}. See \clause{expr.operator} for parameters and lookup and \clause{expr.constant.time} for the restrictions on \code{constant\_time}.
+\pnum The contextual identifier \code{operator} introduces an operator declaration without \code{fun}. The token and operand count distinguish unary, binary, call and subscript forms. A conversion has no operator token and requires an explicit result type. See \clause{expr.operator}, \clause{expr.conversion} and \clause{expr.subscript} for permitted operands and results.
 \end{draftclause}
 
 \begin{draftclause}{Statements}{grammar.statement}
@@ -81,11 +100,12 @@ operand    = name typeClause
 \begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
 block      = "{" { statement | ";" } "}"
 body       = statement | ";"
-statement  = binding | action
+statement  = binding | alias | action
 action     = [ "constexpr" | "unsafe" ] block | [ "discard" ] expression
-           | selection | iteration | instructionStatement
-           | "break" | "continue" | "return" [ expression ]
-           | "throw" expression | "try" block handler { handler }
+           | selection | iteration | instructionStatement | transfer
+           | "try" block handler { handler }
+transfer   = "break" [ expression ] | "continue" | "throw" expression
+           | "return" [ [ "ref" ] expression ]
 instructionStatement = name "(" [ targetOperands ] ")"
 handler    = catchHead block
 catchHead  = "catch" [ "(" ( name ":" path | path "." name ) ")" ]
@@ -96,15 +116,17 @@ labels     = ( alternatives | unpack ) [ "if" expression ] | "else"
 alternatives = label { "," label }
 label      = expression [ ( ".." | "..<" ) expression ]
 unpack     = "val" "{" fieldBind { "," fieldBind } [ "," ] "}"
+           | "val" path "(" name { "," name } ")"
 fieldBind  = name [ ":" name ]
 arm        = labels "->" body
 valueMatch = matchHead "{" valueArm { valueArm } "}"
-valueArm   = labels "->" expression
+valueArm   = labels "->" branch
+branch     = expression | valueBlock
 \end{lstlisting}
 
 \begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
 iteration  = "while" expression body
-           | "for" "(" name "in" iterationSource ")" body
+           | "for" [ "constexpr" ] "(" name "in" iterationSource ")" body
            | "do" statement "while" expression
            | "for" "(" statement ";" expression ";"
                    [ "discard" ] expression ")" body
@@ -123,33 +145,59 @@ iterationSource = expression [ ( ".." | "..<" ) expression ]
 \begin{draftclause}{Aliases, scalars, constraints and contracts}{grammar.contract}
 
 \begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
-structure  = "struct" name [ [ patterns ] [ bases ] "{" { member } "}" ]
-           | layout { layout } "struct" name "{" member { member } "}"
+record     = [ "abstract" | "final" ] ( "struct" | "class" ) name
+             [ patterns ] [ primaryCtor ] [ bases ] [ recordBody ]
+           | layout { layout } "struct" name recordBody
            | { layout } "union" name "{" alternative { alternative } "}"
 layout     = ( "pack" | "alignas" ) "(" digits ")"
-alternative = "var" name typeClause [ "," ]
-member     = ( field | "mut" "var" name typeClause ) [ "," ] | method
-class      = "class" name [ [ patterns ] [ bases ] "{" { classItem } "}" ]
-bases      = ":" interfaceId { "," interfaceId }
+alternative = [ access ] "var" name typeClause [ "," ]
+access     = [ grant ] ( visibility | "protected" | "internal"
+           | "private" "protected" | "protected" "internal" )
+grant      = "friend" "(" target { "," target } ")"
+target     = path [ "(" [ type { "," type } ] ")" ]
+recordBody = "{" { member | ";" } "}"
+member     = [ access ] ( field [ "," ] | method | constructor | function )
+           | "init" block | "~" name "(" ")" block
+primaryCtor = "(" [ primaryParam { "," primaryParam } [ "," ] ] ")"
+primaryParam = [ [ access ] ( "val" | [ "mut" ] "var" ) ]
+               name typeClause [ "=" expression ]
+             | [ access ] reference name typeClause
+bases      = ":" interfaceId [ "(" [ arguments ] ")" ] { "," interfaceId }
 interfaceId = path [ templateArgs ]
-classItem  = field [ "," ] | method
-field      = ( "var" | "val" ) name typeClause
-method     = { specifier | "view" | "mut" | "static" }
-             "fun" name [ patterns ] "(" [ parameters ] ")" [ typeClause ]
-             { contract } ( block | "=" expression )
+field      = ( "val" | [ "mut" ] "var" | reference ) name
+             ( typeClause [ "=" expression ] | "=" expression )
+           | ( "val" | [ "mut" ] "var" ) name [ typeClause ] "at" storagePath
+           | ( "val" | [ "mut" ] "var" ) name [ typeClause ] [ "=" expression ]
+             accessor [ accessor ]
+accessor   = "get" [ "(" ")" ] accessorBody
+           | [ setterAccess ] "set" [ "(" name ")" ] accessorBody
+           | setterAccess "set"
+setterAccess = "private" | "protected" | "internal"
+accessorBody = "=" expression | block
+storagePath = name { "." name | "[" expression [ ( ".." | "..<" ) expression ] "]" }
+constructor = name "(" [ ctorParams ] ")" [ delegation ] { contract }
+              [ block | "=" ( "default" | "delete" ) ]
+ctorParams = parameters | ( "view" | "move" ) name typeClause
+delegation = ":" ( "this" | "super" ) "(" [ arguments ] ")"
+method     = { specifier | "view" | "mut" | "static" | "virtual"
+               | "override" | "abstract" | "final" }
+             "fun" name [ patterns ] "(" [ parameters ] ")" [ resultType ]
+             [ constraint ] { contract } [ definition ]
+\end{lstlisting}
+\clausebreak
+\begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
 named      = "distinct" name "=" scalar
            | "using" name "=" type
            | "using" name "=" scalar "[" [ bound ] ".." [ bound ] "]"
 scalar     = name | bitType
 bound      = [ "-" ] digits | typeLimit
 typeLimit  = name "." ( "min_value" | "max_value" )
-interfaceDecl = [ "concept" ] "interface" name [ patterns ]
-                "{" { associated | required | method | blockMethod | ";" } "}"
+interfaceDecl = [ "concept" ] "interface" name [ interfaceParams ]
+                [ ":" interfaceId { "," interfaceId } ]
+                "{" { associated | method | ";" } "}"
+interfaceParams = "<" interfaceParam { "," interfaceParam } ">"
+interfaceParam = [ "in" | "out" ] pattern
 associated = "type" name ":" interfaceId
-required   = { specifier | "view" | "mut" } "fun" name
-             "(" [ parameters ] ")" [ typeClause ]
-blockMethod = "fun" name [ patterns ] "(" "inline" name ":" functionType ")"
-              [ typeClause ] ( block | "=" expression )
 \end{lstlisting}
 \clausebreak
 \begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
@@ -161,7 +209,9 @@ constraint = "where" fallback
 requirements = "{" requirement { separator requirement } [ separator ] "}"
 requirement = expression [ ":" type ]
 separator  = ";" | lineBreak
-contract   = precondition | "ensures" post { "&&" post }
+contract   = precondition | "ensures" post { "&&" post } | resultSource
+resultSource = "ensures" "result" "from" source
+source     = name | "(" name { "," name } ")" | "(" name "?" name ":" name ")"
 precondition = "requires" ( "true" | pre { "&&" pre } )
            | "unsafe" "requires" safety { "&&" safety }
 pre        = guarded | exclusive
@@ -179,11 +229,11 @@ contractValue = name | digits | typeLimit | contractCall
               | ( "+" | "-" ) contractValue
 \end{lstlisting}
 
-\pnum Member function modifiers follow \clause{expr.method}. At most one occurrence of \code{static}, \code{view} or \code{mut} is permitted in the modifier list.
+\pnum Methods follow \clause{expr.method} and \clause{class.override}. A declaration without a body must be a requirement or an abstract declaration. A constructor or destructor name must match its enclosing type (\clause{storage.construct}, \clause{access.dtor}). \code{friend} requires explicit member visibility (\clause{class.friend}).
 
 \pnum Type aliases and named scalars follow \clause{types.named}. See \clause{effect.limits}, \clause{effect.return}, \clause{effect.contract}, \clause{effect.inference} and \clause{effect.safety} for function contracts.
 
-\pnum \code{distinct} and \code{using} have special meaning only when introducing a named scalar or type alias declaration. \code{where} introduces a template constraint. In expression position \code{requires} precedes a requirement list (\clause{temp.constraints}). After a function header \code{requires} and \code{ensures} introduce contracts.
+\pnum \code{distinct} and \code{using} are contextual at a declaration. \code{where} introduces a template constraint. In expression position \code{requires} precedes a requirement list (\clause{temp.constraints}). After a header \code{requires} and \code{ensures} introduce contracts. A result source relation follows \clause{access.source}.
 \end{draftclause}
 
 \topic{Expression syntax}
@@ -195,41 +245,39 @@ contractValue = name | digits | typeLimit | contractCall
 
 \begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
 expression  = assignment
-assignment  = unary assignOp assignment | fallback
-fallback    = disjunction [ "??" fallback ]
-assignOp    = "=" | "+=" | "-=" | "*=" | "/=" | "%="
-            | "<<=" | ">>=" | "&=" | "|=" | "^="
+assignment  = unary assignOp assignment | conditional | transfer
+conditional = fallback [ "?" expression ":" conditional ]
+fallback    = disjunction [ "?" ":" fallback ]
+assignOp    = "=" | compoundOp
 disjunction = conjunction { ( "|" | "||" | "^" ) conjunction }
 conjunction = comparison { ( "&" | "&&" ) comparison }
-comparison  = shift { compareOp shift }
+comparison  = shift { ( compareOp | "<=>" ) shift | [ "!" ] "is" type }
 compareOp   = "==" | "!=" | "<" | "<=" | ">" | ">="
 shift       = sum { ( "<<" | ">>" ) sum }
 sum         = product { ( "+" | "-" ) product }
-product     = unary { ( "*" | "/" | "%" ) unary }
-unary       = ( "+" | "-" | "!" | "~" | "&" | "*" ) unary
-            | "(" castType ")" unary | postfix
+product     = conversion { ( "*" | "/" | "%" ) conversion }
+conversion  = unary { "as" [ "?" ] type }
+unary       = ( unaryOp | "&" | "move" | "unsafe" ) unary | postfix
             | "try" [ "?" | "!" ] unary
             | "try" valueBlock valueHandler { valueHandler }
-valueBlock  = "{" expression [ ";" ] "}"
+valueBlock  = "{" { statement | ";" } [ expression ] [ ";" ] "}"
 valueHandler = catchHead valueBlock
-castType    = integerType | path | pointerType
-integerType = "int" | "int8" | "int16" | "int32" | "int64"
-            | "uint8" | "uint16" | "uint32" | "uint64" | bitType
-postfix     = primary { "[" expression [ "..<" expression ] "]"
-                      | "(" [ arguments ] ")" [ trailingBlock ]
-                      | "." name [ [ templateArgs ] callSuffix ] }
+postfix     = primary { [ "?" ] "[" indices "]" | "!" "!" | "++" | "--"
+                      | callSuffix | "?" "." callSuffix
+                      | [ "?" ] "." name [ [ templateArgs ] callSuffix ] }
+indices     = expression { "," expression } | expression ( ".." | "..<" ) expression
 callSuffix  = "(" [ arguments ] ")" [ trailingBlock ] | trailingBlock
 trailingBlock = closure | block
-primary     = valueMatch
-            | "requires" requirements | path templateArgs | path "is" interfaceId
-            | literal | ( "sizeof" | "alignof" ) "(" ( type | expression ) ")"
+primary     = valueMatch | "if" expression branch "else" branch
+            | "do" valueBlock | iteration
+            | "requires" requirements | path templateArgs
+            | literal | query "(" ( type | expression ) ")"
             | "offsetof" "(" type "," path ")"
             | "(" [ expression op ] "..." op name ")"
             | "(" name op "..." [ op expression ] ")"
-            | "noexcept" "(" expression ")"
-            | path [ [ templateArgs ] callSuffix ]
-            | path "?" "." "(" [ arguments ] ")" [ trailingBlock ]
-            | "(" expression ")" | "{" elements "}" | closure
+            | "noexcept" "(" expression ")" | "super" [ "<" interfaceId ">" ]
+            | path | "(" expression ")" | "{" elements "}" | closure
+query       = "sizeof" | "alignof" | "typeof"
 op          = compareOp | "+" | "-" | "*" | "/" | "%" | "<<" | ">>"
             | "&" | "|" | "^" | "&&" | "||"
 \end{lstlisting}
@@ -238,11 +286,11 @@ op          = compareOp | "+" | "-" | "*" | "/" | "%" | "<<" | ">>"
 templateArgs = "<" templateArg { "," templateArg } ">"
 templateArg = [ "view" | "mut" ] type | expression | name "..."
 arguments   = argument { "," argument } [ "," ]
-argument    = element | name ":" expression
+argument    = [ name ":" ] [ "ref" ] expression | name "..."
 elements    = element { "," element } [ "," ]
 element     = expression | name "..."
-floating    = ( digits "." [ digits ] | "." digits ) [ exponent ]
-            | digits exponent
+floating    = ( ( digits "." [ digits ] | "." digits ) [ exponent ]
+              | digits exponent ) [ "f" | "F" ]
 exponent    = ( "e" | "E" ) [ "+" | "-" ] digits
 \end{lstlisting}
 \end{draftclause}
@@ -260,7 +308,7 @@ formal      = name [ ":" type ]
 
 \begin{draftclause}{Grouping}{expr}
 
-\pnum Binary operators at one level group to the left, except for assignment and \code{??}, which group to the right. Evaluation order is a separate rule (\issue{O07}).
+\pnum Assignment, \code{?:} and \code{? :} group to the right. Other binary operators at one level group to the left (\clause{expr.general}). A repeated type suffix \code{T??} forms two optional layers. Evaluation order is a separate rule (\issue{O07}).
 
 \begin{drafttable}{P{.27\linewidth}Y}
 \textbf{Expression} & \textbf{Grouping and consequences} \\\midrule

@@ -3,13 +3,47 @@
 \phantomsection\label{libns:std.build}
 \begin{lstlisting}[style=synopsis]
 namespace std.build
+import std.format
 
-struct build_context {
-    val jvm: bool
-    val msil: bool
+struct build_context(private val flags: uint16) {
+    val jvm at flags[0]
+    val msil at flags[1]
+    val windows at flags[2]
+    val linux at flags[3]
+    val darwin at flags[4]
+    val aarch64 at flags[5]
+    val x86_64 at flags[6]
+    val release at flags[7]
+    val android at flags[8]
+    val ios at flags[9]
+    val uefi at flags[10]
 }
 
 class project {
     val name: string
+    val version: string
+    var dependency_data: string
+    fun dependency(path: string)
+    fun dependency(git: string, rev: string = "HEAD")
+    fun rerun_if_changed(path: string)
+    fun rerun_if_env_changed(name: string)
+    fun define(name: string, value: bool = true)
+    fun define(name: string, value: int64)
+    fun define(name: string, value: string)
+    fun rerun_always()
+}
+
+class library {
+    val name: string
+    val version: string
+    var dependency_data: string
+    fun dependency(path: string)
+    fun dependency(git: string, rev: string = "HEAD")
+    fun rerun_if_changed(path: string)
+    fun rerun_if_env_changed(name: string)
+    fun define(name: string, value: bool = true)
+    fun define(name: string, value: int64)
+    fun define(name: string, value: string)
+    fun rerun_always()
 }
 \end{lstlisting}

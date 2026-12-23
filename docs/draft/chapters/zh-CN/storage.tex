@@ -3,17 +3,71 @@
 
 \begin{draftclause}{结构体的声明与定义}{storage.handle}
 
-\pnum 无字段列表的 \code{struct H} 是结构体前向声明。同一命名空间内可重复声明，并可给出一次定义。定义在整个编译中生效。若无定义，\code{H} 为不完整类型，可声明、传递和比较指向它的指针。\code{sizeof(H*)} 有效。不得按值使用 \code{H}，也不得查询其布局、解引用指向它的指针或以它为步长进行指针运算。
+\pnum 既无类型体又无主构造函数的 \code{struct H} 声明结构体。同一命名空间内可重复声明，至多定义一次。定义适用于整个编译过程。无定义时 \code{H} 为不完整类型。可以声明指向 \code{H} 的指针。需要其布局的操作须有定义。
 
 \pnum 在 \code{struct H} 之后，\code{using P = H*} 为指针类型引入别名。\code{P*} 与 \code{H**} 是同一类型。复制指针不延长所指对象的生存期。
 
-\pnum 结构体和类按字段声明顺序接收初值。复制结构体会复制各字段。构造 \code{class} 会创建具有独立身份的对象。复制类引用会共享该对象，对其 \code{var} 字段的写入可通过其他引用观察到。成员访问见 \clause{expr.struct}。
+\pnum 构造见 \clause{storage.construct}，结构体复制见 \clause{access.copy}。类引用的副本共享同一对象。字段访问由各条路径的权限决定（\clause{expr.struct}、\clause{types.access}、\clause{class.access}）。
 
 \end{draftclause}
 
+\begin{draftclause}{构造与初始化}{storage.construct}
+
+\pnum 类或结构体可以紧接类型名和模板形参声明主构造函数，可以省略类型体。带 \code{val}、\code{var} 或 \code{mut var} 的形参同时声明字段。结构体还可在这里声明 \code{ref} 或 \code{mut ref} 字段，此时不能指定默认实参。没有字段说明符的形参在初始化期间可用。由 \code{=} 引入的字段初始化式可以给出字段类型。
+
+\pnum 类型体中的构造函数以类型名命名，不标注返回类型。调用按 \clause{expr.overload} 选择构造函数。先按源码顺序求值显式实参，再按形参顺序求值省略的默认实参（\clause{expr.args}）。没有声明构造函数时，字段按声明顺序充当形参，字段初始化式给出默认实参。
+
+\pnum \code{: this(...)} 将构造委托给同类型的另一个构造函数。委托不得成环。有主构造函数时，其他普通构造函数必须直接或间接委托给它。基类在继承列表中初始化。没有主构造函数时，可用 \code{: super(...)} 选择基类构造函数。
+
+\pnum 非委托构造先初始化基类，再初始化主构造形参字段。随后按源码顺序执行字段初始化式和各 \code{init} 块，最后执行构造函数体。委托构造函数体在被委托的构造完成后执行，不重复初始化。
+
+\pnum 对未初始化字段的首次赋值在字段位置原地构造，直接构造的值无需复制或移动。构造函数到达函数体末尾、执行 \code{return} 或 \code{return this} 都属于正常退出。构造函数不能返回其他对象。每条正常退出路径都必须完成全部字段的初始化，其中每个 \code{val} 字段恰好初始化一次。读取尚未初始化的字段是非良构的，包括通过其他调用间接读取。异常处理分支继承抛出异常的操作开始前已完成的字段初始化状态。失败时按 \clause{access.dtor} 清理。
+
+\begin{lstlisting}[language=Jvav]
+struct rectangle(val width: int, val height: int) {
+    val area = width * height
+    val perimeter: int
+    init { perimeter = (width + height) * 2 }
+    rectangle(side: int) : this(width: side, height: side)
+}
+\end{lstlisting}
+
+\example{\code{rectangle(side: 3)} 将 \code{area} 初始化为 9，将 \code{perimeter} 初始化为 12。}
+\end{draftclause}
+
+\begin{draftclause}{成员访问控制}{class.access}
+
+\pnum 成员访问说明符只适用于紧随其后的成员。默认权限是 \code{public}。声明类型内部可以访问 \code{private} 成员，包括通过其他实例访问。扩展函数和同文件的其他声明不因所在位置获得额外权限。文件级 \code{private} 遵循 \clause{basic.scope}。
+
+\pnum \code{protected} 还允许派生类型访问。在 \code{D} 中凭此权限访问继承的实例成员时，接收者必须是 \code{this}，或具有 \code{D} 或其派生类型的静态类型。\code{internal} 允许同一编译模块内的声明访问，可以跨文件和命名空间。
+
+\pnum \code{private protected} 将权限扩展到同模块内的派生类型。\code{protected internal} 允许满足派生访问或模块访问条件的任一方访问。凡能访问声明类型的位置均可访问 \code{public} 成员。共同链接、共享命名空间和内联调用均不改变访问上下文。
+
+\pnum 构造函数、析构函数、静态成员、按字段传入的实参、函数值、解构和布局查询均受访问检查约束。记录的隐式生成或显式默认操作需要调用基类或字段的相应操作时，以该记录的成员身份检查权限。同一模板定义的各实例共享私有访问权限。单独编写的全特化或偏特化各有自己的访问上下文。
+\end{draftclause}
+
+\begin{draftclause}{成员级友元}{class.friend}
+
+\pnum 上下文关键字 \code{friend} 引入逗号分隔的授权列表，仅为一个成员追加授权。列表之后必须显式写出访问说明符。该成员的原有权限仍然有效。
+
+\pnum 授权可以指定类型、函数或某类型的方法。仅写函数名或方法名时授权整个重载集。附加形参类型列表时只授权对应重载。授权不继承、不传递，也不自动双向生效。
+
+\begin{lstlisting}[language=Jvav]
+class texture() {
+    friend(render(texture)) private var handle = 0
+}
+fun render(t: texture): int = t.handle
+\end{lstlisting}
+\end{draftclause}
+
+\input{chapters/zh-CN/access}
+
+
 \begin{draftclause}{定长数组与布局}{storage.array}
 
-\pnum \code{T[N]} 的长度为正且属于类型。声明时须显式初始化，列出零个或恰好 \code{N} 个元素。传参只允许 \code{view} 或 \code{mut} 借用。数组连续存放元素，下标从零开始。显式列表按顺序初始化元素，空花括号表示零初始化。元素数 \code{a.length} 的类型为 \code{usize}。可写数组允许对元素赋值。访问时须能证明整数下标位于半开区间 $[0,N)$ 内。
+\pnum \code{T[N]} 的正整数长度是类型的一部分。显式初始化式须含零个或恰好 \code{N} 个元素。传递已有数组须使用 \code{view} 或 \code{mut} 借用。声明此类字段的形参可以接受对应字段的花括号初始化式。例如，给定 \code{class Row(val cells: int[2])}，\code{Row(cells: \{10, 32\})} 在对象中直接初始化两个元素。
+
+\pnum 元素连续存储，下标从零开始。列表从首元素到末元素逐个原地构造。析构按完成构造的逆序进行，初始化途中退出时也遵循此规则。空花括号请求零初始化。\code{T?[N]} 有 \code{N} 个独立的可选元素。使用空花括号时每个元素均无值，即使 \code{T} 本身有空字符串这样的空值。元素个数 \code{a.length} 的类型为 \code{usize}。可写数组允许对元素赋值。初始化完成后不能对数组整体赋值。访问须证明整数下标在半开区间 $[0,N)$ 内。
 
 \pnum 对于布局已知的对象类型，\code{sizeof(T)} 给出数组步长，\code{alignof(T)} 给出所需对齐量。两者都是编译期 \code{usize} 值，单位为八位字节。步长包含填充。\code{usize} 和 \code{isize} 分别是指针宽度的无符号和有符号整数。\code{uintptr} 表示无符号地址类型。
 
@@ -32,13 +86,86 @@ val first = &bytes[0]
 
 \pnum 结构体或联合体的每个字段必须具有已知且有限的布局。字段可以是记录或定长数组。记录不得按值包含自身，即使中间隔着数组或其他记录。字段可以是指向所在记录类型的指针。
 
-\pnum 结构体的字段按声明顺序排列。首个字段的字节偏移为零。其后每个字段从前一字段结束位置起，取满足自身有效对齐要求的最小偏移。联合体所有字段的字节偏移均为零。
+\pnum 对没有基类和虚方法的结构体，按声明顺序从字节零开始放置字段。每个后续字段取前一字段结束处或其之后满足自身有效对齐的最小偏移。联合体的每个字段均从字节零开始。仅有非虚继承无需分派指针。有继承关系或支持多态的记录布局和外部互操作问题见 \issue{O21}。
 
 \pnum 字段的有效对齐量为其类型的对齐量。指定 \code{pack(N)} 时，有效对齐量以 \code{N} 为上限。此上限也适用于显式指定对齐量的嵌套记录，不改变该记录内部的字段偏移和数组步长。\code{N} 必须是 1、2、4 或 8。
 
-\pnum 记录的对齐量取各字段有效对齐量的最大值。\code{alignas(N)} 将记录本身的对齐量指定为 \code{N}。\code{N} 必须是 1 到 8192 之间的 2 的幂，且不得降低记录的对齐量。两种说明符各至多出现一次。取各字段结束位置的最大字节偏移，向上取整至记录对齐量的整数倍，即得记录大小。
+\pnum 记录的对齐量取各字段有效对齐量的最大值。\code{alignas(N)} 将记录本身的对齐量指定为 \code{N}。\code{N} 必须是 1 到 8192 之间的 2 的幂，且不得降低记录的对齐量。两种说明符各至多出现一次。取各字段结束位置的最大字节偏移。若某些字段的复制、移动或析构行为可观察，且无法静态确定这些字段的构造顺序，实现可在最后一个字段之后追加顺序信息（\clause{access.copy}、\clause{access.dtor}）。此信息不改变字段偏移。将计入顺序信息后的字节数向上取整至记录对齐量的整数倍，即得记录大小。
 
 \pnum 表达式 \code{offsetof(T, path)} 给出指定字段相对于类型 \code{T} 的记录起始位置的字节偏移。结果为编译期 \code{usize} 值。点分路径中的每个名字都选择直接包含它的记录的一个字段。路径不得经过指针或对数组取下标。
+\end{draftclause}
+
+\begin{draftclause}{属性访问器}{storage.properties}
+
+\pnum 结构体和类中的成员可在声明后定义访问器。读取属性时调用 \code{get}，给属性赋值时调用 \code{set}。每种访问器至多声明一次。\code{val} 只允许声明 getter。\code{var} 可用 \code{private set} 限制写入权限，同时保留原有的读取权限。
+
+\pnum \code{get = e} 与 \code{get() = e} 返回表达式的值。块形式使用 \code{return} 返回值。省略 setter 形参时，\code{it} 表示传入的值。\code{set(n)} 只引入形参 \code{n}。形参的类型为属性类型。\code{set = e} 执行表达式一次并丢弃结果，写入存储需要显式赋值。块形式可执行多条语句。
+
+\pnum 在访问器内，\code{field} 直接访问当前属性的底层字段，不会再次调用访问器。声明带有初始值、使用 \code{field} 或需要自动访问器时，属性占用一个字段。初始值直接构造该字段。省略的 getter 直接读取字段，省略的 setter 或仅指定权限的 setter 直接写入字段。纯计算属性不占用存储，也不参与字段构造或析构。
+
+\pnum 简单赋值不调用 getter。复合赋值和自增、自减只求值一次接收者，先读取一次，再写入一次。属性访问本身不提供可取址的存储。\code{at} 直接映射已有存储，见 \clause{storage.bits}。
+
+\begin{lstlisting}[language=Jvav]
+struct meter {
+    var reading: int = 0
+        set = field = it < 0 ? 0 : it
+
+    var changes: int = 0
+        private set
+
+    var doubled: int
+        get = reading * 2
+        set(n) = reading = n / 2
+
+    val positive: bool
+        get { return reading > 0 }
+}
+\end{lstlisting}
+
+\pnum 给 \code{doubled} 赋值时，setter 将传入值除以二，再经由 \code{reading} 的 setter 写入。\code{doubled} 和 \code{positive} 均不占用额外存储。
+
+\end{draftclause}
+
+\begin{draftclause}{存储映射与位域}{storage.bits}
+
+\pnum 在结构体或类中，上下文标识符 \code{at} 将成员名映射到已有存储。路径从本类型直接声明的非引用存储字段开始，可以逐层选择可访问的内嵌结构体字段或固定数组元素。数组下标须是范围内的整数常量。路径不能穿过引用、指针、类句柄、联合体或其他映射。整数的位选择只能出现在末尾。
+
+\pnum 映射不额外占用存储，没有独立的初始化、构造参数、析构或布局项。不能将映射名用于 \code{offsetof}。映射可以重叠。读取映射得到当前值。通过映射赋值要求底层字段已经初始化，且只更新选中的部分。
+
+\pnum 每个映射有自己的访问权限。\code{val} 映射只允许读取，\code{var} 要求路径可写，\code{mut var} 还要求起始字段为 \code{mut var}。映射到整个字段或数组元素时，省略的类型从目标存储推导，显式类型须与其相同。取地址和绑定 \code{ref} 沿用目标存储的地址、生命周期和映射允许的访问权限。
+
+\begin{lstlisting}[language=Jvav]
+struct color {
+    private var channels: uint8[4]
+    var red at channels[0]
+    var green at channels[1]
+    var blue at channels[2]
+    var alpha at channels[3]
+    val opacity at channels[3]
+}
+\end{lstlisting}
+
+\pnum 位域的位编号和端点遵循 \clause{expr.bits}。省略类型时，单个位下标推导为 \code{bool}，区间推导为相应位宽的无符号整数。显式类型须为 \code{bool}（一位）或整数。单个下标指定该类型的最低位位置，区间的宽度须与类型位宽相等。全部位须落在所选整数内。有符号位域按指定位宽的补码解释。位域没有独立的地址，不能取地址或绑定到 \code{ref}。
+
+\begin{lstlisting}[language=Jvav]
+struct flags {
+    private var raw: uint16 = 0
+    var enabled: bool at raw[0]
+    var mode: ubitint(3) at raw[1]
+    var priority at raw[4..7]
+    val low_byte at raw[0..7]
+}
+\end{lstlisting}
+
+\pnum 模板实例化后检查位宽和边界。模板中的 \code{bitint} 和 \code{ubitint} 位宽可由整数值参数或十进制整数通过一次加、减、乘、除或取余运算给出。
+
+\begin{lstlisting}[language=Jvav]
+struct packed_pair<N: int> {
+    var raw: ubitint(N * 2) = 0
+    var low: ubitint(N) at raw[0]
+    var high: ubitint(N) at raw[N]
+}
+\end{lstlisting}
 \end{draftclause}
 
 \begin{draftclause}{重叠字段}{storage.union}
@@ -64,7 +191,26 @@ pack(1) struct packet {
 
 \pnum \code{\&x} 取得可寻址存储的地址。\code{T*} 表示指向 \code{T} 的指针。\code{*p} 指称所指对象，\code{p[i]} 指称偏移 \code{i} 个元素的对象。两者在可写时都能作为赋值目标。字段地址继承所属对象的生存期，范围限于该字段。返回或保存局部地址不能延长生存期。
 
-\pnum 指针加减整数按元素在同一序列内移动。可以形成尾后位置，但不能通过它访问元素。兼容指针相减得到以元素为单位的 \code{isize} 距离。相减和有序比较要求同一序列。相容地址即使来源不同也可比较相等或不等。\code{nullptr} 给出空指针，不指称任何对象。
+\pnum 对动态数组 \code{a}，\code{\&a[i]} 借用求值时选定的数组元素。即使再次给绑定赋值，原元素在借用期间仍须保持存活且地址不变。元素地址的有效期不能超出源绑定的生存期。
+
+\pnum 对于类型为 \code{C} 的类变量 \code{obj}，\code{\&obj} 指向存放引用的变量。变量可写时得到借用指针 \code{C*}，否则得到 \code{view C*}。读取 \code{*p} 得到变量当前保存的引用。通过可写指针赋值会替换该引用，所有权规则与直接给变量赋值相同。
+
+\pnum 对于类、拥有所有权的字符串和动态数组，下标访问和指针算术以存储的引用为单位。对这些类型的变量取址不会暴露所引用对象的布局。
+
+\pnum 在 \code{unsafe} 上下文中，\code{\_\_addressof(obj)} 返回包含对象头的类对象起始地址，类型为 \code{view void*}。通过此操作观察对象时，对象头必须存在。对象头的表示和大小由实现定义。此操作不授予覆盖对象头的权限。
+
+\pnum 原生实现可省略能从分配点或类布局推导出的元数据。共享对象的紧凑头占 8 字节。不含所有权字段的小实例可以把大小和所有权计数合并到 4 字节中。若能证明实例为独占且程序不观察对象头，则可完全省略对象头。特殊存储、大型布局和更严格的对齐要求可能需要更多空间。
+
+\pnum 所有者数量变化时可以使用辅助存储，但不得使借用地址失效、改变对象身份或移动字段。字段顺序和偏移未指定。
+
+\pnum 对于可寻址字段 \code{x}，\code{\&obj.x} 指向求值时选定的对象中的该字段，访问范围限于该字段。字段保存类引用时也遵循这条规则。写权限取决于字段的访问规则（\clause{temp.class}），与绑定本身能否重新赋值无关。\code{val} 字段产生只读指针。
+
+\pnum 对象地址和字段地址对对象的借用期不得超过源绑定的生存期。借用期间，即使绑定被重新赋值，原对象也须保持存活且地址稳定。复制原始指针不会增加对象的引用计数。通过局部绑定借用的地址不得超出相应的生存期。
+
+\example{对于两个不同的局部变量 \code{val a = Box<int>(1)} 和 \code{val b = a}，\code{\&a != \&b} 和 \code{\&a.value == \&b.value} 均为真。}
+
+\clausebreak
+\pnum 指针加减整数按元素在同一序列内移动。可以形成尾后位置，但不能通过它访问元素。兼容指针相减得到以元素为单位的 \code{isize} 距离。相减和有序比较要求同一序列。相容地址即使来源不同也可比较相等或不等。\code{null} 给出空指针，不指称任何对象。
 
 \pnum \code{view T*} 限制经该指针写入（\clause{expr.struct}）。\code{volatile T*} 要求显式不安全访问，并保留每次设备读写。复合赋值先读后写。易变访问不提供原子性或同步。转换必须保留这些限制。
 
@@ -78,9 +224,13 @@ pack(1) struct packet {
 
 \pnum 读取要求整个访问范围存活、对齐且可读，写入还要求写权限。同一调用中同时存在的实参借用只有在双方均允许共享时才可重叠。由借用对象派生的地址不得逃逸出借用期。跨度的元素权限与描述符的借用相互独立（\clause{lib.span}）。
 
-\pnum \code{unsafe fun} 向调用方提出安全要求。若可从函数体概括出不逃逸的访问范围，并在调用处证明所需边界、权限、对齐及冲突区间互不重叠，则允许普通调用。无法概括或证明时须用显式 \code{unsafe} 块。形参或结果含原始指针的外部调用适用同一规则。显式安全要求见 \clause{effect.safety}。
+\pnum \code{unsafe fun} 向调用方提出安全要求。若可从函数体概括出不逃逸的访问范围，并在调用处证明所需边界、权限、对齐及冲突区间互不重叠，则允许普通调用。无法概括或证明时须处于显式 \code{unsafe} 上下文中。形参或结果含原始指针的外部调用适用同一规则。显式安全要求见 \clause{effect.safety}。
 
-\pnum 在 \code{unsafe} 中，程序员保证未经检查的操作有效，包括满足生存期与外部接口保留地址的约定。该块不授予额外写权限。已知无效的访问和违反静态类型规则的操作仍然非良构。
+\pnum \code{unsafe} 块为块内语句建立不安全上下文。前缀表达式 \code{unsafe e} 仅为其一元操作数 \code{e} 建立该上下文，范围包括其中的调用、实参、下标和成员访问。操作数的类型和值类别保持不变，求值一次。两种形式均适用闭包规则（\clause{expr.closure}）。
+
+\example{在 \code{unsafe f(x) + g(y)} 中，仅 \code{f(x)} 处于不安全上下文中。在 \code{unsafe (f(x) + g(y))} 中，两次调用和加法均处于该上下文中。}
+
+\pnum 在 \code{unsafe} 中，程序员保证未经检查的操作有效，包括满足生存期与外部接口保留地址的约定。两种形式均不授予额外写权限。已知无效的访问和违反静态类型规则的操作仍然非良构。
 
 \end{draftclause}
 
@@ -111,9 +261,9 @@ unsafe {
 
 \begin{draftclause}{文本借用}{text.borrow}
 
-\pnum 同编码的视图转换和 \code{code\_units()} 共享整个存储。切片及其副本借用同一来源。从视图构造拥有型字符串会复制文本。无参构造得到空文本。字面量具有静态存储期。临时值可在完整表达式结束前支撑调用实参。对拥有者重新赋值使原有视图失效。
+\pnum 同编码的视图转换和 \code{code\_units()} 共享整个存储。切片及其副本借用同一来源。从视图构造拥有型字符串会复制文本。无参构造得到空文本。字面量具有静态存储期。临时值可在完整表达式结束前支撑调用实参。移动或替换拥有者会使原有视图失效，经由别名替换时也适用此规则。
 
-\pnum 从视图形参返回的切片继承实参的生存期。局部拥有者或按值形参持有的动态存储及局部数组不能支撑返回的视图。不可变定长数组提供全部匹配码元，包括末尾的零。由指针和码元数构造要求 \code{unsafe}，范围须存活、保持不变且可读，视图限在块内使用。数组和指针构造都会验证编码，输入无效时终止执行。
+\pnum 从视图形参返回或经 \code{mut ref} 写出的切片继承实参的生存期。每个可能到达目标位置的来源都必须在使用期间有效。确定替换视图后，原借用结束。局部拥有者或按值形参持有的动态存储及局部数组不能支撑超出其生存期的视图。不可变定长数组提供全部匹配码元，包括末尾的零。由指针和码元数构造要求 \code{unsafe}，范围须存活、保持不变且可读，视图限在块内使用。数组和指针构造都会验证编码，输入无效时终止执行。
 
 \end{draftclause}
 

@@ -6,6 +6,7 @@ namespace std.collections
 import std.memory
 import std.memory.allocator
 import std.runtime
+import std.utility
 
 concept interface sized {
     fun size(): usize
@@ -23,7 +24,21 @@ concept interface iterable<T> {
     fun map<U>(inline transform: (T) -> U): vector<U>
     fun filter(inline predicate: (T) -> bool): vector<T>
     fun for_each(inline action: (T) -> void)
-    fun forEach(inline action: (T) -> void)
+    fun first(): T?
+    fun last(): T?
+    fun single(): T?
+    fun find(inline predicate: (T) -> bool): T?
+    fun any(inline predicate: (T) -> bool): bool
+    fun all(inline predicate: (T) -> bool): bool
+    fun none(inline predicate: (T) -> bool): bool
+    fun contains(value: T): bool
+    fun count(): usize
+    fun count(inline predicate: (T) -> bool): usize
+    fun sum(): T
+    fun average(): double?
+    fun group_by<K>(inline key: (T) -> K): hash_map<K, vector<T>>
+    fun associate_by<K>(inline key: (T) -> K): hash_map<K, T>
+    fun partition(inline predicate: (T) -> bool): pair<vector<T>, vector<T>>
 }
 
 class array_iterator<S, T> {
@@ -40,7 +55,19 @@ struct span_iterator<T> {
     mut fun next(): T
 }
 
-class vector<T, A = allocator<T>> : iterable<T>, sized {
+class vector<T, A = allocator<T>>(private var pool: A) : iterable<T>, sized {
+    vector() : this(A())
+    fun size(): usize
+    fun capacity(): usize
+    fun version(): usize
+    fun reserve(count: usize)
+    fun push_back(move value: T)
+    fun pop_back(): T
+    operator [](index: usize): mut ref T
+    operator []=(index: usize, move value: T)
+    fun swap_at(first: usize, second: usize)
+    fun clear()
+    ~vector()
     fun iterator(): vector_iterator<T, A>
 }
 
@@ -50,5 +77,467 @@ class vector_iterator<T, A> : iterator<T> {
     val revision: usize
     fun has_next(): bool
     fun next(): T
+}
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+namespace std.collections
+import std.utility
+import std.memory.allocator
+import std.runtime
+
+fun collection_less<T>(view a: T, view b: T): bool
+
+class entry_iterator<T, A = allocator<T>>(private val cursor: vector_iterator<T,
+    A>) : iterator<T> {
+    fun has_next(): bool
+    fun next(): T
+}
+
+struct map_entry<K, V>(val first: K, var second: V)
+
+class map_iterator<K, V, A>(private val entries: vector<map_entry<K, V>, A>,
+    private val revision: usize) : iterator<pair<K, V>> {
+    fun has_next(): bool
+    fun next(): pair<K, V>
+}
+
+class hash_map<K, V, A = allocator<map_entry<K, V>>,
+    B = allocator<usize>> : iterable<pair<K, V>>, sized {
+    hash_map() : this(A(), B())
+    hash_map(pool: A) : this(move pool, B())
+    hash_map(pool: A, indices: B)
+    fun size(): usize
+    fun empty(): bool
+    fun iterator(): map_iterator<K, V, A>
+    fun reserve(count: usize)
+    fun contains(view key: K): bool
+    fun get(view key: K): V?
+    operator [](view key: K): V
+    operator []=(move key: K, move value: V)
+    fun put(move key: K, move value: V): bool
+    fun remove(view key: K): bool
+    fun clear()
+}
+
+class flat_map<K, V, A = allocator<map_entry<K, V>>> : iterable<pair<K, V>>, sized {
+    flat_map() : this(A())
+    flat_map(pool: A)
+    fun size(): usize
+    fun empty(): bool
+    fun reserve(count: usize)
+    fun clear()
+    fun iterator(): map_iterator<K, V, A>
+    fun lower_bound(view key: K): usize
+    fun entry_at(index: usize): pair<K, V>
+    fun contains(view key: K): bool
+    fun get(view key: K): V?
+    operator [](view key: K): V
+    operator []=(move key: K, move value: V)
+    fun put(move key: K, move value: V): bool
+    fun remove(view key: K): bool
+}
+
+class key_iterator<T, C = map_iterator<T, bool, allocator<map_entry<T,
+    bool>>>>(private val cursor: C) : iterator<T> {
+    fun has_next(): bool
+    fun next(): T
+}
+
+class hash_set<T, A = allocator<map_entry<T, bool>>, B = allocator<usize>> : iterable<T>,
+    sized {
+    hash_set() : this(A())
+    hash_set(pool: A)
+    hash_set(pool: A, indices: B)
+    fun size(): usize
+    fun empty(): bool
+    fun reserve(count: usize)
+    fun clear()
+    fun contains(view value: T): bool
+    fun insert(move value: T): bool
+    fun remove(view value: T): bool
+    fun iterator(): key_iterator<T, map_iterator<T, bool, A>>
+}
+
+class flat_set<T, A = allocator<map_entry<T, bool>>> : iterable<T>, sized {
+    flat_set() : this(A())
+    flat_set(pool: A)
+    fun size(): usize
+    fun empty(): bool
+    fun reserve(count: usize)
+    fun clear()
+    fun contains(view value: T): bool
+    fun insert(move value: T): bool
+    fun remove(view value: T): bool
+    fun lower_bound(view value: T): usize
+    fun at(index: usize): T
+    fun iterator(): key_iterator<T, map_iterator<T, bool, A>>
+}
+
+class set<T, A = allocator<tree_node<T, bool>>> : iterable<T>, sized {
+    set() : this(A())
+    set(pool: A)
+    fun size(): usize
+    fun empty(): bool
+    fun reserve(count: usize)
+    fun clear()
+    fun contains(view value: T): bool
+    fun insert(move value: T): bool
+    fun remove(view value: T): bool
+    fun lower_bound(view value: T): usize
+    fun at(index: usize): T
+    fun iterator(): key_iterator<T, tree_iterator<T, bool, A>>
+}
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+namespace std.collections
+import std.utility
+import std.memory.allocator
+import std.runtime
+
+struct tree_node<K, V>(val key: K, var value: V, var parent: usize, var left: usize,
+    var right: usize, var red: bool, var count: usize)
+
+class map<K, V, A = allocator<tree_node<K, V>>> : iterable<pair<K, V>>, sized {
+    map() : this(A())
+    map(pool: A)
+    fun size(): usize
+    fun empty(): bool
+    fun reserve(count: usize)
+    fun clear()
+    fun iterator(): tree_iterator<K, V, A>
+    fun lower_bound(view key: K): usize
+    fun entry_at(index: usize): pair<K, V>
+    fun contains(view key: K): bool
+    fun get(view key: K): V?
+    operator [](view key: K): V
+    operator []=(move key: K, move value: V)
+    fun put(move key: K, move value: V): bool
+    fun remove(view key: K): bool
+}
+
+class tree_iterator<K, V, A>(private val nodes: vector<tree_node<K, V>, A>,
+    private var position: usize, private val revision: usize) : iterator<pair<K, V>> {
+    fun has_next(): bool
+    fun next(): pair<K, V>
+}
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+namespace std.collections
+import std.memory
+import std.memory.allocator
+import std.runtime
+
+class deque<T, A = allocator<T>>(private var pool: A) : iterable<T>, sized {
+    deque() : this(A())
+    fun size(): usize
+    fun empty(): bool
+    fun front(): T
+    fun back(): T
+    operator [](index: usize): T
+    operator []=(index: usize, move value: T)
+    fun reserve(count: usize)
+    fun push_front(move value: T)
+    fun push_back(move value: T)
+    fun pop_front(): T
+    fun pop_back(): T
+    fun clear()
+    ~deque()
+    fun version(): usize
+    fun iterator(): deque_iterator<T, A>
+}
+
+class deque_iterator<T, A = allocator<T>>(private val source: deque<T, A>,
+    private val revision: usize) : iterator<T> {
+    fun has_next(): bool
+    fun next(): T
+}
+
+class queue<T, A = allocator<T>> : iterable<T>, sized {
+    queue() : this(A())
+    queue(pool: A)
+    fun size(): usize
+    fun empty(): bool
+    fun clear()
+    fun reserve(count: usize)
+    fun front(): T
+    fun back(): T
+    fun push(move value: T)
+    fun pop(): T
+    fun iterator(): deque_iterator<T, A>
+}
+
+class stack<T, A = allocator<T>> : iterable<T>, sized {
+    stack() : this(A())
+    stack(pool: A)
+    fun size(): usize
+    fun empty(): bool
+    fun clear()
+    fun reserve(count: usize)
+    fun top(): T
+    fun push(move value: T)
+    fun pop(): T
+    fun iterator(): stack_iterator<T, A>
+}
+
+class stack_iterator<T, A>(private val source: vector<T, A>,
+    private var remaining: usize, private val revision: usize) : iterator<T> {
+    fun has_next(): bool
+    fun next(): T
+}
+
+class priority_queue<T, A = allocator<T>> : iterable<T>, sized {
+    priority_queue() : this(A())
+    priority_queue(pool: A)
+    fun size(): usize
+    fun empty(): bool
+    fun clear()
+    fun reserve(count: usize)
+    fun top(): T
+    fun iterator(): entry_iterator<T, A>
+    fun push(move value: T)
+    fun pop(): T
+}
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+namespace std.collections
+import std.memory.allocator
+import std.runtime
+
+struct list_node<T>(var value: T, var previous: list_node<T>*,
+    var following: list_node<T>*)
+
+class list<T, A = allocator<list_node<T>>>(private var pool: A) : iterable<T>, sized {
+    list() : this(A())
+    fun size(): usize
+    fun empty(): bool
+    fun front(): T
+    fun back(): T
+    operator [](index: usize): T
+    operator []=(index: usize, move value: T)
+    fun insert(index: usize, move value: T)
+    fun remove_at(index: usize): T
+    fun push_front(move value: T)
+    fun push_back(move value: T)
+    fun pop_front(): T
+    fun pop_back(): T
+    fun clear()
+    ~list()
+    fun version(): usize
+    unsafe fun first_node(): list_node<T>*
+    fun iterator(): list_iterator<T, A>
+}
+
+class list_iterator<T, A = allocator<list_node<T>>> : iterator<T> {
+    list_iterator(items: list<T, A>)
+    fun has_next(): bool
+    fun next(): T
+}
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+namespace std.collections
+import std.bit
+import std.memory.allocator
+import std.runtime
+
+using bit_set = basic_bit_set<allocator<uint32>>
+using bit_iterator = basic_bit_iterator<allocator<uint32>>
+
+class basic_bit_set<A = allocator<uint32>> : iterable<bool>, sized {
+    basic_bit_set(length: usize) : this(length, A())
+    basic_bit_set(length: usize, pool: A)
+    fun size(): usize
+    fun empty(): bool
+    fun iterator(): basic_bit_iterator<A>
+    fun test(index: usize): bool
+    operator [](index: usize): bool
+    operator []=(index: usize, value: bool)
+    fun set(index: usize)
+    fun reset(index: usize)
+    fun flip(index: usize)
+    fun clear()
+    fun count(): usize
+    fun any(): bool
+    fun none(): bool
+    fun all(): bool
+}
+
+class basic_bit_iterator<A = allocator<uint32>>(private val source: basic_bit_set<A>) :
+    iterator<bool> {
+    fun has_next(): bool
+    fun next(): bool
+}
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\phantomsection\label{libns:std.sequence}
+\begin{lstlisting}[style=synopsis]
+namespace std.sequence
+import std.collections
+import std.algorithm
+import std.runtime
+import std.utility
+import std.format
+
+struct unary_function<T, R> {
+    unary_function(callback: (T) -> R)
+    fun callback(): (T) -> R
+    operator ()(item: T): R
+}
+
+struct sequence<T, I>(private val initial: I) : iterable<T> {
+    fun iterator(): I
+    fun filter<P: (T) -> bool>(predicate: P)
+    fun filter_by<P>(predicate: P): sequence<T, filter_cursor<T, I, P>>
+    fun map<U, F: (T) -> U>(transform: F)
+    fun map_by<U, F>(transform: F): sequence<U, map_cursor<T, U, I, F>>
+    fun take(count: usize): sequence<T, take_cursor<T, I>>
+    fun drop(count: usize): sequence<T, drop_cursor<T, I>>
+    fun take_while<P: (T) -> bool>(predicate: P)
+    fun drop_while<P: (T) -> bool>(predicate: P)
+    fun map_indexed<U, F: (usize, T) -> U>(transform: F)
+    fun map_not_null<R, F: (T) -> R>(transform: F)
+    fun flatten()
+    fun flat_map<R, F: (T) -> R>(transform: F)
+    fun zip<U, J>(other: sequence<U, J>): sequence<pair<T, U>, zip_cursor<T, U, I, J>>
+    fun concat<J>(other: sequence<T, J>): sequence<T, concat_cursor<T, I, J>>
+    fun distinct()
+    fun distinct_by<K, F: (T) -> K>(key: F)
+    fun chunked(size: usize)
+    fun windowed(size: usize)
+    fun windowed(size: usize, step: usize)
+    fun windowed(size: usize, step: usize, partial: bool): sequence<vector<T>,
+        window_cursor<T, I>>
+    fun sorted()
+    fun reversed()
+    fun sorted_by<K, F: (T) -> K>(key: F)
+    fun find<P: (T) -> bool>(predicate: P): T?
+    fun any<P: (T) -> bool>(predicate: P): bool
+    fun none<P: (T) -> bool>(predicate: P): bool
+    fun all<P: (T) -> bool>(predicate: P): bool
+    fun count<P: (T) -> bool>(predicate: P): usize
+    fun fold<U, F: (U, T) -> U>(initial: U, combine: F): U
+    fun reduce<F: (T, T) -> T>(combine: F): T?
+    fun join_to_string(): string
+    fun join_to_string(separator: string): string
+    fun to<C<class>>(): C<T>
+    fun to_vector(): vector<T>
+}
+
+struct filter_cursor<T, I, P>(private var source: I, private val predicate: P,
+    private var pending: T?) {
+    mut fun has_next(): bool
+    mut fun next(): T
+}
+
+struct map_cursor<T, U, I, F>(private var source: I, private val transform: F) {
+    mut fun has_next(): bool
+    mut fun next(): U
+}
+
+struct take_cursor<T, I>(private var source: I, private var remaining: usize) {
+    mut fun has_next(): bool
+    mut fun next(): T
+}
+
+struct vector_cursor<T, A>(private val source: vector<T, A>, private var index: usize,
+    private val revision: usize) {
+    view fun has_next(): bool
+    mut fun next(): T
+}
+fun vector<T, A>.as_sequence<T, A>(): sequence<T, vector_cursor<T, A>>
+
+struct int_cursor(private var current: int, private val end: int) {
+    view fun has_next(): bool
+    mut fun next(): int
+}
+fun range(first: int, end: int): sequence<int, int_cursor>
+
+concept interface sequence_source<T> {
+    type Cursor: iterator<T>
+    fun iterator(): Cursor
+    fun sequence_view(): sequence<T, source_cursor<T, Self, Cursor>>
+}
+fun S.as_sequence<S>() where S is sequence_source
+
+struct source_cursor<T, S, I>(private val source: S, private var current: I?) {
+    mut fun has_next(): bool
+    mut fun next(): T
+}
+
+struct drop_cursor<T, I>(private var source: I, private var remaining: usize) {
+    mut fun has_next(): bool
+    mut fun next(): T
+}
+
+struct prefix_cursor<T, I, P>(private var source: I, private val predicate: P,
+    private val drop: bool, private var ended: bool, private var pending: T?) {
+    mut fun has_next(): bool
+    mut fun next(): T
+}
+
+struct binary_function<A, B, R> {
+    binary_function(callback: (A, B) -> R)
+    operator ()(a: A, b: B): R
+}
+
+struct indexed_cursor<T, U, I, F>(private var source: I, private val transform: F,
+    private var index: usize) {
+    mut fun has_next(): bool
+    mut fun next(): U
+}
+
+struct present_cursor<T, I>(private var source: I, private var pending: T?) {
+    mut fun has_next(): bool
+    mut fun next(): T
+}
+
+struct zip_cursor<T, U, I, J>(private var left: I, private var right: J) {
+    mut fun has_next(): bool
+    mut fun next(): pair<T, U>
+}
+
+struct concat_cursor<T, I, J>(private var left: I, private var right: J) {
+    mut fun has_next(): bool
+    mut fun next(): T
+}
+
+struct flat_cursor<T, I, J>(private var source: I, private var current: J?) {
+    mut fun has_next(): bool
+    mut fun next(): T
+}
+
+struct distinct_cursor<T, K, I, F>(private var source: I, private val key: F,
+    private var seen: hash_set<K>?, private var pending: T?) {
+    mut fun has_next(): bool
+    mut fun next(): T
+}
+
+struct window_cursor<T, I>(private var source: I, private val width: usize,
+    private val step: usize, private val partial: bool, private var buffer: deque<T>?,
+    private var ready: bool) {
+    mut fun has_next(): bool
+    mut fun next(): vector<T>
+}
+
+struct natural_order<T>(private val backwards: bool) {
+    fun apply(items: mut vector<T>)
+}
+
+struct key_order<T, F>(private val key: F) {
+    fun apply(items: mut vector<T>)
+}
+
+struct erased_key_order<T, K>(private val key: unary_function<T, K>) {
+    fun apply(items: mut vector<T>)
+}
+
+struct order_cursor<T, I, F>(private val source: I, private val order: F,
+    private var values: vector<T>?, private var position: usize) {
+    mut fun has_next(): bool
+    mut fun next(): T
 }
 \end{lstlisting}

@@ -34,10 +34,11 @@ fun bin(value: int64): integer_format
 fun oct(value: int64): integer_format
 fun dec(value: int64): integer_format
 fun hex(value: int64): integer_format
-fun formatted_size(item: integer_format): usize
+inline fun formatted_size(item: integer_format): usize
+inline fun format_decimal(dst: span<uint8>, value: uint32): usize
 unsafe fun format_part(dst: uint8*, count: usize, item: integer_format, trailing: usize,
     first: bool): bool
-fun format_into(dst: span<uint8>, item: integer_format, trailing: usize,
+inline fun format_into(dst: span<uint8>, item: integer_format, trailing: usize,
     first: bool): bool
 fun int.bin(): integer_format
 fun int64.bin(): integer_format

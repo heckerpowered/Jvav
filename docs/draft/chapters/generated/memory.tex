@@ -22,6 +22,21 @@ unsafe fun fill_bytes(dst: uint8*, value: uint8, count: usize)
 unsafe fun compare_bytes(a: view uint8*, b: view uint8*, count: usize): int
 \end{lstlisting}
 \Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+namespace std.memory
+import std.memory.allocator
+
+struct indirect_slot<T>(var value: T)
+
+struct indirect<T> {
+    indirect(value: T)
+    indirect(view source: indirect<T>)
+    ~indirect()
+    operator *(ref owner: indirect<T>): ref T
+    operator *(mut ref owner: indirect<T>): mut ref T
+}
+\end{lstlisting}
+\Needspace{6\baselineskip}
 \phantomsection\label{libns:std.runtime}
 \begin{lstlisting}[style=synopsis]
 namespace std.runtime

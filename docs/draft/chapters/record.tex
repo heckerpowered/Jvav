@@ -6,13 +6,13 @@
 \question{O01}{Source text}{Which source encodings are permitted? How should identifiers beyond ASCII be normalized? Which bytes may appear in strings or comments?}
 \question{O02}{Syntax}{Where else may separators be used? What distinguishes a transition result from a block?}
 \question{O03}{Numeric types}{How do floating-point operations round their results and handle exceptional values?}
-\question{O04}{Object identity and ownership}{What determines object identity and storage duration? How do copying and destruction affect resources? Does a move preserve identity? Who destroys an argument passed with \code{move}? Which operations can a program observe and which may an implementation omit?}
+\question{O04}{Object identity and ownership}{How do self-references and externally observed addresses constrain relocation and storage reuse beyond \clause{access.move}?}
 \end{draftclause}
 
 \begin{draftclause}{Program structure}{open.program}
 
 \question{O05}{Modules and initialization}{How do imports expose public names across modules? What determines the entry point? What happens when a variable is read before its initializer executes?}
-\question{O06}{Declarations}{Which value categories are retained? Which temporaries and converted arguments can bind to a mutable parameter (\clause{access.param.mut})?}
+\question{O06}{Declarations}{Which additional value categories are needed? Which converted arguments can retain writable access under \clause{access.param.mut}?}
 \question{O07}{Evaluation order}{Beyond the call order in \clause{expr.args}, in what order are operands and assignment targets evaluated? How are computation and application of a transition sequenced?}
 \question{O08}{Side effects}{How does \code{transition fun} constrain a call? How do allocation, mutable borrows, indirect calls and demand for deferred results affect a function’s purity?}
 \end{draftclause}
@@ -22,8 +22,8 @@
 
 \begin{draftclause}{Access and identity}{open.access}
 
-\question{O09}{Borrowing}{What determines the lifetime of a borrow, a reborrow or a temporary? Which aliases can coexist with a mutable path? Which borrows survive a move? How long can a closure or deferred computation retain a view?}
-\question{O10}{Modifiers}{Which combinations of modifiers are permitted on fields, parameters, results, generic declarations and callable types? When does order matter and how are equivalent combinations normalized?}
+\question{O09}{Borrowing}{Which overlapping aliases may coexist during reborrowing? What further rules are needed for borrowing through deferred computations beyond \clause{access.source}?}
+\question{O10}{Modifiers}{Which additional modifier combinations are useful in generic declarations and callable types? How should equivalent combinations be normalized?}
 \question{O11}{Transition roots}{How does a call bind an object as the root of a transition? What distinguishes the input from the result in the type system? How is the root selected in nested calls or when several objects are eligible?}
 \question{O12}{Validity and replay}{Which writes invalidate a saved transition? Does it matter whether the component was read, was only written or belongs to neither set? What happens on reuse of storage or application of a stale result?}
 \end{draftclause}
@@ -49,9 +49,9 @@
 
 \begin{draftclause}{Language and platform interfaces}{open.platform}
 
-\question{O21}{Language facilities}{Which rules govern inheritance, dispatch and operators? When do typed transformations take place? How are generated names, hygiene and side effects handled?}
+\question{O21}{Language facilities}{What layout and external ABI apply to inherited and polymorphic records? How does a call on a derived type omit an argument when overridden declarations supply different defaults? How do typed transformations preserve names and effects?}
 \question{O22}{Libraries and foreign calls}{How are errors and side effects communicated across an interface? What determines pointer lifetime, resource ownership and compatibility of function types beyond direct calls?}
-\question{O23}{Diagnostics and conformance}{Which violations require diagnostics? How are program errors distinguished from unsupported features? What limits and extension rules apply to a conformance claim?}
+\question{O23}{Diagnostics and conformance}{Which violations require diagnostics? When should a provably failing optional access be diagnosed? How are unsupported features distinguished from program errors? Which limits apply to conformance claims?}
 \question{O24}{Failure and termination}{Which failures and traps are observable? How do resource limits and nontermination affect behavior? When may a pure computation be omitted, repeated or reordered?}
 \end{draftclause}
 
@@ -64,9 +64,13 @@
 
 \pnum Line and block comments separate tokens. Physical line breaks inside comments count when determining whether a \code{return} statement has an operand (\clause{lex.comment}, \clause{lex.syntax}).
 
-\pnum Decimal floating-point literals have type \code{double} and may include an exponent (\clause{lex.float}).
+\pnum \code{float} and \code{double} support lossless implicit conversions. \code{as}, \code{as?}, \code{is} and \code{!is} express conversions and type tests (\clause{expr.cast}). A conversion operator can be implicit or \code{explicit} (\clause{expr.conversion}).
 
-\pnum Semicolons separate the parts of a three-part \code{for} header. A \code{for} statement can traverse a half-open or closed integer range (\clause{stmt.iteration}).
+\pnum Enumeration cases can carry data and have methods (\clause{dcl.enum}). A matched case supplies a narrowed receiver (\clause{stmt.selection}). Optional values can nest and support \code{?:}, \code{!!} and safe access (\clause{except.optional}).
+
+\pnum Structures and classes support member access control, inheritance, type-named constructors, field defaults, \code{init} blocks and destructors (\clause{storage.construct}, \clause{class.access}, \clause{access.dtor}). Ordinary interfaces support runtime dispatch (\clause{temp.dynamic}).
+
+\pnum Selections and loops can supply values. \code{break} can give the enclosing loop its result (\clause{expr.control}, \clause{expr.loop}). Compile-time iteration expands ranges, packs and reflection queries (\clause{temp.for}, \clause{temp.reflect}).
 \end{draftclause}
 
 \begin{draftclause}{Functions}{revision.functions}
@@ -75,7 +79,7 @@
 
 \pnum Function calls accept named arguments and runtime defaults. Evaluation proceeds in source order for explicit arguments, then in parameter order for omitted arguments (\clause{expr.args}).
 
-\pnum Binary arithmetic operators can be overloaded for structures (\clause{expr.operator}). In a \code{constant\_time} function, the selected overload must satisfy the constant-time checks (\clause{expr.constant.time}).
+\pnum Prefix and binary operators can be overloaded for structures and classes (\clause{expr.operator}). In a \code{constant\_time} function, the selected overload must satisfy the constant-time checks (\clause{expr.constant.time}).
 
 \pnum The keyword \code{static} declares a structure or class member function that can be called without an object (\clause{expr.method}).
 
@@ -96,7 +100,7 @@
 
 \pnum Section \ref{topic:25} proposes architecture contracts, instruction encodings, direct instruction calls (\clause{arch.call}) and rules for calls between functions (\clause{arch.abi}, \clause{arch.linkage}).
 
-\pnum Sections \ref{topic:18}–\ref{topic:24} describe parameter access, ownership, destruction, transitions with a designated root, deferred evaluation, context parameters and value representation. Sections \ref{topic:28}–\ref{topic:30} retain the issue identifiers from J0001.
+\pnum Sections \ref{topic:18}–\ref{topic:24} describe lock retention, transitions, deferred evaluation, context parameters and value representation. Sections \ref{topic:28}–\ref{topic:30} retain the issue identifiers from J0001.
 
 \pnum The lock retention proposal allows a thread to hold a mutex across adjacent critical sections without extending the lifetime of either guard (\clause{thread.lock.retention}).
 \end{draftclause}

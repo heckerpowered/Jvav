@@ -10,13 +10,13 @@ enum stream {
     output,
     error
 }
-inline fun standard_input(): stream
-inline fun standard_output(): stream
-inline fun standard_error(): stream
+inline fun stdin(): stream
+inline fun stdout(): stream
+inline fun stderr(): stream
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
-// jvav:target provider
+// jvav:target freestanding
 namespace std.system
 
 struct stream_state
@@ -27,7 +27,7 @@ extern "system" {
     fun jvav_sys_standard_output(): stream
     fun jvav_sys_standard_error(): stream
 }
-fun standard_input(): stream
-fun standard_output(): stream
-fun standard_error(): stream
+fun stdin(): stream
+fun stdout(): stream
+fun stderr(): stream
 \end{lstlisting}

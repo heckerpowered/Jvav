@@ -22,7 +22,7 @@ unsafe fun jvav_stream_set_cursor(channel: stream, cursor: usize)
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
-// jvav:target provider
+// jvav:target freestanding
 namespace std.io.device
 import std.system
 import std.memory
@@ -57,11 +57,13 @@ unsafe fun jvav_stream_set_cursor(channel: stream, cursor: usize)
 unsafe fun jvav_stream_read(channel: stream, data: uint8*, count: usize): isize
 unsafe fun jvav_stream_write(channel: stream, data: view uint8*, count: usize): usize
 unsafe fun jvav_stream_output_buffer(channel: stream): span<uint8>
+unsafe fun jvav_stream_writev(channel: stream, batch: span<view io_vector>): usize
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
-// jvav:target posix
+// jvav:target desktop_posix
 namespace std.io.device
+import std.memory
 import std.system
 import std.system.posix
 
@@ -70,11 +72,13 @@ fun jvav_stream_readable(channel: stream): bool
 fun jvav_stream_writable(channel: stream): bool
 unsafe fun jvav_stream_read(channel: stream, data: uint8*, count: usize): isize
 unsafe fun jvav_stream_write(channel: stream, data: view uint8*, count: usize): usize
+unsafe fun jvav_stream_writev(channel: stream, batch: span<view io_vector>): usize
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
 // jvav:target windows
 namespace std.io.device
+import std.memory
 import std.system
 
 extern "system" {
@@ -91,4 +95,5 @@ fun jvav_stream_readable(channel: stream): bool
 fun jvav_stream_writable(channel: stream): bool
 unsafe fun jvav_stream_read(channel: stream, data: uint8*, count: usize): isize
 unsafe fun jvav_stream_write(channel: stream, data: view uint8*, count: usize): usize
+unsafe fun jvav_stream_writev(channel: stream, batch: span<view io_vector>): usize
 \end{lstlisting}

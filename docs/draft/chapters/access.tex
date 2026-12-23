@@ -1,0 +1,141 @@
+\begin{draftclause}{Bindings, paths and ownership}{types.access}
+
+\pnum A binding stores a value. An access path designates storage and determines what can be read or written through that path. A borrow permits access for a limited lifetime. The owner is responsible for ending the lifetime of the stored value.
+
+\pnum \code{val} fixes the stored value. \code{var} permits replacement. Each introduces an independent binding. A copy of a structure has its own fields. A copy of a class reference designates the same object. A copy of a pointer preserves its target permissions.
+
+\pnum A fixed class reference still permits writes to mutable members when the path allows them. This also applies to a class reference held by a fixed structure. Replacing the reference itself requires writable storage.
+
+\begin{lstlisting}[language=Jvav]
+class counter(var n: int)
+fun example(): int {
+    var a = counter(1)
+    val b = a
+    ref r = a
+    b.n += 1
+    a = counter(7)
+    return b.n + r.n
+}
+\end{lstlisting}
+
+\example{The result is 9. \code{b} retains the first object and \code{r} reads the current contents of \code{a}.}
+\end{draftclause}
+
+\begin{draftclause}{Read-only, non-escaping access}{access.view}
+
+\pnum \code{view} grants read-only access and prohibits escape of the borrow. The callee must not retain it in global storage, a longer-lived field or an escaping closure. Copying a handle to the same object preserves this restriction. It also applies through projections, conversions that preserve identity, and calls that forward a borrow. For a choice expression, every alternative that can yield the result must permit the requested access. The callee may return a declared borrow within its source lifetime (\clause{access.source}).
+
+\pnum The borrow itself requires no copy. A separate value can be constructed when its type supports the operation. A view observes legal changes made through another path. Two reads may yield different results.
+
+\pnum An implementation may pass a value in a register or use the existing storage. It must preserve observable object identity, addresses, aliasing, lifetime and the effects of construction and destruction.
+\end{draftclause}
+
+\begin{draftclause}{Permission to write}{access.mut}
+
+\pnum A path may grant a subset of the permissions of its source. Binding an alias, passing an argument or returning a reference must not increase those permissions. Write access alone grants neither exclusive ownership nor synchronization.
+
+\pnum A visible \code{mut var} field permits a write even through a read-only path to the containing object, including a runtime \code{val} structure, a \code{view} parameter or a read-only pointer. The exception applies only to that field. Access control, lifetimes, memory safety and non-escape still apply.
+\end{draftclause}
+
+\begin{draftclause}{References}{types}
+
+\pnum \code{ref r = x} binds a read-only alias of the storage of \code{x}. \code{mut ref r = x} requires write access and binds a writable alias. Both aliases stay bound to the same storage. Assignment, compound assignment and increment through a writable alias act on that storage. Replacing a stored class reference changes the object visible through the alias.
+
+\pnum \code{ref} is contextual. A reference declaration uses neither \code{val} nor \code{var}. \code{ref} and \code{mut ref} may qualify a parameter, local alias, structure field or result. A reference cannot itself be a template argument. A reference to an ordinary type parameter is permitted. The address expression \code{\&x} produces a pointer.
+
+\pnum A reference field is initialized once. Copying it preserves its target and moving it transfers the reference. Neither operation copies or retains the target. Destroying the enclosing value does not destroy the target. A read-only path to a \code{mut ref} field permits only reads of the target. Aliases must respect the borrowing rules of \clause{storage.safety}.
+\end{draftclause}
+
+\begin{draftclause}{Ordinary and borrowed parameters}{access.param}
+
+\pnum An ordinary \code{x: T} parameter grants read-only access. A structure argument supplies a value under \clause{access.copy} and \clause{access.move}. A class argument supplies a reference which the callee may retain subject to the permissions of its source. \code{x: view T} borrows the argument under \clause{access.view}.
+
+\pnum \code{ref x: T} borrows a storage location for reading. The corresponding argument is written \code{ref expression}. A returned reference can be read to obtain a value or used directly to bind an alias. A value obtained by an independent copy no longer depends on the source storage except through references contained in the copy.
+\end{draftclause}
+
+\begin{draftclause}{Mutable parameters}{access.param.mut}
+
+\pnum \code{x: mut T} permits modification of the supplied object. For a class this permission covers the object and leaves the caller's reference slot fixed. \code{mut ref x: T} grants write access to the storage location itself. Its argument must designate writable storage and carry \code{ref}. Replacing a whole value requires a slot of the same type. Borrowing a base subobject or erasing a value (\clause{types.object}) cannot grant that permission.
+
+\begin{lstlisting}[language=Jvav]
+fun replace<T>(mut ref target: T, value: T) {
+    target = value
+}
+fun update(): int {
+    var n = 1
+    replace(ref n, 4)
+    return n
+}
+\end{lstlisting}
+
+\pnum A write visible to the caller is a side effect (\clause{effect.general}). Permission to mutate private local state under \clause{effect.local} does not authorize such a write in a pure function.
+\end{draftclause}
+
+\begin{draftclause}{Sources of a returned reference}{access.source}
+
+\pnum A function returning \code{ref T} or \code{mut ref T} uses \code{return ref expression}. The result borrows the selected location. Its lifetime and permissions are bounded by the receiver or argument supplying the storage. A reference to a local object that dies on return is ill-formed.
+
+\pnum \code{ensures result from x} names an allowed source. \code{this} denotes the receiver. Fields and elements of a source are included. Equal values at distinct locations cannot establish a source relation. \code{from} is contextual after \code{ensures result}.
+
+\pnum \code{from (a, b)} permits either source. \code{from (condition ? a : b)} permits only the branch selected by the condition. At each use every source still possible under the caller's known facts must remain valid.
+
+\begin{lstlisting}[language=Jvav]
+fun select<T>(ref a: T, ref b: T, condition: bool): ref T
+    ensures result from (condition ? a : b)
+{
+    if (condition) return ref a
+    return ref b
+}
+\end{lstlisting}
+
+\pnum Every normal return must satisfy the declared relation. The relation may be inferred when the body determines it. Overrides must respect all inherited source relations. A module interface carries the verified relation. An external binding must specify the relation it guarantees. A call whose safety cannot be established requires \code{unsafe}, which does not extend a lifetime.
+
+\pnum A local reference bound directly to a temporary extends its lifetime to the end of the reference's scope. The same rule applies through a call if the temporary supplying the storage can be identified. When converting an argument constructs an optional or an enum in temporary storage, a borrow of that storage depends on the temporary even if the original argument lives longer. Moving the source, ending its lifetime or invalidating the designated storage precludes subsequent use. In particular a vector reallocation invalidates references into the former allocation.
+\end{draftclause}
+
+\begin{draftclause}{Owners and storage}{access.owner}
+
+\pnum Each structure value has a lifetime determined by its storage. Its owner must destroy a completely constructed value once, subject to \clause{access.move}. Class references may share an object. The last owner to release a class object causes its destruction. Borrowing by itself does not acquire ownership.
+
+\pnum Storage selection must preserve the effects of ownership. Local storage, exclusive transfer and reference counting may implement the same source program where their observable behavior agrees. An optimization cannot alter overload selection, type checking or the validity of a borrow.
+\end{draftclause}
+
+\begin{draftclause}{Copy construction and replacement}{access.copy}
+
+\pnum A structure \code{buffer} can define \code{buffer(view source: buffer)}. The copy constructor may be used implicitly unless prefixed by \code{explicit}. In that case copying requires an explicit construction such as \code{buffer(x)}.
+
+\pnum The default copy constructor copies the base and the fields in construction order. A user-defined destructor or move constructor suppresses implicit generation of the copy constructor. A user-defined copy constructor supplies its own behavior. Copying a class reference never invokes a constructor of the referenced class.
+
+\pnum \code{= default} requests a generated implementation and \code{= delete} forbids the designated operation. Deleting one operation leaves the generation rules for the other unchanged. A generated copy or move requires the corresponding operation on every base and field. \code{default} and \code{delete} are contextual.
+
+\pnum Assignment prepares a replacement by copy or move construction. If preparation fails, the old value remains. On success the old value is destroyed and the replacement occupies its storage. A first assignment to an uninitialized field follows \clause{storage.construct}.
+\end{draftclause}
+
+\begin{draftclause}{Destructive move and direct construction}{access.move}
+
+\pnum \code{move x} consumes an owned value. After success the source binding's lifetime ends. It cannot be read, assigned or destroyed again. A move is ill-formed if a conflicting borrow of the source will still be used. \code{move} is contextual.
+
+\pnum The move constructor \code{buffer(move source: buffer)} is implicitly \code{noexcept}. In its absence the default move transfers the base and fields. Defining a destructor or copy constructor alone does not suppress this move. The source destructor is not called.
+
+\pnum Construction of a result of the same type directly in the return expression uses the final result storage even if copying and moving are unavailable. A returned local owner uses the result storage where possible, otherwise a permitted move, then a permitted copy. A borrowed parameter is never moved implicitly.
+
+\begin{lstlisting}[language=Jvav]
+struct latch {
+    latch() {}
+    latch(view source: latch) = delete
+    latch(move source: latch) = delete
+}
+fun make_latch(): latch = latch()
+\end{lstlisting}
+\end{draftclause}
+
+\begin{draftclause}{Destruction and unwinding}{access.dtor}
+
+\pnum A class or structure \code{guard} may declare one \code{\textasciitilde{}guard()} with a body, no parameters and no result. The name omits template arguments. The destructor is implicitly \code{noexcept}. A failure must not escape it.
+
+\pnum On normal exit, return, loop transfer and exception unwinding, each scope releases its live owners in reverse order of completed initialization. A complete object executes its most derived destructor body, destroys its fields in reverse construction order and finally destroys the base. Each base follows the same rule.
+
+\pnum If construction fails, only the fully initialized subobjects are destroyed, in reverse order. The incomplete object's destructor does not run. Once the target of a delegating constructor completes, the object is complete even if the delegating body later fails. Calls during construction and destruction follow \clause{class.dispatch}.
+
+\example{A guard that releases a lock in its destructor keeps it until the owner leaves scope, even when a later binding hides the guard's name. See \clause{thread.lock.retention} for the proposed lock retention rule.}
+\end{draftclause}

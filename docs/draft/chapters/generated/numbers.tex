@@ -7,7 +7,7 @@ import std.meta
 
 concept integer_number<T>(x: T) = requires { signed_width(x) } || requires {
     unsigned_width(x) }
-concept number<T> = integer_number<T> || is_same<T, double>()
+concept number<T> = integer_number<T> || is_same<T, float>() || is_same<T, double>()
 constexpr fun min<T: number<T>, U: number<U>>(left: T, right: U)
 constexpr fun max<T: number<T>, U: number<U>>(left: T, right: U)
 constexpr fun clamp<T: number<T>, U: number<U>, V: number<V>>(value: T, first: U,

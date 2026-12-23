@@ -2,7 +2,7 @@
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.net.tcp}
 \begin{lstlisting}[style=synopsis]
-// jvav:target hosted
+// jvav:target desktop
 namespace std.net.tcp
 import std.memory
 import std.net.tcp.device
@@ -23,6 +23,7 @@ struct tcp_transfer {
     val error: int
 }
 nodiscard fun tcp_connect(address: string_view, port: int): tcp_socket
+nodiscard fun tcp_connect(address: span<view uint8>, port: int): tcp_socket
 nodiscard fun tcp_listen(address: string_view, port: int): tcp_listener
 fun tcp_socket.is_open(): bool
 fun tcp_listener.is_open(): bool
@@ -38,10 +39,13 @@ nodiscard fun tcp_listener.close(): int
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.net.tcp.device}
 \begin{lstlisting}[style=synopsis]
-// jvav:target hosted
+// jvav:target desktop
 namespace std.net.tcp.device
 import std.memory
 
+fun jvav_ip_endpoint(text: string_view, port: int, out: span<uint8>): int
+unsafe noexcept fun jvav_tcp_connect(address: span<view uint8>, port: int,
+    handle: uintptr*): int
 unsafe noexcept fun jvav_tcp_connect(address: string_view, port: int,
     handle: uintptr*): int
 unsafe noexcept fun jvav_tcp_listen(address: string_view, port: int, handle: uintptr*,

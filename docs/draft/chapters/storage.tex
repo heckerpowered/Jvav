@@ -3,17 +3,71 @@
 
 \begin{draftclause}{Structure declarations and definitions}{storage.handle}
 
-\pnum A declaration \code{struct H} without a field list declares a structure. The same namespace may contain repeated declarations and at most one definition. The definition applies throughout the compilation. Without a definition, \code{H} is incomplete. Pointers to it can be declared, passed and compared, and \code{sizeof(H*)} is valid. Using \code{H} by value, querying its layout, dereferencing a pointer to it or performing pointer arithmetic with stride \code{sizeof(H)} is ill-formed.
+\pnum A \code{struct H} declaration without a body or primary constructor declares a structure. The same namespace may contain repeated declarations and at most one definition. A definition applies throughout the compilation. Without a definition, \code{H} is incomplete. Pointers to \code{H} are permitted. An operation that needs its layout requires the definition.
 
 \pnum After \code{struct H}, the declaration \code{using P = H*} names a pointer type. The types \code{P*} and \code{H**} are identical. Copying a pointer does not extend the lifetime of the object it designates.
 
-\pnum A structure or class takes its initial values in field declaration order. Copying a structure copies its fields. Constructing a \code{class} creates an object with its own identity. Copying a class reference shares that object, including writes to its \code{var} fields. Member access follows \clause{expr.struct}.
+\pnum Construction follows \clause{storage.construct}. Copying a structure follows \clause{access.copy}. Copying a class reference shares one object. Permissions on each path govern field access (\clause{expr.struct}, \clause{types.access}, \clause{class.access}).
 
 \end{draftclause}
 
+\begin{draftclause}{Construction and initialization}{storage.construct}
+
+\pnum A class or structure may declare a primary constructor immediately after its name and template parameters. The body may be omitted. A parameter with \code{val}, \code{var} or \code{mut var} also declares a field. A structure may declare a \code{ref} or \code{mut ref} field in this position without a default argument. A parameter without a field specifier is available during initialization. A field initializer introduced by \code{=} can supply the field's type.
+
+\pnum A constructor in the body has the type's name and no result annotation. A call selects a constructor by \clause{expr.overload}. Explicit arguments are evaluated in source order, followed by omitted defaults in parameter order (\clause{expr.args}). Without a declared constructor the fields in declaration order act as parameters, with field initializers as defaults.
+
+\pnum \code{: this(...)} delegates to another constructor of the same type. Delegation must not form a cycle. With a primary constructor, other ordinary constructors must delegate to it directly or indirectly. The base is initialized in the base list. Without a primary constructor, \code{: super(...)} can select the base constructor.
+
+\pnum A non-delegating construction initializes the base first and the primary parameter fields next. It then executes field initializers and \code{init} blocks in source order before the constructor body. A delegating body runs after the delegated construction and does not repeat initialization.
+
+\pnum The first assignment to an uninitialized field constructs its value in place. A directly constructed value requires no copy or move. A constructor exits normally at the end of its body, at \code{return} or at \code{return this}. It cannot return another object. Every normal exit must have initialized every field and each \code{val} field exactly once. Reading an uninitialized field, including through another call, is ill-formed. A handler sees the fields completed before the operation that raised its exception. Failure follows \clause{access.dtor}.
+
+\begin{lstlisting}[language=Jvav]
+struct rectangle(val width: int, val height: int) {
+    val area = width * height
+    val perimeter: int
+    init { perimeter = (width + height) * 2 }
+    rectangle(side: int) : this(width: side, height: side)
+}
+\end{lstlisting}
+
+\example{\code{rectangle(side: 3)} initializes \code{area} to 9 and \code{perimeter} to 12.}
+\end{draftclause}
+
+\begin{draftclause}{Member access control}{class.access}
+
+\pnum A member access specifier applies to the following member only. The default is \code{public}. A member declared \code{private} is accessible inside its declaring type, including through another instance. An extension or another declaration in the same file gains no privilege from that location. File-level \code{private} is governed by \clause{basic.scope}.
+
+\pnum \code{protected} also admits derived types. For an inherited instance member accessed on this basis in \code{D}, the receiver must be \code{this} or have static type \code{D} or a type derived from \code{D}. \code{internal} admits declarations in the same compilation module, across files and namespaces.
+
+\pnum \code{private protected} extends access to derived types in the same module. \code{protected internal} admits either protected or module access. \code{public} permits access wherever the declaring type is accessible. Linking modules together, sharing a namespace and inlining a call do not change the access context.
+
+\pnum Checks apply to constructors, destructors, static members, field arguments, function values, decomposition and layout queries. For an implicit or defaulted operation on a record, access to the corresponding operation on a base or field is checked in the context of the record. Instances of the same template definition share private access. Each separately written full or partial specialization has its own access context.
+\end{draftclause}
+
+\begin{draftclause}{Member-specific grants}{class.friend}
+
+\pnum The contextual word \code{friend} introduces a comma-separated list of additional grantees for one member. An explicit access specifier must follow the list. The ordinary permissions of the member remain in force.
+
+\pnum A grant can name a type, a function or a method of a specified type. A function or method name grants access to the overload set. A parameter type list selects one overload. Grants are neither inherited nor transitive nor reciprocal.
+
+\begin{lstlisting}[language=Jvav]
+class texture() {
+    friend(render(texture)) private var handle = 0
+}
+fun render(t: texture): int = t.handle
+\end{lstlisting}
+\end{draftclause}
+
+\input{chapters/access}
+
+
 \begin{draftclause}{Fixed arrays and layout}{storage.array}
 
-\pnum In \code{T[N]} the positive extent belongs to the type. An explicit initializer must contain zero or exactly \code{N} elements. Passing the array requires a \code{view} or \code{mut} borrow. The array contains contiguous elements indexed from zero. An explicit list initializes the elements in order. An empty brace initializer requests zero initialization. The count \code{a.length} has type \code{usize}. A writable array permits element assignment. An access requires proof that the integer index lies in the half-open interval $[0,N)$.
+\pnum In \code{T[N]} the positive extent belongs to the type. An explicit initializer must contain zero or exactly \code{N} elements. Passing an existing array requires a \code{view} or \code{mut} borrow. A parameter that declares a field of this type accepts a brace initializer for that field. For example, given \code{class Row(val cells: int[2])}, \code{Row(cells: \{10, 32\})} initializes both elements in the object.
+
+\pnum The array contains contiguous elements indexed from zero. A list constructs each element in its slot, from first to last. Destruction visits the completed elements in reverse order, including on early exit from initialization. Empty braces request zero initialization. Each element of \code{T?[N]} is a separate optional value. Empty braces leave all \code{N} elements absent, including when \code{T} itself has an empty value such as an empty string. The count \code{a.length} has type \code{usize}. A writable array permits assignment to individual elements. Once initialized, the array as a whole cannot be assigned. An access requires proof that the integer index lies in the half-open interval $[0,N)$.
 
 \pnum For a type with a known object layout, \code{sizeof(T)} is its array stride and \code{alignof(T)} its required alignment, both compile-time \code{usize} values in eight-bit bytes. Padding contributes to the stride. \code{usize} and \code{isize} are respectively unsigned and signed pointer-width integers. \code{uintptr} names the unsigned address type.
 
@@ -32,13 +86,86 @@ val first = &bytes[0]
 
 \pnum Each field of a structure or union must have a known, finite layout. A field may itself be a record or a fixed array. A record must not contain itself by value, even through an array or another record. A pointer to the enclosing type is permitted.
 
-\pnum Place structure fields in declaration order. The first field starts at byte zero. Each subsequent field starts at the least offset at or after the end of the preceding field that satisfies its effective alignment. Every union field starts at byte zero.
+\pnum For a structure without a base or virtual methods, place fields in declaration order, starting at byte zero. Each subsequent field starts at the least offset at or after the end of the preceding field that satisfies its effective alignment. Every union field starts at byte zero. A nonvirtual base alone requires no dispatch pointer. Layout and external interoperability for inherited and polymorphic records remain open (\issue{O21}).
 
 \pnum The effective alignment of a field is its type's alignment, capped by \code{pack(N)} if present. The cap also applies to a nested record with explicit alignment. It leaves that record's internal offsets and stride unchanged. The value of \code{N} must be 1, 2, 4 or 8.
 
-\pnum A record has the greatest effective alignment of its fields. The specifier \code{alignas(N)} sets the alignment of the record to \code{N}, which must be a power of two from 1 through 8192 and must not reduce that alignment. Each specifier may appear at most once. Round the greatest field end offset up to a multiple of the record alignment to obtain the size.
+\pnum A record has the greatest effective alignment of its fields. The specifier \code{alignas(N)} sets the alignment of the record to \code{N}, which must be a power of two from 1 through 8192 and must not reduce that alignment. Each specifier may appear at most once. Start with the greatest field end offset. If the construction order of fields with observable copy, move or destruction behavior cannot be determined statically, the implementation may append order information after the last field (\clause{access.copy}, \clause{access.dtor}). This leaves all field offsets unchanged. Round the resulting extent up to a multiple of the record alignment to obtain the size.
 
 \pnum The expression \code{offsetof(T, path)} yields the byte offset of the designated field from the start of a record of type \code{T}. The result is a compile-time \code{usize}. Each name in a dotted path selects a field of the immediately enclosing record. The path cannot cross a pointer or subscript an array.
+\end{draftclause}
+
+\begin{draftclause}{Property accessors}{storage.properties}
+
+\pnum A structure or class member may declare accessors. A read invokes \code{get}. Assignment invokes \code{set}. Each may appear at most once. A \code{val} permits only a getter. A \code{var} can restrict writes with \code{private set} while retaining the declared visibility for reads.
+
+\pnum Both \code{get = e} and \code{get() = e} return the value of the expression. A block getter uses \code{return}. The incoming value of a setter has the property type. Its implicit name is \code{it}. An explicit \code{set(n)} introduces only \code{n}. A setter of the form \code{set = e} evaluates the expression once and discards its result. Storing the value requires an assignment. A block setter can execute several statements.
+
+\pnum Within an accessor, \code{field} accesses the backing field directly without invoking the accessor again. A property occupies one field if it has an initializer, uses \code{field} or requires an automatic accessor. Initialization constructs the field directly. An omitted getter reads the field. An omitted setter or a setter with only a visibility modifier writes the field. A fully computed property occupies no storage and takes no part in field construction or destruction.
+
+\pnum Simple assignment skips the getter. Compound assignment, increment and decrement evaluate the receiver once, read once and write once. A property access does not designate addressable storage. For direct storage mappings with \code{at}, see \clause{storage.bits}.
+
+\begin{lstlisting}[language=Jvav]
+struct meter {
+    var reading: int = 0
+        set = field = it < 0 ? 0 : it
+
+    var changes: int = 0
+        private set
+
+    var doubled: int
+        get = reading * 2
+        set(n) = reading = n / 2
+
+    val positive: bool
+        get { return reading > 0 }
+}
+\end{lstlisting}
+
+\pnum Assigning to \code{doubled} divides the input by two and passes the result to the setter of \code{reading}. Neither \code{doubled} nor \code{positive} adds storage.
+
+\end{draftclause}
+
+\begin{draftclause}{Storage mappings and bit fields}{storage.bits}
+
+\pnum In a structure or class the contextual identifier \code{at} maps a member name to existing storage. The path starts at a non-reference storage field declared directly in the same type. Each step can select an accessible field of an inline structure or a fixed-array element. An array index must be an integer constant within bounds. A path cannot traverse a reference, pointer, class handle, union or another mapping. A bit selection on an integer must be the final step.
+
+\pnum A mapping occupies no additional storage and has no separate initializer, constructor parameter, destruction or layout entry. A mapped name cannot appear in \code{offsetof}. Mappings can overlap. Each read observes the current value. Writing through a mapping requires the backing field to be initialized and updates only the selected part.
+
+\pnum Each mapping has its own access control. A \code{val} permits reads only. A \code{var} requires a writable path. A \code{mut var} additionally requires a \code{mut var} root field. For a whole field or array element, infer the type from the selected storage or require the declared type to match it. Taking an address or binding a \code{ref} uses the address and lifetime of that storage with the access permitted by the mapping.
+
+\begin{lstlisting}[language=Jvav]
+struct color {
+    private var channels: uint8[4]
+    var red at channels[0]
+    var green at channels[1]
+    var blue at channels[2]
+    var alpha at channels[3]
+    val opacity at channels[3]
+}
+\end{lstlisting}
+
+\pnum Number bits and interpret bounds as in \clause{expr.bits}. For a bit field with no declared type, a single bit index implies \code{bool} and an interval implies an unsigned integer of the selected width. An explicit type must be \code{bool} (one bit) or an integer. A single index then locates the low bit of the declared type. An interval must match its width exactly. All bits must fit in the selected integer. Interpret a signed field in two's complement at its declared width. A bit field has no independent address. Taking its address or binding a \code{ref} to it is ill-formed.
+
+\begin{lstlisting}[language=Jvav]
+struct flags {
+    private var raw: uint16 = 0
+    var enabled: bool at raw[0]
+    var mode: ubitint(3) at raw[1]
+    var priority at raw[4..7]
+    val low_byte at raw[0..7]
+}
+\end{lstlisting}
+
+\pnum Check widths and bounds after template substitution. In a template a \code{bitint} or \code{ubitint} width may use a single addition, subtraction, multiplication, division or remainder operation on integer value parameters or decimal integers.
+
+\begin{lstlisting}[language=Jvav]
+struct packed_pair<N: int> {
+    var raw: ubitint(N * 2) = 0
+    var low: ubitint(N) at raw[0]
+    var high: ubitint(N) at raw[N]
+}
+\end{lstlisting}
 \end{draftclause}
 
 \begin{draftclause}{Overlapping fields}{storage.union}
@@ -64,7 +191,26 @@ pack(1) struct packet {
 
 \pnum \code{\&x} takes the address of addressable storage. \code{T*} denotes a pointer to \code{T}. \code{*p} designates the pointed-to object and \code{p[i]} designates the object at element offset \code{i}. Either place can receive an assignment if writable. A field address retains the owner's lifetime and is bounded by the field. Returning or storing a local address cannot extend that lifetime.
 
-\pnum Adding or subtracting an integer advances by whole elements within one sequence. The position just past the last element may be formed but cannot be accessed. Subtracting compatible pointers yields their element distance as \code{isize}. Subtraction and ordering require a common sequence. Equality and inequality can compare unrelated compatible addresses. \code{nullptr} supplies a null pointer, which designates no object.
+\pnum For a dynamic array \code{a}, \code{\&a[i]} borrows the element of the array selected at evaluation. The element remains alive at its original address for the borrow, even if the binding is reassigned. The address cannot escape the lifetime of the source binding.
+
+\pnum For a class variable \code{obj} of type \code{C}, \code{\&obj} designates the storage holding the reference. It yields a borrowed \code{C*} if the variable is writable and a \code{view C*} otherwise. Reading \code{*p} obtains the reference currently stored there. Assignment through a writable pointer replaces that reference with the same ownership effects as direct assignment.
+
+\pnum For classes, owning strings and dynamic arrays, indexing and pointer arithmetic count stored references. Taking the address of a variable of any of these types does not expose the layout of the referenced object.
+
+\pnum In an \code{unsafe} context, \code{\_\_addressof(obj)} yields a borrowed \code{view void*} to the start of the class object, including its header. The header shall be present when observed by this operation. Its representation and size are implementation-defined. The operation grants no permission to overwrite the header.
+
+\pnum A native implementation may omit metadata derivable from the allocation site or the class layout. The compact shared layout uses eight bytes. A small instance with no owned fields may encode its size and ownership count together in four bytes. A proven exclusive instance may omit the entire header if no operation observes it. Special storage, large layouts and stricter alignment may require more space.
+
+\pnum Changes in the number of owners may require auxiliary storage, but shall not invalidate a borrowed address, change object identity or relocate the fields. The field order and offsets are unspecified.
+
+\pnum For an addressable field \code{x}, \code{\&obj.x} addresses the field of the object selected at evaluation, including when the field stores a class reference. Its extent is one field. The field access rules (\clause{temp.class}) govern writes independently of whether the binding can be reassigned. A \code{val} field yields a read-only pointer.
+
+\pnum An object address or field address borrows the object for at most the lifetime of the source binding. The object shall stay alive at a stable address during the borrow, including when the binding is reassigned. Copying a raw pointer does not retain the object. An address borrowed through a local binding shall not escape its lifetime.
+
+\example{Given distinct locals \code{val a = Box<int>(1)} and \code{val b = a}, both \code{\&a != \&b} and \code{\&a.value == \&b.value} are true.}
+
+\clausebreak
+\pnum Adding or subtracting an integer advances by whole elements within one sequence. The position just past the last element may be formed but cannot be accessed. Subtracting compatible pointers yields their element distance as \code{isize}. Subtraction and ordering require a common sequence. Equality and inequality can compare unrelated compatible addresses. \code{null} supplies a null pointer, which designates no object.
 
 \pnum \code{view T*} restricts writes through that pointer (\clause{expr.struct}). \code{volatile T*} requires explicit unsafe access and preserves each device read or write. A compound assignment reads before writing. Volatility confers no atomicity or synchronization. A conversion must preserve these restrictions.
 
@@ -78,9 +224,13 @@ pack(1) struct packet {
 
 \pnum A read requires live, aligned, readable storage for the entire access. A write also requires write permission. Concurrent argument borrows may overlap only when both allow shared access. An address derived from a borrowed object cannot escape the loan. The element permissions in a span are independent of the borrow on its descriptor (\clause{lib.span}).
 
-\pnum \code{unsafe fun} places an obligation on the caller. An ordinary call is permitted when a nonescaping access summary establishes all required bounds, permissions, alignments and separation of conflicting ranges at that call. If the summary is unavailable or proof fails, the operation requires an explicit \code{unsafe} block. The same rule applies to foreign calls with pointer parameters or results. See \clause{effect.safety} for explicit safety requirements.
+\pnum \code{unsafe fun} places an obligation on the caller. An ordinary call is permitted when a nonescaping access summary establishes all required bounds, permissions, alignments and separation of conflicting ranges at that call. If the summary is unavailable or proof fails, the operation requires an explicit \code{unsafe} context. The same rule applies to foreign calls with pointer parameters or results. See \clause{effect.safety} for explicit safety requirements.
 
-\pnum Within \code{unsafe} the programmer guarantees the validity of unchecked operations, including lifetimes and foreign retention rules. The block grants no additional write permission. Known invalid accesses and violations of static type rules remain ill-formed.
+\pnum An \code{unsafe} block establishes an unsafe context for its statements. The prefix expression \code{unsafe e} establishes that context only for its unary operand \code{e}, including its calls, arguments, subscripts and member accesses. The operand retains its type and value category and is evaluated once. The rules for closures apply in either form (\clause{expr.closure}).
+
+\example{In \code{unsafe f(x) + g(y)}, only \code{f(x)} is in the unsafe context. In \code{unsafe (f(x) + g(y))}, both calls and the addition are in that context.}
+
+\pnum Within \code{unsafe} the programmer guarantees the validity of unchecked operations, including lifetimes and foreign retention rules. Neither form grants additional write permission. Known invalid accesses and violations of static type rules remain ill-formed.
 
 \end{draftclause}
 
@@ -111,9 +261,9 @@ unsafe {
 
 \begin{draftclause}{Borrowed text}{text.borrow}
 
-\pnum A same-encoding view conversion or \code{code\_units()} shares the entire storage. A slice and its copies borrow the same source. Constructing an owner from a view copies the text. Default construction gives empty text. Literals have static storage. A temporary may back a call argument until the full expression ends. Reassigning the owner invalidates outstanding views.
+\pnum A same-encoding view conversion or \code{code\_units()} shares the entire storage. A slice and its copies borrow the same source. Constructing an owner from a view copies the text. Default construction gives empty text. Literals have static storage. A temporary may back a call argument until the full expression ends. Moving or replacing the owner invalidates existing views, including when the replacement is made through an alias.
 
-\pnum A returned slice of a view parameter inherits the argument's lifetime. Dynamic storage owned by a local or by-value parameter and local arrays cannot back returned views. An immutable fixed array supplies all matching units, including a final zero. Construction from a pointer and unit count requires \code{unsafe}, a live unchanged readable range and use confined to the block. Both array and pointer construction validate the encoding and stop on invalid input.
+\pnum A slice of a view parameter returned or written through \code{mut ref} inherits the argument's lifetime. Every source that can reach the destination must live long enough for that use. A definite replacement ends the previous borrow. Dynamic storage owned by a local or by-value parameter and local arrays cannot back a view that escapes their lifetime. An immutable fixed array supplies all matching units, including a final zero. Construction from a pointer and unit count requires \code{unsafe}, a live unchanged readable range and use confined to the block. Both array and pointer construction validate the encoding and stop on invalid input.
 
 \end{draftclause}
 

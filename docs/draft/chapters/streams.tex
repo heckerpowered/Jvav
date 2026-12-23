@@ -27,6 +27,8 @@
 
 \pnum \code{print} uses standard output unless a leading stream selects a channel. Each argument is evaluated once. The printers process values in order without separators or format substitution. \code{println} appends one LF after all values succeed. With no items \code{print} succeeds without writing and \code{println} writes one LF. Failure returns false and can leave a delivered or buffered prefix. Repeating the whole call can duplicate it.
 
+\pnum An object pointer convertible to \code{view void*} prints as \code{0x} followed by lowercase hexadecimal digits without leading zeroes. A null pointer of such a type prints as \code{0x0}. Printing does not dereference or retain the pointer.
+
 \pnum Integers of every supported width, including \code{bitint($N$)} and \code{ubitint($N$)}, use decimal without leading zeroes. Zero prints as \code{0}. Negative values start with a minus sign. Booleans use \code{true} or \code{false} and \code{integer\_format} uses \clause{lib.format}. \code{write\_int} selects decimal and \code{write\_byte} emits one byte. \code{char8} emits its byte verbatim. A single wide character must represent one scalar. Text is emitted as UTF-8, preserving zeros and decoding UTF-16 pairs together. An invalid base or invalid scalar fails the item.
 
 \pnum A \code{print\_one\_nolock} specialization for the static type supplies its printer. An unsupported type is ill-formed. The printer must operate without throwing or reacquiring the lock and report failure. \code{print\_unbuffered\_nolock} takes the exact formatted size for a valid integer item. Built-in printers do not allocate intermediate strings. Device wait time and lock contention have no fixed bound.

@@ -9,14 +9,43 @@
 
 \end{draftclause}
 
+\begin{draftclause}{条件编译}{lib.target.conditional}
+
+\pnum 在选入的文件中，指令以注释之外一行的首个非空白字符 \code{\#} 开始，至下一处换行或文件末尾结束。分支选择先于导入收集、语法分析和名字查找。
+
+\pnum 一个条件组由 \code{\#if}、零个或多个 \code{\#elif}、可选的 \code{\#else} 和匹配的 \code{\#endif} 组成。条件组可以嵌套。选入首个条件为真的分支。若条件均为假，则选入末尾的备选分支（若有）。未选入分支中仅条件组的结构有效。
+
+\pnum 条件的类型为 \code{bool}。表达式允许使用布尔值、64 位有符号整数、字符串、圆括号、\code{!}、关系和相等运算符、\code{\&\&} 与 \code{||}。比较的两个操作数类型相同。布尔值只能比较相等或不等。逻辑运算符采用短路求值。
+
+\pnum 选入的 \code{\#define} 为本文件的后续指令引入名字。名字后可跟表达式，表达式前可写 \code{=}。默认值为 \code{true}。重新定义前须用 \code{\#undef} 移除原定义。表达式 \code{defined(name)} 检查名字是否已定义，即使值为假也可成立。对未绑定的名字求值非良构。定义不替换源码中的词法单元。
+
+\pnum 保留前缀 \code{target.} 提供布尔属性 \code{windows}、\code{linux}、\code{darwin}、\code{posix}、\code{hosted}、\code{provider}、\code{x86\_64}、\code{aarch64}、\code{jvm}、\code{msil}、\code{vulkan}、\code{debug} 和 \code{release}。托管目标和着色器目标的原生平台与架构属性均为假。构建配置独立于优化级别。
+
+\pnum 选入的 \code{\#error} 使程序非良构。选入的 \code{\#warning} 请求发出警告。两种指令均须提供诊断消息。
+
+\end{draftclause}
+
 \begin{draftclause}{项目描述}{lib.build}
 
-\pnum 在项目模式下，单独翻译的 \code{build.jvav} 导入 \code{std.build} 并定义下列非模板入口。实参按值传递。标志分别表示 JVM 或 MSIL 输出，其他输出及仅检查时两者均为假。返回的名称提供默认输出文件的主名。名称非空，不得含控制字符或保留的文件名字符，也不得以句点或空格结尾。
+\pnum 在项目模式下，单独翻译的 \code{build.jvav} 导入 \code{std.build} 并定义非模板函数 \code{build}。该函数按值接收一个 \code{build\_context}，返回 \code{project} 或 \code{library}。
 
 \begin{lstlisting}[language=Jvav]
-consteval fun build(context: build_context): project = project("demo")
+fun build(context: build_context): project = project("demo")
 \end{lstlisting}
+
+\pnum \code{build\_context} 的只读标志映射到同一个 \code{uint16}（\clause{storage.bits}）。按位号从 0 到 10 依次为 \code{jvm}、\code{msil}、\code{windows}、\code{linux}、\code{darwin}、\code{aarch64}、\code{x86\_64}、\code{release}、\code{android}、\code{ios}、\code{uefi}。
+
+\pnum 普通构建函数在发现源文件之前，以包目录为工作目录在宿主机上执行。\code{consteval} 构建函数在翻译期间求值。两种情况下，上下文均描述请求的输出目标。输出为 JVM 或 MSIL 时，所有原生平台标志均为假。\code{release} 标志表示是否请求发布构建。
+
+\pnum 对于相同的脚本和构建上下文，若输入未变，实现可复用普通构建函数上次成功执行的结果。复用结果时跳过构建函数的执行，仍然发现源文件。在返回对象上调用 \code{rerun\_always} 可禁止复用该结果。
+
+\pnum 在返回对象上调用 \code{rerun\_if\_changed} 可指定文件或目录树，相对路径以包目录为基准。调用 \code{rerun\_if\_env\_changed} 可指定环境变量，未设置的变量与值为空的变量有别。若两种调用均未出现，则默认以包内文件为输入。
+
+\pnum 返回对象的名称提供默认输出文件的主名。名称非空，不得含控制字符或保留的文件名字符，也不得以句点或空格结尾。构造时指定名称和可选的版本，版本默认为 \code{0.1.0}。每个对象的依赖列表初始为空。对返回对象的 \code{dependency} 调用按调用顺序确定其依赖。
+
 \pnum 源文件发现从同级 \code{src} 目录递归收集普通 \code{.jvav} 文件，按路径排序并跳过嵌套项目目录。须至少有一个源文件。
+
+\pnum 在返回对象上调用 \code{define} 为该包的各个源文件提供指令的初始定义。定义不在包之间传播。构建脚本本身使用宿主机条件，其 \code{build\_context} 描述请求的输出目标。
 
 \end{draftclause}
 
@@ -55,9 +84,7 @@ consteval fun build(context: build_context): project = project("demo")
 
 \pnum \code{register\_of(name)} 将本地整数值绑定到编译器分配的寄存器。绑定指令独立成序列。第一操作数若绑定到值，须为可写局部变量。输入还可使用按值形参。整数位宽须相同，且为 32 或 64。访问控制寄存器时可直接写局部名字，须使用 64 位值并置于显式 \code{unsafe} 块内。
 
-\pnum 普通代码中的原生指令序列可以访问物理寄存器和内存，也可以转移控制。两个独立序列开始执行时，同一物理寄存器的值可以不同。
-
-\pnum 若控制返回普通代码，序列须恢复栈指针，并保留继续执行所需的状态。若序列直接返回调用方，则须满足所在函数的调用约定。
+\pnum 普通代码中的原生指令序列可访问寄存器和内存，也可转移控制。物理寄存器的值不保证跨序列保留。若继续执行普通代码，序列须恢复栈指针等必要状态。若直接返回调用方，序列须遵守所在函数的调用约定。
 
 \begin{lstlisting}[language=Jvav]
 import std.intrinsic.aarch64

@@ -21,10 +21,30 @@
 
 \pnum \code{min\_of} and \code{max\_of} retain the first extremum. Each subsequent element must support comparison and assignment to the accumulator. \code{sum} and \code{product} fold left. All four require a first argument and return its type. A pack of $n$ values takes $n-1$ comparisons or arithmetic operations. \code{all} and \code{any} combine evaluated arguments in order. Their empty results are true and false respectively.
 
+\pnum In \code{std.algorithm}, \code{sort} orders an indexed range in place with a heap. \code{partial\_sort} orders a prefix of the requested length, capped at the input length, containing the smallest elements. Neither preserves ties. \code{stable\_sort} and \code{sort\_by} on vectors preserve ties and use linear auxiliary storage. Key extraction occurs once per element in input order. Comparisons use \code{collection\_less}.
+
+\pnum On ascending input, \code{lower\_bound} and \code{upper\_bound} return the positions before and after equivalent elements. \code{binary\_search} tests membership. \code{find} and \code{find\_if} return the length on failure. \code{unique} removes adjacent repetitions. Both \code{unique} and \code{remove\_if} shorten the vector and return the number removed. The free function \code{partition} puts matches first and returns their count.
+
+\pnum For equivalent elements with multiplicities $m,n$ in two ascending vectors, \code{merge}, \code{set\_union}, \code{set\_intersection}, \code{set\_difference} and \code{set\_symmetric\_difference} yield $m+n$, $\max(m,n)$, $\min(m,n)$, $\max(m-n,0)$ and $|m-n|$ copies respectively. The result is a new ascending vector.
+
 \pnum \code{make\_pair} deduces the two immutable field types independently. \code{make\_cell} allocates a fresh shared object. \code{exchange} replaces its value and returns the old one in constant time for fixed-size fields. This operation provides no atomicity.
 
 \pnum In \code{std.functional}, \code{curry(f)} captures a binary function \code{f} by value. Each call to \code{curry(f)(a)} returns a closure that retains its own copy of \code{a}. Calling that closure with \code{b} invokes \code{f(a, b)} once and returns its result (\clause{expr.capture}).
 
+\end{draftclause}
+
+\begin{draftclause}{Equality and hashing}{lib.hash}
+
+\pnum In \code{std.utility}, the structural constraint \code{Hashable} requires \code{hash\_code(): usize}. A type may supply the operation directly. Integers, Booleans, characters, floating-point values, strings and string views have library operations. Equal keys must have equal hash codes. A key's hash must remain stable while the key is in a hash container. Storing a value in an ordinary variable imposes no such requirement.
+
+\pnum A structure can request \code{fun hash\_code(): usize = default}. Hash the base and then the instance fields in declaration order using their hash operations. Include private fields. Exclude padding, static fields and storage addresses introduced by the implementation. The equality and hash declarations are independent.
+
+\begin{lstlisting}[language=Jvav]
+struct point(val x: int, val y: int) {
+    operator ==(a: point, b: point): bool = default
+    fun hash_code(): usize = default
+}
+\end{lstlisting}
 \end{draftclause}
 
 \input{chapters/generated/meta}
@@ -37,24 +57,44 @@
 
 \pnum An interface default may declare one \code{inline} unary callback. A trailing block contains one expression. Its argument is named \code{it} or the explicit name before the arrow. The callback borrows caller variables synchronously. It may only be invoked directly and cannot be stored or returned. A void callback discards the expression result.
 
-\pnum Both \code{map} and \code{filter} eagerly produce a fresh vector with the default allocator in traversal order. The former collects every transformed value. The latter retains values for which the predicate returns true. For a \code{sized} source, \code{map} first reserves \code{size()} elements. Both \code{for\_each} and \code{forEach} execute one action per element. Empty inputs invoke no callback. An exception stops traversal and propagates to the caller.
+\pnum The \code{iterable<T>} defaults for \code{map} and \code{filter} eagerly produce a fresh vector with the default allocator in traversal order. The former collects every transformed value. The latter retains values for which the predicate returns true. For a \code{sized} source, \code{map} first reserves \code{size()} elements. \code{for\_each} executes one action per element. Empty inputs invoke no callback. An exception stops traversal and propagates to the caller.
 
-\pnum A vector stores elements eligible for native allocation. Its cursor retains the source. Changing the element count invalidates existing cursors. Replacing a value preserves them. Using an invalidated cursor or advancing past the end of a vector stops execution.
+\pnum A vector stores native values and owning references. Copying an element copies a structure value or a class reference. Reallocation moves the live elements and invalidates borrows of their old storage. Removing an element ends borrows of its slot. These rules also apply through aliases and during argument evaluation. A cursor retains its source. Changing the element count invalidates cursors. Replacing a value preserves them. Using an invalidated cursor or advancing past the end stops execution.
+
+\pnum The vector owns one allocator instance. A supplied allocator obeys the usual construction, copy and move rules. An allocator with fields requires an explicit value. An allocator without fields may use its accessible default construction. Neither the allocator nor an element may contain a borrowed field. The allocator stays at the same address during growth. On final release destroy the remaining elements in reverse order, release the buffer through that allocator, then destroy the allocator.
+
+\pnum A \code{deque} stores its elements in a circular buffer. A \code{queue} removes and visits elements in insertion order. A \code{stack} removes and visits them in reverse insertion order. A \code{priority\_queue} removes the greatest element and iterates in heap storage order. A \code{list} preserves the addresses of surviving nodes across insertion and removal. Structural edits invalidate cursors even when a node stays at its original address.
+
+\pnum The ordered containers \code{map} and \code{set} use a red-black tree with subtree sizes. Their \code{flat\_map} and \code{flat\_set} counterparts use a sorted array. Both representations iterate in ascending order. The result of \code{lower\_bound(k)} counts keys strictly less than \code{k}. Sorted positions in \code{entry\_at} and \code{at} start at zero. Owning strings compare in lexicographic code unit order. Other keys shall have a stable strict weak ordering under \code{<}.
+
+\pnum The iteration order of \code{hash\_map} and \code{hash\_set} is unspecified. Equal keys shall have equal hash codes. Equality and hash codes shall remain stable while the key is stored. All maps preserve the stored key on replacement. Moving an input transfers its ownership. By-value lookup and iteration require a copyable result.
+
+\pnum Each allocator counts elements of its storage type. A list allocates one node at a time. Tree and flat containers allocate arrays of nodes and entries respectively. Hash containers own separate entry and bucket allocators. A \code{bit\_set} uses the default allocator for 32-bit words. A \code{basic\_bit\_set<A>} accepts a word allocator of type \code{A}.
+
+\pnum In \code{std.sequence}, \code{range(first, end)} visits integers in the half-open interval from \code{first} to \code{end}. A vector's \code{as\_sequence()} retains the vector and records its version. Structural changes invalidate subsequent source access. Each call to \code{iterator()} starts an independent traversal. A filter may buffer one match during \code{has\_next()}. A map transforms an item when \code{next()} requests it. After yielding \code{n} items, \code{take(n)} stops reading its source. A trailing block selects the method on the receiver. For a sequence, \code{filter \{ it > 0 \}} and \code{map \{ it * 2 \}} store closures for traversal. The forms with an empty argument list have the same behavior. Calling \code{to\_vector()} collects the sequence immediately.
+
+\pnum The call \code{to<C>()} creates a fresh \code{C<T>} with no constructor arguments, where \code{T} is the sequence element type. During one traversal it passes each element to the first applicable operation among \code{push\_back}, \code{insert} and \code{push}. The destination determines order and duplicate handling. The call \code{to\_vector()} is equivalent to \code{to<vector>()}.
+
+\pnum Other iterable sources provide a fresh iterator at the first request of each traversal. \code{drop} skips a count. \code{drop\_while} skips the matching prefix and retains the first nonmatch. \code{take\_while} consumes the first nonmatch and stops. \code{map\_indexed} starts at zero. \code{map\_not\_null} discards absent results. \code{zip} ends with the shorter sequence. \code{concat} visits the left sequence first. \code{flatten} visits successive inner sequences or vectors in order. \code{flat\_map} transforms each item before flattening.
+
+\pnum Each traversal of \code{distinct} or \code{distinct\_by} remembers the keys already yielded. Windows and chunks are independent vectors. Zero width or step stops execution. \code{chunked} includes a short final chunk. \code{windowed} defaults to step one and complete windows. \code{sorted}, \code{sorted\_by} and \code{reversed} buffer the entire input on the first probe.
+
+\pnum Empty input gives null for \code{first}, \code{last}, \code{single}, \code{find}, \code{reduce} and \code{average}. \code{single} also returns null on a second item. \code{fold} starts with the explicit seed. \code{reduce} starts with the first item. \code{group\_by} preserves order within a group. \code{associate\_by} keeps the last item per key. The member \code{partition} returns two vectors in input order with matches in the first.
 \end{draftclause}
 
 \input{chapters/generated/collections}
 
 \begin{draftclause}{Mathematics and conversions}{lib.numbers}
 
-\pnum In \code{std.math}, \code{integer\_number} includes supported signed and unsigned integers and excludes character types. \code{number} also includes \code{double}. Free functions and their corresponding extensions follow the same rules.
+\pnum In \code{std.math}, \code{integer\_number} includes supported signed and unsigned integers and excludes character types. \code{number} also includes \code{float} and \code{double}. Free functions and their corresponding extensions follow the same rules.
 
 \pnum \code{min} and \code{max} select the lesser and greater number. \code{clamp} confines its value to the closed interval between the endpoints in either order. The result has the common type of the arguments under the return type deduction rules.
 
-\pnum For an $N$-bit integer, \code{abs} widens to $2N$ bits before negation, preserving signedness. \code{gcd} and \code{lcm} return nonnegative results and apply the same widening rule to the common integer type of their two arguments. The target shall support the result width. Two zeros have gcd zero. Either zero makes the lcm zero. For a \code{double} argument, \code{abs} returns a \code{double}.
+\pnum For an $N$-bit integer, \code{abs} widens to $2N$ bits before negation, preserving signedness. \code{gcd} and \code{lcm} return nonnegative results and apply the same widening rule to the common integer type of their two arguments. The target shall support the result width. Two zeros have gcd zero. Either zero makes the lcm zero. For a floating-point argument, \code{abs} preserves its type.
 
 \example{The magnitude of the smallest \code{int} is $2^{31}$ of type \code{int64}. The least common multiple of two \code{ubitint(65)} arguments has type \code{ubitint(130)}.}
 
-\pnum \code{pow} takes an integer or \code{double} base and a nonnegative integer exponent. The result has the base type and integer arithmetic wraps at the base width. Exponent zero yields one converted to the base type, even for base zero. \code{isqrt} preserves the integer argument type, rounds the nonnegative square root down and returns $-1$ for negative input.
+\pnum \code{pow} takes an integer or floating-point base and a nonnegative integer exponent. The result has the base type and integer arithmetic wraps at the base width. Exponent zero yields one converted to the base type, even for base zero. \code{isqrt} preserves the integer argument type, rounds the nonnegative square root down and returns $-1$ for negative input.
 
 \pnum \code{floor\_div} rounds an integer quotient toward negative infinity and \code{ceil\_div} toward positive infinity. For a nonzero divisor $b$, \code{floor\_mod} returns $a-b\lfloor a/b\rfloor$. A nonzero result has the sign of $b$. The three functions use the common integer type and follow \clause{expr.integer} for overflow and division by zero.
 
@@ -132,6 +172,22 @@
 
 \pnum \code{fastfail()} invokes \code{\_\_fastfail()} and traps immediately. It does not unwind, run cleanup or flush pending output.
 
+\end{draftclause}
+
+\begin{draftclause}{Separately stored values}{lib.indirect}
+
+\pnum In \code{std.memory}, \code{indirect<T>} owns a separately stored \code{T}. A copy constructs an independent value under the copy rules of \code{T}. A move transfers ownership of the storage. Destruction destroys the live value and releases the storage. Borrowing through the owner requires the storage to remain valid.
+
+\pnum Unary \code{*} returns \code{ref T} or \code{mut ref T} according to the receiver's permissions. Member lookup uses \clause{expr.deref}. The layout of the wrapper is independent of the size of \code{T}. Constructing the stored value requires a complete layout.
+
+\begin{lstlisting}[language=Jvav]
+enum list {
+    end,
+    cons(head: int, tail: indirect<list>)
+}
+\end{lstlisting}
+
+\example{With \code{std.memory} imported the payload has finite size. A field \code{tail: list?} in its place would still form a by-value cycle.}
 \end{draftclause}
 
 \input{chapters/generated/memory}
