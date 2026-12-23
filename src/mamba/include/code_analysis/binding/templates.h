@@ -2,7 +2,9 @@
 
 #include <code_analysis/binding/file_binding.h>
 #include <deque>
+#include <memory>
 #include <set>
+#include <tuple>
 
 namespace mamba::detail {
     // An omitted type has no user-visible name. Its source position is
@@ -12,13 +14,42 @@ namespace mamba::detail {
     }
 
     inline std::string parameter_type_name(const parameter& p, std::string_view source) {
-        return p.inferred_type ? implicit_parameter_key(p.name) : path_name(p.type.text(source));
+        if (!p.receiver_type.empty()) return p.receiver_type;
+        if (p.inferred_type) return implicit_parameter_key(p.name);
+        return path_name(p.type.text(source));
     }
+
+    // Read-only deduction from a single argument. This also works while the
+    // other arguments are being edited, without selecting an instance.
+    struct type_deduction {
+        const compilation_context& context;
+        const syntax_tree& tree;
+        std::string_view source;
+
+        const function_type_syntax* function_pattern(std::string_view spelling) const;
+        // No match contributes no information. An error means that the
+        // occurrences of the parameter cannot agree on a type.
+        std::optional<type_symbol> component(std::string_view name, type_symbol actual, std::string_view parameter) const;
+        std::optional<template_argument> argument(std::string_view name, const template_argument& actual, std::string_view parameter) const;
+    };
+
+    // A template argument retains its declaration's fully qualified name.
+    // Its applications are resolved in the callee without redoing lookup.
+    struct record_template_binding {
+        std::string name;
+        std::size_t arity = 0;
+        bool operator==(const record_template_binding&) const = default;
+    };
 
     // Type arguments have no value. Value arguments carry the declared
     // or inferred type and a normalized compile-time constant.
     struct substitutions {
         std::map<std::string, type_symbol, std::less<>> types;
+        std::map<std::string, record_template_binding, std::less<>> record_templates;
+        const record_template_binding* record_template(std::string_view name) const {
+            const auto found = record_templates.find(name);
+            return found == record_templates.end() ? nullptr : &found->second;
+        }
         std::set<std::string, std::less<>> view_types;
         std::set<std::size_t> view_elements;
         std::map<std::string, bound_expression, std::less<>> values;
@@ -40,7 +71,7 @@ namespace mamba::detail {
 
         std::optional<std::size_t> scalar(const file_semantics& owner, std::string_view name) const;
 
-        type_symbol resolve(const file_semantics& owner, std::string_view name, bool& ambiguous) const;
+        type_symbol resolve(const file_semantics& owner, std::string_view name, bool& ambiguous, bool concrete_signature = false) const;
     };
 
     std::optional<std::string> invalid_integer_width(const language_pack& language, std::string_view name, const substitutions* bindings = nullptr);
@@ -65,24 +96,47 @@ namespace mamba::detail {
         void collect_concepts(file_binding& binding);
         void index_defaults(file_semantics& caller);
         type_symbol block_input(file_semantics& caller, type_symbol receiver, source_span method);
-        std::optional<symbol_id> default_method(file_semantics& caller, type_symbol receiver,
-            const call_expression& call, const substitutions* bindings, bool& ambiguous, bound_expression* probe = nullptr);
+        struct specialized_method {
+            symbol_id id;
+            std::vector<type_argument> parameters;
+        };
+        struct default_lookup {
+            std::optional<symbol_id> reflected{};
+            std::function<std::optional<symbol_id>(std::span<const specialized_method>)> select{};
+            bool ambiguous = false;
+            std::vector<symbol_id> candidates{};
+            bound_expression probe{};
+        };
+        bool has_interface_default(std::string_view name) const { return default_names.contains(name); }
+        std::optional<symbol_id> default_method(file_semantics& caller, type_symbol receiver, const call_expression& call, const substitutions* bindings, default_lookup& lookup);
         bool check_query(file_semantics& owner, node_id node, const substitutions* bindings);
-        bound_expression probe_call(file_semantics& caller, const call_expression& call, symbol_id primary,
-                                    const substitutions* bindings);
+        bool rejects_extension(std::string_view function, std::string_view receiver);
+        struct call_signature {
+            std::vector<type_argument> parameters;
+            type_argument result{ type_symbol::void_type, {} };
+        };
+        std::optional<call_signature> probe_signature(file_semantics& caller, const call_expression& call, symbol_id primary, const substitutions* bindings, type_symbol desired = type_symbol::error);
+        bound_expression probe_call(file_semantics& caller, const call_expression& call, symbol_id primary, const substitutions* bindings, type_symbol desired = type_symbol::error);
         void collect_records(std::size_t index, file_binding& binding);
         void publish_records(pending_types& pending);
+        bool pending_initializers() const { return !deferred_initializers.empty(); }
+        void resolve_initializers();
+        std::optional<std::vector<std::string>> variant_fields(const namespace_scope& scope, std::string_view path) const;
+        type_symbol common_enum(std::span<const type_symbol> members);
         bool has_record(const namespace_scope& scope, std::string_view name, bool* ambiguous = nullptr) const;
         type_symbol record_type(const file_semantics& caller, std::string_view name, const substitutions* bindings, bool& ambiguous);
         type_symbol construct(file_semantics& caller, const call_expression& call, const substitutions* bindings);
         void collect(std::size_t index, file_binding& binding);
         void publish();
         type_symbol indexed_iterator(type_symbol receiver);
-        bool prepare_vector(file_semantics& caller, source_span site, type_symbol type);
-        std::optional<function_signature> closure_signature(file_semantics& caller, const call_expression& call, symbol_id primary, std::size_t argument, const substitutions* bindings);
-        std::optional<symbol_id> instantiate(file_semantics& caller, const call_expression& call,
-                                             symbol_id primary, const substitutions* bindings);
+        std::optional<symbol_id> concrete_method(file_semantics& caller, source_span site, type_symbol receiver, symbol_id method);
+        std::optional<std::vector<type_argument>> method_parameters(type_symbol receiver, symbol_id method);
+        bool prepare_destructor(file_semantics& caller, source_span site, type_symbol type);
+        std::optional<function_signature> closure_signature(file_semantics& caller, const call_expression& call, symbol_id primary,
+            std::size_t argument, const substitutions* bindings, bool& concrete);
+        std::optional<symbol_id> instantiate(file_semantics& caller, const call_expression& call, symbol_id primary, const substitutions* bindings, type_symbol desired = type_symbol::error, type_symbol reflected_owner = type_symbol::error);
         constant_value evaluate_constant(const compilation_unit_result& file, node_id expression);
+        bound_expression reflect(file_semantics& caller, node_id site, const reflection_value& descriptor, std::string_view property, const std::function<bool(const reflection_value&)>& visible);
         // Called only between expressions. A needed specialization may
         // append its body to any syntax vector, including the caller's.
         bool resolve_result(symbol_id id, bool for_evaluation = false);
@@ -110,6 +164,7 @@ namespace mamba::detail {
             bool inferred = false;
             std::string default_type{};
             bool read_only = false;
+            record_template_binding record_template{};
             bool operator==(const pattern&) const;
         };
         using arguments = std::vector<pattern>;
@@ -118,14 +173,16 @@ namespace mamba::detail {
             arguments patterns;
             std::vector<source_span> bounds{};
             std::vector<std::pair<std::string, source_span>> interfaces{};
+            std::map<std::string, std::string, std::less<>> callable_bounds{};
             constraint_ptr constraint{};
             bool constrained() const { return constraint || !bounds.empty() || !interfaces.empty(); }
         };
+        using instance_list = std::vector<std::pair<arguments, symbol_id>>;
         struct family {
             std::optional<candidate> primary;
             std::vector<candidate> specializations;
             std::vector<candidate> overloads;
-            std::vector<std::pair<arguments, symbol_id>> instances;
+            instance_list instances;
             std::vector<std::pair<arguments, type_symbol>> records;
         };
         struct request {
@@ -137,6 +194,9 @@ namespace mamba::detail {
         compilation_context& context;
         using families_by_name = std::map<std::string, family, std::less<>>;
         families_by_name families, records;
+        std::vector<candidate> pending_specializations;
+        std::string deduction_signature(const candidate& form, const candidate* specialization = nullptr) const;
+        void associate_specializations();
         std::vector<definition> records_with_deferred_fields;
         std::size_t record_depth = 0;
         std::string extension_name(definition& origin, const function_declaration& fn);
@@ -155,19 +215,36 @@ namespace mamba::detail {
             const interface_declaration* declaration;
         };
         struct default_match {
-            definition method;
+            const candidate* method;
             substitutions types;
         };
         std::map<std::string, interface_entry, std::less<>> interfaces;
-        std::map<std::string, definition, std::less<>> defaults;
-        std::map<std::string, symbol_id, std::less<>> default_instances;
+        std::multimap<std::string, const candidate*, std::less<>> defaults;
+        std::set<std::string_view> default_names;
+        std::map<std::string, instance_list, std::less<>> default_instances;
         std::vector<std::pair<const interface_declaration*, type_symbol>> matching;
         std::map<std::size_t, file_binding*> owners;
         bool published = false;
+        bool can_bind_initializers = false;
+        std::map<type_symbol, substitutions> deferred_initializers;
+        bool infer_fields(type_symbol type, substitutions values, bool diagnose_failure);
         void validate_implementations(type_symbol type);
+        void resolve_bases(file_semantics& owner, const substitutions& arguments, const native_type_declaration& declaration, type_symbol type);
+        void bind_hierarchy(type_symbol type);
+        std::set<type_symbol> complete_hierarchies;
+        std::set<type_symbol> resolving_hierarchies;
+        struct copy_request {
+            file_semantics* caller;
+            source_span site;
+            symbol_id method;
+        };
+        std::map<type_symbol, copy_request> deferred_copies;
+        void bind_witnesses(type_symbol type, type_symbol contract);
+        bool overrides(symbol_id method, symbol_id inherited, bool check_result) const;
+        void register_override(symbol_id method, symbol_id inherited, type_symbol type);
         bool implements(const interface_entry& entry, type_symbol type, substitutions& types, bool& explicit_match);
         bool check_interface(file_semantics& owner, const substitutions& values, type_symbol type, source_span bound);
-        std::optional<default_match> find_default(file_semantics& caller, type_symbol receiver, std::string_view name, bool& ambiguous);
+        std::vector<default_match> find_defaults(file_semantics& caller, type_symbol receiver, std::string_view name);
         std::vector<symbol_id> probing_calls;
         using atoms = std::set<std::string>;
         struct constraint_check {
@@ -178,13 +255,33 @@ namespace mamba::detail {
         };
         bool application(file_semantics& owner, const substitutions& values, source_span span, constraint_check& check);
         bool evaluate(file_semantics& owner, const substitutions& values, const constraint_expression& condition,
-                      constraint_check& check, const compilation_unit_result::query_scope* locals = nullptr);
-        bool satisfies(const candidate& candidate, const arguments& actual, constraint_check& check);
+                      constraint_check& check, const compilation_unit_result::query_scope* locals = nullptr, std::optional<member_range> part = {});
+        using extension_test = std::tuple<std::size_t, std::string, std::string, std::string>;
+        struct extension_checks {
+            std::map<extension_test, bool> receiver_tests;
+            std::map<extension_test, bool> operations;
+            std::map<std::string, type_symbol, std::less<>> callbacks;
+            std::set<std::pair<std::size_t, std::size_t>> failed;
+            std::vector<std::size_t> diagnostics;
+            bool incomplete = false;
+            bool rejected(symbol_id id) const { return failed.contains({id.file_index, id.index}); }
+            void reject(const compilation_context& context, symbol_id id);
+        };
+        std::unique_ptr<extension_checks> checks;
+        bool check_extension(const family& group, std::string_view spelling, std::optional<symbol_id>& instance);
+        void finish_extension_check();
+        bool rejects_operation(const candidate& form, type_argument receiver, std::string_view spelling);
+        bool rejects_receiver(const candidate& form, std::size_t slot, type_argument receiver, std::string_view spelling);
+        bool satisfies(const candidate& candidate, const arguments& actual, constraint_check& check, const substitutions* enclosing);
+        std::string inherited_signature(type_symbol receiver, symbol_id method) const;
+        static bool same_signature(const candidate& a, const candidate& b);
+        std::optional<call_signature> specialized_signature(const definition& origin, const substitutions& values);
+        symbol_id create_instance(file_semantics& caller, const call_expression& call, const substitutions* bindings, const definition& origin, arguments actual, substitutions captured, const std::string& key, instance_list& instances, bool record_selection);
         const candidate* select(const family& group, const arguments& actual, constraint_check* failure = nullptr,
-                                std::vector<template_source>* candidates = nullptr);
+                                std::vector<template_source>* candidates = nullptr, const substitutions* enclosing = nullptr);
         bool complete_record_arguments(const candidate& primary, arguments& actual);
-        std::optional<symbol_id> instantiate_selected(file_semantics& caller, const call_expression& call,
-                                                      symbol_id primary, const substitutions* bindings, arguments actual);
+        std::optional<symbol_id> instantiate_selected(file_semantics& caller, const call_expression& call, symbol_id primary, const substitutions* bindings, arguments actual, bool* rejected = nullptr, const substitutions* enclosing = nullptr);
+        arguments receiver_arguments(type_symbol receiver) const;
         type_symbol instantiate_record(family& group, const std::string& name, arguments actual);
         bool constant_argument(pattern& result, const pattern& parameter, const bound_expression& value);
         bool explicit_argument(pattern& result, const pattern& parameter, file_semantics& caller, node_id node, const substitutions* bindings);
@@ -193,10 +290,10 @@ namespace mamba::detail {
         unsigned result_depth = 0;
         std::vector<std::size_t> evaluating_files;
         member_range bind_body(request next);
+        void bind_pending();
         std::size_t count = 0;
 
         static bool matches(const arguments& patterns, const arguments& actual, substitutions* result = nullptr);
-        std::optional<arguments> deduce(file_semantics& caller, const call_expression& call,
-                                        const candidate& primary, const substitutions* bindings);
+        std::optional<arguments> deduce(file_semantics& caller, const call_expression& call, const candidate& primary, const substitutions* bindings, type_symbol desired = type_symbol::error, type_symbol reflected_owner = type_symbol::error);
     };
 }

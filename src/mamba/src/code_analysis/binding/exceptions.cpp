@@ -1,4 +1,5 @@
 #include <code_analysis/binding/exceptions.h>
+#include <code_analysis/binding/construction.h>
 #include <messages.h>
 
 #include <algorithm>
@@ -17,12 +18,14 @@ namespace mamba {
     }
 
     std::int32_t exception_code(const compilation_context& context, exception_value value) {
-        if (value == import_failure) return import_failure_code;
+        if (value.type == type_symbol::void_type) return import_failure_code - value.ordinal;
         return context.declarations.definition(value.type).first_exception + value.ordinal;
     }
 
     std::string exception_name(const compilation_context& context, exception_value value) {
         if (value == import_failure) return "dynamic_import_error";
+        if (value == empty_optional) return "empty_optional";
+        if (value == bad_cast) return "bad_cast";
         const auto& type = context.declarations.definition(value.type);
         return type.name + "." + type.members.at(value.ordinal);
     }
@@ -35,9 +38,61 @@ namespace mamba::detail {
         class exception_analysis {
             const compilation_context& context;
             const compilation_unit_result& file;
+            std::vector<symbol_id>* dependencies;
+
+            void include_call(symbol_id id, exception_set& result) const {
+                if (dependencies) dependencies->push_back(id);
+                const auto& callee = std::get<function_symbol>(context[id].value);
+                result.insert(callee.exceptions.begin(), callee.exceptions.end());
+            }
 
         public:
-            exception_analysis(const compilation_context& context, const compilation_unit_result& file) : context(context), file(file) {}
+            exception_analysis(const compilation_context& context, const compilation_unit_result& file, std::vector<symbol_id>* dependencies = nullptr)
+                : context(context), file(file), dependencies(dependencies) {}
+
+            void thrown(node_id node, exception_set& result) const {
+                const auto* exception = file.expression_for(node);
+                if (!exception || !is_enum_type(exception->type)) return;
+                if (const auto* ordinal = std::get_if<std::int32_t>(&exception->constant)) result.insert({ exception->type, *ordinal });
+                else for (std::size_t i = 0; i < context.declarations.definition(exception->type).members.size(); ++i)
+                    result.insert({ exception->type, static_cast<std::int32_t>(i) });
+            }
+
+            void operation(node_id node, const syntax_value& value, const bound_expression* bound, exception_set& result) const {
+                const auto* call = std::get_if<call_expression>(&value);
+                if (bound && (bound->transfer == value_transfer::copy || (bound->transfer == value_transfer::copy_payload && call && !call->checked_conversion) || (call && call->base_copy) || (bound->operation && !bound->operation->checked &&
+                    bound->operation->dynamic_target != type_symbol::error)))
+                    for (const auto id : transfer_operations(context, *bound, value).calls) include_call(id, result);
+                if (const auto* op = std::get_if<unary_expression>(&value); op && op->operation == token_kind::await_expression) {
+                    // Direct calls and immutable locals preserve the producer's
+                    // inferred effect. An erased handle can carry any producer.
+                    auto origin = op->operand;
+                    while (const auto id = file.symbol_for(origin)) {
+                        if (id->file_index != file.scope.file_index) break;
+                        const auto* local = std::get_if<variable_symbol>(&context[*id].value);
+                        if (!local || !local->read_only || local->reassigned) break;
+                        const auto* declaration = std::get_if<variable_declaration>(&file.syntax.tree[local->declaration].value);
+                        if (!declaration || declaration->initializer.index >= origin.index) break;
+                        origin = declaration->initializer;
+                    }
+                    const auto producer = file.symbol_for(origin);
+                    if (producer && std::holds_alternative<function_symbol>(context[*producer].value) && context.function_syntax(*producer).asynchronous)
+                        include_call(*producer, result);
+                    else if (const auto* input = file.expression_for(op->operand)) {
+                        for (const auto& [name, candidate] : context.functions) {
+                            if (context.function_syntax(candidate).asynchronous &&
+                                std::get<function_symbol>(context[candidate].value).return_type == input->type)
+                                include_call(candidate, result);
+                        }
+                    }
+                }
+                if (bound && bound->throws_empty) result.insert(empty_optional);
+                if (bound && bound->throws_bad_cast) result.insert(bad_cast);
+                if (call && !call->checked_conversion) {
+                    const auto id = file.symbol_for(node);
+                    if (id && std::holds_alternative<function_symbol>(context[*id].value) && !context.function_syntax(*id).resumable()) include_call(*id, result);
+                }
+            }
 
             void collect(node_id root, exception_set& result) const {
                 std::vector<node_id> pending{ root };
@@ -47,14 +102,20 @@ namespace mamba::detail {
                     const auto& value = file.syntax.tree[node].value;
                     const auto* bound = file.expression_for(node);
                     if (bound && !std::holds_alternative<std::monostate>(bound->constant)) continue;
-                    if (const auto* var = std::get_if<variable_declaration>(&value)) {
+                    operation(node, value, bound, result);
+                    if (const auto* control = std::get_if<control_expression>(&value)) {
+                        if (const auto* graph = file.flow_for(node)) collect(*graph, result);
+                        else pending.push_back(control->statement);
+                    } else if (const auto* exit = std::get_if<return_statement>(&value)) {
+                        if (exit->expression) pending.push_back(*exit->expression);
+                    } else if (const auto* exit = std::get_if<break_statement>(&value)) {
+                        if (exit->expression) pending.push_back(*exit->expression);
+                    } else if (const auto* raised = std::get_if<throw_statement>(&value)) {
+                        pending.push_back(raised->expression);
+                        thrown(raised->expression, result);
+                    } else if (const auto* var = std::get_if<variable_declaration>(&value)) {
                         pending.push_back(var->initializer);
                     } else if (const auto* call = std::get_if<call_expression>(&value)) {
-                        if (const auto id = file.symbol_for(node)) {
-                            if (const auto* fn = std::get_if<function_symbol>(&context[*id].value)) {
-                                result.insert(fn->exceptions.begin(), fn->exceptions.end());
-                            }
-                        }
                         pending.insert(pending.end(), call->arguments.begin(), call->arguments.end());
                     } else if (const auto* selection = std::get_if<match_statement>(&value)) {
                         selection->for_each_child([&](node_id child) { pending.push_back(child); });
@@ -76,7 +137,7 @@ namespace mamba::detail {
                     } else if (const auto* group = std::get_if<parenthesized_expression>(&value)) {
                         pending.push_back(group->expression);
                     } else if (const auto* assign = std::get_if<assignment_expression>(&value)) {
-                        pending.push_back(assign->target);
+                        if (!assign->overloaded_compound()) pending.push_back(assign->target);
                         pending.push_back(assign->value);
                     } else if (const auto* item = std::get_if<subscript_expression>(&value)) {
                         pending.push_back(item->array);
@@ -102,6 +163,12 @@ namespace mamba::detail {
                     const auto& block = graph.blocks[id.index];
                     exception_set raised;
                     for (const auto node : block.operations) collect(node, raised);
+                    if (block.yielded) collect(*block.yielded, raised);
+                    for (const auto& exit : block.expression_exits) if (exit.target) visit(*exit.target);
+                    if (block.loop_exit && std::holds_alternative<unreachable_terminator>(block.terminator)) {
+                        const auto* exit = std::get_if<break_statement>(&file.syntax.tree[*block.loop_exit].value);
+                        if (exit && exit->expression) collect(*exit->expression, raised);
+                    }
                     if (const auto* edge = std::get_if<jump>(&block.terminator)) {
                         visit(edge->target);
                     } else if (const auto* branch = std::get_if<conditional_jump>(&block.terminator)) {
@@ -114,15 +181,7 @@ namespace mamba::detail {
                     } else if (const auto* statement = std::get_if<throw_terminator>(&block.terminator)) {
                         const auto node = statement->expression;
                         collect(node, raised);
-                        const auto* expr = file.expression_for(node);
-                        if (expr && is_enum_type(expr->type)) {
-                            if (const auto* member = std::get_if<std::int32_t>(&expr->constant)) {
-                                raised.insert({ expr->type, *member });
-                            } else {
-                                const auto count = context.declarations.definition(expr->type).members.size();
-                                for (std::size_t i = 0; i < count; ++i) raised.insert({ expr->type, static_cast<std::int32_t>(i) });
-                            }
-                        }
+                        thrown(node, raised);
                     }
                     if (refined) refined->blocks[id.index].handlers.clear();
                     for (const auto& handler : block.handlers) {
@@ -145,6 +204,14 @@ namespace mamba::detail {
                 }
             }
         };
+    }
+
+    exception_set operation_exceptions(const compilation_context& context, const compilation_unit_result& file, node_id node, bool explicit_throw) {
+        exception_analysis analysis(context, file);
+        exception_set raised;
+        if (explicit_throw) analysis.thrown(node, raised);
+        else analysis.operation(node, file.syntax.tree[node].value, file.expression_for(node), raised);
+        return raised;
     }
 
     void infer_exceptions(compilation_context& context) {
@@ -180,25 +247,10 @@ namespace mamba::detail {
             }
         }
         if (!active) return;
-        for (const auto id : pending) {
-            const auto& file = context.files[id.file_index];
-            const auto& tree = file.syntax.tree;
-            const auto body = *context.function_syntax(id).body();
-            for (auto i = body.index; i && tree.nodes[i - 1].span.offset >= tree[body].span.offset; --i) {
-                if (!std::holds_alternative<call_expression>(tree.nodes[i - 1].value)) continue;
-                auto depend = [&](node_id call) {
-                    const auto target = file.symbol_for(call);
-                    if (!target) return;
-                    auto& callers = functions[target->file_index][target->index].callers;
-                    if (callers.empty() || callers.back() != id) callers.push_back(id);
-                };
-                depend({ i - 1 });
-                const auto& call = std::get<call_expression>(tree.nodes[i - 1].value);
-                for (const auto arg : std::span(call.evaluation_order).last(call.defaults_used))
-                    depend(call.arguments[arg]);
-            }
-        }
-
+        // Traverse the same graph for dependencies and exceptions. Implicit
+        // copies, supplied defaults and synthesized operators may have no
+        // call node in the original source range.
+        std::vector<symbol_id> callees;
         while (!pending.empty()) {
             const auto id = pending.front();
             pending.pop_front();
@@ -207,7 +259,31 @@ namespace mamba::detail {
             auto& file = context.files[id.file_index];
             auto& fn = std::get<function_symbol>(file.symbols[id.index].value);
             const auto before = fn.exceptions.size();
-            exception_analysis(context, file).collect(*file.flow_for(fn.declaration), fn.exceptions);
+            callees.clear();
+            for (const auto& [type, witness] : fn.dispatch_targets) {
+                callees.push_back(witness);
+                const auto& exceptions = std::get<function_symbol>(context[witness].value).exceptions;
+                fn.exceptions.insert(exceptions.begin(), exceptions.end());
+            }
+            // A frame defers exceptions until the caller advances it. Each
+            // concrete method can receive any producer of the same type.
+            const bool manual = fn.coroutine_method == "resume" || fn.coroutine_method == "result";
+            if (manual || fn.coroutine_method == "has_next" || fn.coroutine_method == "next") {
+                const auto receiver = std::get<parameter_symbol>(context[fn.parameters.front()].value).type;
+                const auto element = context.declarations.handle_argument(receiver, "std.coroutine.generator_iterator<");
+                for (const auto& [name, candidate] : context.functions) {
+                    if (!context.function_syntax(candidate).yielding) continue;
+                    const auto& producer = std::get<function_symbol>(context[candidate].value);
+                    if (manual ? producer.return_type != receiver : context.declarations.generator_element(producer.return_type) != element) continue;
+                    callees.push_back(candidate);
+                    fn.exceptions.insert(producer.exceptions.begin(), producer.exceptions.end());
+                }
+            }
+            exception_analysis(context, file, &callees).collect(*file.flow_for(fn.declaration), fn.exceptions);
+            for (const auto callee : callees) {
+                auto& callers = functions[callee.file_index][callee.index].callers;
+                if (!std::ranges::contains(callers, id)) callers.push_back(id);
+            }
             if (before == fn.exceptions.size()) continue;
             for (const auto caller : entry.callers) enqueue(caller);
         }
@@ -224,8 +300,22 @@ namespace mamba::detail {
             }
             for (const auto& symbol : file.symbols) {
                 const auto* fn = std::get_if<function_symbol>(&symbol.value);
-                if (!fn || fn->is_noexcept()) continue;
+                if (!fn) continue;
                 const auto& declaration = std::get<function_declaration>(tree[fn->declaration].value);
+                // A concrete virtual body defines its own exception set. Do
+                // not use the union of dispatch targets as the allowed set.
+                if (!declaration.modifiers.abstract && !fn->dispatch_targets.empty() && !declaration.declared_noexcept) {
+                    exception_set allowed;
+                    if (const auto* graph = file.flow_for(fn->declaration)) analysis.collect(*graph, allowed);
+                    for (auto [type, target] : fn->dispatch_targets) {
+                        const auto& raised = std::get<function_symbol>(context[target].value).exceptions;
+                        if (std::ranges::all_of(raised, [&](auto code) { return allowed.contains(code); })) continue;
+                        auto& owner = context.files[target.file_index];
+                        owner.binding_diagnostics.push_back({ context[target].name_span, owner.syntax.language(msg::invalid_override_contract, symbol.name) });
+                        break;
+                    }
+                }
+                if (fn->is_noexcept()) continue;
                 if (declaration.is_lambda) {
                     file.binding_diagnostics.push_back({ symbol.name_span, language(msg::lambda_throw) });
                 } else if (declaration.declared_noexcept || !declaration.machine_target.empty()) {
@@ -255,5 +345,6 @@ namespace mamba::detail {
                 file.evaluated.values.insert_or_assign(i, std::move(result));
             }
         }
+        check_construction(context, true);
     }
 }

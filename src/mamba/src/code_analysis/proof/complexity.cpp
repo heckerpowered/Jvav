@@ -157,7 +157,25 @@ namespace mamba::proof {
             }
 
             bool vector_type(type_symbol t) const {
-                return fn.context.declarations.vector_element(t) != type_symbol::error;
+                // Cost summaries affect reports only. Calls still bind and execute
+                // through the ordinary library declarations.
+                if (!is_class_type(t)) return false;
+                const auto& record = fn.context.declarations.native_definition(t);
+                if (!record.name.starts_with("std.collections.vector<") || record.type_arguments.size() != 2) return false;
+                const auto allocator = record.type_arguments[1].type;
+                return is_struct_type(allocator) && fn.context.declarations.native_definition(allocator).name.starts_with("std.memory.allocator.allocator<");
+            }
+
+            std::string_view sequence_method(node_id node, const call_expression& call) const {
+                if (!call.method || call.arguments.empty() || !vector_type(type(call.arguments.front()))) return {};
+                const auto id = fn.file.symbol_for(node);
+                if (!id || !std::holds_alternative<function_symbol>(fn.context[*id].value)) return {};
+                // Generic member linkage is Owner$method$signature$Tinstance.
+                const std::string_view linkage = fn.context[*id].name;
+                const auto separator = linkage.find('$');
+                if (separator == linkage.npos) return {};
+                const auto member = linkage.substr(separator + 1);
+                return member.substr(0, member.find('$'));
             }
 
             bool sequence(type_symbol t) const {
@@ -174,7 +192,7 @@ namespace mamba::proof {
                 node = ungroup(node);
                 if (const auto* call = get<call_expression>(node); call && !call->arguments.empty() &&
                     (call->instruction == instruction_kind::text_size || call->instruction == instruction_kind::text_bytes ||
-                     call->instruction == instruction_kind::vector_size)) return name(call->arguments.front());
+                     sequence_method(node, *call) == "size")) return name(call->arguments.front());
                 if (const auto* access = get<unary_expression>(node); access && access->operation == dot &&
                     is_array_type(type(access->operand))) return name(access->operand);
                 if (get<qualified_name_expression>(node)) {
@@ -471,16 +489,15 @@ namespace mamba::proof {
                 return summary;
             }
 
-            extent vector_operation(const call_expression& call, std::span<const extent> inputs) {
+            extent vector_operation(std::string_view method, const call_expression& call, std::span<const extent> inputs) {
                 const auto owner = name(call.arguments.front());
                 if (!owner || !locals.contains(*owner)) {
                     result.unknown_call();
                     return {};
                 }
                 auto& slot = locals.at(*owner);
-                using enum instruction_kind;
-                if (call.instruction == vector_size) return slot.value;
-                if (call.instruction == vector_version || call.instruction == vector_capacity) return {};
+                if (method == "size") return slot.value;
+                if (method == "version" || method == "capacity" || method == "empty") return {};
                 ++slot.writes;
                 if (!slot.buffer || slot.exposed) {
                     result.unknown_call();
@@ -488,14 +505,7 @@ namespace mamba::proof {
                     return {};
                 }
                 auto& buffer = *slot.buffer;
-                const auto provider = fn.context.vector_providers.find(type(call.arguments.front()));
-                if (provider == fn.context.vector_providers.end() ||
-                    std::get<function_symbol>(fn.context[provider->second.allocate].value).allocation != allocation_effect::allocate) {
-                    result.unknown_call();
-                    slot.value = {};
-                    return {};
-                }
-                if (call.instruction == vector_reserve) {
+                if (method == "reserve" && inputs.size() == 2) {
                     const auto request = inputs[1].size;
                     // Multiple user-directed reserves need not grow geometrically.
                     if (buffer.depth != loops.size() || !buffer.reserved.zero() || !slot.value.size.zero() || conditional) {
@@ -509,7 +519,7 @@ namespace mamba::proof {
                         else buffer.reserve_source.reset();
                         buffer.capacity = buffer.capacity + request;
                     }
-                } else if (call.instruction == vector_push) {
+                } else if (method == "push_back") {
                     const auto additions = repetitions(buffer.depth);
                     // Equal growth rates do not imply sufficient capacity
                     // (e.g. reserve(n / 2) followed by n pushes).
@@ -533,12 +543,23 @@ namespace mamba::proof {
                     const auto i = callee.parameter_at(step);
                     inputs[i] = visit(callee.arguments[i]);
                 }
+                if (target && vector_type(type(node)) && !callee.method && !callee.invoke_value) {
+                    const auto id = fn.file.symbol_for(node);
+                    if (id && std::holds_alternative<function_symbol>(fn.context[*id].value) &&
+                        fn.context.function_syntax(*id).constructor != constructor_kind::none) {
+                        target->buffer = storage{ growth::one(), {}, times, loops.size(), true };
+                        return extent::fixed(0);
+                    }
+                }
                 if (fn.file.indirect_calls.contains(node.index) || callee.invoke_value ||
                     fn.file.instruction_calls.contains(node.index) || callee.defaults_used) {
                     result.unknown_call();
                     return {};
                 }
-                if (vector_instruction(callee.instruction)) return vector_operation(callee, inputs);
+                const auto method = sequence_method(node, callee);
+                if (method == "size" || method == "capacity" || method == "empty" || method == "version" ||
+                    method == "push_back" || method == "pop_back" || method == "reserve" || method == "clear")
+                    return vector_operation(method, callee, inputs);
                 if (text_instruction(callee.instruction)) {
                     if (inputs.empty()) return {};
                     if (callee.instruction == text_construct && !is_string_view(type(node)) &&
@@ -560,10 +581,6 @@ namespace mamba::proof {
                 }
                 const auto id = fn.file.symbol_for(node);
                 if (!id) {
-                    if (vector_type(type(node)) && target) {
-                        target->buffer = storage{ growth::one(), {}, times, loops.size(), true };
-                        return extent::fixed(0);
-                    }
                     if (is_class_type(type(node))) allocate(growth::one(), times, true, output);
                     else if (!is_struct_type(type(node)) && !is_integer(type(node))) result.unknown_call();
                     return {};

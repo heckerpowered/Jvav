@@ -109,7 +109,8 @@ with tempfile.TemporaryDirectory() as directory:
     output = compile_sources('fun f(c: bool) { if (c) return 1\n return "no" }', diagnostic="cannot deduce a common return type")
     assert "this return has type int" in output, output
     compile_sources("fun f(c: bool) { if (c) return\n return 1 }", diagnostic="cannot deduce a common return type")
-    compile_sources("fun f(x: int64, c: bool) { if (c) return x\n return 1.0 }", diagnostic="cannot deduce a common return type")
+    compile_sources("fun f(x: int64, c: bool) { if (c) return x\n return 1.0 }", diagnostic="cannot prove the int64 value is exactly representable")
+    compile_sources("fun f(x: int64) { if (x >= 0 && x <= 9007199254740992) return x\n return 1.0 }\nfun use(): double = f(42)")
     compile_sources("distinct depth = int\nfun f(c: bool, x: depth) { if (c) return x\n return 1 }", diagnostic="cannot deduce a common return type")
     compile_sources("fun f(c: bool) { if (c) return 1 }", diagnostic="not all paths")
     compile_sources("fun loop(x) = loop(x)\nfun use() = loop(1)", diagnostic="recursive call")

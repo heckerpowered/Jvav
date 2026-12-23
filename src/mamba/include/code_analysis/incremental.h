@@ -3,6 +3,7 @@
 #include <code_analysis/compilation.h>
 
 #include <memory>
+#include <set>
 
 namespace mamba {
     struct source_revision {
@@ -10,11 +11,21 @@ namespace mamba {
         // Set only for identical bytes in the preceding result. Each previous
         // index may occur once. A file may move when the input order changes.
         std::optional<std::size_t> previous_index;
+        // Bind signatures for completion dependencies and preindexed providers.
+        // A change of role invalidates the previous binding, even for identical text.
+        bool dependency = false;
+        // Module identity is independent of the namespace and import graph.
+        std::string_view module{};
+        // A provider indexed only for auto-imports contributes no linker symbols.
+        bool index_only = false;
     };
 
     class incremental_compilation {
     public:
-        explicit incremental_compilation(language_pack language = {}, bool trace_evaluation = false);
+        // Completion sessions stop after binding. Their results are only for
+        // name lookup, never for diagnostics, proofs or code generation.
+        enum class purpose { full, completion };
+        explicit incremental_compilation(language_pack language = {}, bool trace_evaluation = false, purpose target = purpose::full);
         ~incremental_compilation();
 
         // Supply the complete input order. Text is borrowed until return.
@@ -26,6 +37,7 @@ namespace mamba {
         [[nodiscard]] const compilation_context& result() const noexcept { return context; }
 
     private:
+        std::vector<std::size_t> bind(std::span<const source_revision> sources, const c_header_calls& c_calls, std::set<std::string, std::less<>> namespaces);
         struct cache;
         std::unique_ptr<cache> previous;
         compilation_context context;

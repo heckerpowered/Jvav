@@ -4,30 +4,38 @@
 #include <algorithm>
 
 namespace mamba {
+    // Encode resolved names, not type table indices. File and declaration
+    // order must not affect the symbol chosen by separately emitted calls.
+    void detail::append_overload_type(std::string& name, const declaration_index& declarations, type_symbol type, std::optional<std::size_t> scalar) {
+        const auto distinct = scalar && declarations.scalars[*scalar].distinct();
+        const auto spelling = distinct ? declarations.scalars[*scalar].name : declarations.spelling(type);
+        name += distinct ? "$d" : "$t";
+        for (const unsigned char c : spelling) {
+            if (('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || ('0' <= c && c <= '9')) {
+                name += c;
+            } else {
+                constexpr auto hex = "0123456789abcdef";
+                name += '_';
+                name += hex[c >> 4];
+                name += hex[c & 15];
+            }
+        }
+    }
+
     namespace {
-        // Encode resolved names, not type table indices. File and declaration
-        // order must not affect the symbol chosen by separately emitted calls.
         std::string overload_name(const compilation_context& context, symbol_id id) {
             const auto& item = context[id];
-            if (!context.function_syntax(id).patterns.empty()) return item.name + "$template";
+            if (!context.function_syntax(id).patterns.empty()) return context.template_key(id) + "$template";
             std::string name = item.name + "$overload";
             for (const auto param : std::get<function_symbol>(item.value).parameters) {
                 const auto& symbol = context[param];
-                const auto type = std::get<parameter_symbol>(symbol.value).type;
-                const auto distinct = symbol.scalar && context.declarations.scalars[*symbol.scalar].distinct();
-                const auto spelling = distinct ? context.declarations.scalars[*symbol.scalar].name : context.declarations.spelling(type);
-                name += distinct ? "$d" : "$t";
-                for (const unsigned char c : spelling) {
-                    if (('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || ('0' <= c && c <= '9')) {
-                        name += c;
-                    } else {
-                        constexpr auto hex = "0123456789abcdef";
-                        name += '_';
-                        name += hex[c >> 4];
-                        name += hex[c & 15];
-                    }
-                }
+                const auto& value = std::get<parameter_symbol>(symbol.value);
+                if (context.function_syntax(id).overloaded_operator != token_kind::bad_token && value.reference)
+                    name += value.borrow == borrow_kind::mut ? "$mutref" : "$ref";
+                detail::append_overload_type(name, context.declarations, value.type, symbol.scalar);
             }
+            if (context.function_syntax(id).overloaded_operator == token_kind::conversion_operator)
+                detail::append_overload_type(name, context.declarations, std::get<function_symbol>(item.value).return_type, item.scalar);
             return name;
         }
 
@@ -45,7 +53,7 @@ namespace mamba {
             const auto& previous = context.function_syntax(first);
             const auto& next = context.function_syntax(id);
             const auto& name = context[id].name;
-            if (name == "main" || previous.external() || next.external() || previous.is_static != next.is_static)
+            if (name == "main" || previous.external() || next.external() || (previous.is_static != next.is_static && next.overloaded_operator == token_kind::bad_token))
                 return first;
 
             auto linkage = overload_name(context, id);
@@ -84,6 +92,22 @@ namespace mamba {
                 file.binding_diagnostics.push_back(std::move(issue));
             }
         }
+    }
+
+    type_symbol compilation_context::declaring_receiver(type_symbol receiver, symbol_id method) const {
+        const auto& fn = function_syntax(method);
+        if (!fn.has_receiver() || fn.extension || fn.interface_default) return receiver;
+        for (auto type = receiver; is_native_type(type);) {
+            const auto& record = declarations.native_definition(type);
+            if (record.object || record.closure_environment) break;
+            if (record.file_index == method.file_index) {
+                const auto& syntax = files[record.file_index].syntax.tree[node_id{ record.node_index }];
+                const auto* declaration = std::get_if<native_type_declaration>(&syntax.value);
+                if (declaration && declaration->name.offset == fn.owner.offset) return type;
+            }
+            type = record.base;
+        }
+        return receiver;
     }
 
     std::optional<symbol_id> compilation_context::corresponding_function(const compilation_context& original, symbol_id id) const {

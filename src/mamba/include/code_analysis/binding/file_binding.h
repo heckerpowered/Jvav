@@ -17,6 +17,8 @@ namespace mamba::detail {
         std::map<std::string, std::vector<node_id>, std::less<>> pending_calls;
         std::size_t next_member_start = 0;
         std::vector<member_range> deferred_members;
+        std::set<std::size_t> constant_bodies;
+        void expand_body(member_range member);
         std::unordered_map<std::size_t, member_range> pending_results;
         std::vector<member_range> machine_members;
         std::vector<member_range> template_members;
@@ -28,6 +30,9 @@ namespace mamba::detail {
         void resolve_calls();
 
         bool waiting_for_types = false;
+        // In completion dependencies the caller needs signatures. Bodies
+        // with inferred results or compile-time evaluation are still needed.
+        bool signatures_only = false;
         void bind_parsed_member(std::size_t index, node_id member, std::span<const syntax_node> nodes);
         void bind_remaining(std::size_t index);
         void finish();
@@ -41,6 +46,10 @@ namespace mamba::detail {
             if (!pending_results.empty())
                 if (const auto id = semantics.file.symbol_for(member.root)) pending_results.erase(id->index);
 
+            if (constant_bodies.erase(member.root.index)) {
+                expand_body(member);
+                return;
+            }
             const bool lower = function != nullptr;
             semantics.bind(nodes, member);
             // An inferred callee can append template instances to the file.
@@ -53,15 +62,16 @@ namespace mamba::detail {
 
         void lower_member(std::span<const syntax_node> nodes, member_range member) {
             lower_function(semantics.file, nodes, member.root);
-            effects.collect(semantics.file, nodes, member);
+            effects.collect(semantics.context, semantics.file, nodes, member);
         }
     };
 
     void infer_receivers(compilation_context& context);
     void bind_heap_provider(compilation_context& context);
-    void bind_native_imports(compilation_context& context);
+    void bind_native_imports(compilation_context& context, const std::set<std::size_t>& index_only = {});
     void bind_loop_specializations(compilation_context& context, const std::function<std::string_view(std::size_t)>& source);
-    void finish_bindings(std::span<file_binding*> files);
+    void finish_bindings(std::span<file_binding*> files, template_registry& templates);
+    void append_overload_type(std::string& name, const declaration_index& declarations, type_symbol type, std::optional<std::size_t> scalar);
     void publish_constants(compilation_context& context, std::size_t index, bool diagnose_duplicates = true);
     void publish_functions(compilation_context& context, std::span<const symbol_id> functions, std::string_view source, bool diagnose_duplicates = true);
 } // namespace mamba::detail

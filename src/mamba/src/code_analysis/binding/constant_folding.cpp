@@ -76,7 +76,8 @@ namespace mamba::detail {
             return static_cast<std::int32_t>(value);
         }
 
-        constant_value checked_real(double value) {
+        template<typename T>
+        constant_value checked_real(T value) {
             if (!std::isfinite(value)) {
                 return {};
             }
@@ -115,7 +116,8 @@ namespace mamba::detail {
             }
         }
 
-        constant_value fold(token_kind operation, double left, double right) {
+        template<typename T>
+        constant_value fold(token_kind operation, T left, T right) {
             switch (operation) {
                 case plus: return checked_real(left + right);
                 case minus: return checked_real(left - right);
@@ -153,24 +155,50 @@ namespace mamba::detail {
     constant_value fold_unary(const bound_operator& op, const constant_value& operand) {
         const auto operation = op.operation;
         if (operation == dot) {
+            if (is_optional(op.operand_type)) {
+                if (const auto* value = std::get_if<constant_array>(&operand)) return !(*value)->elements.empty();
+                return {};
+            }
             if (is_machine_record(op.operand_type) || is_struct_type(op.operand_type)) {
                 const auto* record = std::get_if<constant_array>(&operand);
-                return record ? (*record)->elements.at(op.field_index) : constant_value{};
+                if (!record) return {};
+                const auto* field = &(*record)->elements.at(op.field_index);
+                if (op.storage_path) {
+                    for (const auto& step : *op.storage_path) {
+                        const auto* nested = std::get_if<constant_array>(field);
+                        if (!nested || step.index >= (*nested)->elements.size()) return {};
+                        field = &(*nested)->elements[step.index];
+                    }
+                }
+                return op.bit_projection() ? fold_integer_cast(*field, op.result_type, op.bit_offset) : *field;
             }
             if (const auto* reg = std::get_if<register_literal>(&operand); reg && reg->encoding) {
                 return sized_integer{ op.result_type, std::to_string(*reg->encoding) };
             }
             return fold_length(operand);
         }
-        if (operation == open_parenthesis && op.result_type == type_symbol::real) return operand;
+        if (operation == unwrap) {
+            const auto* array = std::get_if<constant_array>(&operand);
+            return array && !(*array)->elements.empty() ? (*array)->elements.front() : constant_value{};
+        }
+        if (operation == open_parenthesis && op.checked) return fold_checked_cast(operand, element_type(op.result_type));
+        if (operation == open_parenthesis && (is_floating(op.operand_type) || is_floating(op.result_type)))
+            return fold_floating_cast(operand, op.result_type);
         if (operation == open_parenthesis || operation == open_bracket) {
             return fold_integer_cast(operand, op.result_type, op.bit_offset);
         }
         if (operation == plus) return operand;
         if (const auto* value = std::get_if<sized_integer>(&operand)) return fold_integer(operation, *value);
         if (const auto* value = std::get_if<std::int32_t>(&operand)) {
+            if (operation == less) return *value == 0;
+            if (operation == greater) return *value == 2;
+            if (operation == less_equals) return *value == 0 || *value == 1;
+            if (operation == greater_equals) return *value == 1 || *value == 2;
             if (operation == minus) return wrap_integer(-static_cast<std::int64_t>(*value));
             if (operation == tilde) return ~*value;
+        }
+        if (const auto* value = std::get_if<float>(&operand)) {
+            if (operation == minus) return -*value;
         }
         if (const auto* value = std::get_if<double>(&operand)) {
             if (operation == minus) return -*value;
@@ -204,6 +232,7 @@ namespace mamba::detail {
         if (const auto* value = std::get_if<sized_integer>(&left)) return fold_integer(operation, *value, std::get<sized_integer>(right));
 
         if (const auto* value = std::get_if<std::int32_t>(&left)) return fold(operation, *value, std::get<std::int32_t>(right));
+        if (const auto* value = std::get_if<float>(&left)) return fold(operation, *value, std::get<float>(right));
         if (const auto* value = std::get_if<double>(&left)) return fold(operation, *value, std::get<double>(right));
         if (const auto* value = std::get_if<bool>(&left)) return fold(operation, *value, std::get<bool>(right));
         if (const auto* value = std::get_if<constant_string>(&left)) {

@@ -11,6 +11,8 @@ namespace mamba::detail {
             symbol_id function;
             std::size_t expression;
             std::size_t file;
+            // Conversion of an existing closure value, not a fresh capture.
+            type_symbol source_record = type_symbol::error;
         };
         struct family {
             type_symbol signature;
@@ -24,6 +26,9 @@ namespace mamba::detail {
             std::map<key, key> bindings;
             std::map<key, key> values;
             std::map<key, key> calls;
+            // Presence tests and type tests have Boolean results, but use the
+            // representation of the function being tested.
+            std::map<key, key> operations;
         };
         std::vector<family> families;
         std::vector<unit> units;

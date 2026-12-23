@@ -81,7 +81,7 @@ namespace mamba::proof {
             text.replace(range.offset, range.length, replacement);
             std::vector<std::string_view> next(sources.begin(), sources.end());
             next[fn.id.file_index] = text;
-            const auto rewritten = analyze_sources(next, {}, fn.language(), fn.context.c_calls);
+            const auto rewritten = analyze_sources(next, {}, fn.language(), fn.context.c_calls, fn.context.modules);
             const auto id = rewritten.corresponding_function(fn.context, fn.id);
             if (!id || id->file_index != fn.id.file_index) return false;
             for (const auto& file : rewritten.files)
@@ -138,7 +138,8 @@ namespace mamba::proof {
                 if (indent.find_first_not_of(" \t") != std::string::npos) indent = "    ";
                 const std::string next = (source.contains("\r\n") ? "\r\n" : "\n") + indent;
                 const auto inner = next + (indent.starts_with('\t') ? "\t" : "    ");
-                const auto replacement = "while (" + b + " != 0) {" + inner + "val " + remainder + " = " + a + " % " + b +
+                const auto locals = "var " + a + " = " + a + next + "var " + b + " = " + b + next;
+                const auto replacement = locals + "while (" + b + " != 0) {" + inner + "val " + remainder + " = " + a + " % " + b +
                     inner + a + " = " + b + inner + b + " = " + remainder + next + "}" + next + "return " + a;
                 if (verified(fn, sources, range, replacement)) return rewrite{ range, replacement, fn.language()(msg::rewrite_gcd) };
             }

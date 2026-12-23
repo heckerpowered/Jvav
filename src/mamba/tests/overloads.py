@@ -145,7 +145,7 @@ fun bad() = apply({ x -> x })
 struct box : converter {
     val n: int
     fun read(i: int): int = this.n + i
-    fun read(v: bool): bool = v
+    override fun read(v: bool): bool = v
     fun apply(f: (int) -> int, x: int) = f(x)
     fun apply(f: (bool) -> bool, x: bool) = f(x)
     static fun make(x: int) = 1

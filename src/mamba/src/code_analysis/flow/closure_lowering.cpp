@@ -83,9 +83,15 @@ namespace mamba::detail {
             }
 
             node_id zero(type_symbol type) {
-                if (is_function_pointer(type)) return append(null_expression{}, bound_expression{ type });
+                if (is_struct_type(type)) {
+                    std::vector<node_id> fields;
+                    for (const auto& field : context.declarations.native_definition(type).fields) fields.push_back(zero(field.second));
+                    return append(call_expression{ site, std::move(fields) }, bound_expression{ type });
+                }
+                if (is_function_pointer(type) || is_optional(type)) return append(null_expression{}, bound_expression{ type });
                 constant_value value;
                 if (type == boolean) value = false;
+                else if (type == single) value = 0.0f;
                 else if (type == real) value = 0.0;
                 else if (type == integer || is_enum_type(type)) value = std::int32_t(0);
                 else value = sized_integer{ type, "0" };
@@ -118,7 +124,12 @@ namespace mamba::detail {
             }
 
             node_id pack(symbol_id record, type_symbol storage, type_symbol type, unsigned& next, const alternative& body) {
-                if (!is_struct_type(type)) return field(name(record, storage), storage, body.fields.at(next++));
+                if (!is_struct_type(type)) {
+                    const auto value = name(record, storage);
+                    if (body.producer.source_record == error) return field(value, storage, body.fields.at(next++));
+                    const auto snapshot = field(value, storage, body.fields.front());
+                    return field(snapshot, body.producer.source_record, next++);
+                }
                 std::vector<node_id> args;
                 for (const auto& [field, part] : context.declarations.native_definition(type).fields)
                     args.push_back(pack(record, storage, part, next, body));
@@ -132,7 +143,9 @@ namespace mamba::detail {
             std::vector<environment> layouts;
 
             type_symbol lowered_type(key slot, type_symbol type) const {
-                return layouts[slot].type == error ? type : layouts[slot].type;
+                if (layouts[slot].type == error) return type;
+                if (is_optional(type)) return optional_of(lowered_type(slot, element_type(type)));
+                return is_function_pointer(type) ? layouts[slot].type : type;
             }
 
             type_symbol component(key slot, key position, type_symbol fallback) const {
@@ -142,6 +155,10 @@ namespace mamba::detail {
             }
 
             std::span<const closure_capture> captures(const alternative& body) const {
+                if (body.producer.source_record != error) {
+                    const auto& record = context.declarations.native_definition(body.producer.source_record);
+                    return context.files[record.file_index].closures.at(record.node_index).captures;
+                }
                 const auto& closures = context.files[body.producer.file].closures;
                 const auto found = closures.find(body.producer.expression);
                 return found == closures.end() ? std::span<const closure_capture>{} : found->second.captures;
@@ -159,9 +176,21 @@ namespace mamba::detail {
                 auto& storage = layouts[slot];
                 const auto& producers = plan.families[slot].producers;
                 auto& declarations = context.declarations;
+                const auto& first = producers.front();
+                const auto type = context.files[first.file].expression_for({ first.expression })->type;
+                if (is_struct_type(type) && declarations.callable_type(type) != error) {
+                    // Generic fields already use this layout. The capture
+                    // leaves occupy consecutive fields in declaration order.
+                    storage.type = type;
+                    auto& body = storage.cases.emplace_back(first, std::vector<unsigned>{});
+                    const auto count = declarations.native_definition(type).fields.size();
+                    for (unsigned i = 0; i < count; ++i) body.fields.push_back(i);
+                    return;
+                }
                 storage.type = static_cast<type_symbol>(first_struct_type + declarations.native_types.size());
                 native_type record{ "$environment$" + std::to_string(slot), producers.front().file, producers.front().expression, {} };
                 record.closure_environment = true;
+                record.final_ = true;
                 if (producers.size() > 1) record.fields.emplace_back("tag", integer);
                 // Distinct alternatives share a field whenever its type agrees.
                 // Each alternative can occupy it only once.
@@ -170,7 +199,7 @@ namespace mamba::detail {
                     auto& body = storage.cases.emplace_back(producer, std::vector<unsigned>{});
                     std::map<type_symbol, unsigned> used;
                     auto insert = [&](this auto& self, type_symbol type) -> void {
-                        if (is_struct_type(type)) {
+                        if (is_struct_type(type) && type != producer.source_record) {
                             for (const auto& [field, part] : declarations.native_definition(type).fields) self(part);
                             return;
                         }
@@ -182,7 +211,8 @@ namespace mamba::detail {
                         }
                         body.fields.push_back(indices[n]);
                     };
-                    for (const auto& capture : captures(body)) insert(capture_type(capture));
+                    if (producer.source_record != error) insert(producer.source_record);
+                    else for (const auto& capture : captures(body)) insert(capture_type(capture));
                 }
                 if (record.fields.empty()) record.fields.emplace_back("tag", integer);
                 record.access.resize(record.fields.size(), field_access::val);
@@ -207,13 +237,30 @@ namespace mamba::detail {
                 for (auto [symbol, slot] : slots.bindings) {
                     if (layouts[slot].type == error) continue;
                     auto& binding = file.symbols[symbol].value;
-                    if (auto* var = std::get_if<variable_symbol>(&binding)) var->type = layouts[slot].type;
-                    else if (auto* fn = std::get_if<function_symbol>(&binding)) fn->return_type = layouts[slot].type;
-                    else std::get<parameter_symbol>(binding).type = layouts[slot].type;
+                    if (auto* var = std::get_if<variable_symbol>(&binding)) var->type = lowered_type(slot, *var->type);
+                    else if (auto* fn = std::get_if<function_symbol>(&binding)) fn->return_type = lowered_type(slot, fn->return_type);
+                    else {
+                        auto& param = std::get<parameter_symbol>(binding);
+                        param.type = lowered_type(slot, param.type);
+                    }
                 }
                 for (auto [i, slot] : slots.values) {
                     if (layouts[slot].type == error) continue;
-                    file.expressions[i]->type = layouts[slot].type;
+                    auto& value = *file.expressions[i];
+                    value.type = lowered_type(slot, value.type);
+                    value.narrowed_from = lowered_type(slot, value.narrowed_from);
+                    value.conversion_target = lowered_type(slot, value.conversion_target);
+                    if (value.conversion == implicit_conversion::interface_wrap) context.erased_types.insert(value.type);
+                    if (value.conversion == implicit_conversion::borrow_erased) context.erased_borrows.insert(value.type);
+                    file.evaluated.values.erase(i);
+                }
+                for (auto [i, slot] : slots.operations) {
+                    auto& operation = file.expressions[i]->operation;
+                    if (!operation || layouts[slot].type == error) continue;
+                    operation->operand_type = lowered_type(slot, operation->operand_type);
+                    operation->result_type = lowered_type(slot, operation->result_type);
+                    operation->dynamic_target = lowered_type(slot, operation->dynamic_target);
+                    if (context.declarations.erased(operation->dynamic_target)) context.erased_types.insert(operation->operand_type);
                     file.evaluated.values.erase(i);
                 }
             }
@@ -229,10 +276,14 @@ namespace mamba::detail {
                 const node_id unused{ std::size_t(-1) };
                 std::vector<node_id> args(fields.size(), unused);
                 if (storage.cases.size() > 1) args.front() = build.number(index);
-                unsigned next = 0;
-                for (const auto& input : captures(body)) {
-                    const auto type = capture_type(input);
-                    build.unpack(build.capture(input.source, type), type, args, next, body);
+                if (body.producer.source_record != error) {
+                    args[body.fields.front()] = std::get<parenthesized_expression>(nodes[node].value).expression;
+                } else {
+                    unsigned next = 0;
+                    for (const auto& input : captures(body)) {
+                        const auto type = capture_type(input);
+                        build.unpack(build.capture(input.source, type), type, args, next, body);
+                    }
                 }
                 for (unsigned i = 0; i < args.size(); ++i)
                     if (args[i].index == unused.index) args[i] = build.zero(fields[i].second);

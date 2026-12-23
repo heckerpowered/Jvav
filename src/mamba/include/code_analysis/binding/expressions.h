@@ -10,8 +10,15 @@
 
 namespace mamba {
     enum class value_category { lvalue, xvalue, prvalue };
-    enum class implicit_conversion { identity, integer_to_double, integer_width_change, borrow_text };
+    enum class implicit_conversion { identity, integer_to_double, integer_to_float, float_to_double, integer_width_change, borrow_text, optional_wrap, variant_wrap, interface_wrap, upcast, borrow_erased };
     enum class operand_property { bit_width, is_signed, is_constant, constant, operation, left, right };
+
+    // Each step selects an inline record field or fixed-array element.
+    struct storage_step {
+        type_symbol owner;
+        std::size_t index;
+        bool operator==(const storage_step&) const = default;
+    };
 
     // A compound assignment records its underlying binary operation.
     // Shifts and pointer offsets retain their independent integer type.
@@ -20,12 +27,17 @@ namespace mamba {
         type_symbol operand_type;
         type_symbol result_type;
         type_symbol shift_count_type = type_symbol::error;
-        // A bit slice and an architecture field selection are distinct projections.
-        union {
-            unsigned bit_offset = 0;
-            std::size_t field_index;
-        };
+        std::size_t field_index = 0;
+        unsigned bit_offset = 0;
+        // For mapped fields field_index still identifies the physical field.
+        type_symbol bit_storage = type_symbol::error;
+        std::optional<field_access> mapped_access;
+        std::shared_ptr<const std::vector<storage_step>> storage_path;
+        bool bit_projection() const { return bit_storage != type_symbol::error; }
         std::optional<operand_property> property;
+        bool variant_test = false;
+        bool checked = false;
+        type_symbol dynamic_target = type_symbol::error;
     };
 
     // monostate means that evaluation is still required. Strings are owned
@@ -55,13 +67,31 @@ namespace mamba {
         std::size_t symbol = 0;
         bool operator==(const static_address&) const = default;
     };
-    using constant_value = std::variant<std::monostate, std::int32_t, double, bool, constant_string, sized_integer, constant_array, register_literal, operand_reference, static_address>;
+    using constant_value = std::variant<std::monostate, std::int32_t, double, float, bool, constant_string, sized_integer, constant_array, register_literal, operand_reference, static_address>;
 
     struct array_value {
         std::vector<constant_value> elements;
     };
 
+    struct template_argument {
+        type_symbol type;
+        std::optional<std::size_t> scalar;
+        constant_value value; // monostate denotes a type argument
+        bool read_only = false;
+        std::string record_template{};
+        bool operator==(const template_argument& other) const;
+    };
+
+    std::string floating_literal(float value);
+    std::string floating_literal(double value);
+
     [[nodiscard]] constant_value resize_integer(const constant_value& value, type_symbol target);
+
+    // A checked call returning a reference copies its payload only on
+    // success. The optional itself is a newly constructed value.
+    enum class value_transfer { none, copy, move, relocate, copy_payload };
+
+    enum class field_write { assignment, initialization, conditional_initialization };
 
     struct bound_expression {
         type_symbol type = type_symbol::error;
@@ -70,16 +100,45 @@ namespace mamba {
         std::optional<bound_operator> operation = std::nullopt;
         implicit_conversion conversion = implicit_conversion::identity;
         bool evaluated_void = false;
-        type_symbol integer_target = type_symbol::error;
+        type_symbol conversion_target = type_symbol::error;
         std::optional<std::size_t> scalar{};
         bool noreturn = false;
+        // Present on data enum constructors and their match labels only.
+        std::optional<std::size_t> variant_index{};
+        type_symbol narrowed_from = type_symbol::error;
+        bool throws_empty = false;
+        bool throws_bad_cast = false;
+        bool optional_exit = false;
+        value_transfer transfer = value_transfer::none;
+        field_write write = field_write::assignment;
+        bool initializes_field() const { return write == field_write::initialization; }
+        bool reference_result = false;
 
         // type and constant describe the original expression. Only the parent
         // sees the conversion required by an operator, parameter or destination.
         [[nodiscard]] type_symbol converted_type() const noexcept {
+            if (noreturn && conversion_target != type_symbol::error) return conversion_target;
             if (conversion == implicit_conversion::borrow_text) return text_view(type);
-            if (conversion == implicit_conversion::integer_width_change) return integer_target;
-            return conversion == implicit_conversion::integer_to_double ? type_symbol::real : type;
+            if (conversion == implicit_conversion::upcast || conversion == implicit_conversion::borrow_erased ||
+                conversion == implicit_conversion::integer_width_change || conversion == implicit_conversion::interface_wrap ||
+                conversion == implicit_conversion::optional_wrap || conversion == implicit_conversion::variant_wrap)
+                return conversion_target;
+            if (conversion == implicit_conversion::integer_to_float) return type_symbol::single;
+            if (conversion == implicit_conversion::float_to_double || conversion == implicit_conversion::integer_to_double) return type_symbol::real;
+            return type;
+        }
+
+        void apply_conversion(implicit_conversion kind, type_symbol target) {
+            // A contextual null denotes absence. A typed pointer, even
+            // one whose address is zero, is a present payload.
+            if (kind == implicit_conversion::optional_wrap && type == type_symbol::null_pointer) {
+                type = target;
+                constant = std::make_shared<array_value>();
+                conversion = implicit_conversion::identity;
+                return;
+            }
+            conversion = kind;
+            conversion_target = target;
         }
 
         [[nodiscard]] constant_value convert(const constant_value& value) const;

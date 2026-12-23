@@ -75,6 +75,8 @@ namespace mamba {
 
         std::vector<diagnostic_note> requirements{};
         bool custom_assertion = false;
+        // Set only when an explicit numeric cast at span is a valid fix.
+        type_symbol numeric_cast = type_symbol::error;
         bool has_context() const { return instance || !candidates.empty() || selected || argument || !requirements.empty(); }
     };
 
@@ -84,6 +86,39 @@ namespace mamba {
         std::unordered_map<std::size_t, bound_expression> values;
         std::unordered_map<std::size_t, std::size_t> callees;
         std::unordered_map<std::size_t, control_flow_graph> flows;
+
+        // Extra checks for as? when flow analysis knows an extent. A failed
+        // check still evaluates the source address and all its side effects.
+        struct insufficient_storage {};
+        struct pointer_origin {
+            enum class kind { parameter, expression, array };
+            kind source;
+            std::size_t index;
+            bool operator==(const pointer_origin&) const = default;
+        };
+        struct offset_limit {
+            pointer_origin base;
+            std::size_t last;
+        };
+        struct count_limit {
+            symbol_id count;
+            std::size_t minimum;
+            std::optional<pointer_origin> base;
+            std::size_t stride;
+        };
+        struct array_limit {
+            std::size_t index;
+            std::size_t stride;
+            std::size_t required_bytes;
+        };
+        using pointer_limit = std::variant<insufficient_storage, offset_limit, count_limit, array_limit>;
+        std::unordered_map<std::size_t, pointer_limit> pointer_limits;
+        std::set<std::size_t> pointer_origins;
+
+        void clear_pointer_checks() {
+            pointer_limits.clear();
+            pointer_origins.clear();
+        }
     };
 
     struct function_instance {
@@ -96,13 +131,6 @@ namespace mamba {
         // Only the first occurrence of each parameter introduces a name.
         std::vector<source_span> parameters;
         bool constrained = false;
-    };
-
-    struct template_argument {
-        type_symbol type;
-        std::optional<std::size_t> scalar;
-        constant_value value; // monostate denotes a type argument
-        bool read_only = false;
     };
 
     struct fold_step {
@@ -147,7 +175,24 @@ namespace mamba {
         std::vector<closure_capture> captures;
     };
 
+    enum class reflection_kind { type, field, method, constructor, parameter, sequence, annotations, function };
+
+    struct bound_annotation {
+        type_symbol type;
+        constant_array arguments;
+    };
+
     struct compilation_unit_result {
+        std::unordered_map<std::size_t, std::vector<bound_annotation>> annotations;
+        // Editors need the category after binding, not the descriptor's fields
+        // or the values of compile-time sequences.
+        std::unordered_map<std::size_t, reflection_kind> reflection_kinds;
+        struct reflection_binding {
+            source_span name;
+            source_span scope;
+            reflection_kind kind;
+        };
+        std::vector<reflection_binding> reflection_bindings;
         // Taking an address has no call effects. Keep indirect targets out
         // of the direct call graph, including when a local stores the address.
         std::unordered_map<std::size_t, symbol_id> constant_references;
@@ -176,11 +221,19 @@ namespace mamba {
         std::unordered_map<std::size_t, assertion_message> assertion_messages;
         using query_scope = std::map<std::string, symbol_id, std::less<>>;
         std::unordered_map<std::size_t, query_scope> query_scopes;
+        // Generated bodies occupy separate postorder ranges. Their owner
+        // retains the source declaration ID even when another instance binds.
+        std::unordered_map<std::size_t, std::vector<std::pair<std::size_t, node_id>>> expanded_iterations;
         std::unordered_map<std::size_t, bool> selected_branches; // copied if constexpr node
         std::unordered_map<std::size_t, type_symbol> substituted_types; // type argument node
         std::map<type_symbol, std::vector<template_argument>> record_arguments;
-        // Visible, unambiguous defaults for completion in this file's namespace.
-        std::map<type_symbol, std::vector<symbol_id>> interface_methods;
+        // Keep the receiver's substitutions even before all arguments of a
+        // generic call are known. Editor queries must not instantiate a body.
+        struct member_template {
+            symbol_id id;
+            std::map<std::string, type_symbol, std::less<>> types;
+        };
+        std::map<type_symbol, std::vector<member_template>> interface_methods;
         std::map<std::string, type_symbol, std::less<>> record_annotations;
         // A constructor may already select a specialization before all
         // initializer expressions have been supplied in an editor buffer.
@@ -223,7 +276,8 @@ namespace mamba {
         std::set<std::size_t> constant_time_loops;
         bool crypto_primitives = false;
 
-        // Only the bundled stream implementations supply compiler hooks.
+        // Native entry hooks are supplied only by the bundled library.
+        std::optional<symbol_id> main_arguments;
         std::optional<symbol_id> main_cleanup;
 
         // Functions, constexpr blocks and the file initializer own graphs.
@@ -346,6 +400,10 @@ namespace mamba {
 
     struct compilation_context {
         c_header_calls c_calls;
+        std::vector<std::string> modules;
+        std::string_view module(std::size_t index) const {
+            return index < modules.size() ? std::string_view(modules[index]) : std::string_view{};
+        }
         std::shared_ptr<const detail::closure_plan> closure_layouts;
         // Callees precede callers. A recursive edge to a later entry keeps its call.
         std::vector<symbol_id> inline_order;
@@ -373,15 +431,23 @@ namespace mamba {
             symbol_id deallocate;
         };
         std::optional<heap_provider> heap;
-        struct vector_provider {
-            symbol_id allocate;
-            symbol_id deallocate;
-        };
-        std::map<type_symbol, vector_provider> vector_providers;
+        std::map<type_symbol, symbol_id> class_destructors;
+        std::map<type_symbol, symbol_id> copy_constructors;
+        std::map<type_symbol, symbol_id> move_constructors;
+        using member_groups = std::map<std::string, std::vector<symbol_id>, std::less<>>;
+        std::map<type_symbol, member_groups> methods;
+        // Method templates are inherited but never occupy a virtual slot.
+        std::map<type_symbol, member_groups> method_templates;
+        [[nodiscard]] type_symbol declaring_receiver(type_symbol receiver, symbol_id method) const;
+        std::map<type_symbol, std::vector<symbol_id>> virtual_tables;
+        std::set<type_symbol> erased_types;
+        std::set<type_symbol> erased_borrows;
         bool trace_evaluation = false;
 
         [[nodiscard]] decltype(functions)::const_iterator lookup_call(const namespace_scope& scope,
             std::string_view path, bool& ambiguous) const;
+
+        [[nodiscard]] std::vector<symbol_id> lookup_operators(const namespace_scope& scope, token_kind op, std::size_t arity, std::span<const type_symbol> operands) const;
 
         [[nodiscard]] std::optional<symbol_id> lookup_extension(const namespace_scope& scope, type_symbol type,
             std::optional<std::size_t> scalar, std::string_view member, bool& ambiguous) const;
@@ -414,6 +480,11 @@ namespace mamba {
         [[nodiscard]] const function_declaration& function_syntax(symbol_id id) const {
             const auto& function = std::get<function_symbol>((*this)[id].value);
             return std::get<function_declaration>(files[id.file_index].syntax.tree[function.declaration].value);
+        }
+
+        [[nodiscard]] std::string template_key(symbol_id id) const {
+            const auto& item = (*this)[id];
+            return item.name + std::get<function_symbol>(item.value).member_signature;
         }
 
         [[nodiscard]] std::string_view external_name(symbol_id id) const {
@@ -506,5 +577,5 @@ namespace mamba {
     [[nodiscard]] compilation_context analyze_sources(
         std::span<const std::string_view> sources, lexer_options options = {});
     [[nodiscard]] compilation_context analyze_sources(std::span<const std::string_view> sources, lexer_options options,
-        const language_pack& language, const c_header_calls& c_calls = {});
+        const language_pack& language, const c_header_calls& c_calls = {}, std::span<const std::string> modules = {});
 } // namespace mamba

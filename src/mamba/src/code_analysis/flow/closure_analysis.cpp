@@ -1,4 +1,5 @@
 #include <code_analysis/flow/closures.h>
+#include <code_analysis/binding/value_sources.h>
 #include <messages.h>
 
 #include <algorithm>
@@ -9,14 +10,21 @@ namespace mamba::detail {
         using key = closure_plan::key;
 
         // A value, its destinations and the parameters that receive it share
-        // one representation. Slot zero denotes an ordinary non-function value.
+        // one representation. Erased slots link only the callbacks that can
+        // flow through the same erased value. Slot zero needs no representation.
         class value_flow {
             compilation_context& context;
             closure_plan& plan;
             std::vector<key> parents{ 0 };
+            // An array, native field or foreign call can hide its source.
+            // Merge their erased payloads conservatively by exact signature.
+            key shared_storage = 0;
+            std::map<key, key> conversions;
+            std::map<type_symbol, key> concrete_slots;
 
             key create(type_symbol signature) {
-                if (!is_function_pointer(signature)) return 0;
+                signature = optional_base(signature);
+                if (!is_function_pointer(signature) && !context.declarations.erased(signature)) return 0;
                 const auto index = parents.size();
                 parents.push_back(index);
                 plan.families.push_back({ signature });
@@ -27,6 +35,19 @@ namespace mamba::detail {
                 while (parents[slot] != slot) {
                     parents[slot] = parents[parents[slot]];
                     slot = parents[slot];
+                }
+                return slot;
+            }
+
+            // A concrete closure can travel inside any number of generic
+            // records. Its type alone identifies the one possible producer.
+            key concrete_slot(type_symbol type) {
+                const auto signature = context.declarations.callable_type(type);
+                if (!is_struct_type(type) || signature == type_symbol::error) return 0;
+                auto& slot = concrete_slots[type];
+                if (!slot) {
+                    slot = create(signature);
+                    plan.families[slot].carries_environment = true;
                 }
                 return slot;
             }
@@ -48,6 +69,20 @@ namespace mamba::detail {
                 }
             }
 
+            bool erased(key slot) const {
+                return slot && context.declarations.erased(plan.families[slot].signature);
+            }
+
+            // For erased storage the component key is the full source type,
+            // including every optional layer. Such a component determines the
+            // payload layout, never the layout of the enclosing `object`.
+            key cross_boundary(key storage, type_symbol type, key slot) {
+                if (!is_function_pointer(optional_base(type))) return 0;
+                if (!slot) slot = create(type);
+                if (storage) connect(storage, static_cast<key>(type), slot);
+                return slot;
+            }
+
             void connect(key callable, key position, key slot) {
                 if (!slot || !callable) return;
                 auto& parts = plan.families[root(callable)].components;
@@ -64,8 +99,14 @@ namespace mamba::detail {
                 return lookup(plan.units[id.file_index].bindings, id.index);
             }
 
+            key converted(const closure_plan::unit& unit, node_id node) const {
+                if (const auto it = conversions.find(node.index); it != conversions.end()) return it->second;
+                return lookup(unit.values, node.index);
+            }
+
             void native(key slot, key file, node_id site) {
-                if (slot) plan.families[root(slot)].native_use = template_source{ file, site.index };
+                if (erased(slot)) join(slot, shared_storage);
+                else if (slot) plan.families[root(slot)].native_use = template_source{ file, site.index };
             }
 
             void index_file(key file_index) {
@@ -79,27 +120,29 @@ namespace mamba::detail {
                         else if constexpr (std::is_same_v<T, parameter_symbol>) return value.type;
                         else return value.return_type;
                     }, symbol.value);
-                    if (!is_function_pointer(type)) continue;
                     const auto slot = create(type);
+                    if (!slot) continue;
                     slots.bindings.emplace(i, slot);
                     auto owner = symbol_id{ file_index, i };
                     if (const auto* param = std::get_if<parameter_symbol>(&symbol.value)) owner = param->function;
                     const auto* fn = std::get_if<function_symbol>(&context[owner].value);
                     const auto site = fn ? fn->declaration : std::get<variable_symbol>(symbol.value).declaration;
                     if ((fn && context.function_syntax(owner).external()) ||
-                        context.declarations.signature(type).abi != external_abi::c) native(slot, file_index, site);
+                        (!erased(slot) && context.declarations.signature(optional_base(type)).abi != external_abi::c)) native(slot, file_index, site);
                 }
                 for (key i = 0; i < file.expressions.size(); ++i) {
                     const auto& expr = file.expressions[i];
-                    if (expr && is_function_pointer(expr->type)) slots.values.emplace(i, create(expr->type));
+                    if (!expr) continue;
+                    if (const auto slot = create(expr->type)) slots.values.emplace(i, slot);
                 }
             }
 
-            void produce(key file_index, key index, key slot, symbol_id function, const closure_info* closure) {
+            void produce(key file_index, key index, key slot, symbol_id function, const closure_info* closure,
+                         type_symbol source_record = type_symbol::error) {
                 if (!slot) return;
                 auto& family = plan.families[root(slot)];
-                family.producers.push_back({ function, index, file_index });
-                family.carries_environment |= closure && !closure->captures.empty();
+                family.producers.push_back({ function, index, file_index, source_record });
+                family.carries_environment |= source_record != type_symbol::error || (closure && !closure->captures.empty());
                 const auto& fn = std::get<function_symbol>(context[function].value);
                 connect(slot, 0, binding(function));
                 const auto count = fn.parameters.size() - (closure ? closure->captures.size() : 0);
@@ -111,7 +154,7 @@ namespace mamba::detail {
             void connect_call(key index, node_id node, const call_expression& call, key result) {
                 const auto& file = context.files[index];
                 auto& slots = plan.units[index];
-                auto value = [&](node_id n) { return lookup(slots.values, n.index); };
+                auto value = [&](node_id n) { return converted(slots, n); };
                 if (auto it = file.indirect_calls.find(node.index); it != file.indirect_calls.end()) {
                     const auto& target = it->second;
                     const auto start = target.binding ? 0u : 1u;
@@ -120,7 +163,8 @@ namespace mamba::detail {
                         for (auto arg : call.arguments) native(value(arg), index, arg);
                         return;
                     }
-                    const auto slot = target.binding ? binding(*target.binding) : value(call.arguments.front());
+                    const auto slot = is_struct_type(target.type) ? concrete_slot(target.type) :
+                        target.binding ? binding(*target.binding) : value(call.arguments.front());
                     if (slot) slots.calls.emplace(node.index, slot);
                     connect(slot, 0, result);
                     for (key i = start; i < call.arguments.size(); ++i)
@@ -129,7 +173,10 @@ namespace mamba::detail {
                 }
                 const auto id = file.symbol_for(node);
                 if (!id || !std::holds_alternative<function_symbol>(context[*id].value)) {
-                    // A native field has the layout declared by its owner.
+                    if (erased(result) && call.instruction == instruction_kind::none && call.arguments.size() == 1) {
+                        join(result, value(call.arguments.front()));
+                        return;
+                    }
                     for (auto arg : call.arguments) native(value(arg), index, arg);
                     native(result, index, node);
                     return;
@@ -147,10 +194,35 @@ namespace mamba::detail {
                 }
             }
 
+            // A virtual slot and all its implementations must agree on the
+            // representation of both arguments and results. Receiver types
+            // differ by construction and are handled by the dispatch table.
+            void connect_overrides(key index) {
+                const auto& symbols = context.files[index].symbols;
+                for (key i = 0; i < symbols.size(); ++i) {
+                    const auto* method = std::get_if<function_symbol>(&symbols[i].value);
+                    if (!method) continue;
+                    for (const auto& [owner, target] : method->dispatch_targets) {
+                        join(binding({ index, i }), binding(target));
+                        const auto& implementation = std::get<function_symbol>(context[target].value);
+                        for (key p = 1; p < method->parameters.size(); ++p)
+                            join(binding(method->parameters[p]), binding(implementation.parameters.at(p)));
+                    }
+                }
+            }
+
             void connect_file(key index) {
                 const auto& file = context.files[index];
-                const auto& slots = plan.units[index];
-                auto value = [&](node_id n) { return lookup(slots.values, n.index); };
+                auto& slots = plan.units[index];
+                auto value = [&](node_id n) { return converted(slots, n); };
+                conversions.clear();
+                for (key i = 0; i < file.expressions.size(); ++i) {
+                    const auto& expr = file.expressions[i];
+                    if (!expr || (expr->conversion != implicit_conversion::interface_wrap && expr->conversion != implicit_conversion::borrow_erased)) continue;
+                    const auto slot = create(expr->converted_type());
+                    conversions.emplace(i, slot);
+                    cross_boundary(slot, expr->type, lookup(slots.values, i));
+                }
                 auto assign = [&](key slot, node_id source) {
                     if (slot && !value(source)) native(slot, index, source);
                     else join(slot, value(source));
@@ -158,16 +230,23 @@ namespace mamba::detail {
                 for (key i = 0; i < file.syntax.tree.nodes.size(); ++i) {
                     const node_id node{ i };
                     const auto& syntax = file.syntax.tree[node].value;
-                    const auto slot = value(node);
+                    const auto slot = lookup(slots.values, i);
                     const auto id = file.symbol_for(node);
                     if (const auto closure = file.closures.find(i); closure != file.closures.end()) {
-                        produce(index, i, slot, closure->second.function, &closure->second);
+                        const auto* bound = file.expression_for(node);
+                        const auto producer = slot || !bound ? slot : concrete_slot(bound->type);
+                        produce(index, i, producer, closure->second.function, &closure->second);
                     } else if (const auto address = file.function_addresses.find(i); address != file.function_addresses.end()) {
                         produce(index, i, slot, address->second, nullptr);
                     } else if (const auto* var = std::get_if<variable_declaration>(&syntax)) {
                         if (id) assign(binding(*id), var->initializer);
                     } else if (const auto* group = std::get_if<parenthesized_expression>(&syntax)) {
-                        join(slot, value(group->expression));
+                        const auto* input = file.expression_for(group->expression);
+                        if (slot && input && is_struct_type(input->type) && context.declarations.callable_type(input->type) != type_symbol::error) {
+                            const auto& record = context.declarations.native_definition(input->type);
+                            const auto& closure = context.files[record.file_index].closures.at(record.node_index);
+                            produce(index, i, slot, closure.function, &closure, input->type);
+                        } else join(slot, value(group->expression));
                     } else if (const auto* call = std::get_if<call_expression>(&syntax)) {
                         if (file.expression_for(node)) connect_call(index, node, *call, slot);
                     } else if (const auto* store = std::get_if<assignment_expression>(&syntax)) {
@@ -176,29 +255,58 @@ namespace mamba::detail {
                     } else if (std::holds_alternative<name_expression>(syntax) && id) {
                         join(slot, binding(*id));
                     } else if (const auto* op = std::get_if<binary_expression>(&syntax)) {
-                        native(value(op->left), index, node);
-                        native(value(op->right), index, node);
+                        const auto left = value(op->left);
+                        const auto right = value(op->right);
+                        const auto* bound = file.expression_for(node);
+                        if (bound && bound->operation && is_optional(bound->operation->operand_type)) {
+                            slots.operations.emplace(i, left ? left : right);
+                            if (op->operation == token_kind::coalesce) {
+                                join(slot, left);
+                                join(slot, right);
+                            }
+                        } else {
+                            native(left, index, node);
+                            native(right, index, node);
+                        }
                     } else if (const auto* op = std::get_if<unary_expression>(&syntax)) {
-                        native(value(op->operand), index, node);
-                        native(slot, index, node);
+                        const auto input = value(op->operand);
+                        const auto* bound = file.expression_for(node);
+                        if (!bound) continue;
+                        if (op->operation == token_kind::open_parenthesis && bound->operation && bound->operation->dynamic_target != type_symbol::error) {
+                            const auto target = bound->operation->dynamic_target;
+                            if (erased(input) && erased(slot)) join(input, slot);
+                            else if (erased(input)) {
+                                if (const auto family = cross_boundary(input, target, slot)) slots.operations.emplace(i, family);
+                            } else if (input) {
+                                cross_boundary(slot, bound->operation->operand_type, input);
+                                slots.operations.emplace(i, input);
+                            }
+                        } else if (op->operation == token_kind::unwrap || op->operation == token_kind::safe_unwrap ||
+                                   op->operation == token_kind::safe_chain || op->operation == token_kind::open_parenthesis ||
+                                   (op->operation == token_kind::dot && input)) {
+                            join(slot, input);
+                            if (input) slots.operations.emplace(i, input);
+                        } else {
+                            native(input, index, node);
+                            native(slot, index, node);
+                        }
                     } else if (const auto* array = std::get_if<array_expression>(&syntax)) {
                         for (const auto element : array->elements) native(value(element), index, element);
-                    } else if (const auto* selection = std::get_if<match_statement>(&syntax); selection && selection->form == match_form::value) {
-                        for (const auto& arm : selection->arms) join(slot, value(arm.body));
-                        if (selection->fallback) join(slot, value(*selection->fallback));
-                    } else if (const auto* attempt = std::get_if<try_expression>(&syntax)) {
-                        join(slot, value(attempt->body));
-                        for (const auto& handler : attempt->handlers) join(slot, value(handler.body));
-                    } else if (slot) native(slot, index, node);
+                    } else if (slot && !std::holds_alternative<null_expression>(syntax)) {
+                        if (!visit_alternatives(file, node, syntax, [&](node_id result) { join(slot, value(result)); }))
+                            native(slot, index, node);
+                    }
                 }
                 for (const auto& [owner, graph] : file.control_flow) {
                     const auto function = file.symbol_for({ owner });
                     if (!function || !binding(*function)) continue;
+                    auto connect_return = [&](node_id statement) {
+                        const auto* result = std::get_if<return_statement>(&file.syntax.tree[statement].value);
+                        if (result && result->expression) assign(binding(*function), *result->expression);
+                    };
                     for (const auto& block : graph.blocks) {
-                        const auto* exit = std::get_if<return_terminator>(&block.terminator);
-                        if (!exit) continue;
-                        const auto& result = std::get<return_statement>(file.syntax.tree[exit->statement].value);
-                        if (result.expression) assign(binding(*function), *result.expression);
+                        if (const auto* exit = std::get_if<return_terminator>(&block.terminator)) connect_return(exit->statement);
+                        for (const auto& edge : block.expression_exits) if (!edge.target) connect_return(edge.statement);
                     }
                 }
             }
@@ -211,13 +319,14 @@ namespace mamba::detail {
                     canonical(file.bindings);
                     canonical(file.values);
                     canonical(file.calls);
+                    canonical(file.operations);
                 }
                 // A factory returning a closure, or a function taking one, also
                 // needs the internal call convention even without captures.
                 std::vector<std::vector<key>> parents_of(plan.families.size());
                 std::deque<key> pending;
                 for (key i = 1; i < plan.families.size(); ++i) {
-                    if (root(i) != i) continue;
+                    if (root(i) != i || erased(i)) continue;
                     auto& family = plan.families[i];
                     canonical(family.components);
                     for (const auto& [position, component] : family.components) parents_of[component].push_back(i);
@@ -330,9 +439,13 @@ namespace mamba::detail {
 
             void run() {
                 plan.families.push_back({ type_symbol::error });
+                shared_storage = create(object_type);
                 plan.units.resize(context.files.size());
                 for (key i = 0; i < context.files.size(); ++i) index_file(i);
-                for (key i = 0; i < context.files.size(); ++i) connect_file(i);
+                for (key i = 0; i < context.files.size(); ++i) {
+                    connect_overrides(i);
+                    connect_file(i);
+                }
                 compact();
                 constrain_callbacks();
                 order_environments();

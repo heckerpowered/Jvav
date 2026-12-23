@@ -439,9 +439,17 @@ namespace mamba::proof {
         if (scope.fields && std::holds_alternative<qualified_name_expression>(syntax) &&
             fn.file.symbol_for(node) == fn.signature.parameters.front() && bound->operation &&
             bound->operation->operation == dot && bound->operation->operand_type == fn.type(0)) {
+            if (bound->operation->storage_path) throw incomplete::unsupported;
             const auto index = bound->operation->field_index;
             if (index >= scope.fields->size()) throw incomplete::unsupported;
-            return finish((*scope.fields)[index]);
+            auto value = (*scope.fields)[index];
+            if (bound->operation->bit_projection()) {
+                const auto offset = bound->operation->bit_offset;
+                if (offset >= value.width()) throw incomplete::unsupported;
+                if (bound->type == type_symbol::boolean) return finish(flag(value.digits[offset]));
+                value.digits.erase(value.digits.begin(), value.digits.begin() + offset);
+            }
+            return finish(value);
         }
         if (fn.is_literal(node) || std::holds_alternative<layout_expression>(syntax))
             return finish(value_of(*bound));
@@ -468,7 +476,9 @@ namespace mamba::proof {
                 case tilde: case bang: return finish(complement(std::move(value)));
                 case open_parenthesis: case open_bracket: {
                     const auto offset = bound->operation->bit_offset;
-                    if (offset >= value.width() || !is_integer(bound->type)) throw incomplete::unsupported;
+                    if (offset >= value.width()) throw incomplete::unsupported;
+                    if (bound->operation->bit_projection() && bound->type == type_symbol::boolean) return finish(flag(value.digits[offset]));
+                    if (!is_integer(bound->type)) throw incomplete::unsupported;
                     value.digits.erase(value.digits.begin(), value.digits.begin() + offset);
                     return finish(value);
                 }
@@ -498,10 +508,18 @@ namespace mamba::proof {
             return finish(operate(scope, node, binary->right, state.active, op, left, right));
         }
         if (const auto* assign = std::get_if<assignment_expression>(&syntax)) {
-            const auto slot = local_id(fn, assign->target);
+            const auto& target = fn.file.expression_for(assign->target)->operation;
+            const bool bits = target && target->bit_projection();
+            auto storage = assign->target;
+            if (bits) {
+                if (target->operation != open_bracket) throw incomplete::unsupported;
+                storage = std::get<unary_expression>(fn.file.syntax.tree[storage].value).operand;
+                if (!std::holds_alternative<name_expression>(fn.file.syntax.tree[storage].value)) throw incomplete::unsupported;
+            }
+            const auto slot = local_id(fn, storage);
             const auto old = state.locals.find(slot);
             if (old == state.locals.end()) throw incomplete::unsupported;
-            const auto before = old->second;
+            const auto before = bits ? read(assign->target) : old->second;
             auto value = read(assign->value);
             if (assign->operation != equals) {
                 if (!bound->operation) throw incomplete::invalid;
@@ -509,8 +527,12 @@ namespace mamba::proof {
             }
             value = convert(value, bound->type);
             check_range(scope, assign->value, state.active, value);
-            state.locals[slot] = value;
-            return finish(value);
+            if (bits) {
+                auto& word = state.locals.at(slot);
+                if (target->bit_offset + value.width() > word.width()) throw incomplete::unsupported;
+                std::copy(value.digits.begin(), value.digits.end(), word.digits.begin() + target->bit_offset);
+            } else state.locals[slot] = value;
+            return finish(assign->postfix ? before : value);
         }
         throw incomplete::unsupported;
     }

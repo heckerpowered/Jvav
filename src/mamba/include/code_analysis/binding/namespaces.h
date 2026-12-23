@@ -1,6 +1,6 @@
 #pragma once
 
-#include <code_analysis/binding/types.h>
+#include <code_analysis/binding/expressions.h>
 
 #include <map>
 #include <set>
@@ -8,6 +8,7 @@
 
 namespace mamba {
     std::string path_name(std::string_view spelling);
+    std::string applied_type_name(source_span name, std::span<const template_pattern> patterns, std::string_view source);
     // In a normalized type name a final view qualifies the pointer slot.
     // A view followed by another star qualifies that star's pointee instead.
     inline bool read_only_pointer(std::string_view name) { return name.ends_with("*view"); }
@@ -21,6 +22,21 @@ namespace mamba {
 
     inline std::string private_name(std::string_view name, std::size_t file_index) {
         return std::string(name) + "$private" + std::to_string(file_index);
+    }
+
+    // Only the runtime can call a destructor. '$' cannot occur in a source identifier.
+    inline constexpr std::string_view destructor_name = "$deinit";
+    inline constexpr std::string_view constructor_name = "$constructor";
+    inline constexpr std::string_view field_defaults_name = "$fields";
+
+    inline std::string_view method_name(const function_declaration& fn, std::string_view source) {
+        if (!fn.accessor_name.empty()) return fn.accessor_name;
+        if (fn.destructor) return destructor_name;
+        if (fn.constructor == constructor_kind::copy) return "$copy";
+        if (fn.constructor == constructor_kind::move) return "$move";
+        if (fn.constructor == constructor_kind::field_defaults || fn.constructor == constructor_kind::inherited_fields) return field_defaults_name;
+        if (fn.constructor != constructor_kind::none) return constructor_name;
+        return fn.name.text(source);
     }
 
     // All instances of a record template share the same member declarations.
@@ -59,6 +75,26 @@ namespace mamba {
             const auto imported = imported_namespace(path.substr(0, dot), ambiguous);
             if (imported.empty()) return entries.end();
             return entries.find(qualify(imported, path.substr(dot + 1)));
+        }
+
+        // An enum case may name its enclosing type through an import.
+        // Only the last component belongs to the case.
+        template<class Table>
+        auto lookup_type_path(const Table& entries, std::string_view path, bool& ambiguous) const {
+            auto found = lookup(entries, path, ambiguous);
+            if (found != entries.end() || ambiguous || path.find('.') == path.npos || path.find('.') != path.rfind('.')) return found;
+            auto local = entries.find(qualify(name, path));
+            if (local != entries.end()) return local;
+            for (const auto& space : imports) {
+                const auto candidate = entries.find(qualify(space, path));
+                if (candidate == entries.end()) continue;
+                if (found != entries.end() && found != candidate) {
+                    ambiguous = true;
+                    return entries.end();
+                }
+                found = candidate;
+            }
+            return found;
         }
 
         // A qualified path is absolute. Current-namespace declarations take
@@ -105,9 +141,26 @@ namespace mamba {
     };
 
     inline bool native_field_type(type_symbol type) {
-        if (is_fixed_array(type)) type = fixed_element(type);
-        return has_layout(type) || type == type_symbol::boolean || is_enum_type(type) || is_struct_type(type);
+        type = inline_element(type);
+        return (owns_handle(type) && !contains_string_view(type)) || has_layout(type) || type == type_symbol::boolean || is_enum_type(type) || is_struct_type(type);
     }
+
+    struct enum_variant {
+        std::string name;
+        std::size_t arity;
+        bool operator==(const enum_variant&) const = default;
+    };
+
+    struct mapped_field {
+        std::string name;
+        type_symbol type;
+        std::size_t storage;
+        std::size_t declaration;
+        std::vector<storage_step> path{};
+        type_symbol bit_storage = type_symbol::error;
+        unsigned bit_offset = 0;
+        bool operator==(const mapped_field&) const = default;
+    };
 
     struct native_type {
         std::string name;
@@ -124,15 +177,46 @@ namespace mamba {
         storage_layout layout{};
         bool recursive = false;
         bool invalid_layout = false;
-        type_symbol vector_element = type_symbol::error;
-        type_symbol vector_allocator = type_symbol::error;
         bool closure_environment = false;
+        bool is_interface = false;
+        std::vector<type_symbol> implemented_interfaces{};
+        type_symbol base = type_symbol::error;
+        bool final_ = false;
+        bool abstract = false;
+        bool polymorphic = false;
+        bool has_derived = false;
+        bool object = false;
+        std::vector<variance> variances{};
+        std::vector<template_argument> type_arguments{};
+        bool hierarchy() const { return base != type_symbol::error || has_derived || polymorphic; }
+        bool erased() const { return object || is_interface; }
         bool implicit_copy = false;
+        special_member copy = special_member::implicit;
+        special_member move = special_member::implicit;
+        bool explicit_copy = false;
+        bool has_destructor = false;
+        std::vector<std::vector<initialization_step>> field_initializers{};
+        // A sum stores one active case at a shared payload offset. A
+        // standalone case record stores its own fields without a tag.
+        std::vector<enum_variant> variants{};
+        std::string enum_owner{};
+        std::size_t variant_index = 0;
+        std::vector<std::size_t> enum_parameters{};
+        std::vector<member_visibility> visibility{};
         // Only the generated binding may assemble or inspect the owner/address pair.
+        bool reference(std::size_t index) const { return index < access.size() && reference_field(access[index]); }
+        type_symbol storage_type(std::size_t index) const {
+            return reference(index) ? pointer_to(type_symbol::void_type) : fields.at(index).second;
+        }
         bool cpp_object() const {
             return name.starts_with("cpp.") && fields.size() == 2 &&
                 fields[0].first == "_cpp_owner" && fields[1].first == "_cpp_address";
         }
+        std::vector<mapped_field> mapped_fields{};
+        std::map<std::string, std::size_t, std::less<>> properties{};
+        // A concrete lambda has a unique record identity and a separately
+        // interned call signature. Its declaration site identifies the body.
+        type_symbol closure_signature = type_symbol::error;
         bool operator==(const native_type&) const = default;
     };
 
@@ -188,6 +272,8 @@ namespace mamba {
     };
 
     struct declaration_index {
+        declaration_index();
+        std::set<token_kind> overloaded_operators;
         std::vector<named_scalar> scalars;
         std::map<std::string, std::size_t, std::less<>> scalar_names;
         // Navigation follows the written name. Binding follows its target.
@@ -208,6 +294,11 @@ namespace mamba {
         const function_signature& signature(type_symbol type) const {
             return signatures.at(static_cast<std::size_t>(type) - first_function_type);
         }
+        type_symbol callable_type(type_symbol type) const {
+            if (is_function_pointer(type)) return type;
+            return is_struct_type(type) ? native_definition(type).closure_signature : type_symbol::error;
+        }
+        bool native_callback_type(type_symbol type) const;
         type_symbol function_type(const function_signature& signature) const;
         type_symbol intern_signature(function_signature signature);
         void resolve_signatures_and_aliases(pending_types& pending);
@@ -219,17 +310,77 @@ namespace mamba {
         type_symbol resolve(const namespace_scope& scope, std::string_view name, bool& ambiguous) const;
         const enumeration& definition(type_symbol type) const;
         const native_type& native_definition(type_symbol type) const;
-        bool borrowed_by_default(type_symbol type) const {
-            if (!is_struct_type(type)) return is_class_type(type);
+        type_symbol awaited_type(type_symbol type) const { return handle_argument(type, "std.async.awaitable<"); }
+        type_symbol coroutine_result(type_symbol type) const { return handle_argument(type, "std.coroutine.coroutine<"); }
+        type_symbol generator_element(type_symbol type) const { return handle_argument(type, "std.coroutine.generator<"); }
+
+        type_symbol body_result(type_symbol type) const {
+            if (const auto result = awaited_type(type); result != type_symbol::error) return result;
+            if (generator_element(type) != type_symbol::error) return type_symbol::void_type;
+            return coroutine_result(type);
+        }
+
+        type_symbol handle_argument(type_symbol type, std::string_view prefix) const {
+            if (!is_class_type(type)) return type_symbol::error;
             const auto& record = native_definition(type);
-            return !record.implicit_copy && !record.is_union && record.span_pointer == type_symbol::error;
+            if (!record.name.starts_with(prefix) || record.type_arguments.size() != 1)
+                return type_symbol::error;
+            return record.type_arguments.front().type;
         }
+        native_type& mutable_definition(type_symbol type) {
+            const auto base = is_class_type(type) ? first_class_type : first_struct_type;
+            return native_types.at(static_cast<std::size_t>(type) - base);
+        }
+        bool subtype(type_symbol type, type_symbol target) const;
+        bool derives(type_symbol type, type_symbol base) const;
+        bool reference_conversion(type_symbol from, type_symbol to) const {
+            return from == to || (((is_class_type(from) && is_class_type(to)) || (erased(from) && erased(to))) && subtype(from, to));
+        }
+        bool erased(type_symbol type) const { return is_struct_type(type) && native_definition(type).erased(); }
+        bool polymorphic_base(type_symbol type) const {
+            if (!is_struct_type(type)) return false;
+            const auto& record = native_definition(type);
+            return record.polymorphic && record.has_derived;
+        }
+        type_symbol field_owner(type_symbol type, std::string_view member) const;
+        bool can_erase(type_symbol concrete, type_symbol interface_type) const {
+            return erased(interface_type) && subtype(concrete, interface_type);
+        }
+        bool is_data_enum(type_symbol type) const {
+            return is_struct_type(type) && !native_definition(type).variants.empty();
+        }
+        bool is_variant(type_symbol type) const {
+            return is_struct_type(type) && !native_definition(type).enum_owner.empty();
+        }
+        bool accepts_variant(type_symbol parent, type_symbol type) const {
+            if (!is_data_enum(parent) || !is_variant(type)) return false;
+            const auto index = native_definition(type).variant_index;
+            const auto& cases = native_definition(parent).fields;
+            return index < cases.size() && cases[index].second == type;
+        }
+        type_symbol variant_owner(const namespace_scope& scope, std::string_view path) const;
+        bool contains_reference(type_symbol type) const;
+        bool needs_drop(type_symbol type) const;
+
+        struct field_order {
+            // Stored fields with a nontrivial lifetime, in construction order.
+            std::vector<std::size_t> fields;
+            std::size_t index_bytes = 0;
+            std::size_t bytes() const { return fields.size() * index_bytes; }
+        };
+        field_order initialization_order(type_symbol type) const;
+        bool can_copy(type_symbol type, bool explicit_use = false) const;
+        bool inline_erased(type_symbol type) const {
+            if (owns_handle(type)) return true;
+            const auto layout = layout_of(type);
+            return layout.size <= sizeof(void*) && layout.alignment <= alignof(void*) && !indirect_result(type);
+        }
+        bool can_move(type_symbol type) const;
+        bool custom_move(type_symbol type) const;
+        bool indirect_result(type_symbol type) const;
         bool incomplete(type_symbol type) const {
-            if (is_fixed_array(type)) type = fixed_element(type);
+            type = inline_element(type);
             return is_struct_type(type) && native_definition(type).incomplete;
-        }
-        type_symbol vector_element(type_symbol type) const {
-            return is_class_type(type) ? native_definition(type).vector_element : type_symbol::error;
         }
         type_symbol indexed_element(type_symbol type) const {
             auto element = type_symbol::error;
@@ -239,11 +390,13 @@ namespace mamba {
             return pointer_to(element) != type_symbol::error && layout_of(element).size ? element : type_symbol::error;
         }
         bool has_mutable_fields(type_symbol type) const;
+        bool contains_pointer(type_symbol type) const;
         bool borrows_region(type_symbol owner, type_symbol field) const;
         type_symbol span_pointer(type_symbol type) const {
             return is_struct_type(type) ? native_definition(type).span_pointer : type_symbol::error;
         }
         storage_layout layout_of(type_symbol type) const;
+        std::size_t storage_offset(std::span<const storage_step> path) const;
         void resolve_record_layouts();
         std::string spelling(type_symbol type) const;
     };

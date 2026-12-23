@@ -160,7 +160,7 @@ fun tiny(): int8 = int8.min_value
 fun floor64(): int64 = int64.min_value
 fun count(x: int): Count = x
 fun bounded(x: int): int64 ensures result >= int.min_value && result <= int32.max_value = x
-fun narrow(x: int64): int requires x >= int32.min_value && x <= int.max_value = (int)x
+fun narrow(x: int64): int requires x >= int32.min_value && x <= int.max_value = x as int
 fun fallback(x: int = int.min_value): int = x
 constexpr fun identity(x: int): int = x
 fun checked(x: int): int ensures result <= identity(int.max_value) = x
@@ -265,7 +265,7 @@ def polynomial_identities():
     compare(header + "x * 65536 * 65536", header + "0", 0)
     # An int addition can wrap before it is widened.
     wide = "fun f(x: int): int64 = "
-    compare(wide + "x + 1", wide + "(int64)x + 1", 2)
+    compare(wide + "x + 1", wide + "x as int64 + 1", 2)
     compare(header + "x", "fun f(x: int): int requires x >= 0 = x", 2)
 
 
@@ -300,7 +300,7 @@ def polynomial_analysis():
     assert "result = -9223372036854775808 violates ensures result >= 0" in text, text
     bounds = "requires x >= -1000000 && x <= 1000000 && y >= -1000000 && y <= 1000000"
     bounded = distance.replace(" {", f" {bounds} {{")
-    helper = "constexpr fun twice_product(x: int, y: int): int64 = 2 * (int64)x * y\n"
+    helper = "constexpr fun twice_product(x: int, y: int): int64 = 2 * x as int64 * y\n"
     for condition in ("result >= twice_product(x, y)", "twice_product(x, y) <= result"):
         compile_source(source("bounded", helper + bounded.replace(" {", f" ensures {condition} {{")))
     expanded = bounded.replace("    return dx * dx + dy * dy", """    var r = dx * dx
@@ -331,7 +331,7 @@ fun average(a: int, b: int): int
 }"""
     text = compile_source(source("average_bounds", average), status=1)
     assert "wraps" in text and "violates ensures result >= min(a, b)" in text, text
-    fixed = average.replace("(a + b) / 2", "(int)(((int64)a + b) / 2)")
+    fixed = average.replace("(a + b) / 2", "((a as int64 + b) / 2) as int")
     # Over 512 input bits also exclude bit search for the two bounds.
     # Nine parameters disable the old boundary sampler as well.
     extra = "".join(f", p{i}: int64" for i in range(7))
@@ -367,6 +367,7 @@ fun positive(a: int, b: int): int requires min(a, b) >= 0 ensures result >= 0 = 
 val accepted = positive(5, 4)"""))
     mutation = """constexpr fun identity(x: int): int = x
 fun changed(x: int): int ensures result == identity(x) {
+    var x = x
     x += 1
     return x
 }"""
@@ -429,7 +430,7 @@ unsafe fun copy(dst: uint8*, src: view uint8*, count: usize) {
     return total
 }"""
     other = loop.replace("for (var i = 0; i < n; i += 1) total += i",
-                         "var i = 0\n    while (i < n) { total += (int64)i\n        i += 1 }")
+                         "var i = 0\n    while (i < n) { total += i as int64\n        i += 1 }")
     text = analyze("f", source("loop", loop))
     assert "result == n * (n - 1) / 2" in text and "0 <= i <= n" in text and "terminates" not in text, text
     compare(loop, other, 0)
@@ -450,6 +451,8 @@ def discovery():
     examples = Path(__file__).resolve().parents[3] / "examples" / "discovery"
     lattice = (examples / "floor_sum.jvav").read_text()
     euclid = """fun wtf(a: uint32, b: uint32): uint32 {
+    var a = a
+    var b = b
     while (b != 0) {
         val r = a % b
         a = b
@@ -468,12 +471,12 @@ def discovery():
     for version in (lattice.replace("return a", "return b"), lattice.replace("i += 1", "i += 2"),
                     lattice.replace("var i: uint64 = 1; i < x; i += 1", "i in 1..x"),
                     lattice.replace("i < x", "i <= x"), lattice.replace("= 1; i", "= 2; i"),
-                    lattice.replace("i * y / x", "(uint32)(i * y) / x"), lattice.replace(" + 1)", " + 2)"),
+                    lattice.replace("i * y / x", "(i * y) as uint32 / x"), lattice.replace(" + 1)", " + 2)"),
                     lattice.replace("i * y / x", "i * (y / x)"), lattice.replace("uint64", "uint32")):
         text = analyze("wtf", source("broken", version))
         assert "result = gcd" not in text, text
     sums = lattice.replace("): uint32 {", "): uint64 {").replace("return b", "return 0").replace("return a", "return 0")
-    sums = sums.replace("return (uint32)(s + s - (x - 1) * (y - 1) + 1)", "return s")
+    sums = sums.replace("return (s + s - (x - 1) * (y - 1) + 1) as uint32", "return s")
     assert "2 * result = -a + a * b - b + gcd(a, b)" in analyze("wtf", source("quotients", sums))
     assert "2 * result = a * a - a * gcd(a, b)" in analyze("wtf", source("residues", sums.replace("/ x", "% x")))
     hidden = (examples / "last_batch.jvav").read_text()
@@ -514,7 +517,7 @@ def discovery():
     assert "Fibonacci" not in text and "u(k + 1) + u(k) + 1" in text, text
     pell = relay.replace("old + next", "old + 2 * next").replace("uint64", "uint8")
     assert "Pell(n) mod 2^8" in analyze("relay", source("smaller", pell))
-    for change in ("old * next", "old + next + i", "(uint8)(old + next)"):
+    for change in ("old * next", "old + next + i", "(old + next) as uint8"):
         text = analyze("relay", source("nonlinear", relay.replace("old + next", change)))
         assert "Fibonacci" not in text and "u(k + 2)" not in text, text
 
@@ -525,13 +528,13 @@ import std.memory.allocator
 fun make(n: usize): vector<int> {
     val values = vector<int>()
     values.reserve(n)
-    for (var i: usize = 0; i < n; i += 1) values.push_back((int)i)
+    for (var i: usize = 0; i < n; i += 1) values.push_back(i as int)
     return values
 }
 fun under_reserved(n: usize): vector<int> {
     val values = vector<int>()
     values.reserve(n / 2)
-    for (var i: usize = 0; i < n; i += 1) values.push_back((int)i)
+    for (var i: usize = 0; i < n; i += 1) values.push_back(i as int)
     return values
 }
 fun consume(n: usize) {
@@ -599,22 +602,22 @@ fun bad(s: stream) {
     text = compile_source(twice, status=1)
     assert "already held" in text and "already been released" in text, text
     sockets = source("sockets", """import std.net.tcp
-fun closed(s: tcp_socket): int {
+fun closed(s: mut tcp_socket): int {
     val alias = s
     val status = s.close()
     if (status != 0) return status
     return alias.close()
 }
-fun retry(s: tcp_socket): int {
+fun retry(s: mut tcp_socket): int {
     val status = s.close()
     if (status != 0 && s.is_open()) return s.close()
     return status
 }
-fun half(s: tcp_socket): int {
+fun half(s: mut tcp_socket): int {
     if (s.shutdown_write() != 0) return -1
     return s.shutdown_write()
 }
-fun finish(s: tcp_socket): int {
+fun finish(s: mut tcp_socket): int {
     if (s.shutdown_write() != 0) return -1
     return s.close()
 }""")

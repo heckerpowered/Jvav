@@ -1,11 +1,13 @@
 #include <code_analysis/binding/purity.h>
+#include <code_analysis/binding/construction.h>
+#include <code_analysis/binding/evaluation.h>
 #include <messages.h>
 
 #include <algorithm>
 #include <deque>
 
 namespace mamba::detail {
-    void file_effects::collect(const compilation_unit_result& file, std::span<const syntax_node> nodes, member_range member) {
+    void file_effects::collect(const compilation_context& context, const compilation_unit_result& file, std::span<const syntax_node> nodes, member_range member) {
         const auto function = file.symbol_for(member.root);
         if (!function) return; // Missing name during syntax recovery.
         const auto& declaration = std::get<function_declaration>(nodes[member.root.index].value);
@@ -14,15 +16,30 @@ namespace mamba::detail {
         if (declaration.contracts.noalloc) noalloc.push_back(*function);
         if (declaration.contracts.isolated) isolated.push_back(*function);
         if (declaration.contracts.constant_time) constant_time.push_back(member);
-        if (std::get<function_symbol>(file.symbols.at(function->index).value).allocation == allocation_effect::allocate)
+        const auto& signature = std::get<function_symbol>(file.symbols.at(function->index).value);
+        const auto method = signature.coroutine_method;
+        if (declaration.resumable() || method == "iterator" || signature.allocation == allocation_effect::allocate)
             sites.push_back({ *function, std::nullopt, declaration.name, effect_kind::allocation });
-        for (const auto& param : declaration.parameters) {
+        // The native operations can resume arbitrary user code or run destructors.
+        if (method == "resume" || method == "next" || method == "has_next" || method == "close")
+            sites.push_back({ *function, std::nullopt, declaration.name, effect_kind::indirect_call });
+        else if (!method.empty())
+            sites.push_back({ *function, std::nullopt, declaration.name, effect_kind::memory });
+        // The receiver is a synthetic parameter. Its initial mode is only
+        // a placeholder until receiver inference has seen the implementations.
+        for (std::size_t i = declaration.has_receiver() ? 1 : 0; i < declaration.parameters.size(); ++i) {
+            const auto& param = declaration.parameters[i];
             if (param.borrow != borrow_kind::none) sites.push_back({ *function, std::nullopt, param.type, effect_kind::borrow });
         }
+        if (declaration.receiver_access == borrow_kind::mut)
+            sites.push_back({ *function, std::nullopt, declaration.name, effect_kind::borrow });
 
+        auto syntax_at = [&](node_id node) -> const syntax_node& {
+            return node.index < nodes.size() ? nodes[node.index] : file.syntax.tree[node];
+        };
         auto record_global = [&](node_id name, effect_kind kind) {
             // Recovery can leave a call or another invalid target on the left of '='.
-            const auto& syntax = nodes[name.index].value;
+            const auto& syntax = syntax_at(name).value;
             if (!std::holds_alternative<name_expression>(syntax) && !std::holds_alternative<qualified_name_expression>(syntax)) return;
             const auto id = file.symbol_for(name);
             if (!id) return;
@@ -33,23 +50,118 @@ namespace mamba::detail {
             if (!variable || variable->declaration.index >= member.first) return;
             const auto& global = std::get<variable_declaration>(nodes[variable->declaration.index].value);
             if (global.requires_constant && kind == effect_kind::read_global) return;
-            sites.push_back({ *function, *id, nodes[name.index].span, kind });
+            sites.push_back({ *function, *id, syntax_at(name).span, kind });
+        };
+
+        auto field_effect = [&](const bound_expression& value, bool write) -> std::optional<effect_kind> {
+            const auto& op = value.operation;
+            if (!op || op->operation != token_kind::dot) return {};
+            if (is_struct_pointer(op->operand_type)) return effect_kind::memory;
+            if (!is_native_type(op->operand_type)) return {};
+            const auto& fields = context.declarations.native_definition(op->operand_type).access;
+            if (op->field_index >= fields.size()) return {};
+            const auto access = fields[op->field_index];
+            if (is_class_type(op->operand_type) && (write || access != field_access::val)) return effect_kind::memory;
+            if (reference_field(access)) return effect_kind::borrow;
+            return {};
+        };
+
+        // Follow the written storage, including aliases of fields. A mut var
+        // write need not require a mutable receiver, but it still changes the
+        // caller's object. The same write on a value parameter is local.
+        auto record_write = [&](node_id node) {
+            const auto span = syntax_at(node).span;
+            for (;;) {
+                const auto& syntax = syntax_at(node).value;
+                const auto* value = file.expression_for(node);
+                if (!value) return;
+                if (value->reference_result) {
+                    sites.push_back({ *function, {}, span, effect_kind::borrow });
+                    return;
+                }
+                if (const auto kind = field_effect(*value, true)) {
+                    sites.push_back({ *function, {}, span, *kind });
+                    return;
+                }
+                if (const auto* group = std::get_if<parenthesized_expression>(&syntax)) {
+                    node = group->expression;
+                } else if (const auto* item = std::get_if<subscript_expression>(&syntax)) {
+                    node = item->array;
+                } else if (const auto* unary = std::get_if<unary_expression>(&syntax)) {
+                    if (unary->operation == token_kind::star) return; // Recorded on the dereference.
+                    node = unary->operand;
+                } else {
+                    const auto id = file.symbol_for(node);
+                    if (!id || id->file_index != function->file_index) return;
+                    const auto& binding = file.symbols[id->index].value;
+                    if (const auto* alias = std::get_if<variable_symbol>(&binding); alias && alias->borrowed_field) {
+                        node = *alias->borrowed_field;
+                        continue;
+                    }
+                    if (const auto* param = std::get_if<parameter_symbol>(&binding); param && param->by_address())
+                        sites.push_back({ *function, {}, span, effect_kind::borrow });
+                    else record_global(node, effect_kind::write_global);
+                    return;
+                }
+            }
+        };
+
+        // An address borrowed through a replaceable handle can require a
+        // runtime owner entry even though the pointer itself is non-owning.
+        auto record_object_borrow = [&](node_id node, bool raw_object) {
+            while (const auto* group = std::get_if<parenthesized_expression>(&syntax_at(node).value))
+                node = group->expression;
+            const auto* value = file.expression_for(node);
+            if (!value) return;
+            const auto& field = value->operation;
+            const bool member_access = field && field->operation == token_kind::dot && is_class_type(field->operand_type);
+            // &local borrows the variable itself. Only &object.field and
+            // __addressof(object) need to keep an object alive.
+            bool qualified_receiver = false;
+            if (!raw_object) {
+                if (!member_access) return;
+                if (const auto* access = std::get_if<unary_expression>(&syntax_at(node).value)) node = access->operand;
+                else qualified_receiver = true;
+            } else if (!is_class_type(value->type)) return;
+            while (const auto* group = std::get_if<parenthesized_expression>(&syntax_at(node).value))
+                node = group->expression;
+            const auto id = file.symbol_for(node);
+            if (id && id->file_index == function->file_index &&
+                (qualified_receiver || std::holds_alternative<name_expression>(syntax_at(node).value))) {
+                const auto& binding = file.symbols[id->index].value;
+                if (const auto* var = std::get_if<variable_symbol>(&binding);
+                    var && (var->read_only || (!var->reassigned && var->declaration.index >= member.first))) return;
+                if (const auto* param = std::get_if<parameter_symbol>(&binding); param && param->borrowed_handle()) return;
+            }
+            sites.push_back({ *function, std::nullopt, syntax_at(node).span, effect_kind::allocation });
         };
 
         std::vector<node_id> pending;
-        const auto& graph = file.control_flow.at(member.root.index);
-        for (const auto& block : graph.blocks) {
-            if (!block.reachable) continue;
-            pending.insert(pending.end(), block.operations.begin(), block.operations.end());
-            if (const auto* branch = std::get_if<conditional_jump>(&block.terminator)) {
-                pending.push_back(branch->condition);
-            } else if (const auto* raised = std::get_if<throw_terminator>(&block.terminator)) {
-                pending.push_back(raised->expression);
-            } else if (const auto* exit = std::get_if<return_terminator>(&block.terminator)) {
-                const auto& statement = std::get<return_statement>(nodes[exit->statement.index].value);
-                if (statement.expression) pending.push_back(*statement.expression);
+        auto visit_graph = [&](const control_flow_graph& graph) {
+            for (const auto& block : graph.blocks) {
+                if (!block.reachable) continue;
+                pending.insert(pending.end(), block.operations.begin(), block.operations.end());
+                for (auto node : block.operations) {
+                    const auto& syntax = nodes[node.index].value;
+                    if (std::holds_alternative<assignment_expression>(syntax)) continue;
+                    const auto* value = file.expression_for(node);
+                    if (std::holds_alternative<variable_declaration>(syntax) || (value && context.declarations.needs_drop(value->type)))
+                        releases.emplace_back(*function, node);
+                }
+                if (block.yielded) pending.push_back(*block.yielded);
+                if (block.loop_exit && std::holds_alternative<unreachable_terminator>(block.terminator)) pending.push_back(*block.loop_exit);
+                if (const auto* branch = std::get_if<conditional_jump>(&block.terminator)) {
+                    pending.push_back(branch->condition);
+                } else if (const auto* raised = std::get_if<throw_terminator>(&block.terminator)) {
+                    pending.push_back(raised->expression);
+                } else if (const auto* exit = std::get_if<return_terminator>(&block.terminator)) {
+                    const auto& statement = std::get<return_statement>(nodes[exit->statement.index].value);
+                    if (statement.expression) pending.push_back(*statement.expression);
+                }
             }
-        }
+
+        };
+        visit_graph(file.control_flow.at(member.root.index));
 
         // Visit each reachable expression once. A folded value already accounts
         // for short-circuiting and does not read a runtime storage location.
@@ -57,8 +169,16 @@ namespace mamba::detail {
         while (!pending.empty()) {
             const auto node = pending.back();
             pending.pop_back();
-            const auto& current = node.index < nodes.size() ? nodes[node.index] : file.syntax.tree[node];
+            const auto& current = syntax_at(node);
             const auto& syntax = current.value;
+            if (const auto* control = std::get_if<control_expression>(&syntax)) {
+                if (const auto* nested = file.flow_for(node)) visit_graph(*nested);
+                else pending.push_back(control->statement);
+                continue;
+            }
+            if (const auto* jump = std::get_if<return_statement>(&syntax); jump && jump->expression) pending.push_back(*jump->expression);
+            if (const auto* jump = std::get_if<break_statement>(&syntax); jump && jump->expression) pending.push_back(*jump->expression);
+            if (const auto* raised = std::get_if<throw_statement>(&syntax)) pending.push_back(raised->expression);
             if (const auto* code = std::get_if<assembly_expression>(&syntax)) {
                 sites.push_back({ *function, std::nullopt, code->instructions.front().span, effect_kind::instruction });
                 continue;
@@ -68,16 +188,20 @@ namespace mamba::detail {
                 continue;
             }
             const auto* bound = file.expression_for(node);
-            if (bound && is_class_type(bound->type) && std::holds_alternative<call_expression>(syntax) && !file.symbol_for(node))
+            if (bound && is_class_type(bound->type) && (bound->variant_index || std::holds_alternative<call_expression>(syntax)) && !file.symbol_for(node)) {
                 sites.push_back({ *function, std::nullopt, current.span, effect_kind::allocation });
-            if (bound && bound->operation && (is_class_type(bound->operation->operand_type) || is_struct_pointer(bound->operation->operand_type)) &&
-                bound->operation->operation == token_kind::dot)
-                sites.push_back({ *function, std::nullopt, current.span, effect_kind::memory });
+            }
+            if (bound) {
+                if (const auto kind = field_effect(*bound, false)) sites.push_back({ *function, {}, current.span, *kind });
+            }
+            if (bound && (context.declarations.indirect_result(bound->type) ||
+                (bound->operation && bound->operation->dynamic_target != type_symbol::error)))
+                transfers.emplace_back(*function, node);
             const auto* attempt = std::get_if<try_expression>(&syntax);
             // Even a constant array can require fresh storage on a managed target.
-            if ((bound && is_array_type(bound->type) && (std::holds_alternative<array_expression>(syntax) ||
-                 std::holds_alternative<constant_array>(bound->constant))) ||
-                (attempt && attempt->kind == try_kind::optional))
+            if (bound && ((bound->conversion == implicit_conversion::interface_wrap && !context.declarations.inline_erased(bound->type)) ||
+                (is_array_type(bound->type) && (std::holds_alternative<array_expression>(syntax) ||
+                 std::holds_alternative<constant_array>(bound->constant)))))
                 sites.push_back({ *function, std::nullopt, current.span, effect_kind::allocation });
             if (bound && !std::holds_alternative<std::monostate>(bound->constant)) continue;
             if (bound && is_text(bound->type) && bound->operation && bound->operation->operation == token_kind::plus)
@@ -98,44 +222,48 @@ namespace mamba::detail {
                 pending.push_back(item->index);
                 pending.push_back(item->array);
             } else if (const auto* assignment = std::get_if<assignment_expression>(&syntax)) {
-                if (const auto* place = file.expression_for(assignment->target); place && place->operation &&
-                    (is_class_type(place->operation->operand_type) || is_struct_pointer(place->operation->operand_type)))
-                    sites.push_back({ *function, std::nullopt, current.span, effect_kind::memory });
-                record_global(assignment->target, effect_kind::write_global);
+                if (bound && context.declarations.needs_drop(bound->type)) releases.emplace_back(*function, node);
+                record_write(assignment->target);
                 pending.push_back(assignment->value);
-                if (!file.symbol_for(assignment->target)) pending.push_back(assignment->target);
+                if (!assignment->overloaded_compound() && !file.symbol_for(assignment->target)) pending.push_back(assignment->target);
             } else if (const auto* call = std::get_if<call_expression>(&syntax)) {
-                if (iteration_instruction(call->instruction) || vector_instruction(call->instruction))
+                if (call->instruction == instruction_kind::object_address && call->arguments.size() == 1)
+                    record_object_borrow(call->arguments.front(), true);
+                if (iteration_instruction(call->instruction))
                     sites.push_back({ *function, std::nullopt, call->name, effect_kind::memory });
-                if (call->instruction == instruction_kind::vector_reserve || call->instruction == instruction_kind::vector_push)
-                    sites.push_back({ *function, std::nullopt, call->name, effect_kind::allocation });
                 if (call->instruction == instruction_kind::text_construct && bound && !is_string_view(bound->type) &&
                     !call->arguments.empty() && is_string_view(file.expression_for(call->arguments.front())->type))
                     sites.push_back({ *function, std::nullopt, call->name, effect_kind::allocation });
                 const bool raw_view = call->instruction == instruction_kind::text_construct && call->arguments.size() == 2;
-                if (raw_view || call->instruction == instruction_kind::exchange_acquire || call->instruction == instruction_kind::store_release ||
+                if (raw_view || call->instruction == instruction_kind::object_address || call->instruction == instruction_kind::exchange_acquire || call->instruction == instruction_kind::store_release ||
                     call->instruction == instruction_kind::fastfail || call->instruction == instruction_kind::assume_bounds ||
                     memory_predicate(call->instruction) || call->instruction == instruction_kind::exclusive || call->instruction == instruction_kind::native_syscall) {
                     sites.push_back({ *function, std::nullopt, call->name, effect_kind::memory });
                 } else if (call->instruction == instruction_kind::fence) {
                     sites.push_back({ *function, std::nullopt, call->name, effect_kind::fence });
-                } else if (file.indirect_calls.contains(node.index)) {
-                    sites.push_back({ *function, {}, call->name, effect_kind::indirect_call });
+                } else if (const auto it = file.indirect_calls.find(node.index); it != file.indirect_calls.end()) {
+                    const auto type = it->second.type;
+                    if (is_struct_type(type) && context.declarations.callable_type(type) != type_symbol::error) {
+                        const auto& record = context.declarations.native_definition(type);
+                        const auto& closure = context.files[record.file_index].closures.at(record.node_index);
+                        sites.push_back({ *function, closure.function, call->name, effect_kind::call });
+                    } else sites.push_back({ *function, {}, call->name, effect_kind::indirect_call });
                 } else if (file.instruction_calls.contains(node.index)) {
                     sites.push_back({ *function, file.symbol_for(node), call->name, effect_kind::instruction });
                 } else if (const auto target = file.symbol_for(node)) {
-                    sites.push_back({ *function, *target, call->name, effect_kind::call });
+                    sites.push_back({ *function, *target, call->name, call->super_call ? effect_kind::super_call : effect_kind::call });
                 }
                 for (auto step = call->arguments.size(); step; --step)
                     pending.push_back(call->arguments[call->parameter_at(step - 1)]);
             } else if (const auto* group = std::get_if<parenthesized_expression>(&syntax)) {
                 pending.push_back(group->expression);
             } else if (const auto* unary = std::get_if<unary_expression>(&syntax)) {
+                if (unary->operation == token_kind::ampersand) record_object_borrow(unary->operand, false);
                 if (unary->operation == token_kind::star || unary->operation == token_kind::ampersand)
                     sites.push_back({ *function, std::nullopt, unary->operator_span, effect_kind::memory });
                 pending.push_back(unary->operand);
             } else if (const auto* binary = std::get_if<binary_expression>(&syntax)) {
-                pending.push_back(binary->right);
+                if (!bound || !bound->operation || !bound->operation->variant_test) pending.push_back(binary->right);
                 pending.push_back(binary->left);
             }
         }
@@ -146,12 +274,17 @@ namespace mamba::detail {
             std::vector<const effect_site*> callers;
             // The first path to an observable effect or an unverified foreign call.
             const effect_site* cause = nullptr;
+            const effect_site* body_cause = nullptr;
         };
 
         enum class property { purity, noalloc, isolated };
 
+        bool calls_function(effect_kind kind) {
+            return kind == effect_kind::call || kind == effect_kind::super_call || kind == effect_kind::override_target;
+        }
+
         bool violates(property rule, effect_kind kind) {
-            if (kind == effect_kind::call || kind == effect_kind::indirect_call || kind == effect_kind::instruction) return true;
+            if (calls_function(kind) || kind == effect_kind::indirect_call || kind == effect_kind::instruction) return true;
             if (rule == property::noalloc) return kind == effect_kind::allocation;
             if (rule == property::isolated && kind == effect_kind::borrow) return false;
             return kind != effect_kind::allocation;
@@ -161,10 +294,13 @@ namespace mamba::detail {
         public:
             explicit effect_checker(compilation_context& context) : context(context), summaries(context.files.size()) {}
 
-            void check(std::span<const file_effects> files, property rule, std::vector<symbol_id> file_effects::* requests) {
-                for (const auto& file : files) {
-                    for (const auto& site : file.sites) {
-                        if (site.kind == effect_kind::call && !context.function_syntax(*site.target).external() && context.function_syntax(*site.target).body()) {
+            void check(std::span<const file_effects> files, std::span<const effect_site> transfers, property rule, std::vector<symbol_id> file_effects::* requests) {
+                auto collect = [&](std::span<const effect_site> sites) {
+                    for (const auto& site : sites) {
+                        if (calls_function(site.kind) && !context.function_syntax(*site.target).external() && context.function_syntax(*site.target).body()) {
+                            // In a consteval build the interpreter records this edge without executing the mutating method.
+                            if (rule == property::purity && context.function_syntax(site.function).evaluation == evaluation_policy::immediate &&
+                                is_build_dependency(context[*site.target].name)) continue;
                             summary(*site.target).callers.push_back(&site);
                             // Managed calls that can throw need a status array.
                             if (rule == property::noalloc && !std::get<function_symbol>(context[*site.target].value).is_noexcept())
@@ -173,14 +309,17 @@ namespace mamba::detail {
                             mark_unproven(site);
                         }
                     }
-                }
+                };
+                for (const auto& file : files) collect(file.sites);
+                collect(transfers);
 
                 // Propagate backwards only from actual obstacles. A recursive
                 // cycle without a path to one needs no special annotation.
                 while (!pending.empty()) {
-                    const auto callee = pending.front();
+                    const auto [callee, direct] = pending.front();
                     pending.pop_front();
-                    for (const auto* call : summary(callee).callers) mark_unproven(*call);
+                    for (const auto* call : summary(callee).callers)
+                        if ((call->kind == effect_kind::super_call) == direct) mark_unproven(*call);
                 }
 
                 for (const auto& [name, id] : context.functions) {
@@ -208,7 +347,7 @@ namespace mamba::detail {
         private:
             compilation_context& context;
             std::vector<std::unordered_map<std::size_t, function_summary>> summaries;
-            std::deque<symbol_id> pending;
+            std::deque<std::pair<symbol_id, bool>> pending;
 
             function_summary& summary(symbol_id id) {
                 return summaries[id.file_index][id.index];
@@ -216,22 +355,30 @@ namespace mamba::detail {
 
             void mark_unproven(const effect_site& site) {
                 auto& caller = summary(site.function);
-                if (caller.cause) return;
-                caller.cause = &site;
-                pending.push_back(site.function);
+                // A super call bypasses overrides, but virtual calls made
+                // inside the selected implementation still dispatch normally.
+                if (site.kind != effect_kind::override_target && !caller.body_cause) {
+                    caller.body_cause = &site;
+                    pending.emplace_back(site.function, true);
+                }
+                if (!caller.cause) {
+                    caller.cause = &site;
+                    pending.emplace_back(site.function, false);
+                }
             }
 
             std::string explain(const effect_site& first) {
                 const auto& language = context.files[first.function.file_index].syntax.language;
                 auto path = context[first.function].name;
                 auto* site = &first;
-                while (site->kind == effect_kind::call) {
+                while (calls_function(site->kind)) {
                     const auto& callee = context[*site->target];
-                    if (context.function_syntax(*site->target).external()) {
+                    if (context.function_syntax(*site->target).external() || !context.function_syntax(*site->target).body()) {
                         return language(msg::pure_external, path, callee.name);
                     }
                     path += " -> " + callee.name;
-                    site = summary(*site->target).cause;
+                    const auto& target = summary(*site->target);
+                    site = site->kind == effect_kind::super_call ? target.body_cause : target.cause;
                 }
 
                 if (site->kind == effect_kind::memory || site->kind == effect_kind::borrow) return language(msg::pure_memory, path);
@@ -254,8 +401,56 @@ namespace mamba::detail {
     } // namespace
 
     void check_purity(compilation_context& context, std::span<const file_effects> files) {
+        // Cached file effects predate overload and lifetime resolution.
+        // Re-evaluate implicit transfers against the current constructors.
+        std::vector<effect_site> transfers;
+        destructor_index destructors(context);
+        auto release = [&](symbol_id function, source_span span, type_symbol type) {
+            for (auto id : destructors.lookup(type)) transfers.push_back({ function, id, span, effect_kind::call });
+        };
+        for (const auto& file : context.files) {
+            for (std::size_t i = 0; i < file.symbols.size(); ++i) {
+                const auto& symbol = file.symbols[i];
+                if (const auto* fn = std::get_if<function_symbol>(&symbol.value)) {
+                    const symbol_id method{ file.scope.file_index, i };
+                    for (const auto& [type, target] : fn->dispatch_targets)
+                        transfers.push_back({ method, target, symbol.name_span, effect_kind::override_target });
+                    continue;
+                }
+                const auto* param = std::get_if<parameter_symbol>(&symbol.value);
+                if (!param || param->by_address() || param->borrowed_handle() || param->requires_constant) continue;
+                release(param->function, symbol.name_span, param->type);
+            }
+        }
+        for (const auto& effects : files) {
+            for (const auto& [function, node] : effects.releases) {
+                const auto& file = context.files[function.file_index];
+                const auto& syntax = file.syntax.tree[node];
+                if (const auto* decl = std::get_if<variable_declaration>(&syntax.value)) {
+                    const auto id = file.binding_for(node);
+                    if (!id || decl->constructing || decl->requires_constant) continue;
+                    const auto* var = std::get_if<variable_symbol>(&context[*id].value);
+                    if (var && var->type && !var->alias() && !var->return_slot) release(function, decl->name, *var->type);
+                    continue;
+                }
+                if (const auto* write = std::get_if<assignment_expression>(&syntax.value)) {
+                    const auto* target = file.expression_for(write->target);
+                    if (!target || target->initializes_field()) continue;
+                }
+                if (const auto* value = file.expression_for(node)) release(function, syntax.span, value->type);
+            }
+            for (const auto& [function, node] : effects.transfers) {
+                const auto& file = context.files[function.file_index];
+                const auto* value = file.expression_for(node);
+                if (!value) continue;
+                const auto& syntax = file.syntax.tree[node];
+                const auto actions = transfer_operations(context, *value, syntax.value);
+                if (actions.allocates) transfers.push_back({ function, {}, syntax.span, effect_kind::allocation });
+                for (const auto id : actions.calls) transfers.push_back({ function, id, syntax.span, effect_kind::call });
+            }
+        }
         auto check = [&](property rule, auto requests) {
-            effect_checker(context).check(files, rule, requests);
+            effect_checker(context).check(files, transfers, rule, requests);
         };
         check(property::purity, &file_effects::contracts);
         check(property::noalloc, &file_effects::noalloc);

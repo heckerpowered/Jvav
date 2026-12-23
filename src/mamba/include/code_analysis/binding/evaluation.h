@@ -24,9 +24,18 @@ namespace mamba::detail {
 
     constant_value expand_machine(const compilation_context& context, const machine_expansion& expansion, symbol_id member, std::span<const constant_value> arguments);
 
+    inline bool is_build_dependency(std::string_view name) {
+        return name == "std.build.project$dependency" || name == "std.build.library$dependency";
+    }
+
+    struct build_dependency {
+        constant_string source;
+        constant_string revision; // Null for local paths.
+    };
+
     struct build_result {
         constant_array fields;
-        std::vector<constant_string> paths;
+        std::vector<build_dependency> dependencies;
     };
 
     // The driver has checked the entry signature and the bundled result class.
@@ -38,5 +47,8 @@ namespace mamba::detail {
     void check_memory(compilation_context& context);
     void check_view_lifetimes(compilation_context& context);
     constant_value template_constant(const compilation_context& context, const compilation_unit_result& file, node_id node);
+    // Completion can bind an intact condition while another function in
+    // the same source is mid-edit. Callee files must still be valid.
+    constant_value probe_constant(const compilation_context& context, const compilation_unit_result& file, node_id node);
     void evaluate_constants(compilation_context& context);
 }

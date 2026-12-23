@@ -1,4 +1,6 @@
 #include <code_analysis/binding/evaluation.h>
+#include <code_analysis/binding/construction.h>
+#include <code_analysis/parser/syntax_children.h>
 #include <code_analysis/binding/templates.h>
 #include <messages.h>
 
@@ -7,94 +9,6 @@
 
 namespace mamba::detail {
     namespace {
-        // Preserve source spans while remapping children to postorder nodes
-        // in the new instance. Pack expansion may change the subtree size.
-        void visit_children(syntax_value& syntax, auto move) {
-            auto optional = [&](std::optional<node_id>& id) { if (id) move(*id); };
-            std::visit([&]<class T>(T& node) {
-                if constexpr (std::is_same_v<T, function_declaration>) {
-                    for (auto& parameter : node.parameters) optional(parameter.default_value);
-                    for (auto& condition : node.contracts.conditions)
-                        for (auto* term : { &condition.left, &condition.right })
-                            if (auto* call = std::get_if<contract_call>(term)) move(call->expression);
-                    move(std::get<node_id>(node.implementation));
-                    node.patterns.clear();
-                } else if constexpr (std::is_same_v<T, lambda_expression>) {
-                    move(node.declaration);
-                    move(node.body);
-                } else if constexpr (std::is_same_v<T, block_statement>) {
-                    for (auto& id : node.statements) move(id);
-                } else if constexpr (std::is_same_v<T, variable_declaration>) {
-                    move(node.initializer);
-                } else if constexpr (std::is_same_v<T, match_statement>) {
-                    optional(node.subject);
-                    for (auto& arm : node.arms) {
-                        for (auto& test : arm.tests) move(test);
-                        for (auto& binding : arm.bindings) move(binding);
-                        optional(arm.guard);
-                        move(arm.body);
-                    }
-                    optional(node.fallback);
-                } else if constexpr (std::is_same_v<T, if_statement>) {
-                    move(node.condition);
-                    move(node.then_branch);
-                    optional(node.else_branch);
-                } else if constexpr (std::is_same_v<T, while_statement>) {
-                    move(node.condition);
-                    move(node.body);
-                } else if constexpr (std::is_same_v<T, do_while_statement>) {
-                    move(node.body);
-                    move(node.condition);
-                } else if constexpr (std::is_same_v<T, range_initializer>) {
-                    move(node.counter);
-                    move(node.limit);
-                } else if constexpr (std::is_same_v<T, for_statement>) {
-                    move(node.initializer);
-                    move(node.condition);
-                    optional(node.last_iteration);
-                    move(node.update);
-                    move(node.body);
-                } else if constexpr (std::is_same_v<T, return_statement>) {
-                    optional(node.expression);
-                } else if constexpr (std::is_same_v<T, throw_statement> || std::is_same_v<T, expression_statement> ||
-                                     std::is_same_v<T, parenthesized_expression>) {
-                    move(node.expression);
-                } else if constexpr (std::is_same_v<T, try_expression>) {
-                    move(node.body);
-                    for (auto& handler : node.handlers) {
-                        optional(handler.pattern);
-                        optional(handler.binding);
-                        move(handler.body);
-                    }
-                } else if constexpr (std::is_same_v<T, noexcept_expression>) {
-                    move(node.operand);
-                } else if constexpr (std::is_same_v<T, layout_expression>) {
-                    optional(node.operand);
-                } else if constexpr (std::is_same_v<T, array_expression>) {
-                    for (auto& id : node.elements) move(id);
-                } else if constexpr (std::is_same_v<T, subscript_expression>) {
-                    move(node.array);
-                    move(node.index);
-                } else if constexpr (std::is_same_v<T, call_expression>) {
-                    for (auto& id : node.template_arguments) move(id);
-                    if (node.implicit_receiver) move(node.implicit_receiver->argument);
-                    for (auto& id : node.arguments) move(id);
-                } else if constexpr (std::is_same_v<T, unary_expression>) {
-                    move(node.operand);
-                    if (node.interval) {
-                        move(node.interval->begin);
-                        move(node.interval->end);
-                    }
-                } else if constexpr (std::is_same_v<T, binary_expression>) {
-                    move(node.left);
-                    move(node.right);
-                } else if constexpr (std::is_same_v<T, assignment_expression>) {
-                    move(node.target);
-                    move(node.value);
-                }
-            }, syntax);
-        }
-
         // Expansion builds ordinary postorder syntax. Each occurrence is a
         // distinct node even when several elements share one source span.
         struct pack_expander {
@@ -192,9 +106,10 @@ namespace mamba::detail {
 
             node_id expand(syntax_node node) {
                 const auto span = node.span;
-                if (const auto* each = std::get_if<pack_iteration>(&node.value)) {
+                if (const auto* each = std::get_if<pack_iteration>(&node.value); each && !each->input) {
                     if (!pack(each->pack.text(owner.source))) return invalid(span);
                     block_statement body;
+                    body.expanded_loop = true;
                     for (std::size_t i = 0; i < bindings.pack.size(); ++i) {
                         loops.push_back({ each->element.text(owner.source), each->pack, i });
                         const auto statement = copy(each->body);
@@ -262,7 +177,7 @@ namespace mamba::detail {
                     if (auto* fn = std::get_if<function_declaration>(&node.value); fn && !fn->parameters.empty() && fn->parameters.back().pack) {
                         auto param = fn->parameters.back();
                         param.pack = false;
-                        param.view_pack = false;
+                        // Keep the view qualifier on expanded call-scoped pointer parameters.
                         fn->parameters.pop_back();
                         fn->parameters.insert(fn->parameters.end(), bindings.pack.size(), param);
                     }
@@ -291,6 +206,7 @@ namespace mamba::detail {
                     auto copy = tree.nodes[i];
                     auto move = [&](node_id& id) { id.index += first - original.first; };
                     visit_children(copy.value, move);
+                    if (auto* fn = std::get_if<function_declaration>(&copy.value)) fn->patterns.clear();
                     if (auto* branch = std::get_if<if_statement>(&copy.value); branch && branch->constant_begin)
                         move(*branch->constant_begin);
                     tree.nodes.push_back(std::move(copy));
@@ -336,6 +252,20 @@ namespace mamba::detail {
         const auto copy = copy_instance(owner.semantics, next.declaration.range, next.bindings);
         owner.bind_instance(next.instance, copy, next.bindings);
         active_instance = parent;
+        // A specialization shared by two candidates only emits diagnostics
+        // at its first instantiation. Follow actual bound calls in later
+        // bodies, after if constexpr has removed any discarded branches.
+        if (checks && !checks->failed.empty()) {
+            const auto& file = owner.semantics.file;
+            for (auto i = copy.first; i < copy.root.index; ++i) {
+                if (!std::holds_alternative<call_expression>(file.syntax.tree.nodes[i].value)) continue;
+                const auto target = file.symbol_for({i});
+                if (target && checks->rejected(*target)) {
+                    checks->reject(context, next.instance);
+                    break;
+                }
+            }
+        }
         for (auto i = first; i < diagnostics.size(); ++i) {
             if (!diagnostics[i].instance) diagnostics[i].instance = next.instance;
         }
@@ -363,6 +293,11 @@ namespace mamba::detail {
             bind_body(std::move(next));
         }
         evaluating_files.pop_back();
+        if (checks) {
+            auto result = probe_constant(context, file, expression);
+            if (std::holds_alternative<std::monostate>(result)) checks->incomplete = true;
+            return result;
+        }
         return template_constant(context, file, expression);
     }
 
@@ -400,11 +335,25 @@ namespace mamba::detail {
         return true;
     }
 
-    void template_registry::bind_bodies() {
+    void template_registry::bind_pending() {
         while (!pending.empty()) {
             auto next = std::move(pending.front());
             pending.pop_front();
             bind_body(std::move(next));
+        }
+    }
+
+    void template_registry::bind_bodies() {
+        bind_pending();
+        while (!deferred_copies.empty()) {
+            for (const auto type : required_copies(context)) {
+                auto request = deferred_copies.extract(type);
+                if (!request) continue;
+                auto& [caller, site, method] = request.mapped();
+                if (const auto id = concrete_method(*caller, site, type, method)) context.copy_constructors.emplace(type, *id);
+            }
+            if (pending.empty()) break;
+            bind_pending();
         }
         // The generated bodies participate in whole-program analyses, but
         // are never candidates during source name lookup.

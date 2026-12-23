@@ -1,0 +1,299 @@
+#include <code_analysis/binding/access.h>
+#include <code_analysis/binding/templates.h>
+#include <messages.h>
+
+#include <algorithm>
+
+namespace mamba::detail {
+    namespace {
+        using kind = reflection_value::kind;
+        using enum type_symbol;
+
+        bound_expression flag(bool value) { return { boolean, value_category::prvalue, value }; }
+        bound_expression number(std::size_t value) { return { usize_type, value_category::prvalue, sized_integer{ usize_type, std::to_string(value) } }; }
+        bound_expression text(std::string_view value) { return { string, value_category::prvalue, std::make_shared<const std::string>(value) }; }
+
+        bound_expression visibility(member_visibility permission) {
+            return text(visibility_spelling(permission));
+        }
+
+        const function_symbol& signature(const compilation_context& context, symbol_id id) {
+            return std::get<function_symbol>(context[id].value);
+        }
+    }
+
+    bound_expression template_registry::reflect(file_semantics& caller, node_id site, const reflection_value& descriptor, std::string_view property, const std::function<bool(const reflection_value&)>& visible) {
+        const auto span = caller.file.syntax.tree[site].span;
+        const auto owner = descriptor.owner;
+        auto invalid = [&]() -> bound_expression {
+            caller.file.binding_diagnostics.push_back({ span, caller.file.syntax.language(msg::reflection_operation) });
+            return {};
+        };
+        auto describe = [&](reflection_value value) -> bound_expression {
+            caller.record_reflection(site, std::move(value));
+            return { reflection };
+        };
+        auto type = [&](type_symbol value) { return describe({ kind::type, value }); };
+        auto sequence = [&](std::vector<reflection_value> items) {
+            return describe({ kind::sequence, owner, 0, {}, std::move(items) });
+        };
+        const auto& types = context.declarations;
+        if (descriptor.category == kind::sequence || descriptor.category == kind::annotations) {
+            if (property == "length") return number(descriptor.items.size());
+            return invalid();
+        }
+        if (property == "annotations") {
+            reflection_value result{ kind::annotations };
+            auto read = [&](std::size_t index, source_span name) {
+                const auto& annotations = context.files[index].annotations;
+                const auto found = annotations.find(name.offset);
+                if (found == annotations.end()) return;
+                for (const auto& annotation : found->second) {
+                    auto& item = result.items.emplace_back(kind::type, annotation.type);
+                    item.constant = annotation.arguments;
+                }
+            };
+            if (descriptor.category == kind::type && is_enum_type(owner)) {
+                const auto& record = types.definition(owner);
+                const auto& syntax = context.files[record.file_index].syntax.tree[node_id{ record.node_index }];
+                if (const auto* decl = std::get_if<enum_declaration>(&syntax.value)) read(record.file_index, decl->name);
+            } else if (descriptor.category == kind::type || descriptor.category == kind::field || descriptor.implicit_constructor) {
+                if (is_native_type(owner)) {
+                    const auto& record = types.native_definition(owner);
+                    const auto& syntax = context.files[record.file_index].syntax.tree[node_id{ record.node_index }];
+                    if (const auto* decl = std::get_if<native_type_declaration>(&syntax.value)) {
+                        if (descriptor.category == kind::type) read(record.file_index, decl->name);
+                        else if (descriptor.category != kind::constructor && decl->fields && descriptor.index < decl->fields->size())
+                            read(record.file_index, decl->fields->at(descriptor.index).name);
+                    }
+                }
+            } else {
+                const auto& fn = context.function_syntax(descriptor.function);
+                if (descriptor.category == kind::parameter) read(descriptor.function.file_index, fn.parameters.at(descriptor.index).name);
+                else if (fn.constructor == constructor_kind::none || fn.name.offset != fn.owner.offset)
+                    read(descriptor.function.file_index, fn.name);
+            }
+            return describe(std::move(result));
+        }
+        if (descriptor.category == kind::type) {
+            if (property == "name") return text(types.spelling(owner));
+            if (property == "size" || property == "alignment") {
+                const auto layout = types.layout_of(owner);
+                if (is_text(owner)) return number(property == "size" && is_string_view(owner) ? 2 * sizeof(void*) : sizeof(void*));
+                if (!layout.size) return invalid();
+                return number(property == "size" ? layout.size : layout.alignment);
+            }
+            std::vector<reflection_value> items;
+            const bool all = property.starts_with("all_");
+            if (all) property.remove_prefix(4);
+            const bool functions = property == "methods" || property == "constructors";
+            if (!is_native_type(owner)) {
+                if (property == "fields" || functions || property == "interfaces" || property == "template_arguments") return sequence({});
+                return invalid();
+            }
+            // Resolving a template method can append records to the index.
+            const auto record = types.native_definition(owner);
+            if (property == "base" && record.base != error) return type(record.base);
+            if (property == "interfaces") {
+                for (const auto interface : record.implemented_interfaces) items.push_back({ kind::type, interface });
+                return sequence(std::move(items));
+            }
+            if (property == "template_arguments") {
+                const auto& arguments = context.files[record.file_index].record_arguments;
+                if (const auto found = arguments.find(owner); found != arguments.end()) {
+                    for (const auto& input : found->second) {
+                        auto& item = items.emplace_back(kind::type, input.type);
+                        item.constant = input.value;
+                    }
+                }
+                return sequence(std::move(items));
+            }
+            auto add = [&](reflection_value item) {
+                if (all || visible(item)) items.push_back(std::move(item));
+            };
+            if (property == "fields") {
+                std::vector<type_symbol> bases;
+                for (auto base = owner; base != error; base = types.native_definition(base).base) bases.push_back(base);
+                for (auto it = bases.rbegin(); it != bases.rend(); ++it) {
+                    const auto& parent = types.native_definition(*it);
+                    if (parent.erased() || parent.cpp_object() || !parent.variants.empty()) continue;
+                    for (std::size_t i = 0; i < parent.fields.size(); ++i)
+                        if (!parent.properties.contains(parent.fields[i].first)) add({ kind::field, *it, i });
+                }
+                return sequence(std::move(items));
+            }
+            if (!functions) return invalid();
+            if (record.object) return sequence({});
+            const bool constructors = property == "constructors";
+            // The same effective groups drive ordinary lookup. Looking at
+            // each ancestor's declarations here would repeat overridden slots.
+            const auto group = context.methods.find(owner);
+            if (!constructors && group != context.methods.end()) {
+                for (const auto& [name, overloads] : group->second) {
+                    for (const auto id : overloads) {
+                        if (!context.function_syntax(id).accessor_name.empty()) continue;
+                        const auto& fn = signature(context, id);
+                        const auto receiver = std::get<parameter_symbol>(context[fn.parameters.front()].value).type;
+                        add({ kind::method, receiver, 0, id });
+                    }
+                }
+            }
+            // A generic interface default is instantiated at the call site,
+            // so it has no slot in the virtual method groups above.
+            if (!constructors && !defaults.empty()) {
+                std::set<type_symbol> seen;
+                std::vector<type_symbol> pending{ owner };
+                while (!pending.empty()) {
+                    const auto current = pending.back();
+                    pending.pop_back();
+                    if (!seen.insert(current).second) continue;
+                    const auto& parent = types.native_definition(current);
+                    if (parent.base != error) pending.push_back(parent.base);
+                    pending.insert(pending.end(), parent.implemented_interfaces.begin(), parent.implemented_interfaces.end());
+                    if (!parent.is_interface) continue;
+                    const auto prefix = method_key(parent.name, "");
+                    for (auto it = defaults.lower_bound(prefix); it != defaults.end() && it->first.starts_with(prefix); ++it) {
+                        const auto& method = it->second->declaration;
+                        const auto name = method.name.text(method.owner->semantics.source);
+                        const auto selected = find_defaults(caller, owner, name);
+                        if (std::ranges::contains(selected, it->second, &default_match::method))
+                            add({ kind::method, current, 0, method.id });
+                    }
+                }
+            }
+            bool declared = false;
+            for (auto base = owner; base != error;) {
+                const auto parent = types.native_definition(base);
+                const auto& file = context.files[parent.file_index];
+                const auto* declaration = std::get_if<native_type_declaration>(&file.syntax.tree[node_id{ parent.node_index }].value);
+                if (!declaration) break;
+                const auto prefix = method_key(parent.name, "");
+                const auto offset = declaration->name.offset;
+                const auto parameters = declaration->patterns.size();
+                for (auto it = context.functions.lower_bound(prefix); it != context.functions.end() && it->first.starts_with(prefix); ++it) {
+                    const auto id = it->second;
+                    if (id.file_index != parent.file_index || file.function_arguments.contains(id.index)) continue;
+                    const auto& syntax = context.function_syntax(id);
+                    if (syntax.owner.offset != offset || !syntax.accessor_name.empty() || syntax.extension || syntax.destructor || syntax.interface_default || syntax.template_origin ||
+                        syntax.overloaded_operator != token_kind::bad_token || syntax.patterns.size() < parameters) continue;
+                    // Method parameters are supplied at invoke, independently
+                    // of the arguments already fixed by the enclosing type.
+                    if (syntax.patterns.size() > parameters) {
+                        if (!constructors && syntax.constructor == constructor_kind::none) add({ kind::method, base, 0, id });
+                        continue;
+                    }
+                    if (constructors) {
+                        if (syntax.constructor == constructor_kind::none || syntax.constructor == constructor_kind::field_defaults) continue;
+                        declared = true;
+                    } else {
+                        if (syntax.constructor != constructor_kind::none || (syntax.has_receiver() && group != context.methods.end())) continue;
+                    }
+                    const auto member = concrete_method(caller, span, base, id);
+                    if (member) add({ constructors ? kind::constructor : kind::method, base, 0, *member });
+                }
+                if (constructors) break;
+                base = parent.base;
+            }
+            if (constructors && !declared && !record.is_interface && !record.abstract && record.variants.empty() && !record.opaque_class) {
+                // An inaccessible field with a default can be omitted. If the
+                // field is required, no ordinary field-wise call is possible.
+                if (!all && !record.fields.empty()) {
+                    const auto& node = context.files[record.file_index].syntax.tree[node_id{ record.node_index }];
+                    const auto* syntax = std::get_if<native_type_declaration>(&node.value);
+                    for (std::size_t i = 0; i < record.fields.size(); ++i) {
+                        if (visible({ kind::field, owner, i })) continue;
+                        if (!syntax || !syntax->fields || i >= syntax->fields->size() || !syntax->fields->at(i).initializer)
+                            return sequence({});
+                    }
+                }
+                items.push_back({ kind::constructor, owner, 0, {}, {}, true });
+            }
+            return sequence(std::move(items));
+        }
+
+        if (descriptor.category == kind::field || (descriptor.implicit_constructor && descriptor.category == kind::parameter)) {
+            const auto& record = types.native_definition(owner);
+            const auto index = descriptor.index;
+            const auto& [name, field] = record.fields.at(index);
+            if (property == "name") return text(name);
+            if (property == "type") return type(field);
+            if (property == "declaring_type") return type(owner);
+            if (property == "is_static") return flag(false);
+            if (property == "has_default") {
+                const auto& syntax = context.files[record.file_index].syntax.tree[node_id{ record.node_index }];
+                const auto& fields = std::get<native_type_declaration>(syntax.value).fields;
+                return flag(fields && fields->at(index).initializer.has_value());
+            }
+            if (property == "is_mutable") return flag(index < record.access.size() &&
+                (record.access[index] == field_access::var || record.access[index] == field_access::mut_var || record.access[index] == field_access::mut_ref));
+            if (property == "visibility") return visibility(index < record.visibility.size() ? record.visibility[index] : member_visibility::public_);
+            return invalid();
+        }
+
+        const auto id = descriptor.function;
+        if (descriptor.implicit_constructor) {
+            if (property == "visibility") return visibility(member_visibility::public_);
+            if (property == "name") return text(types.spelling(owner));
+            if (property == "declaring_type" || property == "return_type") return type(owner);
+            if (property != "parameters") return invalid();
+            std::vector<reflection_value> items;
+            const auto& record = types.native_definition(owner);
+            for (std::size_t i = 0; i < record.fields.size(); ++i) items.push_back({ kind::parameter, owner, i, {}, {}, true });
+            return sequence(std::move(items));
+        }
+        const auto& fn = signature(context, id);
+        const auto& syntax = context.function_syntax(id);
+        auto signature_type = [&](type_symbol resolved, std::optional<source_span> annotation) {
+            if (resolved != error) return type(resolved);
+            if (syntax.patterns.empty() || !owners.contains(id.file_index)) return invalid();
+            if (!annotation) return syntax.deduce_result ? invalid() : type(void_type);
+            const auto& definition = owners.at(id.file_index)->semantics;
+            const auto name = path_name(annotation->text(definition.source));
+            substitutions bindings;
+            bool ambiguous = false;
+            if (syntax.interface_default) {
+                auto candidates = find_defaults(caller, owner, syntax.name.text(definition.source));
+                const auto selected = std::ranges::find_if(candidates, [id](const auto& m) { return m.method->declaration.id == id; });
+                if (selected == candidates.end()) return invalid();
+                bindings = std::move(selected->types);
+            } else {
+                const auto args = receiver_arguments(owner);
+                const auto family = families.find(context.template_key(id));
+                if (family == families.end() || !family->second.primary) return invalid();
+                auto patterns = family->second.primary->patterns;
+                if (patterns.size() < args.size()) return invalid();
+                patterns.resize(args.size());
+                if (!matches(patterns, args, &bindings)) return invalid();
+            }
+            const auto actual = bindings.resolve(definition, name, ambiguous);
+            if (actual == error || ambiguous) return invalid();
+            return type(actual);
+        };
+        if (descriptor.category == kind::parameter) {
+            const auto& symbol = context[fn.parameters.at(descriptor.index)];
+            if (property == "name") return text(symbol.name);
+            if (property == "type") return signature_type(std::get<parameter_symbol>(symbol.value).type, syntax.parameters.at(descriptor.index).type);
+            if (property == "has_default") return flag(syntax.parameters.at(descriptor.index).default_value.has_value() || fn.inherited_defaults.contains(descriptor.index));
+            return invalid();
+        }
+        if (property == "declaring_type" && descriptor.category != kind::function) return type(owner);
+        if (property == "name") {
+            if (owners.contains(id.file_index)) return text(syntax.name.text(owners.at(id.file_index)->semantics.source));
+            if (descriptor.category == kind::function) return text(short_name(context[id].name));
+            const auto prefix = method_key(types.native_definition(owner).name, "");
+            auto name = std::string_view(context[id].name);
+            if (name.starts_with(prefix)) name.remove_prefix(prefix.size());
+            return text(name.substr(0, name.find('$')));
+        }
+        if (property == "visibility") return visibility(syntax.visibility);
+        if (property == "is_virtual" && descriptor.category != kind::function) return flag(syntax.modifiers.dispatch() || fn.virtual_slot || (types.native_definition(owner).is_interface && syntax.patterns.empty() && !syntax.is_static));
+        if (property == "is_static") return flag(syntax.is_static);
+        if (property == "return_type") return signature_type(fn.return_type, syntax.return_type);
+        if (property == "parameters") {
+            std::vector<reflection_value> items;
+            for (std::size_t i = syntax.has_receiver(); i < fn.parameters.size(); ++i) items.push_back({ kind::parameter, owner, i, id });
+            return sequence(std::move(items));
+        }
+        return invalid();
+    }
+}

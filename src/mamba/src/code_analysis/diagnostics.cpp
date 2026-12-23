@@ -77,10 +77,15 @@ namespace mamba {
                 title += "…";
                 break;
             }
+            if (!arg.record_template.empty()) {
+                title += arg.record_template;
+                continue;
+            }
             if (arg.read_only && !is_pointer(arg.type)) title += "view ";
             if (const auto* n = std::get_if<std::int32_t>(&arg.value)) title += std::to_string(*n);
             else if (const auto* n = std::get_if<sized_integer>(&arg.value)) title += brief(n->decimal);
             else if (const auto* flag = std::get_if<bool>(&arg.value)) title += *flag ? "true" : "false";
+            else if (const auto* n = std::get_if<float>(&arg.value)) title += std::to_string(*n) + "f";
             else if (const auto* n = std::get_if<double>(&arg.value)) title += std::to_string(*n);
             else if (const auto* text = std::get_if<constant_string>(&arg.value)) title += "\"" + brief(**text) + "\"";
             else if (arg.scalar) title += context.declarations.scalars[*arg.scalar].name;

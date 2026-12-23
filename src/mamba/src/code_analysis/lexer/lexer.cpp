@@ -320,16 +320,23 @@ namespace mamba {
                 length += digits;
             }
 
-            double value = 0;
             const auto end = input.data() + length;
-            // The erange variant preserves the rounded zero on underflow.
-            const auto [next, error] = boost::charconv::from_chars_erange(input.data(), end, value);
-            if (error == std::errc::result_out_of_range) {
-                if (value == 0.0) return { value, length };
-                return { lexical_error::floating_overflow, length };
+            // Parse at the literal's declared precision to avoid double rounding.
+            // A binary32 value is exactly representable in the token's double slot.
+            auto parse = [&](auto value) -> scanned_token {
+                const auto [next, error] = boost::charconv::from_chars_erange(input.data(), end, value);
+                if (error == std::errc::result_out_of_range) {
+                    if (value == 0) return { 0.0, length };
+                    return { lexical_error::floating_overflow, length };
+                }
+                if (error != std::errc{} || next != end) return { lexical_error::invalid_decimal, length };
+                return { static_cast<double>(value), length };
+            };
+            if (length < input.size() && (input[length] == 'f' || input[length] == 'F')) {
+                ++length;
+                return parse(0.0f);
             }
-            if (error != std::errc{} || next != end) return { lexical_error::invalid_decimal, length };
-            return { value, length };
+            return parse(0.0);
         }
 
         scanned_token scan_number(std::string_view input) noexcept {
@@ -424,6 +431,7 @@ namespace mamba {
 
         scanned_token scan_punctuation(std::string_view input) noexcept {
             const auto first = static_cast<unsigned char>(input.front());
+            if (first == '<' && input.starts_with("<=>")) return { three_way, 3 };
             if (first == '.' && input.starts_with("..<")) return { range_until, 3 };
             if (first == '.' && input.starts_with("...")) return { ellipsis, 3 };
             if (first == '.' && input.starts_with("..")) return { range_closed, 2 };

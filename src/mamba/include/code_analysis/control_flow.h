@@ -41,6 +41,15 @@ namespace mamba {
         block_id target;
     };
 
+    // A transfer inside an expression leaves before its enclosing operation
+    // completes. An absent target refers to an enclosing graph or a return.
+    struct expression_exit {
+        node_id statement;
+        std::optional<block_id> target{};
+        std::optional<node_id> yielded{};
+        std::vector<node_id> releases{};
+    };
+
     struct basic_block {
         // Variable declarations and expressions in execution order. A branch
         // evaluates its condition after these operations, a return its value.
@@ -56,9 +65,20 @@ namespace mamba {
         // Class declarations whose scopes were exited on the incoming edge.
         // A handler may be reached before some of these slots are initialized.
         std::vector<node_id> release_on_entry{};
+        // Evaluate a block tail or a break payload before leaving its scope.
+        std::optional<node_id> yielded{};
+        std::optional<node_id> loop_exit{};
 
-        // Direct successors only, true edge first for a conditional jump.
-        void for_each_successor(auto visit) const {
+        std::vector<expression_exit> expression_exits{};
+
+        void for_each_result(auto visit) const {
+            if (yielded) visit(*yielded);
+            for (const auto& exit : expression_exits) if (exit.yielded) visit(*exit.yielded);
+        }
+
+        // Value-sensitive analyses already propagate nested exits at the
+        // transfer site. Do not send the state after the expression there.
+        void for_each_branch(auto visit) const {
             for (const auto& handler : handlers) visit(handler.target);
             if (const auto* edge = std::get_if<jump>(&terminator)) {
                 visit(edge->target);
@@ -66,6 +86,11 @@ namespace mamba {
                 visit(branch->if_true);
                 visit(branch->if_false);
             }
+        }
+
+        void for_each_successor(auto visit) const {
+            for_each_branch(visit);
+            for (const auto& exit : expression_exits) if (exit.target) visit(*exit.target);
         }
     };
 
@@ -83,6 +108,21 @@ namespace mamba {
             node_id last;
         };
         std::vector<statement_boundary> boundaries;
+        struct loop_destination {
+            node_id owner;
+            block_id exit;
+            block_id resume;
+            bool yields = false;
+        };
+        std::vector<loop_destination> loops{};
+        bool has_empty_exit = false;
+
+        const expression_exit* transfer(node_id statement) const {
+            for (const auto& block : blocks)
+                for (const auto& exit : block.expression_exits)
+                    if (exit.target && exit.statement.index == statement.index) return &exit;
+            return nullptr;
+        }
 
         // Explicit returns terminate their own blocks. Only normal completion
         // reaches the end of the body, including an implicit void return.

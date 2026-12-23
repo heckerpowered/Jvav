@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <utility>
 
 namespace mamba {
     void compilation_context::require_portable_calls() const {
@@ -51,6 +52,9 @@ namespace mamba::machine {
             instruction_call call;
             type_symbol result = type_symbol::void_type;
             unsigned cost = 0;
+            bool deferred_immediate = false;
+
+            auto rank() const { return std::pair{ deferred_immediate, cost }; }
         };
 
         std::optional<match> match_arguments(const compilation_context& context, const compilation_unit_result& file, instruction_form form, std::span<const node_id> arguments) {
@@ -89,7 +93,12 @@ namespace mamba::machine {
                     const auto immediate = width(p.type.text);
                     if (!immediate || p.direction != access::input) return {};
                     const auto type = integer_type(immediate, true);
-                    if (value->type == type) continue;
+                    if (value->type == type) {
+                        // An exact type alone does not supply an immediate.
+                        // Defer it to expansion only if no form already fits.
+                        if (std::holds_alternative<std::monostate>(value->constant)) candidate.deferred_immediate = true;
+                        continue;
+                    }
                     if (std::holds_alternative<std::monostate>(resize_integer(value->constant, type))) return {};
                     ++candidate.cost;
                 }
@@ -107,10 +116,10 @@ namespace mamba::machine {
         for (const auto& form : candidates) {
             auto candidate = match_arguments(context, file, form, call.arguments);
             if (!candidate) continue;
-            if (!best || candidate->cost < best->cost) {
+            if (!best || candidate->rank() < best->rank()) {
                 best = std::move(candidate);
                 tied.clear();
-            } else if (candidate->cost == best->cost) {
+            } else if (candidate->rank() == best->rank()) {
                 if (tied.empty()) tied.push_back(best->call.form.function);
                 tied.push_back(form.function);
             }

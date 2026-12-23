@@ -14,7 +14,7 @@ namespace mamba::detail {
                 fn.default_inputs || context[id].scalar) return false;
             for (std::size_t i = 0; i < arity; ++i) {
                 const auto& param = std::get<parameter_symbol>(context[fn.parameters[i]].value);
-                if (param.requires_constant || param.borrow != borrow_kind::none || context[fn.parameters[i]].scalar ||
+                if (param.requires_constant || param.by_address() || context[fn.parameters[i]].scalar ||
                     param.type != (i == 0 ? receiver : type_symbol::integer)) return false;
             }
             return true;

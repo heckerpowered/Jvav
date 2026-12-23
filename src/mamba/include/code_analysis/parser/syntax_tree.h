@@ -3,6 +3,7 @@
 #include <code_analysis/lexer/lexer.h>
 
 #include <algorithm>
+#include <deque>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -46,29 +47,106 @@ namespace mamba {
     struct constraint_expression;
     using constraint_ptr = std::shared_ptr<const constraint_expression>;
 
+    enum class variance { invariant, out, in };
+
     struct template_pattern {
         source_span spelling;
         std::optional<source_span> value_type;
         std::optional<source_span> integer_literal;
         bool negative = false;
         bool pack = false;
-        std::variant<std::monostate, double, std::string, character_value> literal{};
+        std::variant<std::monostate, double, float, std::string, character_value> literal{};
         std::optional<source_span> default_type{};
         // An unannotated parameter introduces a type with no source spelling.
         bool implicit = false;
+        variance direction = variance::invariant;
+        // Inner class names are local to the signature. Only its arity participates in matching.
+        std::size_t record_template_arity = 0;
     };
 
-    enum class field_access { val, var, mut_var };
+    enum class field_access { val, var, mut_var, ref, mut_ref };
+
+    constexpr bool reference_field(field_access access) {
+        return access == field_access::ref || access == field_access::mut_ref;
+    }
 
     constexpr std::string_view field_specifier(field_access access) {
+        if (access == field_access::ref) return "ref";
+        if (access == field_access::mut_ref) return "mut ref";
         if (access == field_access::mut_var) return "mut var";
         return access == field_access::var ? "var" : "val";
     }
+
+    enum class member_visibility { public_, protected_internal, internal, protected_, private_protected, private_ };
+
+    struct friend_declaration {
+        std::string name;
+        std::optional<std::vector<std::string>> parameters{};
+        bool operator==(const friend_declaration&) const = default;
+    };
+
+    struct method_modifiers {
+        bool virtual_ = false;
+        bool abstract = false;
+        bool override_ = false;
+        bool final_ = false;
+        bool dispatch() const { return virtual_ || abstract || override_; }
+    };
 
     struct native_field {
         source_span name;
         source_span type;
         field_access access = field_access::val;
+        member_visibility visibility = member_visibility::public_;
+        std::optional<node_id> initializer{};
+        std::vector<friend_declaration> friends{};
+    };
+
+    struct mapping_index {
+        node_id first;
+        std::optional<node_id> last;
+        bool inclusive;
+    };
+
+    // Mappings have names and access control but never occupy a record slot.
+    struct property_declaration {
+        native_field member;
+        source_span getter{};
+        source_span setter{};
+        member_visibility setter_visibility;
+        bool stored = false;
+    };
+
+    struct mapped_field_declaration {
+        native_field member;
+        source_span at;
+        source_span storage;
+        source_span path;
+        std::vector<std::variant<source_span, mapping_index>> selectors;
+    };
+
+    enum class special_member { implicit, defaulted, deleted, custom };
+    enum class lifetime_operation { copy, move, destroy };
+
+    struct lifetime_access {
+        lifetime_operation operation;
+        member_visibility visibility;
+        std::vector<friend_declaration> friends;
+    };
+
+    struct variant_declaration {
+        source_span name;
+        std::size_t arity;
+        std::vector<std::size_t> type_parameters{};
+    };
+
+    // Constructor layout is queried before bodies are bound. Preserve
+    // choices between possible first writes without enumerating paths.
+    struct initialization_step {
+        enum class kind { write, branch, alternative, join };
+        kind operation;
+        std::size_t field = 0;
+        bool operator==(const initialization_step&) const = default;
     };
 
     struct native_type_declaration {
@@ -81,6 +159,35 @@ namespace mamba {
         std::size_t packing = 0;
         std::vector<source_span> interfaces{};
         bool implicit_copy = false;
+        std::vector<variant_declaration> variants{};
+        bool is_interface = false;
+        special_member copy = special_member::implicit;
+        special_member move = special_member::implicit;
+        bool explicit_copy = false;
+        bool has_destructor = false;
+        // Defaulted operations have access rules even without a function body.
+        std::vector<lifetime_access> lifetime_permissions{};
+        // First assignments in each non-delegating constructor. Layout only
+        // depends on their relative order for fields with observable lifetimes.
+        std::vector<std::vector<initialization_step>> field_initializers{};
+        bool final_ = false;
+        bool abstract = false;
+        bool polymorphic = false;
+        std::optional<source_span> initialized_base{};
+
+        source_span enum_owner{};
+        std::size_t variant_index = 0;
+        std::vector<std::size_t> enum_parameters{};
+
+        std::string local_name(std::string_view source) const {
+            if (!enum_owner.length) return std::string(name.text(source));
+            return std::string(enum_owner.text(source)) + "." + std::string(name.text(source));
+        }
+
+        std::vector<mapped_field_declaration> mapped_fields{};
+        std::vector<property_declaration> properties{};
+        bool is_annotation = false;
+        bool repeatable = false;
 
         bool forward_declaration() const { return !fields && !is_class && !is_union; }
     };
@@ -107,6 +214,10 @@ namespace mamba {
         std::size_t default_nodes = 0;
         bool inline_block = false;
         bool inferred_type = false;
+        bool reference = false;
+        std::string receiver_type{};
+        std::optional<std::size_t> primary_field{};
+        bool move_parameter = false; // May take over an explicitly moved argument's storage.
     };
 
     enum class external_abi { c, system, invalid };
@@ -173,15 +284,10 @@ namespace mamba {
     };
     using contract_operand = std::variant<decimal_bound, std::size_t, result_operand, contract_call>;
 
-    enum class instruction_kind { none, fence, assume, assume_bounds, exclusive, readable, writable, aligned, native_syscall, fastfail, exchange_acquire, store_release, constant_assertion, emit, use_register, supports, choose,
-        text_construct, text_size, text_bytes, text_empty, text_units, text_boundary, text_slice,
+    enum class instruction_kind { none, fence, assume, assume_bounds, object_address, exclusive, readable, writable, aligned, native_syscall, fastfail, exchange_acquire, store_release, constant_assertion, emit, use_register, supports, choose,
+        text_construct, text_size, text_bytes, text_empty, text_units, text_as_bytes, text_boundary, text_slice,
         span_array, span_subspan,
-        vector_size, vector_capacity, vector_version, vector_reserve, vector_push, vector_pop, vector_clear,
         indexed_iterator, trailing_block };
-
-    constexpr bool vector_instruction(instruction_kind kind) {
-        return kind >= instruction_kind::vector_size && kind <= instruction_kind::vector_clear;
-    }
 
     constexpr bool iteration_instruction(instruction_kind kind) {
         return kind == instruction_kind::trailing_block;
@@ -233,6 +339,12 @@ namespace mamba {
         source_span factory;
     };
 
+    struct reference_sources {
+        std::vector<std::size_t> parameters;
+        std::optional<std::size_t> condition{};
+        bool operator==(const reference_sources&) const = default;
+    };
+
     struct function_contracts {
         bool noalloc = false;
         bool isolated = false;
@@ -244,6 +356,7 @@ namespace mamba {
         std::vector<memory_requirement> memory;
         std::vector<ownership_contract> ownership;
         bool constant_time = false;
+        reference_sources result_sources{};
         std::optional<batch_specialization> batch;
 
         bool declares_safety() const {
@@ -256,6 +369,10 @@ namespace mamba {
                    std::ranges::any_of(ownership, [](const auto& c) { return c.effect == ownership_effect::require; });
         }
     };
+
+    // A standalone constructor can assemble fields directly. With a primary
+    // constructor, secondary constructors delegate through the overload set.
+    enum class constructor_kind { none, custom, primary, secondary, field_defaults, inherited_fields, copy, move };
 
     struct function_declaration {
         source_span name;
@@ -289,8 +406,37 @@ namespace mamba {
         bool naked = false;
         bool deduce_result = false;
         bool expression_body = false;
+        token_kind overloaded_operator = token_kind::bad_token;
+        bool explicit_conversion = false;
+        bool dynamic_dispatch = false;
+        bool destructor = false;
+        member_visibility visibility = member_visibility::public_;
+        constructor_kind constructor = constructor_kind::none;
+        borrow_kind result_reference = borrow_kind::none;
+        method_modifiers modifiers{};
+        std::vector<friend_declaration> friends{};
+
+        source_span enum_owner{};
+
+        std::string accessor_name{};
+        bool asynchronous = false;
+        bool yielding = false;
+
+        bool resumable() const { return asynchronous || yielding; }
+
+        std::string owner_name(std::string_view source) const {
+            if (!enum_owner.length) return std::string(owner.text(source));
+            return std::string(enum_owner.text(source)) + "." + std::string(owner.text(source));
+        }
 
         [[nodiscard]] bool has_receiver() const { return owner.length && !is_static; }
+
+        // Enclosing type parameters precede the method name in the source.
+        // Only the remaining parameters can be supplied at the call site.
+        [[nodiscard]] bool method_template() const {
+            return owner.length && !extension && constructor == constructor_kind::none &&
+                !patterns.empty() && patterns.back().spelling.offset >= name.offset;
+        }
 
         [[nodiscard]] std::size_t argument_count() const {
             if (!is_instruction) return parameters.size();
@@ -333,12 +479,17 @@ namespace mamba {
         bool iteration_parameter = false;
         source_span block_method{};
         bool explicit_alias = false;
+        bool constructing = false;
+        bool match_subject = false;
+        bool match_receiver = false;
     };
 
     struct block_statement {
         std::vector<node_id> statements;
         bool requires_constant = false;
         bool architecture_scope = false;
+        // Each child is a separate instantiation with its own continue target.
+        bool expanded_loop = false;
     };
 
     struct if_statement {
@@ -352,8 +503,8 @@ namespace mamba {
     enum class match_form { statement, value, result };
 
     struct match_arm {
-        // Tests are Boolean expressions in source order. A destructuring
-        // arm has bindings instead of tests and always reaches its guard.
+        // Tests run before introducing bindings and evaluating the guard.
+        // Plain record destructuring has bindings but no tests.
         std::vector<node_id> tests;
         std::vector<node_id> bindings;
         std::optional<node_id> guard;
@@ -367,7 +518,7 @@ namespace mamba {
         std::optional<node_id> fallback;
 
         [[nodiscard]] bool has_total_arm() const {
-            return fallback || (!arms.empty() && !arms.back().bindings.empty() && !arms.back().guard);
+            return fallback || (!arms.empty() && arms.back().tests.empty() && !arms.back().bindings.empty() && !arms.back().guard);
         }
 
         template<class Visit>
@@ -410,11 +561,17 @@ namespace mamba {
         std::optional<node_id> last_iteration{};
     };
 
-    struct break_statement {};
+    struct break_statement { std::optional<node_id> expression{}; };
+    enum class control_kind { block, loop, transfer };
+    struct control_expression {
+        node_id statement;
+        control_kind kind;
+    };
     struct continue_statement {};
 
     struct return_statement {
         std::optional<node_id> expression;
+        bool completes_construction = false;
     };
 
     struct throw_statement { node_id expression; };
@@ -477,6 +634,9 @@ namespace mamba {
         source_span element;
         source_span pack;
         node_id body;
+        std::optional<node_id> input{};
+        std::optional<node_id> limit{};
+        bool inclusive = false;
     };
 
     struct qualified_name_expression {
@@ -484,6 +644,8 @@ namespace mamba {
         std::size_t dot_offset;
         source_span member;
         bool path_prefix = false;
+        std::optional<std::size_t> pattern_arity{};
+        bool backing = false;
     };
 
     // The digits of a wide literal remain in the source until binding.
@@ -497,7 +659,7 @@ namespace mamba {
     struct literal_expression {
         // Plain UTF-8 strings reference source bytes by offset. Escaped
         // and wide strings own the encoded bytes in native code-unit order.
-        std::variant<std::uint64_t, wide_integer_literal, character_value, double, bool, source_span, std::string, register_literal> value;
+        std::variant<std::uint64_t, wide_integer_literal, character_value, double, float, bool, source_span, std::string, register_literal> value;
         unsigned string_width = 8;
         bool c_string = false;
     };
@@ -515,6 +677,8 @@ namespace mamba {
         node_id array, index;
         // A write-only target need not be readable (e.g. inserting a key).
         bool assignment_target = false;
+        source_span site{};
+        std::vector<node_id> additional{};
     };
 
     struct parenthesized_expression {
@@ -544,6 +708,10 @@ namespace mamba {
         // In an expression such as factory()(x), the first operand supplies
         // the function address. It is evaluated before the arguments.
         bool invoke_value = false;
+        bool checked_conversion = false;
+        // A synthesized getter, operator and setter share the evaluated indices.
+        std::optional<node_id> read_modify_write{};
+        bool postfix = false;
         // Labels belong to the trailing explicit arguments, excluding any receiver.
         std::vector<source_span> labels{};
         // After binding, arguments are in parameter order. The permutation
@@ -556,6 +724,15 @@ namespace mamba {
         bool optional_import = false;
         bool forward_import = false;
         bool trailing_lambda = false;
+        // Final assembly of an object inside its generated field initializer.
+        bool assemble_fields = false;
+        bool uninitialized = false;
+        bool delegation = false;
+        bool copy_construction = false;
+        bool base_init = false;
+        bool super_call = false;
+        bool base_copy = false;
+        source_span super_interface{};
 
         std::size_t positional_count() const { return arguments.size() - labels.size() - trailing_lambda; }
         bool is_trailing_lambda(std::size_t i) const { return trailing_lambda && i + 1 == arguments.size(); }
@@ -578,6 +755,17 @@ namespace mamba {
                 visit(labels[i], evaluation_order[first + i]);
         }
 
+        // Missing parameters occupy the last steps. Their values are filled
+        // in only after overload resolution has selected a declaration.
+        void order_arguments(std::vector<std::size_t> order) {
+            if (order.empty()) return;
+            std::vector<node_id> ordered(order.size());
+            for (std::size_t i = 0; i < arguments.size(); ++i) ordered[order[i]] = arguments[i];
+            defaults_used = ordered.size() - arguments.size();
+            arguments = std::move(ordered);
+            evaluation_order = std::move(order);
+        }
+
         void restore_arguments() {
             if (evaluation_order.empty()) return;
             std::vector<node_id> original;
@@ -592,7 +780,10 @@ namespace mamba {
     struct bit_interval {
         node_id begin;
         node_id end;
+        bool inclusive = false;
     };
+
+    enum class cast_kind { convert, checked, test, negated_test };
 
     struct unary_expression {
         token_kind operation;
@@ -600,6 +791,9 @@ namespace mamba {
         source_span operator_span{}; // The type name for a cast.
         std::optional<bit_interval> interval{};
         bool path_prefix = false;
+        std::optional<std::size_t> payload_index{};
+        cast_kind cast = cast_kind::convert;
+        bool case_projection = false;
     };
 
     struct binary_expression {
@@ -609,6 +803,8 @@ namespace mamba {
         source_span operator_span{};
         bool field_placement = false;
         bool expanded_fold = false;
+        bool match_label = false;
+        bool default_equality = false;
 
         [[nodiscard]] std::string_view operator_text(std::string_view source) const {
             // Generated comparisons point to a label or range delimiter.
@@ -629,6 +825,12 @@ namespace mamba {
         token_kind operation;
         node_id value;
         source_span operator_span{};
+        // Reserved in postorder for the binary call in an overloaded compound assignment.
+        std::optional<node_id> compound_call{};
+        bool postfix = false;
+        bool increment = false;
+
+        bool overloaded_compound() const { return compound_call && value.index == compound_call->index; }
     };
 
     // Retain a child position after a lexical or syntax error.
@@ -645,6 +847,7 @@ namespace mamba {
         bool alignment;
         source_span field{};
         std::optional<node_id> operand{};
+        bool reflect = false;
     };
 
     using syntax_value = std::variant<
@@ -653,14 +856,20 @@ namespace mamba {
         break_statement, continue_statement, return_statement, expression_statement,
         name_expression, qualified_name_expression, literal_expression, array_expression, subscript_expression, parenthesized_expression, call_expression,
         throw_statement, noexcept_expression, caught_value, try_expression,
-        unary_expression, binary_expression, assignment_expression, error_expression, null_expression, layout_expression,
+        unary_expression, binary_expression, assignment_expression, control_expression, error_expression, null_expression, layout_expression,
         assembly_expression, default_argument, lambda_expression>;
 
     struct syntax_node {
         source_span span;
         syntax_value value;
         bool unsafe_context = false;
+        // Preserve a written prefix without replacing a call or an lvalue
+        // with a wrapper node. Its span still identifies the operand.
+        bool unsafe_prefix = false;
         constraint_ptr query{};
+        bool move_prefix = false;
+        bool ref_prefix = false;
+        bool simple_assignment_target = false;
     };
 
     // Unevaluated expressions have their own postorder numbering. They must
@@ -684,6 +893,7 @@ namespace mamba {
         std::vector<parameter> associated{};
         std::vector<function_declaration> requirements{};
         std::vector<node_id> defaults{};
+        std::vector<source_span> bases{};
     };
 
     struct concept_declaration {
@@ -716,7 +926,16 @@ namespace mamba {
         return ownership_test{ term, strip(call->arguments.front()), held };
     }
 
+    // Argument expressions are stored after ordinary members, outside their
+    // executable ranges. Declaration offsets survive template instantiation.
+    struct annotation_use {
+        source_span subject;
+        node_id first;
+        node_id invocation;
+    };
+
     struct syntax_tree {
+        std::vector<annotation_use> annotations{};
         std::vector<concept_declaration> concepts{};
         std::vector<interface_declaration> interfaces{};
         std::vector<syntax_node> nodes;
@@ -729,7 +948,25 @@ namespace mamba {
 
         // Binding holds spans into nodes. A synthesized argument is immediately
         // addressable by ID, but joins the contiguous tree between traversals.
-        std::vector<syntax_node> pending_defaults{};
+        // A synthesized call may append its own argument nodes during
+        // binding. Keep the call and its argument list stable until publication.
+        std::deque<syntax_node> pending_defaults{};
+
+        // Binding can replace an operator, a compile-time branch or a loop.
+        // Only parsed nodes need restoring, generated instances are discarded.
+        std::vector<std::pair<node_id, syntax_node>> original_nodes{};
+
+        void remember(node_id id) {
+            if (id.index <= root.index) original_nodes.emplace_back(id, nodes[id.index]);
+        }
+
+        void restore() {
+            while (!original_nodes.empty()) {
+                auto& [id, node] = original_nodes.back();
+                nodes[id.index] = std::move(node);
+                original_nodes.pop_back();
+            }
+        }
 
         node_id append_default(source_span site, syntax_value value) {
             const node_id id{ nodes.size() + pending_defaults.size() };
@@ -741,6 +978,10 @@ namespace mamba {
             if (pending_defaults.empty()) return;
             nodes.insert(nodes.end(), std::make_move_iterator(pending_defaults.begin()), std::make_move_iterator(pending_defaults.end()));
             pending_defaults.clear();
+        }
+
+        syntax_node& mutable_node(node_id id) {
+            return id.index < nodes.size() ? nodes[id.index] : pending_defaults.at(id.index - nodes.size());
         }
 
         [[nodiscard]] const syntax_node& operator[](node_id id) const {

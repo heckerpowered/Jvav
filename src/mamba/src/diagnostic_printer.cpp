@@ -100,6 +100,25 @@ void print_diagnostic(const char* path, std::string_view source, const mamba::co
                          file.syntax.language(error ? mamba::msg::error : mamba::msg::warning), error ? "\033[91m" : "\033[93m");
 }
 
+bool print_conditions(const char* path, std::string_view source, const mamba::conditional_source& selected, const mamba::language_pack& language) {
+    if (selected.issues.empty()) return true;
+    mamba::compilation_unit_result file;
+    file.syntax.language = language;
+    auto& starts = file.syntax.lexical.line_starts;
+    for (std::size_t i = 0; i < source.size(); ++i) {
+        if (source[i] != '\n' && source[i] != '\r') continue;
+        if (source[i] == '\r' && i + 1 < source.size() && source[i + 1] == '\n') ++i;
+        starts.push_back(i + 1);
+    }
+    bool success = true;
+    for (const auto& issue : selected.issues) {
+        const auto severity = issue.warning ? mamba::diagnostic_severity::warning : mamba::diagnostic_severity::error;
+        print_diagnostic(path, source, file, {{issue.offset, issue.length}, issue.message, severity});
+        if (!issue.warning) success = false;
+    }
+    return success;
+}
+
 static void print_notes(const char* path, std::string_view source, const mamba::compilation_unit_result& file,
                         const mamba::binding_diagnostic* binding) {
     if (!binding) return;

@@ -18,6 +18,10 @@ namespace mamba::detail {
             return names.emplace(name, id).second;
         }
 
+        void bind_local(std::string_view name, symbol_id id) {
+            names.insert_or_assign(name, id);
+        }
+
         [[nodiscard]] std::optional<symbol_id> lookup(std::string_view name) const {
             for (auto current = this; current; current = current->parent) {
                 const auto found = current->names.find(name);

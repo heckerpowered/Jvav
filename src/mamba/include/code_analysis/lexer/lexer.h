@@ -36,6 +36,11 @@ namespace mamba {
         bang,
         question,
         coalesce,
+        unwrap,
+        safe_unwrap,
+        safe_chain,
+        await_expression, // contextual prefix operator
+        yield_pause, yield_value, // statement-only suspension points
         equals,
         less,
         greater,
@@ -55,6 +60,14 @@ namespace mamba {
         bang_equals,
         less_equals,
         greater_equals,
+        three_way,
+        // Contextual compound spellings used by the operator grammar.
+        conversion_operator,
+        call_operator,
+        index_get,
+        index_set,
+        increment_operator,
+        decrement_operator,
         open_parenthesis,
         close_parenthesis,
         open_brace,

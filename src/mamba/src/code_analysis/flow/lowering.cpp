@@ -1,10 +1,44 @@
 #include <code_analysis/flow/lowering.h>
 #include <code_analysis/assembly.h>
+#include <code_analysis/parser/syntax_children.h>
 #include <messages.h>
 
 #include <utility>
 
 namespace mamba::detail {
+    // Contextual typing and lowering must agree on the result of each
+    // fall-through branch. A transfer never contributes a result.
+    std::vector<std::size_t> block_results(std::span<const syntax_node> nodes, node_id statement) {
+        std::vector<node_id> pending;
+        std::vector<std::size_t> results;
+        for (;;) {
+            const auto& syntax = nodes[statement.index].value;
+            if (const auto* block = std::get_if<block_statement>(&syntax)) {
+                if (block->statements.empty()) return {};
+                statement = block->statements.back();
+                continue;
+            }
+            if (const auto* branch = std::get_if<if_statement>(&syntax)) {
+                if (!branch->else_branch || branch->constant_begin) return {};
+                pending.push_back(*branch->else_branch);
+                statement = branch->then_branch;
+                continue;
+            }
+            if (const auto* value = std::get_if<expression_statement>(&syntax)) {
+                if (value->discarded || value->requires_constant) return {};
+                results.push_back(value->expression.index);
+            } else if (!std::holds_alternative<return_statement>(syntax) && !std::holds_alternative<throw_statement>(syntax) &&
+                       !std::holds_alternative<break_statement>(syntax) && !std::holds_alternative<continue_statement>(syntax)) return {};
+            if (pending.empty()) {
+                // Expansion may have appended a branch outside source order.
+                if (results.size() > 1) std::ranges::sort(results);
+                return results;
+            }
+            statement = pending.back();
+            pending.pop_back();
+        }
+    }
+
     namespace {
         void analyze_reachability(control_flow_graph& graph) {
             for (std::size_t index = 0; index < graph.blocks.size(); ++index) {
@@ -39,8 +73,15 @@ namespace mamba::detail {
             lowerer(compilation_unit_result& file, std::span<const syntax_node> nodes, node_id owner) :
                 file(file), nodes(nodes), in_function(std::holds_alternative<function_declaration>(nodes[owner.index].value)) {
                 const auto& syntax = nodes[owner.index].value;
+                if (const auto* control = std::get_if<control_expression>(&syntax)) {
+                    in_function = true;
+                    const auto* block = std::get_if<block_statement>(&nodes[control->statement.index].value);
+                    if (control->kind == control_kind::loop)
+                        result_loop = block && !block->expanded_loop && !block->statements.empty() ? block->statements.back() : control->statement;
+                    else if (control->kind == control_kind::block) results = block_results(nodes, control->statement);
+                }
                 compile_time = std::holds_alternative<block_statement>(syntax) ||
-                    (in_function && std::get<function_declaration>(syntax).evaluation == evaluation_policy::immediate);
+                    (std::holds_alternative<function_declaration>(syntax) && std::get<function_declaration>(syntax).evaluation == evaluation_policy::immediate);
             }
 
             control_flow_graph lower(std::span<const node_id> statements, bool for_interpreter = false) {
@@ -52,6 +93,19 @@ namespace mamba::detail {
                 connect(tail, graph.fallthrough);
 
                 analyze_reachability(graph);
+                for (const auto& [owner, destinations] : loops)
+                    graph.loops.push_back({ node_id{ owner }, destinations.on_break, destinations.on_continue, yields_result(destinations) });
+                if (result_loop && loops.contains(result_loop->index)) {
+                    const auto exit = loops.at(result_loop->index).on_break;
+                    for (const auto& block : graph.blocks) {
+                        if (!block.reachable) continue;
+                        if (!block.loop_exit) block.for_each_branch([&](block_id target) {
+                            if (target == exit) graph.has_empty_exit = true;
+                        });
+                        for (const auto& edge : block.expression_exits)
+                            if (edge.target == exit && !edge.yielded) graph.has_empty_exit = true;
+                    }
+                }
                 if (!for_interpreter) report_unreachable_statements();
                 return std::move(graph);
             }
@@ -65,6 +119,8 @@ namespace mamba::detail {
             std::unordered_map<std::size_t, loop_destinations> loops;
             std::vector<catch_target> handlers;
             std::vector<node_id> owners;
+            std::optional<node_id> result_loop;
+            std::vector<std::size_t> results;
 
             block_id new_block() {
                 const block_id id{ graph.blocks.size() };
@@ -81,10 +137,9 @@ namespace mamba::detail {
                 const auto id = file.symbol_for(declaration);
                 if (!id) return;
                 const auto* var = std::get_if<variable_symbol>(&file.symbols[id->index].value);
-                if (!var || !var->type) return;
-                auto type = *var->type;
-                while (has_array_storage(type)) type = element_type(type);
-                if (!is_class_type(type)) return;
+                if (!var || !var->type || var->borrowed_from) return;
+                const auto type = inline_element(*var->type);
+                if (!var->borrowed_field && !owns_handle(type) && !is_struct_type(type)) return;
                 owners.push_back(declaration);
                 // Each handler leaves its entire protected region. Slots that
                 // never ran or already left an inner block contain null.
@@ -98,6 +153,63 @@ namespace mamba::detail {
                 graph.blocks[cleanup.index].release_on_entry.assign(owners.begin() + keep, owners.end());
                 connect(tail, cleanup);
                 return cleanup;
+            }
+
+            bool yields_result(const loop_destinations& loop) const {
+                return result_loop && loops.contains(result_loop->index) && loop.on_break == loops.at(result_loop->index).on_break;
+            }
+
+            void record_exit(block_id source, node_id statement, std::span<const node_id> inner = {}) {
+                auto& exits = graph.blocks[source.index].expression_exits;
+                if (std::ranges::any_of(exits, [&](const auto& edge) { return edge.statement.index == statement.index; })) return;
+                const auto& syntax = nodes[statement.index].value;
+                if (std::holds_alternative<return_statement>(syntax)) {
+                    exits.push_back({statement});
+                    return;
+                }
+                const auto target = file.loop_targets.find(statement.index);
+                if (target == file.loop_targets.end()) return;
+                auto& edge = exits.emplace_back(expression_exit{statement});
+                std::size_t keep = 0;
+                if (auto it = loops.find(target->second.index); it != loops.end()) {
+                    const auto& loop = it->second;
+                    const auto* exit = std::get_if<break_statement>(&syntax);
+                    edge.target = exit ? loop.on_break : loop.on_continue;
+                    if (exit && yields_result(loop)) edge.yielded = exit->expression;
+                    keep = loop.keep;
+                }
+                edge.releases.assign(owners.begin() + keep, owners.end());
+                edge.releases.insert(edge.releases.end(), inner.begin(), inner.end());
+            }
+
+            // Nested graphs have already resolved their own loops. Forward
+            // only exits that still need a destination outside that graph.
+            void expression_exits(block_id source, node_id expression) {
+                std::vector<node_id> pending{expression};
+                while (!pending.empty()) {
+                    const auto node = pending.back();
+                    pending.pop_back();
+                    // Defaults and implicit conversions can be appended
+                    // while binding still holds a span of the parsed nodes.
+                    const auto& syntax = (node.index < nodes.size() ? nodes[node.index] : file.syntax.tree[node]).value;
+                    if (std::holds_alternative<lambda_expression>(syntax) || std::holds_alternative<noexcept_expression>(syntax) ||
+                        std::holds_alternative<layout_expression>(syntax)) continue;
+                    if (const auto* value = file.expression_for(node); value && !std::holds_alternative<std::monostate>(value->constant)) continue;
+                    if (const auto* control = std::get_if<control_expression>(&syntax)) {
+                        if (control->kind == control_kind::transfer) record_exit(source, control->statement);
+                        else {
+                            if (const auto* inner = file.flow_for(node)) for (const auto& block : inner->blocks) {
+                                if (!block.reachable) continue;
+                                if (const auto* result = std::get_if<return_terminator>(&block.terminator))
+                                    record_exit(source, result->statement);
+                                for (const auto& edge : block.expression_exits)
+                                    if (!edge.target) record_exit(source, edge.statement, edge.releases);
+                            }
+                            continue;
+                        }
+                    }
+                    visit_children(syntax, [&](node_id child) { pending.push_back(child); });
+                }
             }
 
             void report_unreachable_statements() {
@@ -119,7 +231,7 @@ namespace mamba::detail {
                     const auto current = tail ? *tail : new_block();
                     const auto& syntax = nodes[statement.index].value;
                     if (const auto* var = std::get_if<variable_declaration>(&syntax); var && var->requires_constant && !compile_time) continue;
-                    if (const auto* block = std::get_if<block_statement>(&syntax)) {
+                    if (const auto* block = std::get_if<block_statement>(&syntax); block && !block->expanded_loop) {
                         if (block->requires_constant && !compile_time) continue;
                         // Braces do not begin a new run of unreachable code.
                         tail = lower_sequence(block->statements, current, previous);
@@ -141,6 +253,8 @@ namespace mamba::detail {
 
             std::optional<block_id> lower_statement(node_id node, block_id start) {
                 const auto& statement = nodes[node.index].value;
+                if (const auto* block = std::get_if<block_statement>(&statement); block && block->expanded_loop)
+                    return lower_expansion(node, *block, start);
                 if (const auto* branch = std::get_if<if_statement>(&statement)) return lower_if(*branch, start);
                 if (const auto* selection = std::get_if<match_statement>(&statement)) return lower_match(*selection, start);
                 if (const auto* loop = std::get_if<while_statement>(&statement)) return lower_while(node, *loop, start);
@@ -148,6 +262,7 @@ namespace mamba::detail {
                 if (const auto* loop = std::get_if<for_statement>(&statement)) return lower_for(node, *loop, start);
 
                 if (const auto* raised = std::get_if<throw_statement>(&statement)) {
+                    expression_exits(start, raised->expression);
                     graph.blocks[start.index].terminator = throw_terminator{ raised->expression };
                     return std::nullopt;
                 }
@@ -173,6 +288,7 @@ namespace mamba::detail {
                     // An expression body is parsed as a return before the
                     // callee's type is known. A void expression still executes.
                     if (jump->expression) {
+                        expression_exits(start, *jump->expression);
                         const auto* result = file.expression_for(*jump->expression);
                         if (result && result->type == type_symbol::void_type) return lower_effect(*jump->expression, start);
                     }
@@ -184,17 +300,49 @@ namespace mamba::detail {
                     const auto target = file.loop_targets.find(node.index);
                     if (target == file.loop_targets.end()) return start; // Already diagnosed outside a loop.
 
-                    const auto& loop = loops.at(target->second.index);
-                    const bool exits = std::holds_alternative<break_statement>(statement);
-                    connect(leave_scope(start, loop.keep), exits ? loop.on_break : loop.on_continue);
+                    const auto* exit = std::get_if<break_statement>(&statement);
+                    if (exit && exit->expression) expression_exits(start, *exit->expression);
+                    const auto found = loops.find(target->second.index);
+                    if (found == loops.end()) {
+                        // A nested block expression can exit an enclosing loop.
+                        record_exit(start, node);
+                        graph.blocks[start.index].loop_exit = node;
+                        graph.blocks[start.index].terminator = unreachable_terminator{};
+                        return std::nullopt;
+                    }
+                    const auto& loop = found->second;
+                    if (exit && exit->expression) {
+                        if (yields_result(loop))
+                            graph.blocks[start.index].yielded = *exit->expression;
+                        else graph.blocks[start.index].operations.push_back(*exit->expression);
+                    }
+                    const auto edge = leave_scope(start, loop.keep);
+                    if (exit && exit->expression) graph.blocks[edge.index].loop_exit = node;
+                    connect(edge, exit ? loop.on_break : loop.on_continue);
                     return std::nullopt;
                 }
 
-                if (const auto* expression = std::get_if<expression_statement>(&statement))
+                if (const auto* expression = std::get_if<expression_statement>(&statement)) {
+                    expression_exits(start, expression->expression);
+                    if (std::ranges::binary_search(results, expression->expression.index)) {
+                        graph.blocks[start.index].yielded = expression->expression;
+                        if (const auto* value = file.expression_for(expression->expression); value && value->noreturn) {
+                            graph.blocks[start.index].terminator = unreachable_terminator{};
+                            return std::nullopt;
+                        }
+                        return start;
+                    }
                     return lower_effect(expression->expression, start);
+                }
                 if (std::holds_alternative<variable_declaration>(statement)) {
                     const auto id = file.symbol_for(node);
                     if (id && std::get<variable_symbol>(file.symbols[id->index].value).borrowed_from) return start;
+                    const auto initializer = std::get<variable_declaration>(statement).initializer;
+                    expression_exits(start, initializer);
+                    // A bottom initializer executes its effects but never
+                    // creates a binding that needs storage or destruction.
+                    if (const auto* value = file.expression_for(initializer); value && value->noreturn)
+                        return lower_effect(initializer, start);
                     graph.blocks[start.index].operations.push_back(node);
                     track_owner(node);
                 }
@@ -230,6 +378,7 @@ namespace mamba::detail {
                 if (selection.subject) lower_statement(*selection.subject, start);
                 const auto join = new_block();
                 auto next = start;
+                bool matches_variants = false;
                 for (const auto& arm : selection.arms) {
                     const auto body = new_block();
                     const auto success = arm.tests.empty() ? next : arm.guard ? new_block() : body;
@@ -237,6 +386,8 @@ namespace mamba::detail {
                     // All labels in a group share one guard. If it fails,
                     // skip the rest of the group and try the next arm.
                     for (const auto test : arm.tests) {
+                        const auto* value = file.expression_for(test);
+                        if (value && value->operation && value->operation->variant_test) matches_variants = true;
                         const auto failure = test.index == arm.tests.back().index ? miss : new_block();
                         lower_condition(next, test, success, failure);
                         next = failure;
@@ -258,7 +409,7 @@ namespace mamba::detail {
                 } else if (selection.subject) {
                     const auto& subject = std::get<variable_declaration>(nodes[selection.subject->index].value);
                     const auto* input = file.expression_for(subject.initializer);
-                    if (input && (input->type == type_symbol::boolean || is_enum_type(input->type)))
+                    if (input && (input->type == type_symbol::boolean || is_enum_type(input->type) || matches_variants))
                         graph.blocks[next.index].terminator = unreachable_terminator{ true };
                     else connect(next, join);
                 } else connect(next, join);
@@ -291,6 +442,20 @@ namespace mamba::detail {
                 return exit;
             }
 
+            block_id lower_expansion(node_id node, const block_statement& loop, block_id start) {
+                const auto exit = new_block();
+                loops.emplace(node.index, loop_destinations{ exit, exit, owners.size() });
+                auto entry = start;
+                for (const auto iteration : loop.statements) {
+                    const auto next = new_block();
+                    loops.emplace(iteration.index, loop_destinations{ exit, next, owners.size() });
+                    connect(lower_body(iteration, entry, entry), next);
+                    entry = next;
+                }
+                connect(entry, exit);
+                return exit;
+            }
+
             block_id lower_for(node_id node, const for_statement& loop, block_id start) {
                 // The initializer survives every iteration, including continue.
                 const auto keep = owners.size();
@@ -317,6 +482,7 @@ namespace mamba::detail {
                 lower_condition(test, loop.condition, body, exit);
                 connect(lower_body(loop.body, body, test), resume);
                 if (loop.last_iteration) lower_condition(resume, *loop.last_iteration, exit, update);
+                expression_exits(update, loop.update);
                 graph.blocks[update.index].operations.push_back(loop.update);
                 if (const auto* value = file.expression_for(loop.update); value && value->noreturn)
                     graph.blocks[update.index].terminator = unreachable_terminator{};
@@ -373,12 +539,18 @@ namespace mamba::detail {
                         pending.push_back({ right, binary->right, yes, no });
                         pending.push_back({ block, binary->left, yes, right });
                     } else {
+                        expression_exits(block, node);
                         graph.blocks[block.index].terminator = conditional_jump{ node, yes, no };
                     }
                 }
             }
         };
     } // namespace
+
+    control_flow_graph lower_value(compilation_unit_result& file, std::span<const syntax_node> nodes, node_id id) {
+        const auto body = std::get<control_expression>(nodes[id.index].value).statement;
+        return lowerer(file, nodes, id).lower({ &body, 1 });
+    }
 
     void lower_constant_block(compilation_unit_result& file, std::span<const syntax_node> nodes, node_id id) {
         const auto& block = std::get<block_statement>(nodes[id.index].value);
@@ -453,6 +625,8 @@ namespace mamba::detail {
             for (const auto& block : graph.blocks) {
                 if (!block.reachable) continue;
                 if (std::holds_alternative<return_terminator>(block.terminator)) return true;
+                for (const auto& exit : block.expression_exits)
+                    if (std::holds_alternative<return_statement>(tree[exit.statement].value)) return true;
                 for (const auto node : block.operations) {
                     const auto* code = std::get_if<assembly_expression>(&tree[node].value);
                     if (code && returns_to_caller(*code)) return true;
@@ -497,7 +671,7 @@ namespace mamba::detail {
                 const auto* function = std::get_if<function_symbol>(&context[*id].value);
                 if (!function || function->return_type == type_symbol::void_type) continue;
                 const auto& declaration = context.function_syntax(*id);
-                if (!declaration.contracts.nodiscard && !declaration.declared_pure) continue;
+                if (!declaration.contracts.nodiscard && !declaration.declared_pure && !declaration.resumable()) continue;
                 const auto severity = declaration.contracts.nodiscard ? diagnostic_severity::error : diagnostic_severity::warning;
                 file.binding_diagnostics.push_back({ tree[node].span, file.syntax.language(msg::ignored_result, context[*id].name), severity });
             }
@@ -545,7 +719,7 @@ namespace mamba::detail {
             auto& fn = std::get<function_symbol>(file.symbols[id.index].value);
             fn.inferred_noreturn = false;
             const auto* graph = file.flow_for(fn.declaration);
-            if (!graph || context.function_syntax(id).has_constant_parameters() || file.syntax.has_errors()) continue;
+            if (!graph || context.function_syntax(id).resumable() || !fn.coroutine_method.empty() || context.function_syntax(id).has_constant_parameters() || file.syntax.has_errors()) continue;
             pending.push_back(id);
             for (const auto& block : graph->blocks) {
                 for (auto op : block.operations) {
@@ -597,7 +771,8 @@ namespace mamba::detail {
                     if (declaration->inlining == inline_policy::required)
                         file.binding_diagnostics.push_back({ span, file.syntax.language(msg::forceinline_failed, symbol.name) });
                 }
-                const auto result = std::get<function_symbol>(symbol.value).return_type;
+                auto result = std::get<function_symbol>(symbol.value).return_type;
+                if (declaration->resumable()) result = context.declarations.body_result(result);
                 auto falls_through = [&](evaluation_result& evaluation) {
                     resolve_conditions(context, file, node, evaluation);
                     const auto& graph = *function_body(file, evaluation).flow_for(node);
@@ -611,7 +786,7 @@ namespace mamba::detail {
                 }
                 if (declaration->contracts.noreturn && (missing || result != type_symbol::void_type)) {
                     file.binding_diagnostics.push_back({ declaration->name, file.syntax.language(msg::contract_return, symbol.name) });
-                } else if (missing && result != type_symbol::void_type && result != type_symbol::error) {
+                } else if (missing && !declaration->dynamic_dispatch && result != type_symbol::void_type && result != type_symbol::error) {
                     file.binding_diagnostics.push_back({ declaration->name, file.syntax.language(msg::missing_return, symbol.name) });
                 }
             }

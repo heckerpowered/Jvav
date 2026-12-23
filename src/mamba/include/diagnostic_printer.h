@@ -1,6 +1,9 @@
 #pragma once
 
 #include <code_analysis/compilation.h>
+#include <code_analysis/conditional.h>
+
+bool print_conditions(const char* path, std::string_view source, const mamba::conditional_source& selected, const mamba::language_pack& language);
 
 // Prints source diagnostics to stderr. Returns false if any are errors.
 bool print_diagnostics(const char* path, std::string_view source, const mamba::compilation_unit_result& file);

@@ -1,6 +1,7 @@
 #include <code_analysis/binding/namespaces.h>
 
 #include <algorithm>
+#include <set>
 
 namespace mamba {
     namespace {
@@ -24,8 +25,29 @@ namespace mamba {
                 if (type == type_symbol::error || type == type_symbol::void_type) return type_symbol::error;
                 signature.parameters.push_back(type);
             }
-            return declarations.intern_signature(std::move(signature));
+            const auto type = declarations.intern_signature(std::move(signature));
+            if (ref.spelling.starts_with("extern\"") && !declarations.native_callback_type(type)) return type_symbol::error;
+            return type;
         }
+    }
+
+    bool declaration_index::native_callback_type(type_symbol type) const {
+        // A nested callback can hide a Jvav-only parameter behind a type alias.
+        std::vector<type_symbol> pending{ type };
+        std::set<type_symbol> visited;
+        while (!pending.empty()) {
+            const auto item = pending.back();
+            pending.pop_back();
+            if (!is_function_pointer(item)) {
+                if (item != type_symbol::void_type && item != type_symbol::boolean && !has_native_scalar_layout(item)) return false;
+                continue;
+            }
+            if (!visited.insert(item).second) continue;
+            const auto& fn = signature(item);
+            pending.push_back(fn.result);
+            pending.insert(pending.end(), fn.parameters.begin(), fn.parameters.end());
+        }
+        return true;
     }
 
     type_symbol declaration_index::function_type(const function_signature& signature) const {
@@ -41,6 +63,10 @@ namespace mamba {
     }
 
     callback_paths declaration_index::callback_requirements(const namespace_scope& scope, const std::string& spelling) const {
+        if (spelling.ends_with('?') && !written_signatures.contains({ scope.file_index, spelling }))
+            return callback_requirements(scope, spelling.substr(0, spelling.size() - 1));
+        if (spelling.starts_with('(') && spelling.ends_with(')') && !written_signatures.contains({ scope.file_index, spelling }))
+            return callback_requirements(scope, spelling.substr(1, spelling.size() - 2));
         if (spelling.starts_with("extern\"")) return { {} };
         if (const auto alias = named_type(scope, spelling)) return scalars[*alias].callbacks;
         const auto found = written_callbacks.find({ scope.file_index, spelling });

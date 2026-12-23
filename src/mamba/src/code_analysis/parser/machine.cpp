@@ -461,7 +461,8 @@ namespace mamba::machine {
                     const auto begin = literal(tree, unary->interval->begin);
                     const auto end = literal(tree, unary->interval->end);
                     if (!begin || !end) return false;
-                    item.range = bit_range{ *begin, *end };
+                    if (unary->interval->inclusive && *end == std::numeric_limits<unsigned>::max()) return false;
+                    item.range = bit_range{ *begin, *end + unary->interval->inclusive };
                     id = unary->operand;
                 }
                 auto span = tree[id].span;

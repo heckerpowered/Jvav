@@ -15,6 +15,7 @@ namespace mamba::detail {
         }
 
         type_symbol promoted(type_symbol type) {
+            if (type == type_symbol::single) return type_symbol::real;
             const auto bits = integer_width(type);
             if (type == type_symbol::boolean || bits == 8 || bits == 16) return type_symbol::integer;
             return type;

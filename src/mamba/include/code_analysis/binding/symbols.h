@@ -1,5 +1,7 @@
 #pragma once
 
+#include <map>
+
 #include <code_analysis/binding/types.h>
 
 #include <compare>
@@ -68,7 +70,7 @@ namespace mamba {
         bool operator==(const inferred_contracts&) const = default;
     };
 
-    enum class allocation_effect { none, allocate, deallocate };
+    enum class allocation_effect { none, allocate, deallocate, construct_at, destroy_at };
     enum class socket_effect { none, probe, read, write, shutdown_write, close };
     enum class result_state { complete, deferred, deducing, recursive };
 
@@ -92,9 +94,19 @@ namespace mamba {
         std::optional<std::vector<std::size_t>> default_inputs{};
         allocation_effect allocation = allocation_effect::none;
         socket_effect socket = socket_effect::none;
+        std::string_view coroutine_method{};
         result_state result = result_state::complete;
         // Only overloaded definitions need a separate name for code generation.
         std::string overload_linkage{};
+        // Distinguishes overloaded generic members and operators before
+        // their parameter types have concrete instances.
+        std::string member_signature{};
+        // Overrides also contribute to the inferred effects of a virtual call.
+        std::vector<std::pair<type_symbol, symbol_id>> dispatch_targets{};
+        reference_sources references{};
+        std::optional<std::size_t> virtual_slot{};
+        std::vector<symbol_id> overrides{};
+        std::map<std::size_t, symbol_id> inherited_defaults{};
         [[nodiscard]] bool is_noexcept() const { return exceptions.empty(); }
     };
 
@@ -107,9 +119,12 @@ namespace mamba {
         std::optional<symbol_id> default_function{};
         bool inline_block = false;
         bool implicit_borrow = false;
+        bool reference = false;
 
-        bool by_address() const { return borrow != borrow_kind::none || (implicit_borrow && is_struct_type(type)); }
+        // A mutable class argument grants access to the object. Only
+        // "mut ref" can replace the handle in the caller's storage.
         bool borrowed_handle() const { return implicit_borrow && is_class_type(type); }
+        bool by_address() const { return !borrowed_handle() && (borrow != borrow_kind::none || implicit_borrow); }
     };
 
     struct variable_symbol {
@@ -122,6 +137,10 @@ namespace mamba {
         // A field projection keeps its own type and the path into the enclosing record.
         std::optional<node_id> borrowed_field{};
         bool reassigned = false;
+        bool read_only_path = false;
+        bool restricted_view = false;
+        // An owning local selected for named result construction.
+        bool return_slot = false;
 
         bool alias() const { return borrowed_from || borrowed_field; }
     };

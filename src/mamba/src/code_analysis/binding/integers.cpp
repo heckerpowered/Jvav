@@ -1,6 +1,8 @@
 #include <code_analysis/binding/operators.h>
 
+#include <boost/charconv/from_chars.hpp>
 #include <boost/multiprecision/cpp_int.hpp>
+#include <cmath>
 
 namespace mamba {
     namespace {
@@ -39,15 +41,38 @@ namespace mamba {
     }
 
     constant_value bound_expression::convert(const constant_value& value) const {
-        if (conversion == implicit_conversion::integer_width_change) return resize_integer(value, integer_target);
-        if (conversion == implicit_conversion::integer_to_double) {
-            if (const auto* n = std::get_if<std::int32_t>(&value)) return static_cast<double>(*n);
-            if (const auto* n = std::get_if<sized_integer>(&value)) return cpp_int(n->decimal).convert_to<double>();
+        if (conversion == implicit_conversion::optional_wrap) {
+            if (std::holds_alternative<std::monostate>(value)) return {};
+            auto result = std::make_shared<array_value>();
+            result->elements.push_back(value);
+            return result;
         }
+        if (conversion == implicit_conversion::variant_wrap || conversion == implicit_conversion::interface_wrap || conversion == implicit_conversion::borrow_erased || conversion == implicit_conversion::upcast) return {};
+        if (conversion == implicit_conversion::integer_width_change) return resize_integer(value, conversion_target);
+        if (conversion == implicit_conversion::integer_to_double || conversion == implicit_conversion::integer_to_float ||
+            conversion == implicit_conversion::float_to_double) return detail::fold_floating_cast(value, converted_type());
         return value;
     }
 
     namespace detail {
+        bool expand_integer_range(const bound_expression& first, const bound_expression& last, bool inclusive, const std::function<bool(bound_expression)>& visit) {
+            if (!is_integer(first.type) || !is_integer(last.type)) return false;
+            auto value = integer_value(first.constant);
+            const auto limit = integer_value(last.constant);
+            if (!value || !limit) return false;
+            auto type = first.type;
+            if (type == type_symbol::integer && last.type != type && !std::holds_alternative<std::monostate>(represent(*value, last.type)))
+                type = last.type;
+            if (std::holds_alternative<std::monostate>(represent(*limit, type))) return false;
+            // Work at arbitrary precision so a closed range ending at the
+            // largest value of its type can never wrap on the last step.
+            while (*value < *limit || (inclusive && *value == *limit)) {
+                if (!visit({ type, value_category::prvalue, represent(*value, type) })) break;
+                ++*value;
+            }
+            return true;
+        }
+
         bound_expression bind_large_integer(std::string_view spelling) {
             unsigned base = 10;
             if (spelling.starts_with("0x") || spelling.starts_with("0X")) base = 16;
@@ -70,10 +95,84 @@ namespace mamba {
             return { type, value_category::prvalue, represent(value, type) };
         }
 
+        // Match LLVM's saturating conversions. In particular the largest uint64
+        // rounds up in double, so compare after truncation in arbitrary precision.
+        constant_value fold_floating_cast(const constant_value& value, type_symbol type) {
+            if (is_integer(type)) {
+                double source;
+                if (const auto* n = std::get_if<float>(&value)) source = *n;
+                else if (const auto* n = std::get_if<double>(&value)) source = *n;
+                else return {};
+                const auto magnitude_bits = integer_width(type) - (is_unsigned_integer(type) ? 0 : 1);
+                const cpp_int bound = cpp_int(1) << magnitude_bits;
+                const cpp_int low = is_unsigned_integer(type) ? cpp_int(0) : -bound;
+                if (std::isnan(source)) return represent(0, type);
+                if (std::isinf(source)) return source < 0 ? represent(low, type) : represent(bound - 1, type);
+                cpp_int result(source);
+                if (result < low) result = low;
+                if (result >= bound) result = bound - 1;
+                return represent(result, type);
+            }
+
+            auto convert = [&](auto result) -> constant_value {
+                using T = decltype(result);
+                if (const auto* n = std::get_if<float>(&value)) return static_cast<T>(*n);
+                if (const auto* n = std::get_if<double>(&value)) return static_cast<T>(*n);
+                if (const auto* n = std::get_if<std::int32_t>(&value)) return static_cast<T>(*n);
+                if (const auto* n = std::get_if<sized_integer>(&value)) {
+                    // Round once at the destination precision even for wide integers.
+                    const auto end = n->decimal.data() + n->decimal.size();
+                    const auto parsed = boost::charconv::from_chars_erange(n->decimal.data(), end, result);
+                    if (parsed.ptr == end) return result;
+                }
+                return {};
+            };
+            return type == type_symbol::single ? convert(0.0f) : convert(0.0);
+        }
+
+        constant_value fold_checked_cast(const constant_value& value, type_symbol type) {
+            if (std::holds_alternative<std::monostate>(value)) return {};
+            auto result = std::make_shared<array_value>();
+            auto real_value = [](const constant_value& v) -> double {
+                if (const auto* n = std::get_if<float>(&v)) return *n;
+                return std::get<double>(v);
+            };
+            auto integer = integer_value(value);
+            if (const auto* flag = std::get_if<bool>(&value)) integer = *flag ? 1 : 0;
+            if (is_integer(type)) {
+                if (!integer) {
+                    const auto source = real_value(value);
+                    if (!std::isfinite(source) || std::trunc(source) != source) return result;
+                    integer = cpp_int(source);
+                }
+                auto converted = represent(*integer, type);
+                if (!std::holds_alternative<std::monostate>(converted)) result->elements.push_back(std::move(converted));
+            } else if (is_floating(type)) {
+                auto converted = fold_floating_cast(value, type);
+                if (std::holds_alternative<std::monostate>(converted)) return {};
+                const auto n = real_value(converted);
+                if (integer ? std::isfinite(n) && cpp_int(n) == *integer : std::isnan(n) || n == real_value(value))
+                    result->elements.push_back(std::move(converted));
+            } else return {};
+            return result;
+        }
+
+        constant_value fold_bit_update(const bound_operator& field, const constant_value& storage, const constant_value& replacement) {
+            const auto word = integer_value(storage);
+            auto part = integer_value(replacement);
+            if (const auto* flag = std::get_if<bool>(&replacement)) part = *flag ? 1 : 0;
+            if (!word || !part) return {};
+            const unsigned width = field.result_type == type_symbol::boolean ? 1 : integer_width(field.result_type);
+            const cpp_int mask = (cpp_int(1) << width) - 1;
+            const cpp_int updated = (*word & ~(mask << field.bit_offset)) | ((*part & mask) << field.bit_offset);
+            return represent(updated, field.bit_storage, true);
+        }
+
         constant_value fold_integer_cast(const constant_value& value, type_symbol type, unsigned offset) {
             if (const auto* flag = std::get_if<bool>(&value)) return represent(*flag ? 1 : 0, type, true);
             const auto n = integer_value(value);
             if (!n) return {};
+            if (type == type_symbol::boolean) return static_cast<bool>((*n >> offset) & 1);
             return represent(*n >> offset, type, true);
         }
 

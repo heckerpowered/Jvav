@@ -160,7 +160,7 @@ namespace mamba::proof {
                     return finish(found->second);
                 }
                 if (const auto* group = std::get_if<parenthesized_expression>(&syntax)) return finish(child(group->expression));
-                if (!bound->operation || bound->operation->property || bound->operation->bit_offset) throw incomplete::unsupported;
+                if (!bound->operation || bound->operation->property || bound->operation->bit_projection()) throw incomplete::unsupported;
                 if (const auto* unary = std::get_if<unary_expression>(&syntax)) {
                     const auto v = child(unary->operand);
                     if (unary->operation == plus || (unary->operation == open_parenthesis && !unary->interval)) return finish(v);
@@ -444,7 +444,7 @@ namespace mamba::proof {
         std::string closed_form(const function& fn, const series& s, bool for_source = true) {
             const auto& name = fn.parameter(s.parameter).name;
             const auto t = fn.signature.return_type;
-            const auto x = !for_source || fn.type(s.parameter) == t ? name : "(" + fn.context.declarations.spelling(t) + ")" + name;
+            const auto x = !for_source || fn.type(s.parameter) == t ? name : "(" + name + " as " + fn.context.declarations.spelling(t) + ")";
             std::string text;
             bool grouped = false;
             for (auto i = s.numerator.rbegin(); i != s.numerator.rend(); ++i) {

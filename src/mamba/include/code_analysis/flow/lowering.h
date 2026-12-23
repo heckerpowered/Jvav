@@ -4,6 +4,8 @@
 
 namespace mamba::detail {
     // The parser still owns nodes when a function is ready for lowering.
+    std::vector<std::size_t> block_results(std::span<const syntax_node> nodes, node_id statement);
+    control_flow_graph lower_value(compilation_unit_result& file, std::span<const syntax_node> nodes, node_id id);
     void lower_constant_block(compilation_unit_result& file, std::span<const syntax_node> nodes, node_id id);
     void lower_function(compilation_unit_result& file, std::span<const syntax_node> nodes, node_id declaration);
     void lower_top_level(compilation_unit_result& file);

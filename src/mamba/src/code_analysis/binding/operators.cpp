@@ -6,12 +6,15 @@ namespace mamba::detail {
 
     std::optional<implicit_conversion> conversion_to(type_symbol from, type_symbol to) noexcept {
         if (from == to) return implicit_conversion::identity;
+        if (is_optional(to) && (from == null_pointer || from == element_type(to))) return implicit_conversion::optional_wrap;
         if (from == null_pointer && is_function_pointer(to)) return implicit_conversion::identity;
         if (is_text(from) && text_view(from) == to) return implicit_conversion::borrow_text;
         if (is_pointer(to) && (from == null_pointer ||
             (is_pointer(from) && !(qualifiers(from) & ~qualifiers(to)) &&
-             (pointee(to) == void_type || pointee(to) == pointee(from))))) return implicit_conversion::identity;
-        if (is_integer(from) && to == real && integer_width(from) <= 32) return implicit_conversion::integer_to_double;
+             (pointee(to) == pointee(from) || (pointee(to) == void_type && pointee(from) != object_type))))) return implicit_conversion::identity;
+        if (from == single && to == real) return implicit_conversion::float_to_double;
+        if (is_integer(from) && to == single && integer_width(from) <= 24u + !is_unsigned_integer(from)) return implicit_conversion::integer_to_float;
+        if (is_integer(from) && to == real && integer_width(from) <= 53u + !is_unsigned_integer(from)) return implicit_conversion::integer_to_double;
         if (is_integer(from) && is_integer(to)) {
             if (is_unsigned_integer(to) && !is_unsigned_integer(from)) return std::nullopt;
             const auto sign_bit = is_unsigned_integer(from) != is_unsigned_integer(to);
@@ -24,7 +27,7 @@ namespace mamba::detail {
         switch (operation) {
             case plus:
             case minus:
-                if (is_integer(operand) || operand == real) return bound_operator{ operation, operand, operand };
+                if (is_integer(operand) || is_floating(operand)) return bound_operator{ operation, operand, operand };
                 break;
             case tilde:
                 if (is_integer(operand)) return bound_operator{ operation, operand, operand };
@@ -76,7 +79,7 @@ namespace mamba::detail {
             return std::nullopt;
         }
 
-        const bool numeric = is_integer(operand) || operand == real;
+        const bool numeric = is_integer(operand) || is_floating(operand);
         switch (operation) {
             case plus:
                 if (is_text(operand)) return bound_operator{ plus, operand, owning_string(operand) };
