@@ -1,0 +1,40 @@
+namespace std.testing
+
+/** Marks a parameterless top-level function for discovery by lakers test. */
+annotation struct test()
+
+/** Skips a test without starting its process. The reason appears in the report. */
+annotation struct ignore(val reason: string = "")
+
+/** Limits the test process to a positive number of milliseconds, including startup. */
+annotation struct timeout(val milliseconds: int)
+
+enum assertion_error {
+    failed,
+    expected_true,
+    expected_false,
+    expected_equal,
+    expected_different
+}
+
+/** Fails the current test unless the caller catches the exception. */
+fun fail() {
+    throw assertion_error.failed
+}
+
+fun assert_true(condition: bool) {
+    if (!condition) throw assertion_error.expected_true
+}
+
+fun assert_false(condition: bool) {
+    if (condition) throw assertion_error.expected_false
+}
+
+/** Compares the expected and actual values with the type's equality operator. */
+fun assert_equals<T>(expected: T, actual: T) {
+    if (!(expected == actual)) throw assertion_error.expected_equal
+}
+
+fun assert_not_equals<T>(expected: T, actual: T) {
+    if (expected == actual) throw assertion_error.expected_different
+}

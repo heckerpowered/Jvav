@@ -134,7 +134,7 @@ foreach(module IN ITEMS
     net/stream net/client net/server net/http net/response
     net/tls/record net/tls/handshake net/tls/hello net/tls/authentication
     net/tls/state net/tls/exchange net/tls/traffic
-    async/async coroutine/coroutine numeric/conversion random/random vulkan/shader
+    async/async coroutine/coroutine numeric/conversion random/random testing/testing testing/runner vulkan/shader
     runtime/fastfail io/io io/transfer io/scatter io/vector io/scan io/buffer io/decimal_arm64 io/file io/file_device
     io/print_buffer io/buffer.extension io/file.extension io/tcp.extension string/view string/utf8 utility/utility utility/hash
     io/device io/hosted io/posix io/mobile io/windows io/provider system/streams system/provider
@@ -184,7 +184,7 @@ add_library(mamba_machine STATIC
 )
 target_link_libraries(mamba_machine PUBLIC mamba PRIVATE mamba_messages)
 
-add_executable(project src/main.cpp src/project.cpp src/diagnostic_printer.cpp src/progress.cpp)
+add_executable(project src/main.cpp src/test_discovery.cpp src/project.cpp src/diagnostic_printer.cpp src/progress.cpp)
 add_library(mamba_headers STATIC
     src/c_headers.cpp
     src/clang_tools.cpp

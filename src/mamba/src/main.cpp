@@ -12,6 +12,7 @@
 #include <diagnostic_printer.h>
 #include "progress.h"
 #include "project.h"
+#include "test_discovery.h"
 #include "cpp_headers.h"
 #ifdef MAMBA_HAS_LLVM
 #include "cpp.h"
@@ -90,13 +91,17 @@ namespace {
         std::string_view function;
         std::vector<std::string> sources;
         std::vector<std::string> cpp_flags;
+        std::vector<std::string_view> defines;
         bool gcc = false;
         bool cpp_index = false;
         std::filesystem::path build_file;
+        std::filesystem::path build_workspace;
         std::filesystem::path dependency_plan;
+        std::filesystem::path test_manifest;
         bool describe = false;
         bool sources_only = false;
         bool script_only = false;
+        bool release = false;
         bool script = false;
         bool json = false;
         const output_format* format = nullptr;
@@ -168,6 +173,13 @@ namespace {
                     if (++i == argc || !*argv[i]) throw std::invalid_argument(language(msg::missing_language, argument));
                     result.cpp_flags.emplace_back(argv[i]);
                 }
+            } else if (argument == "--define") {
+                if (++i == argc || !*argv[i]) throw std::invalid_argument(language(msg::condition_argument, ""));
+                result.defines.emplace_back(argv[i]);
+            } else if (argument == "--test-manifest") {
+                if (!result.test_manifest.empty() || ++i == argc || !*argv[i] || argv[i][0] == '-')
+                    throw std::invalid_argument(language(msg::test_option));
+                result.test_manifest = argv[i];
             } else if (argument == "--dependency-plan") {
                 if (!result.dependency_plan.empty() || ++i == argc || !*argv[i] || argv[i][0] == '-')
                     throw std::invalid_argument(language(msg::project_plan, argument));
@@ -178,10 +190,16 @@ namespace {
                 result.script = true;
             } else if (argument == "--script-only") {
                 result.script_only = true;
+            } else if (argument == "--release") {
+                result.release = true;
             } else if (argument == "--sources-only") {
                 result.sources_only = true;
             } else if (argument == "--json") {
                 result.json = true;
+            } else if (argument == "--build-workspace") {
+                if (!result.build_workspace.empty() || ++i == argc || !*argv[i] || argv[i][0] == '-')
+                    throw std::invalid_argument(language(msg::project_path));
+                result.build_workspace = argv[i];
             } else if (argument == "--project") {
                 if (!result.build_file.empty() || ++i == argc || !*argv[i] || argv[i][0] == '-')
                     throw std::invalid_argument(language(msg::project_path));
@@ -213,12 +231,17 @@ namespace {
             result.mode != analysis_mode::none || result.output.empty() || result.output == "-" ||
             (result.format && result.format->option != "-c")))
             throw std::invalid_argument(language(msg::jvav_file));
-        if (result.describe != result.json || (result.sources_only && !result.describe) ||
+        if (result.describe != result.json || (result.sources_only && !result.describe && result.format && result.output.empty()) ||
             (result.script_only && (!result.describe || result.sources_only || !result.dependency_plan.empty())) ||
+            (!result.build_workspace.empty() && (!result.describe || result.sources_only || result.script_only)) ||
             (result.describe && !result.output.empty()) ||
-            ((result.describe || !result.dependency_plan.empty()) &&
+            ((result.describe || result.sources_only || !result.dependency_plan.empty()) &&
                 (result.build_file.empty() || result.mode != analysis_mode::none || result.cpp_index)))
             throw std::invalid_argument(language(msg::project_plan, result.dependency_plan.string()));
+        if (!result.test_manifest.empty() && (result.build_file.empty() || !result.native_target.empty() || result.script ||
+            result.describe || result.script_only || result.cpp_index || result.mode != analysis_mode::none ||
+            (result.format && !std::holds_alternative<mamba::llvm_output>(result.format->target)) || result.test_manifest == result.output))
+            throw std::invalid_argument(language(msg::test_option));
         if (result.build_file.empty() && result.sources.empty()) throw std::invalid_argument(language(msg::no_inputs));
         if (!result.build_file.empty() && !result.sources.empty()) throw std::invalid_argument(language(msg::project_inputs));
         if (!result.entry.empty() && result.machine.empty() && result.shader_stage.empty()) throw std::invalid_argument(language(msg::machine_option));
@@ -245,7 +268,10 @@ namespace {
         if (result.debug && !llvm) throw std::invalid_argument(language(msg::debug_option));
         if (result.optimization != mamba::llvm_optimization::unspecified && !llvm && result.shader_stage.empty())
             throw std::invalid_argument(language(msg::optimization_option));
-        if (!result.native_target.empty() && !llvm) throw std::invalid_argument(language(msg::native_target_option));
+        const bool check = !result.format && result.mode == analysis_mode::none;
+        if (!result.native_target.empty() && !llvm && !check) throw std::invalid_argument(language(msg::native_target_option));
+        if (check && !result.native_target.empty() && mamba::native_project_target(result.native_target).os.empty())
+            throw std::invalid_argument(language(msg::llvm_target, result.native_target));
         if (!result.cpu_features.empty() && result.machine.empty() && !llvm) throw std::invalid_argument(language(msg::machine_feature_option));
         if (!result.format) {
             if (!result.output.empty()) throw std::invalid_argument(language(msg::output_format));
@@ -281,7 +307,7 @@ namespace {
 
     void check_output(const options& arguments, const mamba::language_pack& language) {
         if (arguments.output == "-" || !std::filesystem::exists(arguments.output)) return;
-        if (!arguments.build_file.empty() && std::filesystem::equivalent(arguments.build_file, arguments.output))
+        if (!arguments.build_file.empty() && std::filesystem::exists(arguments.build_file) && std::filesystem::equivalent(arguments.build_file, arguments.output))
             throw std::invalid_argument(language(msg::overwrite_input));
         for (const auto& source : arguments.sources) {
             if (std::filesystem::equivalent(source, arguments.output))
@@ -325,41 +351,62 @@ namespace {
         std::optional<mamba::managed_target> target;
         if (arguments.format && std::holds_alternative<mamba::managed_target>(arguments.format->target))
             target = std::get<mamba::managed_target>(arguments.format->target);
-        return mamba::describe_project(script.path, text, target, language);
+        const auto native = mamba::native_project_target(arguments.native_target);
+        if (native.os.empty()) throw std::invalid_argument(language(msg::llvm_target, arguments.native_target));
+        if (target && !arguments.native_target.empty()) throw std::invalid_argument(language(msg::native_target_option));
+        // Helicopter evaluates a proposed edit from a snapshot with the original package as cwd.
+        const auto root = arguments.script_only ? std::filesystem::current_path() : std::filesystem::absolute(arguments.build_file).parent_path();
+        const auto workspace = arguments.script_only ? std::filesystem::path{} : arguments.build_workspace.empty() ? root : arguments.build_workspace;
+        return mamba::describe_project(script.path, text, root, workspace, {target, native, arguments.release}, language);
     }
 
-    void print_project(const std::optional<mamba::project_description>& project, const std::vector<std::string>& sources,
-        const std::vector<mamba::package_sources>& packages) {
+    std::string_view condition_target(const options& arguments) {
+        if (!arguments.shader_stage.empty()) return "vulkan";
+        if (arguments.format) {
+            if (const auto* managed = std::get_if<mamba::managed_target>(&arguments.format->target))
+                return *managed == mamba::managed_target::jvm ? "jvm" : "msil";
+        }
+        return arguments.native_target.empty() ? arguments.machine : arguments.native_target;
+    }
+
+    void print_project(const std::optional<mamba::project_description>& project, const std::vector<std::string>& sources, const std::vector<mamba::package_sources>& packages, const mamba::definitions& conditions, const mamba::language_pack& language) {
         namespace json = boost::json;
         json::object result;
         result["version"] = 1;
         if (project) {
             result["name"] = project->name;
+            if (!project->defines.empty()) result["defines"] = json::value_from(project->defines);
             result["kind"] = project->library ? "library" : "application";
             result["packageVersion"] = project->version;
-            result["dependencyPaths"] = json::value_from(project->paths);
-            if (project->edit) {
-                auto range = [](mamba::source_span span) {
-                    return json::array{ span.offset, span.offset + span.length };
-                };
-                json::object edit;
-                edit["return"] = range(project->edit->result);
-                edit["receiver"] = project->edit->receiver;
-                json::array statements;
-                for (const auto span : project->edit->dependencies) statements.push_back(range(span));
-                edit["statements"] = std::move(statements);
-                result["edit"] = std::move(edit);
+            json::array paths, dependencies;
+            for (const auto& dependency : project->dependencies) {
+                if (dependency.revision) {
+                    dependencies.emplace_back(json::object{{"git", *dependency.source}, {"rev", *dependency.revision}});
+                } else {
+                    paths.emplace_back(*dependency.source);
+                    dependencies.emplace_back(*dependency.source);
+                }
             }
+            result["dependencyPaths"] = std::move(paths);
+            result["dependencySources"] = std::move(dependencies);
+            if (project->edit) result["edit"] = project->edit->to_json();
         }
         result["sources"] = json::value_from(sources);
-        const auto needs_cpp = [](const std::string& path) {
-            if (mamba::cpp_source(path)) return true;
-            input_file input;
-            input.path = path.c_str();
-            return mamba::imports_cpp_headers(input.open());
+        const auto needs_cpp = [&](const auto& paths, const mamba::definitions& defines) {
+            auto local = conditions;
+            local.insert(defines.begin(), defines.end());
+            return std::ranges::any_of(paths, [&](const std::string& path) {
+                if (mamba::cpp_source(path)) return true;
+                input_file input;
+                input.path = path.c_str();
+                auto text = input.open();
+                const auto selected = mamba::select_branches(text, local, language);
+                if (selected.masked) text = *selected.masked;
+                return mamba::imports_cpp_headers(text);
+            });
         };
-        result["mixed"] = std::ranges::any_of(sources, needs_cpp) || std::ranges::any_of(packages,
-            [&](const auto& package) { return std::ranges::any_of(package.files, needs_cpp); });
+        result["mixed"] = needs_cpp(sources, project ? project->defines : mamba::definitions{}) ||
+            std::ranges::any_of(packages, [&](const auto& package) { return needs_cpp(package.files, package.defines); });
         json::object dependencies;
         for (const auto& package : packages) dependencies[package.name] = json::value_from(package.files);
         result["dependencies"] = std::move(dependencies);
@@ -489,21 +536,26 @@ namespace {
     int compile(options arguments, const mamba::language_pack& language) {
         std::optional<mamba::project_description> project;
         std::vector<mamba::package_sources> packages;
+        auto conditions = mamba::target_conditions(condition_target(arguments), arguments.release);
+        mamba::definitions root_defines;
         if (!arguments.build_file.empty()) {
             if (!arguments.sources_only) {
                 project = load_project(arguments, language);
                 if (!project) return EXIT_FAILURE;
             }
             if (arguments.script_only) {
-                print_project(project, {}, {});
+                print_project(project, {}, {}, conditions, language);
                 return EXIT_SUCCESS;
             }
-            if (!arguments.describe && project && !project->paths.empty() && arguments.dependency_plan.empty())
+            if (!arguments.describe && project && !project->dependencies.empty() && arguments.dependency_plan.empty())
                 throw std::invalid_argument(language(msg::project_dependencies));
-            auto root = mamba::project_sources(arguments.build_file.parent_path(), language);
-            if (!arguments.dependency_plan.empty()) packages = mamba::read_dependency_plan(arguments.dependency_plan, language);
+            // An editor can list a project before its first build generates any source files.
+            const bool listing = arguments.describe && arguments.sources_only;
+            auto root = mamba::project_sources(arguments.build_file.parent_path(), language, listing);
+            if (!arguments.dependency_plan.empty()) packages = mamba::read_dependency_plan(arguments.dependency_plan, language, listing, root_defines);
+            if (project) root_defines = project->defines;
             if (arguments.describe) {
-                print_project(project, root, packages);
+                print_project(project, root, packages, conditions, language);
                 return EXIT_SUCCESS;
             }
             for (const auto& package : packages)
@@ -531,12 +583,38 @@ namespace {
         const auto target = arguments.shader_stage.empty() ?
             mamba::source_target_for(arguments.native_target.empty() ? arguments.machine : arguments.native_target) :
             mamba::source_target::vulkan;
+        // Dependency sources precede the root and cannot contain C++ files.
+        // Definitions belong to their declaring package and #define is file-local.
+        auto local = conditions;
+        std::size_t package_index = 0, package_end = 0;
+        std::vector<mamba::conditional_source> filtered(inputs.size());
+        bool conditions_ok = true;
         for (std::size_t i = 0; i < inputs.size(); ++i) {
+            if (i == package_end) {
+                local = conditions;
+                if (package_index < packages.size()) {
+                    const auto& package = packages[package_index++];
+                    local.insert(package.defines.begin(), package.defines.end());
+                    package_end += package.files.size();
+                } else {
+                    local.insert(root_defines.begin(), root_defines.end());
+                    for (auto argument : arguments.defines) mamba::define_option(local, argument, language);
+                    package_end = inputs.size();
+                }
+            }
             inputs[i].path = arguments.sources[i].c_str();
             const auto text = inputs[i].open();
             // Keep source indices stable for read errors and diagnostics.
-            sources.push_back(mamba::source_enabled(text, target) ? text : std::string_view{});
+            if (!mamba::source_enabled(text, target)) {
+                sources.emplace_back();
+                continue;
+            }
+            auto& selected = filtered[i];
+            selected = mamba::select_branches(text, local, language);
+            if (!print_conditions(inputs[i].path, text, selected, language)) conditions_ok = false;
+            sources.push_back(selected.masked ? std::string_view(*selected.masked) : text);
         }
+        if (!conditions_ok) return EXIT_FAILURE;
 
         const auto cpp_includes = mamba::cpp_headers(arguments.sources, sources, language);
         if (!cpp_includes.empty() && (arguments.gcc || !arguments.native_target.empty() ||
@@ -549,7 +627,7 @@ namespace {
             !arguments.output.empty() && arguments.output != "-") {
             if (target == mamba::source_target::provider)
                 throw std::invalid_argument(language(msg::llvm_target, arguments.native_target));
-            if (target == mamba::source_target::windows) {
+            if (target == mamba::source_target::windows || target == mamba::source_target::uefi) {
                 if (arguments.debug) throw std::invalid_argument(language(msg::windows_debug));
                 arguments.format = &windows_executable;
             } else {
@@ -558,6 +636,9 @@ namespace {
             if (arguments.optimization == mamba::llvm_optimization::unspecified)
                 arguments.optimization = mamba::llvm_optimization::O2;
         }
+        if (arguments.release && arguments.optimization == mamba::llvm_optimization::unspecified &&
+            (mixed || (arguments.format && std::holds_alternative<mamba::llvm_output>(arguments.format->target))))
+            arguments.optimization = mamba::llvm_optimization::O2;
         check_format(arguments, mixed, language);
 #ifdef MAMBA_HAS_LLVM
         std::optional<mamba::cpp::project> cpp;
@@ -632,17 +713,25 @@ namespace {
         const auto input_count = inputs.size();
 #endif
         auto check = [&](bool rebinding = false) -> std::optional<mamba::compilation_context> {
+            if (!arguments.test_manifest.empty() && (arguments.format || mixed)) {
+                inputs.emplace_back().path = "<test runner>";
+                sources.emplace_back("import std.testing.runner\n");
+            }
             for (const auto& file : mamba::standard_library_for(sources, arguments.machine, target)) {
                 inputs.emplace_back().path = file.path;
                 sources.push_back(file.text);
             }
-            auto compilation = analyze_with_progress(sources, language, arguments.progress, c_calls);
+            std::vector<std::string> modules;
+            for (const auto& package : packages) modules.insert(modules.end(), package.files.size(), package.name);
+            modules.resize(arguments.sources.size(), project ? project->name : std::string{});
+            modules.resize(sources.size(), "$std");
+            auto compilation = analyze_with_progress(sources, language, arguments.progress, c_calls, modules);
 #ifdef MAMBA_HAS_LLVM
             if (cpp_environment) {
                 const auto program = std::span(sources).first(arguments.sources.size());
                 while (mamba::resolve_cpp_calls(*cpp_environment, bindings, compilation, program, language)) {
                     sources[cpp_binding_file] = bindings.declarations.source;
-                    compilation = mamba::analyze_sources(sources, {}, language, c_calls);
+                    compilation = mamba::analyze_sources(sources, {}, language, c_calls, modules);
                 }
                 if (!rebinding && mamba::cpp_call_errors(bindings).empty() &&
                     std::ranges::none_of(compilation.files, [](const auto& file) {
@@ -651,7 +740,7 @@ namespace {
                         });
                     }) && mamba::prune_cpp_headers(*cpp_environment, bindings, compilation, cpp_binding_file)) {
                     sources[cpp_binding_file] = bindings.declarations.source;
-                    compilation = mamba::analyze_sources(sources, {}, language, c_calls);
+                    compilation = mamba::analyze_sources(sources, {}, language, c_calls, modules);
                 }
                 for (const auto& issue : mamba::cpp_call_errors(bindings)) {
                     auto& diagnostics = compilation.files[issue.file].binding_diagnostics;
@@ -775,12 +864,27 @@ namespace {
             }
             return status;
         }
-        if (!arguments.format && !mixed) return EXIT_SUCCESS;
         try {
+            if (arguments.format && (!std::holds_alternative<mamba::llvm_output>(arguments.format->target) ||
+                !mamba::source_enabled("// jvav:target desktop", target))) {
+                for (const auto& [name, id] : compilation.functions)
+                    if (compilation.function_syntax(id).resumable())
+                        throw mamba::source_error(id.file_index, compilation[id].name_span, language(msg::async_backend));
+            }
+            mamba::llvm_runtime_options runtime{arguments.crash_dump, arguments.script};
+            mamba::test_suite suite;
+            if (!arguments.test_manifest.empty()) {
+                std::size_t first = 0;
+                for (const auto& package : packages) first += package.files.size();
+                suite = mamba::discover_tests(compilation, sources, first, arguments.sources.size());
+                write_image(arguments.test_manifest, boost::json::serialize(suite.manifest));
+                runtime.tests = suite.functions;
+            }
+            if (!arguments.format && !mixed) return EXIT_SUCCESS;
 #ifdef MAMBA_HAS_LLVM
             if (cpp) {
                 const auto paths = arguments.debug ? std::span<const std::string>(arguments.sources) : std::span<const std::string>{};
-                cpp->finish(compilation, arguments.output, arguments.optimization, paths, { arguments.crash_dump, arguments.script }, bindings.adapter);
+                cpp->finish(compilation, arguments.output, arguments.optimization, paths, runtime, bindings.adapter);
                 return EXIT_SUCCESS;
             }
             if (!arguments.shader_stage.empty()) {
@@ -798,7 +902,7 @@ namespace {
                 if (arguments.debug && arguments.output != "-" && request && std::string_view(request) == "1")
                     report.emplace();
                 mamba::emit_llvm(compilation, *format, arguments.output.string(), arguments.native_target,
-                    arguments.cpu_features, arguments.optimization, paths, report ? &*report : nullptr, { arguments.crash_dump, arguments.script });
+                    arguments.cpu_features, arguments.optimization, paths, report ? &*report : nullptr, runtime);
                 const auto* elf_request = std::getenv("MAMBA_ELF_LIBRARIES");
                 std::vector<std::string> libraries;
                 if (*format == mamba::llvm_output::object && arguments.output != "-" && elf_request && std::string_view(elf_request) == "1") {

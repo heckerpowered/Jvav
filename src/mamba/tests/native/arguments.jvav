@@ -1,0 +1,15 @@
+import std.system.command_line
+
+fun main(): int {
+    try {
+        val args = arguments()
+        if (args.empty()) return 0
+        if (args.size() != 4) return 2
+        if (args[0] != "你好" || args[1] != "" || args[2] != "two words" || args[3] != "-v") return 3
+        args[0] = "modified"
+        val fresh = arguments()
+        if (fresh[0] != "你好") return 4
+        return 0
+    } catch (argument_error.invalid_utf8) { return 5 }
+    catch { return 6 }
+}

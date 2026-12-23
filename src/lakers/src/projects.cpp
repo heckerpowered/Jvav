@@ -1,5 +1,6 @@
 #include "projects.h"
 
+#include <project_target.h>
 #include <algorithm>
 #include <boost/nowide/iostream.hpp>
 
@@ -15,7 +16,7 @@ namespace jvav::lakers {
         if (fs::is_symlink(src)) throw error(message(msg::lakers_init_symlink, utf8(src)));
 
         const std::string kind = library ? "library" : "project";
-        const auto description = "import std.build\n\nconsteval fun build(context: build_context): " + kind +
+        const auto description = "import std.build\n\nfun build(context: build_context): " + kind +
             " {\n    var app = " + kind + "(\"" + name + "\", \"0.1.0\")\n    return app\n}\n";
         fs::create_directories(src);
         if (fs::is_empty(src)) {
@@ -40,10 +41,8 @@ fun main(): int {
 
     namespace {
 #ifdef _WIN32
-        constexpr bool windows = true;
         constexpr auto host = "amd64-win32";
 #else
-        constexpr bool windows = false;
 #ifdef __APPLE__
 #ifdef __aarch64__
         constexpr auto host = "arm64-darwin";
@@ -70,52 +69,58 @@ fun main(): int {
             return directory;
         }
 
-        fs::path output_directory(const fs::path& root, const arguments& args) {
+        fs::path output_directory(const fs::path& root, const arguments& args, const helicopter::build_options& options) {
             if (args.has("--output-dir")) {
                 auto directory = fs::canonical(path_from(args.get("--output-dir")));
                 if (!fs::is_directory(directory) || !fs::is_empty(directory))
                     throw error(message(msg::lakers_editor_directory));
                 return directory;
             }
-            auto directory = build_directory(root, true) / host;
+            auto directory = build_directory(root, true) / (options.target.empty() ? host : options.target);
             ensure_directory(directory);
-            directory /= args.has("--release") ? "release" : "debug";
+            directory /= options.release ? "release" : "debug";
             ensure_directory(directory);
             return directory;
         }
 
-        std::string suffix(const std::string& kind) {
+        std::string suffix(const std::string& kind, std::string_view os) {
+            const bool windows = os == "windows" || os == "uefi";
             if (kind == "object") return windows ? ".obj" : ".o";
             if (kind == "llvm") return ".ll";
             if (kind == "msil") return ".dll";
             if (kind == "jvm") return ".class";
+            if (os == "android") return ".so";
+            if (os == "ios") return ".dylib";
+            if (os == "uefi") return ".efi";
             return windows ? ".exe" : "";
         }
 
-        fs::path emit(const helicopter::project& project, strings command, const arguments& args) {
+        fs::path emit(const helicopter::project& project, strings command, const arguments& args, const helicopter::build_options& options) {
             const auto& root = project.root;
             const bool library = text(project.description.at("kind")) == "library";
             const bool mixed = project.description.at("mixed").as_bool();
             const bool editor = args.has("--launch");
             if (library && (editor || args.command == "run"))
                 throw error(message(msg::lakers_library));
-            const auto kind = args.has("--emit") ? args.get("--emit") : library ? "object" : "executable";
+            const auto kind = !options.emit.empty() ? options.emit : library ? "object" : "executable";
             if (mixed && kind != "executable") throw error(message(msg::lakers_mixed));
-            const auto name = path_from(project.name + suffix(kind));
+            const auto os = mamba::native_project_target(options.target).os;
+            const auto name = path_from(project.name + suffix(kind, os));
             if (name.empty() || name.has_parent_path() || name == "." || name == "..") throw error(message(msg::lakers_output_name));
-            const bool debug = !args.has("--release") && !args.has("--no-debug");
+            const bool direct = !options.target.empty() && kind == "executable" && !mixed;
+            const bool debug = !options.release && !args.has("--no-debug") && !(direct && (os == "windows" || os == "uefi"));
             if (kind != "jvm" && kind != "msil") {
-                command.push_back(args.has("--release") ? "-O2" : "-O0");
+                command.push_back(options.release ? "-O2" : "-O0");
                 if (debug) command.push_back("-g");
             }
 
             workspace_lock guard(state_directory(root) / "build.lock");
-            const auto directory = output_directory(root, args);
+            const auto directory = output_directory(root, args, options);
             temporary_directory stage(directory);
             const auto output = stage.path() / name;
             const auto program = directory / name;
             json::object result;
-            if (kind == "executable" && !mixed) {
+            if (kind == "executable" && !mixed && !direct) {
                 result = build_executable(root, output, std::move(command), debug, editor);
             } else {
                 if (kind != "executable") command.push_back(output_flag(kind));
@@ -154,41 +159,86 @@ fun main(): int {
     }
 
     void clean(const fs::path& root) {
-        if (!fs::exists(root / ".lakers" / "build")) return;
-        workspace_lock guard(state_directory(root) / "build.lock");
-        fs::remove_all(build_directory(root, false));
+        if (fs::exists(root / ".lakers" / "build")) {
+            workspace_lock guard(state_directory(root) / "build.lock");
+            fs::remove_all(build_directory(root, false));
+        }
+        clean_script_cache(root);
+    }
+
+    namespace {
+        strings source_command(const fs::path& root, const json::object& plan, std::optional<temporary_directory>& temporary) {
+            auto command = compiler_command({"--project", utf8(root), "--sources-only"});
+            if (!plan.at("packages").as_array().empty() || plan.contains("defines")) {
+                const auto file = temporary.emplace().path() / "plan.json";
+                create_file(file, json::serialize(plan));
+                command.insert(command.end(), {"--dependency-plan", utf8(file)});
+            }
+            return command;
+        }
+    }
+
+    void list_sources(const fs::path& root, json::object plan) {
+        std::optional<temporary_directory> temporary;
+        auto& packages = plan.at("packages").as_array();
+        auto command = source_command(root, plan, temporary);
+        command.insert(command.end(), {"--describe-project", "--json"});
+        const auto listing = compiler_report(command, root);
+        const auto& dependencies = listing.at("dependencies").as_object();
+        for (auto& item : packages) item.as_object()["sources"] = dependencies.at(text(item.at("name")));
+        plan["sources"] = listing.at("sources");
+        boost::nowide::cout << json::serialize(plan) << '\n';
+    }
+
+    int test(const helicopter::resolution& graph, const arguments& args) {
+        const auto& root = graph.root.root;
+        // Keep the manifest and its binary together across concurrent runs.
+        // A test build never replaces the application or a library object.
+        temporary_directory work(state_directory(root));
+        const auto manifest = work.path() / "tests.json";
+        const auto program = work.path() / ("tests" + suffix("executable", mamba::host_project_target.os));
+        std::optional<temporary_directory> temporary;
+        auto command = source_command(root, graph.plan(), temporary);
+        graph.build.append_to(command);
+        command.insert(command.end(), {"--test-manifest", utf8(manifest)});
+        if (args.has("--list")) {
+            invoke(compiler(), command, root);
+        } else {
+            const bool debug = !graph.build.release;
+            command.push_back(debug ? "-O0" : "-O2");
+            if (debug) command.push_back("-g");
+            if (graph.root.description.at("mixed").as_bool()) {
+                command.insert(command.end(), {"-o", utf8(program)});
+                invoke(compiler(), command, root);
+            } else {
+                build_executable(root, program, std::move(command), debug, false);
+            }
+        }
+        boost::system::error_code ec;
+        auto suite = json::parse(read_file(manifest), ec);
+        if (ec || !suite.is_array()) throw error(message(msg::lakers_test_manifest));
+        return run_tests(program, root, suite.as_array(), args);
     }
 
     fs::path build(const helicopter::resolution& graph, const arguments& args) {
         const auto& root = graph.root.root;
-        auto command = compiler_command({"--project", utf8(root)});
         auto plan = graph.plan();
-        std::optional<temporary_directory> temporary;
-        if (!graph.order.empty()) {
-            temporary.emplace();
-            const auto file = temporary->path() / "plan.json";
-            json::object input{{"version", 1}, {"packages", plan.at("packages")}};
-            create_file(file, json::serialize(input));
-            command.insert(command.end(), {"--dependency-plan", utf8(file)});
+        if (args.command == "metadata") {
+            if (!graph.order.empty()) list_sources(root, std::move(plan));
+            else {
+                plan["sources"] = graph.root.description.at("sources");
+                boost::nowide::cout << json::serialize(plan) << '\n';
+            }
+            return {};
         }
+        // Helicopter already ran the root script while resolving this graph.
+        std::optional<temporary_directory> temporary;
+        auto command = source_command(root, plan, temporary);
+        graph.build.append_to(command);
         if (args.command == "check") {
             invoke(compiler(), command, root);
             return {};
         }
-        if (args.command == "metadata") {
-            if (graph.order.empty()) {
-                plan["sources"] = graph.root.description.at("sources");
-            } else {
-                command.insert(command.end(), {"--describe-project", "--json", "--sources-only"});
-                const auto listing = compiler_report(command, root);
-                plan["sources"] = listing.at("sources");
-                const auto& dependencies = listing.at("dependencies").as_object();
-                for (auto& item : plan.at("packages").as_array())
-                    item.as_object()["sources"] = dependencies.at(text(item.at("name")));
-            }
-            boost::nowide::cout << json::serialize(plan) << '\n';
-            return {};
-        }
-        return emit(graph.root, std::move(command), args);
+        return emit(graph.root, std::move(command), args, graph.build);
     }
 }

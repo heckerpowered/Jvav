@@ -15,6 +15,8 @@ namespace mamba {
         bool crash_dump = false;
         // Supply a process entry for a single file containing only top-level statements.
         bool script = false;
+        // An engaged empty suite still replaces the application entry point.
+        std::optional<std::span<const symbol_id>> tests{};
     };
 
     // Use the same ABI for external header parsing and object emission.
