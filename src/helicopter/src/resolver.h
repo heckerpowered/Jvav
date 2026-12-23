@@ -3,7 +3,13 @@
 #include "helicopter.h"
 
 namespace jvav::helicopter {
-    project load(const fs::path& root, const std::string& emit, const std::string* candidate = nullptr);
-    void edit(project& item, const request& options);
-    resolution resolve(project root, const request& options);
+    struct locked_dependencies {
+        json::object direct;
+        std::map<git_source, git_checkout> pins;
+    };
+
+    project load(const fs::path& root, const build_options& build, const std::string* candidate = nullptr);
+    json::value describe(const dependency_source& source);
+    void edit(project& item, const request& options, const json::object& direct);
+    resolution resolve(project root, const request& options, const locked_dependencies& lock);
 }

@@ -1,4 +1,4 @@
-add_library(helicopter STATIC src/packages.cpp src/edit.cpp src/lock.cpp)
+add_library(helicopter STATIC src/packages.cpp src/edit.cpp src/git.cpp src/lock.cpp)
 target_include_directories(helicopter PUBLIC include)
 target_link_libraries(helicopter PUBLIC jvav_toolchain PRIVATE Boost::hash2)
 
