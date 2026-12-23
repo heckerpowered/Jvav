@@ -10,6 +10,8 @@ namespace jvav {
         }
 
         constexpr instruction_reference builtins[] = {
+            builtin("__addressof", "unsafe fun __addressof(obj: C): view void*",
+                    "Borrows the start of a class object including its header. Use &obj for the address of the variable holding the reference."),
             builtin("__aligned", "__aligned(ptr: T*, bytes: usize): bool",
                     "Inside __assume, promises a power-of-two byte alignment. The alignment must be constant."),
             builtin("__assume", "fun __assume(condition: bool): void",

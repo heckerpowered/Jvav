@@ -1,0 +1,129 @@
+# Function pointer fields of UEFI service tables and protocols.
+*.This	Pointer to the protocol instance providing this operation.	指向提供此操作的协议实例。
+*.String	Zero-terminated string of 16-bit characters.	以零结尾的 16 位字符序列。
+*.Event	Firmware event handle.	固件事件句柄。
+*.Protocol	GUID identifying the protocol.	标识协议的 GUID。
+*.ImageHandle	Handle of the firmware image.	固件映像句柄。
+*.Pages	Number of 4 KiB pages.	页数，每页 4 KiB。
+*.MapKey	Key returned by the most recent successful `GetMemoryMap`.	最近一次成功调用 `GetMemoryMap` 返回的键。
+AllocatePool	Allocates a buffer from a firmware memory pool.	从固件内存池分配缓冲区。
+AllocatePool.PoolType	UEFI memory type for the allocation.	本次分配使用的 UEFI 内存类型。
+AllocatePool.Size	Requested size in bytes.	申请的字节数。
+AllocatePool.Buffer	Receives the allocated address. Release it with `FreePool`.	接收分配的地址。用完后调用 `FreePool` 释放。
+FreePool	Returns a pool allocation to firmware.	将内存池分配的空间归还固件。
+FreePool.Buffer	Original address returned by `AllocatePool`.	`AllocatePool` 返回的原始地址。
+AllocatePages	Allocates contiguous physical pages.	分配连续的物理页。
+AllocatePages.Type	Selects any address, an upper bound or an exact address.	选择任意地址、指定地址上限或指定确切地址。
+AllocatePages.MemoryType	UEFI memory type for the pages.	所分配页面的 UEFI 内存类型。
+AllocatePages.Memory	Receives the physical base address. Some allocation modes also read the initial address or limit here.	接收物理基址。按分配模式，还可在调用前写入指定地址或地址上限。
+FreePages	Releases a range of physical pages.	释放一段物理页。
+FreePages.Memory	Physical base address of the first page.	第一页的物理基址。
+GetMemoryMap	Retrieves the current firmware memory map and its key.	读取固件当前的内存映射表及其键。
+GetMemoryMap.MemoryMapSize	On input, buffer capacity in bytes. On return, bytes used or required.	传入缓冲区容量，返回已用或所需的字节数。
+GetMemoryMap.MemoryMap	Destination for the descriptor array.	接收内存描述符数组的缓冲区。
+GetMemoryMap.MapKey	Receives the key identifying this version of the map.	接收标识当前内存映射版本的键。
+GetMemoryMap.DescriptorSize	Receives the byte stride between descriptors. Use it when iterating.	接收相邻描述符间的字节跨度。遍历时按此值前进。
+GetMemoryMap.DescriptorVersion	Receives the descriptor format version.	接收描述符格式版本号。
+GetMemoryMap@return	`EFI_SUCCESS` on success. With `EFI_BUFFER_TOO_SMALL`, enlarge the buffer using the reported size and retry.	成功返回 `EFI_SUCCESS`。收到 `EFI_BUFFER_TOO_SMALL` 时，按返回的大小扩充缓冲区并重试。
+ExitBootServices	Ends boot services and transfers control of system resources to the loader.	结束启动服务，将系统资源的控制权交给加载器。
+ExitBootServices@note	Allocations can change the map key. If the key is stale, get a fresh map and retry. After success, boot services are unavailable.	内存分配可能使映射表键失效。键失效时重新取得映射表后重试。成功后不可再调用启动服务。
+WaitForEvent	Waits for one of the supplied events to be signaled.	等待指定事件中的任意一个触发。
+WaitForEvent.NumberOfEvents	Number of handles in `Event`.	`Event` 中的句柄数。
+WaitForEvent.Event	Array of event handles to monitor.	需要监听的事件句柄数组。
+WaitForEvent.Index	Receives the zero-based index of the signaled event.	接收触发事件的下标，从 0 开始。
+SignalEvent	Signals an event.	触发事件。
+CloseEvent	Closes an event and releases its resources.	关闭事件并释放相关资源。
+CheckEvent	Checks the state of an event without waiting.	立即检查事件状态。
+SetTimer	Configures or cancels a timer event.	设置或取消定时事件。
+SetTimer.Type	Selects periodic, relative or cancel mode.	选择周期、相对时间或取消模式。
+SetTimer.TriggerTime	Time interval in units of 100 nanoseconds.	时间间隔，单位为 100 纳秒。
+Stall	Delays execution for at least the requested number of microseconds.	暂停执行至少指定的微秒数。
+Stall.Microseconds	Minimum delay in microseconds.	最短等待时间，单位为微秒。
+LocateProtocol	Finds an instance of a protocol by GUID.	根据 GUID 查找协议实例。
+LocateProtocol.Interface	Receives the address of the protocol interface.	接收协议接口地址。
+LocateProtocol.Registration	Optional registration key returned by `RegisterProtocolNotify`.	可选的协议通知注册键，由 `RegisterProtocolNotify` 返回。
+HandleProtocol	Retrieves an interface supported by a handle.	获取指定句柄支持的协议接口。
+OutputString	Writes text at the current cursor position on the firmware console.	在固件控制台的当前光标位置输出文本。
+OutputString@return	`EFI_SUCCESS` if all characters were displayed. `EFI_WARN_UNKNOWN_GLYPH` indicates missing glyphs.	全部字符显示成功时返回 `EFI_SUCCESS`，缺少字形时返回 `EFI_WARN_UNKNOWN_GLYPH`。
+TestString	Checks whether the display supports every character without displaying the string.	检查设备是否支持全部字符，不实际输出文本。
+ClearScreen	Clears the text display and moves the cursor to the top left.	清空文本屏幕，将光标移到左上角。
+SetCursorPosition	Moves the text cursor to the specified column and row.	将文本光标移动到指定列和行。
+SetCursorPosition.Column	Zero-based column from the left.	从左侧开始计数的列号，从 0 开始。
+SetCursorPosition.Row	Zero-based row from the top.	从顶部开始计数的行号，从 0 开始。
+EnableCursor	Shows or hides the text cursor.	显示或隐藏文本光标。
+EnableCursor.Visible	Nonzero to show the cursor, zero to hide it.	非零显示光标，0 隐藏光标。
+QueryMode	Retrieves the dimensions of a display mode.	查询显示模式的尺寸。
+QueryMode.Columns	Receives the number of text columns.	接收文本列数。
+QueryMode.Rows	Receives the number of text rows.	接收文本行数。
+SetMode	Selects a display mode.	切换显示模式。
+*.ModeNumber	Zero-based mode index.	从 0 开始的模式编号。
+SetAttribute	Sets text foreground and background attributes.	设置文本的前景和背景属性。
+ReadKeyStroke	Reads one pending key stroke without blocking.	以非阻塞方式读取一个待处理的按键。
+ReadKeyStroke.Key	Receives the scan code and Unicode character.	接收扫描码和 Unicode 字符。
+ReadKeyStroke@return	`EFI_SUCCESS` if a key was read, `EFI_NOT_READY` if no key is pending.	读取成功返回 `EFI_SUCCESS`，暂无按键返回 `EFI_NOT_READY`。
+AllocatePool@return FreePool@return AllocatePages@return FreePages@return ExitBootServices@return SetTimer@return WaitForEvent@return SignalEvent@return CloseEvent@return LocateProtocol@return HandleProtocol@return ClearScreen@return EnableCursor@return SetCursorPosition@return SetMode@return QueryMode@return SetAttribute@return	`EFI_SUCCESS` on success, otherwise an EFI status code describing the problem.	成功返回 `EFI_SUCCESS`，否则返回说明原因的 EFI 状态码。
+@UefiSpec	Firmware service table	固件服务表
+@SimpleTextIn	Firmware text input protocol	固件文本输入协议
+@SimpleTextOut	Firmware text output protocol	固件文本输出协议
+@GraphicsOutput	Firmware graphics output protocol	固件图形输出协议
+Reset	Resets the console device.	重置控制台设备。
+Reset.ExtendedVerification	Nonzero requests extended hardware checks.	非零表示请求扩展硬件检查。
+Blt	Transfers a rectangle of pixels or fills a region on the display.	传输矩形像素块或填充显示区域。
+Blt.Width	Rectangle width in pixels.	矩形宽度，单位为像素。
+Blt.Height	Rectangle height in pixels.	矩形高度，单位为像素。
+Blt.Delta	Byte stride between rows of the pixel buffer. Zero selects a tightly packed rectangle.	像素缓冲区相邻行的字节跨度。传 0 表示矩形各行紧密排列。
+QueryMode.SizeOfInfo	Receives the size of the returned mode information in bytes.	接收返回的模式信息大小，单位为字节。
+QueryMode.Info	Receives a pool allocation containing mode information. Release it with `FreePool`.	接收包含模式信息的内存池分配地址。用完调用 `FreePool`。
+RaiseTPL	Raises task priority and returns the previous level.	提高任务优先级并返回原级别。
+RaiseTPL.NewTpl	Requested task priority level.	请求的任务优先级。
+RestoreTPL	Restores the task priority saved by `RaiseTPL`.	恢复 `RaiseTPL` 保存的任务优先级。
+RestoreTPL.OldTpl	Previous level returned by the matching `RaiseTPL`.	对应 `RaiseTPL` 调用返回的原级别。
+InstallProtocolInterface	Publishes a protocol interface on a handle.	在句柄上发布协议接口。
+ReinstallProtocolInterface	Replaces an existing protocol interface on a handle.	替换句柄上已有的协议接口。
+UninstallProtocolInterface	Removes a protocol interface from a handle.	从句柄上移除协议接口。
+RegisterProtocolNotify	Registers an event to signal when a protocol interface is installed.	注册协议接口安装时要触发的事件。
+LocateHandle	Writes the handles matching a search into a caller-supplied buffer.	将符合搜索条件的句柄写入调用方的缓冲区。
+LocateDevicePath	Locates the handle that matches the longest prefix of a device path for a protocol.	按指定协议查找匹配设备路径最长前缀的句柄。
+InstallConfigurationTable	Adds, replaces or removes a system configuration table entry by GUID.	按 GUID 添加、替换或移除系统配置表项。
+LoadImage	Loads a firmware image without starting it.	加载固件映像，暂不执行。
+LoadImage.ImageHandle	Receives the new image handle.	接收新加载的映像句柄。
+StartImage	Transfers control to a loaded firmware image.	将控制权交给已加载的固件映像。
+Exit	Exits the current image and returns control to its caller.	退出当前映像，将控制权交还调用方。
+UnloadImage	Unloads an image and releases associated resources.	卸载映像并释放相关资源。
+GetNextMonotonicCount	Retrieves the next value of the monotonic counter.	读取单调计数器的下一个值。
+SetWatchdogTimer	Sets or disables the firmware watchdog.	设置或停用固件看门狗。
+SetWatchdogTimer.Timeout	Timeout in seconds. Zero disables the watchdog.	超时秒数。传 0 停用看门狗。
+ConnectController	Connects drivers to a controller.	将驱动程序连接到控制器。
+DisconnectController	Disconnects drivers from a controller.	断开驱动程序与控制器的连接。
+OpenProtocol	Opens a protocol interface with the requested access attributes.	按指定访问属性打开协议接口。
+CloseProtocol	Closes a protocol opened by an agent for a controller.	关闭代理为控制器打开的协议。
+OpenProtocolInformation	Gets the agents that have opened a protocol on a handle.	查询已在指定句柄上打开协议的代理。
+ProtocolsPerHandle	Lists the protocol GUIDs installed on a handle.	列出句柄上已安装的协议 GUID。
+LocateHandleBuffer	Allocates and returns an array of handles matching the search.	分配并返回符合搜索条件的句柄数组。
+CalculateCrc32	Computes the CRC-32 checksum of a byte range.	计算指定字节范围的 CRC-32 校验值。
+CalculateCrc32.Data	Start of the input range.	待计算区域的起始地址。
+CalculateCrc32.DataSize	Input length in bytes.	输入字节数。
+CalculateCrc32.Crc32	Receives the checksum.	接收校验值。
+CopyMem	Copies bytes between regions that may overlap.	在允许重叠的区域之间复制字节。
+CopyMem.Length SetMem.Size	Number of bytes to process.	处理的字节数。
+CopyMem.Destination SetMem.Buffer	First byte of the destination.	目标区域首字节的地址。
+CopyMem.Source	First byte of the source.	源区域首字节的地址。
+SetMem	Fills a memory region with a byte value.	用指定字节值填充内存区域。
+SetMem.Value	Byte to store at each position.	写入每个位置的字节值。
+GetTime	Reads the firmware clock and optionally its capabilities.	读取固件时钟及可选的时钟能力信息。
+GetTime.Time	Receives the current date and time.	接收当前日期与时间。
+GetTime.Capabilities	Optional destination for clock resolution and accuracy.	可选的输出位置，接收时钟分辨率与精度。
+SetTime	Sets the firmware clock.	设置固件时钟。
+GetWakeupTime	Reads the wakeup alarm time and status.	读取唤醒闹钟的时间与状态。
+SetWakeupTime	Configures the wakeup alarm.	设置唤醒闹钟。
+SetVirtualAddressMap	Supplies the virtual mappings for firmware runtime regions.	提供固件运行时区域的虚拟地址映射。
+ConvertPointer	Converts a pointer during the transition to virtual addressing.	在切换到虚拟寻址时转换指针。
+GetVariable	Reads a firmware variable by name and vendor GUID.	按名称和厂商 GUID 读取固件变量。
+GetVariable.DataSize	Supply the buffer capacity in bytes. Receives the used or required byte count.	传入缓冲区字节容量，接收已用或所需的字节数。
+GetNextVariableName	Advances enumeration of firmware variable names and vendor GUIDs.	枚举下一个固件变量名及其厂商 GUID。
+SetVariable	Creates, updates or deletes a firmware variable.	创建、更新或删除固件变量。
+GetNextHighMonotonicCount	Retrieves the next high part of the monotonic counter.	取得单调计数器高位部分的下一个值。
+ResetSystem	Requests a system reset or shutdown.	请求重置或关闭系统。
+UpdateCapsule	Submits capsule data to firmware for processing.	将封装的更新数据提交给固件处理。
+QueryCapsuleCapabilities	Queries firmware size and reset requirements for a set of capsules.	查询固件处理一组更新包时的大小限制和重置要求。
+QueryVariableInfo	Retrieves firmware variable storage limits and remaining space.	查询固件变量存储上限和剩余空间。

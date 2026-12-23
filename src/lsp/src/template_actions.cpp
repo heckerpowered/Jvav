@@ -14,7 +14,7 @@ namespace jvav {
 
         bool identifier(std::string_view text) {
             if (text.empty() || text.starts_with("__")) return false;
-            for (auto keyword : { "auto", "view", "class", "private", "public", "nullptr", "sizeof", "alignof", "offsetof", "requires", "ensures", "in" })
+            for (auto keyword : { "auto", "view", "class", "private", "public", "null", "sizeof", "alignof", "offsetof", "requires", "ensures", "in" })
                 if (text == keyword) return false;
             return std::visit([&](const auto& tokens) {
                 return !tokens.kinds.empty() && tokens.kinds.front() == token_kind::identifier &&
@@ -93,6 +93,14 @@ namespace jvav {
     }
 
     json::value analysis::rename(std::size_t index, const occurrence& name, const json::value* replacement) const {
+        if (const auto* id = std::get_if<symbol_id>(&name.target); id && std::holds_alternative<parameter_symbol>(context[*id].value)) {
+            const auto* declaration = files[id->file_index].name_at(context[*id].name_span.offset);
+            if (declaration && same_field(declaration->target, name.target)) {
+                auto label = name;
+                label.target = declaration->target;
+                return rename(index, label, replacement);
+            }
+        }
         const auto family = primary_of(name.target);
         const auto* binding = std::get_if<binding_name>(&name.target);
         const auto* field = std::get_if<field_name>(&name.target);
@@ -105,6 +113,8 @@ namespace jvav {
         }
         if (field) {
             if (!primary_of(field->owner)) return nullptr;
+            const auto& record = std::get<native_type_declaration>(definition(field->owner).value);
+            if (!field->declaration(record).name.length) return nullptr;
             scope = definition(field->owner).span;
         }
         if (!family && !scope) {
@@ -141,10 +151,7 @@ namespace jvav {
         if (replacement && !identifier(word)) return nullptr;
         auto matches = [&](const name_target& target) {
             if (family) return primary_of(target) == family;
-            if (field) {
-                const auto* other = std::get_if<field_name>(&target);
-                return other && field->owner == other->owner && field->ordinal == other->ordinal;
-            }
+            if (field) return same_field(name.target, target);
             return target == name.target;
         };
         json::object changes;
@@ -208,7 +215,26 @@ namespace jvav {
             result.push_back(json::object{ { "title", title }, { "kind", kind },
                 { "edit", json::object{ { "changes", std::move(changes) } } } });
         };
-        if (allowed("quickfix") && editable(file.uri)) suggest_import_fixes(result, index, first, last);
+        if (allowed("quickfix") && editable(file.uri)) {
+            suggest_import_fixes(result, index, first, last);
+            for (const auto& issue : unit.binding_diagnostics) {
+                if (issue.numeric_cast == type_symbol::error || issue.has_context()) continue;
+                const auto span = issue.span;
+                if (!span.length || span.offset > last || span.offset + span.length < first || span.offset + span.length > file.text->size()) continue;
+                auto operand = std::string(span.text(*file.text));
+                // Keep the entire offending expression as the operand of "as".
+                // An identifier, literal or existing group needs no extra pair.
+                const bool grouped = std::ranges::any_of(tree.nodes, [&](const auto& node) {
+                    if (node.span.offset != span.offset || node.span.length != span.length) return false;
+                    return std::holds_alternative<parenthesized_expression>(node.value) || std::holds_alternative<literal_expression>(node.value) ||
+                        std::holds_alternative<name_expression>(node.value) || std::holds_alternative<qualified_name_expression>(node.value);
+                });
+                if (!grouped) operand = "(" + operand + ")";
+                const auto cast = "as " + context.declarations.spelling(issue.numeric_cast);
+                const auto title = instructions.localized(is_floating(issue.numeric_cast) ? "Allow rounding" : "Convert explicitly");
+                edit("quickfix", std::string(title) + " (" + cast + ")", index, span, "(" + operand + " " + cast + ")");
+            }
+        }
         if (editable(file.uri) && (allowed("refactor.rewrite") || allowed("quickfix"))) {
             for (auto member : std::get<compilation_unit>(tree[tree.root].value).members) {
                 const auto span = tree[member].span;
@@ -242,11 +268,11 @@ namespace jvav {
             const auto end = call->name.offset + call->name.length;
             const auto id = unit.symbol_for({ call_index });
             if (id && context.files[id->file_index].function_arguments.contains(id->index)) {
-                const auto& args = context.files[id->file_index].function_arguments.at(id->index);
+                const auto args = call_template_arguments(*id);
                 const auto supplied = call->template_arguments.size();
                 if (supplied < args.size()) {
                     // Preserve any explicit expressions and comments already present.
-                    const auto suffix = instance_name("", std::span(args).subspan(supplied));
+                    const auto suffix = instance_name("", args.subspan(supplied));
                     if (!supplied) {
                         edit("refactor.rewrite", "Insert template arguments " + suffix, index, { end, 0 }, suffix);
                     } else {

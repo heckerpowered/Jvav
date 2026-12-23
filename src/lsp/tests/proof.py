@@ -93,13 +93,13 @@ average = """import std.math
 fun average(a: int, b: int): int
     requires a >= 0 && b >= 0
     ensures result >= min(a, b) && result <= max(a, b)
-    = (int)(((int64)a + b) / 2)
+    = ((a as int64 + b) / 2) as int
 """
 edit(11, average)
 query("average", "textDocument/hover", 1, 5, 11)
 query("minimum", "textDocument/hover", 3, 23, 11)
 query("minimumSource", "textDocument/definition", 3, 23, 11)
-edit(12, average.replace("(int)(((int64)a + b) / 2)", "(a + b) / 2"))
+edit(12, average.replace("((a as int64 + b) / 2) as int", "(a + b) / 2"))
 edit(13, "fun square(x: int): int = x * x + 2 * x + 1")
 query("square", "jvav/compareFunction", 0, 6, 13, previousText="fun square(x: int): int = (x + 1) * (x + 1)")
 shipping = """fun shipping_fee(total: int): int {
@@ -202,7 +202,7 @@ query("foldedLoop", "textDocument/hover", 2, 25, 24)
 widening = """fun widen(x: int): int64 = x
 fun declared(x: int): int64 ensures result <= 2147483647 = x
 fun ranges(x: int, other: int64, b: uint8) {
-    var wide = (int64)x
+    var wide = x as int64
     if (wide != 0) wide
     if (wide < 10) wide
     wide = other
@@ -230,7 +230,7 @@ for key, line, name in (("cast", 3, "wide"), ("nonzero", 4, "wide"), ("upper", 5
 limits = """using Count = int64[int.min_value..int.max_value]
 fun low(): int = int.min_value
 fun high(): uint64 = uint64.max_value
-fun narrow(x: int64): int requires x >= int32.min_value && x <= int32.max_value = (int)x
+fun narrow(x: int64): int requires x >= int32.min_value && x <= int32.max_value = x as int
 """
 edit(26, limits)
 for key, line, member in (("rangeMin", 0, "min_value"), ("intMin", 1, "min_value"),
@@ -505,7 +505,7 @@ assert "State idempotence proved" in hover_text("state-mark") and "Safe retry is
 assert not replies["remove-twice"]
 removed = rewrite("remove-batch")
 assert removed["newText"] == "" and "disable(user)" in state.splitlines()[removed["range"]["start"]["line"]]
-assert " / 2" in rewrite("integrate")["newText"] and replies["integrate"][0]["kind"] == "quickfix"
+assert "(n as int64)" in rewrite("integrate")["newText"] and " / 2" in rewrite("integrate")["newText"] and replies["integrate"][0]["kind"] == "quickfix"
 assert rewrite("factor")["newText"] in ("x * (y + z)", "(y + z) * x")
 assert not replies["divisionRewrite"] and not replies["commentsRewrite"]
 assert "result = max(0, total - face)" in hover_text("after_discount") and "u + v <= 5000" in hover_text("after_discount")

@@ -5,17 +5,164 @@
 namespace jvav {
     using namespace mamba;
 
+    std::span<const analysis::builtin_member> analysis::reflection_members(reflection_kind kind) {
+        static constexpr builtin_member name{"name", "string", "The declaration name at compile time."};
+        static constexpr builtin_member visibility{"visibility", "string", "The declared access modifier. A descriptor does not grant access."};
+        static constexpr builtin_member parent{"declaring_type", "type", "The type that declares this member."};
+        static constexpr builtin_member type{"type", "type", "The static type of the declaration."};
+        static constexpr builtin_member result{"return_type", "type", "The declared result type."};
+        static constexpr builtin_member parameters{"parameters", "sequence", "Parameters in declaration order, excluding the receiver."};
+        static constexpr builtin_member is_static{"is_static", "bool", "Whether the member belongs to the type itself."};
+        static constexpr builtin_member metadata{"annotations", "annotations", "Compile-time annotations on this declaration."};
+        static constexpr builtin_member types[] = {
+            name, metadata, {"size", "usize", "Storage size in bytes."}, {"alignment", "usize", "Required alignment in bytes."},
+            {"fields", "sequence", "Accessible fields in declaration order, starting with the base type."},
+            {"all_fields", "sequence", "All fields, including inaccessible fields."},
+            {"methods", "sequence", "Accessible methods, including inherited implementations."},
+            {"all_methods", "sequence", "All methods, including inaccessible methods."},
+            {"constructors", "sequence", "Constructors accessible at this site."},
+            {"all_constructors", "sequence", "All constructors, including inaccessible constructors."},
+            {"base", "type", "The direct base type."}, {"interfaces", "sequence", "Implemented interfaces."},
+            {"template_arguments", "sequence", "The arguments of this template instance."}
+        };
+        static constexpr builtin_member fields[] = {
+            name, metadata, type, parent, visibility, is_static, {"is_mutable", "bool", "Whether the field permits writes."},
+            {"get", "T", "Reads the selected field through the supplied receiver.", "(obj)"},
+            {"set", "void", "Writes the selected field through a writable receiver.", "(obj, value)"}
+        };
+        static constexpr builtin_member methods[] = {
+            name, metadata, result, parameters, parent, visibility, is_static, {"is_virtual", "bool", "Whether this method uses virtual dispatch."},
+            {"invoke", "T", "Calls this method with its usual dispatch rules.", "(obj, args...)"}
+        };
+        static constexpr builtin_member constructors[] = {
+            name, metadata, result, parameters, parent, visibility, {"invoke", "T", "Constructs a value with this constructor.", "(args...)"}
+        };
+        static constexpr builtin_member functions[] = {
+            name, metadata, result, parameters, {"invoke", "T", "Calls this function.", "(args...)"}
+        };
+        static constexpr builtin_member annotations[] = {
+            {"length", "usize", "Number of annotations."},
+            {"has", "bool", "Checks for an annotation of type T.", "<T>()"},
+            {"get", "T", "Gets the only annotation of type T.", "<T>()"},
+            {"get_all", "sequence", "Gets annotations of type T in source order.", "<T>()"}
+        };
+        static constexpr builtin_member arguments[] = {name, metadata, type, {"has_default", "bool", "Whether this parameter has a default argument."}};
+        static constexpr builtin_member sequence[] = {{"length", "usize", "The number of elements known at compile time."}};
+        switch (kind) {
+            case reflection_kind::type: return types;
+            case reflection_kind::field: return fields;
+            case reflection_kind::method: return methods;
+            case reflection_kind::constructor: return constructors;
+            case reflection_kind::parameter: return arguments;
+            case reflection_kind::sequence: return sequence;
+            case reflection_kind::annotations: return annotations;
+            case reflection_kind::function: return functions;
+        }
+        return {};
+    }
+
+    void analysis::index_reflection(std::size_t index) {
+        auto& file = files[index];
+        const auto& unit = context.files[index];
+        const auto& tree = unit.syntax.tree;
+        const std::string_view text = *file.text;
+        file.descriptors.clear();
+        file.descriptor_scopes = unit.reflection_bindings;
+        if (unit.reflection_kinds.empty() && !text.contains("typeof")) return;
+        for (const auto& [node, kind] : unit.reflection_kinds) {
+            if (node >= tree.nodes.size()) continue;
+            const auto span = tree.nodes[node].span;
+            file.descriptors.emplace(span.offset + span.length, kind);
+        }
+
+        // Expanded loops replace their bodies with ordinary field accesses
+        // and calls. The written descriptor API stays the same across every
+        // iteration, including a sequence with no elements.
+        std::map<std::size_t, const syntax_node*> originals;
+        for (const auto& [node, syntax] : tree.original_nodes) originals.try_emplace(node.index, &syntax);
+        auto original = [&](std::size_t node) -> const syntax_node& {
+            const auto it = originals.find(node);
+            return it != originals.end() ? *it->second : tree.nodes[node];
+        };
+        auto element_kind = [](std::string_view input) -> std::optional<reflection_kind> {
+            const auto member = short_name(input);
+            if (member == "fields" || member == "all_fields") return reflection_kind::field;
+            if (member == "methods" || member == "all_methods") return reflection_kind::method;
+            if (member == "constructors" || member == "all_constructors") return reflection_kind::constructor;
+            if (member == "parameters") return reflection_kind::parameter;
+            if (member == "interfaces") return reflection_kind::type;
+            return {};
+        };
+        std::map<std::size_t, source_span> accesses;
+        for (std::size_t i = 0; i < tree.root.index; ++i) {
+            const auto& syntax = original(i);
+            source_span member{};
+            if (const auto* layout = std::get_if<layout_expression>(&syntax.value); layout && layout->reflect) {
+                file.descriptors.emplace(syntax.span.offset + syntax.span.length, reflection_kind::type);
+            } else if (const auto* loop = std::get_if<pack_iteration>(&syntax.value); loop && loop->input && !loop->limit) {
+                const auto input = original(loop->input->index).span.text(text);
+                if (const auto kind = element_kind(input))
+                    file.descriptor_scopes.push_back({loop->element, original(loop->body.index).span, *kind});
+            } else if (const auto* access = std::get_if<qualified_name_expression>(&syntax.value)) member = access->member;
+            else if (const auto* op = std::get_if<unary_expression>(&syntax.value); op && op->operation == token_kind::dot) member = op->operator_span;
+            else if (const auto* call = std::get_if<call_expression>(&syntax.value)) {
+                const auto name = short_name(call->name.text(text));
+                member = { call->name.offset + call->name.length - name.size(), name.size() };
+            }
+            if (member.length) accesses.emplace(member.offset, member);
+        }
+        for (const auto& [offset, member] : accesses) {
+            const auto dot = text.substr(0, offset).find_last_not_of(" \t\r\n");
+            if (dot == text.npos || text[dot] != '.') continue;
+            const auto end = text.substr(0, dot).find_last_not_of(" \t\r\n") + 1;
+            const auto kind = reflection_at(index, end);
+            if (!kind) continue;
+            const auto members = reflection_members(*kind);
+            const auto found = std::ranges::find(members, member.text(text), &builtin_member::name);
+            if (found == members.end()) continue;
+            file.names.push_back({member, member_access{type_symbol::reflection, &*found}, false});
+            if (found->type == "type") file.descriptors.emplace(offset + member.length, reflection_kind::type);
+            if (found->type == "annotations") file.descriptors.emplace(offset + member.length, reflection_kind::annotations);
+            if (found->type == "sequence") file.descriptors.emplace(offset + member.length, reflection_kind::sequence);
+        }
+    }
+
+    std::optional<reflection_kind> analysis::reflection_at(std::size_t index, std::size_t end) const {
+        const auto& file = files[index];
+        if (const auto it = file.descriptors.find(end); it != file.descriptors.end()) return it->second;
+        const std::string_view text = *file.text;
+        const auto start = text.substr(0, end).find_last_not_of(identifier_characters) + 1;
+        const auto name = text.substr(start, end - start);
+        if (name.empty()) return {};
+        const compilation_unit_result::reflection_binding* closest = nullptr;
+        for (const auto& binding : file.descriptor_scopes) {
+            if (start < binding.scope.offset || end > binding.scope.offset + binding.scope.length) continue;
+            if (binding.name.text(text) != name) continue;
+            if (!closest || closest->scope.length > binding.scope.length) closest = &binding;
+        }
+        if (closest) return closest->kind;
+        return {};
+    }
+
     const analysis::layout_builtin* analysis::layout_operation(std::string_view name) {
         const auto found = std::ranges::find(layout_operations, name, &layout_builtin::name);
         return found == std::end(layout_operations) ? nullptr : found;
     }
 
     std::optional<analysis::field_name> analysis::find_field(type_symbol receiver, std::string_view name) const {
+        if (is_optional(receiver)) receiver = element_type(receiver);
         if (is_struct_pointer(receiver)) receiver = pointee(receiver);
-        if (!is_struct_type(receiver) && !is_class_type(receiver)) return {};
+        receiver = context.declarations.field_owner(receiver, name);
+        if (!is_native_type(receiver)) return {};
         const auto& record = context.declarations.native_definition(receiver);
+        if (const auto it = record.properties.find(name); it != record.properties.end())
+            return field_name{ { record.file_index, record.node_index }, it->second, receiver, false, true };
         const auto found = std::ranges::find_if(record.fields, [&](const auto& field) { return field.first == name; });
-        if (found == record.fields.end()) return {};
+        if (found == record.fields.end()) {
+            const auto mapped = std::ranges::find(record.mapped_fields, name, &mapped_field::name);
+            if (mapped == record.mapped_fields.end()) return {};
+            return field_name{ { record.file_index, record.node_index }, mapped->declaration, receiver, true };
+        }
         const auto ordinal = static_cast<std::size_t>(found - record.fields.begin());
         return field_name{ { record.file_index, record.node_index }, ordinal, receiver };
     }
@@ -34,7 +181,25 @@ namespace jvav {
             if (const auto* var = std::get_if<variable_symbol>(&symbol)) return var->type.value_or(type_symbol::error);
         }
         if (const auto* field = std::get_if<field_name>(&target); field && field->receiver != type_symbol::error) {
-            const auto& fields = context.declarations.native_definition(field->receiver).fields;
+            const auto& record = context.declarations.native_definition(field->receiver);
+            if (field->property) {
+                const auto& decl = std::get<native_type_declaration>(definition(field->owner).value);
+                const auto& member = field->declaration(decl);
+                const auto name = member.name.text(*files[field->owner.file_index].text);
+                for (const auto& [key, type] : record.fields)
+                    if (key == name) return type;
+                const auto getter = method_key(record.name, "$get$" + std::string(name));
+                if (const auto it = context.functions.find(getter); it != context.functions.end())
+                    return std::get<function_symbol>(context[it->second].value).return_type;
+                bool ambiguous = false;
+                if (member.type.length) return context.declarations.resolve(context.files[field->owner.file_index].scope, path_name(member.type.text(*files[field->owner.file_index].text)), ambiguous);
+                return type_symbol::error;
+            }
+            if (field->mapped) {
+                const auto it = std::ranges::find(record.mapped_fields, field->ordinal, &mapped_field::declaration);
+                return it == record.mapped_fields.end() ? type_symbol::error : it->type;
+            }
+            const auto& fields = record.fields;
             if (field->ordinal < fields.size()) return fields[field->ordinal].second;
         }
         return type_symbol::error;
@@ -104,7 +269,7 @@ namespace jvav {
     }
 
     void analysis::describe_callback(json::object& item, type_symbol type) const {
-        if (!is_function_pointer(type)) return;
+        if (!is_function_pointer(optional_base(type))) return;
         const auto spelling = context.declarations.spelling(type);
         auto& label = item["labelDetails"];
         if (!label.is_object()) label = json::object{};
@@ -128,7 +293,7 @@ namespace jvav {
         }
         if (const auto* field = std::get_if<field_name>(&target)) {
             const auto& record = std::get<native_type_declaration>(definition(field->owner).value);
-            if (!record.fields || field->ordinal >= record.fields->size()) return {};
+            if (field->property || field->mapped || !record.fields || field->ordinal >= record.fields->size()) return {};
             owner = field->owner.file_index;
             annotation = record.fields->at(field->ordinal).type;
         } else if (const auto* id = std::get_if<symbol_id>(&target)) {
@@ -151,8 +316,9 @@ namespace jvav {
 
         const auto& declarations = context.declarations;
         for (std::size_t depth = 0; depth < declarations.scalars.size(); ++depth) {
-            const auto path = path_name(annotation.text(*files[owner].text));
+            auto path = path_name(annotation.text(*files[owner].text));
             if (path.contains('(')) break;
+            while (path.ends_with('?')) path.pop_back();
             const auto alias = declarations.named_type(context.files[owner].scope, path);
             if (!alias) break;
             const auto& scalar = declarations.scalars[*alias];
@@ -160,7 +326,14 @@ namespace jvav {
             annotation = std::get<scalar_declaration>(context.files[owner].syntax.tree.nodes[scalar.node_index].value).base;
         }
         const auto& types = context.files[owner].syntax.tree.function_types;
-        const auto fn = std::ranges::find_if(types, [&](const auto& type) { return type.span.offset == annotation.offset; });
+        const auto fn = std::ranges::find_if(types, [&](const auto& type) {
+            if (type.span.offset == annotation.offset) return true;
+            if (type.span.offset <= annotation.offset || type.span.offset + type.span.length >= annotation.offset + annotation.length) return false;
+            // A grouped callback has its own suffix, as in ((n: int) -> int)?.
+            const std::string_view source = *files[owner].text;
+            const auto prefix = source.substr(annotation.offset, type.span.offset - annotation.offset);
+            return path_name(prefix) == "(";
+        });
         if (fn == types.end()) return initializer_names;
         auto result = std::move(initializer_names);
         result.resize(fn->parameters.size());
@@ -179,6 +352,7 @@ namespace jvav {
     json::value analysis::native_signature_help(std::size_t index, const argument_list& list) const {
         json::array parameters;
         std::string label;
+        std::string docs;
         if (list.layout) {
             label = list.layout->signature;
             if (list.layout->name == "pack" || list.layout->name == "alignas") {
@@ -206,10 +380,15 @@ namespace jvav {
                 parameters.push_back(json::object{ { "label", json::array{ start, label.size() - extra_bytes } } });
             }
             label += ") -> " + context.declarations.spelling(fn.result);
+            if (hit) {
+                if (const auto* field = std::get_if<field_name>(&hit->target))
+                    docs = system_documentation(*field, std::ref(parameters));
+            }
         }
         const auto active = parameters.empty() ? 0 : std::min(list.position, parameters.size() - 1);
         json::object item{ { "label", label }, { "parameters", std::move(parameters) }, { "activeParameter", active } };
         if (list.layout) item["documentation"] = instructions.localized(list.layout->description);
+        else if (!docs.empty()) item["documentation"] = json::object{ { "kind", "markdown" }, { "value", std::move(docs) } };
         return json::object{ { "signatures", json::array{ std::move(item) } }, { "activeSignature", 0 }, { "activeParameter", active } };
     }
 } // namespace jvav

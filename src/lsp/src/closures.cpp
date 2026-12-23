@@ -99,7 +99,7 @@ namespace jvav {
             if (param && param->function == closure.function) return tree.nodes[node].span;
             if (std::ranges::contains(closure.captures, id, &closure_capture::source)) captured = true;
         }
-        if (!captured && !is_function_pointer(binding_type(id))) return {};
+        if (!captured && !is_function_pointer(optional_base(binding_type(id)))) return {};
         if (param) {
             const auto& fn = std::get<function_symbol>(context[param->function].value);
             return tree[fn.declaration].span;

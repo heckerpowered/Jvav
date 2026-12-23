@@ -42,7 +42,8 @@ namespace jvav {
     }
 
     void analysis::import_insertion::attach(json::object& item, std::string_view space) const {
-        item["labelDetails"] = json::object{ { "description", space } };
+        if (!item.contains("labelDetails")) item["labelDetails"] = json::object{};
+        item.at("labelDetails").as_object()["description"] = space;
         item["additionalTextEdits"] = json::array{ json::object{
             { "range", range }, { "newText", before + "import " + std::string(space) + after }
         } };

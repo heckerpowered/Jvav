@@ -57,10 +57,12 @@ namespace jvav {
                 return result;
             }
             switch (type) {
+                case type_symbol::single:
+                    return chinese ? "IEEE 754 binary32 单精度浮点数，有效精度为 24 个二进制位。可无损转换为 `double`。" :
+                        "An IEEE 754 binary32 number with 24 bits of precision. Conversion to `double` is exact.";
                 case type_symbol::real:
-                    if (chinese) return "采用 IEEE 754 binary64 格式的双精度浮点数。\n\n不超过 32 位的整数可隐式转换为 `double`，不会损失精度。";
-                    return "A double-precision floating-point number in the IEEE 754 binary64 format.\n\n"
-                           "An integer with a width of up to 32 bits converts implicitly to `double` without losing precision.";
+                    return chinese ? "IEEE 754 binary64 双精度浮点数，有效精度为 53 个二进制位。转换为 `float` 需要显式使用 `as`。" :
+                        "An IEEE 754 binary64 number with 53 bits of precision. Use `as` to convert to `float`.";
                 case type_symbol::boolean:
                     if (chinese) return "布尔值，取值为 `true` 或 `false`。\n\n条件必须是布尔表达式。例如，用 `count != 0` 判断整数是否非零。";
                     return "A Boolean value, either `true` or `false`.\n\n"
@@ -228,8 +230,10 @@ namespace jvav {
         return result;
     }
 
-    void analysis::attach_documentation(json::object& item, std::size_t index, source_span declaration) const {
-        set_documentation(item, documentation(index, declaration));
+    void analysis::attach_signature_documentation(json::object& item, template_source source) const {
+        auto docs = system_documentation(source, std::ref(item.at("parameters").as_array()));
+        if (docs.empty()) docs = documentation(source.file_index, definition(source).span);
+        set_documentation(item, std::move(docs));
     }
 
     void analysis::attach_completion_documentation(json::object& item, std::size_t index, source_span declaration) const {
@@ -240,7 +244,9 @@ namespace jvav {
 
     void analysis::attach_function_documentation(json::object& item, symbol_id id) const {
         const auto& fn = std::get<function_symbol>(context[id].value);
-        attach_completion_documentation(item, id.file_index, context.files[id.file_index].syntax.tree[fn.declaration].span);
+        auto docs = system_documentation(template_source{ id.file_index, fn.declaration.index }, documentation_view::completion);
+        if (!docs.empty()) set_documentation(item, std::move(docs));
+        else attach_completion_documentation(item, id.file_index, context.files[id.file_index].syntax.tree[fn.declaration].span);
     }
 
     json::value analysis::hover_at(std::size_t index, std::size_t byte) const {
@@ -365,7 +371,17 @@ namespace jvav {
             const bool cpp = files[id->file_index].uri == cpp_header_uri;
             const bool instantiated = selected && context.files[id->file_index].function_arguments.contains(id->index);
             const bool abbreviated = selected && abbreviated_template(*selected);
-            if (selected && !abbreviated && !cpp) {
+            std::optional<call_signature> restricted;
+            if (const auto* fn = std::get_if<function_symbol>(&context[*id].value)) {
+                const auto kind = context.function_syntax(*id).constructor;
+                if (kind == constructor_kind::field_defaults || kind == constructor_kind::inherited_fields) {
+                    const auto access = access_scope(index, caller_at(index, name.span.offset));
+                    auto fields = field_signature(context.function_source(*id), fn->return_type, access);
+                    if (!fields) return nullptr;
+                    if (fields->parameters.size() < fn->parameters.size()) restricted = std::move(fields);
+                }
+            }
+            if (selected && !abbreviated && !cpp && !restricted) {
                 const auto& defs = context.files[selected->file_index].template_definitions;
                 if (const auto it = defs.find(selected->node_index); it != defs.end()) {
                     const auto primary = it->second.primary;
@@ -396,7 +412,7 @@ namespace jvav {
                 if (!cpp && syntax.patterns.empty() && !syntax.external() && syntax.body() && context.files[id->file_index].flow_for(fun->declaration))
                     facts = proof::analyze(context, *id, proof::detail_level::hover);
             }
-            code = signature(*id, signature_format::hover, facts ? &*facts : nullptr);
+            code = restricted ? restricted->label : signature(*id, signature_format::hover, facts ? &*facts : nullptr);
             if (abbreviated && !instantiated) {
                 // The declaration has no single parameter or result type.
                 // Show only the concrete signatures used by this workspace.
@@ -417,7 +433,16 @@ namespace jvav {
             }
             if (const auto* var = std::get_if<variable_symbol>(&item.value)) declaration = tree[var->declaration].span;
             if (instantiated && !abbreviated && !cpp) origin = instructions.localized("Instantiated signature");
-            else describe(id->file_index, declaration, item.name_span);
+            else {
+                describe(id->file_index, declaration, item.name_span);
+                if (const auto* fn = std::get_if<function_symbol>(&item.value)) {
+                    auto docs = system_documentation(template_source{ id->file_index, fn->declaration.index }, documentation_view::hover);
+                    if (!docs.empty()) description = std::move(docs);
+                } else if (const auto* param = std::get_if<parameter_symbol>(&item.value)) {
+                    auto docs = system_documentation(context.function_source(param->function), item.name_span.text(*files[id->file_index].text));
+                    if (!docs.empty()) description = std::move(docs);
+                }
+            }
             const auto& values = context.files[index].integer_values;
             if (const auto it = values.find(name.span.offset); it != values.end() && it->second.symbol == *id) {
                 append_integer_flow(code, item, it->second);
@@ -442,18 +467,23 @@ namespace jvav {
                 }
             }
             const auto type = binding_type(*id);
-            if (is_function_pointer(type) && !code.contains("->")) add_detail("`" + declarations.spelling(type) + "`");
+            if (is_function_pointer(optional_base(type)) && !code.contains("->")) add_detail("`" + declarations.spelling(type) + "`");
         } else if (const auto* closure = std::get_if<closure_site>(&name.target)) {
             code = closure_signature(index, closure->node);
             origin = instructions.localized("Jvav · Closure");
         } else if (const auto* query = std::get_if<layout_site>(&name.target)) {
             code = query->operation->signature;
             description = instructions.localized(query->operation->description);
-            origin = instructions.localized("Jvav · Native layout");
+            origin = query->operation->name == "typeof" ? (instructions.chinese ? "Jvav · 编译期反射" : "Jvav · Compile-time reflection") :
+                instructions.localized("Jvav · Native layout");
             if (query->node) {
                 const auto& unit = context.files[index];
                 const auto* value = unit.expression_for({ *query->node });
-                if (value && value->type != type_symbol::error && !std::holds_alternative<std::monostate>(value->constant)) {
+                if (value && value->operation && value->operation->bit_projection()) {
+                    origin = instructions.chinese ? "Jvav · 整数位选择" : "Jvav · Integer bit selection";
+                    code = std::string(unit.syntax.tree.nodes[*query->node].span.text(*files[index].text)) + ": " + declarations.spelling(value->type);
+                    if (!std::holds_alternative<std::monostate>(value->constant)) code += "  // " + constant_text(value->type, value->constant);
+                } else if (value && value->type != type_symbol::error && !std::holds_alternative<std::monostate>(value->constant)) {
                     code = unit.syntax.tree.nodes[*query->node].span.text(*files[index].text);
                     code += "  // " + constant_text(value->type, value->constant);
                 }
@@ -477,13 +507,45 @@ namespace jvav {
         } else if (const auto* field = std::get_if<field_name>(&name.target)) {
             const auto& node = definition(field->owner);
             const auto& record = std::get<native_type_declaration>(node.value);
-            const auto& decl = record.fields->at(field->ordinal);
+            const auto& decl = field->declaration(record);
             const auto owner = field->owner.file_index;
             const std::string_view text = *files[owner].text;
-            code = field_specifier(decl.access);
+            if (decl.visibility != member_visibility::public_) code = std::string(visibility_spelling(decl.visibility)) + " ";
+            code += field_specifier(decl.access);
             code += " ";
-            code += std::string(decl.name.text(text)) + ": ";
-            if (field->receiver == type_symbol::error) {
+            code += decl.name.length ? std::string(decl.name.text(text)) + ": " : "it: ";
+            if (field->property) {
+                const auto& property = record.properties.at(field->ordinal);
+                const auto type = binding_type(*field);
+                if (type != type_symbol::error) code += declarations.spelling(type);
+                else if (decl.type.length) code += decl.type.text(text);
+                else code.resize(code.size() - 2);
+                code += "\n    get";
+                if (decl.access != field_access::val) {
+                    code += "\n    ";
+                    if (property.setter_visibility != decl.visibility) code += std::string(visibility_spelling(property.setter_visibility)) + " ";
+                    code += "set";
+                }
+                describe(owner, decl.name, decl.name, record.name.text(text));
+            } else if (field->mapped) {
+                const auto& mapping = record.mapped_fields.at(field->ordinal);
+                const auto type = binding_type(*field);
+                if (type != type_symbol::error) code += declarations.spelling(type);
+                else if (decl.type.length) code += decl.type.text(text);
+                else code.resize(code.size() - 2);
+                code += " at " + std::string(mapping.path.text(text));
+                describe(owner, decl.name, decl.name, record.name.text(text));
+                if (type != type_symbol::error) {
+                    const auto& entries = declarations.native_definition(field->receiver).mapped_fields;
+                    const auto found = std::ranges::find(entries, field->ordinal, &mapped_field::declaration);
+                    if (found != entries.end() && found->bit_storage != type_symbol::error) {
+                        const auto offset = std::to_string(found->bit_offset);
+                        const auto width = std::to_string(type == type_symbol::boolean ? 1u : integer_width(type));
+                        add_detail(instructions.chinese ? "位偏移 " + offset + "，宽度 " + width + " 位。与底层字段共享存储。" :
+                            "Bit offset " + offset + ", width " + width + ". Shares storage with the backing field.");
+                    }
+                }
+            } else if (field->receiver == type_symbol::error) {
                 code += decl.type.text(text);
                 describe(owner, decl.name, decl.name, record.name.text(text));
             } else {
@@ -503,6 +565,10 @@ namespace jvav {
                                "Byte offset " + offset + " in `" + entry.name + "`.");
                 }
             }
+            if (auto docs = system_documentation(*field, documentation_view::hover); !docs.empty()) {
+                if (!description.empty()) docs += "\n\n" + description;
+                description = std::move(docs);
+            }
         } else if (const auto* access = std::get_if<member_access>(&name.target)) {
             const auto* member = access->member;
             if (!member) return nullptr;
@@ -513,7 +579,10 @@ namespace jvav {
             } else {
                 code = (member->method() ? "fun " : "val ") + member->signature();
                 if (access->receiver == type_symbol::error) origin = instructions.localized("Jvav · Parameter pack");
+                else if (access->receiver == type_symbol::reflection) origin = instructions.chinese ? "Jvav · 编译期反射" : "Jvav · Compile-time reflection";
                 else if (is_text(access->receiver)) origin = "Jvav · `" + declarations.spelling(access->receiver) + "`";
+                else if (is_optional(access->receiver) || is_fixed_array(access->receiver))
+                    origin = "Jvav · `" + declarations.spelling(access->receiver) + "`";
                 else if (is_array_type(access->receiver)) origin = instructions.localized("Jvav · Array");
                 else if (access->receiver == type_symbol::register_value) origin = instructions.localized("Jvav · Register");
                 else origin = instructions.localized("Jvav · Operand");
@@ -568,16 +637,25 @@ namespace jvav {
                 describe(record.file_index, record.syntax.span, record.syntax.id.span, record.target);
             } else if (is_native_type(*type)) {
                 const auto& entry = declarations.native_definition(*type);
-                const auto& node = context.files[entry.file_index].syntax.tree.nodes.at(entry.node_index);
-                const auto& record = std::get<native_type_declaration>(node.value);
-                const std::string_view text = *files[entry.file_index].text;
-                describe(entry.file_index, node.span, record.name);
-                const auto& instances = context.files[entry.file_index].record_arguments;
-                if (const auto it = instances.find(*type); it != instances.end()) {
-                    code = record.is_class ? "class " : record.is_union ? "union " : "struct ";
-                    code += instance_name(record.name.text(text), it->second);
-                } else code = machine_signature(node.span.text(text));
-                if (entry.incomplete) add_detail(instructions.chinese ? "不完整结构体 · 仅可通过指针使用" : "Incomplete structure · Use through a pointer");
+                if (entry.object) {
+                    code = entry.name;
+                    origin = instructions.localized("Jvav · Built-in type");
+                    description = instructions.chinese ? "保存经类型擦除的值。使用 `is` 检查具体类型，使用 `as` 或 `as?` 取出该类型的值。" :
+                        "A type-erased value. Test the stored type with `is` and recover its value with `as` or `as?`.";
+                } else {
+                    const auto& node = context.files[entry.file_index].syntax.tree.nodes.at(entry.node_index);
+                    const auto& record = std::get<native_type_declaration>(node.value);
+                    const std::string_view text = *files[entry.file_index].text;
+                    describe(entry.file_index, node.span, record.name);
+                    const auto& instances = context.files[entry.file_index].record_arguments;
+                    if (const auto it = instances.find(*type); it != instances.end()) {
+                        code = record.is_interface ? "interface " : !record.variants.empty() ? "enum " : record.is_class ? "class " : record.is_union ? "union " : "struct ";
+                        code += instance_name(record.local_name(text), it->second);
+                    } else if (record.enum_owner.length) {
+                        code = std::string(record.enum_owner.text(text)) + "." + machine_signature(node.span.text(text));
+                    } else code = machine_signature(node.span.text(text));
+                    if (entry.incomplete) add_detail(instructions.chinese ? "不完整结构体 · 仅可通过指针使用" : "Incomplete structure · Use through a pointer");
+                }
                 const auto layout = declarations.layout_of(*type);
                 if (layout.size) {
                     const auto size = std::to_string(layout.size);
@@ -624,7 +702,9 @@ namespace jvav {
             const auto& entry = *use.entry;
             if (entry.callable) {
                 code = entry.name;
-                if (entry.label == "__fence" && is_enum_type(use.operand)) {
+                if (entry.label == "__addressof" && is_class_type(use.operand)) {
+                    code = "unsafe fun __addressof(obj: " + declarations.spelling(use.operand) + "): view void*";
+                } else if (entry.label == "__fence" && is_enum_type(use.operand)) {
                     code = "__fence(order: " + declarations.spelling(use.operand) + "): void";
                 } else if (entry.label == "__assume_bounds" && is_pointer(use.operand)) {
                     const auto ptr = declarations.spelling(use.operand);

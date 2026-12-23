@@ -1,0 +1,257 @@
+# Unlisted compatibility APIs use their existing localized summary.
+*.lpFileName *.lpPathName	Zero-terminated file or directory path.	以零结尾的文件或目录路径。
+*.hFile	Open file handle.	已打开的文件句柄。
+*.hProcess	Handle to the target process.	目标进程的句柄。
+*.hThread	Handle to the target thread.	目标线程的句柄。
+*.hWnd	Window handle.	窗口句柄。
+*.dwFlags	Bitmask of options for this call.	本次调用的选项位掩码。
+*.dwMilliseconds	Wait interval in milliseconds.	等待时长，单位为毫秒。
+*.lpSecurityAttributes *.security	Security descriptor and handle inheritance settings. Null selects the default security descriptor and a non-inheritable handle.	安全描述符和句柄继承设置。空指针使用默认安全描述符，句柄不可继承。
+*.lpOverlapped *.overlapped	Overlapped I/O state. For an asynchronous request, keep the structure and data buffer alive until completion.	重叠 I/O 状态。异步请求完成前，结构体和数据缓冲区都必须保持有效。
+*.lpBuffer	Address of the data buffer.	数据缓冲区地址。
+*.hHeap	Handle of the heap that manages the allocation.	管理这块内存的堆句柄。
+*.dwBytes	Size in bytes.	大小，单位为字节。
+*.dwProcessId	Target process identifier.	目标进程标识符。
+*.dwThreadId	Target thread identifier.	目标线程标识符。
+*.lpCommandLine	Writable, zero-terminated command line. The system may modify the buffer.	可写且以零结尾的命令行。系统可能修改该缓冲区。
+*.lpProcessInformation	Receives process and thread handles and IDs. Close both returned handles when done.	接收进程与线程的句柄和 ID。用完后关闭返回的两个句柄。
+*.lpStartupInfo	Startup settings, including window and standard handle options.	启动设置，包括窗口和标准句柄选项。
+
+GetLastError	Retrieves the last error code for the calling thread.	读取调用线程的最近错误码。
+GetLastError@return	The thread's stored error code. A successful call need not clear it.	线程保存的错误码。函数调用成功时不一定清除该值。
+GetLastError@note	Read it immediately after a function reports failure and documents that it sets this code.	在明确会设置错误码的函数报告失败后立即读取。
+SetLastError.code	Error code to store on the calling thread.	写入当前线程的错误码。
+GetStdHandle	Borrows a handle for standard input, output or error.	借用标准输入、标准输出或标准错误句柄。
+GetStdHandle.which	One of `STD_INPUT_HANDLE`, `STD_OUTPUT_HANDLE` or `STD_ERROR_HANDLE`.	选择 `STD_INPUT_HANDLE`、`STD_OUTPUT_HANDLE` 或 `STD_ERROR_HANDLE`。
+GetStdHandle@return	A possibly redirected handle, zero if absent, or `INVALID_HANDLE_VALUE` on error.	返回的句柄可能已重定向。不存在时返回 0，失败返回 `INVALID_HANDLE_VALUE`。
+CreateFileW CreateFileA	Opens or creates a file or device for I/O.	打开或创建用于输入输出的文件或设备。
+CreateFileW.path	Zero-terminated UTF-16 file or device name.	以零结尾的 UTF-16 文件或设备名。
+CreateFileW.access CreateFileA.dwDesiredAccess	Requested rights, such as `GENERIC_READ` and `GENERIC_WRITE`.	请求的权限，例如 `GENERIC_READ` 和 `GENERIC_WRITE`。
+CreateFileW.share CreateFileA.dwShareMode	Access other opens may request while this handle remains open. Zero requests exclusive access.	此句柄打开期间允许其他打开操作请求的共享权限。传 0 请求独占访问。
+CreateFileW.disposition CreateFileA.dwCreationDisposition	Action when the file exists or is missing. `OPEN_EXISTING` requires an existing file. `CREATE_ALWAYS` can truncate it.	文件存在或缺失时的处理方式。`OPEN_EXISTING` 要求文件已存在，`CREATE_ALWAYS` 可能清空已有文件。
+CreateFileW.attributes CreateFileA.dwFlagsAndAttributes	File attributes and I/O flags, such as `FILE_FLAG_OVERLAPPED`.	文件属性和 I/O 标志，例如 `FILE_FLAG_OVERLAPPED`。
+CreateFileW.template_file CreateFileA.hTemplateFile	Optional template handle for a new file. Pass zero for none.	新文件可选的模板句柄。没有模板时传 0。
+CreateFileW@return CreateFileA@return	An owned handle on success. Failure returns `INVALID_HANDLE_VALUE`. Call `GetLastError` for details.	成功返回需要关闭的句柄。失败返回 `INVALID_HANDLE_VALUE`，可调用 `GetLastError` 读取原因。
+CreateFileW@note CreateFileA@note	Close a successful handle once with `CloseHandle`.	使用完毕后调用一次 `CloseHandle` 关闭成功取得的句柄。
+ReadFile	Reads bytes from a file or I/O device into a buffer.	从文件或 I/O 设备读取字节到缓冲区。
+WriteFile	Writes bytes from a buffer to a file or I/O device.	将缓冲区中的字节写入文件或 I/O 设备。
+ReadFile.handle WriteFile.handle GetFileSizeEx.handle	Open handle to the file or device.	已打开的文件或设备句柄。
+ReadFile.data	Writable destination with space for `count` bytes.	可容纳 `count` 字节的可写目标缓冲区。
+WriteFile.data	Source containing at least `count` readable bytes.	至少有 `count` 字节可读的源缓冲区。
+ReadFile.count WriteFile.count	Requested number of bytes to transfer.	请求传输的字节数。
+ReadFile.received	Receives the actual byte count of a synchronous read.	接收同步读取的实际字节数。
+WriteFile.sent	Receives the actual byte count of a synchronous write.	接收同步写入的实际字节数。
+ReadFile@return WriteFile@return	Nonzero if completed. On zero, check `GetLastError`. `ERROR_IO_PENDING` means asynchronous completion is pending.	完成时返回非零。返回 0 时检查 `GetLastError`。`ERROR_IO_PENDING` 表示异步请求仍在进行。
+ReadFile@note WriteFile@note	For synchronous I/O, check the number of bytes actually transferred before processing the rest.	同步 I/O 完成后，先检查实际传输的字节数再处理剩余数据。
+CloseHandle	Closes an owned kernel object handle.	关闭调用方持有的内核对象句柄。
+CloseHandle.handle	Valid handle to release once. Use `closesocket` for sockets and `WinHttpCloseHandle` for WinHTTP handles.	需要释放一次的有效句柄。套接字用 `closesocket`，WinHTTP 句柄用 `WinHttpCloseHandle`。
+GetFileSizeEx.bytes	Receives the file length in bytes.	接收文件的字节长度。
+FlushFileBuffers	Flushes buffered file data to the underlying device.	将缓冲中的文件数据刷新到底层设备。
+DeleteFileA DeleteFileW	Marks a file for deletion.	将文件标记为待删除。
+CreateDirectoryA CreateDirectoryW	Creates a directory. Its parent must already exist.	创建目录，父目录必须已经存在。
+RemoveDirectoryA RemoveDirectoryW	Removes an empty directory.	删除空目录。
+CloseHandle@return GetFileSizeEx@return FlushFileBuffers@return DeleteFileA@return DeleteFileW@return CreateDirectoryA@return CreateDirectoryW@return RemoveDirectoryA@return RemoveDirectoryW@return VirtualFree@return FreeLibrary@return GetConsoleMode@return WriteConsoleW@return ReadConsoleW@return CreateProcessW@return CreateProcessA@return WinHttpReadData@return WinHttpCloseHandle@return	Nonzero on success. On zero, call `GetLastError` for the failure code.	成功返回非零，失败返回 0。失败时调用 `GetLastError` 获取错误码。
+MessageBoxW MessageBoxA	Displays a modal message box and waits for the user to select a button.	显示模态消息框，等待用户选择按钮。
+MessageBoxW.owner MessageBoxA.hWnd	Owner window handle. Pass zero for no owner.	所有者窗口的句柄。无所有者时传 0。
+MessageBoxW.text	Zero-terminated UTF-16 message body.	以零结尾的 UTF-16 消息正文。
+MessageBoxW.caption	Zero-terminated UTF-16 window title.	以零结尾的 UTF-16 窗口标题。
+MessageBoxW.flags MessageBoxA.uType	Button group, icon and default button options.	按钮组合、图标和默认按钮选项。
+MessageBoxW@return MessageBoxA@return	Identifier of the selected button, such as `IDOK`, or zero on failure.	所选按钮的标识符，例如 `IDOK`。失败返回 0。
+GetSystemTime	Reads the current system time in UTC.	读取当前 UTC 系统时间。
+GetSystemTime.lpSystemTime	Receives the UTC date and time.	接收 UTC 日期和时间。
+Sleep.milliseconds	Delay in milliseconds. Zero gives up the remainder of the current time slice.	延迟毫秒数。传 0 让出当前时间片的剩余部分。
+WaitForSingleObject.milliseconds	Timeout in milliseconds. Zero polls the object. `INFINITE` waits without a deadline.	超时毫秒数。传 0 立即查询，`INFINITE` 表示无限期等待。
+WaitForSingleObject.handle	Handle to the synchronization object. Keep it open throughout the wait.	同步对象句柄。等待期间必须保持打开。
+VirtualAlloc.address	Preferred base address, or null to let the system select one.	期望的基址，传空指针让系统选择。
+VirtualAlloc.size	Requested region size in bytes. The system rounds the affected range to pages.	请求的区域字节数。系统按页对齐受影响的范围。
+VirtualAlloc.mode	Allocation flags such as `MEM_RESERVE` and `MEM_COMMIT`.	分配标志，例如 `MEM_RESERVE` 和 `MEM_COMMIT`。
+VirtualAlloc.protection	Page protection for committed memory, such as `PAGE_READWRITE`.	已提交页面的保护模式，例如 `PAGE_READWRITE`。
+VirtualAlloc@return	Base address of the region, or null on failure. Release a reservation with `VirtualFree`.	成功返回区域基址，失败返回空指针。使用 `VirtualFree` 释放保留区域。
+VirtualFree.address	For `MEM_RELEASE`, the base address of the original reservation.	使用 `MEM_RELEASE` 时传入最初保留区域的基址。
+VirtualFree.size	Bytes to decommit. Must be zero for `MEM_RELEASE`.	要撤销提交的字节数。使用 `MEM_RELEASE` 时必须为 0。
+VirtualFree.mode	`MEM_DECOMMIT` keeps the reservation. `MEM_RELEASE` releases the entire reservation.	`MEM_DECOMMIT` 保留地址范围，`MEM_RELEASE` 释放整个保留区域。
+GetProcAddress.module FreeLibrary.module	Handle to a loaded module.	已加载模块的句柄。
+GetProcAddress.name	Zero-terminated export name with exact spelling and case, or a supported ordinal.	以零结尾、大小写完全匹配的导出名，或支持的导出序号。
+GetProcAddress@return	Export address, or null if lookup failed. Keep the module loaded while using the address.	成功返回导出地址，失败返回空指针。使用该地址期间必须保持模块已加载。
+GetModuleHandleW.name	UTF-16 module name, or null for the process executable.	UTF-16 模块名称。传空指针表示当前进程的可执行映像。
+LoadLibraryA LoadLibraryW	Loads a module into the calling process.	将模块加载到当前进程。
+LoadLibraryA@return LoadLibraryW@return	Module handle, or zero on failure. Balance a successful call with `FreeLibrary`.	成功返回模块句柄，失败返回 0。成功后用 `FreeLibrary` 释放引用。
+CreateProcessW CreateProcessA	Starts a process and its primary thread.	创建进程及其主线程。
+CreateThread.start	Thread entry point called with `argument`.	线程入口函数，接收 `argument`。
+CreateThread.argument	Value passed to the thread entry point. Referenced storage must outlive its use by the thread.	传给入口函数的值。线程使用期间，所指存储必须有效。
+CreateThread.stack_bytes	Initial stack size in bytes. Zero selects the executable's default.	初始栈大小，单位为字节。传 0 使用可执行文件的默认值。
+CreateThread.id	Optional destination for the thread ID.	可选的线程 ID 输出位置。
+ReadConsoleW	Reads UTF-16 code units from a console input buffer.	从控制台输入缓冲区读取 UTF-16 码元。
+WriteConsoleW	Writes UTF-16 code units to a console screen buffer.	向控制台屏幕缓冲区写入 UTF-16 码元。
+WriteConsoleW.number_of_chars_to_write ReadConsoleW.number_of_chars_to_read	Requested count of UTF-16 code units, not bytes.	请求传输的 UTF-16 码元数，按码元计数。
+WriteConsoleW.number_of_chars_written ReadConsoleW.number_of_chars_read	Receives the number of UTF-16 code units transferred.	接收实际传输的 UTF-16 码元数。
+WriteConsoleW.reserved	Reserved. Pass null.	保留参数，传空指针。
+WinHttpOpen	Creates a WinHTTP session for subsequent requests.	创建供后续请求使用的 WinHTTP 会话。
+WinHttpOpen.user_agent	Zero-terminated UTF-16 user-agent string.	以零结尾的 UTF-16 用户代理字符串。
+WinHttpOpen.access_type	How the session selects its proxy settings.	会话选择代理设置的方式。
+WinHttpOpen.proxy_name	Proxy server list for a named proxy configuration.	指定代理配置使用的代理服务器列表。
+WinHttpOpen.proxy_bypass	Hosts to contact directly without the proxy.	绕过代理直接访问的主机列表。
+WinHttpOpen.flags	Session options, including asynchronous operation.	会话选项，包括是否使用异步操作。
+WinHttpOpen@return	A session handle to release with `WinHttpCloseHandle`, or null on failure.	成功返回会话句柄，用完调用 `WinHttpCloseHandle` 释放。失败返回空指针。
+WinHttpReadData	Reads data from the response body.	从响应正文读取数据。
+WinHttpReadData.request	Request handle after receiving the response.	已收到响应的请求句柄。
+WinHttpReadData.buffer	Destination for the response bytes. Keep it alive until the read completes.	接收响应数据的缓冲区，读取完成前须保持有效。
+WinHttpReadData.bytes_to_read	Maximum byte count for this read.	本次最多读取的字节数。
+WinHttpReadData.bytes_read	For synchronous reads, receives the byte count. Pass null for asynchronous reads.	同步读取时接收实际字节数，异步读取时传空指针。
+WinHttpCloseHandle	Releases a WinHTTP handle.	释放 WinHTTP 句柄。
+WinHttpCloseHandle.handle	Session, connection or request handle to close.	要关闭的会话、连接或请求句柄。
+socket	Creates a Winsock socket.	创建 Winsock 套接字。
+socket@return	Socket handle, or `INVALID_SOCKET` on failure. Release a valid socket with `closesocket`.	成功返回套接字句柄，失败返回 `INVALID_SOCKET`。用完后调用 `closesocket`。
+recv	Receives data from a socket.	从套接字接收数据。
+send	Sends data through a socket.	通过套接字发送数据。
+send.fd recv.fd	Winsock socket handle.	Winsock 套接字句柄。
+send.bytes recv.bytes	Maximum number of bytes to transfer.	本次最多传输的字节数。
+send@return recv@return	Number of bytes transferred. On `SOCKET_ERROR`, call `WSAGetLastError`.	实际传输的字节数。返回 `SOCKET_ERROR` 时调用 `WSAGetLastError`。
+# Header-level context for SDK families.
+@winuser	Windows, messages and user input	窗口、消息与用户输入
+@winbase @winnt @winternl	Windows base services	Windows 基础系统服务
+@wingdi	GDI drawing, fonts and device contexts	GDI 绘图、字体与设备上下文
+@oleauto @oaidl	Automation types and conversions	自动化类型与转换
+@combaseapi @objbase @objidl @ocidl @unknwn @ole2 @docobj @propidl	COM and OLE objects	COM 与 OLE 对象
+@setupapi	Device installation and configuration	设备安装与配置
+@wincrypt @bcrypt @ncrypt @dpapi @winefs	Cryptographic services and data protection	加密服务与数据保护
+@rpcndr @rpcasync @rpcdce @rpcdcep	Remote procedure calls and data marshaling	远程过程调用与数据封送
+@shlobj @shobjidl @shellapi @shellscalingapi	Windows Shell integration	Windows Shell 集成
+@winnls @datetimeapi @stralign @stringapiset	Locales, formatting and string handling	区域设置、格式化与字符串处理
+@commctrl @commdlg @prsht @uxtheme	Controls, dialogs and visual styles	通用控件、对话框和视觉样式
+@winsock2 @ws2tcpip @mstcpip	Windows Sockets networking	Windows 套接字通信
+@securitybaseapi @securityappcontainer @sddl @lmaccess	Access control and security descriptors	访问控制与安全描述符
+@mmeapi @mciapi @mmiscapi @mmiscapi2 @playsoundapi @joystickapi @avrt	Windows multimedia services	Windows 多媒体服务
+@winreg	Registry keys and values	注册表项与值
+@fileapi @ioapiset @lzexpand	Files, volumes and device I/O	文件、卷与设备 I/O
+@processthreadsapi @fibersapi @jobapi @psapi @tlhelp32	Processes, threads and jobs	进程、线程与作业
+@netioapi @iphlpapi @wlanapi	Network interfaces and configuration	网络接口与配置
+@imm	Input method management	输入法管理
+@winsvc	Service management	系统服务管理
+@synchapi @interlockedapi	Synchronization and atomic operations	同步与原子操作
+@threadpoolapiset @threadpoollegacyapiset	Thread pool work and callbacks	线程池任务与回调
+@winhttp	HTTP requests and sessions	HTTP 请求与会话
+@heapapi @memoryapi	Heap and virtual memory management	堆和虚拟内存管理
+@consoleapi @consoleapi2 @consoleapi3	Console buffers and I/O	控制台缓冲区与输入输出
+@d2d1 @d3d11 @d3d12 @dwrite @dxgi @dwmapi	Graphics, text and window composition	图形、文字渲染与窗口合成
+@namedpipeapi	Named pipe communication	命名管道通信
+@libloaderapi	Module loading and symbol lookup	模块加载与符号查找
+@errhandlingapi @debugapi	Error reporting and diagnostics	错误报告与诊断
+@sysinfoapi @systemtopologyapi @processtopologyapi @winver	System configuration and version information	系统配置与版本信息
+@timezoneapi @timeapi @profileapi @realtimeapiset	Timing and clock services	计时与时钟服务
+@processenv @userenv	Process and user environment	进程与用户环境
+@handleapi @namespaceapi	Object handles and namespaces	对象句柄与命名空间
+@winnetwk @lmalert @lmapibuf @lmaudit @lmconfig @lmerrlog @lmjoin @lmmsg @lmremutl @lmrepl @lmserver @lmshare @lmstats @lmsvc @lmuse @lmwksta @nb30	Network resources and administration	网络资源与管理
+@dde @ddeml	Dynamic data exchange	动态数据交换
+@wbemcli	Windows Management Instrumentation	Windows 管理规范
+@wow64apiset	WOW64 compatibility services	WOW64 兼容性服务
+@wtsapi32	Remote Desktop sessions	远程桌面会话
+
+WinHttpConnect	Creates a connection handle for a server and port within an existing session.	在现有会话中为目标服务器和端口创建连接句柄。
+WinHttpConnect.session	Handle returned by `WinHttpOpen`.	`WinHttpOpen` 返回的会话句柄。
+WinHttpConnect.server	Zero-terminated UTF-16 host name or IP address without the URL scheme.	以零结尾的 UTF-16 主机名或 IP 地址，不包含 URL 协议前缀。
+WinHttpConnect.port	Server port number. The request flags control whether the connection uses TLS.	服务器端口号。是否使用 TLS 由请求标志决定。
+WinHttpConnect.reserved WinHttpReceiveResponse.reserved	Reserved. Pass zero.	保留参数，传 0。
+WinHttpOpenRequest	Creates a request handle for a resource on the selected server.	为指定服务器上的资源创建请求句柄。
+WinHttpOpenRequest.connection	Connection handle returned by `WinHttpConnect`.	`WinHttpConnect` 返回的连接句柄。
+WinHttpOpenRequest.verb	HTTP method such as `GET` or `POST`. Null selects `GET`.	HTTP 方法，例如 `GET` 或 `POST`。传空指针默认使用 `GET`。
+WinHttpOpenRequest.object_name	Request target, commonly a path and optional query.	请求目标，通常为路径及可选的查询串。
+WinHttpOpenRequest.version	Protocol version string, or null for the default.	协议版本字符串。传空指针使用默认值。
+WinHttpOpenRequest.referrer	Optional URL of the referring resource.	可选的来源资源 URL。
+WinHttpOpenRequest.accept_types	Null-terminated array of accepted media type strings.	可接受的媒体类型字符串数组，以空指针结尾。
+WinHttpOpenRequest.flags	Request options. Use `WINHTTP_FLAG_SECURE` for HTTPS.	请求选项。使用 HTTPS 时指定 `WINHTTP_FLAG_SECURE`。
+WinHttpOpenRequest@return WinHttpConnect@return	A new handle to release with `WinHttpCloseHandle`, or null on failure.	成功返回新句柄，用完调用 `WinHttpCloseHandle` 释放。失败返回空指针。
+WinHttpSendRequest	Sends request headers and optional initial body data.	发送请求头和可选的首段正文。
+WinHttpSendRequest.headers	Additional UTF-16 request headers.	附加的 UTF-16 请求头。
+WinHttpSendRequest.headers_length	Header length in UTF-16 code units.	请求头长度，单位为 UTF-16 码元。
+WinHttpSendRequest.optional_data	Initial body data. Keep it valid until response reception completes or the request is closed.	首段正文数据。接收响应完成或请求关闭前保持有效。
+WinHttpSendRequest.optional_length	Number of bytes supplied in `optional_data`.	通过 `optional_data` 提供的字节数。
+WinHttpSendRequest.total_length	Total request body size in bytes including later writes.	请求正文总字节数，包括后续写入的数据。
+WinHttpSendRequest.context	Application value supplied to status callbacks.	传给状态回调的应用自定义值。
+WinHttpReceiveResponse	Starts receiving the server response and its headers.	开始接收服务器响应及响应头。
+WinHttpQueryDataAvailable	Queries how many response bytes are available to read.	查询当前可读的响应字节数。
+WinHttpWriteData	Writes more request body data.	继续写入请求正文。
+WinHttpSendRequest.request WinHttpReceiveResponse.request WinHttpQueryDataAvailable.request WinHttpWriteData.request	Request handle returned by `WinHttpOpenRequest`.	`WinHttpOpenRequest` 返回的请求句柄。
+WinHttpSendRequest@return WinHttpReceiveResponse@return WinHttpQueryDataAvailable@return WinHttpWriteData@return	Nonzero if the operation was accepted. Zero indicates failure. Asynchronous completion is reported by callback.	操作被接受时返回非零，失败返回 0。异步完成结果由回调报告。
+*.hdc *.hDC	Device context used for drawing or querying display attributes.	用于绘图或查询显示属性的设备上下文。
+*.hwnd *.window	Window handle.	窗口句柄。
+*.hTheme	Handle to theme data.	主题数据句柄。
+*.hModule	Handle to a loaded module.	已加载模块的句柄。
+*.riid	Identifier of the requested interface.	请求的接口标识符。
+*.lcid	Locale identifier used by the operation.	本次操作使用的区域设置标识符。
+*.DeviceInfoSet	Handle to a device information set.	设备信息集句柄。
+*.DeviceInfoData	Device information record identifying an element of the set.	用于指定集合中设备的设备信息记录。
+*.InfHandle	Handle to an open INF file.	已打开的 INF 文件句柄。
+*.pStubMsg	RPC stub message describing the current call.	描述当前调用的 RPC 存根消息。
+*.pFormat	Pointer to the RPC format description.	指向 RPC 格式描述的指针。
+*.dwDesiredAccess	Access mask requested for the object.	请求的对象访问权限掩码。
+*.lpName	Pointer to the object name.	指向对象名称的指针。
+*.hKey	Handle to a registry key.	注册表项句柄。
+*.lpSubKey	Subkey path relative to the supplied key.	相对于给定注册表项的子项路径。
+*.lpValueName	Registry value name.	注册表值名称。
+*.samDesired	Requested registry access mask and view selection.	请求的注册表访问权限和视图选择。
+*.phkResult	Receives the opened key handle. Release it with `RegCloseKey`.	接收打开的项句柄，用完调用 `RegCloseKey`。
+RegOpenKeyExW RegOpenKeyExA RegOpenKeyW RegOpenKeyA	Opens an existing registry key.	打开已有的注册表项。
+RegCreateKeyExW RegCreateKeyExA RegCreateKeyW RegCreateKeyA	Creates a registry key or opens it if it already exists.	创建注册表项，已存在时打开该项。
+RegCloseKey	Closes a registry key handle.	关闭注册表项句柄。
+RegQueryValueExW RegQueryValueExA	Retrieves the type and raw data of a registry value.	读取注册表值的类型和原始数据。
+RegQueryValueExW.lpType RegQueryValueExA.lpType	Receives the registry value type.	接收注册表值的类型。
+RegQueryValueExW.lpData RegQueryValueExA.lpData	Destination buffer. Pass null to query the required size.	目标缓冲区。传空指针查询所需大小。
+RegQueryValueExW.lpcbData RegQueryValueExA.lpcbData	Supply capacity in bytes. Receives the returned or required byte count.	传入缓冲区字节容量，接收实际或所需的字节数。
+RegSetValueExW RegSetValueExA	Sets the type and contents of a registry value.	设置注册表值的类型和内容。
+RegSetValueExW.cbData RegSetValueExA.cbData	Data size in bytes including any required string terminators.	数据字节数，包含字符串所需的终止符。
+RegDeleteValueW RegDeleteValueA	Removes a named value from a registry key.	从注册表项中删除指定值。
+RegOpenKeyExW@return RegOpenKeyExA@return RegCreateKeyExW@return RegCreateKeyExA@return RegCloseKey@return RegQueryValueExW@return RegQueryValueExA@return RegSetValueExW@return RegSetValueExA@return RegDeleteValueW@return RegDeleteValueA@return	`ERROR_SUCCESS` on success. Otherwise the return value is the system error code.	成功返回 `ERROR_SUCCESS`。失败时返回值本身就是系统错误码。
+
+RegisterClassExW RegisterClassExA	Registers a window class for subsequent window creation.	注册窗口类，供后续创建窗口使用。
+RegisterClassExW.window_class	Class settings including the window procedure, class name and instance handle.	窗口类设置，包含窗口过程、类名和实例句柄。
+RegisterClassExW@return RegisterClassExA@return	A class atom on success, zero on failure.	成功返回窗口类原子标识，失败返回 0。
+CreateWindowExW CreateWindowExA	Creates a window with the specified extended styles.	使用指定的扩展样式创建窗口。
+CreateWindowExW.lpClassName CreateWindowExA.lpClassName	Registered class name or class atom.	已注册的类名或窗口类原子标识。
+CreateWindowExW.lpWindowName CreateWindowExA.lpWindowName	Initial window title or control text.	初始窗口标题或控件文本。
+CreateWindowExW.hWndParent CreateWindowExA.hWndParent	Parent or owner window, depending on the window style.	父窗口或所有者窗口，由窗口样式决定。
+CreateWindowExW.lpParam CreateWindowExA.lpParam	Application data passed to the window procedure during creation.	创建窗口时传给窗口过程的应用数据。
+CreateWindowExW@return CreateWindowExA@return	The new window handle, or zero on failure.	新窗口的句柄。失败返回 0。
+DestroyWindow	Destroys a window created by the calling thread.	销毁由调用线程创建的窗口。
+CloseWindow	Minimizes a window while keeping it alive.	最小化窗口，保留窗口对象。
+ShowWindow	Changes a window's display state.	更改窗口的显示状态。
+ShowWindow.nCmdShow	Command selecting whether to show, hide, minimize or restore the window.	指定显示、隐藏、最小化或还原窗口的命令。
+ShowWindow@return	Nonzero if the window was previously visible, zero if it was hidden.	窗口先前可见时返回非零，先前隐藏时返回 0。
+FindWindowW FindWindowA	Finds a top-level window by class and title.	按类名和标题查找顶层窗口。
+SetWindowTextW SetWindowTextA	Changes the window title or control text.	修改窗口标题或控件文本。
+GetWindowTextW GetWindowTextA	Copies the window title or control text to a buffer.	将窗口标题或控件文本复制到缓冲区。
+GetWindowTextW.nMaxCount	Capacity in UTF-16 code units including the terminator.	缓冲区容量，按 UTF-16 码元计，包含终止符。
+GetMessageW GetMessageA	Waits for a matching message and removes it from the calling thread's queue.	等待符合条件的消息，并将其从调用线程的消息队列中取出。
+GetMessageW.lpMsg GetMessageA.lpMsg	Receives the retrieved message.	接收取出的消息。
+GetMessageW.hWnd GetMessageA.hWnd	Window filter. Zero includes messages for all windows on this thread and thread messages.	窗口筛选条件。传 0 接收当前线程所有窗口的消息和线程消息。
+*.wMsgFilterMin	Lowest message identifier to retrieve.	要接收的最小消息编号。
+*.wMsgFilterMax	Highest message identifier to retrieve. Zero for both limits disables range filtering.	要接收的最大消息编号。上下限都传 0 时不按范围筛选。
+GetMessageW@return GetMessageA@return	Positive for a message, zero for `WM_QUIT`, and `-1` on error. Check all three cases.	取得普通消息时返回正数，收到 `WM_QUIT` 时返回 0，出错时返回 `-1`。请分别处理三种结果。
+TranslateMessage	Translates virtual-key messages into character messages for the thread queue.	将虚拟键消息转换为字符消息并投递到线程队列。
+DispatchMessageW DispatchMessageA	Dispatches a message to the appropriate window procedure.	将消息分派给对应的窗口过程。
+DefWindowProcW DefWindowProcA	Provides default handling for window messages.	对窗口消息执行默认处理。
+PostMessageW PostMessageA	Queues a message and returns without waiting for its processing.	将消息放入队列，随后立即返回。
+SendMessageW SendMessageA	Sends a message and waits for the receiving window procedure to process it.	发送消息并等待接收窗口的窗口过程处理。
+PostQuitMessage	Posts `WM_QUIT` to the calling thread's message queue.	向调用线程的消息队列投递 `WM_QUIT`。
+PostQuitMessage.nExitCode	Exit code delivered in the quit message.	退出消息携带的退出码。
+*.Msg	Message identifier.	消息标识符。
+
+WSAStartup	Initializes Winsock for the process.	为当前进程初始化 Winsock。
+WSAStartup.version	Requested Winsock version, with the major version in the low byte.	请求的 Winsock 版本，低字节表示主版本号。
+WSAStartup.data	Storage for a complete native `WSADATA` structure.	用于接收完整原生 `WSADATA` 结构的存储区。
+WSAStartup@return	Zero on success. On failure the return value is the error code.	成功返回 0，失败直接返回错误码。
+WSACleanup	Releases a reference acquired by a successful `WSAStartup`.	释放一次成功调用 `WSAStartup` 所取得的引用。
+WSAGetLastError	Retrieves the calling thread's most recent Winsock error.	读取调用线程最近一次 Winsock 错误。
+socket.af	Address family for the socket.	套接字地址族。
+socket.type	Socket type, for example stream or datagram.	套接字类型，例如流式或数据报。
+socket.protocol	Protocol number, or zero for the default.	协议号，传 0 使用默认值。
+closesocket	Closes a Winsock socket.	关闭 Winsock 套接字。
+accept	Accepts a connection on a listening socket.	在监听套接字上接受连接。
+listen	Enables incoming connection requests on a socket.	使套接字开始监听连接请求。
+connect	Initiates a connection to a peer.	发起到对端的连接。
+bind	Associates a socket with a local address.	将套接字绑定到本地地址。
+shutdown	Disables sending, receiving or both on a socket.	停止套接字的发送、接收或双向通信。
+accept.fd closesocket.fd listen.fd connect.fd bind.fd shutdown.fd	Winsock socket handle.	Winsock 套接字句柄。
+connect.length bind.length	Socket address structure size in bytes.	套接字地址结构的字节数。
+accept@return	A connected socket, or `INVALID_SOCKET` on error.	已连接的套接字。出错返回 `INVALID_SOCKET`。
+bind@return connect@return listen@return shutdown@return closesocket@return	Zero on success, otherwise `SOCKET_ERROR`. Read `WSAGetLastError` for details.	成功返回 0，否则返回 `SOCKET_ERROR`。调用 `WSAGetLastError` 获取原因。

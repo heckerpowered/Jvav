@@ -1,0 +1,494 @@
+# Keys (space separated), English, 简体中文. Use .name for a parameter, @return or @note for a section.
+*.path	Path terminated by a zero byte.	以零字节结尾的路径。
+*.fd	File descriptor to operate on.	要操作的文件描述符。
+openat.dir_fd openat64.dir_fd faccessat.dir_fd fchownat.dir_fd readlinkat.dir_fd unlinkat.dir_fd fchmodat.dir_fd fstatat.dir_fd mkdirat.dir_fd symlinkat.dir_fd	Base directory for a relative path. An absolute path ignores this descriptor.	相对路径的起始目录。绝对路径忽略此描述符。
+*.old_fd	Open descriptor to duplicate.	要复制的已打开描述符。
+*.new_fd	Target descriptor number.	目标描述符编号。
+chown.owner fchown.owner fchownat.owner lchown.owner	New user ID. Pass all one bits to leave the owner unchanged.	新的用户 ID。所有位均为 1 时保留原所有者。
+chown.group fchown.group fchownat.group lchown.group	New group ID. Pass all one bits to leave the group unchanged.	新的组 ID。所有位均为 1 时保留原所属组。
+*.flags	Bitmask of options for this call.	本次调用的选项位掩码。
+*.whence	Reference point for the offset, such as `SEEK_SET`, `SEEK_CUR` or `SEEK_END`.	偏移量的起点，可选 `SEEK_SET`、`SEEK_CUR` 或 `SEEK_END` 等。
+*.fmt	Zero-terminated format string. Each conversion must match the corresponding argument type.	以零结尾的格式串。每个转换说明符都要与对应的实参类型匹配。
+*.stream *.fp	C standard I/O stream.	C 标准 I/O 流。
+readdir.dir readdir64.dir readdir_r.dir readdir64_r.dir rewinddir.dir closedir.dir seekdir.dir telldir.dir	Directory stream.	目录流。
+*.timeout_ms	Timeout in milliseconds. Zero polls immediately.	等待时间，单位为毫秒。传 0 立即查询。
+*.argv	Array of argument strings ending in a null pointer.	以空指针结尾的参数字符串数组。
+*.envp	Array of environment strings ending in a null pointer.	以空指针结尾的环境变量字符串数组。
+
+# Files, descriptors and processes
+access	Checks whether a path exists or the process's real user and group IDs have the requested access.	检查路径是否存在，或进程的实际用户和组 ID 是否具备指定的访问权限。
+faccessat	Checks access to a path relative to a directory descriptor.	以目录描述符为基准检查路径的访问权限。
+access.mode faccessat.mode	Use `F_OK` for existence, or combine `R_OK`, `W_OK` and `X_OK` for read, write and execute or directory search permission.	用 `F_OK` 检查是否存在，或组合 `R_OK`、`W_OK`、`X_OK` 检查读、写、执行或目录搜索权限。
+access@return faccessat@return	Zero if all requested checks pass. Otherwise `-1` with `errno` set.	所有检查都通过时返回 0，否则返回 `-1` 并设置 `errno`。
+access@note faccessat@note	The path can change after this call. Handle errors from the operation itself.	检查后路径可能发生变化。仍需处理实际操作返回的错误。
+accessx_np	Checks access to several paths in one call.	一次检查多个路径的访问权限。
+accessx_np.entries	Packed access descriptors and the path strings they reference.	连续存放的访问描述符及其引用的路径字符串。
+accessx_np.size	Total size of the descriptor and path data in bytes.	描述符和路径数据占用的总字节数。
+accessx_np.results	Receives the result of each check in input order.	按输入顺序接收各项检查结果。
+accessx_np.uid	User ID for the access checks.	用于权限检查的用户 ID。
+acct	Enables or disables process accounting.	启用或停用进程记账。
+acct.path	Accounting file path, or a null pointer to disable accounting.	记账文件的路径，传空指针停用记账。
+alarm	Schedules delivery of `SIGALRM` and replaces any outstanding alarm.	设置发送 `SIGALRM` 的定时器，替换之前的闹钟。
+alarm.seconds	Delay in seconds. Zero cancels the pending alarm.	延迟秒数。传 0 取消尚未触发的闹钟。
+alarm@return	Seconds remaining on the previous alarm, or zero if none was pending.	上一个闹钟剩余的秒数。之前没有闹钟时返回 0。
+brk	Changes the end address of the process data segment.	调整进程数据段的结束地址。
+brk.addr	Requested program break.	请求的数据段末端地址。
+chdir fchdir	Changes the working directory of the calling process.	更改调用进程的工作目录。
+chroot	Changes the root directory used for absolute path lookup.	更改解析绝对路径时使用的根目录。
+chown fchown fchownat	Changes the user and group that own a file.	更改文件的所有者和所属组。
+lchown	Changes ownership of a symbolic link itself.	更改符号链接本身的所有者和所属组。
+close	Closes a file descriptor and makes its number available for reuse.	关闭文件描述符，释放其编号供后续复用。
+close.fd	Open descriptor to release. Other duplicates remain independent.	要关闭的描述符。关闭它不会关闭其他副本。
+close@note	A delayed write error can surface here. Do not blindly retry a failed close, as the number may already have been reused.	此前的写入错误可能在关闭时才报告。失败后不要盲目重试，描述符编号可能已被复用。
+confstr	Copies a system configuration string into a caller-supplied buffer.	将系统配置字符串复制到调用方的缓冲区。
+confstr.name	Configuration key such as `_CS_PATH`.	配置项标识符，例如 `_CS_PATH`。
+confstr.buffer	Destination for the zero-terminated string. May be null for a size query.	接收以零结尾的字符串。查询长度时可传空指针。
+confstr.length	Buffer capacity in bytes. Pass zero to query the required size.	缓冲区容量，单位为字节。传 0 查询所需容量。
+confstr@return	Required byte count including the terminator, even if truncated. Zero means no value is available or an error occurred.	完整字符串所需的字节数，包含终止符。即使发生截断也返回完整长度。0 表示没有可用值或发生错误。
+crypt	Computes the encoded password string for a key and salt.	根据口令和盐值生成编码后的口令字符串。
+crypt.key	Zero-terminated password string.	以零结尾的口令字符串。
+crypt.salt	Salt and encoding settings accepted by the platform.	平台支持的盐值和编码设置。
+crypt@note	A later call can overwrite the returned storage.	后续调用可能覆盖返回的存储区。
+open open64	Opens a file and optionally creates it.	打开文件，可按标志创建文件。
+openat openat64	Opens a path relative to a directory descriptor.	相对于目录描述符打开文件。
+open.flags openat.flags open64.flags openat64.flags	Choose a read/write access mode and add options. With `O_CREAT`, supply the creation mode as an extra argument.	选择读写访问模式并组合其他选项。使用 `O_CREAT` 时还要传入创建权限参数。
+dup	Duplicates a descriptor using the lowest available number.	使用当前最小的可用编号复制描述符。
+dup2 dup3	Duplicates a descriptor onto a specified number, replacing any open descriptor there.	将描述符复制到指定编号，替换该编号上已打开的描述符。
+dup@note dup2@note dup3@note	The two descriptors share the file offset and status flags.	两个描述符共享文件偏移量和文件状态标志。
+open@return open64@return openat@return openat64@return dup@return dup2@return dup3@return kqueue@return epoll_create@return epoll_create1@return socket@return accept@return accept4@return	A file descriptor to release with `close`, or `-1` with `errno` set.	成功返回文件描述符，用完后调用 `close` 关闭。失败返回 `-1` 并设置 `errno`。
+read	Reads up to the requested number of bytes from a file descriptor.	从文件描述符读取数据，最多读取指定的字节数。
+write	Writes bytes from a buffer to a file descriptor.	将缓冲区中的字节写入文件描述符。
+pread pread64	Reads at a byte offset without changing the file's current offset.	从指定字节偏移处读取，不改变文件的当前偏移量。
+pwrite pwrite64	Writes at a byte offset without changing the file's current offset.	从指定字节偏移处写入，不改变文件的当前偏移量。
+read.buffer pread.buffer pread64.buffer	Destination with room for at least `count` bytes. No terminator is appended.	接收数据的缓冲区，至少容纳 `count` 字节。不会自动追加终止符。
+write.buffer pwrite.buffer pwrite64.buffer	Source with at least `count` readable bytes.	至少有 `count` 字节可读的源缓冲区。
+read.count write.count pread.count pwrite.count pread64.count pwrite64.count	Maximum number of bytes to transfer.	本次最多传输的字节数。
+pread.offset pwrite.offset pread64.offset pwrite64.offset	Byte offset from the start of the file.	相对于文件开头的字节偏移量。
+readv	Reads data into a sequence of buffers in order.	按顺序将数据读入多个缓冲区。
+writev	Writes data from a sequence of buffers in order.	按顺序写出多个缓冲区的数据。
+readv.iov writev.iov	Array of buffer addresses and byte lengths.	包含各缓冲区地址和字节长度的数组。
+readv.count writev.count	Number of entries in `iov`.	`iov` 中的条目数。
+read@return pread@return pread64@return readv@return	Bytes read, possibly fewer than requested. For a nonempty file read, zero indicates end of file. Failure returns `-1` and sets `errno`.	实际读取的字节数，可能少于请求量。读取普通文件且请求长度非零时，0 表示文件结束。失败返回 `-1` 并设置 `errno`。
+write@return pwrite@return pwrite64@return writev@return	Bytes written, possibly fewer than requested. Failure returns `-1` and sets `errno`.	实际写入的字节数，可能少于请求量。失败返回 `-1` 并设置 `errno`。
+write@note pwrite@note pwrite64@note	After a partial write, advance past the bytes already written before sending the remainder.	部分写入后，跳过已经写出的字节再写入剩余内容。
+lseek lseek64	Moves the current file offset.	调整文件的当前偏移量。
+lseek.offset lseek64.offset	Signed displacement in bytes from `whence`.	相对于 `whence` 的有符号字节偏移量。
+lseek@return lseek64@return	New byte offset from the start of the file, or `-1` on error.	相对文件开头的新字节偏移量。失败返回 `-1`。
+pipe pipe2	Creates a unidirectional pipe.	创建单向管道。
+pipe.fds pipe2.pipedes	Receives two descriptors, the read end first and the write end second.	接收两个描述符，第一个为读端，第二个为写端。
+fsync	Requests synchronization of file data and metadata with storage.	请求将文件数据和元数据同步到存储设备。
+fdatasync	Synchronizes file data and metadata needed to retrieve it.	同步文件数据及读取数据所需的元数据。
+truncate ftruncate truncate64 ftruncate64	Sets the length of a file, discarding excess data or extending it.	将文件截断或扩展到指定长度。
+truncate.length ftruncate.length truncate64.length ftruncate64.length	New file length in bytes.	新的文件长度，单位为字节。
+unlink unlinkat	Removes a name from a directory.	从目录中删除一个名称。
+rename renameat	Moves or renames a directory entry.	移动目录项或为其重命名。
+*.old_path	Existing path.	原路径。
+*.new_path	Destination path.	目标路径。
+mkdir mkdirat	Creates a directory with permissions subject to the process mask.	创建目录，权限受进程权限掩码影响。
+chmod fchmod fchmodat	Changes file permission bits.	更改文件权限位。
+mkdir.mode mkdirat.mode chmod.mode fchmod.mode fchmodat.mode	File mode bits, conventionally written in octal.	文件模式位，通常用八进制表示。
+rmdir	Removes an empty directory.	删除空目录。
+link linkat	Creates a hard link to an existing file.	为已有文件创建硬链接。
+symlink symlinkat	Creates a symbolic link.	创建符号链接。
+readlink readlinkat	Reads the target of a symbolic link without appending a zero byte.	读取符号链接的目标，不追加零字节。
+readlink.size readlinkat.size getcwd.size	Buffer capacity in bytes.	缓冲区容量，单位为字节。
+readlink@return readlinkat@return	Bytes copied, or `-1` on error. A full buffer may indicate truncation.	复制的字节数。失败返回 `-1`。缓冲区写满时结果可能已被截断。
+getcwd	Gets the absolute path of the current working directory.	获取当前工作目录的绝对路径。
+getcwd.buf	Destination for the zero-terminated path.	接收以零结尾的路径。
+getcwd@return	A pointer to the path, or null on failure.	指向路径的指针。失败返回空指针。
+stat fstat fstatat	Retrieves file metadata.	查询文件元数据。
+lstat	Retrieves metadata for the link itself when the path names a symbolic link.	路径指向符号链接时，查询链接本身的元数据。
+stat.buf fstat.buf lstat.buf	Storage for the target platform's `struct stat`.	接收目标平台 `struct stat` 的存储区。
+acct@return chdir@return fchdir@return chroot@return chown@return lchown@return fchown@return fchownat@return close@return pipe@return pipe2@return fsync@return fdatasync@return truncate@return truncate64@return ftruncate@return ftruncate64@return unlink@return unlinkat@return rename@return renameat@return mkdir@return mkdirat@return chmod@return fchmod@return fchmodat@return rmdir@return link@return linkat@return symlink@return symlinkat@return stat@return fstat@return fstatat@return lstat@return closedir@return munmap@return mprotect@return clock_gettime@return bind@return connect@return listen@return epoll_ctl@return usleep@return	Zero on success, or `-1` with `errno` set on failure.	成功返回 0，失败返回 `-1` 并设置 `errno`。
+opendir	Opens a directory stream for enumeration.	打开目录流以枚举目录项。
+opendir@return	A stream to release with `closedir`, or null on failure.	成功返回目录流，使用后调用 `closedir` 释放。失败返回空指针。
+readdir readdir64	Reads the next directory entry.	读取下一个目录项。
+readdir@return readdir64@return	A borrowed entry that a later read can overwrite. Null indicates end of stream or an error.	返回借用的目录项，后续读取可能覆盖它。空指针表示到达流末尾或发生错误。
+closedir	Closes a directory stream and its underlying descriptor.	关闭目录流及其底层描述符。
+getpid	Returns the calling process ID.	返回当前进程 ID。
+getppid	Returns the parent process ID.	返回父进程 ID。
+getuid	Returns the real user ID of the process.	返回进程的实际用户 ID。
+geteuid	Returns the effective user ID of the process.	返回进程的有效用户 ID。
+getgid	Returns the real group ID of the process.	返回进程的实际组 ID。
+getegid	Returns the effective group ID of the process.	返回进程的有效组 ID。
+fork	Creates a child process that resumes after the call.	创建子进程，父子进程都从调用处继续执行。
+fork@return	The child's process ID in the parent, zero in the child, or `-1` on failure.	父进程中返回子进程 ID，子进程中返回 0。失败返回 `-1`。
+execv execve execvp execl execle execlp execvP	Replaces the current process image with another program.	用另一个程序替换当前进程映像。
+execv@return execve@return execvp@return execl@return execle@return execlp@return execvP@return	Does not return on success. On failure, returns `-1` and sets `errno`.	成功时不返回。失败返回 `-1` 并设置 `errno`。
+sleep	Suspends the calling thread for a number of seconds or until interrupted.	让调用线程休眠指定秒数，信号可提前中断休眠。
+sleep.seconds	Requested duration in seconds.	请求休眠的秒数。
+sleep@return	Unslept seconds if interrupted, otherwise zero.	被中断时返回剩余秒数，否则返回 0。
+usleep	Suspends the calling thread for a duration in microseconds.	让调用线程休眠指定微秒数。
+usleep.microseconds	Requested duration in microseconds.	请求休眠的微秒数。
+isatty	Tests whether a descriptor refers to a terminal.	检查描述符是否指向终端。
+isatty@return	One for a terminal, otherwise zero.	指向终端时返回 1，否则返回 0。
+# Storage, memory mappings and strings
+malloc	Allocates an uninitialized block of memory.	分配一块未经初始化的内存。
+malloc.byte_count realloc.byte_count	Requested size in bytes.	申请的字节数。
+calloc	Allocates an array and sets all its bytes to zero.	为数组分配内存并将所有字节置零。
+calloc.item_count	Number of elements.	元素数量。
+calloc.item_size	Size of each element in bytes.	每个元素占用的字节数。
+malloc@return calloc@return	A pointer to the allocation, or null on failure. Release the allocation with `free`.	成功返回分配的地址，失败返回空指针。用完后调用 `free` 释放。
+realloc	Resizes an allocation, preserving data up to the smaller of the old and new sizes.	调整已分配内存的大小，保留新旧长度较小者范围内的数据。
+realloc.ptr	Existing allocation, or null to request a new one.	已有的分配地址，传空指针申请新内存。
+realloc@return	The new address on success. For a nonzero request, null means failure and the original allocation remains valid.	成功返回新地址。请求大小非零时，返回空指针表示失败，原内存仍然有效。
+free	Releases a block allocated by the C allocator.	释放 C 内存分配器分配的内存块。
+free.ptr	Original allocation address or null. Do not use the block after release.	原始分配地址或空指针。释放后不能再访问该内存块。
+mmap mmap64	Maps a file or anonymous memory into the process address space.	将文件或匿名内存映射到进程地址空间。
+mmap.addr mmap64.addr	Requested start address. Without fixed placement, null lets the system choose.	期望的起始地址。未要求固定地址时，传空指针让系统选择。
+mmap.size mmap64.size munmap.size mprotect.size	Length of the region in bytes.	区域长度，单位为字节。
+mmap.prot mmap64.prot mprotect.prot	Page access permissions, such as `PROT_READ` and `PROT_WRITE`.	页面访问权限，例如 `PROT_READ` 和 `PROT_WRITE`。
+mmap.flags mmap64.flags	Mapping options including shared or private changes.	映射选项，指定修改是否共享等行为。
+mmap.fd mmap64.fd	File backing the mapping. Pass `-1` for an anonymous mapping.	映射所用的文件描述符。匿名映射传 `-1`。
+mmap.offset mmap64.offset	Page-aligned byte offset in the file.	文件内按页对齐的字节偏移量。
+mmap@return mmap64@return	The mapped address, or `MAP_FAILED` on error. Release successful mappings with `munmap`.	成功返回映射地址，失败返回 `MAP_FAILED`。用完后调用 `munmap` 解除映射。
+munmap	Removes a mapping. Pointers into the unmapped pages become invalid.	解除内存映射。指向被解除映射页面的指针随即失效。
+mprotect	Changes access permissions on memory pages.	更改内存页的访问权限。
+munmap.addr mprotect.addr	Page-aligned start of the range.	按页对齐的范围起始地址。
+memcpy	Copies bytes between non-overlapping memory regions.	在不重叠的内存区域之间复制字节。
+memcpy@note	Use `memmove` if the regions might overlap.	源和目标可能重叠时使用 `memmove`。
+memmove	Copies bytes correctly even when source and destination overlap.	复制字节，允许源区域与目标区域重叠。
+memset	Fills a memory region with a repeated byte.	用同一个字节填充内存区域。
+memset.value	The low eight bits are written to each byte.	将该值的低 8 位写入每个字节。
+memcpy.dst memmove.dst memset.dst	Destination with room for `count` bytes.	至少可写入 `count` 字节的目标区域。
+memcpy.src memmove.src	Source with `count` readable bytes.	至少有 `count` 字节可读的源区域。
+memcpy.count memmove.count memset.count memcmp.count	Number of bytes to process.	要处理的字节数。
+memcpy@return memmove@return memset@return strcpy@return	The original `dst` pointer.	传入的 `dst` 指针。
+memcmp	Compares two memory regions as sequences of unsigned bytes.	按无符号字节序列比较两个内存区域。
+strcmp	Compares two zero-terminated strings in byte order.	按字节顺序比较两个以零结尾的字符串。
+memcmp.lhs strcmp.lhs	First sequence to compare.	参与比较的第一个序列。
+memcmp.rhs strcmp.rhs	Second sequence to compare.	参与比较的第二个序列。
+memcmp@return strcmp@return	Negative, zero or positive when the first sequence is less than, equal to or greater than the second.	第一项小于、等于或大于第二项时，分别返回负数、0 或正数。
+strlen	Counts the bytes before the first zero byte in a string.	计算字符串中首个零字节之前的字节数。
+strlen.text	Readable string ending in a zero byte.	以零字节结尾的可读字符串。
+strlen@return	Byte count excluding the terminator. A UTF-8 character may occupy several bytes.	不包含终止符的字节数。一个 UTF-8 字符可能占多个字节。
+strcpy	Copies a string including its terminating zero byte.	复制字符串及结尾的零字节。
+strcpy.src	Zero-terminated source string.	以零结尾的源字符串。
+strcpy.dst	Non-overlapping storage for the complete string and its terminator.	与源不重叠且可容纳完整字符串和终止符的存储区。
+qsort qsort_r	Sorts an array in place using a comparison callback.	根据比较回调对数组原地排序。
+bsearch	Searches a sorted array using a comparison callback.	使用比较回调在有序数组中进行二分查找。
+qsort.base qsort_r.base bsearch.base	Address of the first array element.	数组首元素的地址。
+qsort.count qsort_r.count bsearch.count	Number of array elements.	数组元素个数。
+qsort.size qsort_r.size bsearch.size	Size of one element in bytes.	单个元素的字节数。
+qsort.comparator qsort_r.comparator bsearch.comparator	Return a negative value, zero or a positive value for less than, equal or greater than.	小于、等于或大于时分别返回负数、0 或正数。
+qsort_r.context	User data passed to each comparison. Its position in the callback depends on the platform.	每次比较时传入的用户数据。该参数在回调中的位置因平台而异。
+bsearch.key	Address of the search key.	查找键的地址。
+bsearch@return	A matching element address, or null if none matches.	匹配元素的地址。没有匹配项时返回空指针。
+
+# C streams
+fopen fopen64	Opens a file as a C stream.	以 C 流的形式打开文件。
+fopen.mode fopen64.mode	Zero-terminated mode string. `r` reads, `w` creates or truncates and `a` appends.	以零结尾的模式串。`r` 读取，`w` 创建或截断，`a` 追加。
+fopen@return fopen64@return	A stream to close with `fclose`, or null on failure.	成功返回文件流，用完调用 `fclose` 关闭。失败返回空指针。
+fclose	Flushes pending output and closes the stream.	刷新待写出的数据并关闭流。
+fflush	Flushes buffered output to the underlying stream.	将缓冲的输出写入底层流。
+fclose@return fflush@return	Zero on success, or `EOF` if an error occurred.	成功返回 0，发生错误返回 `EOF`。
+fread	Reads fixed-size elements from a stream.	从流中读取固定大小的元素。
+fwrite	Writes fixed-size elements to a stream.	向流中写入固定大小的元素。
+fread.size fwrite.size	Bytes per element.	每个元素的字节数。
+fread.count fwrite.count	Maximum number of elements to transfer.	最多传输的元素个数。
+fread.buffer	Destination for up to `size` times `count` bytes.	接收数据的缓冲区，容量至少为 `size` 乘以 `count` 字节。
+fwrite.buffer	Source containing `count` elements of `size` bytes each.	源缓冲区，含 `count` 个元素，每个元素 `size` 字节。
+fread@return fwrite@return	Number of complete elements transferred. It is a byte count only when `size` is one.	完整传输的元素数。仅当 `size` 为 1 时才等于字节数。
+fread@note	For a short read, use `feof` and `ferror` to distinguish end of file from an error.	读取数量不足时，用 `feof` 和 `ferror` 区分文件结束与读取错误。
+fgets	Reads through a newline or the buffer limit and appends a zero byte on success.	读取到换行符或缓冲区上限，成功时追加零字节。
+fgets.size snprintf.size	Buffer capacity in bytes including space for the terminator.	缓冲区容量，单位为字节，包含终止符所需空间。
+printf	Formats arguments and writes the result to standard output.	按格式将参数写入标准输出。
+fprintf	Formats arguments and writes the result to a stream.	按格式将参数写入指定流。
+printf@return fprintf@return	Bytes output on success, or a negative value on error.	成功返回输出的字节数，错误时返回负数。
+snprintf	Formats text into a buffer with a byte limit.	按给定的字节容量将格式化文本写入缓冲区。
+snprintf.buf	Destination. Pass null when querying the length with `size` set to zero.	目标缓冲区。将 `size` 设为 0 查询长度时可传空指针。
+snprintf@return	Bytes required excluding the terminator, or a negative value on error. A nonnegative result at least as large as `size` means the output did not fit.	所需字节数，不含终止符。出错返回负数。非负结果大于或等于 `size` 时，缓冲区无法容纳完整输出。
+puts	Writes a string and a newline to standard output.	向标准输出写入字符串并换行。
+puts.s	Zero-terminated string. The terminator is not written.	以零结尾的字符串，终止符不会写入输出。
+fseek	Repositions a file stream.	设置文件流的读写位置。
+ftell	Reports the current file position of a stream.	获取文件流的当前位置。
+feof	Tests the stream's end-of-file indicator.	检查流的文件结束标志。
+ferror	Tests the stream's error indicator.	检查流的错误标志。
+# Networking, time, threads and event notification
+socket	Creates an endpoint for communication.	创建通信端点。
+socket.af	Address family, such as `AF_INET`, `AF_INET6` or `AF_UNIX`.	地址族，例如 `AF_INET`、`AF_INET6` 或 `AF_UNIX`。
+socket.type	Communication semantics, such as `SOCK_STREAM` or `SOCK_DGRAM`.	通信方式，例如 `SOCK_STREAM` 或 `SOCK_DGRAM`。
+socket.protocol	Protocol number. Zero selects the default for this family and type.	协议编号。传 0 使用该地址族和类型的默认协议。
+bind	Assigns a local address to a socket.	为套接字绑定本地地址。
+connect	Initiates a connection or sets the peer of a datagram socket.	发起连接，或为数据报套接字指定对端。
+listen	Enables a socket to queue incoming connection requests.	使套接字开始监听并排队接收连接请求。
+listen.backlog	Requested limit on the queue of pending connections.	请求的待处理连接队列长度上限。
+accept accept4	Removes a pending connection from the queue and creates a connected socket.	从队列中取出一个连接请求，创建已连接的套接字。
+accept.addr accept4.addr	Optional output buffer for the peer address.	可选的对端地址输出缓冲区。
+accept.addr_length accept4.addr_length	Supply the address capacity in bytes. Receives the actual address length.	传入地址缓冲区的字节容量，返回实际地址长度。
+bind.addr	Local address in the socket's address family.	与套接字地址族匹配的本地地址。
+connect.addr	Destination address in the socket's address family.	与套接字地址族匹配的目标地址。
+bind.addr_length connect.addr_length	Size of the address structure in bytes.	地址结构占用的字节数。
+send sendto	Sends data through a socket.	通过套接字发送数据。
+recv recvfrom	Receives data from a socket.	从套接字接收数据。
+send.buffer sendto.buffer	Source bytes to send.	要发送的数据缓冲区。
+recv.buffer recvfrom.buffer	Writable destination for the received bytes.	接收数据的可写缓冲区。
+send.length recv.length sendto.length recvfrom.length	Maximum transfer length in bytes.	最大传输长度，单位为字节。
+send@return sendto@return	Bytes accepted for sending, or `-1` on error. Success does not guarantee delivery.	成功返回已接受发送的字节数，失败返回 `-1`。发送成功不保证对端已收到。
+recv@return recvfrom@return	Bytes received, or `-1` on error. For a nonempty stream read, zero indicates orderly peer shutdown.	成功返回接收的字节数，失败返回 `-1`。在流套接字上请求非零长度时，返回 0 表示对端已正常关闭发送端。
+htons htonl	Converts an integer from host to network byte order.	将整数从主机字节序转换为网络字节序。
+ntohs ntohl	Converts an integer from network to host byte order.	将整数从网络字节序转换为主机字节序。
+poll	Waits for I/O events on a set of file descriptors.	等待一组文件描述符上的 I/O 事件。
+poll.fds	Array of descriptors with requested events in `events` and results in `revents`.	描述符数组。`events` 指定关注的事件，`revents` 接收实际事件。
+poll.count	Number of entries in `fds`.	`fds` 数组中的元素个数。
+poll@return	Number of entries with events, zero on timeout or `-1` on error.	发生事件的条目数。超时返回 0，出错返回 `-1`。
+epoll_create epoll_create1	Creates an epoll instance for monitoring file descriptors.	创建用于监听文件描述符的 epoll 实例。
+epoll_ctl	Adds, changes or removes a descriptor's event registration.	添加、修改或移除描述符的事件注册。
+epoll_ctl.op	One of `EPOLL_CTL_ADD`, `EPOLL_CTL_MOD` and `EPOLL_CTL_DEL`.	选择 `EPOLL_CTL_ADD`、`EPOLL_CTL_MOD` 或 `EPOLL_CTL_DEL`。
+epoll_ctl.event	Event mask and user data associated with this registration.	本次注册的事件掩码和用户数据。
+epoll_wait epoll_pwait epoll_pwait2	Waits for ready events on an epoll instance.	等待 epoll 实例上就绪的事件。
+*.epoll_fd *.epfd	Descriptor of the epoll instance.	epoll 实例的描述符。
+epoll_wait.events epoll_pwait.events epoll_pwait2.events	Destination array of native `epoll_event` records.	接收原生 `epoll_event` 记录的数组。
+epoll_wait.event_count epoll_pwait.maxevents epoll_pwait2.maxevents	Positive capacity of the output array, in records.	输出数组的容量，按记录数计，必须大于 0。
+epoll_wait.timeout_ms	Timeout in milliseconds. Zero polls immediately and `-1` waits indefinitely.	超时毫秒数。传 0 立即查询，传 `-1` 无限期等待。
+epoll_wait@return epoll_pwait@return epoll_pwait2@return	Number of events returned, zero on timeout or `-1` on error.	返回的事件数。超时返回 0，出错返回 `-1`。
+kqueue	Creates a kernel event queue.	创建内核事件队列。
+kevent	Applies registration changes and retrieves pending events from a kernel queue.	更新内核事件队列的注册项并读取待处理事件。
+kevent.kq	Descriptor returned by `kqueue`.	`kqueue` 返回的描述符。
+kevent.changelist	Array of registration changes to apply before reading events.	读取事件之前要应用的注册变更数组。
+kevent.nchanges	Number of entries in `changelist`.	`changelist` 中的条目数。
+kevent.eventlist	Destination array for reported events.	接收事件的数组。
+kevent.nevents	Maximum number of events to return.	最多返回的事件条数。
+kevent.timeout	Maximum wait. A null pointer allows an indefinite wait.	最长等待时间。传空指针允许无限期等待。
+kevent@return	Number of events stored in `eventlist`, or `-1` on failure.	写入 `eventlist` 的事件数。失败返回 `-1`。
+mach_absolute_time	Reads the Mach time counter, excluding time spent asleep.	读取 Mach 时间计数器，不计入系统睡眠时间。
+mach_continuous_time	Reads the Mach time counter including time spent asleep.	读取 Mach 时间计数器，包含系统睡眠时间。
+mach_absolute_time@return mach_continuous_time@return	Ticks in Mach time units. Convert differences using the system timebase.	以 Mach 时间单位表示的计数。用系统时基换算两次读数之差。
+mach_wait_until	Waits until the Mach absolute clock reaches a deadline.	等待 Mach 绝对时钟到达指定时刻。
+mach_wait_until.deadline	Absolute deadline in the units of `mach_absolute_time`.	绝对截止时刻，单位与 `mach_absolute_time` 相同。
+clock_gettime	Reads a selected system clock into a `timespec`.	读取指定系统时钟，将结果写入 `timespec`。
+clock_gettime.clock	`CLOCK_REALTIME` for wall time or `CLOCK_MONOTONIC` for measuring intervals.	用 `CLOCK_REALTIME` 读取日历时间，用 `CLOCK_MONOTONIC` 测量时间间隔。
+clock_gettime.ts	Receives whole seconds and the remaining nanoseconds.	接收整秒数和不足一秒部分的纳秒数。
+clock	Returns processor time used by the program in clock ticks.	返回程序占用的处理器时间，以时钟节拍计。
+time	Reads the current time in seconds since the Unix epoch.	读取从 Unix 纪元到当前时刻的秒数。
+gettimeofday	Reads wall-clock time with a microsecond field.	读取带微秒分量的日历时间。
+pthread_create	Starts a thread that calls the supplied entry point.	启动新线程，调用指定的入口函数。
+pthread_create.thread	Receives the new thread identifier on success.	成功时接收新线程的标识符。
+pthread_create.attr	Thread attributes, or null for the defaults.	线程属性，传空指针使用默认值。
+pthread_create.start_routine	Entry point. Its return value is available to `pthread_join`.	线程入口函数。可用 `pthread_join` 取得其返回值。
+pthread_create.argument	Value passed to the entry point. Keep referenced storage valid while the thread uses it.	传给入口函数的值。线程使用期间所指存储必须有效。
+pthread_join	Waits for a joinable thread to terminate and releases its remaining resources.	等待可汇合线程终止并释放其剩余资源。
+pthread_join.pthread	Thread to wait for.	要等待的线程。
+pthread_join.return_value_ptr	Optional destination for the thread's exit value.	可选的线程退出值接收位置。
+pthread_self	Returns the calling thread's identifier.	返回调用线程的标识符。
+pthread_mutex_init	Initializes a mutex.	初始化互斥锁。
+pthread_mutex_lock	Acquires a mutex, waiting if necessary.	获取互斥锁，必要时等待。
+pthread_mutex_unlock	Releases a mutex held by the calling thread.	释放调用线程持有的互斥锁。
+pthread_mutex_destroy	Destroys an unused, unlocked mutex.	销毁未锁定且不再使用的互斥锁。
+pthread_create@return pthread_join@return pthread_mutex_init@return pthread_mutex_destroy@return pthread_mutex_lock@return pthread_mutex_unlock@return	Zero on success. Otherwise the return value itself is the error number.	成功返回 0，失败时返回值本身就是错误编号。
+dlopen	Loads a shared library into the current process.	将共享库加载到当前进程。
+dlopen@return	A handle to release with `dlclose`, or null on failure. Use `dlerror` for details.	成功返回句柄，用完调用 `dlclose`。失败返回空指针，可用 `dlerror` 查看原因。
+dlsym	Looks up the address of a symbol in a loaded module.	在已加载的模块中查找符号地址。
+dlsym.symbol	Zero-terminated native symbol name.	以零结尾的原生符号名。
+dlclose	Releases a reference to a loaded module.	释放对已加载模块的一次引用。
+dlerror	Retrieves and clears the latest dynamic loader error for the calling thread.	读取并清除调用线程最近一次动态加载错误。
+
+# Android NDK
+android_log_write android_log_buf_write	Writes a text message to the Android log.	向 Android 日志写入一条文本消息。
+android_log_print android_log_buf_print	Writes a formatted message to the Android log.	向 Android 日志写入格式化消息。
+android_log_assert	Logs an assertion failure and aborts the process.	记录断言失败并终止进程。
+android_log_write.prio android_log_buf_write.prio android_log_print.prio android_log_buf_print.prio	Log priority, for example `ANDROID_LOG_INFO` or `ANDROID_LOG_ERROR`.	日志优先级，例如 `ANDROID_LOG_INFO` 或 `ANDROID_LOG_ERROR`。
+android_log_write.text android_log_buf_write.text	Zero-terminated message. Format specifiers are treated literally.	以零结尾的消息。格式说明符按原文输出。
+android_log_write.tag android_log_buf_write.tag android_log_print.tag android_log_buf_print.tag android_log_assert.tag	Component tag used to filter log messages.	用于筛选日志的组件标签。
+android_log_buf_write.bufID android_log_buf_print.bufID	Destination log buffer identifier.	目标日志缓冲区的标识符。
+AAssetManager_open	Opens an application asset for reading.	打开应用资源供读取。
+AAssetManager_open.mgr AAssetManager_openDir.mgr	Application asset manager.	应用的资源管理器。
+AAssetManager_open.filename	Zero-terminated asset path relative to the assets directory.	相对于应用资源目录的路径，以零结尾。
+AAssetManager_open.mode	Hint describing how the asset will be accessed.	资源访问方式提示。
+AAssetManager_open@return	An asset to release with `AAsset_close`, or null if it could not be opened.	成功返回资源句柄，用完调用 `AAsset_close`。打开失败返回空指针。
+AAssetManager_openDir	Opens an asset directory for enumeration.	打开应用资源目录以枚举其内容。
+AAssetDir_getNextFileName	Gets the next file name in the asset directory.	读取资源目录中的下一个文件名。
+AAssetDir_close	Releases an asset directory iterator.	释放资源目录迭代器。
+AAssetDir_rewind	Resets enumeration to the start of the asset directory.	将枚举位置重置到资源目录开头。
+AAsset_close	Closes an asset and releases its resources.	关闭资源并释放其占用的存储。
+AAsset_read	Reads bytes from the asset's current position.	从资源的当前位置读取字节。
+*.asset	Open asset handle.	已打开的资源句柄。
+AAsset_read.buf	Writable destination for at least `count` bytes.	至少容纳 `count` 字节的可写缓冲区。
+AAsset_read.count	Maximum number of bytes to read.	最多读取的字节数。
+AAsset_read@return	Bytes read, zero at end of asset or a negative value on error.	实际读取的字节数。资源结束时返回 0，出错时返回负数。
+AAsset_getBuffer	Borrows a pointer to the complete asset contents if available.	在可用时借用指向完整资源内容的指针。
+AAsset_getLength AAsset_getLength64	Returns the total length of the asset in bytes.	返回资源总字节数。
+AAsset_getRemainingLength AAsset_getRemainingLength64	Returns the bytes remaining from the current position.	返回从当前位置到资源末尾的剩余字节数。
+AAsset_seek AAsset_seek64	Changes the current read position in the asset.	调整资源的当前读取位置。
+ANativeWindow_acquire	Takes a reference to a native window. Pair it with `ANativeWindow_release`.	增加原生窗口的引用计数。用完调用 `ANativeWindow_release`。
+ANativeWindow_release	Releases a reference to a native window.	释放对原生窗口的一次引用。
+ANativeWindow_getWidth	Retrieves the window surface width in pixels.	获取窗口表面宽度，单位为像素。
+ANativeWindow_getHeight	Retrieves the window surface height in pixels.	获取窗口表面高度，单位为像素。
+ANativeWindow_getFormat	Retrieves the pixel format of the window buffers.	获取窗口缓冲区的像素格式。
+ANativeWindow_lock	Locks the next window buffer for drawing.	锁定下一个窗口缓冲区以进行绘制。
+ANativeWindow_unlockAndPost	Unlocks the buffer and submits it for display.	解锁缓冲区并提交显示。
+# Header-level context for declarations with no individual note.
+@unistd	File descriptors, processes and system configuration	文件描述符、进程与系统配置
+@pthread	POSIX threads and synchronization	POSIX 线程与同步
+@dirent	Directory enumeration	目录枚举
+@dlfcn	Dynamic library loading and symbol lookup	动态库加载和符号查找
+@fcntl	File access and descriptor control	文件访问与描述符控制
+@math	Floating-point math	浮点数学运算
+@stdlib	C runtime utilities	C 运行库工具
+@stdio	C stream I/O and formatting	C 流式输入输出与格式化
+@string @strings	Byte strings and memory operations	字节串与内存操作
+@time	Clock and calendar operations	时钟与日历
+@poll @select @epoll @event @eventfd	I/O readiness and event notification	I/O 就绪与事件通知
+@socket @in	Socket communication	套接字通信
+@inet	Network address conversion	网络地址转换
+@netdb	Host, address and service lookup	主机、地址与服务查找
+@mman	Virtual memory and file mappings	虚拟内存与文件映射
+@stat	File metadata and permissions	文件元数据与权限
+@resource	Resource usage and limits	资源用量与限制
+@sched	Thread and process scheduling	线程与进程调度
+@inotify	File system change notifications	文件系统变更通知
+@timerfd	File descriptor timers	文件描述符定时器
+@uio	Vectored input and output	分散读取与聚集写入
+@mach_time	Mach clock services	Mach 时钟服务
+@mach_host	Mach host services	Mach 主机服务
+@configuration	Android resource configuration	Android 资源配置
+@asset_manager	Application assets	应用资源管理
+@native_window	Native windows and surface buffers	原生窗口与表面缓冲区
+@looper	Native event loop	原生事件循环
+@sensor	Sensor discovery and event queues	传感器枚举与事件队列
+# Math functions share notes across the matching SDK precision variants.
+acos acosf acosf32 acosf32x acosf64	Computes the inverse cosine in radians.	计算反余弦，结果以弧度表示。
+asin asinf asinf32 asinf32x asinf64	Computes the inverse sine in radians.	计算反正弦，结果以弧度表示。
+atan atanf atanf32 atanf32x atanf64	Computes the inverse tangent in radians.	计算反正切，结果以弧度表示。
+atan2 atan2f atan2f32 atan2f32x atan2f64	Computes the angle of the point (`x`, `y`) in radians, using both signs to determine the quadrant.	计算点 (`x`, `y`) 的方位角，根据两个参数的符号确定象限，结果以弧度表示。
+atan2.y atan2f.y atan2f32.y atan2f32x.y atan2f64.y	Vertical coordinate. Passed first.	纵坐标，作为第一个参数传入。
+atan2.x atan2f.x atan2f32.x atan2f32x.x atan2f64.x	Horizontal coordinate. Passed second.	横坐标，作为第二个参数传入。
+sin sinf sinf32 sinf32x sinf64	Computes the sine of an angle in radians.	计算以弧度表示的角的正弦。
+cos cosf cosf32 cosf32x cosf64	Computes the cosine of an angle in radians.	计算以弧度表示的角的余弦。
+tan tanf tanf32 tanf32x tanf64	Computes the tangent of an angle in radians.	计算以弧度表示的角的正切。
+sincos sincosf sincosf32 sincosf32x sincosf64	Computes the sine and cosine of the same angle in radians.	同时计算同一弧度值的正弦和余弦。
+sin.x sinf.x sinf32.x sinf32x.x sinf64.x cos.x cosf.x cosf32.x cosf32x.x cosf64.x tan.x tanf.x tanf32.x tanf32x.x tanf64.x sincos.x sincosf.x sincosf32.x sincosf32x.x sincosf64.x	Angle in radians.	角度值，单位为弧度。
+sincos.sinx sincosf.sinx sincosf32.sinx sincosf32x.sinx sincosf64.sinx	Receives the sine.	接收正弦值。
+sincos.cosx sincosf.cosx sincosf32.cosx sincosf32x.cosx sincosf64.cosx	Receives the cosine.	接收余弦值。
+sinh sinhf sinhf32 sinhf32x sinhf64	Computes the hyperbolic sine.	计算双曲正弦。
+cosh coshf coshf32 coshf32x coshf64	Computes the hyperbolic cosine.	计算双曲余弦。
+tanh tanhf tanhf32 tanhf32x tanhf64	Computes the hyperbolic tangent.	计算双曲正切。
+asinh asinhf asinhf32 asinhf32x asinhf64	Computes the inverse hyperbolic sine.	计算反双曲正弦。
+acosh acoshf acoshf32 acoshf32x acoshf64	Computes the inverse hyperbolic cosine.	计算反双曲余弦。
+atanh atanhf atanhf32 atanhf32x atanhf64	Computes the inverse hyperbolic tangent.	计算反双曲正切。
+sqrt sqrtf sqrtf32 sqrtf32x sqrtf64	Computes the nonnegative square root.	计算非负平方根。
+sqrt.x sqrtf.x sqrtf32.x sqrtf32x.x sqrtf64.x	Value whose square root is requested. A negative finite input causes a domain error.	被开方数。有限负数会引发定义域错误。
+cbrt cbrtf cbrtf32 cbrtf32x cbrtf64	Computes the real cube root, including for negative inputs.	计算实数立方根，允许负数输入。
+hypot hypotf hypotf32 hypotf32x hypotf64	Computes the length of a two-dimensional vector while avoiding unnecessary intermediate overflow.	计算二维向量的长度，避免中间结果不必要的溢出。
+pow powf powf32 powf32x powf64	Raises a base to a power.	计算指定底数的幂。
+pow.x powf.x powf32.x powf32x.x powf64.x	Base.	底数。
+pow.y powf.y powf32.y powf32x.y powf64.y	Exponent.	指数。
+exp expf expf32 expf32x expf64	Computes `e` raised to the supplied power.	计算以自然常数 `e` 为底的指数函数。
+exp2 exp2f exp2f32 exp2f32x exp2f64	Computes two raised to the supplied power.	计算以 2 为底的指数函数。
+exp10 exp10f exp10f32 exp10f32x exp10f64	Computes ten raised to the supplied power.	计算以 10 为底的指数函数。
+expm1 expm1f expm1f32 expm1f32x expm1f64	Computes `exp(x) - 1` accurately for values near zero.	计算 `exp(x) - 1`，在输入接近 0 时保持精度。
+log logf logf32 logf32x logf64	Computes the natural logarithm.	计算自然对数。
+log10 log10f log10f32 log10f32x log10f64	Computes the base-10 logarithm.	计算以 10 为底的对数。
+log2 log2f log2f32 log2f32x log2f64	Computes the base-2 logarithm.	计算以 2 为底的对数。
+log1p log1pf log1pf32 log1pf32x log1pf64	Computes `log(1 + x)` accurately for values near zero.	计算 `log(1 + x)`，在输入接近 0 时保持精度。
+fabs fabsf fabsf32 fabsf32x fabsf64	Returns the absolute value.	返回绝对值。
+fma fmaf fmaf32 fmaf32x fmaf64	Computes `x * y + z` with a single rounding step.	计算 `x * y + z`，整个过程只舍入一次。
+fma.x fmaf.x fmaf32.x fmaf32x.x fmaf64.x fma.y fmaf.y fmaf32.y fmaf32x.y fmaf64.y	Multiplicand.	乘法因子。
+fma.z fmaf.z fmaf32.z fmaf32x.z fmaf64.z	Addend.	加数。
+fmod fmodf fmodf32 fmodf32x fmodf64	Returns the remainder after division with the quotient truncated toward zero.	将商向零截断后，返回相应的除法余数。
+remainder remainderf remainderf32 remainderf32x remainderf64 drem dremf	Returns the remainder using the nearest integer quotient, with ties to even.	按最近整数取商并返回余数，恰好居中时取偶数商。
+remquo remquof remquof32 remquof32x remquof64	Computes the remainder and stores low-order bits of the quotient.	计算余数并输出商的低位信息。
+fmod.x fmodf.x fmodf32.x fmodf32x.x fmodf64.x remainder.x remainderf.x remainderf32.x remainderf32x.x remainderf64.x remquo.x remquof.x remquof32.x remquof32x.x remquof64.x	Dividend.	被除数。
+fmod.y fmodf.y fmodf32.y fmodf32x.y fmodf64.y remainder.y remainderf.y remainderf32.y remainderf32x.y remainderf64.y remquo.y remquof.y remquof32.y remquof32x.y remquof64.y	Divisor.	除数。
+fdim fdimf fdimf32 fdimf32x fdimf64	Returns the positive difference between the arguments, or zero when the first is no greater.	计算两个参数的正差值，第一项不大于第二项时返回 0。
+fmax fmaxf fmaxf32 fmaxf32x fmaxf64 fmaximum fmaximumf fmaximumf32 fmaximumf32x fmaximumf64 fmaximum_num fmaximum_numf fmaximum_numf32 fmaximum_numf32x fmaximum_numf64	Selects the larger of two numeric values.	选取两个数值中的较大值。
+fmin fminf fminf32 fminf32x fminf64 fminimum fminimumf fminimumf32 fminimumf32x fminimumf64 fminimum_num fminimum_numf fminimum_numf32 fminimum_numf32x fminimum_numf64	Selects the smaller of two numeric values.	选取两个数值中的较小值。
+fmaxmag fmaxmagf fmaxmagf32 fmaxmagf32x fmaxmagf64 fmaximum_mag fmaximum_magf fmaximum_magf32 fmaximum_magf32x fmaximum_magf64 fmaximum_mag_num fmaximum_mag_numf fmaximum_mag_numf32 fmaximum_mag_numf32x fmaximum_mag_numf64	Selects the value with the greater magnitude.	选取绝对值较大的数。
+fminmag fminmagf fminmagf32 fminmagf32x fminmagf64 fminimum_mag fminimum_magf fminimum_magf32 fminimum_magf32x fminimum_magf64 fminimum_mag_num fminimum_mag_numf fminimum_mag_numf32 fminimum_mag_numf32x fminimum_mag_numf64	Selects the value with the smaller magnitude.	选取绝对值较小的数。
+ceil ceilf ceilf32 ceilf32x ceilf64	Rounds toward positive infinity.	向正无穷取整。
+floor floorf floorf32 floorf32x floorf64	Rounds toward negative infinity.	向负无穷取整。
+trunc truncf truncf32 truncf32x truncf64	Discards the fractional part by rounding toward zero.	向零取整，舍去小数部分。
+round roundf roundf32 roundf32x roundf64 lround lroundf lroundf32 lroundf32x lroundf64 llround llroundf llroundf32 llroundf32x llroundf64	Rounds to the nearest integer, with halfway cases away from zero.	舍入到最近的整数，恰好居中时向远离 0 的方向舍入。
+roundeven roundevenf roundevenf32 roundevenf32x roundevenf64	Rounds to the nearest integer, with ties to even.	舍入到最近的整数，恰好居中时取偶数。
+nearbyint nearbyintf nearbyintf32 nearbyintf32x nearbyintf64	Rounds using the current rounding direction without raising the inexact exception.	按当前舍入方向取整，不引发不精确异常。
+rint rintf rintf32 rintf32x rintf64 lrint lrintf lrintf32 lrintf32x lrintf64 llrint llrintf llrintf32 llrintf32x llrintf64	Rounds to an integer using the current rounding direction.	按当前舍入方向取整。
+modf modff modff32 modff32x modff64	Splits a floating-point value into integral and fractional parts.	分离浮点数的整数部分和小数部分。
+modf.integral_part modff.integral_part modff32.integral_part modff32x.integral_part modff64.integral_part	Receives the integral part, rounded toward zero.	接收向零截断得到的整数部分。
+modf@return modff@return modff32@return modff32x@return modff64@return	The fractional part with the sign of the input.	与输入同号的小数部分。
+frexp frexpf frexpf32 frexpf32x frexpf64	Decomposes a number into a fraction and a power of two.	将数值分解为尾数与 2 的幂的乘积。
+frexp.exponent frexpf.exponent frexpf32.exponent frexpf32x.exponent frexpf64.exponent	Receives the exponent of two.	接收以 2 为底的指数。
+ldexp ldexpf ldexpf32 ldexpf32x ldexpf64	Multiplies a value by a power of two.	将数值乘以 2 的指定次幂。
+scalb scalbf scalbn scalbnf scalbnf32 scalbnf32x scalbnf64 scalbln scalblnf scalblnf32 scalblnf32x scalblnf64	Scales a floating-point number by a power of its radix.	将浮点数乘以浮点基数的指定次幂。
+copysign copysignf copysignf32 copysignf32x copysignf64	Combines the magnitude of the first argument with the sign of the second.	取第一个参数的绝对值和第二个参数的符号组成结果。
+logb logbf logbf32 logbf32x logbf64 ilogb ilogbf ilogbf32 ilogbf32x ilogbf64 llogb llogbf llogbf32 llogbf32x llogbf64	Extracts the floating-point exponent.	提取浮点数的指数。
+nextafter nextafterf nextafterf32 nextafterf32x nextafterf64	Returns the next representable value toward the second argument when the arguments differ.	两参数不相等时，返回从第一项朝第二项方向的下一个可表示值。
+nextup nextupf nextupf32 nextupf32x nextupf64	Returns the next representable value toward positive infinity.	返回朝正无穷方向的下一个可表示值。
+nextdown nextdownf nextdownf32 nextdownf32x nextdownf64	Returns the next representable value toward negative infinity.	返回朝负无穷方向的下一个可表示值。
+isnan isnanf	Tests for a NaN value.	判断输入是否为 NaN。
+isinf isinff	Tests for positive or negative infinity.	判断输入是否为正无穷或负无穷。
+finite finitef	Tests whether the value is finite.	判断输入是否为有限数。
+nan nanf nanf32 nanf32x nanf64	Constructs a quiet NaN.	构造静默 NaN。
+erf erff erff32 erff32x erff64	Computes the error function.	计算误差函数。
+erfc erfcf erfcf32 erfcf32x erfcf64	Computes the complementary error function.	计算互补误差函数。
+tgamma tgammaf tgammaf32 tgammaf32x tgammaf64	Computes the gamma function.	计算伽马函数。
+lgamma lgammaf lgammaf32 lgammaf32x lgammaf64	Computes the natural logarithm of the absolute value of the gamma function.	计算伽马函数绝对值的自然对数。
+j0 j0f j0f32 j0f32x j0f64 j1 j1f j1f32 j1f32x j1f64 jn jnf jnf32 jnf32x jnf64	Evaluates a Bessel function of the first kind.	计算第一类贝塞尔函数。
+y0 y0f y0f32 y0f32x y0f64 y1 y1f y1f32 y1f32x y1f64 yn ynf ynf32 ynf32x ynf64	Evaluates a Bessel function of the second kind.	计算第二类贝塞尔函数。
+# Threads, clocks and process environment
+pthread_attr_init	Initializes thread creation attributes with their default values.	使用默认值初始化线程创建属性。
+pthread_attr_destroy	Releases resources associated with a thread attribute object.	释放线程属性对象关联的资源。
+pthread_attr_getstacksize	Retrieves the stack size configured for a new thread in bytes.	读取为新线程配置的栈大小，单位为字节。
+pthread_attr_setstacksize	Sets the stack size for a new thread in bytes.	设置新线程的栈大小，单位为字节。
+pthread_attr_getstack	Retrieves the configured stack address and size.	读取已配置的栈地址和大小。
+pthread_attr_setstack	Specifies storage for the new thread's stack.	指定新线程使用的栈存储区。
+pthread_attr_setdetachstate	Selects whether new threads start detached or joinable.	设置新线程的初始分离状态。
+pthread_attr_getdetachstate	Reads the configured detach state.	读取已配置的分离状态。
+pthread_attr_getguardsize	Reads the configured stack guard size in bytes.	读取栈保护区大小，单位为字节。
+pthread_attr_setguardsize	Sets the requested stack guard size in bytes.	设置期望的栈保护区大小，单位为字节。
+pthread_detach	Allows the thread's resources to be reclaimed at termination without a join.	让线程退出时自动回收资源，无须等待汇合。
+pthread_exit	Terminates the calling thread and supplies its result to a joining thread.	结束调用线程，将结果提供给等待汇合的线程。
+pthread_equal	Tests whether two identifiers designate the same thread.	判断两个标识符是否表示同一线程。
+pthread_equal@return	Nonzero for the same thread, otherwise zero.	表示同一线程时返回非零，否则返回 0。
+pthread_cancel	Requests cancellation of another thread.	向目标线程发出取消请求。
+pthread_testcancel	Checks for a pending cancellation request at a cancellation point.	在取消点检查待处理的取消请求。
+pthread_key_create	Creates a key for thread-specific data.	创建线程局部数据键。
+pthread_key_delete	Deletes a thread-specific data key without calling its destructors.	删除线程局部数据键，不调用其析构函数。
+pthread_getspecific	Retrieves the calling thread's value for the key.	读取当前线程与指定键关联的值。
+pthread_setspecific	Associates a value with a key in the calling thread.	在当前线程中为指定键设置关联值。
+pthread_once	Runs an initialization routine once for the shared control object.	针对共享控制对象只执行一次初始化过程。
+pthread_mutex_trylock	Attempts to acquire the mutex without waiting.	尝试获取互斥锁，无法立即获取时直接返回。
+pthread_mutex_timedlock	Waits for a mutex until an absolute deadline.	等待获取互斥锁，最迟等到指定的绝对时刻。
+pthread_cond_init	Initializes a condition variable.	初始化条件变量。
+pthread_cond_destroy	Destroys a condition variable after waiters have left.	在没有等待者时销毁条件变量。
+pthread_cond_signal	Wakes at least one thread waiting on the condition variable, if any.	有等待者时，唤醒至少一个等待该条件变量的线程。
+pthread_cond_broadcast	Wakes all threads waiting on the condition variable.	唤醒等待该条件变量的所有线程。
+pthread_cond_wait	Atomically releases the mutex and waits on the condition variable. Reacquires the mutex before returning normally.	原子地释放互斥锁并等待条件变量，正常返回前重新获取互斥锁。
+pthread_cond_timedwait	Waits on a condition variable until signaled or an absolute deadline expires.	等待条件变量被通知或到达绝对截止时刻。
+pthread_cond_wait@note pthread_cond_timedwait@note	Recheck the predicate while holding the mutex after each wakeup.	每次唤醒后，持有互斥锁重新检查等待条件。
+pthread_rwlock_init	Initializes a read-write lock.	初始化读写锁。
+pthread_rwlock_destroy	Destroys an unused read-write lock.	销毁不再使用的读写锁。
+pthread_rwlock_rdlock	Acquires a shared read lock, waiting if necessary.	获取共享读锁，必要时等待。
+pthread_rwlock_wrlock	Acquires an exclusive write lock, waiting if necessary.	获取独占写锁，必要时等待。
+pthread_rwlock_tryrdlock	Attempts to acquire a read lock without blocking.	以非阻塞方式尝试获取读锁。
+pthread_rwlock_trywrlock	Attempts to acquire a write lock without blocking.	以非阻塞方式尝试获取写锁。
+pthread_rwlock_unlock	Releases a read or write lock held by the calling thread.	释放当前线程持有的读锁或写锁。
+*.mutex	Address of the mutex object.	互斥锁对象的地址。
+*.rwlock	Address of the read-write lock.	读写锁的地址。
+*.pid	Process identifier.	进程标识符。
+pthread_cond_wait.cond pthread_cond_timedwait.cond pthread_cond_init.cond pthread_cond_destroy.cond pthread_cond_signal.cond pthread_cond_broadcast.cond	Address of the condition variable.	条件变量的地址。
+pthread_attr_init@return pthread_attr_destroy@return pthread_detach@return pthread_once@return pthread_key_create@return pthread_key_delete@return pthread_setspecific@return pthread_cond_init@return pthread_cond_destroy@return pthread_cond_signal@return pthread_cond_broadcast@return pthread_cond_wait@return pthread_cond_timedwait@return pthread_rwlock_init@return pthread_rwlock_destroy@return pthread_rwlock_rdlock@return pthread_rwlock_wrlock@return pthread_rwlock_unlock@return	Zero on success, otherwise an error number.	成功返回 0，否则直接返回错误编号。
+getenv	Finds an environment variable in the current process.	在当前进程中查找环境变量。
+getenv@return	A borrowed value, or null if the variable is absent. Changes to the environment can invalidate the pointer.	返回借用的变量值，不存在时返回空指针。环境发生变化后指针可能失效。
+setenv	Adds or conditionally replaces an environment variable.	添加环境变量，或按选项替换已有值。
+unsetenv	Removes a variable from the process environment.	从进程环境中移除指定变量。
+gethostname	Copies the system host name into a buffer.	将系统主机名复制到缓冲区。
+getpagesize	Returns the system page size in bytes.	返回系统页大小，单位为字节。
+sysconf	Queries a system configuration limit or option at run time.	在运行时查询系统配置限制或选项。
+pathconf fpathconf	Queries a configuration limit or option associated with a file.	查询与指定文件关联的配置限制或选项。
+sysconf@return pathconf@return fpathconf@return	The queried value. To distinguish an indeterminate limit from an error, clear `errno` before calling and check it if the result is `-1`.	返回查询值。调用前清零 `errno`，返回 `-1` 时检查它，以区分未确定的限制与错误。
+getgroups	Retrieves the supplementary group IDs of the calling process.	获取调用进程的附加组 ID 列表。
+getpgrp	Returns the calling process's process group ID.	返回调用进程所属的进程组 ID。
+getpgid	Retrieves a process group ID for the specified process.	查询指定进程的进程组 ID。
+getlogin getlogin_r	Retrieves the login name associated with the controlling terminal.	获取控制终端关联的登录名。
+getsid	Retrieves the session ID of a process.	查询进程的会话 ID。
+getusershell	Reads the next entry from the list of valid login shells.	读取有效登录 Shell 列表的下一项。
+setusershell	Rewinds the list of valid login shells.	将有效登录 Shell 列表重置到开头。
+endusershell	Closes the list of valid login shells.	关闭有效登录 Shell 列表。
+mkdtemp	Creates a unique directory and writes the chosen name back to the template.	创建名称唯一的目录，将实际名称写回模板。
+mkstemp mkstemps mkostemp mkostemps	Creates and opens a temporary file using a writable name template.	使用可写的名称模板创建并打开临时文件。
+pause	Suspends the calling thread until a signal is delivered.	挂起调用线程，等待信号到达。
+sync	Requests writeback of pending file system changes.	请求写回文件系统中待处理的更改。
+ttyname ttyname_r	Retrieves the path of the terminal associated with a descriptor.	获取描述符对应的终端设备路径。
+dirfd	Retrieves the descriptor owned by a directory stream.	获取目录流持有的文件描述符。
+fdopendir	Opens a directory stream that takes over the descriptor on success.	打开目录流，成功时由目录流接管描述符。
+fdopendir.dir_fd	Open directory descriptor. After success use `closedir` to release it.	已打开的目录描述符。成功后用 `closedir` 释放。

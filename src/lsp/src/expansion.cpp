@@ -19,7 +19,14 @@ namespace jvav {
     std::string analysis::instance_title(const name_target& target) const {
         if (const auto* id = std::get_if<symbol_id>(&target)) {
             const auto& unit = context.files[id->file_index];
-            return instance_name(context[*id].name_span.text(*files[id->file_index].text), unit.function_arguments.at(id->index));
+            const auto arguments = call_template_arguments(*id);
+            const auto name = context[*id].name_span.text(*files[id->file_index].text);
+            std::string title;
+            if (context.function_syntax(*id).has_receiver() && unit.function_arguments.at(id->index).size() > arguments.size()) {
+                const auto& method = std::get<function_symbol>(context[*id].value);
+                title = context.declarations.spelling(std::get<parameter_symbol>(context[method.parameters.front()].value).type) + ".";
+            }
+            return title + (arguments.empty() ? std::string(name) : instance_name(name, arguments));
         }
         const auto type = std::get<type_symbol>(target);
         const auto& record = context.declarations.native_definition(type);
@@ -146,13 +153,12 @@ namespace jvav {
             const auto& call = std::get<call_expression>(node.value);
             const auto id = unit.symbol_for(site.expression);
             if (!id) return {};
-            const auto& args = context.files[id->file_index].function_arguments;
-            const auto found = args.find(id->index);
+            const auto args = call_template_arguments(*id);
             const auto supplied = call.template_arguments.size();
-            if (found == args.end() || supplied >= found->second.size()) return {};
+            if (supplied >= args.size()) return {};
             const auto anchor = supplied ? tree[call.template_arguments.back()].span : call.name;
             return expression_hint{ site.kind, anchor.offset + anchor.length,
-                instance_name("", std::span(found->second).subspan(supplied)), {}, supplied != 0 };
+                instance_name("", args.subspan(supplied)), {}, supplied != 0 };
         }
 
         const auto* value = unit.expression_for(site.expression);
@@ -217,10 +223,38 @@ namespace jvav {
         std::string out = for_edit ? "" : "// " + title + "\n";
         if (const auto* type = std::get_if<type_symbol>(&target)) {
             const auto& record = decls.native_definition(*type);
-            out += is_class_type(*type) ? "class " : "struct ";
-            out += title + " {\n";
+            if (for_edit && (record.hierarchy() || record.has_destructor || record.is_interface || !record.variants.empty() || !record.enum_owner.empty())) return {};
+            if (record.final_ && record.variants.empty() && record.enum_owner.empty()) out += "final ";
+            if (record.abstract && !record.is_interface) out += "abstract ";
+            out += record.is_interface ? "interface " : !record.variants.empty() ? "enum " : is_class_type(*type) ? "class " : "struct ";
+            if (!record.enum_owner.empty()) out += record.enum_owner + ".";
+            out += title;
+            if (record.base != type_symbol::error) out += " : " + decls.spelling(record.base);
+            out += " {\n";
             for (std::size_t i = 0; i < record.fields.size(); ++i) {
                 out += "    ";
+                if (i < record.variants.size()) {
+                    const auto& variant = record.variants[i];
+                    out += variant.name;
+                    if (variant.arity) {
+                        const auto& payload = decls.native_definition(record.fields[i].second);
+                        const auto& fields = payload.fields;
+                        const auto& syntax = std::get<native_type_declaration>(definition({payload.file_index, payload.node_index}).value);
+                        out += "(";
+                        for (std::size_t j = 0; j < fields.size(); ++j) {
+                            if (j) out += ", ";
+                            if (syntax.fields->at(j).name.length) out += fields[j].first + ": ";
+                            out += decls.spelling(fields[j].second);
+                        }
+                        out += ")";
+                    }
+                    out += i + 1 < record.fields.size() ? ",\n" : "\n";
+                    continue;
+                }
+                if (i < record.visibility.size() && record.visibility[i] != member_visibility::public_) {
+                    out += visibility_spelling(record.visibility[i]);
+                    out += " ";
+                }
                 out += field_specifier(record.access[i]);
                 out += " ";
                 out += record.fields[i].first + ": " + decls.spelling(record.fields[i].second);
@@ -262,13 +296,19 @@ namespace jvav {
             if (param != explicit_parameters.front()) out += ", ";
             const auto& info = std::get<parameter_symbol>(context[param].value);
             if (info.requires_constant) out += "constexpr ";
+            if (info.reference) out += info.borrow == borrow_kind::mut ? "mut ref " : "ref ";
             out += local_name(param) + ": ";
-            if (info.borrow != borrow_kind::none) out += info.borrow == borrow_kind::mut ? "mut " : "view ";
+            if (!info.reference && info.borrow != borrow_kind::none) out += info.borrow == borrow_kind::mut ? "mut " : "view ";
             const auto scalar = context[param].scalar;
             out += scalar ? decls.scalars[*scalar].name : decls.spelling(info.type);
         }
         out += ")";
-        if (syntax.return_type) out += ": " + (context[id].scalar ? decls.scalars[*context[id].scalar].name : decls.spelling(fn.return_type));
+        if (syntax.return_type) {
+            out += ": ";
+            if (syntax.result_reference != borrow_kind::none) out += syntax.result_reference == borrow_kind::mut ? "mut ref " : "ref ";
+            out += context[id].scalar ? decls.scalars[*context[id].scalar].name : decls.spelling(fn.return_type);
+        }
+        out += result_sources_clause(id);
         out += " ";
         if (!syntax.body()) return out;
         // Print the actual post-substitution tree. In particular, many pack
@@ -309,7 +349,8 @@ namespace jvav {
                 out += "}";
             } else if (const auto* local = std::get_if<variable_declaration>(&v)) {
                 if (local->requires_constant) out += "constexpr ";
-                out += local->keyword == token_kind::val_keyword ? "val " : "var ";
+                if (local->explicit_alias) out += local->keyword == token_kind::val_keyword ? "ref " : "mut ref ";
+                else out += local->keyword == token_kind::val_keyword ? "val " : "var ";
                 out += local->name.text(text);
                 if (local->type && symbol) {
                     const auto& var = std::get<variable_symbol>(context[*symbol].value);
@@ -317,6 +358,12 @@ namespace jvav {
                 }
                 out += " = ";
                 print(local->initializer);
+            } else if (const auto* control = std::get_if<control_expression>(&v)) {
+                if (control->kind == control_kind::block) out += "do ";
+                print(control->statement);
+            } else if (const auto* jump = std::get_if<break_statement>(&v)) {
+                out += "break";
+                if (jump->expression) { out += " "; print(*jump->expression); }
             } else if (const auto* jump = std::get_if<return_statement>(&v)) {
                 out += "return";
                 if (jump->expression) {
@@ -329,6 +376,18 @@ namespace jvav {
                 if (stmt->requires_constant) out += "constexpr ";
                 print(stmt->expression);
             } else if (const auto* selection = std::get_if<match_statement>(&v)) {
+                if (selection->form == match_form::value && !selection->subject && selection->arms.empty() && selection->fallback) {
+                    print(*selection->fallback);
+                    return;
+                }
+                if (selection->form == match_form::value && !selection->subject && selection->arms.size() == 1 && selection->fallback &&
+                    selection->arms.front().tests.size() == 1 && !selection->arms.front().guard && !n.span.text(text).starts_with("match")) {
+                    const auto& arm = selection->arms.front();
+                    out += "(";
+                    print(arm.tests.front()); out += " ? "; print(arm.body); out += " : "; print(*selection->fallback);
+                    out += ")";
+                    return;
+                }
                 const auto returned = selection->form == match_form::result;
                 if (returned) out += "return ";
                 out += "match";
@@ -339,7 +398,9 @@ namespace jvav {
                 out += " {";
                 auto arm_body = [&](node_id body) {
                     out += " -> ";
-                    if (returned) body = *std::get<return_statement>(tree[body].value).expression;
+                    if (returned) {
+                        if (const auto* jump = std::get_if<return_statement>(&tree[body].value); jump && jump->expression) body = *jump->expression;
+                    }
                     print(body);
                 };
                 ++indent;
@@ -351,15 +412,18 @@ namespace jvav {
                             print(test);
                             continue;
                         }
-                        const auto& op = std::get<binary_expression>(tree[test].value);
-                        if (op.operation == token_kind::double_equals) print(op.right);
+                        const auto* comparison = std::get_if<binary_expression>(&tree[test].value);
+                        if (!comparison) { out += tree[test].span.text(text); continue; }
+                        const auto& op = *comparison;
+                        if (op.match_label && tree[test].span.text(text).starts_with("val ")) out += tree[test].span.text(text);
+                        else if (op.operation == token_kind::double_equals) print(op.right);
                         else {
                             print(std::get<binary_expression>(tree[op.left].value).right);
                             out += op.operator_span.text(text);
                             print(std::get<binary_expression>(tree[op.right].value).right);
                         }
                     }
-                    if (!arm.bindings.empty()) {
+                    if (!arm.bindings.empty() && !std::get<variable_declaration>(tree[arm.bindings.front()].value).match_receiver) {
                         out += "val { ";
                         for (auto binding : arm.bindings) {
                             if (binding.index != arm.bindings.front().index) out += ", ";
@@ -413,7 +477,7 @@ namespace jvav {
                 out += " ";
                 body(attempt->body);
                 for (const auto& handler : attempt->handlers) {
-                    out += attempt->kind == try_kind::fallback ? " ?? " : " catch ";
+                    out += attempt->kind == try_kind::fallback ? " ?: " : " catch ";
                     if (handler.pattern) {
                         out += "(";
                         if (handler.binding) {
@@ -435,8 +499,21 @@ namespace jvav {
             } else if (const auto* op = std::get_if<binary_expression>(&v)) {
                 out += "("; print(op->left); out += " "; out += op->operator_text(text); out += " "; print(op->right); out += ")";
             } else if (const auto* assign = std::get_if<assignment_expression>(&v)) {
-                print(assign->target); out += " "; out += assign->operator_span.text(text); out += " "; print(assign->value);
+                if (assign->increment) {
+                    if (!assign->postfix) out += assign->operator_span.text(text);
+                    print(assign->target);
+                    if (assign->postfix) out += assign->operator_span.text(text);
+                } else {
+                    print(assign->target); out += " "; out += assign->operator_span.text(text); out += " "; print(assign->value);
+                }
             } else if (const auto* call = std::get_if<call_expression>(&v)) {
+                if (symbol && std::holds_alternative<function_symbol>(context[*symbol].value) &&
+                    context.function_syntax(*symbol).overloaded_operator != token_kind::bad_token) {
+                    // The name of an implicit conversion is the whole operand.
+                    // Keep the written operator form, including [] and []=.
+                    out += n.span.text(text);
+                    return;
+                }
                 if (call->invoke_value && !call->arguments.empty()) {
                     print(call->arguments.front());
                     out += "("; list(std::span(call->arguments).subspan(1)); out += ")";
@@ -458,9 +535,9 @@ namespace jvav {
                 const auto prefix = path.substr(0, path.size() - short_name(path).size());
                 if (symbol && context.files[symbol->file_index].function_arguments.contains(symbol->index)) {
                     out += prefix;
-                    auto callee = instance_title(*symbol);
-                    if (callee.ends_with("<>")) callee.resize(callee.size() - 2);
-                    out += callee;
+                    const auto arguments = call_template_arguments(*symbol);
+                    const auto name = context[*symbol].name_span.text(*files[symbol->file_index].text);
+                    out += arguments.empty() ? std::string(name) : instance_name(name, arguments);
                 } else if (unit.record_constructors.contains(node.index)) {
                     out += prefix;
                     out += instance_title(unit.record_constructors.at(node.index));
@@ -472,15 +549,32 @@ namespace jvav {
             } else if (const auto* group = std::get_if<parenthesized_expression>(&v)) {
                 out += "("; print(group->expression); out += ")";
             } else if (const auto* item = std::get_if<subscript_expression>(&v)) {
-                print(item->array); out += "["; print(item->index); out += "]";
+                print(item->array); out += "["; print(item->index);
+                for (auto index : item->additional) { out += ", "; print(index); }
+                out += "]";
             } else if (const auto* op = std::get_if<unary_expression>(&v)) {
                 if (op->operation == token_kind::dot) {
                     print(op->operand); out += "."; out += op->operator_span.text(text);
                 } else if (op->interval) {
                     print(op->operand); out += "["; print(op->interval->begin); out += "..<"; print(op->interval->end); out += "]";
-                } else {
-                    if (op->operation == token_kind::open_parenthesis && bound) out += "(" + decls.spelling(bound->type) + ")";
+                } else if (op->operation == token_kind::open_parenthesis) {
+                    out += "(";
+                    print(op->operand);
+                    switch (op->cast) {
+                        case cast_kind::convert: out += " as "; break;
+                        case cast_kind::checked: out += " as? "; break;
+                        case cast_kind::test: out += " is "; break;
+                        case cast_kind::negated_test: out += " !is "; break;
+                    }
+                    if (bound && op->cast == cast_kind::convert) out += decls.spelling(bound->type);
+                    else if (bound && op->cast == cast_kind::checked && is_optional(bound->type)) out += decls.spelling(optional_base(bound->type));
                     else out += op->operator_span.text(text);
+                    out += ")";
+                } else if (op->operation == token_kind::unwrap || op->operation == token_kind::safe_unwrap || op->operation == token_kind::safe_chain) {
+                    print(op->operand);
+                    if (op->operation != token_kind::safe_chain) out += op->operation == token_kind::unwrap ? "!!" : "?";
+                } else {
+                    out += op->operator_span.text(text);
                     print(op->operand);
                 }
             } else if (std::holds_alternative<literal_expression>(v) &&
@@ -499,8 +593,9 @@ namespace jvav {
         print = [&](node_id node) {
             if (++depth > 512 || out.size() > 2 * 1024 * 1024) throw std::length_error("Template preview exceeds display limit");
             const auto& n = tree[node];
-            if (n.unsafe_context && std::holds_alternative<block_statement>(n.value) &&
-                n.span.text(text).starts_with("unsafe")) out += "unsafe ";
+            if (n.unsafe_prefix) out += "unsafe ";
+            if (n.ref_prefix) out += "ref ";
+            if (n.move_prefix) out += "move ";
             render(node);
             --depth;
         };

@@ -328,7 +328,11 @@ assert items("static-method", "open")[0]["additionalTextEdits"][0]["newText"] ==
 assert items("short-namespace", "println")[0]["additionalTextEdits"][0]["newText"] == "import std.io\n"
 assert replies["namespace-fix"][0]["title"] == "Import std.io"
 assert items("extension", "saturating_add")[0]["additionalTextEdits"][0]["range"]["start"]["line"] == 1
-assert not items("extension", "fits_int") and replies["extension-fix"][0]["title"] == "Import std.numeric"
+# The int64 extension doesn't match int, but the free function accepts a
+# widening conversion of its first argument.
+fits, = items("extension", "fits_int")
+assert fits["additionalTextEdits"][0]["newText"] == "import std.numeric\n"
+assert replies["extension-fix"][0]["title"] == "Import std.numeric"
 assert "additionalTextEdits" not in items("imported-extension", "saturating_add")[0] and not replies["imported-fix"]
 assert items("workspace", "resize")[0]["additionalTextEdits"][0]["newText"] == "import tools\n"
 assert not items("workspace", "internal_only") and replies["constant-fix"][0]["title"] == "Import tools"

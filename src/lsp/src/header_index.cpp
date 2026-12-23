@@ -1,9 +1,12 @@
 #include <header_index.h>
 #include <code_analysis/lexer/lexer.h>
+#include <cpp_adapter.h>
 
 #include <algorithm>
+#include <chrono>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <tuple>
 
 namespace jvav {
@@ -40,6 +43,149 @@ namespace jvav {
                 name == "priority_queue" || name == "unordered_multiset" || name == "unordered_multimap") return 7;
             return 3;
         }
+
+        using parameter = header_index::parameter;
+        using type = mamba::type_symbol;
+
+        // The standard-library name index also contains macros, values and
+        // classes. Only add receiver shapes for callable families supported
+        // by the bridge. These are hints, never permission to make a call.
+        std::optional<parameter> standard_parameter(std::string_view header, std::string_view name, bool cpp) {
+            using enum parameter::kind;
+            auto one_of = [name](std::string_view words) {
+                while (!words.empty()) {
+                    const auto word = words.substr(0, words.find(' '));
+                    if (word == name) return true;
+                    words.remove_prefix(std::min(words.size(), word.size() + 1));
+                }
+                return false;
+            };
+            if (header == "algorithm" && one_of("min max clamp")) return parameter{algorithm};
+            if (header == "numeric") {
+                if (name == "gcd") return parameter{integral};
+                if (name == "lcm") return parameter{integral, type::error, true};
+                if (name == "midpoint") return parameter{arithmetic, type::error, true};
+            }
+            if (header == "bit") {
+                if (name == "byteswap") return parameter{integral, type::error, true};
+                if (one_of("bit_ceil bit_floor bit_width countl_one countl_zero countr_one countr_zero has_single_bit popcount rotl rotr"))
+                    return parameter{unsigned_integer, type::error, true};
+            }
+            if (header == "utility" && one_of("cmp_equal cmp_not_equal cmp_greater cmp_greater_equal cmp_less cmp_less_equal"))
+                return parameter{integral, type::error, true};
+            if (header == "string") {
+                if (name == "to_string") return parameter{arithmetic, type::error, true};
+                if (one_of("stod stoi stol stoll stoul stoull")) return parameter{concrete, type::string, true};
+            }
+            if (header == "cmath" || header == "math.h") {
+                if (one_of("acos acosh asin asinh atan atan2 atanh cbrt ceil copysign cos cosh erf erfc exp exp2 expm1 fabs fdim floor fma fmax fmin fmod hypot ilogb ldexp lgamma llrint llround log log10 log1p log2 logb lrint lround nearbyint nextafter pow remainder rint round scalbn scalbln sin sinh sqrt tan tanh tgamma trunc"))
+                    return cpp ? parameter{arithmetic, type::error, true} : parameter{concrete, type::real};
+                if (cpp && one_of("abs fpclassify isfinite isinf isnan isnormal signbit")) return parameter{arithmetic, type::error, true};
+                if (!cpp && one_of("frexp modf remquo")) return parameter{concrete, type::real, true};
+            }
+            // Darwin's C character classifiers are inline definitions, which
+            // the C importer deliberately skips.
+            if (header == "cctype") return parameter{arithmetic, type::error, true};
+#ifndef __APPLE__
+            if (header == "ctype.h") return parameter{concrete, type::integer};
+#endif
+            if (header == "cstdio" && name == "putchar") return parameter{arithmetic, type::error, true};
+            if (header == "cstdlib" && one_of("abs labs llabs srand")) return parameter{arithmetic, type::error, true};
+            constexpr auto characters = mamba::pointer_to(type::char8, 1);
+            if (header == "stdio.h") {
+                if (name == "putchar") return parameter{concrete, type::integer};
+                if (one_of("fputc putc ungetc")) return parameter{concrete, type::integer, true};
+                if (one_of("puts printf")) return parameter{concrete, characters};
+                if (one_of("fopen freopen perror remove rename scanf sscanf")) return parameter{concrete, characters, true};
+            }
+            if (header == "stdlib.h") {
+                if (one_of("abs div exit quick_exit")) return parameter{concrete, type::integer};
+                if (one_of("labs ldiv")) return parameter{concrete, mamba::lookup_type(mamba::cpp::scalar("long"))};
+                if (one_of("llabs lldiv")) return parameter{concrete, mamba::integer_type(64)};
+                if (name == "srand") return parameter{concrete, mamba::integer_type(32, true)};
+                if (one_of("atof atoi atol atoll strtod strtol strtoll strtoul strtoull getenv system")) return parameter{concrete, characters, true};
+                if (one_of("malloc calloc aligned_alloc")) return parameter{concrete, mamba::usize_type, true};
+                if (one_of("free realloc qsort")) return parameter{concrete, mamba::pointer_to(type::void_type), true};
+            }
+            if (header == "string.h") {
+                if (one_of("strlen strcmp")) return parameter{concrete, characters};
+                if (one_of("strchr strcoll strcspn strncmp strpbrk strrchr strspn strstr")) return parameter{concrete, characters, true};
+                if (one_of("strcat strcpy strncat strncpy strtok strxfrm")) return parameter{concrete, mamba::pointer_to(type::char8), true};
+                if (one_of("memchr memcmp")) return parameter{concrete, mamba::pointer_to(type::void_type, 1), true};
+                if (one_of("memcpy memmove memset")) return parameter{concrete, mamba::pointer_to(type::void_type), true};
+                if (name == "strerror") return parameter{concrete, type::integer, true};
+            }
+            if (header == "signal.h" && name == "raise") return parameter{concrete, type::integer};
+            if (header == "inttypes.h" && name == "imaxabs") return parameter{concrete, mamba::integer_type(64)};
+            if (header == "fenv.h" && one_of("feclearexcept feraiseexcept fesetround fetestexcept")) return parameter{concrete, type::integer};
+            return {};
+        }
+
+        using tokens = std::span<const std::string_view>;
+
+        // Normalize common C spellings once per declaration. An unrecognized
+        // name may come from a typedef in another file, so it is not proof
+        // that a particular scalar cannot be passed.
+        type scalar_type(tokens words) {
+            std::string spelling;
+            for (const auto word : words) {
+                if (word == "const" || word == "volatile" || word == "restrict" || word == "&" || word == "&&") continue;
+                if (word == ":" || word == "::") {
+                    spelling += word;
+                    continue;
+                }
+                if (!identifier(word)) break;
+                if (!spelling.empty() && !spelling.ends_with(':')) {
+                    if (word != "char" && word != "long" && word != "short" && word != "int" && word != "double") break;
+                    spelling += ' ';
+                }
+                spelling += word;
+            }
+            if (spelling == "_Bool") return type::boolean;
+            if (spelling == "signed") return type::integer;
+            if (spelling == "unsigned") return mamba::integer_type(32, true);
+            if (spelling.ends_with(" int") && spelling != "unsigned int" && spelling != "signed int") spelling.resize(spelling.size() - 4);
+            if (spelling.starts_with("signed ") && spelling != "signed char") spelling.erase(0, 7);
+            return mamba::lookup_type(mamba::cpp::scalar(spelling));
+        }
+
+        std::optional<parameter> first_parameter(tokens result, tokens arguments, bool cpp) {
+            using enum parameter::kind;
+            if (arguments.empty() || arguments.front() == "." || arguments.front() == "...") return {};
+            std::size_t end = 0;
+            for (std::size_t nesting = 0; end < arguments.size(); ++end) {
+                const auto word = arguments[end];
+                if (!nesting && (word == "," || word == "=")) break;
+                if (word == "(" || word == "<") ++nesting;
+                if ((word == ")" || word == ">") && nesting) --nesting;
+            }
+            const auto first = arguments.first(end);
+            if (first.empty()) return {};
+            const auto has = [](tokens list, std::string_view word) { return std::ranges::contains(list, word); };
+            if (!cpp && (has(result, "float") || has(arguments, "float"))) return {};
+            const auto pointers = std::ranges::count(first, "*") + has(first, "[");
+            if (cpp && pointers) return {}; // The C++ bridge cannot pass raw pointers.
+            if (has(first, "(")) return cpp ? parameter{cpp_value, type::error, true} : parameter{callback, type::error, true};
+            const bool unsafe = cpp || has(result, "*") || has(arguments, "*") || has(arguments, "[") || has(arguments, "...") || has(arguments, ".");
+            auto value = scalar_type(first);
+            if (value == type::void_type && !pointers) return {};
+            if (value == type::error) {
+                if (cpp) return parameter{cpp_value, type::error, true};
+                if (pointers) return parameter{pointer, type::error, true};
+                return parameter{has(first, "struct") ? record : alias, type::error, unsafe};
+            }
+            const auto star = std::ranges::find(first, "*");
+            const bool read_only = has(first.first(star - first.begin()), "const");
+            for (auto i = 0; i < pointers; ++i) value = mamba::pointer_to(value, !i && read_only);
+            if (value == type::error) return {};
+            return parameter{concrete, value, unsafe};
+        }
+    }
+
+    header_index::header_index() {
+        // No project or include directories. This immutable catalog is
+        // available while a workspace is still being scanned.
+        build();
     }
 
     header_index::header_index(std::span<const std::string> includes, std::string project, std::set<fs::path> directories, std::set<fs::path> nested)
@@ -48,7 +194,24 @@ namespace jvav {
     }
 
     void header_index::invalidate(const fs::path& path) {
+        std::lock_guard lock(access);
         if (source_file(path)) dirty = true;
+    }
+
+    bool header_index::pending() {
+        std::lock_guard lock(access);
+        return initial_scan.valid() && initial_scan.wait_for(std::chrono::seconds(0)) == std::future_status::timeout;
+    }
+
+    bool header_index::standard_cpp_import(std::string_view literal) const {
+        if (literal.size() < 3 || literal.front() != '<' || literal.back() != '>') return false;
+        const auto name = literal.substr(1, literal.size() - 2);
+        if (!std::ranges::any_of(standard_headers, [&](const auto& header) { return header.cpp && header.name == name; })) return false;
+        for (const auto& path : includes) {
+            std::error_code error;
+            if (fs::is_regular_file(fs::path(path) / name, error)) return false;
+        }
+        return true;
     }
 
     void header_index::index_standard(std::string_view name, std::string_view group, bool cpp, std::size_t file) {
@@ -61,6 +224,7 @@ namespace jvav {
             if (name == "iostream" && word != "cout" && word != "clog" && word != "cerr") continue;
             if (name == "ostream" && (word == "endl" || word == "ostream")) continue;
             symbols.push_back({std::string(word), {}, file, standard_kind(word, name, cpp), cpp});
+            symbols.back().first = standard_parameter(name, word, cpp);
         }
         if (name == "iostream") {
             symbols.push_back({"endl", {}, file, 21, true});
@@ -71,6 +235,7 @@ namespace jvav {
     void header_index::build() {
         headers.clear();
         symbols.clear();
+        receiver_groups.clear();
         std::set<fs::path> visited;
         std::set<std::string> configured;
         auto scan = [&](const fs::path& root, origin source, bool recursive) {
@@ -103,7 +268,7 @@ namespace jvav {
                 bytes -= size;
                 std::string text(size, '\0');
                 if (!std::ifstream(path, std::ios::binary).read(text.data(), size) || text.contains('\0')) continue;
-                headers.push_back({key, source});
+                headers.push_back({key, source, source == origin::include ? path : fs::path{}});
                 index_file(path, text, headers.size() - 1);
             }
         };
@@ -116,8 +281,25 @@ namespace jvav {
             index_standard(name, group, cpp, headers.size() - 1);
         }
         std::ranges::sort(symbols, [&](const auto& a, const auto& b) {
-            return std::tie(a.name, a.cpp, headers[a.file].name, a.owner) < std::tie(b.name, b.cpp, headers[b.file].name, b.owner);
+            return std::tie(a.name, a.cpp, headers[a.file].name, a.file, a.owner, a.kind) <
+                std::tie(b.name, b.cpp, headers[b.file].name, b.file, b.owner, b.kind);
         });
+        // A single import makes every overload available. Keep the name if
+        // any one of its first parameters is a possible match.
+        std::size_t count = 0;
+        for (std::size_t i = 0; i < symbols.size(); ++i) {
+            auto& entry = symbols[i];
+            const bool overload = count && symbols[count - 1].file == entry.file && symbols[count - 1].name == entry.name && symbols[count - 1].owner == entry.owner;
+            if (entry.first) {
+                const auto index = overload ? count - 1 : count;
+                auto& group = receiver_groups[{*entry.first, entry.cpp}];
+                if (group.empty() || group.back() != index) group.push_back(index);
+            }
+            if (overload) continue;
+            if (count != i) symbols[count] = std::move(entry);
+            ++count;
+        }
+        symbols.resize(count);
     }
 
     void header_index::index_file(const fs::path& path, std::string_view text, std::size_t file) {
@@ -197,15 +379,21 @@ namespace jvav {
                 }
                 if (!alias) start = i + 1;
             } else if (word == "(") {
-                if (i >= start + 2 && !contains(i, "=") && !contains(i, "typedef") &&
-                    (cpp || (!contains(i, "static") && !contains(i, "inline") && i + 1 < words.size() && words[i + 1] != ")")))
-                    add(words[i - 1], 3);
+                const auto open = i;
+                const bool function = i >= start + 2 && !contains(i, "=") && !contains(i, "typedef") &&
+                    (cpp || (!contains(i, "static") && !contains(i, "inline") && i + 1 < words.size() && words[i + 1] != ")"));
                 std::size_t depth = 1;
                 while (i + 1 < words.size() && depth) {
                     const auto current = words[++i];
                     if (current == "(") ++depth;
                     else if (current == ")") --depth;
                 }
+                if (!function) continue;
+                const auto count = symbols.size();
+                add(words[open - 1], 3);
+                if (depth || count == symbols.size()) continue;
+                const tokens declaration(words);
+                symbols.back().first = first_parameter(declaration.subspan(start, open - start - 1), declaration.subspan(open + 1, i - open - 1), cpp);
             } else if (i + 1 < words.size() && (word == "struct" || word == "class" || word == "using")) {
                 if (word == "class" && i && words[i - 1] == "<") continue;
                 if (word == "using" && (i + 2 >= words.size() || words[i + 2] != "=")) continue;
@@ -214,46 +402,81 @@ namespace jvav {
         }
     }
 
-    std::vector<header_index::match> header_index::find(const fs::path& directory, std::string_view qualifier, std::string_view prefix, bool types_only) {
+    std::vector<header_index::match> header_index::find(const fs::path& directory, std::string_view qualifier, std::string_view prefix, bool types_only, const accepts_receiver& accepts) {
+        if (accepts && pending()) {
+            static const header_index standard;
+            return standard.lookup(directory, qualifier, prefix, types_only, accepts, includes);
+        }
+        std::lock_guard lock(access);
         if (initial_scan.valid()) initial_scan.get();
         if (dirty) {
             build();
             dirty = false;
         }
+        return lookup(directory, qualifier, prefix, types_only, accepts);
+    }
+
+    std::vector<header_index::match> header_index::lookup(const fs::path& directory, std::string_view qualifier, std::string_view prefix, bool types_only, const accepts_receiver& accepts, std::span<const std::string> pending_includes) const {
         std::vector<match> result;
         std::set<std::pair<std::string_view, std::size_t>> seen;
         std::map<std::size_t, std::string> directives;
         auto directive = [&](const symbol& symbol) -> std::string {
-            const auto& [name, source] = headers[symbol.file];
+            const auto& [name, source, include_path] = headers[symbol.file];
             if (source == origin::local) {
                 auto relative = fs::path(name).lexically_relative(directory).generic_string();
                 if (relative.empty()) return {};
                 if (!relative.starts_with("../")) relative = "./" + relative;
                 return '"' + relative + '"';
             }
+            std::error_code error;
+            for (const auto& path : pending_includes) {
+                if (fs::is_regular_file(fs::path(path) / name, error)) return {};
+            }
             if (symbol.cpp && name.find_first_of(" \t") == name.npos) return '<' + name + '>';
             // A quoted include is looked up beside the Jvav source first.
-            std::error_code error;
-            if (!directory.empty() && fs::is_regular_file(directory / name, error)) return {};
+            if (!directory.empty() && directory / name != include_path && fs::is_regular_file(directory / name, error)) return {};
             return '"' + name + '"';
         };
-        const auto first = std::ranges::lower_bound(symbols, prefix, {}, &symbol::name);
-        for (auto it = first; it != symbols.end() && it->name.starts_with(prefix); ++it) {
-            const auto& [name, owner, file, kind, cpp] = *it;
-            if (types_only && kind != 7 && kind != 22) continue;
-            if (qualifier == "C" && cpp) continue;
-            if (!qualifier.empty() && qualifier != "C" && !cpp) continue;
-            if (qualifier.starts_with("cpp.") && qualifier.substr(4) != owner) continue;
-            if (qualifier.empty() && cpp && headers[file].source == origin::standard &&
-                it != symbols.begin() && (it - 1)->name == name && !(it - 1)->cpp && name != "clog") continue;
-            if (!seen.emplace(name, file).second) continue;
+        auto append = [&](auto it, bool unsafe) {
+            const auto& [name, owner, file, kind, cpp, first] = *it;
+            if (types_only && kind != 7 && kind != 22) return;
+            if (qualifier == "C" && cpp) return;
+            if (!qualifier.empty() && qualifier != "C" && !cpp) return;
+            if (qualifier.starts_with("cpp.") && qualifier.substr(4) != owner) return;
+            // Importing this file would expose multiple C++ namespaces with
+            // the same name. Keep only explicitly qualified suggestions.
+            if (cpp && !qualifier.starts_with("cpp.")) {
+                auto conflicts = [&](const symbol& other) { return other.file == file && other.name == name && other.owner != owner; };
+                if ((it != symbols.begin() && conflicts(*(it - 1))) || (it + 1 != symbols.end() && conflicts(*(it + 1)))) return;
+            }
+            if (!accepts && qualifier.empty() && cpp && headers[file].source == origin::standard &&
+                it != symbols.begin() && (it - 1)->name == name && !(it - 1)->cpp && name != "clog") return;
+            if (!seen.emplace(name, file).second) return;
             auto [entry, inserted] = directives.try_emplace(file);
             if (inserted) entry->second = directive(*it);
-            if (entry->second.empty()) continue;
+            if (entry->second.empty()) return;
             auto detail = cpp && headers[file].source == origin::standard ? "std::" + name :
                           owner.empty() ? name : owner + "." + name;
-            result.push_back({name, entry->second, std::move(detail), kind, cpp});
+            result.push_back({name, entry->second, std::move(detail), kind, cpp, unsafe});
+        };
+        if (!accepts) {
+            const auto first = std::ranges::lower_bound(symbols, prefix, {}, &symbol::name);
+            for (auto it = first; it != symbols.end() && it->name.starts_with(prefix); ++it) append(it, false);
+            return result;
         }
+
+        // Match once per distinct first parameter. When several overloads
+        // apply, sort the candidate without an unsafe requirement first.
+        std::vector<std::pair<std::size_t, bool>> selected;
+        for (const auto& [key, group] : receiver_groups) {
+            const auto& [param, cpp] = key;
+            if (!accepts(param, cpp)) continue;
+            for (const auto index : group) {
+                if (symbols[index].name.starts_with(prefix)) selected.emplace_back(index, param.unsafe);
+            }
+        }
+        std::ranges::sort(selected);
+        for (const auto& [index, unsafe] : selected) append(symbols.begin() + index, unsafe);
         return result;
     }
 } // namespace jvav

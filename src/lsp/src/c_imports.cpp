@@ -191,34 +191,84 @@ namespace jvav {
         }
     }
 
-    void analysis::suggest_header_imports(std::vector<import_candidate>& imports, json::array& visible, std::size_t index, std::string_view qualifier, std::string_view prefix, bool types_only) const {
-        if (!available_headers || (prefix.empty() && qualifier.empty()) || prefix.starts_with("__")) return;
-        if (!qualifier.empty() && qualifier != "C" && qualifier != "cpp" && !qualifier.starts_with("cpp.")) return;
+    void analysis::suggest_header_imports(std::vector<import_candidate>& imports, json::array& visible, std::size_t index, std::string_view qualifier, std::string_view prefix, bool types_only, member_names existing, const receiver_argument* receiver) const {
+        if (!available_headers || (!receiver && prefix.empty() && qualifier.empty()) || prefix.starts_with("__")) return;
+        if (!qualifier.empty() && !native_namespace(qualifier)) return;
         const auto& file = files[index];
         if (!file.uri.starts_with("file:") && !file.uri.starts_with("untitled:")) return;
         const auto directory = fs::path(path_from_uri(file.uri)).parent_path();
-        const auto matches = available_headers->find(directory, qualifier, prefix, types_only);
+        header_index::accepts_receiver accepts;
+        if (receiver) {
+            using namespace mamba;
+            const auto type = receiver->type;
+            if (receiver->scalar && context.declarations.scalars[*receiver->scalar].distinct()) return;
+            const auto width = integer_width(type);
+            const bool integer = width == 8 || width == 16 || width == 32 || width == 64;
+            const bool number = integer || type == type_symbol::real;
+            const bool scalar = number || type == type_symbol::boolean;
+            const bool cpp_object = is_class_type(type) && context.declarations.native_definition(type).cpp_object();
+            const bool c_record = is_struct_type(type) && files[context.declarations.native_definition(type).file_index].uri == header_uri;
+            const bool cpp_value = scalar || type == type_symbol::string || cpp_object;
+            const bool address = is_pointer(type) || type == type_symbol::null_pointer;
+            if (!cpp_value && !address && !c_record && !is_function_pointer(type)) return;
+            accepts = [=, this](const header_index::parameter& first, bool cpp) {
+                using kind = header_index::parameter::kind;
+                if (cpp && !cpp_value) return false;
+                if (!cpp && first.unsafe && receiver->safe_context) return false;
+                switch (first.category) {
+                    case kind::concrete: return match_parameter(*receiver, first.type) != receiver_match::none;
+                    case kind::alias: return scalar || c_record || address || is_function_pointer(type);
+                    case kind::record: return c_record;
+                    case kind::pointer: return address;
+                    case kind::callback: return is_function_pointer(type) || type == type_symbol::null_pointer;
+                    case kind::cpp_value: return cpp_value;
+                    case kind::arithmetic: return number;
+                    case kind::integral: return integer && !is_character(type);
+                    case kind::unsigned_integer: return is_unsigned_integer(type) && integer && !is_character(type);
+                    case kind::algorithm: return scalar || type == type_symbol::string;
+                }
+                return false;
+            };
+        }
+        const auto matches = available_headers->find(directory, qualifier, prefix, types_only, accepts);
         if (matches.empty()) return;
 
-        std::set<std::string, std::less<>> existing;
         for (const auto& item : visible) existing.emplace(item.at("label").as_string());
         std::set<std::pair<bool, std::string>> included;
         const std::string_view text = *file.text;
         const auto tokens = mamba::lex_directives(text);
         auto token = [&](std::size_t i) { return text.substr(tokens.starts[i], tokens.lengths[i]); };
+        bool checked_algorithms = receiver && mamba::cpp_checked_integer_algorithms(context.declarations.spelling(receiver->type), cpp_environment.get());
         for (std::size_t i = 2; i < tokens.kinds.size(); ++i) {
             if (tokens.kinds[i - 2] != mamba::token_kind::import_keyword || tokens.kinds[i] != mamba::token_kind::string_literal) continue;
             if (token(i - 1) != "cpp" && token(i - 1) != "C") continue;
             const auto literal = token(i);
+            // Before Clang returns the dependency list, a local import is
+            // already enough to rule out a system-only translation unit.
+            if (checked_algorithms && !cpp_environment && token(i - 1) == "cpp" && !available_headers->standard_cpp_import(literal)) checked_algorithms = false;
             if (literal.size() > 2)
                 included.emplace(token(i - 1) == "cpp", fs::path(literal.substr(1, literal.size() - 2)).lexically_normal().generic_string());
         }
         for (const auto& match : matches) {
             if (existing.contains(match.name)) continue;
+            if (receiver) {
+                const auto& scope = context.files[index].scope;
+                bool ambiguous = false;
+                if (context.lookup_extension(scope, receiver->type, receiver->scalar, match.name, ambiguous) || ambiguous) continue;
+                const auto target = context.lookup_call(scope, match.name, ambiguous);
+                if (ambiguous || (target != context.functions.end() && (!match.cpp || files[target->second.file_index].uri != cpp_header_uri))) continue;
+            }
             const auto name = fs::path(match.literal.substr(1, match.literal.size() - 2)).lexically_normal().generic_string();
-            json::object item{{"label", match.name}, {"kind", match.kind}, {"detail", match.detail}};
-            if (included.contains({match.cpp, name})) {
-                if (preview && existing.insert(match.name).second) visible.push_back(std::move(item));
+            json::object item{{"label", match.name}, {"kind", receiver ? 2 : match.kind}, {"detail", match.detail}};
+            const bool unsafe = receiver && receiver->safe_context && (match.unsafe || (match.cpp && !checked_algorithms));
+            if (unsafe) {
+                item["labelDetails"] = json::object{{"detail", "  unsafe"}};
+                item["detail"] = "unsafe " + match.detail;
+            }
+            const bool needs_import = !included.contains({match.cpp, name});
+            if (receiver) rank_member(item, unsafe ? member_group::unsafe_ufcs : member_group::ufcs, needs_import, receiver_match::generic);
+            if (!needs_import) {
+                if ((preview || (receiver && match.cpp)) && existing.insert(match.name).second) visible.push_back(std::move(item));
                 continue;
             }
             imports.push_back({(match.cpp ? "cpp " : "C ") + match.literal, std::move(item)});
@@ -329,8 +379,7 @@ namespace jvav {
     }
 
     std::unique_ptr<analysis> analysis::header_preview(const mamba::language_pack& language) const {
-        auto result = std::make_unique<analysis>(language);
-        result->preview = true;
+        auto result = std::make_unique<analysis>(language, purpose::completion);
         result->header_paths = header_paths;
         result->available_headers = available_headers;
         result->system_header_paths = system_header_paths;
@@ -348,22 +397,7 @@ namespace jvav {
         return result;
     }
 
-    bool analysis::can_complete_while_loading(const json::value& params) const {
-        const std::string_view uri = params.at("textDocument").at("uri").as_string();
-        const auto source = std::ranges::lower_bound(files, uri, {}, &file::uri);
-        if (source == files.end() || source->uri != uri) return false;
-        const auto byte = byte_offset(source - files.begin(), params.at("position"));
-        const auto prefix = std::string_view(*source->text).substr(0, byte);
-        const auto start = prefix.find_last_not_of(identifier_characters) + 1;
-        const auto dot = prefix.substr(0, start).find_last_not_of(" \t");
-        if (dot == prefix.npos || prefix[dot] != '.') return true;
-        // A receiver may depend on a specialization Clang has yet to select.
-        const auto owner = prefix.substr(0, dot);
-        const auto path = owner.substr(owner.find_last_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.") + 1);
-        return path == "cpp" || path.starts_with("cpp.") || path == "C";
-    }
-
-    void analysis::update_preview(documents& inputs, const mamba::language_pack& language) {
+    void analysis::update_preview(documents& inputs, const mamba::language_pack& language, std::string_view edited_uri) {
         const header_sources source(inputs);
         auto reuse = [&](const header_cache& cache, bool cpp) {
             if (!cache.text || cache.dirty) return;
@@ -376,11 +410,10 @@ namespace jvav {
         };
         reuse(headers, false);
         reuse(cpp_headers, true);
-        update(inputs);
+        update(inputs, edited_uri);
     }
 
     void analysis::update_with_headers(documents& inputs, const mamba::language_pack& language, std::span<const std::string> flags) {
-        preview = false;
         const header_sources sources(inputs);
         const auto& paths = sources.paths;
         const auto& texts = sources.texts;

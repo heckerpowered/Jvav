@@ -1,7 +1,13 @@
 #pragma once
 
+#include <code_analysis/binding/types.h>
+
 #include <filesystem>
+#include <functional>
 #include <future>
+#include <map>
+#include <mutex>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -17,36 +23,56 @@ namespace jvav {
             std::string name, literal, detail;
             int kind;
             bool cpp;
+            bool unsafe = false;
         };
+
+        // Only the first argument is known while typing a dot call. Keep
+        // aliases and dependent C++ parameters open until Clang sees the call.
+        struct parameter {
+            enum class kind { concrete, alias, record, pointer, callback, cpp_value, arithmetic, integral, unsigned_integer, algorithm };
+            kind category;
+            mamba::type_symbol type = mamba::type_symbol::error;
+            bool unsafe = false;
+            auto operator<=>(const parameter&) const = default;
+        };
+        using accepts_receiver = std::function<bool(const parameter&, bool cpp)>;
 
         header_index(std::span<const std::string> includes, std::string project, std::set<std::filesystem::path> directories, std::set<std::filesystem::path> nested);
         void invalidate(const std::filesystem::path& path);
-        std::vector<match> find(const std::filesystem::path& directory, std::string_view qualifier, std::string_view prefix, bool types_only);
+        bool pending();
+        bool standard_cpp_import(std::string_view literal) const;
+        std::vector<match> find(const std::filesystem::path& directory, std::string_view qualifier, std::string_view prefix, bool types_only, const accepts_receiver& accepts = {});
 
     private:
+        header_index();
         enum class origin { standard, include, local };
         struct header {
             std::string name;
             origin source;
+            std::filesystem::path include_path{};
         };
         struct symbol {
             std::string name, owner;
             std::size_t file;
             int kind;
             bool cpp;
+            std::optional<parameter> first{};
         };
 
         std::vector<std::string> includes;
         std::filesystem::path project;
         std::set<std::filesystem::path> directories, nested;
+        std::mutex access;
         bool dirty = false;
         std::vector<header> headers;
         std::vector<symbol> symbols;
+        std::map<std::pair<parameter, bool>, std::vector<std::size_t>> receiver_groups;
         // Destroyed before its inputs. Only the initial pass runs in parallel
         // with the first compilation, without touching the compiler snapshot.
         std::future<void> initial_scan;
         void build();
         void index_file(const std::filesystem::path& path, std::string_view text, std::size_t file);
         void index_standard(std::string_view name, std::string_view group, bool cpp, std::size_t file);
+        std::vector<match> lookup(const std::filesystem::path& directory, std::string_view qualifier, std::string_view prefix, bool types_only, const accepts_receiver& accepts, std::span<const std::string> pending_includes = {}) const;
     };
 } // namespace jvav

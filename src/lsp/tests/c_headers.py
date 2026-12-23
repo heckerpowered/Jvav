@@ -51,17 +51,18 @@ def query(method, after):
     return send("textDocument/" + method, dict(textDocument=dict(uri=uri), position=position), True)
 
 
-def complete(after):
+def completion_items(after):
     result = query("completion", after)
-    items = result if isinstance(result, list) else result["items"]
-    return {item["label"] for item in items}
+    return result if isinstance(result, list) else result["items"]
+
+
+def complete(after):
+    return {item["label"] for item in completion_items(after)}
 
 
 def imports(after, name):
-    result = query("completion", after)
-    items = result if isinstance(result, list) else result["items"]
     return {item["labelDetails"]["description"]: item["additionalTextEdits"][0]
-            for item in items if item["label"] == name and "additionalTextEdits" in item}
+            for item in completion_items(after) if item["label"] == name and "additionalTextEdits" in item}
 
 
 def quick_fixes(name):
@@ -123,7 +124,7 @@ def check_paths():
 
 def check():
     prefix = "/* 中文🙂 */ int "
-    declaration = prefix + "blend(int x);\n#define SCALE 7\ntypedef struct { int count; } Point;\n"
+    declaration = prefix + "blend(int x);\n#define SCALE 7\ntypedef struct { int count; } Point;\nint borrow_buffer(int n, int *buffer);\n"
     nested = include / "nested.h"
     nested.write_text(declaration, encoding="utf-8")
     (root / "local.h").write_text('#include "nested.h"\n')
@@ -142,6 +143,24 @@ def check():
     assert "blend" in complete("ble")
     change(original.replace("blend(SCALE)", "C.ble"))
     assert "blend" in complete("C.ble")
+    for unsafe in (False, True, False):
+        statement = "unsafe { return 1. }" if unsafe else "return 1."
+        change(original.replace("return blend(SCALE)", statement))
+        integer = complete("return 1.")
+        assert {"abs", "is_even"} <= integer and not {"Point", "SCALE", "main"} & integer, integer
+        # C accepts the implicit conversion to double. The Jvav extension
+        # still requires a floating-point receiver.
+        assert set(imports("return 1.", "acos")) == {'C "math.h"', 'cpp <cmath>'}
+        query("hover", "fun mai")
+        integer = complete("return 1.")
+        assert "blend" in integer and ("borrow_buffer" in integer) == unsafe, integer
+        for name in ("bor", "C.bor"):
+            change(original.replace("return blend(SCALE)", statement.replace("1.", name + "(1, null)")))
+            query("hover", "fun mai")
+            assert ("borrow_buffer" in complete("return " + name)) == unsafe, (name, unsafe)
+    change(original.replace("return blend(SCALE)", "val item: C."))
+    types = complete("item: C.")
+    assert "Point" in types and not {"blend", "SCALE"} & types, types
     change(original.replace("return blend(SCALE)", "val p = Point(1)\n return p.count"))
     assert definition("Poi")["uri"] == nested.as_uri()
     assert definition(".cou")["uri"] == nested.as_uri()
@@ -213,7 +232,7 @@ def check():
         change(mach.replace("%u %u", "%d %u"))
         query("hover", "prin")
         assert any("do not match" in item["message"] for item in diagnostics[uri]), diagnostics
-        change(mach.replace("&info", "nullptr"))
+        change(mach.replace("&info", "null"))
         query("hover", "if (mach_timebase")
         assert any("unsafe" in item["message"] for item in diagnostics[uri]), diagnostics
         change(mach)
@@ -246,12 +265,18 @@ def check():
 def check_auto_imports():
     before = calls.read_text()
     location = root / "local.h"
-    location.write_text("int local_compute(int value);\n#define LOCAL_COUNT 7\nstruct LocalPoint { int x; };\n"
-                        "/* int not_visible(int y); */\nstatic int hidden_function(int z);\n")
+    location.write_text("int local_compute(int value);\n#define LOCAL_COUNT 7\nstruct LocalPoint { int x; };\nstruct local_item { int value; };\n"
+                        "/* int not_visible(int y); */\nstatic int hidden_function(int z);\n"
+                        "int no_receiver(void); int flag_only(_Bool flag); int with_pointer(int *out);\n"
+                        "int small_arg(unsigned char n); int needs_buffer(int n, int *out);\n")
     vendor = include / "api"
     vendor.mkdir()
     custom = vendor / "metrics.hpp"
-    custom.write_text("namespace billing { inline int net_charge(int x) { return x; } }\n"
+    custom.write_text("#include <string>\nnamespace billing { inline int net_charge(int x) { return x; } }\n"
+                      "namespace billing { int charge(int); int charge(double); }\n"
+                      "namespace shipping { int charge(int); }\n"
+                      "int rate(bool x); int rate(int x); int never_empty();\n"
+                      "int name_size(const std::string& x); template<class T> int generic_cost(T item);\n"
                       "struct Metrics { int private_method(); };\n")
     (root / "extra.c").write_text("int from_c(int x) { return x; }\n")
     (root / "extra.cpp").write_text("int from_cpp(int x) { return x; }\n")
@@ -263,6 +288,10 @@ def check_auto_imports():
             edit = imports("(" + word, "cout")["cpp <iostream>"]
             assert edit["newText"] == "\r\nimport cpp <iostream>;" and edit["range"]["start"]["line"] == 0, edit
     assert quick_fixes("cout")["Import cpp <iostream>"] == [edit]
+    change("fun demo() { discard cpp.cout }")
+    assert "Import cpp <iostream>" in quick_fixes("cpp.cout")
+    change("fun demo() { discard charge }")
+    assert "cpp <api/metrics.hpp>" not in imports("discard charge", "charge")
     for word, name, directive in [
         ("cpp.cou", "cout", "cpp <iostream>"), ("cpp.gc", "gcd", "cpp <numeric>"),
         ("vec", "vector", "cpp <vector>"), ("opt", "optional", "cpp <optional>"),
@@ -270,6 +299,7 @@ def check_auto_imports():
         ("local_com", "local_compute", 'C "./local.h"'), ("LOCAL_C", "LOCAL_COUNT", 'C "./local.h"'),
         ("LocalPo", "LocalPoint", 'C "./local.h"'), ("Metri", "Metrics", "cpp <api/metrics.hpp>"),
         ("cpp.billing.net_ch", "net_charge", "cpp <api/metrics.hpp>"),
+        ("cpp.shipping.cha", "charge", "cpp <api/metrics.hpp>"),
         ("from_c", "from_c", 'C "./extra.c"'), ("from_cpp", "from_cpp", 'cpp "./extra.cpp"'),
     ]:
         change(f"fun demo() {{ discard {word} }}")
@@ -277,6 +307,11 @@ def check_auto_imports():
         assert directive in choices and choices[directive]["newText"] == "import " + directive + "\n", (word, choices)
     change("fun demo() { val cout = 1; discard cout }")
     assert not imports("discard cou", "cout")
+    change("fun demo() { val item: C.loc }")
+    assert 'C "./local.h"' in imports("item: C.loc", "local_item")
+    assert not imports("item: C.loc", "local_compute")
+    change("fun demo() { val item: cpp.cou }")
+    assert not imports("item: cpp.cou", "cout")
     for word in ["private_method", "not_visible", "hidden_function", "random.cout"]:
         change(f"fun demo() {{ discard {word} }}")
         assert not imports("discard " + word, word.split(".")[-1])
@@ -284,26 +319,104 @@ def check_auto_imports():
     assert not imports('"cou', "cout")
     change("fun demo() { discard local_compute }")
     assert 'Import C "./local.h"' in quick_fixes("local_compute")
+    for expr in ("1.", "1.lo", "1.", "unsafe 1.", "unsafe 1 + 1."):
+        change(f"namespace sample; // keep\r\nfun demo() {{ discard {expr} }}\r\n")
+        items = completion_items("discard " + expr)
+        names = {item["label"] for item in items}
+        assert not names & {"no_receiver", "with_pointer", "flag_only", "hidden_function", "LocalPoint", "charge",
+                            "never_empty", "private_method", "name_size", "LOCAL_COUNT", "cout", "vector", "strlen"}, names
+        assert ("needs_buffer" in names) == (expr == "unsafe 1.")
+        assert {"small_arg", "rate", "generic_cost", "putchar", "format_int"} <= names, names
+        for name, directive in [("local_compute", 'C "./local.h"'), ("net_charge", "cpp <api/metrics.hpp>"),
+                                ("from_c", 'C "./extra.c"'), ("from_cpp", 'cpp "./extra.cpp"'),
+                                ("gcd", "cpp <numeric>"), ("max", "cpp <algorithm>"), ("abs", 'C "stdlib.h"')]:
+            item, = [entry for entry in items if entry["label"] == name and entry.get("labelDetails", {}).get("description") == directive]
+            edit, = item["additionalTextEdits"]
+            assert item["kind"] == 2 and edit["newText"] == "\r\nimport " + directive + ";", item
+            if name in {"net_charge", "from_cpp"}:
+                assert ("unsafe" in item["labelDetails"].get("detail", "")) == (expr != "unsafe 1."), item
+    change("fun demo() { discard 256. }")
+    assert "small_arg" not in complete("256.")
+    change('fun demo() { discard c"hello". }')
+    assert 'C "string.h"' in imports('"hello".', "strlen")
+    change("fun demo() { discard true. }")
+    assert "flag_only" in complete("true.") and "local_compute" not in complete("true.")
+    change("fun local_compute(x: bool) = x\nfun demo() { discard 1. }")
+    assert "local_compute" not in complete("1.")
+    change("fun demo() { discard 1. }")
+    assert 'C "./local.h"' in imports("1.", "local_compute")
+    query("hover", "fun demo")
     location.write_text("int local_other(int x);\n")
     watched(location)
+    assert "local_other" in complete("1.") and "local_compute" not in complete("1.")
+    change("fun demo() { discard local_compute }")
     assert not imports("discard local_", "local_compute")
     assert 'C "./local.h"' in imports("discard local_", "local_other")
     assert calls.read_text() == before
 
+
+def check_dot_import_calls():
+    location = root / "dot.h"
+    location.write_text("int dot_compute(int n);\n")
+    watched(location, 1)
+    for expression, name, directive in [
+        ("1.dot_compute()", "dot_compute", 'C "./dot.h"'),
+        ("1.from_c()", "from_c", 'C "./extra.c"'),
+        ('c"hello".strlen()', "strlen", 'C "string.h"'),
+        ("1.acos()", "acos", 'C "math.h"'),
+        ("2.gcd(4)", "gcd", "cpp <numeric>"),
+        ("unsafe 1.net_charge()", "net_charge", "cpp <api/metrics.hpp>"),
+        ("unsafe 1.from_cpp()", "from_cpp", 'cpp "./extra.cpp"'),
+    ]:
+        text = "fun demo() { discard " + expression + " }"
+        change(text)
+        marker = expression.split(name)[0] + name
+        edit = imports(marker, name)[directive]
+        assert edit["range"]["start"] == edit["range"]["end"] == dict(line=0, character=0)
+        change(edit["newText"] + text)
+        query("hover", marker)
+        assert not diagnostics[uri], (expression, diagnostics[uri])
+        assert not imports(marker, name), (expression, imports(marker, name))
+    change('import cpp "./extra.cpp"\nfun demo(): int = unsafe 1.from_cpp() + 2.from_cpp()')
+    query("hover", "fun demo")
+    errors = [d for d in diagnostics[uri] if "unsafe" in d["message"]]
+    assert len(errors) == 1 and errors[0]["range"]["start"]["character"] >= source.splitlines()[1].index("2.from_cpp"), diagnostics[uri]
+    for header, needs_unsafe in [('"./extra.cpp"', True), ("<api/metrics.hpp>", True), ("<algorithm>", False)]:
+        change(f'import cpp {header}\nfun demo() {{ discard 1. }}')
+        for preview in (True, False):
+            if not preview:
+                query("hover", "fun demo")
+            gcd, = [item for item in completion_items("1.") if item["label"] == "gcd" and item.get("labelDetails", {}).get("description") == "cpp <numeric>"]
+            assert ("unsafe" in gcd["labelDetails"].get("detail", "")) == needs_unsafe, (header, preview, gcd)
 
 
 def check_async():
     # Make response ordering deterministic without relying on a fast compiler.
     hold.touch()
     original = "fun shipping_fee(): int = 42\nfun demo(): int = shipping_fee()\n"
+    members = """struct Parcel { val code: int }
+fun T.read_code<T>() = this.code
+fun T.bad_code<T>() = this.missing
+fun pack(): Parcel = Parcel(1)
+fun inspect(parcel: Parcel): int = parcel.code + pack().code
+fun inspect_module() { std.io.println("ready") }
+fun inspect_number() = 1.abs()
+"""
     try:
-        change('import C "./local.h"\n' + original)
+        change('import C "./local.h"\n' + original + members)
         loading = version
         deadline = time.monotonic() + 10
         while not waiting.exists() and time.monotonic() < deadline:
             time.sleep(0.01)
         assert waiting.exists()
         assert "shipping_fee" in complete("= shipping_")
+        assert "io" in complete("std.")
+        integer = complete("= 1.")
+        assert {"abs", "is_even", "gcd", "putchar"} <= integer and not {"Parcel", "shipping_fee"} & integer, integer
+        assert "std.math" not in imports("= 1.", "acos")
+        for marker in ("parcel.", "pack()."):
+            names = complete(marker)
+            assert {"read_code", "code"} <= names and not {"abs", "bad_code"} & names, names
         change('import C "./local.h"\n' + original.replace("shipping_fee()", "shipping_new()"))
         assert "shipping_new" in complete("= shipping_")
         change(original)
@@ -485,9 +598,12 @@ exec {shlex.quote(clang)} "$@"
                 if sys.platform != "win32":
                     check_async()
                 if clangxx:
+                    check_dot_import_calls()
                     check_cpp()
             else:
                 before = calls.read_text()
+                change("fun demo() { discard 1. }")
+                assert not any(item.get("labelDetails", {}).get("description", "").startswith(("cpp ", "C ")) for item in completion_items("1."))
                 change("fun demo() { discard cout }")
                 assert not imports("cou", "cout") and not quick_fixes("cout")
                 change('import C "./local.h"\nfun main(): int { return ble }\n')
