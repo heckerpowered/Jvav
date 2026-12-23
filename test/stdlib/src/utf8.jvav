@@ -1,0 +1,33 @@
+namespace stdlib_tests.utf8
+
+import std.memory
+import std.testing
+import std.utf8
+
+[test]
+fun accepts_empty_input_embedded_zero_and_last_unicode_scalar() {
+    val bytes: uint8[6] = { 0x41, 0, 0xf4, 0x8f, 0xbf, 0xbf }
+    val input = span<view uint8>(bytes)
+    assert_true(is_valid_utf8(input.subspan(0, 0)))
+    assert_true(is_valid_utf8(input))
+}
+
+[test]
+fun rejects_overlong_surrogate_and_out_of_range_encodings() {
+    val overlong: uint8[2] = { 0xc0, 0x80 }
+    val surrogate: uint8[3] = { 0xed, 0xa0, 0x80 }
+    val too_large: uint8[4] = { 0xf4, 0x90, 0x80, 0x80 }
+    assert_false(is_valid_utf8(span<view uint8>(overlong)))
+    assert_false(is_valid_utf8(span<view uint8>(surrogate)))
+    assert_false(is_valid_utf8(span<view uint8>(too_large)))
+}
+
+[test]
+fun rejects_each_incomplete_prefix_of_a_four_byte_character() {
+    val bytes: uint8[4] = { 0xf0, 0x9f, 0x98, 0x80 }
+    val input = span<view uint8>(bytes)
+    for (var n: usize = 1; n < input.length; n += 1) {
+        assert_false(is_valid_utf8(input.subspan(0, n)))
+    }
+    assert_true(is_valid_utf8(input))
+}

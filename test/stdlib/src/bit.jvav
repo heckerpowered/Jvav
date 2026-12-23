@@ -1,0 +1,21 @@
+namespace stdlib_tests.bit
+
+import std.bit
+import std.testing
+
+[test]
+fun zero_has_full_width_zero_runs() {
+    assert_equals(32, count_leading_zeros(0))
+    assert_equals(32, count_trailing_zeros(0))
+    assert_equals(0, popcount(0))
+    assert_false(is_power_of_two(0))
+}
+
+[test]
+fun rotations_wrap_across_the_high_bit_and_normalize_distances() {
+    val ends: uint32 = 0x80000001
+    assert_equals(3 as uint32, rotate_left(ends, 1))
+    assert_equals(ends, rotate_right(ends, 32))
+    assert_equals(ends, rotate_left(3, -1))
+    assert_equals(ends, rotate_right(3, 33))
+}

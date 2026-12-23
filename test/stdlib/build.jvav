@@ -1,0 +1,5 @@
+import std.build
+
+fun build(context: build_context): library {
+    return library("stdlib_tests", "0.1.0")
+}

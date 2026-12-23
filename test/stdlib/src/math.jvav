@@ -1,0 +1,27 @@
+namespace stdlib_tests.math
+
+import std.math
+import std.testing
+
+[test]
+fun floor_division_rounds_down_for_either_divisor_sign() {
+    assert_equals(-3, floor_div(-7, 3))
+    assert_equals(2, floor_mod(-7, 3))
+    assert_equals(-3, floor_div(7, -3))
+    assert_equals(-2, floor_mod(7, -3))
+    assert_equals(0, floor_mod(-6, -3))
+}
+
+[test]
+fun midpoint_rounds_toward_the_first_endpoint_without_overflow() {
+    assert_equals(-1, midpoint(int.min_value, int.max_value))
+    assert_equals(0, midpoint(int.max_value, int.min_value))
+    assert_equals(int.max_value, midpoint(int.max_value, int.max_value))
+}
+
+[test]
+fun gcd_handles_zero_and_the_minimum_signed_value() {
+    assert_true(gcd(0, 0) == 0)
+    assert_true(gcd(0, -12) == 12)
+    assert_true(gcd(int.min_value, 0) == 2147483648)
+}
