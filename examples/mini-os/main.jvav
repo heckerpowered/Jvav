@@ -1,0 +1,139 @@
+#if !target.uefi
+#error "Build mini-os for a UEFI target"
+#endif
+import std.system.uefi
+#if target.x86_64
+import std.intrinsic.x86_64
+#elif target.aarch64
+import std.intrinsic.aarch64
+#else
+#error "mini-os supports x86-64 and AArch64"
+#endif
+
+// EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID in little-endian memory order.
+var graphics_guid: uint32[4] = { 0x9042a9de, 0x4a3823dc, 0xde7afb96, 0x6a5180d0 }
+var memory_map: EFI_MEMORY_DESCRIPTOR[4096] = {}
+
+struct Screen(val base: uintptr, val width: usize, val height: usize, val pitch: usize, val rgb: bool) {
+    fun color(value: uint32): uint32 {
+        if (!rgb) return value
+        return ((value & 0xff) << 16) | (value & 0xff00) | (value >> 16)
+    }
+
+    fun fill(x: usize, y: usize, w: usize, h: usize, pixel: uint32) {
+        if (x > width || y > height || w > width - x || h > height - y) return
+        unsafe {
+            for (var row: usize = y; row < y + h; row += 1) {
+                val start = (base + (row * pitch + x) * 4) as volatile uint32*
+                __assume(__writable(start, w))
+                for (var i: usize = 0; i < w; i += 1) start[i] = pixel
+            }
+        }
+    }
+}
+
+// Each byte encodes one 5-pixel row, starting at the top.
+private fun glyph(c: char8): uint64 {
+    if (c == 'H') return 0x1111111f111111
+    if (c == 'e') return 0x00000e111f100e
+    if (c == 'l') return 0x0c04040404040e
+    if (c == 'o') return 0x00000e1111110e
+    if (c == 'J') return 0x0f02020202120c
+    if (c == 'v') return 0x00001111110a04
+    if (c == 'a') return 0x00000e010f110f
+    return 0
+}
+
+private fun draw(screen: Screen, text: string_view) {
+    screen.fill(0, 0, screen.width, screen.height, screen.color(0x101827))
+    var scale = screen.width / 96
+    if (scale > screen.height / 14) scale = screen.height / 14
+    if (scale == 0) scale = 1
+    val top = (screen.height - 7 * scale) / 2
+    var left = (screen.width - (text.size() * 6 - 1) * scale) / 2
+    var ink = screen.color(0xf4f7fc)
+    for (var i: usize = 0; i < text.size(); i += 1) {
+        val c = text[i]
+        if (c == ' ') ink = screen.color(0x5de4c7)
+        val bits = glyph(c)
+        for (var y: usize = 0; y < 7; y += 1) {
+            val row = (bits >> ((6 - y) * 8)) & 0x1f
+            for (var x: usize = 0; x < 5; x += 1) {
+                if (((row >> (4 - x)) & 1) != 0) {
+                    screen.fill(left + x * scale, top + y * scale, scale, scale, ink)
+                }
+            }
+        }
+        left += 6 * scale
+    }
+}
+
+private noreturn fun halt() {
+    while (true) {
+#if target.x86_64
+        unsafe { hlt() }
+#else
+        unsafe { wfi() }
+#endif
+    }
+}
+
+private noreturn fun kernel_main(screen: Screen) {
+#if target.x86_64
+    unsafe { cli() }
+#else
+    unsafe { msr(daifset, 15) }
+#endif
+    draw(screen, "Hello Jvav")
+    halt()
+}
+
+fun efi_main(image: EFI_HANDLE, table: EFI_SYSTEM_TABLE*): EFI_STATUS {
+    unsafe {
+        if (table == null || table.BootServices == null) return EFI_INVALID_PARAMETER
+        val locate = table.BootServices.LocateProtocol
+        var protocol: void* = null
+        val result = locate(&graphics_guid[0] as EFI_GUID*, null, &protocol)
+        if (result != EFI_SUCCESS) return result
+        val gop = protocol as EFI_GRAPHICS_OUTPUT_PROTOCOL*
+        if (gop == null || gop.Mode == null || gop.Mode.Info == null) return EFI_NOT_READY
+
+        // Copy the mode before the firmware relinquishes its protocol objects.
+        val mode = gop.Mode
+        val info = mode.Info
+        val width = info.HorizontalResolution as usize
+        val height = info.VerticalResolution as usize
+        val pitch = info.PixelsPerScanLine as usize
+        // GOP formats 0 and 1 are 32-bit pixels in RGBX and BGRX byte order.
+        if (info.PixelFormat != 0 && info.PixelFormat != 1) return EFI_UNSUPPORTED
+        if (width < 59 || height < 7 || pitch < width) return EFI_UNSUPPORTED
+        if (mode.FrameBufferBase == 0 || mode.FrameBufferBase % 4 != 0) return EFI_UNSUPPORTED
+        if (pitch * height > mode.FrameBufferSize / 4) return EFI_UNSUPPORTED
+        val screen = Screen(mode.FrameBufferBase as uintptr, width, height, pitch, info.PixelFormat == 0)
+        return handoff(image, table.BootServices, screen)
+    }
+}
+
+private unsafe fun handoff(image: EFI_HANDLE, services: EFI_BOOT_SERVICES*, screen: Screen): EFI_STATUS {
+    unsafe {
+        val get_map = services.GetMemoryMap
+        val exit_boot = services.ExitBootServices
+        var key: usize = 0
+        var stride: usize = 0
+        var version: uint32 = 0
+        // A failed exit can leave firmware partially shut down. Refresh only
+        // the memory map, using the storage already reserved in this image.
+        for (var attempt = 0; attempt < 3; attempt += 1) {
+            var bytes: usize = sizeof(memory_map)
+            val status = get_map(&bytes, &memory_map[0], &key, &stride, &version)
+            if (status != EFI_SUCCESS) {
+                if (attempt == 0) return status
+                halt()
+            }
+            val exit_status = exit_boot(image, key)
+            if (exit_status == EFI_SUCCESS) kernel_main(screen)
+            if (exit_status != EFI_INVALID_PARAMETER) halt()
+        }
+        halt()
+    }
+}
