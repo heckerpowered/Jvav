@@ -1,0 +1,29 @@
+// jvav:target linux
+namespace std.detail.native
+
+import std.runtime
+
+struct async_time {
+    var seconds: int64
+    var nanoseconds: int64
+}
+
+extern "C" {
+    fun clock_gettime(clock: int, time: async_time*): int
+    fun nanosleep(duration: view async_time*, remaining: async_time*): int
+}
+
+unsafe noexcept fun async_clock(): uint64 {
+    unsafe {
+        var now = async_time(0, 0)
+        if (clock_gettime(1, &now) != 0) fastfail()
+        return now.seconds as uint64 * 1000000000 + now.nanoseconds as uint64
+    }
+}
+
+unsafe noexcept fun async_pause(ns: uint64) {
+    unsafe {
+        val delay = async_time((ns / 1000000000) as int64, (ns % 1000000000) as int64)
+        discard nanosleep(&delay, null)
+    }
+}

@@ -127,7 +127,7 @@ foreach(module IN ITEMS
     intrinsic/x86_64/cpu_feature intrinsic/jvm/instructions intrinsic/msil/instructions
     memory/pages_posix memory/pages_mobile memory/pages_windows memory/pages_provider
     math/integer math/floating math/hosted memory/bytes memory/span memory/resource memory/allocator memory/indirect meta/meta net/tcp net/device net/posix net/darwin net/linux net/windows
-    numeric/conversion random/random vulkan/shader
+    async/async coroutine/coroutine numeric/conversion random/random vulkan/shader
     runtime/fastfail io/io io/transfer io/scan io/buffer io/decimal_arm64 io/file io/file_device
     io/print_buffer io/buffer.extension io/file.extension io/tcp.extension string/view string/utf8 utility/utility
     io/device io/hosted io/posix io/windows io/provider system/streams system/provider
@@ -202,6 +202,7 @@ if(MAMBA_ENABLE_LLVM)
     find_package(LLVM CONFIG QUIET HINTS "${LLVM_CONFIG_HINT}")
     if(LLVM_FOUND)
         add_library(mamba_llvm STATIC
+            src/code_generation/llvm/async.cpp
             src/code_generation/llvm/assembly.cpp
             src/code_generation/llvm/backend.cpp
             src/code_generation/llvm/crash_dump.cpp
@@ -246,7 +247,7 @@ if(MAMBA_ENABLE_LLVM)
         # Native helpers are ordinary Jvav translation units. Keep their raw
         # ownership interfaces out of the application's namespace.
         set(native_sources "")
-        foreach(module IN ITEMS bytes object text buffer crypto cpp exception file file_posix file_darwin file_linux file_windows)
+        foreach(module IN ITEMS async async_linux async_darwin async_windows coroutine bytes object text buffer crypto cpp exception file file_posix file_darwin file_linux file_windows)
             set(source "${CMAKE_CURRENT_SOURCE_DIR}/../stdlib/detail/${module}.jvav")
             set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source}")
             file(READ "${source}" contents)

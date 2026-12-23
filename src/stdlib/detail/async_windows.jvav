@@ -1,0 +1,15 @@
+// jvav:target windows
+namespace std.detail.native
+
+extern "system" {
+    fun GetTickCount64(): uint64
+    fun Sleep(milliseconds: uint32)
+}
+
+unsafe noexcept fun async_clock(): uint64 {
+    unsafe { return GetTickCount64() * 1000000 }
+}
+
+unsafe noexcept fun async_pause(ns: uint64) {
+    unsafe { Sleep(((ns + 999999) / 1000000) as uint32) }
+}

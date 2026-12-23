@@ -1,0 +1,163 @@
+namespace std.detail.native
+
+import std.memory.resource
+import std.runtime
+
+// Each frame has exactly one place in a wait list or in the ready queue.
+// The first slot in the shared result can be traced by release_slots.
+struct async_state {
+    var value: uint64
+    var error: int
+    var done: bool
+    var first: async_frame*
+    var last: async_frame*
+    var deadline: uint64
+    var next: object_header*
+}
+
+using async_resume = (async_frame*) -> void
+
+struct async_frame {
+    var output: object_header*
+    var resume: async_resume
+    var next: async_frame*
+    var bytes: usize
+    var alignment: usize
+}
+
+var ready_head: async_frame* = null
+var ready_tail: async_frame* = null
+var timers: object_header* = null
+
+private unsafe noexcept fun state(task: object_header*): async_state* {
+    unsafe { return payload(task) as void* as async_state* }
+}
+
+unsafe noexcept fun async_create(owned: int): object_header* {
+    unsafe {
+        var stride: usize = 0
+        if (owned != 0) stride = sizeof(object_header*)
+        val task = allocate_elements(1, sizeof(async_state), stride)
+        val data = state(task)
+        data.value = 0
+        data.error = 0
+        data.done = false
+        data.first = null
+        data.last = null
+        data.next = null
+        // The producer holds one reference until completion, even after discard.
+        retain(task)
+        return task
+    }
+}
+
+unsafe noexcept fun async_error(task: object_header*): int* {
+    unsafe { return &state(task).error }
+}
+
+unsafe noexcept fun async_start(task: object_header*, resume: async_resume, size: usize, alignment: usize): async_frame* {
+    unsafe {
+        val bytes = size + sizeof(async_frame) + alignment - 1
+        val frame = heap.allocate(bytes, alignment) as async_frame*
+        if (frame == null) fastfail()
+        frame.output = task
+        frame.resume = resume
+        frame.next = null
+        frame.bytes = bytes
+        frame.alignment = alignment
+        return frame
+    }
+}
+
+unsafe noexcept fun async_storage(frame: async_frame*): void* {
+    unsafe {
+        val mask = frame.alignment - 1
+        return ((frame as uintptr + sizeof(async_frame) + mask) & ~mask) as void*
+    }
+}
+
+unsafe noexcept fun async_output(frame: async_frame*): object_header* {
+    unsafe { return frame.output }
+}
+
+unsafe noexcept fun async_wait(frame: async_frame*, task: object_header*): int {
+    unsafe {
+        val data = state(task)
+        if (data.done) return 0
+        if (data.last == null) data.first = frame
+        else data.last.next = frame
+        data.last = frame
+        return 1
+    }
+}
+
+private unsafe noexcept fun complete(task: object_header*) {
+    unsafe {
+        val data = state(task)
+        data.done = true
+        if (data.first != null) {
+            if (ready_tail == null) ready_head = data.first
+            else ready_tail.next = data.first
+            ready_tail = data.last
+            data.first = null
+            data.last = null
+        }
+        release(task)
+    }
+}
+
+unsafe noexcept fun async_finish(frame: async_frame*) {
+    unsafe {
+        complete(frame.output)
+        heap.deallocate(frame as void*, frame.bytes, frame.alignment)
+    }
+}
+
+unsafe noexcept fun async_sleep(milliseconds: int): object_header* {
+    unsafe {
+        val task = async_create(0)
+        if (milliseconds <= 0) {
+            complete(task)
+            return task
+        }
+        val data = state(task)
+        data.deadline = async_clock() + milliseconds as uint64 * 1000000
+        var previous: object_header* = null
+        var current = timers
+        while (current != null && state(current).deadline <= data.deadline) {
+            previous = current
+            current = state(current).next
+        }
+        data.next = current
+        if (previous == null) timers = task
+        else state(previous).next = task
+        return task
+    }
+}
+
+// Only the host entry pumps the queue. Completion enqueues continuations
+// instead of recursively resuming arbitrarily deep chains of callers.
+unsafe noexcept fun async_run(root: object_header*) {
+    unsafe {
+        while (!state(root).done) {
+            while (timers != null && state(timers).deadline <= async_clock()) {
+                val task = timers
+                timers = state(task).next
+                complete(task)
+            }
+            if (ready_head != null) {
+                val frame = ready_head
+                ready_head = frame.next
+                if (ready_head == null) ready_tail = null
+                frame.next = null
+                val resume = frame.resume
+                resume(frame)
+            } else {
+                if (timers == null) fastfail()
+                val now = async_clock()
+                val deadline = state(timers).deadline
+                if (deadline > now) async_pause(deadline - now)
+            }
+        }
+    }
+}

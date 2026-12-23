@@ -1,0 +1,34 @@
+namespace std.coroutine
+
+import std.runtime
+
+// The native backend supplies the bodies and owns the hidden frame.
+/** A shared, manually driven computation. Its body starts on the first resume. */
+class coroutine<T> {
+    private coroutine() {}
+    /** Run until the next yield or completion. Only valid while suspended. */
+    fun resume() {}
+    fun done(): bool = false
+    fun running(): bool = false
+    fun suspended(): bool = false
+    /** Read the final value after successful completion. */
+    fun result(): T = fastfail()
+    /** Release a suspended frame without executing the rest of the body. */
+    fun close() {}
+}
+
+/** Each traversal starts with a fresh frame and the original arguments. */
+class generator<T> {
+    private generator() {}
+    fun iterator(): generator_iterator<T> = fastfail()
+}
+
+/** A single traversal. Copies share a position and one buffered element. */
+class generator_iterator<T> {
+    private generator_iterator() {}
+    /** Advance only if there is no buffered element. */
+    fun has_next(): bool = false
+    /** Consume one element. Calling next after exhaustion is invalid. */
+    fun next(): T = fastfail()
+    fun close() {}
+}
