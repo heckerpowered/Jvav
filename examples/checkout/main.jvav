@@ -113,7 +113,7 @@ private fun print_quote(unit_price: int, quantity: int, raw_coupon: int) {
         return
     }
 
-    val total: cents = (int)gross
+    val total: cents = gross as int
     val face = normalize_coupon(raw_coupon)
     val net = after_discount(total, face)
     val fee = shipping_fee(net)

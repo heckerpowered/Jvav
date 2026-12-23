@@ -10,6 +10,7 @@ fun tickets(code: uint64): int {
 }
 
 fun streak(x: uint64): int {
+    var x = x
     var s = 0
     while (x != 0) {
         if ((x & 1) != 0) s += 1
@@ -19,6 +20,7 @@ fun streak(x: uint64): int {
 }
 
 fun rolling(x: uint64): uint64 {
+    var x = x
     var s: uint64 = 0
     while (x != 0) {
         s ^= x & 1
@@ -28,6 +30,7 @@ fun rolling(x: uint64): uint64 {
 }
 
 fun places(x: uint64): int {
+    var x = x
     var s = 0
     while (x != 0) {
         s += 1
@@ -37,6 +40,7 @@ fun places(x: uint64): int {
 }
 
 fun prefix_padding(x: uint64): int {
+    var x = x
     var width = 64
     while (x != 0) {
         width -= 1
@@ -46,6 +50,7 @@ fun prefix_padding(x: uint64): int {
 }
 
 fun alignment(x: uint64): int {
+    var x = x
     if (x == 0) return 64
     var shift = 0
     while ((x & 1) == 0) {

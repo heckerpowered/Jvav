@@ -49,7 +49,7 @@ architecture carnival : aarch64 {
         else if (step == 9) rev16(dst, dst)
         else if (step == 10) rev32(dst, dst)
         else if (step == 11) rev(dst, dst)
-        else ror(dst, dst, (ubitint(6))shift)
+        else ror(dst, dst, shift as ubitint(6))
     }
 
     fun shuffle(dst: operand, a: operand, b: operand) {
@@ -61,11 +61,11 @@ architecture carnival : aarch64 {
             var plan: uint64 = 0
             for (var i = 0; i < rounds; i += 1) {
                 val step = target.choose(13)
-                plan = (plan << 4) | (uint64)step
+                plan = (plan << 4) | step as uint64
                 transform(dst, a, b, step, shift)
             }
             for (var i = 0; i < rounds; i += 1) {
-                var step = (int)(plan & 15)
+                var step = (plan & 15) as int
                 plan = plan >> 4
                 if (step < 4) step = step ^ 1
                 transform(dst, a, b, step, 64 - shift)
@@ -78,10 +78,10 @@ architecture carnival : aarch64 {
         if (pick == 0) add(dst, a, b)
         else if (pick == 1) {
             sub(dst, a, b)
-            add(dst, dst, b, (ubitint(6))1)
+            add(dst, dst, b, 1 as ubitint(6))
         } else {
             sub(dst, b, a)
-            add(dst, dst, a, (ubitint(6))1)
+            add(dst, dst, a, 1 as ubitint(6))
         }
         shuffle(dst, a, b)
     }
@@ -120,8 +120,8 @@ architecture carnival : aarch64 {
         var index = target.choose(3)
         val stride = 1 + target.choose(2)
         for (var i = 0; i < 3; i += 1) {
-            val part = (uint16)(value >> ((index + 1) * 16))
-            movk(destination, part, (ubitint(2))(index + 1))
+            val part = (value >> ((index + 1) * 16)) as uint16
+            movk(destination, part, (index + 1) as ubitint(2))
             index = (index + stride) % 3
         }
     }
