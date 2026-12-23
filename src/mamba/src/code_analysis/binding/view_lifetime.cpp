@@ -222,6 +222,24 @@ namespace mamba::detail {
                 }
             }
 
+            bool store_local_element(state& values, node_id target, const loans& value, node_id where) {
+                const auto* item = std::get_if<subscript_expression>(&tree[target].value);
+                if (!item) return false;
+                const auto array = ungroup(item->array);
+                if (!std::holds_alternative<name_expression>(tree[array].value)) return false;
+                const auto id = file.symbol_for(array);
+                if (!id || id->file_index != source.scope.file_index || !scopes.ends.contains(id->index)) return false;
+                const auto* local = std::get_if<variable_symbol>(&source.symbols[id->index].value);
+                if (!local || local->alias() || !local->type || !is_fixed_array(*local->type) || !carries_loan(types, *local->type)) return false;
+
+                // A dynamic index may leave every other element untouched.
+                // Keep all their loans until the enclosing array leaves scope.
+                auto combined = values.views[id->index];
+                combined.merge(value);
+                write(values, id->index, combined, where);
+                return true;
+            }
+
             // A view written to the caller's storage is subject to the same
             // lifetime restrictions as a view returned from the function.
             void export_loan(node_id node, const loans& value, parameters& inputs) {
@@ -486,7 +504,8 @@ namespace mamba::detail {
                     if (id && id->file_index == source.scope.file_index && std::holds_alternative<name_expression>(tree[target].value))
                         write(values, id->index, result, assignment->value);
                     else {
-                        if (!result.sources.empty() || result.temporary || result.raw_end != SIZE_MAX) error(node, msg::view_escape);
+                        if ((!result.sources.empty() || result.temporary || result.raw_end != SIZE_MAX) && !store_local_element(values, target, result, node))
+                            error(node, msg::view_escape);
                         const auto* place = file.expression_for(target);
                         if (place && (owns_handle(place->type) || is_struct_type(place->type)))
                             for (auto owner : from_owner(target).sources) invalidate_fields(values, owner, target);
