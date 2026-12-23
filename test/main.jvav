@@ -1,0 +1,11 @@
+import C "sys/disk.h"
+import std.format.integer
+import std.intrinsic.x86_64
+import std.cryptography
+import std.intrinsic.aarch64
+import std.net
+
+fun main(): int {
+    
+    return 0
+}
