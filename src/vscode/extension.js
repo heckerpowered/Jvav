@@ -172,7 +172,29 @@ function registerProofs(context, getClient, readFile) {
 }
 
 async function activate(context) {
-    const stopDebugging = registerDebugging(context);
+    const stopDebugging = registerDebugging(context, () => update());
+    const inactive = vscode.window.createTextEditorDecorationType({ opacity: '0.5' });
+    const regions = new Map();
+    function decorate(editor) {
+        if (editor.document.languageId !== 'jvav') return;
+        const snapshot = regions.get(editor.document.uri.toString());
+        const ranges = snapshot?.version === editor.document.version ? snapshot.ranges : [];
+        editor.setDecorations(inactive, ranges.map(([start, end]) =>
+            new vscode.Range(start, 0, end - 1, editor.document.lineAt(end - 1).text.length)));
+    }
+    context.subscriptions.push(inactive,
+        vscode.window.onDidChangeVisibleTextEditors(editors => editors.forEach(decorate)),
+        vscode.workspace.onDidCloseTextDocument(document => regions.delete(document.uri.toString())),
+        vscode.commands.registerCommand('jvav.refreshProject', () => update()),
+        vscode.commands.registerCommand('jvav.selectTarget', async () => {
+            const config = vscode.workspace.getConfiguration('jvav.server');
+            const choices = context.extension.packageJSON.contributes.configuration.properties['jvav.server.target'].enum;
+            const choice = await vscode.window.showQuickPick(choices.map(target => ({ label: target || 'Host', target })),
+                { title: 'Jvav Analysis Target', placeHolder: config.get('target') || 'Host' });
+            if (choice) await config.update('target', choice.target, vscode.workspace.workspaceFolders?.length ?
+                vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global);
+        })
+    );
     const executable = process.platform === 'win32' ? 'lsp.exe' : 'lsp';
     const bundled = context.asAbsolutePath('dist/' + executable);
     let client;
@@ -186,6 +208,8 @@ async function activate(context) {
     // Read saved files through VS Code. The server layers didOpen/didChange
     // over these snapshots and restores the disk version on didClose.
     const pattern = '**/*.jvav';
+    // Only the active graph should contribute files from cached revisions.
+    const cachedPackage = uri => uri.path.includes('/.lakers/git/');
     let folders = [];
     let dependencyPatterns = [];
     let watchers = [];
@@ -212,9 +236,10 @@ async function activate(context) {
             if (!client?.isRunning()) return;
             const roots = folders;
             const paths = uri ? new Map() : await scanSources();
+            const definitions = new Map();
             if (!uri) {
                 for (const root of roots) root.projectFiles = {};
-                await indexPackages(roots, paths);
+                await indexPackages(roots, paths, definitions);
             }
             if (uri?.fsPath.endsWith('.jvav')) paths.set(uri.toString(), uri);
             for (const { target, compiler } of mixed) {
@@ -231,7 +256,10 @@ async function activate(context) {
             if (uri && !paths.size) return;
             const files = [];
             for (const path of paths.values()) {
-                if (path.scheme === 'file') files.push(await readFile(path));
+                if (path.scheme !== 'file') continue;
+                const file = await readFile(path);
+                if (definitions.has(file.uri)) file.defines = definitions.get(file.uri);
+                files.push(file);
             }
             if (client.isRunning()) {
                 await client.sendNotification('jvav/workspaceFiles', { reset: !uri, files, folders: uri ? undefined : roots });
@@ -242,17 +270,21 @@ async function activate(context) {
     async function scanSources() {
         const sources = new Map();
         for (const glob of [pattern, ...dependencyPatterns]) {
-            for (const uri of await vscode.workspace.findFiles(glob)) sources.set(uri.toString(), uri);
+            for (const uri of await vscode.workspace.findFiles(glob)) {
+                if (!cachedPackage(uri)) sources.set(uri.toString(), uri);
+            }
         }
         return sources;
     }
 
     function updateSource(uri) {
         // A build script can change the set of files even when no file moved.
-        update(path.basename(uri.fsPath) === 'build.jvav' ? undefined : uri);
+        if (cachedPackage(uri)) return;
+        const file = path.basename(uri.fsPath);
+        update(file === 'build.jvav' || file === 'jvav.lock' ? undefined : uri);
     }
 
-    async function indexPackages(roots, paths) {
+    async function indexPackages(roots, paths, definitions) {
         for (const watcher of packageWatchers) watcher.dispose();
         packageWatchers = [];
         if (!vscode.workspace.isTrusted) return;
@@ -266,7 +298,11 @@ async function activate(context) {
             if (!owner) continue;
             try {
                 const compiler = vscode.workspace.getConfiguration('jvav', build).get('compiler.path');
-                const plan = await lakers.metadata(root, binary, compiler);
+                const plan = await lakers.metadata(root, binary, compiler, configuration.options);
+                for (const item of [plan, ...plan.packages]) {
+                    if (!item.defines) continue;
+                    for (const file of item.sources) definitions.set(vscode.Uri.file(file).toString(), item.defines);
+                }
                 if (!plan.packages.length && !plan.missing.length) continue;
                 const members = [];
                 for (const file of [...plan.sources, ...plan.packages.flatMap(item => item.sources)]) {
@@ -277,7 +313,10 @@ async function activate(context) {
                 }
                 owner.projectFiles[vscode.Uri.file(path.join(root, 'src')).toString()] = members;
                 for (const item of [...plan.packages, ...plan.missing]) watched.add(item.root);
-                for (const item of plan.missing) client?.warn('找不到本地依赖 ' + item.route + '，请检查 ' + item.root);
+                for (const item of plan.missing) {
+                    if (item.git) client?.warn('尚未缓存 Git 依赖 ' + item.route + '，请在 ' + root + ' 运行 heli install。');
+                    else client?.warn('找不到本地依赖 ' + item.route + '，请检查 ' + item.root);
+                }
             } catch (error) {
                 client?.warn('无法读取 Lakers 项目 ' + root + '。' + (error.stderr || error.message));
             }
@@ -326,11 +365,19 @@ async function activate(context) {
             });
         }
         dependencyPatterns = [...directories].map(directory => new vscode.RelativePattern(directory, pattern));
-        const patterns = [pattern, ...dependencyPatterns];
+        const patterns = [pattern, '**/jvav.lock', '**/.lakers/git/*', ...dependencyPatterns];
         if (mixed.length) patterns.push('**/*.{cpp,cc,cxx,cppm,ixx,cxxm,ccm,mpp}');
         watchers = patterns.map(glob => {
             const watcher = vscode.workspace.createFileSystemWatcher(glob);
-            const membership = uri => update(uri.fsPath.endsWith('.jvav') ? undefined : uri);
+            const membership = uri => {
+                if (cachedPackage(uri)) {
+                    // A cold locked install publishes a whole directory without
+                    // changing jvav.lock. Ignore temporary checkout activity.
+                    if (/\/\.lakers\/git\/[0-9a-f]{64}(?:\/build\.jvav)?$/.test(uri.path)) update();
+                    return;
+                }
+                update(uri.fsPath.endsWith('.jvav') || path.basename(uri.fsPath) === 'jvav.lock' ? undefined : uri);
+            };
             watcher.onDidCreate(membership);
             watcher.onDidChange(updateSource);
             watcher.onDidDelete(membership);
@@ -341,6 +388,8 @@ async function activate(context) {
 
     async function stopServer() {
         stateListener?.dispose();
+        regions.clear();
+        vscode.window.visibleTextEditors.forEach(decorate);
         for (const watcher of headerWatchers) watcher.dispose();
         headerWatchers = [];
         const previous = client;
@@ -362,6 +411,11 @@ async function activate(context) {
             initializationOptions: options,
             synchronize: { fileEvents: headerWatchers },
             documentSelector: [{ language: 'jvav', scheme: 'file' }, { language: 'jvav', scheme: 'untitled' }]
+        });
+        client.onNotification('jvav/inactiveRegions', snapshot => {
+            regions.set(snapshot.uri, snapshot);
+            for (const editor of vscode.window.visibleTextEditors)
+                if (editor.document.uri.toString() === snapshot.uri) decorate(editor);
         });
         stateListener = client.onDidChangeState(({ newState }) => {
             if (newState === State.Running) update();
@@ -423,7 +477,10 @@ async function activate(context) {
                 }
             }
         }
-        const settings = { command: custom || bundled, options: { cHeaders, cIncludePaths: [...paths] } };
+        const settings = { command: custom || bundled, options: {
+            cHeaders, cIncludePaths: [...paths], inactiveRegions: true,
+            target: config.get('target', ''), release: config.get('release', false), defines: config.get('defines', {})
+        } };
         const changed = JSON.stringify(configuration) !== JSON.stringify(settings);
         configuration = settings;
         if (custom && path.isAbsolute(custom) && config.get('autoRestart', false)) {

@@ -12,6 +12,26 @@ For a manual installation, download `jvav-vscode-<platform>.vsix` from [GitHub R
 
 For an untitled document, select **Jvav** as the language mode. To associate another file extension with Jvav, map its filename pattern to `jvav` in `files.associations`.
 
+## Complete names before importing
+
+Type `std.` to browse namespaces, then `std.io.` to see names in that module. Selecting a namespace leaves the imports alone. Selecting a declaration from a bundled module adds its import if needed.
+
+The server limits bundled system headers to the editing target. It matches auto-imports when you request completion or an import quick fix. Imported modules still participate in normal diagnostics. A workspace module that replaces a bundled namespace takes precedence.
+
+For a value or a call result, completion checks extension methods and functions that accept the receiver as their first argument. This includes functions from indexed Jvav modules you have yet to import. For example, `1.` offers `is_even` from `std.math` and `format_int` from `std.format`. A read-only receiver rules out calls that need a mutable borrow.
+
+Mamba checks what it can determine from the receiver, including pointer depth and repeated types in callback signatures. When the receiver determines the template arguments, it can check the selected body even without a `where` clause. If the answer depends on arguments you have yet to type, the candidate stays visible.
+
+In a trusted workspace, type `cou` and select `cout` from `cpp <iostream>`. VS Code inserts `import cpp <iostream>` alongside the other imports. The same works for `cpp.cout` and C functions such as `printf` from `C "stdio.h"`. For an existing name, use **Quick Fix** to add the import.
+
+Dot completion also uses indexed C and C++ standard functions and declarations from project files and configured include directories. Type `2.` and select `gcd` from `cpp <numeric>` to write `2.gcd(4)`. The entry shows which import it adds. The server checks the first parameter without running Clang on each keystroke. The compiler resolves the selected call after import. Add any library needed for linking separately.
+
+An `unsafe` label on a C++ suggestion means the call needs an explicit safety decision. Selecting it only adds the import. After checking the foreign function's requirements, you can write `val fee = unsafe amount.net_charge()` or group several operations in an `unsafe { ... }` block.
+
+In Jvav code, VS Code requests the completion list as you type without waiting for inline suggestions. To give inline suggestions priority, set `"editor.quickSuggestions": { "other": "offWhenInlineCompletions" }` under `[jvav]` on versions that support it. Use `editor.quickSuggestionsDelay` to add a delay in milliseconds.
+
+The first list can be partial while the server refreshes diagnostics, navigation and inferred contracts in the background. If a member depends on a C++ specialization, completion can wait for Clang to resolve its type.
+
 ## Import C headers
 
 In a trusted workspace, use `import C "stdio.h"` or `import C "./local.h"`. The server runs external Clang using the same C declaration importer as Mamba. Set `MAMBA_CLANG` in the editor environment to select another Clang executable. Set `jvav.server.cIncludePaths` to a list of include directories for the editor and use matching `-I` options for builds.
@@ -105,6 +125,53 @@ val answer = sum(10)
 - TextMate provides syntax highlighting. Semantic highlighting distinguishes functions, parameters, variables, read-only bindings, types and enum members. Your theme controls the colors.
 - Mamba reports diagnostics as you edit. The server supports English and Simplified Chinese and uses the client locale when available. See [diagnostic language packs](https://github.com/heckerpowered/Jvav/blob/main/docs/diagnostics.md#default-language) for locale selection and custom translations.
 
+## Read and write properties
+
+Completion lists each property once and shows the accessors available here. Hover to see a restricted setter. Go to Definition on a read or write opens the property declaration.
+
+```jvav
+struct counter {
+    var count: int = 0
+        set = field = it < 0 ? 0 : it
+
+    val doubled: int
+        get = count * 2
+
+    var updates: int = 0
+        private set
+}
+```
+
+A setter runs its expression and discards the result. Use `field` to access the backing storage directly. Writing `set(n) = field = n` names the incoming value `n` instead of `it`.
+
+## Inspect storage mappings
+
+Use `at` to name existing storage. Completion after `at` lists backing fields. Press F12 on a name in a mapping to find its declaration.
+
+```jvav
+struct color {
+    private var channels: uint8[4]
+    var red at channels[0]
+    var alpha at channels[3]
+    val opacity at channels[3]
+}
+```
+
+Writing `alpha` changes the value read through `opacity`. A mapping can also name a whole field or follow a path such as `pixel.channels[0]`. Array indices must be compile-time constants.
+
+```jvav
+struct flags {
+    private var raw: uint16 = 0
+    var enabled at raw[0]
+    var mode: ubitint(3) at raw[1]
+    val low_byte at raw[0..7]
+}
+```
+
+Hover over `mode` to see that it occupies three bits starting at bit 1. Updating `mode` also changes what you read through `low_byte`.
+
+For an integer `x`, hover over the opening bracket of `x[0]` or `x[4..7]` to see the result type. Bit 0 is the least significant bit. The slices `x[4..7]` and `x[4..<8]` select the same four bits.
+
 ## Analyze a function
 
 Place the cursor inside a function definition and open the editor context menu or Command Palette.
@@ -173,6 +240,8 @@ For standard library functions, completion shows the first paragraph. Hover over
 
 Standard library tooltips and instruction references follow the diagnostic language. In Simplified Chinese, the server uses the bundled translations and falls back to the original English for missing entries. Signatures, operand layouts and the source shown by Go to Definition keep their original spelling.
 
+In `val value: object = 42`, hover over `object` to see the size and alignment of the built-in type and how to inspect the stored value with `is`, `as` and `as?`. Completion offers `object` without an import.
+
 Hover over an enum type to see its declaration and the first paragraph of its documentation. Hover over a member to see its zero-based position in declaration order, its full documentation and the name of the declaring enum. Reordering the declaration changes these ordinals.
 
 ```jvav
@@ -219,9 +288,25 @@ Unsaved edits take precedence over the saved file. Closing a document restores i
 
 The server lexes and parses only files whose contents change. When a function name, signature or symbol ID changes, Mamba reuses existing syntax trees to bind affected files again, including callers that previously could not resolve the function. Adding or removing files can also change file IDs and require rebinding. Purity analysis reuses per-file results and propagates effects through calls within each project.
 
+## Conditional compilation
+
+Run **Jvav: Select Analysis Target** to switch between the host, six native targets, JVM and MSIL. This sets `jvav.server.target`. Set `jvav.server.release` for the release profile. These settings change analysis only. Run and Debug continue to build for the host.
+
+The editor dims inactive lines and completes directives, `target.` conditions, file-local names and package definitions. After a terminal build, run **Jvav: Refresh Project Sources and Conditions** to load the latest cached `build.jvav` definitions for the selected target and profile. The editor never runs a build script to collect these values. Before the first build, optional `jvav.server.defines` values override the project snapshot for editor analysis.
+
+```json
+{
+    "jvav.server.target": "x86_64_windows",
+    "jvav.server.release": true,
+    "jvav.server.defines": { "ENABLE_LOGGING": false, "API_VERSION": 3 }
+}
+```
+
 ## Local source packages
 
-In a trusted workspace, projects with `build.jvav` use Lakers for F5 and Ctrl+F5. The extension runs the native Lakers executable next to a configured compiler, then falls back to the bundled executable or `lakers` on PATH. A custom compiler must support `--describe-project` and `--dependency-plan`. Run `heli add --path ../geometry` from the application to include a local library. Mamba evaluates the root and dependency build scripts at compile time to obtain source lists. Editor indexing leaves lock files unchanged. Saving any of these scripts refreshes the dependency graph. Missing dependencies appear in the language server output.
+In a trusted workspace, projects with `build.jvav` use Lakers for F5 and Ctrl+F5. The extension runs the native Lakers executable next to a configured compiler, then falls back to the bundled executable or `lakers` on PATH. Use matching versions of Lakers and Mamba. Run `heli add --path ../geometry` from the application to include a local library.
+
+Indexing and the pre-launch save step use `lakers metadata --json --sources-only` to discover files from the last locked dependency graph without running build scripts. After editing dependencies, run `heli install` or build the project to refresh the lock. Missing packages appear in the language server output. A build executes ordinary `fun build` scripts for the project and its dependencies on the host.
 
 The per-project list takes precedence over folder-wide `jvav.dependencyPaths` when the build script declares dependencies. Manual project roots and standalone sources retain their existing behavior.
 

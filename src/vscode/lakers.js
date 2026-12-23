@@ -14,10 +14,13 @@ function invocation(bundled, compiler, linker) {
     return { command, args: [], env };
 }
 
-async function metadata(root, bundled, compiler) {
+async function metadata(root, bundled, compiler, { target, release } = {}) {
     if (compiler && !path.isAbsolute(compiler)) throw new Error('jvav.compiler.path 必须是绝对路径。');
     const { command, args, env } = invocation(bundled, compiler);
-    const result = await promisify(execFile)(command, [...args, 'metadata', '--json'], {
+    if (target) args.push(target === 'jvm' || target === 'msil' ? '--emit' : '--target', target);
+    if (release) args.push('--release');
+    // Indexing and saving dirty inputs must never run a package's build.jvav.
+    const result = await promisify(execFile)(command, ['metadata', '--json', '--sources-only', ...args], {
         cwd: root, env, windowsHide: true, maxBuffer: 16 * 1024 * 1024, timeout: 30000
     });
     const plan = JSON.parse(result.stdout);

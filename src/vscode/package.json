@@ -56,6 +56,8 @@
             { "command": "jvav.run", "key": "ctrl+f5", "when": "editorTextFocus && editorLangId == jvav && (resourceScheme == file || resourceScheme == untitled) && debugState == inactive" }
         ],
         "commands": [
+            { "command": "jvav.selectTarget", "category": "Jvav", "title": "Select Analysis Target" },
+            { "command": "jvav.refreshProject", "category": "Jvav", "title": "Refresh Project Sources and Conditions" },
             { "command": "jvav.debug", "category": "Jvav", "title": "Debug Active File or Project", "icon": "$(debug-alt)" },
             { "command": "jvav.run", "category": "Jvav", "title": "Run Active File or Project", "icon": "$(play)" },
             { "command": "jvav.analyzeFunction", "category": "Jvav", "title": "Analyze Function" },
@@ -112,6 +114,23 @@
                     "scope": "machine",
                     "description": "Absolute path to a C compiler driver such as clang for linking native programs. Leave empty to use the platform default."
                 },
+                "jvav.server.target": {
+                    "type": "string",
+                    "default": "",
+                    "enum": ["", "x86_64_windows", "aarch64_windows", "x86_64_linux", "aarch64_linux", "x86_64_darwin", "aarch64_darwin", "x86_64_android", "aarch64_android", "aarch64_ios", "x86_64_uefi", "aarch64_uefi", "jvm", "msil"],
+                    "description": "Target used for editor analysis and conditional compilation. An empty value selects the host. Run and Debug always use the host."
+                },
+                "jvav.server.release": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Use the release profile for conditional compilation in the editor."
+                },
+                "jvav.server.defines": {
+                    "type": "object",
+                    "default": {},
+                    "additionalProperties": { "type": ["boolean", "integer", "string"] },
+                    "description": "Editor-only overrides for package conditions, including before the first build."
+                },
                 "jvav.server.path": {
                     "type": "string",
                     "default": "",
@@ -148,7 +167,11 @@
             }
         },
         "configurationDefaults": {
-            "[jvav]": { "editor.semanticHighlighting.enabled": true }
+            "[jvav]": {
+                "editor.semanticHighlighting.enabled": true,
+                "editor.quickSuggestions": { "other": "on" },
+                "editor.quickSuggestionsDelay": 0
+            }
         },
         "languages": [
             {

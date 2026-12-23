@@ -140,7 +140,7 @@ function compile(target, directory, tools, debug, output, token, controller) {
     });
 }
 
-function registerDebugging(context) {
+function registerDebugging(context, onProjectBuilt) {
     const output = vscode.window.createOutputChannel('Jvav Build');
     // Keep the executable, object and symbols together until the owning session exits.
     const programs = new Map();
@@ -180,6 +180,7 @@ function registerDebugging(context) {
         const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'jvav-'));
         try {
             const { program, optimizations } = await compile(target, directory, tools, !config.noDebug, output, token, controller);
+            if (target.managed) onProjectBuilt();
             const launch = {
                 ...config, type: 'lldb', request: 'launch', name: config.name || 'Jvav · ' + target.name,
                 program, cwd: target.cwd, args: config.args ?? [], terminal: 'integrated'
