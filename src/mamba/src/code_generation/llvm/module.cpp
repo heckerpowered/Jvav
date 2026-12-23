@@ -445,6 +445,7 @@ namespace mamba::codegen {
         // Match the resolved scalar operations before inlining erases their identity.
         if (options.specialize_loops) specialize_counted_loops(module, compilation, options.report);
         expand_calls(module, compilation, options.report);
+        if (options.optimized) forward_result_storage(module);
         lower_record_abi(module, compilation);
         if (!options.tests && !async_entry) emit_main_wrapper(module, compilation);
         if (options.script) emit_script_entry(module, compilation.files.at(0).syntax.language);

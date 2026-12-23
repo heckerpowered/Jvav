@@ -218,9 +218,10 @@ namespace mamba::codegen {
                 const auto type = pointee(std::get<parameter_symbol>(compilation[parameters[1]].value).type);
                 auto* address = function.getArg(1);
                 if (effect == allocation_effect::destroy_at) drop(type, address);
-                else if (indirect_parameter(compilation, std::get<parameter_symbol>(compilation[parameters[2]].value)))
+                else if (indirect_parameter(compilation, std::get<parameter_symbol>(compilation[parameters[2]].value))) {
+                    function.addFnAttr("jvav.relocate");
                     transfer(type, function.getArg(2), address, value_transfer::relocate);
-                else builder.CreateAlignedStore(function.getArg(2), address, llvm::Align(1));
+                } else builder.CreateAlignedStore(function.getArg(2), address, llvm::Align(1));
                 builder.CreateRetVoid();
                 return;
             }

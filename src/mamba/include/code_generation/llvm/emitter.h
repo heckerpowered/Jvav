@@ -27,6 +27,7 @@ namespace mamba::codegen {
     void apply_callback_abi(llvm::CallInst& call, const function_signature& signature);
     llvm::Function* import_resolver(llvm::Module& module, const compilation_context& compilation, symbol_id id);
     void lower_record_abi(llvm::Module& module, const compilation_context& compilation);
+    void forward_result_storage(llvm::Module& module);
     void emit_dynamic_imports(llvm::Module& module, const compilation_context& compilation);
     void emit_crash_dump(llvm::Module& module, const language_pack& language);
 
@@ -249,7 +250,7 @@ namespace mamba::codegen {
         llvm::Value* emit_runtime_cast(node_id argument, type_symbol target, cast_kind kind, llvm::Value* destination);
         llvm::Value* emit_checked_result(type_symbol target, llvm::Value* matches, const std::function<llvm::Value*()>& convert);
         llvm::Value* copy_reference_result(type_symbol type, llvm::Value* source, llvm::Value* destination);
-        llvm::Value* emit_fallback(const binary_expression& binary, llvm::Value* optional);
+        llvm::Value* emit_fallback(const binary_expression& binary, llvm::Value* optional, llvm::Value* destination);
         llvm::Value* emit_short_circuit(const binary_expression& binary, llvm::Value* left);
         llvm::Value* emit_integer_division(bound_operator operation, llvm::Value* left, llvm::Value* right);
         llvm::Value* emit_shift(bound_operator operation, llvm::Value* left, llvm::Value* right);

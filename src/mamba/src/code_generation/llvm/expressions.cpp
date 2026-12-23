@@ -50,6 +50,7 @@ namespace mamba::codegen {
 
         llvm::Value* value;
         const auto& input = *file.expression_for(node);
+        auto* final_destination = destination;
         // A wrapping conversion changes the offset, not the lifetime of
         // its payload. Forward the final address through both wrappers.
         if (!parents.empty()) destination = nullptr;
@@ -139,7 +140,12 @@ namespace mamba::codegen {
             node = parents.pop_back_val();
             const auto& binary = std::get<binary_expression>(file.syntax.tree[node].value);
             if (binary.operation == coalesce) {
-                value = emit_fallback(binary, value);
+                // Only the outermost fallback produces the requested result.
+                // A nested left operand still needs its own optional storage.
+                const auto& result = *file.expression_for(node);
+                const bool direct = final_destination && parents.empty() && result.conversion == implicit_conversion::identity &&
+                    result.narrowed_from == type_symbol::error && compilation.declarations.indirect_result(result.type);
+                value = emit_fallback(binary, value, direct ? final_destination : nullptr);
             } else if (binary.operation == double_ampersand || binary.operation == double_pipe) {
                 value = emit_short_circuit(binary, value);
             } else {
@@ -1823,7 +1829,7 @@ namespace mamba::codegen {
         return assignment.postfix ? previous : value;
     }
 
-    llvm::Value* function_emitter::emit_fallback(const binary_expression& binary, llvm::Value* optional) {
+    llvm::Value* function_emitter::emit_fallback(const binary_expression& binary, llvm::Value* optional, llvm::Value* destination) {
         auto* present = llvm::BasicBlock::Create(builder.getContext(), "some", &function);
         auto* absent = llvm::BasicBlock::Create(builder.getContext(), "none", &function);
         auto* join = llvm::BasicBlock::Create(builder.getContext(), "optional.end", &function);
@@ -1834,7 +1840,7 @@ namespace mamba::codegen {
         auto* storage = value->getType();
         builder.CreateBr(join);
         builder.SetInsertPoint(absent);
-        auto* fallback = emit_expression(binary.right);
+        auto* fallback = emit_expression(binary.right, destination);
         auto* end = builder.GetInsertBlock();
         builder.CreateBr(join);
         builder.SetInsertPoint(join);

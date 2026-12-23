@@ -213,6 +213,7 @@ if(MAMBA_ENABLE_LLVM)
             src/code_generation/llvm/assembly.cpp
             src/code_generation/llvm/backend.cpp
             src/code_generation/llvm/crash_dump.cpp
+            src/code_generation/llvm/destination.cpp
             src/code_generation/llvm/debug_info.cpp
             src/code_generation/llvm/dynamic_imports.cpp
             src/code_generation/llvm/executable.cpp
