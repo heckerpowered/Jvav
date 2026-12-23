@@ -99,9 +99,32 @@ namespace mamba::codegen {
     }
 
     void prepare_executable(llvm::Module& module, const language_pack& language) {
-        const bool windows = llvm::Triple(module.getTargetTriple()).isOSWindows();
+        const llvm::Triple triple(module.getTargetTriple());
+        if (triple.isUEFI()) {
+            auto* main = module.getFunction("efi_main");
+            if (!main || main->isDeclaration() || main->arg_size() != 2 || main->isVarArg() ||
+                !main->getArg(0)->getType()->isPointerTy() || !main->getArg(1)->getType()->isPointerTy() ||
+                !main->getReturnType()->isIntegerTy(64))
+                throw std::invalid_argument(language(msg::uefi_entry));
+            auto& context = module.getContext();
+            auto* entry = llvm::Function::Create(main->getFunctionType(), llvm::GlobalValue::ExternalLinkage, ".jvav.entry", module);
+            llvm::IRBuilder<> ir(llvm::BasicBlock::Create(context, "entry", entry));
+            emit_registrations(module, ir, "llvm.global_ctors", false);
+            // A PC-relative application might otherwise have no relocation directory.
+            // Keep the firmware entry address relocatable even with LTO and section GC.
+            auto* address = new llvm::GlobalVariable(module, main->getType(), true, llvm::GlobalValue::InternalLinkage, main, ".jvav.efi.entry_address");
+            auto* call = ir.CreateLoad(main->getType(), address, true);
+            auto* status = ir.CreateCall(main->getFunctionType(), call, {entry->getArg(0), entry->getArg(1)});
+            emit_registrations(module, ir, "llvm.global_dtors", true);
+            ir.CreateRet(status);
+            llvm::internalizeModule(module, [entry](const llvm::GlobalValue& value) { return &value == entry; });
+            return;
+        }
+        const bool windows = triple.isOSWindows();
         auto* main = module.getFunction("main");
-        if (!main || main->isDeclaration() || !main->arg_empty() || main->isVarArg() ||
+        const bool process_arguments = !windows && main && main->arg_size() == 2 &&
+            main->getArg(0)->getType()->isIntegerTy(32) && main->getArg(1)->getType()->isPointerTy();
+        if (!main || main->isDeclaration() || (!main->arg_empty() && !process_arguments) || main->isVarArg() ||
             !(main->getReturnType()->isVoidTy() || main->getReturnType()->isIntegerTy(32)))
             throw std::invalid_argument(language(windows ? msg::windows_entry : msg::posix_entry));
 
@@ -110,10 +133,12 @@ namespace mamba::codegen {
         auto& context = module.getContext();
         if (!windows) main->setName(".jvav.user.main");
         auto* result = windows ? llvm::Type::getVoidTy(context) : llvm::Type::getInt32Ty(context);
-        auto* entry = llvm::Function::Create(llvm::FunctionType::get(result, false), llvm::GlobalValue::ExternalLinkage, windows ? ".jvav.entry" : "main", module);
+        auto* entry = llvm::Function::Create(llvm::FunctionType::get(result, main->getFunctionType()->params(), false), llvm::GlobalValue::ExternalLinkage, windows ? ".jvav.entry" : "main", module);
         llvm::IRBuilder<> ir(llvm::BasicBlock::Create(context, "entry", entry));
         emit_registrations(module, ir, "llvm.global_ctors", false);
-        llvm::Value* status = ir.CreateCall(main);
+        llvm::SmallVector<llvm::Value*, 2> arguments;
+        for (auto& arg : entry->args()) arguments.push_back(&arg);
+        llvm::Value* status = ir.CreateCall(main, arguments);
         if (status->getType()->isVoidTy()) status = ir.getInt32(0);
         emit_registrations(module, ir, "llvm.global_dtors", true);
         if (windows) {
@@ -131,7 +156,7 @@ namespace mamba::codegen {
 
     void link_executable(llvm::TargetMachine& target, llvm::ArrayRef<char> object, std::string_view output, std::span<const std::string> libraries, const language_pack& language) {
         const auto& triple = target.getTargetTriple();
-        const bool windows = triple.isOSWindows();
+        const bool windows = triple.isOSWindows() || triple.isUEFI();
         const link_directory work(output);
         const auto input = work.path / (windows ? "program.obj" : "program.o");
         const auto image = work.path / (windows ? "program.exe" : "program");
@@ -144,13 +169,17 @@ namespace mamba::codegen {
         std::vector<std::string> command;
         if (windows) {
             command = {"lld-link", "/out:" + image.string(), input.string()};
-            append_windows_inputs(command, work.path, triple, libraries);
+            if (triple.isUEFI()) {
+                if (!libraries.empty()) throw std::invalid_argument(language(msg::uefi_entry));
+                command.insert(command.end(), {triple.isAArch64() ? "/machine:arm64" : "/machine:x64", "/subsystem:efi_application",
+                    "/entry:.jvav.entry", "/nodefaultlib", "/opt:ref", "/opt:icf", "/fixed:no", "/base:0"});
+            } else append_windows_inputs(command, work.path, triple, libraries);
         } else {
             command = {triple.isOSLinux() ? "ld.lld" : "ld64.lld", "-o", image.string(), input.string()};
-            append_posix_inputs(command, work.path, target, object, libraries, language);
+            append_posix_inputs(command, work.path, fs::path(output).filename().string(), target, object, libraries, language);
         }
         if (run_linker(command, windows, language) != 0) {
-            if (windows) throw std::runtime_error(language(msg::windows_link_failed, std::string(output)));
+            if (triple.isOSWindows()) throw std::runtime_error(language(msg::windows_link_failed, std::string(output)));
             throw std::runtime_error(language(msg::posix_link_failed, triple.str(), std::string(output)));
         }
         fs::rename(image, output);

@@ -1,22 +1,32 @@
 #include "executable.h"
 #include <code_generation/native_libraries.h>
 
+#include <llvm/ADT/StringRef.h>
 #include <llvm/Object/COFFImportFile.h>
-#include <llvm/Support/Path.h>
 
-#include <algorithm>
 #include <filesystem>
+#include <initializer_list>
+#include <set>
 #include <stdexcept>
 
 namespace mamba::codegen {
     namespace fs = std::filesystem;
 
     namespace {
-        // Generate ordinary COFF import archives for the standard library's
-        // Win32 calls. LLD selects only referenced members, even without an SDK.
+        // Only bundled declarations enter this index. Compatibility modules
+        // and compiler-generated calls can use a DLL without an explicit import.
+        struct windows_library {
+            const char* dll;
+            std::initializer_list<const char*> symbols;
+        };
+        constexpr windows_library system_libraries[] = {
+#include <windows_imports.inc>
+        };
+
         std::string system_imports(const fs::path& directory, llvm::COFF::MachineTypes machine, const std::string& dll, std::initializer_list<const char*> names) {
             std::vector<llvm::object::COFFShortExport> exports;
-            for (auto* name : names) exports.emplace_back().Name = name;
+            exports.reserve(names.size());
+            for (const auto* name : names) exports.emplace_back().Name = name;
             const auto path = (directory / (dll + ".lib")).string();
             if (auto error = llvm::object::writeImportLibrary(dll + ".dll", path, exports, machine, false))
                 throw std::runtime_error(llvm::toString(std::move(error)));
@@ -31,31 +41,23 @@ namespace mamba::codegen {
             arm ? "/machine:arm64" : "/machine:x64", "/subsystem:console", "/entry:.jvav.entry",
             "/nodefaultlib", "/opt:ref", "/opt:icf"
         });
-        const std::string imports[] = {
-            system_imports(directory, machine, "KERNEL32", {
-                "ExitProcess", "GetStdHandle", "GetConsoleMode", "ReadFile", "WriteFile", "GetLastError",
-                "VirtualAlloc", "VirtualFree", "MultiByteToWideChar", "CreateFileW", "GetFileType",
-                "GetFileSizeEx", "CreateFileMappingW", "MapViewOfFile", "UnmapViewOfFile", "CloseHandle",
-                "GetModuleHandleW", "GetProcAddress", "GetCurrentProcess", "LoadLibraryExW", "FreeLibrary",
-                "SetHandleInformation", "GetEnvironmentVariableW", "GetSystemTimeAsFileTime",
-                "GetCurrentProcessId", "GetCurrentThreadId", "CreateEventW", "SetEvent",
-                "CreateThread", "WaitForSingleObject", "SetUnhandledExceptionFilter"
-            }),
-            system_imports(directory, machine, "WS2_32", {
-                "WSAStartup", "WSACleanup", "WSAGetLastError", "WSASocketW", "connect", "bind", "listen",
-                "getsockname", "accept", "send", "recv", "shutdown", "closesocket"
-            }),
-            system_imports(directory, machine, "BCRYPT", { "BCryptGenRandom" })
-        };
-        command.insert(command.end(), std::begin(imports), std::end(imports));
+        std::set<std::string, std::less<>> requested{"KERNEL32", "KERNELBASE", "USER32", "NTDLL", "WS2_32", "BCRYPT", "SHELL32"};
+        for (const auto& library : libraries) {
+            const llvm::StringRef image(library);
+            if (image.ends_with_insensitive(".dll")) requested.insert(image.drop_back(4).upper());
+        }
+        std::set<std::string, std::less<>> imports;
+        for (const auto& [dll, symbols] : system_libraries) {
+            if (!requested.contains(dll)) continue;
+            command.push_back(system_imports(directory, machine, dll, symbols));
+            imports.insert(dll);
+        }
         // /nodefaultlib also disables .drectve requests. Honor explicit user
         // libraries, but don't search the host for a DLL import we just supplied.
         for (const auto& library : libraries) {
-            const auto name = coff_library_name(library);
-            if (llvm::StringRef(library).ends_with_insensitive(".dll") && std::ranges::any_of(imports, [&](const auto& path) {
-                return llvm::sys::path::filename(path).equals_insensitive(name);
-            })) continue;
-            command.push_back(name);
+            const llvm::StringRef image(library);
+            if (image.ends_with_insensitive(".dll") && imports.contains(image.drop_back(4).upper())) continue;
+            command.push_back(coff_library_name(library));
         }
     }
 }

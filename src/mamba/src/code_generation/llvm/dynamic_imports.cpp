@@ -151,11 +151,14 @@ namespace mamba::codegen {
             ir.SetInsertPoint(found);
             if (!signature.is_noexcept()) ir.CreateStore(ir.getInt32(0), function.getArg(signature.parameters.size()));
             function_signature native;
-            native.abi = compilation.function_syntax(id).external()->abi;
-            native.result = signature.return_type;
+            const auto& declaration = compilation.function_syntax(id);
+            native.abi = declaration.external()->abi;
+            constexpr auto address_type = pointer_to(type_symbol::void_type);
+            native.result = declaration.result_reference != borrow_kind::none ? address_type : signature.return_type;
             llvm::SmallVector<llvm::Value*> args;
             for (const auto param : signature.parameters) {
-                native.parameters.push_back(std::get<parameter_symbol>(compilation[param].value).type);
+                const auto& parameter = std::get<parameter_symbol>(compilation[param].value);
+                native.parameters.push_back(parameter.reference ? address_type : parameter.type);
                 args.push_back(function.getArg(args.size()));
             }
             auto* type = llvm::FunctionType::get(function.getReturnType(), function.getFunctionType()->params().take_front(args.size()), false);

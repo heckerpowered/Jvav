@@ -11,7 +11,9 @@
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/Target/TargetMachine.h>
 
+#include <algorithm>
 #include <fstream>
+#include <set>
 #include <stdexcept>
 
 namespace mamba::codegen {
@@ -39,54 +41,62 @@ namespace mamba::codegen {
         };
         constexpr const char* loader_functions[] = {"dlopen", "dlsym", "dlclose", "dlerror"};
 
-        void write_libsystem(const fs::path& path, const char* arch) {
+        struct system_exports {
+            std::string_view platform;
+            std::string_view library;
+            std::initializer_list<const char*> functions;
+        };
+
+        auto system_functions(std::string_view platform, std::string_view library) {
+            static const system_exports exports[] = {
+#include "system_imports.inc"
+            };
+            std::set<std::string> names;
+            for (const auto& entry : exports) {
+                if (entry.platform == platform && entry.library == library)
+                    names.insert(entry.functions.begin(), entry.functions.end());
+            }
+            // Keep the original desktop ABI available to handwritten extern declarations.
+            if (platform == "darwin" || library == "libc.so.6")
+                names.insert(std::begin(libc_functions), std::end(libc_functions));
+            if (platform == "darwin" || library == "libdl.so.2")
+                names.insert(std::begin(loader_functions), std::end(loader_functions));
+            if (platform == "darwin" || library == "libm.so.6") {
+                for (auto name : math_functions) {
+                    names.insert(name);
+                    names.insert(std::string(name) + "f");
+                }
+            }
+            if (library == "libc.so.6") names.insert({"__libc_start_main", "__errno_location", "__stack_chk_fail"});
+            if (library == "libc.so") names.insert({"__errno", "__stack_chk_fail"});
+            return names;
+        }
+
+        void write_libsystem(const fs::path& path, const std::string& arch, bool ios) {
+            const auto target = arch + (ios ? "-ios" : "-macos");
             std::ofstream file;
             file.exceptions(std::ios::failbit | std::ios::badbit);
             file.open(path);
             file << "--- !tapi-tbd\n"
                  << "tbd-version: 4\n"
-                 << "targets: [ " << arch << "-macos ]\n"
+                 << "targets: [ " << target << " ]\n"
                  << "install-name: '/usr/lib/libSystem.B.dylib'\n"
                  << "exports:\n"
-                 << "  - targets: [ " << arch << "-macos ]\n"
+                 << "  - targets: [ " << target << " ]\n"
                  << "    symbols: [ dyld_stub_binder, ___error, ___stack_chk_fail, ___stack_chk_guard, ___chkstk_darwin";
-            for (auto name : libc_functions) file << ", _" << name;
-            for (auto name : loader_functions) file << ", _" << name;
-            for (auto name : math_functions) file << ", _" << name << ", _" << name << "f";
+            for (const auto& name : system_functions(ios ? "ios" : "darwin", "libSystem.dylib")) file << ", _" << name;
             file << " ]\n...\n";
             file.close();
         }
 
-        enum class linux_library { libc, libm, libdl };
-
-        void write_elf_stub(const fs::path& directory, const llvm::Triple& target, linux_library library) {
+        void write_elf_stub(const fs::path& directory, const llvm::Triple& target, const char* library) {
             llvm::ifs::IFSStub stub;
             stub.Target.Arch = target.isAArch64() ? llvm::ELF::EM_AARCH64 : llvm::ELF::EM_X86_64;
             stub.Target.BitWidth = llvm::ifs::IFSBitWidthType::IFS64;
             stub.Target.Endianness = llvm::ifs::IFSEndiannessType::Little;
-            auto add = [&](std::string name) {
-                stub.Symbols.emplace_back(std::move(name)).Type = llvm::ifs::IFSSymbolType::Func;
-            };
-            switch (library) {
-                case linux_library::libc:
-                    stub.SoName = "libc.so.6";
-                    add("__libc_start_main");
-                    add("__errno_location");
-                    add("__stack_chk_fail");
-                    for (auto name : libc_functions) add(name);
-                    break;
-                case linux_library::libm:
-                    stub.SoName = "libm.so.6";
-                    for (auto name : math_functions) {
-                        add(name);
-                        add(std::string(name) + "f");
-                    }
-                    break;
-                case linux_library::libdl:
-                    stub.SoName = "libdl.so.2";
-                    for (auto name : loader_functions) add(name);
-                    break;
-            }
+            stub.SoName = library;
+            for (const auto& name : system_functions(target.isAndroid() ? "android" : "linux", library))
+                stub.Symbols.emplace_back(name).Type = llvm::ifs::IFSSymbolType::Func;
             const auto path = directory / *stub.SoName;
             if (auto error = llvm::ifs::writeBinaryStub(path.string(), stub))
                 throw std::runtime_error(llvm::toString(std::move(error)));
@@ -115,6 +125,8 @@ namespace mamba::codegen {
         llvm::StringRef linux_entry(bool arm, bool hosted) {
             if (arm) {
                 if (!hosted) return R"(
+                    ldr w0, [sp]
+                    add x1, sp, #8
                     bl main
                     mov x8, #94
                     svc #0
@@ -136,6 +148,8 @@ namespace mamba::codegen {
                 )";
             }
             if (!hosted) return R"(
+                movl (%rsp), %edi
+                leaq 8(%rsp), %rsi
                 andq $-16, %rsp
                 call main
                 movl %eax, %edi
@@ -185,15 +199,36 @@ namespace mamba::codegen {
         }
     }
 
-    void append_posix_inputs(std::vector<std::string>& command, const fs::path& directory, llvm::TargetMachine& target, llvm::ArrayRef<char> object, std::span<const std::string> libraries, const language_pack& language) {
+    void append_posix_inputs(std::vector<std::string>& command, const fs::path& directory, const std::string& output_name, llvm::TargetMachine& target, llvm::ArrayRef<char> object, std::span<const std::string> libraries, const language_pack& language) {
         const auto& triple = target.getTargetTriple();
         const bool arm = triple.isAArch64();
-        if (triple.isMacOSX()) {
+        if (triple.isOSDarwin()) {
+            const bool ios = triple.isiOS();
             const auto arch = arm ? "arm64" : "x86_64";
-            write_libsystem(directory / "libSystem.tbd", arch);
-            command.insert(command.end(), {"-arch", arch, "-platform_version", "macos", "11.0", "11.0",
+            const auto deployment = triple.getOSVersion().getAsString();
+            write_libsystem(directory / "libSystem.tbd", arch, ios);
+            command.insert(command.end(), {"-arch", arch, "-platform_version", ios ? "ios" : "macos", deployment, deployment,
                 "-Z", "-L" + directory.string(), "-lSystem", "-dead_strip", "-adhoc_codesign"});
-            for (const auto& library : libraries) command.push_back(macho_library_option(library));
+            if (ios) command.insert(command.end(), {"-dylib", "-install_name", "@rpath/" + output_name});
+            for (const auto& library : libraries) {
+                const auto option = macho_library_option(library);
+                if (option != "-lSystem") command.push_back(option);
+            }
+            return;
+        }
+
+        if (triple.isAndroid()) {
+            command.insert(command.end(), {"-m", arm ? "aarch64linux" : "elf_x86_64", "-shared", "-soname", output_name,
+                "-z", "defs", "-z", "noexecstack", "-z", "max-page-size=16384", "--gc-sections", "--no-dependent-libraries",
+                "-L" + directory.string(), "--as-needed"});
+            for (auto library : {"libc.so", "libm.so", "libdl.so", "liblog.so", "libandroid.so"}) {
+                write_elf_stub(directory, triple, library);
+                command.push_back(std::string("-l:") + library);
+            }
+            for (const auto& library : libraries) {
+                auto option = elf_library_option(library);
+                if (std::find(command.begin(), command.end(), option) == command.end()) command.push_back(option);
+            }
             return;
         }
 
@@ -206,7 +241,7 @@ namespace mamba::codegen {
             command.push_back("-static");
             return;
         }
-        for (auto library : {linux_library::libc, linux_library::libm, linux_library::libdl})
+        for (auto library : {"libc.so.6", "libm.so.6", "libdl.so.2"})
             write_elf_stub(directory, triple, library);
         const auto loader = arm ? "/lib/ld-linux-aarch64.so.1" : "/lib64/ld-linux-x86-64.so.2";
         command.insert(command.end(), {"-pie", "--dynamic-linker", loader, "-L" + directory.string(), "--as-needed",

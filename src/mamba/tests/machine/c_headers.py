@@ -37,7 +37,8 @@ typedef const char Letter;
 typedef struct { int x; int y; } Point;
 Point scale(Point p, word factor);
 int matches(Letter *text);
-int unsupported(float x);
+float twice(float x);
+int unsupported(float _Complex x);
 """)
     (root / "src/local.h").write_text('#include "scale.h"\n')
     (root / "src/lib.c").write_text("""
@@ -47,6 +48,7 @@ Point scale(Point p, word factor) {
     return (Point){p.x * factor, p.y * factor};
 }
 int matches(Letter *text) { return !strcmp(text, "hello"); }
+float twice(float x) { return 2.0f * x; }
 """)
     (root / "src/main.jvav").write_text(r'''
 import C "./local.h"
@@ -58,6 +60,8 @@ fun main(): int {
     val p = scale(Point(FACTOR, SECOND), factor)
     unsafe {
         if (matches(c"hello") != 1) return 1
+        val doubled: float = twice(1.25f)
+        if (doubled != 2.5f) return 2
         discard printf(c"%d,%d\n", p.x, p.y)
     }
     return 0
@@ -139,6 +143,39 @@ fun main(): int {
     rejected(stdio + 'import C "./local_stdio.h"\nfun test(): int = printf(c"%d", 42)')
     rejected('extern "C" fun puts(x: view char*): int\nfun test(): int = puts(c"abc")')
 
+    # The prefix includes calls, arguments and postfix access. It cannot
+    # extend across a binary operator, an argument separator or a statement.
+    api = """extern "C" fun read_x(p: view int*): int
+extern "C" fun load_text(p: view char*): int
+fun plus(a: int, b: int): int = a + b
+fun call(f: () -> int): int = f()
+"""
+    (root / "prefix.jvav").write_text(api + """
+fun read(p: view int*): int = unsafe p.read_x()
+fun sum(p: view int*): int = unsafe (read_x(p) + read_x(p))
+fun nested(p: view int*): int = unsafe plus(read_x(p), read_x(p))
+fun trailing(): int = unsafe call { -> load_text(c"text") }
+fun explicit(): int = unsafe call({ -> unsafe load_text(c"text") })
+fun statement(p: view int*) {
+    unsafe read_x(p)
+    val n = unsafe read_x(p)
+    unsafe { discard unsafe read_x(p); discard read_x(p) }
+    discard n
+}
+unsafe noexcept fun naked(): int = 1
+unsafe naked()
+unsafe noexcept(naked())
+unsafe unsafe naked()
+""")
+    run(compiler, "--locale", "en", "prefix.jvav")
+    for expression in ("unsafe read_x(p) + read_x(p)", "plus(unsafe read_x(p), read_x(p))"):
+        rejected(api + "fun demo(p: view int*): int = " + expression, "explicit unsafe")
+    rejected(api + "fun demo(p: view int*) { unsafe read_x(p); read_x(p) }", "explicit unsafe")
+    rejected(api + 'fun demo(): int = unsafe call({ -> load_text(c"text") })', "explicit unsafe")
+    rejected("fun demo(p: view int*) { unsafe (*p = 2) }", "read-only")
+    rejected("fun demo() { val a = {1, 2}; discard unsafe a[9] }", "array index 9")
+    rejected("fun demo() { discard unsafe }", "expected an expression")
+
     if platform.system() == "Darwin":
         (root / "mach.jvav").write_text(r'''
 import C "mach/mach_time.h"
@@ -156,7 +193,7 @@ fun main(): int {
         assert numer > 0 and denom > 0
         mach = 'import C "mach/mach_time.h"\n'
         rejected(mach + 'fun test(p: mach_timebase_info_t): int = mach_timebase_info(p)')
-        rejected(mach + 'fun test(): int = mach_timebase_info(nullptr)')
+        rejected(mach + 'fun test(): int = mach_timebase_info(null)')
 
         (root / "sdk.jvav").write_text(r'''
 import C "unistd.h"
@@ -166,7 +203,7 @@ import C "sys/time.h"
 fun main(): int {
     val process: pid_t = getpid()
     var t = timeval(0, 0)
-    if (gettimeofday(&t, nullptr) != 0) return 1
+    if (gettimeofday(&t, null) != 0) return 1
     val count: size_t = strlen(c"Jvav")
     discard printf(c"%d %d %zu\n", process, STDOUT_FILENO, count)
     return 0
@@ -182,7 +219,7 @@ import C "unistd.h"
 import C "time.h"
 fun main(): int {
     var seconds: time_t = 0
-    if (time(&seconds) <= 0 || time(nullptr) <= 0) return 1
+    if (time(&seconds) <= 0 || time(null) <= 0) return 1
     var timestamp = timespec(0, 0)
     if (clock_getres(CLOCK_MONOTONIC, &timestamp) != 0) return 4
     if (clock_gettime(CLOCK_MONOTONIC, &timestamp) != 0) return 5
@@ -198,7 +235,7 @@ fun main(): int {
         io = 'import C "unistd.h"\nfun test() { var bytes: uint8[4] = {}; discard '
         rejected(io + 'write(1, &bytes[1], 4) }')
         rejected(io + 'read(0, &bytes[0], 5) }')
-        rejected('import C "time.h"\nfun test(): int = clock_gettime(CLOCK_MONOTONIC, nullptr)')
+        rejected('import C "time.h"\nfun test(): int = clock_gettime(CLOCK_MONOTONIC, null)')
 
     (root / "bad.jvav").write_text('import C "does_not_exist_345.h"\n')
     run(compiler, "--locale", "en", "bad.jvav", error="does_not_exist_345.h")

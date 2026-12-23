@@ -18,16 +18,16 @@ enum stream {
  * Returns the standard input stream. Copies share the same lock and buffers. The system owns
  * the stream.
  */
-inline fun standard_input(): stream = stream.input
+inline fun stdin(): stream = stream.input
 
 /**
  * Returns the standard output stream. Copies share the same lock and buffers. The system
  * owns the stream.
  */
-inline fun standard_output(): stream = stream.output
+inline fun stdout(): stream = stream.output
 
 /**
  * Returns the standard error stream. Copies share the same lock and buffers. The system owns
  * the stream.
  */
-inline fun standard_error(): stream = stream.error
+inline fun stderr(): stream = stream.error

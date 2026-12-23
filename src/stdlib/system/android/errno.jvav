@@ -1,0 +1,5 @@
+// jvav:target android
+namespace std.system.posix
+
+/** Borrows the calling thread's errno slot until that thread exits. */
+extern "C" import "libc.so!__errno" fun errno_location(): int*

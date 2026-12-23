@@ -1,0 +1,83 @@
+// jvav:target windows
+namespace std.system.windows
+
+/** A 32-bit Win32 Boolean. Zero means false. */
+using BOOL = int
+/** An unsigned 8-bit byte. */
+using BYTE = uint8
+/** An unsigned 16-bit integer. */
+using WORD = uint16
+/** An unsigned 32-bit integer, including on 64-bit Windows. */
+using DWORD = uint32
+/** A signed 32-bit Windows integer. */
+using LONG = int
+/** One UTF-16 code unit. */
+using WCHAR = char16
+/** A pointer-sized handle. Check the producing API for its failure value and release operation. */
+using HANDLE = uintptr
+/** A borrowed window handle. Do not pass it to `CloseHandle`. */
+using HWND = uintptr
+/** A module handle. Only release references you acquired. */
+using HMODULE = uintptr
+/** The signed 64-bit value of the Windows `QuadPart` field. */
+using LARGE_INTEGER = int64
+/** A signed NT status code. Nonnegative values indicate success or information. */
+using NTSTATUS = int
+/** A thread entry point. The argument must remain valid until the thread finishes using it. */
+using LPTHREAD_START_ROUTINE = extern "system" (void*) -> uint32
+/** A process exception filter receiving a pointer to Windows exception records. */
+using LPTOP_LEVEL_EXCEPTION_FILTER = extern "system" (void*) -> int
+
+/** A 64-bit count of 100 ns intervals since 1601-01-01 UTC, split into two words. */
+struct FILETIME {
+    /** Low 32 bits of the timestamp. */
+    var dwLowDateTime: DWORD
+    /** High 32 bits of the timestamp. */
+    var dwHighDateTime: DWORD
+}
+
+/** A pair of signed coordinates in the calling API's coordinate system. */
+struct POINT {
+    /** Horizontal coordinate. */
+    var x: LONG
+    /** Vertical coordinate. */
+    var y: LONG
+}
+
+/** A rectangle. Window APIs exclude the right and bottom edges. */
+struct RECT {
+    /** Left edge. */
+    var left: LONG
+    /** Top edge. */
+    var top: LONG
+    /** Right edge, exclusive. */
+    var right: LONG
+    /** Bottom edge, exclusive. */
+    var bottom: LONG
+}
+
+/** A counted UTF-16 string. The descriptor does not own the buffer. */
+struct UNICODE_STRING {
+    /** Byte length excluding any trailing zero. */
+    var Length: uint16
+    /** Buffer capacity in bytes, including space for any terminator. */
+    var MaximumLength: uint16
+    /** Borrowed UTF-16 data. A trailing zero is optional. */
+    var Buffer: view char16*
+}
+
+/** Windows version information. Set `dwOSVersionInfoSize` before calling `RtlGetVersion`. */
+struct RTL_OSVERSIONINFOW {
+    /** Size of this record in bytes. */
+    var dwOSVersionInfoSize: DWORD
+    /** Major version number. */
+    var dwMajorVersion: DWORD
+    /** Minor version number. */
+    var dwMinorVersion: DWORD
+    /** Windows build number. */
+    var dwBuildNumber: DWORD
+    /** Operating system platform identifier. */
+    var dwPlatformId: DWORD
+    /** Zero-terminated service pack description, possibly empty. */
+    var szCSDVersion: char16[128]
+}

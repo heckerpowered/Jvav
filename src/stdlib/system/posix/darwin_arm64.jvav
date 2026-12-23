@@ -6,6 +6,8 @@ namespace std.system.posix
 constexpr val read_number: syscall_number = 3
 /** Identifies the kernel entry for `write` operations on this target. */
 constexpr val write_number: syscall_number = 4
+/** Identifies the kernel entry for `writev` on this target. */
+constexpr val writev_number: syscall_number = 121
 /** Identifies the kernel entry for `ioctl` operations on this target. */
 constexpr val ioctl_number: syscall_number = 54
 /** Identifies the terminal attribute query passed to `ioctl` on this target. */

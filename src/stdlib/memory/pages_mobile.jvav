@@ -1,0 +1,32 @@
+// jvav:target mobile
+namespace std.memory.pages
+
+import std.runtime
+import std.system.posix.sys.mman
+
+/** Gets the number of bytes in a page used by the heap allocator. */
+constexpr val page_bytes: usize = 65536
+/** Gets the number of size classes for small heap allocations. */
+constexpr val bucket_count: usize = 11
+
+/**
+ * Reserves a contiguous writable region of at least `bytes` bytes. Pass a positive size. Failure
+ * stops execution.
+ */
+unsafe noexcept fun map_pages(bytes: usize): void* {
+    unsafe {
+        val result = mmap(null, bytes, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0)
+        if (result == null || result as uintptr == ~(0 as uintptr)) fastfail()
+        return result
+    }
+}
+
+/**
+ * Releases a region obtained from `map_pages`. Supply the original address and byte count after
+ * all uses end.
+ */
+unsafe noexcept fun unmap_pages(address: void*, bytes: usize) {
+    unsafe {
+        if (munmap(address, bytes) != 0) fastfail()
+    }
+}

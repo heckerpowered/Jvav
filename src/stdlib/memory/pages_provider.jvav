@@ -1,4 +1,4 @@
-// jvav:target provider
+// jvav:target freestanding
 namespace std.memory.pages
 
 import std.runtime
@@ -7,7 +7,7 @@ import std.runtime
 /** Gets the number of bytes in a page used by the heap allocator. */
 constexpr val page_bytes: usize = 4096
 /** Gets the number of size classes for small heap allocations. */
-constexpr val bucket_count: usize = 5
+constexpr val bucket_count: usize = 9
 /** Backs page allocations with storage reserved for the lifetime of the program. */
 var arena: uint64[131072] = {}
 /** Records which pages in the arena are currently allocated. */
@@ -34,7 +34,7 @@ unsafe noexcept fun map_pages(bytes: usize): void* {
                 for (var j = first; j <= i; j += 1) occupied[j] = 1
                 val start = first * (page_bytes / 8)
                 if (start >= arena.length) fastfail()
-                return (void*)&arena[start]
+                return &arena[start] as void*
             }
         }
     }
@@ -48,7 +48,7 @@ unsafe noexcept fun map_pages(bytes: usize): void* {
 unsafe noexcept fun unmap_pages(address: void*, bytes: usize) {
     val count = blocks(bytes)
     unsafe {
-        val first = ((uintptr)address - (uintptr)&arena[0]) / page_bytes
+        val first = (address as uintptr - &arena[0] as uintptr) / page_bytes
         if (first > occupied.length - count) fastfail()
         for (var i = first; i < first + count; i += 1) {
             if (i >= occupied.length) fastfail()

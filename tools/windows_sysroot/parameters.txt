@@ -1,0 +1,361 @@
+# Names omitted in MinGW-w64 declarations, in fixed parameter order.
+
+# commctrl.h
+FlatSB_EnableScrollBar window bar arrows
+FlatSB_GetScrollInfo window code info
+FlatSB_GetScrollPos window code
+FlatSB_GetScrollProp window propIndex value
+FlatSB_GetScrollPropPtr window propIndex value
+FlatSB_GetScrollRange window code minimum maximum
+FlatSB_SetScrollInfo window code info fRedraw
+FlatSB_SetScrollPos window code pos fRedraw
+FlatSB_SetScrollProp window index newValue redraw
+FlatSB_SetScrollRange window code min max fRedraw
+FlatSB_ShowScrollBar window code show
+InitCommonControlsEx controls
+InitializeFlatSB window
+UninitializeFlatSB window
+
+# commdlg.h
+ChooseColorA color
+ChooseColorW color
+ChooseFontA font
+ChooseFontW font
+FindTextA find_replace
+FindTextW find_replace
+GetFileTitleA file title size
+GetFileTitleW file title size
+GetOpenFileNameA file
+GetOpenFileNameW file
+GetSaveFileNameA file
+GetSaveFileNameW file
+PageSetupDlgA page_setup
+PageSetupDlgW page_setup
+PrintDlgA dialog
+PrintDlgExA dialog
+PrintDlgExW dialog
+PrintDlgW dialog
+ReplaceTextA find_replace
+ReplaceTextW find_replace
+
+# d3d11.h
+D3D11CreateDevice adapter driver_type software flags feature_levels feature_level_count sdk_version device feature_level immediate_context
+
+# docobj.h
+STGMEDIUM_UserFree flags value
+STGMEDIUM_UserMarshal flags buffer value
+STGMEDIUM_UserSize flags offset value
+STGMEDIUM_UserUnmarshal flags buffer value
+
+# dwrite.h
+DWriteCreateFactory factory_type iid factory
+
+# imm.h
+ImmAssociateContext window context
+ImmAssociateContextEx window context flags
+ImmConfigureIMEA layout window mode data
+ImmConfigureIMEW layout window mode data
+ImmDestroyContext context
+ImmDisableIME thread_id
+ImmEnumRegisterWordA layout callback lpszReading style lpszRegister data
+ImmEnumRegisterWordW layout callback lpszReading style lpszRegister data
+ImmEscapeA layout context escape data
+ImmEscapeW layout context escape data
+ImmGetCandidateListA context deIndex candidates dwBufLen
+ImmGetCandidateListCountA context lpdwListCount
+ImmGetCandidateListCountW context lpdwListCount
+ImmGetCandidateListW context deIndex candidates dwBufLen
+ImmGetCandidateWindow context index form
+ImmGetCompositionFontA context font
+ImmGetCompositionFontW context font
+ImmGetCompositionStringA context index buffer length
+ImmGetCompositionStringW context index buffer length
+ImmGetCompositionWindow context form
+ImmGetContext window
+ImmGetConversionListA layout context source candidates dwBufLen uFlag
+ImmGetConversionListW layout context source candidates dwBufLen uFlag
+ImmGetConversionStatus context conversion sentence
+ImmGetDefaultIMEWnd window
+ImmGetDescriptionA layout description uBufLen
+ImmGetDescriptionW layout description uBufLen
+ImmGetGuideLineA context dwIndex buffer dwBufLen
+ImmGetGuideLineW context dwIndex buffer dwBufLen
+ImmGetIMEFileNameA layout filename uBufLen
+ImmGetIMEFileNameW layout filename uBufLen
+ImmGetImeMenuItemsA context flags type parent items size
+ImmGetImeMenuItemsW context flags type parent items size
+ImmGetOpenStatus context
+ImmGetProperty layout index
+ImmGetRegisterWordStyleA layout nItem styles
+ImmGetRegisterWordStyleW layout nItem styles
+ImmGetStatusWindowPos context position
+ImmGetVirtualKey window
+ImmIsIME layout
+ImmIsUIMessageA window message wParam lParam
+ImmIsUIMessageW window message wParam lParam
+ImmNotifyIME context dwAction dwIndex dwValue
+ImmRegisterWordA layout lpszReading style lpszRegister
+ImmRegisterWordW layout lpszReading style lpszRegister
+ImmReleaseContext window context
+ImmSetCandidateWindow context form
+ImmSetCompositionFontA context font
+ImmSetCompositionFontW context font
+ImmSetCompositionStringA context dwIndex lpComp composition_length lpRead reading_length
+ImmSetCompositionStringW context dwIndex lpComp composition_length lpRead reading_length
+ImmSetCompositionWindow context form
+ImmSetConversionStatus context conversion sentence
+ImmSetOpenStatus context open
+ImmSetStatusWindowPos context position
+ImmSimulateHotKey window hot_key_id
+ImmUnregisterWordA layout lpszReading style lpszUnregister
+ImmUnregisterWordW layout lpszReading style lpszUnregister
+
+# lzexpand.h
+CopyLZFile source destination
+GetExpandedNameA source expanded_name
+GetExpandedNameW source expanded_name
+LZClose file
+LZCopy source destination
+LZInit file
+LZOpenFileA path info style
+LZOpenFileW path info style
+LZRead file buffer count
+LZSeek file offset origin
+
+# objidl.h
+SNB_UserFree flags value
+SNB_UserMarshal flags buffer value
+SNB_UserSize flags offset value
+SNB_UserUnmarshal flags buffer value
+
+# ocidl.h
+CLIPFORMAT_UserFree flags value
+CLIPFORMAT_UserMarshal flags buffer value
+CLIPFORMAT_UserSize flags offset value
+CLIPFORMAT_UserUnmarshal flags buffer value
+HDC_UserFree flags value
+HDC_UserMarshal flags buffer value
+HDC_UserSize flags offset value
+HDC_UserUnmarshal flags buffer value
+HPALETTE_UserFree flags value
+HPALETTE_UserMarshal flags buffer value
+HPALETTE_UserSize flags offset value
+HPALETTE_UserUnmarshal flags buffer value
+HRGN_UserFree flags value
+HRGN_UserMarshal flags buffer value
+HRGN_UserSize flags offset value
+HRGN_UserUnmarshal flags buffer value
+
+# ole2.h
+ReleaseStgMedium medium
+
+# oleauto.h
+SysAllocString source
+SysAllocStringLen source length
+SysFreeString string
+SysReAllocString destination source
+SysReAllocStringLen destination source length
+SysStringLen string
+
+# prsht.h
+DestroyPropertySheetPage page
+PropertySheetA header
+PropertySheetW header
+
+# shobjidl.h
+HACCEL_UserFree flags value
+HACCEL_UserMarshal flags buffer value
+HACCEL_UserSize flags offset value
+HACCEL_UserUnmarshal flags buffer value
+HBITMAP_UserFree flags value
+HBITMAP_UserMarshal flags buffer value
+HBITMAP_UserSize flags offset value
+HBITMAP_UserUnmarshal flags buffer value
+HGLOBAL_UserFree flags value
+HGLOBAL_UserMarshal flags buffer value
+HGLOBAL_UserSize flags offset value
+HGLOBAL_UserUnmarshal flags buffer value
+HICON_UserFree flags value
+HICON_UserMarshal flags buffer value
+HICON_UserSize flags offset value
+HICON_UserUnmarshal flags buffer value
+HMENU_UserFree flags value
+HMENU_UserMarshal flags buffer value
+HMENU_UserSize flags offset value
+HMENU_UserUnmarshal flags buffer value
+HMONITOR_UserFree flags value
+HMONITOR_UserMarshal flags buffer value
+HMONITOR_UserSize flags offset value
+HMONITOR_UserUnmarshal flags buffer value
+HWND_UserFree flags value
+HWND_UserMarshal flags buffer value
+HWND_UserSize flags offset value
+HWND_UserUnmarshal flags buffer value
+LPSAFEARRAY_UserFree flags value
+LPSAFEARRAY_UserMarshal flags buffer value
+LPSAFEARRAY_UserSize flags offset value
+LPSAFEARRAY_UserUnmarshal flags buffer value
+
+# wbemcli.h
+BSTR_UserFree flags value
+BSTR_UserMarshal flags buffer value
+BSTR_UserSize flags offset value
+BSTR_UserUnmarshal flags buffer value
+VARIANT_UserFree flags value
+VARIANT_UserMarshal flags buffer value
+VARIANT_UserSize flags offset value
+VARIANT_UserUnmarshal flags buffer value
+
+# wingdi.h
+AddFontResourceA path
+AddFontResourceW path
+CopyMetaFileA metafile path
+CopyMetaFileW metafile path
+CreateFontIndirectExA font
+CreateFontIndirectExW font
+SwapBuffers dc
+
+# winhttp.h
+WinHttpAddRequestHeaders request headers length modifiers
+WinHttpCloseHandle handle
+WinHttpConnect session server port reserved
+WinHttpCrackUrl url length flags components
+WinHttpCreateProxyResolver session resolver
+WinHttpCreateUrl components flags url length
+WinHttpDetectAutoProxyConfigUrl flags config_url
+WinHttpFreeProxyResult result
+WinHttpFreeProxyResultEx result
+WinHttpFreeProxySettings settings
+WinHttpGetDefaultProxyConfiguration proxy_info
+WinHttpGetIEProxyConfigForCurrentUser config
+WinHttpGetProxyForUrl session url options proxy_info
+WinHttpGetProxyForUrlEx resolver url options context
+WinHttpGetProxyForUrlEx2 resolver url options interface_context_size interface_context context
+WinHttpGetProxyResult resolver result
+WinHttpGetProxyResultEx resolver result
+WinHttpGetProxySettingsVersion session version
+WinHttpOpen user_agent access_type proxy_name proxy_bypass flags
+WinHttpOpenRequest connection verb object_name version referrer accept_types flags
+WinHttpQueryAuthSchemes request supported_schemes first_scheme auth_target
+WinHttpQueryDataAvailable request bytes_available
+WinHttpQueryHeaders request info_level name buffer buffer_length index
+WinHttpQueryOption handle option buffer buffer_length
+WinHttpReadData request buffer bytes_to_read bytes_read
+WinHttpReadProxySettings session connection_name fallback_to_default auto_discover_default settings_version defaults_returned settings
+WinHttpReceiveResponse request reserved
+WinHttpResetAutoProxy session flags
+WinHttpSendRequest request headers headers_length optional_data optional_length total_length context
+WinHttpSetCredentials request auth_target auth_scheme username password auth_params
+WinHttpSetDefaultProxyConfiguration proxy_info
+WinHttpSetOption handle option buffer length
+WinHttpSetStatusCallback handle callback notification_flags reserved
+WinHttpSetTimeouts handle resolve_timeout connect_timeout send_timeout receive_timeout
+WinHttpTimeFromSystemTime time http_time
+WinHttpTimeToSystemTime http_time time
+WinHttpWebSocketClose socket status reason reason_length
+WinHttpWebSocketCompleteUpgrade request context
+WinHttpWebSocketQueryCloseStatus socket status reason reason_length reason_length_used
+WinHttpWebSocketReceive socket buffer buffer_length bytes_read buffer_type
+WinHttpWebSocketSend socket buffer_type buffer buffer_length
+WinHttpWebSocketShutdown socket status reason reason_length
+WinHttpWriteData request buffer bytes_to_write bytes_written
+WinHttpWriteProxySettings session force_update settings
+
+# winuser.h
+DrawFrameControl dc rect type state
+GetMenuContextHelpId menu
+GetMenuInfo menu info
+GetWindowContextHelpId window
+RegisterClassExA window_class
+RegisterClassExW window_class
+SetDoubleClickTime milliseconds
+SetMenuContextHelpId menu help_id
+SetMenuInfo menu info
+SetWindowContextHelpId window help_id
+TrackPopupMenuEx menu flags x y window params
+wvsprintfA output format arglist
+wvsprintfW output format arglist
+
+# wtsapi32.h
+WTSVirtualChannelQuery hChannelHandle query_class ppBuffer pBytesReturned
+
+# threadpoolapiset.h
+ReleaseMutexWhenCallbackReturns pci mutex
+
+# Inline function pointers and Windows callback typedefs.
+EXCEPINFO.pfnDeferredFillIn exception_info
+NCB.ncb_post control_block
+callback.ABORTPROC dc error
+callback.CALINFO_ENUMPROCA info
+callback.CALINFO_ENUMPROCW info
+callback.CALINFO_ENUMPROCEXA info calendar
+callback.CALINFO_ENUMPROCEXW info calendar
+callback.CALINFO_ENUMPROCEXEX info calendar reserved data
+callback.CODEPAGE_ENUMPROCA code_page
+callback.CODEPAGE_ENUMPROCW code_page
+callback.DATEFMT_ENUMPROCA format
+callback.DATEFMT_ENUMPROCW format
+callback.DATEFMT_ENUMPROCEXA format calendar
+callback.DATEFMT_ENUMPROCEXW format calendar
+callback.DATEFMT_ENUMPROCEXEX format calendar data
+callback.DESKTOPENUMPROCA desktop data
+callback.DESKTOPENUMPROCW desktop data
+callback.DLGPROC window message wParam lParam
+callback.DRIVERMSGPROC device_id message user param1 param2
+callback.FONTENUMPROCA font metrics font_type data
+callback.FONTENUMPROCW font metrics font_type data
+callback.GEO_ENUMNAMEPROC name data
+callback.GEO_ENUMPROC geo_id
+callback.GOBJENUMPROC object_data data
+callback.GRAYSTRINGPROC dc data count
+callback.ICMENUMPROCA profile data
+callback.ICMENUMPROCW profile data
+callback.IMCENUMPROC context data
+callback.LANGGROUPLOCALE_ENUMPROCA group locale locale_string data
+callback.LANGGROUPLOCALE_ENUMPROCW group locale locale_string data
+callback.LANGUAGEGROUP_ENUMPROCA group group_string name flags data
+callback.LANGUAGEGROUP_ENUMPROCW group group_string name flags data
+callback.LINEDDAPROC x y data
+callback.LOCALE_ENUMPROCA locale
+callback.LOCALE_ENUMPROCW locale
+callback.LOCALE_ENUMPROCEX locale flags data
+callback.LPCCHOOKPROC window message wParam lParam
+callback.LPCFHOOKPROC window message wParam lParam
+callback.LPFNADDPROPSHEETPAGE page data
+callback.LPFRHOOKPROC window message wParam lParam
+callback.LPMMIOPROC info message param1 param2
+callback.LPOFNHOOKPROC window message wParam lParam
+callback.LPPAGEPAINTHOOK window message wParam lParam
+callback.LPPAGESETUPHOOK window message wParam lParam
+callback.LPPRINTHOOKPROC window message wParam lParam
+callback.LPSETUPHOOKPROC window message wParam lParam
+callback.LPTIMECALLBACK timer_id message user param1 param2
+callback.MONITORENUMPROC monitor dc rect data
+callback.PEXCEPTION_ROUTINE exception_record frame context dispatcher_context
+callback.PROPENUMPROCA window property handle
+callback.PROPENUMPROCW window property handle
+callback.PROPENUMPROCEXA window property handle data
+callback.PROPENUMPROCEXW window property handle data
+callback.PUMS_SCHEDULER_ENTRY_POINT reason activation_payload scheduler_param
+callback.REGISTERWORDENUMPROCA reading style word data
+callback.REGISTERWORDENUMPROCW reading style word data
+callback.RPC_ADDRESS_CHANGE_FN address
+callback.RPC_CLIENT_ALLOC size
+callback.RPC_CLIENT_FREE memory
+callback.RPC_FORWARD_FUNCTION interface_id interface_version object_id protocol destination_endpoint
+callback.RPC_IF_CALLBACK_FN interface_id context
+callback.RPC_OBJECT_INQ_FN object_id type_id status
+callback.SENDASYNCPROC window message data result
+callback.TIMEFMT_ENUMPROCA format
+callback.TIMEFMT_ENUMPROCW format
+callback.TIMEFMT_ENUMPROCEX format data
+callback.TIMERPROC window message timer_id time
+callback.UILANGUAGE_ENUMPROCA language data
+callback.UILANGUAGE_ENUMPROCW language data
+callback.WAITORTIMERCALLBACK context timer_fired
+callback.WINHTTP_STATUS_CALLBACK handle context status info info_length
+callback.WINSTAENUMPROCA station data
+callback.WINSTAENUMPROCW station data
+callback.WLAN_NOTIFICATION_CALLBACK notification context
+callback.WNDENUMPROC window data
+callback.WNDPROC window message wParam lParam

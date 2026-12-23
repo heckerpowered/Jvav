@@ -1,0 +1,34 @@
+// jvav:target windows
+namespace std.system.windows.user32
+
+import std.system.windows
+
+/** Show an OK button. */
+constexpr val MB_OK: uint32 = 0
+/** Show OK and Cancel buttons. */
+constexpr val MB_OKCANCEL: uint32 = 1
+/** Show the information icon. */
+constexpr val MB_ICONINFORMATION: uint32 = 0x40
+/** The user chose OK. */
+constexpr val IDOK: int = 1
+/** The user cancelled the dialog. */
+constexpr val IDCANCEL: int = 2
+/** Select the primary screen width in pixels. */
+constexpr val SM_CXSCREEN: int = 0
+/** Select the primary screen height in pixels. */
+constexpr val SM_CYSCREEN: int = 1
+
+extern "system" import "user32.dll" {
+    /** Shows a modal dialog with zero-terminated UTF-16 text. Returns a button ID or zero on failure. */
+    fun MessageBoxW(owner: HWND, text: view char16*, caption: view char16*, flags: DWORD): int
+    /** Writes the cursor position in screen coordinates. Zero indicates failure. */
+    fun GetCursorPos(point: POINT*): BOOL
+    /** Borrows the foreground window handle. The result can be zero during activation changes. */
+    fun GetForegroundWindow(): HWND
+    /** Writes screen coordinates for the window. Values can depend on DPI awareness. Zero indicates failure. */
+    fun GetWindowRect(window: HWND, rect: RECT*): BOOL
+    /** Writes the client bounds relative to the client origin. Zero indicates failure. */
+    fun GetClientRect(window: HWND, rect: RECT*): BOOL
+    /** Reads a system metric. Zero can be a valid value or a failure. */
+    fun GetSystemMetrics(index: int): int
+}

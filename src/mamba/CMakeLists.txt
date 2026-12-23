@@ -87,6 +87,26 @@ math(EXPR remainder "${MAMBA_FREESTANDING_HEAP_BYTES} % 4096")
 if(remainder)
     message(FATAL_ERROR "MAMBA_FREESTANDING_HEAP_BYTES must be a multiple of 4096")
 endif()
+set(windows_root "${CMAKE_CURRENT_SOURCE_DIR}/../stdlib/system/windows")
+file(GLOB windows_sources CONFIGURE_DEPENDS "${windows_root}/*.jvav" "${windows_root}/headers/*.jvav")
+set(windows_modules "")
+foreach(source IN LISTS windows_sources)
+    file(RELATIVE_PATH header "${windows_root}" "${source}")
+    string(REGEX REPLACE "[.]jvav$" "" header "${header}")
+    list(APPEND windows_modules "system/windows/${header}")
+endforeach()
+set(system_root "${CMAKE_CURRENT_SOURCE_DIR}/../stdlib/system")
+set(system_modules "")
+set(system_sources "")
+foreach(platform IN ITEMS linux darwin android ios uefi)
+    file(GLOB_RECURSE headers CONFIGURE_DEPENDS "${system_root}/${platform}/headers/*.jvav")
+    list(APPEND system_sources ${headers})
+    foreach(source IN LISTS headers)
+        file(RELATIVE_PATH header "${system_root}" "${source}")
+        string(REGEX REPLACE "[.]jvav$" "" header "${header}")
+        list(APPEND system_modules "system/${header}")
+    endforeach()
+endforeach()
 set(library_entries "")
 foreach(module IN ITEMS
     algorithm/algorithm ascii/ascii atomic/atomic bit/bit build/project functional/functional
@@ -105,12 +125,14 @@ foreach(module IN ITEMS
     intrinsic/aarch64/integer intrinsic/aarch64/memory intrinsic/aarch64/system intrinsic/aarch64/vector
     intrinsic/aarch64/branch
     intrinsic/x86_64/cpu_feature intrinsic/jvm/instructions intrinsic/msil/instructions
-    memory/pages_posix memory/pages_windows memory/pages_provider
+    memory/pages_posix memory/pages_mobile memory/pages_windows memory/pages_provider
     math/integer math/floating math/hosted memory/bytes memory/span memory/resource memory/allocator memory/indirect meta/meta net/tcp net/device net/posix net/darwin net/linux net/windows
     numeric/conversion random/random vulkan/shader
     runtime/fastfail io/io io/transfer io/scan io/buffer io/decimal_arm64 io/file io/file_device
     io/print_buffer io/buffer.extension io/file.extension io/tcp.extension string/view string/utf8 utility/utility
     io/device io/hosted io/posix io/windows io/provider system/streams system/provider
+    system/arguments_posix system/arguments_windows system/android/errno system/ios/errno
+    ${windows_modules} ${system_modules} system/uefi/status
     system/posix/syscall system/posix/darwin_arm64 system/posix/darwin_x86_64 system/posix/linux_arm64 system/posix/linux_x86_64
 )
     set(source "${CMAKE_CURRENT_SOURCE_DIR}/../stdlib/${module}.jvav")
@@ -207,6 +229,20 @@ if(MAMBA_ENABLE_LLVM)
             src/code_generation/llvm/windows_executable.cpp
             src/code_generation/llvm/x86.cpp
         )
+        set(windows_index "${CMAKE_CURRENT_BINARY_DIR}/windows_imports.inc")
+        set(windows_compiler "${CMAKE_CURRENT_SOURCE_DIR}/tools/compile_windows_imports.py")
+        add_custom_command(OUTPUT "${windows_index}"
+            COMMAND Python3::Interpreter "${windows_compiler}" "${windows_index}" "${windows_root}"
+            DEPENDS "${windows_compiler}" "${CMAKE_CURRENT_BINARY_DIR}/stdlib.inc" ${windows_sources}
+            VERBATIM
+        )
+        set(system_index "${CMAKE_CURRENT_BINARY_DIR}/system_imports.inc")
+        set(system_compiler "${CMAKE_CURRENT_SOURCE_DIR}/tools/compile_system_imports.py")
+        add_custom_command(OUTPUT "${system_index}"
+            COMMAND Python3::Interpreter "${system_compiler}" "${system_index}" "${system_root}"
+            DEPENDS "${system_compiler}" "${CMAKE_CURRENT_BINARY_DIR}/stdlib.inc" ${system_sources}
+            VERBATIM)
+        target_sources(mamba_llvm PRIVATE "${windows_index}" "${system_index}")
         # Native helpers are ordinary Jvav translation units. Keep their raw
         # ownership interfaces out of the application's namespace.
         set(native_sources "")

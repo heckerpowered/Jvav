@@ -44,6 +44,7 @@ namespace mamba::cpp {
             type = type.getCanonicalType();
             if (type->isVoidType()) return "void";
             if (type->isBooleanType()) return "bool";
+            if (type->isSpecificBuiltinType(clang::BuiltinType::Float)) return "float";
             if (type->isSpecificBuiltinType(clang::BuiltinType::Double)) return "double";
             if (type->isIntegerType() && !type->isEnumeralType() && !type->isBitIntType() && !type->isAnyCharacterType()) {
                 const auto width = context.getTypeSize(type);

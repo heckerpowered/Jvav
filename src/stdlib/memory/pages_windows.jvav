@@ -13,7 +13,7 @@ extern "system" {
 /** Gets the number of bytes in a page used by the heap allocator. */
 constexpr val page_bytes: usize = 65536
 /** Gets the number of size classes for small heap allocations. */
-constexpr val bucket_count: usize = 7
+constexpr val bucket_count: usize = 11
 
 /**
  * Reserves a contiguous writable region of at least `bytes` bytes. Pass a positive size. Failure
@@ -21,8 +21,8 @@ constexpr val bucket_count: usize = 7
  */
 unsafe noexcept fun map_pages(bytes: usize): void* {
     unsafe {
-        val address = VirtualAlloc(nullptr, bytes, 0x3000, 4)
-        if (address == nullptr) fastfail()
+        val address = VirtualAlloc(null, bytes, 0x3000, 4)
+        if (address == null) fastfail()
         return address
     }
 }

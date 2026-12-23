@@ -1,4 +1,4 @@
-// jvav:target provider
+// jvav:target freestanding
 namespace std.memory.pages
 
 import std.runtime

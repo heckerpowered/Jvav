@@ -1,4 +1,4 @@
-// jvav:target provider
+// jvav:target freestanding
 namespace std.system
 
 struct stream_state
@@ -19,7 +19,7 @@ extern "system" {
  * Returns the standard input stream. Copies share the same lock and buffers. The system owns
  * the stream.
  */
-fun standard_input(): stream {
+fun stdin(): stream {
     unsafe { return jvav_sys_standard_input() }
 }
 
@@ -27,7 +27,7 @@ fun standard_input(): stream {
  * Returns the standard output stream. Copies share the same lock and buffers. The system
  * owns the stream.
  */
-fun standard_output(): stream {
+fun stdout(): stream {
     unsafe { return jvav_sys_standard_output() }
 }
 
@@ -35,6 +35,6 @@ fun standard_output(): stream {
  * Returns the standard error stream. Copies share the same lock and buffers. The system owns
  * the stream.
  */
-fun standard_error(): stream {
+fun stderr(): stream {
     unsafe { return jvav_sys_standard_error() }
 }

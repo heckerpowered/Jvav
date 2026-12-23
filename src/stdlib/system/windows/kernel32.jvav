@@ -1,0 +1,138 @@
+// jvav:target windows
+namespace std.system.windows.kernel32
+
+import std.system.windows
+
+/** Failure sentinel for `CreateFileW`. Some other APIs return zero instead. */
+constexpr val INVALID_HANDLE_VALUE: HANDLE = ~(0 as uintptr)
+/** Select standard input with `GetStdHandle`. */
+constexpr val STD_INPUT_HANDLE: DWORD = -10 as uint32
+/** Select standard output with `GetStdHandle`. */
+constexpr val STD_OUTPUT_HANDLE: DWORD = -11 as uint32
+/** Select standard error with `GetStdHandle`. */
+constexpr val STD_ERROR_HANDLE: DWORD = -12 as uint32
+/** Request generic read access. */
+constexpr val GENERIC_READ: DWORD = 0x80000000
+/** Request generic write access. */
+constexpr val GENERIC_WRITE: DWORD = 0x40000000
+/** Allow subsequent opens for reading. */
+constexpr val FILE_SHARE_READ: DWORD = 1
+/** Open an existing file and fail if absent. */
+constexpr val OPEN_EXISTING: DWORD = 3
+/** Create a file or truncate an existing one. */
+constexpr val CREATE_ALWAYS: DWORD = 2
+/** A file with no other attributes set. */
+constexpr val FILE_ATTRIBUTE_NORMAL: DWORD = 128
+/** Select UTF-8 for Windows text conversions. */
+constexpr val CP_UTF8: DWORD = 65001
+/** Wait without a timeout. */
+constexpr val INFINITE: DWORD = 0xffffffff
+/** The single object being waited on was signaled. */
+constexpr val WAIT_OBJECT_0: DWORD = 0
+/** The timeout elapsed before the object was signaled. */
+constexpr val WAIT_TIMEOUT: DWORD = 258
+/** The wait failed. Read `GetLastError` immediately. */
+constexpr val WAIT_FAILED: DWORD = 0xffffffff
+/** Commit pages in a reserved region. */
+constexpr val MEM_COMMIT: DWORD = 0x1000
+/** Reserve virtual address space. */
+constexpr val MEM_RESERVE: DWORD = 0x2000
+/** Decommit pages while keeping the address range reserved. */
+constexpr val MEM_DECOMMIT: DWORD = 0x4000
+/** Release an entire reservation with size zero. */
+constexpr val MEM_RELEASE: DWORD = 0x8000
+/** Allow reads only. */
+constexpr val PAGE_READONLY: DWORD = 2
+/** Allow reads and writes. */
+constexpr val PAGE_READWRITE: DWORD = 4
+/** Map a read-only view. */
+constexpr val FILE_MAP_READ: DWORD = 4
+/** Map a writable view. */
+constexpr val FILE_MAP_WRITE: DWORD = 2
+/** Map a private copy-on-write view. */
+constexpr val FILE_MAP_COPY: DWORD = 1
+/** Allow copy-on-write views of the mapping. */
+constexpr val PAGE_WRITECOPY: DWORD = 8
+
+extern "system" import "kernel32.dll" {
+    /** Reads the calling thread's last error. Call immediately after a failure that sets it. */
+    fun GetLastError(): DWORD
+    /** Sets the calling thread's last error code. */
+    fun SetLastError(code: DWORD)
+    /** Borrows a standard handle. Zero means absent and `INVALID_HANDLE_VALUE` indicates failure. */
+    fun GetStdHandle(which: DWORD): HANDLE
+    /** Writes console mode flags. Zero indicates failure, including redirected handles. */
+    fun GetConsoleMode(handle: HANDLE, mode: DWORD*): BOOL
+    /** Reads up to `count` bytes. Keep buffers alive through completion. Zero can indicate pending asynchronous I/O. */
+    fun ReadFile(handle: HANDLE, data: uint8*, count: DWORD, received: DWORD*, overlapped: void*): BOOL
+    /** Writes up to `count` bytes. Check the byte count on synchronous success. Keep buffers alive through asynchronous completion. */
+    fun WriteFile(handle: HANDLE, data: view uint8*, count: DWORD, sent: DWORD*, overlapped: void*): BOOL
+    /** Opens a zero-terminated UTF-16 path. Returns `INVALID_HANDLE_VALUE` on failure. Release a successful handle with `CloseHandle`. */
+    fun CreateFileW(path: view char16*, access: DWORD, share: DWORD, security: void*, disposition: DWORD, attributes: DWORD, template_file: HANDLE): HANDLE
+    /** Returns the handle's file type. On zero, check the last error to distinguish an unknown type from failure. */
+    fun GetFileType(handle: HANDLE): DWORD
+    /** Writes the file size in bytes. Zero indicates failure. */
+    fun GetFileSizeEx(handle: HANDLE, bytes: LARGE_INTEGER*): BOOL
+    /** Creates or opens a mapping object. The maximum byte size uses high and low halves. Close a nonzero result with `CloseHandle`. */
+    fun CreateFileMappingW(handle: HANDLE, security: void*, protection: DWORD, high: DWORD, low: DWORD, name: view char16*): HANDLE
+    /** Maps a view at a byte offset aligned to allocation granularity. Release a non-null result with `UnmapViewOfFile`. */
+    fun MapViewOfFile(mapping: HANDLE, access: DWORD, high: DWORD, low: DWORD, bytes: usize): void*
+    /** Unmaps a view at its original base address. Success invalidates pointers into the view. */
+    fun UnmapViewOfFile(address: void*): BOOL
+    /** Closes an owned kernel handle once. Zero indicates failure. */
+    fun CloseHandle(handle: HANDLE): BOOL
+    /** Updates the handle flags selected by `mask`. Zero indicates failure. */
+    fun SetHandleInformation(handle: HANDLE, mask: DWORD, flags: DWORD): BOOL
+    /** Reserves or commits virtual memory in bytes. Returns null on failure. Release reservations with `VirtualFree`. */
+    fun VirtualAlloc(address: void*, size: usize, mode: DWORD, protection: DWORD): void*
+    /** Decommits or releases virtual memory. For `MEM_RELEASE`, pass the original base and size zero. */
+    fun VirtualFree(address: void*, size: usize, mode: DWORD): BOOL
+    /** Converts bytes to UTF-16. Capacity and result count code units. Use capacity zero to query space. Failure returns zero. */
+    fun MultiByteToWideChar(page: DWORD, flags: DWORD, input: view uint8*, bytes: int, output: char16*, capacity: int): int
+    /** Converts UTF-16 code units to bytes. Zero capacity queries the byte count. For UTF-8 pass null for both final arguments. */
+    fun WideCharToMultiByte(page: DWORD, flags: DWORD, wide: view char16*, length: int, dest: uint8*, capacity: int, replacement: void*, replaced: void*): int
+    /** Borrows the process command line as zero-terminated UTF-16. Do not modify or free it. */
+    fun GetCommandLineW(): view char16*
+    /** Releases a local allocation. Null indicates success. */
+    fun LocalFree(block: void*): void*
+    /** Capacity counts UTF-16 code units. Success excludes the terminator, insufficient space returns the size including it. Check the last error on zero. */
+    fun GetEnvironmentVariableW(name: view char16*, buffer: char16*, capacity: DWORD): DWORD
+    /** Borrows a loaded module. Null selects the executable. Do not release this handle with `FreeLibrary`. */
+    fun GetModuleHandleW(name: view char16*): HMODULE
+    /** Looks up a case-sensitive export by its zero-terminated narrow name. Null indicates failure. The module must stay loaded. */
+    fun GetProcAddress(module: HMODULE, name: view char*): void*
+    /** Loads a module. Pass zero for `file`. Release a nonzero result with `FreeLibrary`. */
+    fun LoadLibraryExW(name: view char16*, file: HANDLE, flags: DWORD): HMODULE
+    /** Drops one owned module reference. The last release may invalidate all exported addresses. */
+    fun FreeLibrary(module: HMODULE): BOOL
+    /** Returns the current process pseudo-handle. Do not close it. */
+    fun GetCurrentProcess(): HANDLE
+    /** Returns the current process ID. Windows may reuse it after the process terminates. */
+    fun GetCurrentProcessId(): DWORD
+    /** Returns the calling thread ID. Windows may reuse it after the thread exits. */
+    fun GetCurrentThreadId(): DWORD
+    /** Ends the process with the given status, bypassing normal Jvav cleanup. */
+    fun ExitProcess(code: uint32)
+    /** Writes the current UTC wall clock time in 100 ns units. */
+    fun GetSystemTimeAsFileTime(result: FILETIME*)
+    /** Returns milliseconds since Windows started, independent of wall clock changes. */
+    fun GetTickCount64(): uint64
+    /** Writes a high-resolution counter in ticks. Convert differences using `QueryPerformanceFrequency`. */
+    fun QueryPerformanceCounter(value: LARGE_INTEGER*): BOOL
+    /** Writes performance counter ticks per second. Zero indicates failure. */
+    fun QueryPerformanceFrequency(value: LARGE_INTEGER*): BOOL
+    /** Suspends the calling thread for a timeout in milliseconds. Wake-up can be later. */
+    fun Sleep(milliseconds: DWORD)
+    /** Creates or opens an event. A null name creates an unnamed event. Close a nonzero result with `CloseHandle`. */
+    fun CreateEventW(security: void*, manual_reset: BOOL, initial_state: BOOL, name: view char16*): HANDLE
+    /** Signals the event. Zero indicates failure. */
+    fun SetEvent(event: HANDLE): BOOL
+    /** Clears the event signal. Zero indicates failure. */
+    fun ResetEvent(event: HANDLE): BOOL
+    /** Starts a native thread. Keep its argument alive through use and close the returned handle even after the thread exits. Zero indicates failure. */
+    fun CreateThread(security: void*, stack_bytes: usize, start: LPTHREAD_START_ROUTINE, argument: void*, flags: DWORD, id: DWORD*): HANDLE
+    /** Waits for one object. Keep the handle open throughout the wait. Check for timeout and failure separately. */
+    fun WaitForSingleObject(handle: HANDLE, milliseconds: DWORD): DWORD
+    /** Replaces the process-wide unhandled exception filter and returns the previous filter. */
+    fun SetUnhandledExceptionFilter(filter: LPTOP_LEVEL_EXCEPTION_FILTER): LPTOP_LEVEL_EXCEPTION_FILTER
+}

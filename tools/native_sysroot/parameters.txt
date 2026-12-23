@@ -1,0 +1,929 @@
+# Shared SDK labels for differing or anonymous prototypes. Each row lists the fixed parameters.
+# Qualify the symbol with a target when the same arity has different argument order.
+
+# dirent.h
+alphasort lhs rhs
+alphasort64 lhs rhs
+closedir dir
+dirfd dirp
+fdclosedir dir
+fdopendir dir_fd
+fdscandir fd name_list filter comparator
+opendir path
+readdir dir
+readdir64 dir
+readdir64_r dir entry result
+readdir_r dir entry result
+rewinddir dir
+scandir path name_list filter comparator
+scandir64 path name_list filter comparator
+scandirat dfd dir namelist selector cmp
+seekdir dir location
+telldir dir
+
+# dlfcn.h
+dladdr addr info
+dlclose handle
+dlopen path flags
+dlopen_preflight path
+dlsym handle symbol
+dlvsym handle symbol version
+
+# epoll.h
+epoll_ctl epoll_fd op fd event
+epoll_wait epoll_fd events event_count timeout_ms
+
+# eventfd.h
+eventfd initial_value flags
+
+# fcntl.h
+creat path mode
+creat64 path mode
+fcntl fd op
+filesec_dup security
+filesec_free security
+filesec_get_property security property value
+filesec_query_property security property present
+filesec_set_property security property value
+filesec_unset_property security property
+flock fd operation
+open path flags
+open64 path flags
+open_dprotected_np path flags protection_class protection_flags
+openat dir_fd path flags
+openat64 dir_fd path flags
+openat_authenticated_np dir_fd path flags auth_fd
+openat_dprotected_np dir_fd path flags protection_class protection_flags
+openx_np path flags security
+posix_fadvise fd offset length advice
+posix_fadvise64 fd offset length advice
+posix_fallocate fd offset length
+posix_fallocate64 fd offset length
+
+# in.h
+bindresvport fd sin
+bindresvport_sa fd address
+getipv4sourcefilter s interface_addr group fmode numsrc slist
+getsourcefilter s interface_addr group grouplen fmode numsrc slist
+setipv4sourcefilter s interface_addr group fmode numsrc slist
+setsourcefilter s interface_addr group grouplen fmode numsrc slist
+
+# inet.h
+addr2ascii family address length buffer
+ascii2addr family text address
+inet_addr s
+inet_aton s addr
+inet_lnaof addr
+inet_makeaddr net host
+inet_net_ntop family network bits buffer size
+inet_net_pton family text network size
+inet_neta network buffer size
+inet_netof addr
+inet_network s
+inet_nsap_addr ascii binary n
+inet_nsap_ntoa binary_length binary ascii
+inet_ntoa addr
+inet_ntop af src dst size
+inet_pton af src dst
+
+# inotify.h
+inotify_add_watch fd path mask
+inotify_rm_watch fd watch_descriptor
+
+# mach_host.h
+host_lockgroup_info host lockgroup_info lockgroup_infoCnt
+
+# math.h
+acos x
+acosf x
+acosh x
+acoshf x
+asin x
+asinf x
+asinh x
+asinhf x
+atan x
+atan2 y x
+atan2f y x
+atanf x
+atanh x
+atanhf x
+cbrt x
+cbrtf x
+ceil x
+ceilf x
+copysign value sign
+copysignf value sign
+cos x
+cosf x
+cosh x
+coshf x
+erf x
+erfc x
+erfcf x
+erfcf32 x
+erfcf32x x
+erfcf64 x
+erff x
+erff32 x
+erff32x x
+erff64 x
+exp x
+exp2 x
+exp2f x
+expf x
+expm1 x
+expm1f x
+fabs x
+fabsf x
+fdim x y
+fdimf x y
+floor x
+floorf x
+fma x y z
+fmaf x y z
+fmax x y
+fmaxf x y
+fmin x y
+fminf x y
+fmod x y
+fmodf x y
+frexp x exponent
+frexpf x exponent
+gamma x
+gammaf x
+hypot x y
+hypotf x y
+ilogb x
+ilogbf x
+isinf x
+isnan x
+j0 x
+j0f x
+j0f32 x
+j0f32x x
+j0f64 x
+j1 x
+j1f x
+j1f32 x
+j1f32x x
+j1f64 x
+jn n x
+jnf n x
+jnf32 n x
+jnf32x n x
+jnf64 n x
+ldexp x exponent
+ldexpf x exponent
+lgamma x
+lgamma_r x sign
+lgammaf x
+lgammaf32 x
+lgammaf32_r x sign
+lgammaf32x x
+lgammaf32x_r x sign
+lgammaf64 x
+lgammaf64_r x sign
+lgammaf_r x sign
+llrint x
+llrintf x
+llround x
+llroundf x
+log x
+log10 x
+log10f x
+log1p x
+log1pf x
+log2 x
+log2f x
+logb x
+logbf x
+logf x
+lrint x
+lrintf x
+lround x
+lroundf x
+modf x integral_part
+modff x integral_part
+nan kind
+nanf kind
+nearbyint x
+nearbyintf x
+nextafter x y
+nextafterf x y
+pow x y
+powf x y
+remainder x y
+remainderf x y
+remquo x y quotient_bits
+remquof x y quotient_bits
+rint x
+rintf x
+round x
+roundf x
+scalb x n
+scalbln x exponent
+scalblnf x exponent
+scalbn x exponent
+scalbnf x exponent
+sin x
+sinf x
+sinh x
+sinhf x
+sqrt x
+sqrtf x
+tan x
+tanf x
+tanh x
+tanhf x
+tgamma x
+tgammaf x
+tgammaf32 x
+tgammaf32x x
+tgammaf64 x
+trunc x
+truncf x
+y0 x
+y0f x
+y0f32 x
+y0f32x x
+y0f64 x
+y1 x
+y1f x
+y1f32 x
+y1f32x x
+y1f64 x
+yn n x
+ynf n x
+ynf32 n x
+ynf32x n x
+ynf64 n x
+
+# mman.h
+madvise addr size advice
+mincore addr size vector
+minherit address length inheritance
+mlock addr size
+mlockall flags
+mmap addr size prot flags fd offset
+mmap64 addr size prot flags fd offset
+mprotect addr size prot
+mremap old_addr old_size new_size flags
+msync addr size flags
+munlock addr size
+munmap addr size
+posix_madvise addr size advice
+shm_open name flags
+shm_open name flags mode
+shm_unlink name
+
+# netdb.h
+freeaddrinfo ptr
+freehostent host
+gai_strerror error
+getaddrinfo node service hints result
+gethostbyaddr addr length type
+gethostbyaddr_r addr length type ret buf buf_size result h_errno_ptr
+gethostbyname name
+gethostbyname2 name af
+gethostbyname2_r name af ret buf buf_size result h_errno_ptr
+gethostbyname_r name ret buf buf_size result h_errno_ptr
+getipnodebyaddr address length family error
+getipnodebyname name family flags error
+getnameinfo sa sa_length host host_length service service_length flags
+getnetbyaddr net type
+getnetbyname name
+getnetgrent hostp userp domainp
+getprotobyname name
+getprotobynumber proto
+getservbyname name proto
+getservbyport port_in_network_order proto
+herror s
+hstrerror error
+innetgr netgroup host user domain
+iruserok raddr suser remuser locuser
+rcmd ahost rport locuser remuser cmd fd2p
+rcmd_af ahost rport locuser remuser cmd fd2p af
+rresvport alport
+rresvport_af alport af
+ruserok rhost suser remuser locuser
+sethostent stay_open
+setnetent stay_open
+setnetgrent netgroup
+setprotoent stay_open
+setservent stay_open
+
+# poll.h
+poll fds count timeout_ms
+
+# pthread.h
+pthread_atfork prepare parent child
+pthread_attr_destroy attr
+pthread_attr_getdetachstate attr state
+pthread_attr_getguardsize attr size
+pthread_attr_getinheritsched attr flag
+pthread_attr_getschedparam attr param
+pthread_attr_getschedpolicy attr policy
+pthread_attr_getscope attr scope
+pthread_attr_getstack attr addr size
+pthread_attr_getstackaddr attr stackaddr
+pthread_attr_getstacksize attr size
+pthread_attr_init attr
+pthread_attr_setdetachstate attr state
+pthread_attr_setguardsize attr size
+pthread_attr_setinheritsched attr flag
+pthread_attr_setschedparam attr param
+pthread_attr_setschedpolicy attr policy
+pthread_attr_setscope attr scope
+pthread_attr_setstack attr addr size
+pthread_attr_setstackaddr attr stackaddr
+pthread_attr_setstacksize attr size
+pthread_barrierattr_getpshared attr shared
+pthread_barrierattr_setpshared attr shared
+pthread_cancel th
+pthread_cond_broadcast cond
+pthread_cond_destroy cond
+pthread_cond_init cond attr
+pthread_cond_signal cond
+pthread_cond_signal_thread_np cond thread
+pthread_cond_timedwait cond mutex timeout
+pthread_cond_timedwait_relative_np cond mutex duration
+pthread_cond_wait cond mutex
+pthread_condattr_destroy attr
+pthread_condattr_getclock attr clock
+pthread_condattr_getpshared attr shared
+pthread_condattr_init attr
+pthread_condattr_setclock attr clock
+pthread_condattr_setpshared attr shared
+pthread_create thread attr start_routine argument
+pthread_create_suspended_np thread attr start_routine argument
+pthread_detach pthread
+pthread_equal lhs rhs
+pthread_exit return_value
+pthread_from_mach_thread_np port
+pthread_get_stackaddr_np thread
+pthread_get_stacksize_np thread
+pthread_getattr_np pthread attr
+pthread_getcpuclockid pthread clock
+pthread_getname_np target_thread buf buflen
+pthread_getschedparam pthread policy param
+pthread_getspecific key
+pthread_join pthread return_value_ptr
+pthread_key_create key_ptr key_destructor
+pthread_key_delete key
+pthread_kill thread signal
+pthread_mach_thread_np thread
+pthread_mutex_destroy mutex
+pthread_mutex_getprioceiling mutex prioceiling
+pthread_mutex_init mutex attr
+pthread_mutex_lock mutex
+pthread_mutex_setprioceiling mutex prioceiling old_ceiling
+pthread_mutex_timedlock mutex timeout
+pthread_mutex_trylock mutex
+pthread_mutex_unlock mutex
+pthread_mutexattr_destroy attr
+pthread_mutexattr_getpolicy_np attr policy
+pthread_mutexattr_getprioceiling attr prioceiling
+pthread_mutexattr_getprotocol attr protocol
+pthread_mutexattr_getpshared attr shared
+pthread_mutexattr_gettype attr type
+pthread_mutexattr_init attr
+pthread_mutexattr_setpolicy_np attr policy
+pthread_mutexattr_setprioceiling attr prioceiling
+pthread_mutexattr_setprotocol attr protocol
+pthread_mutexattr_setpshared attr shared
+pthread_mutexattr_settype attr type
+pthread_once once init_routine
+pthread_rwlock_destroy rwlock
+pthread_rwlock_init rwlock attr
+pthread_rwlock_rdlock rwlock
+pthread_rwlock_timedrdlock rwlock timeout
+pthread_rwlock_timedwrlock rwlock timeout
+pthread_rwlock_tryrdlock rwlock
+pthread_rwlock_trywrlock rwlock
+pthread_rwlock_unlock rwlock
+pthread_rwlock_wrlock rwlock
+pthread_rwlockattr_destroy attr
+pthread_rwlockattr_getkind_np attr kind
+pthread_rwlockattr_getpshared attr shared
+pthread_rwlockattr_init attr
+pthread_rwlockattr_setkind_np attr kind
+pthread_rwlockattr_setpshared attr shared
+pthread_setcancelstate state oldstate
+pthread_setcanceltype type oldtype
+pthread_setconcurrency level
+pthread_setname_np name
+pthread_setname_np thread name
+pthread_setschedparam pthread policy param
+pthread_setschedprio pthread priority
+pthread_setspecific key value
+pthread_sigmask how set old_set
+pthread_spin_destroy spinlock
+pthread_spin_init spinlock shared
+pthread_spin_lock spinlock
+pthread_spin_trylock spinlock
+pthread_spin_unlock spinlock
+pthread_threadid_np thread id
+
+# random.h
+getrandom buffer buffer_size flags
+
+# resource.h
+getiopolicy_np type scope
+getpriority which who
+getrlimit resource limit
+getrlimit64 resource limit
+getrusage who usage
+setiopolicy_np type scope policy
+setpriority which who priority
+setrlimit resource limit
+setrlimit64 resource limit
+
+# sched.h
+getcpu cpu node
+sched_get_priority_max policy
+sched_get_priority_min policy
+sched_rr_get_interval pid quantum
+
+# select.h
+pselect nfds readfds writefds exceptfds timeout sigmask
+select max_fd_plus_one read_fds write_fds exception_fds timeout
+
+# socket.h
+accept fd addr addr_length
+bind fd addr addr_length
+connect fd addr addr_length
+connectx fd endpoints association_id flags iov iov_count bytes_written connection_id
+disconnectx fd association_id connection_id
+getpeername fd addr addr_length
+getsockname fd addr addr_length
+getsockopt fd level option value value_length
+listen fd backlog
+recv fd buffer length flags
+recvfrom fd buffer length flags src_addr src_addr_length
+recvmmsg fd msgs msg_count flags timeout
+recvmsg fd msg flags
+send fd buffer length flags
+sendfile fd socket offset length headers_trailers flags
+sendmmsg fd msgs msg_count flags
+sendmsg fd msg flags
+sendto fd buffer length flags dst_addr dst_addr_length
+setsockopt fd level option value value_length
+shutdown fd how
+sockatmark fd
+socket af type protocol
+socketpair af type protocol fds
+
+# stat.h
+chflags path flags
+chmod path mode
+chmodx_np path security
+fchflags fd flags
+fchflagsat dir_fd path flags options
+fchmod fd mode
+fchmodat dir_fd path mode flags
+fchmodx_np fd security
+fstat fd buf
+fstatat dir_fd path buf flags
+fstatat64 dir_fd path buf flags
+fstatx_np fd status security
+lchflags path flags
+lchmod file mode
+lstat path buf
+lstat64 path buf
+lstatx_np path status security
+mkdir path mode
+mkdirat dir_fd path mode
+mkdirx_np path security
+mkfifo path mode
+mkfifoat dir_fd path mode
+mkfifox_np path security
+mknod path mode dev
+mknodat dir_fd path mode dev
+stat path buf
+stat64 path buf
+statx_np path status security
+umask mask
+umaskx_np security
+utimensat dir_fd path times flags
+
+# stdio.h
+asprintf s_ptr fmt
+clearerr fp
+clearerr_unlocked fp
+ctermid buf
+ctermid_r buffer
+dprintf fd fmt
+fclose fp
+fdopen fd mode
+feof fp
+feof_unlocked fp
+ferror fp
+ferror_unlocked fp
+fflush fp
+fgetc fp
+fgetln fp length_ptr
+fgetpos fp pos
+fgetpos64 fp pos
+fgets buf size fp
+fileno fp
+fileno_unlocked fp
+flockfile fp
+fmemopen buf size mode
+fmtcheck format default_format
+fopen path mode
+fopen64 path mode
+fprintf fp fmt
+fpurge fp
+fputc ch fp
+fputs s fp
+fread buffer size count stream
+freopen path mode fp
+freopen64 path mode fp
+fscanf fp fmt
+fseek fp offset whence
+fseeko fp offset whence
+fseeko64 fp offset whence
+fsetpos fp pos
+fsetpos64 fp pos
+ftell fp
+ftello fp
+ftello64 fp
+ftrylockfile fp
+funlockfile fp
+funopen cookie read_fn write_fn seek_fn close_fn
+fwrite buffer size count stream
+getc fp
+getc_unlocked fp
+getdelim line_ptr line_length_ptr delimiter fp
+getline line_ptr line_length_ptr fp
+gets buffer
+getw stream
+open_memstream ptr size_ptr
+pclose fp
+perror msg
+popen command mode
+printf fmt
+putc ch fp
+putc_unlocked ch fp
+putchar ch
+putchar_unlocked ch
+puts s
+putw w stream
+remove path
+rename old_path new_path
+renameat old_dir_fd old_path new_dir_fd new_path
+renameatx_np old_dir_fd old_path new_dir_fd new_path flags
+renamex_np old_path new_path flags
+rewind fp
+scanf fmt
+setbuf fp buf
+setbuffer fp buf size
+setlinebuf fp
+setvbuf fp buf mode size
+snprintf buf size fmt
+sprintf s fmt
+sscanf s fmt
+tempnam dir prefix
+tmpnam s
+ungetc ch fp
+
+# stdlib.h
+a64l s
+abs x
+arc4random_addrandom data length
+arc4random_buf buf n
+at_quick_exit fn
+atexit function
+atof s
+atoi s
+atol s
+atoll s
+bsearch key base count size comparator
+calloc item_count item_size
+cgetcap record capability type
+cgetent buffer databases name
+cgetfirst buffer databases
+cgetmatch record name
+cgetnext buffer databases
+cgetnum record capability number
+cgetset record
+cgetstr record capability value
+cgetustr record capability value
+darwin.qsort_r base count size context comparator
+devname device type
+devname_r device type buf len
+ecvt value ndigit decpt sign
+erand48 xsubi
+exit status
+fcvt value ndigit decpt sign
+free ptr
+gcvt value ndigit buf
+getbsize header_length block_size
+getenv name
+getloadavg loadavg nelem
+getsubopt option tokens value_ptr
+grantpt fd
+initstate seed state n
+ios.qsort_r base count size context comparator
+jrand48 xsubi
+l64a n
+labs x
+lcong48 param
+linux.qsort_r base count size comparator context
+llabs x
+malloc byte_count
+mbstowcs destination source count
+mbtowc wide_char source count
+mkdtemp template
+mkostemp path oflags
+mkostemps path slen oflags
+mkostemps64 path slen oflags
+mkstemp template
+mkstemps template suffix_length
+mkstemps64 template suffix_length
+mktemp template
+nrand48 xsubi
+posix_openpt flags
+psort_r base count size context comparator
+ptsname fd
+ptsname_r fildes buffer buflen
+putenv assignment
+qsort base count size comparator
+quick_exit status
+rand_r seed_ptr
+realloc ptr byte_count
+realpath path resolved
+rpmatch response
+seed48 seed16v
+setenv name value overwrite
+setprogname name
+setstate state
+srand seed
+srand48 seed
+srandom seed
+strtod s end_ptr
+strtod_l s end_ptr l
+strtof s end_ptr
+strtof_l s end_ptr l
+strtol s end_ptr base
+strtol_l s end_ptr base l
+strtoll s end_ptr base
+strtoll_l s end_ptr base l
+strtoq nptr endptr base
+strtoul s end_ptr base
+strtoul_l s end_ptr base l
+strtoull s end_ptr base
+strtoull_l s end_ptr base l
+strtouq nptr endptr base
+system command
+unlockpt fd
+unsetenv name
+wcstombs destination source count
+wctomb destination wide_char
+
+# string.h
+memccpy dst src stop_char n
+memchr s ch n
+memcmp lhs rhs count
+memcpy dst src count
+memmem haystack haystack_size needle needle_size
+memmove dst src count
+memrchr s ch n
+memset dst value count
+stpcpy dst src
+stpncpy dst src n
+strcasestr haystack needle
+strcat dst src
+strchr s ch
+strcmp lhs rhs
+strcoll lhs rhs
+strcoll_l lhs rhs l
+strcpy dst src
+strcspn s reject
+strdup s
+strerror errno_value
+strerror_l errno_value l
+strerror_r errno_value buf n
+strlcat dst src n
+strlcpy dst src n
+strncat dst src n
+strncmp lhs rhs n
+strncpy dst src n
+strndup s n
+strnlen s n
+strpbrk s accept
+strrchr s ch
+strsep s_ptr delimiter
+strsignal signal
+strspn s accept
+strstr haystack needle
+strtok s delimiter
+strtok_r s delimiter pos_ptr
+strxfrm dst src n
+strxfrm_l dst src n l
+
+# time.h
+adjtime delta olddelta
+asctime tm
+asctime_r tm buf
+clock_getcpuclockid pid clock
+clock_getres clock resolution
+clock_gettime clock ts
+clock_nanosleep clock flags time remainder
+clock_settime clock ts
+ctime t
+ctime_r t buf
+difftime lhs rhs
+futimes fd tvp
+getdate string
+getitimer which current_value
+gettimeofday tv tz
+gmtime t
+gmtime_r t tm
+localtime t
+localtime_r t tm
+lutimes file tvp
+mktime tm
+nanosleep duration remainder
+posix2time timestamp
+setitimer which new_value old_value
+settimeofday tv tz
+strftime buf n fmt tm
+strftime_l buf n fmt tm l
+strptime s fmt tm
+strptime_l s fmt tm l
+time2posix timestamp
+timegm tm
+timelocal tm
+timer_create clock event timer_ptr
+timer_delete timer
+timer_getoverrun timer
+timer_gettime timer ts
+timer_settime timer flags new_value old_value
+utimes path times
+
+# timerfd.h
+timerfd_create clock flags
+timerfd_gettime fd current_value
+timerfd_settime fd flags new_value old_value
+
+# uio.h
+preadv fd iovec count offset
+pwritev fd iovec count offset
+readv fd iov count
+writev fd iov count
+
+# unistd.h
+access path mode
+accessx_np entries size results uid
+acct path
+alarm seconds
+brk addr
+chdir path
+chown path owner group
+chroot path
+close fd
+confstr name buffer length
+crypt key salt
+daemon no_chdir no_close
+dup old_fd
+dup2 old_fd new_fd
+dup3 old_fd new_fd flags
+encrypt block direction
+exchangedata path1 path2 options
+execl path arg
+execle path arg
+execlp file arg
+faccessat dir_fd path mode flags
+fchdir fd
+fchown fd owner group
+fchownat dir_fd path owner group flags
+fdatasync fd
+fflagstostr flags
+ffsctl fd request data options
+fgetattrlist fd attributes buffer size options
+fpathconf fd name
+freadlink fd buffer size
+fsctl path request data options
+fsetattrlist fd attributes buffer size options
+fsync fd
+fsync_volume_np fd flags
+ftruncate fd length
+getattrlist path attributes buffer size options
+getattrlistat dir_fd path attributes buffer size options
+getattrlistbulk dir_fd attributes buffer size options
+getcwd buf size
+getdirentriesattr fd attributes buffer size count base_position new_state options
+getdomainname buf buf_size
+getgrouplist user base_group groups group_count
+getgroups size list
+gethostname buf buf_size
+getlogin_r buffer buffer_size
+getmode mode_set mode
+getpass prompt
+getpeereid fd effective_uid effective_gid
+getpgid pid
+getsgroups_np count groups
+getsid pid
+getwd buf
+getwgroups_np count groups
+initgroups user base_group
+iruserok_sa address address_length superuser remote_user local_user
+isatty fd
+lchown path owner group
+link old_path new_path
+linkat old_dir_fd old_path new_dir_fd new_path flags
+lockf fd cmd len
+lseek fd offset whence
+nfssvc flags argument
+nice incr
+pathconf path name
+pipe fds
+pipe2 pipedes flags
+pread fd buffer count offset
+pread64 fd buffer count offset
+pthread_getugid_np uid gid
+pthread_setugid_np uid gid
+pwrite fd buffer count offset
+pwrite64 fd buffer count offset
+read fd buffer count
+readlink path buffer size
+readlinkat dir_fd path buffer size
+reboot how
+revoke file
+rmdir path
+sbrk increment
+searchfs path search_block match_count script_code options state
+setattrlist path attributes buffer size options
+setattrlistat dir_fd path attributes buffer size options
+setdomainname name n
+setegid gid
+seteuid uid
+setgid gid
+setgroups size list
+sethostid id
+sethostname name n
+setkey key
+setlogin name
+setmode mode
+setpgid pid pgid
+setregid rgid egid
+setreuid ruid euid
+setrgid gid
+setruid uid
+setsgroups_np count groups
+setuid uid
+setwgroups_np count groups
+sleep seconds
+strtofflags text set_flags clear_flags
+swab src dst byte_count
+swapon path
+symlink old_path new_path
+symlinkat old_path new_dir_fd new_path
+sync_volume_np path flags
+syscall number
+sysconf name
+tcgetpgrp fd
+tcsetpgrp fd pid
+truncate path length
+truncate64 path length
+ttyname fd
+ttyname_r fd buf buf_size
+ualarm value interval
+undelete path
+unlink path
+unlinkat dir_fd path flags
+usleep microseconds
+write fd buffer count
+
+# utsname.h
+uname buf
+
+# Inline function pointer parameters, keyed by function and argument.
+bsearch.comparator lhs rhs
+darwin.qsort_r.comparator context lhs rhs
+fdscandir.filter entry
+fdscandir.comparator lhs rhs
+funopen.read_fn cookie buffer count
+funopen.write_fn cookie buffer count
+funopen.seek_fn cookie offset whence
+funopen.close_fn cookie
+heapsort.compar lhs rhs
+ios.qsort_r.comparator context lhs rhs
+linux.qsort_r.comparator lhs rhs context
+mergesort.compar lhs rhs
+psort.compar lhs rhs
+psort_r.comparator context lhs rhs
+pthread_create.start_routine argument
+pthread_create_suspended_np.start_routine argument
+pthread_key_create.key_destructor value
+qsort.comparator lhs rhs
+scandir.filter entry
+scandir.comparator lhs rhs
+scandir64.filter entry
+scandir64.comparator lhs rhs
+scandirat.selector entry
+scandirat.cmp lhs rhs
+scandirat64.selector entry
+scandirat64.cmp lhs rhs

@@ -18,6 +18,10 @@ namespace mamba {
         // Select sources before binding so that syscall numbers and handle
         // declarations belong to the target even during cross-compilation.
         if (machine.empty() || native_source_target() == source_target::provider) return native_source_target();
+        if (machine == "aarch64_ios") return source_target::ios;
+        if (machine == "aarch64_android") return source_target::android_arm64;
+        if (machine == "x86_64_android") return source_target::android_x86_64;
+        if (machine == "x86_64_uefi" || machine == "aarch64_uefi") return source_target::uefi;
         if (machine == "aarch64_darwin") return source_target::darwin_arm64;
         if (machine == "aarch64_linux") return source_target::linux_arm64;
         if (machine == "x86_64_darwin") return source_target::darwin_x86_64;
@@ -38,7 +42,8 @@ namespace mamba {
         constexpr std::pair<std::string_view, source_target> targets[] = {
             { "linux_arm64", linux_arm64 }, { "linux_x86_64", linux_x86_64 },
             { "darwin_arm64", darwin_arm64 }, { "darwin_x86_64", darwin_x86_64 },
-            { "windows", windows }, { "provider", provider }, { "vulkan", vulkan }
+            { "android_arm64", android_arm64 }, { "android_x86_64", android_x86_64 },
+            { "ios", ios }, { "uefi", uefi }, { "windows", windows }, { "provider", provider }, { "vulkan", vulkan }
         };
 
         std::string_view selector(std::string_view source) {
@@ -53,11 +58,19 @@ namespace mamba {
     bool source_enabled(std::string_view source, source_target target) {
         const auto label = selector(source);
         if (label.empty()) return true;
-        if (label == "arm64") return target == linux_arm64 || target == darwin_arm64;
-        if (label == "hosted") return target != provider && target != vulkan;
+        const bool android = target == android_arm64 || target == android_x86_64;
+        const bool mobile = target == ios || android;
+        const bool hosted = target != provider && target != vulkan && target != uefi;
+        if (label == "arm64") return target == linux_arm64 || target == darwin_arm64 || target == android_arm64 || target == ios;
+        if (label == "hosted") return hosted;
+        if (label == "desktop") return hosted && !mobile;
+        if (label == "mobile") return mobile;
+        if (label == "android") return android;
+        if (label == "freestanding") return target == provider || target == uefi;
+        if (label == "desktop_posix") return hosted && !mobile && target != windows;
         if (label == "linux") return target == linux_x86_64 || target == linux_arm64;
         if (label == "darwin") return target == darwin_x86_64 || target == darwin_arm64;
-        if (label == "posix") return target != windows && target != provider && target != vulkan;
+        if (label == "posix") return hosted && target != windows;
         for (auto [name, candidate] : targets) if (label == name) return target == candidate;
         // Never hide a source on account of an unrecognized comment.
         return true;
@@ -139,6 +152,10 @@ namespace mamba {
         }
     } // namespace
 
+    namespace_scope source_scope(std::string_view source) {
+        return directives(source);
+    }
+
     std::string source_namespace(std::string_view source) {
         return directives(source).name;
     }
@@ -154,6 +171,7 @@ namespace mamba {
             auto scope = directives(source);
             if (!scope.name.empty()) provided.insert(std::move(scope.name));
             std::ranges::move(scope.imports, std::back_inserter(pending));
+            if (source.contains("hash_code") && source.contains("default")) pending.emplace_back("std.utility");
             if (!machine.empty() && declares_machine(source, machine)) machine = {};
         }
         if (!machine.empty()) {

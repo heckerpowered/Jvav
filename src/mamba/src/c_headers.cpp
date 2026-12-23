@@ -253,7 +253,7 @@ namespace mamba {
             }
 
             std::string base_type(std::string_view type) {
-                if (type == "void" || type == "double" || type == "char" || type == "int") return std::string(type);
+                if (type == "void" || type == "float" || type == "double" || type == "char" || type == "int") return std::string(type);
                 if (type == "_Bool" || type == "bool") return "bool";
                 if (type == "unsigned char") return "uint8";
                 if (type == "signed char") return "int8";
