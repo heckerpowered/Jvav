@@ -3,11 +3,11 @@ fun add_monster(a: ubitint(65535), b: ubitint(65535)): ubitint(65535) {
 }
 
 fun check_wide_integers(): int {
-    val one = (ubitint(65535))1
+    val one = 1 as ubitint(65535)
     val top = one << 65534
     val carried = add_monster(top - one, one)
-    if ((uint64)(carried >> 65534) != 1) return 2
-    if ((uint64)carried != 0) return 3
+    if ((carried >> 65534) as uint64 != 1) return 2
+    if (carried as uint64 != 0) return 3
     if (add_monster(carried, top) != 0) return 4
     return 0
 }

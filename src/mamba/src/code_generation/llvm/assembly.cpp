@@ -4,8 +4,12 @@
 #include <code_analysis/assembly.h>
 #include <messages.h>
 
+#include <llvm/ADT/FloatingPointMode.h>
 #include <llvm/Config/llvm-config.h>
+#include <llvm/IR/Attributes.h>
 #include <llvm/IR/InlineAsm.h>
+#include <llvm/IR/InstIterator.h>
+#include <llvm/IR/Module.h>
 #include <llvm/MC/MCAsmBackend.h>
 #include <llvm/MC/MCAsmInfo.h>
 #include <llvm/MC/MCCodeEmitter.h>
@@ -325,6 +329,7 @@ namespace mamba::codegen {
                 source.calls = true;
                 if (arm) {
                     for (unsigned i = 0; i <= 17; ++i) source.written.insert("x" + std::to_string(i));
+                    if (!triple.isOSDarwin() && !triple.isOSWindows() && !triple.isAndroid()) source.written.insert("x18");
                     source.written.insert("x30");
                     for (unsigned i = 0; i < 32; ++i) source.written.insert("v" + std::to_string(i));
                 } else {
@@ -457,6 +462,7 @@ namespace mamba::codegen {
     native_assembly::native_assembly(const compilation_context& compilation, const llvm::TargetMachine& target, std::span<const std::string_view> features) :
         feature_flags(target.getTargetFeatureString().str()) {
         const auto& triple = target.getTargetTriple();
+        std::vector<symbol_id> pending;
         for (std::size_t index = 0; index < compilation.files.size(); ++index) {
             const auto& file = compilation.files[index];
             const auto& tree = file.syntax.tree;
@@ -474,6 +480,7 @@ namespace mamba::codegen {
                         if (code->bound_operands) continue;
                         const bool complete = code->terminates && function && code == instruction_body(compilation, *function);
                         if (complete) bodies.emplace(&graph, code);
+                        if (native_callers.insert(&graph).second && function) pending.push_back(*function);
                         if (sequences.contains(code)) continue;
                         assembly_source source{ index, language, !complete };
                         const auto prefix = (triple.isOSDarwin() ? "Ljvav_asm_" : ".Ljvav_asm_") + std::to_string(sequences.size()) + "_";
@@ -503,6 +510,39 @@ namespace mamba::codegen {
                     collect(*compilation.runtime_body(id, instance).flow_for(node), id);
             }
         }
+        if (!pending.empty()) collect_callers(compilation, std::move(pending));
+    }
+
+    // A helper may change the floating-point environment even when the call
+    // will later be inlined. Decide how to emit its callers before building IR.
+    void native_assembly::collect_callers(const compilation_context& compilation, std::vector<symbol_id> pending) {
+        std::unordered_map<const symbol*, std::vector<symbol_id>> callers;
+        for (const auto& file : compilation.files) {
+            const auto& tree = file.syntax.tree;
+            for (const auto node : std::get<compilation_unit>(tree[tree.root].value).members) {
+                const auto* declaration = std::get_if<function_declaration>(&tree[node].value);
+                if (!declaration || !declaration->body()) continue;
+                const auto caller = file.symbol_for(node).value();
+                if (compilation.runtime_instances(caller).empty()) continue;
+                const auto start = tree[*declaration->body()].span.offset;
+                for (auto i = node.index; i > 0 && tree.nodes[i - 1].span.offset >= start; --i) {
+                    if (!std::holds_alternative<call_expression>(tree.nodes[i - 1].value)) continue;
+                    if (const auto id = file.symbol_for({ i - 1 })) callers[&compilation[*id]].push_back(caller);
+                }
+            }
+        }
+        while (!pending.empty()) {
+            const auto edges = callers.extract(&compilation[pending.back()]);
+            pending.pop_back();
+            if (edges.empty()) continue;
+            for (const auto caller : edges.mapped()) {
+                const auto node = std::get<function_symbol>(compilation[caller].value).declaration;
+                for (const auto instance : compilation.runtime_instances(caller)) {
+                    const auto* graph = compilation.runtime_body(caller, instance).flow_for(node);
+                    if (native_callers.insert(graph).second) pending.push_back(caller);
+                }
+            }
+        }
     }
 
     bool native_assembly::emit_body(llvm::IRBuilder<>& builder, llvm::Function& function, const control_flow_graph& graph) const {
@@ -520,12 +560,42 @@ namespace mamba::codegen {
         return true;
     }
 
+    void native_assembly::prepare_caller(llvm::IRBuilder<>& builder, const control_flow_graph& graph) const {
+        if (!native_callers.contains(&graph)) return;
+        auto& function = *builder.GetInsertBlock()->getParent();
+        // A raw push or call can use storage below the current stack pointer.
+        function.addFnAttr(llvm::Attribute::NoRedZone);
+
+        // An instruction can observe earlier exceptions or change the mode
+        // for later arithmetic. A memory clobber alone cannot order FP math.
+        builder.setIsFPConstrained(true);
+        builder.setDefaultConstrainedExcept(llvm::fp::ebStrict);
+        builder.setDefaultConstrainedRounding(llvm::RoundingMode::Dynamic);
+        builder.setConstrainedFPFunctionAttr();
+    }
+
+    void finalize_native_assembly(llvm::Module& module) {
+        // ABI lowering copies declaration attributes to call sites. Denormal
+        // modes belong only on definitions, after those calls have been built.
+        for (auto& function : module) {
+            if (function.isDeclaration() || !function.hasFnAttribute(llvm::Attribute::StrictFP)) continue;
+#if LLVM_VERSION_MAJOR >= 23
+            llvm::AttrBuilder attributes(function.getContext());
+            attributes.addDenormalFPEnvAttr(llvm::DenormalMode::getDynamic());
+            function.addFnAttrs(attributes);
+#else
+            function.addFnAttr("denormal-fp-math", "dynamic,dynamic");
+#endif
+            for (auto& item : llvm::instructions(function)) {
+                if (auto* call = llvm::dyn_cast<llvm::CallBase>(&item)) call->addFnAttr(llvm::Attribute::StrictFP);
+            }
+        }
+    }
+
     void native_assembly::emit(llvm::IRBuilder<>& builder, const assembly_expression& expression) const {
         const auto& code = sequences.at(&expression);
         auto& function = *builder.GetInsertBlock()->getParent();
         if (!feature_flags.empty()) function.addFnAttr("target-features", feature_flags);
-        // A raw push or call can use storage below the current stack pointer.
-        if (!function.hasFnAttribute(llvm::Attribute::Naked)) function.addFnAttr(llvm::Attribute::NoRedZone);
         auto* signature = llvm::FunctionType::get(builder.getVoidTy(), false);
         const auto dialect = code.intel ? llvm::InlineAsm::AD_Intel : llvm::InlineAsm::AD_ATT;
         auto* instruction = llvm::InlineAsm::get(signature, code.text, code.constraints, true, code.calls, dialect);

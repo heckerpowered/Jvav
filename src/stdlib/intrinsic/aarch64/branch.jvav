@@ -17,7 +17,7 @@ instruction(aarch64) br(in address: general64) {
  * 26-bit two's complement value.
  */
 instruction(aarch64) b(in distance: ubitint(26)) {
-    emit<uint32>(0x14000000 | (uint32)distance)
+    emit<uint32>(0x14000000 | distance as uint32)
 }
 
 /**
@@ -26,7 +26,7 @@ instruction(aarch64) b(in distance: ubitint(26)) {
  */
 instruction(aarch64) b_cond(in condition: ubitint(4), in distance: ubitint(19)) {
     read(nzcv)
-    emit<uint32>(0x54000000 | ((uint32)distance << 5) | (uint32)condition)
+    emit<uint32>(0x54000000 | (distance as uint32 << 5) | condition as uint32)
 }
 
 /**
@@ -34,7 +34,7 @@ instruction(aarch64) b_cond(in condition: ubitint(4), in distance: ubitint(19)) 
  * instruction.
  */
 instruction(aarch64) cbz(in value: general32, in distance: ubitint(19)) {
-    emit<uint32>(0x34000000 | ((uint32)distance << 5) | value.encoding)
+    emit<uint32>(0x34000000 | (distance as uint32 << 5) | value.encoding)
 }
 
 /**
@@ -42,7 +42,7 @@ instruction(aarch64) cbz(in value: general32, in distance: ubitint(19)) {
  * instruction.
  */
 instruction(aarch64) cbz(in value: general64, in distance: ubitint(19)) {
-    emit<uint32>(0xb4000000 | ((uint32)distance << 5) | value.encoding)
+    emit<uint32>(0xb4000000 | (distance as uint32 << 5) | value.encoding)
 }
 
 /**
@@ -50,7 +50,7 @@ instruction(aarch64) cbz(in value: general64, in distance: ubitint(19)) {
  * instruction.
  */
 instruction(aarch64) cbnz(in value: general32, in distance: ubitint(19)) {
-    emit<uint32>(0x35000000 | ((uint32)distance << 5) | value.encoding)
+    emit<uint32>(0x35000000 | (distance as uint32 << 5) | value.encoding)
 }
 
 /**
@@ -58,5 +58,5 @@ instruction(aarch64) cbnz(in value: general32, in distance: ubitint(19)) {
  * instruction.
  */
 instruction(aarch64) cbnz(in value: general64, in distance: ubitint(19)) {
-    emit<uint32>(0xb5000000 | ((uint32)distance << 5) | value.encoding)
+    emit<uint32>(0xb5000000 | (distance as uint32 << 5) | value.encoding)
 }

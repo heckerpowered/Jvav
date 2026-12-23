@@ -494,6 +494,8 @@ namespace mamba::machine {
                 // spill between instructions would also invalidate label offsets.
                 spill_registers();
                 output.append(sequence.bytes);
+                // The native ABI keeps the slot base in a volatile register.
+                if (code.frame) output.member("resume_frame", { code.frame->outgoing_bytes });
             }
 
             void execute(label target) {

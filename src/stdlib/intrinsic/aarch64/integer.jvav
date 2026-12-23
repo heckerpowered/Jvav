@@ -108,7 +108,7 @@ instruction(aarch64) add(out dst: address64, in lhs: address64, in value: ubitin
  */
 instruction(aarch64) add(out dst: address32, in lhs: address32, in value: ubitint(12), in shift: uint8) {
     assert(shift == 12)
-    emit<uint32>(0x11400000 | ((uint32)value << 10) | (lhs.encoding << 5) | dst.encoding)
+    emit<uint32>(0x11400000 | (value as uint32 << 10) | (lhs.encoding << 5) | dst.encoding)
 }
 
 /**
@@ -118,7 +118,7 @@ instruction(aarch64) add(out dst: address32, in lhs: address32, in value: ubitin
  */
 instruction(aarch64) add(out dst: address64, in lhs: address64, in value: ubitint(12), in shift: uint8) {
     assert(shift == 12)
-    emit<uint32>(0x91400000 | ((uint32)value << 10) | (lhs.encoding << 5) | dst.encoding)
+    emit<uint32>(0x91400000 | (value as uint32 << 10) | (lhs.encoding << 5) | dst.encoding)
 }
 
 /**
@@ -129,7 +129,7 @@ instruction(aarch64) add(out dst: address64, in lhs: address64, in value: ubitin
  */
 instruction(aarch64) add(out dst: general32, in lhs: general32, in rhs: general32, in shift: ubitint(6)) {
     assert(shift < 32)
-    emit<uint32>(0x0b000000 | (rhs.encoding << 16) | ((uint32)shift << 10) | (lhs.encoding << 5) | dst.encoding)
+    emit<uint32>(0x0b000000 | (rhs.encoding << 16) | (shift as uint32 << 10) | (lhs.encoding << 5) | dst.encoding)
 }
 
 /**
@@ -175,15 +175,15 @@ instruction(aarch64) msub(out dst: general64, in lhs: general64, in rhs: general
 /** Shifts the input left and fills the vacated low bits with zeros. */
 instruction(aarch64) lsl(out dst: general32, in src: general32, in shift: ubitint(6)) {
     assert(shift < 32)
-    val rotate = (uint32)(-(ubitint(5))shift)
-    val end = (uint32)(31 - shift)
+    val rotate = (-(shift as ubitint(5))) as uint32
+    val end = (31 - shift) as uint32
     emit<uint32>(0x53000000 | (rotate << 16) | (end << 10) | (src.encoding << 5) | dst.encoding)
 }
 
 /** Shifts the input left and fills the vacated low bits with zeros. */
 instruction(aarch64) lsl(out dst: general64, in src: general64, in shift: ubitint(6)) {
-    val rotate = (uint32)(-shift)
-    val end = (uint32)(63 - shift)
+    val rotate = (-shift) as uint32
+    val end = (63 - shift) as uint32
     emit<uint32>(0xd3400000 | (rotate << 16) | (end << 10) | (src.encoding << 5) | dst.encoding)
 }
 
@@ -231,6 +231,18 @@ instruction(aarch64) mul(out dst: general64, in lhs: general64, in rhs: general6
     emit<uint32>(0x9b007c00 | (rhs.encoding << 16) | (lhs.encoding << 5) | dst.encoding)
 }
 
+/** Computes the bitwise AND of a register and a 32-bit logical immediate. */
+instruction(aarch64) and(out dst: address32, in lhs: general32, in mask: uint32) {
+    val fields = logical_immediate(mask as uint64, 32)
+    emit<uint32>(0x12000000 | (fields << 10) | (lhs.encoding << 5) | dst.encoding)
+}
+
+/** Computes the bitwise AND of a register and a 64-bit logical immediate. */
+instruction(aarch64) and(out dst: address64, in lhs: general64, in mask: uint64) {
+    val fields = logical_immediate(mask, 64)
+    emit<uint32>(0x92000000 | (fields << 10) | (lhs.encoding << 5) | dst.encoding)
+}
+
 /** Computes the bitwise AND of the two registers. */
 instruction(aarch64) and(out dst: general32, in lhs: general32, in rhs: general32) {
     emit<uint32>(0x0a000000 | (rhs.encoding << 16) | (lhs.encoding << 5) | dst.encoding)
@@ -239,6 +251,18 @@ instruction(aarch64) and(out dst: general32, in lhs: general32, in rhs: general3
 /** Computes the bitwise AND of the two registers. */
 instruction(aarch64) and(out dst: general64, in lhs: general64, in rhs: general64) {
     emit<uint32>(0x8a000000 | (rhs.encoding << 16) | (lhs.encoding << 5) | dst.encoding)
+}
+
+/** Computes the bitwise OR of a register and a 32-bit logical immediate. */
+instruction(aarch64) orr(out dst: address32, in lhs: general32, in mask: uint32) {
+    val fields = logical_immediate(mask as uint64, 32)
+    emit<uint32>(0x32000000 | (fields << 10) | (lhs.encoding << 5) | dst.encoding)
+}
+
+/** Computes the bitwise OR of a register and a 64-bit logical immediate. */
+instruction(aarch64) orr(out dst: address64, in lhs: general64, in mask: uint64) {
+    val fields = logical_immediate(mask, 64)
+    emit<uint32>(0xb2000000 | (fields << 10) | (lhs.encoding << 5) | dst.encoding)
 }
 
 /** Computes the bitwise OR of the two registers. */
@@ -354,7 +378,7 @@ instruction(aarch64) cmp(in lhs: general64, in rhs: general64) {
  */
 instruction(aarch64) cmp(in lhs: address32, in value: ubitint(12)) {
     invalidate(nzcv)
-    emit<uint32>(0x7100001f | ((uint32)value << 10) | (lhs.encoding << 5))
+    emit<uint32>(0x7100001f | (value as uint32 << 10) | (lhs.encoding << 5))
 }
 
 /**
@@ -363,7 +387,7 @@ instruction(aarch64) cmp(in lhs: address32, in value: ubitint(12)) {
  */
 instruction(aarch64) cmp(in lhs: address64, in value: ubitint(12)) {
     invalidate(nzcv)
-    emit<uint32>(0xf100001f | ((uint32)value << 10) | (lhs.encoding << 5))
+    emit<uint32>(0xf100001f | (value as uint32 << 10) | (lhs.encoding << 5))
 }
 
 /** Writes 1 if the condition holds, or 0 otherwise. Use a condition code from 0 through 13. */
@@ -371,19 +395,19 @@ instruction(aarch64) cset(out dst: general32, in condition: ubitint(4)) {
     read(nzcv)
     assert(condition < 14)
     // CSET is CSINC with the inverse condition and two zero registers.
-    emit<uint32>(0x1a9f07e0 | (((uint32)condition ^ 1) << 12) | dst.encoding)
+    emit<uint32>(0x1a9f07e0 | ((condition as uint32 ^ 1) << 12) | dst.encoding)
 }
 
 /** Copies `yes` or `no` to `dst` according to the current condition flags. */
 instruction(aarch64) csel(out dst: general32, in yes: general32, in no: general32, in condition: ubitint(4)) {
     read(nzcv)
     assert(condition < 14)
-    emit<uint32>(0x1a800000 | (no.encoding << 16) | ((uint32)condition << 12) | (yes.encoding << 5) | dst.encoding)
+    emit<uint32>(0x1a800000 | (no.encoding << 16) | (condition as uint32 << 12) | (yes.encoding << 5) | dst.encoding)
 }
 
 /** Copies `yes` or `no` to `dst` according to the current condition flags. */
 instruction(aarch64) csel(out dst: general64, in yes: general64, in no: general64, in condition: ubitint(4)) {
     read(nzcv)
     assert(condition < 14)
-    emit<uint32>(0x9a800000 | (no.encoding << 16) | ((uint32)condition << 12) | (yes.encoding << 5) | dst.encoding)
+    emit<uint32>(0x9a800000 | (no.encoding << 16) | (condition as uint32 << 12) | (yes.encoding << 5) | dst.encoding)
 }

@@ -39,7 +39,7 @@ entry = "fun main(): int { constexpr val let = 0x12345678; return let }"
 helper = """
 namespace std.intrinsic.stack32
 consteval fun byte_at(x: uint32, pos: int): uint8 {
-    return (uint8)(x >> (8 * pos))
+    return (x >> (8 * pos)) as uint8
 }
 """
 stack = STACK.replace("constant(value) }", """assert(count() == 4)

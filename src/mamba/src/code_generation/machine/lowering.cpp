@@ -145,6 +145,7 @@ namespace mamba::machine {
                 if (from == to || (is_text(from) && is_string_view(to))) return input;
                 const auto width = storage_width(to);
                 if (!width || input.empty()) unsupported();
+                if (is_floating(from)) unsupported();
                 if (to == type_symbol::real && is_integer(from)) {
                     if (input.size() != 1 || component_bits(machine, width) != width) unsupported();
                     const auto result = code.create({ width });
@@ -631,6 +632,7 @@ namespace mamba::machine {
                         // Constructing an owner from a view would require a copy.
                         if (!is_string_view(result) && is_string_view(source)) unsupported();
                         return text;
+                    case text_as_bytes:
                     case text_units: return text;
                     case text_empty: return binary({ token_kind::double_equals, usize_type, type_symbol::boolean }, { bytes }, literal(0, word));
                     case text_size:
@@ -784,6 +786,7 @@ namespace mamba::machine {
                         return emit_indirect(file, bindings, *call, it->second);
                     const auto callee = file.symbol_for(node);
                     if (!callee && bound->scalar) return expression(file, bindings, call->arguments.front());
+                    if (object && call->instruction == instruction_kind::text_as_bytes) return text_call(file, bindings, *call, bound->type);
                     if (!callee && is_struct_type(bound->type)) {
                         if (call->instruction == instruction_kind::span_array) {
                             const auto array = call->arguments.front();
@@ -800,11 +803,13 @@ namespace mamba::machine {
                             const auto element = pointee(context.declarations.span_pointer(bound->type));
                             return { offset_address(span.front(), element, offset, usize_type), count };
                         }
-                        integer result;
-                        for (const auto argument : call->arguments) {
-                            const auto field = expression(file, bindings, argument);
-                            result.insert(result.end(), field.begin(), field.end());
+                        std::vector<integer> fields(call->arguments.size());
+                        for (std::size_t step = 0; step < fields.size(); ++step) {
+                            const auto i = call->parameter_at(step);
+                            fields[i] = expression(file, bindings, call->arguments[i]);
                         }
+                        integer result;
+                        for (const auto& field : fields) result.insert(result.end(), field.begin(), field.end());
                         return result;
                     }
                     if (object && text_instruction(call->instruction)) return text_call(file, bindings, *call, bound->type);
@@ -1008,10 +1013,11 @@ namespace mamba::machine {
             unsigned object_slots(type_symbol type) const {
                 const auto slot_bits = std::get<register_file>(machine.storage).stack_bits;
                 const auto element = is_fixed_array(type) ? fixed_element(type) : type;
-                if (is_struct_type(element) && (is_fixed_array(type) || context.declarations.layout_of(element).alignment > slot_bits / 8))
-                    throw std::invalid_argument(language(msg::machine_record_storage, context.declarations.spelling(type)));
                 const auto count = is_fixed_array(type) ? fixed_length(type) : 1;
-                const auto bits = is_struct_type(type) ? context.declarations.layout_of(type).size * 8 : memory_bits(element);
+                const auto layout = context.declarations.layout_of(element);
+                if (is_struct_type(element) && (layout.alignment > slot_bits / 8 || value_components(context, element).empty()))
+                    throw std::invalid_argument(language(msg::machine_record_storage, context.declarations.spelling(type)));
+                const auto bits = is_struct_type(element) ? layout.size * 8 : memory_bits(element);
                 if (!bits || !count || count > 256 * slot_bits / bits) throw frame_limit(language);
                 return static_cast<unsigned>((count * bits + slot_bits - 1) / slot_bits);
             }

@@ -38,7 +38,7 @@ record = """
 source = TINY.replace("    override fun copy", record + "\n    override fun copy")
 original = "emit<ubitint(14)>(0x1000 | (destination.encoding << 8) | value)"
 computed = """
-    var address = memory_operand(destination, (int32)8)
+    var address = memory_operand(destination, 8 as int32)
     val saved = address
     address.displacement += 2
     assert(saved.displacement == 8)
@@ -78,7 +78,7 @@ compile_target(source.replace("var address =", "var address: unknown ="), error=
 compile_target(source.replace("address.displacement += 2", "address.base = destination"), error="read-only field 'base'")
 compile_target(source.replace("var address =", "val address ="), error="writable local struct")
 compile_target(source.replace("return address.base.encoding", "address.displacement = 0; return address.base.encoding"), error="writable local struct")
-compile_target(source.replace("memory_operand(destination, (int32)8)", "memory_operand(destination)"), error="wrong number of arguments")
+compile_target(source.replace("memory_operand(destination, 8 as int32)", "memory_operand(destination)"), error="wrong number of arguments")
 compile_target(source.replace("memory_operand(destination,", "memory_operand(0,"), error="requires a register from 'general'")
 restricted = source.replace("struct memory_operand", "val low = { r0, r1 }; struct memory_operand").replace("val base: general", "val base: low")
 compile_target(restricted, error="requires a register from 'low'")

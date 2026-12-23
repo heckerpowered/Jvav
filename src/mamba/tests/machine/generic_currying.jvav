@@ -15,7 +15,7 @@ fun curried<R, F>.invoke<R, F, A>(first: A): partial<R, F, A> = partial<R, F, A>
 fun partial<R, F, A>.invoke<R, F, A, B>(second: B): R = this.operation(this.first, second)
 
 fun add(x: int, y: int): int = x + y
-fun greater_than(x: int, y: int64): bool = (int64)x > y
+fun greater_than(x: int, y: int64): bool = x as int64 > y
 
 fun main(): int {
     val sum = curry<int>(add)
@@ -26,7 +26,7 @@ fun main(): int {
 
     val greater = curry<bool>(greater_than)
     val below_two = greater.invoke(2)
-    if (!below_two.invoke((int64)1)) return 3
-    if (below_two.invoke((int64)2)) return 4
+    if (!below_two.invoke(1 as int64)) return 3
+    if (below_two.invoke(2 as int64)) return 4
     return 0
 }

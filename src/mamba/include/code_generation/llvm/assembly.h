@@ -4,6 +4,8 @@
 
 #include <llvm/IR/IRBuilder.h>
 
+#include <unordered_set>
+
 namespace llvm {
     class Target;
     class TargetMachine;
@@ -21,6 +23,7 @@ namespace mamba::codegen {
 
         native_assembly(const compilation_context& compilation, const llvm::TargetMachine& target, std::span<const std::string_view> features);
         bool emit_body(llvm::IRBuilder<>& builder, llvm::Function& function, const control_flow_graph& graph) const;
+        void prepare_caller(llvm::IRBuilder<>& builder, const control_flow_graph& graph) const;
         void emit(llvm::IRBuilder<>& builder, const assembly_expression& expression) const;
         const location* locate(std::uint64_t cookie) const;
 
@@ -36,8 +39,12 @@ namespace mamba::codegen {
         std::vector<location> locations;
         std::unordered_map<const assembly_expression*, sequence> sequences;
         std::unordered_map<const control_flow_graph*, const assembly_expression*> bodies;
+        std::unordered_set<const control_flow_graph*> native_callers;
         std::string feature_flags;
+
+        void collect_callers(const compilation_context& compilation, std::vector<symbol_id> pending);
     };
 
+    void finalize_native_assembly(llvm::Module& module);
     std::string target_features(const llvm::Target& target, const llvm::Triple& triple, std::span<const std::string_view> features, const language_pack& language);
 }

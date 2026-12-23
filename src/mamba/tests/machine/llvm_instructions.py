@@ -8,8 +8,8 @@ import subprocess
 import tempfile
 
 
-def emit(compiler, source, output, target="", features=(), reason=None):
-    args = [compiler, "--locale", "en", "--emit-llvm" if output.suffix == ".ll" else "-c"]
+def emit(compiler, source, output, target="", features=(), reason=None, options=()):
+    args = [compiler, "--locale", "en", "--emit-llvm" if output.suffix == ".ll" else "-c", *options]
     if target:
         args += ["--target", target]
     for feature in features:
@@ -113,6 +113,37 @@ def check_encodings(compiler, directory):
             assert all("~{" + register + "}" in text for register in clobbers), text
 
 
+def check_floating_point_environment(compiler, directory):
+    source = directory / "fpcr.jvav"
+    output = directory / "fpcr.ll"
+    clear = "unsafe { mrs(x9, fpcr); and(x9, x9, 0xfffffffffeffffff); msr(fpcr, x9); isb() }"
+    enable = "unsafe { mrs(x9, fpcr); orr(x9, x9, 0x01000000); msr(fpcr, x9); isb() }"
+    for modifier in (None, "", "forceinline "):
+        # Both writes must be out of line to test propagation to a caller
+        # that contains no native instructions of its own.
+        declarations = "" if modifier is None else f"""
+            {modifier}fun clear_flush() {{ {clear} }}
+            {modifier}fun enable_flush() {{ {enable} }}
+        """
+        source.write_text(f"""
+            import std.intrinsic.aarch64
+            {declarations}
+            fun difference(a: double, b: double): double {{
+                {clear if modifier is None else "clear_flush()"}
+                val normal = a * b
+                {enable if modifier is None else "enable_flush()"}
+                val flushed = a * b
+                return normal - flushed
+            }}
+        """)
+        emit(compiler, source, output, "aarch64_linux", options=("-O3", "--strict-asm"))
+        body = output.read_text().split("@difference(", 1)[1].split("\n}", 1)[0]
+        products = body.split("@llvm.experimental.constrained.fmul.")
+        assert len(products) == 3, body
+        assert "msr fpcr" in products[0] or "@clear_flush(" in products[0], body
+        assert "msr fpcr" in products[1] or "@enable_flush(" in products[1], body
+
+
 def check_diagnostics(compiler, directory):
     source = directory / "invalid.jvav"
     for arch, body, message in (
@@ -180,5 +211,6 @@ with tempfile.TemporaryDirectory() as temporary_directory:
     root = Path(temporary_directory)
     compiler = options.compiler.resolve()
     check_encodings(compiler, root)
+    check_floating_point_environment(compiler, root)
     check_diagnostics(compiler, root)
     check_host(compiler, root)

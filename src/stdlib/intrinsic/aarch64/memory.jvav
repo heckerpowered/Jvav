@@ -5,28 +5,28 @@ namespace std.intrinsic.aarch64
 instruction(aarch64) ldr(out dst: general32, in base: address64, in bytes: ubitint(14)) {
     memory_read(base, 4)
     assert((bytes & 3) == 0)
-    emit<uint32>(0xb9400000 | ((uint32)bytes << 8) | (base.encoding << 5) | dst.encoding)
+    emit<uint32>(0xb9400000 | (bytes as uint32 << 8) | (base.encoding << 5) | dst.encoding)
 }
 
 /** Loads a register from `base + bytes`. The byte offset must be a multiple of the access size. */
 instruction(aarch64) ldr(out dst: general64, in base: address64, in bytes: ubitint(15)) {
     memory_read(base, 8)
     assert((bytes & 7) == 0)
-    emit<uint32>(0xf9400000 | ((uint32)bytes << 7) | (base.encoding << 5) | dst.encoding)
+    emit<uint32>(0xf9400000 | (bytes as uint32 << 7) | (base.encoding << 5) | dst.encoding)
 }
 
 /** Stores `src` at `base + bytes`. The byte offset must be a multiple of the access size. */
 instruction(aarch64) str(in src: general32, in base: address64, in bytes: ubitint(14)) {
     memory_write(base, 4)
     assert((bytes & 3) == 0)
-    emit<uint32>(0xb9000000 | ((uint32)bytes << 8) | (base.encoding << 5) | src.encoding)
+    emit<uint32>(0xb9000000 | (bytes as uint32 << 8) | (base.encoding << 5) | src.encoding)
 }
 
 /** Stores `src` at `base + bytes`. The byte offset must be a multiple of the access size. */
 instruction(aarch64) str(in src: general64, in base: address64, in bytes: ubitint(15)) {
     memory_write(base, 8)
     assert((bytes & 7) == 0)
-    emit<uint32>(0xf9000000 | ((uint32)bytes << 7) | (base.encoding << 5) | src.encoding)
+    emit<uint32>(0xf9000000 | (bytes as uint32 << 7) | (base.encoding << 5) | src.encoding)
 }
 
 /** Loads two consecutive 64-bit words from `base` into distinct registers. */

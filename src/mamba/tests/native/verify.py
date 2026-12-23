@@ -44,6 +44,44 @@ def verify(compiler, directory, flags):
     ir = emit([ordinary], "--emit-llvm", output="plain.ll").read_text()
     assert "report_uncaught_exception" not in ir
 
+    # A caller can use a local slot across a factory, handle alias and view
+    # without changing the last-release semantics of the destructor.
+    local = source("local_class", """var total = 0
+class Box(val n: int = 40) {
+    var extra = 0
+    init { extra = n + 1 }
+    ~Box() { total += extra }
+}
+fun read(value: view Box): int = value.n
+fun make(): Box = Box(n: 40)
+fun main(): int {
+    {
+        val a = make()
+        val b = a
+        if (read(a) != 40 || b.extra != 41) return 1
+        total = 1
+    }
+    return total
+}""")
+    hierarchy = source("local_hierarchy", """class Base(val n: int) {
+    virtual fun read(): int = n
+}
+class Child(n: int) : Base(n) {
+    override fun read(): int = n + 1
+}
+class Leaf(n: int) : Child(n) {
+    override fun read(): int = n + 2
+}
+fun read(value: Base): int = value.read()
+fun main(): int = read(Leaf(40))""")
+    for example in (local, hierarchy):
+        run([example], 42)
+        path = example.with_suffix(".ll")
+        subprocess.run([compiler, "--emit-llvm", "-O2", example, "-o", path], check=True)
+        main = re.search(r"^define [^\n]*@main\(.*?^}", path.read_text(), re.M | re.S)
+        assert main and "ret i32 42" in main[0] and " call " not in main[0], main[0] if main else path.read_text()
+    print("Local class lifetime and dispatch through a known concrete type passed")
+
     # Include a real main with implicit return 0, multiple try expressions and buffered output.
     crypto = HERE / "crypto_main.jvav"
     digits = 2 * (28 + len("你好，Jvav".encode()))
@@ -53,10 +91,31 @@ def verify(compiler, directory, flags):
     # The OS supplies the source parameters and receives the original return value.
     success = source("success", """enum app_error { invalid }
 fun main(argc: int, argv: view char8**): int {
-    if (argc != 1 || argv == nullptr) throw app_error.invalid
+    if (argc != 1 || argv == null) throw app_error.invalid
     return argc + 22
 }""")
     run([success], 23)
+
+    # The standard library sees identical arguments in an object linked by the
+    # system linker and a direct executable with Jvav's own startup code.
+    argv_source = HERE / "arguments.jvav"
+    linked = directory / "args-linked"
+    obj = emit([argv_source], "-c")
+    subprocess.run(["cc", obj, "-o", linked], check=True)
+    direct = emit([argv_source], output="args-direct")
+    for program in (linked, direct):
+        for args, code in [([], 0), (["你好", "", "two words", "-v"], 0), ([b"\xff"], 5)]:
+            result = subprocess.run([program, *args], capture_output=True)
+            assert result.returncode == code, (program, args, result)
+
+    throwing_args = source("throwing_args", '''import std.system.command_line
+fun main(): int {
+    val args = try arguments()
+    return args.size() as int
+}''')
+    program = emit([throwing_args], output="throwing-args")
+    assert subprocess.run([program, "first", "second"]).returncode == 2
+    print("Native process arguments, empty values, UTF-8 and throwing main passed")
 
     # Only the OS entry receives the wrapper. Calls from Jvav still propagate to their caller.
     recursive = source("recursive", """enum app_error { stopped }

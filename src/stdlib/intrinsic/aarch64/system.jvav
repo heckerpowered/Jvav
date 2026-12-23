@@ -13,19 +13,29 @@ instruction(aarch64) sev() { emit<uint32>(0xd503209f) }
 /** Sets the event flag on the local processor only. */
 instruction(aarch64) sevl() { emit<uint32>(0xd50320bf) }
 
+/** Copies a floating-point system register into a general-purpose register. */
+instruction(aarch64) mrs(out dst: general64, in src: floating_point_system) {
+    emit<uint32>(0xd5200000 | (src.encoding << 5) | dst.encoding)
+}
+
+/** Writes a general-purpose register to the floating-point control or status register. */
+instruction(aarch64) msr(out dst: floating_point_system, in src: general64) {
+    emit<uint32>(0xd5000000 | (dst.encoding << 5) | src.encoding)
+}
+
 /** Orders memory accesses according to the four-bit barrier option in `domain`. */
 instruction(aarch64) dmb(in domain: ubitint(4)) {
-    emit<uint32>(0xd50330bf | ((uint32)domain << 8))
+    emit<uint32>(0xd50330bf | (domain as uint32 << 8))
 }
 
 /** Waits for earlier operations covered by the barrier option to complete before continuing. */
 instruction(aarch64) dsb(in domain: ubitint(4)) {
-    emit<uint32>(0xd503309f | ((uint32)domain << 8))
+    emit<uint32>(0xd503309f | (domain as uint32 << 8))
 }
 
 /** Raises a breakpoint exception with the supplied 16-bit identifier. */
 instruction(aarch64) brk(in number: uint16) {
-    emit<uint32>(0xd4200000 | ((uint32)number << 5))
+    emit<uint32>(0xd4200000 | (number as uint32 << 5))
 }
 
 /**

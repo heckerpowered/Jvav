@@ -2,7 +2,7 @@ import std.functional
 
 fun adder<T>(seed: T): (T) -> T = { value -> seed + value }
 fun add(x: int, y: int): int = x + y
-fun greater_than(x: int, y: int64): bool = (int64)x > y
+fun greater_than(x: int, y: int64): bool = x as int64 > y
 fun shifted(delta: int): (int, int) -> int = { x, y -> delta + x + y }
 fun transform<A, B>(operation: (A) -> B, value: A): B = operation(value)
 var saved = 0
@@ -16,8 +16,8 @@ fun main(): int {
     if (plus_four(3) != 7) return 2
     if (curry(add)(1)(41) != 42) return 3
     val below_two = curry(greater_than)(2)
-    if (!below_two((int64)1)) return 4
-    if (below_two((int64)2)) return 5
+    if (!below_two(1 as int64)) return 4
+    if (below_two(2 as int64)) return 5
     if (adder(40)(2) != 42) return 6
     if (curry(shifted(2))(20)(20) != 42) return 7
     val offset = 2

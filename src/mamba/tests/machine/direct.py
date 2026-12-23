@@ -53,6 +53,9 @@ encoding("sub(sp, sp, 16); str(x30, [sp, 8]); ldr(x0, [sp, 8]); add(sp, sp, 16);
 encoding("mov(x0, sp); mov(sp, x0); ret(x29)", "e0030091 1f000091 a0035fd6")
 encoding("br(lr)", "c0031fd6")
 encoding("dmb(ish); isb(); ret()", "bf3b03d5 df3f03d5 c0035fd6")
+encoding("mrs(x10, fpcr); msr(fpcr, x10); ret()", "0a443bd5 0a441bd5 c0035fd6")
+encoding("and(w4, w3, 0x0f0f0f0f); and(x9, x9, 0xfffffffffeffffff); ret()", "64cc0012 29f96792 c0035fd6")
+encoding("orr(w7, w1, 0x80000007); orr(x7, x5, 0xffff0000ffff0000); ret()", "270c0132 a73c10b2 c0035fd6")
 encoding("casp(x0, x1, x2, x3, [x4]); ret()", "827c2048 c0035fd6", "--cpu-feature", "lse")
 
 # A change to an explicit copy of the architecture must affect direct forms.
@@ -70,12 +73,17 @@ compile_source(function("val a = {left, right}; cmp(a[0], a[1]); return csel(lef
 compile_source(function("isb(); return left + right"))
 mixed = compile_source(function("cmp(x0, x1); b_ge(done); mov(x0, x1); label(done); return left"))
 assert bytes.fromhex("1f0001eb 4a000054 e00301aa") in mixed, mixed.hex()
+status = compile_source(function("unsafe { mrs(x9, fpsr); orr(x9, x9, 2); msr(fpsr, x9); isb() }; return left"), "--strict-asm")
+assert bytes.fromhex("29443bd5 29017fb2 29441bd5 df3f03d5") in status, status.hex()
+compile_source(IMPORT + "fun main(a: uint64, b: uint64): uint64 { return orr(a, b) }")
 assert compile_source(IMPORT + "noreturn fun main() { label(loop); b(loop) }") == bytes.fromhex("00000014")
 for body, error in (
     ("add(x0, w0, x1); ret()", "cannot encode"),
     ("add(xzr, x0, 1); ret()", "cannot encode"),
     ("ldr(x0, [xzr]); ret()", "cannot encode"),
     ("ldr(x0, [x0, 3]); ret()", "assertion failed"),
+    ("orr(x9, x9, 5); ret()", "assertion failed"),
+    ("orr(w9, w9, 0xffffffff); ret()", "assertion failed"),
     ("label(x0); ret()", "invalid label"),
     ("label(again); label(again); ret()", "invalid label"),
     ("b(missing); ret()", "invalid label"),
@@ -110,11 +118,12 @@ inline fun greater(a: int64, b: int64): int64 {
 fun keep(left: int64, right: int64): int64 {
     mov(x0, x1)
     mov(x1, 0)
+    mov(x16, 0)
     return left - right
 }
 fun main(): int {
     isb()
-    if (keep(13, 5) != 8) return 3
+    if (keep(greater(13, 5), 5) != 8) return 3
     if (greater(-7, 3) != 3) return 1
     if (greater(5, 1) != 5) return 2
     return 0

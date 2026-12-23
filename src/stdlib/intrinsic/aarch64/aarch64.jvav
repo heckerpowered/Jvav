@@ -42,6 +42,8 @@ architecture aarch64 : register_architecture {
     register sp: uint64 = 31
     register xzr: uint64 = 31
     register nzcv: ubitint(4)
+    register fpcr: uint64 = 0xda20
+    register fpsr: uint64 = 0xda21
 
     register(write_mode.zero_extending) w0 = x0[0..<32]
     register(write_mode.zero_extending) w1 = x1[0..<32]
@@ -233,6 +235,7 @@ architecture aarch64 : register_architecture {
     val vector128 = { v16, v17, v18, v19, v20, v21, v22, v23 }
     val scalable_vector = { z16, z17, z18, z19, z20, z21, z22, z23 }
     val predicate = { p0, p1, p2, p3 }
+    val floating_point_system = { fpcr, fpsr }
     val matrix_accumulator = { za }
     val matrix_row = { w12, w13, w14, w15 }
 
@@ -253,6 +256,44 @@ architecture aarch64 : register_architecture {
         assert(address.displacement == 0)
         assert(address.scale == 4 || address.scale == 8)
         return (address.index.encoding << 16) | (address.base.encoding << 5)
+    }
+
+    /** Encodes a repeated, rotated run of ones as the N, immr and imms fields. */
+    fun logical_immediate(value: uint64, width: uint32): uint32 {
+        // Find the shortest repeating element.
+        var size = width as int
+        var element = value
+        while (size > 2) {
+            val half = size / 2
+            val low = element & ((1 as uint64 << half) - 1)
+            if (low != (element >> half)) break
+            element = low
+            size = half
+        }
+
+        // A circular scan must find exactly one zero-to-one transition.
+        var start = -1
+        var ones = 0
+        var previous = element >> (size - 1)
+        for (var bit = 0; bit < size; bit += 1) {
+            val current = element & 1
+            if (current != 0) {
+                if (previous == 0) {
+                    assert(start == -1)
+                    start = bit
+                }
+                ones += 1
+            }
+            previous = current
+            element = element >> 1
+        }
+        assert(start >= 0)
+
+        val rotation = (size - start) % size
+        val length = ((-2 * size) & 63) | (ones - 1)
+        val fields = ((rotation << 6) | length) as uint32
+        if (size == 64) return 0x1000 | fields
+        return fields
     }
 
     /** Copies the source register into the destination register. */
@@ -313,9 +354,9 @@ architecture aarch64 : register_architecture {
      * `[-134217728, 134217728)`.
      */
     fun jump(displacement: uint32) {
-        val offset = (int32)displacement
+        val offset = displacement as int32
         assert(offset % 4 == 0 && offset >= -134217728 && offset < 134217728)
-        emit<uint32>(0x14000000 | (uint32)displacement[2..<28])
+        emit<uint32>(0x14000000 | displacement[2..<28] as uint32)
     }
 
     /**
@@ -323,9 +364,9 @@ architecture aarch64 : register_architecture {
      * in `[-1048576, 1048576)`.
      */
     fun jump_if_zero(condition: general32, displacement: uint32) {
-        val offset = (int32)displacement
+        val offset = displacement as int32
         assert(offset % 4 == 0 && offset >= -1048576 && offset < 1048576)
-        emit<uint32>(0x34000000 | ((uint32)displacement[2..<21] << 5) | condition.encoding)
+        emit<uint32>(0x34000000 | (displacement[2..<21] as uint32 << 5) | condition.encoding)
     }
 
     /** Loads a constant into the destination register. */
@@ -339,8 +380,8 @@ architecture aarch64 : register_architecture {
     override fun materialize(destination: allocatable64, value: uint64) {
         movz(destination, value[0..<16])
         for (var i = 1; i < 4; i += 1) {
-            val part = (uint16)(value >> (i * 16))
-            if (part != 0) movk(destination, part, (ubitint(2))i)
+            val part = (value >> (i * 16)) as uint16
+            if (part != 0) movk(destination, part, i as ubitint(2))
         }
     }
 
@@ -359,16 +400,16 @@ architecture aarch64 : register_architecture {
         if (right.is_constant) {
             val value = right.constant
             if (value <= 4095) {
-                add(destination, left, (ubitint(12))value)
+                add(destination, left, value as ubitint(12))
                 return
             }
             if (value <= 0xfff000 && (value & 0xfff) == 0) {
-                add(destination, left, (ubitint(12))(value >> 12), 12)
+                add(destination, left, (value >> 12) as ubitint(12), 12)
                 return
             }
         }
         if (right.operation == operation.shift_left && right.right.is_constant) {
-            add(destination, left, right.left, (ubitint(6))right.right.constant)
+            add(destination, left, right.left, right.right.constant as ubitint(6))
             return
         }
         if (right.operation == operation.multiply) {
@@ -381,7 +422,7 @@ architecture aarch64 : register_architecture {
     /** Subtracts the right operand from the left operand. */
     override fun subtract(destination: operand, left: operand, right: operand) {
         if (right.is_constant && right.constant <= 4095) {
-            sub(destination, left, (ubitint(12))right.constant)
+            sub(destination, left, right.constant as ubitint(12))
             return
         }
         if (right.operation == operation.multiply) {
@@ -416,7 +457,7 @@ architecture aarch64 : register_architecture {
     /** Shifts the left operand left by the specified bit count, filling low bits with zeros. */
     override fun shift_left(destination: operand, left: operand, right: operand) {
         if (right.is_constant) {
-            lsl(destination, left, (ubitint(6))right.constant)
+            lsl(destination, left, right.constant as ubitint(6))
             return
         }
         lsl(destination, left, right)

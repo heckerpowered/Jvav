@@ -96,8 +96,8 @@ fun main(): int {
     val steps: operation[2] = { inc, current }
     if (steps[0](41) != 42) return 3
     if (steps[1](43) != 42) return 4
-    var callbacks = table(nullptr)
-    if (callbacks.apply != nullptr) return 5
+    var callbacks = table(null)
+    if (callbacks.apply != null) return 5
     callbacks.apply = inc
     if (callbacks.apply(41) != 42) return 6
     val again: (int) -> int = callbacks.apply
@@ -180,7 +180,7 @@ def check_diagnostics(root):
         ("fun f(op: (int) -> int): int = op()", "wrong number of arguments"),
         ("fun f(op: (int) -> int): int = op(false)", "expected int for argument 1"),
         ("fun f(op: (x: int) -> int): int = op(x: 1)", "named arguments"),
-        ("fun f(op: (int*) -> int): int = op(nullptr)", "unsafe"),
+        ("fun f(op: (int*) -> int): int = op(null)", "unsafe"),
         ("fun f(op: () -> int): () -> bool = op", "expected () -> bool"),
         ('fun f(op: () -> int): extern "system" () -> int = op', 'extern "system"'),
         ("pure fun f(op: () -> int): int = op()", "pure function"),
@@ -196,7 +196,7 @@ def check_diagnostics(root):
         ('using callback = extern "C" (int) -> int\nfun f(n: int): callback = { x -> n + x }', "native function pointer"),
         ('extern "" fun use(f: (int) -> int): int\nfun f(n: int): int = use({ x -> x + n })', "native function pointer"),
         ('using callback = extern "" () -> int\nfun f(n: int): () -> callback = { -> { -> n } }', "native function pointer"),
-        ("fun f(n: int): bool { val saved = { -> n }; return saved != nullptr }", "cannot be compared"),
+        ("fun f(n: int): bool { val saved = { -> n }; return saved != null }", "cannot be compared"),
         ("struct table { val apply: () -> int }\nfun f(n: int) { val t = table({ -> n }) }", "native function pointer"),
         ("fun f(n: int) { var op = { -> n }; val saved = op; op = { -> saved() } }", "its own environment"),
         ("enum fault { e }\nfun fail(): int { throw fault.e }\nfun f(): () -> int = { -> fail() }", "escape from this closure"),

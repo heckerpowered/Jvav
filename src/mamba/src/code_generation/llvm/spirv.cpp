@@ -58,6 +58,7 @@ namespace mamba {
                 if (value == type_symbol::integer) return "int";
                 if (value == integer_type(32, true)) return "uint";
                 if (value == type_symbol::boolean) return "bool";
+                if (value == type_symbol::single) return "float";
                 if (value == type_symbol::real) return module.single_precision ? "float" : "double";
                 if (value == type_symbol::void_type) return "void";
                 fail(node);
@@ -71,12 +72,15 @@ namespace mamba {
                 }
                 if (auto* u = std::get_if<sized_integer>(&value); u && u->type == integer_type(32, true))
                     return u->decimal + "u";
-                if (auto* d = std::get_if<double>(&value); d && std::isfinite(*d)) {
+                auto floating = [&](auto number, bool single) {
+                    if (!std::isfinite(number)) fail(node);
                     char digits[64];
-                    auto end = std::to_chars(digits, digits + sizeof digits, *d, std::chars_format::scientific);
+                    auto end = std::to_chars(digits, digits + sizeof digits, number, std::chars_format::scientific);
                     if (end.ec != std::errc{}) fail(node);
-                    return "(" + std::string(digits, end.ptr) + (module.single_precision ? "f)" : "lf)");
-                }
+                    return "(" + std::string(digits, end.ptr) + (single ? "f)" : "lf)");
+                };
+                if (auto* f = std::get_if<float>(&value)) return floating(*f, true);
+                if (auto* d = std::get_if<double>(&value)) return floating(*d, module.single_precision);
                 fail(node);
             }
 
@@ -192,8 +196,11 @@ namespace mamba {
                 if (const auto* group = std::get_if<parenthesized_expression>(&syntax))
                     return expression(group->expression, statement);
                 if (const auto* unary = std::get_if<unary_expression>(&syntax)) {
-                    if (unary->operation == token_kind::open_parenthesis)
+                    if (unary->operation == token_kind::open_parenthesis) {
+                        // GLSL's out-of-range float-to-int cast does not saturate.
+                        if (is_floating(bound.operation->operand_type) && is_integer(bound.type)) fail(node);
                         return type(bound.type, node) + "(" + expression(unary->operand) + ")";
+                    }
                     if (unary->operation != token_kind::plus && unary->operation != token_kind::minus &&
                         unary->operation != token_kind::tilde && unary->operation != token_kind::bang) fail(node);
                     return "(" + operation(unary->operation, node) + " " + expression(unary->operand) + ")";

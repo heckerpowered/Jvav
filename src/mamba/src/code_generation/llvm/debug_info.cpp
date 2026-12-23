@@ -162,8 +162,8 @@ namespace mamba::codegen {
             result = symbols.createBasicType(name, integer_width(type), encoding);
         } else if (type == type_symbol::boolean) {
             result = symbols.createBasicType(name, 8, llvm::dwarf::DW_ATE_boolean);
-        } else if (type == type_symbol::real) {
-            result = symbols.createBasicType(name, 64, llvm::dwarf::DW_ATE_float);
+        } else if (is_floating(type)) {
+            result = symbols.createBasicType(name, stride(type) * 8, llvm::dwarf::DW_ATE_float);
         } else if (is_enum_type(type)) {
             std::vector<llvm::Metadata*> members;
             for (const auto& member : compilation.declarations.definition(type).members)
