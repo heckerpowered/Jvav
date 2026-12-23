@@ -258,6 +258,30 @@ namespace mamba {
         return result;
     }
 
+    bool cpp_checked_integer_algorithms(std::string_view receiver, const cpp_header_environment* environment) {
+        return (!environment || environment->system_headers_only) &&
+            (receiver == "int" || receiver == "uint32" || receiver == "int64" || receiver == "uint64");
+    }
+
+    std::vector<cpp_candidate> cpp_receiver_candidates(const cpp_header_environment& env, std::string_view receiver) {
+        if (receiver.starts_with("cpp.")) {
+            const auto owner = env.catalog.qualify(cpp_import_spelling(receiver.substr(4)));
+            if (const auto found = env.receiver_candidates.find(owner); found != env.receiver_candidates.end()) return found->second;
+            return {};
+        }
+        // These algorithms are discovered by expression probes, not by
+        // importing entire STL overload sets into the editor.
+        std::vector<cpp_candidate> result;
+        if (cpp_checked_integer_algorithms(receiver)) {
+            for (const std::string name : {"min", "max", "clamp", "gcd"}) {
+                const auto path = env.catalog.qualify(name);
+                if (path == "std::" + name)
+                    result.push_back({name, path + (name == "clamp" ? "(value, low, high)" : "(a, b)"), false});
+            }
+        }
+        return result;
+    }
+
     std::shared_ptr<cpp_header_environment> read_cpp_headers(std::span<const std::string> headers,
         std::span<const std::string> flags, const language_pack& language, bool editor) {
         auto env = std::make_shared<cpp_header_environment>();

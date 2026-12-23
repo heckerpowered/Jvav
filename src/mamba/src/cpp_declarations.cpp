@@ -47,7 +47,7 @@ namespace mamba::cpp {
     std::string scalar(std::string_view name, std::string_view parameter) {
         if (name.starts_with("const ")) name.remove_prefix(6);
         if (!parameter.empty() && name == parameter) return "T";
-        if (name == "void" || name == "int" || name == "double" || name == "bool" || name == "char")
+        if (name == "void" || name == "int" || name == "float" || name == "double" || name == "bool" || name == "char")
             return std::string(name);
         if (name == "std::string" || name == "std::basic_string<char>" || name == "std::__cxx11::basic_string<char>" ||
             name == "std::__1::basic_string<char>") return "string";
@@ -127,8 +127,27 @@ namespace mamba::cpp {
             api.classes.push_back(std::move(record));
         }
 
-        void read_node(interface& api, const json::object& node, const std::set<std::string>& accepted,
+        // A free function accepting a class is bound lazily. Keep its first
+        // parameter for completion before the first call has been checked.
+        void index_receiver(cpp_header_environment& env, const json::object& node, const std::string& name, const std::string& prefix) {
+            if (!env.editor || !identifier(name) || flag(node, "explicitlyDeleted") || env.catalog.qualify(name) != prefix + name) return;
+            for (const auto& child : children(node)) {
+                const auto& parameter = child.as_object();
+                if (field(parameter, "kind") != "ParmVarDecl") continue;
+                auto type = spelling(parameter);
+                if (type.starts_with("const ")) type.remove_prefix(6);
+                if (type.ends_with(" &")) type.remove_suffix(2);
+                auto owner = prefix + std::string(type);
+                if (!env.catalog.members.contains(owner)) owner = type;
+                if (env.catalog.members.contains(owner))
+                    env.receiver_candidates[owner].push_back({name, signature(node, prefix + name), false});
+                break;
+            }
+        }
+
+        void read_node(cpp_header_environment& env, const json::object& node, const std::set<std::string>& accepted,
                        const std::string& path, const std::string& prefix) {
+            auto& api = env.declarations;
             const auto kind = field(node, "kind");
             const auto name = std::string(field(node, "name"));
             auto origin = location(node, path, {});
@@ -141,7 +160,7 @@ namespace mamba::cpp {
                     // Repeated source paths are omitted in Clang's JSON.
                     auto loc = location(child, origin.path, {});
                     if (!loc.path.empty()) origin.path = loc.path;
-                    read_node(api, child, accepted, origin.path, space);
+                    read_node(env, child, accepted, origin.path, space);
                 }
             } else if (kind == "ClassTemplateDecl") {
                 std::string_view parameter;
@@ -158,6 +177,7 @@ namespace mamba::cpp {
                 if (definition && !parameter.empty()) read_class(api, *definition, origin, prefix, parameter);
             } else if (kind == "CXXRecordDecl") read_class(api, node, origin, prefix, {});
             else if (kind == "FunctionDecl" && !node.contains("previousDecl")) {
+                index_receiver(env, node, name, prefix);
                 if (auto op = callable(node, origin.path, prefix)) api.functions.emplace_back(prefix + name, std::move(*op));
             }
         }
@@ -307,6 +327,15 @@ namespace mamba::cpp {
         }
         const auto& first = *index.direct_headers.begin();
         auto files = dependencies(run_clang(command, clang_query::dependencies, first, language, includes));
+#ifdef __APPLE__
+        // Apple Clang lists its SDK manifest in both -MM and -H, even
+        // for an empty translation unit. Confirm the driver's own path
+        // before excluding it from the set of user-provided headers.
+        if (files.size() == 1 && files.begin()->ends_with(".sdk/SDKSettings.json")) {
+            const auto implicit = dependencies(run_clang(command, clang_query::dependencies, first, language, "\n"));
+            if (implicit == files) files.clear();
+        }
+#endif
         env.system_headers_only = files.empty();
         if (files.empty()) return;
         index.dependencies.insert(files.begin(), files.end());
@@ -320,7 +349,7 @@ namespace mamba::cpp {
             if (!root.empty() && root.size() < 3) continue;
             try {
                 query(command, root, first, includes, language, [&](const json::object& node) {
-                    if (root.empty() || field(node, "name") == root) read_node(api, node, files, {}, {});
+                    if (root.empty() || field(node, "name") == root) read_node(env, node, files, {}, {});
                 });
             } catch (const std::runtime_error&) {
                 // Use the name index and typed queries when a full dump is

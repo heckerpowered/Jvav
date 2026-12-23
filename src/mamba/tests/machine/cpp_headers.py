@@ -110,7 +110,7 @@ fun main(): int {
     compile_source("""
 import cpp <answer.hpp>
 fun main(): int {
-    try { unsafe { return answer() - 42 } }
+    try { return unsafe answer() - 42 }
     catch { return 1 }
 }
 """, "-I", include.name, "-o", exe)
@@ -274,8 +274,11 @@ fun main(): int {
     compile_source("import cpp <algorithm>\nfun demo(n: int): int = clamp(1, 0, n)", error="unsafe")
     compile_source("import cpp <algorithm>\nfun demo(): int = clamp(1, 4, 2)", error="false")
     compile_source("import cpp <numeric>\nfun demo(n: int): int { unsafe { return gcd(n, 4) } }")
+    compile_source("import cpp <numeric>\nfun demo(n: int): int = unsafe n.gcd(4)")
+    compile_source("import cpp <algorithm>\nfun demo(): int = unsafe clamp(1, 4, 2)", error="false")
     (root / "local_math.hpp").write_text("inline int gcd(int, int) { return 42; }\n")
     compile_source('import cpp "./local_math.hpp"\nfun demo(): int = gcd(6, 4)', error="unsafe")
+    compile_source('import cpp "./local_math.hpp"\nfun demo(): int = unsafe gcd(6, 4)')
     compile_source("import cpp <algorithm>\nfun demo() { unsafe { discard clamp(1, 2, 3.5) } }",
                    error="std::clamp")
     compile_source("import cpp <filesystem>\nfun demo() { unsafe { val path = current_path() } }",

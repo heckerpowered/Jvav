@@ -10,7 +10,8 @@ namespace mamba::cpp {
 
     struct parameter {
         std::string name;
-        std::string type; // A Jvav scalar or an owner type parameter (T, T1, ...).
+        std::string type; // A Jvav scalar, imported object or owner type parameter.
+        bool inferred = false;
     };
 
     struct instance {
@@ -45,6 +46,8 @@ namespace mamba::cpp {
         std::vector<binding> classes;
         std::vector<std::pair<std::string, operation>> functions;
         std::string iostream;
+        // Concrete Jvav handle name -> catalog-verified C++ class spelling.
+        std::map<std::string, std::string> objects;
     };
 
     // A catalog contains names, not a dump of the entire C++ standard library.

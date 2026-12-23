@@ -15,13 +15,15 @@ namespace mamba::cpp {
         std::string name; // Jvav function or method name. Empty for construction.
         std::string receiver; // Distinguishes a short name from an explicitly qualified binding.
         std::vector<std::string> types, arguments;
+        std::map<std::string, std::string> objects;
         auto operator<=>(const call&) const = default;
     };
 
     struct resolution {
-        std::string result; // Jvav scalar spelling, or empty on failure.
+        std::string result; // Jvav scalar spelling, if available.
         std::string native_result;
         std::string error;
+        bool owned_value = false;
     };
 
     // Source metadata is optional and is loaded at most once per qualified
@@ -45,6 +47,7 @@ namespace mamba {
         c_header_index index;
         cpp::interface declarations;
         cpp::catalog catalog;
+        std::map<std::string, std::vector<cpp_candidate>> receiver_candidates;
         std::map<cpp::call, cpp::resolution> checked;
         std::map<std::string, cpp::symbols, std::less<>> locations;
         bool editor = false;
@@ -55,7 +58,7 @@ namespace mamba {
     struct cpp_binding_plan {
         cpp::interface api;
         cpp::cpp_template_uses arguments;
-        std::set<cpp::call> applied;
+        std::map<cpp::call, std::string> applied; // Actual result, including discarded values mapped to void.
         std::vector<cpp_call_error> errors;
         std::string initial_source;
         std::optional<cpp::interface> initial_api;

@@ -9,7 +9,7 @@ namespace mamba::cpp {
     const std::map<std::string, std::string> scalar_types{
         {"int", "int"}, {"uint32", "std::uint32_t"}, {"int64", "std::int64_t"}, {"uint64", "std::uint64_t"},
         {"int8", "std::int8_t"}, {"uint8", "std::uint8_t"}, {"int16", "std::int16_t"}, {"uint16", "std::uint16_t"},
-        {"usize", "std::size_t"}, {"char", "char"}, {"double", "double"}, {"bool", "bool"}, {"string", "std::string"}
+        {"usize", "std::size_t"}, {"char", "char"}, {"float", "float"}, {"double", "double"}, {"bool", "bool"}, {"string", "std::string"}
     };
 
     std::string specialize(std::string name, std::span<const std::string> types, bool native) {
@@ -79,7 +79,7 @@ private fun _cpp_string(data: uint8*, length: usize): string {
             jvav_cpp_text_free(data)
             throw cpp_error.other
         }
-        val value = string(string_view((view char8*)(view void*)data, length))
+        val value = string(string_view(data as view void* as view char8*, length))
         jvav_cpp_text_free(data)
         return value
     }
@@ -126,6 +126,8 @@ template<class F> int jvav_cpp_try(F run) noexcept {
             std::string& source;
             std::string& adapter;
             std::map<std::size_t, c_origin>& origins;
+            const std::map<std::string, std::string>& objects;
+            std::map<std::string, std::string> deleters;
             std::string helpers;
             std::size_t serial = 0;
             bool input_text = false, output_text = false;
@@ -143,7 +145,7 @@ template<class F> int jvav_cpp_try(F run) noexcept {
                 if (!ctor) args = "this";
                 else if (!parameters.empty()) args = "_cpp_type<" + result + ">(0)";
                 for (const auto& param : op.parameters) {
-                    if (param.type.starts_with('A')) append(inferred, param.type);
+                    if (param.inferred) append(inferred, param.type);
                     append(signature, param.name + ": " + param.type);
                     append(args, param.name);
                 }
@@ -166,23 +168,29 @@ template<class F> int jvav_cpp_try(F run) noexcept {
                 source += "}\n";
             }
 
-            void deleter(const std::string& native, const std::string& symbol) {
+            const std::string& deleter(const std::string& native) {
+                auto& symbol = deleters[native];
+                if (!symbol.empty()) return symbol;
+                symbol = "jvav_cpp_destroy_" + std::to_string(serial++);
                 adapter += "static_assert(std::is_nothrow_destructible_v<" + native + ">);\n";
                 adapter += "extern \"C\" void " + symbol + "(void* p, std::size_t) noexcept { delete static_cast<" + native + "*>(p); }\n";
                 helpers += "extern \"C\" unsafe fun " + symbol + "(p: void*, length: usize)\n";
                 helpers += "private noexcept fun _" + symbol + "(p: void*, length: usize) { unsafe { " + symbol + "(p, length) } }\n";
+                return symbol;
             }
 
             // The public method retains its ordinary Jvav signature. Overloads
             // of its private helper select the concrete C++ instantiation.
             // A type tag disambiguates even zero-argument constructors.
             void bridge(operation& op, const std::string& helper, const std::string& native,
-                        const std::string& owner, std::span<const std::string> types, const std::string& destroy,
+                        const std::string& owner, std::span<const std::string> types,
                         const std::string& selected = {}, std::span<const std::string> actual = {}) {
                 const bool ctor = op.name.empty();
                 const bool free = owner.empty();
                 const auto symbol = "jvav_cpp_call_" + std::to_string(serial++);
-                const auto result = ctor ? owner : !selected.empty() ? selected : op.result == "T" ? types.front() : op.result;
+                const auto result = ctor ? owner : !selected.empty() ? selected : op.result == "T" && !types.empty() ? types.front() : op.result;
+                const bool object_result = ctor || objects.contains(result);
+                const auto destroy = object_result ? deleter(ctor ? native : objects.at(result)) : std::string{};
                 const auto storage = result == "bool" ? "uint8" : result;
                 std::string signature, extern_args, wrapper, call, invoke, buffers;
                 std::vector<std::string> args;
@@ -196,9 +204,16 @@ template<class F> int jvav_cpp_try(F run) noexcept {
                 }
                 for (std::size_t i = 0; i < op.parameters.size(); ++i) {
                     const auto& param = op.parameters[i];
-                    const auto& type = !actual.empty() ? actual[i] : param.type == "T" ? types.front() : param.type;
+                    const auto& type = !actual.empty() ? actual[i] : param.type == "T" && !types.empty() ? types.front() : param.type;
                     const auto arg = "a" + std::to_string(i);
                     append(signature, param.name + ": " + type);
+                    if (const auto object = objects.find(type); object != objects.end()) {
+                        append(extern_args, arg + ": void*");
+                        append(wrapper, "void* " + arg);
+                        append(call, param.name + "._cpp_address");
+                        args.push_back("*static_cast<::" + object->second + "*>(" + arg + ")");
+                        continue;
+                    }
                     if (type == "string") {
                         if (!input_text) {
                             input_text = true;
@@ -228,14 +243,17 @@ template<class F> int jvav_cpp_try(F run) noexcept {
                     append(wrapper, "std::uint8_t** out, std::size_t* size");
                     append(call, "&_result, &_length");
                 } else if (result != "void") {
-                    append(extern_args, ctor ? "_out: void**" : "_out: " + storage + "*");
-                    append(wrapper, ctor ? "void** out" : scalar_types.at(storage) + "* out");
+                    append(extern_args, object_result ? "_out: void**" : "_out: " + storage + "*");
+                    append(wrapper, object_result ? "void** out" : scalar_types.at(storage) + "* out");
                     append(call, "&_result");
-                    invoke = "*out = ";
                 }
-                if (ctor) invoke += invocation("new ::" + native, {}, args);
-                else if (free) invoke += invocation("::" + native, {}, args);
-                else invoke += invocation("object", op.name, args, op.instances.empty());
+                if (ctor) invoke = invocation("new ::" + native, {}, args);
+                else if (free) invoke = invocation("::" + native, {}, args);
+                else invoke = invocation("object", op.name, args, op.instances.empty());
+                // Direct initialization preserves guaranteed elision for a
+                // factory returning a non-copyable, non-movable class.
+                if (object_result && !ctor) invoke = "new ::" + objects.at(result) + "(" + invoke + ")";
+                if (result != "string" && result != "void") invoke = "*out = " + invoke;
                 adapter += "extern \"C\" int " + symbol + "(" + wrapper + ") noexcept {\n    return jvav_cpp_try([&]{\n";
                 if (!ctor && !free) adapter += "        auto& object = *static_cast<" + native + "*>(p);\n";
                 if (op.requires_element) adapter += "        if (object.empty()) throw std::out_of_range(\"empty container\");\n";
@@ -258,14 +276,14 @@ template<class F> int jvav_cpp_try(F run) noexcept {
                     body += " unsafe requires arg0 > " + minimum + " && arg1 > " + minimum;
                 }
                 body += " {\n" + buffers;
-                if (ctor) body += "    var _result: void* = nullptr\n";
-                else if (result == "string") body += "    var _result: uint8* = nullptr\n    var _length: usize = 0\n";
+                if (object_result) body += "    var _result: void* = null\n";
+                else if (result == "string") body += "    var _result: uint8* = null\n    var _length: usize = 0\n";
                 else if (result != "void") body += "    var _result: " + storage + " = 0\n";
                 body += "    unsafe {\n        _cpp_check(" + symbol + "(" + call + "))\n";
-                if (ctor) body += "        return " + owner + "(jvav_cpp_region(_result, _" + destroy + "), _result)\n";
+                if (object_result) body += "        return " + result + "(jvav_cpp_region(_result, _" + destroy + "), _result)\n";
                 body += "    }\n";
                 if (result == "string") body += "    return _cpp_string(_result, _length)\n";
-                else if (!ctor && result != "void") body += result == "bool" ? "    return _result != 0\n" : "    return _result\n";
+                else if (!object_result && result != "void") body += result == "bool" ? "    return _result != 0\n" : "    return _result\n";
                 body += "}\n";
             }
 
@@ -301,15 +319,10 @@ template<class F> int jvav_cpp_try(F run) noexcept {
                 for (const auto& types : instances) {
                     const auto native = specialize(record.qualified, types, true);
                     const auto owner = specialize(record.name, types, false);
-                    std::string destroy;
                     for (std::size_t i = 0; i < record.operations.size(); ++i) {
                         auto& op = record.operations[i];
                         const auto emit = [&](const std::string& result, std::span<const std::string> actual) {
-                            if (op.name.empty() && destroy.empty()) {
-                                destroy = "jvav_cpp_destroy_" + std::to_string(serial++);
-                                deleter(native, destroy);
-                            }
-                            bridge(op, prefix + std::to_string(i), native, owner, types, destroy, result, actual);
+                            bridge(op, prefix + std::to_string(i), native, owner, types, result, actual);
                         };
                         if (op.instances.empty()) emit({}, {});
                         else for (const auto& [call, result] : op.instances)
@@ -382,12 +395,12 @@ fun _cpp_insert(stream: ostream, value: string_view): ostream {
 
     void generate_adapter(cpp_header_index& index, interface& api, const cpp_template_uses& arguments) {
         auto& bindings = index.declarations;
-        generator output{bindings.source, index.adapter, bindings.origins};
+        generator output{bindings.source, index.adapter, bindings.origins, api.objects};
         bindings.source = support;
         if (!api.classes.empty()) bindings.source += ownership;
         index.adapter += boundary;
         for (auto& type : api.classes) output.generate(type, arguments);
-        for (auto& [qualified, function] : api.functions) output.bridge(function, {}, qualified, {}, {}, {});
+        for (auto& [qualified, function] : api.functions) output.bridge(function, {}, qualified, {}, {});
         if (!api.iostream.empty()) output.streams(api.iostream);
         bindings.source += output.helpers;
     }

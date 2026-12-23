@@ -29,13 +29,14 @@ namespace mamba::cpp {
             if (name == "int64") return "__INT64_TYPE__";
             if (name == "uint64") return "__UINT64_TYPE__";
             if (name == "uint32") return "__UINT32_TYPE__";
-            if (name == "int" || name == "bool" || name == "double" || name == "void") return name;
+            if (name == "int" || name == "bool" || name == "float" || name == "double" || name == "void") return name;
             return "::" + cpp_name(name);
         }
 
         std::string scalar(type_symbol type) {
             if (type == type_symbol::void_type) return "void";
             if (type == type_symbol::integer) return "int";
+            if (type == type_symbol::single) return "float";
             if (type == type_symbol::real) return "double";
             if (type == type_symbol::boolean) return "bool";
             if (type == integer_type(32, true)) return "uint32";
@@ -102,7 +103,7 @@ namespace mamba::cpp {
                     parameter(part, storage, true);
                     append(inputs, "&" + part);
                     append(members, flag ? part + " != 0" : part);
-                    const auto zero = storage == "double" ? "0.0" : "0";
+                    const auto zero = storage == "double" ? "0.0" : storage == "float" ? "0.0f" : "0";
                     caller += to_cpp ? "var " + part + ": " + storage + " = " + zero + "\n"
                                      : cpp_type(storage) + " " + part + "{};\n";
                     if (flag && !to_cpp)

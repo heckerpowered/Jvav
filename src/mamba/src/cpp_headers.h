@@ -39,6 +39,10 @@ namespace mamba {
     // come from public declarations of the selected C++ class.
     std::vector<cpp_candidate> cpp_candidates(const cpp_header_environment& environment,
         std::string_view owner, std::string_view prefix, bool members);
+    std::vector<cpp_candidate> cpp_receiver_candidates(const cpp_header_environment& environment, std::string_view receiver);
+    // A missing environment describes a prospective first standard import.
+    // Argument types and any safety preconditions still need a resolved call.
+    bool cpp_checked_integer_algorithms(std::string_view receiver, const cpp_header_environment* environment = nullptr);
 
     // A new binding can reveal the argument types of another call. Rebind
     // only if the generated declarations changed. Empty source slots skip
