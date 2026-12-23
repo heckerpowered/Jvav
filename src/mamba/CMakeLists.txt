@@ -193,6 +193,8 @@ if(MAMBA_ENABLE_LLVM)
             src/code_generation/llvm/spirv.cpp
             src/code_generation/llvm/posix_executable.cpp
             src/code_generation/llvm/loop_specialization.cpp
+            src/code_generation/llvm/array_layout.cpp
+            src/code_generation/llvm/array_layout_cost.cpp
             src/code_generation/llvm/constant_time.cpp
             src/code_generation/llvm/module.cpp
             src/code_generation/llvm/function.cpp

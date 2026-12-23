@@ -553,6 +553,20 @@ build/project -Oz -c --project . -o small.o
 
 Mamba merges the input files and expands explicit [inline calls](#inline-calls) at every level. With optimization enabled, LLVM can also inline ordinary functions across files, including imported standard library functions. LLVM decides separately for each call. The size levels express a preference and do not guarantee a smaller executable.
 
+## Local array layout
+
+At `-O3`, Mamba can store each field of a local fixed array in its own contiguous column (structure of arrays, or SoA). For example, a loop reading only `points[i].x` can step directly from one `x` to the next. The source type, `sizeof` and external ABI stay the same.
+
+Mamba considers local fixed arrays of at least 16 elements with 2 to 16 naturally laid out fields of type `float`, `double` or 8-, 16-, 32- or 64-bit integer. At least one loop must advance by one element at a time and use only some of the fields. A separate loop can initialize whole elements.
+
+The compiler compares the original array of structures (AoS) with SoA. When a nonsequential access uses several fields together, it also considers blocks of 4, 8, 16 or 32 elements (AoSoA). Each block stores adjacent values of each field. The width must divide the array length and leave at least two blocks. Only 32-bit integer and `float` fields can go into blocks. Mamba can group just the fields used together at nonsequential indices and leave the remaining fields in full-length columns. It requests loop unrolling for sequential accesses to grouped fields and gives LLVM another opportunity to combine adjacent operations into vectors.
+
+For example, one loop might update positions in order and another use `val r = indices[i] & mask` to update several fields of `points[r]`. Mamba groups field accesses that share an index within a basic block. It weights each group by estimated execution frequency, using LLVM's scalar evolution analysis for known trip counts and static branch probabilities for conditional paths. The model compares vector operations, cache lines touched and block addressing work. It uses the target's fixed vector width and cache information when available. Without a reported cache line size it assumes 64 bytes. Without a reported vector width it assumes scalar operations.
+
+If the inner loop bound is unknown, Mamba also scores a scenario with at least one iteration per array element. It chooses the layout with the smallest worst-case cost relative to the best layout in each scenario. Ties favor the original layout, then SoA. These are estimates. A runtime parameter can change how often the second loop runs, but the compiled function uses one layout for all calls. No training run is required.
+
+Mamba checks every use of the array before changing its layout. Passing an element address to a function, reading the raw bytes, or using atomic or volatile accesses prevents the split. Functions with source debug information retain the original layout in this pass. Layout selection does not guarantee SIMD code generation.
+
 ## Library-defined loop specialization
 
 At `-O3`, a library can offer a batch implementation of a scalar operation. For example, a counter that accepts every item can update its total once. The caller still writes a loop over `add_item(counter, i)`.

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <llvm/IR/PassManager.h>
+
 namespace llvm { class Module; }
 
 namespace mamba {
@@ -8,5 +10,7 @@ namespace mamba {
 
     namespace codegen {
         void specialize_counted_loops(llvm::Module& module, const compilation_context& compilation, llvm_debug_report* report = nullptr);
+        void split_local_record_arrays(llvm::Module& module, llvm::FunctionAnalysisManager& analyses);
+        void vectorize_record_blocks(llvm::Module& module, llvm::FunctionAnalysisManager& analyses);
     }
 }

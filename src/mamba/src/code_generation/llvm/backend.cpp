@@ -13,6 +13,7 @@
 #include <code_generation/llvm/emitter.h>
 #include <code_generation/llvm/escape.h>
 #include <code_generation/llvm/lock_retention.h>
+#include <code_generation/llvm/loop_specialization.h>
 #include <code_generation/llvm/reference_elision.h>
 #include "executable.h"
 #include <llvm/Transforms/IPO/GlobalDCE.h>
@@ -340,9 +341,11 @@ namespace mamba::codegen {
             if (level == llvm::OptimizationLevel::O0) {
                 canonicalize_lock_operations(module, functions);
             } else {
+                if (optimization == llvm_optimization::O3) split_local_record_arrays(module, functions);
                 elide_local_references(module, functions);
                 auto pipeline = builder.buildPerModuleDefaultPipeline(level);
                 pipeline.run(module, modules);
+                if (optimization == llvm_optimization::O3) vectorize_record_blocks(module, functions);
             }
 
             if (executable) {
