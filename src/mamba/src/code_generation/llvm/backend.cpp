@@ -58,7 +58,7 @@ namespace mamba::codegen {
                      name == "jvav_cpp_region" || name == "jvav_open_file_mapping" || name == "jvav_create_file" ||
                      name == "jvav_close_output_file" || name == "jvav_write_file");
             };
-            const bool freestanding = platform == source_target::provider || standalone_bytes;
+            const bool freestanding = platform == source_target::provider || platform == source_target::uefi || standalone_bytes;
             if (!freestanding && !std::ranges::any_of(module, needed)) return;
 
             static constexpr library_source native[] = {
@@ -70,7 +70,13 @@ namespace mamba::codegen {
                 files.push_back(file);
                 sources.push_back(file.text);
             };
+            const bool manual_frames = llvm::any_of(module, [](const llvm::Function& fn) {
+                return fn.getName().starts_with("std.detail.native.coroutine_");
+            });
             for (const auto& file : native) {
+                if (!manual_frames && std::string_view(file.path) == "stdlib/detail/coroutine.jvav") continue;
+                if (std::string_view(file.path).starts_with("stdlib/detail/async") &&
+                    !manual_frames && !module.getFunction("std.detail.native.async_create") && !module.getFunction("std.detail.native.async_sleep")) continue;
                 // Only a throwing entry point needs the standard error stream.
                 if (std::string_view(file.path) == "stdlib/detail/exception.jvav" &&
                     !module.getFunction("std.detail.native.report_uncaught_exception")) continue;
@@ -146,18 +152,22 @@ namespace mamba::codegen {
 
         llvm::Triple target_triple(std::string_view name, const language_pack& language) {
             llvm::Triple triple(llvm::sys::getDefaultTargetTriple());
-            if (name.empty()) return triple;
-            const bool arm = name.starts_with("aarch64");
-            if (!arm && !name.starts_with("x86_64")) throw std::invalid_argument(language(msg::llvm_target, name));
-            const auto platform = name.substr(arm ? 7 : 6);
-            if (platform.empty()) {
-                triple.setArch(arm ? llvm::Triple::aarch64 : llvm::Triple::x86_64);
-                return triple;
+            if (!name.empty()) {
+                const bool arm = name.starts_with("aarch64");
+                if (!arm && !name.starts_with("x86_64")) throw std::invalid_argument(language(msg::llvm_target, name));
+                const auto platform = name.substr(arm ? 7 : 6);
+                if (platform.empty()) triple.setArch(arm ? llvm::Triple::aarch64 : llvm::Triple::x86_64);
+                else if (platform == "_darwin") triple = llvm::Triple(arm ? "arm64-apple-macosx" : "x86_64-apple-macosx");
+                else if (platform == "_android") return llvm::Triple(arm ? "aarch64-unknown-linux-android28" : "x86_64-unknown-linux-android28");
+                else if (platform == "_ios" && arm) return llvm::Triple("arm64-apple-ios15.0");
+                else if (platform == "_uefi") return llvm::Triple(arm ? "aarch64-unknown-uefi-coff" : "x86_64-unknown-uefi-coff");
+                else if (platform == "_linux") return llvm::Triple(arm ? "aarch64-unknown-linux-gnu" : "x86_64-unknown-linux-gnu");
+                else if (platform == "_windows") return llvm::Triple(arm ? "aarch64-pc-windows-msvc" : "x86_64-pc-windows-msvc");
+                else throw std::invalid_argument(language(msg::llvm_target, name));
             }
-            if (platform == "_darwin") return llvm::Triple(arm ? "arm64-apple-macosx11.0" : "x86_64-apple-macosx11.0");
-            if (platform == "_linux") return llvm::Triple(arm ? "aarch64-unknown-linux-gnu" : "x86_64-unknown-linux-gnu");
-            if (platform == "_windows") return llvm::Triple(arm ? "aarch64-pc-windows-msvc" : "x86_64-pc-windows-msvc");
-            throw std::invalid_argument(language(msg::llvm_target, name));
+            // The host Darwin version can be newer than the SDK used to link the object.
+            if (triple.isMacOSX()) triple.setOSName("macosx11.0");
+            return triple;
         }
 
         struct optimization_settings {
@@ -445,9 +455,11 @@ namespace mamba {
         }
 
         const auto language = compilation.files.empty() ? language_pack{} : compilation.files.front().syntax.language;
-        if (compilation.has_dynamic_imports && source_target_for(target_name) == source_target::provider)
+        const auto platform = source_target_for(target_name);
+        const bool freestanding = platform == source_target::provider || platform == source_target::uefi;
+        if (compilation.has_dynamic_imports && freestanding)
             throw std::invalid_argument(language(msg::dynamic_import_target));
-        if (runtime.crash_dump && source_target_for(target_name) == source_target::provider)
+        if (runtime.crash_dump && (freestanding || platform == source_target::ios || platform == source_target::android_arm64 || platform == source_target::android_x86_64))
             throw std::invalid_argument(language(msg::crash_dump_option));
         const auto settings = codegen::settings_for(optimization);
         const bool windows = format == llvm_output::windows_executable;
@@ -456,7 +468,7 @@ namespace mamba {
         const auto& triple = target->getTargetTriple();
         if (executable) {
             const bool supported_arch = triple.getArch() == llvm::Triple::x86_64 || triple.getArch() == llvm::Triple::aarch64;
-            const bool supported_os = windows ? triple.isOSWindows() : triple.isOSLinux() || triple.isMacOSX();
+            const bool supported_os = windows ? triple.isOSWindows() || triple.isUEFI() : triple.isOSLinux() || triple.isMacOSX() || triple.isiOS();
             if (!supported_arch || !supported_os) throw std::invalid_argument(language(msg::llvm_target, triple.str()));
         }
         llvm::LLVMContext context;
@@ -476,12 +488,14 @@ namespace mamba {
         }
         const codegen::native_assembly assembly(compilation, *target, cpu_features);
         const bool specialize_loops = optimization == llvm_optimization::O3;
-        codegen::emit_module(module, compilation, assembly, { specialize_loops, settings.ir != llvm::OptimizationLevel::O0, debug_sources, report, runtime.crash_dump, runtime.script });
+        codegen::emit_module(module, compilation, assembly, { specialize_loops, settings.ir != llvm::OptimizationLevel::O0, debug_sources, report, runtime.crash_dump, runtime.script, runtime.tests });
         codegen::promote_local_classes(module);
-        codegen::link_native_library(module, *target, cpu_features, source_target_for(target_name), language, executable && !triple.isMacOSX());
+        const bool shared = triple.isAndroid() || triple.isiOS();
+        codegen::link_native_library(module, *target, cpu_features, platform, language, executable && !shared && !triple.isMacOSX());
+        codegen::finalize_native_assembly(module);
 
         codegen::verify_module(module, language);
-        codegen::prepare_module(module, *target, settings.ir, optimization, report, executable, language);
+        codegen::prepare_module(module, *target, settings.ir, optimization, report, executable && !shared, language);
         if (runtime.crash_dump) {
             // A fault may interrupt any instruction, including in a leaf function.
             // Include linked runtime code and the generated entry wrapper.

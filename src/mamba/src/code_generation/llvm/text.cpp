@@ -7,7 +7,7 @@ namespace mamba::codegen {
         auto& context = module.getContext();
         if (bytes.empty()) return llvm::Constant::getNullValue(llvm_type(context, type, compilation));
 
-        // Match object_header. A zero allocation size marks immortal storage. Keep the
+        // Match extended_header. A zero state marks immortal storage. Keep the
         // length explicit, since a zero byte is ordinary text in every encoding.
         auto* word = builder.getIntNTy(integer_width(usize_type));
         auto* size = llvm::ConstantInt::get(word, bytes.size());
@@ -19,7 +19,7 @@ namespace mamba::codegen {
         auto* zero = llvm::ConstantInt::get(word, 0);
         auto* data = llvm::ConstantDataArray::getString(context, bytes, false);
         auto* header = llvm::ConstantStruct::getAnon(context, {
-            zero, zero, size, zero, data
+            builder.getInt32(0), zero, size, zero, data
         });
         auto* object = new llvm::GlobalVariable(module, header->getType(), true,
                                                 llvm::GlobalValue::PrivateLinkage, header, ".string");
@@ -42,7 +42,7 @@ namespace mamba::codegen {
         auto* input = emit_expression(item.array);
         const bool owned = input->getType()->isPointerTy();
         auto* view = as_text_view(input);
-        if (owned) pending_references.push_back(input);
+        if (owned) hold_operand(input);
         auto* index = emit_expression(item.index);
         if (owned) pending_references.pop_back();
         auto* data = builder.CreateExtractValue(view, 0);
@@ -100,7 +100,7 @@ namespace mamba::codegen {
         } else {
             // Slice receivers are converted to views during binding.
             const bool owns_receiver = op == text_boundary && input->getType()->isPointerTy();
-            if (owns_receiver) pending_references.push_back(input);
+            if (owns_receiver) hold_operand(input);
             auto* first = emit_expression(call.arguments[1]);
             if (op == text_slice) {
                 auto* end = emit_expression(call.arguments[2]);

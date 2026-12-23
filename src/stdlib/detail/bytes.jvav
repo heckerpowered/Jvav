@@ -1,4 +1,4 @@
-// jvav:target provider
+// jvav:target freestanding
 // LLVM may introduce these calls after IR linking. Volatile byte operations
 // keep the optimizer from replacing an implementation with a call to itself.
 unsafe noexcept fun memcpy(dst: volatile uint8*, src: view uint8*, count: usize): volatile uint8* {
@@ -11,8 +11,8 @@ unsafe noexcept fun memcpy(dst: volatile uint8*, src: view uint8*, count: usize)
 
 unsafe noexcept fun memmove(dst: volatile uint8*, src: view uint8*, count: usize): volatile uint8* {
     unsafe {
-        if ((uintptr)dst < (uintptr)src) return memcpy(dst, src, count)
-        if ((uintptr)dst != (uintptr)src) {
+        if (dst as uintptr < src as uintptr) return memcpy(dst, src, count)
+        if (dst as uintptr != src as uintptr) {
             __assume(__writable(dst, count) && __readable(src, count))
             for (var i = count; i != 0; i -= 1) {
                 val index = i - 1
@@ -27,7 +27,7 @@ unsafe noexcept fun memmove(dst: volatile uint8*, src: view uint8*, count: usize
 unsafe noexcept fun memset(dst: volatile uint8*, value: int, count: usize): volatile uint8* {
     unsafe {
         __assume(__writable(dst, count))
-        for (var i: usize = 0; i < count; i += 1) dst[i] = (uint8)value
+        for (var i: usize = 0; i < count; i += 1) dst[i] = value as uint8
     }
     return dst
 }
@@ -36,7 +36,7 @@ unsafe noexcept fun memcmp(a: view volatile uint8*, b: view volatile uint8*, cou
     unsafe {
         __assume(__readable(a, count) && __readable(b, count))
         for (var i: usize = 0; i < count; i += 1) {
-            val difference = (int)a[i] - (int)b[i]
+            val difference = a[i] as int - b[i] as int
             if (difference != 0) return difference
         }
     }

@@ -7,7 +7,7 @@ import std.system
 // error device so reporting does not depend on print templates or buffering.
 unsafe noexcept fun report_uncaught_exception(message: view uint8*, length: usize)
     unsafe requires __readable(message, length) {
-    val output = standard_error()
+    val output = stderr()
     var sent: usize = 0
     while (sent < length) {
         unsafe {

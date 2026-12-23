@@ -1,0 +1,46 @@
+namespace std.memory
+
+import std.memory.allocator
+
+// A stored class reference occupies one slot. Its value is distinct from
+// the address of the referenced object's fields.
+struct indirect_slot<T>(var value: T)
+
+/**
+ * Owns one separately stored value. A copy constructs a new value in
+ * independent storage, and a move transfers the allocation. Borrowing
+ * through this object requires the owner to remain alive.
+ */
+struct indirect<T> {
+    private val slot: indirect_slot<T>*
+
+    indirect(value: T) {
+        val initial = indirect_slot<T>(move value)
+        val pool = allocator<indirect_slot<T>>()
+        slot = pool.allocate(1)
+        unsafe { pool.construct_at(slot, move initial) }
+    }
+
+    indirect(view source: indirect<T>) {
+        val initial = unsafe *source.slot
+        val pool = allocator<indirect_slot<T>>()
+        slot = pool.allocate(1)
+        unsafe { pool.construct_at(slot, move initial) }
+    }
+
+    ~indirect() {
+        val pool = allocator<indirect_slot<T>>()
+        unsafe {
+            pool.destroy_at(slot)
+            pool.deallocate(slot, 1)
+        }
+    }
+
+    operator *(ref owner: indirect<T>): ref T {
+        unsafe { return ref owner.slot.value }
+    }
+
+    operator *(mut ref owner: indirect<T>): mut ref T {
+        unsafe { return ref owner.slot.value }
+    }
+}

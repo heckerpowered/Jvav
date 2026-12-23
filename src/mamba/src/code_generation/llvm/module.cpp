@@ -1,4 +1,5 @@
 #include <code_generation/llvm/emitter.h>
+#include "async.h"
 #include <code_analysis/binding/exceptions.h>
 #include <code_generation/llvm/debug_info.h>
 #include <code_generation/llvm/lock_retention.h>
@@ -35,23 +36,9 @@ namespace mamba::codegen {
             return ".jvav.init." + std::to_string(index);
         }
 
-        void emit_cleanup(llvm::Module& module, const std::vector<llvm::GlobalVariable*>& references) {
-            if (references.empty()) return;
-
-            auto* cleanup = procedure(module, ".jvav.cleanup", llvm::GlobalValue::InternalLinkage);
-            llvm::IRBuilder<> builder(llvm::BasicBlock::Create(module.getContext(), "entry", cleanup));
-            auto release = module.getOrInsertFunction("std.detail.native.release", builder.getVoidTy(), builder.getPtrTy());
-            for (auto it = references.rbegin(); it != references.rend(); ++it) {
-                auto* value = builder.CreateLoad(builder.getPtrTy(), *it);
-                builder.CreateCall(release, { value });
-            }
-            builder.CreateRetVoid();
-            llvm::appendToGlobalDtors(module, cleanup, 65535);
-        }
-
-        addresses declare_globals(llvm::Module& module, const compilation_context& compilation, const compilation_unit_result& file, const compilation_unit& unit, debug_info* debug) {
+        addresses declare_globals(llvm::Module& module, const compilation_context& compilation, const compilation_unit_result& file, const compilation_unit& unit, const native_assembly& assembly, debug_info* debug) {
             addresses globals;
-            std::vector<llvm::GlobalVariable*> references;
+            std::vector<symbol_id> references;
             for (const auto node : unit.members) {
                 const auto* variable = std::get_if<variable_declaration>(&file.syntax.tree[node].value);
                 if (!variable || variable->requires_constant) continue;
@@ -71,9 +58,13 @@ namespace mamba::codegen {
                 if (addressed) global->setVisibility(llvm::GlobalValue::HiddenVisibility);
                 if (debug) debug->declare_global(*global, id, type);
                 globals.emplace(id.index, global);
-                if (is_reference_type(type)) references.push_back(global);
+                if (compilation.declarations.needs_drop(type)) references.push_back(id);
             }
-            emit_cleanup(module, references);
+            if (!references.empty()) {
+                auto* cleanup = procedure(module, ".jvav.cleanup", llvm::GlobalValue::InternalLinkage);
+                function_emitter(*cleanup, compilation, file, globals, assembly).emit_global_cleanup(references);
+                llvm::appendToGlobalDtors(module, cleanup, 65535);
+            }
             return globals;
         }
 
@@ -84,7 +75,7 @@ namespace mamba::codegen {
             std::unique_ptr<debug_info> debug;
             if (index < options.debug_sources.size())
                 debug = std::make_unique<debug_info>(module, compilation, index, options.debug_sources[index], options.optimized);
-            const auto globals = declare_globals(module, compilation, file, unit, debug.get());
+            const auto globals = declare_globals(module, compilation, file, unit, assembly, debug.get());
 
             if (const auto* graph = function_body(file).initializer()) {
                 // Keep the initializer visible to the linker until startup owns it.
@@ -101,10 +92,20 @@ namespace mamba::codegen {
                     auto& function = declare_function(module, compilation, id, instance);
                     if (!declaration->body()) continue;
                     // Keep compiler hooks alive until the per-file modules link.
-                    if (file.main_cleanup == id || declaration->contracts.batch) function.setLinkage(llvm::GlobalValue::ExternalLinkage);
+                    const bool private_test = options.tests && declaration->contracts.file_private && std::ranges::contains(*options.tests, id);
+                    if (file.main_cleanup == id || file.main_arguments == id || declaration->contracts.batch || private_test) function.setLinkage(llvm::GlobalValue::ExternalLinkage);
                     const auto body = compilation.runtime_body(id, instance);
                     const auto& graph = *body.flow_for(node);
                     const auto parameters = compilation.runtime_parameters(id);
+                    const auto& signature = std::get<function_symbol>(compilation[id].value);
+                    if (!signature.coroutine_method.empty()) {
+                        emit_coroutine_method(function, compilation, signature);
+                        continue;
+                    }
+                    if (declaration->resumable()) {
+                        emit_resumable(function, compilation, id, body, graph, globals, assembly, debug.get());
+                        continue;
+                    }
                     if (debug) debug->begin_function(function, id, parameters, graph);
                     function_emitter(function, compilation, body, globals, assembly, debug.get()).emit(graph, parameters);
                     mark_mutex_operations(function, declaration->contracts);
@@ -147,6 +148,64 @@ namespace mamba::codegen {
             }
         }
 
+        void emit_exception_exit(llvm::IRBuilder<>& ir, const compilation_context& compilation, const exception_set& exceptions, llvm::Value* slot, llvm::Value* result) {
+            auto* entry = ir.GetInsertBlock()->getParent();
+            auto& module = *entry->getParent();
+            auto& context = module.getContext();
+            const auto& language = compilation.files.front().syntax.language;
+            auto* code = ir.CreateLoad(ir.getInt32Ty(), slot);
+            auto* normal = llvm::BasicBlock::Create(context, "normal", entry);
+            auto* unknown = llvm::BasicBlock::Create(context, "unknown", entry);
+            auto* dispatch = ir.CreateSwitch(code, unknown, exceptions.size() + 1);
+            dispatch->addCase(ir.getInt32(0), normal);
+            ir.SetInsertPoint(normal);
+            if (!result || result->getType()->isVoidTy()) ir.CreateRet(ir.getInt32(0));
+            else ir.CreateRet(result);
+
+            auto* size = ir.getIntPtrTy(module.getDataLayout());
+            auto report = module.getOrInsertFunction("std.detail.native.report_uncaught_exception", ir.getVoidTy(), ir.getPtrTy(), size);
+            auto fail = [&](llvm::BasicBlock* block, const std::string& name) {
+                ir.SetInsertPoint(block);
+                const auto message = language(msg::uncaught_exception, name) + "\n";
+                ir.CreateCall(report, { ir.CreateGlobalString(message), llvm::ConstantInt::get(size, message.size()) });
+                ir.CreateRet(ir.getInt32(1));
+            };
+            for (const auto value : exceptions) {
+                auto* block = llvm::BasicBlock::Create(context, "uncaught", entry);
+                dispatch->addCase(ir.getInt32(exception_code(compilation, value)), block);
+                fail(block, exception_name(compilation, value));
+            }
+            fail(unknown, "?");
+        }
+
+        bool async_main(llvm::Module& module, const compilation_context& compilation) {
+            const auto id = compilation.find_function("main");
+            if (!id || !compilation.function_syntax(*id).asynchronous) return false;
+            auto* body = module.getFunction("main");
+            body->setName(".jvav.async.main");
+            body->setLinkage(llvm::GlobalValue::InternalLinkage);
+            const auto& signature = std::get<function_symbol>(compilation[*id].value);
+            auto& context = module.getContext();
+            auto* type = llvm::FunctionType::get(llvm::Type::getInt32Ty(context), false);
+            auto* entry = llvm::Function::Create(type, llvm::GlobalValue::ExternalLinkage, "main", module);
+            llvm::IRBuilder<> ir(llvm::BasicBlock::Create(context, "entry", entry));
+            auto* error = ir.CreateAlloca(ir.getInt32Ty());
+            auto* task = signature.is_noexcept() ? ir.CreateCall(body) : ir.CreateCall(body, {error});
+            auto* ptr = ir.getPtrTy();
+            ir.CreateCall(module.getOrInsertFunction("std.detail.native.async_run", ir.getVoidTy(), ptr), {task});
+            auto* slot = ir.CreateCall(module.getOrInsertFunction("std.detail.native.async_error", ptr, ptr), {task});
+            ir.CreateStore(ir.CreateLoad(ir.getInt32Ty(), slot), error);
+            llvm::Value* status = ir.getInt32(0);
+            if (compilation.declarations.awaited_type(signature.return_type) == type_symbol::integer) {
+                auto* result = ir.CreateCall(module.getOrInsertFunction("std.detail.native.payload", ptr, ptr), {task});
+                status = ir.CreateLoad(ir.getInt32Ty(), result);
+            }
+            ir.CreateCall(module.getOrInsertFunction("std.detail.native.release", ir.getVoidTy(), ptr), {task});
+            if (signature.is_noexcept()) ir.CreateRet(status);
+            else emit_exception_exit(ir, compilation, signature.exceptions, error, status);
+            return true;
+        }
+
         void emit_main_wrapper(llvm::Module& module, const compilation_context& compilation) {
             const auto id = compilation.find_function("main");
             auto* body = module.getFunction("main");
@@ -172,29 +231,82 @@ namespace mamba::codegen {
             for (auto& argument : entry->args()) arguments.push_back(&argument);
             arguments.push_back(slot);
             auto* result = ir.CreateCall(body, arguments);
-            auto* code = ir.CreateLoad(ir.getInt32Ty(), slot);
-            auto* normal = llvm::BasicBlock::Create(context, "normal", entry);
-            auto* unknown = llvm::BasicBlock::Create(context, "unknown", entry);
-            auto* dispatch = ir.CreateSwitch(code, unknown, signature.exceptions.size() + 1);
-            dispatch->addCase(ir.getInt32(0), normal);
-            ir.SetInsertPoint(normal);
-            if (result->getType()->isVoidTy()) ir.CreateRet(ir.getInt32(0));
-            else ir.CreateRet(result);
+            emit_exception_exit(ir, compilation, signature.exceptions, slot, result);
+        }
 
-            auto* size = ir.getIntPtrTy(module.getDataLayout());
-            auto report = module.getOrInsertFunction("std.detail.native.report_uncaught_exception", ir.getVoidTy(), ir.getPtrTy(), size);
-            auto fail = [&](llvm::BasicBlock* block, const std::string& name) {
-                ir.SetInsertPoint(block);
-                const auto message = language(msg::uncaught_exception, name) + "\n";
-                ir.CreateCall(report, { ir.CreateGlobalString(message), llvm::ConstantInt::get(size, message.size()) });
-                ir.CreateRet(ir.getInt32(1));
-            };
-            for (const auto value : signature.exceptions) {
-                auto* block = llvm::BasicBlock::Create(context, "uncaught", entry);
-                dispatch->addCase(ir.getInt32(exception_code(compilation, value)), block);
-                fail(block, exception_name(compilation, value));
+        void emit_test_entry(llvm::Module& module, const compilation_context& compilation, std::span<const symbol_id> tests) {
+            auto& context = module.getContext();
+            const auto& language = compilation.files.front().syntax.language;
+            const auto selector = compilation.find_function("std.testing.runner.selected_test");
+            auto* select = selector ? module.getFunction(compilation.runtime_name(*selector, 0)) : nullptr;
+            if (!select || select->isDeclaration() || !select->arg_empty() || !select->getReturnType()->isIntegerTy(32))
+                throw std::invalid_argument(language(msg::test_runner));
+
+            // Existing calls to the application's main retain their original destination.
+            if (auto* body = module.getFunction("main")) {
+                body->setName(".jvav.application.main");
+                if (!body->isDeclaration()) body->setLinkage(llvm::GlobalValue::InternalLinkage);
+                if (auto* debug = body->getSubprogram())
+                    debug->replaceLinkageName(llvm::MDString::get(context, body->getName()));
             }
-            fail(unknown, "?");
+            auto* entry = llvm::Function::Create(select->getFunctionType(), llvm::GlobalValue::ExternalLinkage, "main", module);
+            llvm::IRBuilder<> ir(llvm::BasicBlock::Create(context, "entry", entry));
+            auto* slot = ir.CreateAlloca(ir.getInt32Ty(), nullptr, "exception");
+            ir.CreateStore(ir.getInt32(0), slot);
+            auto* invalid = llvm::BasicBlock::Create(context, "invalid", entry);
+            auto* done = llvm::BasicBlock::Create(context, "done", entry);
+            auto* dispatch = ir.CreateSwitch(ir.CreateCall(select), invalid, tests.size());
+            ir.SetInsertPoint(invalid);
+            ir.CreateRet(ir.getInt32(2));
+
+            exception_set exceptions;
+            for (std::size_t index = 0; index < tests.size(); ++index) {
+                const auto id = tests[index];
+                auto* body = module.getFunction(compilation.runtime_name(id, 0));
+                const auto& signature = std::get<function_symbol>(compilation[id].value);
+                if (!body || body->isDeclaration() || body->arg_size() != (signature.is_noexcept() ? 0u : 1u))
+                    throw source_error(id.file_index, compilation[id].name_span, language(msg::test_signature));
+                if (compilation.function_syntax(id).contracts.file_private) body->setLinkage(llvm::GlobalValue::InternalLinkage);
+                auto* block = llvm::BasicBlock::Create(context, "test", entry);
+                dispatch->addCase(ir.getInt32(index), block);
+                ir.SetInsertPoint(block);
+                if (signature.is_noexcept()) ir.CreateCall(body);
+                else {
+                    ir.CreateCall(body, {slot});
+                    exceptions.insert(signature.exceptions.begin(), signature.exceptions.end());
+                }
+                ir.CreateBr(done);
+            }
+            ir.SetInsertPoint(done);
+            if (exceptions.empty()) ir.CreateRet(ir.getInt32(0));
+            else emit_exception_exit(ir, compilation, exceptions, slot, nullptr);
+        }
+
+        // Add the process ABI outside the exception and script wrappers. Calls to
+        // the original Jvav main (including recursion) keep their source ABI.
+        void emit_argument_entry(llvm::Module& module, const compilation_context& compilation) {
+            for (const auto& file : compilation.files) {
+                if (!file.main_arguments) continue;
+                auto* capture = module.getFunction(compilation.runtime_name(*file.main_arguments, 0));
+                capture->setLinkage(llvm::GlobalValue::InternalLinkage);
+                auto* main = module.getFunction("main");
+                if (!main || main->isDeclaration()) return;
+                auto& context = module.getContext();
+                auto* type = llvm::FunctionType::get(llvm::Type::getInt32Ty(context), capture->getFunctionType()->params(), false);
+                if (main->isVarArg() || (!main->arg_empty() && main->getFunctionType()->params() != type->params()) ||
+                    !(main->getReturnType()->isIntegerTy(32) || main->getReturnType()->isVoidTy()))
+                    throw std::invalid_argument(file.syntax.language(msg::posix_entry));
+                main->setName(".jvav.command_line.main");
+                main->setLinkage(llvm::GlobalValue::InternalLinkage);
+                auto* entry = llvm::Function::Create(type, llvm::GlobalValue::ExternalLinkage, "main", module);
+                llvm::IRBuilder<> ir(llvm::BasicBlock::Create(context, "entry", entry));
+                llvm::SmallVector<llvm::Value*, 2> args{entry->getArg(0), entry->getArg(1)};
+                ir.CreateCall(capture, args);
+                if (main->arg_empty()) args.clear();
+                llvm::Value* status = ir.CreateCall(main, args);
+                ir.CreateRet(status->getType()->isVoidTy() ? ir.getInt32(0) : status);
+                return;
+            }
         }
 
         void expand_calls(llvm::Module& module, const compilation_context& compilation, llvm_debug_report* report) {
@@ -227,9 +339,12 @@ namespace mamba::codegen {
 
             for (const auto id : compilation.inline_order) {
                 for (const auto instance : compilation.runtime_instances(id)) {
-                    auto& function = declare_function(module, compilation, id, instance);
-                    expand(function);
-                    if (!function.hasFnAttribute(llvm::Attribute::Naked)) available.emplace(&function, id);
+                    // Linking can discard an unused private inline definition.
+                    // Recreating it here would leave an invalid internal declaration.
+                    auto* function = module.getFunction(compilation.runtime_name(id, instance));
+                    if (!function || function->isDeclaration()) continue;
+                    expand(*function);
+                    if (!function->hasFnAttribute(llvm::Attribute::Naked)) available.emplace(function, id);
                 }
             }
             for (auto& function : module) {
@@ -314,23 +429,26 @@ namespace mamba::codegen {
         } else if (!compilation.files.empty()) {
             emit_files_in_parallel(module, compilation, assembly, options);
         }
-        // Defaults, closure dispatchers and batch rules can introduce cross-file
-        // calls to private functions. Internalize them after linking.
+        // Compiler-generated calls, including private template instances,
+        // can cross file boundaries. Internalize them after linking.
         for (const auto& [name, id] : compilation.functions) {
             const auto& contracts = compilation.function_syntax(id).contracts;
             if (!contracts.batch && !std::get<function_symbol>(compilation[id].value).default_inputs &&
-                !(compilation.closure_layouts && contracts.file_private)) continue;
+                !(contracts.file_private && (compilation.closure_layouts || compilation.files[id.file_index].function_arguments.contains(id.index)))) continue;
             for (const auto instance : compilation.runtime_instances(id))
                 declare_function(module, compilation, id, instance).setLinkage(llvm::GlobalValue::InternalLinkage);
         }
+        if (options.tests) emit_test_entry(module, compilation, *options.tests);
+        const bool async_entry = !options.tests && async_main(module, compilation);
         emit_main_cleanup(module, compilation);
         if (compilation.has_dynamic_imports) emit_dynamic_imports(module, compilation);
         // Match the resolved scalar operations before inlining erases their identity.
         if (options.specialize_loops) specialize_counted_loops(module, compilation, options.report);
         expand_calls(module, compilation, options.report);
         lower_record_abi(module, compilation);
-        emit_main_wrapper(module, compilation);
+        if (!options.tests && !async_entry) emit_main_wrapper(module, compilation);
         if (options.script) emit_script_entry(module, compilation.files.at(0).syntax.language);
+        emit_argument_entry(module, compilation);
         emit_native_libraries(module, compilation.native_libraries);
         if (options.crash_dump) emit_crash_dump(module, compilation.files.at(0).syntax.language);
         emit_startup(module, compilation.files.size());

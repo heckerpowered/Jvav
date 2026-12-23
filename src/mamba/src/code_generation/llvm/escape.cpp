@@ -10,6 +10,7 @@
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Module.h>
 #include <llvm/Transforms/Utils/Cloning.h>
+#include <llvm/Transforms/Utils/Local.h>
 #include <llvm/Transforms/Utils/PromoteMemToReg.h>
 
 #include <algorithm>
@@ -18,6 +19,8 @@
 namespace mamba::codegen {
     namespace {
         constexpr auto class_layout = "jvav.class_layout";
+        constexpr auto class_descriptor = "jvav.class_descriptor";
+        constexpr auto virtual_method = "jvav.virtual_method";
         constexpr auto owned_result = "jvav.returns_owned_class";
         constexpr std::uint64_t stack_budget = 4096;
         constexpr unsigned max_leaf_instructions = 32;
@@ -32,32 +35,47 @@ namespace mamba::codegen {
             const auto* call = llvm::dyn_cast<llvm::CallInst>(value);
             if (!call) return false;
             const auto* callee = call->getCalledFunction();
-            return call->getMetadata(class_layout) || (callee && callee->hasFnAttribute(owned_result));
+            return call->getMetadata(class_layout) || call->getMetadata(class_descriptor) || (callee && callee->hasFnAttribute(owned_result));
         }
 
-        // Only promote private handle slots. An address taken by a closure or
-        // passed out of the function remains a store and blocks stack allocation.
+        // A local handle may first be copied through several other slots.
+        // Promote all private pointer slots at once so alias chains collapse
+        // regardless of declaration order. Address-taken stores remain visible.
         void promote_handles(llvm::Function& function) {
             llvm::SmallVector<llvm::AllocaInst*> slots;
             for (auto& instruction : function.getEntryBlock()) {
                 auto* slot = llvm::dyn_cast<llvm::AllocaInst>(&instruction);
-                if (!slot || !slot->getAllocatedType()->isPointerTy() || !llvm::isAllocaPromotable(slot)) continue;
-                for (auto* user : slot->users()) {
-                    auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
-                    if (!store || !class_source(store->getValueOperand())) continue;
-                    slots.push_back(slot);
-                    break;
-                }
+                if (slot && slot->getAllocatedType()->isPointerTy() && llvm::isAllocaPromotable(slot)) slots.push_back(slot);
             }
             if (slots.empty()) return;
             llvm::DominatorTree tree(function);
             llvm::PromoteMemToReg(slots, tree);
         }
 
+        bool borrows_object(const llvm::Value* value, const llvm::Argument* receiver) {
+            if (value == receiver || class_source(value)) return true;
+            // view and ref can receive the address of a handle.
+            const auto* slot = llvm::dyn_cast<llvm::AllocaInst>(value);
+            if (!slot || !slot->getAllocatedType()->isPointerTy()) return false;
+            for (const auto* user : slot->users()) {
+                const auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
+                if (!store || store->getPointerOperand() != slot) continue;
+                const auto* source = store->getValueOperand();
+                if (source == receiver || class_source(source)) return true;
+            }
+            return false;
+        }
+
+        bool counter_call(const llvm::CallInst& call) {
+            const auto* callee = call.getCalledFunction();
+            if (!callee || !callee->isDeclaration() || call.arg_size() != 1 || !call.getType()->isVoidTy()) return false;
+            return callee->getName() == "std.detail.native.retain" || callee->getName() == "std.detail.native.release";
+        }
+
         // A borrowed parameter can still be returned or stored by the callee.
         // Open small leaf methods to the same use check as the caller. Never
         // pass a headerless pointer across the existing calling convention.
-        void expose_borrows(llvm::Function& function) {
+        void expose_borrows(llvm::Function& function, const llvm::Argument* receiver = nullptr, bool include_virtual = false) {
             llvm::SmallVector<llvm::WeakTrackingVH> sites;
             unsigned budget = inline_budget;
             for (auto& instruction : llvm::instructions(function)) {
@@ -65,9 +83,14 @@ namespace mamba::codegen {
                 auto* callee = call ? call->getCalledFunction() : nullptr;
                 if (!callee || callee->isDeclaration() || callee->isInterposable() ||
                     call->isNoInline() || callee->hasFnAttribute(llvm::Attribute::Naked)) continue;
-                if (!llvm::any_of(call->args(), [](const llvm::Use& arg) { return class_source(arg.get()); })) continue;
+                if (!llvm::any_of(call->args(), [&](const llvm::Use& arg) { return borrows_object(arg.get(), receiver); })) continue;
                 const auto size = callee->getInstructionCount();
-                if (size > max_leaf_instructions || size > budget || llvm::any_of(llvm::instructions(callee), [](const auto& op) {
+                if (size > max_leaf_instructions || size > budget || llvm::any_of(llvm::instructions(callee), [&](const auto& op) {
+                    if (const auto* nested = llvm::dyn_cast<llvm::CallInst>(&op)) {
+                        const auto* target = llvm::dyn_cast<llvm::LoadInst>(nested->getCalledOperand());
+                        if (include_virtual && target && target->getMetadata(virtual_method)) return false;
+                        return !counter_call(*nested);
+                    }
                     return llvm::isa<llvm::CallBase>(op);
                 })) continue;
                 sites.push_back(call);
@@ -81,10 +104,38 @@ namespace mamba::codegen {
             if (!sites.empty()) promote_handles(function);
         }
 
-        bool counter_call(const llvm::CallInst& call) {
-            const auto* callee = call.getCalledFunction();
-            if (!callee || !callee->isDeclaration() || call.arg_size() != 1 || !call.getType()->isVoidTy()) return false;
-            return callee->getName() == "std.detail.native.retain" || callee->getName() == "std.detail.native.release";
+        // Only a completed constructor fixes the most-derived type. A base
+        // initializer can receive storage for a subclass. A general factory
+        // may also return an instance supplied by another module.
+        void resolve_virtual_methods(llvm::Function& function, llvm::SmallVectorImpl<llvm::CallInst*>& instances, llvm::SmallVectorImpl<llvm::LoadInst*>& methods) {
+            llvm::SmallVector<llvm::CallInst*> objects;
+            for (auto& op : llvm::instructions(function)) {
+                if (op.getMetadata(class_descriptor)) objects.push_back(llvm::cast<llvm::CallInst>(&op));
+            }
+            if (!objects.empty() && enabled(function)) {
+                promote_handles(function);
+                expose_borrows(function, nullptr, true);
+                for (auto* object : objects) {
+                    auto* descriptor = llvm::mdconst::extract<llvm::GlobalVariable>(object->getMetadata(class_descriptor)->getOperand(0));
+                    for (auto* user : object->users()) {
+                        auto* call = llvm::dyn_cast<llvm::CallInst>(user);
+                        if (!call || call->arg_empty() || call->getArgOperand(0) != object) continue;
+                        auto* load = llvm::dyn_cast<llvm::LoadInst>(call->getCalledOperand());
+                        auto* marker = load ? load->getMetadata(virtual_method) : nullptr;
+                        if (!marker) continue;
+                        const auto index = llvm::mdconst::extract<llvm::ConstantInt>(marker->getOperand(0))->getZExtValue();
+                        auto* entry = descriptor->getInitializer()->getAggregateElement(index);
+                        auto* target = llvm::dyn_cast_or_null<llvm::Function>(entry);
+                        if (target && target->getFunctionType() == call->getFunctionType()) call->setCalledFunction(target);
+                    }
+                }
+            }
+            for (auto* object : objects) {
+                if (enabled(function) && object->getMetadata(class_descriptor)->getOperand(1)) instances.push_back(object);
+                else object->setMetadata(class_descriptor, nullptr);
+            }
+            for (auto& op : llvm::instructions(function))
+                if (op.getMetadata(virtual_method)) methods.push_back(llvm::cast<llvm::LoadInst>(&op));
         }
 
         void prepare_handles(llvm::Function& function) {
@@ -101,7 +152,7 @@ namespace mamba::codegen {
             if (field.getSourceElementType() != storage || field.getNumIndices() != 2) return false;
             const auto* base = llvm::dyn_cast<llvm::ConstantInt>(field.getOperand(1));
             const auto* index = llvm::dyn_cast<llvm::ConstantInt>(field.getOperand(2));
-            if (!base || !base->isZero() || !index || index->getZExtValue() < class_header_words) return false;
+            if (!base || !base->isZero() || !index || index->getZExtValue() < class_header_fields) return false;
             for (const auto* user : field.users()) {
                 if (llvm::isa<llvm::LoadInst>(user)) continue;
                 const auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
@@ -110,15 +161,65 @@ namespace mamba::codegen {
             return true;
         }
 
+        // A base subobject starts at the address of the complete object.
+        // Preserve the full prefix so all inherited field offsets stay valid.
+        bool hierarchy_field(const llvm::GetElementPtrInst& field, llvm::StructType* storage) {
+            if (field.getSourceElementType()->isPointerTy() && field.getNumIndices() == 1) {
+                const auto* index = llvm::dyn_cast<llvm::ConstantInt>(field.getOperand(1));
+                if (!index || (!index->equalsInt(class_finalizer_index) && !index->equalsInt(class_dispatch_index))) return false;
+                for (const auto* user : field.users()) {
+                    if (index->equalsInt(class_dispatch_index) && llvm::isa<llvm::LoadInst>(user)) continue;
+                    const auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
+                    if (!store || !llvm::isa<llvm::GlobalValue>(store->getValueOperand())) return false;
+                }
+                return true;
+            }
+            for (auto* level = storage; level; level = llvm::dyn_cast<llvm::StructType>(level->getElementType(0)))
+                if (private_field(field, level)) return true;
+            return false;
+        }
+
         struct object_site {
             llvm::CallInst* value;
             llvm::StructType* storage;
             llvm::ConstantInt* children;
+            llvm::Function* destructor = nullptr;
+            bool hierarchy = false;
+
+            object_site at(llvm::CallInst* call) const {
+                return {call, storage, children, destructor, hierarchy};
+            }
 
             llvm::StructType* payload() const {
-                return llvm::StructType::get(value->getContext(), storage->elements().drop_front(class_header_words));
+                if (hierarchy) return storage;
+                return llvm::StructType::get(value->getContext(), storage->elements().drop_front(class_header_fields));
             }
         };
+
+        // The runtime normally calls the destructor through a slot filled at
+        // successful construction. A local instance can call it directly at
+        // the last release, provided the receiver only names private fields.
+        bool private_destructor(object_site object) {
+            auto& function = *object.destructor;
+            if (function.isDeclaration() || function.isInterposable() || !enabled(function) ||
+                function.arg_size() != 1 || !function.getReturnType()->isVoidTy()) return false;
+            auto* receiver = function.getArg(0);
+            promote_handles(function);
+            expose_borrows(function, receiver);
+            for (const auto* user : receiver->users()) {
+                const auto* field = llvm::dyn_cast<llvm::GetElementPtrInst>(user);
+                if (!field || !private_field(*field, object.storage)) return false;
+            }
+            return true;
+        }
+
+        bool finalizer_slot(const llvm::GetElementPtrInst& field, const llvm::Function* destructor) {
+            if (!destructor || !field.getSourceElementType()->isPointerTy() || field.getNumIndices() != 1 || !field.hasOneUse())
+                return false;
+            const auto* index = llvm::dyn_cast<llvm::ConstantInt>(field.getOperand(1));
+            const auto* store = llvm::dyn_cast<llvm::StoreInst>(*field.user_begin());
+            return index && index->equalsInt(class_finalizer_index) && store && store->isSimple() && store->getValueOperand() == destructor;
+        }
 
         enum class use_kind { local, returned, stored, escaped };
 
@@ -128,7 +229,8 @@ namespace mamba::codegen {
             bool returned = false;
             for (auto* user : object.value->users()) {
                 if (auto* field = llvm::dyn_cast<llvm::GetElementPtrInst>(user)) {
-                    if (!private_field(*field, object.storage)) return use_kind::escaped;
+                    if (object.hierarchy ? !hierarchy_field(*field, object.storage) :
+                        !private_field(*field, object.storage) && !finalizer_slot(*field, object.destructor)) return use_kind::escaped;
                 } else if (auto* call = llvm::dyn_cast<llvm::CallInst>(user)) {
                     if (!counter_call(*call)) return use_kind::escaped;
                 } else if (auto* comparison = llvm::dyn_cast<llvm::ICmpInst>(user)) {
@@ -167,6 +269,7 @@ namespace mamba::codegen {
             struct state {
                 unsigned depth = 0;
                 bool transferred = false;
+                bool initializing = false;
                 bool operator==(const state&) const = default;
             };
             llvm::SmallPtrSet<llvm::Instruction*, 16> accesses;
@@ -187,18 +290,23 @@ namespace mamba::codegen {
                     if (&op == object.value) {
                         if (current.depth) return false;
                         current.depth = 1;
+                        current.initializing = object.destructor && object.value->getCalledFunction()->getName() == "std.detail.native.new_finalizable_class";
                     } else if (accesses.contains(&op)) {
                         if (!current.depth) return false;
                         if (auto* call = llvm::dyn_cast<llvm::CallInst>(&op)) {
                             if (!is_release(*call)) ++current.depth;
                             else if (--current.depth == 0) {
-                                if (current.transferred) return false;
+                                if (current.transferred || current.initializing) return false;
                                 drops.push_back(call);
                             }
                         } else {
                             if (current.transferred) return false;
                             auto* store = llvm::dyn_cast<llvm::StoreInst>(&op);
                             if (store && store->getValueOperand() == object.value) current.transferred = true;
+                            if (store && store->getValueOperand() == object.destructor) {
+                                const auto* field = llvm::dyn_cast<llvm::GetElementPtrInst>(store->getPointerOperand());
+                                if (field && finalizer_slot(*field, object.destructor)) current.initializing = false;
+                            }
                         }
                     } else if (current.transferred && current.depth > 1 && llvm::isa<llvm::CallBase>(op)) {
                         // A reentrant call might replace the published owner
@@ -208,7 +316,7 @@ namespace mamba::codegen {
                 }
                 // Once only the destination remains, the source is dead.
                 if (current.transferred && current.depth == 1) current = {};
-                if (llvm::isa<llvm::ReturnInst>(block->getTerminator()) && current.depth != (kind == use_kind::returned ? 1u : 0u))
+                if (llvm::isa<llvm::ReturnInst>(block->getTerminator()) && (current.initializing || current.depth != (kind == use_kind::returned ? 1u : 0u)))
                     return false;
                 for (auto* next : llvm::successors(block)) {
                     auto [it, inserted] = incoming.try_emplace(next, current);
@@ -304,12 +412,19 @@ namespace mamba::codegen {
             }
         };
 
-        void rewrite_fields(llvm::Instruction& handle, llvm::Value* destination, llvm::StructType* payload) {
+        void rewrite_fields(llvm::Value& handle, llvm::Value* destination, llvm::StructType* payload) {
             for (auto* user : llvm::make_early_inc_range(handle.users())) {
                 if (auto* field = llvm::dyn_cast<llvm::GetElementPtrInst>(user)) {
+                    if (!payload) continue;
+                    // The only admitted prefix access installs the callback.
+                    if (field->getSourceElementType()->isPointerTy()) {
+                        llvm::cast<llvm::StoreInst>(*field->user_begin())->eraseFromParent();
+                        field->eraseFromParent();
+                        continue;
+                    }
                     llvm::IRBuilder<> builder(field);
                     const auto index = llvm::cast<llvm::ConstantInt>(field->getOperand(2))->getZExtValue();
-                    field->replaceAllUsesWith(builder.CreateStructGEP(payload, destination, index - class_header_words));
+                    field->replaceAllUsesWith(builder.CreateStructGEP(payload, destination, index - class_header_fields));
                     field->eraseFromParent();
                 } else if (auto* call = llvm::dyn_cast<llvm::CallInst>(user); call && counter_call(*call)) {
                     call->eraseFromParent();
@@ -323,12 +438,16 @@ namespace mamba::codegen {
             const auto size = layout.getTypeAllocSize(type).getFixedValue();
             // Empty instances still need distinct addresses for identity tests.
             if (!size) type = llvm::Type::getInt8Ty(object.value->getContext());
-            const auto bytes = llvm::alignTo(std::max<std::uint64_t>(1, size), layout.getPrefTypeAlign(type));
+            auto alignment = layout.getPrefTypeAlign(type);
+            if (object.hierarchy) alignment = std::max(alignment, layout.getPointerABIAlignment(0));
+            const auto bytes = llvm::alignTo(std::max<std::uint64_t>(1, size), alignment);
             if (bytes > stack_budget - used) return nullptr;
             used += bytes;
             auto& entry = object.value->getFunction()->getEntryBlock();
             llvm::IRBuilder<> builder(&entry, entry.begin());
-            return builder.CreateAlloca(type, nullptr, "local.object");
+            auto* slot = builder.CreateAlloca(type, nullptr, "local.object");
+            slot->setAlignment(alignment);
+            return slot;
         }
 
         class class_promotion {
@@ -340,6 +459,91 @@ namespace mamba::codegen {
 
             llvm::MapVector<llvm::Function*, factory> factories;
             llvm::MapVector<llvm::GlobalVariable*, llvm::SmallVector<object_site>> globals;
+
+            llvm::DenseMap<llvm::Function*, llvm::Function*> destructors;
+
+            llvm::Function* local_destructor(object_site object) {
+                auto*& local = destructors[object.destructor];
+                if (local) return local;
+                llvm::ValueToValueMapTy mapping;
+                local = llvm::CloneFunction(object.destructor, mapping);
+                local->setName(object.destructor->getName() + ".local");
+                local->setLinkage(llvm::GlobalValue::InternalLinkage);
+                local->setDSOLocal(true);
+                local->setComdat(nullptr);
+                auto* receiver = local->getArg(0);
+                rewrite_fields(*receiver, receiver, object.payload());
+                return local;
+            }
+
+            llvm::MapVector<llvm::Function*, llvm::Function*> constructors;
+
+            // Specialize the existing in-place entry, including every call to a
+            // base constructor. Reject the entire chain if any level publishes
+            // this or depends on the heap prefix.
+            bool prepare_constructor(llvm::Function& local, llvm::StructType* storage) {
+                auto* slot = local.getArg(local.arg_size() - 1);
+                if (!slot->getType()->isPointerTy()) return false;
+                for (auto* user : llvm::make_early_inc_range(slot->users())) {
+                    auto* test = llvm::dyn_cast<llvm::ICmpInst>(user);
+                    if (!test || !test->isEquality() || !llvm::isa<llvm::ConstantPointerNull>(test->getOperand(1))) continue;
+                    test->replaceAllUsesWith(llvm::ConstantInt::get(test->getType(), test->getPredicate() == llvm::CmpInst::ICMP_NE));
+                    test->eraseFromParent();
+                }
+                llvm::removeUnreachableBlocks(local);
+                promote_handles(local);
+                expose_borrows(local, slot);
+                for (auto& block : local) {
+                    auto* result = llvm::dyn_cast<llvm::ReturnInst>(block.getTerminator());
+                    if (result && result->getReturnValue() != slot) return false;
+                }
+                for (auto* user : llvm::make_early_inc_range(slot->users())) {
+                    if (auto* field = llvm::dyn_cast<llvm::GetElementPtrInst>(user)) {
+                        if (!hierarchy_field(*field, storage)) return false;
+                        continue;
+                    }
+                    if (llvm::isa<llvm::ReturnInst>(user)) continue;
+                    auto* call = llvm::dyn_cast<llvm::CallInst>(user);
+                    if (!call) return false;
+                    if (counter_call(*call)) {
+                        call->eraseFromParent();
+                        continue;
+                    }
+                    auto* callee = call->getCalledFunction();
+                    auto* parent = llvm::dyn_cast<llvm::StructType>(storage->getElementType(0));
+                    if (!callee || !callee->hasFnAttribute("jvav.class_destination") || !parent ||
+                        call->getArgOperand(call->arg_size() - 1) != slot || llvm::count(call->args(), slot) != 1) return false;
+                    for (const auto* use : call->users()) {
+                        const auto* drop = llvm::dyn_cast<llvm::CallInst>(use);
+                        if (!drop || !is_release(*drop)) return false;
+                    }
+                    auto* base = local_constructor(*callee, parent);
+                    if (!base) return false;
+                    for (auto* use : llvm::make_early_inc_range(call->users())) llvm::cast<llvm::CallInst>(use)->eraseFromParent();
+                    call->setCalledFunction(base);
+                    call->setAttributes(base->getAttributes());
+                }
+                return true;
+            }
+
+            llvm::Function* local_constructor(llvm::Function& function, llvm::StructType* storage) {
+                if (auto it = constructors.find(&function); it != constructors.end()) return it->second;
+                constructors[&function] = nullptr;
+                if (function.isDeclaration() || function.isInterposable() || !enabled(function)) return nullptr;
+                llvm::ValueToValueMapTy mapping;
+                auto* local = llvm::CloneFunction(&function, mapping);
+                local->setName(function.getName() + ".init_local");
+                local->setLinkage(llvm::GlobalValue::InternalLinkage);
+                local->setDSOLocal(true);
+                local->setComdat(nullptr);
+                local->removeFnAttr(owned_result);
+                local->removeFnAttr("jvav.class_destination");
+                if (!prepare_constructor(*local, storage)) {
+                    local->eraseFromParent();
+                    return nullptr;
+                }
+                return constructors[&function] = local;
+            }
 
             enum class placement { stack, unique_heap };
 
@@ -365,7 +569,14 @@ namespace mamba::codegen {
 
             void replace_allocation(object_site object, llvm::Value* slot) {
                 auto* callee = object.value->getCalledFunction();
-                if (auto it = factories.find(callee); it != factories.end()) {
+                if (object.hierarchy && callee->hasFnAttribute("jvav.class_destination")) {
+                    auto* local = constructors.lookup(callee);
+                    llvm::SmallVector<llvm::Value*> arguments(object.value->args());
+                    arguments.back() = slot;
+                    auto* call = llvm::IRBuilder<>(object.value).CreateCall(local, arguments);
+                    call->setCallingConv(local->getCallingConv());
+                    call->setAttributes(local->getAttributes());
+                } else if (auto it = factories.find(callee); it != factories.end()) {
                     auto* variant = declare_variant(*callee, it->second, slot ? placement::stack : placement::unique_heap);
                     llvm::SmallVector<llvm::Value*> arguments(object.value->args());
                     if (slot) arguments.push_back(slot);
@@ -376,7 +587,7 @@ namespace mamba::codegen {
                 } else if (!slot) {
                     slot = unique_layout(object).allocate(*object.value);
                 }
-                rewrite_fields(*object.value, slot, object.payload());
+                rewrite_fields(*object.value, slot, object.hierarchy ? nullptr : object.payload());
                 object.value->replaceAllUsesWith(slot);
                 object.value->eraseFromParent();
             }
@@ -402,7 +613,7 @@ namespace mamba::codegen {
                     }
                 }
                 auto* value = llvm::cast<llvm::CallInst>(mapping.lookup(source.result.value));
-                replace_allocation({value, source.result.storage, source.result.children}, destination);
+                replace_allocation(source.result.at(value), destination);
             }
 
             void promote_global(llvm::GlobalVariable& global, llvm::ArrayRef<object_site> sources) {
@@ -427,9 +638,16 @@ namespace mamba::codegen {
                     auto* function = object.value->getFunction();
                     if (prepared.insert(function).second) prepare_handles(*function);
                     object.value->setMetadata(class_layout, nullptr);
+                    object.value->setMetadata(class_descriptor, nullptr);
                     llvm::GlobalVariable* destination = nullptr;
                     const auto kind = classify(object, destination);
-                    if (kind == use_kind::stored) globals[destination].push_back(object);
+                    if (kind == use_kind::escaped) continue;
+                    if (object.hierarchy) {
+                        if (kind == use_kind::stored || (kind == use_kind::returned && function->hasFnAttribute("jvav.class_destination"))) continue;
+                        auto* callee = object.value->getCalledFunction();
+                        if (callee->hasFnAttribute("jvav.class_destination") && !local_constructor(*callee, object.storage)) continue;
+                    }
+                    if (!object.destructor && kind == use_kind::stored) globals[destination].push_back(object);
                     if (kind == use_kind::local) locals.push_back(object);
                     if (kind != use_kind::returned) continue;
                     llvm::SmallVector<llvm::CallInst*> drops;
@@ -439,7 +657,7 @@ namespace mamba::codegen {
                         auto* call = llvm::dyn_cast<llvm::CallInst>(use.getUser());
                         if (!call || !call->isCallee(&use) || call->getCalledFunction() != function ||
                             call->isMustTailCall() || call->hasOperandBundles() || !enabled(*call->getFunction())) continue;
-                        sites.push_back({call, object.storage, object.children});
+                        sites.push_back(object.at(call));
                     }
                 }
             }
@@ -450,14 +668,20 @@ namespace mamba::codegen {
                 follow_returns(sites, locals);
                 llvm::DenseMap<llvm::Function*, std::uint64_t> used;
                 for (auto object : locals) {
+                    llvm::SmallVector<llvm::CallInst*> drops;
+                    if (object.destructor && (!trace_owner(object, use_kind::local, drops) || !private_destructor(object))) continue;
                     if (object.children->isZero()) {
                         if (auto* slot = allocate_slot(object, used[object.value->getFunction()])) {
+                            if (object.destructor) {
+                                auto* destructor = local_destructor(object);
+                                for (auto* drop : drops)
+                                    llvm::IRBuilder<>(drop).CreateCall(destructor, {slot})->setCallingConv(destructor->getCallingConv());
+                            }
                             replace_allocation(object, slot);
                             continue;
                         }
                     }
-                    llvm::SmallVector<llvm::CallInst*> drops;
-                    if (!trace_owner(object, use_kind::local, drops)) continue;
+                    if (object.destructor || object.hierarchy || !trace_owner(object, use_kind::local, drops)) continue;
                     const unique_layout layout(object);
                     for (auto* drop : drops) layout.destroy(*drop);
                     replace_allocation(object, nullptr);
@@ -470,30 +694,66 @@ namespace mamba::codegen {
                     if (source.unique) define_variant(*function, source, source.unique);
                     if (function->hasLocalLinkage() && function->use_empty()) function->eraseFromParent();
                 }
+                for (auto& [source, local] : constructors)
+                    if (local && local->use_empty()) local->eraseFromParent();
             }
         };
     }
 
-    void mark_class_allocation(llvm::CallInst& allocation, llvm::StructType* storage) {
+    void mark_class_allocation(llvm::CallInst& allocation, llvm::StructType* storage, llvm::Function* destructor) {
         // Preserve the complete layout through bitcode linking and inlining.
         auto* type = llvm::ConstantAsMetadata::get(llvm::PoisonValue::get(storage));
-        allocation.setMetadata(class_layout, llvm::MDNode::get(allocation.getContext(), type));
+        auto* callback = destructor ? llvm::ConstantAsMetadata::get(destructor) : nullptr;
+        allocation.setMetadata(class_layout, llvm::MDNode::get(allocation.getContext(), {type, callback}));
+    }
+
+    void mark_constructed_class(llvm::CallInst& object, llvm::Constant* descriptor, llvm::StructType* storage) {
+        auto* layout = storage ? llvm::ConstantAsMetadata::get(llvm::PoisonValue::get(storage)) : nullptr;
+        object.setMetadata(class_descriptor, llvm::MDNode::get(object.getContext(), {llvm::ConstantAsMetadata::get(descriptor), layout}));
+    }
+
+    void mark_virtual_method(llvm::LoadInst& target, unsigned slot) {
+        auto* index = llvm::ConstantInt::get(llvm::Type::getInt32Ty(target.getContext()), slot);
+        target.setMetadata(virtual_method, llvm::MDNode::get(target.getContext(), llvm::ConstantAsMetadata::get(index)));
     }
 
     void promote_local_classes(llvm::Module& module) {
-        auto* factory = module.getFunction("std.detail.native.new_class");
-        if (!factory || !factory->isDeclaration()) return;
+        llvm::SmallVector<llvm::CallInst*> instances;
+        llvm::SmallVector<llvm::LoadInst*> methods;
+        for (auto& function : module)
+            if (!function.isDeclaration()) resolve_virtual_methods(function, instances, methods);
+        // Keep method markers until all callers have had a chance to inline a
+        // small forwarding body, independent of definition order.
+        for (auto* load : methods) {
+            load->setMetadata(virtual_method, nullptr);
+            if (load->use_empty()) llvm::RecursivelyDeleteTriviallyDeadInstructions(load);
+        }
         llvm::SmallVector<object_site> sites;
-        for (auto* user : factory->users()) {
-            auto* call = llvm::dyn_cast<llvm::CallInst>(user);
-            auto* marker = call ? call->getMetadata(class_layout) : nullptr;
-            if (!marker) continue;
-            auto* type = llvm::cast<llvm::ConstantAsMetadata>(marker->getOperand(0))->getValue()->getType();
-            if (enabled(*call->getFunction())) sites.push_back({call, llvm::cast<llvm::StructType>(type), llvm::cast<llvm::ConstantInt>(call->getArgOperand(1))});
-            else call->setMetadata(class_layout, nullptr);
+        auto* none = llvm::ConstantInt::get(module.getDataLayout().getIntPtrType(module.getContext()), 0);
+        for (auto* call : instances) {
+            auto* type = llvm::cast<llvm::ConstantAsMetadata>(call->getMetadata(class_descriptor)->getOperand(1))->getValue()->getType();
+            auto* target = call->getCalledFunction();
+            if (target->getName() == "std.detail.native.new_finalizable_class" ||
+                (target->hasFnAttribute("jvav.class_destination") && llvm::isa<llvm::ConstantPointerNull>(call->getArgOperand(call->arg_size() - 1))))
+                sites.push_back({call, llvm::cast<llvm::StructType>(type), none, nullptr, true});
+            else call->setMetadata(class_descriptor, nullptr);
+        }
+        for (auto name : {"std.detail.native.new_shared_class", "std.detail.native.new_finalizable_class"}) {
+            auto* factory = module.getFunction(name);
+            if (!factory || !factory->isDeclaration()) continue;
+            for (auto* user : factory->users()) {
+                auto* call = llvm::dyn_cast<llvm::CallInst>(user);
+                auto* marker = call ? call->getMetadata(class_layout) : nullptr;
+                if (!marker) continue;
+                auto* type = llvm::cast<llvm::ConstantAsMetadata>(marker->getOperand(0))->getValue()->getType();
+                auto* callback = llvm::dyn_cast_or_null<llvm::ConstantAsMetadata>(marker->getOperand(1));
+                auto* destructor = callback ? llvm::cast<llvm::Function>(callback->getValue()) : nullptr;
+                if (enabled(*call->getFunction())) sites.push_back({call, llvm::cast<llvm::StructType>(type), llvm::cast<llvm::ConstantInt>(call->getArgOperand(1)), destructor});
+                else call->setMetadata(class_layout, nullptr);
+            }
         }
         class_promotion{}.run(sites);
-        for (auto name : { "std.detail.native.new_class", "std.detail.native.retain", "std.detail.native.release" }) {
+        for (auto name : { "std.detail.native.new_shared_class", "std.detail.native.new_finalizable_class", "std.detail.native.retain", "std.detail.native.release" }) {
             auto* helper = module.getFunction(name);
             if (helper && helper->isDeclaration() && helper->use_empty()) helper->eraseFromParent();
         }

@@ -6,6 +6,6 @@ namespace std.runtime
  * The runtime skips stack unwinding, resource cleanup and stream flushing. Buffered output can be
  * lost.
  */
-noreturn forceinline fun fastfail() {
+noreturn forceinline fun fastfail(): never {
     __fastfail()
 }

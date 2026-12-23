@@ -23,10 +23,11 @@ namespace mamba::codegen {
 
         struct classification {
             bool unaligned = false;
-            bool all_doubles = true;
+            bool homogeneous = true;
+            type_symbol element = type_symbol::error;
             bool integer[2]{};
             std::size_t used[2]{};
-            unsigned doubles = 0;
+            unsigned members = 0;
         };
 
         struct c_signature {
@@ -50,14 +51,14 @@ namespace mamba::codegen {
                 if (is_struct_type(type)) {
                     const auto& record = decl.native_definition(type);
                     if (record.fields.empty() || record.span_pointer != type_symbol::error) unsupported();
-                    const auto before = out.doubles;
+                    const auto before = out.members;
                     unsigned largest = 0;
                     for (std::size_t i = 0; i < record.fields.size(); ++i) {
-                        if (record.is_union) out.doubles = before;
+                        if (record.is_union) out.members = before;
                         inspect(out, record.fields[i].second, offset + layout.offsets[i]);
-                        largest = std::max(largest, out.doubles);
+                        largest = std::max(largest, out.members);
                     }
-                    if (record.is_union) out.doubles = largest;
+                    if (record.is_union) out.members = largest;
                 } else if (is_fixed_array(type)) {
                     const auto element = fixed_element(type);
                     const auto stride = decl.layout_of(element).size;
@@ -66,16 +67,19 @@ namespace mamba::codegen {
                     if (offset < 16) {
                         const auto slot = offset / 8;
                         out.used[slot] = std::max(out.used[slot], offset % 8 + layout.size);
-                        out.integer[slot] |= type != type_symbol::real;
+                        out.integer[slot] |= !is_floating(type);
                     }
-                    if (type == type_symbol::real) ++out.doubles;
-                    else out.all_doubles = false;
+                    if (out.element == type_symbol::error) out.element = type;
+                    if (is_floating(type) && type == out.element) ++out.members;
+                    else out.homogeneous = false;
                 }
             }
 
-            transport classify(type_symbol type, llvm::Type* value, bool result) {
-                if (!is_struct_type(type)) {
-                    if (!result) ++(value->isDoubleTy() ? floating : general);
+            transport classify(type_symbol type, llvm::Type* value, bool result, bool reference) {
+                // A reference always occupies one address register, even if
+                // its referent would require an indirect result or several parts.
+                if (reference || !is_struct_type(type)) {
+                    if (!result) ++(value->isFloatingPointTy() ? floating : general);
                     return { passing::scalar, value, { value } };
                 }
                 const auto layout = compilation.declarations.layout_of(type);
@@ -91,7 +95,7 @@ namespace mamba::codegen {
                     if (result && target.isX86()) ++general;
                 };
                 if (compilation.declarations.span_pointer(type) != type_symbol::error) unsupported();
-                if (target.getArch() == llvm::Triple::x86_64 && target.isOSWindows()) {
+                if (target.getArch() == llvm::Triple::x86_64 && (target.isOSWindows() || target.isUEFI())) {
                     if (size == 1 || size == 2 || size == 4 || size == 8) part.parts.push_back(integer(size));
                     else indirect(false);
                 } else if (target.getArch() == llvm::Triple::x86_64) {
@@ -109,7 +113,7 @@ namespace mamba::codegen {
                                 part.parts.push_back(integer(bytes));
                                 ++gp;
                             } else {
-                                part.parts.push_back(llvm::Type::getDoubleTy(ir));
+                                part.parts.push_back(fields.used[at / 8] == 4 ? llvm::Type::getFloatTy(ir) : llvm::Type::getDoubleTy(ir));
                                 ++fp;
                             }
                         }
@@ -126,8 +130,9 @@ namespace mamba::codegen {
                     if (size <= 32) inspect(fields, type, 0);
                     const bool win_vararg = target.isOSWindows() && !result &&
                         std::get<function_symbol>(compilation[id].value).c_variadic;
-                    if (!win_vararg && fields.all_doubles && fields.doubles && size == fields.doubles * 8) {
-                        part.parts.push_back(llvm::ArrayType::get(llvm::Type::getDoubleTy(ir), fields.doubles));
+                    if (!win_vararg && fields.homogeneous && fields.members && fields.members <= 4 &&
+                        size == fields.members * stride(fields.element)) {
+                        part.parts.push_back(llvm::ArrayType::get(llvm_type(ir, fields.element, compilation), fields.members));
                     } else if (size > 16) indirect(false);
                     else if (size <= 8) part.parts.push_back(integer(result ? size : 8));
                     else if (layout.alignment == 16) part.parts.push_back(integer(16));
@@ -139,15 +144,15 @@ namespace mamba::codegen {
 
             void lower(llvm::Function& logical) {
                 const auto& fn = std::get<function_symbol>(compilation[id].value);
-                const auto result = classify(fn.return_type, logical.getReturnType(), true);
+                const auto result = classify(fn.return_type, logical.getReturnType(), true, compilation.function_syntax(id).result_reference != borrow_kind::none);
                 const bool sret = result.how == passing::indirect;
                 llvm::SmallVector<llvm::Type*> types;
                 llvm::SmallVector<transport> arguments;
                 if (sret) types.push_back(result.parts.front());
                 for (auto param : fn.parameters) {
                     const auto& parameter = std::get<parameter_symbol>(compilation[param].value);
-                    if (parameter.borrow != borrow_kind::none) unsupported();
-                    auto& input = arguments.emplace_back(classify(parameter.type, logical.getArg(arguments.size())->getType(), false));
+                    if (parameter.borrow != borrow_kind::none && !parameter.reference) unsupported();
+                    auto& input = arguments.emplace_back(classify(parameter.type, logical.getArg(arguments.size())->getType(), false, parameter.reference));
                     types.append(input.parts);
                 }
                 llvm::Type* output = result.parts.front();
@@ -226,11 +231,14 @@ namespace mamba::codegen {
     void lower_record_abi(llvm::Module& module, const compilation_context& context) {
         std::set<std::string_view> lowered;
         for (const auto& [name, id] : context.functions) {
-            const auto* external = context.function_syntax(id).external();
+            const auto& declaration = context.function_syntax(id);
+            const auto* external = declaration.external();
             if (!external || external->dynamic()) continue;
             const auto& signature = std::get<function_symbol>(context[id].value);
-            if (!is_struct_type(signature.return_type) && !std::ranges::any_of(signature.parameters, [&](auto param) {
-                return is_struct_type(std::get<parameter_symbol>(context[param].value).type);
+            const bool record_result = declaration.result_reference == borrow_kind::none && is_struct_type(signature.return_type);
+            if (!record_result && !std::ranges::any_of(signature.parameters, [&](auto param) {
+                const auto& parameter = std::get<parameter_symbol>(context[param].value);
+                return !parameter.reference && is_struct_type(parameter.type);
             })) continue;
             const auto symbol = context.external_name(id);
             auto* fn = module.getFunction(symbol);

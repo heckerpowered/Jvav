@@ -35,15 +35,15 @@ union slot {
 }
 
 /** Lists pages with free slots by size class. */
-var available: page*[7] = {}
+var available: page*[11] = {}
 
 private unsafe noexcept fun insert_page(p: page*) {
     unsafe {
         val bucket = p.bucket
         if (bucket >= available.length) fastfail()
-        p.previous = nullptr
+        p.previous = null
         p.next = available[bucket]
-        if (p.next != nullptr) p.next.previous = p
+        if (p.next != null) p.next.previous = p
         available[bucket] = p
     }
 }
@@ -52,43 +52,47 @@ private unsafe noexcept fun remove_page(p: page*) {
     unsafe {
         val bucket = p.bucket
         if (bucket >= available.length) fastfail()
-        if (p.previous == nullptr) available[bucket] = p.next
+        if (p.previous == null) available[bucket] = p.next
         else p.previous.next = p.next
-        if (p.next != nullptr) p.next.previous = p.previous
+        if (p.next != null) p.next.previous = p.previous
     }
 }
 
 private unsafe noexcept fun reserve_slot(bytes: usize): slot* {
     var bucket: usize = 0
-    var stride: usize = 64
+    // Include the slot link. A class with one int needs 16 bytes on
+    // a 64-bit heap. Keep the original power-of-two sizes from 64 up.
+    var stride: usize = 16
     while (bucket < bucket_count && stride < bytes) {
         bucket += 1
-        stride *= 2
+        if (stride < 32) stride += 8
+        else if (stride < 64) stride += 16
+        else stride *= 2
     }
     unsafe {
         if (bucket == bucket_count) {
-            if (bytes > ~(usize)0 - sizeof(page)) fastfail()
+            if (bytes > ~(0 as usize) - sizeof(page)) fastfail()
             val size = sizeof(page) + bytes
-            val p = (page*)map_pages(size)
+            val p = map_pages(size) as page*
             p.bucket = bucket
             p.bytes = size
-            val item = (slot*)((uintptr)p + sizeof(page))
+            val item = (p as uintptr + sizeof(page)) as slot*
             item.owner = p
             return item
         }
         if (bucket >= available.length) fastfail()
         var p = available[bucket]
-        if (p == nullptr) {
-            p = (page*)map_pages(page_bytes)
+        if (p == null) {
+            p = map_pages(page_bytes) as page*
             p.bucket = bucket
             p.bytes = page_bytes
             p.capacity = (page_bytes - sizeof(page)) / stride
             p.live = 0
-            p.recycled = nullptr
+            p.recycled = null
             insert_page(p)
         }
         var item = p.recycled
-        if (item == nullptr) item = (slot*)((uintptr)p + sizeof(page) + p.live * stride)
+        if (item == null) item = (p as uintptr + sizeof(page) + p.live * stride) as slot*
         else p.recycled = item.next
         p.live += 1
         if (p.live == p.capacity) remove_page(p)
@@ -107,23 +111,23 @@ struct heap {
     /**
      * Reserves `bytes` uninitialized bytes at an address aligned to `alignment` bytes.
      *
-     * **Returns** A pointer to the allocation, or `nullptr` for zero bytes. Alignment must be a
+     * **Returns** A pointer to the allocation, or `null` for zero bytes. Alignment must be a
      * nonzero power of two. Invalid alignment, overflow or allocation failure stops execution.
      */
     static unsafe noexcept fun allocate(bytes: usize, alignment: usize): void* {
         if (alignment == 0 || (alignment & (alignment - 1)) != 0) fastfail()
-        if (bytes == 0) return nullptr
+        if (bytes == 0) return null
         var extra = sizeof(slot)
         if (alignment > alignof(slot)) extra += sizeof(slot*) + alignment - 1
-        if (bytes > ~(usize)0 - extra) fastfail()
+        if (bytes > ~(0 as usize) - extra) fastfail()
         unsafe {
             val item = reserve_slot(bytes + extra)
-            val start = (uintptr)item + sizeof(slot)
-            if (alignment <= alignof(slot)) return (void*)start
+            val start = item as uintptr + sizeof(slot)
+            if (alignment <= alignof(slot)) return start as void*
             val address = (start + sizeof(slot*) + alignment - 1) & ~(alignment - 1)
-            val saved = (slot**)(address - sizeof(slot*))
+            val saved = (address - sizeof(slot*)) as slot**
             *saved = item
-            return (void*)address
+            return address as void*
         }
     }
 
@@ -134,20 +138,20 @@ struct heap {
      * access it afterwards.
      */
     static unsafe noexcept fun deallocate(address: void*, bytes: usize, alignment: usize) {
-        if (address == nullptr) return
+        if (address == null) return
         unsafe {
-            var item = (slot*)((uintptr)address - sizeof(slot))
-            if (alignment > alignof(slot)) item = *(slot**)((uintptr)address - sizeof(slot*))
+            var item = (address as uintptr - sizeof(slot)) as slot*
+            if (alignment > alignof(slot)) item = *((address as uintptr - sizeof(slot*)) as slot**)
             val p = item.owner
             if (p.bucket == bucket_count) {
-                unmap_pages((void*)p, p.bytes)
+                unmap_pages(p as void*, p.bytes)
                 return
             }
             if (p.live == p.capacity) insert_page(p)
             p.live -= 1
             if (p.live == 0) {
                 remove_page(p)
-                unmap_pages((void*)p, p.bytes)
+                unmap_pages(p as void*, p.bytes)
                 return
             }
             item.next = p.recycled
