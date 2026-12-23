@@ -39,8 +39,8 @@ private fun load_block(data: span<view uint8>): ghash_block {
     var hi: uint64 = 0
     var lo: uint64 = 0
     for (var i: usize = 0; i < data.length; i += 1) {
-        if (i < 8) hi |= (uint64)data[i] << (56 - i * 8)
-        else lo |= (uint64)data[i] << (120 - i * 8)
+        if (i < 8) hi |= data[i] as uint64 << (56 - i * 8)
+        else lo |= data[i] as uint64 << (120 - i * 8)
     }
     return ghash_block(hi, lo)
 }
@@ -60,7 +60,7 @@ private fun absorb(start: ghash_block, h: ghash_block, data: span<view uint8>): 
 
 private fun set_counter(block: span<uint8>, nonce: span<view uint8>, counter: uint32) {
     for (var i: usize = 0; i < 12; i += 1) block[i] = nonce[i]
-    for (var i: usize = 0; i < 4; i += 1) block[12 + i] = (uint8)(counter >> (24 - 8 * i))
+    for (var i: usize = 0; i < 4; i += 1) block[12 + i] = (counter >> (24 - 8 * i)) as uint8
 }
 
 // Only the 96-bit nonce construction is used in TLS. J0 ends in 1,
@@ -73,12 +73,12 @@ private fun authenticate(tag: span<uint8>, keys: span<view uint8>, nonce: span<v
     val h = load_block(span<view uint8>(mask))
     val a = absorb(ghash_block(0, 0), h, aad)
     val c = absorb(a, h, ciphertext)
-    val y = multiply(ghash_block(c.hi ^ ((uint64)aad.length << 3), c.lo ^ ((uint64)ciphertext.length << 3)), h)
+    val y = multiply(ghash_block(c.hi ^ (aad.length as uint64 << 3), c.lo ^ (ciphertext.length as uint64 << 3)), h)
     set_counter(span<uint8>(block), nonce, 1)
     if (!aes_encrypt_expanded(span<uint8>(mask), keys, span<view uint8>(block))) fastfail()
     for (var i: usize = 0; i < 8; i += 1) {
-        tag[i] = mask[i] ^ (uint8)(y.hi >> (56 - 8 * i))
-        tag[8 + i] = mask[8 + i] ^ (uint8)(y.lo >> (56 - 8 * i))
+        tag[i] = mask[i] ^ (y.hi >> (56 - 8 * i)) as uint8
+        tag[8 + i] = mask[8 + i] ^ (y.lo >> (56 - 8 * i)) as uint8
     }
     secure_zero(span<uint8>(mask))
 }
@@ -88,7 +88,7 @@ private fun crypt(dst: span<uint8>, keys: span<view uint8>, nonce: span<view uin
     var stream: uint8[16] = {}
     var offset: usize = 0
     while (offset < src.length) {
-        set_counter(span<uint8>(block), nonce, (uint32)(offset / 16) + 2)
+        set_counter(span<uint8>(block), nonce, (offset / 16) as uint32 + 2)
         if (!aes_encrypt_expanded(span<uint8>(stream), keys, span<view uint8>(block))) fastfail()
         var n = src.length - offset
         if (n > 16) n = 16
@@ -101,10 +101,10 @@ private fun crypt(dst: span<uint8>, keys: span<view uint8>, nonce: span<view uin
 private fun process(dst: span<uint8>, key: span<view uint8>, nonce: span<view uint8>,
                     aad: span<view uint8>, src: span<view uint8>, opening: bool): bool {
     if (key.length != 16 && key.length != 32) return false
-    if (nonce.length != 12 || (uint64)aad.length >= ((uint64)1 << 61)) return false
+    if (nonce.length != 12 || aad.length as uint64 >= (1 as uint64 << 61)) return false
     var length = src.length
     if (opening) length = dst.length
-    if ((uint64)length > 0xfffffffe0) return false
+    if (length as uint64 > 0xfffffffe0) return false
     if (opening) {
         if (src.length < 16 || src.length - 16 != length) return false
     } else {

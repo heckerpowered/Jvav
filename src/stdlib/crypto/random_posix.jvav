@@ -1,4 +1,4 @@
-// jvav:target posix
+// jvav:target desktop_posix
 namespace std.crypto.random.device
 
 /** Fills a writable buffer with up to 256 bytes of system entropy. Zero indicates success. */

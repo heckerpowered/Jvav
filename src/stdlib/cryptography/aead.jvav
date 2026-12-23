@@ -13,16 +13,16 @@ constexpr val overhead: usize = nonce_size + tag_size
 
 private fun check_message_size<Cipher>(cipher: Cipher, length: usize, aad_length: usize) {
     val key_size = cipher.key.size()
-    if (length > ~(usize)0 - overhead) throw crypto_error.invalid_length
+    if (length > ~(0 as usize) - overhead) throw crypto_error.invalid_length
     if constexpr (is_same<Cipher, aes_gcm>()) {
         if (key_size != 16 && key_size != 32) throw crypto_error.invalid_key
-        if ((uint64)length > 0xfffffffe0 || (uint64)aad_length >= ((uint64)1 << 61)) throw crypto_error.invalid_length
+        if (length as uint64 > 0xfffffffe0 || aad_length as uint64 >= (1 as uint64 << 61)) throw crypto_error.invalid_length
     } else if constexpr (is_same<Cipher, aes_ccm>()) {
         if (key_size != 16) throw crypto_error.invalid_key
         if (length > 0xffffff) throw crypto_error.invalid_length
     } else {
         if (key_size != 32) throw crypto_error.invalid_key
-        if ((uint64)length > (uint64)0xffffffff * 64) throw crypto_error.invalid_length
+        if (length as uint64 > 0xffffffff as uint64 * 64) throw crypto_error.invalid_length
     }
 }
 

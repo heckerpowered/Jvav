@@ -7,11 +7,11 @@ unsafe fun run_rsa(sig: view uint8*, n: usize, key: view uint8*, size: usize, ex
         val signature = span<view uint8>(sig, n)
         val modulus = span<view uint8>(key, size)
         val message = span<view uint8>(src, length)
-        if (op == 0) return (int)rsa_pss_sha256_verify(signature, modulus, exponent, message)
-        if (op == 1) return (int)rsa_pss_sha384_verify(signature, modulus, exponent, message)
-        if (op == 2) return (int)rsa_pss_sha512_verify(signature, modulus, exponent, message)
-        if (op == 3) return (int)rsa_pkcs1_sha256_verify(signature, modulus, exponent, message)
-        if (op == 4) return (int)rsa_pkcs1_sha384_verify(signature, modulus, exponent, message)
-        return (int)rsa_pkcs1_sha512_verify(signature, modulus, exponent, message)
+        if (op == 0) return rsa_pss_sha256_verify(signature, modulus, exponent, message) as int
+        if (op == 1) return rsa_pss_sha384_verify(signature, modulus, exponent, message) as int
+        if (op == 2) return rsa_pss_sha512_verify(signature, modulus, exponent, message) as int
+        if (op == 3) return rsa_pkcs1_sha256_verify(signature, modulus, exponent, message) as int
+        if (op == 4) return rsa_pkcs1_sha384_verify(signature, modulus, exponent, message) as int
+        return rsa_pkcs1_sha512_verify(signature, modulus, exponent, message) as int
     }
 }

@@ -14,20 +14,20 @@ var live: int = 0
 
 struct heap {
     static unsafe noexcept fun allocate(bytes: usize, alignment: usize): void* {
-        if (bytes == 0) return nullptr
+        if (bytes == 0) return null
         unsafe {
             val ptr = malloc(bytes)
-            if (ptr == nullptr || ((uintptr)ptr & (alignment - 1)) != 0) fastfail()
+            if (ptr == null || (ptr as uintptr & (alignment - 1)) != 0) fastfail()
             live += 1
             return ptr
         }
     }
 
     static unsafe noexcept fun deallocate(address: void*, bytes: usize, alignment: usize) {
-        if (address == nullptr) return
+        if (address == null) return
         unsafe {
             if (alignment == 1) {
-                val data = span<view uint8>((view uint8*)address, bytes)
+                val data = span<view uint8>(address as view uint8*, bytes)
                 for (var i: usize = 0; i < bytes; i += 1) {
                     if (data[i] != 0) dirty += 1
                 }

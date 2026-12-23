@@ -34,7 +34,7 @@ private fun compress<T>(s: span<T>, block: span<T>) {
     val k = span<view uint64>(constants)
     var schedule: T[80] = {}
     val w = span<T>(schedule)
-    val size = (usize)sizeof(T)
+    val size = sizeof(T) as usize
     val rounds = 48 + 4 * size
     for (var i: usize = 0; i < 16; i += 1) w[i] = block[i]
     for (var i: usize = 16; i < rounds; i += 1) {
@@ -64,10 +64,10 @@ private fun compress<T>(s: span<T>, block: span<T>) {
         var t1 = h + ch + w[i]
         var t2 = maj
         if constexpr (is_same<T, uint32>()) {
-            t1 += (T)(k[i] >> 32) + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25))
+            t1 += (k[i] >> 32) as T + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25))
             t2 += rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)
         } else {
-            t1 += (T)k[i] + (rotr(e, 14) ^ rotr(e, 18) ^ rotr(e, 41))
+            t1 += k[i] as T + (rotr(e, 14) ^ rotr(e, 18) ^ rotr(e, 41))
             t2 += rotr(a, 28) ^ rotr(a, 34) ^ rotr(a, 39)
         }
         h = g
@@ -115,10 +115,10 @@ struct sha2_state<T> {
      * fewer than 2^125 bytes. An oversized update traps before consuming the new input.
      */
     mut fun update(data: span<view uint8>) {
-        val size = (usize)sizeof(T)
+        val size = sizeof(T) as usize
         val rate = 16 * size
-        val total = this.length + (uint64)data.length
-        val high = this.high + (uint64)(total < this.length)
+        val total = this.length + data.length as uint64
+        val high = this.high + (total < this.length) as uint64
         if constexpr (is_same<T, uint32>()) {
             if (high != 0 || (total >> 61) != 0) fastfail()
         } else {
@@ -126,11 +126,11 @@ struct sha2_state<T> {
         }
         val words = span<T>(this.block)
         val state = span<T>(this.h)
-        var pos = (usize)this.length % rate
+        var pos = this.length as usize % rate
         for (var i: usize = 0; i < data.length; i += 1) {
             val j = pos / size
             // Each complete block shifts out all bytes of the previous block.
-            words[j] = (words[j] << 8) | (T)data[i]
+            words[j] = (words[j] << 8) | data[i] as T
             pos += 1
             if (pos == rate) {
                 compress<T>(state, words)
@@ -158,14 +158,14 @@ struct sha2_state<T> {
     mut fun clear() {
         for (var i: usize = 0; i < 8; i += 1) {
             unsafe {
-                val word = (volatile T*)&this.h[i]
-                *word = (T)0
+                val word = &this.h[i] as volatile T*
+                *word = 0 as T
             }
         }
         for (var i: usize = 0; i < 16; i += 1) {
             unsafe {
-                val word = (volatile T*)&this.block[i]
-                *word = (T)0
+                val word = &this.block[i] as volatile T*
+                *word = 0 as T
             }
         }
         this.length = 0
@@ -174,16 +174,16 @@ struct sha2_state<T> {
 }
 
 private fun finish<T>(ctx: mut sha2_state<T>, dst: span<uint8>) {
-    val size = (usize)sizeof(T)
+    val size = sizeof(T) as usize
     val rate = 16 * size
     val words = span<T>(ctx.block)
     val state = span<T>(ctx.h)
-    var pos = (usize)ctx.length % rate
-    var next: T = (T)128
+    var pos = ctx.length as usize % rate
+    var next: T = 128 as T
     // Pad up to the two final words reserved for the big-endian bit count.
     while (true) {
         words[pos / size] = (words[pos / size] << 8) | next
-        next = (T)0
+        next = 0 as T
         pos += 1
         if (pos == rate) {
             compress<T>(state, words)
@@ -192,16 +192,16 @@ private fun finish<T>(ctx: mut sha2_state<T>, dst: span<uint8>) {
         if (pos == 14 * size) break
     }
     if constexpr (is_same<T, uint64>()) words[14] = (ctx.high << 3) | (ctx.length >> 61)
-    else words[14] = (T)(ctx.length >> 29)
-    words[15] = (T)(ctx.length << 3)
+    else words[14] = (ctx.length >> 29) as T
+    words[15] = (ctx.length << 3) as T
     compress<T>(state, words)
     for (var i: usize = 0; i < dst.length; i += 1) {
-        dst[i] = (uint8)(state[i / size] >> (8 * (size - 1 - i % size)))
+        dst[i] = (state[i / size] >> (8 * (size - 1 - i % size))) as uint8
     }
 }
 
 private fun initial<T>(a: T, b: T, c: T, d: T, e: T, f: T, g: T, h: T, n: usize): sha2_state<T> {
-    val z = (T)0
+    val z = 0 as T
     return sha2_state<T>({a, b, c, d, e, f, g, h}, {z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z}, 0, 0, n)
 }
 

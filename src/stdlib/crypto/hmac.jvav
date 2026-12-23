@@ -41,7 +41,7 @@ struct hmac_state<T> {
 }
 
 private fun keyed<T>(initial: sha2_state<T>, key: span<view uint8>): hmac_state<T> {
-    val rate = 16 * (usize)sizeof(T)
+    val rate = 16 * sizeof(T) as usize
     var pad: uint8[128] = {}
     val block = span<uint8>(pad).subspan(0, rate)
     if (key.length > rate) {

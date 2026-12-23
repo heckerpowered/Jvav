@@ -5,7 +5,7 @@ import std.crypto.hkdf
 import std.crypto.tls13
 
 unsafe fun run_nonce(dst: uint8*, iv: view uint8*, sequence: uint64): int {
-    unsafe { return (int)tls13_record_nonce(span<uint8>(dst, 12), span<view uint8>(iv, 12), sequence) }
+    unsafe { return tls13_record_nonce(span<uint8>(dst, 12), span<view uint8>(iv, 12), sequence) as int }
 }
 
 unsafe fun run_kdf(dst: uint8*, size: usize, raw_key: view uint8*, nk: usize, first: view uint8*,
@@ -20,11 +20,11 @@ unsafe fun run_kdf(dst: uint8*, size: usize, raw_key: view uint8*, nk: usize, fi
         if (op == 2) hmac_sha512(out, key, a)
         if (op == 3) hkdf_extract_sha256(out, key, a)
         if (op == 4) hkdf_extract_sha384(out, key, a)
-        if (op == 5) return (int)hkdf_expand_sha256(out, key, a)
-        if (op == 6) return (int)hkdf_expand_sha384(out, key, a)
-        if (op == 7) return (int)tls13_expand_label_sha256(out, key, a, b)
-        if (op == 8) return (int)tls13_expand_label_sha384(out, key, a, b)
-        if (op == 9) return (int)tls13_record_nonce(out, key, 0x0102030405060708)
+        if (op == 5) return hkdf_expand_sha256(out, key, a) as int
+        if (op == 6) return hkdf_expand_sha384(out, key, a) as int
+        if (op == 7) return tls13_expand_label_sha256(out, key, a, b) as int
+        if (op == 8) return tls13_expand_label_sha384(out, key, a, b) as int
+        if (op == 9) return tls13_record_nonce(out, key, 0x0102030405060708) as int
         if (op == 10) {
             var state = sha256_init()
             state.update(a)
@@ -39,18 +39,18 @@ unsafe fun run_kdf(dst: uint8*, size: usize, raw_key: view uint8*, nk: usize, fi
             state.update(b)
             state.digest(out.subspan(48, 48))
         }
-        if (op == 12) return (int)tls13_early_secret(out, key)
-        if (op == 13) return (int)tls13_advance_secret(out, key, a)
-        if (op == 14) return (int)tls13_finished(out, key, a)
-        if (op == 15) return (int)tls13_verify_finished(b, key, a)
-        if (op == 16) return (int)tls13_update_traffic_secret(out, key)
+        if (op == 12) return tls13_early_secret(out, key) as int
+        if (op == 13) return tls13_advance_secret(out, key, a) as int
+        if (op == 14) return tls13_finished(out, key, a) as int
+        if (op == 15) return tls13_verify_finished(b, key, a) as int
+        if (op == 16) return tls13_update_traffic_secret(out, key) as int
         if (op == 17) {
             if (size < 12) return 0
-            return (int)tls13_traffic_keys(out.subspan(0, size - 12), out.subspan(size - 12, 12), key)
+            return tls13_traffic_keys(out.subspan(0, size - 12), out.subspan(size - 12, 12), key) as int
         }
-        if (op == 18) return (int)tls13_certificate_verify_input(out, tls13_role.client, key)
-        if (op == 19) return (int)tls13_certificate_verify_input(out, tls13_role.server, key)
-        if (op == 20) return (int)tls13_derive_secret(out, key, "c hs traffic", a)
+        if (op == 18) return tls13_certificate_verify_input(out, tls13_role.client, key) as int
+        if (op == 19) return tls13_certificate_verify_input(out, tls13_role.server, key) as int
+        if (op == 20) return tls13_derive_secret(out, key, "c hs traffic", a) as int
         return 1
     }
 }

@@ -1,0 +1,186 @@
+namespace std.crypto.x509
+
+import std.memory
+import std.net.wire
+import std.crypto.der
+import std.crypto.rsa
+import std.crypto.nist
+import std.crypto.ed25519
+import std.crypto.mldsa
+import std.crypto.sha2
+
+// Algorithm identifiers are compared as complete DER OID values. The
+// returned identifiers for signatures use the TLS SignatureScheme numbers.
+private fun rsa_oid(oid: span<view uint8>): usize {
+    val prefix: uint8[8] = {42, 134, 72, 134, 247, 13, 1, 1}
+    if (oid.length != 9 || !wire_equal(oid.subspan(0, 8), span<view uint8>(prefix))) return 0
+    return oid[8] as usize
+}
+
+private fun nist_oid(oid: span<view uint8>, family: uint8): usize {
+    val prefix: uint8[7] = {96, 134, 72, 1, 101, 3, 4}
+    if (oid.length != 9 || oid[7] != family || !wire_equal(oid.subspan(0, 7), span<view uint8>(prefix))) return 0
+    return oid[8] as usize
+}
+
+private fun pure_scheme(oid: span<view uint8>): uint16 {
+    val ed: uint8[3] = {43, 101, 112}
+    if (wire_equal(oid, span<view uint8>(ed))) return 0x0807
+    val id = nist_oid(oid, 3)
+    if (id >= 17 && id <= 19) return (0x0904 + id - 17) as uint16
+    return 0
+}
+
+private fun hash_id(r: mut wire_reader): usize {
+    val seq = der_expect(r, 48)
+    var hash = wire_reader(r.data, seq.start, seq.end(), true)
+    val oid = der_oid(hash)
+    val id = nist_oid(r.data.subspan(oid.start, oid.length), 2)
+    if (hash.remaining() != 0 && der_expect(hash, 5).length != 0) return 0
+    if (!hash.done() || id < 1 || id > 3) return 0
+    return id
+}
+
+// Accept the SHA-2 PSS profiles with matching MGF1 hash, digest-sized
+// salt and the default trailer. Omitted hash/MGF defaults would mean SHA-1.
+private fun pss_scheme(input: mut wire_reader): uint16 {
+    val params = der_expect(input, 48)
+    val data = input.data
+    var items = wire_reader(data, params.start, params.end(), true)
+    val alg = der_expect(items, 160)
+    val mgf = der_expect(items, 161)
+    val salt = der_expect(items, 162)
+    if (!items.done()) return 0
+    var h = wire_reader(data, alg.start, alg.end(), true)
+    val id = hash_id(h)
+    if (!h.done() || id == 0) return 0
+    var m = wire_reader(data, mgf.start, mgf.end(), true)
+    val inner = der_expect(m, 48)
+    if (!m.done()) return 0
+    var body = wire_reader(data, inner.start, inner.end(), true)
+    val oid = der_oid(body)
+    if (rsa_oid(data.subspan(oid.start, oid.length)) != 8 || hash_id(body) != id || !body.done()) return 0
+    var s = wire_reader(data, salt.start, salt.end(), true)
+    if (der_number(s) != 16 * (id + 1) || !s.done()) return 0
+    return (0x0803 + id) as uint16
+}
+
+/** Reads an X.509 signature AlgorithmIdentifier including its parameters. Zero denotes an unsupported scheme. */
+fun x509_signature_scheme(encoded: span<view uint8>): uint16 {
+    var r = wire_reader(encoded, 0, encoded.length, true)
+    val seq = der_expect(r, 48)
+    if (!r.done()) return 0
+    var alg = wire_reader(encoded, seq.start, seq.end(), true)
+    val name = der_oid(alg)
+    val oid = encoded.subspan(name.start, name.length)
+    val rsa = rsa_oid(oid)
+    if (rsa == 10) {
+        val scheme = pss_scheme(alg)
+        if (!alg.done()) return 0
+        return scheme
+    }
+    if (rsa >= 11 && rsa <= 13) {
+        if (alg.remaining() != 0 && der_expect(alg, 5).length != 0) return 0
+        if (!alg.done()) return 0
+        return (0x0401 + ((rsa - 11) << 8)) as uint16
+    }
+    if (!alg.done()) return 0
+    val ecdsa: uint8[7] = {42, 134, 72, 206, 61, 4, 3}
+    if (oid.length == 8 && wire_equal(oid.subspan(0, 7), span<view uint8>(ecdsa)) && oid[7] >= 2 && oid[7] <= 4)
+        return (0x0403 + ((oid[7] as usize - 2) << 8)) as uint16
+    return pure_scheme(oid)
+}
+
+private fun curve_id(oid: span<view uint8>): uint16 {
+    val p256: uint8[8] = {42, 134, 72, 206, 61, 3, 1, 7}
+    val p384: uint8[5] = {43, 129, 4, 0, 34}
+    val p521: uint8[5] = {43, 129, 4, 0, 35}
+    if (wire_equal(oid, span<view uint8>(p256))) return 0x0403
+    if (wire_equal(oid, span<view uint8>(p384))) return 0x0503
+    if (wire_equal(oid, span<view uint8>(p521))) return 0x0603
+    return 0
+}
+
+private fun check_rsa(pk: span<view uint8>, signature: span<view uint8>, message: span<view uint8>, scheme: uint16): bool {
+    var r = wire_reader(pk, 0, pk.length, true)
+    val seq = der_expect(r, 48)
+    if (!r.done()) return false
+    var body = wire_reader(pk, seq.start, seq.end(), true)
+    val modulus = der_unsigned(body)
+    val e = der_unsigned(body)
+    if (!body.done() || e.length > 8 || modulus.length < 256 || modulus.length > 1024) return false
+    if (modulus.length == 256 && pk[modulus.start] < 128) return false
+    val n = pk.subspan(modulus.start, modulus.length)
+    var exponent: uint64 = 0
+    for (var i = e.start; i < e.end(); i += 1) exponent = (exponent << 8) | pk[i] as uint64
+    if (scheme == 0x0401) return rsa_pkcs1_sha256_verify(signature, n, exponent, message)
+    if (scheme == 0x0501) return rsa_pkcs1_sha384_verify(signature, n, exponent, message)
+    if (scheme == 0x0601) return rsa_pkcs1_sha512_verify(signature, n, exponent, message)
+    if (scheme == 0x0804) return rsa_pss_sha256_verify(signature, n, exponent, message)
+    if (scheme == 0x0805) return rsa_pss_sha384_verify(signature, n, exponent, message)
+    if (scheme == 0x0806) return rsa_pss_sha512_verify(signature, n, exponent, message)
+    return false
+}
+
+private fun check_ec(pk: span<view uint8>, curve: uint16, signature: span<view uint8>, message: span<view uint8>, scheme: uint16, tls: bool): bool {
+    if (curve == 0 || (tls && scheme != curve)) return false
+    if ((curve == 0x0403 && pk.length != 65) || (curve == 0x0503 && pk.length != 97) || (curve == 0x0603 && pk.length != 133)) return false
+    var digest: uint8[64] = {}
+    var size: usize = 0
+    if (scheme == 0x0403) {
+        size = 32
+        sha256(span<uint8>(digest), message)
+    } else if (scheme == 0x0503) {
+        size = 48
+        sha384(span<uint8>(digest), message)
+    } else if (scheme == 0x0603) {
+        size = 64
+        sha512(span<uint8>(digest), message)
+    } else return false
+    return ecdsa_verify_digest(signature, pk, span<view uint8>(digest).subspan(0, size))
+}
+
+/**
+ * Verifies the original message with a DER SubjectPublicKeyInfo and the indicated signature
+ * scheme. Set tls to true for TLS 1.3 CertificateVerify, which excludes PKCS#1 v1.5 and binds
+ * ECDSA to its named curve. This checks the signature only, not trust in the supplied key.
+ */
+nodiscard fun x509_verify_signature(spki: span<view uint8>, scheme: uint16, signature: span<view uint8>, message: span<view uint8>, tls: bool): bool {
+    var r = wire_reader(spki, 0, spki.length, true)
+    val seq = der_expect(r, 48)
+    if (!r.done() || scheme == 0) return false
+    var body = wire_reader(spki, seq.start, seq.end(), true)
+    val alg = der_expect(body, 48)
+    val bits = der_bits(body)
+    if (!body.done()) return false
+    val pk = spki.subspan(bits.start, bits.length)
+    var params = wire_reader(spki, alg.start, alg.end(), true)
+    val name = der_oid(params)
+    val oid = spki.subspan(name.start, name.length)
+    val rsa = rsa_oid(oid)
+    if (rsa == 1) {
+        if (der_expect(params, 5).length != 0 || !params.done()) return false
+        if (tls && (scheme < 0x0804 || scheme > 0x0806)) return false
+        return check_rsa(pk, signature, message, scheme)
+    }
+    if (rsa == 10) {
+        var actual = scheme
+        if (tls) {
+            if (scheme < 0x0809 || scheme > 0x080b) return false
+            actual = scheme - 5
+        }
+        if (actual < 0x0804 || actual > 0x0806) return false
+        if (params.remaining() != 0 && pss_scheme(params) != actual) return false
+        return params.done() && check_rsa(pk, signature, message, actual)
+    }
+    val ec: uint8[7] = {42, 134, 72, 206, 61, 2, 1}
+    if (wire_equal(oid, span<view uint8>(ec))) {
+        val curve = der_oid(params)
+        return params.done() && check_ec(pk, curve_id(spki.subspan(curve.start, curve.length)), signature, message, scheme, tls)
+    }
+    if (!params.done() || pure_scheme(oid) != scheme) return false
+    if (scheme == 0x0807) return ed25519_verify(signature, pk, message)
+    if ((scheme == 0x0904 && pk.length == 1312) || (scheme == 0x0905 && pk.length == 1952) || (scheme == 0x0906 && pk.length == 2592))
+        return mldsa_verify(signature, pk, message, message.subspan(0, 0))
+    return false
+}

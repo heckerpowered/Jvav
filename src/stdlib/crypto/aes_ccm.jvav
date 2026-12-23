@@ -10,9 +10,9 @@ import std.crypto.aes
 private fun format_block(block: span<uint8>, flags: uint8, nonce: span<view uint8>, value: usize) {
     block[0] = flags | 2
     for (var i: usize = 0; i < 12; i += 1) block[i + 1] = nonce[i]
-    block[13] = (uint8)(value >> 16)
-    block[14] = (uint8)(value >> 8)
-    block[15] = (uint8)value
+    block[13] = (value >> 16) as uint8
+    block[14] = (value >> 8) as uint8
+    block[15] = value as uint8
 }
 
 // The block and expanded key are always exactly 16 and 176 bytes.
@@ -28,11 +28,11 @@ private fun encrypt(block: span<uint8>, keys: span<view uint8>) {
 private fun absorb_aad(mac: span<uint8>, keys: span<view uint8>, aad: span<view uint8>) {
     var used: usize = 2
     if (aad.length < 0xff00) {
-        mac[0] ^= (uint8)(aad.length >> 8)
-        mac[1] ^= (uint8)aad.length
+        mac[0] ^= (aad.length >> 8) as uint8
+        mac[1] ^= aad.length as uint8
     } else {
         mac[0] ^= 0xff
-        if ((uint64)aad.length <= 0xffffffff) {
+        if (aad.length as uint64 <= 0xffffffff) {
             mac[1] ^= 0xfe
             used = 6
         } else {
@@ -40,7 +40,7 @@ private fun absorb_aad(mac: span<uint8>, keys: span<view uint8>, aad: span<view 
             used = 10
         }
         for (var i: usize = 2; i < used; i += 1) {
-            mac[i] ^= (uint8)((uint64)aad.length >> (8 * (used - i - 1)))
+            mac[i] ^= (aad.length as uint64 >> (8 * (used - i - 1))) as uint8
         }
     }
     for (var i: usize = 0; i < aad.length; i += 1) {
@@ -67,7 +67,7 @@ private fun authenticate(tag: span<uint8>, keys: span<view uint8>, nonce: span<v
     var mask: uint8[16] = {}
     val mac = span<uint8>(state)
     val stream = span<uint8>(mask)
-    var flags = (uint8)((tag.length - 2) << 2)
+    var flags = ((tag.length - 2) << 2) as uint8
     if (aad.length != 0) flags |= 0x40
     format_block(mac, flags, nonce, payload.length)
     encrypt(mac, keys)

@@ -20,9 +20,9 @@ unsafe fun random_chunk(dst: uint8*, length: usize): bool {
 }
 
 unsafe fun run_failure(dst: uint8*, length: usize): int {
-    unsafe { return (int)secure_random(span<uint8>(dst, length)) }
+    unsafe { return secure_random(span<uint8>(dst, length)) as int }
 }
 
 unsafe fun run_invalid_samples(pk: uint8*, secret: uint8*): int {
-    unsafe { return (int)p256_keygen(span<uint8>(pk, 65), span<uint8>(secret, 32)) }
+    unsafe { return p256_keygen(span<uint8>(pk, 65), span<uint8>(secret, 32)) as int }
 }

@@ -10,7 +10,7 @@ import std.memory
  */
 constant_time noalloc fun constant_time_select<T>(condition: bool, when_true: T, when_false: T): T {
     // Negating 0 or 1 gives a mask of all zeros or all ones at width T.
-    val mask = -(T)condition
+    val mask = -(condition as T)
     return when_false ^ ((when_true ^ when_false) & mask)
 }
 
@@ -23,7 +23,7 @@ constant_time noalloc fun constant_time_select<T>(condition: bool, when_true: T,
 constant_time noalloc fun constant_time_swap<T>(condition: bool, left: mut T, right: mut T) {
     val a = left
     val b = right
-    val change = (a ^ b) & -(T)condition
+    val change = (a ^ b) & -(condition as T)
     left = a ^ change
     right = b ^ change
 }
@@ -39,8 +39,8 @@ noalloc fun constant_time_equal(left: span<view uint8>, right: span<view uint8>)
     var difference: uint8 = 0
     for (var i: usize = 0; i < left.length; i += 1) {
         unsafe {
-            val a = (view volatile uint8*)&left[i]
-            val b = (view volatile uint8*)&right[i]
+            val a = &left[i] as view volatile uint8*
+            val b = &right[i] as view volatile uint8*
             difference |= *a ^ *b
         }
     }
@@ -56,7 +56,7 @@ noalloc fun constant_time_equal(left: span<view uint8>, right: span<view uint8>)
 noalloc fun secure_zero(data: span<uint8>) {
     for (var i: usize = 0; i < data.length; i += 1) {
         unsafe {
-            val p = (volatile uint8*)&data[i]
+            val p = &data[i] as volatile uint8*
             *p = 0
         }
     }

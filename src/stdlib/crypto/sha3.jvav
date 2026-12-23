@@ -36,7 +36,7 @@ fun keccak_f1600(a: span<uint64>) {
             for (var y: usize = 0; y < 5; y += 1) {
                 val i = x + 5 * y
                 val lane = a[i] ^ delta
-                val r = (int)span<view uint8>(rotation)[i]
+                val r = span<view uint8>(rotation)[i] as int
                 b[y + 5 * ((2 * x + 3 * y) % 5)] = (lane << r) | (lane >> -r)
             }
         }
@@ -54,22 +54,22 @@ private fun sponge(dst: span<uint8>, data: span<view uint8>, rate: usize, suffix
     val a = span<uint64>(lanes)
     var pos: usize = 0
     for (var i: usize = 0; i < data.length; i += 1) {
-        a[pos >> 3] ^= (uint64)data[i] << ((pos & 7) * 8)
+        a[pos >> 3] ^= data[i] as uint64 << ((pos & 7) * 8)
         pos += 1
         if (pos == rate) {
             keccak_f1600(a)
             pos = 0
         }
     }
-    a[pos >> 3] ^= (uint64)suffix << ((pos & 7) * 8)
-    a[(rate >> 3) - 1] ^= (uint64)1 << 63
+    a[pos >> 3] ^= suffix as uint64 << ((pos & 7) * 8)
+    a[(rate >> 3) - 1] ^= 1 as uint64 << 63
     pos = rate
     for (var i: usize = 0; i < dst.length; i += 1) {
         if (pos == rate) {
             keccak_f1600(a)
             pos = 0
         }
-        dst[i] = (uint8)(a[pos >> 3] >> ((pos & 7) * 8))
+        dst[i] = (a[pos >> 3] >> ((pos & 7) * 8)) as uint8
         pos += 1
     }
 }

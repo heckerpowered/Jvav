@@ -160,7 +160,7 @@ unsafe fun run_ed(dst: uint8*, key: view uint8*, src: view uint8*, length: usize
             val k = read_bytes(key, 32)
             if (op == 0) return write_bytes(dst, 32, ed25519(k).public_key())
             if (op == 1) return write_bytes(dst, 64, ed25519(k).sign_data(input))
-            return (int)ed25519.verify_data(k, input, read_bytes(dst, 64))
+            return ed25519.verify_data(k, input, read_bytes(dst, 64)) as int
         }
     } catch { return 0 }
 }
@@ -186,8 +186,8 @@ unsafe fun run_ecdsa(sig: view uint8*, n: usize, key: view uint8*, size: usize, 
         val signature = read_bytes(sig, n)
         val pk = read_bytes(key, size)
         val input = read_bytes(src, length)
-        if (op == 3) return (int)ecdsa.verify_hash(pk, input, signature)
-        return (int)ecdsa.verify_data(pk, input, signature, curve_for(op))
+        if (op == 3) return ecdsa.verify_hash(pk, input, signature) as int
+        return ecdsa.verify_data(pk, input, signature, curve_for(op)) as int
     }
 }
 
@@ -199,9 +199,9 @@ unsafe fun run_rsa(sig: view uint8*, n: usize, key: view uint8*, size: usize, ex
         var hash = rsa_hash.sha256
         if (op % 3 == 1) hash = rsa_hash.sha384
         if (op % 3 == 2) hash = rsa_hash.sha512
-        if (op == 0) return (int)pk.verify_data(input, signature)
-        if (op < 3) return (int)pk.verify_data(input, signature, hash)
-        return (int)pk.verify_data(input, signature, hash, rsa_signature_padding.pkcs1)
+        if (op == 0) return pk.verify_data(input, signature) as int
+        if (op < 3) return pk.verify_data(input, signature, hash) as int
+        return pk.verify_data(input, signature, hash, rsa_signature_padding.pkcs1) as int
     }
 }
 

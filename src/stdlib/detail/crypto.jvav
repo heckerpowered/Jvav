@@ -8,8 +8,8 @@ import std.memory.allocator
 private noexcept fun wipe_and_free(data: void*, length: usize) {
     val pool = allocator<uint8>()
     unsafe {
-        secure_zero(span<uint8>((uint8*)data, length))
-        pool.deallocate((uint8*)data, length)
+        secure_zero(span<uint8>(data as uint8*, length))
+        pool.deallocate(data as uint8*, length)
     }
 }
 
@@ -18,7 +18,7 @@ unsafe noexcept fun jvav_crypto_storage(length: usize, data: uint8**): object_he
     val bytes = pool.allocate(length)
     unsafe {
         *data = bytes
-        if (length == 0) return nullptr
+        if (length == 0) return null
         fill_bytes(bytes, 0, length)
         return own_region(bytes, length, wipe_and_free)
     }

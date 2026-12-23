@@ -1,0 +1,14 @@
+import std.memory
+import std.crypto.mldsa
+
+unsafe fun dsa_keygen(pk: uint8*, np: usize, sk: uint8*, ns: usize, seed: view uint8*): int {
+    unsafe { return mldsa_keygen(span<uint8>(pk, np), span<uint8>(sk, ns), span<view uint8>(seed, 32)) as int }
+}
+
+unsafe fun dsa_sign(dst: uint8*, size: usize, sk: view uint8*, ns: usize, msg: view uint8*, n: usize, ctx: view uint8*, nc: usize, rnd: view uint8*): int {
+    unsafe { return mldsa_sign(span<uint8>(dst, size), span<view uint8>(sk, ns), span<view uint8>(msg, n), span<view uint8>(ctx, nc), span<view uint8>(rnd, 32)) as int }
+}
+
+unsafe fun dsa_verify(sig: view uint8*, size: usize, pk: view uint8*, np: usize, msg: view uint8*, n: usize, ctx: view uint8*, nc: usize): int {
+    unsafe { return mldsa_verify(span<view uint8>(sig, size), span<view uint8>(pk, np), span<view uint8>(msg, n), span<view uint8>(ctx, nc)) as int }
+}

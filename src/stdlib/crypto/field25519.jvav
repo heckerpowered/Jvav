@@ -31,7 +31,7 @@ private constant_time noalloc fun times_19(x: uint64): uint64 = (x << 4) + (x <<
 
 // Keep the top carry so the caller can decide whether to subtract the modulus.
 private constant_time noalloc fun propagate(x: field_element, extra: uint64): field_element {
-    val mask = ((uint64)1 << 51) - 1
+    val mask = (1 as uint64 << 51) - 1
     val a = x.limb0 + extra
     val b = x.limb1 + (a >> 51)
     val c = x.limb2 + (b >> 51)
@@ -42,7 +42,7 @@ private constant_time noalloc fun propagate(x: field_element, extra: uint64): fi
 
 /** Returns the canonical representation of `x`, even when a digit exceeds 51 bits. */
 constant_time noalloc fun reduce(x: field_element): field_element {
-    val mask = ((uint64)1 << 51) - 1
+    val mask = (1 as uint64 << 51) - 1
     // Split before adding. Each upper part has at most 13 bits, so the
     // folded value is below twice the modulus even for five maximal limbs.
     val folded = field_element(
@@ -70,7 +70,7 @@ constant_time noalloc fun sub(left: field_element, right: field_element): field_
     val a = reduce(left)
     val b = reduce(right)
     // Add twice the modulus before subtracting to avoid unsigned underflow.
-    val radix = (uint64)1 << 51
+    val radix = 1 as uint64 << 51
     val low = (radix - 19) << 1
     val high = (radix - 1) << 1
     return reduce(field_element(a.limb0 + low - b.limb0, a.limb1 + high - b.limb1,
@@ -81,7 +81,7 @@ constant_time noalloc fun sub(left: field_element, right: field_element): field_
 // Split each 51-bit limb at bit 26. An odd digit starts one bit higher
 // than half a limb, so an odd-by-odd product needs one extra left shift.
 private constant_time noalloc fun multiply_reduced(a: field_element, b: field_element): field_element {
-    val mask = ((uint64)1 << 26) - 1
+    val mask = (1 as uint64 << 26) - 1
     val x: uint64[10] = {
         a.limb0 & mask, a.limb0 >> 26, a.limb1 & mask, a.limb1 >> 26,
         a.limb2 & mask, a.limb2 >> 26, a.limb3 & mask, a.limb3 >> 26,
@@ -167,12 +167,12 @@ constant_time noalloc fun from_bytes(src: span<view uint8>): field_element {
     var w2: uint64 = 0
     var w3: uint64 = 0
     for (var i: usize = 0; i < 8; i += 1) {
-        w0 |= (uint64)src[i] << (i << 3)
-        w1 |= (uint64)src[i + 8] << (i << 3)
-        w2 |= (uint64)src[i + 16] << (i << 3)
-        w3 |= (uint64)src[i + 24] << (i << 3)
+        w0 |= src[i] as uint64 << (i << 3)
+        w1 |= src[i + 8] as uint64 << (i << 3)
+        w2 |= src[i + 16] as uint64 << (i << 3)
+        w3 |= src[i + 24] as uint64 << (i << 3)
     }
-    val mask = ((uint64)1 << 51) - 1
+    val mask = (1 as uint64 << 51) - 1
     return reduce(field_element(w0 & mask, ((w0 >> 51) | (w1 << 13)) & mask,
                                 ((w1 >> 38) | (w2 << 26)) & mask,
                                 ((w2 >> 25) | (w3 << 39)) & mask, (w3 >> 12) & mask))
@@ -190,9 +190,9 @@ constant_time noalloc fun to_bytes(dst: span<uint8>, value: field_element) {
     val w2 = (x.limb2 >> 26) | (x.limb3 << 25)
     val w3 = (x.limb3 >> 39) | (x.limb4 << 12)
     for (var i: usize = 0; i < 8; i += 1) {
-        dst[i] = (uint8)(w0 >> (i << 3))
-        dst[i + 8] = (uint8)(w1 >> (i << 3))
-        dst[i + 16] = (uint8)(w2 >> (i << 3))
-        dst[i + 24] = (uint8)(w3 >> (i << 3))
+        dst[i] = (w0 >> (i << 3)) as uint8
+        dst[i + 8] = (w1 >> (i << 3)) as uint8
+        dst[i + 16] = (w2 >> (i << 3)) as uint8
+        dst[i + 24] = (w3 >> (i << 3)) as uint8
     }
 }

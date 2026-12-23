@@ -15,15 +15,15 @@ private fun expand_label<Label>(dst: span<uint8>, secret: span<view uint8>, labe
     val prefix: string_view = "tls13 "
     var encoded: uint8[514] = {}
     val bytes = span<uint8>(encoded)
-    bytes[0] = (uint8)(dst.length >> 8)
-    bytes[1] = (uint8)dst.length
-    bytes[2] = (uint8)(n + 6)
+    bytes[0] = (dst.length >> 8) as uint8
+    bytes[1] = dst.length as uint8
+    bytes[2] = (n + 6) as uint8
     for (var i: usize = 0; i < 6; i += 1) bytes[3 + i] = prefix[i]
     for (var i: usize = 0; i < n; i += 1) {
         if (label[i] >= 128) return false
         bytes[9 + i] = label[i]
     }
-    bytes[9 + n] = (uint8)context.length
+    bytes[9 + n] = context.length as uint8
     for (var i: usize = 0; i < context.length; i += 1) bytes[10 + n + i] = context[i]
     val info = span<view uint8>(encoded).subspan(0, 10 + n + context.length)
     if (size == 32) return hkdf_expand_sha256(dst, secret, info)
@@ -100,7 +100,7 @@ nodiscard fun tls13_record_nonce(dst: span<uint8>, iv: span<view uint8>, sequenc
     if (dst.length != 12 || iv.length != 12) return false
     for (var i: usize = 0; i < 4; i += 1) dst[i] = iv[i]
     for (var i: usize = 0; i < 8; i += 1) {
-        dst[4 + i] = iv[4 + i] ^ (uint8)(sequence >> (56 - 8 * i))
+        dst[4 + i] = iv[4 + i] ^ (sequence >> (56 - 8 * i)) as uint8
     }
     return true
 }

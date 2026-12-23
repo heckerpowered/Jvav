@@ -5,14 +5,14 @@ import std.crypto
 
 // FIPS 197. Multiplication modulo x^8 + x^4 + x^3 + x + 1.
 private constant_time fun twice(x: uint8): uint8 =
-    (x << 1) ^ (((uint8)0 - (x >> 7)) & 0x1b)
+    (x << 1) ^ ((0 as uint8 - (x >> 7)) & 0x1b)
 
 private constant_time fun product(a: uint8, b: uint8): uint8 {
     var x = a
     var y = b
     var result: uint8 = 0
     for (var i = 0; i < 8; i += 1) {
-        result ^= x & ((uint8)0 - (y & 1))
+        result ^= x & (0 as uint8 - (y & 1))
         x = twice(x)
         y >>= 1
     }

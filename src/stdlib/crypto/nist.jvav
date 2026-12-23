@@ -69,7 +69,7 @@ private constant_time fun choose(bit: bool, a: ec_integer, b: ec_integer): ec_in
 private constant_time fun less(a: ec_integer, b: ec_integer): bool {
     var borrow: uint64 = 0
     for (var i: usize = 0; i < 17; i += 1) {
-        borrow = ((uint64)a.words[i] - (uint64)b.words[i] - borrow) >> 63
+        borrow = (a.words[i] as uint64 - b.words[i] as uint64 - borrow) >> 63
     }
     return borrow != 0
 }
@@ -78,15 +78,15 @@ private constant_time fun subtract(a: ec_integer, b: ec_integer, n: view ec_inte
     var out = small(0)
     var borrow: uint64 = 0
     for (var i: usize = 0; i < 17; i += 1) {
-        val v = (uint64)a.words[i] - (uint64)b.words[i] - borrow
-        out.words[i] = (uint32)v
+        val v = a.words[i] as uint64 - b.words[i] as uint64 - borrow
+        out.words[i] = v as uint32
         borrow = v >> 63
     }
-    val mask = -(uint32)borrow
+    val mask = -(borrow as uint32)
     var carry: uint64 = 0
     for (var i: usize = 0; i < 17; i += 1) {
-        val v = (uint64)out.words[i] + (uint64)(n.words[i] & mask) + carry
-        out.words[i] = (uint32)v
+        val v = out.words[i] as uint64 + (n.words[i] & mask) as uint64 + carry
+        out.words[i] = v as uint32
         carry = v >> 32
     }
     return out
@@ -101,8 +101,8 @@ private constant_time fun add(a: ec_integer, b: ec_integer, n: view ec_integer):
     var sum = small(0)
     var carry: uint64 = 0
     for (var i: usize = 0; i < 17; i += 1) {
-        val v = (uint64)a.words[i] + (uint64)b.words[i] + carry
-        sum.words[i] = (uint32)v
+        val v = a.words[i] as uint64 + b.words[i] as uint64 + carry
+        sum.words[i] = v as uint32
         carry = v >> 32
     }
     return reduce_once(sum, n)
@@ -119,19 +119,19 @@ private constant_time fun product(a: ec_integer, b: ec_integer, m: view ec_modul
     for (var i: usize = 0; i < 17; i += 1) {
         var carry: uint64 = 0
         for (var j: usize = 0; j < 17; j += 1) {
-            val v = (uint64)a.words[j] * (uint64)b.words[i] + (uint64)t.words[j] + carry
-            t.words[j] = (uint32)v
+            val v = a.words[j] as uint64 * b.words[i] as uint64 + t.words[j] as uint64 + carry
+            t.words[j] = v as uint32
             carry = v >> 32
         }
-        val top = (uint32)carry
+        val top = carry as uint32
         val q = t.words[0] * m.factor
-        carry = ((uint64)q * (uint64)m.n.words[0] + (uint64)t.words[0]) >> 32
+        carry = (q as uint64 * m.n.words[0] as uint64 + t.words[0] as uint64) >> 32
         for (var j: usize = 1; j < 17; j += 1) {
-            val v = (uint64)q * (uint64)m.n.words[j] + (uint64)t.words[j] + carry
-            t.words[j - 1] = (uint32)v
+            val v = q as uint64 * m.n.words[j] as uint64 + t.words[j] as uint64 + carry
+            t.words[j - 1] = v as uint32
             carry = v >> 32
         }
-        t.words[16] = top + (uint32)carry
+        t.words[16] = top + carry as uint32
     }
     return reduce_once(t, m.n)
 }
@@ -287,7 +287,7 @@ private fun read_integer(src: span<view uint8>): ec_integer {
     var x = small(0)
     val limbs = span<uint32>(x.words)
     for (var i: usize = 0; i < src.length; i += 1) {
-        limbs[i >> 2] |= (uint32)src[src.length - 1 - i] << (8 * (i & 3))
+        limbs[i >> 2] |= src[src.length - 1 - i] as uint32 << (8 * (i & 3))
     }
     return x
 }
@@ -295,7 +295,7 @@ private fun read_integer(src: span<view uint8>): ec_integer {
 private fun write_integer(dst: span<uint8>, x: ec_integer) {
     val limbs = span<view uint32>(x.words)
     for (var i: usize = 0; i < dst.length; i += 1) {
-        dst[dst.length - 1 - i] = (uint8)(limbs[i >> 2] >> (8 * (i & 3)))
+        dst[dst.length - 1 - i] = (limbs[i >> 2] >> (8 * (i & 3))) as uint8
     }
 }
 
@@ -403,7 +403,7 @@ nodiscard fun p521_shared_secret(dst: span<uint8>, private_key: span<view uint8>
 // Zero is a failure sentinel, since neither r nor s may be zero.
 private fun signature_integer(der: span<view uint8>, offset: mut usize, size: usize): ec_integer {
     if (der.length - offset < 3 || der[offset] != 2) return small(0)
-    var n = (usize)der[offset + 1]
+    var n = der[offset + 1] as usize
     offset += 2
     if (n == 0 || n > size + 1 || n > der.length - offset) return small(0)
     if (der[offset] >= 128) return small(0)
@@ -423,9 +423,9 @@ private fun verify(signature: span<view uint8>, pk: span<view uint8>, digest: sp
     if (signature.length < 8 || signature.length > 139 || signature[0] != 0x30) return false
     var offset: usize = 2
     if (signature[1] == 0x81) {
-        if (signature[2] < 128 || (usize)signature[2] != signature.length - 3) return false
+        if (signature[2] < 128 || signature[2] as usize != signature.length - 3) return false
         offset = 3
-    } else if (signature[1] >= 128 || (usize)signature[1] != signature.length - 2) return false
+    } else if (signature[1] >= 128 || signature[1] as usize != signature.length - 2) return false
     val r = signature_integer(signature, offset, size)
     if (!valid_scalar(r, curve)) return false
     val s = signature_integer(signature, offset, size)

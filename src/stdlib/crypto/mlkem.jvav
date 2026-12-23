@@ -73,10 +73,10 @@ private fun sample_matrix(a: span<uint32>, rho: span<view uint8>, column: usize,
     var state: uint64[25] = {}
     val lanes = span<uint64>(state)
     for (var i: usize = 0; i < 32; i += 1) {
-        lanes[i >> 3] |= (uint64)rho[i] << (8 * (i & 7))
+        lanes[i >> 3] |= rho[i] as uint64 << (8 * (i & 7))
     }
-    lanes[4] = (uint64)column | ((uint64)row << 8) | ((uint64)31 << 16)
-    lanes[20] = (uint64)1 << 63
+    lanes[4] = column as uint64 | (row as uint64 << 8) | (31 as uint64 << 16)
+    lanes[20] = 1 as uint64 << 63
     var count: usize = 0
     while (count < 256) {
         keccak_f1600(lanes)
@@ -87,7 +87,7 @@ private fun sample_matrix(a: span<uint32>, rho: span<view uint8>, column: usize,
             bits |= octet << available
             available += 8
             if (available >= 12) {
-                val value = (uint32)(bits & 4095)
+                val value = (bits & 4095) as uint32
                 bits >>= 12
                 available -= 12
                 if (value < 3329) {
@@ -105,7 +105,7 @@ private fun sample_noise(a: span<uint32>, seed: span<view uint8>, nonce: usize, 
     var input: uint8[33] = {}
     var buffer: uint8[192] = {}
     for (var i: usize = 0; i < 32; i += 1) input[i] = seed[i]
-    input[32] = (uint8)nonce
+    input[32] = nonce as uint8
     shake256(span<uint8>(buffer).subspan(0, 64 * eta), span<view uint8>(input))
     val bytes = span<view uint8>(buffer)
     for (var i: usize = 0; i < 256; i += 1) {
@@ -113,8 +113,8 @@ private fun sample_noise(a: span<uint32>, seed: span<view uint8>, nonce: usize, 
         for (var j: usize = 0; j < eta; j += 1) {
             val x = 2 * eta * i + j
             val y = x + eta
-            diff += (uint32)((bytes[x >> 3] >> (x & 7)) & 1)
-            diff -= (uint32)((bytes[y >> 3] >> (y & 7)) & 1)
+            diff += ((bytes[x >> 3] >> (x & 7)) & 1) as uint32
+            diff -= ((bytes[y >> 3] >> (y & 7)) & 1) as uint32
         }
         a[i] = reduce_q(diff)
     }
@@ -130,11 +130,11 @@ private fun pack_poly(dst: span<uint8>, a: span<uint32>, width: usize) {
     var offset: usize = 0
     for (var i: usize = 0; i < 256; i += 1) {
         var v = a[i]
-        if (width != 12) v = divide_q((v << width) + 1664) & (((uint32)1 << width) - 1)
+        if (width != 12) v = divide_q((v << width) + 1664) & ((1 as uint32 << width) - 1)
         bits |= v << available
         available += width
         while (available >= 8) {
-            dst[offset] = (uint8)bits
+            dst[offset] = bits as uint8
             offset += 1
             bits >>= 8
             available -= 8
@@ -148,15 +148,15 @@ private fun unpack_poly(a: span<uint32>, src: span<view uint8>, width: usize) {
     var offset: usize = 0
     for (var i: usize = 0; i < 256; i += 1) {
         while (available < width) {
-            bits |= (uint32)src[offset] << available
+            bits |= src[offset] as uint32 << available
             offset += 1
             available += 8
         }
-        val v = bits & (((uint32)1 << width) - 1)
+        val v = bits & ((1 as uint32 << width) - 1)
         bits >>= width
         available -= width
         if (width == 12) a[i] = reduce_q(v)
-        else a[i] = (v * 3329 + ((uint32)1 << (width - 1))) >> width
+        else a[i] = (v * 3329 + (1 as uint32 << (width - 1))) >> width
     }
 }
 
@@ -195,7 +195,7 @@ private fun rank(ek_size: usize): usize {
 
 private fun canonical_key(ek: span<view uint8>, k: usize): bool {
     for (var i: usize = 0; i < 384 * k; i += 3) {
-        val pair = (uint32)ek[i] | ((uint32)ek[i + 1] << 8) | ((uint32)ek[i + 2] << 16)
+        val pair = ek[i] as uint32 | (ek[i + 1] as uint32 << 8) | (ek[i + 2] as uint32 << 16)
         if ((pair & 4095) >= 3329 || (pair >> 12) >= 3329) return false
     }
     return true
@@ -227,7 +227,7 @@ nodiscard fun mlkem_keygen(ek: span<uint8>, dk: span<uint8>, seed: span<view uin
     var input: uint8[33] = {}
     var expanded: uint8[64] = {}
     for (var i: usize = 0; i < 32; i += 1) input[i] = seed[i]
-    input[32] = (uint8)k
+    input[32] = k as uint8
     sha3_512(span<uint8>(expanded), span<view uint8>(input))
     val rho = span<view uint8>(expanded).subspan(0, 32)
     val sigma = span<view uint8>(expanded).subspan(32, 32)

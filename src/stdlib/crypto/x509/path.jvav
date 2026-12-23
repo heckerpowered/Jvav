@@ -1,0 +1,118 @@
+namespace std.crypto.x509
+
+import std.memory
+import std.net.wire
+import std.net.hostname
+import std.crypto.der
+
+enum x509_status {
+    success,
+    malformed,
+    invalid_time,
+    wrong_usage,
+    wrong_identity,
+    invalid_ca,
+    too_deep,
+    bad_signature,
+    unknown_ca,
+    short_buffer,
+    name_constraint
+}
+
+/**
+ * Checks a parsed subjectAltName against an ASCII reference DNS name, or a 4- or 16-byte
+ * network-order IP address when ip is true. There is no Common Name fallback.
+ */
+nodiscard fun x509_matches(data: span<view uint8>, cert: view x509_certificate, reference: span<view uint8>, ip: bool): bool {
+    if (!cert.valid || !cert.names.fits(data.length)) return false
+    if (ip && reference.length != 4 && reference.length != 16) return false
+    var names = wire_reader(data, cert.names.start, cert.names.end(), true)
+    while (names.remaining() != 0) {
+        val entry = der_next(names)
+        val name = data.subspan(entry.content.start, entry.content.length)
+        if (ip && entry.tag == 135 && wire_equal(reference, name)) return true
+        if (!ip && entry.tag == 130 && hostname_matches(reference, name)) return true
+    }
+    return false
+}
+
+private fun check_authority(cert: view x509_certificate, now: int64, below: usize): x509_status {
+    if (!cert.ca || !cert.cert_sign || !cert.server_auth) return x509_status.invalid_ca
+    if (now < cert.not_before || now > cert.not_after) return x509_status.invalid_time
+    if (cert.path_length < below) return x509_status.too_deep
+    return x509_status.success
+}
+
+private fun signed_by(chain: span<view uint8>, child: view x509_certificate, issuer: span<view uint8>, parent: view x509_certificate): bool {
+    val key = issuer.subspan(parent.spki.start, parent.spki.length)
+    val message = chain.subspan(child.tbs.start, child.tbs.length)
+    val signature = chain.subspan(child.signature.start, child.signature.length)
+    return x509_verify_signature(key, child.scheme, signature, message, false)
+}
+
+// A cross-signed copy of a local CA can end the chain. The child signature has
+// already been checked with this exact SPKI. Apply the local anchor's constraints
+// to the path below it, without counting the extra copy as an intermediate.
+private fun check_anchor(chain: span<view uint8>, last: view x509_certificate, roots: span<view uint8>, now: int64, below: usize, below_last: usize): x509_status {
+    var anchors = wire_reader(roots, 0, roots.length, true)
+    var failure = x509_status.unknown_ca
+    while (anchors.remaining() != 0) {
+        val item = der_next(anchors)
+        if (item.tag != 48) return x509_status.malformed
+        val root = x509_read(roots, item.encoded.start)
+        if (!root.valid) continue
+        if (last.ca && wire_equal(chain.subspan(last.subject.start, last.subject.length), roots.subspan(root.subject.start, root.subject.length)) && wire_equal(chain.subspan(last.spki.start, last.spki.length), roots.subspan(root.spki.start, root.spki.length))) {
+            val local = check_authority(root, now, below_last)
+            if (local != x509_status.success) failure = local
+            else if (!x509_constraints_allow(chain.subspan(0, last.encoded.start), roots, root)) failure = x509_status.name_constraint
+            else return x509_status.success
+            continue
+        }
+        if (!wire_equal(chain.subspan(last.issuer.start, last.issuer.length), roots.subspan(root.subject.start, root.subject.length))) continue
+        val status = check_authority(root, now, below)
+        if (status != x509_status.success) {
+            failure = status
+            continue
+        }
+        if (signed_by(chain, last, roots, root)) {
+            if (x509_constraints_allow(chain, roots, root)) return x509_status.success
+            failure = x509_status.name_constraint
+            continue
+        }
+        failure = x509_status.bad_signature
+    }
+    return failure
+}
+
+/**
+ * Validates an ordered, leaf-first TLS server chain and reference identity at now (Unix seconds).
+ * Both chain and the independent local trust bundle are concatenated DER certificates. The last
+ * peer certificate may be the anchor. Issuer names must match byte-for-byte. Supports at most
+ * 16 peer certificates, checks CA path lengths and key purposes, and does no network fetching,
+ * path discovery or revocation checking. Inputs must stay unchanged throughout validation.
+ */
+nodiscard fun x509_verify_chain(chain: span<view uint8>, roots: span<view uint8>, reference: span<view uint8>, ip: bool, now: int64): x509_status {
+    var current = x509_read(chain, 0)
+    if (!current.valid) return x509_status.malformed
+    if (now < current.not_before || now > current.not_after) return x509_status.invalid_time
+    if (current.ca || !current.digital_signature || !current.server_auth) return x509_status.wrong_usage
+    if (!x509_matches(chain, current, reference, ip)) return x509_status.wrong_identity
+    var below: usize = 0
+    var below_last: usize = 0
+    var count: usize = 1
+    while (current.encoded.end() < chain.length) {
+        if (count >= 16) return x509_status.too_deep
+        val parent = x509_read(chain, current.encoded.end())
+        if (!parent.valid) return x509_status.malformed
+        if (!der_equal(chain, current.issuer, parent.subject)) return x509_status.unknown_ca
+        val status = check_authority(parent, now, below)
+        if (status != x509_status.success) return status
+        if (!signed_by(chain, current, chain, parent)) return x509_status.bad_signature
+        if (!x509_constraints_allow(chain.subspan(0, parent.encoded.start), chain, parent)) return x509_status.name_constraint
+        below_last = below
+        if (!der_equal(chain, parent.issuer, parent.subject)) below += 1
+        count += 1
+        current = parent
+    }
+    return check_anchor(chain, current, roots, now, below, below_last)
+}

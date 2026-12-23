@@ -9,7 +9,7 @@ import std.crypto.sha2
 // in little-endian order with one spare limb for the final subtraction.
 private fun load(dst: span<uint32>, src: span<view uint8>) {
     for (var i: usize = 0; i < src.length; i += 1) {
-        dst[i >> 2] |= (uint32)src[src.length - 1 - i] << (8 * (i & 3))
+        dst[i >> 2] |= src[src.length - 1 - i] as uint32 << (8 * (i & 3))
     }
 }
 
@@ -26,8 +26,8 @@ private fun reduce_once(x: span<uint32>, n: span<uint32>) {
     if (less(x, n)) return
     var borrow: uint64 = 0
     for (var i: usize = 0; i < n.length; i += 1) {
-        val v = (uint64)x[i] - (uint64)n[i] - borrow
-        x[i] = (uint32)v
+        val v = x[i] as uint64 - n[i] as uint64 - borrow
+        x[i] = v as uint32
         borrow = v >> 63
     }
 }
@@ -40,18 +40,18 @@ private fun multiply(a: span<uint32>, b: span<uint32>, n: span<uint32>, factor: 
     for (var i: usize = 0; i < n.length; i += 1) {
         var carry: uint64 = 0
         for (var j: usize = 0; j < n.length; j += 1) {
-            val v = (uint64)a[j] * (uint64)b[i] + (uint64)t[j] + carry
-            t[j] = (uint32)v
+            val v = a[j] as uint64 * b[i] as uint64 + t[j] as uint64 + carry
+            t[j] = v as uint32
             carry = v >> 32
         }
         val q = t[0] * factor
-        carry = ((uint64)q * (uint64)n[0] + (uint64)t[0]) >> 32
+        carry = (q as uint64 * n[0] as uint64 + t[0] as uint64) >> 32
         for (var j: usize = 1; j < n.length; j += 1) {
-            val v = (uint64)q * (uint64)n[j] + (uint64)t[j] + carry
-            t[j - 1] = (uint32)v
+            val v = q as uint64 * n[j] as uint64 + t[j] as uint64 + carry
+            t[j - 1] = v as uint32
             carry = v >> 32
         }
-        t[n.length - 1] = (uint32)carry
+        t[n.length - 1] = carry as uint32
     }
     reduce_once(t, n)
     for (var i: usize = 0; i < n.length; i += 1) a[i] = t[i]
@@ -94,7 +94,7 @@ private fun recover(dst: span<uint8>, signature: span<view uint8>, modulus: span
         e >>= 1
         if (e != 0) multiply(base, base, n, -inverse)
     }
-    for (var i: usize = 0; i < size; i += 1) dst[size - 1 - i] = (uint8)(result[i >> 2] >> (8 * (i & 3)))
+    for (var i: usize = 0; i < size; i += 1) dst[size - 1 - i] = (result[i >> 2] >> (8 * (i & 3))) as uint8
     return true
 }
 
@@ -106,8 +106,8 @@ private fun pkcs1(em: span<view uint8>, digest: span<view uint8>): bool {
     if (size == 48) algorithm = 2
     if (size == 64) algorithm = 3
     val prefix: uint8[19] = {
-        0x30, (uint8)(size + 17), 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01,
-        0x65, 0x03, 0x04, 0x02, algorithm, 0x05, 0, 0x04, (uint8)size
+        0x30, (size + 17) as uint8, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01,
+        0x65, 0x03, 0x04, 0x02, algorithm, 0x05, 0, 0x04, size as uint8
     }
     val separator = em.length - size - 20
     if (em[0] != 0 || em[1] != 1 || separator < 10 || em[separator] != 0) return false
@@ -136,7 +136,7 @@ private fun pss<T>(encoded: span<view uint8>, first: uint8, digest: span<view ui
         unused = 0
     }
     val em = encoded.subspan(start, encoded.length - start)
-    val mask = (uint8)(255 >> unused)
+    val mask = (255 >> unused) as uint8
     if (em[em.length - 1] != 0xbc || (em[0] & ~mask) != 0) return false
     val db_len = em.length - size - 1
     val hash = em.subspan(db_len, size)
@@ -148,7 +148,7 @@ private fun pss<T>(encoded: span<view uint8>, first: uint8, digest: span<view ui
     var offset: usize = 0
     while (offset < db_len) {
         // At most 32 digest blocks for an 8192-bit key.
-        counter[3] = (uint8)(offset / size)
+        counter[3] = (offset / size) as uint8
         var mgf = initial
         mgf.update(hash)
         mgf.update(span<view uint8>(counter))

@@ -111,14 +111,15 @@ set(library_entries "")
 foreach(module IN ITEMS
     algorithm/algorithm algorithm/ordering algorithm/ranges ascii/ascii atomic/atomic bit/bit build/project functional/functional
     crypto/primitives crypto/field25519 crypto/field25519.extension crypto/x25519
-    crypto/aes crypto/sha2 crypto/sha3 crypto/ed25519 crypto/mlkem
+    crypto/aes crypto/sha2 crypto/sha3 crypto/ed25519 crypto/mlkem crypto/mldsa
     crypto/hmac crypto/hkdf crypto/tls13 crypto/aes_gcm crypto/aes_ccm
     crypto/chacha20 crypto/poly1305 crypto/chacha20_poly1305
     crypto/nist crypto/rsa crypto/hybrid
-    crypto/random crypto/random_posix crypto/random_windows crypto/keygen
+    crypto/x509/der crypto/x509/pem crypto/x509/keys crypto/x509/certificate crypto/x509/constraints crypto/x509/path
+    crypto/random crypto/random_posix crypto/random_mobile crypto/random_windows crypto/keygen
     cryptography/storage cryptography/bytes cryptography/hash cryptography/mac
     cryptography/random cryptography/aead cryptography/keys cryptography/x25519.extension
-    cryptography/ecdh cryptography/verify cryptography/ml_kem
+    cryptography/ecdh cryptography/verify cryptography/ml_kem cryptography/ml_dsa
     collections/vector collections/maps collections/tree collections/queues collections/list collections/bit_set sequence/sequence
     format/integer format/print intrinsic/intrinsic
     intrinsic/architecture intrinsic/aarch64/aarch64 intrinsic/aarch64/abi

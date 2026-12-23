@@ -118,6 +118,20 @@ All lengths are byte counts. Copy an incremental hash to continue on different s
 
 ## Signatures and key agreement
 
+Use [`ml_dsa`](ml_dsa.jvav) on hosted targets for post-quantum signatures. Verification takes the public key alone. For a complete authenticated connection, use the [TLS or HTTPS client](../net/README.md#reuse-configuration).
+
+```jvav
+import std.cryptography
+
+fun signed_text(): bool {
+    val key = try ml_dsa.create()
+    val signature = try key.sign_data("你好", "app")
+    return ml_dsa.verify_data(key.public_key, "你好", signature, "app")
+}
+```
+
+`create()` defaults to ML-DSA-65. Select `ml_dsa_algorithm.ml_dsa_44` or `ml_dsa_algorithm.ml_dsa_87` explicitly for the other parameter sets. Restore a signing key with `ml_dsa.from_seed(seed, algorithm)` using a secret 32-byte seed. Signing draws fresh randomness. The optional context defaults to empty, takes at most 255 UTF-8 bytes and must match on verification. Keep the expanded private key secret and clear it when retired.
+
 ```jvav
 import std.cryptography
 

@@ -1,0 +1,62 @@
+// jvav:target hosted
+namespace std.cryptography
+
+import std.crypto.mldsa
+
+enum ml_dsa_algorithm {
+    ml_dsa_44,
+    ml_dsa_65,
+    ml_dsa_87
+}
+
+/** A signing key pair. The expanded private key is sensitive and should be cleared on retirement. */
+class ml_dsa {
+    val public_key: crypto_bytes
+    val private_key: crypto_bytes
+
+    /** Creates a fresh signing key. ML-DSA-65 is the default. */
+    nodiscard static fun create(algorithm: ml_dsa_algorithm = ml_dsa_algorithm.ml_dsa_65): ml_dsa {
+        val seed = try random_number_generator.get_bytes(32)
+        return try from_seed(seed, algorithm)
+    }
+
+    /** Regenerates a key from a secret 32-byte seed and its original parameter set. */
+    nodiscard static fun from_seed(seed: crypto_bytes, algorithm: ml_dsa_algorithm = ml_dsa_algorithm.ml_dsa_65): ml_dsa {
+        if (seed.size() != 32) throw crypto_error.invalid_length
+        var pk: usize = 1952
+        var sk: usize = 4032
+        if (algorithm == ml_dsa_algorithm.ml_dsa_44) {
+            pk = 1312
+            sk = 2560
+        } else if (algorithm == ml_dsa_algorithm.ml_dsa_87) {
+            pk = 2592
+            sk = 4896
+        }
+        val pub = crypto_bytes.create(pk)
+        val secret = crypto_bytes.create(sk)
+        if (!mldsa_keygen(pub.writable, secret.writable, seed.bytes)) throw crypto_error.invalid_key
+        return ml_dsa(pub, secret)
+    }
+
+    /** Signs text or bytes with fresh randomness. The optional UTF-8 context may occupy up to 255 bytes. */
+    nodiscard fun sign_data<T>(data: T, context: string_view = ""): crypto_bytes {
+        val input = as_bytes(data)
+        val ctx = crypto_bytes.from_utf8(context)
+        if (ctx.size() > 255) throw crypto_error.invalid_length
+        var n: usize = 3309
+        if (this.public_key.size() == 1312) n = 2420
+        else if (this.public_key.size() == 2592) n = 4627
+        else if (this.public_key.size() != 1952) throw crypto_error.invalid_key
+        val random = try random_number_generator.get_bytes(32)
+        val signature = crypto_bytes.create(n)
+        if (!mldsa_sign(signature.writable, this.private_key.bytes, input.bytes, ctx.bytes, random.bytes)) throw crypto_error.invalid_key
+        return signature
+    }
+
+    /** Verifies with only the raw public key. Invalid encodings or a different context return false. */
+    nodiscard static fun verify_data<T>(public_key: crypto_bytes, data: T, signature: crypto_bytes, context: string_view = ""): bool {
+        val input = as_bytes(data)
+        val ctx = crypto_bytes.from_utf8(context)
+        return mldsa_verify(signature.bytes, public_key.bytes, input.bytes, ctx.bytes)
+    }
+}

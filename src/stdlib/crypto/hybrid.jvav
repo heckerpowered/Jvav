@@ -66,7 +66,8 @@ struct hybrid_layout {
     }
 }
 
-private fun layout(group: uint16): hybrid_layout {
+/** Returns the RFC 10024 component lengths. All sizes are zero for an unsupported group. */
+fun tls13_hybrid_layout(group: uint16): hybrid_layout {
     if (group == x25519_mlkem768) return hybrid_layout(32, 32, 1184, 1088, 2400, true)
     if (group == secp256r1_mlkem768) return hybrid_layout(65, 32, 1184, 1088, 2400, false)
     if (group == secp384r1_mlkem1024) return hybrid_layout(97, 48, 1568, 1568, 3168, false)
@@ -95,7 +96,7 @@ private fun agree(group: uint16, dst: span<uint8>, private_key: span<view uint8>
  */
 nodiscard fun tls13_hybrid_client_share(group: uint16, dst: span<uint8>, dk: span<uint8>,
                                        private_key: span<view uint8>, seed: span<view uint8>): bool {
-    val l = layout(group)
+    val l = tls13_hybrid_layout(group)
     if (l.point_size == 0 || private_key.length != l.scalar_size || seed.length != 64) return false
     if (dk.length != l.dk_size || dst.length != l.point_size + l.ek_size) return false
     if (!public_share(group, dst.subspan(l.point_offset(l.ek_size), l.point_size), private_key)) return false
@@ -111,7 +112,7 @@ nodiscard fun tls13_hybrid_client_share(group: uint16, dst: span<uint8>, dk: spa
 nodiscard fun tls13_hybrid_server_share(group: uint16, dst: span<uint8>, secret: span<uint8>,
                                        private_key: span<view uint8>, client: span<view uint8>,
                                        coins: span<view uint8>): hybrid_status {
-    val l = layout(group)
+    val l = tls13_hybrid_layout(group)
     if (l.point_size == 0 || private_key.length != l.scalar_size || coins.length != 32 ||
         dst.length != l.point_size + l.ct_size || secret.length != l.scalar_size + 32)
         return hybrid_status.internal_error
@@ -147,7 +148,7 @@ nodiscard fun tls13_hybrid_server_share(group: uint16, dst: span<uint8>, secret:
  */
 nodiscard fun tls13_hybrid_finish(group: uint16, secret: span<uint8>, private_key: span<view uint8>,
                                  dk: span<view uint8>, server: span<view uint8>): hybrid_status {
-    val l = layout(group)
+    val l = tls13_hybrid_layout(group)
     if (l.point_size == 0 || private_key.length != l.scalar_size ||
         dk.length != l.dk_size || secret.length != l.scalar_size + 32) return hybrid_status.internal_error
     if (server.length != l.point_size + l.ct_size) return hybrid_status.illegal_parameter

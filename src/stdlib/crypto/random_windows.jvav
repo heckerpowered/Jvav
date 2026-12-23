@@ -12,5 +12,5 @@ extern "system" {
  */
 unsafe fun random_chunk(dst: uint8*, length: usize): bool {
     // BCRYPT_USE_SYSTEM_PREFERRED_RNG with a null algorithm handle.
-    unsafe { return BCryptGenRandom(0, dst, (uint32)length, 2) == 0 }
+    unsafe { return BCryptGenRandom(0, dst, length as uint32, 2) == 0 }
 }

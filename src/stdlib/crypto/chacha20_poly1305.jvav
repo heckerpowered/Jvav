@@ -45,7 +45,7 @@ nodiscard fun chacha20_poly1305_seal(dst: span<uint8>, key: span<view uint8>, no
 nodiscard fun chacha20_poly1305_open(dst: span<uint8>, key: span<view uint8>, nonce: span<view uint8>,
                                      aad: span<view uint8>, sealed: span<view uint8>): bool {
     if (sealed.length < 16 || sealed.length - 16 != dst.length) return false
-    if ((uint64)dst.length > (uint64)0xffffffff * 64) return false
+    if (dst.length as uint64 > 0xffffffff as uint64 * 64) return false
     val ciphertext = sealed.subspan(0, dst.length)
     var tag: uint8[16] = {}
     if (!authenticate(span<uint8>(tag), key, nonce, aad, ciphertext)) return false

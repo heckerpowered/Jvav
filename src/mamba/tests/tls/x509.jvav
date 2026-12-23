@@ -1,0 +1,29 @@
+import std.memory
+import std.crypto.x509
+
+unsafe fun validate_chain(chain: view uint8*, n: usize, roots: view uint8*, m: usize, name: view uint8*, size: usize, ip: int, now: int64): int {
+    unsafe {
+        val status = x509_verify_chain(span<view uint8>(chain, n), span<view uint8>(roots, m), span<view uint8>(name, size), ip != 0, now)
+        if (status == x509_status.success) return 0
+        if (status == x509_status.malformed) return 1
+        if (status == x509_status.invalid_time) return 2
+        if (status == x509_status.wrong_usage) return 3
+        if (status == x509_status.wrong_identity) return 4
+        if (status == x509_status.invalid_ca) return 5
+        if (status == x509_status.too_deep) return 6
+        if (status == x509_status.bad_signature) return 7
+        if (status == x509_status.name_constraint) return 9
+        return 8
+    }
+}
+
+unsafe fun x509_check_signature(key: view uint8*, n: usize, scheme: uint16, sig: view uint8*, m: usize, msg: view uint8*, size: usize, tls: int): int {
+    unsafe {
+        if (x509_verify_signature(span<view uint8>(key, n), scheme, span<view uint8>(sig, m), span<view uint8>(msg, size), tls != 0)) return 1
+        return 0
+    }
+}
+
+unsafe fun pem_decode(dst: uint8*, capacity: usize, text: view uint8*, size: usize): usize {
+    unsafe { return x509_decode_pem(span<uint8>(dst, capacity), span<view uint8>(text, size)) }
+}

@@ -1,0 +1,600 @@
+namespace std.crypto.mldsa
+
+import std.memory
+import std.crypto
+import std.crypto.sha3
+
+// FIPS 204, Tables 1 and 2. Signature length is unambiguous across the
+// three parameter sets. Key lengths are always checked independently.
+/** Describes one FIPS 204 parameter set. All encoded sizes are in bytes. */
+struct mldsa_parameters {
+    val k: usize
+    val l: usize
+    val eta: uint32
+    val tau: usize
+    val beta: uint32
+    val gamma1: uint32
+    val gamma2: uint32
+    val omega: usize
+    val challenge_bytes: usize
+    val public_bytes: usize
+    val private_bytes: usize
+    val signature_bytes: usize
+
+    view fun eta_bits(): usize {
+        if (this.eta == 2) return 3
+        return 4
+    }
+    view fun z_bits(): usize {
+        if (this.gamma1 == 131072) return 18
+        return 20
+    }
+    view fun high_bits(): usize {
+        if (this.gamma2 == 95232) return 6
+        return 4
+    }
+}
+
+private fun parameters(signature_bytes: usize): mldsa_parameters {
+    if (signature_bytes == 2420) return mldsa_parameters(4, 4, 2, 39, 78, 131072, 95232, 80, 32, 1312, 2560, 2420)
+    if (signature_bytes == 3309) return mldsa_parameters(6, 5, 4, 49, 196, 524288, 261888, 55, 48, 1952, 4032, 3309)
+    return mldsa_parameters(8, 7, 2, 60, 120, 524288, 261888, 75, 64, 2592, 4896, 4627)
+}
+
+// The samplers consume an unbounded SHAKE stream. Absorb the message
+// directly, including the domain and context, without a concatenation.
+/** SHAKE cursor for the ML-DSA samplers. Use 168 for SHAKE128, 136 for SHAKE256. */
+struct mldsa_xof {
+    var lanes: uint64[25]
+    val rate: usize
+    var pos: usize
+
+    mut fun absorb_byte(byte: uint8) {
+        val i = this.pos
+        span<uint64>(this.lanes)[i >> 3] ^= byte as uint64 << (8 * (i & 7))
+        this.pos += 1
+        if (this.pos == this.rate) {
+            keccak_f1600(span<uint64>(this.lanes))
+            this.pos = 0
+        }
+    }
+    mut fun absorb(src: span<view uint8>) {
+        for (var i: usize = 0; i < src.length; i += 1) this.absorb_byte(src[i])
+    }
+    mut fun finish() {
+        val i = this.pos
+        span<uint64>(this.lanes)[i >> 3] ^= 31 as uint64 << (8 * (i & 7))
+        span<uint64>(this.lanes)[(this.rate >> 3) - 1] ^= 1 as uint64 << 63
+        this.pos = this.rate
+    }
+    mut fun next_byte(): uint8 {
+        if (this.pos == this.rate) {
+            keccak_f1600(span<uint64>(this.lanes))
+            this.pos = 0
+        }
+        val i = this.pos
+        this.pos += 1
+        return (span<uint64>(this.lanes)[i >> 3] >> (8 * (i & 7))) as uint8
+    }
+    mut fun clear() {
+        for (var i: usize = 0; i < 25; i += 1) {
+            unsafe {
+                val word = &this.lanes[i] as volatile uint64*
+                *word = 0
+            }
+        }
+        this.pos = 0
+    }
+    mut fun digest(out: span<uint8>) {
+        this.finish()
+        for (var i: usize = 0; i < out.length; i += 1) out[i] = this.next_byte()
+        this.clear()
+    }
+}
+
+private fun shake(rate: usize): mldsa_xof {
+    val z: uint64 = 0
+    return mldsa_xof({z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z}, rate, 0)
+}
+
+private fun wipe(a: span<uint32>) {
+    for (var i: usize = 0; i < a.length; i += 1) {
+        unsafe {
+            val word = &a[i] as volatile uint32*
+            *word = 0
+        }
+    }
+}
+
+// All polynomial operations use ordinary residues in [0,q). Products
+// fit in 46 bits. Center only at packing, rounding and norm checks.
+constexpr val mldsa_q: uint32 = 8380417
+private fun add(a: uint32, b: uint32): uint32 {
+    val t = a + b - mldsa_q
+    return t + (mldsa_q & (0 - (t >> 31)))
+}
+private fun sub(a: uint32, b: uint32): uint32 {
+    val t = a - b
+    return t + (mldsa_q & (0 - (t >> 31)))
+}
+private fun mul(a: uint32, b: uint32): uint32 = ((a as uint64 * b as uint64) % 8380417) as uint32
+private fun centered(a: uint32): int = a as int - (mldsa_q as int & -((a > 4190208) as int))
+private fun magnitude(a: int): uint32 {
+    val sign = -((a < 0) as int)
+    return ((a ^ sign) - sign) as uint32
+}
+
+private fun roots(z: span<uint32>) {
+    // z[BitRev8(i)] = 1753^i mod q.
+    var power: uint32 = 1
+    for (var i: usize = 0; i < 256; i += 1) {
+        var index: usize = 0
+        for (var j: usize = 0; j < 8; j += 1) index = (index << 1) | ((i >> j) & 1)
+        z[index] = power
+        power = mul(power, 1753)
+    }
+}
+
+private fun ntt(a: span<uint32>, z: span<uint32>) {
+    var root: usize = 0
+    for (var n: usize = 128; n != 0; n >>= 1) {
+        for (var base: usize = 0; base < 256; base += 2 * n) {
+            root += 1
+            val factor = z[root]
+            for (var j = base; j < base + n; j += 1) {
+                val t = mul(factor, a[j + n])
+                val x = a[j]
+                a[j + n] = sub(x, t)
+                a[j] = add(x, t)
+            }
+        }
+    }
+}
+
+private fun inverse_ntt(a: span<uint32>, z: span<uint32>) {
+    var root: usize = 256
+    for (var n: usize = 1; n < 256; n <<= 1) {
+        for (var base: usize = 0; base < 256; base += 2 * n) {
+            root -= 1
+            val factor = mldsa_q - z[root]
+            for (var j = base; j < base + n; j += 1) {
+                val x = a[j]
+                val y = a[j + n]
+                a[j] = add(x, y)
+                a[j + n] = mul(factor, sub(x, y))
+            }
+        }
+    }
+    for (var i: usize = 0; i < 256; i += 1) a[i] = mul(a[i], 8347681)
+}
+
+private fun matrix_row(out: span<uint32>, rho: span<view uint8>, row: usize, v: span<uint32>, p: view mldsa_parameters, z: span<uint32>) {
+    for (var j: usize = 0; j < 256; j += 1) out[j] = 0
+    for (var column: usize = 0; column < p.l; column += 1) {
+        var x = shake(168)
+        x.absorb(rho)
+        x.absorb_byte(column as uint8)
+        x.absorb_byte(row as uint8)
+        x.finish()
+        val a = v.subspan(256 * column, 256)
+        var j: usize = 0
+        while (j < 256) {
+            val lo = x.next_byte() as uint32
+            val mid = x.next_byte() as uint32
+            val hi = x.next_byte() as uint32 & 127
+            val r = lo | (mid << 8) | (hi << 16)
+            if (r < mldsa_q) {
+                out[j] = add(out[j], mul(a[j], r))
+                j += 1
+            }
+        }
+    }
+    inverse_ntt(out, z)
+}
+
+private fun sample_small(a: span<uint32>, seed: span<view uint8>, nonce: usize, eta: uint32) {
+    var x = shake(136)
+    x.absorb(seed)
+    x.absorb_byte(nonce as uint8)
+    x.absorb_byte((nonce >> 8) as uint8)
+    x.finish()
+    var j: usize = 0
+    while (j < 256) {
+        val byte = x.next_byte() as uint32
+        for (var s = 0; s < 8 && j < 256; s += 4) {
+            val t = (byte >> s) & 15
+            if (eta == 2 && t < 15) {
+                a[j] = sub(eta, t % 5)
+                j += 1
+            } else if (eta == 4 && t < 9) {
+                a[j] = sub(eta, t)
+                j += 1
+            }
+        }
+    }
+    x.clear()
+}
+
+private fun challenge(c: span<uint32>, hash: span<view uint8>, p: view mldsa_parameters, z: span<uint32>) {
+    var x = shake(136)
+    x.absorb(hash)
+    x.finish()
+    var signs: uint64 = 0
+    for (var i: usize = 0; i < 8; i += 1) signs |= x.next_byte() as uint64 << (8 * i)
+    for (var i: usize = 0; i < 256; i += 1) c[i] = 0
+    for (var i = 256 - p.tau; i < 256; i += 1) {
+        var j = x.next_byte() as usize
+        while (j > i) j = x.next_byte() as usize
+        c[i] = c[j]
+        c[j] = 1
+        if ((signs & 1) != 0) c[j] = mldsa_q - 1
+        signs >>= 1
+    }
+    x.clear()
+    ntt(c, z)
+}
+
+// With bound zero this is SimpleBitPack. Otherwise encode bound minus
+// the centered coefficient, low bit first (FIPS 204, Algorithms 16–19).
+private fun encode(out: span<uint8>, a: span<uint32>, width: usize, bound: uint32) {
+    var bits: uint32 = 0
+    var available: usize = 0
+    var pos: usize = 0
+    for (var i: usize = 0; i < 256; i += 1) {
+        var value = a[i]
+        if (bound != 0) value = bound - centered(value) as uint32
+        bits |= value << available
+        available += width
+        while (available >= 8) {
+            out[pos] = bits as uint8
+            pos += 1
+            bits >>= 8
+            available -= 8
+        }
+    }
+}
+
+private fun decode(a: span<uint32>, src: span<view uint8>, width: usize, bound: uint32): bool {
+    var bits: uint32 = 0
+    var available: usize = 0
+    var pos: usize = 0
+    val mask = (1 as uint32 << width) - 1
+    var invalid: uint32 = 0
+    for (var i: usize = 0; i < 256; i += 1) {
+        while (available < width) {
+            bits |= src[pos] as uint32 << available
+            pos += 1
+            available += 8
+        }
+        val value = bits & mask
+        if (bound == 0) a[i] = value
+        else {
+            invalid |= (value > 2 * bound) as uint32
+            a[i] = sub(bound, value)
+        }
+        bits >>= width
+        available -= width
+    }
+    return invalid == 0
+}
+
+// Division at the upper boundary rounds to zero, with a negative
+// low part relative to q rather than to q-1.
+private fun high(a: uint32, gamma: uint32): uint32 {
+    val width = 2 * gamma
+    val h = (a + gamma - 1) / width
+    return h & -((h * width != mldsa_q - 1) as uint32)
+}
+
+private fun low(a: uint32, gamma: uint32): int = centered(sub(a, high(a, gamma) * (2 * gamma)))
+
+private fun message_hash(mu: span<uint8>, tr: span<view uint8>, message: span<view uint8>, context: span<view uint8>) {
+    var x = shake(136)
+    x.absorb(tr)
+    x.absorb_byte(0)
+    x.absorb_byte(context.length as uint8)
+    x.absorb(context)
+    x.absorb(message)
+    x.digest(mu)
+}
+
+/**
+ * Derives the standard ML-DSA public and expanded private keys from a fresh, uniformly random
+ * 32-byte seed. Use distinct buffers. The exact public/private sizes for ML-DSA-44, -65 and
+ * -87 are 1312/2560, 1952/4032 and 2592/4896 bytes. Invalid lengths leave both outputs intact.
+ */
+nodiscard fun mldsa_keygen(pk: span<uint8>, sk: span<uint8>, seed: span<view uint8>): bool {
+    var size: usize = 4627
+    if (pk.length == 1312) size = 2420
+    if (pk.length == 1952) size = 3309
+    val p = parameters(size)
+    if (seed.length != 32 || pk.length != p.public_bytes || sk.length != p.private_bytes) return false
+    var material: uint8[128] = {}
+    var x = shake(136)
+    x.absorb(seed)
+    x.absorb_byte(p.k as uint8)
+    x.absorb_byte(p.l as uint8)
+    x.digest(span<uint8>(material))
+    val rho = span<view uint8>(material).subspan(0, 32)
+    val noise = span<view uint8>(material).subspan(32, 64)
+    for (var i: usize = 0; i < 32; i += 1) {
+        pk[i] = rho[i]
+        sk[i] = rho[i]
+        sk[32 + i] = material[96 + i]
+    }
+
+    var table: uint32[256] = {}
+    val z = span<uint32>(table)
+    roots(z)
+    var first: uint32[1792] = {}
+    val s1 = span<uint32>(first)
+    val step = 32 * p.eta_bits()
+    for (var i: usize = 0; i < p.l; i += 1) {
+        val s = s1.subspan(256 * i, 256)
+        sample_small(s, noise, i, p.eta)
+        encode(sk.subspan(128 + step * i, step), s, p.eta_bits(), p.eta)
+        ntt(s, z)
+    }
+    var other: uint32[256] = {}
+    var product: uint32[256] = {}
+    val s2 = span<uint32>(other)
+    val t = span<uint32>(product)
+    val tail = 128 + (p.l + p.k) * step
+    for (var i: usize = 0; i < p.k; i += 1) {
+        sample_small(s2, noise, p.l + i, p.eta)
+        encode(sk.subspan(128 + (p.l + i) * step, step), s2, p.eta_bits(), p.eta)
+        matrix_row(t, rho, i, s1, p, z)
+        for (var j: usize = 0; j < 256; j += 1) {
+            val value = add(t[j], s2[j])
+            t[j] = (value + 4095) >> 13
+            s2[j] = sub(value, t[j] << 13)
+        }
+        encode(pk.subspan(32 + i * 320, 320), t, 10, 0)
+        encode(sk.subspan(tail + i * 416, 416), s2, 13, 4096)
+    }
+    unsafe { shake256(sk.subspan(64, 64), span<view uint8>(pk.data, pk.length)) }
+    secure_zero(span<uint8>(material))
+    wipe(s1)
+    wipe(s2)
+    wipe(t)
+    return true
+}
+
+private fun apply_hint(a: uint32, gamma: uint32): uint32 {
+    val h = high(a, gamma)
+    val count = (mldsa_q - 1) / (2 * gamma)
+    if (low(a, gamma) > 0) return (h + 1) % count
+    return (h + count - 1) % count
+}
+
+/**
+ * Verifies a pure ML-DSA signature for the exact message and context (0–255 bytes). Supply the
+ * raw public key. Signature sizes are 2420, 3309 and 4627 bytes for ML-DSA-44, -65 and -87.
+ * Noncanonical hints, out-of-range responses and mismatched parameter sets return false.
+ */
+nodiscard fun mldsa_verify(signature: span<view uint8>, pk: span<view uint8>, message: span<view uint8>, context: span<view uint8>): bool {
+    val p = parameters(signature.length)
+    if (signature.length != p.signature_bytes || pk.length != p.public_bytes || context.length > 255) return false
+    val c = signature.subspan(0, p.challenge_bytes)
+    val hints = signature.subspan(signature.length - p.omega - p.k, p.omega + p.k)
+    var table: uint32[256] = {}
+    val z = span<uint32>(table)
+    roots(z)
+    var response: uint32[1792] = {}
+    val v = span<uint32>(response)
+    val step = p.z_bits() * 32
+    for (var i: usize = 0; i < p.l; i += 1) {
+        val a = v.subspan(256 * i, 256)
+        if (!decode(a, signature.subspan(p.challenge_bytes + i * step, step), p.z_bits(), p.gamma1)) return false
+        for (var j: usize = 0; j < 256; j += 1) {
+            if (magnitude(centered(a[j])) >= p.gamma1 - p.beta) return false
+        }
+        ntt(a, z)
+    }
+
+    var tr: uint8[64] = {}
+    var mu: uint8[64] = {}
+    shake256(span<uint8>(tr), pk)
+    message_hash(span<uint8>(mu), span<view uint8>(tr), message, context)
+    var x = shake(136)
+    x.absorb(span<view uint8>(mu))
+    var ball: uint32[256] = {}
+    val cp = span<uint32>(ball)
+    challenge(cp, c, p, z)
+    val rho = pk.subspan(0, 32)
+    var product: uint32[256] = {}
+    var scaled: uint32[256] = {}
+    var packed: uint8[192] = {}
+    val w = span<uint32>(product)
+    val t = span<uint32>(scaled)
+    var used: usize = 0
+    for (var row: usize = 0; row < p.k; row += 1) {
+        matrix_row(w, rho, row, v, p, z)
+        if (!decode(t, pk.subspan(32 + row * 320, 320), 10, 0)) return false
+        for (var j: usize = 0; j < 256; j += 1) t[j] = (t[j] << 13) % mldsa_q
+        ntt(t, z)
+        for (var j: usize = 0; j < 256; j += 1) t[j] = mul(t[j], cp[j])
+        inverse_ntt(t, z)
+        val end = hints[p.omega + row] as usize
+        if (end < used || end > p.omega) return false
+        for (var j: usize = 0; j < 256; j += 1) {
+            val value = sub(w[j], t[j])
+            if (used < end && hints[used] as usize == j) {
+                w[j] = apply_hint(value, p.gamma2)
+                used += 1
+            } else w[j] = high(value, p.gamma2)
+        }
+        if (used != end) return false
+        encode(span<uint8>(packed), w, p.high_bits(), 0)
+        x.absorb(span<view uint8>(packed).subspan(0, 32 * p.high_bits()))
+    }
+    for (var i = used; i < p.omega; i += 1) {
+        if (hints[i] != 0) return false
+    }
+    val expected = span<uint8>(tr).subspan(0, p.challenge_bytes)
+    x.digest(expected)
+    return constant_time_equal(c, span<view uint8>(tr).subspan(0, p.challenge_bytes))
+}
+
+// A secret polynomial is decoded once, then kept in NTT form across retries.
+private fun unpack_secret(v: span<uint32>, data: span<view uint8>, count: usize, width: usize, bound: uint32, z: span<uint32>): bool {
+    val stride = width * 32
+    for (var i: usize = 0; i < count; i += 1) {
+        val a = v.subspan(256 * i, 256)
+        if (!decode(a, data.subspan(i * stride, stride), width, bound)) return false
+        ntt(a, z)
+    }
+    return true
+}
+
+private fun mask_poly(y: span<uint32>, seed: span<view uint8>, nonce: usize, p: view mldsa_parameters) {
+    var x = shake(136)
+    x.absorb(seed)
+    x.absorb_byte(nonce as uint8)
+    x.absorb_byte((nonce >> 8) as uint8)
+    var bytes: uint8[640] = {}
+    val n = p.z_bits() * 32
+    x.digest(span<uint8>(bytes).subspan(0, n))
+    // The full 18- or 20-bit range is valid for a mask.
+    discard decode(y, span<view uint8>(bytes).subspan(0, n), p.z_bits(), p.gamma1)
+    secure_zero(span<uint8>(bytes))
+}
+
+private fun challenge_product(out: span<uint32>, c: span<uint32>, secret: span<uint32>, z: span<uint32>) {
+    for (var i: usize = 0; i < 256; i += 1) out[i] = mul(c[i], secret[i])
+    inverse_ntt(out, z)
+}
+
+private fun sign_attempt(sig: span<uint8>, mu: span<view uint8>, rho: span<view uint8>, mask_seed: span<view uint8>, nonce: usize, p: view mldsa_parameters, s1: span<uint32>, s2: span<uint32>, t0: span<uint32>, z: span<uint32>, y: span<uint32>, v: span<uint32>, w: span<uint32>): bool {
+    for (var i: usize = 0; i < p.l; i += 1) {
+        val a = y.subspan(256 * i, 256)
+        val b = v.subspan(256 * i, 256)
+        mask_poly(a, mask_seed, nonce + i, p)
+        for (var j: usize = 0; j < 256; j += 1) b[j] = a[j]
+        ntt(b, z)
+    }
+    var x = shake(136)
+    x.absorb(mu)
+    var temp: uint32[256] = {}
+    val t = span<uint32>(temp)
+    var packed: uint8[192] = {}
+    for (var row: usize = 0; row < p.k; row += 1) {
+        val a = w.subspan(256 * row, 256)
+        matrix_row(a, rho, row, v, p, z)
+        for (var j: usize = 0; j < 256; j += 1) t[j] = high(a[j], p.gamma2)
+        encode(span<uint8>(packed), t, p.high_bits(), 0)
+        x.absorb(span<view uint8>(packed).subspan(0, 32 * p.high_bits()))
+    }
+    secure_zero(span<uint8>(packed))
+    x.digest(sig.subspan(0, p.challenge_bytes))
+    var ball: uint32[256] = {}
+    val c = span<uint32>(ball)
+    unsafe { challenge(c, span<view uint8>(sig.data, p.challenge_bytes), p, z) }
+
+    var invalid: uint32 = 0
+    for (var i: usize = 0; i < p.l; i += 1) {
+        challenge_product(t, c, s1.subspan(256 * i, 256), z)
+        val a = y.subspan(256 * i, 256)
+        for (var j: usize = 0; j < 256; j += 1) {
+            a[j] = add(a[j], t[j])
+            invalid |= (magnitude(centered(a[j])) >= p.gamma1 - p.beta) as uint32
+        }
+    }
+    for (var i: usize = 0; i < p.k; i += 1) {
+        challenge_product(t, c, s2.subspan(256 * i, 256), z)
+        val a = w.subspan(256 * i, 256)
+        for (var j: usize = 0; j < 256; j += 1) {
+            a[j] = sub(a[j], t[j])
+            invalid |= (magnitude(low(a[j], p.gamma2)) >= p.gamma2 - p.beta) as uint32
+        }
+    }
+    if (invalid != 0) {
+        wipe(t)
+        wipe(c)
+        return false
+    }
+
+    val hints = sig.subspan(sig.length - p.omega - p.k, p.omega + p.k)
+    for (var j: usize = 0; j < p.omega; j += 1) hints[j] = 0
+    var used: usize = 0
+    for (var i: usize = 0; i < p.k; i += 1) {
+        challenge_product(t, c, t0.subspan(256 * i, 256), z)
+        val a = w.subspan(256 * i, 256)
+        for (var j: usize = 0; j < 256; j += 1) {
+            invalid |= (magnitude(centered(t[j])) >= p.gamma2) as uint32
+            if (high(add(a[j], t[j]), p.gamma2) != high(a[j], p.gamma2)) {
+                if (used < p.omega) hints[used] = j as uint8
+                used += 1
+            }
+        }
+        hints[p.omega + i] = used as uint8
+    }
+    wipe(c)
+    wipe(t)
+    if (invalid != 0 || used > p.omega) return false
+    val step = p.z_bits() * 32
+    for (var i: usize = 0; i < p.l; i += 1) {
+        encode(sig.subspan(p.challenge_bytes + i * step, step), y.subspan(256 * i, 256), p.z_bits(), p.gamma1)
+    }
+    return true
+}
+
+/**
+ * Signs a message and a context of up to 255 bytes with an expanded ML-DSA key. Supply 32 fresh
+ * random bytes for hedged signing. All-zero randomness selects the deterministic variant.
+ * Use separate buffers of the sizes specified by mldsa_keygen and mldsa_verify. Failure does
+ * not modify the signature. Only use keys generated by mldsa_keygen or a trusted key loader.
+ */
+nodiscard fun mldsa_sign(signature: span<uint8>, sk: span<view uint8>, message: span<view uint8>, context: span<view uint8>, randomness: span<view uint8>): bool {
+    val p = parameters(signature.length)
+    if (signature.length != p.signature_bytes || sk.length != p.private_bytes || context.length > 255 || randomness.length != 32) return false
+    var table: uint32[256] = {}
+    val z = span<uint32>(table)
+    roots(z)
+    var first: uint32[1792] = {}
+    var second: uint32[2048] = {}
+    var lower: uint32[2048] = {}
+    val s1 = span<uint32>(first)
+    val s2 = span<uint32>(second)
+    val t0 = span<uint32>(lower)
+    val block = p.eta_bits() * 32
+    val n = p.l * block
+    val m = p.k * block
+    val valid = unpack_secret(s1, sk.subspan(128, n), p.l, p.eta_bits(), p.eta, z) &&
+        unpack_secret(s2, sk.subspan(128 + n, m), p.k, p.eta_bits(), p.eta, z) &&
+        unpack_secret(t0, sk.subspan(128 + n + m, p.k * 416), p.k, 13, 4096, z)
+    var mu: uint8[64] = {}
+    var seed: uint8[64] = {}
+    var masks: uint32[1792] = {}
+    var vector: uint32[1792] = {}
+    var product: uint32[2048] = {}
+    var output: uint8[4627] = {}
+    val sig = span<uint8>(output).subspan(0, signature.length)
+    var ok = false
+    if (valid) {
+        message_hash(span<uint8>(mu), sk.subspan(64, 64), message, context)
+        var x = shake(136)
+        x.absorb(sk.subspan(32, 32))
+        x.absorb(randomness)
+        x.absorb(span<view uint8>(mu))
+        x.digest(span<uint8>(seed))
+        // FIPS 204 Appendix C permits this limit. Nonces cannot wrap.
+        for (var i: usize = 0; i < 814; i += 1) {
+            if (sign_attempt(sig, span<view uint8>(mu), sk.subspan(0, 32), span<view uint8>(seed), i * p.l, p, s1, s2, t0, z, span<uint32>(masks), span<uint32>(vector), span<uint32>(product))) {
+                for (var j: usize = 0; j < sig.length; j += 1) signature[j] = sig[j]
+                ok = true
+                break
+            }
+        }
+    }
+    wipe(s1)
+    wipe(s2)
+    wipe(t0)
+    wipe(span<uint32>(masks))
+    wipe(span<uint32>(vector))
+    wipe(span<uint32>(product))
+    secure_zero(span<uint8>(seed))
+    secure_zero(span<uint8>(mu))
+    secure_zero(sig)
+    return ok
+}

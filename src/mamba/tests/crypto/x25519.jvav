@@ -10,7 +10,7 @@ unsafe fun run_x25519(dst: uint8*, k: view uint8*, u: view uint8*, op: int): int
             return 1
         }
         val peer = span<view uint8>(u, 32)
-        if (op == 2) return (int)x25519_shared_secret(out, scalar, peer)
+        if (op == 2) return x25519_shared_secret(out, scalar, peer) as int
         x25519(out, scalar, peer)
         return 1
     }

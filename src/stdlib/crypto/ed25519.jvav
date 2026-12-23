@@ -46,7 +46,7 @@ private constant_time fun plus_point(p: edwards_point, q: edwards_point): edward
 private constant_time fun scale_point(p: edwards_point, scalar: span<view uint8>): edwards_point {
     var q = neutral()
     for (var i = 255; i >= 0; i -= 1) {
-        val bit = ((scalar[(usize)(i >> 3)] >> (i & 7)) & 1) != 0
+        val bit = ((scalar[(i >> 3) as usize] >> (i & 7)) & 1) != 0
         val doubled = plus_point(q, q)
         val added = plus_point(doubled, p)
         q = edwards_point(
@@ -62,7 +62,7 @@ private constant_time fun encode_point(dst: span<uint8>, p: edwards_point) {
     val inv = invert(p.z)
     val x = mul(p.x, inv)
     to_bytes(dst, mul(p.y, inv))
-    dst[31] |= (uint8)((x.limb0 & 1) << 7)
+    dst[31] |= ((x.limb0 & 1) << 7) as uint8
 }
 
 private fun is_zero(x: field_element): bool =
@@ -85,7 +85,7 @@ private fun decode_key(pk: span<view uint8>): edwards_point {
         x = mul(x, sqrt_minus_one)
     }
     if (!is_zero(sub(square(x), x2))) return neutral()
-    if ((x.limb0 & 1) != (uint64)(pk[31] >> 7)) x = sub(zero(), x)
+    if ((x.limb0 & 1) != (pk[31] >> 7) as uint64) x = sub(zero(), x)
     val q = edwards_point(x, y, one(), mul(x, y))
     var encoded: uint8[32] = {}
     encode_point(span<uint8>(encoded), q)
@@ -99,14 +99,14 @@ private constant_time fun reduce_scalar(dst: span<uint8>, src: span<view uint8>,
     var r: uint8[32] = {}
     var trial: uint8[32] = {}
     for (var t = 511; t >= 0; t -= 1) {
-        var carry = (uint32)((src[(usize)(t >> 3)] >> (t & 7)) & 1)
+        var carry = ((src[(t >> 3) as usize] >> (t & 7)) & 1) as uint32
         var borrow: uint32 = 0
         for (var j: usize = 0; j < 32; j += 1) {
-            val v = ((uint32)r[j] << 1) | carry
-            r[j] = (uint8)v
+            val v = (r[j] as uint32 << 1) | carry
+            r[j] = v as uint8
             carry = v >> 8
-            val diff = (uint32)r[j] - (uint32)order[j] - borrow
-            trial[j] = (uint8)diff
+            val diff = r[j] as uint32 - order[j] as uint32 - borrow
+            trial[j] = diff as uint8
             borrow = diff >> 31
         }
         for (var j: usize = 0; j < 32; j += 1) {
@@ -120,15 +120,15 @@ private constant_time fun multiply_add(dst: span<uint8>, k: span<view uint8>,
     a: span<view uint8>, r: span<view uint8>) {
     var columns: uint32[64] = {}
     for (var i: usize = 0; i < 32; i += 1) {
-        columns[i] += (uint32)r[i]
+        columns[i] += r[i] as uint32
         for (var j: usize = 0; j < 32; j += 1) {
-            columns[i + j] += (uint32)k[i] * (uint32)a[j]
+            columns[i + j] += k[i] as uint32 * a[j] as uint32
         }
     }
     var carry: uint32 = 0
     for (var i: usize = 0; i < 64; i += 1) {
         val v = columns[i] + carry
-        dst[i] = (uint8)v
+        dst[i] = v as uint8
         carry = v >> 8
     }
 }
@@ -193,8 +193,8 @@ nodiscard fun ed25519_sign(signature: span<uint8>, seed: span<view uint8>, messa
 
 private fun canonical_scalar(s: span<view uint8>, order: span<view uint8>): bool {
     for (var i = 31; i >= 0; i -= 1) {
-        if (s[(usize)i] < order[(usize)i]) return true
-        if (s[(usize)i] > order[(usize)i]) return false
+        if (s[i as usize] < order[i as usize]) return true
+        if (s[i as usize] > order[i as usize]) return false
     }
     return false
 }

@@ -32,7 +32,7 @@ class crypto_bytes {
 
     /** Allocates a zero-filled result of the requested byte length. */
     nodiscard static fun create(length: usize): crypto_bytes {
-        var data: uint8* = nullptr
+        var data: uint8* = null
         unsafe {
             val owner = jvav_crypto_storage(length, &data)
             return crypto_bytes(owner, span<uint8>(data, length), span<view uint8>(data, length))
@@ -54,12 +54,12 @@ class crypto_bytes {
         val dst = result.writable
         var i: usize = 0
         while (i < text.size()) {
-            val high = hex_value((int)text[i])
+            val high = hex_value(text[i] as int)
             i += 1
             if (i >= text.size()) throw crypto_error.invalid_hex
-            val low = hex_value((int)text[i])
+            val low = hex_value(text[i] as int)
             if (high < 0 || low < 0) throw crypto_error.invalid_hex
-            dst[i / 2] = (uint8)((high << 4) | low)
+            dst[i / 2] = ((high << 4) | low) as uint8
             i += 1
         }
         return result
@@ -84,22 +84,22 @@ class crypto_bytes {
     /** Returns two lowercase hex digits per byte. */
     nodiscard fun to_hex(): string {
         val src = this.bytes
-        if (src.length > ~(usize)0 / 2) fastfail()
+        if (src.length > ~(0 as usize) / 2) fastfail()
         val result = create(src.length * 2)
         val dst = result.writable
         val digits: string_view = "0123456789abcdef"
         for (var i: usize = 0; i < src.length; i += 1) {
-            dst[2 * i] = digits[(usize)(src[i] >> 4)]
-            dst[2 * i + 1] = digits[(usize)(src[i] & 15)]
+            dst[2 * i] = digits[(src[i] >> 4) as usize]
+            dst[2 * i + 1] = digits[(src[i] & 15) as usize]
         }
-        unsafe { return string(string_view((view char8*)(view void*)dst.data, dst.length)) }
+        unsafe { return string(string_view(dst.data as view void* as view char8*, dst.length)) }
     }
 
     /** Decodes UTF-8. Throws invalid_utf8 if any byte sequence is malformed. */
     nodiscard fun to_utf8(): string {
         val src = this.bytes
         if (!is_valid_utf8(src)) throw crypto_error.invalid_utf8
-        unsafe { return string(string_view((view char8*)(view void*)src.data, src.length)) }
+        unsafe { return string(string_view(src.data as view void* as view char8*, src.length)) }
     }
 
     /** Compares all bytes for equal-length inputs. Lengths are public. */

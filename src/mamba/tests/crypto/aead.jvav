@@ -13,17 +13,17 @@ unsafe fun run_aead(dst: uint8*, size: usize, key: view uint8*, nk: usize, nonce
         val iv = span<view uint8>(nonce, nn)
         val header = span<view uint8>(aad, na)
         val input = span<view uint8>(src, n)
-        if (op == 0) return (int)aes_gcm_seal(out, k, iv, header, input)
-        if (op == 1) return (int)aes_gcm_open(out, k, iv, header, input)
-        if (op == 2) return (int)chacha20_poly1305_seal(out, k, iv, header, input)
-        if (op == 3) return (int)chacha20_poly1305_open(out, k, iv, header, input)
-        if (op == 4) return (int)chacha20_block(out, k, iv, 1)
-        if (op == 5) return (int)poly1305(out, k, input)
-        if (op == 6) return (int)chacha20_xor(out, k, iv, 0xffffffff, input)
-        if (op == 7) return (int)aes_ccm_seal(out, k, iv, header, input)
-        if (op == 8) return (int)aes_ccm_open(out, k, iv, header, input)
-        if (op == 9) return (int)aes_ccm_8_seal(out, k, iv, header, input)
-        if (op == 10) return (int)aes_ccm_8_open(out, k, iv, header, input)
+        if (op == 0) return aes_gcm_seal(out, k, iv, header, input) as int
+        if (op == 1) return aes_gcm_open(out, k, iv, header, input) as int
+        if (op == 2) return chacha20_poly1305_seal(out, k, iv, header, input) as int
+        if (op == 3) return chacha20_poly1305_open(out, k, iv, header, input) as int
+        if (op == 4) return chacha20_block(out, k, iv, 1) as int
+        if (op == 5) return poly1305(out, k, input) as int
+        if (op == 6) return chacha20_xor(out, k, iv, 0xffffffff, input) as int
+        if (op == 7) return aes_ccm_seal(out, k, iv, header, input) as int
+        if (op == 8) return aes_ccm_open(out, k, iv, header, input) as int
+        if (op == 9) return aes_ccm_8_seal(out, k, iv, header, input) as int
+        if (op == 10) return aes_ccm_8_open(out, k, iv, header, input) as int
         return 0
     }
 }

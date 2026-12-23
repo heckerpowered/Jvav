@@ -2,7 +2,7 @@
 
 For application code, [`std.cryptography`](../cryptography/README.md) accepts text and binary inputs, allocates results and provides a single import. Use the span APIs below for TLS wire formats and caller-provided buffers.
 
-These native Jvav modules implement the building blocks for HTTPS over [TLS 1.3](https://www.rfc-editor.org/rfc/rfc9846.html). The implementations are experimental. They have functional tests and selected `constant_time` checks. They have no end-to-end timing proof, independent security audit or certification.
+These native Jvav modules implement the building blocks for HTTPS over [TLS 1.3](https://www.rfc-editor.org/rfc/rfc9846.html). For handshake messages, record state and certificate processing see [`std.net.tls`](../net/tls/README.md). The implementations are experimental. They have functional tests and selected `constant_time` checks. They have no end-to-end timing proof, independent security audit or certification.
 
 Import `std.memory` to construct spans. All sizes below are in bytes. Use `span<uint8>` for destinations and `span<view uint8>` for inputs. Supply separate, live buffers. Check every boolean or status before consuming an output. Use `std.crypto.secure_zero` on sensitive buffers once their contents are no longer needed. Copies in registers or other storage can survive.
 
@@ -111,8 +111,31 @@ Use the original signed bytes with the named verification functions. For [TLS Ce
 - [`std.crypto.rsa`](rsa.jvav) provides `rsa_pss_sha256_verify`, `rsa_pkcs1_sha256_verify` and their SHA-384 and SHA-512 counterparts. Supply `(signature, modulus, exponent, message)`. The unsigned big-endian modulus must be 2048–8192 bits without leading padding. The public exponent is an odd `uint64` of at least 3. The signature has the modulus byte length. PSS uses MGF1 with the same hash and a digest-length salt. PKCS#1 v1.5 is for certificates only.
 - For prehashed input use `ecdsa_verify_digest`, `rsa_pss_verify_digest` or `rsa_pkcs1_verify_digest` with a SHA-256, SHA-384 or SHA-512 digest as the final argument. Validate the declared algorithm, key type, curve and parameters before dispatch.
 - [`std.crypto.ed25519`](ed25519.jvav) uses the original message with `ed25519_verify(signature, pk, message)`.
+- [`std.crypto.mldsa`](mldsa.jvav) uses the original message and context with `mldsa_verify(signature, pk, message, context)`.
 
-The caller remains responsible for X.509 parsing, trust anchors, certificate path and validity checks, and [service identity verification](https://www.rfc-editor.org/rfc/rfc9525.html). These primitives do not establish a TLS session or authenticate a hostname on their own.
+## ML-DSA
+
+[`std.crypto.mldsa`](mldsa.jvav) implements the pure [FIPS 204](https://csrc.nist.gov/pubs/fips/204/final) operations. Exact buffer lengths select a parameter set. All lengths in the table are bytes.
+
+| Parameter set | Public key | Expanded private key | Signature | TLS scheme |
+| --- | ---: | ---: | ---: | --- |
+| ML-DSA-44 | 1312 | 2560 | 2420 | `0x0904` |
+| ML-DSA-65 | 1952 | 4032 | 3309 | `0x0905` |
+| ML-DSA-87 | 2592 | 4896 | 4627 | `0x0906` |
+
+1. Fill a 32-byte seed with `secure_random`. Check for success, call `mldsa_keygen(pk, sk, seed)` with separate buffers, then erase the seed.
+2. Call `mldsa_sign(signature, sk, message, context, randomness)` with an expanded private key from a trusted source and 32 fresh random bytes. All-zero randomness selects deterministic signing. A failed call leaves the signature buffer unchanged. Erase randomness and retire private keys with `secure_zero`.
+3. Call `mldsa_verify(signature, pk, message, context)` with the identical message and context. The context is 0–255 bytes. There is no HashML-DSA prehash API.
+
+Signing uses rejection sampling and can take a variable number of attempts. The implementation caps attempts at 814 and returns failure on exhaustion. It makes no constant-time guarantee for signing or key generation. These operations use stack scratch space, including several polynomial vectors.
+
+The [TLS ML-DSA draft](https://datatracker.ietf.org/doc/draft-ietf-tls-mldsa/) defines the scheme numbers above. TLS CertificateVerify and [RFC 9881](https://www.rfc-editor.org/rfc/rfc9881.html) certificate signatures use an empty ML-DSA context. TLS still includes its role-specific context in the signed message. ML-DSA authenticates signatures independently of the negotiated hybrid key exchange.
+
+## Server certificates
+
+Use [`std.crypto.x509`](x509/path.jvav) with an ordered, leaf-first bundle of DER certificates and a separate local bundle of DER trust anchors. [`x509_decode_pem(dst, pem)`](x509/pem.jvav) decodes one or more CERTIFICATE blocks to this format. `x509_read(data, offset)` returns offsets into that input. Check `valid` before consuming them. `x509_verify_chain(chain, roots, reference, ip, now)` checks trust, time, constraints and [service identity](https://www.rfc-editor.org/rfc/rfc9525.html). Only `x509_status.success` establishes a valid path for this profile. See the [supported certificate profile](../net/tls/README.md#certificate-profile) for restrictions.
+
+[`x509_verify_signature`](x509/keys.jvav) checks a signature against a DER SubjectPublicKeyInfo. It cannot establish trust in the supplied key. During TLS use `tls_accept_certificate` followed by `tls_commit_certificate_verify` to bind the key, offered schemes and transcript.
 
 ## Native vector tests
 
@@ -122,6 +145,7 @@ Run from the repository root with an LLVM-enabled Mamba build, a host C linker a
 python3 src/mamba/tests/crypto/verify.py build/project -O2
 python3 src/mamba/tests/crypto/verify_https.py build/project -O2
 python3 src/mamba/tests/crypto/verify_cryptography.py build/project -O2
+python3 src/mamba/tests/tls/verify.py build/project -O2 --vectors-only
 ```
 
 The [RFC 8448 §3 example](../../mamba/tests/crypto/rfc8448.json) exercises X25519, transcript hashing, secret derivation, both Finished values and seven encrypted records. It uses published test keys and fixed offsets. It does not parse or validate certificates.

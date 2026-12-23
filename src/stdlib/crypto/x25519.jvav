@@ -17,7 +17,7 @@ private constant_time noalloc fun ladder(scalar: span<view uint8>, u: field_elem
     for (var t = 254; t >= 0; t -= 1) {
         // Clamp while reading. Bit 255 is skipped, bit 254 is set, and
         // bits 0..2 are clear. No writable copy of the scalar is needed.
-        val byte_value = scalar[(usize)(t >> 3)]
+        val byte_value = scalar[(t >> 3) as usize]
         val input_bit = ((byte_value >> (t & 7)) & 1) != 0
         val bit = (t == 254) | ((t >= 3) & input_bit)
         val exchange = previous != bit

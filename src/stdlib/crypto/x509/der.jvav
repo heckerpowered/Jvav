@@ -1,0 +1,93 @@
+namespace std.crypto.der
+
+import std.memory
+import std.net.wire
+
+/** Offsets into the original DER input. The encoded range includes the tag and length. */
+struct der_value {
+    val tag: usize
+    val encoded: wire_range
+    val content: wire_range
+}
+
+/**
+ * Reads one definite-length DER value with a single-octet identifier. Rejects indefinite,
+ * non-minimal and out-of-bounds lengths. The supported X.509 profile needs at most four
+ * length bytes. Check reader.ok or reader.done() before using the result.
+ */
+fun der_next(reader: mut wire_reader): der_value {
+    val start = reader.pos
+    val tag = reader.u8()
+    var n = reader.u8()
+    if (tag == 0 || (tag & 31) == 31) reader.ok = false
+    if (n >= 128) {
+        val width = n - 128
+        n = reader.read_uint(width)
+        if (n < 128 || (width > 1 && width <= 4 && n < (1 as usize << (8 * (width - 1))))) reader.ok = false
+    }
+    val body = reader.take(n)
+    if (!reader.ok) return der_value(0, wire_range(0, 0), wire_range(0, 0))
+    return der_value(tag, wire_range(start, reader.pos - start), body)
+}
+
+/** Returns the content of the next element and fails the reader on a tag mismatch. */
+fun der_expect(reader: mut wire_reader, tag: usize): wire_range {
+    val item = der_next(reader)
+    if (item.tag != tag) {
+        reader.ok = false
+        return wire_range(0, 0)
+    }
+    return item.content
+}
+
+/** Reads a nonnegative minimal INTEGER and strips its leading sign octet, if present. */
+fun der_unsigned(reader: mut wire_reader): wire_range {
+    val value = der_expect(reader, 2)
+    if (value.length == 0 || reader.data[value.start] >= 128) {
+        reader.ok = false
+        return wire_range(0, 0)
+    }
+    if (value.length > 1 && reader.data[value.start] == 0) {
+        if (reader.data[value.start + 1] < 128) reader.ok = false
+        return wire_range(value.start + 1, value.length - 1)
+    }
+    return value
+}
+
+/** Reads an unsigned INTEGER with at most four significant bytes. */
+fun der_number(reader: mut wire_reader): usize {
+    val value = der_unsigned(reader)
+    if (value.length > 4) reader.ok = false
+    if (!reader.ok) return 0
+    var n: usize = 0
+    for (var i = value.start; i < value.end(); i += 1) n = (n << 8) | reader.data[i] as usize
+    return n
+}
+
+/** Reads a byte-aligned BIT STRING, excluding its unused-bit count. */
+fun der_bits(reader: mut wire_reader): wire_range {
+    val value = der_expect(reader, 3)
+    if (value.length == 0 || reader.data[value.start] != 0) {
+        reader.ok = false
+        return wire_range(0, 0)
+    }
+    return wire_range(value.start + 1, value.length - 1)
+}
+
+/** Checks the base-128 encoding of the subidentifiers and returns the encoded OID body. */
+fun der_oid(reader: mut wire_reader): wire_range {
+    val oid = der_expect(reader, 6)
+    var first = true
+    for (var i = oid.start; i < oid.end(); i += 1) {
+        if (first && reader.data[i] == 128) reader.ok = false
+        first = reader.data[i] < 128
+    }
+    if (!first || oid.length == 0) reader.ok = false
+    return oid
+}
+
+/** Compares two public ranges within one message. */
+fun der_equal(data: span<view uint8>, a: wire_range, b: wire_range): bool {
+    if (!a.fits(data.length) || !b.fits(data.length)) return false
+    return wire_equal(data.subspan(a.start, a.length), data.subspan(b.start, b.length))
+}
