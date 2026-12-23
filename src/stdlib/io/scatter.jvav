@@ -1,0 +1,149 @@
+namespace std.io
+
+import std.io.device
+import std.memory
+import std.system
+
+/** Borrows one contiguous byte range until the scatter operation returns. */
+struct io_scatter {
+    val bytes: span<view uint8>
+}
+
+/**
+ * The first unwritten byte is at parts[position].bytes[offset].
+ * Completion has position == parts.length and offset == 0. A nonzero error
+ * preserves all progress, including a short write within a part.
+ */
+struct io_scatter_status {
+    val position: usize
+    val offset: usize
+    val error: int
+}
+
+// Submit at most 16 ranges per call and cap their combined length for the kernel ABI.
+// Pending output precedes the caller's ranges and never counts towards their cursor.
+private unsafe fun scatter_stream(channel: stream, parts: span<view io_scatter>, all: bool): io_scatter_status
+    unsafe requires __exclusive(channel) {
+    val max_bytes: usize = 0x7fffffff
+    var pos: usize = 0
+    var offset: usize = 0
+    while (pos < parts.length && parts[pos].bytes.length == 0) pos += 1
+    if (pos == parts.length) return io_scatter_status(pos, 0, 0)
+    if (!jvav_stream_writable(channel)) return io_scatter_status(pos, 0, -1)
+    val used = jvav_stream_size(channel)
+    var buffer = span<uint8>(null, 0)
+    if (used != 0) {
+        unsafe { buffer = jvav_stream_output_buffer(channel) }
+        if (used > buffer.length) return io_scatter_status(pos, 0, -1)
+    }
+    var sent: usize = 0
+    while (pos < parts.length) {
+        var batch: io_vector[16] = {}
+        var count: usize = 0
+        var total: usize = 0
+        if (sent < used) {
+            total = used - sent
+            if (total > max_bytes) total = max_bytes
+            batch[0] = io_vector(buffer.subspan(sent, total).data, total)
+            count = 1
+        }
+        for (var i = pos; i < parts.length && total < max_bytes; i += 1) {
+            if (count >= batch.length) break
+            val src = parts[i].bytes
+            var start: usize = 0
+            if (i == pos) start = offset
+            var n = src.length - start
+            if (n == 0) continue
+            if (n > max_bytes - total) n = max_bytes - total
+            batch[count] = io_vector(src.subspan(start, n).data, n)
+            total += n
+            count += 1
+        }
+        var n: usize = 0
+        unsafe { n = jvav_stream_writev(channel, span<view io_vector>(batch).subspan(0, count)) }
+        if (n == 0 || n > total) {
+            if (sent != 0 && sent < used) jvav_stream_retain_output(channel, buffer, used, sent)
+            return io_scatter_status(pos, offset, -1)
+        }
+        if (sent < used) {
+            if (n < used - sent) {
+                sent += n
+                continue
+            }
+            n -= used - sent
+            sent = used
+            jvav_stream_set_size(channel, 0)
+            if (n == 0) continue
+        }
+        while (pos < parts.length) {
+            val left = parts[pos].bytes.length - offset
+            if (n < left) {
+                offset += n
+                break
+            }
+            n -= left
+            pos += 1
+            offset = 0
+        }
+        if (!all) break
+    }
+    return io_scatter_status(pos, offset, 0)
+}
+
+/** Writes a prefix after pending output. The caller holds the stream lock. */
+nodiscard unsafe fun scatter_write_some_nolock(channel: stream, parts: span<view io_scatter>): io_scatter_status
+    unsafe requires __exclusive(channel) {
+    return scatter_stream(channel, parts, false)
+}
+
+/** Writes all ranges in order or stops at the first failure. The caller holds the stream lock. */
+nodiscard unsafe fun scatter_write_all_nolock(channel: stream, parts: span<view io_scatter>): io_scatter_status
+    unsafe requires __exclusive(channel) {
+    return scatter_stream(channel, parts, true)
+}
+
+/** Writes a prefix using the device's ordinary write operation. Empty ranges are skipped. */
+nodiscard fun scatter_write_some<Output>(output: Output, parts: span<view io_scatter>): io_scatter_status {
+    var i: usize = 0
+    while (i < parts.length && parts[i].bytes.length == 0) i += 1
+    if (i == parts.length) return io_scatter_status(i, 0, 0)
+    val src = parts[i].bytes
+    val result = write_some(output, src)
+    if (result.bytes > src.length) return io_scatter_status(i, 0, -1)
+    if (result.bytes == 0 && result.error == 0) return io_scatter_status(i, 0, -1)
+    if (result.bytes < src.length) return io_scatter_status(i, result.bytes, result.error)
+    i += 1
+    while (i < parts.length && parts[i].bytes.length == 0) i += 1
+    return io_scatter_status(i, 0, result.error)
+}
+
+/** Holds the stream lock across pending output and the first transfer from parts. */
+nodiscard fun scatter_write_some<stream>(channel: stream, parts: span<view io_scatter>): io_scatter_status {
+    lock_stream(channel)
+    val result = scatter_write_some_nolock(channel, parts)
+    unlock_stream(channel)
+    return result
+}
+
+/** Writes each range in order. A failed operation reports the first unaccepted byte. */
+nodiscard fun scatter_write_all<Output>(output: Output, parts: span<view io_scatter>): io_scatter_status {
+    for (var i: usize = 0; i < parts.length; i += 1) {
+        val src = parts[i].bytes
+        val result = write_all(output, src)
+        if (result.error != 0) {
+            if (result.bytes < src.length) return io_scatter_status(i, result.bytes, result.error)
+            var next = i + 1
+            while (next < parts.length && parts[next].bytes.length == 0) next += 1
+            return io_scatter_status(next, 0, result.error)
+        }
+    }
+    return io_scatter_status(parts.length, 0, 0)
+}
+
+/** Holds the stream lock across every transfer, including retries after short writes. */
+nodiscard fun scatter_write_all<stream>(channel: stream, parts: span<view io_scatter>): io_scatter_status {
+    lock_stream(channel)
+    val result = scatter_write_all_nolock(channel, parts)
+    unlock_stream(channel)
+    return result
+}

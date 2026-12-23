@@ -1,4 +1,4 @@
-// jvav:target hosted
+// jvav:target desktop
 namespace std.io.file.device
 
 /** Keeps a mapped file range alive until its last owner releases it. */

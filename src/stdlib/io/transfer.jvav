@@ -31,7 +31,7 @@ nodiscard fun read_some<stream>(input: stream, dst: span<uint8>): io_result {
     unsafe {
         val n = read(input, dst.data, dst.length)
         if (n < 0) return io_result(0, -1)
-        return io_result((usize)n, 0)
+        return io_result(n as usize, 0)
     }
 }
 
@@ -121,7 +121,7 @@ private fun transfer<Output, Input>(output: Output, input: Input, buffer: span<u
     var done: uint64 = 0
     while (done < limit) {
         var count = buffer.length
-        if (limit - done < (uint64)count) count = (usize)(limit - done)
+        if (limit - done < count as uint64) count = (limit - done) as usize
         val part = read_some(input, buffer.subspan(0, count))
         if (part.bytes > count) return transmit_result(done, -1, 0, 0)
         if (part.bytes == 0) {
@@ -133,7 +133,7 @@ private fun transfer<Output, Input>(output: Output, input: Input, buffer: span<u
         unsafe {
             val src = span<view uint8>(buffer.data, part.bytes)
             val sent = write_all(output, src)
-            done += (uint64)sent.bytes
+            done += sent.bytes as uint64
             if (sent.error != 0) {
                 return transmit_result(done, sent.error, sent.bytes, part.bytes - sent.bytes)
             }
@@ -151,7 +151,7 @@ private fun transfer<Output, Input>(output: Output, input: Input, buffer: span<u
  * at `offset` before reading again.
  */
 nodiscard fun transmit_buffered<Output, Input>(output: Output, input: Input, buffer: span<uint8>): transmit_result =
-    transfer(output, input, buffer, ~(uint64)0, false)
+    transfer(output, input, buffer, ~(0 as uint64), false)
 
 /**
  * Copies data from `input` to `output` until end of input or an error. The destination is the

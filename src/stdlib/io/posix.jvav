@@ -1,6 +1,7 @@
-// jvav:target posix
+// jvav:target desktop_posix
 namespace std.io.device
 
+import std.memory
 import std.system
 import std.system.posix
 
@@ -9,7 +10,7 @@ import std.system.posix
 private fun stdout_is_terminal(): bool {
     var settings: uint64[9] = {}
     unsafe {
-        val address = (uintptr)&settings[0]
+        val address = &settings[0] as uintptr
         var result = __syscall3(ioctl_number, 1, get_termios_request, address)
         while (result == -4) result = __syscall3(ioctl_number, 1, get_termios_request, address)
         return result == 0
@@ -33,10 +34,10 @@ fun jvav_stream_writable(channel: stream): bool = channel == stream.output || ch
  * -1 indicates failure.
  */
 unsafe fun jvav_stream_read(channel: stream, data: uint8*, count: usize): isize {
-    if (channel != stream.input || data == nullptr) return -1
-    if (count > 0x7fffffff) count = 0x7fffffff
+    if (channel != stream.input || data == null) return -1
+    val count = count > 0x7fffffff ? 0x7fffffff as usize : count
     unsafe {
-        val address = (uintptr)data
+        val address = data as uintptr
         var n = __syscall3(read_number, 0, address, count)
         while (n == -4) n = __syscall3(read_number, 0, address, count)
         if (n < 0) return -1
@@ -49,15 +50,32 @@ unsafe fun jvav_stream_read(channel: stream, data: uint8*, count: usize): isize 
  * requested. Zero indicates no progress.
  */
 unsafe fun jvav_stream_write(channel: stream, data: view uint8*, count: usize): usize {
-    if (data == nullptr || !jvav_stream_writable(channel)) return 0
+    if (data == null || !jvav_stream_writable(channel)) return 0
     var fd: file_descriptor = 1
     if (channel == stream.error) fd = 2
-    if (count > 0x7fffffff) count = 0x7fffffff
+    val count = count > 0x7fffffff ? 0x7fffffff as usize : count
     unsafe {
-        val address = (uintptr)data
-        var n = __syscall3(write_number, (uint64)fd, address, count)
-        while (n == -4) n = __syscall3(write_number, (uint64)fd, address, count)
+        val address = data as uintptr
+        var n = __syscall3(write_number, fd as uint64, address, count)
+        while (n == -4) n = __syscall3(write_number, fd as uint64, address, count)
         if (n < 0) return 0
-        return (usize)n
+        return n as usize
+    }
+}
+
+/**
+ * Submits a bounded batch of live byte ranges in order. The result counts only
+ * bytes accepted by the kernel. Zero indicates failure or no progress.
+ */
+unsafe fun jvav_stream_writev(channel: stream, batch: span<view io_vector>): usize {
+    if (batch.length == 0 || batch.length > 16 || !jvav_stream_writable(channel)) return 0
+    var fd: file_descriptor = 1
+    if (channel == stream.error) fd = 2
+    unsafe {
+        val address = batch.data as uintptr
+        var n = __syscall3(writev_number, fd as uint64, address, batch.length)
+        while (n == -4) n = __syscall3(writev_number, fd as uint64, address, batch.length)
+        if (n < 0) return 0
+        return n as usize
     }
 }

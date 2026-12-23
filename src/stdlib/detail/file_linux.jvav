@@ -11,5 +11,5 @@ fun map_flags(loading: int): usize {
     return 0x8002
 }
 unsafe noexcept fun open_descriptor(path: uintptr, flags: usize): isize {
-    unsafe { return __syscall6(openat_number, (usize)-100, path, flags, 0x1b6, 0, 0) }
+    unsafe { return __syscall6(openat_number, -100 as usize, path, flags, 0x1b6, 0, 0) }
 }

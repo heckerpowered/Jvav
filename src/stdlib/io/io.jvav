@@ -39,7 +39,7 @@ unsafe inline fun unlock_stream(channel: stream)
 unsafe fun read_nolock(channel: stream, dst: uint8*, count: usize): isize
     unsafe requires __exclusive(channel) && __writable(dst, count) {
     if (count == 0) return 0
-    if (dst == nullptr || !jvav_stream_readable(channel)) return -1
+    if (dst == null || !jvav_stream_readable(channel)) return -1
     val capacity = jvav_stream_capacity(channel)
     var size = jvav_stream_size(channel)
     var cursor = jvav_stream_cursor(channel)
@@ -47,15 +47,15 @@ unsafe fun read_nolock(channel: stream, dst: uint8*, count: usize): isize
     if (cursor == size && count >= capacity) {
         unsafe { return jvav_stream_read(channel, dst, count) }
     }
-    var buffer: uint8* = nullptr
+    var buffer: uint8* = null
     unsafe { buffer = jvav_stream_buffer(channel) }
-    if (buffer == nullptr) return -1
+    if (buffer == null) return -1
     if (cursor == size) {
         var received: isize = 0
         unsafe { received = jvav_stream_read(channel, buffer, capacity) }
         if (received <= 0) return received
         cursor = 0
-        size = (usize)received
+        size = received as usize
         if (size > capacity) return -1
         jvav_stream_set_size(channel, size)
     }
@@ -68,7 +68,7 @@ unsafe fun read_nolock(channel: stream, dst: uint8*, count: usize): isize
         n += 1
     }
     jvav_stream_set_cursor(channel, cursor)
-    return (isize)n
+    return n as isize
 }
 
 /**
@@ -126,7 +126,7 @@ unsafe fun flush_nolock(channel: stream): bool
     if (!jvav_stream_writable(channel)) return false
     val used = jvav_stream_size(channel)
     if (used == 0) return true
-    var buffer = span<uint8>(nullptr, 0)
+    var buffer = span<uint8>(null, 0)
     unsafe { buffer = jvav_stream_output_buffer(channel) }
     if (used > buffer.length) return false
 
@@ -136,13 +136,7 @@ unsafe fun flush_nolock(channel: stream): bool
         var n: usize = 0
         unsafe { n = jvav_stream_write(channel, &buffer[sent], remaining) }
         if (n == 0 || n > remaining) {
-            if (sent != 0) {
-                // The destination precedes the source, so forward copying is safe.
-                for (var i: usize = 0; i < remaining; i += 1) {
-                    buffer[i] = buffer[sent + i]
-                }
-                jvav_stream_set_size(channel, remaining)
-            }
+            if (sent != 0) jvav_stream_retain_output(channel, buffer, used, sent)
             return false
         }
         sent += n
@@ -168,7 +162,7 @@ nodiscard fun flush(channel: stream): bool {
 // failure. Never retain a view of the previous tail across a flush.
 private fun reserve_output(channel: stream, capacity: usize, requested: usize): span<uint8>
     requires __exclusive(channel) {
-    val empty = span<uint8>(nullptr, 0)
+    val empty = span<uint8>(null, 0)
     if (requested == 0 || capacity == 0) return empty
     // Keep a value contiguous when it fits. Larger values use successive tails.
     var minimum = requested
@@ -209,10 +203,10 @@ private fun commit_output(channel: stream, capacity: usize, tail: span<uint8>, w
  */
 unsafe fun write_nolock(channel: stream, data: view uint8*, count: usize, accepted: usize*): bool
     unsafe requires __exclusive(channel) && __readable(data, count) && __writable(accepted, 1) {
-    if (accepted == nullptr) return false
+    if (accepted == null) return false
     *accepted = 0
     if (count == 0) return true
-    if (data == nullptr || !jvav_stream_writable(channel)) return false
+    if (data == null || !jvav_stream_writable(channel)) return false
     val capacity = jvav_stream_capacity(channel)
     var done: usize = 0
     if (capacity == 0) {
@@ -232,14 +226,22 @@ unsafe fun write_nolock(channel: stream, data: view uint8*, count: usize, accept
         if (tail.length == 0) return false
         var written: usize = 0
         var newline = false
-        while (done < count && written < tail.length) {
-            val byte = data[done]
-            tail[written] = byte
-            done += 1
-            written += 1
-            if (lines && byte == '\n') {
-                newline = true
-                break
+        if (!lines) {
+            written = count - done
+            if (written > tail.length) written = tail.length
+            // The input is disjoint from the stream buffer by the write contract.
+            unsafe { copy_bytes(tail.data, &data[done], written) }
+            done += written
+        } else {
+            while (done < count && written < tail.length) {
+                val byte = data[done]
+                tail[written] = byte
+                done += 1
+                written += 1
+                if (byte == '\n') {
+                    newline = true
+                    break
+                }
             }
         }
         *accepted = done
@@ -331,17 +333,17 @@ private fun take_decimal_block(words: span<uint32>): uint32 {
     var i = words.length
     while (i != 0) {
         i -= 1
-        val current = (remainder << 32) | (uint64)words[i]
-        words[i] = (uint32)(current / 100000000)
+        val current = (remainder << 32) | words[i] as uint64
+        words[i] = (current / 100000000) as uint32
         remainder = current % 100000000
     }
-    return (uint32)remainder
+    return remainder as uint32
 }
 
 // The minimum signed value has no positive counterpart at its signed
 // width. Negate its bit pattern in the unsigned type of the same width.
 private inline fun unsigned_magnitude<N: int>(value: bitint(N)): ubitint(N) {
-    val bits = (ubitint(N))value
+    val bits = value as ubitint(N)
     if (value < 0) return -bits
     return bits
 }
@@ -353,7 +355,7 @@ private unsafe fun print_large_decimal_nolock<Output, N: int, Capacity: int>(cha
     var count: usize = 0
     while (value != 0) {
         if (count >= words.length) return false
-        words[count] = (uint32)value
+        words[count] = value as uint32
         count += 1
         value >>= 32
     }
@@ -386,7 +388,7 @@ private unsafe fun print_large_decimal_nolock<Output, N: int, Capacity: int>(cha
             if (used > digits.length || !write_nolock(channel, &digits[0], used, &accepted)) return false
         } else {
             for (var i: usize = 0; i < used; i += 1) {
-                if (!print_value_nolock(channel, (char8)bytes[i])) return false
+                if (!print_value_nolock(channel, bytes[i] as char8)) return false
             }
         }
     }
@@ -395,12 +397,29 @@ private unsafe fun print_large_decimal_nolock<Output, N: int, Capacity: int>(cha
 
 private unsafe fun print_unsigned_nolock<Output, N: int>(channel: Output, value: ubitint(N)): bool
     unsafe requires __exclusive(channel) {
-    if constexpr (N <= 64) return print_value_nolock(channel, (uint64)value)
+    if constexpr (N <= 64) return print_value_nolock(channel, value as uint64)
     else {
-        if (value == (ubitint(N))(uint64)value) return print_value_nolock(channel, (uint64)value)
+        if (value == value as uint64 as ubitint(N)) return print_value_nolock(channel, value as uint64)
         // Each division by 10^8 removes at least 26 bits. One slot per
         // 26 bits covers both the remaining words and the extracted blocks.
         return print_large_decimal_nolock<Output, N, (N + 25) / 26>(channel, value)
+    }
+}
+
+// Format addresses as unsigned values, including the high bit.
+private unsafe fun print_address_nolock<Output>(channel: Output, pointer: view void*): bool
+    unsafe requires __exclusive(channel) {
+    if (!print_value_nolock(channel, string_view("0x"))) return false
+    val address = unsafe (pointer as uintptr)
+    var shift: usize = sizeof(uintptr) * 8 - 4
+    while (shift != 0 && (address >> shift) == 0) shift -= 4
+    while (true) {
+        val digit = ((address >> shift) & 15) as int
+        var code = '0' + digit
+        if (digit >= 10) code = 'a' + (digit - 10)
+        if (!print_value_nolock(channel, code as char8)) return false
+        if (shift == 0) return true
+        shift -= 4
     }
 }
 
@@ -420,6 +439,8 @@ unsafe fun print_value_nolock<Output, T>(channel: Output, item: T): bool
         return print_unsigned_nolock(channel, unsigned_magnitude(item))
     } else if constexpr (requires { print_unsigned_nolock(channel, item) }) {
         return print_unsigned_nolock(channel, item)
+    } else if constexpr (requires { print_address_nolock(channel, item) }) {
+        return print_address_nolock(channel, item)
     } else {
         constexpr {
             assert(false, "{function} cannot print argument {position} of type '{type}' directly. Convert the value to text first.", item, zh: "{function} 无法直接输出第 {position} 个实参（类型为 {type}）。请先将该值转换为文本。")
@@ -438,7 +459,8 @@ unsafe fun print_value_nolock<stream, integer_format>(channel: stream, item: int
     if (size == 0 || !jvav_stream_writable(channel)) return false
     val capacity = jvav_stream_capacity(channel)
     if (capacity == 0) {
-        return print_unbuffered_nolock(channel, item, size)
+        // Snapshot the two scalars before calling a provider through its mutable stream pointer.
+        return print_unbuffered_nolock(channel, integer_format(item.value, item.base), size)
     }
     var remaining = size
     while (remaining != 0) {
@@ -524,10 +546,10 @@ unsafe inline fun print_value_nolock<Output, uint32>(channel: Output, item: uint
  */
 unsafe fun print_value_nolock<Output, uint64>(channel: Output, item: uint64): bool
     unsafe requires __exclusive(channel) {
-    if ((item >> 63) == 0) return print_value_nolock(channel, dec((int64)item))
+    if ((item >> 63) == 0) return print_value_nolock(channel, dec(item as int64))
     // Dropping the last decimal digit puts even UINT64_MAX in int64 range.
-    if (!print_value_nolock(channel, dec((int64)(item / 10)))) return false
-    return print_value_nolock(channel, (char8)('0' + (int)(item % 10)))
+    if (!print_value_nolock(channel, dec((item / 10) as int64))) return false
+    return print_value_nolock(channel, ('0' + (item % 10) as int) as char8)
 }
 
 /**
@@ -550,21 +572,21 @@ unsafe fun print_value_nolock<stream, char8>(channel: stream, item: char8): bool
  */
 unsafe fun print_value_nolock<Output, char32>(channel: Output, item: char32): bool
     unsafe requires __exclusive(channel) {
-    val code = (uint32)item
+    val code = item as uint32
     if (code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) return false
-    if (code < 0x80) return print_value_nolock(channel, (char8)code)
+    if (code < 0x80) return print_value_nolock(channel, code as char8)
     if (code < 0x800) {
-        if (!print_value_nolock(channel, (char8)(0xc0 | (code >> 6)))) return false
+        if (!print_value_nolock(channel, (0xc0 | (code >> 6)) as char8)) return false
     } else {
         if (code < 0x10000) {
-            if (!print_value_nolock(channel, (char8)(0xe0 | (code >> 12)))) return false
+            if (!print_value_nolock(channel, (0xe0 | (code >> 12)) as char8)) return false
         } else {
-            if (!print_value_nolock(channel, (char8)(0xf0 | (code >> 18)))) return false
-            if (!print_value_nolock(channel, (char8)(0x80 | ((code >> 12) & 0x3f)))) return false
+            if (!print_value_nolock(channel, (0xf0 | (code >> 18)) as char8)) return false
+            if (!print_value_nolock(channel, (0x80 | ((code >> 12) & 0x3f)) as char8)) return false
         }
-        if (!print_value_nolock(channel, (char8)(0x80 | ((code >> 6) & 0x3f)))) return false
+        if (!print_value_nolock(channel, (0x80 | ((code >> 6) & 0x3f)) as char8)) return false
     }
-    return print_value_nolock(channel, (char8)(0x80 | (code & 0x3f)))
+    return print_value_nolock(channel, (0x80 | (code & 0x3f)) as char8)
 }
 
 /**
@@ -575,7 +597,7 @@ unsafe fun print_value_nolock<Output, char32>(channel: Output, item: char32): bo
  */
 unsafe fun print_value_nolock<Output, char16>(channel: Output, item: char16): bool
     unsafe requires __exclusive(channel) {
-    return print_value_nolock(channel, (char32)item)
+    return print_value_nolock(channel, item as char32)
 }
 
 // Fill either the stream's free space or a bounded chunk for a direct write.
@@ -588,6 +610,22 @@ unsafe fun print_value_nolock<Output, char16>(channel: Output, item: char16): bo
  * a multibyte character.
  */
 fun copy_utf8(dst: span<uint8>, text: string_view, start: usize, lines: bool): usize {
+    if (start >= text.size() || dst.length == 0) return 0
+    if (!lines) {
+        var size = text.size() - start
+        if (size > dst.length) size = dst.length
+        val src = text.as_bytes().subspan(start, size)
+        // Compare the distance without forming an end pointer. Preserve
+        // forward byte order when callers pass overlapping storage.
+        unsafe {
+            val to = dst.data as uintptr
+            val from = src.data as uintptr
+            if ((to >= from && to - from >= size) || (from > to && from - to >= size)) {
+                copy_bytes(dst.data, src.data, size)
+                return size
+            }
+        }
+    }
     var count: usize = 0
     for (var i = start; i < text.size() && count < dst.length; i += 1) {
         val byte = text[i]
@@ -598,19 +636,14 @@ fun copy_utf8(dst: span<uint8>, text: string_view, start: usize, lines: bool): u
     return count
 }
 
-private unsafe fun print_unbuffered_text_nolock(channel: stream, text: string_view): bool
+// The lock covers the old buffered prefix, the borrowed text and the optional LF.
+private unsafe fun scatter_text_nolock(channel: stream, item: string_view, newline: bool): bool
     unsafe requires __exclusive(channel) {
-    var chunk: uint8[256] = {}
-    val storage = span<uint8>(chunk)
-    var accepted: usize = 0
-    var start: usize = 0
-    while (start < text.size()) {
-        val n = copy_utf8(storage, text, start, false)
-        if (n == 0 || n > chunk.length) return false
-        if (!write_nolock(channel, &chunk[0], n, &accepted)) return false
-        start += n
-    }
-    return true
+    val line_feed: uint8[1] = { 10 }
+    val parts: io_scatter[2] = { io_scatter(item.as_bytes()), io_scatter(span<view uint8>(line_feed)) }
+    val ranges = span<view io_scatter>(parts)
+    if (newline) return scatter_write_all_nolock(channel, ranges).error == 0
+    return scatter_write_all_nolock(channel, ranges.subspan(0, 1)).error == 0
 }
 
 private unsafe fun print_text_chunks_nolock(channel: stream, item: string_view, start: usize, capacity: usize, lines: bool): bool
@@ -634,27 +667,43 @@ private unsafe fun print_text_chunks_nolock(channel: stream, item: string_view, 
  */
 unsafe inline fun print_value_nolock<stream, string_view>(channel: stream, item: string_view): bool
     unsafe requires __exclusive(channel) {
-    if (item.empty()) return true
+    return print_text_nolock(channel, item, false)
+}
+
+private unsafe inline fun print_text_nolock(channel: stream, item: string_view, newline: bool): bool
+    unsafe requires __exclusive(channel) {
+    if (item.empty()) {
+        if (!newline) return true
+        return write_byte_nolock(channel, '\n')
+    }
     if (!jvav_stream_writable(channel)) return false
     val capacity = jvav_stream_capacity(channel)
-    if (capacity == 0) return print_unbuffered_text_nolock(channel, item)
+    if (capacity == 0) return scatter_text_nolock(channel, item, newline)
     val lines = jvav_stream_line_buffered(channel)
     val used = jvav_stream_size(channel)
-    // An exact fit also needs a flush. Keep the common copy bounded by
-    // the text length alone so a literal can fold to fixed-width stores.
-    if (used >= capacity || item.size() >= capacity - used) {
-        return print_text_chunks_nolock(channel, item, 0, capacity, lines)
+    if (used > capacity) return false
+    val free = capacity - used
+    if (item.size() >= free || (newline && item.size() == free - 1)) {
+        if (!lines) return scatter_text_nolock(channel, item, newline)
+        if (!print_text_chunks_nolock(channel, item, 0, capacity, true)) return false
+        return !newline || write_byte_nolock(channel, '\n')
     }
-    var buffer = span<uint8>(nullptr, 0)
+    var buffer = span<uint8>(null, 0)
     unsafe { buffer = jvav_stream_output_buffer(channel) }
     if (buffer.length != capacity) return false
     val dst = buffer.subspan(used, item.size())
     val n = copy_utf8(dst, item, 0, lines)
     if (n == 0 || n > dst.length) return false
+    if (!lines && newline) {
+        buffer[used + n] = '\n'
+        jvav_stream_set_size(channel, used + n + 1)
+        return true
+    }
     jvav_stream_set_size(channel, used + n)
-    if (!lines || dst[n - 1] != '\n') return true
-    if (!flush_nolock(channel)) return false
-    return print_text_chunks_nolock(channel, item, n, capacity, lines)
+    if (lines && dst[n - 1] == '\n') {
+        if (!flush_nolock(channel) || !print_text_chunks_nolock(channel, item, n, capacity, true)) return false
+    }
+    return !newline || write_byte_nolock(channel, '\n')
 }
 
 /**
@@ -675,15 +724,15 @@ unsafe fun print_value_nolock<Output, string>(channel: Output, item: string): bo
 unsafe fun print_value_nolock<Output, string16_view>(channel: Output, item: string16_view): bool
     unsafe requires __exclusive(channel) {
     for (var i: usize = 0; i < item.size(); i += 1) {
-        var code = (uint32)item[i]
+        var code = item[i] as uint32
         if (code >= 0xd800 && code <= 0xdbff) {
             i += 1
             if (i >= item.size()) return false
-            val low = (uint32)item[i]
+            val low = item[i] as uint32
             if (low < 0xdc00 || low > 0xdfff) return false
             code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00)
         }
-        if (!print_value_nolock(channel, (char32)code)) return false
+        if (!print_value_nolock(channel, code as char32)) return false
     }
     return true
 }
@@ -760,6 +809,18 @@ unsafe noexcept inline fun println_nolock<T...>(channel: stream, items: view T..
     return write_byte_nolock(channel, '\n')
 }
 
+/** Submits the text and LF together when the stream buffer cannot hold the entire line. */
+unsafe noexcept inline fun println_nolock<string_view>(channel: stream, item: string_view): bool
+    unsafe requires __exclusive(channel) {
+    return print_text_nolock(channel, item, true)
+}
+
+/** Borrows the string until the line has been written or copied into the stream buffer. */
+unsafe noexcept inline fun println_nolock<string>(channel: stream, item: string): bool
+    unsafe requires __exclusive(channel) {
+    return print_text_nolock(channel, string_view(item), true)
+}
+
 /**
  * Writes the values to standard output without adding a newline. No separators are inserted.
  *
@@ -771,7 +832,7 @@ unsafe noexcept inline fun println_nolock<T...>(channel: stream, items: view T..
  *
  * The stream stays locked for the entire call.
  */
-inline fun print<T...>(items: view T...): bool = print(standard_output(), items...)
+inline fun print<T...>(items: view T...): bool = print(stdout(), items...)
 
 /**
  * Writes the values to `channel` without adding a newline. No separators are inserted.
@@ -800,7 +861,7 @@ inline fun print<stream, T...>(channel: stream, items: view T...): bool {
  *
  * The stream stays locked for the entire call, including the line feed.
  */
-inline fun println<T...>(items: view T...): bool = println(standard_output(), items...)
+inline fun println<T...>(items: view T...): bool = println(stdout(), items...)
 
 /**
  * Writes the values to `channel` and appends a line feed (LF). No separators are inserted.
@@ -824,7 +885,7 @@ inline fun println<stream, T...>(channel: stream, items: view T...): bool {
  * **Returns** `true` on success or `false` on failure.
  */
 unsafe fun write_int_nolock(channel: stream, value: int): bool {
-    return print_nolock(channel, dec(value))
+    return print_nolock(channel, value)
 }
 
 /**
@@ -833,7 +894,7 @@ unsafe fun write_int_nolock(channel: stream, value: int): bool {
  *
  * **Returns** `true` on success or `false` on failure.
  */
-fun write_int(channel: stream, value: int): bool = print(channel, dec(value))
+fun write_int(channel: stream, value: int): bool = print(channel, value)
 
 /**
  * Reads the next byte from the stream.

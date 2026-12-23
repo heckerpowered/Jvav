@@ -129,9 +129,9 @@ foreach(module IN ITEMS
     memory/pages_posix memory/pages_mobile memory/pages_windows memory/pages_provider
     math/integer math/floating math/hosted memory/bytes memory/span memory/resource memory/allocator memory/indirect meta/meta net/tcp net/device net/posix net/darwin net/linux net/windows
     async/async coroutine/coroutine numeric/conversion random/random vulkan/shader
-    runtime/fastfail io/io io/transfer io/scan io/buffer io/decimal_arm64 io/file io/file_device
+    runtime/fastfail io/io io/transfer io/scatter io/vector io/scan io/buffer io/decimal_arm64 io/file io/file_device
     io/print_buffer io/buffer.extension io/file.extension io/tcp.extension string/view string/utf8 utility/utility utility/hash
-    io/device io/hosted io/posix io/windows io/provider system/streams system/provider
+    io/device io/hosted io/posix io/mobile io/windows io/provider system/streams system/provider
     system/arguments_posix system/arguments_windows system/android/errno system/ios/errno
     ${windows_modules} ${system_modules} system/uefi/status
     system/posix/syscall system/posix/darwin_arm64 system/posix/darwin_x86_64 system/posix/linux_arm64 system/posix/linux_x86_64

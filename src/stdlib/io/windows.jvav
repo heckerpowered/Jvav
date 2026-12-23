@@ -1,6 +1,7 @@
 // jvav:target windows
 namespace std.io.device
 
+import std.memory
 import std.system
 
 // Kernel32 owns the standard handles. No host C stream or Jvav provider
@@ -19,13 +20,13 @@ extern "system" {
 }
 
 /** Stores the process's standard input handle. */
-val input_handle = GetStdHandle((uint32)-10)
+val input_handle = GetStdHandle(-10 as uint32)
 /** Stores the process's standard output handle. */
-val output_handle = GetStdHandle((uint32)-11)
+val output_handle = GetStdHandle(-11 as uint32)
 /** Stores the process's standard error handle. */
-val error_handle = GetStdHandle((uint32)-12)
+val error_handle = GetStdHandle(-12 as uint32)
 
-private fun available(handle: uintptr): bool = handle != 0 && handle != ~(uintptr)0
+private fun available(handle: uintptr): bool = handle != 0 && handle != ~(0 as uintptr)
 
 private fun is_console(handle: uintptr): bool {
     if (!available(handle)) return false
@@ -51,15 +52,15 @@ fun jvav_stream_writable(channel: stream): bool {
  * -1 indicates failure.
  */
 unsafe fun jvav_stream_read(channel: stream, data: uint8*, count: usize): isize {
-    if (data == nullptr || !jvav_stream_readable(channel)) return -1
-    if (count > 0x7fffffff) count = 0x7fffffff
+    if (data == null || !jvav_stream_readable(channel)) return -1
+    val count = count > 0x7fffffff ? 0x7fffffff as usize : count
     var received: uint32 = 0
     unsafe {
-        if (ReadFile(input_handle, data, (uint32)count, &received, nullptr) != 0) return (isize)received
+        if (ReadFile(input_handle, data, count as uint32, &received, null) != 0) return received as isize
     }
     val status = GetLastError()
     // A message-mode pipe may return a valid prefix with ERROR_MORE_DATA.
-    if (status == 234 && received != 0) return (isize)received
+    if (status == 234 && received != 0) return received as isize
     if (status == 109 || status == 38) return 0
     return -1
 }
@@ -69,13 +70,19 @@ unsafe fun jvav_stream_read(channel: stream, data: uint8*, count: usize): isize 
  * requested. Zero indicates no progress.
  */
 unsafe fun jvav_stream_write(channel: stream, data: view uint8*, count: usize): usize {
-    if (data == nullptr || !jvav_stream_writable(channel)) return 0
+    if (data == null || !jvav_stream_writable(channel)) return 0
     var handle = output_handle
     if (channel == stream.error) handle = error_handle
-    if (count > 0x7fffffff) count = 0x7fffffff
+    val count = count > 0x7fffffff ? 0x7fffffff as usize : count
     var sent: uint32 = 0
     unsafe {
-        if (WriteFile(handle, data, (uint32)count, &sent, nullptr) == 0) return 0
+        if (WriteFile(handle, data, count as uint32, &sent, null) == 0) return 0
     }
-    return (usize)sent
+    return sent as usize
+}
+
+/** Writes the first nonempty range. The shared scatter loop advances past short writes. */
+unsafe fun jvav_stream_writev(channel: stream, batch: span<view io_vector>): usize {
+    if (batch.length == 0) return 0
+    unsafe { return jvav_stream_write(channel, batch[0].data, batch[0].length) }
 }

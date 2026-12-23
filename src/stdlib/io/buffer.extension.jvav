@@ -15,7 +15,7 @@ struct memory_print_buffer {
 }
 
 // Publish the appended range only after all items and the optional LF fit.
-private noexcept fun print_memory<T...>(buffer: byte_buffer, newline: bool, items: view T...): bool {
+private noexcept fun print_memory<T...>(buffer: mut byte_buffer, newline: bool, items: view T...): bool {
     val data = buffer.bytes
     if (buffer.size > data.length) return false
     var output = memory_print_buffer(data.data, data.length, buffer.size)
@@ -33,7 +33,7 @@ private noexcept fun print_memory<T...>(buffer: byte_buffer, newline: bool, item
  * **Returns** `true` on success. If the output does not fit or formatting fails, returns
  * `false` and leaves `size` unchanged.
  */
-fun print<byte_buffer, T...>(buffer: byte_buffer, items: view T...): bool =
+fun print<byte_buffer, T...>(buffer: mut byte_buffer, items: view T...): bool =
     print_memory(buffer, false, items...)
 
 /**
@@ -43,7 +43,7 @@ fun print<byte_buffer, T...>(buffer: byte_buffer, items: view T...): bool =
  * **Returns** `true` on success. If the output does not fit or formatting fails, returns
  * `false` and leaves `size` unchanged.
  */
-fun println<byte_buffer, T...>(buffer: byte_buffer, items: view T...): bool =
+fun println<byte_buffer, T...>(buffer: mut byte_buffer, items: view T...): bool =
     print_memory(buffer, true, items...)
 
 /**
@@ -86,7 +86,7 @@ unsafe fun drain_print_buffer<stream_print_buffer*>(output: stream_print_buffer*
     }
 }
 
-private noexcept inline fun print_to_stream_buffer<T...>(buffer: buffered_stream, newline: bool, items: view T...): bool {
+private noexcept inline fun print_to_stream_buffer<T...>(buffer: mut buffered_stream, newline: bool, items: view T...): bool {
     val data = buffer.bytes
     var output = stream_print_buffer(buffer.channel, data.data, data.length, buffer.used)
     if (data.length == 0 || output.used > data.length) return false
@@ -106,7 +106,7 @@ private noexcept inline fun print_to_stream_buffer<T...>(buffer: buffered_stream
  * **Returns** `true` on success, or `false` on failure. Call `flush` to send any bytes still
  * in the buffer.
  */
-inline fun print<buffered_stream, T...>(buffer: buffered_stream, items: view T...): bool =
+inline fun print<buffered_stream, T...>(buffer: mut buffered_stream, items: view T...): bool =
     print_to_stream_buffer(buffer, false, items...)
 
 /**
@@ -116,7 +116,7 @@ inline fun print<buffered_stream, T...>(buffer: buffered_stream, items: view T..
  * **Returns** `true` on success, or `false` on failure. Call `flush` to send any bytes still
  * in the buffer.
  */
-inline fun println<buffered_stream, T...>(buffer: buffered_stream, items: view T...): bool =
+inline fun println<buffered_stream, T...>(buffer: mut buffered_stream, items: view T...): bool =
     print_to_stream_buffer(buffer, true, items...)
 
 /**

@@ -26,13 +26,13 @@ fun main(): int {
     increment(n)
     if (n != 42) return 2
 
-    val written = print(standard_input(), "rejected") && mark()
+    val written = print(stdin(), "rejected") && mark()
     if (written || visits != 1) return 3
-    val first = read_byte(standard_input())
+    val first = read_byte(stdin())
     if (first < 0) return 4
-    if (!println(u"你好 ", U"🌏 ", (char8)first, " ", n, " ", hex(65535), " ", (uint64)-1, " ", true)) return 5
-    if (!println(standard_error(), "errors ", (int8)-128)) return 6
+    if (!println(u"你好 ", U"🌏 ", first as char8, " ", n, " ", hex(65535), " ", -1 as uint64, " ", true)) return 5
+    if (!println(stderr(), "errors ", -128 as int8)) return 6
     if (!print("pending")) return 7
-    if (!flush(standard_output())) return 8
+    if (!flush(stdout())) return 8
     return 0
 }

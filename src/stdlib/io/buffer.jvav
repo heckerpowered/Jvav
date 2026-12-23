@@ -83,7 +83,7 @@ class byte_buffer {
 
 /** Creates an empty in-memory byte stream with room for `capacity` bytes. The capacity stays fixed. */
 nodiscard fun memory_buffer(capacity: usize): byte_buffer {
-    var data: uint8* = nullptr
+    var data: uint8* = null
     unsafe {
         val owner = jvav_io_storage(capacity, &data)
         return byte_buffer(owner, span<uint8>(data, capacity), 0, 0)
@@ -194,9 +194,8 @@ class buffered_stream {
  * Capacity is in bytes and defaults to 131072. Passing zero selects a one-byte buffer.
  */
 nodiscard fun buffered_output(channel: stream, capacity: usize = 131072): buffered_stream {
-    if (capacity == 0) capacity = 1
-    if (!jvav_stream_writable(channel)) capacity = 0
-    var data: uint8* = nullptr
+    val capacity: usize = !jvav_stream_writable(channel) ? 0 : capacity == 0 ? 1 : capacity
+    var data: uint8* = null
     unsafe {
         val owner = jvav_io_storage(capacity, &data)
         return buffered_stream(channel, owner, span<uint8>(data, capacity), 0)

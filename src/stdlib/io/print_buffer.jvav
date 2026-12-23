@@ -88,10 +88,10 @@ unsafe inline fun print_value_nolock<Buffer*, integer_format>(channel: Buffer*, 
     unsafe requires __exclusive(channel) {
     unsafe {
         // Reserving the maximum width avoids a separate digit-count pass.
-        val fits_uint32 = ((uint64)item.value >> 32) == 0
+        val fits_uint32 = (item.value as uint64 >> 32) == 0
         if (item.base == 10 && fits_uint32 && channel.capacity - channel.used >= 10) {
             val data = span<uint8>(channel.data, channel.capacity)
-            channel.used += format_decimal(data.subspan(channel.used, 10), (uint32)item.value)
+            channel.used += format_decimal(data.subspan(channel.used, 10), item.value as uint32)
             return true
         }
         val size = formatted_size(item)

@@ -93,33 +93,33 @@ private unsafe noexcept fun write_blocks(dst: uint8*, indices: uint8*, stride: u
 
 private unsafe noexcept fun write_hundreds<Width: int>(dst: uint8*, first: int, groups: usize) {
     val mask: string_view = decimal_indices(Width)
-    val stride = (usize)Width * 100
+    val stride = Width as usize * 100
     var indices: uint8[1228] = {}
     for (var i: usize = 0; i < stride + 128; i += 1) {
-        indices[i] = (uint8)(mask[i] - 'A')
+        indices[i] = (mask[i] - 'A') as uint8
     }
     var value = first / 100
     var prefix: uint64 = 0x3030303030303030
     for (var shift: int = 0; value > 0; shift += 8) {
-        prefix |= (uint64)(value % 10) << shift
+        prefix |= (value % 10) as uint64 << shift
         value /= 10
     }
     unsafe {
-        val last = (uint8*)((uintptr)dst + groups * stride - 128)
+        val last = (dst as uintptr + groups * stride - 128) as uint8*
         write_blocks(dst, &indices[0], stride, last, prefix, 0x3736353433323130, 0x0a3938, 0xc6c6c6c6c6c6c6c6)
     }
 }
 
 // Reserve whole lines only. An exact fill, including its flush and failure
 // edge, belongs to the original scalar call. No bytes are sent here.
-private unsafe noexcept inline fun append_lines<Width: int>(buffer: buffered_stream, first: int, limit: int): int {
-    val width = (usize)Width
+private unsafe noexcept inline fun append_lines<Width: int>(buffer: mut buffered_stream, first: int, limit: int): int {
+    val width = Width as usize
     val data = buffer.bytes
     val start = buffer.used
     if (start >= data.length) return first
     var available = (data.length - start - 1) / width
-    if (available > (usize)(limit - first)) available = (usize)(limit - first)
-    val skip = (usize)first % 100
+    if (available > (limit - first) as usize) available = (limit - first) as usize
+    val skip = first as usize % 100
     if (skip != 0 || available < 100) {
         var count: usize = 100 - skip
         if (count > available) count = available
@@ -130,18 +130,18 @@ private unsafe noexcept inline fun append_lines<Width: int>(buffer: buffered_str
         if (bytes > data.length - start) return first
         if (offset >= scratch.length || 100 * width > scratch.length) return first
         unsafe {
-            write_hundreds<Width>(&scratch[0], first - (int)skip, 1)
+            write_hundreds<Width>(&scratch[0], first - skip as int, 1)
             val tail = data.subspan(start, bytes)
             copy_bytes(tail.data, &scratch[offset], tail.length)
         }
         buffer.used = start + count * width
-        return first + (int)count
+        return first + count as int
     }
     val groups = available / 100
     val count = groups * 100
     unsafe { write_hundreds<Width>(&data[start], first, groups) }
     buffer.used = start + count * width
-    return first + (int)count
+    return first + count as int
 }
 
 private inline fun stop_before(limit: int, boundary: int): int {
@@ -149,7 +149,7 @@ private inline fun stop_before(limit: int, boundary: int): int {
     return boundary
 }
 
-private unsafe noexcept inline fun try_write_integer_lines(buffer: buffered_stream, first: int, limit: int): int
+private unsafe noexcept inline fun try_write_integer_lines(buffer: mut buffered_stream, first: int, limit: int): int
     batch_for(std.io.println, buffered_output) {
     if (first < 100 || limit - first < 100) return first
     unsafe {

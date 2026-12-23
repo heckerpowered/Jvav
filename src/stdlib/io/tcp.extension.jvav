@@ -1,4 +1,4 @@
-// jvav:target hosted
+// jvav:target desktop
 namespace std.io
 
 import std.net.tcp

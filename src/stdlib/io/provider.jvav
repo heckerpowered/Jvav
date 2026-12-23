@@ -1,4 +1,4 @@
-// jvav:target provider
+// jvav:target freestanding
 namespace std.io.device
 
 import std.system
@@ -36,7 +36,7 @@ struct stream_layout {
 }
 
 private fun state(channel: stream): stream_layout* {
-    unsafe { return (stream_layout*)(void*)channel }
+    unsafe { return channel as void* as stream_layout* }
 }
 
 /** Returns the address of the lock shared by all copies of this stream. */
@@ -60,11 +60,11 @@ fun jvav_stream_line_buffered(channel: stream): bool {
 }
 /** Indicates whether the channel supports reading. */
 fun jvav_stream_readable(channel: stream): bool {
-    unsafe { return state(channel).read != nullptr }
+    unsafe { return state(channel).read != null }
 }
 /** Indicates whether the channel supports writing. */
 fun jvav_stream_writable(channel: stream): bool {
-    unsafe { return state(channel).write != nullptr }
+    unsafe { return state(channel).write != null }
 }
 
 /** Returns the number of valid bytes in the buffer. The caller must have exclusive access. */
@@ -92,12 +92,13 @@ unsafe fun jvav_stream_set_cursor(channel: stream, cursor: usize) unsafe require
  * -1 indicates failure.
  */
 unsafe fun jvav_stream_read(channel: stream, data: uint8*, count: usize): isize {
-    if (data == nullptr || !jvav_stream_readable(channel)) return -1
-    if (count > (~(usize)0 >> 1)) count = ~(usize)0 >> 1
+    if (data == null || !jvav_stream_readable(channel)) return -1
+    val maximum = ~(0 as usize) >> 1
+    val count = count > maximum ? maximum : count
     unsafe {
         val receive = state(channel).read
         val n = receive(channel, data, count)
-        if (n < 0 || (usize)n > count) return -1
+        if (n < 0 || n as usize > count) return -1
         return n
     }
 }
@@ -107,8 +108,9 @@ unsafe fun jvav_stream_read(channel: stream, data: uint8*, count: usize): isize 
  * requested. Zero indicates no progress.
  */
 unsafe fun jvav_stream_write(channel: stream, data: view uint8*, count: usize): usize {
-    if (data == nullptr || !jvav_stream_writable(channel)) return 0
-    if (count > (~(usize)0 >> 1)) count = ~(usize)0 >> 1
+    if (data == null || !jvav_stream_writable(channel)) return 0
+    val maximum = ~(0 as usize) >> 1
+    val count = count > maximum ? maximum : count
     unsafe {
         val send = state(channel).write
         val n = send(channel, data, count)
@@ -125,7 +127,13 @@ unsafe fun jvav_stream_output_buffer(channel: stream): span<uint8> {
     val capacity = jvav_stream_capacity(channel)
     unsafe {
         val buffer = jvav_stream_buffer(channel)
-        if (buffer == nullptr) return span<uint8>(nullptr, 0)
+        if (buffer == null) return span<uint8>(null, 0)
         return span<uint8>(buffer, capacity)
     }
+}
+
+/** Writes the first nonempty range. The shared scatter loop advances past short writes. */
+unsafe fun jvav_stream_writev(channel: stream, batch: span<view io_vector>): usize {
+    if (batch.length == 0) return 0
+    unsafe { return jvav_stream_write(channel, batch[0].data, batch[0].length) }
 }

@@ -1,4 +1,4 @@
-// jvav:target hosted
+// jvav:target desktop
 namespace std.io
 
 import std.io.file
@@ -51,7 +51,7 @@ nodiscard fun transmit<Output, mapped_file>(output: Output, input: mapped_file):
     unsafe {
         val src = span<view uint8>(data.data, data.length)
         val sent = write_all(output, src)
-        return transmit_result((uint64)sent.bytes, sent.error, sent.bytes, data.length - sent.bytes)
+        return transmit_result(sent.bytes as uint64, sent.error, sent.bytes, data.length - sent.bytes)
     }
 }
 

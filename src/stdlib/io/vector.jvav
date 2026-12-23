@@ -1,0 +1,22 @@
+namespace std.io.device
+
+import std.memory
+import std.system
+
+/** Native iovec layout. The caller keeps each byte range live throughout the transfer. */
+struct io_vector {
+    val data: view uint8*
+    val length: usize
+}
+
+/** Retains the unsent suffix after a partial flush. The caller holds the stream lock. */
+unsafe fun jvav_stream_retain_output(channel: stream, buffer: span<uint8>, used: usize, sent: usize)
+    unsafe requires __exclusive(channel) {
+    if (sent > used || used > buffer.length) return
+    val remaining = used - sent
+    // Forward copying is safe because the destination precedes the source.
+    for (var i: usize = 0; i < remaining; i += 1) {
+        buffer[i] = buffer[sent + i]
+    }
+    jvav_stream_set_size(channel, remaining)
+}

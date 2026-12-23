@@ -1,4 +1,4 @@
-// jvav:target hosted
+// jvav:target desktop
 namespace std.io.file
 
 import std.memory
@@ -92,7 +92,7 @@ class file {
         var mode = 0
         if (loading == file_loading.on_demand) mode = 1
         if (loading == file_loading.preload) mode = 2
-        var data: uint8* = nullptr
+        var data: uint8* = null
         var length: usize = 0
         var status = 0
         unsafe {
@@ -114,7 +114,7 @@ class file {
     nodiscard static fun create(path: string_view): output_file {
         val pool = allocator<uint8>()
         val name = try copy_path(path, pool)
-        var slot: uintptr* = nullptr
+        var slot: uintptr* = null
         var status = 0
         unsafe {
             val owner = jvav_create_file(name, &slot, &status)
@@ -155,7 +155,7 @@ nodiscard fun create(path: string_view): output_file = try file.create(path)
 /** Indicates whether this file still has an open output handle. */
 fun output_file.is_open(): bool {
     val slot = this.slot
-    unsafe { return slot != nullptr && *slot != ~(uintptr)0 }
+    unsafe { return slot != null && *slot != ~(0 as uintptr) }
 }
 
 /**
@@ -165,7 +165,7 @@ fun output_file.is_open(): bool {
  * true.
  */
 nodiscard fun output_file.close(): int {
-    if (this.slot == nullptr) return -1
+    if (this.slot == null) return -1
     unsafe { return jvav_close_output_file(this.slot) }
 }
 

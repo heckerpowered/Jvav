@@ -37,8 +37,8 @@ private fun scan_one<Input, T>(input: Input, value: mut T): int {
     if (code < 0) return -1
     val negative = code == '-'
     if (negative || code == '+') code = next_byte(input)
-    val bits = (int)sizeof(T) * 8
-    var limit = ~(uint64)0 >> (64 - bits)
+    val bits = sizeof(T) as int * 8
+    var limit = ~(0 as uint64) >> (64 - bits)
     if constexpr (signed_type) {
         limit >>= 1
         if (negative) limit += 1
@@ -51,7 +51,7 @@ private fun scan_one<Input, T>(input: Input, value: mut T): int {
     while (code >= 0 && !is_space(code)) {
         if (!is_digit(code)) invalid = true
         else if (!overflow) {
-            val digit = (uint64)(code - '0')
+            val digit = (code - '0') as uint64
             if (magnitude > cutoff || (magnitude == cutoff && digit > last)) overflow = true
             else magnitude = magnitude * 10 + digit
         }
@@ -60,8 +60,8 @@ private fun scan_one<Input, T>(input: Input, value: mut T): int {
     if (code == -2) return -1
     if (invalid) return -3
     if (overflow) return -4
-    if (negative) magnitude = (uint64)0 - magnitude
-    value = (T)magnitude
+    if (negative) magnitude = 0 as uint64 - magnitude
+    value = magnitude as T
     return 0
 }
 
@@ -69,7 +69,7 @@ private fun scan_one<Input, char8>(input: Input, value: mut char8): int {
     val code = first_byte(input)
     if (code == -1) return -2
     if (code < 0) return -1
-    value = (char8)code
+    value = code as char8
     return 0
 }
 
@@ -159,7 +159,7 @@ private noexcept fun read_field<Input>(input: Input, dst: span<uint8>, line: boo
         pending_cr = line && code == '\r'
         if (!pending_cr) {
             if (count < dst.length) {
-                dst[count] = (uint8)code
+                dst[count] = code as uint8
                 count += 1
             } else status = -5
         }

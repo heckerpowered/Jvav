@@ -18,8 +18,7 @@ constexpr fun format_int(value: int64, base: int): string {
     if (remaining > 0) remaining = -remaining
     var result = ""
     do {
-        val digit = (int)-(remaining % base)
-        if (digit < 0 || digit >= digits.length) return ""
+        val digit = -(remaining % base) as int
         result = digits[digit] + result
         remaining /= base
     } while (remaining != 0)

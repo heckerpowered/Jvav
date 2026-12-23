@@ -1,22 +1,22 @@
-// jvav:target hosted
+// jvav:target desktop
 import std.detail.native
 import std.detail.file
 
 // Only successful nonempty mappings transfer ownership to the caller.
 unsafe noexcept fun jvav_open_file_mapping(path: view uint8*, loading: int, data: uint8**, length: usize*, status: int*): object_header* {
     unsafe {
-        *data = nullptr
+        *data = null
         *length = 0
         *status = map_path(path, loading, data, length)
-        if (*status != 0 || *length == 0) return nullptr
-        return own_region((void*)*data, *length, unmap_file)
+        if (*status != 0 || *length == 0) return null
+        return own_region(*data as void*, *length, unmap_file)
     }
 }
 
 private noexcept fun release_file(data: void*, length: usize) {
     unsafe {
-        val owner = (object_header*)data
-        discard close_file((uintptr*)(void*)payload(owner))
+        val owner = data as object_header*
+        discard close_file(payload(owner) as void* as uintptr*)
         release(owner)
     }
 }
@@ -25,14 +25,14 @@ private noexcept fun release_file(data: void*, length: usize) {
 unsafe noexcept fun jvav_create_file(path: view uint8*, slot: uintptr**, status: int*): object_header* {
     var handle: uintptr = 0
     unsafe {
-        *slot = nullptr
+        *slot = null
         *status = create_path(path, &handle)
-        if (*status != 0) return nullptr
+        if (*status != 0) return null
         val owner = allocate_elements(1, sizeof(uintptr), 0)
-        val address = (uintptr*)(void*)payload(owner)
+        val address = payload(owner) as void* as uintptr*
         *address = handle
         *slot = address
-        return own_region((void*)owner, 0, release_file)
+        return own_region(owner as void*, 0, release_file)
     }
 }
 
@@ -43,9 +43,9 @@ unsafe noexcept fun jvav_close_output_file(slot: uintptr*): int {
 unsafe noexcept fun jvav_write_file(slot: view uintptr*, data: view uint8*, count: usize, sent: usize*): int {
     unsafe {
         *sent = 0
-        if (*slot == ~(uintptr)0) return -1
+        if (*slot == ~(0 as uintptr)) return -1
         if (count == 0) return 0
-        if (count > 0x7fffffff) count = 0x7fffffff
+        val count = count > 0x7fffffff ? 0x7fffffff as usize : count
         return write_file(*slot, data, count, sent)
     }
 }
