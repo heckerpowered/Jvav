@@ -32,24 +32,44 @@ inline fun double.hash_code(): usize {
 /** Hashes the exact value after widening to double. */
 inline fun float.hash_code(): usize = (this as double).hash_code()
 
-private fun hash_text<Text>(text: Text): usize {
-    var result: usize = 0
+private fun hash_text<Text>(text: Text, seed: usize): usize {
+    var result = seed
     for (i in 0..<text.size()) result = result * 31 + (text[i] as usize)
     return result
 }
 
+// Continue the same code-unit recurrence across borrowed string boundaries.
+private unsafe noexcept fun hash_text_parts<Text>(parts: Text*, count: usize): usize {
+    var result: usize = 0
+    unsafe {
+        __assume(__readable(parts, count))
+        for (var i: usize = 0; i < count; i += 1) result = hash_text(parts[i], result)
+    }
+    return result
+}
+
+private unsafe noexcept fun hash_utf8_parts(parts: string*, count: usize): usize {
+    unsafe { return hash_text_parts<string>(parts, count) }
+}
+private unsafe noexcept fun hash_utf16_parts(parts: string16*, count: usize): usize {
+    unsafe { return hash_text_parts<string16>(parts, count) }
+}
+private unsafe noexcept fun hash_utf32_parts(parts: string32*, count: usize): usize {
+    unsafe { return hash_text_parts<string32>(parts, count) }
+}
+
 /** Hashes the UTF-8 code units in order. */
-fun string.hash_code(): usize = hash_text(this)
+fun string.hash_code(): usize = hash_text(this, 0)
 /** Hashes the UTF-16 code units in order. */
-fun string16.hash_code(): usize = hash_text(this)
+fun string16.hash_code(): usize = hash_text(this, 0)
 /** Hashes the UTF-32 code units in order. */
-fun string32.hash_code(): usize = hash_text(this)
+fun string32.hash_code(): usize = hash_text(this, 0)
 /** Hashes a borrowed sequence of UTF-8 code units. */
-fun string_view.hash_code(): usize = hash_text(this)
+fun string_view.hash_code(): usize = hash_text(this, 0)
 /** Hashes a borrowed sequence of UTF-16 code units. */
-fun string16_view.hash_code(): usize = hash_text(this)
+fun string16_view.hash_code(): usize = hash_text(this, 0)
 /** Hashes a borrowed sequence of UTF-32 code units. */
-fun string32_view.hash_code(): usize = hash_text(this)
+fun string32_view.hash_code(): usize = hash_text(this, 0)
 
 // The compiler provides the base component. Select only this declaration's
 // own fields, including private storage, without hashing padding or addresses.

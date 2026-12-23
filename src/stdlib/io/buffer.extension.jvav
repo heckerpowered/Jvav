@@ -64,6 +64,29 @@ fun byte_buffer.print<T...>(items: view T...): bool = print(this, items...)
  */
 fun byte_buffer.println<T...>(items: view T...): bool = println(this, items...)
 
+// The compiler supplies the checked byte count of the borrowed parts.
+// Reserve the whole range before writing and publish its size only once.
+private unsafe noexcept fun print_buffer_parts(buffer: mut byte_buffer, parts: string*, count: usize, total: usize, newline: bool): bool {
+    val data = buffer.bytes
+    var pos = buffer.size
+    if (pos > data.length || total > data.length - pos) return false
+    if (newline && total == data.length - pos) return false
+    unsafe {
+        __assume(__readable(parts, count))
+        for (var i: usize = 0; i < count; i += 1) {
+            val part = parts[i]
+            val text = string_view(part)
+            pos += copy_utf8(data.subspan(pos, text.size()), text, 0, false)
+        }
+    }
+    if (newline) {
+        data[pos] = 10
+        pos += 1
+    }
+    buffer.size = pos
+    return true
+}
+
 /** Tracks formatted bytes waiting to be written to a stream. */
 struct stream_print_buffer {
     /** Identifies the stream that receives buffered bytes. */

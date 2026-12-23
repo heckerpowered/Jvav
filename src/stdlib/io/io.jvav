@@ -878,6 +878,49 @@ inline fun println<stream, T...>(channel: stream, items: view T...): bool {
     return ok
 }
 
+// Use the size of the whole expression to make the same buffering decision
+// as print_text_nolock, including a pending prefix and the final line feed.
+private unsafe noexcept fun print_parts_nolock(channel: stream, parts: string*, count: usize, total: usize, newline: bool): bool
+    unsafe requires __exclusive(channel) {
+    if (total == 0) return !newline || write_byte_nolock(channel, '\n')
+    if (!jvav_stream_writable(channel)) return false
+    val capacity = jvav_stream_capacity(channel)
+    val used = jvav_stream_size(channel)
+    if (used > capacity) return false
+    val free = capacity - used
+    val full = total >= free || (newline && total == free - 1)
+    unsafe {
+        __assume(__readable(parts, count))
+        if (capacity == 0 || (full && !jvav_stream_line_buffered(channel))) {
+            // At most 64 operands per compiler group, plus the optional LF.
+            var ranges: io_scatter[65] = {}
+            if (count >= ranges.length) return false
+            for (var i: usize = 0; i < count; i += 1)
+                ranges[i] = io_scatter(string_view(parts[i]).as_bytes())
+            val line_feed: uint8[1] = { 10 }
+            if (newline) ranges[count] = io_scatter(span<view uint8>(line_feed))
+            val size = newline ? count + 1 : count
+            return scatter_write_all_nolock(channel, span<view io_scatter>(ranges).subspan(0, size)).error == 0
+        }
+        for (var i: usize = 0; i < count; i += 1) {
+            if (!print_text_nolock(channel, string_view(parts[i]), newline && i + 1 == count)) return false
+        }
+    }
+    return true
+}
+
+// All operands have finished evaluating before we acquire the stream lock.
+private unsafe noexcept fun print_text_parts(channel: stream, parts: string*, count: usize, total: usize, newline: bool): bool {
+    lock_stream(channel)
+    val ok = print_parts_nolock(channel, parts, count, total, newline)
+    unlock_stream(channel)
+    return ok
+}
+
+private unsafe noexcept fun print_stdout_parts(parts: string*, count: usize, total: usize, newline: bool): bool {
+    unsafe { return print_text_parts(stdout(), parts, count, total, newline) }
+}
+
 /**
  * Writes `value` to the stream as decimal digits, with a minus sign for negative values.
  * Does not add a newline. The caller must have exclusive access to the stream.

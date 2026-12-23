@@ -47,10 +47,86 @@ unsafe noexcept fun concat(left: object_header*, right: object_header*): object_
     }
 }
 
+// Each entry borrows an owning string until the complete expression commits.
+// A size-only consumer uses the same overflow checks without making a string.
+unsafe noexcept fun concat_size(parts: object_header**, count: usize): usize {
+    unsafe {
+        __assume(__readable(parts, count))
+        var total: usize = 0
+        val limit = ~(0 as usize) - sizeof(extended_header)
+        for (var i: usize = 0; i < count; i += 1) {
+            val length = string_bytes(parts[i])
+            if (length > limit - total) fastfail()
+            total += length
+        }
+        return total
+    }
+}
+
+unsafe noexcept fun concat_parts(parts: object_header**, count: usize): object_header* {
+    unsafe {
+        val total = concat_size(parts, count)
+        if (total == 0) return null
+        __assume(__readable(parts, count))
+        // Preserve concat's ownership transfer for a single nonempty input.
+        for (var i: usize = 0; i < count; i += 1) {
+            val part = parts[i]
+            if (part == null) continue
+            if (string_bytes(part) != total) break
+            retain(part)
+            return part
+        }
+        val owner = allocate_elements(total, 1, 0)
+        var dst = payload(owner) as uintptr
+        for (var i: usize = 0; i < count; i += 1) {
+            val part = parts[i]
+            if (part == null) continue
+            val length = string_bytes(part)
+            copy_bytes(dst as uint8*, payload(part), length)
+            dst += length
+        }
+        return owner
+    }
+}
+
 unsafe noexcept fun equal_bytes(left: view uint8*, a: usize, right: view uint8*, b: usize): int {
     if (a != b) return 0
     if (left == right || a == 0) return 1
     unsafe { return (compare_bytes(left, right, a) == 0) as int }
+}
+
+// Compare runs of bytes even when the two expressions have different
+// segment boundaries. Empty handles contribute no bytes on either side.
+unsafe noexcept fun equal_parts(left: object_header**, a: usize, right: object_header**, b: usize): int {
+    unsafe {
+        if (concat_size(left, a) != concat_size(right, b)) return 0
+        __assume(__readable(left, a) && __readable(right, b))
+        var i: usize = 0
+        var j: usize = 0
+        var x: usize = 0
+        var y: usize = 0
+        while (i < a && j < b) {
+            val l = left[i]
+            val r = right[j]
+            val m = string_bytes(l) - x
+            val n = string_bytes(r) - y
+            if (m == 0) {
+                i += 1
+                x = 0
+                continue
+            }
+            if (n == 0) {
+                j += 1
+                y = 0
+                continue
+            }
+            val size = m < n ? m : n
+            if (compare_bytes((payload(l) as uintptr + x) as view uint8*, (payload(r) as uintptr + y) as view uint8*, size) != 0) return 0
+            x += size
+            y += size
+        }
+        return 1
+    }
 }
 
 unsafe noexcept fun equal(left: object_header*, right: object_header*): int {

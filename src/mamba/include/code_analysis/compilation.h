@@ -275,6 +275,8 @@ namespace mamba {
         std::unordered_map<std::size_t, return_choice> constant_time_choices;
         std::set<std::size_t> constant_time_loops;
         bool crypto_primitives = false;
+        // Only the embedded library can supply segmented string consumers.
+        std::string_view text_library_source{};
 
         // Native entry hooks are supplied only by the bundled library.
         std::optional<symbol_id> main_arguments;

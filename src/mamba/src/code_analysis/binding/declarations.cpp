@@ -2040,11 +2040,16 @@ namespace mamba::detail {
         if (main && main->file_index == semantics.file.scope.file_index && !bind_signature_only(*this, semantics.context.function_syntax(*main)))
             lower_main_return(semantics.file, *main);
 
-        // Only the original embedded sources may register implicit entry hooks.
+        // Only the original embedded sources may register compiler hooks.
         auto& file = semantics.file;
-        if (file.scope.name != "std.io" && file.scope.name != "std.system.command_line") return;
+        if (file.scope.name != "std.io" && file.scope.name != "std.utility" && file.scope.name != "std.system.command_line") return;
         for (const auto& source : all_library_sources()) {
             const std::string_view path = source.path;
+            if (path == "stdlib/io/io.jvav" || path == "stdlib/io/buffer.extension.jvav" || path == "stdlib/utility/hash.jvav") {
+                if (semantics.source != source.text) continue;
+                file.text_library_source = source.text;
+                return;
+            }
             if (path != "stdlib/io/hosted.jvav" && path != "stdlib/system/arguments_posix.jvav") continue;
             if (semantics.source != source.text) continue;
             if (file.scope.name == "std.io")

@@ -27,6 +27,8 @@ namespace mamba::codegen {
     void apply_callback_abi(llvm::CallInst& call, const function_signature& signature);
     llvm::Function* import_resolver(llvm::Module& module, const compilation_context& compilation, symbol_id id);
     void lower_record_abi(llvm::Module& module, const compilation_context& compilation);
+    void register_text_consumer(llvm::Function& function, const compilation_context& compilation, symbol_id id);
+    void defer_text_materialization(llvm::Module& module);
     void forward_result_storage(llvm::Module& module);
     void emit_dynamic_imports(llvm::Module& module, const compilation_context& compilation);
     void emit_crash_dump(llvm::Module& module, const language_pack& language);

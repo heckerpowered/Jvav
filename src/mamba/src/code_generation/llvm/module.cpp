@@ -91,6 +91,7 @@ namespace mamba::codegen {
                 for (const auto instance : compilation.runtime_instances(id)) {
                     auto& function = declare_function(module, compilation, id, instance);
                     if (!declaration->body()) continue;
+                    if (options.optimized && !debug && !file.text_library_source.empty()) register_text_consumer(function, compilation, id);
                     // Keep compiler hooks alive until the per-file modules link.
                     const bool private_test = options.tests && declaration->contracts.file_private && std::ranges::contains(*options.tests, id);
                     if (file.main_cleanup == id || file.main_arguments == id || declaration->contracts.batch || private_test) function.setLinkage(llvm::GlobalValue::ExternalLinkage);
@@ -444,6 +445,7 @@ namespace mamba::codegen {
         if (compilation.has_dynamic_imports) emit_dynamic_imports(module, compilation);
         // Match the resolved scalar operations before inlining erases their identity.
         if (options.specialize_loops) specialize_counted_loops(module, compilation, options.report);
+        if (options.optimized) defer_text_materialization(module);
         expand_calls(module, compilation, options.report);
         if (options.optimized) forward_result_storage(module);
         lower_record_abi(module, compilation);
