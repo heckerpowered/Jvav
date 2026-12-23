@@ -1,0 +1,119 @@
+import std.net
+import std.io
+import std.system
+import std.system.command_line
+import std.collections
+import std.cryptography
+
+fun error(config: options, code: int, message: string_view): int {
+    if (!config.silent || config.show_error) println(stderr(), "curl: (", code, ") ", message)
+    return code
+}
+
+fun client_for(config: options): http_client {
+    try {
+        if (config.ca_file.empty()) return http_client.create()
+        return http_client.with_ca_file(config.ca_file)
+    } catch { throw usage_error.ca_file }
+}
+
+fun send_request(config: options, request: http_request, secure: bool): http_response {
+    if (!secure) return try http.send(request)
+    val client = try client_for(config)
+    client.options.require_ml_dsa = config.pq
+    return try client.send(request)
+}
+
+fun transfer(config: options): int {
+    val original = try http_url.parse(config.url)
+    val body = try payload(config)
+    var require_tls = config.pq
+    val history = vector<string>()
+    var url = config.url
+    var method = config.method
+    var send_body = !config.body_option.empty()
+    if (config.remote_name) config.output = try filename(original.target)
+    for (var hops = 0; hops <= 50; hops += 1) {
+        val target = try http_url.parse(url)
+        if (target.secure) require_tls = true
+        else if (require_tls) throw usage_error.downgrade
+        val same_origin = target.secure == original.secure && http_equal(target.host, original.host) && target.port == original.port
+        if (!same_origin && send_body) throw usage_error.redirect
+        val request = try make_request(config, url, method, body, send_body, same_origin)
+        if (config.verbose) println(stderr(), "> ", method, " ", target.target, " HTTP/1.1")
+        val response = try send_request(config, request, target.secure)
+        val status = response.status_code
+        if (config.verbose) println(stderr(), "< ", response.status_line, " (", response.body.size(), " bytes)")
+        if (config.follow && redirect(status)) {
+            val location = try response.header("Location")
+            if (!location.empty()) {
+                if (config.include_headers || config.head) {
+                    history.push_back(response.status_line)
+                    history.push_back(try response.headers.to_utf8())
+                }
+                url = resolve_location(url, location)
+                if ((status == 303 && method != "HEAD") || ((status == 301 || status == 302) && method == "POST")) {
+                    method = "GET"
+                    send_body = false
+                }
+                continue
+            }
+        }
+        var result = 0
+        if (config.fail && status >= 400) {
+            if (!config.silent || config.show_error) println(stderr(), "curl: (22) The requested URL returned error: ", status)
+            result = 22
+        } else result = try save(config, response, history)
+        if (!config.write_out.empty()) {
+            try format_result(config.write_out, url, status, response.body.size(), true)
+            if (!stdout().flush()) return 23
+        }
+        return result
+    }
+    return error(config, 47, "Maximum redirects followed")
+}
+
+fun main(): int {
+    val config = options.create()
+    try {
+        val args = arguments()
+        if (!config.parse(args)) return 0
+        return transfer(config)
+    } catch (usage_error.missing_url) { return error(config, 2, "No URL specified. Try curl --help") }
+    catch (usage_error.extra_url) { return error(config, 2, "Expected one URL") }
+    catch (usage_error.missing_value) { return error(config, 2, "Option requires a value") }
+    catch (usage_error.bad_option) { return error(config, 2, "Unknown option. Try curl --help") }
+    catch (usage_error.invalid_argument) { return error(config, 2, "Invalid argument or remote filename") }
+    catch (usage_error.conflicting_body) { return error(config, 2, "Conflicting request body options") }
+    catch (usage_error.invalid_header) { return error(config, 2, "Expected a Name: Value header") }
+    catch (usage_error.bad_format) { return error(config, 2, "Unsupported --write-out expression") }
+    catch (usage_error.input_file) { return error(config, 26, "Cannot read request body file") }
+    catch (argument_error.invalid_utf8) { return error(config, 2, "Expected UTF-8 arguments") }
+    catch (argument_error.unavailable) { return error(config, 2, "Process arguments unavailable") }
+    catch (usage_error.downgrade) { return error(config, 1, "Refusing to send this request over plain HTTP") }
+    catch (usage_error.redirect) { return error(config, 47, "Refusing to forward a body to another origin") }
+    catch (network_error.invalid_url) { return error(config, 3, "Invalid or unsupported URL") }
+    catch (network_error.invalid_host) { return error(config, 3, "Invalid hostname") }
+    catch (network_error.invalid_port) { return error(config, 3, "Invalid port") }
+    catch (network_error.invalid_header) { return error(config, 2, "Invalid request header or method") }
+    catch (network_error.name_not_found) { return error(config, 6, "Could not resolve host") }
+    catch (network_error.connect_failed) { return error(config, 7, "Failed to connect") }
+    catch (network_error.http_status) { return error(config, 22, "HTTP error") }
+    catch (network_error.invalid_response) { return error(config, 8, "Invalid HTTP response") }
+    catch (network_error.unexpected_eof) { return error(config, 18, "Transfer ended prematurely") }
+    catch (network_error.limit_exceeded) { return error(config, 63, "Transfer exceeds the configured limit") }
+    catch (network_error.identity_mismatch) { return error(config, 60, "Certificate does not match host") }
+    catch (network_error.unknown_authority) { return error(config, 60, "Unknown certificate authority") }
+    catch (network_error.invalid_certificate) { return error(config, 60, "Invalid certificate") }
+    catch (network_error.certificate_time) { return error(config, 60, "Certificate outside validity period") }
+    catch (network_error.handshake_failed) { return error(config, 35, "TLS handshake failed") }
+    catch (network_error.authentication_failed) { return error(config, 35, "TLS authentication failed") }
+    catch (network_error.protocol_error) { return error(config, 35, "TLS protocol error") }
+    catch (network_error.write_failed) { return error(config, 55, "Send failed") }
+    catch (network_error.read_failed) { return error(config, 56, "Receive failed") }
+    catch (network_error.close_failed) { return error(config, 56, "Connection shutdown failed") }
+    catch (crypto_error.invalid_utf8) { return error(config, 26, "Expected UTF-8 data. Try --data-binary") }
+    catch (usage_error.output_failed) { return error(config, 23, "Failed writing transfer details") }
+    catch (usage_error.ca_file) { return error(config, 77, "Could not load CA bundle") }
+    catch { return error(config, 1, "Transfer failed") }
+}

@@ -1,0 +1,99 @@
+import std.net
+import std.cryptography
+import std.io.file
+import std.string_view
+import std.collections
+
+fun read_file(path: string_view): crypto_bytes {
+    try {
+        val input = file.open(path)
+        return as_bytes(input.bytes)
+    } catch { throw usage_error.input_file }
+}
+
+// curl -d @file strips carriage returns, line feeds and NULs. Binary uploads preserve them.
+fun form_file(path: string_view): string {
+    val data = try read_file(path)
+    val src = data.bytes
+    var used: usize = 0
+    for (var i: usize = 0; i < src.length; i += 1) {
+        if (src[i] == 0 || src[i] == 10 || src[i] == 13) continue
+        data.writable[used] = src[i]
+        used += 1
+    }
+    return try crypto_bytes.copy_from(src.subspan(0, used)).to_utf8()
+}
+
+fun filename(target: string_view): string {
+    var start: usize = 0
+    var end: usize = 0
+    while (end < target.size() && target[end] != 63) {
+        if (target[end] == 47) start = end + 1
+        end += 1
+    }
+    val name = target.slice(start, end)
+    if (name.empty() || name == "." || name == ".." || name.contains(":") || name == "-") throw usage_error.invalid_argument
+    return string(name)
+}
+
+fun payload(config: options): crypto_bytes {
+    val value = config.data
+    if (config.body_option == "--upload-file") return try read_file(value)
+    if (value.starts_with("@") && config.body_option != "--data") return try read_file(value.slice(1, value.size()))
+    return crypto_bytes.from_utf8(value)
+}
+
+fun make_request(config: options, url: string_view, method: string_view, body: crypto_bytes, send_body: bool, original_host: bool): http_request {
+    val request = http_request.create(method, url)
+    var accept = false
+    var agent = false
+    var content_type = false
+    for (field in config.headers) {
+        val split = field.find(":")
+        if (split == 0 || split == field.size()) throw usage_error.invalid_header
+        val name = field.slice(0, split)
+        var start = split + 1
+        while (start < field.size() && (field[start] == 32 || field[start] == 9)) start += 1
+        val value = field.slice(start, field.size())
+        // Do not forward user-supplied headers to a different origin.
+        if (!original_host) continue
+        if (http_equal(name, "Accept")) accept = true
+        if (http_equal(name, "User-Agent")) agent = true
+        if (http_equal(name, "Content-Type")) content_type = true
+        if (!value.empty()) try request.add_header(name, value)
+    }
+    if (!agent && !config.agent.empty()) try request.add_header("User-Agent", config.agent)
+    if (!accept) {
+        if (config.body_option == "--json") try request.add_header("Accept", "application/json")
+        else try request.add_header("Accept", "*/*")
+    }
+    if (send_body) {
+        if (content_type || config.body_option == "--upload-file") request.body = body
+        else if (config.body_option == "--json") try request.set_body(body, "application/json")
+        else try request.set_body(body, "application/x-www-form-urlencoded")
+    }
+    return request
+}
+
+fun redirect(status: int): bool {
+    return status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+// Resolve Location against the URL that returned it. Only permit HTTP(S) destinations.
+fun resolve_location(base: string_view, location: string_view): string {
+    if (location.contains("://")) return string(location)
+    val scheme = base.find("://") + 1
+    if (location.starts_with("//")) return base.slice(0, scheme) + location
+    var pos = scheme + 2
+    while (pos < base.size() && base[pos] != 47 && base[pos] != 63 && base[pos] != 35) pos += 1
+    val origin = base.slice(0, pos)
+    if (location.starts_with("/")) return origin + location
+    if (pos == base.size() || !base.slice(pos, base.size()).starts_with("/")) return origin + "/" + location
+    var dir = pos + 1
+    while (pos < base.size() && base[pos] != 63 && base[pos] != 35) {
+        if (base[pos] == 47) dir = pos + 1
+        pos += 1
+    }
+    if (location.starts_with("?")) return base.slice(0, pos) + location
+    return base.slice(0, dir) + location
+}

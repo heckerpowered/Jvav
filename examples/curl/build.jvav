@@ -1,0 +1,6 @@
+import std.build
+
+fun build(context: build_context): project {
+    var app = project("curl", "0.1.0")
+    return app
+}

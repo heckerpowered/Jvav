@@ -1,0 +1,75 @@
+import std.io
+import std.collections
+import std.net
+import std.io.file
+import std.system
+
+// Validate before opening a connection so a bad format cannot trigger a POST.
+fun format_result(format: string_view, url: string_view, status: int, size: usize, emit: bool) {
+    var start: usize = 0
+    var i: usize = 0
+    while (i < format.size()) {
+        val c = format[i]
+        i += 1
+        if (c != 37 && c != 92) continue
+        if (emit && !print(format.slice(start, i - 1))) throw usage_error.output_failed
+        if (i >= format.size()) throw usage_error.bad_format
+        val next = format[i]
+        i += 1
+        if (c == 92) {
+            if (next == 110) {
+                if (emit && !println()) throw usage_error.output_failed
+            } else if (next == 116) {
+                if (emit && !print('\t')) throw usage_error.output_failed
+            } else throw usage_error.bad_format
+        } else if (next == 37) {
+            if (emit && !print("%")) throw usage_error.output_failed
+        } else {
+            if (next != 123) throw usage_error.bad_format
+            val field = i
+            while (i < format.size() && format[i] != 125) i += 1
+            if (i == format.size()) throw usage_error.bad_format
+            val name = format.slice(field, i)
+            i += 1
+            if (name == "http_code" || name == "response_code") {
+                if (emit && !print(status)) throw usage_error.output_failed
+            } else if (name == "size_download") {
+                if (emit && !print(size)) throw usage_error.output_failed
+            } else if (name == "url_effective") {
+                if (emit && !print(url)) throw usage_error.output_failed
+            } else throw usage_error.bad_format
+        }
+        start = i
+    }
+    if (emit && !print(format.slice(start, format.size()))) throw usage_error.output_failed
+}
+
+fun write_response<Output>(dest: Output, response: http_response, headers: bool, body: bool, history: vector<string>): bool {
+    if (headers) {
+        for (part in history) {
+            if (!print(dest, part, '\r', '\n')) return false
+        }
+        if (!print(dest, response.status_line, '\r', '\n')) return false
+        if (write_all(dest, response.headers.bytes).error != 0) return false
+        if (!print(dest, '\r', '\n')) return false
+    }
+    if (body && write_all(dest, response.body.bytes).error != 0) return false
+    return true
+}
+
+fun save(config: options, response: http_response, history: vector<string>): int {
+    val headers = config.include_headers || config.head
+    if (config.output == "/dev/null") return 0
+    if (config.output == "-") {
+        if (write_response(stdout(), response, headers, !config.head, history) && stdout().flush()) return 0
+    } else {
+        try {
+            val dest = file.create(config.output)
+            val ok = write_response(dest, response, headers, !config.head, history)
+            val status = dest.close()
+            if (ok && status == 0) return 0
+        } catch (file_error.already_exists) { return error(config, 23, "Output file already exists") }
+        catch { return error(config, 23, "Cannot create output file") }
+    }
+    return error(config, 23, "Failed writing received data")
+}

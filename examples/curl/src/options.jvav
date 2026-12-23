@@ -1,0 +1,184 @@
+import std.collections
+import std.io
+import std.string_view
+
+enum usage_error {
+    invalid_argument,
+    missing_value,
+    bad_option,
+    missing_url,
+    extra_url,
+    conflicting_body,
+    invalid_header,
+    bad_format,
+    output_failed,
+    ca_file,
+    input_file,
+    downgrade,
+    redirect
+}
+
+fun help() {
+    println("Usage: curl [options] <http://... | https://... | host>")
+    println(" -X, --request METHOD    Use a custom HTTP method")
+    println(" -H, --header NAME:VALUE Add a request header (repeatable)")
+    println(" -A, --user-agent NAME   Set User-Agent")
+    println(" -d, --data DATA         Send form data (repeatable)")
+    println("     --data-raw DATA     Send literal form data, including an initial @")
+    println(" -G, --get               Append form data to the query string")
+    println("     --data-binary DATA  Send bytes, or use @path to read a file")
+    println("     --json DATA         Send JSON and request JSON")
+    println(" -T, --upload-file PATH  PUT the contents of a file")
+    println(" -I, --head              Send HEAD and show headers")
+    println(" -i, --include           Include response headers")
+    println(" -L, --location          Follow redirects")
+    println(" -o, --output PATH       Save to a new file, or - for stdout")
+    println(" -O, --remote-name       Save using the URL filename")
+    println(" -w, --write-out FORMAT  Print %{http_code}, %{size_download}, %{url_effective}")
+    println(" -f, --fail              Return 22 for HTTP errors without a body")
+    println(" -s, --silent            Suppress diagnostics")
+    println(" -S, --show-error        Show errors even with -s")
+    println(" -v, --verbose           Show request and response details on stderr")
+    println("     --cacert FILE       Use a trusted CA bundle for HTTPS")
+    println("     --require-ml-dsa    Require ML-DSA server signatures")
+    println(" -V, --version           Show version information")
+    println(" -h, --help              Show this help")
+}
+
+class options {
+    var url: string
+    var method: string
+    val headers: vector<string>
+    var agent: string
+    var data: string
+    var body_option: string
+    var output: string
+    var write_out: string
+    var ca_file: string
+    var query: bool
+    var remote_name: bool
+    var pq: bool
+    var head: bool
+    var include_headers: bool
+    var follow: bool
+    var fail: bool
+    var silent: bool
+    var show_error: bool
+    var verbose: bool
+
+    static fun create(): options = options("", "", vector<string>(), "curl/0.1.0 (Jvav)", "", "", "-", "", "", false, false, false, false, false, false, false, false, false, false)
+
+    fun flag(option: string_view): bool {
+        if (option == "-i" || option == "--include") this.include_headers = true
+        else if (option == "-I" || option == "--head") this.head = true
+        else if (option == "-G" || option == "--get") this.query = true
+        else if (option == "-O" || option == "--remote-name") this.remote_name = true
+        else if (option == "-L" || option == "--location") this.follow = true
+        else if (option == "-f" || option == "--fail") this.fail = true
+        else if (option == "-s" || option == "--silent") this.silent = true
+        else if (option == "-S" || option == "--show-error") this.show_error = true
+        else if (option == "-v" || option == "--verbose") this.verbose = true
+        else if (option == "--require-ml-dsa") this.pq = true
+        else if (option != "--http1.1") return false
+        return true
+    }
+
+    fun parameter(option: string_view, value: string) {
+        if (option == "-X" || option == "--request") this.method = value
+        else if (option == "-H" || option == "--header") this.headers.push_back(value)
+        else if (option == "-A" || option == "--user-agent") this.agent = value
+        else if (option == "-o" || option == "--output") this.output = value
+        else if (option == "-w" || option == "--write-out") this.write_out = value
+        else if (option == "--cacert") this.ca_file = value
+        else if (option == "--url") try this.set_url(value)
+        else if (option == "-d" || option == "--data" || option == "--data-raw" || option == "--data-binary" || option == "--json" || option == "-T" || option == "--upload-file") {
+            var kind = string(option)
+            if (option == "-d") kind = "--data"
+            if (option == "-T") kind = "--upload-file"
+            var data = value
+            if (kind == "--data" && value.starts_with("@")) data = try form_file(value.slice(1, value.size()))
+            if (kind == "--data-raw") kind = "--data"
+            if (this.body_option.empty()) {
+                this.body_option = kind
+                this.data = data
+            } else if (kind == "--data" && this.body_option == kind) {
+                this.data = this.data + "&" + data
+            } else throw usage_error.conflicting_body
+        } else throw usage_error.bad_option
+    }
+
+    fun set_url(value: string) {
+        if (!this.url.empty()) throw usage_error.extra_url
+        if (value.empty()) throw usage_error.missing_url
+        this.url = value
+        if (value.find("://") >= value.find("/")) this.url = "https://" + value
+    }
+
+    fun parse(args: vector<string>): bool {
+        var positional = false
+        var index: usize = 0
+        while (index < args.size()) {
+            val arg = args[index]
+            index += 1
+            if (positional || !arg.starts_with("-")) {
+                try this.set_url(arg)
+                continue
+            }
+            if (arg == "--") {
+                positional = true
+                continue
+            }
+            if (arg == "-h" || arg == "--help") {
+                help()
+                return false
+            }
+            if (arg == "-V" || arg == "--version") {
+                println("curl 0.1.0 (Jvav) HTTP/1.1 TLS/1.3 X25519MLKEM768")
+                return false
+            }
+            var option = arg
+            if (!arg.starts_with("--")) {
+                option = ""
+                var i: usize = 1
+                while (i < arg.size()) {
+                    if (!arg.is_boundary(i + 1)) throw usage_error.bad_option
+                    option = "-" + arg.slice(i, i + 1)
+                    i += 1
+                    if (this.flag(option)) {
+                        option = ""
+                        continue
+                    }
+                    if (i < arg.size()) {
+                        try this.parameter(option, string(arg.slice(i, arg.size())))
+                        option = ""
+                    }
+                    break
+                }
+                if (arg.size() == 1) throw usage_error.bad_option
+                if (option.empty()) continue
+            } else if (this.flag(option)) continue
+            if (index == args.size()) throw usage_error.missing_value
+            try this.parameter(option, args[index])
+            index += 1
+        }
+        if (this.url.empty()) throw usage_error.missing_url
+        try format_result(this.write_out, "", 0, 0, false)
+        if (this.query && !this.body_option.empty()) {
+            if (this.body_option != "--data") throw usage_error.conflicting_body
+            val url = this.url
+            val base = url.slice(0, url.find("#"))
+            if (base.contains("?")) this.url = base + "&" + this.data
+            else this.url = base + "?" + this.data
+            this.body_option = ""
+            this.data = ""
+        }
+        if (this.head && !this.body_option.empty()) throw usage_error.conflicting_body
+        if (this.method.empty()) {
+            this.method = "GET"
+            if (this.head) this.method = "HEAD"
+            else if (this.body_option == "--upload-file") this.method = "PUT"
+            else if (!this.body_option.empty()) this.method = "POST"
+        }
+        return true
+    }
+}
