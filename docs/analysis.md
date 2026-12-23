@@ -33,7 +33,7 @@ import std.math
 fun average(a: int, b: int): int
     requires a >= 0 && b >= 0
     ensures result >= min(a, b) && result <= max(a, b)
-    = (int)(((int64)a + b) / 2)
+    = ((a as int64 + b) / 2) as int
 ```
 
 Both `requires` and `ensures` can call a visible, symbolically evaluable `constexpr` function. The compiler resolves each name normally and checks the definition, including its input domain. Supply all arguments explicitly. The supported calls take integers by value and return integers of at most 64 bits. A call can use another call as an argument. Parameters denote entry values even after reassignment. The calls in the contract generate no runtime code.
@@ -49,7 +49,7 @@ For straight-line integer code, Mamba tracks parameters, literals, local binding
 Version comparison and equality with a direct `constexpr` call on the same parameters can compare polynomial coefficients modulo the result width. For example, `(x + 1) * (x + 1)` and `x * x + 2 * x + 1` agree even at wraparound. The input domains must still be checked. Distinct polynomials may agree on the allowed domain, so differing coefficients alone never establish a difference.
 
 ```jvav
-constexpr fun twice_product(x: int, y: int): int64 = 2 * (int64)x * y
+constexpr fun twice_product(x: int, y: int): int64 = 2 * (x as int64) * y
 
 fun distance_squared(x: int, y: int): int64
     requires x >= -1000000 && x <= 1000000 && y >= -1000000 && y <= 1000000

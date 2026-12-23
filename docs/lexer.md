@@ -8,6 +8,53 @@ Mamba reads source files, parses them into syntax trees, resolves names and type
 
 The lexer processes read-only source ranges and produces ordered tokens, line starts and diagnostics. Task order, chunk boundaries and SIMD width must all yield the same result for a given input.
 
+## Conditional compilation
+
+Mamba selects branches before collecting imports, asking Clang for bindings or parsing Jvav declarations. Each directive occupies one line. Put `#` at the first nonblank position outside a comment. A group starts with `#if`, accepts any number of `#elif` branches and an optional final `#else`, and ends with `#endif`. Groups can nest.
+
+```jvav
+#if target.windows
+fun platform_id(): int = 1
+#elif target.posix
+fun platform_id(): int = 2
+#else
+#error "This application requires Windows or POSIX"
+#endif
+
+fun main(): int = platform_id()
+```
+
+The first true branch wins. An inactive import never opens a header or loads a module. An inactive branch contributes no declarations, definitions, warnings or errors. Its conditional directives still have to balance.
+
+| Directive | Effect in the active branch |
+| --- | --- |
+| `#define LOGGING` | Define the file-local boolean `LOGGING` as true. |
+| `#define VERSION 3` | Bind an integer. An optional `=` may precede the value. |
+| `#define MODE "fast"` | Bind a string. |
+| `#undef LOGGING` | Remove the name from the current file, including an initial package definition. |
+| `#error "message"` | Stop compilation with a source diagnostic. |
+| `#warning "message"` | Report a warning and continue. |
+
+Conditions must have type `bool`. Expressions support boolean, signed 64-bit integer and string literals, names, parentheses, `!`, comparisons, equality, `&&` and `||` in that order of precedence. Both sides of a comparison must have the same type. Booleans permit equality and inequality only. Use `defined(NAME) && NAME` for an optional flag. A defined false flag still satisfies `defined(NAME)`. Directly reading an unknown name is an error unless short-circuit evaluation skips it. Remove a name before defining it again. Definitions are visible only in directives. There is no text substitution.
+
+| Built-in conditions | Selection |
+| --- | --- |
+| `target.windows`, `target.linux`, `target.darwin` | Windows, Linux or macOS |
+| `target.android`, `target.ios`, `target.uefi` | Android, iOS/iPadOS device or UEFI firmware |
+| `target.posix` | Linux, macOS, Android or iOS/iPadOS |
+| `target.hosted`, `target.provider` | Native OS services or an external stream provider. UEFI sets neither flag. |
+| `target.aarch64`, `target.x86_64` | Native architecture |
+| `target.jvm`, `target.msil`, `target.vulkan` | Managed or shader output, with native OS and architecture flags cleared |
+| `target.debug`, `target.release` | Build profile, independent of optimization and debug symbols |
+
+The compiler reserves `target` and `defined`. A bare file check uses the host and debug profile by default. Use `--target` and `--release` to select other conditions. The earlier first-line `// jvav:target` selector remains supported. Use `--define` for Jvav conditions and `-D` for the external C/C++ compiler.
+
+```sh
+mamba --target aarch64_linux --release --define LOGGING --define VERSION=3 --define 'MODE="fast"' main.jvav
+```
+
+In a project, [build script definitions](kdj.md#package-conditions) apply to the package's own sources. For C++ clients of the front end, call [`select_branches`](../src/mamba/include/code_analysis/conditional.h) before import discovery. Keep the result alive while the compilation holds views into the selected source. The pass preserves line endings and byte offsets so diagnostics still identify the original locations.
+
 ## 1. Data flow
 
 ```text
@@ -84,7 +131,7 @@ The scalar and SIMD implementations share the same token rules. Vector operation
 | Integer | Digit valid in the selected base | Find the digit span and check for overflow during conversion. |
 | String | Double quote, backslash, CR or LF | Jump to the first byte requiring special handling. |
 
-The scanner consumes each mask where it is produced. Short tokens can take the scalar path directly. Punctuation occupies at most two bytes. The current byte and one bounded lookahead suffice for the longest match. For example, `===` yields `==` followed by `=`. This avoids consuming overlapping candidates twice or recognizing operators inside strings as separate tokens.
+The scanner consumes each mask where it is produced. Short tokens can take the scalar path directly. Punctuation can span three bytes, as in `<=>` or `<<=`. The scanner checks the remaining length before looking ahead. For example, `===` yields `==` followed by `=`. This avoids consuming overlapping candidates twice or recognizing operators inside strings as separate tokens.
 
 ### Character types and literals
 
@@ -202,7 +249,7 @@ A [`syntax_tree`](../src/mamba/include/code_analysis/parser/syntax_tree.h) conne
 
 A three-part `for` header requires both semicolons in `for (initializer; condition; update)`. The form `for (item in source)` traverses an iterable or expands a parameter pack. An integer interval can appear directly after `in`. Both `for (i in a..<b)` and `for (i in a..b)` visit integers in ascending order. The first excludes `b` and the second includes it.
 
-Assignment and `??` associate to the right. Other binary operators associate to the left. The operand of `return` must start on the same line as the keyword. The parser checks the original bytes between the keyword and the next token, including when a line break falls on a chunk boundary.
+Assignment, `?:` and `condition ? a : b` associate to the right. The optional fallback binds more tightly than the conditional. Conversion with `as` or `as?` binds more tightly than multiplication. `is` and `!is` have comparison precedence. Other binary operators associate to the left. A `return` or `break` operand must start on the same line as the keyword. The parser checks the original bytes between the keyword and the next token, including when a line break falls on a chunk boundary.
 
 By default, chunks target 64 KiB, each file can have up to 8 chunks in flight and the global budget for estimated in-flight column storage is 256 MiB. A chunk exceeding the budget runs alone. With GCC or Clang, the SSE2 and little-endian AArch64 NEON paths process 16 bytes at a time. Other targets and tails shorter than a vector use the scalar path.
 
@@ -244,7 +291,7 @@ The [template registry](../src/mamba/src/code_analysis/binding/templates.cpp) co
 
 Value arguments, Boolean constraints and `if constexpr` conditions need a value during template selection or binding. The [constant evaluator](../src/mamba/src/code_analysis/binding/evaluation.cpp) runs ordinary `constexpr` and `consteval` calls. For example, after `import std.meta`, `is_same<T, U>()` selects the [library template](../src/stdlib/meta/meta.jvav) or its repeated-parameter specialization. A `requires { expr }` query checks expression validity without evaluating the call.
 
-Use `N: auto` to retain the argument's static type or specify a type to convert the constant before matching. Integer, character, Boolean and enum arguments compare by value. Floating-point arguments compare by bit pattern, strings by encoded contents and constant structs by field values in declaration order. Pointer arguments can be `nullptr` or the address of a named object with static storage. A class instance cannot be a value argument.
+Use `N: auto` to retain the argument's static type or specify a type to convert the constant before matching. Integer, character, Boolean and enum arguments compare by value. Floating-point arguments compare by bit pattern, strings by encoded contents and constant structs by field values in declaration order. Pointer arguments can be `null` or the address of a named object with static storage. A class instance cannot be a value argument.
 
 ### Parameter packs
 
@@ -261,7 +308,7 @@ fun total<T...>(args: T...): int {
 }
 ```
 
-Put a single pack last in each parameter list. [Expansion](../src/mamba/src/code_analysis/binding/template_expansion.cpp) gives every argument its own parameter and static type. The caller evaluates each argument once. The binder copies the loop body into a fresh scope per element in order. Empty packs omit the body. A return exits the enclosing function. The expansion introduces no jump target for `break` or `continue`.
+Put a single pack last in each parameter list. [Expansion](../src/mamba/src/code_analysis/binding/template_expansion.cpp) gives every argument its own parameter and static type. The caller evaluates each argument once. The binder copies the loop body into a fresh scope per element in order. Empty packs omit the body. A return exits the enclosing function. `break` exits the expansion and `continue` advances to the next element. `for constexpr` also supports constant ranges, type packs and reflection sequences such as `typeof(T).fields`. A compile-time transfer skips instantiation only when the transfer is certain to execute.
 
 For `items: view T...`, deduction maps each owning string to the corresponding string view. Other inferred argument types are unchanged. Explicit type arguments still specify their exact types. The normal view lifetime rules apply. The printing functions use this form to borrow text for the duration of a call.
 
@@ -293,11 +340,11 @@ fun shared(): int {
 }
 ```
 
-Declare each field with `val` or `var`. Commas between fields are optional. A struct field is writable only when the field is declared with `var` and the containing storage is writable.
+Use `val` for fields initialized once and `var` for replaceable values. A visible `mut var` field also permits writes through read-only paths. Reference fields in structures use `ref` or `mut ref`. An initializer can supply the type of a field. Constructors accept positional, named and default arguments. A primary constructor can declare fields directly, as in `class box<T>(var value: T)`. A constructor in the body has the type's name. Initialization and destruction follow [the draft](draft/chapters/storage.tex).
 
-Supply record arguments explicitly. The selected definition determines the fields and their order. For example, `pair<int, int>(1, 2)` has fields `left` and `right`. A constructor stores its fields by value. An ordinary local `val` borrows an existing named record. Declare `copy struct` for records that should copy on binding and ordinary parameter passing. Initialize a fixed array field with a nonempty literal of the declared length, as in `buffer<int, 3>({1, 2, 3})`.
+Supply record arguments explicitly. The selected definition determines the fields and their order. For example, `pair<int, int>(1, 2)` has fields `left` and `right`. A value binding takes an independent value. `ref route = a` aliases the storage of `a`. Initialize a fixed array field with a literal of the declared length, as in `buffer<int, 3>({1, 2, 3})`.
 
-Each successful class construction creates a new object. Assignment and argument passing share its identity. In `shared`, both bindings refer to the same object, so the result is 2. A `val` binding prevents rebinding. A `val` field prevents writes after construction. Equality compares object identity. The current class model has public fields and positional construction. Both record kinds require the native LLVM backend.
+Each successful class construction creates a new object. Assignment and argument passing share its identity. In `shared`, both bindings refer to the same object, so the result is 2. `val` prevents replacing the stored reference. An ordinary parameter grants read-only access and `view` additionally prevents the borrow escaping. A class can derive from one class and a structure from one structure. Both can implement interfaces. Methods use static dispatch by default. Declare `virtual` for dynamic dispatch, `override` for an implementation and `final` to prevent extension. Runtime interfaces use ordinary `interface` declarations. Structural requirements use `concept interface`.
 
 Type annotations currently accept a narrower set of value arguments than constructor calls. Use a bound value parameter, decimal number, Boolean, enumerator, UTF-8 string literal or null pointer in an annotation. General constant expressions belong in a call.
 
@@ -366,9 +413,9 @@ fun bounded(n: int): int {
 }
 ```
 
-`bounded` is inferred to be `noexcept`. A handler may also bind all values of one type with `catch (e: input_error)` or handle all remaining exceptions with `catch`. Each block in a value-producing `try` contains a single expression. Statement blocks may contain multiple statements.
+`bounded` is inferred to be `noexcept`. A handler may also bind all values of one type with `catch (e: input_error)` or handle all remaining exceptions with `catch`. A value-producing block yields its final expression. An earlier `return`, `throw`, `break` or `continue` transfers control and contributes no value.
 
-`try? check(n)` yields an `int?`. Use `??` for a lazy default or `try!` to make failure a trap. The LLVM, JVM and CIL backends support exception propagation. The experimental machine backend cannot lower live exception paths.
+`try? check(n)` yields an `int?`. Use `?:` for a lazy default or `try!` to make failure a trap. The LLVM, JVM and CIL backends support exception propagation. The experimental machine backend cannot lower live exception paths.
 
 ## 11.2 Function contracts and named scalars
 
@@ -440,7 +487,7 @@ The language server reads these facts from the bound function symbol. Hover and 
 
 `using byte = uint8` gives `uint8` another name. Values pass between `byte` and `uint8` in both directions without conversion. An alias may refer to a built-in type, a named type or another alias, including a qualified name from a different namespace. Alias chains must resolve to a type without cycling. Aliasing a distinct type preserves its identity. Aliasing a range preserves its bounds.
 
-Distinct types and ranges use the underlying representation. `channel_id(7)` explicitly constructs an ID and `(uint64)id` extracts its value. The binder tracks the declaration identity separately from the storage type. Distinct types and ranges currently support by-value bindings and function results. They cannot be borrowed, addressed or used directly in foreign declarations. Callers outside Jvav must uphold the input contracts themselves.
+Distinct types and ranges use the underlying representation. `channel_id(7)` explicitly constructs an ID and `id as uint64` extracts its value. The binder tracks the declaration identity separately from the storage type. Distinct types and ranges currently support by-value bindings and function results. They cannot be borrowed, addressed or used directly in foreign declarations. Callers outside Jvav must uphold the input contracts themselves.
 
 ## 12. Evaluating performance
 

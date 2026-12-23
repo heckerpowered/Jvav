@@ -37,7 +37,7 @@ With `-c` or `--emit-llvm`, omitting `-o` writes to the current directory using 
 
 Named arguments and defaults use the full function signature. For example, a call to `resize(width: 800)` with a default height of `width * 9 / 16` passes both `800` and `450`. A runtime default can call a function generated in the declaring module. After linking the input modules, the compiler gives these functions internal linkage. A foreign caller must supply every runtime argument. Changing a default does not update existing callers that folded its value. Recompile callers when defaults change.
 
-The `-c` option stops at the object file. Supply an entry point appropriate for the target platform. The backend emits a process entry wrapper only for a [Jvav `main` that can propagate exceptions](#exception-propagation). For example, link a macOS program with `clang app.o -o app`. The object includes the Jvav code it needs. The platform linker still supplies the normal process startup.
+The `-c` option stops at the object file. Supply an entry point appropriate for the target platform. The backend emits a process entry wrapper for a [Jvav `main` that can propagate exceptions](#exception-propagation) and for POSIX applications importing [`std.system.command_line`](../src/stdlib/README.md#command-line-arguments). For example, link a macOS program with `clang app.o -o app`. The object includes the Jvav code it needs. The platform linker still supplies the normal process startup.
 
 Use `-g` with `-c` or `--emit-llvm` to include debug information for the input files. Pair it with `-O0` for source stepping. Optimizations can remove variables or combine several source statements. On macOS, run `dsymutil app -o app.dSYM` after linking while the object file is still available. The [VS Code extension](../src/vscode/README.md#run-and-debug) performs these steps for F5.
 
@@ -86,7 +86,7 @@ import std.vulkan
 
 fun main() {
     val i = global_id(0)
-    buffer_write(0, i, buffer_read(0, i) + (uint32)1)
+    buffer_write(0, i, buffer_read(0, i) + 1 as uint32)
 }
 ```
 
@@ -153,13 +153,18 @@ The unattended mode saves native state for later inspection with `--crash-report
 
 ## Native executables
 
-Use `mamba main.jvav -o app` for the host. Add `--target` to select the operating system and architecture. A pure Jvav executable needs a global parameterless `main()` returning `int` or `void`. The program returns the integer result or zero for `void`. Executable builds default to `-O2`. With no output path or format, `mamba main.jvav` only checks the source.
+Use `mamba main.jvav -o app` for the host. Add `--target` to select the operating system and architecture. For desktop executables use a global parameterless `main()` returning `int` or `void`. Import `std.system.command_line` and call `try arguments()` inside it to read the process arguments. POSIX executables also accept a native `main(argc: int, argv: view char8**)`. The program returns the integer result or zero for `void`. Executable builds default to `-O2`. With no output path or format, `mamba main.jvav` only checks the source.
 
 | System | x64 | ARM64 | Output |
 | --- | --- | --- | --- |
 | Windows | `x86_64_windows` | `aarch64_windows` | PE console program |
 | Linux | `x86_64_linux` | `aarch64_linux` | ELF executable |
 | macOS | `x86_64_darwin` | `aarch64_darwin` | Mach-O executable |
+| Android | `x86_64_android` | `aarch64_android` | ELF shared library |
+| iOS / iPadOS device | — | `aarch64_ios` | Mach-O dynamic library |
+| UEFI | `x86_64_uefi` | `aarch64_uefi` | PE32+ EFI application |
+
+See [native sysroots](native-sysroots.md) ([简体中文](native-sysroots.zh-CN.md)) for the generated header modules, sample programs and platform limits.
 
 For example, build [hello.jvav](../src/mamba/tests/machine/hello.jvav) for three different machines from a single installation.
 
@@ -181,11 +186,13 @@ Programs with system imports use the target's glibc loader and `__libc_start_mai
 
 ### macOS
 
+Pure Jvav object files target macOS 11.0 by default, both for native builds and for explicit Darwin targets. When linking these objects with Clang, the final executable can have a higher deployment target.
+
 Mamba links a Mach-O executable for macOS 11 or newer and requests an ad hoc signature from LLD. A temporary text-based stub describes the supported exports of `/usr/lib/libSystem.B.dylib`. The target supplies the actual library. A program using additional frameworks or symbols needs a separate link with the appropriate SDK.
 
 ### Windows executables
 
-The standard library's Windows import libraries are generated for the selected architecture, so the example needs neither a Windows SDK nor MinGW. Set `MAMBA_LLD_LINK` to an absolute executable path to override the embedded COFF driver.
+The [Windows sysroot](windows-sysroot.md) ([简体中文](windows-sysroot.zh-CN.md)) supplies Jvav declarations grouped by their [source headers](../src/stdlib/system/windows/headers/). The original Kernel32, User32 and Ntdll modules remain available. Mamba generates import libraries for the selected architecture from the bundled declarations, so the examples need neither a Windows SDK nor MinGW. Set `MAMBA_LLD_LINK` to an absolute executable path to override the embedded COFF driver.
 
 The entry point initializes globals, calls the global parameterless `main`, runs cleanup and calls `ExitProcess`. An `int` result becomes the process status and a `void` result yields zero. Executables default to `-O2`, remove unreachable definitions and omit debug information. Explicit optimization levels still apply.
 
@@ -240,7 +247,7 @@ A scalar call such as `getpid()` needs no `unsafe` block. For selected system AP
 | System API | What Mamba can check |
 | --- | --- |
 | `mach_timebase_info`, `clock_gettime`, `clock_getres` | The output pointer addresses one live, writable local of the exact type with suitable alignment. |
-| `gettimeofday`, `time` | The same output check applies. Pass `nullptr` for the timezone. `time` also accepts `nullptr` instead of an output address. |
+| `gettimeofday`, `time` | The same output check applies. Pass `null` for the timezone. `time` also accepts `null` instead of an output address. |
 | `read`, `write` | A fixed local byte array covers the entire requested range from the given offset. `read` needs writable storage. `write` can also use a narrow C string literal, including its terminator. |
 | `puts`, `strlen`, `strcmp` | Each string is a narrow C string literal. |
 | `printf` | A literal format matches the count and promoted types of the arguments. Each `%s` argument is a narrow C string literal. |
@@ -255,10 +262,10 @@ A C forward declaration imports as an incomplete Jvav structure. Pointer depth i
 import C "sqlite3.h" link "sqlite3"
 
 fun main(): int {
-    var db: sqlite3* = nullptr
+    var db: sqlite3* = null
     unsafe {
         val status = sqlite3_open(c":memory:", &db)
-        if (db != nullptr) {
+        if (db != null) {
             val closed = sqlite3_close(db)
             if (status == SQLITE_OK) return closed
         }
@@ -267,9 +274,9 @@ fun main(): int {
 }
 ```
 
-A C function parameter can be a pointer to a nonvariadic function with a prototype, either written directly or named by a typedef. Callback arguments and results must fit the native scalar or pointer ABI. Pass a named function or a closure without captures. For example, with `import C "stdlib.h"`, a writable fixed array `data` and a comparison function `compare`, an unsafe block can call `qsort((void*)&data[0], data.length, sizeof(data[0])) { a, b -> compare(a, b) }`.
+A C function parameter can be a pointer to a nonvariadic function with a prototype, either written directly or named by a typedef. Callback arguments and results must fit the native scalar or pointer ABI. Pass a named function or a closure without captures. For example, with `import C "stdlib.h"`, a writable fixed array `data` and a comparison function `compare`, an unsafe block can call `qsort(&data[0] as void*, data.length, sizeof(data[0])) { a, b -> compare(a, b) }`.
 
-Unsupported declarations are omitted and a reference can produce an undeclared-name diagnostic. These include `float`, bit fields, packed or recursive structs, unions, nested function pointers, globals, inline definitions, function-like macros, Objective-C APIs and C++ templates. Headers are parsed as C. The [regression test](../src/mamba/tests/machine/c_headers.py) exercises local and macOS SDK calls.
+Unsupported declarations are omitted and a reference can produce an undeclared-name diagnostic. These include complex numbers, bit fields, packed or recursive structs, unions, nested function pointers, globals, inline definitions, function-like macros, Objective-C APIs and C++ templates. Headers are parsed as C. The [regression test](../src/mamba/tests/machine/c_headers.py) exercises local and macOS SDK calls.
 
 ## C++ header imports and the STL
 
@@ -330,7 +337,42 @@ For general bindings, use `unsafe`. A call can use a free function, an inferred 
 
 Use a short name when it identifies one declaration group. For example, `gcd(a, b)` selects `std::gcd` from `<numeric>`. Spell a C++ path with dots after `cpp` to choose a particular namespace, as in `cpp.std.gcd(a, b)` or `cpp.boost.integer.gcd(a, b)` when the corresponding Boost header is included. Configure the same include directories and preprocessor definitions as the library.
 
-The bridge copies supported integers, `char`, `bool`, `double` and UTF-8 `string` values. A Jvav `string` maps to an owning `std::string`. Copies preserve embedded zero bytes. Invalid UTF-8 returned by C++ raises `cpp_error.other`. References to supported results yield independent values. Arbitrary C++ objects, iterators and pointers cannot be exchanged as ordinary arguments or results. Non-type template arguments, nested containers, custom operators and C++ macros are outside this interface. For example, `import cpp <filesystem>` works, while assigning the `std::filesystem::path` returned by `current_path()` to a Jvav variable requires a wrapper.
+Jvav also accepts `a.gcd(b)` when `gcd` is visible by its short name. This works for Jvav functions and imported C++ functions. A dot call looks for a member or built-in operation first, then an explicit extension, then a visible free function. A name found at a higher priority keeps that priority even if the arguments are invalid. Use `gcd(a, b)` to request the free function directly.
+
+The receiver is evaluated once as the first argument. It participates in overload selection, template deduction, borrowing and safety checks just like an explicit argument. For example, `x.clamp(low, high)` still requires proof that `low <= high` outside `unsafe`.
+
+The bridge copies supported integers, `char`, `bool`, `double` and UTF-8 `string` values. A Jvav `string` maps to an owning `std::string`. Copies preserve embedded zero bytes. Invalid UTF-8 returned by C++ raises `cpp_error.other`. References to these scalar and string results yield independent values.
+
+### Passing and returning C++ objects
+
+An imported object argument is an lvalue of its C++ type. Clang selects the overload. A parameter of type `T&` can change the original object, `const T&` borrows it for reading, and `T` calls the C++ copy constructor. The bridge never implicitly moves from a Jvav binding. Keep the object alive for as long as C++ retains any reference to it.
+
+For example, a local header `counter.hpp` can expose a factory and two functions that borrow its result.
+
+```cpp
+struct Counter {
+    int value;
+};
+inline Counter make_counter(int n) { return Counter{n}; }
+inline void increment(Counter& counter) { ++counter.value; }
+inline int read_counter(const Counter& counter) { return counter.value; }
+```
+
+```jvav
+import cpp "./counter.hpp"
+
+fun read(): int {
+    unsafe {
+        val counter = make_counter(41)
+        counter.increment()
+        return counter.read_counter()
+    }
+}
+```
+
+For a named, non-template user class returned by value, the adapter constructs the result directly in C++ storage. The class must be visible in the header index and have an accessible, nonthrowing destructor. The last Jvav owner invokes its typed C++ deleter. This also works for factory results with deleted copy and move constructors.
+
+The bridge cannot bind a returned pointer or class reference as an owned object. STL object results, non-type template arguments, nested containers, custom operators and C++ macros remain outside this interface. For example, `import cpp <filesystem>` works, while assigning the `std::filesystem::path` returned by `current_path()` to a Jvav variable requires a wrapper.
 
 ### Operations available outside `unsafe`
 
@@ -345,7 +387,9 @@ The bridge copies supported integers, `char`, `bool`, `double` and UTF-8 `string
 | `<algorithm>` | Integer `min` and `max`. For `clamp(value, low, high)`, prove `low <= high`. |
 | `<numeric>` | Integer `gcd(a, b)` when both absolute values fit the result type |
 
-The last three rows apply when the C++ translation unit uses only system headers. The integer algorithms require matching `int`, `int64`, `uint32` or `uint64` operands and result. For example, `optional<int>(gcd(84, 42)).value()` is checked. A signed argument that may be the minimum value needs a guard or an explicit `unsafe` block. A known violation of a safety precondition is an error even inside `unsafe`.
+The last three rows apply when the C++ translation unit uses only system headers. The integer algorithms require matching `int`, `int64`, `uint32` or `uint64` operands and result. For example, `optional<int>(gcd(84, 42)).value()` is checked. A signed argument that may be the minimum value needs a guard or an explicit `unsafe` context. A known violation of a safety precondition is an error even inside `unsafe`.
+
+Use the prefix form for a single expression whose requirements you have checked. In `val result = unsafe gcd(n, 4) + adjustment()`, the prefix covers the call to `gcd` and its arguments. The call to `adjustment` still requires its own safety checks. Parentheses can extend the operand to a whole expression. Use `unsafe { ... }` for a sequence of statements.
 
 Use integral elements such as `int`, `uint32` or `char`, or use `double` or `string`. The bridge excludes `bool` elements and borrowed views. Accessing or popping an element of an empty container raises `cpp_error.out_of_range`. The adapter maps C++ range, allocation and length exceptions to `cpp_error.out_of_range`, `cpp_error.allocation_failed` and `cpp_error.length_error`. Other caught exceptions become `cpp_error.other`.
 
@@ -601,7 +645,7 @@ The [binder](../src/mamba/src/code_analysis/binding/loop_specialization.cpp) res
 On Darwin and Linux AArch64, [the buffer library](../src/stdlib/io/decimal_arm64.jvav) supplies a rule for the following loop.
 
 ```jvav
-val out = buffered_output(standard_output(), 131072)
+val out = buffered_output(stdout(), 131072)
 for (var i: int = 0; i < limit; i += 1) {
     if (!println(out, i)) return 1
 }
@@ -641,7 +685,7 @@ static unsafe noexcept fun allocate(bytes: usize, alignment: usize): void*
 static unsafe noexcept fun deallocate(address: void*, bytes: usize, alignment: usize)
 ```
 
-Alignment is a nonzero power of two in bytes. Return `nullptr` for zero bytes. For a positive size, return a distinct writable region of at least that size with the requested alignment or stop execution. The region must stay at the same address until released. Deallocation receives the original pointer, size and alignment. Accept a null pointer with zero bytes as a no-op.
+Alignment is a nonzero power of two in bytes. Return `null` for zero bytes. For a positive size, return a distinct writable region of at least that size with the requested alignment or stop execution. The region must stay at the same address until released. Deallocation receives the original pointer, size and alignment. Accept a null pointer with zero bytes as a no-op.
 
 The provider can run during global initialization and cleanup. Keep its backing storage available throughout that interval. Avoid recursively calling the heap through `allocator<T>`, managed allocations or their cleanup. The default pool and reference counts assume single-threaded use.
 
@@ -653,13 +697,25 @@ When every return transfers the same fresh instance, the analysis follows its re
 
 An exclusive heap object needs only its fields. The compiler supplies the allocation size, alignment and owned field count at each final release. This also applies to local instances with owned fields or instances exceeding the 4 KiB stack budget per function. A transfer into a module-private global qualifies only when all assignments supply fresh instances of the same layout, all readers keep the handle private, and the compiler can identify every replacement and final cleanup. A single unverified writer or reader keeps the shared layout for the entire global.
 
-Shared instances keep a header before their fields. In either heap layout, owned handles come first and keep their own reference counts. The compiler evaluates constructor arguments in source order. If an argument throws, cleanup releases the initialized handles in reverse order. The final release returns the complete allocation to the heap.
+The compact shared class ABI uses a 32-bit state word. The low byte identifies the layout and the high 24 bits count additional owners. A class without owned fields whose payload fits in 248 bytes at alignment 4 or less stores its allocation size directly in the low byte. Other compact classes use a second 32-bit word for the allocation size, alignment flag and number of leading owned handles. The allocation must fit in 20 bits and the count in 12 bits. The eight-byte header includes no type pointer. For 16-byte alignment, eight bytes of padding follow the header. Larger layouts use full-width metadata. Runtime regions retain their own layout.
+
+For a class variable `a`, `&a` points to the variable holding the reference. Reading `*p` loads the current reference. Assigning through a writable pointer replaces it with the same ownership rules as assigning to `a`. Two distinct variables can refer to the same object and have different addresses. A pointer to a field such as `&a.item` continues to address the original field if `a` is reassigned.
+
+Only the unsafe operation `__addressof(a)` exposes the object's starting address, including its header, as a borrowed `view void*`. When the count saturates, the serialized runtime stores additional retains in a separate record and frees it as soon as the inline count suffices. Neither operation moves the payload. Recompile all native objects together when changing this ABI.
+
+A compact class groups its owned handles first. Inheritance and nontrivial cleanup may require the extended layout. A polymorphic structure has a dispatch pointer, while a plain structure needs no runtime type header. An owning `object` or interface value carries a descriptor and a second word holding a small value, a class reference or a pointer to separate storage. A borrowed value can refer directly to existing storage. These are internal implementation layouts.
+
+The compiler evaluates explicit arguments in source order, followed by omitted defaults in parameter order. Each completed field participates in cleanup. A failing initializer unwinds just the completed fields in reverse order. On final release the user destructor runs before field cleanup and the base destructor runs last.
 
 This analysis also runs at `-O0` and can inline small leaf methods to inspect their uses. Merging handles at a control-flow join or passing one to an unanalyzed call keeps the shared layout. Functions with debug information skip the transformation. Source-level `noalloc` checking remains independent of this optimization.
 
 ## Native vectors
 
-[Vectors](../src/stdlib/README.md#vectors-and-iteration) use reference-counted storage. The [vector implementation](../src/stdlib/detail/vector.jvav) stores a copy of the allocator alongside the size, capacity and data pointer. The compiler resolves both allocator methods for the selected type and passes their native addresses to the runtime. Element storage can move during growth. The allocator stays at a stable address until the last reference releases the buffer.
+[Vector](../src/stdlib/collections/vector.jvav) is a generic class with a stored allocator, a `T*` pointing to contiguous [storage](../src/stdlib/memory/allocator.jvav), a length and a capacity. For a class type, each element holds one reference. During growth the class allocates a new buffer, moves the live prefix and releases the old allocation. The allocator stays at the same address. Final release destroys live elements in reverse order, releases the buffer and then destroys the allocator.
+
+An owning parameter declared with `move`, as in `push_back(move value: T)`, allows the native caller to hand over an explicitly moved local's storage. For an indirectly passed value evaluated last, the callee can move directly from that slot into its final destination. Other arguments use normal value passing.
+
+The [native optimizer](../src/mamba/src/code_generation/llvm/destination.cpp) removes a redundant relocation when the value passed to `construct_at` already occupies the requested address. It also skips aggregate writebacks on paths that constructed the result in place, including branches of `match`, `try` and `??`. For example, the fallback in `cached ?? make()` can receive the caller's result slot and still runs only when the optional is empty. These optimizations leave user-defined moves and the order of vector growth and argument evaluation intact.
 
 The [collection defaults](../src/stdlib/collections/vector.jvav) implement traversal in Jvav. The compiler specializes each method for its concrete receiver and lowers a range loop to calls to `iterator()`, `has_next()` and `next()`. A vector cursor checks the source version on each visit. Mapping reserves the input size when the receiver satisfies `sized`. Filtering grows the result as matches arrive.
 
@@ -669,7 +725,7 @@ The [LLVM emitter](../src/mamba/src/code_generation/llvm/expressions.cpp) passes
 
 The external provider declares `struct stream_state` and `using stream = stream_state*`. Each stream borrows a pointer from the provider. Copying the pointer shares the channel without extending its lifetime. Only the provider implementation needs the storage layout.
 
-A `struct` with fields is a value. Construct it positionally. Each field requires `val`, `var` or `mut var`. A pointer field can refer to the enclosing type or a struct declared later. Embedding a struct in itself by value would require infinite storage and is rejected.
+A `struct` is a value. Constructors support positional and named arguments and default values. A primary parameter marked `val` or `var` also declares a field. A field initializer can supply the field type by inference. A pointer field can refer to the enclosing type or a struct declared later. Embedding a struct in itself by value would require infinite storage and is rejected.
 
 ```jvav
 struct node {
@@ -680,13 +736,11 @@ struct node {
 
 Given a `node*` named `p`, `p.next` and `(*p).next` select the same field. Taking `&p.next` yields a pointer to that slot. A `view node*` permits reading both fields but prevents replacing either. Assigning a struct copies its pointer values without allocating or copying the pointed-to objects. The native backend uses the field offsets and padding of the target layout.
 
-An ordinary Jvav parameter `n: node` borrows a named record by address for the call. A computed argument gets temporary storage. Use `n: mut node` to permit writes to `n.next`. Both the default and `n: view node` prevent those writes. No borrow permits writes to `n.key`. A field declared `mut var` permits writes through either borrow. Explicit foreign declarations keep their platform ABI.
+An ordinary `n: node` receives a read-only value. `n: view node` borrows it for reading and restricts escape. `n: mut node` permits writing to `n.next`. A `mut var` field permits writes through a read-only receiver. External declarations retain their platform ABI.
 
-A local `val b = a` borrows the existing slot of a named struct or class. Assigning to `b` is invalid, but its members retain the source's access permissions. A direct field of a named inline struct can also be borrowed. A constructor or function result creates a new local value. A `var` declaration initializes a separate reassignable slot. For a class that slot owns another handle to the same object.
+A local `val b = a` fixes the stored value independently of `a`. A structure follows its copy or move rules. A copied class reference keeps the same object alive. `ref b = a` provides read access to the existing slot. `mut ref b = a` can also write that slot. An explicit `return ref` ties the result to the storage of the receiver or an argument. The compiler checks those sources, including declared `ensures result from` contracts.
 
-Scalars, pointers, spans and records declared with `copy struct` keep value semantics. To alias storage explicitly, write `val& n = count` or `val& n = p.x`. Assigning through this name updates writable source storage. A temporary or a conversion cannot initialize such a binding.
-
-Struct member functions receive the same address as an implicit first parameter. A `view fun` accepts either borrow and a `mut fun` requires a mutable borrow. With no modifier the compiler infers the access required by the body, including calls to other members. Member functions add no fields to the struct layout.
+Ordinary structure methods borrow the receiver. A `view fun` accepts read-only or writable receivers. A `mut fun` requires writable access. Omitted access modes are inferred from the body. A method without virtual dispatch needs no dispatch slot. The [polymorphism backend](../src/mamba/src/code_generation/llvm/polymorphism.cpp) handles virtual calls and erased values. The [lifetime backend](../src/mamba/src/code_generation/llvm/lifetime.cpp) tracks completed construction, destructive moves and cleanup on normal and exceptional exits.
 
 The [stream API](../src/stdlib/README.md#system-streams-and-integer-formatting) uses buffered input and output without the managed object allocator. Hosted builds line-buffer terminal output and fully buffer redirected output. Normal returns from `main` flush standard output after computing the return value. Check an explicit flush when write errors should affect that value. The optional external provider uses [three stream getters](../src/stdlib/system/stream.h) and retains control of buffering and final delivery.
 
@@ -696,7 +750,7 @@ Mamba infers the enumeration values that can escape each function. An empty set 
 
 Exception codes are local to a compilation. Rebuild callers if a function gains or loses its last escaping exception. Use a checked `noexcept` wrapper at a foreign boundary and translate failures into the host API's own representation.
 
-`try f()` explicitly marks ordinary exception propagation. It adds no handler or runtime overhead. `try!` emits a trap on the failure path. A `T?` value uses the reference-counted array layout with zero or one element. A direct `try? f() ?? fallback` branches to the fallback without allocating an intermediate optional.
+`try f()` explicitly marks ordinary exception propagation. It adds no handler or runtime overhead. `try!` emits a trap on the failure path. An optional uses a spare representation when available or an inline presence tag and a payload. Nested optionals preserve each empty state. A failed `!!`, ordinary access through an absent optional, or failed runtime type check in `as` propagates a catchable exception. A direct `try? f() ?: fallback` branches to the fallback without allocating an intermediate optional.
 
 A global Jvav `main` may propagate an exception. In that case, Mamba generates a native entry wrapper that supplies the exception slot. A normal return preserves the `int` result. A `void` return or reaching the end of `main(): int` gives status 0. An escaping exception writes its name to standard error in the compiler's selected language and returns status 1. Jvav calls to `main` still propagate to the caller's handlers. An explicitly `noexcept` entry must handle all exceptions itself.
 
@@ -774,9 +828,11 @@ extern "C" {
 
 The double quotes are required. Mamba stores the ABI on the declaration and uses it when emitting LLVM declarations and call instructions. Functions in an `extern` block share the namespace of other top-level functions. Two functions with the same name produce a duplicate declaration error even if their ABIs differ. External functions cannot have bodies.
 
-Scalar parameters and results include `bool` (C `_Bool`), `double`, signed and unsigned integers of 8, 16, 32 or 64 bits, native handles, pointers and compatible callbacks. Write `void` or omit the result for a procedure. A pointer parameter or result normally requires an `unsafe` block. The caller must respect the library's ownership, length and alignment requirements.
+Scalar parameters and results include `bool` (C `_Bool`), `float`, `double`, signed and unsigned integers of 8, 16, 32 or 64 bits, native handles, pointers and compatible callbacks. Write `void` or omit the result for a procedure. A pointer parameter or result normally requires an `unsafe` block. The caller must respect the library's ownership, length and alignment requirements.
 
-Linked declarations also support fixed-layout records by value on x86-64 and AArch64. Match the C definition's field order, widths, packing and alignment. The LLVM backend selects register classes, stack arguments, temporary copies and hidden result pointers for the target. Alignments above 16 bytes, spans, top-level fixed arrays and borrowed parameters are excluded. Dynamic imports take records through pointers.
+Linked declarations also support fixed-layout records by value on x86-64 and AArch64. Match the C definition's field order, widths, packing and alignment. The LLVM backend selects register classes, stack arguments, temporary copies and hidden result pointers for the target. By-value records exclude alignments above 16 bytes, spans and top-level fixed arrays. Dynamic imports pass records by address.
+
+`ref` and `mut ref` on an external parameter or result use a native pointer to its storage. The declaration can describe a result borrowed from an argument with `ensures result from data`. Calling a function with an unannotated external reference result requires `unsafe`. See the [reference rules](draft/chapters/access.tex).
 
 ### C strings and variadic calls
 
@@ -794,11 +850,11 @@ fun main(): int {
 
 Use `c"..."`, `cu"..."` and `cU"..."` for pointers to static, read-only UTF-8, UTF-16 and UTF-32 data. Their types are `view char*`, `view char16*` and `view char32*`. Each has one trailing zero code unit and requires no managed string allocation. The contents use character escapes, including `\n`, `\xNN`, `\uNNNN` and `\UNNNNNNNN`. Embedded zeros are rejected.
 
-A linked variadic function needs at least one fixed parameter. Handwritten variadic declarations require `unsafe` even when the fixed parameters are integers. Use positional arguments without defaults. The trailing arguments accept native pointers, `nullptr`, function pointers, `double`, `bool` and the integer widths above. Narrow integers and Boolean values promote to `int`. The caller must match the resulting types to the callee's expectations. For checked literal formats, [import the system declaration of printf](#calls-checked-at-the-import-boundary). A variadic function cannot serve as a callback.
+A linked variadic function needs at least one fixed parameter. Handwritten variadic declarations require `unsafe` even when the fixed parameters are integers. Use positional arguments without defaults. The trailing arguments accept native pointers, `null`, function pointers, `float`, `double`, `bool` and the integer widths above. Narrow integers and Boolean values promote to `int`. A `float` promotes to `double`. The caller must match the resulting types to the callee's expectations. For checked literal formats, [import the system declaration of printf](#calls-checked-at-the-import-boundary). A variadic function cannot serve as a callback.
 
 Managed values are excluded except for an opaque class returned by an explicitly `unsafe` native factory. A declaration such as [`class file_mapping`](../src/stdlib/io/file_device.jvav) has no field list or Jvav constructor. The factory transfers one owned reference or a null handle for an absent resource. An ordinary OS handle or data pointer cannot serve as that reference. The [file implementation](../src/stdlib/detail/file.jvav) attaches the original address, byte count and unmap operation to this reference.
 
-A heap class instance starts with one owner. Local aliases and ordinary class parameters borrow the handle. Storing a handle in a separate owning slot or returning a borrowed parameter acquires a reference. Returning a named local owner transfers it to the caller. Scope exit releases owning slots only. The shared layout reserves a word for additional owners and the last release destroys the object. For [mapped files](../src/stdlib/README.md#memory-mapped-files), the span borrows storage from the owner. A temporary owner lasts through the full expression. Bind the file to a local `val` to keep a span across expressions.
+A heap class instance starts with one owner. Local aliases and `view` parameters borrow the handle. Passing a class reference to an ordinary parameter permits retention when the source allows it. Storing the reference in a separate owning slot acquires a share. Returning a named local owner transfers it to the caller. Scope exit releases owning slots only. The shared layout reserves a word for additional owners and the last release destroys the object. For [mapped files](../src/stdlib/README.md#memory-mapped-files), the span borrows storage from the owner. A temporary owner lasts through the full expression. Bind the file to a local `val` to keep a span across expressions.
 
 By default the external symbol is the unqualified function name. Mamba checks calls against the Jvav declaration. Check the parameters, return type and calling convention against the external library and supply the implementation at link time.
 
@@ -821,7 +877,7 @@ Both a direct call to `read_file` and a use of its function address reference `R
 
 | Object format | Declaration example | Link request |
 | --- | --- | --- |
-| COFF | `"kernel32.dll!ReadFile"` | `/DEFAULTLIB:kernel32.lib` in `.drectve`. Make the SDK import library available to the linker. The LLVM backend uses `dllimport` for `.dll`, `.exe` and `.sys` images and requests the corresponding `.lib`. An explicit `.lib` keeps ordinary symbol references. |
+| COFF | `"kernel32.dll!ReadFile"` | `/DEFAULTLIB:kernel32.lib` in `.drectve`. Mamba supplies this import when [linking an executable directly](#windows-executables). For a separate linker, provide a matching import library. The LLVM backend uses `dllimport` for `.dll`, `.exe` and `.sys` images and requests the corresponding `.lib`. An explicit `.lib` keeps ordinary symbol references. |
 | Mach-O | `"libSystem.dylib!getpid"` | `LC_LINKER_OPTION` with `-lSystem`. Conventional `libNAME.a` and `libNAME.dylib` names both request `-lNAME`. |
 | ELF | `"libm.so.6!cos"` | `.deplibs` with the library name for linkers such as LLD. For a linker that ignores this section, pass `cc main.o -l:libm.so.6 -o main`. For a short name such as `"m!cos"`, pass `-lm`. |
 
@@ -829,18 +885,18 @@ On Linux the VS Code build and mixed Jvav/C++ driver also pass the library argum
 
 ### Dynamic native imports
 
-Use `dynamic import?` when an export may be absent. The call checks availability before it evaluates any argument. For a scalar result, use `??` to supply a value on a miss.
+Use `dynamic import?` when an export may be absent. The call checks availability before it evaluates any argument. For a scalar result, use `?:` to supply a value on a miss.
 
 ```jvav
 extern "C" dynamic import? "plugin.dll!score"
 fun score(x: int): int
 
 fun points(x: int): int {
-    return score?.(x) ?? 10
+    return score?.(x) ?: 10
 }
 ```
 
-`score?.(x)` has type `int?`. A native return of zero is present. The compiler rejects `score(x)` and taking the address of a dynamic import. Optional imports allow the integer widths accepted by the external ABI, `bool`, `double` and `void`. A missing `void` call simply skips the call. An optional block uses `dynamic import? "plugin.dll" { ... }` and makes every member optional.
+`score?.(x)` has type `int?`. A native return of zero is present. The compiler rejects `score(x)` and taking the address of a dynamic import. Optional imports support `void` and external result types with an optional representation. A successful reference result copies the referenced value into the optional. If lookup fails, argument evaluation is skipped. A missing `void` call has no effect. An optional block uses `dynamic import? "plugin.dll" { ... }` and makes every member optional.
 
 Use `else` when the caller should see an ordinary function. The fallback can forward to a function with matching parameter and result types or run a Jvav block with the parameters in scope.
 
@@ -878,9 +934,20 @@ The backend starts after front-end analysis returns. For a single file, it gener
 
 [Function generation](../src/mamba/src/code_generation/llvm/function.cpp) looks up parameters, local variables and file-local globals by symbol ID. It allocates storage for parameters and locals at function entry. Initializers run at their original positions in the control-flow graph. The backend emits only reachable basic blocks. Each file has a separate initializer for its top-level statements. A constructor in the merged module calls these initializers in input order.
 
-[Expression generation](../src/mamba/src/code_generation/llvm/expressions.cpp) uses the operators and conversions selected during binding. Integers use their declared width, with `int` mapping to `i32`. [Character types](lexer.md#character-types-and-literals) use `i8` for `char` and `char8`, `i16` for `char16` and `i32` for `char32`. Boolean and floating-point values use `i1` and `double` respectively. Outside `constant_time` functions, integer division checks for zero before dividing and handles the minimum signed value divided by −1 with wraparound. The front end splits short-circuit conditions into branches. For `&&` and `||` in value expressions, the backend emits branches and merges the results with a `phi` instruction.
+[Expression generation](../src/mamba/src/code_generation/llvm/expressions.cpp) uses the operators and conversions selected during binding. Integers use their declared width, with `int` mapping to `i32`. [Character types](lexer.md#character-types-and-literals) use `i8` for `char` and `char8`, `i16` for `char16` and `i32` for `char32`. Boolean values use `i1`. Binary32 and binary64 use LLVM `float` and `double` respectively. Outside `constant_time` functions, integer division checks for zero before dividing and handles the minimum signed value divided by −1 with wraparound. The front end splits short-circuit conditions into branches. For `&&` and `||` in value expressions, the backend emits branches and merges the results with a `phi` instruction.
 
 ## String ownership
+
+In optimized native code without debug information, the [LLVM backend](../src/mamba/src/code_generation/llvm/destination.cpp) can defer building the contiguous result of `a + b + c` until it knows how the result is used. A stored string can use one allocation. A consumer that accepts separate parts can avoid allocating the concatenated string entirely, including through a single-use local.
+
+```jvav
+val message = prefix + name + suffix
+println(message)
+```
+
+The standard UTF-8 `print` and `println` overloads can consume a single such item on standard output, a system stream or a `byte_buffer`. The stream stays locked through the entire write. The byte buffer checks space for all parts and the optional newline before publishing its new size. Length and emptiness queries, owning-string equality and the standard `hash_code()` also support segmented UTF-8, UTF-16 and UTF-32 strings. Equality compares the bytes across differing part boundaries. Hashing carries the running hash across code units in order.
+
+The optimizer keeps the operands alive through the consumer and checks the total byte length for overflow. It can look through a small visible function returning the concatenation of two arguments or literals. It groups up to 64 owning strings at a time and stops at control-flow boundaries, unknown calls and other side effects. Multiple readers, escaping addresses and concatenations involving borrowed views retain their ordinary materialization paths.
 
 The [string implementation](../src/stdlib/detail/text.jvav) stores immutable UTF-8, UTF-16 and UTF-32 strings behind opaque pointers. A null pointer represents the empty string. The object stores the byte length separately and preserves embedded zeros. The [LLVM emitter](../src/mamba/src/code_generation/llvm/text.cpp) places literal objects in read-only static storage. Their zero allocation size tells the runtime to skip reference-count updates.
 

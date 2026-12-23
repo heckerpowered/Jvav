@@ -42,7 +42,7 @@ Only methods with a nonempty inferred exception set take an additional final `in
 
 A method inferred to be `noexcept` has the same descriptor as one explicitly marked `noexcept`. Changing between an empty and a nonempty set changes the descriptor. For an entry point called by host code, use an explicit `noexcept` wrapper that handles all Jvav exceptions.
 
-`try!` fails through the VM's throw instruction outside Jvav handler dispatch. `T?` uses a zero- or one-element array. Direct `try? f() ?? fallback` evaluates the fallback only on failure and skips the array allocation.
+`try!` fails through the VM's throw instruction outside Jvav handler dispatch. `T?` uses a zero- or one-element array. Pass an empty array for `null` and a one-element array for a present value. Each optional layer uses its own array, so `int??` maps to `int[][]`. For example, `new int[][] { new int[0] }` represents a present outer value containing an empty inner value in either host language. An empty `x!!` raises the Jvav empty-optional failure. The right operand of `x ?: fallback` runs only for an empty value.
 
 ## Type mapping
 
@@ -56,10 +56,13 @@ A method inferred to be `noexcept` has the same descriptor as one explicitly mar
 | `char16` | `char` | `System.Char` |
 | `char32` | `int` | `System.UInt32` |
 | `bool` | `boolean` | `System.Boolean` |
+| `float` | `float` | `System.Single` |
 | `double` | `double` | `System.Double` |
 | Enumeration | `int` | `System.Int32` |
 | `string` | `java.lang.String` | `System.String` |
 | `void` | `void` | `System.Void` |
+
+A scalar `float` parameter occupies one JVM slot. Mixing it with a `double` promotes it to double precision. An explicit floating-to-integer `as` conversion truncates toward zero, clamps values outside the target range and maps NaN to zero. Use `as?` to require an exact conversion. For example, a method returning `x as? float` for an integer parameter `x` returns an empty `float[]` for 16777217.
 
 Other widths use an `int` or `long` on the JVM and the smallest matching signed or unsigned container on .NET. The JVM carries unsigned 32-bit and 64-bit values as their signed bit patterns. Both targets support wider integers during translation only.
 

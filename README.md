@@ -106,7 +106,9 @@ heli add --path ../geometry
 lakers run
 ```
 
-Helicopter adds `app.dependency(path: "../geometry")` to `demo/build.jvav`. The application initially prints a greeting. Define a function under `namespace geometry` in the library and use `import geometry` in the application to call it. Local packages are compiled from their current sources on each build. See [Lakers and Helicopter](docs/kdj.md) for build scripts, lock files, build options and editor integration.
+Helicopter adds `app.dependency(path: "../geometry")` to `demo/build.jvav`. The application initially prints a greeting. Define a function under `namespace geometry` in the library and use `import geometry` in the application to call it. Local packages are compiled from their current sources on each build.
+
+Use `heli add --git URL` to depend on a public HTTPS Git repository. Commit `jvav.lock` to share the selected revision. Build the application for another platform with `lakers build --release --target aarch64_linux`. See [Lakers and Helicopter](docs/kdj.md) for all six native targets, conditional dependencies, offline builds and editor integration.
 
 ### Build a project
 
@@ -115,19 +117,21 @@ For a project with several files, put the sources under `MathLib/src/` and save 
 ```jvav
 import std.build
 
-consteval fun build(context: build_context): project {
+fun build(context: build_context): project {
     return project("MathLib")
 }
 ```
 
-For a project without local dependencies, pass the directory or its `build.jvav` to Mamba. Use `lakers check` or `lakers build` to resolve packages declared by the build script. The first command checks the project. The second writes `MathLib.class` in the current directory.
+For a project without dependencies, pass the directory or its `build.jvav` to Mamba. Use `lakers check` or `lakers build` to resolve packages declared by the build script. The first command checks the project. The second writes `MathLib.class` in the current directory.
 
 ```sh
 bin/mamba --project MathLib
 bin/mamba --project MathLib/build.jvav --emit-jvm
 ```
 
-Mamba evaluates `build` at compile time in a separate compilation. The [build context](src/stdlib/build/project.jvav) exposes `context.jvm` for `--emit-jvm` and `context.msil` for `--emit-msil`. Both are false for other formats and for checking. The project name supplies the default output stem. Use `-o` to override the output.
+Mamba compiles the [build script](docs/kdj.md#build-scripts) for the host and runs it in the package directory. It [reuses the last successful description](docs/kdj.md#incremental-build-scripts) while the script and its inputs are unchanged. Only build projects and dependencies you trust. An existing `consteval fun build` keeps its compile-time behavior.
+
+The [build context](src/stdlib/build/project.jvav) describes the requested output. For example, `context.jvm` selects `--emit-jvm` and `context.msil` selects `--emit-msil`. Both are false for other formats and for checking. The project name supplies the default output stem. Use `-o` to override the output.
 
 Mamba collects `.jvav` files recursively under `src/` in lexicographic path order, using `/` as the separator. This order determines top-level initialization. A directory with its own `build.jvav` starts a separate project and is skipped. Select one project per invocation, or pass individual source files in the order you want.
 
@@ -137,6 +141,11 @@ Mamba collects `.jvav` files recursively under `src/` in lexicographic path orde
 | --- | --- |
 | Look up integer types, constant evaluation, the standard library and target architectures | [Working draft](docs/draft/J0001R1.pdf), §§5, 6, 12–17 and 25 |
 | Generate LLVM IR, compile native objects or call C functions | [LLVM backend](docs/llvm.md) |
+| Write and run tests with `std.testing` | [Lakers tests](docs/kdj.md#run-tests) · [简体中文](docs/annotations.zh-CN.md#使用-lakers-运行测试) |
+| Start and await concurrent work | [Async functions](docs/async.md) · [简体中文](docs/async.zh-CN.md) |
+| Pause a computation or generate a lazy sequence with `yield` | [Coroutines and generators](docs/coroutines.md) · [简体中文](docs/coroutines.zh-CN.md) |
+| Find and inspect annotated declarations at compile time | [Annotations](docs/annotations.md) · [简体中文](docs/annotations.zh-CN.md) |
+| Cross-compile with built-in system APIs | [Native sysroots](docs/native-sysroots.md) · [简体中文](docs/native-sysroots.zh-CN.md) |
 | Capture a native crash and inspect every thread's stack and registers | [Native crash dumps](docs/llvm.md#native-crash-dumps) |
 | Use C++ headers, `vector<int>`, `map<string, int>` and `cout` | [C++ header imports](docs/llvm.md#c-header-imports-and-the-stl) · [Sequences](examples/stl/main.jvav) · [Maps and algorithms](examples/cpp-headers/main.jvav) |
 | Call C++ from Jvav and Jvav from C++ in one host build | [Mixed C++ builds](docs/llvm.md#mixed-c-builds) |
