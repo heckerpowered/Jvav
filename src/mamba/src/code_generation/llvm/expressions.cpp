@@ -3,6 +3,7 @@
 #include <code_generation/fixed_division.h>
 #include <code_generation/llvm/emitter.h>
 #include <code_generation/llvm/escape.h>
+#include <code_generation/llvm/reference_elision.h>
 #include <messages.h>
 
 #include <llvm/ADT/SmallVector.h>
@@ -946,7 +947,16 @@ namespace mamba::codegen {
     llvm::Value* function_emitter::class_field_slot(llvm::Value* object, const bound_operator& field) {
         const auto& layout = layout_for(field.operand_type);
         auto* slot = builder.CreateStructGEP(layout.storage, object, layout.indices[field.field_index]);
-        if (!field.storage_path) return slot;
+        if (!field.storage_path) {
+            // Preserve the distinction between disjoint object layouts when
+            // inlining erases the source-level receiver type.
+            auto* address = llvm::dyn_cast<llvm::GetElementPtrInst>(slot);
+            if (address && !compilation.declarations.native_definition(field.operand_type).opaque_class) {
+                const auto kind = finalizable(field.operand_type) ? finalizable_field : plain_field;
+                address->setMetadata(kind, llvm::MDNode::get(builder.getContext(), {}));
+            }
+            return slot;
+        }
         return builder.CreateConstGEP1_64(builder.getInt8Ty(), slot, compilation.declarations.storage_offset(*field.storage_path));
     }
 
@@ -990,6 +1000,7 @@ namespace mamba::codegen {
 
     llvm::Value* function_emitter::load_owned_slot(llvm::Value* slot, type_symbol type, bool device) {
         auto* value = builder.CreateAlignedLoad(llvm_type(module.getContext(), type, compilation), slot, llvm::Align(1), device);
+        if (is_class_type(type) && !device) value->setMetadata(class_handle_load, llvm::MDNode::get(builder.getContext(), {}));
         if (owns_handle(type)) retain(value);
         return value;
     }
@@ -1043,7 +1054,14 @@ namespace mamba::codegen {
             replaced = builder.CreateAlignedLoad(builder.getPtrTy(), slot, llvm::Align(1), device);
             retain(value);
         }
-        builder.CreateAlignedStore(value, slot, llvm::Align(1), device);
+        auto* write = builder.CreateAlignedStore(value, slot, llvm::Align(1), device);
+        const bool class_field = target.operation && target.operation->operation == dot && is_class_type(target.operation->operand_type);
+        // A runtime region, a class hierarchy or recursive field cleanup can
+        // run arbitrary code on the last release of the displaced handle.
+        if (!device && class_field && is_class_type(bound.type) && !compilation.declarations.native_definition(bound.type).opaque_class &&
+            !finalizable(bound.type) && layout_for(bound.type).references == 0) {
+            write->setMetadata(leaf_field_replacement, llvm::MDNode::get(builder.getContext(), {}));
+        }
         if (replaced) release(replaced);
         return assignment.postfix ? previous : value;
     }

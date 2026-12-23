@@ -352,7 +352,7 @@ namespace mamba::codegen {
                 canonicalize_lock_operations(module, functions);
             } else {
                 if (optimization == llvm_optimization::O3) split_local_record_arrays(module, functions);
-                elide_local_references(module, functions);
+                elide_local_references(module, functions, optimization == llvm_optimization::O3);
                 auto pipeline = builder.buildPerModuleDefaultPipeline(level);
                 pipeline.run(module, modules);
                 if (optimization == llvm_optimization::O3) vectorize_record_blocks(module, functions);
