@@ -1,0 +1,61 @@
+import std.net
+import std.cryptography
+import std.io
+import std.system
+import std.string_view
+
+fun main(): int {
+    val server = try tls_server.from_ed25519_files("leaf.pem", "seed.bin")
+    val listener = try server.listen("127.0.0.1", 0)
+    if (!println(listener.port) || !stdout().flush()) return 1
+    val nl = try (try crypto_bytes.from_hex("0d0a")).to_utf8()
+    val ok = "HTTP/1.1 200 OK" + nl
+    val missing = "HTTP/1.1 404 Not Found" + nl + "Content-Length: 3" + nl + nl + "bad"
+    for (var i = 0; i < 11; i += 1) {
+        val stream = try listener.accept()
+        val raw = try stream.read()
+        val text = try raw.to_utf8()
+        if (i == 0) {
+            if (!text.starts_with("GET /?q=1 HTTP/1.1" + nl) || text.contains("#hidden")) return 2
+            try stream.write("HTTP/1.1 103 Early Hints" + nl + nl + ok + "Transfer-Encoding: chunked" + nl + nl + "1;v=x" + nl)
+            try stream.write(try crypto_bytes.from_hex("e40d0a350d0abd"))
+            try stream.write(try crypto_bytes.from_hex("a0e5a5bd0d0a300d0a"))
+            try stream.write("X-End: yes" + nl + nl)
+        } else if (i == 1) {
+            if (!text.starts_with("POST /submit ") || !text.contains("Content-Length: 6" + nl) || !text.contains("Content-Type: text/plain" + nl)) return 3
+            val body = try stream.read()
+            if ((try body.to_utf8()) != "你好") return 4
+            try stream.write("HTTP/1.1 201 Created" + nl + "X-Test:   ok " + nl + "Content-Length: 6" + nl + nl)
+            try stream.write(body)
+        } else if (i == 2 || i == 3) {
+            try stream.write(missing)
+        } else if (i == 4) {
+            if (!text.starts_with("HEAD / ") || !text.contains("Accept: text/plain")) return 5
+            try stream.write(ok + "Content-Length: 123" + nl + nl)
+        } else if (i == 5) {
+            try stream.write(ok + "Content-Length: 17000" + nl + nl)
+            val bytes = crypto_bytes.create(17000)
+            bytes.writable[16999] = 255
+            try stream.write(bytes)
+        } else if (i == 6) {
+            try stream.write(ok + "Content-Length: 65" + nl + nl)
+        } else if (i == 7) {
+            try stream.write(ok + "Content-Length: 4" + nl + "Transfer-Encoding: chunked" + nl + nl)
+        } else if (i == 8) {
+            try stream.write(ok + "Content-Length: 4" + nl + nl + "ab")
+        } else if (i == 9) {
+            if (!text.contains("Content-Type: application/json" + nl)) return 6
+            val json = try stream.read()
+            if ((try json.to_utf8()) != "{}") return 7
+            try stream.write(ok + nl + "done")
+        } else {
+            if (text != "ping") return 6
+            try stream.write("po")
+            try stream.write("ng")
+        }
+        try stream.close()
+        try stream.close()
+    }
+    try listener.close()
+    return 0
+}

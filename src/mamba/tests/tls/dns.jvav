@@ -1,0 +1,62 @@
+import std.memory
+import std.net.dns
+import std.net.tcp
+
+unsafe fun dns_run(dst: uint8*, cap: usize, msg: view uint8*, n: usize, host: view uint8*, size: usize, id: uint16, kind: uint16, ttl: uint32*): int {
+    unsafe {
+        val out = span<uint8>(dst, cap)
+        val name = span<view uint8>(host, size)
+        if (msg == null) return dns_query(out, name, id, kind) as int
+        val answer = dns_addresses(out, span<view uint8>(msg, n), name, id, kind)
+        if (answer.status == dns_status.success) {
+            *ttl = answer.ttl
+            return answer.count as int
+        }
+        if (answer.status == dns_status.unmatched) return -2
+        if (answer.status == dns_status.truncated) return -3
+        if (answer.status == dns_status.short_buffer) return -4
+        if (answer.status == dns_status.server_error) return -10 - answer.rcode as int
+        if (answer.status == dns_status.alias_limit) return -5
+        if (answer.status == dns_status.no_address) return -6
+        return -1
+    }
+}
+
+unsafe fun dns_tcp_run(port: int, dst: uint8*, cap: usize, msg: view uint8*, n: usize, address: view uint8*, size: usize): int {
+    var socket = tcp_socket(~(0 as uintptr), -1)
+    if (address == null) socket = tcp_connect("127.0.0.1", port)
+    else {
+        unsafe { socket = tcp_connect(span<view uint8>(address, size), port) }
+    }
+    if (socket.error != 0) return -1
+    unsafe {
+        val answer = dns_exchange_tcp(socket, span<uint8>(dst, cap), span<view uint8>(msg, n))
+        discard socket.close()
+        if (answer.status == dns_status.success) return answer.length as int
+    }
+    return -2
+}
+
+unsafe fun dns_random_run(dst: uint8*, cap: usize, host: view uint8*, n: usize): int {
+    unsafe {
+        val question = dns_random_query(span<uint8>(dst, cap), span<view uint8>(host, n), dns_a)
+        if (question.status != dns_status.success) return -1
+        return (question.length as int << 16) | question.id as int
+    }
+}
+
+unsafe fun dns_udp_run(port: int, dst: uint8*, cap: usize, msg: view uint8*, n: usize, timeout_ms: int, ipv6: int): int {
+    var address: string_view = "127.0.0.1"
+    if (ipv6 != 0) address = "::1"
+    unsafe {
+        val reply = dns_exchange_udp(address, port, span<uint8>(dst, cap), span<view uint8>(msg, n), timeout_ms)
+        if (reply.status == dns_status.success) return reply.length as int
+        if (reply.status == dns_status.unmatched) return -2
+        if (reply.status == dns_status.truncated) return -3
+        if (reply.status == dns_status.short_buffer) return -4
+        if (reply.status == dns_status.timeout) return -5
+        if (reply.status == dns_status.malformed) return -6
+        if (reply.status == dns_status.invalid_argument) return -7
+        return -100 - reply.error
+    }
+}

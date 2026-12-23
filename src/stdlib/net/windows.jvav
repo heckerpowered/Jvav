@@ -53,7 +53,7 @@ private noexcept fun start_network(): int {
 
 private noexcept fun fail_socket(fd: uintptr, status: int): int {
     unsafe {
-        if (fd != ~(uintptr)0) discard closesocket(fd)
+        if (fd != ~(0 as uintptr)) discard closesocket(fd)
         discard WSACleanup()
         return status
     }
@@ -65,13 +65,13 @@ private noexcept fun fail_socket(fd: uintptr, status: int): int {
  */
 unsafe noexcept fun jvav_tcp_close(handle: uintptr*): int {
     unsafe {
-        if (*handle == ~(uintptr)0) return 0
+        if (*handle == ~(0 as uintptr)) return 0
         var status = 0
         if (closesocket(*handle) != 0) {
             status = WSAGetLastError()
             if (status != 10038) return status
         }
-        *handle = ~(uintptr)0
+        *handle = ~(0 as uintptr)
         discard WSACleanup()
         return status
     }
@@ -87,10 +87,10 @@ unsafe noexcept fun open_socket(peer: uint8*, length: int, handle: uintptr*, bou
     var family = 2
     if (length == 28) family = inet6_family
     unsafe {
-        val fd = WSASocketW(family, 1, 6, nullptr, 0, 128)
-        if (fd == ~(uintptr)0) return fail_socket(fd, WSAGetLastError())
-        if (SetHandleInformation(fd, 1, 0) == 0) return fail_socket(fd, (int)GetLastError())
-        if (bound == nullptr) {
+        val fd = WSASocketW(family, 1, 6, null, 0, 128)
+        if (fd == ~(0 as uintptr)) return fail_socket(fd, WSAGetLastError())
+        if (SetHandleInformation(fd, 1, 0) == 0) return fail_socket(fd, GetLastError() as int)
+        if (bound == null) {
             if (connect(fd, peer, length) != 0) return fail_socket(fd, WSAGetLastError())
         } else {
             var enabled = 1
@@ -101,7 +101,7 @@ unsafe noexcept fun open_socket(peer: uint8*, length: int, handle: uintptr*, bou
                 getsockname(fd, peer, &size) != 0) return fail_socket(fd, WSAGetLastError())
             if (size < 4) return fail_socket(fd, -1)
             __assume(__readable(peer, 4))
-            *bound = (int)peer[2] * 256 + (int)peer[3]
+            *bound = peer[2] as int * 256 + peer[3] as int
         }
         *handle = fd
         return 0
@@ -116,9 +116,9 @@ unsafe noexcept fun jvav_tcp_accept(listener: uintptr, handle: uintptr*): int {
     val status = start_network()
     if (status != 0) return status
     unsafe {
-        val fd = accept(listener, nullptr, nullptr)
-        if (fd == ~(uintptr)0) return fail_socket(fd, WSAGetLastError())
-        if (SetHandleInformation(fd, 1, 0) == 0) return fail_socket(fd, (int)GetLastError())
+        val fd = accept(listener, null, null)
+        if (fd == ~(0 as uintptr)) return fail_socket(fd, WSAGetLastError())
+        if (SetHandleInformation(fd, 1, 0) == 0) return fail_socket(fd, GetLastError() as int)
         *handle = fd
         return 0
     }
@@ -129,11 +129,11 @@ unsafe noexcept fun jvav_tcp_accept(listener: uintptr, handle: uintptr*): int {
  * A nonempty read of zero bytes indicates end of stream.
  */
 unsafe noexcept fun jvav_tcp_read(handle: uintptr, data: uint8*, count: usize, received: usize*): int {
-    if (count > 0x7fffffff) count = 0x7fffffff
+    val count = count > 0x7fffffff ? 0x7fffffff as usize : count
     unsafe {
-        val n = recv(handle, data, (int)count, 0)
+        val n = recv(handle, data, count as int, 0)
         if (n < 0) return WSAGetLastError()
-        *received = (usize)n
+        *received = n as usize
         return 0
     }
 }
@@ -143,12 +143,12 @@ unsafe noexcept fun jvav_tcp_read(handle: uintptr, data: uint8*, count: usize, r
  * `sent`. Continue with the remaining bytes.
  */
 unsafe noexcept fun jvav_tcp_write(handle: uintptr, data: view uint8*, count: usize, sent: usize*): int {
-    if (count > 0x7fffffff) count = 0x7fffffff
+    val count = count > 0x7fffffff ? 0x7fffffff as usize : count
     unsafe {
-        val n = send(handle, data, (int)count, 0)
+        val n = send(handle, data, count as int, 0)
         if (n < 0) return WSAGetLastError()
         if (n == 0 && count != 0) return 10054
-        *sent = (usize)n
+        *sent = n as usize
         return 0
     }
 }

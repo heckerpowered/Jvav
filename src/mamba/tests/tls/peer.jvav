@@ -1,0 +1,138 @@
+// C ABI for the local interoperability tests. Python transports opaque records. All protocol
+// computations and peer verification run in the embedded Jvav standard library.
+import std.memory
+import std.net.tls
+import std.net.wire
+import std.crypto.x509
+
+fun peer_size(): usize = sizeof(tls_state)
+
+unsafe fun peer_init(s: tls_state*) {
+    unsafe { *s = tls_init() }
+}
+
+private fun read_phase(s: view tls_state): int {
+    if (s.phase == tls_phase.initial) return 0
+    if (s.phase == tls_phase.server_hello) return 1
+    if (s.phase == tls_phase.encrypted_extensions) return 2
+    if (s.phase == tls_phase.certificate) return 3
+    if (s.phase == tls_phase.certificate_verify) return 4
+    if (s.phase == tls_phase.server_finished) return 5
+    if (s.phase == tls_phase.client_finished) return 6
+    if (s.phase == tls_phase.application) return 7
+    if (s.phase == tls_phase.closed) return 8
+    return -1 - s.error as int
+}
+
+unsafe fun peer_phase(s: mut tls_state): int {
+    unsafe { return read_phase(s) }
+}
+
+unsafe fun peer_client(s: mut tls_state, dst: uint8*, cap: usize, storage: uint8*, name: view uint8*, n: usize, protocols: view uint8*, m: usize, suite: uint16, group: uint16, require_mldsa: int): int {
+    unsafe {
+        val out = span<uint8>(dst, cap)
+        val keys = span<uint8>(storage, tls_client_private_size(group))
+        val host = span<view uint8>(name, n)
+        val alpn = span<view uint8>(protocols, m)
+        if (require_mldsa != 0) return tls_begin_client(s, out, keys, host, alpn, suite, group, tls_signature_policy.mldsa_only) as int
+        return tls_begin_client(s, out, keys, host, alpn, suite, group) as int
+    }
+}
+
+unsafe fun peer_server(s: mut tls_state, dst: uint8*, cap: usize, hello: view uint8*, n: usize, suite: uint16, group: uint16): int {
+    unsafe { return tls_reply_server_hello(s, span<uint8>(dst, cap), span<view uint8>(hello, n), suite, group) as int }
+}
+
+unsafe fun peer_accept(s: mut tls_state, client: view uint8*, n: usize, server: view uint8*, m: usize, storage: uint8*, k: usize): int {
+    unsafe { return tls_accept_server_hello(s, span<view uint8>(client, n), span<view uint8>(server, m), span<uint8>(storage, k)) as int }
+}
+
+unsafe fun peer_extensions(dst: uint8*, cap: usize, protocol: view uint8*, n: usize, ack: int): int {
+    unsafe { return tls_write_extensions(span<uint8>(dst, cap), ack != 0, span<view uint8>(protocol, n)) as int }
+}
+
+unsafe fun peer_check_extensions(s: mut tls_state, client: view uint8*, m: usize, message: view uint8*, n: usize, protocol: view uint8*, size: usize): int {
+    unsafe {
+        val data = span<view uint8>(message, n)
+        val selection = tls_commit_extensions(s, span<view uint8>(client, m), data)
+        if (!selection.valid) return 0
+        return wire_equal(data.subspan(selection.protocol.start, selection.protocol.length), span<view uint8>(protocol, size)) as int
+    }
+}
+
+unsafe fun peer_certificate(dst: uint8*, cap: usize, chain: view uint8*, n: usize): int {
+    unsafe { return tls_write_certificate(span<uint8>(dst, cap), span<view uint8>(chain, n)) as int }
+}
+
+unsafe fun peer_check_certificate(s: mut tls_state, dst: uint8*, cap: usize, message: view uint8*, n: usize, scratch: uint8*, roots: view uint8*, m: usize, name: view uint8*, size: usize, now: int64, local: int): int {
+    unsafe {
+        val data = span<view uint8>(message, n)
+        val buffer = span<uint8>(scratch, n)
+        var id = tls_identity(x509_status.malformed, 0, wire_range(0, 0))
+        val required = tls_certificate_size(data)
+        if (required != 0 && s.phase == tls_phase.certificate && s.serving == (local != 0)) {
+            val short = buffer.subspan(0, required - 1)
+            if (local != 0) id = tls_commit_local_certificate(s, data, short)
+            else id = tls_accept_certificate(s, data, short, span<view uint8>(roots, m), span<view uint8>(name, size), false, now)
+            if (id.status != x509_status.short_buffer || id.length != required || s.phase != tls_phase.certificate) return -1
+        }
+        if (local != 0) id = tls_commit_local_certificate(s, data, buffer)
+        else id = tls_accept_certificate(s, data, buffer, span<view uint8>(roots, m), span<view uint8>(name, size), false, now)
+        if (id.status != x509_status.success) return 0
+        if (!wire_copy(span<uint8>(dst, cap), span<view uint8>(scratch, n).subspan(id.spki.start, id.spki.length))) return 0
+        return id.spki.length as int
+    }
+}
+
+unsafe fun peer_sign(s: mut tls_state, dst: uint8*, cap: usize, pk: view uint8*, n: usize, scheme: uint16, sk: view uint8*, m: usize): int {
+    unsafe { return tls_sign_server(s, span<uint8>(dst, cap), span<view uint8>(pk, n), scheme, span<view uint8>(sk, m)) as int }
+}
+
+unsafe fun peer_verify(s: mut tls_state, pk: view uint8*, n: usize, message: view uint8*, size: usize): int {
+    unsafe { return tls_commit_certificate_verify(s, span<view uint8>(pk, n), span<view uint8>(message, size)) as int }
+}
+
+unsafe fun peer_control(s: mut tls_state, dst: uint8*, cap: usize, kind: int): int {
+    unsafe {
+        val out = span<uint8>(dst, cap)
+        if (kind == 20) return tls_send_finished(s, out) as int
+        if (kind == 21) return tls_send_close(s, out) as int
+        if (kind == 22) return tls_take_alert(s, out) as int
+        if (kind == 24 || kind == 25) return tls_send_key_update(s, out, kind == 25) as int
+        if (kind == 26) return s.update_requested as int
+        if (kind == 27) {
+            if (!s.transcript_hash(out)) return 0
+            return tls_hash_size(s.suite) as int
+        }
+        s.clear()
+        return 0
+    }
+}
+
+unsafe fun peer_check_control(s: mut tls_state, data: view uint8*, n: usize, kind: int): int {
+    unsafe {
+        val message = span<view uint8>(data, n)
+        if (kind == 20) return tls_accept_finished(s, message) as int
+        if (kind == 21) return tls_ignore_ccs(s, message) as int
+        if (kind == 22) return tls_plaintext_valid(message) as int
+        return tls_accept_post_handshake(s, message) as int
+    }
+}
+
+unsafe fun peer_seal(s: mut tls_state, dst: uint8*, cap: usize, data: view uint8*, n: usize, kind: uint8): int {
+    unsafe {
+        val out = span<uint8>(dst, cap)
+        val input = span<view uint8>(data, n)
+        if (kind == 0) return tls_plaintext(out, tls_handshake, input) as int
+        if (kind == tls_application_data) return tls_send_data(s, out, input, 0) as int
+        return tls_seal(s.outbound, out, kind, input, 0) as int
+    }
+}
+
+unsafe fun peer_open(s: mut tls_state, dst: uint8*, cap: usize, data: view uint8*, n: usize, buffered: usize): int {
+    unsafe {
+        val result = tls_receive_record(s, span<uint8>(dst, cap), span<view uint8>(data, n), buffered)
+        if (result.status != tls_record_status.success) return 0
+        return (result.kind as int << 16) | result.length as int
+    }
+}

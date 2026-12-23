@@ -1,0 +1,115 @@
+namespace std.net.tls
+
+import std.memory
+import std.net.wire
+import std.crypto
+
+/**
+ * Copies a pending fatal alert record after a local failure. The alert was protected before
+ * the keys were erased. Returns zero if no alert can be sent or the destination is too small.
+ * Retain the bytes until the transport accepts them. Never respond to a peer fatal alert.
+ */
+nodiscard fun tls_take_alert(state: mut tls_state, dst: span<uint8>): usize {
+    val n = state.alert_size
+    if (n == 0 || n > 24 || !wire_copy(dst, span<view uint8>(state.alert_record).subspan(0, n))) return 0
+    state.alert_size = 0
+    return n
+}
+
+/** True only for a standalone plaintext compatibility CCS between ClientHello and the peer Finished. */
+fun tls_ignore_ccs(state: view tls_state, record: span<view uint8>): bool {
+    if (!tls_plaintext_valid(record) || record[0] != tls_change_cipher_spec) return false
+    if (state.phase == tls_phase.client_finished) return state.serving
+    return state.phase == tls_phase.server_hello || state.phase == tls_phase.encrypted_extensions || state.phase == tls_phase.certificate || state.phase == tls_phase.certificate_verify || state.phase == tls_phase.server_finished
+}
+
+/** Writes application data only after mutual Finished processing. Reserve one record for KeyUpdate. */
+nodiscard fun tls_send_data(state: mut tls_state, dst: span<uint8>, data: span<view uint8>, padding: usize): usize {
+    if (state.phase != tls_phase.application || state.write_closed || state.update_requested || state.outbound.sequence >= tls_record_limit - 1) return 0
+    return tls_seal(state.outbound, dst, tls_application_data, data, padding)
+}
+
+/**
+ * Writes a KeyUpdate under the old key and installs a new write key. Set request=false for a
+ * mandatory response to a peer update. A short output leaves keys and response state unchanged.
+ */
+nodiscard fun tls_send_key_update(state: mut tls_state, dst: span<uint8>, request: bool): usize {
+    if (state.phase != tls_phase.application || state.write_closed || (request && (state.update_requested || state.read_closed))) return 0
+    var message: uint8[5] = {}
+    if (tls_write_key_update(span<uint8>(message), request) != 5) return 0
+    val size = tls_seal(state.outbound, dst, tls_handshake, span<view uint8>(message), 0)
+    if (size == 0) return 0
+    if (!tls_update_traffic(state.outbound)) {
+        discard state.fail(tls_internal_error)
+        return 0
+    }
+    state.update_requested = false
+    return size
+}
+
+/**
+ * Processes one complete authenticated post-handshake message. A received KeyUpdate must end
+ * its record. If update_requested becomes true, respond before sending application data.
+ * Clients validate and discard NewSessionTicket. No resumption PSKs are retained.
+ */
+nodiscard fun tls_accept_post_handshake(state: mut tls_state, message: span<view uint8>): bool {
+    if (state.phase != tls_phase.application || state.read_closed) return state.fail(tls_unexpected_message)
+    if (!state.serving && tls_ticket_valid(message)) return true
+    if (!tls_message_valid(message, tls_key_update)) return state.fail(tls_unexpected_message)
+    if (message.length != 5) return state.fail(tls_decode_error)
+    if (message[4] > 1) return state.fail(tls_illegal_parameter)
+    if (!tls_update_traffic(state.inbound)) return state.fail(tls_internal_error)
+    if (message[4] == 1) state.update_requested = true
+    return true
+}
+
+/** Sends close_notify and erases only the write direction. Transport EOF alone is not authenticated closure. */
+nodiscard fun tls_send_close(state: mut tls_state, dst: span<uint8>): usize {
+    if (state.phase != tls_phase.application || state.write_closed) return 0
+    val alert: uint8[2] = {1, 0}
+    val size = tls_seal(state.outbound, dst, tls_alert, span<view uint8>(alert), 0)
+    if (size != 0) {
+        state.outbound.clear()
+        state.write_closed = true
+        if (state.read_closed) state.clear()
+    }
+    return size
+}
+
+private fun receive_alert(state: mut tls_state, description: uint8) {
+    if (description == 90) return
+    if (description == 0 && state.phase == tls_phase.application) {
+        state.read_closed = true
+        state.inbound.clear()
+        if (state.write_closed) state.clear()
+        return
+    }
+    state.clear()
+    state.phase = tls_phase.failed
+    state.error = description
+}
+
+/**
+ * Opens one protected record. After short_buffer retry with a larger output. On success use
+ * the content type to dispatch handshake fragments, application data or a peer alert. Only
+ * process a new record after consuming all messages in the preceding one. Pass the number of
+ * bytes buffered by tls_collect to disallow interleaving fragments with other content.
+ */
+nodiscard fun tls_receive_record(state: mut tls_state, dst: span<uint8>, record: span<view uint8>, buffered: usize): tls_record_result {
+    if (state.read_closed || state.inbound.suite == 0) return tls_record_result(tls_record_status.inactive, 0, 0)
+    val result = tls_open(state.inbound, dst, record)
+    if (result.status == tls_record_status.short_buffer) return result
+    if (result.status != tls_record_status.success) {
+        if (result.status == tls_record_status.bad_record_mac) discard state.fail(tls_bad_record_mac)
+        else if (result.status == tls_record_status.record_overflow) discard state.fail(tls_record_overflow)
+        else discard state.fail(tls_unexpected_message)
+        return result
+    }
+    if ((result.kind == tls_application_data && state.phase != tls_phase.application) || (buffered != 0 && result.kind != tls_handshake)) {
+        secure_zero(dst.subspan(0, result.length))
+        discard state.fail(tls_unexpected_message)
+        return tls_record_result(tls_record_status.unexpected_message, 0, 0)
+    }
+    if (result.kind == tls_alert) receive_alert(state, dst[1])
+    return result
+}

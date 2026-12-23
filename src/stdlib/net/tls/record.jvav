@@ -1,0 +1,245 @@
+namespace std.net.tls
+
+import std.memory
+import std.net.wire
+import std.crypto
+import std.crypto.tls13
+import std.crypto.aes_gcm
+import std.crypto.aes_ccm
+import std.crypto.chacha20_poly1305
+
+constexpr val tls_aes_128_gcm_sha256: uint16 = 0x1301
+constexpr val tls_aes_256_gcm_sha384: uint16 = 0x1302
+constexpr val tls_chacha20_poly1305_sha256: uint16 = 0x1303
+constexpr val tls_aes_128_ccm_sha256: uint16 = 0x1304
+constexpr val tls_aes_128_ccm_8_sha256: uint16 = 0x1305
+
+constexpr val tls_change_cipher_spec: uint8 = 20
+constexpr val tls_alert: uint8 = 21
+constexpr val tls_handshake: uint8 = 22
+constexpr val tls_application_data: uint8 = 23
+
+/** Conservative per-direction cap. Send KeyUpdate while there is still room to encrypt it. */
+constexpr val tls_record_limit: uint64 = 1048576
+
+/** Returns the transcript digest size in bytes, or zero for an unsupported suite. */
+fun tls_hash_size(suite: uint16): usize {
+    if (suite == tls_aes_256_gcm_sha384) return 48
+    if (suite >= 0x1301 && suite <= 0x1305) return 32
+    return 0
+}
+
+private fun key_size(suite: uint16): usize {
+    if (suite == tls_aes_256_gcm_sha384 || suite == tls_chacha20_poly1305_sha256) return 32
+    return 16
+}
+
+private fun tag_size(suite: uint16): usize {
+    if (suite == tls_aes_128_ccm_8_sha256) return 8
+    return 16
+}
+
+/**
+ * Returns the full record size including the five-byte header. Only the header is needed.
+ * Zero means missing header, unknown outer type or excessive length. Read exactly the returned
+ * size before calling tls_plaintext_valid or tls_open. The legacy record version is ignored.
+ */
+nodiscard fun tls_record_size(header: span<view uint8>): usize {
+    if (header.length < 5) return 0
+    val kind = header[0]
+    val n = (header[3] as usize << 8) | header[4] as usize
+    if (kind < 20 || kind > 23 || n > 16640 || (kind != tls_application_data && n > 16384)) return 0
+    return 5 + n
+}
+
+private fun valid_content(kind: uint8, size: usize, encrypted: bool): bool {
+    if (size > 16384) return false
+    if (kind == tls_handshake) return size != 0
+    if (kind == tls_alert) return size == 2
+    if (kind == tls_change_cipher_spec) return !encrypted && size == 1
+    return encrypted && kind == tls_application_data
+}
+
+/** Checks exactly one unprotected record. Discard compatibility CCS only in the permitted handshake window. */
+nodiscard fun tls_plaintext_valid(record: span<view uint8>): bool {
+    if (record.length < 5 || tls_record_size(record) != record.length) return false
+    if (!valid_content(record[0], record.length - 5, false)) return false
+    return record[0] != tls_change_cipher_spec || record[5] == 1
+}
+
+private fun write_header(dst: span<uint8>, kind: uint8, n: usize) {
+    dst[0] = kind
+    dst[1] = 3
+    dst[2] = 3
+    dst[3] = (n >> 8) as uint8
+    dst[4] = n as uint8
+}
+
+/** Writes one unprotected record to disjoint storage. Returns the bytes written, or zero on failure. */
+nodiscard fun tls_plaintext(dst: span<uint8>, kind: uint8, content: span<view uint8>): usize {
+    if (!valid_content(kind, content.length, false) || dst.length < 5 + content.length) return 0
+    if (kind == tls_change_cipher_spec && content[0] != 1) return 0
+    write_header(dst, kind, content.length)
+    discard wire_copy(dst.subspan(5, content.length), content)
+    return 5 + content.length
+}
+
+/**
+ * Record protection state for a single direction and epoch. Keep a unique mutable instance.
+ * Copying it, rewinding the sequence number or reinstalling a used secret can repeat nonces.
+ * Discard with clear() after the final record or on a connection error.
+ */
+struct tls_traffic {
+    var suite: uint16
+    var writing: bool
+    var sequence: uint64
+    var secret: uint8[48]
+    var key: uint8[32]
+    var iv: uint8[12]
+
+    mut fun clear() {
+        secure_zero(span<uint8>(this.secret))
+        secure_zero(span<uint8>(this.key))
+        secure_zero(span<uint8>(this.iv))
+        this.suite = 0
+        this.sequence = 0
+        this.writing = false
+    }
+}
+
+/** Creates an inactive direction. Install a fresh traffic secret before use. */
+fun tls_empty_traffic(): tls_traffic {
+    val z: uint8 = 0
+    return tls_traffic(0, false, 0, {z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z}, {z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z}, {z, z, z, z, z, z, z, z, z, z, z, z})
+}
+
+/** Installs a new, independent traffic secret. On failure the direction is cleared. */
+nodiscard fun tls_install_traffic(state: mut tls_traffic, suite: uint16, secret: span<view uint8>, writing: bool): bool {
+    state.clear()
+    val n = tls_hash_size(suite)
+    if (n == 0 || secret.length != n) return false
+    if (!tls13_traffic_keys(span<uint8>(state.key).subspan(0, key_size(suite)), span<uint8>(state.iv), secret)) {
+        state.clear()
+        return false
+    }
+    discard wire_copy(span<uint8>(state.secret), secret)
+    state.suite = suite
+    state.writing = writing
+    return true
+}
+
+/** Advances exactly one traffic direction after protecting or authenticating KeyUpdate under the previous key. */
+nodiscard fun tls_update_traffic(state: mut tls_traffic): bool {
+    val n = tls_hash_size(state.suite)
+    if (n == 0) return false
+    var next: uint8[48] = {}
+    var ok = tls13_update_traffic_secret(span<uint8>(next).subspan(0, n), span<view uint8>(state.secret).subspan(0, n))
+    if (ok) ok = tls_install_traffic(state, state.suite, span<view uint8>(next).subspan(0, n), state.writing)
+    secure_zero(span<uint8>(next))
+    if (!ok) state.clear()
+    return ok
+}
+
+private fun protect(state: view tls_traffic, dst: span<uint8>, nonce: span<view uint8>, header: span<view uint8>, input: span<view uint8>): bool {
+    val key = span<view uint8>(state.key).subspan(0, key_size(state.suite))
+    if (state.writing) {
+        if (state.suite == tls_chacha20_poly1305_sha256) return chacha20_poly1305_seal(dst, key, nonce, header, input)
+        if (state.suite == tls_aes_128_ccm_sha256) return aes_ccm_seal(dst, key, nonce, header, input)
+        if (state.suite == tls_aes_128_ccm_8_sha256) return aes_ccm_8_seal(dst, key, nonce, header, input)
+        return aes_gcm_seal(dst, key, nonce, header, input)
+    }
+    if (state.suite == tls_chacha20_poly1305_sha256) return chacha20_poly1305_open(dst, key, nonce, header, input)
+    if (state.suite == tls_aes_128_ccm_sha256) return aes_ccm_open(dst, key, nonce, header, input)
+    if (state.suite == tls_aes_128_ccm_8_sha256) return aes_ccm_8_open(dst, key, nonce, header, input)
+    return aes_gcm_open(dst, key, nonce, header, input)
+}
+
+/**
+ * Protects one fragment with padding zero bytes after its content type. Returns the complete
+ * record size, or zero on failure. Retry short output before sending anything. The fragment
+ * plus padding must fit in 16384 bytes. Only a successful operation consumes a sequence number.
+ */
+nodiscard fun tls_seal(state: mut tls_traffic, dst: span<uint8>, kind: uint8, content: span<view uint8>, padding: usize): usize {
+    if (!state.writing || tls_hash_size(state.suite) == 0 || state.sequence >= tls_record_limit) return 0
+    if (!valid_content(kind, content.length, true) || padding > 16384 - content.length) return 0
+    val n = content.length + 1 + padding
+    val size = n + tag_size(state.suite)
+    if (dst.length < 5 + size) return 0
+    var nonce: uint8[12] = {}
+    if (!tls13_record_nonce(span<uint8>(nonce), span<view uint8>(state.iv), state.sequence)) return 0
+    var inner: uint8[16385] = {}
+    val plain = span<uint8>(inner).subspan(0, n)
+    discard wire_copy(plain, content)
+    plain[content.length] = kind
+    write_header(dst, tls_application_data, size)
+    var ok = false
+    unsafe {
+        val header = span<view uint8>(dst.data, 5)
+        ok = protect(state, dst.subspan(5, size), span<view uint8>(nonce), header, span<view uint8>(inner).subspan(0, n))
+    }
+    secure_zero(plain)
+    secure_zero(span<uint8>(nonce))
+    if (!ok) {
+        state.clear()
+        return 0
+    }
+    state.sequence += 1
+    return 5 + size
+}
+
+enum tls_record_status {
+    success,
+    inactive,
+    short_buffer,
+    record_overflow,
+    bad_record_mac,
+    unexpected_message
+}
+
+/** On success, length is the unpadded content size. On short_buffer, it is the required capacity. */
+struct tls_record_result {
+    val status: tls_record_status
+    val kind: uint8
+    val length: usize
+}
+
+private fun record_failure(state: mut tls_traffic, status: tls_record_status): tls_record_result {
+    state.clear()
+    return tls_record_result(status, 0, 0)
+}
+
+/**
+ * Authenticates one complete ciphertext record before exposing any content. A short destination
+ * permits retry of the same record. Any malformed or unauthenticated record disables the read
+ * direction and leaves the destination untouched. Abort the connection on such an error.
+ */
+nodiscard fun tls_open(state: mut tls_traffic, dst: span<uint8>, record: span<view uint8>): tls_record_result {
+    if (state.writing || tls_hash_size(state.suite) == 0 || state.sequence >= tls_record_limit) return tls_record_result(tls_record_status.inactive, 0, 0)
+    if (record.length < 5 || record[0] != tls_application_data) return record_failure(state, tls_record_status.unexpected_message)
+    val tag = tag_size(state.suite)
+    if (record.length > 5 + 16385 + tag) return record_failure(state, tls_record_status.record_overflow)
+    if (record.length <= 5 + tag || tls_record_size(record) != record.length) return record_failure(state, tls_record_status.bad_record_mac)
+    var nonce: uint8[12] = {}
+    if (!tls13_record_nonce(span<uint8>(nonce), span<view uint8>(state.iv), state.sequence)) return record_failure(state, tls_record_status.inactive)
+    var inner: uint8[16385] = {}
+    val plain = span<uint8>(inner).subspan(0, record.length - 5 - tag)
+    val ok = protect(state, plain, span<view uint8>(nonce), record.subspan(0, 5), record.subspan(5, record.length - 5))
+    secure_zero(span<uint8>(nonce))
+    if (!ok) {
+        secure_zero(plain)
+        return record_failure(state, tls_record_status.bad_record_mac)
+    }
+    var n = plain.length
+    while (n != 0 && plain[n - 1] == 0) n -= 1
+    if (n == 0 || !valid_content(plain[n - 1], n - 1, true)) {
+        secure_zero(plain)
+        return record_failure(state, tls_record_status.unexpected_message)
+    }
+    n -= 1
+    val kind = plain[n]
+    val copied = wire_copy(dst, span<view uint8>(inner).subspan(0, n))
+    secure_zero(plain)
+    if (!copied) return tls_record_result(tls_record_status.short_buffer, kind, n)
+    state.sequence += 1
+    return tls_record_result(tls_record_status.success, kind, n)
+}

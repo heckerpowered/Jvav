@@ -1,0 +1,45 @@
+import std.net
+import std.cryptography
+
+fun main(): int {
+    val client = try http_client.with_ca_file("root.pem")
+    val base = "https://localhost:TEST_PORT"
+    if ((try client.get_string(base + "?q=1#hidden")) != "你好") return 1
+    val created = try client.post(base + "/submit", "你好", "text/plain")
+    if (created.status_code != 201 || created.status_line != "HTTP/1.1 201 Created" || (try created.header("x-TEST")) != "ok" || (try created.text()) != "你好") return 2
+    val missing = try client.get(base)
+    if (missing.is_success() || missing.status_code != 404 || (try missing.text()) != "bad") return 3
+    try {
+        discard client.get_string(base)
+        return 4
+    } catch (network_error.http_status) {}
+    val request = http_request.create("HEAD", base)
+    try request.add_header("Accept", "text/plain")
+    val head = try client.send(request)
+    if (head.body.size() != 0 || (try head.header("content-length")) != "123") return 5
+    val binary = try client.get_bytes(base)
+    if (binary.size() != 17000 || binary.bytes[16999] != 255) return 6
+    client.max_response_bytes = 64
+    try {
+        discard client.get(base)
+        return 7
+    } catch (network_error.limit_exceeded) {}
+    try {
+        discard client.get(base)
+        return 8
+    } catch (network_error.invalid_response) {}
+    try {
+        discard client.get(base)
+        return 9
+    } catch (network_error.unexpected_eof) {}
+    if ((try client.post_string(base, "{}")) != "done") return 12
+    val connection = try tls_client.connect("127.0.0.1", TEST_PORT, client.options)
+    try connection.write("ping")
+    if ((try connection.read_text()) != "pong") return 10
+    try connection.close()
+    try {
+        discard connection.read()
+        return 11
+    } catch (network_error.closed) {}
+    return 0
+}

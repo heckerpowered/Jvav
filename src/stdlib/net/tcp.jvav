@@ -1,4 +1,4 @@
-// jvav:target hosted
+// jvav:target desktop
 namespace std.net.tcp
 
 import std.memory
@@ -50,9 +50,22 @@ struct tcp_transfer {
  */
 nodiscard fun tcp_connect(address: string_view, port: int): tcp_socket {
     if (port < 1 || port > 65535) {
-        return tcp_socket(~(uintptr)0, -1)
+        return tcp_socket(~(0 as uintptr), -1)
     }
-    var handle = ~(uintptr)0
+    var handle = ~(0 as uintptr)
+    unsafe {
+        val status = jvav_tcp_connect(address, port, &handle)
+        return tcp_socket(handle, status)
+    }
+}
+
+/**
+ * Connects to a packed IPv4 or IPv6 address, such as one address from dns_addresses.
+ * Supply exactly 4 or 16 network-order bytes and a port in host order from 1 through 65535.
+ * The socket retains no pointer to the supplied address. Check error before use.
+ */
+nodiscard fun tcp_connect(address: span<view uint8>, port: int): tcp_socket {
+    var handle = ~(0 as uintptr)
     unsafe {
         val status = jvav_tcp_connect(address, port, &handle)
         return tcp_socket(handle, status)
@@ -67,9 +80,9 @@ nodiscard fun tcp_connect(address: string_view, port: int): tcp_socket {
  */
 nodiscard fun tcp_listen(address: string_view, port: int): tcp_listener {
     if (port < 0 || port > 65535) {
-        return tcp_listener(~(uintptr)0, 0, -1)
+        return tcp_listener(~(0 as uintptr), 0, -1)
     }
-    var handle = ~(uintptr)0
+    var handle = ~(0 as uintptr)
     var bound_port = 0
     unsafe {
         val status = jvav_tcp_listen(address, port, &handle, &bound_port)
@@ -81,12 +94,12 @@ nodiscard fun tcp_listen(address: string_view, port: int): tcp_listener {
  * Indicates whether the local socket still has an open handle. This does not check the state of
  * the peer.
  */
-fun tcp_socket.is_open(): bool = this.handle != ~(uintptr)0
+fun tcp_socket.is_open(): bool = this.handle != ~(0 as uintptr)
 /**
  * Indicates whether the local socket still has an open handle. This does not check the state of
  * the peer.
  */
-fun tcp_listener.is_open(): bool = this.handle != ~(uintptr)0
+fun tcp_listener.is_open(): bool = this.handle != ~(0 as uintptr)
 
 /**
  * Waits for one incoming connection and returns a separate socket. The listener remains open.
@@ -94,8 +107,8 @@ fun tcp_listener.is_open(): bool = this.handle != ~(uintptr)0
  * Check `error` before using the returned socket. Close each accepted connection separately.
  */
 nodiscard fun tcp_accept(listener: tcp_listener): tcp_socket {
-    if (!listener.is_open()) return tcp_socket(~(uintptr)0, -1)
-    var handle = ~(uintptr)0
+    if (!listener.is_open()) return tcp_socket(~(0 as uintptr), -1)
+    var handle = ~(0 as uintptr)
     unsafe {
         val status = jvav_tcp_accept(listener.handle, &handle)
         return tcp_socket(handle, status)

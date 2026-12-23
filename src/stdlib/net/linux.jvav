@@ -16,6 +16,13 @@ constexpr val stream_flags: usize = 0x80001 // SOCK_STREAM | SOCK_CLOEXEC
 /** Specifies the platform flags passed to each socket send operation. */
 constexpr val send_flags: usize = 0x4000 // MSG_NOSIGNAL
 
+// Datagram creation and socket timeout ABI shared by numeric-address transports.
+constexpr val datagram_flags: usize = 0x80002 // SOCK_DGRAM | SOCK_CLOEXEC
+constexpr val socket_level: usize = 1
+constexpr val send_timeout_option: usize = 21
+constexpr val receive_timeout_option: usize = 20
+constexpr val would_block: int = 11
+
 /** Returns zero because socket creation and send flags already supply the Linux settings. */
 unsafe noexcept fun prepare_socket(fd: uintptr): int = 0
 /** Accepts a pending connection and returns its descriptor or a negative system error. */

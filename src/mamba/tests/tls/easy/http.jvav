@@ -1,0 +1,36 @@
+import std.net
+
+fun main(): int {
+    val base = "http://127.0.0.1:TEST_PORT"
+    val parsed = try http_url.parse("HTTP://[::1]?q=1#fragment")
+    if (parsed.secure || parsed.port != 80 || parsed.target != "/?q=1") return 1
+    try {
+        discard http.get("https://localhost/")
+        return 2
+    } catch (network_error.invalid_url) {}
+    try {
+        discard https_url.parse(base)
+        return 3
+    } catch (network_error.invalid_url) {}
+
+    val first = try http.get(base)
+    if (first.status_line != "HTTP/1.0 200 Custom  Status" || first.status_code != 200) return 4
+    if ((try first.text()) != "closed" || (try first.header("X-Test")) != "yes") return 5
+    if ((try http.get_string(base + "/chunks")) != "你好") return 6
+    if ((try http.post_string(base, "你好", "text/plain")) != "received") return 7
+    val head = try http.send(http_request.create("HEAD", base))
+    if (head.status_line != "HTTP/1.1 200 " || head.body.size() != 0) return 8
+    try {
+        discard http.get(base + "/short")
+        return 9
+    } catch (network_error.unexpected_eof) {}
+    try {
+        discard http.send(http_request.create("GET", base), 1)
+        return 10
+    } catch (network_error.limit_exceeded) {}
+    try {
+        discard http.get(base + "/bad")
+        return 11
+    } catch (network_error.invalid_response) {}
+    return 0
+}

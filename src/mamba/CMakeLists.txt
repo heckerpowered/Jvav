@@ -129,6 +129,11 @@ foreach(module IN ITEMS
     intrinsic/x86_64/cpu_feature intrinsic/jvm/instructions intrinsic/msil/instructions
     memory/pages_posix memory/pages_mobile memory/pages_windows memory/pages_provider
     math/integer math/floating math/hosted memory/bytes memory/span memory/resource memory/allocator memory/indirect meta/meta net/tcp net/device net/posix net/darwin net/linux net/windows
+    net/wire net/hostname net/dns net/dns_hosted net/dns_posix net/dns_windows
+    net/host_darwin net/host_linux net/host_windows net/resolver net/certificates
+    net/stream net/client net/server net/http net/response
+    net/tls/record net/tls/handshake net/tls/hello net/tls/authentication
+    net/tls/state net/tls/exchange net/tls/traffic
     async/async coroutine/coroutine numeric/conversion random/random vulkan/shader
     runtime/fastfail io/io io/transfer io/scatter io/vector io/scan io/buffer io/decimal_arm64 io/file io/file_device
     io/print_buffer io/buffer.extension io/file.extension io/tcp.extension string/view string/utf8 utility/utility utility/hash

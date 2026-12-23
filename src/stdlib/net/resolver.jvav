@@ -1,0 +1,212 @@
+// jvav:target desktop
+namespace std.net
+
+import std.net.host
+import std.net.dns
+import std.net.hostname
+import std.net.tcp.device
+import std.net.tcp
+import std.cryptography
+import std.memory
+import std.net.wire
+
+/** Failures from the blocking network APIs. A failed TLS connection is never reused. */
+enum network_error {
+    none,
+    invalid_host,
+    name_not_found,
+    dns_failed,
+    dns_timeout,
+    invalid_port,
+    connect_failed,
+    listen_failed,
+    invalid_certificate,
+    unknown_authority,
+    certificate_time,
+    identity_mismatch,
+    invalid_key,
+    handshake_failed,
+    authentication_failed,
+    protocol_error,
+    unexpected_eof,
+    read_failed,
+    write_failed,
+    closed,
+    close_failed,
+    limit_exceeded,
+    invalid_url,
+    invalid_header,
+    invalid_response,
+    http_status
+}
+
+/** An IPv4 or IPv6 address in network byte order. */
+class ip_address {
+    val packed: crypto_bytes
+
+    fun is_ipv6(): bool = this.packed.size() == 16
+
+    /** Returns a numeric address without a port. IPv6 uses eight hexadecimal groups. */
+    nodiscard fun to_string(): string {
+        val owner = this.packed
+        val bytes = owner.bytes
+        if (bytes.length != 4 && bytes.length != 16) throw network_error.invalid_host
+        val out = crypto_bytes.create(39)
+        var w = wire_writer(out.writable, 0, true)
+        if (bytes.length == 4) {
+            for (var i: usize = 0; i < 4; i += 1) {
+                if (i != 0) w.u8(46)
+                val b = bytes[i] as usize
+                if (b >= 100) w.u8(48 + b / 100)
+                if (b >= 10) w.u8(48 + b / 10 % 10)
+                w.u8(48 + b % 10)
+            }
+        } else {
+            val digits: string_view = "0123456789abcdef"
+            for (var i: usize = 0; i < 16; i += 1) {
+                if (i != 0 && i % 2 == 0) w.u8(58)
+                w.u8(digits[(bytes[i] >> 4) as usize] as usize)
+                w.u8(digits[(bytes[i] & 15) as usize] as usize)
+            }
+        }
+        return try crypto_bytes.copy_from(out.bytes.subspan(0, w.pos)).to_utf8()
+    }
+}
+
+/** System resolver results in connection preference order. */
+class ip_addresses {
+    val storage: crypto_bytes
+    val count: usize
+
+    nodiscard fun at(index: usize): ip_address {
+        if (index >= this.count) throw network_error.invalid_host
+        val offset = index * 17
+        val owner = this.storage
+        val bytes = owner.bytes
+        return ip_address(crypto_bytes.copy_from(bytes.subspan(offset + 1, bytes[offset] as usize)))
+    }
+}
+
+fun numeric_address(name: string_view): crypto_bytes {
+    var peer: uint8[28] = {}
+    val n = jvav_ip_endpoint(name, 0, span<uint8>(peer))
+    if (n == 16) return crypto_bytes.copy_from(span<view uint8>(peer).subspan(4, 4))
+    if (n == 28) return crypto_bytes.copy_from(span<view uint8>(peer).subspan(8, 16))
+    return crypto_bytes.create(0)
+}
+
+enum dns_record {
+    a,
+    aaaa
+}
+
+/** Addresses in answer order and their minimum TTL in seconds. */
+class dns_answer {
+    val addresses: ip_addresses
+    val ttl_seconds: uint32
+}
+
+/** Uses the host resolver, including local hosts-file entries. No public resolver is hard-coded. */
+class dns {
+    nodiscard static fun get_host_addresses(host: string_view): ip_addresses {
+        val literal = numeric_address(host)
+        if (literal.size() != 0) {
+            val bytes = crypto_bytes.create(17)
+            bytes.writable[0] = literal.size() as uint8
+            discard wire_copy(bytes.writable.subspan(1, 16), literal.bytes)
+            return ip_addresses(bytes, 1)
+        }
+        if (host.size() == 0 || host.size() > 253) throw network_error.invalid_host
+        val input = crypto_bytes.from_utf8(host)
+        if (!tls_dns_name(input.bytes)) throw network_error.invalid_host
+        val name = crypto_bytes.create(host.size() + 1)
+        discard wire_copy(name.writable, input.bytes)
+        val addresses = crypto_bytes.create(17 * 64)
+        var count: usize = 0
+        if (!start_resolving()) throw network_error.name_not_found
+        unsafe {
+            var hints = native_address(0, 0, 1, 6, 0, null, null, null)
+            var first: native_address* = null
+            if (getaddrinfo(name.writable.data, null, &hints, &first) == 0 && first != null) {
+                var cursor = first
+                while (cursor != null && count < 64) {
+                    var offset: usize = 4
+                    var width: usize = 0
+                    if (cursor.family == 2 && cursor.length >= 16) width = 4
+                    if (cursor.family == inet6_family && cursor.length >= 28) {
+                        width = 16
+                        offset = 8
+                    }
+                    if (width != 0 && cursor.address != null) {
+                        val raw = span<view uint8>(cursor.address, offset + width)
+                        addresses.writable[count * 17] = width as uint8
+                        discard wire_copy(addresses.writable.subspan(count * 17 + 1, width), raw.subspan(offset, width))
+                        count += 1
+                    }
+                    cursor = cursor.next as native_address*
+                }
+                freeaddrinfo(first)
+            }
+        }
+        finish_resolving()
+        if (count == 0) throw network_error.name_not_found
+        return ip_addresses(addresses, count)
+    }
+
+    /** Queries a numeric resolver directly. Truncated UDP replies are retried over blocking TCP. */
+    nodiscard static fun lookup(host: string_view, server: string_view, record: dns_record = dns_record.a, port: int = 53, udp_timeout_ms: int = 3000): dns_answer {
+        if (port < 1 || port > 65535) throw network_error.invalid_port
+        if (numeric_address(server).size() == 0 || host.size() > 253) throw network_error.invalid_host
+        val name = crypto_bytes.from_utf8(host)
+        if (!hostname_valid(name.bytes)) throw network_error.invalid_host
+        var kind = dns_a
+        var width: usize = 4
+        if (record == dns_record.aaaa) {
+            kind = dns_aaaa
+            width = 16
+        }
+        val query = crypto_bytes.create(512)
+        val question = dns_random_query(query.writable, name.bytes, kind)
+        if (question.status != dns_status.success) throw network_error.dns_failed
+        val request = query.bytes.subspan(0, question.length)
+        val reply = crypto_bytes.create(65535)
+        var result = dns_exchange_udp(server, port, reply.writable, request, udp_timeout_ms)
+        if (result.status == dns_status.truncated) {
+            val socket = tcp_connect(server, port)
+            if (socket.error != 0) throw network_error.connect_failed
+            result = dns_exchange_tcp(socket, reply.writable, request)
+            if (socket.close() != 0) throw network_error.close_failed
+        }
+        if (result.status == dns_status.timeout) throw network_error.dns_timeout
+        if (result.status != dns_status.success) throw network_error.dns_failed
+        val packed = crypto_bytes.create(result.length)
+        val answer = dns_addresses(packed.writable, reply.bytes.subspan(0, result.length), name.bytes, question.id, kind)
+        if (answer.status == dns_status.no_address || answer.rcode == 3) throw network_error.name_not_found
+        if (answer.status != dns_status.success) throw network_error.dns_failed
+        val storage = crypto_bytes.create(17 * answer.count)
+        for (var i: usize = 0; i < answer.count; i += 1) {
+            storage.writable[17 * i] = width as uint8
+            discard wire_copy(storage.writable.subspan(17 * i + 1, width), packed.bytes.subspan(width * i, width))
+        }
+        return dns_answer(ip_addresses(storage, answer.count), answer.ttl)
+    }
+
+    /** Returns the first numeric address. */
+    nodiscard static fun resolve(host: string_view): string {
+        val addresses = try get_host_addresses(host)
+        val first = try addresses.at(0)
+        return try first.to_string()
+    }
+}
+
+/** Resolves the name and tries each address until a TCP connection succeeds. */
+nodiscard fun connect_tcp(host: string_view, port: int): tcp_socket {
+    if (port < 1 || port > 65535) throw network_error.invalid_port
+    val addresses = try dns.get_host_addresses(host)
+    for (var i: usize = 0; i < addresses.count; i += 1) {
+        val address = try addresses.at(i)
+        val socket = tcp_connect(address.packed.bytes, port)
+        if (socket.error == 0) return socket
+    }
+    throw network_error.connect_failed
+}

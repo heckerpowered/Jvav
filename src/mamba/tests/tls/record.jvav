@@ -1,0 +1,51 @@
+import std.memory
+import std.net.tls
+
+unsafe fun record_run(dst: uint8*, cap: usize, suite: uint16, secret: view uint8*, n: usize, seq: uint64, kind: uint8, data: view uint8*, size: usize, padding: usize, update: int): int {
+    unsafe {
+        val out = span<uint8>(dst, cap)
+        val src = span<view uint8>(data, size)
+        if (suite == 0) {
+            if (kind == 0) return tls_plaintext_valid(src) as int
+            return tls_plaintext(out, kind, src) as int
+        }
+        var state = tls_empty_traffic()
+        if (!tls_install_traffic(state, suite, span<view uint8>(secret, n), kind != 0)) return -1
+        state.sequence = seq
+        if (update != 0 && !tls_update_traffic(state)) return -2
+        val before = state.sequence
+        if (kind != 0) {
+            val length = tls_seal(state, out, kind, src, padding)
+            if (length == 0 && state.sequence != before) return -3
+            if (length != 0 && state.sequence != before + 1) return -4
+            state.clear()
+            return length as int
+        }
+        val result = tls_open(state, out, src)
+        if (result.status == tls_record_status.success) {
+            if (state.sequence != before + 1) return -5
+            state.clear()
+            return (result.kind as int << 16) | result.length as int
+        }
+        if (result.status == tls_record_status.short_buffer) {
+            if (state.suite != suite || state.sequence != before) return -6
+            return -7
+        }
+        if (result.status == tls_record_status.inactive) return -8
+        if (state.suite != 0) return -9
+        if (result.status == tls_record_status.bad_record_mac) return -10
+        if (result.status == tls_record_status.record_overflow) return -11
+        return -12
+    }
+}
+
+unsafe fun fragment_run(dst: uint8*, cap: usize, used: usize, src: view uint8*, n: usize): int {
+    unsafe {
+        val f = tls_collect(span<uint8>(dst, cap), used, span<view uint8>(src, n))
+        if (f.status == tls_fragment_status.too_large) return -1
+        if (f.status == tls_fragment_status.unexpected_message) return -2
+        if (f.buffered != used + f.consumed) return -3
+        if (f.status == tls_fragment_status.incomplete) return 0
+        return f.consumed as int
+    }
+}

@@ -1,0 +1,54 @@
+import std.net
+
+// These examples should type check with a single import, including inferred string arguments.
+fun download(url: string_view): string = try https.get_string(url)
+fun upload(url: string_view): int {
+    val result = try https.post(url, "{}")
+    return result.status_code
+}
+
+fun main(): int {
+    val all = try dns.get_host_addresses("localhost")
+    if (all.count == 0 || (try dns.resolve("localhost")).empty()) return 1
+    if ((try dns.resolve("127.0.0.1")) != "127.0.0.1") return 2
+    val ipv6 = try https_url.parse("HTTPS://[::1]:9443?q=1#ignored")
+    if (ipv6.host != "::1" || ipv6.port != 9443 || ipv6.target != "/?q=1") return 3
+    val roots = try certificates.load("root.pem")
+    val chain = try certificates.load("leaf.pem")
+    if (!(try chain.verify("localhost", roots)) || (try chain.verify("wrong.test", roots))) return 4
+    try {
+        discard dns.resolve("a..b")
+        return 5
+    } catch (network_error.invalid_host) {}
+    try {
+        discard https.get("http://localhost")
+        return 6
+    } catch (network_error.invalid_url) {}
+    try {
+        discard https_url.parse("https://me@localhost/")
+        return 7
+    } catch (network_error.invalid_url) {}
+    try {
+        discard https_url.parse("https://localhost:65536")
+        return 8
+    } catch (network_error.invalid_port) {}
+    val req = http_request.create("GET", "https://localhost/")
+    try {
+        req.add_header("cOnTeNt-Length", "100")
+        return 9
+    } catch (network_error.invalid_header) {}
+    val client = try http_client.with_ca_file("root.pem")
+    try {
+        val tcp = connect_tcp("127.0.0.1", TEST_PORT)
+        discard tls_client.authenticate(tcp, "other.test", client.options)
+        return 11
+    } catch (network_error.identity_mismatch) {}
+    try {
+        val untrusted = tls_options.with_ca_file("other.pem")
+        discard tls_client.connect("localhost", TEST_PORT, untrusted)
+        return 12
+    } catch (network_error.unknown_authority) {}
+    val page = try client.get_string("https://localhost:TEST_PORT/")
+    if (page.size() == 0) return 10
+    return 0
+}

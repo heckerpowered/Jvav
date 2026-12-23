@@ -16,6 +16,13 @@ constexpr val stream_flags: usize = 1
 /** Specifies the platform flags passed to each socket send operation. */
 constexpr val send_flags: usize = 0
 
+// Datagram creation and socket timeout ABI shared by numeric-address transports.
+constexpr val datagram_flags: usize = 2
+constexpr val socket_level: usize = 0xffff
+constexpr val send_timeout_option: usize = 0x1005
+constexpr val receive_timeout_option: usize = 0x1006
+constexpr val would_block: int = 35
+
 /**
  * Prevents descriptor inheritance across exec and suppresses SIGPIPE for this socket. Returns
  * zero on success.
@@ -24,8 +31,8 @@ unsafe noexcept fun prepare_socket(fd: uintptr): int {
     var enabled = 1
     unsafe {
         val status = __syscall3(fcntl_number, fd, 2, 1) // F_SETFD, FD_CLOEXEC
-        if (status < 0) return (int)-status
-        return (int)-__syscall6(setsockopt_number, fd, 0xffff, 0x1022, (uintptr)&enabled, 4, 0)
+        if (status < 0) return -status as int
+        return -__syscall6(setsockopt_number, fd, 0xffff, 0x1022, &enabled as uintptr, 4, 0) as int
     }
 }
 /** Accepts a pending connection and returns its descriptor or a negative system error. */

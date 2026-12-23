@@ -1,0 +1,10 @@
+import std.net
+
+fun main(): int {
+    val options = try tls_options.with_ca_file("pq.pem")
+    options.require_ml_dsa = true
+    val client = http_client.create(options)
+    val page = try client.get_string("https://localhost:TEST_PORT/")
+    if (page.empty()) return 1
+    return 0
+}

@@ -1,0 +1,63 @@
+namespace std.net.hostname
+
+import std.memory
+import std.ascii
+
+/** Checks a dot-separated ASCII hostname without a terminal dot. Convert internationalized labels to A-labels first. */
+fun hostname_valid(name: span<view uint8>): bool {
+    if (name.length == 0 || name.length > 253) return false
+    var length: usize = 0
+    var hyphen = false
+    for (var i: usize = 0; i < name.length; i += 1) {
+        val c = name[i]
+        if (c == 46) {
+            if (length == 0 || hyphen) return false
+            length = 0
+        } else {
+            hyphen = c == 45
+            if (hyphen && length == 0) return false
+            if (!hyphen && !is_alnum(c as int)) return false
+            length += 1
+            if (length > 63) return false
+        }
+    }
+    return length != 0 && !hyphen
+}
+
+/** Compares two ASCII names without interpreting wildcard syntax. */
+fun hostname_equal(a: span<view uint8>, b: span<view uint8>): bool {
+    if (a.length != b.length) return false
+    for (var i: usize = 0; i < a.length; i += 1) {
+        if (to_lower(a[i] as int) != to_lower(b[i] as int)) return false
+    }
+    return true
+}
+
+/** TLS DNS identities exclude numeric addresses. Match IP addresses to binary iPAddress SANs instead. */
+fun tls_dns_name(name: span<view uint8>): bool {
+    if (!hostname_valid(name)) return false
+    for (var i: usize = 0; i < name.length; i += 1) {
+        if (name[i] != 46 && (name[i] < 48 || name[i] > 57)) return true
+    }
+    return false
+}
+
+/**
+ * Matches a reference DNS-ID to a dNSName subjectAltName. A wildcard may replace exactly the
+ * first label. Require at least two fixed labels and never expand a wildcard in the reference.
+ */
+fun hostname_matches(reference: span<view uint8>, presented: span<view uint8>): bool {
+    if (!tls_dns_name(reference) || presented.length > 253) return false
+    if (presented.length < 3 || presented[0] != 42 || presented[1] != 46) return hostname_equal(reference, presented)
+    val suffix = presented.subspan(2, presented.length - 2)
+    if (!hostname_valid(suffix)) return false
+    var dot = false
+    for (var j: usize = 0; j < suffix.length; j += 1) {
+        if (suffix[j] == 46) dot = true
+    }
+    if (!dot) return false
+    for (var i: usize = 0; i < reference.length; i += 1) {
+        if (reference[i] == 46) return hostname_equal(reference.subspan(i + 1, reference.length - i - 1), suffix)
+    }
+    return false
+}

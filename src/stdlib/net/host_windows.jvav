@@ -1,0 +1,45 @@
+// jvav:target windows
+namespace std.net.host
+
+import std.net.tcp.device
+import std.system.windows
+import std.system.windows.kernel32
+
+// Native addrinfo on supported 64-bit targets. The two pointer fields differ in order.
+struct native_address {
+    var flags: int
+    var family: int
+    var kind: int
+    var protocol: int
+    var length: usize
+    var canonical: uint8*
+    var address: uint8*
+    var next: void*
+}
+
+extern "system" {
+    fun getaddrinfo(name: uint8*, service: void*, hints: native_address*, result: native_address**): int
+    fun freeaddrinfo(result: native_address*)
+}
+
+// The original entry point takes an aligned 64-bit tick count.
+unsafe fun GetSystemTimeAsFileTime(result: uint64*) {
+    unsafe { kernel32.GetSystemTimeAsFileTime(result as void* as FILETIME*) }
+}
+
+fun unix_seconds(): int64 {
+    var ticks: uint64 = 0
+    unsafe { GetSystemTimeAsFileTime(&ticks) }
+    return (ticks / 10000000) as int64 - 11644473600
+}
+
+fun start_resolving(): bool {
+    var data: uint64[64] = {}
+    unsafe { return WSAStartup(0x0202, &data[0]) == 0 }
+}
+
+fun finish_resolving() {
+    unsafe { discard WSACleanup() }
+}
+
+fun ca_bundle_path(): string_view = ""

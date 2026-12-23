@@ -1,0 +1,28 @@
+// jvav:target darwin
+namespace std.net.host
+
+// Native addrinfo on supported 64-bit targets. The two pointer fields differ in order.
+struct native_address {
+    var flags: int
+    var family: int
+    var kind: int
+    var protocol: int
+    var length: uint32
+    var canonical: uint8*
+    var address: uint8*
+    var next: void*
+}
+
+extern "C" {
+    fun getaddrinfo(name: uint8*, service: void*, hints: native_address*, result: native_address**): int
+    fun freeaddrinfo(result: native_address*)
+}
+extern "C" unsafe fun time(result: void*): int64
+fun unix_seconds(): int64 {
+    unsafe { return time(null) }
+}
+
+fun start_resolving(): bool = true
+fun finish_resolving() { }
+
+fun ca_bundle_path(): string_view = "/etc/ssl/cert.pem"
