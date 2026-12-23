@@ -2,6 +2,12 @@
 
 Mamba and the language server include the Jvav sources for the namespaces below. Import the namespaces you use. The command-line compiler adds their sources and dependencies to the compilation automatically.
 
+For project tests, import [`std.testing`](testing/testing.jvav) and run [`lakers test`](../../docs/kdj.md#run-tests). The assertions throw `assertion_error` in both debug and release builds.
+
+Import [`std.async`](async/async.jvav) for `awaitable<T>`, `sleep(milliseconds)` and `when_all`. See [Async functions](../../docs/async.md) for scheduling, result ordering and exception handling.
+
+Import [`std.coroutine`](coroutine/coroutine.jvav) for manual `coroutine<T>` handles and reusable `generator<T>` sources. See [Coroutines and generators](../../docs/coroutines.md) for `yield`, iteration and cleanup.
+
 ## Use a library function
 
 Save this function in `MathLib.jvav`. It returns the greatest common divisor of two signed integers in hexadecimal.
@@ -30,6 +36,10 @@ The language server uses the diagnostic language for standard library tooltips. 
 The `instructions` object translates notes and templates from the instruction catalogs. Keep placeholders such as `{opcode}` unchanged. For a worked example, add a target and mnemonic to [usage.json](intrinsic/usage.json). Use Jvav syntax in `example` and translate the English `summary` and `remarks` in `instructions`. Optional `parameters` describe the source operands for signature help. Completion shows the example first and hover keeps the encoding details below it. Rebuild the `lsp` target after editing translations.
 
 ## Modules
+
+See [native sysroots](../../docs/native-sysroots.md) ([简体中文](../../docs/native-sysroots.zh-CN.md)) for the generated POSIX headers, Android NDK APIs, Apple Mach APIs and UEFI tables.
+
+[`std.system.windows`](system/windows/types.jvav) defines Windows types for x64 and ARM64. Import a [header module](system/windows/headers/) such as `std.system.windows.fileapi` for `fileapi.h`. You can also use [`std.system.windows.kernel32`](system/windows/kernel32.jvav), [`std.system.windows.user32`](system/windows/user32.jvav) or [`std.system.windows.ntdll`](system/windows/ntdll.jvav) for the APIs you use. See the Windows sysroot guide in [English](../../docs/windows-sysroot.md) or [简体中文](../../docs/windows-sysroot.zh-CN.md).
 
 [`std.vulkan`](vulkan/shader.jvav) provides stage inputs, outputs, texture sampling and storage buffers for [Vulkan shaders](../../docs/llvm.md#vulkan-shaders). Compile one entry at a time with `--emit-spirv`.
 
@@ -136,7 +146,7 @@ constexpr val green = type_index<bool, int, bool, double>()
 | `type_index<T, Types...>()` | Zero-based index of the first match after `T`, or −1 when absent. The example above gives 1. |
 | `value_sum<Values...>()`, `value_product<Values...>()` | Wrapping `int` folds. With no arguments, `value_sum()` returns zero and `value_product()` returns one. |
 
-[`std.algorithm`](algorithm/algorithm.jvav) accepts ordinary arguments. Its functions are `constexpr` and preserve argument order.
+The variadic [`std.algorithm`](algorithm/algorithm.jvav) reductions are `constexpr` and preserve argument order.
 
 - `min_of` and `max_of` keep the first value in a tie. `sum` and `product` fold from the left. Each takes at least one argument and returns the first argument's type. Use a wider first value when the result needs a wider type.
 - `all` and `any` combine boolean arguments. `all()` is true and `any()` is false. Arguments are evaluated before the call, even when the first value determines the result.
@@ -155,6 +165,41 @@ val alias = current
 val previous = exchange(alias, 20)  // previous is 10 and current.value is 20
 ```
 
+## Range algorithms
+
+Import `std.algorithm` for the [indexed algorithms](algorithm/ordering.jvav) and
+[vector operations](algorithm/ranges.jvav). Mutating calls require writable storage.
+
+```jvav
+import std.algorithm
+import std.collections
+import std.sequence
+
+fun example(): int {
+    val items = range(0, 8).map { it % 3 }.to_vector()
+    sort(items)
+    val ones = upper_bound(items, 1) - lower_bound(items, 1)
+    discard unique(items)
+    return ones as int
+}
+```
+
+| Operation | Contract |
+| --- | --- |
+| `sort`, `partial_sort` | In-place ascending heap sort on an indexed range. The partial form sorts the smallest `min(count, size)` elements into the prefix. Ties can change order. |
+| `stable_sort`, `sort_by` | Stable ascending vector sort with linear scratch space. The key selector runs once per item. |
+| `lower_bound`, `upper_bound`, `binary_search` | Require ascending input. Bounds give the positions before and after equivalent items. The search returns a boolean. |
+| `reverse`, `rotate`, `shuffle` | Reverse in place, rotate left modulo size or shuffle with an explicit xorshift32 seed. `shuffle` returns the updated state and requires a length that fits in uint32. |
+| `next_permutation`, `prev_permutation` | Change the range to the adjacent lexicographic permutation. Return false on wraparound, including empty and singleton ranges. |
+| `find`, `find_if`, `count_if` | Searches return the first matching index or the range length. The predicate forms take vectors. |
+| `fill`, `copy`, `move`, `transform` | Fill an indexed range, append copies to another collection, transfer one vector into another or map a vector to a new vector. Use distinct source and destination objects. |
+| `unique`, `remove_if`, `partition` | The first two shorten the vector and return the number removed. `unique` collapses adjacent runs. Partition places matches first and returns their count. |
+| `merge`, `set_union`, `set_intersection`, `set_difference`, `set_symmetric_difference` | Merge two ascending vectors into a new vector. For a value occurring m and n times the result contains m+n, max(m,n), min(m,n), max(m−n,0) or abs(m−n) copies respectively. |
+
+Use a vector, deque, writable span or fixed array for in-place indexed operations.
+Ordering uses `collection_less`, including its lexicographic comparison for strings.
+Keep the ordering consistent and avoid structural edits from callbacks.
+
 ## Freestanding use
 
 `std.math`, `std.numeric`, `std.bit`, `std.ascii` and `std.random` use scalar operations and local state. They require no Jvav allocator or I/O provider. `std.atomic` and the portable `std.intrinsic` fence lower to backend operations.
@@ -163,7 +208,7 @@ val previous = exchange(alias, 20)  // previous is 10 and current.value is 20
 
 ## Typed allocation
 
-Import [`std.memory.allocator`](memory/allocator.jvav) to reserve uninitialized native storage. The argument counts elements. The allocator computes the byte count and alignment from `T`. Choose a nonempty element type with a writable native `T*`, such as `int` or a plain struct. Managed classes and strings use their own lifetime rules.
+Import [`std.memory.allocator`](memory/allocator.jvav) to reserve uninitialized native storage. The argument counts elements. The allocator computes the byte count and alignment from `T`. Choose a nonempty element type with a writable native `T*`. For classes, strings and dynamic arrays, each element stores one owning reference.
 
 ```jvav
 import std.memory.allocator
@@ -184,13 +229,15 @@ Use the same count for release. A constant or an unchanged count variable lets t
 
 The compiler infers receiver access for each specialization of `allocate` and `deallocate`. The default implementation is stateless, so `val pool` works. Generic containers should keep the allocator in a `var` field so a specialization can update its own state.
 
+Use `construct_at` to initialize a slot and `destroy_at` to end its lifetime. Assignment to a live element releases its previous value. For a writable pointer `p` into manually managed storage, `unsafe move p[i]` transfers ownership out of a live element. The caller must ensure exclusive access and keep the source out of subsequent reads and destruction until it has been reinitialized. Never do this to an element that will be dropped automatically.
+
 Initialize each element before reading it. Dropping the allocator leaves the storage live. Release each nonempty allocation exactly once with its original pointer and count, after all uses and any element cleanup. A container that reserves four slots and initializes one still passes four to `deallocate`.
 
-`allocate(0)` returns `nullptr` and `deallocate(nullptr, 0)` does nothing. Size overflow, allocation failure and an invalid alignment returned by the provider stop execution. The default implementation uses the [Jvav memory pool](memory/resource.jvav). See [native allocation](../../docs/llvm.md#native-allocation) to supply a program-wide heap.
+`allocate(0)` returns `null` and `deallocate(null, 0)` does nothing. Size overflow, allocation failure and an invalid alignment returned by the provider stop execution. The default implementation uses the [Jvav memory pool](memory/resource.jvav). See [native allocation](../../docs/llvm.md#native-allocation) to supply a program-wide heap.
 
 ## Vectors and iteration
 
-Import [`std.collections`](collections/vector.jvav) for the native `vector<T, A = allocator<T>>` class. An empty vector has zero capacity. Its first insertion allocates element storage. Copies of a vector refer to the same collection.
+Import [`std.collections`](collections/vector.jvav) for the generic `vector<T, A = allocator<T>>` class. An empty vector has zero capacity. Its first insertion allocates element storage. Copies of a vector refer to the same collection.
 
 ```jvav
 import std.collections
@@ -216,9 +263,9 @@ The expression visits the even numbers in order, scales them to 6 and 12, and re
 | --- | --- |
 | `map { expression }` | Builds a new vector of the expression's inferred element type using its default allocator. |
 | `filter { predicate }` | Builds a new vector of matching values in input order using the default allocator. |
-| `for_each { expression }` or `forEach { expression }` | Evaluates once per element for side effects and returns void. |
+| `for_each { expression }` | Evaluates once per element for side effects and returns void. |
 
-Each `map` or `filter` materializes its result. Empty inputs skip the body. A structural change to the input vector during traversal stops execution, including insertion or removal through an alias. Updating an existing element is allowed. The current element is a copy.
+Each default collection `map` or `filter` materializes its result. Empty inputs skip the body. A structural change to the input vector during traversal stops execution, including insertion or removal through an alias. Updating an existing element is allowed. The current element is a copy. Use [`as_sequence()`](#lazy-sequences) for lazy traversal.
 
 For manual traversal, `numbers.iterator()` returns a cursor that keeps the vector alive. Call `has_next()` before `next()`. The latter returns a value and advances the cursor. Reading past the end or using an invalidated cursor stops execution. Copies share a position. Call `iterator()` again to start a separate traversal.
 
@@ -240,13 +287,188 @@ class samples {
 
 A local `samples` value named `data` now supports `data.map { it * 2 }` and `for (item in data)`. Providing `size(): usize` also lets `map` reserve the output capacity in advance. Listing `class samples : iterable<int>, sized` explicitly requests conformance checking at the declaration. For generic collections the check runs on instantiation.
 
+### Lazy sequences
+
+Import [`std.sequence`](sequence/sequence.jvav) to traverse a range or collection on demand.
+`range(first, end)` excludes `end` and is empty when `first >= end`. A vector's
+`as_sequence()` keeps the vector alive and records its version at the call site.
+For other iterable collections, `as_sequence()` creates the source iterator on the
+first request of each traversal. Keep borrowed storage alive until traversal ends.
+
+```jvav
+import std.sequence
+
+noalloc fun example(): int {
+    val threshold = 2
+    val factor = 3
+    val values = range(0, 30).filter { it > threshold }.map { it * factor }.take(2)
+    var total = 0
+    for (value in values) total += value
+    return total
+}
+```
+
+The loop reads 0 through 4, transforms only 3 and 4, and returns 21. The receiver
+selects the method. Given a vector `v`, `v.map { it * 2 }` immediately builds a vector.
+Calling `v.as_sequence().map { it * 2 }` stores the transform for traversal.
+Calling `to_vector()` switches subsequent calls back to the eager collection methods.
+Sequences also accept `map() { it * 2 }`, `map({ x -> x * 2 })` and named functions.
+
+Each `iterator()` starts from the beginning. Range and vector cursors copy their
+positions by value. A copy of a running cursor can share a class iterator, a window
+buffer or a set of seen keys. Use separate `iterator()` calls for independent traversals.
+A filter may search ahead during `has_next()`. Repeated
+checks reuse the same match. A map calls its transform during `next()`. Once `take(n)`
+has yielded `n` items it stops asking the source for more. Use a `for` loop to consume
+the values directly. Traversing a sequence again repeats the work.
+
+| Method | Evaluation |
+| --- | --- |
+| `drop`, `drop_while`, `take_while` | Skip a count or a matching prefix, or stop at the first failed predicate. The failing item is consumed by `take_while`. |
+| `map_indexed`, `map_not_null` | Pass a zero-based `usize` before the item, or discard absent results from a transform returning an optional. |
+| `zip`, `concat` | Zip two sequences into pairs up to the shorter length, probing the left first. Concatenation visits the second sequence after the first ends. |
+| `flatten`, `flat_map` | Visit inner sequences or vectors in order. The latter transforms one outer item at a time. |
+| `distinct`, `distinct_by` | Keep the first item per value or key, with a hash set per traversal. |
+| `chunked(size)`, `windowed(size, step, partial)` | Return independent vectors. Chunks include a short final group. Windows default to step one and complete groups only. A zero size or step stops execution. |
+| `sorted`, `sorted_by`, `reversed` | Buffer the full input on the first probe. Sorting is stable. A following `take(0)` avoids the work. |
+
+Queries and aggregations consume the sequence immediately. `first`, `last`, `find`,
+`single`, `reduce` and `average` return optional results. `single` also returns null
+for multiple elements. `sum` starts at zero. `fold` takes an explicit seed.
+`any`, `all`, `none` and `contains` stop as soon as the answer is known.
+`count()` counts all items and `count { ... }` counts matches.
+`group_by` keeps each group in input order. `associate_by` keeps the last item per key.
+`partition` returns a pair of vectors, matches first. `join_to_string` joins text,
+booleans or integers, using a comma and space by default.
+
+```jvav
+val first_six = range(0, 100).flat_map { range(0, it) }.take(6)
+val total = first_six.fold(0) { acc, n -> acc + n }  // 4
+val groups = first_six.group_by { it % 2 }
+```
+
+Use `to<C>()` to collect one traversal in a new container. Pass the template name
+without its element type. The declaration `fun to<C<class>>(): C<T>` accepts a class
+or struct template that can take one type argument. The sequence supplies its current
+element type, including any change made by `map`.
+
+```jvav
+import std.collections
+import std.sequence
+
+fun example(): int {
+    val s = range(0, 6).map { it % 3 }
+    val all = s.to<vector>()
+    val unique = s.to<hash_set>()
+    if (all.size() != 6 || unique.size() != 3) return 1
+    return 0
+}
+```
+
+`to<vector>()`, `to<list>()` and `to<deque>()` preserve order and duplicates.
+`to<hash_set>()` discards duplicates and has unspecified iteration order.
+`to_vector()` remains shorthand for `to<vector>()`. A custom destination must
+support `C<T>()` with no arguments. The collector calls the first applicable
+operation among `push_back(item)`, `insert(item)` and `push(item)`.
+
+Vector elements are read by value. An element replacement is visible until the item is
+read or buffered. Structural edits invalidate the sequence and its cursors. The next
+access to the underlying vector stops execution. Reading past a cursor's end also stops
+execution.
+
+Each lambda with a statically known capture layout has its own type. Passing one
+directly to `map` or `filter` stores its captures inside the cursor. The compiler can
+check the body for `noalloc` even when it captures several values. Captures are copied
+at creation. Borrowed parameters and class handles cannot be captured.
+
+Use an inferred return type for a function that returns a concrete sequence. Its
+cursor type includes the anonymous lambda type. A callback already converted to a
+function signature such as `(int) -> int` can represent different bodies at run time.
+Sequences store these callbacks in `unary_function`, whose erased storage may allocate
+for large captures. Collecting results with `to_vector()` also allocates.
+
+The same signature constraint is available to user-defined generics. Here `F` keeps
+the callback's concrete type and the constraint supplies the type of `it`.
+
+```jvav
+fun apply<F: (int) -> int>(value: int, f: F): int = f(value)
+noalloc fun add(n: int): int = apply(2) { it + n }
+```
+
+For named callable structs with `operator ()`, use `filter_by` and `map_by`.
+
+```jvav
+import std.sequence
+
+struct Above(val minimum: int) {
+    operator ()(item: int): bool = item > this.minimum
+}
+struct Scale(val factor: int) {
+    operator ()(item: int): int = item * this.factor
+}
+noalloc fun sum(low: int, factor: int): int {
+    val values = range(1, 7).filter_by(Above(low)).map_by<int, Scale>(Scale(factor)).take(2)
+    var total = 0
+    for (value in values) total += value
+    return total
+}
+```
+
+### Other collections
+
+All these types are in `std.collections`. They support `size()`, `empty()`, `clear()`, `for` loops and the same traversal methods as vectors. Empty pops and out-of-range element access stop execution. Insertion and removal invalidate iterators.
+
+| Type | Operations and iteration order |
+| --- | --- |
+| [`hash_map<K, V>`, `hash_set<T>`](collections/maps.jvav) | Expected constant-time lookup with stable equality and matching hash codes. Iteration order is unspecified. |
+| [`map<K, V>`, `set<T>`](collections/tree.jvav) | Red-black tree with subtree sizes. Lookup, insertion, removal and rank use a logarithmic number of tree steps. Growing the backing vector can also move every node. |
+| [`flat_map<K, V>`, `flat_set<T>`](collections/maps.jvav) | Sorted array. Binary search takes logarithmic comparisons and rank-based access takes constant time. Insertions and removals can shift a linear number of entries. |
+| [`deque<T>`](collections/queues.jvav) | Circular buffer indexed from the front. Use `push_front`, `push_back`, `pop_front` and `pop_back` for amortized constant-time changes at either end. |
+| [`queue<T>`, `stack<T>`](collections/queues.jvav) | Use `push` and `pop`. The queue uses a deque and visits the oldest item first. The stack uses a vector and visits the newest first. |
+| [`priority_queue<T>`](collections/queues.jvav) | A binary max-heap. `top` and `pop` select the greatest item under `<`. Iteration follows heap storage order. |
+| [`list<T>`](collections/list.jvav) | Doubly linked sequence with indexed `insert` and `remove_at`. Finding a position walks from the nearer end. Other insertions and removals preserve the addresses of surviving nodes. |
+| [`bit_set(length)`](collections/bit_set.jvav) | Fixed length, initially all clear. Index, `set`, `reset` or `flip` individual bits. `count()` counts set bits. `clear()` preserves length. |
+
+Maps iterate over key/value pairs. `put(key, value)` returns true for a new key and false on replacement. `m[key] = value` also inserts or replaces. Use `get(key)` for an optional result since reading a missing key with `[]` stops execution. Set insertion returns false for a duplicate. Maps and sets support `contains`, `remove` and `reserve`.
+
+The tree and flat collections visit keys in ascending order. `lower_bound(key)` returns the number of keys strictly below the argument, including when the key is absent. `entry_at(i)` on maps and `at(i)` on sets use zero-based sorted positions. Keep the ordering stable while keys are stored. Ordered collections and priority queues compare owning strings lexicographically by code unit and use `<` for other types. Declare comparison operators on the key type so the collection templates can find them across namespaces. A `view` parameter lets an operator compare keys without copying them.
+
+```jvav
+struct Key(val id: int) {
+    operator <(view a: Key, view b: Key): bool = a.id < b.id
+    operator ==(view a: Key, view b: Key): bool = a.id == b.id
+    fun hash_code(): usize = default
+}
+```
+
+### Collection allocators and moves
+
+Pass a pool to the constructor and specify its type after the element types. The [allocation contract](#vector-storage) applies to each pool. The allocation unit depends on the container.
+
+| Container | Type stored by its allocator |
+| --- | --- |
+| `vector<T>`, `deque<T>`, `queue<T>`, `stack<T>`, `priority_queue<T>` | `T` |
+| `list<T>` | `list_node<T>`, one per allocation |
+| `map<K, V>`, `set<T>` | `tree_node<K, V>` or `tree_node<T, bool>` |
+| `flat_map<K, V>`, `flat_set<T>` | `map_entry<K, V>` or `map_entry<T, bool>` |
+| `hash_map<K, V>`, `hash_set<T>` | Same entries as the flat collections, plus a separate `usize` bucket allocator |
+| `basic_bit_set<A>(length, pool)` | `uint32`. The default alias remains `bit_set`. |
+
+For example, `list<int, Pool>(pool)` expects storage for `list_node<int>`. Pass both allocators to `hash_map<K, V, Entries, Buckets>(entries, buckets)` or omit the bucket pool to default-construct it.
+
+Use `move` on named inputs to transfer ownership, as in `pending.push(move job)` or `table.put(move key, move value)`. A replacement keeps the original key. Pops and `list.remove_at` transfer the removed element to the caller. Operations that return a copy, including iteration and lookup by value, require copyable results.
+
 ### Vector storage
+
+The [class definition](collections/vector.jvav) owns a pointer `data: T*` to contiguous storage for `reserved` elements. Only the first `length` elements are live. A struct is stored inline. A class element stores a reference to its object.
 
 - `size()`, `capacity()` and `empty()` report the number of live elements, the number of reserved slots and whether the vector is empty.
 - `reserve(n)` ensures space for at least `n` elements. `push_back(value)` grows the buffer as needed. `pop_back()` removes and returns the last element. `clear()` keeps the reserved space.
-- `v[i]` and `v[i] = value` use zero-based indices. An invalid index or popping an empty vector stops execution. The compiler prevents taking an element address that growth could invalidate.
+- `v[i]` and `v[i] = value` use zero-based indices. An invalid index or popping an empty vector stops execution. An element borrowed with `ref` must be released before growth, structural edits or replacement through an alias.
 
-Elements must be native values supported by [typed allocation](#typed-allocation). To supply a stateful allocator, pass its value to `vector<T, A>(pool)`. The struct `A` must implement nonthrowing instance methods `allocate(count: usize): T*` and `deallocate(address: T*, count: usize)` declared `noexcept`. Keep any backing resources alive until the last reference to the vector is released. The vector stores its own copy of the allocator. That same instance allocates new buffers and releases old ones with the original capacity. A custom allocator must return fresh, writable, suitably aligned storage or stop execution.
+A vector stores each element with the same copy semantics as an owning field. Inserting a struct copies its fields. Inserting a class reference keeps the same object alive. Reading a reference keeps it valid even if the vector later replaces or removes that element. Borrowed string views cannot be stored.
+
+To supply a stateful allocator, pass its value to `vector<T, A>(pool)`. The struct `A` must implement nonthrowing instance methods `allocate(count: usize): T*` and `deallocate(address: T*, count: usize)` declared `noexcept`. Existing allocators for managed references can also use `void**` for both addresses. The allocator only manages raw storage. Keep any backing resources alive until the last reference to the vector is released. The vector owns its allocator. It accepts a copy, a temporary or an explicit transfer such as `vector<T, A>(move pool)`. The allocator cannot contain borrowed fields. The same instance allocates new buffers and releases old ones with the original capacity. Its destructor runs after the last buffer is released. A custom allocator must return fresh, writable, suitably aligned storage or stop execution.
 
 ## Strings and views
 
@@ -279,6 +501,7 @@ An owning string is immutable. A same-encoding string converts implicitly to a v
 
 ### Operations
 
+- With `std.memory` available, `text.as_bytes()` borrows a read-only `span<view uint8>` of length `text.byte_size()`. The span uses the same storage and lifetime as the text. UTF-16 and UTF-32 expose their native byte order. No transcoding or terminator is added.
 - `size()` returns a `usize` code-unit count. `byte_size()` returns the encoded byte count and `empty()` tests for zero length. All three take constant time. For example, `u"😀".size()` is 2 and `u"😀".byte_size()` is 4.
 - `s[i]` reads one code unit. Use a `usize` index and establish its range, for example with `i < s.size()` in a loop. An index may point inside a multibyte character. A write through a subscript is invalid.
 - `s.slice(first, end)` returns a view of the half-open interval `[first, end)` in code units. Both endpoints must be Unicode scalar boundaries and `first <= end`. Invalid constant slices are diagnosed. An invalid dynamic slice stops execution. For untrusted offsets, check the ordering and call `s.is_boundary(index)` on both endpoints first. It returns false out of range and true at the end.
@@ -396,7 +619,7 @@ Call a hash function with `(dst, data)` for a single message. A fixed-size diges
 
 ### HTTPS cryptography
 
-See the [TLS 1.3 cryptographic primitives](crypto/README.md) for API contracts, wire encodings, sizes, examples and tests. These native modules provide the record algorithms and key derivation for all five cipher suites in [RFC 9846 Appendix B.4](https://www.rfc-editor.org/rfc/rfc9846.html#appendix-B.4). A TLS implementation also needs handshake and record processing, certificate path validation and service identity verification.
+See the [cryptographic primitives](crypto/README.md) for key sizes, wire formats and tests. The [TLS 1.3 protocol modules](net/tls/README.md) implement a certificate-authenticated, one-round-trip profile with hybrid key exchange and all five cipher suites in [RFC 9846 Appendix B.4](https://www.rfc-editor.org/rfc/rfc9846.html#appendix-B.4). At the primitive level the caller provides transport, trust anchors, the reference identity and verification time. Hosted applications can use [`std.net`](net/README.md) to manage these steps. These implementations are experimental.
 
 | Import | Operations |
 | --- | --- |
@@ -405,6 +628,9 @@ See the [TLS 1.3 cryptographic primitives](crypto/README.md) for API contracts, 
 | `std.crypto.aes_gcm`, `std.crypto.aes_ccm`, `std.crypto.chacha20_poly1305` | Authenticated encryption and decryption with suite-specific tags |
 | `std.crypto.nist`, `std.crypto.rsa` | ECDH, ECDSA verification, RSA-PSS and PKCS#1 v1.5 verification |
 | `std.crypto.hybrid` | TLS 1.3 hybrid ECDHE and ML-KEM key shares |
+| `std.crypto.mldsa` | ML-DSA-44, -65 and -87 key generation, signing and verification |
+| `std.crypto.der`, `std.crypto.x509` | DER parsing, server certificate paths, DNS and IP identity checks, public key signature verification |
+| `std.net.tls` | TLS 1.3 handshake messages, transcript, traffic keys, protected records, alerts and KeyUpdate |
 
 ### Ed25519
 
@@ -529,15 +755,15 @@ fun add<Input>(input: Input): bool {
 }
 
 fun main(): int {
-    if (!add(standard_input())) return 1
-    if (!flush(standard_output())) return 1
+    if (!add(stdin())) return 1
+    if (!flush(stdout())) return 1
     return 0
 }
 ```
 
 | Import | Input | Output |
 | --- | --- | --- |
-| `std.system` | `standard_input()` | `standard_output()`, `standard_error()` |
+| `std.system` | `stdin()` | `stdout()`, `stderr()` |
 | `std.net.tcp` | Connected `tcp_socket` | Connected `tcp_socket` |
 | `std.io.file` | `reader(mapping)` or a whole mapping for `transmit` | `try file.create(path)` |
 | `std.io.buffer` | `memory_buffer(capacity)`, `buffered(input)` | `memory_buffer(capacity)`, `buffered_output(channel)` |
@@ -591,7 +817,7 @@ import std.io.buffer
 import std.system
 
 fun main(): int {
-    val out = buffered_output(standard_output())
+    val out = buffered_output(stdout())
     for (var i: int = 0; i < 1000000; i += 1) {
         if (!println(out, i)) return 1
     }
@@ -650,6 +876,25 @@ The default loop uses a 16 KiB stack buffer. If a write fails, the input can hav
 
 For individual operations, `read_some` and `read_exact` take a writable `span<uint8>`. `write_some` and `write_all` take a `span<view uint8>`. Each returns an `io_result` containing `bytes` and `error`. Short transfers are valid. For a nonempty read, zero bytes and zero error mean EOF. Implement `read_some(dst)` or `write_some(src)` on a device class with these signatures to use the generic algorithms. Keep the spans valid only for the call, return at most the requested length and report the accepted prefix even on failure. Scanners require nonthrowing reads.
 
+### Writing several byte ranges
+
+Use [`scatter_write_all`](io/scatter.jvav) to write borrowed ranges in order without joining them in a temporary string. Keep the ranges alive and separate from the destination's writable storage for the whole call.
+
+```jvav
+import std.io
+import std.memory
+import std.system
+
+fun write_pair(channel: stream, first: string_view, second: string_view): io_scatter_status {
+    val parts: io_scatter[2] = { io_scatter(first.as_bytes()), io_scatter(second.as_bytes()) }
+    return scatter_write_all(channel, span<view io_scatter>(parts))
+}
+```
+
+`scatter_write_some` stops after the first transfer that accepts any caller bytes. `scatter_write_all` continues until completion or failure. Both skip empty ranges. Check `error` even when all bytes were accepted. The zero-based `position` names the first unfinished range and `offset` counts bytes already accepted in it. When `position == parts.length`, no bytes remain. To retry, start at `offset` in that range and then submit the remaining ranges in order.
+
+A system stream holds its lock across all batches. Pending output goes first and does not count toward the returned cursor. An empty request leaves pending output alone. Use `scatter_write_some_nolock` or `scatter_write_all_nolock` while holding the lock yourself. On Linux and macOS, `writev` submits up to 16 ranges at once. Windows and provider streams advance one range at a time. Other output devices use their `write_some` operation.
+
 ## System streams and integer formatting
 
 Use [`std.system`](system/streams.jvav) to obtain a stream and [`std.io`](io/io.jvav) for input, output and flushing. [`std.format.integer`](format/print.jvav) supplies formatting objects for native printing.
@@ -660,17 +905,17 @@ import std.io
 import std.format.integer
 
 fun print_count(count: int): bool {
-    val output = standard_output()
+    val output = stdout()
     if (!println(output, "count = ", count, " (0x", hex(count), ')')) return false
     return flush(output)
 }
 ```
 
-`standard_input()`, `standard_output()` and `standard_error()` return borrowed `stream` objects. Each channel owns its lock and buffering state. Repeated calls and copies refer to the same channel. The system owns its lifetime. A program cannot manufacture a stream from an integer or close a standard handle through this API.
+`stdin()`, `stdout()` and `stderr()` return borrowed `stream` objects. Each channel owns its lock and buffering state. Repeated calls and copies refer to the same channel. The system owns its lifetime. A program cannot manufacture a stream from an integer or close a standard handle through this API.
 
 ### Printing a sequence of values
 
-`print(items...)` writes to standard output. Pass a `stream` first to select another destination, as in `println(standard_error(), "error ", code)`. Each argument is evaluated once. The compiler expands the parameter pack in order and selects a printer for each static type. There are no implicit separators or format strings. Braces in a string are ordinary text.
+`print(items...)` writes to standard output. Pass a `stream` first to select another destination, as in `println(stderr(), "error ", code)`. Each argument is evaluated once. The compiler expands the parameter pack in order and selects a printer for each static type. There are no implicit separators or format strings. Braces in a string are ordinary text.
 
 `print()` succeeds without writing bytes. `println()` writes one LF. With values, `println` appends LF only if all values succeeded. One lock covers the whole sequence, including the LF and any automatic flushes. On failure the operation releases the lock and returns `false`. Earlier bytes may already have been delivered or buffered. Retrying the whole call can duplicate that prefix.
 
@@ -709,7 +954,7 @@ This example assumes `geometry.point` has printable fields `x` and `y`. Pass [io
 
 Buffered output reserves a writable `span<uint8>` under the stream lock. If the request fits in an empty buffer but exceeds the remaining space, the writer flushes first and checks the new position before taking the slice. Larger requests use successive slices. The cursor advances only after bytes have been written. A full buffer or a line-buffered newline triggers a flush after that advance.
 
-The integer printer computes the length and uses `format_into` to fill a slice directly in the stream buffer. UTF-8 views also copy directly into the available space. Unbuffered streams use bounded stack storage for integer conversion and UTF-8 chunks. The built-in printers allocate no intermediate Jvav strings. `write_int` uses the decimal formatter. The existing `std.format` module still returns strings for callers that need them.
+The integer printer computes the length and uses `format_into` to fill a slice directly in the stream buffer. UTF-8 text that fits copies directly into the buffer. On a fully buffered stream, text that fills or exceeds the remaining space goes to the device together with the pending prefix. A single UTF-8 argument to `println` includes the LF in that decision. Line-buffered output still flushes at each LF. Unbuffered streams write borrowed UTF-8 bytes directly and use bounded stack storage for integer conversion. The built-in printers allocate no intermediate Jvav strings. `write_int` uses the decimal formatter. The existing `std.format` module still returns strings for callers that need them.
 
 ### Reading, writing and retrying
 
@@ -733,9 +978,9 @@ After `unlock_stream`, the caller no longer holds the stream. Use the same handl
 
 ### Platform providers
 
-The [hosted channel state](io/device.jvav) lives in Jvav static storage. Standard input and output each have a 4096-byte buffer. Standard error is unbuffered. At startup the native implementation checks whether standard output is a terminal. A terminal uses line buffering, so LF triggers a flush. Files, pipes and other destinations use full buffering. Both modes flush when the buffer fills or a contiguous write needs more space.
+The [hosted channel state](io/device.jvav) lives in Jvav static storage. Standard input has a 4 KiB buffer and standard output has a 128 KiB buffer. Standard error is unbuffered. At startup the native implementation checks whether standard output is a terminal. A terminal uses line buffering, so LF triggers a flush. Files, pipes and other destinations use full buffering. Both modes send pending bytes when the buffer fills.
 
-When native `main` returns normally, the hosted implementation [flushes pending standard output](io/hosted.jvav) without changing the return value. Use an explicit, checked `flush(standard_output())` before waiting for a reply on a pipe, displaying a prompt without LF or returning a status that depends on successful delivery. A trap skips cleanup. Applications that supply their own entry point or stream provider manage their own final flush.
+When native `main` returns normally, the hosted implementation [flushes pending standard output](io/hosted.jvav) without changing the return value. Use an explicit, checked `flush(stdout())` before waiting for a reply on a pipe, displaying a prompt without LF or returning a status that depends on successful delivery. A trap skips cleanup. Applications that supply their own entry point or stream provider manage their own final flush.
 
 - On Linux and macOS for x86-64 and ARM64, [POSIX transfers](io/posix.jvav) use descriptors 0, 1 and 2 with `__syscall3`. [Target files](system/posix/) supply the call numbers as `syscall_number`. The descriptor type is `file_descriptor`. Interrupted calls retry on EINTR. The process retains its signal policy, including SIGPIPE. The Darwin implementation depends on the [kernel ABI](https://github.com/apple-oss-distributions/xnu/blob/main/libsyscall/custom/SYS.h).
 - On Windows, [the device layer](io/windows.jvav) uses [GetStdHandle](https://learn.microsoft.com/en-us/windows/console/getstdhandle) and [GetConsoleMode](https://learn.microsoft.com/en-us/windows/console/getconsolemode) at startup. It transfers bytes through [ReadFile](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-readfile) and [WriteFile](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-writefile).
@@ -743,9 +988,43 @@ When native `main` returns normally, the hosted implementation [flushes pending 
 
 The hosted `stream` is an enum. The provider ABI uses a pointer-sized handle. Recompile callers and callees together when switching implementations. Dynamic strings, managed arrays and classes share the Jvav heap.
 
+## Command-line arguments
+
+Use `std.system.command_line` in a hosted LLVM application to read a fresh `vector<string>` of UTF-8 arguments. Index zero is the first argument after the executable name. Empty strings and spaces in an argument are preserved.
+
+```jvav
+import std.system.command_line
+import std.io
+
+fun main(): int {
+    val args = try arguments()
+    for (arg in args) println(arg)
+    return 0
+}
+```
+
+Call `arguments()` from `main` or later. [POSIX startup](system/arguments_posix.jvav) passes the process arguments to the embedded library. [Windows](system/arguments_windows.jvav) uses [CommandLineToArgvW](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-commandlinetoargvw) and converts UTF-16 to UTF-8. Invalid text throws `argument_error.invalid_utf8`. An unavailable process argument list throws `argument_error.unavailable`. See the [curl example](../../examples/curl/README.md).
+
+## DNS and TLS
+
+Import [`std.net`](net/README.md) for blocking HTTP, HTTPS, TLS and name resolution on hosted native targets. The default TLS 1.3 profile requires X25519MLKEM768. See [trust configuration and compatibility](net/README.md#reuse-configuration) before choosing a server.
+
+```jvav
+import std.net
+
+fun download(url: string_view): string = try https.get_string(url)
+fun resolve_name(host: string_view): string = try dns.resolve(host)
+```
+
+Use `http.get` for an explicit plain HTTP URL, `https.get` to inspect HTTPS status and headers, `http_client` for private roots and per-client limits, or `tls_client.connect` to run your own application protocol. [Examples and error handling](net/README.md) cover both client and server code.
+
+[`std.net.dns`](net/dns.jvav) encodes an IN A or AAAA query and extracts packed addresses from a matching response. Hosted programs can generate a transaction ID with system entropy and exchange a message over [UDP or TCP](net/dns_hosted.jvav). [`std.net.hostname`](net/hostname.jvav) checks ASCII host names. [`std.net.wire`](net/wire.jvav) provides bounded, network-byte-order cursors and offsets into caller-owned input.
+
+Use [`std.net.tls`](net/tls/README.md) to process TLS records separately from socket I/O. Pass the original service identity to certificate verification even when DNS follows an alias. The [protocol guide](net/tls/README.md#dns) describes buffer lifetimes, state transitions, transport errors and unsupported features.
+
 ## Blocking TCP
 
-Import [`std.net.tcp`](net/tcp.jvav) for native, blocking TCP. The API follows the `tcp_connect`, `tcp_listen` and `tcp_accept` naming in `fast_io`. Pass a numeric IPv4 or IPv6 address without brackets, a scope suffix or a port. Supply the port separately as an `int` in host order. DNS and TLS are outside this module.
+Import [`std.net.tcp`](net/tcp.jvav) for native, blocking TCP. The API follows the `tcp_connect`, `tcp_listen` and `tcp_accept` naming in `fast_io`. Pass a numeric IPv4 or IPv6 address without brackets, a scope suffix or a port. `tcp_connect` also accepts a `span<view uint8>` containing one packed A or AAAA result from `dns_addresses`. Supply the port separately as an `int` in host order. DNS and TLS are separate modules.
 
 Import `std.io` to use [`print` and `println`](io/tcp.extension.jvav) with a connected socket as the first argument. The same calls work with sockets returned by `tcp_accept`. A listener cannot send data.
 
@@ -778,7 +1057,7 @@ import std.system
 fun receive(client: tcp_socket): int {
     var buffer: uint8[4096] = {}
     val dst = span<uint8>(buffer)
-    val output = standard_output()
+    val output = stdout()
     while (true) {
         val part = client.read_some(dst)
         if (part.error != 0) return part.error
