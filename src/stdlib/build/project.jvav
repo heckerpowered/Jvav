@@ -1,14 +1,34 @@
 namespace std.build
 
-/**
- * Identifies the managed output selected for this build. Both flags are false for other targets
- * and for checks.
- */
-struct build_context {
+import std.format
+
+// Lengths count UTF-8 bytes. Paths and revisions may contain quotes, colons and line breaks.
+private fun build_field(value: string): string = decimal(value.size() as int64) + ":" + value
+
+/** Describes the requested build, including when checking a project without emitting code. */
+struct build_context(private val flags: uint16) {
     /** Indicates whether the build produces Java Virtual Machine bytecode. */
-    val jvm: bool
+    val jvm at flags[0]
     /** Indicates whether the build produces .NET intermediate language code. */
-    val msil: bool
+    val msil at flags[1]
+    /** Indicates whether the native target runs Windows. */
+    val windows at flags[2]
+    /** Indicates whether the native target runs Linux. */
+    val linux at flags[3]
+    /** Indicates whether the native target runs macOS. */
+    val darwin at flags[4]
+    /** Indicates whether the native target uses AArch64. */
+    val aarch64 at flags[5]
+    /** Indicates whether the native target uses x86-64. */
+    val x86_64 at flags[6]
+    /** Indicates whether the release profile was requested, independently of optimization flags. */
+    val release at flags[7]
+    /** Indicates an Android native library. */
+    val android at flags[8]
+    /** Indicates an iOS or iPadOS device library. */
+    val ios at flags[9]
+    /** Indicates a UEFI firmware application. */
+    val uefi at flags[10]
 }
 
 /**
@@ -20,12 +40,52 @@ class project {
     val name: string
     /** Gets the package version. Supplying only a name sets the version to `0.1.0`. */
     val version: string
+    /** Holds the dependency and input records collected by the build script. */
+    var dependency_data: string
 
     /**
      * Adds a local source package to the build. Resolve `path` relative to the directory
      * containing this `build.jvav`.
      */
-    consteval fun dependency(path: string) {}
+    fun dependency(path: string) {
+        this.dependency_data = this.dependency_data + "P" + build_field(path)
+    }
+
+    /** Adds a Git source package. The root lock pins the resolved commit until an explicit update. */
+    fun dependency(git: string, rev: string = "HEAD") {
+        this.dependency_data = this.dependency_data + "G" + build_field(git) + build_field(rev)
+    }
+
+    /** Reruns the build script when a file or directory tree changes. Relative paths start at the package directory. */
+    fun rerun_if_changed(path: string) {
+        this.dependency_data = this.dependency_data + "F" + build_field(path)
+    }
+
+    /** Reruns the build script when the environment variable is set, unset or changes value. */
+    fun rerun_if_env_changed(name: string) {
+        this.dependency_data = this.dependency_data + "E" + build_field(name)
+    }
+
+    /** Defines a boolean condition for this package's sources. Omitting the value enables the condition. */
+    fun define(name: string, value: bool = true) {
+        if (value) this.dependency_data = this.dependency_data + "T" + build_field(name)
+        else this.dependency_data = this.dependency_data + "B" + build_field(name)
+    }
+
+    /** Defines an integer condition for this package's sources. */
+    fun define(name: string, value: int64) {
+        this.dependency_data = this.dependency_data + "I" + build_field(name) + build_field(decimal(value))
+    }
+
+    /** Defines a string condition for this package's sources. */
+    fun define(name: string, value: string) {
+        this.dependency_data = this.dependency_data + "S" + build_field(name) + build_field(value)
+    }
+
+    /** Runs the script on every request for a package description while reusing its compiled program. */
+    fun rerun_always() {
+        this.dependency_data = this.dependency_data + "A"
+    }
 }
 
 /**
@@ -37,10 +97,50 @@ class library {
     val name: string
     /** Gets the package version. Supplying only a name sets the version to `0.1.0`. */
     val version: string
+    /** Holds the dependency and input records collected by the build script. */
+    var dependency_data: string
 
     /**
      * Adds a local source package to the build. Resolve `path` relative to the directory
      * containing this `build.jvav`.
      */
-    consteval fun dependency(path: string) {}
+    fun dependency(path: string) {
+        this.dependency_data = this.dependency_data + "P" + build_field(path)
+    }
+
+    /** Adds a Git source package. The root lock pins the resolved commit until an explicit update. */
+    fun dependency(git: string, rev: string = "HEAD") {
+        this.dependency_data = this.dependency_data + "G" + build_field(git) + build_field(rev)
+    }
+
+    /** Reruns the build script when a file or directory tree changes. Relative paths start at the package directory. */
+    fun rerun_if_changed(path: string) {
+        this.dependency_data = this.dependency_data + "F" + build_field(path)
+    }
+
+    /** Reruns the build script when the environment variable is set, unset or changes value. */
+    fun rerun_if_env_changed(name: string) {
+        this.dependency_data = this.dependency_data + "E" + build_field(name)
+    }
+
+    /** Defines a boolean condition for this package's sources. Omitting the value enables the condition. */
+    fun define(name: string, value: bool = true) {
+        if (value) this.dependency_data = this.dependency_data + "T" + build_field(name)
+        else this.dependency_data = this.dependency_data + "B" + build_field(name)
+    }
+
+    /** Defines an integer condition for this package's sources. */
+    fun define(name: string, value: int64) {
+        this.dependency_data = this.dependency_data + "I" + build_field(name) + build_field(decimal(value))
+    }
+
+    /** Defines a string condition for this package's sources. */
+    fun define(name: string, value: string) {
+        this.dependency_data = this.dependency_data + "S" + build_field(name) + build_field(value)
+    }
+
+    /** Runs the script on every request for a package description while reusing its compiled program. */
+    fun rerun_always() {
+        this.dependency_data = this.dependency_data + "A"
+    }
 }

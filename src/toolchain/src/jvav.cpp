@@ -18,7 +18,9 @@ namespace {
         }
 
         const auto source = fs::absolute(path_from(args.positional.front()));
-        if (source.extension() != ".jvav") throw usage_error(message(msg::jvav_file));
+        if (source.extension() != ".jvav") {
+            throw usage_error(message(msg::jvav_file));
+        }
         const auto cwd = fs::current_path();
         temporary_directory stage;
 #ifdef _WIN32
@@ -26,11 +28,11 @@ namespace {
 #else
         const auto program = stage.path() / "script";
 #endif
-        auto command = compiler_command({"--script", "-O0", utf8(source)});
+        auto command = compiler_command({ "--script", "-O0", utf8(source) });
         build_executable(cwd, program, std::move(command), false, false);
         return launch(program, args.forwarded, cwd).code;
     }
-}
+} // namespace
 
 int main(int argc, char** argv) try {
     boost::nowide::args utf8_args(argc, argv);

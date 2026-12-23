@@ -375,10 +375,10 @@ namespace {
 }
 
 mamba::compilation_context analyze_with_progress(std::span<const std::string_view> sources, const mamba::language_pack& language,
-                                                 progress_mode mode, const mamba::c_header_calls& c_calls) {
-    if (mode == progress_mode::off) return mamba::analyze_sources(sources, {}, language, c_calls);
+                                                 progress_mode mode, const mamba::c_header_calls& c_calls, std::span<const std::string> modules) {
+    if (mode == progress_mode::off) return mamba::analyze_sources(sources, {}, language, c_calls, modules);
     display progress(sources, mode);
-    auto result = mamba::analyze_sources(sources, { .progress = &progress }, language, c_calls);
+    auto result = mamba::analyze_sources(sources, { .progress = &progress }, language, c_calls, modules);
     progress.finish();
     return result;
 }

@@ -1,5 +1,7 @@
 #include "toolchain.h"
 
+#include <algorithm>
+#include <thread>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/read.hpp>
 #include <boost/asio/readable_pipe.hpp>
@@ -73,9 +75,21 @@ namespace jvav {
         throw usage_error(message(msg::kdj_emit));
     }
 
-    process_result launch(const fs::path& executable, const strings& args, const fs::path& cwd) {
+    process_result launch(const fs::path& executable, const strings& args, const fs::path& cwd, std::chrono::milliseconds timeout) {
+        using namespace std::chrono;
         boost::asio::io_context context;
+        const auto deadline = steady_clock::now() + timeout;
         bp::process child(context, executable_path(executable), args, bp::process_start_dir(cwd));
+        if (timeout > milliseconds::zero()) {
+            while (child.running()) {
+                const auto now = steady_clock::now();
+                if (now >= deadline) {
+                    child.terminate();
+                    return {1, 0, true};
+                }
+                std::this_thread::sleep_until(std::min(deadline, now + milliseconds(1)));
+            }
+        }
         const auto code = child.wait();
 #ifndef _WIN32
         const auto status = child.native_exit_code();
@@ -89,13 +103,10 @@ namespace jvav {
         if (result.code) throw error(message(msg::kdj_failed, utf8(executable), std::to_string(result.code)));
     }
 
-    json::object compiler_report(const strings& args, const fs::path& cwd, bool debug, bool link) {
+    static std::pair<int, std::string> capture(const fs::path& binary, const strings& args, const fs::path& cwd, auto&&... settings) {
         boost::asio::io_context context;
         boost::asio::readable_pipe output(context);
-        const auto binary = compiler();
-        report_flag optimizations("MAMBA_DEBUG_OPTIMIZATIONS", debug);
-        report_flag libraries("MAMBA_ELF_LIBRARIES", link);
-        bp::process child(context, binary, args, bp::process_start_dir(cwd), bp::process_stdio{{}, output, {}});
+        bp::process child(context, binary, args, bp::process_start_dir(cwd), bp::process_stdio{{}, output, {}}, settings...);
         std::string bytes;
         boost::system::error_code ec;
         // A child notification can interrupt a blocking pipe read on Unix.
@@ -108,7 +119,29 @@ namespace jvav {
         if (ec == boost::asio::error::broken_pipe) ec.clear();
 #endif
         if (ec && ec != boost::asio::error::eof) throw error(message(msg::kdj_read_report, ec.message()));
-        if (child.wait()) throw error(message(msg::kdj_report_failed));
+        return {child.wait(), std::move(bytes)};
+    }
+
+    std::string command_output(const fs::path& executable, const strings& args, const fs::path& cwd, std::string_view prefix, const strings& variables) {
+        std::vector<bp::environment::key_value_pair> env;
+        for (const auto& entry : bp::environment::current()) {
+            auto key = entry.key().string();
+#ifdef _WIN32
+            for (auto& c : key) if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
+#endif
+            if (!key.starts_with(prefix)) env.emplace_back(entry);
+        }
+        for (const auto& variable : variables) env.emplace_back(variable);
+        auto [status, bytes] = capture(executable_path(executable), args, cwd, bp::process_environment(env));
+        if (status) throw error(message(msg::kdj_failed, utf8(executable), std::to_string(status)));
+        return bytes;
+    }
+
+    json::object compiler_report(const strings& args, const fs::path& cwd, bool debug, bool link) {
+        report_flag optimizations("MAMBA_DEBUG_OPTIMIZATIONS", debug);
+        report_flag libraries("MAMBA_ELF_LIBRARIES", link);
+        auto [status, bytes] = capture(compiler(), args, cwd);
+        if (status) throw error(message(msg::kdj_report_failed));
         if (bytes.empty()) return {};
         return json::parse(bytes).as_object();
     }

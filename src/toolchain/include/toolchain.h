@@ -2,6 +2,7 @@
 
 #include <boost/json.hpp>
 #include <messages.h>
+#include <chrono>
 #include <filesystem>
 #include <initializer_list>
 #include <map>
@@ -57,6 +58,15 @@ namespace jvav {
     fs::path state_directory(const fs::path& root);
     void ensure_directory(const fs::path& directory);
 
+    // Executable caches belong to the user, outside the project and Git checkouts.
+    // An empty path disables caching when there is no suitable user directory.
+    fs::path script_cache_directory(const fs::path& workspace, bool create);
+    fs::path script_cache_entry(const fs::path& cache, const fs::path& package, std::string_view profile);
+    std::string script_digest(std::string_view source);
+    // Editor snapshots may read the last definitions, never execute a script.
+    json::object cached_script_defines(const fs::path& workspace, const fs::path& package, std::string_view profile);
+    void clean_script_cache(const fs::path& workspace);
+
     class temporary_directory {
     public:
         explicit temporary_directory(const fs::path& parent = fs::temp_directory_path());
@@ -85,6 +95,7 @@ namespace jvav {
     struct process_result {
         int code;
         int signal;
+        bool timed_out = false;
     };
 
     fs::path tool_directory();
@@ -92,8 +103,12 @@ namespace jvav {
     json::object build_executable(const fs::path& root, const fs::path& output, strings command,
                                   bool debug, bool editor);
     std::string environment(const char* name);
-    process_result launch(const fs::path& executable, const strings& args, const fs::path& cwd);
+    // A zero timeout waits indefinitely. On timeout the child has been terminated and reaped.
+    process_result launch(const fs::path& executable, const strings& args, const fs::path& cwd, std::chrono::milliseconds timeout = {});
     void invoke(const fs::path& executable, const strings& args, const fs::path& cwd);
+    // Capture stdout without invoking a shell. Replace inherited variables with
+    // the given prefix in the child only.
+    std::string command_output(const fs::path& executable, const strings& args, const fs::path& cwd, std::string_view prefix, const strings& variables);
     json::object compiler_report(const strings& args, const fs::path& cwd, bool debug = false, bool link = false);
     std::string output_flag(std::string_view format);
 }

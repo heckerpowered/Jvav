@@ -1,0 +1,140 @@
+#include "build_script.h"
+
+#include <code_generation/llvm.h>
+#include <messages.h>
+#include <boost/asio/io_context.hpp>
+#include <boost/json.hpp>
+#include <boost/process/v2/process.hpp>
+#include <boost/process/v2/start_dir.hpp>
+#include <boost/process/v2/stdio.hpp>
+
+#include <charconv>
+#include <cstdio>
+#include <format>
+#include <stdexcept>
+
+namespace mamba {
+    namespace fs = std::filesystem;
+    namespace bp = boost::process::v2;
+
+    std::string build_script::driver(build_context target) const {
+        const auto result = boost::json::serialize(boost::json::value(jvav::utf8(directory / "result")));
+        return std::format(R"(import std.build
+import std.io
+import std.io.file
+
+fun main(): int {{
+    try {{
+        val app = build(build_context({}))
+        val output = file.create({})
+        val written = output.print(app.name.size(), ":", app.name, app.version.size(), ":", app.version, app.dependency_data, ".")
+        val status = output.close()
+        if (!written || status != 0) return 1
+        return 0
+    }} catch {{
+        return 1
+    }}
+}}
+)", target.flags(), result);
+    }
+
+    // Parse lengths against bytes already read, never allocate from an unchecked length.
+    project_description build_script::read_result(const language_pack& language) {
+        auto invalid = [&] { return std::invalid_argument(language(msg::project_script_result)); };
+        if (!bytes.ends_with('.')) throw invalid();
+        std::string_view remaining(bytes);
+        remaining.remove_suffix(1);
+        auto field = [&] {
+            std::size_t length;
+            const auto end = remaining.data() + remaining.size();
+            const auto [next, error] = std::from_chars(remaining.data(), end, length);
+            if (error != std::errc{} || next == end || *next != ':') throw invalid();
+            remaining.remove_prefix(next + 1 - remaining.data());
+            if (length > remaining.size()) throw invalid();
+            const auto value = remaining.substr(0, length);
+            if (value.contains('\0')) throw invalid();
+            remaining.remove_prefix(length);
+            return std::string(value);
+        };
+        project_description result;
+        result.name = field();
+        result.version = field();
+        while (!remaining.empty()) {
+            const auto kind = remaining.front();
+            remaining.remove_prefix(1);
+            if (kind == 'A') {
+                always = true;
+                continue;
+            }
+            if (kind == 'F' || kind == 'E') {
+                auto input = field();
+                if (input.empty() || (kind == 'E' && input.contains('='))) throw invalid();
+                (kind == 'F' ? files : environment).push_back(std::move(input));
+                continue;
+            }
+            if (kind == 'T' || kind == 'B' || kind == 'I' || kind == 'S') {
+                const auto name = field();
+                if (!condition_name(name)) throw std::invalid_argument(language(msg::condition_name));
+                condition_value value = kind == 'T';
+                if (kind == 'S') value = field();
+                if (kind == 'I') {
+                    const auto text = field();
+                    std::int64_t number;
+                    const auto end = text.data() + text.size();
+                    const auto [next, error] = std::from_chars(text.data(), end, number);
+                    if (error != std::errc{} || next != end) throw invalid();
+                    value = number;
+                }
+                if (!result.defines.emplace(name, std::move(value)).second)
+                    throw std::invalid_argument(language(msg::condition_duplicate, name));
+                continue;
+            }
+            if (kind != 'P' && kind != 'G') throw invalid();
+            auto source = std::make_shared<const std::string>(field());
+            auto revision = kind == 'G' ? std::make_shared<const std::string>(field()) : nullptr;
+            result.dependencies.push_back({std::move(source), std::move(revision)});
+        }
+        return result;
+    }
+
+    void build_script::compile(const compilation_context& compilation, const signature& info) {
+        if (guard) {
+            fs::remove(directory / "program.json");
+            fs::remove(directory / "state.json");
+            fs::remove(executable);
+        }
+#ifdef _WIN32
+        constexpr auto format = llvm_output::windows_executable;
+#else
+        constexpr auto format = llvm_output::posix_executable;
+#endif
+        emit_llvm(compilation, format, executable.string(), {}, {}, llvm_optimization::O0);
+        record_program(info);
+    }
+
+    project_description build_script::evaluate(const signature& info, const language_pack& language) {
+        auto project = cached_result(language);
+        if (!project || !project->valid_name()) {
+            prepare_run();
+            project = run(language);
+            if (!project->valid_name()) throw std::invalid_argument(language(msg::project_name));
+            if (!always || !project->defines.empty()) record_result(project->defines);
+        }
+        project->library = info.library;
+        if (info.edit && info.edit->dependencies.size() == project->dependencies.size()) project->edit = info.edit;
+        return std::move(*project);
+    }
+
+    project_description build_script::run(const language_pack& language) {
+        // stdout belongs to the compiler's JSON protocol. Both script streams are diagnostics.
+        boost::asio::io_context context;
+        bp::process child(context, executable, std::vector<std::string>{}, bp::process_start_dir(root), bp::process_stdio{{}, stderr, {}});
+        if (const auto status = child.wait())
+            throw std::invalid_argument(language(msg::project_script_failed, std::to_string(status)));
+        const auto result = directory / "result";
+        if (!fs::is_regular_file(fs::symlink_status(result)))
+            throw std::invalid_argument(language(msg::project_script_result));
+        bytes = jvav::read_file(result);
+        return read_result(language);
+    }
+}
