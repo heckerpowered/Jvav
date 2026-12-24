@@ -1,4 +1,4 @@
-namespace std.coroutine
+namespace std.concurrency.coroutine
 
 import std.runtime
 

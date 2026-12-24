@@ -1,0 +1,48 @@
+// jvav:target windows
+namespace std.concurrency.thread.device
+
+import std.system.windows
+import std.system.windows.kernel32
+import std.system.windows.processthreadsapi
+
+extern "system" import "kernel32.dll!GetActiveProcessorCount" fun GetActiveProcessorCount(group: uint16): uint32
+
+// RegisterWaitForSingleObject observes the kernel thread object directly.
+unsafe fun arm(state: worker_state*, registration: uintptr) {}
+
+private noexcept fun enter(arg: void*): uint32 {
+    unsafe {
+        val state = arg as worker_state*
+        if (*state.name != 0) {
+            var name: char16[256] = {}
+            if (MultiByteToWideChar(65001, 8, state.name, -1, &name[0], 256) > 0)
+                discard SetThreadDescription(GetCurrentThread(), &name[0])
+        }
+        state.error = jvav_thread_execute(state.job)
+    }
+    return 0
+}
+
+unsafe fun start_worker(state: worker_state*, stack_size: usize): bool {
+    unsafe {
+        var id: uint32 = 0
+        state.handle = kernel32.CreateThread(null, stack_size, enter, state as void*, 0, &id)
+        state.id = id as uintptr
+        return state.handle != 0
+    }
+}
+unsafe fun join_worker(handle: uintptr): bool { unsafe { return WaitForSingleObject(handle, uint32.max_value) == 0 } }
+unsafe fun release_worker(handle: uintptr) { unsafe { discard CloseHandle(handle) } }
+fun current_id(): uintptr { unsafe { return kernel32.GetCurrentThreadId() as uintptr } }
+fun yield_current() { unsafe { discard SwitchToThread() } }
+fun processor_count(): uint32 { unsafe { return GetActiveProcessorCount(0xffff) } }
+fun sleep_current(ns: uint64) {
+    var ms = (ns + 999999) / 1000000
+    unsafe {
+        while (ms >= uint32.max_value as uint64) {
+            Sleep(0xfffffffe)
+            ms -= 0xfffffffe
+        }
+        Sleep(ms as uint32)
+    }
+}

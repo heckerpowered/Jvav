@@ -1,0 +1,83 @@
+namespace stdlib_tests.coroutine
+
+import std.concurrency.coroutine
+import std.testing
+
+var steps = 0
+
+private fun accumulate(initial: int): coroutine<int> {
+    var total = initial
+    steps += 1
+    yield
+    total += 2
+    steps += 1
+    yield
+    return total
+}
+
+[test]
+fun copies_share_progress_and_repeated_result_reads() {
+    val work = accumulate(40)
+    val alias = work
+    assert_equals(0, steps)
+    assert_true(work.suspended())
+    work.resume()
+    assert_equals(1, steps)
+    alias.resume()
+    assert_equals(2, steps)
+    assert_false(work.done())
+    work.resume()
+    assert_true(alias.done())
+    assert_false(work.suspended())
+    assert_equals(42, work.result())
+    assert_equals(42, alias.result())
+}
+
+enum problem { stopped }
+
+private fun failing(): coroutine<int> {
+    yield
+    throw problem.stopped
+}
+
+[test]
+fun failure_propagates_on_resume_and_remains_observable() {
+    val work = failing()
+    work.resume()
+    try {
+        work.resume()
+        fail()
+    } catch (problem.stopped) {}
+    assert_true(work.done())
+    try {
+        discard work.result()
+        fail()
+    } catch (problem.stopped) {}
+}
+
+var drops = 0
+
+class resource {
+    ~resource() { drops += 1 }
+}
+
+private fun hold(input: resource): coroutine<void> {
+    val local = resource()
+    yield
+    steps += 1
+}
+
+[test]
+fun closing_releases_captures_and_locals_exactly_once() {
+    val fresh = hold(resource())
+    fresh.close()
+    assert_equals(1, drops)
+    val started = hold(resource())
+    started.resume()
+    assert_equals(1, drops)
+    started.close()
+    started.close()
+    assert_true(started.done())
+    assert_equals(3, drops)
+    assert_equals(0, steps)
+}

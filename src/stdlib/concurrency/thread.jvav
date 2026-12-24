@@ -1,0 +1,75 @@
+// jvav:target desktop
+namespace std.concurrency.thread
+
+import std.concurrency.async
+import std.concurrency.coroutine
+import std.concurrency.thread.device
+import std.time
+
+enum thread_error { invalid_argument, start_failed, wait_failed }
+
+using thread<T> = thread_handle<T>
+
+/** A shared join handle. Use it on its creating executor. Dropping the last
+ * handle joins the worker and traps if its exception was never observed. */
+class thread_handle<T> {
+    private val job: coroutine<T>
+    private val worker: native_thread
+
+    friend(thread) private thread_handle(job: coroutine<T>, worker: native_thread) {
+        this.job = job
+        this.worker = worker
+    }
+
+    ~thread_handle() { this.worker.finish() }
+
+    /** Opaque platform identifier. It may be reused after join. */
+    val id: uintptr get() = this.worker.id
+
+    /** Block the caller. Repeated joins read the same result or throw the same exception. */
+    fun join(): T {
+        this.worker.join()
+        if constexpr (typeof(T) == typeof(void)) { this.job.result() }
+        else return this.job.result()
+    }
+
+    /** Suspend until the worker finishes, keeping the handle alive while waiting. */
+    operator await(): awaitable<T> = await_worker<T>(this, this.worker.completion())
+}
+
+private async fun await_worker<T>(value: thread_handle<T>, completion: awaitable<void>): awaitable<T> {
+    await completion
+    if constexpr (typeof(T) == typeof(void)) { value.join() }
+    else return value.join()
+}
+
+// Take the closure by value before publishing the suspended frame. The worker
+// resumes exactly once and the joiner owns the completed frame.
+private fun prepare<T, F>(state: thread_action<F>): coroutine<T> {
+    val action = state.action
+    yield
+    if constexpr (typeof(T) == typeof(void)) { action() }
+    else return action()
+}
+
+/** Start a native thread immediately. Captures are copied. Synchronize access
+ * to shared data and keep event-loop operations on the executor thread.
+ * The OS may ignore the name. Stack size is in bytes, zero selects the
+ * platform default. An embedded NUL raises invalid_argument. A rejected
+ * stack size or launch failure raises start_failed. */
+fun thread<T, F: () -> T>(name: string_view = "", stack_size: usize = 0, action: F): thread<T> {
+    val job = prepare<T, F>(thread_action<F>(action))
+    job.resume()
+    unsafe { return thread_handle<T>(job, launch(__addressof(job), name, stack_size)) }
+}
+
+/** Number of online logical processors, or zero if unavailable. */
+fun hardware_concurrency(): uint32 = processor_count()
+
+struct this_thread {
+    static fun id(): uintptr = current_id()
+    static fun sleep(delay: duration) {
+        if (delay.nanoseconds > 0) sleep_current(delay.nanoseconds as uint64)
+    }
+    static fun yield() = yield_current()
+}

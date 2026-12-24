@@ -1,0 +1,9 @@
+// jvav:target freestanding
+import std.detail.native
+
+unsafe noexcept fun jvav_async_step(block: int): int {
+    unsafe { return async_step(block != 0) ? 1 : 0 }
+}
+
+noexcept fun jvav_async_clock(callback: clock_callback) { install_clock(callback) }
+noexcept fun jvav_async_wait(callback: wait_callback) { install_wait(callback) }

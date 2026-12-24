@@ -1,0 +1,26 @@
+// jvav:target freestanding
+namespace std.concurrency.async
+
+using clock_callback = () -> uint64
+using wait_callback = (uint64) -> void
+
+extern "C" {
+    fun jvav_async_step(block: int): int
+    fun jvav_async_clock(callback: clock_callback)
+    fun jvav_async_wait(callback: wait_callback)
+}
+
+/** Single-threaded executor for firmware and kernels. Drive it from one thread outside interrupts. */
+struct executor {
+    /** Poll events and run at most one continuation. Returns false if none ran. */
+    static fun run_one(): bool { unsafe { return jvav_async_step(0) != 0 } }
+
+    /** Allow the event provider to block until an event or the next timer. Spurious wakes return false. */
+    static fun wait_one(): bool { unsafe { return jvav_async_step(1) != 0 } }
+
+    /** Install a monotonic nanosecond clock before scheduling positive delays. */
+    static fun set_clock(callback: clock_callback) { unsafe { jvav_async_clock(callback) } }
+
+    /** The maximum wait is in nanoseconds. Zero polls, uint64.max_value has no deadline. */
+    static fun set_wait(callback: wait_callback) { unsafe { jvav_async_wait(callback) } }
+}

@@ -1,0 +1,51 @@
+import std.concurrency.async
+import std.concurrency.coroutine
+import std.runtime
+
+var ticks: uint64 = 0
+noexcept fun now(): uint64 = ticks
+noexcept fun idle(ns: uint64) {
+    if (ns != uint64.max_value) ticks += ns
+}
+
+private fun answer(): coroutine<int> {
+    yield
+    return 42
+}
+
+private async fun work(event: async_event): awaitable<int> {
+    await yield_now()
+    await event.wait()
+    await sleep(2)
+    val task = answer()
+    task.resume()
+    task.resume()
+    return task.result()
+}
+
+private fun exercise(): int {
+    try {
+        val event = async_event()
+        val task = work(event)
+        while (executor.run_one()) {}
+        if (task.done()) return 1
+        executor.set_clock(now)
+        executor.set_wait(idle)
+        event.set()
+        while (!task.done()) discard executor.wait_one()
+        if (ticks != 2000000 || task.result() != 42) return 2
+        return 0
+    } catch { return 3 }
+}
+
+#if target.uefi
+fun efi_main(image: void*, table: void*): uint64 {
+    if (exercise() != 0) return 0x8000000000000015
+    return 0
+}
+#else
+noreturn fun _start() {
+    if (exercise() != 0) fastfail()
+    while (true) {}
+}
+#endif

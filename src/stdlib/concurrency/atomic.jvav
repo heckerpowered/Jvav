@@ -1,4 +1,4 @@
-namespace std.atomic
+namespace std.concurrency.atomic
 
 import std.intrinsic
 

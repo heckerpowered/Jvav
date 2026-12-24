@@ -1,0 +1,321 @@
+namespace std.concurrency.async
+
+import std.collections
+import std.runtime
+import std.time
+import std.utility
+
+/** A shared completion. Each await observes the same result or exception. */
+class awaitable<T> {
+    private awaitable() {}
+
+    /** True after success or failure. Does not run the event loop. */
+    fun done(): bool = false
+    /** Read a completed result or rethrow its exception. Calling before completion traps. */
+    fun result(): T = fastfail()
+}
+
+// The runtime owns the timer queue and joins already-started tasks.
+private async fun sleep_nanoseconds(delay: int64) {}
+private async fun wait_all<First, Rest...>(first: First, rest: Rest...) {}
+private async fun new_signal() {}
+private fun fire_signal<Task>(task: Task) {}
+private fun disarm_timer<Task>(task: Task) {}
+
+/** Suspend until the event loop gives other ready work a turn. */
+nodiscard async fun yield_now() {}
+
+/** Zero-based index of the first completion, including failure. Already completed inputs tie in argument order. */
+nodiscard async fun when_any<First, Rest...>(first: First, rest: Rest...): awaitable<usize> = 0
+
+enum async_error { cancelled, timeout, closed, invalid_capacity }
+
+/** A one-shot event. Set it on the executor thread to resume all current and future waits. */
+class async_event {
+    private val signal: awaitable<void> = new_signal()
+
+    fun wait(): awaitable<void> = this.signal
+    operator await(): awaitable<void> = this.wait()
+    fun set() { fire_signal(this.signal) }
+}
+
+/** A read-only cancellation request shared by tasks on the same event loop. */
+class cancellation_token {
+    private val signal: awaitable<void> = new_signal()
+
+    fun cancelled(): bool = this.signal.done()
+    fun throw_if_cancelled() {
+        if (this.cancelled()) throw async_error.cancelled
+    }
+    /** Completes normally when cancellation is requested. */
+    fun wait(): awaitable<void> = this.signal
+}
+
+/** Calling cancel more than once has no additional effect. */
+class cancellation_source {
+    val token: cancellation_token = cancellation_token()
+    fun cancel() { fire_signal(this.token.wait()) }
+}
+
+/** A nonpositive delay completes synchronously. Positive delays use a monotonic clock. */
+fun sleep(milliseconds: int): awaitable<void> = sleep_nanoseconds(milliseconds as int64 * 1000000)
+/** Schedule the entire interval without rounding to milliseconds. Wakeup precision depends on the system. */
+fun sleep(delay: duration): awaitable<void> = sleep_nanoseconds(delay.nanoseconds)
+operator await(delay: duration): awaitable<void> = sleep(delay)
+
+private async fun cancellable_sleep(timer: awaitable<void>, token: cancellation_token) {
+    if (await when_any(token.wait(), timer) == 0) {
+        disarm_timer(timer)
+        throw async_error.cancelled
+    }
+}
+
+/** Cancellation removes this sleep's timer and raises async_error.cancelled. */
+fun sleep(delay: duration, token: cancellation_token): awaitable<void> = cancellable_sleep(sleep(delay), token)
+fun sleep(milliseconds: int, token: cancellation_token): awaitable<void> = cancellable_sleep(sleep(milliseconds), token)
+
+// The task is always first. Only timers created by wait_for may be removed.
+private async fun selected<Task>(task: Task, winner: awaitable<usize>, timer: awaitable<void>?): Task {
+    val index = await winner
+    if (timer != null) {
+        disarm_timer(timer)
+        if (index == 1) throw async_error.timeout
+    }
+    if (index != 0) throw async_error.cancelled
+    if constexpr (typeof(Task) == typeof(awaitable<void>)) {
+        task.result()
+    } else return task.result()
+}
+
+/** Wait for a task with a duration or cancellation token. The original task continues if the wait ends early. */
+fun wait_for<Task, Limit>(task: Task, limit: Limit, token: cancellation_token? = null): Task {
+    if constexpr (typeof(Limit) == typeof(cancellation_token)) {
+        if (token != null) return selected(task, when_any(task, limit.wait(), token.wait()), null)
+        return selected(task, when_any(task, limit.wait()), null)
+    } else {
+        val timer = sleep(limit)
+        if (token != null) return selected(task, when_any(task, timer, token.wait()), timer)
+        return selected(task, when_any(task, timer), timer)
+    }
+}
+
+/** Limit the wait to a monotonic deadline. An expired deadline allows only an already completed task. */
+fun wait_until<Task>(task: Task, deadline: instant, token: cancellation_token? = null): Task = wait_for(task, deadline.remaining(), token)
+
+private async fun when_values<T, Rest...>(first: awaitable<T>, rest: Rest...): awaitable<vector<T>> {
+    await wait_all(first, rest...)
+    val values = vector<T>()
+    values.push_back(first.result())
+    for (item in rest) values.push_back(item.result())
+    return values
+}
+
+/**
+ * Waits for every input, even if one fails. Results and the first failure
+ * follow argument order, regardless of completion order.
+ * Use homogeneous value tasks for a vector, or void tasks for completion.
+ */
+nodiscard fun when_all<First, Rest...>(first: First, rest: Rest...) {
+    if constexpr (typeof(First) == typeof(awaitable<void>)) {
+        return wait_all(first, rest...)
+    } else return when_values(first, rest...)
+}
+
+/** Await has_next_async before each next. A false result ends the traversal. */
+concept interface async_iterator<T> {
+    fun has_next_async(): awaitable<bool>
+    fun next(): T
+}
+
+/** Supplies a cursor for each for await loop. */
+concept interface async_iterable<T> {
+    type Iterator: async_iterator<T>
+    fun async_iterator(): Iterator
+}
+
+/**
+ * A bounded FIFO for one event loop. Capacity must be positive.
+ * Bind (sender, receiver) directly to give each end its own lifetime.
+ * Keeping a copy of the pair retains both ends.
+ */
+struct async_queue<T> {
+    val sender: async_sender<T>
+    val receiver: async_receiver<T>
+
+    async_queue(capacity: usize) {
+        val state = async_queue_state<T>(capacity)
+        this.sender = async_sender<T>(state)
+        this.receiver = async_receiver<T>(state)
+    }
+
+    val capacity: usize get() = this.sender.capacity
+    fun size(): usize = this.receiver.size()
+    fun empty(): bool = this.receiver.empty()
+    fun full(): bool = this.sender.full()
+    fun closed(): bool = this.sender.closed()
+    nodiscard fun push_async(value: T, token: cancellation_token? = null): awaitable<void> = this.sender.push_async(value, token)
+    nodiscard fun pop_async(token: cancellation_token? = null): awaitable<T> = this.receiver.pop_async(token)
+    fun close() { this.sender.close() }
+}
+
+/** Copies share the sending end. Releasing the last copy ends production. */
+class async_sender<T> {
+    private val state: async_queue_state<T>
+    friend(async_queue) private async_sender(state: async_queue_state<T>) { this.state = state }
+    ~async_sender() { this.state.close() }
+
+    val capacity: usize get() = this.state.capacity
+    /** Number of buffered values, excluding pending pushes. */
+    fun size(): usize = this.state.size()
+    fun full(): bool = this.state.full()
+    fun closed(): bool = this.state.closed()
+
+    /** Await each push for backpressure. Closing either end rejects pending and future pushes. */
+    nodiscard fun push_async(value: T, token: cancellation_token? = null): awaitable<void> {
+        // A suspended write must own its value. Only box values that cannot
+        // be passed directly to an async function, such as structures.
+        if constexpr (requires { queue_push(this.state, value, token) }) return queue_push(this.state, value, token)
+        else return queue_push(this.state, make_cell(value), token)
+    }
+
+    /** End production early for all copies. Buffered values remain readable. */
+    fun close() { this.state.close() }
+}
+
+/** Copies share the receiving end. Releasing the last copy discards unread values and wakes blocked writers. */
+class async_receiver<T> : async_iterable<T> {
+    friend(async_queue_iterator) private val state: async_queue_state<T>
+    friend(async_queue) private async_receiver(state: async_queue_state<T>) { this.state = state }
+    ~async_receiver() { this.state.disconnect() }
+
+    val capacity: usize get() = this.state.capacity
+    fun size(): usize = this.state.size()
+    fun empty(): bool = this.state.empty()
+    /** True when no further writes can succeed. Buffered values may remain. */
+    fun closed(): bool = this.state.closed()
+
+    /** Receive the oldest value. A closed, empty queue raises async_error.closed. */
+    nodiscard fun pop_async(token: cancellation_token? = null): awaitable<T> = queue_pop<T, T, false>(this.state, token, null)
+
+    /** Each traversal consumes from the same queue. Closing after the last value ends the loop. */
+    fun async_iterator(): async_queue_iterator<T> = async_queue_iterator<T>(this)
+}
+
+/** A single consumer. Wait for the previous check to finish before checking again. */
+class async_queue_iterator<T> : async_iterator<T> {
+    private val source: async_receiver<T>
+    // Reserve one value before waking another reader. next() never races a
+    // competing consumer, and dropping the cursor releases the reservation.
+    private val pending: queue<T> = queue<T>()
+    friend(async_receiver) private async_queue_iterator(source: async_receiver<T>) { this.source = source }
+
+    nodiscard fun has_next_async(): awaitable<bool> = queue_pop<T, bool, true>(this.source.state, null, this.pending)
+    fun next(): T = this.pending.pop()
+}
+
+// Operations retain only the state. Retaining an endpoint while suspended
+// would keep that end alive even after its last caller left scope.
+class async_queue_state<T> {
+    friend(async_sender, async_receiver) private val capacity: usize
+    friend(queue_push, queue_pop) private val items: queue<T> = queue<T>()
+    friend(queue_pop) private val readers: queue<awaitable<void>> = queue<awaitable<void>>()
+    friend(queue_push) private val writers: queue<awaitable<void>> = queue<awaitable<void>>()
+    private var is_closed = false
+
+    friend(async_queue) private async_queue_state(capacity: usize) {
+        if (capacity == 0) throw async_error.invalid_capacity
+        this.capacity = capacity
+    }
+
+    friend(async_sender, async_receiver) private fun size(): usize = this.items.size()
+    friend(async_receiver, queue_pop) private fun empty(): bool = this.items.empty()
+    friend(async_sender, queue_push) private fun full(): bool = this.size() == this.capacity
+    friend(async_sender, async_receiver, queue_push, queue_pop) private fun closed(): bool = this.is_closed
+
+    friend(async_receiver) private fun disconnect() {
+        this.close()
+        this.items.clear()
+    }
+
+    friend(async_sender) private fun close() {
+        if (this.is_closed) return
+        this.is_closed = true
+        this.wake_next()
+    }
+
+    // Keep a signalled operation at the head until it resumes. A later
+    // caller cannot take the slot or value already offered to it.
+    friend(queue_push, queue_pop) private fun wake_next() {
+        if (!this.readers.empty() && (this.closed() || !this.empty())) fire_signal(this.readers.front())
+        if (!this.writers.empty() && (this.closed() || !this.full())) fire_signal(this.writers.front())
+    }
+
+    friend(queue_push, queue_pop) private fun finish_wait(waiters: queue<awaitable<void>>, signal: awaitable<void>, token: cancellation_token?) {
+        if (waiters.front() == signal) {
+            discard waiters.pop()
+            if (token == null || !token.cancelled()) return
+            this.wake_next()
+        } else {
+            // Only cancellation can resume a non-head waiter. Rotate once
+            // to unlink it without changing the order of the others.
+            val count = waiters.size()
+            for (var i: usize = 0; i < count; i += 1) {
+                val item = waiters.pop()
+                if (item != signal) waiters.push(item)
+            }
+        }
+        throw async_error.cancelled
+    }
+}
+
+private async fun queue_push<T, V>(target: async_queue_state<T>, value: V, token: cancellation_token?) {
+    if (token != null) token.throw_if_cancelled()
+    if (target.closed()) throw async_error.closed
+    val waiters = target.writers
+    if (target.full() || !waiters.empty()) {
+        val signal = new_signal()
+        waiters.push(signal)
+        if (token == null) await signal
+        else discard await when_any(signal, token.wait())
+        target.finish_wait(waiters, signal, token)
+        if (target.closed()) {
+            target.wake_next()
+            throw async_error.closed
+        }
+    }
+    if constexpr (typeof(T) == typeof(V)) target.items.push(value)
+    else target.items.push(value.value)
+    target.wake_next()
+}
+
+// Both paths claim their value in the same FIFO turn. An iterator returns a
+// boolean and keeps the value in its slot, so T need not be an async result.
+private async fun queue_pop<T, Result, iterating: bool>(target: async_queue_state<T>, token: cancellation_token?, pending: queue<T>?): awaitable<Result> {
+    if constexpr (iterating) {
+        if (!pending!!.empty()) return true
+    }
+    if (token != null) token.throw_if_cancelled()
+    if (target.empty() && target.closed()) {
+        if constexpr (iterating) return false
+        else throw async_error.closed
+    }
+    val waiters = target.readers
+    if (target.empty() || !waiters.empty()) {
+        val signal = new_signal()
+        waiters.push(signal)
+        if (token == null) await signal
+        else discard await when_any(signal, token.wait())
+        target.finish_wait(waiters, signal, token)
+        if (target.empty()) {
+            target.wake_next()
+            if constexpr (iterating) return false
+            else throw async_error.closed
+        }
+    }
+    val value = target.items.pop()
+    target.wake_next()
+    if constexpr (iterating) {
+        pending!!.push(value)
+        return true
+    } else return value
+}

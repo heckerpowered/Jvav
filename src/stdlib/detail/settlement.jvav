@@ -1,0 +1,168 @@
+namespace std.detail.native
+
+import std.memory.resource
+import std.memory
+import std.runtime
+
+// A changed slot contributes -1 for its old owner and +1 for its new
+// owner. Repeated stores telescope even when different indices alias.
+// Keep the original references until all positive balances are installed.
+struct owner_change {
+    var owner: object_header*
+    var delta: isize
+    var next: owner_change*
+}
+
+struct ownership_log {
+    var capacity: usize
+    var used: usize
+    var entries: owner_change*
+}
+
+noexcept fun owner_hash(owner: object_header*): usize {
+    val p = (owner as uintptr) >> 2
+    val mixed = (p ^ (p >> 13)) * (0x9e3779b1 as usize)
+    return mixed ^ (mixed >> 16)
+}
+
+private unsafe noexcept fun make_log(capacity: usize): ownership_log* {
+    if (capacity == 0 || capacity > (~(0 as usize) - sizeof(ownership_log)) / sizeof(owner_change)) fastfail()
+    val size = sizeof(ownership_log) + capacity * sizeof(owner_change)
+    unsafe {
+        val log = heap.allocate(size, alignof(ownership_log)) as ownership_log*
+        if (log == null) fastfail()
+        log.capacity = capacity
+        log.used = 0
+        log.entries = (log as uintptr + sizeof(ownership_log)) as owner_change*
+        fill_bytes(log.entries as void* as uint8*, 0, capacity * sizeof(owner_change))
+        return log
+    }
+}
+
+unsafe noexcept fun free_log(log: ownership_log*) {
+    unsafe {
+        if (log != null) heap.deallocate(log as void*, sizeof(ownership_log) + log.capacity * sizeof(owner_change), alignof(ownership_log))
+    }
+}
+
+private unsafe noexcept fun find_change(log: ownership_log*, owner: object_header*): owner_change* {
+    unsafe {
+        val mask = log.capacity - 1
+        var i = owner_hash(owner) & mask
+        while (log.entries[i].owner != null && log.entries[i].owner != owner) i = (i + 1) & mask
+        return &log.entries[i]
+    }
+}
+
+// Resize only for a new identity. A slot with zero balance still belongs
+// to its probe chain, but need not be copied into a new table.
+private unsafe noexcept fun grow_log(log: ownership_log*): ownership_log* {
+    unsafe {
+        val larger = make_log(log.capacity * 2)
+        for (var i: usize = 0; i < log.capacity; i += 1) {
+            val entry = &log.entries[i]
+            if (entry.delta == 0) continue
+            val dest = find_change(larger, entry.owner)
+            dest.owner = entry.owner
+            dest.delta = entry.delta
+            larger.used += 1
+        }
+        free_log(log)
+        return larger
+    }
+}
+
+unsafe noexcept fun accumulate_owner(table: ownership_log*, owner: object_header*, amount: isize): ownership_log* {
+    if (owner == null || amount == 0) return table
+    unsafe {
+        var log = table
+        if (log == null) log = make_log(32)
+        var entry = find_change(log, owner)
+        if (entry.owner == null) {
+            if (log.used >= log.capacity - log.capacity / 4) {
+                log = grow_log(log)
+                entry = find_change(log, owner)
+            }
+            entry.owner = owner
+            log.used += 1
+        }
+        // The absolute balance is bounded by the number of addressable
+        // pointer slots in the process, independent of the iteration count.
+        entry.delta += amount
+        return log
+    }
+}
+
+unsafe noexcept fun record_exchange(log: ownership_log*, previous: object_header*, current: object_header*): ownership_log* {
+    if (previous == current) return log
+    unsafe {
+        val removed = accumulate_owner(log, previous, -1)
+        return accumulate_owner(removed, current, 1)
+    }
+}
+
+unsafe noexcept fun apply_change(owner: object_header*, delta: isize) {
+    val adding = delta > 0
+    val count = (adding ? delta : -delta) as usize
+    unsafe {
+        if constexpr (requires { change_many(owner, adding, count) }) {
+            if (change_many(owner, adding, count)) return
+        }
+        for (var j: usize = 0; j < count; j += 1) {
+            if (adding) retain(owner)
+            else release(owner)
+        }
+    }
+}
+
+unsafe noexcept fun apply_owners(log: ownership_log*, adding: bool) {
+    if (log == null) return
+    unsafe {
+        for (var i: usize = 0; i < log.capacity; i += 1) {
+            val entry = &log.entries[i]
+            val delta = entry.delta
+            if (delta != 0 && (delta > 0) == adding) apply_change(entry.owner, delta)
+        }
+    }
+}
+
+unsafe noexcept fun settle_owners(log: ownership_log*) {
+    if (log == null) return
+    unsafe {
+        if constexpr (requires { merge_owners(log) }) {
+            if (log.used >= 64) {
+                merge_owners(log)
+                free_log(log)
+                return
+            }
+        }
+        apply_owners(log, true)
+        apply_owners(log, false)
+        free_log(log)
+    }
+}
+
+// The compiler supplies two zeroed arrays in one stack allocation. Reuse
+// their endpoints for low indices even when the upper bound is dynamic.
+unsafe noexcept fun record_indexed(log: ownership_log*, previous: object_header*, current: object_header*, cache: object_header**, width: usize, key: usize): ownership_log* {
+    if (key >= width) return unsafe record_exchange(log, previous, current)
+    unsafe {
+        if (cache[key] == null && cache[width + key] == null) cache[key] = previous
+        cache[width + key] = current
+    }
+    return log
+}
+
+unsafe noexcept fun settle_indexed(log: ownership_log*, cache: object_header**, width: usize) {
+    unsafe {
+        if (log == null) {
+            settle_slots(cache, &cache[width], width)
+            return
+        }
+        // A cached owner may originate in the sparse part and vice versa.
+        // Include both in the same balance before performing any release.
+        var combined = log
+        for (var i: usize = 0; i < width; i += 1) combined = record_exchange(combined, cache[i], cache[width + i])
+        settle_owners(combined)
+    }
+}

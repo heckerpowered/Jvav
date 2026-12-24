@@ -1,0 +1,299 @@
+// jvav:target desktop
+namespace std.concurrency.shared
+
+import std.collections
+import std.memory
+import std.memory.allocator
+import std.runtime
+import std.concurrency.atomic
+
+// A writer owns its entire row until the next publication. Reserve a gap
+// between frequently updated row headers even on 128-byte cache lines.
+struct view_row {
+    var slots: uint32*
+    var delta: int32*
+    var dirty: uint8*
+    var blocks: uint32*
+    var used: usize
+}
+
+constexpr val block_width: usize = 128
+constexpr val row_step: usize = 5
+
+/**
+ * A fixed set of roots shared by independent writers. The table retains a
+ * snapshot of the input vector until the last table reference is released.
+ * Indexes identify registrations. Registering the same object twice gives
+ * two keys. Every slot starts at key zero. Indexes are zero-based.
+ *
+ * Assign one writer index per worker. A worker may edit or read only its
+ * own row during a round. Use publish after joining the workers or have
+ * every worker call checkpoint once per round. Do not mix the two forms
+ * within a round. The table protects lifetimes, not writes to T's fields.
+ */
+class shared_views<T> {
+    private val roots: vector<T>
+    private val writers: usize
+    private val width: usize
+    private val keys: usize
+    private val block_count: usize
+    private var snapshot: uint32* = null
+    private var rows: view_row*
+    private var totals: int64*
+    private var generation: uint64 = 0
+    private var arrived: usize = 0
+    private var finished: usize = 0
+    private var team: usize = 0
+    private var last_team: usize = 1
+
+    /** Requires 1 to 2^32−1 roots and 1 to 2^31−1 writers and slots per
+     * writer. The source may change independently after construction. */
+    shared_views(values: vector<T>, writers: usize, slots: usize) {
+        val keys = values.size()
+        if (keys == 0 || keys > 0xffffffff || writers == 0 || writers > 0x7fffffff || slots == 0 || slots > 0x7fffffff) fastfail()
+        if (writers > ~(0 as usize) / slots || writers > ~(0 as usize) / row_step) fastfail()
+        this.writers = writers
+        this.width = slots
+        this.keys = keys
+        this.block_count = (keys - 1) / block_width + 1
+        this.roots = vector<T>()
+        this.roots.reserve(keys)
+        for (var i: usize = 0; i < keys; i += 1) this.roots.push_back(values[i])
+        this.rows = allocator<view_row>().allocate(writers * row_step)
+        this.totals = allocator<int64>().allocate(keys)
+        unsafe {
+            for (var i: usize = 0; i < writers; i += 1) {
+                this.rows[i * row_step].slots = null
+                this.rows[i * row_step].used = 0
+            }
+            fill_bytes(this.totals as void* as uint8*, 0, keys * 8)
+            this.totals[0] = (writers * slots) as int64
+        }
+    }
+
+    private unsafe fun discard_rows() {
+        unsafe {
+            for (var i: usize = 0; i < this.writers; i += 1) {
+                val row = &this.rows[i * row_step]
+                if (row.slots == null) continue
+                allocator<uint32>().deallocate(row.slots, this.width)
+                allocator<int32>().deallocate(row.delta, this.keys)
+                allocator<uint8>().deallocate(row.dirty, this.block_count)
+                allocator<uint32>().deallocate(row.blocks, this.block_count)
+                row.slots = null
+                row.used = 0
+            }
+        }
+    }
+
+    /** Replace every row and its published counts with one common key
+     * sequence. Only the coordinator may reset, with all writers stopped.
+     * Pending edits are discarded. The input must contain one key per slot.
+     */
+    fun reset(keys: vector<uint32>) {
+        if (keys.size() != this.width) fastfail()
+        unsafe {
+            this.discard_rows()
+            if (this.snapshot == null) this.snapshot = allocator<uint32>().allocate(this.width)
+            fill_bytes(this.totals as void* as uint8*, 0, this.keys * 8)
+            for (var i: usize = 0; i < this.width; i += 1) {
+                val key = keys[i] as usize
+                if (key >= this.keys) fastfail()
+                this.snapshot[i] = key as uint32
+                this.totals[key] += this.writers as int64
+            }
+        }
+    }
+
+    // A common snapshot needs no private storage until the first divergence.
+    private unsafe fun materialize(row: view_row*) {
+        unsafe {
+            row.slots = allocator<uint32>().allocate(this.width)
+            row.delta = allocator<int32>().allocate(this.keys)
+            row.dirty = allocator<uint8>().allocate(this.block_count)
+            row.blocks = allocator<uint32>().allocate(this.block_count)
+            if (this.snapshot == null) fill_bytes(row.slots as void* as uint8*, 0, this.width * 4)
+            else copy_bytes(row.slots as void* as uint8*, this.snapshot as void* as uint8*, this.width * 4)
+            fill_bytes(row.dirty, 0, this.block_count)
+        }
+    }
+
+    private unsafe fun mark(row: view_row*, key: usize) {
+        unsafe {
+            val block = key / block_width
+            if (row.dirty[block] != 0) return
+            // First touch initializes the block, so a sparse writer never
+            // faults in the rest of the counter array. Publication leaves
+            // stale deltas unreadable until the block becomes dirty again.
+            val start = block * block_width
+            val remaining = this.keys - start
+            val length = remaining < block_width ? remaining : block_width
+            fill_bytes(&row.delta[start] as void* as uint8*, 0, length * sizeof(int32))
+            row.dirty[block] = 1
+            row.blocks[row.used] = block as uint32
+            row.used += 1
+        }
+    }
+
+    /** Replace one registration. Repeated assignments of the same key do no work. */
+    fun set(writer: usize, slot: usize, key: usize) {
+        if (writer >= this.writers || slot >= this.width || key >= this.keys) fastfail()
+        unsafe {
+            val row = &this.rows[writer * row_step]
+            if (row.slots == null) {
+                if (key == this.index(writer, slot)) return
+                this.materialize(row)
+            }
+            val old = row.slots[slot] as usize
+            if (old == key) return
+            this.mark(row, old)
+            this.mark(row, key)
+            row.delta[old] -= 1
+            row.delta[key] += 1
+            row.slots[slot] = key as uint32
+        }
+    }
+
+    /** Exchange two slots in one row. Their combined count cannot change. */
+    fun swap(writer: usize, left: usize, right: usize) {
+        val a = this.index(writer, left)
+        val b = this.index(writer, right)
+        if (a == b) return
+        unsafe {
+            val row = &this.rows[writer * row_step]
+            if (row.slots == null) this.materialize(row)
+            row.slots[left] = b as uint32
+            row.slots[right] = a as uint32
+        }
+    }
+
+    /** Current key, including changes made since the last publication. */
+    fun index(writer: usize, slot: usize): usize {
+        if (writer >= this.writers || slot >= this.width) fastfail()
+        unsafe {
+            val data = this.rows[writer * row_step].slots
+            if (data != null) return data[slot] as usize
+            if (this.snapshot == null) return 0
+            return this.snapshot[slot] as usize
+        }
+    }
+
+    /** Returns an ordinary value that may outlive the table. */
+    fun get(writer: usize, slot: usize): T = this.roots[this.index(writer, slot)]
+
+    /** Number of slots holding this key at the last completed publication. */
+    fun count(key: usize): usize {
+        if (key >= this.keys) fastfail()
+        unsafe { return this.totals[key] as usize }
+    }
+
+    private unsafe fun merge_block(row: view_row*, block: usize) {
+        val start = block * block_width
+        val end = start + block_width < this.keys ? start + block_width : this.keys
+        unsafe {
+            for (var i = start; i < end; i += 1) {
+                this.totals[i] += row.delta[i] as int64
+            }
+            row.dirty[block] = 0
+        }
+    }
+
+    // Partition the output by block, never by source row. Each total has
+    // exactly one writer. Sparse rows can skip the untouched block range.
+    private fun merge(rank: usize, team: usize) {
+        unsafe {
+            for (var i: usize = 0; i < this.writers; i += 1) {
+                val row = &this.rows[i * row_step]
+                if (row.used == 0) continue
+                if (row.used * team * 2 < this.block_count) {
+                    for (var j: usize = 0; j < row.used; j += 1) {
+                        val block = row.blocks[j] as usize
+                        if (block % team == rank) this.merge_block(row, block)
+                    }
+                } else {
+                    for (var block = rank; block < this.block_count; block += team) {
+                        if (row.dirty[block] != 0) this.merge_block(row, block)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun reset_rows() {
+        unsafe {
+            for (var i: usize = 0; i < this.writers; i += 1) this.rows[i * row_step].used = 0
+        }
+    }
+
+    /** Publish after all writers have stopped. Only the coordinator calls this method. */
+    fun publish() {
+        this.merge(0, 1)
+        this.reset_rows()
+    }
+
+    private fun merge_width(): usize {
+        var blocks: usize = 0
+        unsafe {
+            for (var i: usize = 0; i < this.writers; i += 1) blocks += this.rows[i * row_step].used
+        }
+        // Avoid a second barrier for small changes and a single hot block.
+        if (blocks < 64 || this.block_count < 8) return 1
+        val lanes = blocks / 32
+        val limit = this.block_count < this.writers ? this.block_count : this.writers
+        return lanes < limit ? lanes : limit
+    }
+
+    /** Collective barrier for concurrently running workers. Each writer must
+     * participate exactly once. Returns the number of workers used to merge.
+     * Use publish instead when workers cannot all run at the same time.
+     */
+    fun checkpoint(): usize {
+        if (this.writers == 1) {
+            this.publish()
+            return 1
+        }
+        unsafe {
+            val epoch = __atomic_load(&this.generation, memory_order.acquire)
+            val rank = __atomic_fetch_add(&this.arrived, 1 as usize, memory_order.acquire_release)
+            if (rank >= this.writers) fastfail()
+            if (rank + 1 == this.writers) {
+                val width = this.merge_width()
+                if (width == 1) this.merge(0, 1)
+                else {
+                    __atomic_store(&this.team, width, memory_order.release)
+                    if (width == this.writers) {
+                        this.merge(rank, width)
+                        discard __atomic_fetch_add(&this.finished, 1 as usize, memory_order.acquire_release)
+                    }
+                    while (__atomic_load(&this.finished, memory_order.acquire) != width) {}
+                }
+                this.reset_rows()
+                this.last_team = width
+                __atomic_store(&this.finished, 0 as usize, memory_order.relaxed)
+                __atomic_store(&this.arrived, 0 as usize, memory_order.relaxed)
+                __atomic_store(&this.team, 0 as usize, memory_order.release)
+                __atomic_store(&this.generation, epoch + 1, memory_order.release)
+                return width
+            }
+            while (__atomic_load(&this.generation, memory_order.acquire) == epoch) {
+                val width = __atomic_load(&this.team, memory_order.acquire)
+                if (rank < width) {
+                    this.merge(rank, width)
+                    discard __atomic_fetch_add(&this.finished, 1 as usize, memory_order.acquire_release)
+                    while (__atomic_load(&this.generation, memory_order.acquire) == epoch) {}
+                    return width
+                }
+            }
+            return this.last_team
+        }
+    }
+
+    ~shared_views() {
+        unsafe {
+            this.discard_rows()
+            if (this.snapshot != null) allocator<uint32>().deallocate(this.snapshot, this.width)
+            allocator<view_row>().deallocate(this.rows, this.writers * row_step)
+            allocator<int64>().deallocate(this.totals, this.keys)
+        }
+    }
+}

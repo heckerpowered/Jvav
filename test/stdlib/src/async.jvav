@@ -1,0 +1,94 @@
+namespace stdlib_tests.async_tasks
+
+import std.concurrency.async
+import std.collections
+import std.testing
+
+var calls = 0
+var observed = 0
+
+private async fun ready(value: int): awaitable<int> {
+    calls += 1
+    await sleep(0)
+    return value
+}
+
+// A synchronous test has no event loop. Keep every input immediately ready
+// and assert outside the async body so an assertion cannot hide in a handle.
+private async fun collect() {
+    val one = ready(1)
+    val two = ready(2)
+    val results = await when_all(two, one, two)
+    for (value in results) observed = observed * 10 + value
+}
+
+[test]
+fun ready_inputs_keep_argument_order_without_restarting_shared_work() {
+    discard collect()
+    assert_equals(2, calls)
+    assert_equals(212, observed)
+}
+
+enum failure { expected }
+
+private async fun reject() {
+    throw failure.expected
+}
+
+private async fun observe_failure() {
+    val task = reject()
+    observed = 1
+    try {
+        await task
+    } catch (failure.expected) {
+        observed = 2
+    }
+}
+
+[test]
+fun synchronous_failure_is_delivered_at_await() {
+    discard observe_failure()
+    assert_equals(2, observed)
+}
+
+private fun filled_queue(): async_receiver<int> {
+    val (sender, receiver) = async_queue<int>(2)
+    sender.push_async(10).result()
+    sender.push_async(20).result()
+    assert_true(sender.full())
+    return receiver
+}
+
+[test]
+fun buffered_values_remain_available_after_last_sender_leaves_scope() {
+    val receiver = filled_queue()
+    assert_true(receiver.closed())
+    assert_equals(10, receiver.pop_async().result())
+    assert_equals(20, receiver.pop_async().result())
+    assert_true(receiver.empty())
+}
+
+[test]
+fun dropping_the_receiver_releases_buffered_values() {
+    val sender = do {
+        val [sender, receiver] = async_queue<int>(1)
+        sender.push_async(10).result()
+        assert_false(receiver.empty())
+        sender
+    }
+    assert_true(sender.closed())
+    assert_equals(0 as usize, sender.size())
+}
+
+[test]
+fun event_completion_is_shared_and_idempotent() {
+    val event = async_event()
+    val first = event.wait()
+    val second = event.wait()
+    assert_false(first.done())
+    event.set()
+    event.set()
+    assert_true(first.done())
+    assert_true(second.done())
+    assert_true(event.wait().done())
+}

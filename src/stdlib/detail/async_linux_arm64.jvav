@@ -1,0 +1,5 @@
+// jvav:target linux_arm64
+namespace std.detail.native
+
+// AArch64 aligns epoll_event.data to eight bytes.
+constexpr val epoll_key_word: usize = 2

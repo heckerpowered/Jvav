@@ -1,0 +1,14 @@
+// jvav:target darwin
+namespace std.concurrency.thread.device
+
+import std.system.posix.pthread
+
+constexpr val online_processors: int = 58
+extern "C" import "libSystem.dylib!__error" fun thread_errno(): int*
+unsafe fun set_name(name: uint8*) { unsafe { discard pthread_setname_np(name as void* as view char*) } }
+unsafe fun interrupted(): bool { unsafe { return *thread_errno() == 4 } }
+
+unsafe fun create_worker(state: worker_state*, attrs: void*, entry: (void*) -> void*): bool {
+    unsafe { return pthread_create(&state.handle as void* as void**, attrs, entry, state as void*) == 0 }
+}
+unsafe fun join_worker(handle: uintptr): bool { unsafe { return pthread_join(handle as void*, null) == 0 } }

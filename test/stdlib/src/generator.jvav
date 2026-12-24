@@ -1,0 +1,65 @@
+namespace stdlib_tests.generator
+
+import std.concurrency.coroutine
+import std.collections.sequence
+import std.testing
+
+var produced = 0
+
+private fun numbers(): generator<int> {
+    var n = 0
+    while (true) {
+        produced += 1
+        yield n
+        n += 1
+    }
+}
+
+[test, timeout(5000)]
+fun iterators_start_independently_and_cache_one_element() {
+    val source = numbers()
+    val first = source.iterator()
+    val second = source.iterator()
+    assert_equals(0, produced)
+    assert_true(first.has_next())
+    assert_true(first.has_next())
+    assert_equals(1, produced)
+    assert_equals(0, first.next())
+    assert_equals(1, first.next())
+    assert_equals(0, second.next())
+    assert_equals(3, produced)
+    second.close()
+    assert_false(second.has_next())
+    assert_equals(2, first.next())
+}
+
+[test, timeout(5000)]
+fun take_limits_an_infinite_generator_without_prefetching() {
+    var sum = 0
+    for (value in numbers().as_sequence().take(4)) sum += value
+    assert_equals(6, sum)
+    assert_equals(4, produced)
+}
+
+var releases = 0
+
+class token {
+    ~token() { releases += 1 }
+}
+
+private fun tokens(): generator<token> {
+    val first = token()
+    yield first
+    produced += 1
+    yield token()
+}
+
+[test]
+fun breaking_a_loop_releases_the_frame_without_resuming_it() {
+    for (item in tokens()) {
+        assert_equals(0, releases)
+        break
+    }
+    assert_equals(1, releases)
+    assert_equals(0, produced)
+}

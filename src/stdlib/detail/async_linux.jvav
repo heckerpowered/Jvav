@@ -27,3 +27,71 @@ unsafe noexcept fun async_pause(ns: uint64) {
         discard nanosleep(&delay, null)
     }
 }
+
+extern "C" {
+    fun eventfd(initial: uint32, flags: int): int
+    fun write(fd: int, data: view void*, count: usize): isize
+    fun epoll_create1(flags: int): int
+    fun epoll_ctl(queue: int, operation: int, fd: int, event: uint32*): int
+    fun epoll_wait(queue: int, events: uint32*, count: int, timeout: int): int
+    fun close(fd: int): int
+    fun __errno_location(): int*
+}
+
+private var queue: int = -1
+
+unsafe noexcept fun close_reactor() {
+    unsafe { if (queue >= 0) discard close(queue) }
+    queue = -1
+}
+
+unsafe noexcept fun register_exit(source: uintptr, key: uintptr, registration: uintptr*, worker: bool): bool {
+    unsafe {
+        if (queue < 0) queue = epoll_create1(0x80000) // EPOLL_CLOEXEC
+        if (queue < 0) return false
+        // pidfd_open has syscall number 434 on Linux x86-64 and AArch64.
+        // Use the kernel ABI so this does not require the glibc wrapper.
+        val fd = worker ? eventfd(0, 0x80000) as int64 : __syscall3(434, source, 0, 0)
+        if (fd < 0) return false
+        var event: uint32[4] = {}
+        event[0] = 1 // EPOLLIN
+        event[epoll_key_word] = key as uint32
+        event[epoll_key_word + 1] = (key >> 32) as uint32
+        if (epoll_ctl(queue, 1, fd as int, &event[0]) != 0) {
+            discard close(fd as int)
+            return false
+        }
+        *registration = fd as uintptr
+        return true
+    }
+}
+
+unsafe noexcept fun unregister_exit(registration: uintptr, worker: bool, delivered: bool) {
+    // Closing the sole pidfd or eventfd also removes it from the epoll set.
+    unsafe { discard close(registration as int) }
+}
+
+unsafe noexcept fun wait_event(delay: uint64): uintptr {
+    var timeout = -1
+    if (delay != uint64.max_value) {
+        var ms = delay / 1000000
+        if (delay % 1000000 != 0) ms += 1
+        timeout = ms > int.max_value as uint64 ? int.max_value : ms as int
+    }
+    var event: uint32[4] = {}
+    unsafe {
+        val count = epoll_wait(queue, &event[0], 1, timeout)
+        if (count < 0 && *__errno_location() != 4) fastfail()
+        if (count <= 0) return 0
+        return (event[epoll_key_word + 1] as uintptr << 32) | (event[epoll_key_word] as uintptr)
+    }
+}
+
+unsafe noexcept fun post_worker(registration: uintptr) {
+    unsafe {
+        val one: uint64 = 1
+        var n = write(registration as int, &one as view void*, 8)
+        while (n < 0 && *__errno_location() == 4) n = write(registration as int, &one as view void*, 8)
+        if (n != 8) fastfail()
+    }
+}

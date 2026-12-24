@@ -1,0 +1,89 @@
+// jvav:target desktop
+namespace std.concurrency.thread.device
+
+import std.concurrency.async
+import std.concurrency.completion
+import std.concurrency.thread
+import std.memory.buffer
+import std.memory.resource
+import std.runtime
+
+extern "C" fun jvav_thread_execute(job: view void*): int
+
+class thread_action<F> { val action: F }
+
+struct worker_state {
+    var job: view void*
+    var name: uint8*
+    var handle: uintptr
+    var id: uintptr
+    var error: int
+    var phase: uint32
+    var registration: uintptr
+}
+
+class native_thread {
+    private val state: worker_state*
+    // Keep the C string alive until the entry point has read it.
+    private val name: byte_array
+    private mut var joined = false
+    private mut var signal: awaitable<void>? = null
+
+    friend(launch) private native_thread(state: worker_state*, name: byte_array) {
+        this.state = state
+        this.name = name
+    }
+
+    val id: uintptr get() { unsafe { return this.state.id } }
+
+    fun completion(): awaitable<void> {
+        if (this.joined) return sleep(0)
+        if (this.signal != null) return this.signal!!
+        unsafe {
+            val watch = subscribe_exit(this.state.handle, true)
+            if (watch.failed) throw thread_error.wait_failed
+            this.signal = watch.event.wait()
+            arm(this.state, watch.registration)
+            return watch.event.wait()
+        }
+    }
+
+    private fun reap(): bool {
+        unsafe {
+            if (!join_worker(this.state.handle)) return false
+            this.joined = true
+            if (this.signal != null) notify_exit(this.state.handle, true)
+            release_worker(this.state.handle)
+            return true
+        }
+    }
+
+    fun join() {
+        if (!this.joined && !this.reap()) throw thread_error.wait_failed
+    }
+
+    fun finish() {
+        if (this.joined) return
+        unsafe { if (!this.reap() || this.state.error != 0) fastfail() }
+    }
+
+    ~native_thread() {
+        this.finish()
+        unsafe { heap.deallocate(this.state as void*, sizeof(worker_state), alignof(worker_state)) }
+    }
+}
+
+unsafe fun launch(job: view void*, name: string_view, stack_size: usize): native_thread {
+    val text = byte_array(name.size() + 1)
+    for (var i: usize = 0; i < name.size(); i += 1) if (name[i] == 0) throw thread_error.invalid_argument
+    text.put(0, name.as_bytes())
+    unsafe {
+        val state = heap.allocate(sizeof(worker_state), alignof(worker_state)) as worker_state*
+        *state = worker_state(job, text.writable.data, 0, 0, 0, 0, 0)
+        if (!start_worker(state, stack_size)) {
+            heap.deallocate(state as void*, sizeof(worker_state), alignof(worker_state))
+            throw thread_error.start_failed
+        }
+        return native_thread(state, text)
+    }
+}

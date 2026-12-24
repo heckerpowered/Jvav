@@ -1,0 +1,5 @@
+// jvav:target linux_x86_64
+namespace std.detail.native
+
+// x86-64 packs epoll_event.data immediately after events.
+constexpr val epoll_key_word: usize = 1

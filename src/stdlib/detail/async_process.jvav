@@ -1,0 +1,14 @@
+// jvav:target desktop
+import std.detail.native
+
+unsafe noexcept fun jvav_async_watch(source: uintptr, key: uintptr, registration: uintptr*, worker: int, callback: deliver_event): int {
+    unsafe { return add_exit(source, key, registration, worker != 0, callback) }
+}
+
+unsafe noexcept fun jvav_async_unwatch(registration: uintptr, worker: int, delivered: int) {
+    unsafe { remove_exit(registration, worker != 0, delivered != 0) }
+}
+
+unsafe noexcept fun jvav_async_post(registration: uintptr) {
+    unsafe { post_worker(registration) }
+}

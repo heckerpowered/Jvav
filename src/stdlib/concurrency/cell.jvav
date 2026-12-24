@@ -1,0 +1,173 @@
+namespace std.concurrency.atomic
+
+import std.meta
+import std.runtime
+
+private constexpr fun pointer_value<U>(value: U*): bool = true
+private constexpr fun view_pointer_value<U>(value: view U*): bool = true
+
+/** Naturally aligned values supported by native atomics on x86-64 and AArch64. */
+concept atomic_value<T>(value: T) = is_one_of<T, bool, int8, uint8, int16, uint16, int32, uint32, int64, uint64>() || requires { pointer_value(value) } || requires { view_pointer_value(value) }
+
+/** True when this value type can be used without a lock or an external atomic runtime. */
+consteval fun is_always_lock_free<T>(): bool = atomic_value<T>
+
+private forceinline fun failure_order(order: memory_order): memory_order {
+    if (order == memory_order.release) return memory_order.relaxed
+    if (order == memory_order.acquire_release) return memory_order.acquire
+    return order
+}
+
+/**
+ * Borrows an existing, naturally aligned word. The caller keeps the storage alive
+ * and uses only atomic accesses to that word for the duration of the borrow.
+ * Copies refer to the same word. The operations do not protect a pointer's target.
+ */
+struct atomic_ref<T: atomic_value<T>> {
+    private val address: T*
+
+    private atomic_ref(address: T*) { this.address = address }
+
+    /** Requires a live, writable, naturally aligned T for every use of the result. */
+    static unsafe inline fun from_pointer(address: T*): atomic_ref<T> {
+        unsafe {
+            if (address == null || address as uintptr % alignof(T) != 0) fastfail()
+            return atomic_ref<T>(address)
+        }
+    }
+
+    view fun is_lock_free(): bool = true
+
+    /** Load with relaxed, acquire or sequentially consistent ordering. */
+    forceinline view fun load(order: memory_order = memory_order.sequentially_consistent): T {
+        unsafe { return __atomic_load(this.address, order) }
+    }
+
+    /** Store with relaxed, release or sequentially consistent ordering. */
+    forceinline view fun store(value: T, order: memory_order = memory_order.sequentially_consistent) {
+        unsafe { __atomic_store(this.address, value, order) }
+    }
+
+    /** Returns the previous value. */
+    forceinline view fun exchange(value: T, order: memory_order = memory_order.sequentially_consistent): T {
+        unsafe { return __atomic_exchange(this.address, value, order) }
+    }
+
+    /** Strong exchange. Failure drops the release part of order. */
+    forceinline view fun compare_exchange(expected: T, desired: T, order: memory_order = memory_order.sequentially_consistent): T {
+        unsafe { return __atomic_compare_exchange(this.address, expected, desired, order, failure_order(order)) }
+    }
+
+    /** Returns the observed value. Failure is a load no stronger than success. */
+    forceinline view fun compare_exchange(expected: T, desired: T, success: memory_order, failure: memory_order): T {
+        unsafe { return __atomic_compare_exchange(this.address, expected, desired, success, failure) }
+    }
+
+    /** Applies the integer operation and returns the previous value. */
+    forceinline view fun fetch_add(operand: T, order: memory_order = memory_order.sequentially_consistent): T {
+        unsafe { return __atomic_fetch_add(this.address, operand, order) }
+    }
+
+    /** Applies the integer operation and returns the previous value. */
+    forceinline view fun fetch_sub(operand: T, order: memory_order = memory_order.sequentially_consistent): T {
+        unsafe { return __atomic_fetch_sub(this.address, operand, order) }
+    }
+
+    /** Applies the integer operation and returns the previous value. */
+    forceinline view fun fetch_and(operand: T, order: memory_order = memory_order.sequentially_consistent): T {
+        unsafe { return __atomic_fetch_and(this.address, operand, order) }
+    }
+
+    /** Applies the integer operation and returns the previous value. */
+    forceinline view fun fetch_or(operand: T, order: memory_order = memory_order.sequentially_consistent): T {
+        unsafe { return __atomic_fetch_or(this.address, operand, order) }
+    }
+
+    /** Applies the integer operation and returns the previous value. */
+    forceinline view fun fetch_xor(operand: T, order: memory_order = memory_order.sequentially_consistent): T {
+        unsafe { return __atomic_fetch_xor(this.address, operand, order) }
+    }
+}
+
+/**
+ * A noncopyable, inline atomic word. Initialize before publication and use var
+ * for writable storage. All operations default to sequential consistency.
+ * Invalid dynamic order combinations trap before accessing storage.
+ */
+struct atomic<T: atomic_value<T>>(private var value: T) {
+    atomic(view source: atomic<T>) = delete
+    atomic(move source: atomic<T>) = delete
+
+    view fun is_lock_free(): bool = true
+
+    /** Reads the value with relaxed, acquire or sequentially consistent ordering. */
+    forceinline view fun load(order: memory_order = memory_order.sequentially_consistent): T {
+        unsafe { return __atomic_load(&this.value, order) }
+    }
+
+    /** Writes the value with relaxed, release or sequentially consistent ordering. */
+    forceinline mut fun store(value: T, order: memory_order = memory_order.sequentially_consistent) {
+        unsafe { __atomic_store(&this.value, value, order) }
+    }
+
+    /** Replaces the value and returns its previous contents. */
+    forceinline mut fun exchange(value: T, order: memory_order = memory_order.sequentially_consistent): T {
+        unsafe { return __atomic_exchange(&this.value, value, order) }
+    }
+
+    /** Replaces on equality and returns the observed value. Failure drops release ordering. */
+    forceinline mut fun compare_exchange(expected: T, desired: T, order: memory_order = memory_order.sequentially_consistent): T {
+        unsafe { return __atomic_compare_exchange(&this.value, expected, desired, order, failure_order(order)) }
+    }
+
+    /** Failure must be a load order no stronger than the success order. */
+    forceinline mut fun compare_exchange(expected: T, desired: T, success: memory_order, failure: memory_order): T {
+        unsafe { return __atomic_compare_exchange(&this.value, expected, desired, success, failure) }
+    }
+
+    /** Applies the integer operation and returns the previous value. */
+    forceinline mut fun fetch_add(operand: T, order: memory_order = memory_order.sequentially_consistent): T {
+        unsafe { return __atomic_fetch_add(&this.value, operand, order) }
+    }
+
+    /** Applies the integer operation and returns the previous value. */
+    forceinline mut fun fetch_sub(operand: T, order: memory_order = memory_order.sequentially_consistent): T {
+        unsafe { return __atomic_fetch_sub(&this.value, operand, order) }
+    }
+
+    /** Applies the integer operation and returns the previous value. */
+    forceinline mut fun fetch_and(operand: T, order: memory_order = memory_order.sequentially_consistent): T {
+        unsafe { return __atomic_fetch_and(&this.value, operand, order) }
+    }
+
+    /** Applies the integer operation and returns the previous value. */
+    forceinline mut fun fetch_or(operand: T, order: memory_order = memory_order.sequentially_consistent): T {
+        unsafe { return __atomic_fetch_or(&this.value, operand, order) }
+    }
+
+    /** Applies the integer operation and returns the previous value. */
+    forceinline mut fun fetch_xor(operand: T, order: memory_order = memory_order.sequentially_consistent): T {
+        unsafe { return __atomic_fetch_xor(&this.value, operand, order) }
+    }
+}
+
+/** A lock-free flag, initially clear. Each test_and_set returns the previous bit. */
+struct atomic_flag {
+    private var bit: bool = false
+
+    atomic_flag() {}
+    atomic_flag(view source: atomic_flag) = delete
+    atomic_flag(move source: atomic_flag) = delete
+
+    forceinline view fun test(order: memory_order = memory_order.sequentially_consistent): bool {
+        unsafe { return __atomic_load(&this.bit, order) }
+    }
+
+    forceinline mut fun test_and_set(order: memory_order = memory_order.sequentially_consistent): bool {
+        unsafe { return __atomic_exchange(&this.bit, true, order) }
+    }
+
+    forceinline mut fun clear(order: memory_order = memory_order.sequentially_consistent) {
+        unsafe { __atomic_store(&this.bit, false, order) }
+    }
+}

@@ -1,0 +1,81 @@
+// jvav:target desktop
+namespace std.concurrency.completion
+
+import std.collections
+import std.concurrency.async
+import std.runtime
+
+extern "C" {
+    fun jvav_async_watch(source: uintptr, key: uintptr, registration: uintptr*, worker: int, callback: (uintptr) -> void): int
+    fun jvav_async_unwatch(registration: uintptr, worker: int, delivered: int)
+}
+
+class exit_watch {
+    val source: uintptr
+    val key: uintptr
+    val worker: bool
+    var failed = false
+    val event = async_event()
+    var registration: uintptr = 0
+    var subscribers: usize = 1
+}
+
+private val watches = vector<exit_watch>()
+private var generation: uintptr = 0
+
+private noexcept fun detach(index: usize, delivered: bool) {
+    val watch = watches.swap_remove(index)
+    unsafe { jvav_async_unwatch(watch.registration, watch.worker ? 1 : 0, delivered ? 1 : 0) }
+    watch.event.set()
+}
+
+// A queued notification can outlive a timeout or PID reuse. Only pass a
+// generation number across the native boundary, never a managed pointer.
+private noexcept fun detach_key(key: uintptr, delivered: bool) {
+    for (var i: usize = 0; i < watches.size(); i += 1) {
+        if (watches[i].key == key) {
+            detach(i, delivered)
+            return
+        }
+    }
+}
+
+private noexcept fun deliver_exit(key: uintptr) = detach_key(key, true)
+
+// Synchronous observation can reap a child before the event is delivered.
+fun notify_exit(source: uintptr, worker: bool = false) {
+    for (var i: usize = 0; i < watches.size(); i += 1) {
+        if (watches[i].source == source && watches[i].worker == worker) {
+            detach(i, false)
+            return
+        }
+    }
+}
+
+fun subscribe_exit(source: uintptr, worker: bool = false): exit_watch {
+    for (watch in watches) {
+        if (watch.source == source && watch.worker == worker) {
+            watch.subscribers += 1
+            return watch
+        }
+    }
+    generation += 1
+    if (generation == 0) fastfail()
+    val watch = exit_watch(source, generation, worker)
+    var registration: uintptr = 0
+    unsafe {
+        if (jvav_async_watch(source, generation, &registration, worker ? 1 : 0, deliver_exit) == 0) {
+            watch.failed = true
+            watch.event.set()
+            return watch
+        }
+    }
+    watch.registration = registration
+    watches.push_back(watch)
+    return watch
+}
+
+fun withdraw_exit(watch: mut exit_watch) {
+    watch.subscribers -= 1
+    if (watch.subscribers == 0) detach_key(watch.key, false)
+}

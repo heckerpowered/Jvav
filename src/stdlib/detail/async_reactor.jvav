@@ -1,0 +1,41 @@
+// jvav:target desktop
+namespace std.detail.native
+
+import std.runtime
+
+using deliver_event = (uintptr) -> void
+private var deliver: deliver_event = null
+private var registrations: usize = 0
+
+unsafe noexcept fun add_exit(source: uintptr, key: uintptr, registration: uintptr*, worker: bool, callback: deliver_event): int {
+    unsafe {
+        if (!register_exit(source, key, registration, worker)) {
+            if (registrations == 0) close_reactor()
+            return 0
+        }
+        deliver = callback
+        registrations += 1
+        return 1
+    }
+}
+
+unsafe noexcept fun remove_exit(registration: uintptr, worker: bool, delivered: bool) {
+    unsafe {
+        unregister_exit(registration, worker, delivered)
+        registrations -= 1
+        if (registrations == 0) close_reactor()
+    }
+}
+
+unsafe noexcept fun async_events(delay: uint64) {
+    unsafe {
+        if (registrations == 0) {
+            if (delay == uint64.max_value) fastfail()
+            if (delay != 0) async_pause(delay)
+            return
+        }
+        val key = wait_event(delay)
+        val dispatch = deliver
+        if (key != 0) dispatch(key)
+    }
+}

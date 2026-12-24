@@ -1,0 +1,254 @@
+// jvav:target desktop
+namespace std.detail.native
+
+import std.concurrency.atomic
+import std.memory
+import std.memory.resource
+import std.runtime
+
+// Lock order is overflow then heap. No allocator or counter lock covers
+// user cleanup, callbacks, or recursive releases. Separate hot size classes.
+private var pool_locks: uint32[10368] = {}
+private var overflow_lock: uint32 = 0
+private var heap_lock: uint32 = 0
+
+private unsafe noexcept fun enter(lock: uint32*) {
+    unsafe {
+        while (__atomic_exchange(lock, 1 as uint32, memory_order.acquire) != 0) {
+            while (__atomic_load(lock, memory_order.relaxed) != 0) {}
+        }
+    }
+}
+
+private unsafe noexcept fun leave(lock: uint32*) {
+    unsafe { __atomic_store(lock, 0 as uint32, memory_order.release) }
+}
+
+noexcept fun lock_heap() { unsafe { enter(&heap_lock) } }
+noexcept fun unlock_heap() { unsafe { leave(&heap_lock) } }
+
+noexcept fun lock_pool(key: usize) {
+    val index = key * 32
+    if (index >= pool_locks.length) fastfail()
+    unsafe { enter(&pool_locks[index]) }
+}
+
+noexcept fun unlock_pool(key: usize) {
+    val index = key * 32
+    if (index >= pool_locks.length) fastfail()
+    unsafe { leave(&pool_locks[index]) }
+}
+
+// A saturated byte represents 255 additional owners plus 64 per high
+// digit. Move a whole digit at a time, with different thresholds for
+// carrying and borrowing. This keeps a hot count off the shared list.
+private unsafe noexcept fun change_saturated<T>(owner: object_header*, cell: T*, value: T, unit: T, adding: bool): bool {
+    unsafe {
+        enter(&overflow_lock)
+        val current = __atomic_load(cell, memory_order.acquire)
+        if (current == value) {
+            if (unit == 1) {
+                if (adding) {
+                    retain_overflow(owner)
+                    __atomic_store(cell, 192 as T, memory_order.release)
+                } else __atomic_store(cell, 254 as T, memory_order.release)
+            } else if (adding) retain_overflow(owner)
+            else if (!drop_overflow(owner)) __atomic_store(cell, value - unit, memory_order.release)
+        }
+        leave(&overflow_lock)
+        return current == value
+    }
+}
+
+private unsafe noexcept fun borrow_digit(owner: object_header*, cell: uint8*): bool {
+    unsafe {
+        enter(&overflow_lock)
+        // Freeze at saturation before touching the high digit. Other
+        // operations seeing 255 must take this lock and recheck.
+        val seen = __atomic_compare_exchange(cell, 128 as uint8, 255 as uint8, memory_order.acquire_release, memory_order.acquire)
+        if (seen == 128) {
+            val next: uint8 = drop_overflow(owner) ? 191 : 127
+            __atomic_store(cell, next, memory_order.release)
+        }
+        leave(&overflow_lock)
+        return seen == 128
+    }
+}
+
+// The caller holds a live reference. Zero extra owners therefore means
+// exclusive ownership on release. Acquire observes all prior decrements.
+private unsafe noexcept fun change_count<T>(owner: object_header*, cell: T*, unit: T, limit: T, adding: bool): bool {
+    unsafe {
+        var value = __atomic_load(cell, memory_order.acquire)
+        while (true) {
+            if (unit != 1 && value == 0) return false
+            if (!adding && value < unit) return true
+            if (unit == 1 && !adding && value == 128) {
+                if (borrow_digit(owner, cell as void* as uint8*)) return false
+                value = __atomic_load(cell, memory_order.acquire)
+            } else if (value >= limit) {
+                if (change_saturated(owner, cell, value, unit, adding)) return false
+                value = __atomic_load(cell, memory_order.acquire)
+            } else {
+                val next = adding ? value + unit : value - unit
+                val seen = __atomic_compare_exchange(cell, value, next, memory_order.acquire_release, memory_order.acquire)
+                if (seen == value) return false
+                value = seen
+            }
+        }
+    }
+}
+
+unsafe noexcept fun change_shared(owner: object_header*, adding: bool): bool {
+    if (owner == null) return false
+    unsafe {
+        if ((owner as uintptr & 1) != 0) return change_count(owner, side_counter(owner), 1 as uint8, 255 as uint8, adding)
+        return change_count(owner, &owner.state, owner_unit, count_mask, adding)
+    }
+}
+
+// Use one CAS when the entire change fits in the ordinary count. Leave
+// saturation, side digits and the last release to the existing protocol.
+unsafe noexcept fun change_many(owner: object_header*, adding: bool, count: usize): bool {
+    if ((owner as uintptr & 1) != 0 || count > 0xffffff) return false
+    unsafe {
+        val amount = count as uint32 * owner_unit
+        var state = __atomic_load(&owner.state, memory_order.acquire)
+        while (true) {
+            if (state == 0) return true
+            val extra = state & count_mask
+            if (extra == count_mask || (adding ? amount > count_mask - extra : amount > extra)) return false
+            val next = adding ? state + amount : state - amount
+            val seen = __atomic_compare_exchange(&owner.state, state, next, memory_order.acquire_release, memory_order.acquire)
+            if (seen == state) return true
+            state = seen
+        }
+    }
+}
+
+// Admission happens only after the caller has finished its last store.
+// No user code or scheduling callback occurs between joining and leaving.
+// The first partition to finish seals the group. Nobody waits for a
+// hypothetical writer, including threads that skip the loop entirely.
+struct merge_group {
+    var heads: owner_change**
+    var next: merge_group*
+    var writers: usize
+    var ready: usize
+    var retained: usize
+    var released: usize
+    var departed: usize
+}
+
+private var admission: uint32 = 0
+private var gathering: merge_group* = null
+
+private unsafe noexcept fun meet(counter: usize*, writers: usize) {
+    unsafe {
+        discard __atomic_fetch_add(counter, 1 as usize, memory_order.acquire_release)
+        while (__atomic_load(counter, memory_order.acquire) != writers) {}
+    }
+}
+
+// Only the owner of a hash partition combines and applies its balances.
+// The number of partitions controls parallel work, never group membership.
+private unsafe noexcept fun reduce_partitions(group: merge_group*, rank: usize, partitions: usize, capacity: usize): owner_change* {
+    if (rank >= partitions) return null
+    // Each node belongs to exactly one lane. Relink it in place instead
+    // of allocating, growing and copying a second log during the barrier.
+    val bytes = capacity * sizeof(owner_change*)
+    unsafe {
+        val buckets = heap.allocate(bytes, alignof(owner_change*)) as owner_change**
+        if (buckets == null) fastfail()
+        fill_bytes(buckets as void* as uint8*, 0, bytes)
+        for (var lane = rank; lane < partitions; lane += group.writers) {
+            var input = group
+            while (input != null) {
+                var entry = input.heads[lane]
+                while (entry != null) {
+                    val next = entry.next
+                    val hash = owner_hash(entry.owner)
+                    val key = (hash ^ (hash / partitions)) & (capacity - 1)
+                    var match = buckets[key]
+                    while (match != null && match.owner != entry.owner) match = match.next
+                    if (match == null) {
+                        entry.next = buckets[key]
+                        buckets[key] = entry
+                    } else match.delta += entry.delta
+                    entry = next
+                }
+                input = input.next
+            }
+        }
+        var pending: owner_change* = null
+        for (var i: usize = 0; i < capacity; i += 1) {
+            var entry = buckets[i]
+            while (entry != null) {
+                val next = entry.next
+                if (entry.delta > 0) apply_change(entry.owner, entry.delta)
+                if (entry.delta < 0) {
+                    entry.next = pending
+                    pending = entry
+                }
+                entry = next
+            }
+        }
+        heap.deallocate(buckets as void*, bytes, alignof(owner_change*))
+        return pending
+    }
+}
+
+unsafe noexcept fun merge_owners(log: ownership_log*) {
+    val partitions: usize = 64
+    val bytes = sizeof(merge_group) + partitions * sizeof(owner_change*)
+    unsafe {
+        val input = heap.allocate(bytes, alignof(merge_group)) as merge_group*
+        if (input == null) fastfail()
+        fill_bytes(input as void* as uint8*, 0, bytes)
+        input.heads = (input as uintptr + sizeof(merge_group)) as owner_change**
+        enter(&admission)
+        if (gathering == null) gathering = input
+        else {
+            input.next = gathering.next
+            gathering.next = input
+        }
+        val group = gathering
+        val rank = group.writers
+        group.writers += 1
+        leave(&admission)
+
+        for (var i: usize = 0; i < log.capacity; i += 1) {
+            val entry = &log.entries[i]
+            if (entry.delta == 0) continue
+            val lane = owner_hash(entry.owner) & (partitions - 1)
+            entry.next = input.heads[lane]
+            input.heads[lane] = entry
+        }
+
+        enter(&admission)
+        if (gathering == group) gathering = null
+        val writers = group.writers
+        leave(&admission)
+        if (writers == 1) {
+            heap.deallocate(input as void*, bytes, alignof(merge_group))
+            apply_owners(log, true)
+            apply_owners(log, false)
+            return
+        }
+
+        meet(&group.ready, writers)
+        var pending = reduce_partitions(group, rank, partitions, log.capacity)
+        meet(&group.retained, writers)
+        while (pending != null) {
+            apply_change(pending.owner, pending.delta)
+            pending = pending.next
+        }
+        meet(&group.released, writers)
+        // The first writer owns the group counters. After the last
+        // departure it is safe to reclaim even the barrier counters.
+        if (rank == 0) {
+            while (__atomic_load(&group.departed, memory_order.acquire) != writers - 1) {}
+        } else discard __atomic_fetch_add(&group.departed, 1 as usize, memory_order.acquire_release)
+        heap.deallocate(input as void*, bytes, alignof(merge_group))
+    }
+}
