@@ -10,7 +10,7 @@
 .showcase .jvav-screen { width: min(100%, calc(max(100svh - var(--site-header-height, 44px), 410px) * 16 / 9), 1387px); }
 .story-layout { width: min(82%, 1160px); height: 100%; margin: auto; display: grid; grid-template-columns: 47% 53%; align-items: center; }
 .story-copy h2 { font-size: clamp(38px, 4.75vw, 76px); line-height: 1.14; letter-spacing: -.055em; font-weight: 650; text-wrap: balance; }
-.story-copy:lang(en) h2 { font-size: clamp(2rem, 4.55vw, 4.25rem); line-height: 1.04; }
+.story-copy:lang(en) h2 { font-size: clamp(1.75rem, 3.55vw, 3.125rem); line-height: 1.08; letter-spacing: -.015em; }
 .story-copy p { max-width: min(90%, 23em); margin-top: clamp(16px, 1.8vw, 28px); font-size: clamp(15px, 1.27vw, 21px); line-height: 1.67; opacity: .78; }
 .story-copy a { display: inline-flex; align-items: center; gap: .5em; min-height: 42px; margin-top: clamp(12px, 1.4vw, 24px); font-size: clamp(15px, 1.15vw, 18px); font-weight: 550; color: var(--story-accent); }
 .story-copy a:hover { text-decoration: underline; text-underline-offset: .23em; }
@@ -80,6 +80,7 @@
   }
   .story-copy { min-width: 0; }
   .story-copy h2, .story-copy:lang(en) h2 { font-size: clamp(1.8rem, 8.6vw, 2.85rem); line-height: 1.11; }
+  .story-copy:lang(en) h2 { font-size: clamp(1.6rem, 8vw, 2.85rem); }
   .story-copy:lang(zh) h2 { line-height: 1.2; letter-spacing: -.035em; }
   .story-copy p { max-width: 24em; font-size: .9375rem; line-height: 1.55; margin: .85rem auto 0; text-wrap: pretty; }
   .story-copy a { min-height: 44px; margin-top: .25rem; }
