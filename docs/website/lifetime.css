@@ -10,7 +10,7 @@
   transform: scale(.0625);
   transform-origin: top left;
 }
-.lifetime-table {
+.feature-demo {
   margin: 0;
   min-width: 0;
   padding: clamp(1.4rem, 2.6vw, 2.25rem) clamp(1rem, 3vw, 2.75rem);
@@ -21,7 +21,7 @@
 }
 .lifetime-table:has([value="return"]:checked) .drink-here,
 .lifetime-table:has([value="local"]:checked) .take-cup { display: none; }
-.lifetime-code {
+.demo-code {
   margin: 1.4rem 0;
   padding: 1.1rem 1.4rem;
   overflow-x: auto;
@@ -31,8 +31,8 @@
   font-size: clamp(.8125rem, 1.1vw, .95rem);
   line-height: 1.55;
 }
-.lifetime-code b { color: #7243a7; font-weight: 500; }
-.lifetime-code mark { background: #e2ecff; color: #1944b0; border-radius: .25rem; padding: .12em .25em; margin-inline: -.25em; }
+.demo-code b { color: #7243a7; font-weight: 500; }
+.demo-code mark { background: #e2ecff; color: #1944b0; border-radius: .25rem; padding: .12em .25em; margin-inline: -.25em; }
 .lifetime-chart { --label: clamp(5rem, 8vw, 6.75rem); }
 .lifetime-axis { margin-left: var(--label); display: grid; grid-template-columns: 1fr 1fr; color: #53627c; font-size: .8rem; }
 .lifetime-row { display: grid; grid-template-columns: var(--label) 1fr; align-items: center; height: 3.1rem; }
@@ -55,14 +55,25 @@
   background: linear-gradient(115deg, #547aff, #284cc6);
   color: white;
 }
-.lifetime-table figcaption { font-size: .9rem; line-height: 1.65; margin-top: .9rem; color: #46597b; text-wrap: pretty; }
+.feature-demo figcaption { font-size: .9rem; line-height: 1.65; margin-top: .9rem; color: #46597b; text-wrap: pretty; }
 @media (prefers-reduced-motion: no-preference) {
   .cup-track > span { transition: width .38s ease, padding-left .38s ease; }
 }
 @media (max-width: 420px) {
   .lifetime-axis, .lifetime-track > span { font-size: .72rem; }
-  .lifetime-table .layout-switch span { padding-inline: .65rem; }
+  .feature-demo .layout-switch span { padding-inline: .65rem; }
   .lifetime-row code { font-size: .8rem; }
   .lifetime-chart { --label: 4.4rem; }
-  .lifetime-code { padding: 1rem; }
+  .demo-code { padding: 1rem; }
+}
+
+.exception-example figcaption { display: grid; }
+.exception-example .handler-lines { display: inline-grid; vertical-align: top; }
+.exception-example :is(.caught, .uncaught) { grid-area: 1 / 1; }
+.exception-example:not(:has([value="catch"]:checked)) .caught,
+.exception-example:has([value="catch"]:checked) .uncaught { visibility: hidden; }
+.exception-example mark { background: #ffe5e3; color: #9e2d28; }
+.exception-example:has([value="catch"]:checked) mark { background: #d8f5ea; color: #11694c; }
+@media (max-width: 375px) {
+  .exception-example .demo-code { font-size: .75rem; padding-inline: .75rem; }
 }

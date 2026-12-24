@@ -1,0 +1,49 @@
+@media (max-width: 760px) {
+  .site-header .menu-toggle { min-width: 44px; }
+  .site-header .navigation { padding-inline: 1.25rem .5rem; }
+  .has-js .navigation-links { padding: 1.25rem 1.25rem max(2rem, env(safe-area-inset-bottom)); }
+  .has-js .navigation-links a { min-height: 3.75rem; font-size: clamp(1.4rem, 6vw, 1.85rem); }
+  .site-footer { gap: .5rem; padding-bottom: max(1.25rem, env(safe-area-inset-bottom)); }
+  .language-options a { min-height: 44px; }
+  .hero-description { max-width: 23em; text-wrap: balance; }
+  .hero-status, .feature-copy h3, .faq-entry dt { text-wrap: balance; }
+  .hero-actions > a, .feature-copy .clause-link, .tour-contents a, .package-links a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+  }
+  .hero-actions { gap: .5rem 1rem; }
+  .state-art[data-stage="initial"] .surface-reset { display: none; }
+  .language-feature { padding-block: 2.8rem; gap: 1.5rem; }
+  .feature-copy .feature-lead { margin-top: 1rem; font-size: 1rem; }
+  .feature-copy .clause-link { margin-top: .75rem; }
+  .layout-switch span { min-height: 2.5rem; display: grid; place-items: center; }
+  .layout-key { flex-wrap: wrap; row-gap: .5rem; }
+  .faq-section { padding-block: 3rem; }
+  .faq-entry dt { font-size: 1.1rem; }
+  .faq-entry dd { margin-top: .6rem; overflow-wrap: anywhere; }
+  .faq-entry + .faq-entry { --faq-entry-gap: 1.125rem; }
+  .faq-entry:lang(zh) dd { line-height: 1.8; }
+  .tour-contents { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 1rem; }
+  .tour-contents p { grid-column: 1/-1; }
+  .tour-contents a { padding-block: .5rem; }
+  .tour-body, .setup-section > *, .install-examples, .capability-panel { min-width: 0; }
+  .tour-body h2, .setup-copy h2, .page-introduction h1 { text-wrap: balance; }
+  .package-table { font-size: .875rem; }
+  .package-table a { min-width: 44px; min-height: 44px; white-space: nowrap; }
+  .package-table th span { display: block; margin: .2rem 0 0; font-size: .8125rem; }
+  .package-table :is(th, td) + :is(th, td) { padding-left: .45rem; }
+  .install-examples a { white-space: normal; }
+  .snippet pre, .feature-example pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+}
+@media (max-width: 375px) {
+  .hero-actions .button { padding-inline: .9rem; }
+  .feature-copy h3 { font-size: 1.75rem; }
+  .document-preview { padding: 1.25rem; }
+  .document-title { font-size: 3.2rem; }
+  .lifetime-table { padding-inline: .75rem; }
+  .lifetime-chart { --label: 3.8rem; }
+  .lifetime-row svg { width: 37%; }
+  .lifetime-track > span { white-space: normal; }
+  .package-table { font-size: .8125rem; }
+}

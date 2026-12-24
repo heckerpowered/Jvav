@@ -521,12 +521,17 @@ html:lang(zh) .capability-heading :is(h2, h3) { line-height: 1.2; letter-spacing
   .hero[data-visual="optics"] .hero-description, .hero[data-visual="optics"] .state-art-footer { color: #e0e8e1; }
 }
 </style>
-<link rel="stylesheet" href="film/promo.css"><script defer src="film/promo.js"></script><link rel="stylesheet" href="site-header.css">
+<link rel="stylesheet" href="film/promo.css">
+<link rel="stylesheet" href="film/showcase.css?v=2">
+<script defer src="film/showcase.js"></script>
+<script defer src="film/spring-frame.js"></script>
+<link rel="stylesheet" href="site-header.css">
 <link rel="stylesheet" href="integer-width.css">
 <link rel="stylesheet" href="array-layout.css">
-<link rel="stylesheet" href="lifetime.css?v=3">
+<link rel="stylesheet" href="lifetime.css?v=4">
 <link rel="stylesheet" href="qa.css?v=5">
 <script defer src="integer-width.js"></script>
+<link rel="stylesheet" href="mobile.css">
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
@@ -546,18 +551,77 @@ html:lang(zh) .capability-heading :is(h2, h3) { line-height: 1.2; letter-spacing
   </header>
 
   <main id="main">
-    <!-- film --><section class="jvav-film" aria-label="A conversation with Jvav">
+    <section class="showcase" aria-label="Explore Jvav" aria-roledescription="carousel">
+      <div class="showcase-stage">
+        <div class="showcase-slide" id="story-film" role="group" aria-label="Jvav film">
+          <!-- film --><section class="jvav-film" aria-label="A conversation with Jvav">
     <div class="jvav-screen">
-      <video preload="metadata" muted playsinline disablepictureinpicture poster="film/promo.webp" aria-label="A silent conversation between a visitor and Jvav" src="film/promo-en.mp4"></video>
-      <button type="button" class="jvav-toggle" aria-label="Play"><svg viewBox="0 0 24 24" aria-hidden="true"></svg></button>
-      <div class="jvav-outro" data-start="60.0" hidden>
+      <video autoplay muted playsinline disablepictureinpicture poster="film/spring-en.webp" aria-label="A silent conversation between a visitor and Jvav" src="film/spring-en.mp4"></video>
+      <div class="jvav-outro" data-start="68.703" hidden>
         <a href="download/index.html" aria-label="Download"></a>
         <a href="tour/index.html" aria-label="Documentation"></a>
         <a href="https://github.com/heckerpowered/Jvav" aria-label="GitHub"></a>
       </div>
     </div>
-    <a class="jvav-transcript" href="film/promo-en.txt">Read transcript</a>
+    <a class="jvav-transcript" href="film/spring-en.txt">Read the transcript</a>
     </section><!-- /film -->
+        </div>
+        <article class="showcase-slide showcase-boot" id="story-boot" data-dark aria-labelledby="story-boot-title" inert>
+          <div class="story-layout">
+            <div class="story-copy">
+              <h2 id="story-boot-title">In the beginning,<br>there was text.</h2>
+              <p>We wrote a tiny OS in Jvav. It boots, says “Hello Jvav” and waits for you to turn it off. So far, the reviews have been short.</p>
+              <a href="tour/index.html#mini-os">How mini-OS boots <span aria-hidden="true">→</span></a>
+            </div>
+          </div>
+        </article>
+        <article class="showcase-slide showcase-driver" id="story-driver" data-dark aria-labelledby="story-driver-title" inert>
+          <div class="story-layout">
+            <div class="story-copy">
+              <h2 id="story-driver-title">A guest of few<br>instructions.</h2>
+              <p>Our Windows driver gives its guest just two instructions. Leave a number. Halt. The host still wants to know why the guest left.</p>
+              <a href="tour/index.html#vm-exit">Inside a VM exit <span aria-hidden="true">→</span></a>
+            </div>
+          </div>
+        </article>
+        <article class="showcase-slide showcase-asm" id="story-asm" aria-labelledby="story-asm-title" inert>
+          <div class="story-layout">
+            <div class="story-copy">
+              <h2 id="story-asm-title">You call it <code>y</code>.<br>The CPU won’t.</h2>
+              <p>Pick the instruction. Mamba picks the register. On the very next line you’re back to calling it <code>y</code>, as if nothing happened. Except, of course, addition.</p>
+              <a href="tour/index.html#native">Compare Arm and x86 <span aria-hidden="true">→</span></a>
+            </div>
+            <div class="story-code" aria-label="Excerpt from an AArch64 function">
+              <code><span>var <b>y</b> = 0</span>
+<span>add(register_of(<b>y</b>), x, step)</span>
+<span>return <b>y</b> * 2</span></code>
+            </div>
+          </div>
+        </article>
+        <article class="showcase-slide showcase-cpp" id="story-cpp" data-dark aria-labelledby="story-cpp-title" inert>
+          <div class="story-layout">
+            <div class="story-copy">
+              <h2 id="story-cpp-title">C and C++<br>walk into a file.</h2>
+              <p>C++ figures out what 84 and 42 have in common. C tells everyone. Jvav picks up the tab. All it took was two headers.</p>
+              <a href="tour/index.html#interop">See the whole file <span aria-hidden="true">→</span></a>
+            </div>
+            <div class="story-code" aria-label="Import C++ and C headers, then call gcd and printf">
+              <code><span>import cpp <b>&lt;numeric&gt;</b></span>
+<span>import C <b>"stdio.h"</b></span></code>
+              <code><span>val step = <b>gcd</b>(84, 42)</span>
+<span><b>printf</b>(c"step=%d\n", step)</span></code>
+            </div>
+          </div>
+        </article>
+      </div>
+      <div class="showcase-controls" role="group" aria-label="Choose a slide" hidden>
+        <button type="button" aria-controls="story-film" aria-current="true" aria-label="Jvav film"></button>
+        <button type="button" aria-controls="story-boot" aria-label="mini-OS"></button>
+        <button type="button" aria-controls="story-driver" aria-label="Virtualization driver"></button>
+        <button type="button" aria-controls="story-asm" aria-label="Native instructions"></button>
+        <button type="button" aria-controls="story-cpp" aria-label="C / C++"></button>
+      </div>
+    </section>
 
     <section class="hero container" aria-labelledby="hero-heading">
       <p class="hero-language-name">The Jvav programming language</p>
@@ -596,8 +660,8 @@ html:lang(zh) .capability-heading :is(h2, h3) { line-height: 1.2; letter-spacing
       <article class="language-feature" id="integers" aria-labelledby="integers-heading">
         <div class="feature-copy">
           <p class="feature-status">Arbitrary-width integers</p>
-          <h3 id="integers-heading">Seven dwarfs.<br>No need to hire an eighth.</h3>
-          <p class="feature-lead">Rumor has it the eighth dwarf was brought in for alignment. The Brothers Grimm had never heard of him. Mamba stuck to the original. Snow White declined to comment.</p>
+          <h3 id="integers-heading">Seven dwarfs.<br>Who’s Padding?</h3>
+          <p class="feature-lead">The payroll department added an eighth dwarf to round things up to a byte. Snow White checked the book. Nobody named Padding had ever worked there.</p>
           <p class="feature-note">Use <code>bitint</code> and <code>ubitint</code> to define integers of any supported width, independent of the machine’s word size.</p>
           <a class="clause-link" href="tour/index.html#types">Explore the type system <span aria-hidden="true">→</span></a>
         </div>
@@ -622,7 +686,7 @@ html:lang(zh) .capability-heading :is(h2, h3) { line-height: 1.2; letter-spacing
         <div class="feature-copy">
           <p class="feature-status">Automatic data layout</p>
           <h3 id="layout-heading">Death comes for us all.<br>Four at a time.</h3>
-          <p class="feature-lead">The Grim Reaper used to read an entire file just to take a year off someone’s life. Then he put years remaining in a column of their own. When your time is nearly up, who cares where you went to school or whether you’re married?</p>
+          <p class="feature-lead">The Grim Reaper put “years left” in its own column. Now he can knock a year off four lives at once without checking anyone’s marital status. He can update that column later.</p>
           <p class="feature-note">Mamba can switch between AoS, SoA and AoSoA layouts to improve cache locality and SIMD efficiency.</p>
           <a class="clause-link" href="tour/index.html#layout">Explore data layouts <span aria-hidden="true">→</span></a>
         </div>
@@ -658,19 +722,19 @@ html:lang(zh) .capability-heading :is(h2, h3) { line-height: 1.2; letter-spacing
       <article class="language-feature" id="lifetime" aria-labelledby="lifetime-heading">
         <div class="feature-copy">
           <p class="feature-status">Automatic lifetime management</p>
-          <h3 id="lifetime-heading">Take your time, make a mess.<br>Rush it, make a heap.</h3>
-          <p class="feature-lead">After a dinner of fish and bear’s paw, Mencius wanted neither to wash the dishes nor to let them pile up. He was about to write “You can’t have both” when Mamba cleared the bowls. His teacup stayed. He was still drinking.</p>
-          <p class="feature-note">Mamba uses escape analysis to choose how to store objects and manage their lifetimes, combining the convenience of automatic memory management with the efficiency of manual control.</p>
+          <h3 id="lifetime-heading">Clear the table.<br>I’m still drinking.</h3>
+          <p class="feature-lead">At most diners, you either sit there staring at an empty soup bowl or spend lunch defending your coffee. At Mamba’s, the bowl disappears halfway through “Are you still working on that?” The coffee gets a refill.</p>
+          <p class="feature-note">Mamba uses escape analysis to tell which objects outlive a function. When it can prove the caller’s stack is a safe place for an object, it can build it there directly.</p>
           <p class="lifetime-out">Too slow? Mamba out!</p>
-          <small class="lifetime-aside">You can always write your own <code>struct</code>.</small>
+          <small class="lifetime-aside">Fine. Write your own <code>struct</code>.</small>
           <a class="clause-link" href="tour/index.html#lifetime">Explore lifetime management <span aria-hidden="true">→</span></a>
         </div>
-        <figure class="lifetime-table">
-          <div class="layout-switch" role="radiogroup" aria-label="Where do you drink the tea?">
-            <label><input class="sr-only" type="radio" name="cup-use" value="local"><span>Drink here</span></label>
-            <label><input class="sr-only" type="radio" name="cup-use" value="return" checked><span>Take the cup</span></label>
+        <figure class="feature-demo lifetime-table">
+          <div class="layout-switch" role="radiogroup" aria-label="How would you like your coffee?">
+            <label><input class="sr-only" type="radio" name="cup-use" value="local"><span>For here</span></label>
+            <label><input class="sr-only" type="radio" name="cup-use" value="return" checked><span>To go</span></label>
           </div>
-          <pre class="lifetime-code"><code><b>fun</b> serve()<span class="take-cup">: Cup</span> {
+          <pre class="demo-code"><code><b>fun</b> serve()<span class="take-cup">: Cup</span> {
     <b>val</b> bowl = Bowl()
     <b>val</b> cup = Cup()
     bowl.eat()
@@ -736,8 +800,42 @@ html:lang(zh) .capability-heading :is(h2, h3) { line-height: 1.2; letter-spacing
             </div>
           </div>
           <figcaption aria-live="polite">
-            <span class="drink-here">Both objects stay inside <code>serve()</code>. Mamba can put both on its stack.</span>
-            <span class="take-cup">The bowl can go when <code>serve()</code> returns. The caller still needs the cup, so Mamba can construct it directly on the caller’s stack.</span>
+            <span class="drink-here">You finish your coffee before <code>serve()</code> returns. Both the bowl and the cup can stay on its stack.</span>
+            <span class="take-cup">When <code>serve()</code> returns, the bowl can go. You’re taking your coffee to go, so Mamba can build the cup on the caller’s stack.</span>
+          </figcaption>
+        </figure>
+      </article>
+
+      <article class="language-feature" id="exceptions" aria-labelledby="exceptions-heading">
+        <div class="feature-copy">
+          <p class="feature-status">Exception inference</p>
+          <h3 id="exceptions-heading">Murder is a serious philosophical question, too.</h3>
+          <p class="feature-lead">Camus thought suicide was the only serious philosophical question. I’d give murder a little more thought. All you’ve got on your calendar is lunch with a friend. Mamba checks your friend’s calendar. “What if you die?” “That’s not on my calendar.” “It’s on theirs.”</p>
+          <p class="feature-note">Mamba follows calls to infer which exceptions can escape each function. There’s no list to maintain. If an exception could slip past a <code>noexcept</code> boundary, Mamba flags it at compile time.</p>
+          <a class="clause-link" href="tour/index.html#exceptions">Explore exception inference <span aria-hidden="true">→</span></a>
+        </div>
+        <figure class="feature-demo exception-example">
+          <div class="layout-switch" role="radiogroup" aria-label="Catch the exception in visit()?">
+            <label><input class="sr-only" type="radio" name="handler" value="propagate" checked><span>Uncaught</span></label>
+            <label><input class="sr-only" type="radio" name="handler" value="catch"><span>Caught</span></label>
+          </div>
+          <pre class="demo-code"><code><b>enum</b> fate { murder }
+
+<b>fun</b> friends_plans() {
+    <b>throw</b> fate.murder
+}
+
+<b>fun</b> visit() {
+<span class="handler-lines"><span class="uncaught">    friends_plans()</span><span class="caught">    <b>try</b> { friends_plans() }
+    <b>catch</b> (fate.murder) {}</span></span>
+}
+
+<mark>noexcept</mark> <b>fun</b> today() {
+    visit()
+}</code></pre>
+          <figcaption aria-live="polite">
+            <span class="uncaught">You didn’t write a <code>throw</code> in <code>visit()</code>. Your friend did. Now <code>fate.murder</code> can escape <code>today()</code>, breaking its <code>noexcept</code> promise.</span>
+            <span class="caught">Now <code>visit()</code> catches <code>fate.murder</code>. Nothing escapes, so <code>today()</code> passes the check.</span>
           </figcaption>
         </figure>
       </article>
@@ -767,7 +865,7 @@ html:lang(zh) .capability-heading :is(h2, h3) { line-height: 1.2; letter-spacing
         </dl>
         <dl class="faq-list">
           <div class="faq-entry"><dt>Which processors does Jvav support?</dt><dd><p>In addition to the processors already supported, you can define your own target architecture.</p></dd></div>
-          <div class="faq-entry"><dt>What if the processor I want to use doesn’t exist yet?</dt><dd><p>We recommend sorting out the processor first.</p></dd></div>
+          <div class="faq-entry"><dt>What if the processor I want to use doesn’t exist yet?</dt><dd><p>We suggest starting with the processor.</p></dd></div>
         </dl>
         <dl class="faq-list">
           <div class="faq-entry"><dt>Why is the development kit called KDJ?</dt><dd><p>Kit for Development in Jvav.</p></dd></div>
@@ -776,7 +874,7 @@ html:lang(zh) .capability-heading :is(h2, h3) { line-height: 1.2; letter-spacing
         </dl>
         <dl class="faq-list">
           <div class="faq-entry"><dt>Does Jvav support object-oriented programming?</dt><dd><p>Yes</p></dd></div>
-          <div class="faq-entry"><dt>Then where are objects stored?</dt><dd><p>According to the Jvav language draft, constructing a class instance creates an object with its own identity, but that identity does not necessarily require separate physical storage. Its representation depends on ownership, lifetime, escape behavior, and what the relevant operations can observe.</p><p>An object may therefore live on the heap or on the stack. If Mamba can prove that it need not exist separately in physical storage, it may preserve its abstract semantics while elbowing its physical embodiment straight into the rolling-log zone.</p></dd></div>
+          <div class="faq-entry"><dt>Then where are objects stored?</dt><dd><p>According to the Jvav language draft, constructing a class instance creates an object with its own identity, but that identity does not necessarily require separate physical storage. Its representation depends on ownership, lifetime, escape behavior, and what the relevant operations can observe.</p><p>So it might live on the stack. It might live on the heap. And if Mamba can prove nobody will notice, it might never move in at all.</p></dd></div>
           <div class="faq-entry"><dt>Is Jvav overengineered?</dt><dd><p>We haven’t finished designing it yet.</p></dd></div>
         </dl>
       </div>

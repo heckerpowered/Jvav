@@ -465,6 +465,7 @@ html:lang(zh) .capability-heading :is(h2, h3) { line-height: 1.2; letter-spacing
 }
 </style>
 <link rel="stylesheet" href="../site-header.css">
+<link rel="stylesheet" href="../mobile.css">
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
@@ -498,9 +499,12 @@ html:lang(zh) .capability-heading :is(h2, h3) { line-height: 1.2; letter-spacing
         <a href="#types">Type system</a>
         <a href="#layout">Automatic data layout</a>
         <a href="#lifetime">Automatic lifetime management</a>
+        <a href="#exceptions">Exception inference</a>
         <a href="#editor">VS Code and debugging</a>
         <a href="#dependencies">Local packages</a>
         <a href="#native">Native instructions</a>
+        <a href="#mini-os">Booting mini-OS</a>
+        <a href="#vm-exit">A VM exit</a>
         <a href="#interop">C and C++</a>
         <a href="#targets">Java and C#</a>
       </nav>
@@ -579,10 +583,32 @@ lakers run</code></pre>
         </section>
 
         <section id="lifetime" aria-labelledby="lifetime-heading">
-          <h2 id="lifetime-heading">The function returned. Tea isn’t over.</h2>
-          <p>Suppose a function creates two <code>class</code> instances, a bowl and a cup. It uses the bowl locally and returns the cup. The caller still needs the cup after the function returns.</p>
+          <h2 id="lifetime-heading">The function’s done. Your coffee isn’t.</h2>
+          <p>A diner serves soup and coffee. In our example, <code>serve()</code> creates two <code>class</code> instances. The soup bowl stays at the diner, but the coffee cup goes home with the caller.</p>
           <p>Mamba follows the objects through calls. When eligible, the bowl can live on the function’s stack and the cup can be constructed directly on the caller’s stack. Different calls to the same function can use different storage.</p>
           <p>If the object needs heap storage and Mamba can prove exclusive ownership, it can omit shared reference counting. Otherwise, it retains shared ownership.</p>
+        </section>
+
+        <section id="exceptions" aria-labelledby="exceptions-heading">
+          <h2 id="exceptions-heading">Whose exception is it, anyway?</h2>
+          <p>All <code>today()</code> does is call <code>visit()</code>. One call further down, <code>friends_plans()</code> throws the enum value <code>fate.murder</code>. Mamba infers that value from the function body. Neither caller has to list it.</p>
+          <div class="code-pane snippet">
+            <pre tabindex="0" aria-label="Jvav"><code><span class="syntax-keyword">enum</span> fate { murder }
+
+<span class="syntax-keyword">fun</span> friends_plans() {
+    <span class="syntax-keyword">throw</span> fate.murder
+}
+
+<span class="syntax-keyword">fun</span> visit() {
+    <span class="syntax-keyword">try</span> { friends_plans() }
+    <span class="syntax-keyword">catch</span> (fate.murder) {}
+}
+
+<span class="syntax-keyword">noexcept</span> <span class="syntax-keyword">fun</span> today() {
+    visit()
+}</code></pre>
+          </div>
+          <p>The handler catches the only exception that could escape. Replace the body of <code>visit()</code> with a plain call to <code>friends_plans()</code> and the exception propagates to <code>today()</code>. That’s allowed for an ordinary function. Here, <code>today()</code> explicitly promises <code>noexcept</code>, so Mamba reports a compile-time error.</p>
         </section>
 
         <section id="editor" aria-labelledby="editor-heading">
@@ -702,6 +728,18 @@ cd frame</code></pre>
           <p>The CPU instruction computes <code>18 + 3</code>. Jvav reads the new value of <code>y</code> and doubles it to <code>42</code>. The LLVM backend chooses a register for <code>register_of(y)</code> and writes the result back into the local variable.</p>
           <p>Here the operands are 32-bit integers. Bound operands must share a width of 32 or 64 bits, and the destination must be writable. Instruction statements cannot appear in a <code>pure</code> function.</p>
           <a class="clause-link" href="https://github.com/heckerpowered/Jvav/blob/v0.1.22/src/stdlib/intrinsic/README.md#native-function-bodies-and-register-operands">Register operands and calling conventions <span aria-hidden="true">→</span></a>
+        </section>
+
+        <section id="mini-os" aria-labelledby="mini-os-heading">
+          <h2 id="mini-os-heading">Who prints the first line?</h2>
+          <p>In a regular program, <code>println</code> has somewhere to send its output. When mini-OS boots, there’s no terminal. The Jvav loader gets the screen’s framebuffer address from UEFI and hands it to the kernel.</p>
+          <p>After UEFI boot services shut down, the kernel draws “Hello Jvav” directly into that buffer. The same kernel source serves both x86-64 and Arm64. The greeting stays on screen until you power off the machine.</p>
+        </section>
+
+        <section id="vm-exit" aria-labelledby="vm-exit-heading">
+          <h2 id="vm-exit-heading">Four bytes, one houseguest.</h2>
+          <p>The guest in this experimental Windows driver has a very short itinerary. <code>mov ax, 0x4a56</code> puts a number in a register. <code>hlt</code> is set to hand control back to the host. That handoff is a VM exit.</p>
+          <p>The host checks the exit reason, the instruction pointer and the value left in the register. You can read those checks in the generated machine code. The round trip hasn’t been verified on hardware.</p>
         </section>
 
         <section id="interop" aria-labelledby="interop-heading">
