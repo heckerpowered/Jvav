@@ -458,7 +458,8 @@ namespace mamba::detail {
                                 call = std::get_if<call_expression>(&nodes[parent.index].value);
                             }
                             const auto callee = file.symbol_for(parent);
-                            if (call && needs_callable_context(*call, callee, range.argument)) {
+                            if (call) resolve_receiver_function(parent);
+                            if (call && !file.indirect_calls.contains(parent.index) && needs_callable_context(*call, callee, range.argument)) {
                                 // Defer a complete argument only. Skipping a branch
                                 // would also skip its siblings and their common type.
                                 auto argument = call->arguments[range.argument];
@@ -571,6 +572,7 @@ namespace mamba::detail {
             bool expression_body = false;
             borrow_kind result_reference = borrow_kind::none;
             std::optional<node_id> implicit_return;
+            bool discard_receiver_result = false;
             std::set<std::size_t> present;
             std::map<std::size_t, node_id> match_inputs;
             std::map<std::size_t, node_id> type_tests;
@@ -600,9 +602,9 @@ namespace mamba::detail {
                 bool ambiguous = false;
                 // typeof can compare a concrete closure signature without
                 // making that signature available for erased callback storage.
-                if (reflect && bindings && name.starts_with('(')) return bindings->resolve(target, name, ambiguous, true);
+                if (reflect && bindings && function_type_spelling(name)) return bindings->resolve(target, name, ambiguous, true);
                 if (!bindings && context.declarations.scalar(file.scope, name)) return type_symbol::error;
-                if (target.templates && name.contains('<')) return target.templates->record_type(target, name, bindings, ambiguous);
+                if (target.templates && name.contains('<') && !function_type_spelling(name)) return target.templates->record_type(target, name, bindings, ambiguous);
                 return resolve_type(name, ambiguous);
             }
 
@@ -823,7 +825,7 @@ namespace mamba::detail {
                 if (address != file.function_addresses.end() && context.function_syntax(address->second).external()) return false;
                 const auto& required = context.declarations.signature(to);
                 const auto& actual = context.declarations.signature(from);
-                if ((address == file.function_addresses.end() && actual.abi != required.abi) ||
+                if (actual.receiver != required.receiver || (address == file.function_addresses.end() && actual.abi != required.abi) ||
                     !context.declarations.reference_conversion(actual.result, required.result) ||
                     actual.parameters.size() != required.parameters.size()) return false;
                 for (std::size_t i = 0; i < required.parameters.size(); ++i)
@@ -985,6 +987,7 @@ namespace mamba::detail {
                 const auto& closure = file.closures.at(item.index);
                 const auto argument = std::get<function_symbol>(context[closure.function].value).parameters.front();
                 const auto written = std::get<parameter_symbol>(context[argument].value).type;
+                diagnose_unresolved_names(target, closure);
                 restore_block_bindings(item, lambda, closure, argument, parameter);
                 file.closures.erase(item.index);
                 variable_declaration declaration{ token_kind::val_keyword, parameter, {}, input, false, true, call.name };
@@ -1095,6 +1098,7 @@ namespace mamba::detail {
                     report(node, language(msg::lambda_native));
                 semantic_binder nested(target, nodes, bindings);
                 nested.return_type = signature.result;
+                nested.discard_receiver_result = signature.receiver && signature.result == void_type;
                 nested.caller = caller;
                 nested.access_owner = access_owner;
                 const auto& declaration = context.function_syntax(closure.function);
@@ -1528,6 +1532,7 @@ namespace mamba::detail {
                 if (*return_type == error) return;
 
                 if (*return_type == void_type) {
+                    if (implicit && discard_receiver_result) return;
                     if (jump.expression && (!implicit || expression(*jump.expression).type != void_type))
                         report(node, language(msg::void_return));
                 } else if (!jump.expression) {
@@ -3052,7 +3057,7 @@ namespace mamba::detail {
             bool matches_address(symbol_id id, const function_signature& expected) const {
                 const auto& fn = context.function_syntax(id);
                 const auto& signature = std::get<function_symbol>(context[id].value);
-                if (!fn.patterns.empty() || fn.has_receiver() || fn.result_reference != borrow_kind::none || signature.parameters.size() != expected.parameters.size()) return false;
+                if (expected.receiver || !fn.patterns.empty() || fn.has_receiver() || fn.result_reference != borrow_kind::none || signature.parameters.size() != expected.parameters.size()) return false;
                 for (std::size_t i = 0; i < signature.parameters.size(); ++i) {
                     const auto& parameter = context[signature.parameters[i]];
                     const auto& param = std::get<parameter_symbol>(parameter.value);
@@ -3081,10 +3086,13 @@ namespace mamba::detail {
                 if (file.function_addresses.contains(index)) return matching_address(range.expression, expected).has_value();
                 const auto& lambda = file.closures.at(index);
                 const auto& parameters = std::get<function_symbol>(context[lambda.function].value).parameters;
-                if (parameters.size() != expected.parameters.size()) return false;
-                for (std::size_t i = 0; i < parameters.size(); ++i) {
-                    const auto written = std::get<parameter_symbol>(context[parameters[i]].value).type;
-                    if (written != error && written != expected.parameters[i]) return false;
+                const auto& syntax = context.function_syntax(lambda.function);
+                if (implicit_receiver_slot(syntax, expected)) return true;
+                const auto count = syntax.parameters.size();
+                if (count + expected.receiver != expected.parameters.size()) return false;
+                for (std::size_t i = 0; i < count; ++i) {
+                    const auto written = std::get<parameter_symbol>(context[parameters[i + lambda.receiver.has_value()]].value).type;
+                    if (written != error && written != expected.parameters[i + expected.receiver]) return false;
                 }
                 return true;
             }
@@ -3959,7 +3967,18 @@ namespace mamba::detail {
                 return { void_type, prvalue };
             }
 
+            void resolve_receiver_function(node_id node) {
+                const auto candidate = target.receiver_candidates.find(node.index);
+                if (candidate == target.receiver_candidates.end()) return;
+                const auto id = candidate->second;
+                const auto type = std::get<variable_symbol>(context[id].value).type.value_or(error);
+                if (is_function_pointer(type) && context.declarations.signature(type).receiver)
+                    file.indirect_calls.emplace(node.index, indirect_call{ type, id, {} });
+                target.receiver_candidates.erase(candidate);
+            }
+
             bound_expression bind_call(node_id node, const call_expression& call, std::span<const callable_range> pending, bool reflective_constructor = false) {
+                if (call.method) resolve_receiver_function(node);
                 if (call.instruction == instruction_kind::constant_assertion) return bind_assertion(node, call);
                 if (iteration_instruction(call.instruction) && !call.trailing_lambda) return bind_iteration(node, call);
                 if (call.invoke_value) {
@@ -4451,14 +4470,15 @@ namespace mamba::detail {
                             return { type, prvalue };
                         }
                         // Both public constructors start with an empty dependency list.
-                        if ((record.name == "std.build.project" || record.name == "std.build.library") &&
-                            record.fields.size() == 3 && record.fields[1].second == type_symbol::string && record.fields[2].second == type_symbol::string) {
+                        if ((record.name == "std.build.project" && record.fields.size() == 3) ||
+                            (record.name == "std.build.library" && record.fields.size() == 5)) {
                             if (call.arguments.empty() || call.arguments.size() > 2) {
                                 report(node, language(msg::argument_count, record.name, "1-2", std::to_string(call.arguments.size())));
                                 return {};
                             }
                             auto& bound = std::get<call_expression>(file.syntax.tree.mutable_node(node).value);
-                            bound.evaluation_order = { 0, 1, 2 };
+                            bound.evaluation_order.clear();
+                            for (std::size_t i = 0; i < record.fields.size(); ++i) bound.evaluation_order.push_back(i);
                             bound.defaults_used = record.fields.size() - call.arguments.size();
                             while (bound.arguments.size() < record.fields.size()) {
                                 const auto value = bound.arguments.size() == 1 ? "0.1.0" : "";

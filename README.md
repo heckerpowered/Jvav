@@ -106,7 +106,9 @@ heli add --path ../geometry
 lakers run
 ```
 
-Helicopter adds `app.dependency(path: "../geometry")` to `demo/build.jvav`. The application initially prints a greeting. Define a function under `namespace geometry` in the library and use `import geometry` in the application to call it. Local packages are compiled from their current sources on each build.
+Helicopter adds `dependency(path: "../geometry")` inside the executable block in `demo/build.jvav`. The application initially prints a greeting. Define a function under `namespace geometry` in the library and use `import geometry` in the application to call it. Local packages are compiled from their current sources on each build.
+
+Use `heli list` to discover [source packages](docs/kdj.md#named-packages) in the Jvav Git repository. Run `heli add csv` or add `package("csv")` inside the executable block in `build.jvav` and run `heli install`. The first install downloads the requested package. Commit `jvav.lock` to share its revision. For native applications, `lakers build --target` downloads [runtime libraries](docs/kdj.md#runtime-libraries-for-an-explicit-target) declared by packages for that target and places them beside the executable.
 
 Use `heli add --git URL` to depend on a public HTTPS Git repository. Commit `jvav.lock` to share the selected revision. Build the application for another platform with `lakers build --release --target aarch64_linux`. See [Lakers and Helicopter](docs/kdj.md) for all six native targets, conditional dependencies, offline builds and editor integration.
 
@@ -117,8 +119,10 @@ For a project with several files, put the sources under `MathLib/src/` and save 
 ```jvav
 import std.build
 
-fun build(context: build_context): project {
-    return project("MathLib")
+fun build(context: build_context) {
+    context.executable("MathLib") {
+        version = "0.1.0"
+    }
 }
 ```
 
@@ -132,6 +136,8 @@ bin/mamba --project MathLib/build.jvav --emit-jvm
 Mamba compiles the [build script](docs/kdj.md#build-scripts) for the host and runs it in the package directory. It [reuses the last successful description](docs/kdj.md#incremental-build-scripts) while the script and its inputs are unchanged. Only build projects and dependencies you trust. An existing `consteval fun build` keeps its compile-time behavior.
 
 The [build context](src/stdlib/build/project.jvav) describes the requested output. For example, `context.jvm` selects `--emit-jvm` and `context.msil` selects `--emit-msil`. Both are false for other formats and for checking. The project name supplies the default output stem. Use `-o` to override the output.
+
+Declare a library with `context.library("geometry") { version = "0.1.0" }`. Run `heli pack` to create a [local .jpkg archive](docs/kdj.md#local-jpkg-archives) and `heli add ./geometry-0.1.0.jpkg` in a consumer that has a copy of the archive.
 
 Mamba collects `.jvav` files recursively under `src/` in lexicographic path order, using `/` as the separator. This order determines top-level initialization. A directory with its own `build.jvav` starts a separate project and is skipped. Select one project per invocation, or pass individual source files in the order you want.
 

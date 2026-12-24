@@ -63,6 +63,7 @@ namespace jvav {
     fs::path script_cache_directory(const fs::path& workspace, bool create);
     fs::path script_cache_entry(const fs::path& cache, const fs::path& package, std::string_view profile);
     std::string script_digest(std::string_view source);
+    std::string file_digest(const fs::path& file);
     // Editor snapshots may read the last definitions, never execute a script.
     json::object cached_script_defines(const fs::path& workspace, const fs::path& package, std::string_view profile);
     void clean_script_cache(const fs::path& workspace);

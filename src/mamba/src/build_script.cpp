@@ -17,7 +17,7 @@ namespace mamba {
     namespace fs = std::filesystem;
     namespace bp = boost::process::v2;
 
-    std::string build_script::driver(build_context target) const {
+    std::string build_script::driver(const build_context& target, bool declarations) const {
         const auto result = boost::json::serialize(boost::json::value(jvav::utf8(directory / "result")));
         return std::format(R"(import std.build
 import std.io
@@ -25,9 +25,10 @@ import std.io.file
 
 fun main(): int {{
     try {{
-        val app = build(build_context({}))
+        val context = build_context({})
+        {}
         val output = file.create({})
-        val written = output.print(app.name.size(), ":", app.name, app.version.size(), ":", app.version, app.dependency_data, ".")
+        val written = output.print({}, ".")
         val status = output.close()
         if (!written || status != 0) return 1
         return 0
@@ -35,7 +36,7 @@ fun main(): int {{
         return 1
     }}
 }}
-)", target.flags(), result);
+)", target.flags(), declarations ? "build(context)" : "val app = build(context)", result, declarations ? "context.declarations()" : R"(app.name.size(), ":", app.name, app.version.size(), ":", app.version, app.dependency_data)");
     }
 
     // Parse lengths against bytes already read, never allocate from an unchecked length.
@@ -57,8 +58,35 @@ fun main(): int {{
             return std::string(value);
         };
         project_description result;
-        result.name = field();
-        result.version = field();
+        std::string records;
+        if (remaining.starts_with('!')) {
+            remaining.remove_prefix(1);
+            while (!remaining.empty()) {
+                const char kind = remaining.front();
+                remaining.remove_prefix(1);
+                if (kind != 'P' && kind != 'L') throw invalid();
+                auto name = field();
+                auto version = field();
+                auto data = field();
+                auto description = kind == 'L' ? field() : std::string{};
+                auto license = kind == 'L' ? field() : std::string{};
+                if (name.empty() || name == "." || name == ".." || name.find_first_of("/\\:") != name.npos ||
+                    !result.products.emplace(name, kind == 'L' ? "library" : "application").second) throw invalid();
+                if (product.empty() ? !result.name.empty() : name != product) continue;
+                result.name = std::move(name);
+                result.version = std::move(version);
+                result.library = kind == 'L';
+                result.description = std::move(description);
+                result.license = std::move(license);
+                records = std::move(data);
+            }
+            if (result.products.empty()) throw std::invalid_argument(language(msg::project_no_product));
+            if (result.name.empty()) throw std::invalid_argument(language(msg::project_product, product));
+            remaining = records;
+        } else {
+            result.name = field();
+            result.version = field();
+        }
         while (!remaining.empty()) {
             const auto kind = remaining.front();
             remaining.remove_prefix(1);
@@ -89,10 +117,22 @@ fun main(): int {{
                     throw std::invalid_argument(language(msg::condition_duplicate, name));
                 continue;
             }
-            if (kind != 'P' && kind != 'G') throw invalid();
+            if (kind == 'L') {
+                const auto name = field();
+                const auto* target = result.products.if_contains(name);
+                if (!target || *target != "library") throw std::invalid_argument(language(msg::project_product, name));
+                result.dependencies.emplace_back(detail::product_dependency{std::make_shared<const std::string>(name)});
+                continue;
+            }
+            if (kind != 'P' && kind != 'G' && kind != 'N') throw invalid();
             auto source = std::make_shared<const std::string>(field());
-            auto revision = kind == 'G' ? std::make_shared<const std::string>(field()) : nullptr;
-            result.dependencies.push_back({std::move(source), std::move(revision)});
+            if (kind == 'P') {
+                result.dependencies.emplace_back(detail::local_dependency{std::move(source)});
+                continue;
+            }
+            auto revision = std::make_shared<const std::string>(field());
+            if (kind == 'N') result.dependencies.emplace_back(detail::named_dependency{std::move(source), std::move(revision)});
+            else result.dependencies.emplace_back(detail::git_dependency{std::move(source), std::move(revision)});
         }
         return result;
     }
@@ -120,7 +160,7 @@ fun main(): int {{
             if (!project->valid_name()) throw std::invalid_argument(language(msg::project_name));
             if (!always || !project->defines.empty()) record_result(project->defines);
         }
-        project->library = info.library;
+        if (project->products.empty()) project->library = info.library;
         if (info.edit && info.edit->dependencies.size() == project->dependencies.size()) project->edit = info.edit;
         return std::move(*project);
     }

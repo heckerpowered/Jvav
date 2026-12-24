@@ -96,6 +96,7 @@ namespace {
         bool cpp_index = false;
         std::filesystem::path build_file;
         std::filesystem::path build_workspace;
+        std::string product;
         std::filesystem::path dependency_plan;
         std::filesystem::path test_manifest;
         bool describe = false;
@@ -196,6 +197,10 @@ namespace {
                 result.sources_only = true;
             } else if (argument == "--json") {
                 result.json = true;
+            } else if (argument == "--product") {
+                if (!result.product.empty() || ++i == argc || !*argv[i] || argv[i][0] == '-')
+                    throw std::invalid_argument(language(msg::project_path));
+                result.product = argv[i];
             } else if (argument == "--build-workspace") {
                 if (!result.build_workspace.empty() || ++i == argc || !*argv[i] || argv[i][0] == '-')
                     throw std::invalid_argument(language(msg::project_path));
@@ -357,7 +362,10 @@ namespace {
         // Helicopter evaluates a proposed edit from a snapshot with the original package as cwd.
         const auto root = arguments.script_only ? std::filesystem::current_path() : std::filesystem::absolute(arguments.build_file).parent_path();
         const auto workspace = arguments.script_only ? std::filesystem::path{} : arguments.build_workspace.empty() ? root : arguments.build_workspace;
-        return mamba::describe_project(script.path, text, root, workspace, {target, native, arguments.release}, language);
+        auto project = mamba::describe_project(script.path, text, root, workspace, {target, native, arguments.release, arguments.product}, language);
+        if (project && !arguments.product.empty() && project->name != arguments.product)
+            throw std::invalid_argument(language(msg::project_product, arguments.product));
+        return project;
     }
 
     std::string_view condition_target(const options& arguments) {
@@ -378,13 +386,21 @@ namespace {
             if (!project->defines.empty()) result["defines"] = json::value_from(project->defines);
             result["kind"] = project->library ? "library" : "application";
             result["packageVersion"] = project->version;
+            if (!project->products.empty()) result["products"] = project->products;
+            if (!project->description.empty()) result["description"] = project->description;
+            if (!project->license.empty()) result["license"] = project->license;
             json::array paths, dependencies;
             for (const auto& dependency : project->dependencies) {
-                if (dependency.revision) {
-                    dependencies.emplace_back(json::object{{"git", *dependency.source}, {"rev", *dependency.revision}});
+                if (const auto* product = std::get_if<mamba::detail::product_dependency>(&dependency)) {
+                    dependencies.emplace_back(json::object{{"product", *product->name}});
+                } else if (const auto* named = std::get_if<mamba::detail::named_dependency>(&dependency)) {
+                    dependencies.emplace_back(json::object{{"package", *named->name}, {"rev", *named->revision}});
+                } else if (const auto* git = std::get_if<mamba::detail::git_dependency>(&dependency)) {
+                    dependencies.emplace_back(json::object{{"git", *git->url}, {"rev", *git->revision}});
                 } else {
-                    paths.emplace_back(*dependency.source);
-                    dependencies.emplace_back(*dependency.source);
+                    const auto& path = *std::get<mamba::detail::local_dependency>(dependency).path;
+                    paths.emplace_back(path);
+                    dependencies.emplace_back(path);
                 }
             }
             result["dependencyPaths"] = std::move(paths);
@@ -536,6 +552,7 @@ namespace {
     int compile(options arguments, const mamba::language_pack& language) {
         std::optional<mamba::project_description> project;
         std::vector<mamba::package_sources> packages;
+        std::vector<std::string> runtime_libraries;
         auto conditions = mamba::target_conditions(condition_target(arguments), arguments.release);
         mamba::definitions root_defines;
         if (!arguments.build_file.empty()) {
@@ -551,8 +568,10 @@ namespace {
                 throw std::invalid_argument(language(msg::project_dependencies));
             // An editor can list a project before its first build generates any source files.
             const bool listing = arguments.describe && arguments.sources_only;
-            auto root = mamba::project_sources(arguments.build_file.parent_path(), language, listing);
-            if (!arguments.dependency_plan.empty()) packages = mamba::read_dependency_plan(arguments.dependency_plan, language, listing, root_defines);
+            auto source_root = arguments.build_file.parent_path();
+            if (project && project->products.size() > 1) source_root /= project->name;
+            auto root = mamba::project_sources(source_root, language, listing);
+            if (!arguments.dependency_plan.empty()) packages = mamba::read_dependency_plan(arguments.dependency_plan, language, listing, root_defines, runtime_libraries);
             if (project) root_defines = project->defines;
             if (arguments.describe) {
                 print_project(project, root, packages, conditions, language);
@@ -872,6 +891,7 @@ namespace {
                         throw mamba::source_error(id.file_index, compilation[id].name_span, language(msg::async_backend));
             }
             mamba::llvm_runtime_options runtime{arguments.crash_dump, arguments.script};
+            runtime.libraries = runtime_libraries;
             mamba::test_suite suite;
             if (!arguments.test_manifest.empty()) {
                 std::size_t first = 0;

@@ -32,30 +32,47 @@ namespace {
             boost::nowide::cout << message(msg::heli_help) << '\n' << message(msg::kdj_help_language) << '\n';
             return 0;
         }
+        const auto revision = args.has("--rev") ? args.get("--rev") : "HEAD";
+        if (command == "list") {
+            args.require_options({"--rev"});
+            for (const auto& name : list_packages(revision)) boost::nowide::cout << name << '\n';
+            return 0;
+        }
         request options;
         options.build = build_options::from(args);
+        if (command == "pack") {
+            args.require_options({"--product", "--target", "--release", "--output-dir"});
+            const auto output = args.has("--output-dir") ? fs::absolute(path_from(args.get("--output-dir"))) : fs::path{};
+            boost::nowide::cout << utf8(pack(args.root(), options.build, output)) << '\n';
+            return 0;
+        }
         options.offline = args.has("--offline");
+        options.install_runtimes = command == "install" || command == "add" || command == "update";
         if (command == "add") {
-            args.require_options({"--path", "--git", "--rev", "--offline", "--target", "--release", "--emit"});
-            if (args.has("--path") == args.has("--git") || (args.has("--rev") && !args.has("--git")))
+            args.require_options({"--path", "--git", "--rev", "--offline", "--target", "--release", "--emit", "--product"}, 1);
+            if (args.has("--path") + args.has("--git") + args.positional.size() != 1 || (args.has("--rev") && args.has("--path")))
                 throw usage_error(message(msg::heli_path));
-            if (args.has("--git")) options.add_git = git_source{args.get("--git"), args.has("--rev") ? args.get("--rev") : "HEAD"};
-            else options.add = path_from(args.get("--path"));
+            if (args.has("--git")) options.add = git_source{args.get("--git"), revision, {}};
+            else if (args.has("--path")) options.add = args.get("--path");
+            else if (args.positional.front().ends_with(".jpkg")) {
+                if (args.has("--rev")) throw usage_error(message(msg::heli_path));
+                options.add = args.positional.front();
+            } else options.add = named_package(args.positional.front(), revision);
         } else if (command == "remove" || command == "why") {
-            args.require_options({"--target", "--release", "--emit", "--offline"}, 1);
+            args.require_options({"--target", "--release", "--emit", "--offline", "--product"}, 1);
             if (args.positional.empty()) throw usage_error(message(msg::heli_name_required, command));
             if (command == "remove") options.remove = args.positional.front();
             else options.read_only = true;
         } else if (command == "tree") {
-            args.require_options({"--target", "--release", "--emit", "--offline"});
+            args.require_options({"--target", "--release", "--emit", "--offline", "--product"});
             options.read_only = true;
         } else if (command == "resolve") {
-            args.require_options({"--json", "--read-only", "--locked", "--offline", "--target", "--release", "--emit"});
+            args.require_options({"--json", "--read-only", "--locked", "--offline", "--target", "--release", "--emit", "--product"});
             if (!args.has("--json")) throw usage_error(message(msg::kdj_requires_json, command));
             options.read_only = args.has("--read-only");
             options.allow_missing = options.read_only && !args.has("--locked");
-        } else if (command == "install") args.require_options({"--locked", "--offline", "--target", "--release", "--emit"});
-        else if (command == "update") args.require_options({"--target", "--release", "--emit"}, 1);
+        } else if (command == "install") args.require_options({"--locked", "--offline", "--target", "--release", "--emit", "--product"});
+        else if (command == "update") args.require_options({"--target", "--release", "--emit", "--product"}, 1);
         else throw usage_error(message(msg::kdj_unknown_command, command));
 
         const auto root = args.root();
@@ -63,6 +80,15 @@ namespace {
         const auto name = args.positional.empty() ? std::string{} : args.positional.front();
         if (command == "update") options.update = name;
         const auto graph = restore(root, options);
+        if ((command == "install" || (command == "update" && name.empty())) && options.build.product.empty()) {
+            if (const auto* products = graph.root.description.if_contains("products")) {
+                for (const auto& entry : products->as_object()) {
+                    if (entry.key() == graph.root.name) continue;
+                    options.build.product = std::string(entry.key());
+                    restore(root, options);
+                }
+            }
+        }
         if (command == "resolve") boost::nowide::cout << json::serialize(graph.plan()) << '\n';
         else if (command == "tree" || command == "why") {
             if (command == "why" && !graph.packages.contains(name)) throw error(message(msg::heli_missing, name));
@@ -74,7 +100,7 @@ namespace {
 
 int main(int argc, char** argv) try {
     boost::nowide::args utf8_args(argc, argv);
-    return execute(jvav::parse_arguments(argc, argv, {"--path", "--git", "--rev", "--target", "--emit"}));
+    return execute(jvav::parse_arguments(argc, argv, {"--path", "--git", "--rev", "--target", "--emit", "--product", "--output-dir"}));
 } catch (const jvav::usage_error& e) {
     boost::nowide::cerr << "heli: " << jvav::message(jvav::msg::error) << ": " << e.what() << '\n';
     return 2;

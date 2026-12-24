@@ -17,6 +17,8 @@ namespace mamba {
         bool script = false;
         // An engaged empty suite still replaces the application entry point.
         std::optional<std::span<const symbol_id>> tests{};
+        // Dynamic imports installed beside the executable by the project manager.
+        std::span<const std::string> libraries{};
     };
 
     // Use the same ABI for external header parsing and object emission.

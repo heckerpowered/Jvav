@@ -68,6 +68,8 @@ namespace mamba::detail {
         std::unordered_map<std::size_t, std::vector<node_id>> pending_returns{};
         // An ambiguous path or subscript resolved as a type has no value nodes to bind.
         std::unordered_map<std::size_t, std::size_t> layout_type_ranges{};
+        // A local with inferred type might be a receiver function at a dot call.
+        std::unordered_map<std::size_t, symbol_id> receiver_candidates{};
         // Include failed lookups so a newly visible overload invalidates its callers.
         std::set<std::string> operator_lookups{};
         std::unordered_map<std::size_t, reflection_value> reflections{};

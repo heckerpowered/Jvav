@@ -1,0 +1,50 @@
+namespace glfw
+
+using GLFWwindow = void*
+using GLFWmonitor = void*
+
+constexpr val GLFW_FALSE: int = 0
+constexpr val GLFW_TRUE: int = 1
+constexpr val GLFW_CLIENT_API: int = 0x00022001
+constexpr val GLFW_NO_API: int = 0
+constexpr val GLFW_RESIZABLE: int = 0x00020003
+constexpr val GLFW_VISIBLE: int = 0x00020004
+constexpr val GLFW_KEY_ESCAPE: int = 256
+constexpr val GLFW_PRESS: int = 1
+constexpr val GLFW_RELEASE: int = 0
+
+#if target.windows
+extern "C" dynamic import "glfw3.dll" {
+#elif target.linux
+extern "C" dynamic import "libglfw.so.3" {
+#elif target.darwin
+extern "C" dynamic import "libglfw.3.dylib" {
+#else
+#error "glfw requires a native Windows, Linux or macOS target"
+#endif
+    fun glfwGetVersion(major: int*, minor: int*, revision: int*)
+    /** Initialize on the main thread. Call glfwTerminate on that thread after successful initialization. */
+    fun glfwInit(): int
+    fun glfwTerminate()
+    fun glfwDefaultWindowHints()
+    /** For Vulkan set GLFW_CLIENT_API to GLFW_NO_API before creating the window. */
+    fun glfwWindowHint(hint: int, value: int)
+    /** Main thread only. Supply a zero-terminated UTF-8 title. A null result indicates failure. */
+    fun glfwCreateWindow(width: int, height: int, title: view char*, monitor: GLFWmonitor, share: GLFWwindow): GLFWwindow
+    fun glfwDestroyWindow(window: GLFWwindow)
+    fun glfwWindowShouldClose(window: GLFWwindow): int
+    fun glfwSetWindowShouldClose(window: GLFWwindow, value: int)
+    fun glfwGetFramebufferSize(window: GLFWwindow, width: int*, height: int*)
+    fun glfwPollEvents()
+    fun glfwWaitEvents()
+    fun glfwGetKey(window: GLFWwindow, key: int): int
+    fun glfwMakeContextCurrent(window: GLFWwindow)
+    fun glfwSwapBuffers(window: GLFWwindow)
+    fun glfwSwapInterval(interval: int)
+
+    fun glfwVulkanSupported(): int
+    /** Borrowed array of UTF-8 names valid until glfwTerminate. Null means unavailable. */
+    fun glfwGetRequiredInstanceExtensions(count: uint32*): view char**
+    /** Supply a VkInstance. On VK_SUCCESS destroy the VkSurfaceKHR with vkDestroySurfaceKHR before the window. */
+    fun glfwCreateWindowSurface(instance: void*, window: GLFWwindow, allocator: view void*, surface: void**): int
+}

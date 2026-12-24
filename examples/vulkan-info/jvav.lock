@@ -1,0 +1,18 @@
+{
+  "dependencies": {
+    "vulkan": "../../packages/vulkan"
+  },
+  "description": "9d2f9bcd6e0d0060d6564220fbc6ce245c6297c1bddffe095b0ed47534e97343",
+  "name": "vulkan-info",
+  "packageVersion": "0.1.0",
+  "packages": [
+    {
+      "dependencies": {},
+      "description": "96c90381d0501ec1c099b283e7e55006e16257f433df090cf4279d36d8d03fbd",
+      "name": "vulkan",
+      "path": "../../packages/vulkan",
+      "version": "0.1.0"
+    }
+  ],
+  "version": 2
+}

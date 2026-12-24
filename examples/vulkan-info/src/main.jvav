@@ -1,0 +1,23 @@
+import std.io
+import vulkan
+
+fun main(): int {
+    try {
+        val result = enumerate_devices()
+        if (result.status != VK_SUCCESS) {
+            println("Vulkan enumeration failed (VkResult ", result.status, ")")
+            return 1
+        }
+        println("Vulkan devices: ", result.devices.size())
+        for (device in result.devices) {
+            val version = device.api_version
+            println(device.name, "  Vulkan ", VK_API_VERSION_MAJOR(version), ".",
+                    VK_API_VERSION_MINOR(version), ".", VK_API_VERSION_PATCH(version))
+            println("  Maximum 2D image dimension: ", device.max_image_dimension_2d)
+        }
+        return 0
+    } catch {
+        println("Cannot load Vulkan. Check the loader and required entry points.")
+        return 1
+    }
+}

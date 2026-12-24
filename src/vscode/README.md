@@ -302,9 +302,11 @@ The editor dims inactive lines and completes directives, `target.` conditions, f
 }
 ```
 
-## Local source packages
+## Source packages
 
 In a trusted workspace, projects with `build.jvav` use Lakers for F5 and Ctrl+F5. The extension runs the native Lakers executable next to a configured compiler, then falls back to the bundled executable or `lakers` on PATH. Use matching versions of Lakers and Mamba. Run `heli add --path ../geometry` from the application to include a local library.
+
+Run `heli add csv` in a project terminal or add `package("csv")` inside the product block in `build.jvav` and run `heli install`. Helicopter downloads package sources from Git into the project cache. The VSIX and KDJ omit these sources. Keep the extension and terminal toolchain versions aligned. Native bindings such as `vulkan` require a separately installed runtime library.
 
 Indexing and the pre-launch save step use `lakers metadata --json --sources-only` to discover files from the last locked dependency graph without running build scripts. After editing dependencies, run `heli install` or build the project to refresh the lock. Missing packages appear in the language server output. A build executes ordinary `fun build` scripts for the project and its dependencies on the host.
 

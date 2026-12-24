@@ -4,9 +4,12 @@
 #include <array>
 #include <boost/hash2/sha2.hpp>
 #include <fstream>
+#include <sstream>
 
 namespace jvav::helicopter {
     namespace {
+        constexpr auto package_repository = "https://github.com/heckerpowered/Jvav.git";
+
         bool commit_id(std::string_view value) {
             return value.size() == 40 && value.find_first_not_of("0123456789abcdef") == value.npos;
         }
@@ -69,10 +72,51 @@ namespace jvav::helicopter {
             };
             return command_output("git", args, cwd, "GIT_", env);
         }
+
+        std::string fetch_commit(const fs::path& root, const std::string& url, const std::string& revision, bool filter_blobs) {
+            git(root, {"init", "--quiet", "--template=", "."});
+            const auto protocol = url.starts_with("https://") ? "https" : "file";
+            strings args{"-c", "protocol.allow=never", "-c", std::string("protocol.") + protocol + ".allow=always",
+                "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--depth=1"};
+            if (filter_blobs) {
+                // A named remote lets checkout retrieve just the selected package's blobs later.
+                git(root, {"remote", "add", "origin", url});
+                git(root, {"config", "--local", "remote.origin.promisor", "true"});
+                args.insert(args.end(), {"--filter=blob:none", "--", "origin", revision});
+            } else args.insert(args.end(), {"--", url, revision});
+            git(root, args);
+            auto commit = git(root, {"rev-parse", "--verify", "FETCH_HEAD^{commit}"});
+            while (!commit.empty() && (commit.back() == '\r' || commit.back() == '\n')) commit.pop_back();
+            if (!commit_id(commit) || (commit_id(revision) && commit != revision)) throw error(message(msg::heli_git_revision, revision));
+            return commit;
+        }
+    }
+
+    git_source named_package(const std::string& name, const std::string& revision) {
+        require_package_name(name);
+        return {package_repository, revision, name};
+    }
+
+    strings list_packages(const std::string& revision) {
+        validate({package_repository, revision, {}}, false);
+        temporary_directory stage;
+        const auto commit = fetch_commit(stage.path(), package_repository, revision, true);
+        std::istringstream files(git(stage.path(), {"ls-tree", "-r", "--name-only", commit, "--", "packages/"}));
+        strings names;
+        for (std::string path; std::getline(files, path);) {
+            if (!path.starts_with("packages/") || !path.ends_with("/build.jvav")) continue;
+            const auto directory = path_from(path).parent_path();
+            if (directory.parent_path() != "packages") continue;
+            const auto name = utf8(directory.filename());
+            require_package_name(name);
+            names.push_back(name);
+        }
+        return names;
     }
 
     fs::path git_packages::directory(const git_checkout& checkout) const {
-        const auto key = checkout.source.url + "\n" + checkout.source.revision + "\n" + checkout.commit;
+        auto key = checkout.source.url + "\n" + checkout.source.revision + "\n" + checkout.commit;
+        if (!checkout.source.package.empty()) key += "\npackages/" + checkout.source.package;
         boost::hash2::sha2_256 hash;
         hash.update(key.data(), key.size());
         return cache / boost::hash2::to_string(hash.result());
@@ -84,17 +128,16 @@ namespace jvav::helicopter {
         ensure_directory(cache);
         temporary_directory stage(cache);
         const auto& root = stage.path();
-        git(root, {"init", "--quiet", "--template=", "."});
-        const auto protocol = source.url.starts_with("https://") ? "https" : "file";
-        git(root, {"-c", "protocol.allow=never", "-c", std::string("protocol.") + protocol + ".allow=always",
-            "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--depth=1", "--", source.url, revision});
-        auto commit = git(root, {"rev-parse", "--verify", "FETCH_HEAD^{commit}"});
-        while (!commit.empty() && (commit.back() == '\r' || commit.back() == '\n')) commit.pop_back();
-        if (!commit_id(commit) || (commit_id(revision) && commit != revision)) throw error(message(msg::heli_git_revision, revision));
+        const bool named = !source.package.empty();
+        const auto commit = fetch_commit(root, source.url, revision, named);
 
         // Materialize only regular tracked files. The Git database stays in
         // the temporary directory and is never part of the package.
-        const auto files = git(root, {"ls-tree", "-r", commit});
+        const auto prefix = "packages/" + source.package;
+        strings listing{"ls-tree", "-r", commit};
+        if (named) listing.insert(listing.end(), {"--", prefix + "/"});
+        const auto files = git(root, listing);
+        if (named && files.empty()) throw error(message(msg::heli_package_missing, source.package, revision));
         for (std::size_t pos = 0; pos < files.size();) {
             if (files.compare(pos, 7, "100644 ") && files.compare(pos, 7, "100755 "))
                 throw error(message(msg::heli_git_files));
@@ -102,10 +145,17 @@ namespace jvav::helicopter {
             if (end == files.npos) throw error(message(msg::heli_git_files));
             pos = end + 1;
         }
-        const auto tree = root / "source";
-        fs::create_directory(tree);
-        git(tree, {"--git-dir=" + utf8(root / ".git"), "--work-tree=" + utf8(tree), "-c", "core.autocrlf=false",
-            "checkout", "--quiet", "--detach", commit});
+        const auto worktree = root / "source";
+        fs::create_directory(worktree);
+        strings args{"--git-dir=" + utf8(root / ".git"), "--work-tree=" + utf8(worktree), "-c", "core.autocrlf=false"};
+        if (named) {
+            args.insert(args.end(), {"-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
+                "checkout", "--quiet", commit, "--", prefix + "/"});
+        } else args.insert(args.end(), {"checkout", "--quiet", "--detach", commit});
+        git(worktree, args);
+        const auto tree = named ? worktree / path_from(prefix) : worktree;
+        if (named && (!fs::is_regular_file(tree / "build.jvav") || !fs::is_directory(tree / "src")))
+            throw error(message(msg::heli_package_invalid, source.package));
         git_checkout checkout{source, commit, checksum(tree)};
         const auto destination = directory(checkout);
         if (pin && checkout.checksum != pin->checksum) throw error(message(msg::heli_git_checksum, source.url, commit));
@@ -122,6 +172,8 @@ namespace jvav::helicopter {
 
     std::optional<git_checkout> git_packages::restore(const git_source& source, bool nested) {
         validate(source, nested);
+        if (!source.package.empty() && source != named_package(source.package, source.revision))
+            throw error(message(msg::heli_stale));
         if (auto found = resolved.find(source); found != resolved.end()) return found->second;
         const auto& pinned = lock.pins;
         const auto pin = pinned.find(source);

@@ -1,0 +1,27 @@
+namespace zstd
+
+constexpr val ZSTD_CONTENTSIZE_UNKNOWN: uint64 = 18446744073709551615
+constexpr val ZSTD_CONTENTSIZE_ERROR: uint64 = 18446744073709551614
+
+#if target.windows
+extern "C" dynamic import "libzstd.dll" {
+#elif target.linux
+extern "C" dynamic import "libzstd.so.1" {
+#elif target.darwin
+extern "C" dynamic import "libzstd.1.dylib" {
+#else
+#error "zstd requires a native Windows, Linux or macOS target"
+#endif
+    fun ZSTD_versionNumber(): uint32
+    fun ZSTD_versionString(): view char*
+    /** Upper bound in bytes for a single compression call. Check the result with ZSTD_isError. */
+    fun ZSTD_compressBound(srcSize: usize): usize
+    /** Write one frame. A level of zero uses the library default. Returns bytes written or an error code. */
+    fun ZSTD_compress(dst: void*, dstCapacity: usize, src: view void*, srcSize: usize, compressionLevel: int): usize
+    /** Decode complete frames into a separate buffer. Returns bytes written or an error code. */
+    fun ZSTD_decompress(dst: void*, dstCapacity: usize, src: view void*, compressedSize: usize): usize
+    /** Size of the first frame only. Handle both sentinel values and enforce a limit before allocating. */
+    fun ZSTD_getFrameContentSize(src: view void*, srcSize: usize): uint64
+    fun ZSTD_isError(code: usize): uint32
+    fun ZSTD_getErrorName(code: usize): view char*
+}

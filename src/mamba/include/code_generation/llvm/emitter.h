@@ -20,6 +20,7 @@ namespace mamba::codegen {
         bool script = false;
         // An engaged empty suite still replaces the application entry point.
         std::optional<std::span<const symbol_id>> tests{};
+        std::span<const std::string> runtime_libraries{};
     };
     void emit_module(llvm::Module& module, const compilation_context& compilation, const native_assembly& assembly, module_options options = {});
     llvm::Type* llvm_type(llvm::LLVMContext& context, type_symbol type, const compilation_context& compilation);
@@ -30,7 +31,7 @@ namespace mamba::codegen {
     void register_text_consumer(llvm::Function& function, const compilation_context& compilation, symbol_id id);
     void defer_text_materialization(llvm::Module& module);
     void forward_result_storage(llvm::Module& module);
-    void emit_dynamic_imports(llvm::Module& module, const compilation_context& compilation);
+    void emit_dynamic_imports(llvm::Module& module, const compilation_context& compilation, std::span<const std::string> runtime_libraries);
     void emit_crash_dump(llvm::Module& module, const language_pack& language);
 
     // By-value records with lifetime operations are constructed by the

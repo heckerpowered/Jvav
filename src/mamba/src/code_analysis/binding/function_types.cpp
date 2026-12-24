@@ -18,6 +18,7 @@ namespace mamba {
             if (ref.abi == external_abi::invalid) return type_symbol::error;
             function_signature signature;
             signature.abi = ref.abi;
+            signature.receiver = ref.receiver;
             signature.result = component(declarations, scope, ref.result);
             if (signature.result == type_symbol::error) return type_symbol::error;
             for (const auto& name : ref.parameters) {
@@ -44,6 +45,7 @@ namespace mamba {
             }
             if (!visited.insert(item).second) continue;
             const auto& fn = signature(item);
+            if (fn.receiver) return false;
             pending.push_back(fn.result);
             pending.insert(pending.end(), fn.parameters.begin(), fn.parameters.end());
         }

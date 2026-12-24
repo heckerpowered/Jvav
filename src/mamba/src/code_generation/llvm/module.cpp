@@ -442,7 +442,7 @@ namespace mamba::codegen {
         if (options.tests) emit_test_entry(module, compilation, *options.tests);
         const bool async_entry = !options.tests && async_main(module, compilation);
         emit_main_cleanup(module, compilation);
-        if (compilation.has_dynamic_imports) emit_dynamic_imports(module, compilation);
+        if (compilation.has_dynamic_imports) emit_dynamic_imports(module, compilation, options.runtime_libraries);
         // Match the resolved scalar operations before inlining erases their identity.
         if (options.specialize_loops) specialize_counted_loops(module, compilation, options.report);
         if (options.optimized) defer_text_materialization(module);

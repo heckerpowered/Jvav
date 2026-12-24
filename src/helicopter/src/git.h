@@ -3,8 +3,8 @@
 #include "resolver.h"
 
 namespace jvav::helicopter {
-    // Each resolution uses a single commit for every (repository, revision)
-    // pair, even if a branch moves between two visits to a shared dependency.
+    // Resolve each source once, even if a branch moves between visits.
+    // Named packages in the same repository have independent pins.
     class git_packages {
         fs::path cache;
         const request& options;

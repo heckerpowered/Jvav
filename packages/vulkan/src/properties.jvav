@@ -1,0 +1,158 @@
+// Vulkan 1.0 property layouts, adapted from Vulkan-Headers 1.4.363.
+// Copyright 2015-2026 The Khronos Group Inc.
+// SPDX-License-Identifier: MIT
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+namespace vulkan
+
+constexpr val VK_PHYSICAL_DEVICE_TYPE_OTHER: int = 0
+constexpr val VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: int = 1
+constexpr val VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: int = 2
+constexpr val VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: int = 3
+constexpr val VK_PHYSICAL_DEVICE_TYPE_CPU: int = 4
+
+struct VkPhysicalDeviceLimits {
+    var maxImageDimension1D: uint32
+    var maxImageDimension2D: uint32
+    var maxImageDimension3D: uint32
+    var maxImageDimensionCube: uint32
+    var maxImageArrayLayers: uint32
+    var maxTexelBufferElements: uint32
+    var maxUniformBufferRange: uint32
+    var maxStorageBufferRange: uint32
+    var maxPushConstantsSize: uint32
+    var maxMemoryAllocationCount: uint32
+    var maxSamplerAllocationCount: uint32
+    var bufferImageGranularity: uint64
+    var sparseAddressSpaceSize: uint64
+    var maxBoundDescriptorSets: uint32
+    var maxPerStageDescriptorSamplers: uint32
+    var maxPerStageDescriptorUniformBuffers: uint32
+    var maxPerStageDescriptorStorageBuffers: uint32
+    var maxPerStageDescriptorSampledImages: uint32
+    var maxPerStageDescriptorStorageImages: uint32
+    var maxPerStageDescriptorInputAttachments: uint32
+    var maxPerStageResources: uint32
+    var maxDescriptorSetSamplers: uint32
+    var maxDescriptorSetUniformBuffers: uint32
+    var maxDescriptorSetUniformBuffersDynamic: uint32
+    var maxDescriptorSetStorageBuffers: uint32
+    var maxDescriptorSetStorageBuffersDynamic: uint32
+    var maxDescriptorSetSampledImages: uint32
+    var maxDescriptorSetStorageImages: uint32
+    var maxDescriptorSetInputAttachments: uint32
+    var maxVertexInputAttributes: uint32
+    var maxVertexInputBindings: uint32
+    var maxVertexInputAttributeOffset: uint32
+    var maxVertexInputBindingStride: uint32
+    var maxVertexOutputComponents: uint32
+    var maxTessellationGenerationLevel: uint32
+    var maxTessellationPatchSize: uint32
+    var maxTessellationControlPerVertexInputComponents: uint32
+    var maxTessellationControlPerVertexOutputComponents: uint32
+    var maxTessellationControlPerPatchOutputComponents: uint32
+    var maxTessellationControlTotalOutputComponents: uint32
+    var maxTessellationEvaluationInputComponents: uint32
+    var maxTessellationEvaluationOutputComponents: uint32
+    var maxGeometryShaderInvocations: uint32
+    var maxGeometryInputComponents: uint32
+    var maxGeometryOutputComponents: uint32
+    var maxGeometryOutputVertices: uint32
+    var maxGeometryTotalOutputComponents: uint32
+    var maxFragmentInputComponents: uint32
+    var maxFragmentOutputAttachments: uint32
+    var maxFragmentDualSrcAttachments: uint32
+    var maxFragmentCombinedOutputResources: uint32
+    var maxComputeSharedMemorySize: uint32
+    var maxComputeWorkGroupCount: uint32[3]
+    var maxComputeWorkGroupInvocations: uint32
+    var maxComputeWorkGroupSize: uint32[3]
+    var subPixelPrecisionBits: uint32
+    var subTexelPrecisionBits: uint32
+    var mipmapPrecisionBits: uint32
+    var maxDrawIndexedIndexValue: uint32
+    var maxDrawIndirectCount: uint32
+    var maxSamplerLodBias: float
+    var maxSamplerAnisotropy: float
+    var maxViewports: uint32
+    var maxViewportDimensions: uint32[2]
+    var viewportBoundsRange: float[2]
+    var viewportSubPixelBits: uint32
+    var minMemoryMapAlignment: usize
+    var minTexelBufferOffsetAlignment: uint64
+    var minUniformBufferOffsetAlignment: uint64
+    var minStorageBufferOffsetAlignment: uint64
+    var minTexelOffset: int
+    var maxTexelOffset: uint32
+    var minTexelGatherOffset: int
+    var maxTexelGatherOffset: uint32
+    var minInterpolationOffset: float
+    var maxInterpolationOffset: float
+    var subPixelInterpolationOffsetBits: uint32
+    var maxFramebufferWidth: uint32
+    var maxFramebufferHeight: uint32
+    var maxFramebufferLayers: uint32
+    var framebufferColorSampleCounts: uint32
+    var framebufferDepthSampleCounts: uint32
+    var framebufferStencilSampleCounts: uint32
+    var framebufferNoAttachmentsSampleCounts: uint32
+    var maxColorAttachments: uint32
+    var sampledImageColorSampleCounts: uint32
+    var sampledImageIntegerSampleCounts: uint32
+    var sampledImageDepthSampleCounts: uint32
+    var sampledImageStencilSampleCounts: uint32
+    var storageImageSampleCounts: uint32
+    var maxSampleMaskWords: uint32
+    var timestampComputeAndGraphics: uint32
+    var timestampPeriod: float
+    var maxClipDistances: uint32
+    var maxCullDistances: uint32
+    var maxCombinedClipAndCullDistances: uint32
+    var discreteQueuePriorities: uint32
+    var pointSizeRange: float[2]
+    var lineWidthRange: float[2]
+    var pointSizeGranularity: float
+    var lineWidthGranularity: float
+    var strictLines: uint32
+    var standardSampleLocations: uint32
+    var optimalBufferCopyOffsetAlignment: uint64
+    var optimalBufferCopyRowPitchAlignment: uint64
+    var nonCoherentAtomSize: uint64
+}
+
+struct VkPhysicalDeviceSparseProperties {
+    var residencyStandard2DBlockShape: uint32
+    var residencyStandard2DMultisampleBlockShape: uint32
+    var residencyStandard3DBlockShape: uint32
+    var residencyAlignedMipSize: uint32
+    var residencyNonResidentStrict: uint32
+}
+
+struct VkPhysicalDeviceProperties {
+    var apiVersion: uint32
+    var driverVersion: uint32
+    var vendorID: uint32
+    var deviceID: uint32
+    var deviceType: int
+    var deviceName: char[256]
+    var pipelineCacheUUID: uint8[16]
+    var limits: VkPhysicalDeviceLimits
+    var sparseProperties: VkPhysicalDeviceSparseProperties
+}

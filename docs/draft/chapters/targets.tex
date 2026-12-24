@@ -27,25 +27,31 @@
 
 \begin{draftclause}{Project description}{lib.build}
 
-\pnum In project mode a separately translated \code{build.jvav} imports \code{std.build} and defines a non-template function \code{build} taking a \code{build\_context} by value and returning a \code{project} or \code{library}.
+\pnum In project mode a separately translated \code{build.jvav} imports \code{std.build} and defines a non-template function \code{build} taking a \code{build\_context} by value. An ordinary build function returning \code{void} registers one or more products on the context. A build function returning a \code{project} or \code{library} selects the returned object as its only product.
+
+\pnum The function \code{library} registers a library. The functions \code{application} and \code{executable} register applications. Each overload accepting a configuration closure invokes it once immediately after registration with the product as receiver, then returns that same object (\clause{expr.closure}).
 
 \begin{lstlisting}[language=Jvav]
-fun build(context: build_context): project = project("demo")
+fun build(context: build_context) {
+    context.library("geometry") {
+        version = "1.0.0"
+    }
+}
 \end{lstlisting}
 
 \pnum The read-only flags of \code{build\_context} map onto one \code{uint16} (\clause{storage.bits}). Bits 0 through 10 in order are \code{jvm}, \code{msil}, \code{windows}, \code{linux}, \code{darwin}, \code{aarch64}, \code{x86\_64}, \code{release}, \code{android}, \code{ios}, \code{uefi}.
 
 \pnum An ordinary build function executes on the host in the package directory before source discovery. A \code{consteval} build function is evaluated during translation. In either case the context describes the requested output. For JVM or MSIL output all native platform flags are false. The \code{release} flag records the requested build profile.
 
-\pnum An implementation may reuse a successful result of an ordinary build function for the same script and context while its inputs remain unchanged. Reuse skips execution of the build function but still performs source discovery. A call to \code{rerun\_always} on the returned object prevents reuse of the result.
+\pnum An implementation may reuse a successful result of an ordinary build function for the same script and context while its inputs remain unchanged. Reuse skips execution of the build function but still performs source discovery. A call to \code{rerun\_always} on a product prevents reuse of the result.
 
-\pnum Calls to \code{rerun\_if\_changed} on the returned object designate files or directory trees, with relative paths resolved from the package directory. Calls to \code{rerun\_if\_env\_changed} designate environment variables, distinguishing an absent variable from an empty value. In the absence of either kind of call, the package files are the default inputs.
+\pnum Calls to \code{rerun\_if\_changed} on a product designate files or directory trees, with relative paths resolved from the package directory. Calls to \code{rerun\_if\_env\_changed} designate environment variables, distinguishing an absent variable from an empty value. In the absence of either kind of call, the package files are the default inputs.
 
-\pnum The returned object's name supplies the default output stem. It must be nonempty, contain no control characters or reserved filename characters and end in neither a period nor a space. Construction takes a name and an optional version, which defaults to \code{0.1.0}. Each object starts with an empty dependency list. Calls to \code{dependency} on the returned object determine its dependencies in call order.
+\pnum Each product's name supplies the default output stem. It must be nonempty, contain no control characters or reserved filename characters and end in neither a period nor a space. Construction takes a name and an optional version, which defaults to \code{0.1.0}. Each object starts with an empty dependency list. Calls to \code{dependency} on a product determine its dependencies in call order.
 
-\pnum Source discovery collects regular \code{.jvav} files recursively under the sibling \code{src} directory in sorted path order. It omits nested project directories. At least one source is required.
+\pnum Source discovery collects regular \code{.jvav} files recursively under \code{src} for a single product or \code{<name>/src} for each of several products in sorted path order. It omits nested project directories. At least one source is required.
 
-\pnum Calls to \code{define} on the returned object supply initial directive definitions to each source file of that package. These definitions do not propagate between packages. The build script itself uses the host conditions. Its \code{build\_context} describes the requested output.
+\pnum Calls to \code{define} on a product supply initial directive definitions to each source file of that package. These definitions do not propagate between packages. The build script itself uses the host conditions. Its \code{build\_context} describes the requested output.
 
 \end{draftclause}
 

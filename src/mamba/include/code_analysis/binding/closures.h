@@ -30,6 +30,12 @@ namespace mamba::detail {
         }
     }
 
+    // In a short method block the parser reserves an unnamed argument
+    // for iteration. A receiver-only callback can use that slot for this.
+    inline bool implicit_receiver_slot(const function_declaration& fn, const function_signature& signature) {
+        return signature.receiver && signature.parameters.size() == 1 && fn.parameters.size() == 1 && !fn.parameters.front().name.length;
+    }
+
     struct value_destination {
         node_id parent;
         std::size_t argument = 0;
@@ -42,6 +48,7 @@ namespace mamba::detail {
         std::vector<callable_range> callables;
         std::unordered_map<std::size_t, value_destination> values;
     };
+    void diagnose_unresolved_names(file_semantics& owner, const closure_info& closure);
     expression_contexts collect_destinations(const file_semantics& owner, std::span<const syntax_node> nodes, std::size_t first, node_id last);
     type_symbol destination_type(const file_semantics& owner, std::span<const syntax_node> nodes, node_id parent, std::size_t argument, type_symbol result);
     bool closure_value_type(const declaration_index& declarations, type_symbol type, bool concrete);

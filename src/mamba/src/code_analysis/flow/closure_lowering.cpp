@@ -88,7 +88,7 @@ namespace mamba::detail {
                     for (const auto& field : context.declarations.native_definition(type).fields) fields.push_back(zero(field.second));
                     return append(call_expression{ site, std::move(fields) }, bound_expression{ type });
                 }
-                if (is_function_pointer(type) || is_optional(type)) return append(null_expression{}, bound_expression{ type });
+                if (is_function_pointer(type) || is_optional(type) || is_class_type(type)) return append(null_expression{}, bound_expression{ type });
                 constant_value value;
                 if (type == boolean) value = false;
                 else if (type == single) value = 0.0f;
@@ -112,10 +112,10 @@ namespace mamba::detail {
                 return append(block_statement{ { statement, done } });
             }
 
-            // Scalar fields use the ordinary record convention. Flatten nested
-            // environments so a captured closure never refers to a caller's slot.
+            // Keep managed records intact so their ordinary copy and drop
+            // operations retain and release captured handles together.
             void unpack(node_id value, type_symbol type, std::vector<node_id>& fields, unsigned& next, const alternative& body) {
-                if (!is_struct_type(type)) {
+                if (!is_struct_type(type) || context.declarations.indirect_result(type)) {
                     fields[body.fields.at(next++)] = value;
                     return;
                 }
@@ -124,7 +124,7 @@ namespace mamba::detail {
             }
 
             node_id pack(symbol_id record, type_symbol storage, type_symbol type, unsigned& next, const alternative& body) {
-                if (!is_struct_type(type)) {
+                if (!is_struct_type(type) || context.declarations.indirect_result(type)) {
                     const auto value = name(record, storage);
                     if (body.producer.source_record == error) return field(value, storage, body.fields.at(next++));
                     const auto snapshot = field(value, storage, body.fields.front());
@@ -199,7 +199,7 @@ namespace mamba::detail {
                     auto& body = storage.cases.emplace_back(producer, std::vector<unsigned>{});
                     std::map<type_symbol, unsigned> used;
                     auto insert = [&](this auto& self, type_symbol type) -> void {
-                        if (is_struct_type(type) && type != producer.source_record) {
+                        if (is_struct_type(type) && type != producer.source_record && !declarations.indirect_result(type)) {
                             for (const auto& [field, part] : declarations.native_definition(type).fields) self(part);
                             return;
                         }
@@ -228,6 +228,8 @@ namespace mamba::detail {
                     if (!file.expression_for({ i })) continue;
                     const auto& lambda = std::get<lambda_expression>(tree.nodes[i].value);
                     auto& fn = std::get<function_declaration>(tree.nodes[lambda.declaration.index].value);
+                    if (info.receiver && (fn.parameters.empty() || fn.parameters.front().name.length))
+                        fn.parameters.insert(fn.parameters.begin(), parameter{ context[*info.receiver].name_span, {} });
                     for (const auto& captured : info.captures)
                         fn.parameters.push_back({ context[captured.parameter].name_span, {} });
                     unit.members.push_back(lambda.declaration);

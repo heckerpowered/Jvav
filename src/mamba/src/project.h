@@ -38,6 +38,9 @@ namespace mamba {
         std::vector<detail::build_dependency> dependencies;
         std::optional<build_edit> edit;
         definitions defines;
+        std::string description, license;
+        // In a multi-product project each product has its own <name>/src tree.
+        boost::json::object products;
 
         bool valid_name() const;
     };
@@ -46,6 +49,7 @@ namespace mamba {
         std::optional<managed_target> managed;
         project_target native;
         bool release;
+        std::string product;
 
         std::string machine() const {
             if (managed) return *managed == managed_target::jvm ? "jvm" : "msil";
@@ -82,7 +86,7 @@ namespace mamba {
         definitions defines;
     };
 
-    std::vector<package_sources> read_dependency_plan(const std::filesystem::path& path, const language_pack& language, bool allow_empty, definitions& root_defines);
+    std::vector<package_sources> read_dependency_plan(const std::filesystem::path& path, const language_pack& language, bool allow_empty, definitions& root_defines, std::vector<std::string>& runtime_libraries);
 
     // Input order determines the order of top-level initialization.
     std::vector<std::string> project_sources(const std::filesystem::path& root, const language_pack& language, bool allow_empty);

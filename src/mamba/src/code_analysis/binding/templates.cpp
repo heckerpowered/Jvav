@@ -92,7 +92,7 @@ namespace mamba::detail {
     // Deduction follows the parsed signature, including the result of a
     // higher-order function. Repeated occurrences must agree.
     std::optional<type_symbol> type_deduction::component(std::string_view name, type_symbol actual, std::string_view parameter) const {
-        if (name.contains('<') && name.ends_with('>')) {
+        if (name.contains('<') && name.ends_with('>') && !function_type_spelling(name)) {
             const auto result = argument(name, {actual, {}, {}}, parameter);
             if (!result || !std::holds_alternative<std::monostate>(result->value)) return {};
             return result->type;
@@ -101,7 +101,7 @@ namespace mamba::detail {
             const auto callable = context.declarations.callable_type(actual);
             if (callable == error) return {};
             const auto& signature = context.declarations.signature(callable);
-            if (signature.parameters.size() != fn->parameters.size()) return {};
+            if (signature.receiver != fn->receiver || signature.parameters.size() != fn->parameters.size()) return {};
             auto result = component(path_name(fn->result.text(source)), signature.result, parameter);
             for (std::size_t i = 0; i < fn->parameters.size(); ++i) {
                 const auto part = component(path_name(fn->parameters[i].text(source)), signature.parameters[i], parameter);
@@ -494,7 +494,7 @@ namespace mamba::detail {
                 if (type == void_type || detail::closure_value_type(owner.context.declarations, type, concrete_signature)) return type;
                 return error;
             };
-            function_signature signature{ fn->abi, {}, component(fn->result) };
+            function_signature signature{ fn->abi, {}, component(fn->result), fn->receiver };
             if (signature.result == error) return error;
             for (const auto parameter : fn->parameters) {
                 const auto type = component(parameter);
@@ -1841,7 +1841,7 @@ namespace mamba::detail {
             if (!ambiguous && is_function_pointer(type)) return context.declarations.signature(type);
             return {};
         }
-        function_signature result{ signature->abi, {}, resolve(signature->result) };
+        function_signature result{ signature->abi, {}, resolve(signature->result), signature->receiver };
         for (const auto part : signature->parameters) result.parameters.push_back(resolve(part));
         return result;
     }

@@ -1,12 +1,38 @@
 namespace std.build
 
 import std.format
+import std.collections
 
 // Lengths count UTF-8 bytes. Paths and revisions may contain quotes, colons and line breaks.
 private fun build_field(value: string): string = decimal(value.size() as int64) + ":" + value
 
 /** Describes the requested build, including when checking a project without emitting code. */
 struct build_context(private val flags: uint16) {
+    private val targets: build_targets = build_targets()
+
+    /** Registers a library with the given package version. */
+    fun library(name: string, version: string = "0.1.0"): library = this.targets.add_library(name, version)
+
+    /** Runs configure once on the registered library and returns that library. */
+    fun library(name: string, configure: library.() -> void): library {
+        val result = this.library(name)
+        result.configure()
+        return result
+    }
+
+    /** Registers an application built for the requested platform. */
+    fun application(name: string, version: string = "0.1.0"): project = this.targets.add_application(name, version)
+
+    /** Runs configure once on the registered application and returns that application. */
+    fun application(name: string, configure: project.() -> void): project {
+        val result = this.application(name)
+        result.configure()
+        return result
+    }
+
+    /** Encodes the completed declarations for the host build driver. */
+    fun declarations(): string = this.targets.encode()
+
     /** Indicates whether the build produces Java Virtual Machine bytecode. */
     val jvm at flags[0]
     /** Indicates whether the build produces .NET intermediate language code. */
@@ -32,16 +58,29 @@ struct build_context(private val flags: uint16) {
 }
 
 /**
+ * Registers an application with context.executable(name, version). A free function
+ * keeps the explicit target extension in std.build.artifacts available to image
+ * recipes. With that extension imported, use context.application for the application.
+ */
+fun executable(context: build_context, name: string, version: string = "0.1.0"): project = context.application(name, version)
+fun executable(context: build_context, name: string, configure: project.() -> void): project = context.application(name, configure)
+
+/**
  * Describes a project built from the `src/` directory beside `build.jvav`. The project name
  * supplies the default output name.
  */
 class project {
     /** Gets the name assigned to the package at construction. */
     val name: string
-    /** Gets the package version. Supplying only a name sets the version to `0.1.0`. */
-    val version: string
+    /** Package version, initially `0.1.0` when omitted. */
+    var version: string
     /** Holds the dependency and input records collected by the build script. */
     var dependency_data: string
+
+    /** Compiles a library declared in the same build before the application. */
+    fun dependency(target: library) {
+        this.dependency_data = this.dependency_data + "L" + build_field(target.name)
+    }
 
     /**
      * Adds a local source package to the build. Resolve `path` relative to the directory
@@ -54,6 +93,11 @@ class project {
     /** Adds a Git source package. The root lock pins the resolved commit until an explicit update. */
     fun dependency(git: string, rev: string = "HEAD") {
         this.dependency_data = this.dependency_data + "G" + build_field(git) + build_field(rev)
+    }
+
+    /** Fetches a named source package from the Jvav Git repository. The lock pins the commit selected by `rev`. */
+    fun package(name: string, rev: string = "HEAD") {
+        this.dependency_data = this.dependency_data + "N" + build_field(name) + build_field(rev)
     }
 
     /** Reruns the build script when a file or directory tree changes. Relative paths start at the package directory. */
@@ -95,10 +139,19 @@ class project {
 class library {
     /** Gets the name assigned to the package at construction. */
     val name: string
-    /** Gets the package version. Supplying only a name sets the version to `0.1.0`. */
-    val version: string
+    /** Package version, initially `0.1.0` when omitted. */
+    var version: string
     /** Holds the dependency and input records collected by the build script. */
     var dependency_data: string
+    /** Short description included in the package manifest. */
+    var description: string
+    /** License identifier included in the package manifest. */
+    var license: string
+
+    /** Adds a library declared in the same build. */
+    fun dependency(target: library) {
+        this.dependency_data = this.dependency_data + "L" + build_field(target.name)
+    }
 
     /**
      * Adds a local source package to the build. Resolve `path` relative to the directory
@@ -111,6 +164,11 @@ class library {
     /** Adds a Git source package. The root lock pins the resolved commit until an explicit update. */
     fun dependency(git: string, rev: string = "HEAD") {
         this.dependency_data = this.dependency_data + "G" + build_field(git) + build_field(rev)
+    }
+
+    /** Fetches a named source package from the Jvav Git repository. The lock pins the commit selected by `rev`. */
+    fun package(name: string, rev: string = "HEAD") {
+        this.dependency_data = this.dependency_data + "N" + build_field(name) + build_field(rev)
     }
 
     /** Reruns the build script when a file or directory tree changes. Relative paths start at the package directory. */
@@ -142,5 +200,34 @@ class library {
     /** Runs the script on every request for a package description while reusing its compiled program. */
     fun rerun_always() {
         this.dependency_data = this.dependency_data + "A"
+    }
+}
+
+// Keep handles until build returns so later calls through aliases are included.
+class build_targets {
+    private val applications: vector<project> = vector<project>()
+    private val libraries: vector<library> = vector<library>()
+
+    fun add_application(name: string, version: string): project {
+        val item = project(name, version)
+        this.applications.push_back(item)
+        return item
+    }
+
+    fun add_library(name: string, version: string): library {
+        val item = library(name, version)
+        this.libraries.push_back(item)
+        return item
+    }
+
+    fun encode(): string {
+        var result = "!"
+        for (app in this.applications) {
+            result = result + "P" + build_field(app.name) + build_field(app.version) + build_field(app.dependency_data)
+        }
+        for (lib in this.libraries) {
+            result = result + "L" + build_field(lib.name) + build_field(lib.version) + build_field(lib.dependency_data) + build_field(lib.description) + build_field(lib.license)
+        }
+        return result
     }
 }

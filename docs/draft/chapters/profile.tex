@@ -432,7 +432,11 @@ val start = point.origin()
 
 \pnum The type \code{(A, B) -> R} describes a function that takes two arguments by value and returns a result of type \code{R}. Write \code{()} for an empty parameter list. The arrow associates to the right. Its two characters must be adjacent. To make a function value optional, enclose its type in parentheses before applying \code{?}. Given \code{using F = (int) -> int}, the types \code{F?} and \code{((int) -> int)?} are identical.
 
-\pnum The ordered parameter types, result type and calling convention determine the type. A parameter name in a function type serves as documentation. For a native callback the default convention is C, spelled \code{extern "C"} or \code{extern ""}. The convention \code{extern "system"} is distinct even on a target that uses the same calling sequence (\clause{platform.ffi}).
+\pnum \code{T.(A) -> R} is a function type with receiver type \code{T}. The receiver must satisfy the type requirements for an ordinary value parameter. A value of type \code{T.() -> R} takes only a receiver. A receiver function type is distinct from an ordinary function type such as \code{(T, A) -> R} and cannot serve as a native callback.
+
+\pnum For a local binding or parameter \code{f} of type \code{T.(A) -> R}, \code{x.f(a)} and \code{f(x, a)} invoke the same function. Evaluate the function value first, then \code{x} and \code{a} once each in that order. The receiver occupies the first argument position.
+
+\pnum The receiver type, if present, the ordered parameter types, the result type and the calling convention determine the type. A parameter name in a function type serves as documentation. For a native callback the default convention is C, spelled \code{extern "C"} or \code{extern ""}. The convention \code{extern "system"} is distinct even on a target that uses the same calling sequence (\clause{platform.ffi}).
 
 \pnum A function value can carry captured bindings (\clause{expr.capture}). Native callbacks (\clause{platform.abi}) accept \code{bool}, \code{float}, \code{double}, integers of width 8, 16, 32 or 64, raw pointers and native callbacks. The same types and \code{void} are permitted as results. An explicit \code{extern} requires this native signature. A Jvav function value additionally permits class references, other Jvav function values and optional forms of the permitted non-void types. In \code{(int?) -> int?} the argument and result are optional and the function itself is required. Function type conversions follow \clause{class.variance}.
 
@@ -527,9 +531,13 @@ val answer = Scale().f(n: 2, x: 21)
 
 \pnum A closure expression creates a function value at run time. The \code{->} separates the parameters from a sequence of statements in a new scope (\clause{grammar.closure}).
 
-\pnum A \code{return} exits only the current closure invocation. A final expression statement supplies an implicit result even with a trailing semicolon. If the expected result is \code{void}, an implicit result expression must also have type \code{void}. Every path that completes normally in a non-void closure must return a value.
+\pnum A \code{return} exits only the current closure invocation. A final expression statement supplies an implicit result even with a trailing semicolon. If the expected result is \code{void}, a receiver closure evaluates and discards the final expression. In other closures an implicit result expression must then have type \code{void}. Every path that completes normally in a non-void closure must return a value.
 
 \pnum A closure for the last function-typed parameter may follow the argument list. Its opening brace must be on the same line as the closing parenthesis. If there are no other explicit arguments, the parentheses may be omitted. In a safe context, \code{apply(2) \{ x -> x + 1 \}} is equivalent to \code{apply(2, \{ x -> x + 1 \})}. A trailing closure may follow named arguments and still binds to the final parameter. Without an arrow, a body using the implicit parameter \code{it} takes one argument, otherwise none. Native callback restrictions still apply (\clause{platform.abi}).
+
+\pnum A closure whose expected type has a receiver is a receiver closure. At each invocation \code{this} designates the supplied receiver and cannot be rebound. The parameter list before the arrow specifies only the remaining parameters. The implicit parameter \code{it} also counts only these parameters.
+
+\pnum In a receiver closure, an unqualified field name or method call left unresolved by lexical and namespace lookup uses the implicit receiver. Use \code{this.} to select a receiver member explicitly. The usual access and mutability rules apply.
 
 \pnum A trailing closure inherits the explicit \code{unsafe} context of its call. Other closures require their own \code{unsafe} context for unsafe operations.
 
@@ -540,6 +548,25 @@ val answer = Scale().f(n: 2, x: 21)
 \pnum Without such a context, specify all parameter types and deduce the result type from the body. Every signature must satisfy \clause{types.function}.
 
 \pnum Capture occurs at creation (\clause{expr.capture}). Each call evaluates the body once (\clause{expr.indirect}). No exception may escape the body (\clause{except.infer}).
+
+\begin{lstlisting}[language=Jvav]
+class counter {
+    var value: int
+}
+
+fun update(item: counter, action: counter.() -> void) {
+    item.action()
+}
+
+fun example(): int {
+    val item = counter(1)
+    update(item) { value = value + 2 }
+    val add_to: counter.(int) -> int = { n -> this.value + n }
+    return item.add_to(4)
+}
+\end{lstlisting}
+
+\example{After the call to \code{update}, \code{item.value} is 3. The call \code{example()} returns 7.}
 
 \begin{lstlisting}[language=Jvav]
 fun add(x: int): (int) -> int = { y -> x + y }
@@ -557,7 +584,7 @@ val answer = { -> 42 }
 
 \pnum The body accesses global bindings at execution time without capturing them.
 
-\pnum A closure can capture Boolean and numeric values under \clause{types.function}, enumerators without payloads, functions, and optional values whose payloads permit capture. A structure qualifies when every field permits capture and copying and destruction require no user code. A closure cannot capture a borrow, pointer, union, reference, view, array or itself, even indirectly.
+\pnum A closure can capture Boolean and numeric values under \clause{types.function}, enumerators without payloads, functions, and optional values whose payloads permit capture. A structure qualifies when every field permits capture and copying and destruction require no user code. A receiver closure can additionally capture a non-opaque class handle by value, including a handle in a qualifying structure. Copying the handle preserves object identity and keeps the object alive for the lifetime of the copy. A closure cannot capture a borrow, pointer, union, reference field, view, array or itself, even indirectly.
 
 \pnum Copies, arguments and results retain captures beyond the original scope. A closure with captures is local to Jvav. It cannot supply a native callback (\clause{platform.abi}), be compared or have its address taken.
 

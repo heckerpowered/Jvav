@@ -6,7 +6,6 @@
 #include <boost/process/v2/process.hpp>
 #include <algorithm>
 #include <chrono>
-#include <fstream>
 #include <set>
 
 namespace mamba {
@@ -41,18 +40,6 @@ namespace mamba {
             return hash.finish();
         }
 
-        std::string file_digest(const fs::path& path) {
-            std::ifstream stream(path, std::ios::binary);
-            boost::hash2::sha2_256 hash;
-            std::array<char, 65536> block;
-            while (stream) {
-                stream.read(block.data(), block.size());
-                hash.update(block.data(), stream.gcount());
-            }
-            if (!stream.eof() || stream.bad()) throw std::ios_base::failure("cache input");
-            return boost::hash2::to_string(hash.result());
-        }
-
         bool regular(const fs::path& file) {
             return fs::is_regular_file(fs::symlink_status(file));
         }
@@ -77,7 +64,7 @@ namespace mamba {
                 if (fs::is_regular_file(status)) {
                     hash.add("file");
                     hash.metadata(path);
-                    if (explicit_inputs) hash.add(file_digest(path));
+                    if (explicit_inputs) hash.add(jvav::file_digest(path));
                     return;
                 }
                 if (!fs::is_directory(status)) throw std::ios_base::failure("cache input");
@@ -110,21 +97,22 @@ namespace mamba {
     }
 
     build_script::build_script(const fs::path& workspace, const fs::path& package, std::string_view source, build_context target)
-        : root(fs::canonical(package)), source_size(source.size()) {
+        : root(fs::canonical(package)), product(target.product), source_size(source.size()) {
         // Candidate edits and machines without a usable cache still run in isolation.
         try {
             const auto cache = workspace.empty() ? fs::path{} : jvav::script_cache_directory(workspace, true);
             if (!cache.empty()) {
                 guard.emplace(cache / "scripts.lock");
                 cache_root = cache.parent_path();
-                const auto profile = target.machine() + (target.release ? "/release" : "/debug");
+                auto profile = target.machine() + (target.release ? "/release" : "/debug");
+                if (!product.empty()) profile += "/" + product;
                 jvav::ensure_directory(cache / "entries");
                 directory = jvav::script_cache_entry(cache, root, profile);
                 jvav::ensure_directory(directory);
 
                 const auto compiler = fs::canonical(bp::ext::exe(bp::current_pid()));
                 fingerprint program;
-                program.add("build-script-v1");
+                program.add("build-script-v2");
                 program.add(utf8(directory));
                 program.add(utf8(compiler));
                 program.metadata(compiler);
@@ -167,7 +155,7 @@ namespace mamba {
             if ((fs::status(executable).permissions() & fs::perms::owner_exec) == fs::perms::none) return {};
 #endif
             const auto saved = json::parse(jvav::read_file(program));
-            if (saved.at("key").as_string() != key || saved.at("binary").as_string() != file_digest(executable)) return {};
+            if (saved.at("key").as_string() != key || saved.at("binary").as_string() != jvav::file_digest(executable)) return {};
             signature info{saved.at("library").as_bool(), {}};
             if (const auto* edit = saved.as_object().if_contains("edit")) info.edit = read_edit(edit->as_object(), source_size);
             return info;
@@ -208,7 +196,7 @@ namespace mamba {
     void build_script::record_program(const signature& info) const {
         if (!guard) return;
         try {
-            json::object state{{"key", key}, {"binary", file_digest(executable)}, {"library", info.library}};
+            json::object state{{"key", key}, {"binary", jvav::file_digest(executable)}, {"library", info.library}};
             if (info.edit) state["edit"] = info.edit->to_json();
             jvav::replace_file(directory / "program.json", json::serialize(state));
         } catch (const std::exception&) {

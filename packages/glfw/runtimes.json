@@ -1,0 +1,23 @@
+{
+  "x86_64_windows": {
+    "glfw3.dll": {
+      "url": "https://github.com/glfw/glfw/releases/download/3.5.1/glfw-3.5.1.bin.WIN64.zip",
+      "sha256": "34c6766043e09ad9c6e88b5636a5f34d1f2857aae828768c5bf2016dc8821a93",
+      "member": "glfw-3.5.1.bin.WIN64/lib-static-ucrt/glfw3.dll"
+    }
+  },
+  "x86_64_darwin": {
+    "libglfw.3.dylib": {
+      "url": "https://github.com/glfw/glfw/releases/download/3.5.1/glfw-3.5.1.bin.MACOS.zip",
+      "sha256": "c927b1bb63bfbe97322d8ee2556aae8b7ec5b173bd9bcfd2b15c618bc4a3eaca",
+      "member": "glfw-3.5.1.bin.MACOS/lib-x86_64/libglfw.3.dylib"
+    }
+  },
+  "aarch64_darwin": {
+    "libglfw.3.dylib": {
+      "url": "https://github.com/glfw/glfw/releases/download/3.5.1/glfw-3.5.1.bin.MACOS.zip",
+      "sha256": "c927b1bb63bfbe97322d8ee2556aae8b7ec5b173bd9bcfd2b15c618bc4a3eaca",
+      "member": "glfw-3.5.1.bin.MACOS/lib-arm64/libglfw.3.dylib"
+    }
+  }
+}

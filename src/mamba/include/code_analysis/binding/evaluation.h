@@ -24,14 +24,19 @@ namespace mamba::detail {
 
     constant_value expand_machine(const compilation_context& context, const machine_expansion& expansion, symbol_id member, std::span<const constant_value> arguments);
 
-    inline bool is_build_dependency(std::string_view name) {
-        return name == "std.build.project$dependency" || name == "std.build.library$dependency";
+    inline bool is_named_dependency(std::string_view name) {
+        return name == "std.build.project$package" || name == "std.build.library$package";
     }
 
-    struct build_dependency {
-        constant_string source;
-        constant_string revision; // Null for local paths.
-    };
+    inline bool is_build_dependency(std::string_view name) {
+        return name == "std.build.project$dependency" || name == "std.build.library$dependency" || is_named_dependency(name);
+    }
+
+    struct local_dependency { constant_string path; };
+    struct git_dependency { constant_string url, revision; };
+    struct named_dependency { constant_string name, revision; };
+    struct product_dependency { constant_string name; };
+    using build_dependency = std::variant<local_dependency, git_dependency, named_dependency, product_dependency>;
 
     struct build_result {
         constant_array fields;

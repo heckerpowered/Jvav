@@ -2,6 +2,8 @@
 #include <project_target.h>
 
 #include <boost/hash2/sha2.hpp>
+#include <array>
+#include <fstream>
 #ifndef _WIN32
 #include <cerrno>
 #include <sys/stat.h>
@@ -53,6 +55,18 @@ namespace jvav {
     std::string script_digest(std::string_view source) {
         boost::hash2::sha2_256 hash;
         hash.update(source.data(), source.size());
+        return boost::hash2::to_string(hash.result());
+    }
+
+    std::string file_digest(const fs::path& path) {
+        std::ifstream stream(path, std::ios::binary);
+        boost::hash2::sha2_256 hash;
+        std::array<char, 65536> block;
+        while (stream) {
+            stream.read(block.data(), block.size());
+            hash.update(block.data(), stream.gcount());
+        }
+        if (!stream.eof() || stream.bad()) throw std::ios_base::failure("cache input");
         return boost::hash2::to_string(hash.result());
     }
 

@@ -1,0 +1,8 @@
+import std.build
+
+fun build(context: build_context) {
+    context.executable("vulkan-info") {
+        version = "0.1.0"
+        dependency(path: "../../packages/vulkan")
+    }
+}

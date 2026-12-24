@@ -1,0 +1,150 @@
+namespace vulkan
+
+using VkResult = int
+using VkInstance = void*
+using VkPhysicalDevice = void*
+using VkDevice = void*
+using VkQueue = void*
+using VkSurfaceKHR = void*
+using VkShaderModule = void*
+
+constexpr val VK_SUCCESS: VkResult = 0
+constexpr val VK_INCOMPLETE: VkResult = 5
+constexpr val VK_ERROR_INITIALIZATION_FAILED: VkResult = -3
+constexpr val VK_ERROR_LAYER_NOT_PRESENT: VkResult = -6
+constexpr val VK_ERROR_EXTENSION_NOT_PRESENT: VkResult = -7
+constexpr val VK_ERROR_INCOMPATIBLE_DRIVER: VkResult = -9
+
+constexpr val VK_API_VERSION_1_0: uint32 = 0x00400000
+constexpr val VK_API_VERSION_1_1: uint32 = 0x00401000
+constexpr val VK_API_VERSION_1_2: uint32 = 0x00402000
+constexpr val VK_API_VERSION_1_3: uint32 = 0x00403000
+constexpr val VK_API_VERSION_1_4: uint32 = 0x00404000
+
+constexpr fun VK_API_VERSION_VARIANT(version: uint32): uint32 = version >> 29
+constexpr fun VK_API_VERSION_MAJOR(version: uint32): uint32 = (version >> 22) & 0x7f
+constexpr fun VK_API_VERSION_MINOR(version: uint32): uint32 = (version >> 12) & 0x3ff
+constexpr fun VK_API_VERSION_PATCH(version: uint32): uint32 = version & 0xfff
+
+constexpr val VK_STRUCTURE_TYPE_APPLICATION_INFO: int = 0
+constexpr val VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO: int = 1
+constexpr val VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO: int = 2
+constexpr val VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO: int = 3
+constexpr val VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO: int = 16
+constexpr val VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR: uint32 = 1
+constexpr val VK_QUEUE_GRAPHICS_BIT: uint32 = 1
+constexpr val VK_QUEUE_COMPUTE_BIT: uint32 = 2
+constexpr val VK_QUEUE_TRANSFER_BIT: uint32 = 4
+
+struct VkApplicationInfo {
+    var sType: int
+    var pNext: view void*
+    var pApplicationName: view char*
+    var applicationVersion: uint32
+    var pEngineName: view char*
+    var engineVersion: uint32
+    var apiVersion: uint32
+}
+
+struct VkInstanceCreateInfo {
+    var sType: int
+    var pNext: view void*
+    var flags: uint32
+    var pApplicationInfo: view VkApplicationInfo*
+    var enabledLayerCount: uint32
+    var ppEnabledLayerNames: view char**
+    var enabledExtensionCount: uint32
+    var ppEnabledExtensionNames: view char**
+}
+
+struct VkExtensionProperties {
+    var extensionName: char[256]
+    var specVersion: uint32
+}
+
+struct VkLayerProperties {
+    var layerName: char[256]
+    var specVersion: uint32
+    var implementationVersion: uint32
+    var description: char[256]
+}
+
+struct VkExtent3D {
+    var width: uint32
+    var height: uint32
+    var depth: uint32
+}
+
+struct VkQueueFamilyProperties {
+    var queueFlags: uint32
+    var queueCount: uint32
+    var timestampValidBits: uint32
+    var minImageTransferGranularity: VkExtent3D
+}
+
+struct VkDeviceQueueCreateInfo {
+    var sType: int
+    var pNext: view void*
+    var flags: uint32
+    var queueFamilyIndex: uint32
+    var queueCount: uint32
+    var pQueuePriorities: view float*
+}
+
+struct VkDeviceCreateInfo {
+    var sType: int
+    var pNext: view void*
+    var flags: uint32
+    var queueCreateInfoCount: uint32
+    var pQueueCreateInfos: view VkDeviceQueueCreateInfo*
+    var enabledLayerCount: uint32
+    var ppEnabledLayerNames: view char**
+    var enabledExtensionCount: uint32
+    var ppEnabledExtensionNames: view char**
+    /** Null or a pointer to a native VkPhysicalDeviceFeatures structure. */
+    var pEnabledFeatures: view void*
+}
+
+struct VkShaderModuleCreateInfo {
+    var sType: int
+    var pNext: view void*
+    var flags: uint32
+    /** SPIR-V length in bytes, including all four bytes of each word. */
+    var codeSize: usize
+    var pCode: view uint32*
+}
+
+#if target.windows
+extern "system" dynamic import "vulkan-1.dll" {
+#elif target.linux
+extern "C" dynamic import "libvulkan.so.1" {
+#elif target.darwin
+extern "C" dynamic import "libvulkan.1.dylib" {
+#else
+#error "vulkan requires a native Windows, Linux or macOS target"
+#endif
+    /** Present on Vulkan 1.1 and newer loaders. Reports the loader version, independent of the device. */
+    fun vkEnumerateInstanceVersion(pApiVersion: uint32*): VkResult
+    /** Pass null for pProperties to query the count. Retry on VK_INCOMPLETE. */
+    fun vkEnumerateInstanceExtensionProperties(pLayerName: view char*, pPropertyCount: uint32*, pProperties: VkExtensionProperties*): VkResult
+    fun vkEnumerateInstanceLayerProperties(pPropertyCount: uint32*, pProperties: VkLayerProperties*): VkResult
+    /** Use null for the default allocator. Match the allocator when destroying the instance. */
+    fun vkCreateInstance(pCreateInfo: view VkInstanceCreateInfo*, pAllocator: view void*, pInstance: VkInstance*): VkResult
+    /** Destroy devices and surfaces first. Physical device handles expire with the instance. */
+    fun vkDestroyInstance(instance: VkInstance, pAllocator: view void*)
+    fun vkEnumeratePhysicalDevices(instance: VkInstance, pPhysicalDeviceCount: uint32*, pPhysicalDevices: VkPhysicalDevice*): VkResult
+    fun vkGetPhysicalDeviceProperties(physicalDevice: VkPhysicalDevice, pProperties: VkPhysicalDeviceProperties*)
+    fun vkEnumerateDeviceExtensionProperties(physicalDevice: VkPhysicalDevice, pLayerName: view char*, pPropertyCount: uint32*, pProperties: VkExtensionProperties*): VkResult
+    fun vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice: VkPhysicalDevice, pQueueFamilyPropertyCount: uint32*, pQueueFamilyProperties: VkQueueFamilyProperties*)
+
+    fun vkCreateDevice(physicalDevice: VkPhysicalDevice, pCreateInfo: view VkDeviceCreateInfo*, pAllocator: view void*, pDevice: VkDevice*): VkResult
+    fun vkGetDeviceQueue(device: VkDevice, queueFamilyIndex: uint32, queueIndex: uint32, pQueue: VkQueue*)
+    fun vkDeviceWaitIdle(device: VkDevice): VkResult
+    fun vkDestroyDevice(device: VkDevice, pAllocator: view void*)
+    fun vkCreateShaderModule(device: VkDevice, pCreateInfo: view VkShaderModuleCreateInfo*, pAllocator: view void*, pShaderModule: VkShaderModule*): VkResult
+    fun vkDestroyShaderModule(device: VkDevice, shaderModule: VkShaderModule, pAllocator: view void*)
+
+    /** Requires VK_KHR_surface on the instance owning both handles. */
+    fun vkGetPhysicalDeviceSurfaceSupportKHR(physicalDevice: VkPhysicalDevice, queueFamilyIndex: uint32, surface: VkSurfaceKHR, pSupported: uint32*): VkResult
+    fun vkDestroySurfaceKHR(instance: VkInstance, surface: VkSurfaceKHR, pAllocator: view void*)
+}

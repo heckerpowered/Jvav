@@ -515,7 +515,7 @@ namespace mamba::detail {
             parser_task<contract_operand> parse_operand(std::span<const parameter> parameters, bool postcondition);
             parse_task parse_enum(compilation_unit& unit);
             parser_task<source_span> parse_path(message_id<0> expected, bool type_position = true, scalar_declaration* named = nullptr, bool cast = false);
-            parser_task<source_span> parse_function_type(bool allow_grouped_pointer = false);
+            parser_task<source_span> parse_function_type(bool allow_grouped_pointer = false, source_span receiver = {});
             parser_task<bool> starts_lambda();
             parse_task parse_lambda(std::size_t start, bool explicit_parameters = true, bool trailing = false);
             bool in_constraint = false;
@@ -635,6 +635,7 @@ namespace mamba::detail {
             node_id member_receiver(std::size_t start, const qualified_name_expression& qualified, std::vector<qualified_name_expression>& prefixes);
             parser_task<std::vector<node_id>> parse_call_templates(bool allow_concept = false);
             parse_task parse_arguments(std::size_t start, call_expression call, bool allow_trailing = true);
+            void mark_implicit_calls(const std::vector<std::pair<node_id, node_id>>& calls);
             parse_task parse_method(std::size_t start, node_id receiver, source_span member, std::vector<node_id> templates);
         };
 
@@ -963,10 +964,11 @@ namespace mamba::detail {
             co_return add(0, std::move(unit));
         }
 
-        parser_task<source_span> parser::parse_function_type(bool allow_grouped_pointer) {
-            const auto start = current.offset;
-            function_type_syntax type{ {}, external_abi::c, {}, {} };
-            bool grouped = current.kind == open_parenthesis;
+        parser_task<source_span> parser::parse_function_type(bool allow_grouped_pointer, source_span receiver) {
+            const auto start = receiver.length ? receiver.offset : current.offset;
+            function_type_syntax type{ {}, external_abi::c, {}, {}, receiver.length != 0 };
+            if (type.receiver) type.parameters.push_back(receiver);
+            bool grouped = !type.receiver && current.kind == open_parenthesis;
             if (current.kind == extern_keyword) {
                 co_await take();
                 type.abi = read_abi().abi;
@@ -1033,6 +1035,7 @@ namespace mamba::detail {
                 co_await expect(close_parenthesis, msg::expected_parameters_end);
             }
             while (current.kind == dot) {
+                if (compound && (co_await next_kind()) == open_parenthesis) break;
                 co_await take();
                 const auto part = co_await expect(identifier, msg::expected_member);
                 if (!part.length) break;
@@ -1126,6 +1129,11 @@ namespace mamba::detail {
                     if (current.kind == identifier && !active_patterns.empty()) co_await take();
                     else co_await expect(number, msg::fixed_length);
                     co_await expect(close_bracket, msg::expected_subscript_end);
+                }
+                if (current.kind == dot && (co_await next_kind()) == open_parenthesis) {
+                    const source_span receiver{ start, previous_end - start };
+                    co_await take();
+                    co_return co_await parse_function_type(false, receiver);
                 }
             }
             co_return source_span{ start, previous_end - start };
@@ -2901,11 +2909,7 @@ namespace mamba::detail {
             }
             active_parameter_pack = {};
             sibling_calls = enclosing_calls;
-            for (const auto& [call, argument] : implicit_calls) {
-                auto& invocation = std::get<call_expression>(output.tree.nodes[call.index].value);
-                output.tree.nodes[argument.index].value = name_expression{};
-                invocation.implicit_receiver = call_expression::receiver_candidate{ argument, text_method(invocation.name.text(source)) };
-            }
+            mark_implicit_calls(implicit_calls);
             active_patterns = {};
             // Count only function returns. Lambdas also have a synthetic
             // return node in this range but bind their results separately.
@@ -4363,7 +4367,12 @@ namespace mamba::detail {
             const auto saved_returns = value_returns;
             const auto saved_yields = yield_count;
             const auto constructing = std::exchange(constructor_body, false);
+            // The destination signature determines whether these calls have a receiver.
+            std::vector<std::pair<node_id, node_id>> calls;
+            auto* outer_calls = std::exchange(sibling_calls, &calls);
             const auto block = co_await parse_block_contents(arrow.offset, true);
+            sibling_calls = outer_calls;
+            mark_implicit_calls(calls);
             constructor_body = constructing;
             value_returns = saved_returns;
             if (yield_count != saved_yields) {
@@ -4401,6 +4410,14 @@ namespace mamba::detail {
             }
             const auto declaration = add(start, std::move(function));
             co_return add(start, lambda_expression{ declaration, block, count });
+        }
+
+        void parser::mark_implicit_calls(const std::vector<std::pair<node_id, node_id>>& calls) {
+            for (const auto& [call, argument] : calls) {
+                auto& invocation = std::get<call_expression>(output.tree.nodes[call.index].value);
+                output.tree.nodes[argument.index].value = name_expression{};
+                invocation.implicit_receiver = call_expression::receiver_candidate{ argument, text_method(invocation.name.text(source)) };
+            }
         }
 
         parse_task parser::parse_arguments(std::size_t start, call_expression call, bool allow_trailing) {

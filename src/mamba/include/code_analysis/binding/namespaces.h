@@ -243,12 +243,23 @@ namespace mamba {
         external_abi abi = external_abi::c;
         std::vector<type_symbol> parameters{};
         type_symbol result = type_symbol::void_type;
+        bool receiver = false;
 
         auto operator<=>(const function_signature&) const = default;
     };
 
     constexpr bool function_type_spelling(std::string_view name) {
-        return name.starts_with('(') || name.starts_with("extern\"");
+        if (name.starts_with('(') || name.starts_with("extern\"")) return true;
+        const auto dot = name.find(".(");
+        if (dot == name.npos) return false;
+        // A receiver function nested in a template argument does not
+        // change the enclosing record into a function type.
+        std::size_t depth = 0;
+        for (const auto c : name.substr(0, dot)) {
+            if (c == '<') ++depth;
+            else if (c == '>' && depth) --depth;
+        }
+        return depth == 0;
     }
 
     // Names can refer to declarations in files collected later.
@@ -264,6 +275,7 @@ namespace mamba {
             external_abi abi;
             std::vector<std::string> parameters;
             std::string result;
+            bool receiver = false;
         };
         std::vector<signature_reference> function_types;
         std::vector<signature_reference> functions;

@@ -488,7 +488,7 @@ namespace mamba {
         }
         const codegen::native_assembly assembly(compilation, *target, cpu_features);
         const bool specialize_loops = optimization == llvm_optimization::O3;
-        codegen::emit_module(module, compilation, assembly, { specialize_loops, settings.ir != llvm::OptimizationLevel::O0, debug_sources, report, runtime.crash_dump, runtime.script, runtime.tests });
+        codegen::emit_module(module, compilation, assembly, { specialize_loops, settings.ir != llvm::OptimizationLevel::O0, debug_sources, report, runtime.crash_dump, runtime.script, runtime.tests, runtime.libraries });
         codegen::promote_local_classes(module);
         const bool shared = triple.isAndroid() || triple.isiOS();
         codegen::link_native_library(module, *target, cpu_features, platform, language, executable && !shared && !triple.isMacOSX());

@@ -173,6 +173,9 @@ namespace mamba {
     struct closure_info {
         symbol_id function;
         std::vector<closure_capture> captures;
+        // Unqualified references left after lexical and namespace lookup.
+        std::vector<node_id> receiver_uses{};
+        std::optional<symbol_id> receiver{};
     };
 
     enum class reflection_kind { type, field, method, constructor, parameter, sequence, annotations, function };

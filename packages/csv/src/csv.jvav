@@ -1,0 +1,81 @@
+namespace csv
+
+import std.collections
+import std.io.buffer
+import std.memory
+
+enum csv_error {
+    unexpected_quote,
+    unclosed_quote,
+    trailing_text
+}
+
+// Only doubled ASCII quotes are removed, so every UTF-8 sequence stays intact.
+private fun unescape_quotes(text: string_view): string {
+    val buffer = memory_buffer(text.size())
+    val bytes = buffer.bytes
+    var used: usize = 0
+    for (var i: usize = 0; i < text.size(); i += 1) {
+        bytes[used] = text[i] as uint8
+        used += 1
+        if (text[i] == '"') i += 1
+    }
+    unsafe { return string(string_view(bytes.data as view void* as view char8*, used)) }
+}
+
+private fun read_field(text: string_view, offset: mut usize): string {
+    if (offset < text.size() && text[offset] == '"') {
+        offset += 1
+        val start = offset
+        var escaped = false
+        while (offset < text.size()) {
+            val c = text[offset]
+            offset += 1
+            if (c != '"') continue
+            if (offset < text.size() && text[offset] == '"') {
+                escaped = true
+                offset += 1
+                continue
+            }
+            val field = text.slice(start, offset - 1)
+            if (escaped) return unescape_quotes(field)
+            return string(field)
+        }
+        throw csv_error.unclosed_quote
+    }
+    val start = offset
+    while (offset < text.size()) {
+        val c = text[offset]
+        if (c == ',' || c == '\r' || c == '\n') break
+        if (c == '"') throw csv_error.unexpected_quote
+        offset += 1
+    }
+    return string(text.slice(start, offset))
+}
+
+/**
+ * Parse comma-separated UTF-8 records into owned strings. Keep the header as the first row.
+ * Accept CRLF, LF or CR and preserve line breaks inside quotes. Double a quote to escape it.
+ * Empty input yields no rows. A blank line contains one empty field. Row lengths may differ.
+ * Throws csv_error on malformed quoting, including text after a closing quote.
+ */
+fun parse_csv(text: string_view): vector<vector<string>> {
+    val rows = vector<vector<string>>()
+    var offset: usize = 0
+    while (offset < text.size()) {
+        val row = vector<string>()
+        while (true) {
+            val field = try read_field(text, offset)
+            row.push_back(field)
+            if (offset == text.size()) break
+            val separator = text[offset]
+            offset += 1
+            if (separator == ',') continue
+            if (separator != '\r' && separator != '\n') throw csv_error.trailing_text
+            if (separator == '\r' && offset < text.size() && text[offset] == '\n') offset += 1
+            break
+        }
+        rows.push_back(row)
+    }
+    return rows
+}

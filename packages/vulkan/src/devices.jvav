@@ -1,0 +1,95 @@
+namespace vulkan
+
+import std.collections
+import std.memory
+import std.memory.allocator
+
+/** Owned snapshot. api_version is a packed Vulkan API version. driver_version is vendor-specific. */
+class device_info(val name: string, val api_version: uint32, val driver_version: uint32,
+                  val vendor_id: uint32, val device_id: uint32, val device_type: int,
+                  val max_image_dimension_2d: uint32)
+
+/** The list is empty on failure. Check status against VK_SUCCESS before using the results. */
+class device_list(val status: VkResult, val devices: vector<device_info>)
+
+enum vulkan_error { missing_entry_point }
+
+private fun describe_device(device: VkPhysicalDevice): device_info {
+    var storage: VkPhysicalDeviceProperties[1] = {}
+    unsafe {
+        val props = &storage[0]
+        vkGetPhysicalDeviceProperties(device, props)
+        var length: usize = 0
+        while (length < 256 && props.deviceName[length] != 0) length += 1
+        val name = string(string_view(&props.deviceName[0], length))
+        return device_info(name, props.apiVersion, props.driverVersion, props.vendorID, props.deviceID,
+                           props.deviceType, props.limits.maxImageDimension2D)
+    }
+}
+
+private fun collect_devices(instance: VkInstance, devices: mut vector<device_info>): VkResult {
+    unsafe {
+        // The available set can grow between the count and fill calls.
+        for (var attempt = 0; attempt < 4; attempt += 1) {
+            var count: uint32 = 0
+            var status = vkEnumeratePhysicalDevices(instance, &count, null)
+            if (status != VK_SUCCESS || count == 0) return status
+            val capacity = count as usize
+            val pool = allocator<VkPhysicalDevice>()
+            val handles = pool.allocate(capacity)
+            try {
+                status = vkEnumeratePhysicalDevices(instance, &count, handles)
+                if (status == VK_SUCCESS) {
+                    val available = span<VkPhysicalDevice>(handles, capacity)
+                    for (var i: usize = 0; i < count as usize; i += 1) {
+                        devices.push_back(describe_device(available[i]))
+                    }
+                }
+            } catch {
+                pool.deallocate(handles, capacity)
+                throw vulkan_error.missing_entry_point
+            }
+            pool.deallocate(handles, capacity)
+            if (status != VK_INCOMPLETE) return status
+        }
+    }
+    return VK_INCOMPLETE
+}
+
+/**
+ * Enumerate devices in loader order without creating a window or a logical device.
+ * The temporary instance is destroyed before return. On macOS include portability
+ * devices such as MoltenVK. A missing loader or required export raises an exception.
+ * If the device list keeps changing, return VK_INCOMPLETE after four attempts.
+ */
+fun enumerate_devices(): device_list {
+    var devices = vector<device_info>()
+    unsafe {
+        var instance: VkInstance = null
+        var info = VkInstanceCreateInfo(VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, null, 0, null, 0, null, 0, null)
+#if target.darwin
+        var portability: view char* = c"VK_KHR_portability_enumeration"
+        info.flags = VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR
+        info.enabledExtensionCount = 1
+        info.ppEnabledExtensionNames = &portability
+#endif
+        var status = vkCreateInstance(&info, null, &instance)
+#if target.darwin
+        if (status == VK_ERROR_EXTENSION_NOT_PRESENT) {
+            info.flags = 0
+            info.enabledExtensionCount = 0
+            info.ppEnabledExtensionNames = null
+            status = vkCreateInstance(&info, null, &instance)
+        }
+#endif
+        if (status != VK_SUCCESS) return device_list(status, devices)
+        try {
+            status = collect_devices(instance, devices)
+        } catch {
+            vkDestroyInstance(instance, null)
+            throw vulkan_error.missing_entry_point
+        }
+        vkDestroyInstance(instance, null)
+        return device_list(status, devices)
+    }
+}

@@ -15,9 +15,8 @@ namespace jvav::lakers {
         if (fs::exists(script) || fs::is_symlink(script)) throw error(message(msg::lakers_exists, utf8(script)));
         if (fs::is_symlink(src)) throw error(message(msg::lakers_init_symlink, utf8(src)));
 
-        const std::string kind = library ? "library" : "project";
-        const auto description = "import std.build\n\nfun build(context: build_context): " + kind +
-            " {\n    var app = " + kind + "(\"" + name + "\", \"0.1.0\")\n    return app\n}\n";
+        const std::string declaration = library ? "context.library" : "context.executable";
+        const auto description = "import std.build\n\nfun build(context: build_context) {\n    " + declaration + "(\"" + name + "\") {\n        version = \"0.1.0\"\n    }\n}\n";
         fs::create_directories(src);
         if (fs::is_empty(src)) {
             if (library) {
@@ -95,7 +94,9 @@ fun main(): int {
             return windows ? ".exe" : "";
         }
 
-        fs::path emit(const helicopter::project& project, strings command, const arguments& args, const helicopter::build_options& options) {
+        fs::path emit(const helicopter::resolution& graph, strings command, const arguments& args) {
+            const auto& project = graph.root;
+            const auto& options = graph.build;
             const auto& root = project.root;
             const bool library = text(project.description.at("kind")) == "library";
             const bool mixed = project.description.at("mixed").as_bool();
@@ -128,6 +129,7 @@ fun main(): int {
                 invoke(compiler(), command, root);
             }
 
+            graph.stage_runtimes(stage.path());
             auto pdb = output;
             pdb.replace_extension(".pdb");
             for (const auto& symbols : {path_from(utf8(output) + ".dSYM"), pdb}) {
@@ -148,6 +150,8 @@ fun main(): int {
                     throw;
                 }
             }
+            for (const auto& [library, file] : graph.runtimes)
+                fs::rename(stage.path() / library, directory / library);
             fs::rename(output, program);
             if (editor) {
                 const auto* files = result.if_contains("jvavDebugOptimizations");
@@ -168,7 +172,8 @@ fun main(): int {
 
     namespace {
         strings source_command(const fs::path& root, const json::object& plan, std::optional<temporary_directory>& temporary) {
-            auto command = compiler_command({"--project", utf8(root), "--sources-only"});
+            const auto* directory = plan.if_contains("sourceRoot");
+            auto command = compiler_command({"--project", directory ? text(*directory) : utf8(root), "--sources-only"});
             if (!plan.at("packages").as_array().empty() || plan.contains("defines")) {
                 const auto file = temporary.emplace().path() / "plan.json";
                 create_file(file, json::serialize(plan));
@@ -239,6 +244,6 @@ fun main(): int {
             invoke(compiler(), command, root);
             return {};
         }
-        return emit(graph.root, std::move(command), args, graph.build);
+        return emit(graph, std::move(command), args);
     }
 }

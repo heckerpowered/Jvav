@@ -87,6 +87,16 @@ namespace jvav::helicopter {
             fs::remove(pending);
         }
 
+        git_source locked_source(const json::value& item) {
+            const auto revision = text(item.at("rev"));
+            const auto url = text(item.at("git"));
+            const auto* package = item.as_object().if_contains("package");
+            if (!package) return {url, revision, {}};
+            auto source = named_package(text(*package), revision);
+            if (source.url != url || source.package != text(item.at("name"))) throw error(message(msg::heli_stale));
+            return source;
+        }
+
         class project_lock {
             json::object local, profiles;
             std::string profile;
@@ -109,19 +119,23 @@ namespace jvav::helicopter {
 
             locked_dependencies select(const request& options) const {
                 locked_dependencies lock;
-                if (!local.empty()) lock.direct = local.at("dependencies").as_object();
                 auto include = [&](const json::value& graph) {
                     for (const auto& edge : graph.at("dependencies").as_object())
                         lock.direct.emplace(edge.key(), edge.value());
                     for (const auto& item : graph.at("packages").as_array()) {
+                        if (const auto* archive = item.as_object().if_contains("archive")) {
+                            const auto path = fs::weakly_canonical(options.build.workspace / path_from(text(*archive)));
+                            lock.archives.emplace(path, text(item.at("checksum")));
+                        }
                         if (!item.as_object().contains("git")) continue;
                         if (options.update && (options.update->empty() || *options.update == text(item.at("name")))) continue;
-                        git_checkout pin{{text(item.at("git")), text(item.at("rev"))}, text(item.at("commit")), text(item.at("checksum"))};
+                        git_checkout pin{locked_source(item), text(item.at("commit")), text(item.at("checksum"))};
                         lock.pins.emplace(pin.source, pin);
                     }
                 };
                 // Prefer the selected profile. New targets reuse previously
                 // pinned sources, including those shared by several profiles.
+                if (!local.empty()) include(local);
                 if (const auto* current = profiles.if_contains(profile)) include(*current);
                 for (const auto& entry : profiles)
                     if (entry.key() != profile) include(entry.value());
@@ -131,15 +145,24 @@ namespace jvav::helicopter {
             std::string encode_graph(const resolution& graph) {
                 auto result = locked_project(graph.root);
                 result["packageVersion"] = graph.root.version;
+                const bool grouped = graph.root.source_root() != graph.root.root;
+                if (grouped) result["product"] = graph.root.name;
                 json::array items;
                 bool has_git = false;
                 for (const auto& name : graph.order) {
                     const auto& p = graph.packages.at(name);
                     auto item = locked_project(p);
-                    if (p.checkout) {
+                    // Pin all targets together so a host restore also pins cross builds.
+                    if (!p.runtimes.empty()) item["runtimeManifest"] = script_digest(encode(p.runtimes));
+                    if (p.source_root() != p.root) item["product"] = p.name;
+                    if (p.archive) {
+                        item["archive"] = utf8(p.archive->path.lexically_relative(graph.root.root));
+                        item["checksum"] = p.archive->checksum;
+                    } else if (p.checkout) {
                         has_git = true;
                         item["git"] = p.checkout->source.url;
                         item["rev"] = p.checkout->source.revision;
+                        if (!p.checkout->source.package.empty()) item["package"] = p.checkout->source.package;
                         item["commit"] = p.checkout->commit;
                         item["checksum"] = p.checkout->checksum;
                     } else item["path"] = utf8(p.root.lexically_relative(graph.root.root));
@@ -147,7 +170,7 @@ namespace jvav::helicopter {
                     items.push_back(std::move(item));
                 }
                 result["packages"] = std::move(items);
-                if (!has_git && (profiles.empty() || (profiles.size() == 1 && profiles.contains(profile)))) {
+                if (!grouped && !has_git && (profiles.empty() || (profiles.size() == 1 && profiles.contains(profile)))) {
                     result["version"] = 2;
                     return encode(result);
                 }
@@ -176,8 +199,14 @@ namespace jvav::helicopter {
         const project_lock previous(read_file(path), build);
         const auto* graph = previous.current();
         if (!graph) return result;
+        if (const auto* product = graph->if_contains("product")) {
+            require_package_name(text(*product));
+            result["sourceRoot"] = utf8(root / path_from(text(*product)));
+        }
 
         request options;
+        options.build = build;
+        options.build.workspace = root;
         options.read_only = options.allow_missing = true;
         const auto lock = previous.select(options);
         git_packages git(root, options, lock);
@@ -185,8 +214,10 @@ namespace jvav::helicopter {
             const auto name = text(item.at("name"));
             require_package_name(name);
             fs::path directory;
-            if (item.as_object().contains("git")) {
-                const git_source source{text(item.at("git")), text(item.at("rev"))};
+            if (item.as_object().contains("archive")) {
+                directory = archive_directory(root, text(item.at("checksum")));
+            } else if (item.as_object().contains("git")) {
+                const auto source = locked_source(item);
                 if (const auto checkout = git.restore(source, false)) directory = git.directory(*checkout);
                 else {
                     result.at("missing").as_array().emplace_back(json::object{{"name", name}, {"git", source.url}, {"rev", source.revision},
@@ -194,17 +225,22 @@ namespace jvav::helicopter {
                     continue;
                 }
             } else {
+                if (!item.as_object().contains("path")) throw error(message(msg::heli_stale));
                 const auto relative = path_from(text(item.at("path")));
                 if (relative.empty() || relative.has_root_path()) throw error(message(msg::heli_stale));
                 directory = fs::weakly_canonical(root / relative);
             }
-            if (!fs::is_regular_file(directory / "build.jvav") || !fs::is_directory(directory / "src")) {
+            auto package_build = build;
+            package_build.product.clear();
+            if (item.as_object().contains("product")) package_build.product = name;
+            const auto sources = package_build.product.empty() ? directory : directory / name;
+            if (!fs::is_regular_file(directory / "build.jvav") || !fs::is_directory(sources / "src")) {
                 result.at("missing").as_array().emplace_back(json::object{{"name", name}, {"root", utf8(directory)}, {"route", name}});
                 continue;
             }
             // Lock order is already topological. This listing does not compile or require missing packages.
-            json::object package{{"name", name}, {"root", utf8(directory)}, {"dependencies", json::array{}}};
-            if (auto defines = cached_script_defines(root, directory, build.profile()); !defines.empty()) package["defines"] = std::move(defines);
+            json::object package{{"name", name}, {"root", utf8(sources)}, {"dependencies", json::array{}}};
+            if (auto defines = cached_script_defines(root, directory, package_build.profile()); !defines.empty()) package["defines"] = std::move(defines);
             result.at("packages").as_array().emplace_back(std::move(package));
         }
         return result;
@@ -239,18 +275,23 @@ namespace jvav::helicopter {
         const auto selected = previous.select(options);
         edit(item, options, selected.direct);
         auto graph = resolve(std::move(item), options, selected);
+        const bool changed = original != graph.root.script;
+        const bool needs_lock = (writable || options.locked) && (changed || old || !graph.packages.empty() || graph.root.source_root() != root);
+        const auto next = needs_lock ? previous.encode_graph(graph) : std::string{};
+        if (options.locked && needs_lock && old != next) throw error(message(msg::heli_stale));
+        if (options.install_runtimes && !options.read_only) install_runtimes(graph, options.offline);
         require_unchanged(script, original);
-        for (const auto& [name, p] : graph.packages) require_unchanged(p.root / "build.jvav", p.script);
+        for (const auto& [name, p] : graph.packages) {
+            require_unchanged(p.root / "build.jvav", p.script);
+            if (read_runtimes(p.source_root()) != p.runtimes) throw error(message(msg::heli_changed));
+            if (p.archive && file_digest(p.archive->path) != p.archive->checksum) throw error(message(msg::heli_changed));
+        }
         if (fs::exists(pending)) throw error(message(msg::heli_changed));
         if (options.read_only && !options.locked) return graph;
 
         if (old ? !fs::exists(lock) || read_file(lock) != *old : fs::exists(lock)) throw error(message(msg::heli_changed));
-        const bool changed = original != graph.root.script;
-        if (!changed && !old && graph.packages.empty()) return graph;
-        const auto next = previous.encode_graph(graph);
-        if (options.locked) {
-            if (old != next) throw error(message(msg::heli_stale));
-        } else if (changed) {
+        if (!needs_lock || options.locked) return graph;
+        if (changed) {
             commit(lock, pending, old, next, graph.root, original);
         } else if (old != next) {
             replace_file(lock, next);

@@ -99,7 +99,7 @@ namespace mamba {
         const auto spelling = [&](source_span span) { return path_name(span.text(source)); };
         for (const auto& type : tree.function_types) {
             auto& ref = pending.function_types.emplace_back(index, spelling(type.span), type.abi,
-                std::vector<std::string>{}, spelling(type.result));
+                std::vector<std::string>{}, spelling(type.result), type.receiver);
             for (auto parameter : type.parameters) ref.parameters.push_back(spelling(parameter));
         }
         for (const auto node : std::get<compilation_unit>(tree[tree.root].value).members) {
@@ -705,7 +705,8 @@ namespace mamba {
         if (is_function_pointer(type)) {
             const auto& fn = signature(type);
             std::string text = fn.abi == external_abi::system ? "extern \"system\" (" : "(";
-            for (const auto parameter : fn.parameters) {
+            if (fn.receiver) text = spelling(fn.parameters.front()) + ".(";
+            for (const auto parameter : std::span(fn.parameters).subspan(fn.receiver)) {
                 if (text.back() != '(') text += ", ";
                 text += spelling(parameter);
             }

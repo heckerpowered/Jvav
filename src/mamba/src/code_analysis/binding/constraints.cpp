@@ -685,7 +685,7 @@ namespace mamba::detail {
                 if (!ambiguous && is_function_pointer(expected)) {
                     const auto& supplied = context.declarations.signature(type);
                     const auto& required = context.declarations.signature(expected);
-                    if (supplied.parameters != required.parameters || supplied.result != required.result) return true;
+                    if (supplied != required) return true;
                 }
             }
             if (known.types.size() != primary.patterns.size()) {

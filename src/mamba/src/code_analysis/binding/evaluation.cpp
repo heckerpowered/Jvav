@@ -237,7 +237,12 @@ namespace mamba::detail {
                     const auto string_argument = [&](std::size_t i) {
                         return std::get<constant_string>(arguments.at(function.parameters[i].index));
                     };
-                    (*dependencies)[object].push_back({string_argument(1), function.parameters.size() == 3 ? string_argument(2) : nullptr});
+                    auto& edges = (*dependencies)[object];
+                    if (is_named_dependency(context[*target].name)) edges.emplace_back(named_dependency{string_argument(1), string_argument(2)});
+                    else if (function.parameters.size() == 3) edges.emplace_back(git_dependency{string_argument(1), string_argument(2)});
+                    else if (const auto* product = std::get_if<constant_array>(&arguments.at(function.parameters[1].index)))
+                        edges.emplace_back(product_dependency{std::get<constant_string>((*product)->elements.at(0))});
+                    else edges.emplace_back(local_dependency{string_argument(1)});
                     return {};
                 }
                 if (declaration.is_instruction) std::get<machine_encoding>(expansion->stage).instruction(*target);

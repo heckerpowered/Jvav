@@ -1,0 +1,3 @@
+import std.build
+
+consteval fun build(context: build_context): library = library("glfw", "0.1.0")

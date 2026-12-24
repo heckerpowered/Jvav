@@ -27,25 +27,31 @@
 
 \begin{draftclause}{项目描述}{lib.build}
 
-\pnum 在项目模式下，单独翻译的 \code{build.jvav} 导入 \code{std.build} 并定义非模板函数 \code{build}。该函数按值接收一个 \code{build\_context}，返回 \code{project} 或 \code{library}。
+\pnum 在项目模式下，单独翻译的 \code{build.jvav} 导入 \code{std.build} 并定义非模板函数 \code{build}。该函数按值接收一个 \code{build\_context}。返回类型为 \code{void} 的普通构建函数通过上下文登记一个或多个构建目标。返回 \code{project} 或 \code{library} 的构建函数以返回对象为唯一目标。
+
+\pnum \code{library} 登记库，\code{application} 和 \code{executable} 登记应用。接收配置闭包的重载在登记后立即以该目标为接收者调用闭包一次，并返回同一对象（\clause{expr.closure}）。
 
 \begin{lstlisting}[language=Jvav]
-fun build(context: build_context): project = project("demo")
+fun build(context: build_context) {
+    context.library("geometry") {
+        version = "1.0.0"
+    }
+}
 \end{lstlisting}
 
 \pnum \code{build\_context} 的只读标志映射到同一个 \code{uint16}（\clause{storage.bits}）。按位号从 0 到 10 依次为 \code{jvm}、\code{msil}、\code{windows}、\code{linux}、\code{darwin}、\code{aarch64}、\code{x86\_64}、\code{release}、\code{android}、\code{ios}、\code{uefi}。
 
 \pnum 普通构建函数在发现源文件之前，以包目录为工作目录在宿主机上执行。\code{consteval} 构建函数在翻译期间求值。两种情况下，上下文均描述请求的输出目标。输出为 JVM 或 MSIL 时，所有原生平台标志均为假。\code{release} 标志表示是否请求发布构建。
 
-\pnum 对于相同的脚本和构建上下文，若输入未变，实现可复用普通构建函数上次成功执行的结果。复用结果时跳过构建函数的执行，仍然发现源文件。在返回对象上调用 \code{rerun\_always} 可禁止复用该结果。
+\pnum 对于相同的脚本和构建上下文，若输入未变，实现可复用普通构建函数上次成功执行的结果。复用结果时跳过构建函数的执行，仍然发现源文件。在构建目标上调用 \code{rerun\_always} 可禁止复用该结果。
 
-\pnum 在返回对象上调用 \code{rerun\_if\_changed} 可指定文件或目录树，相对路径以包目录为基准。调用 \code{rerun\_if\_env\_changed} 可指定环境变量，未设置的变量与值为空的变量有别。若两种调用均未出现，则默认以包内文件为输入。
+\pnum 在构建目标上调用 \code{rerun\_if\_changed} 可指定文件或目录树，相对路径以包目录为基准。调用 \code{rerun\_if\_env\_changed} 可指定环境变量，未设置的变量与值为空的变量有别。若两种调用均未出现，则默认以包内文件为输入。
 
-\pnum 返回对象的名称提供默认输出文件的主名。名称非空，不得含控制字符或保留的文件名字符，也不得以句点或空格结尾。构造时指定名称和可选的版本，版本默认为 \code{0.1.0}。每个对象的依赖列表初始为空。对返回对象的 \code{dependency} 调用按调用顺序确定其依赖。
+\pnum 构建目标的名称提供默认输出文件的主名。名称非空，不得含控制字符或保留的文件名字符，也不得以句点或空格结尾。构造时指定名称和可选的版本，版本默认为 \code{0.1.0}。每个对象的依赖列表初始为空。对构建目标的 \code{dependency} 调用按调用顺序确定其依赖。
 
-\pnum 源文件发现从同级 \code{src} 目录递归收集普通 \code{.jvav} 文件，按路径排序并跳过嵌套项目目录。须至少有一个源文件。
+\pnum 源文件发现对于单个目标从 \code{src} 目录、对于多个目标从各自的 \code{<name>/src} 目录递归收集普通 \code{.jvav} 文件，按路径排序并跳过嵌套项目目录。须至少有一个源文件。
 
-\pnum 在返回对象上调用 \code{define} 为该包的各个源文件提供指令的初始定义。定义不在包之间传播。构建脚本本身使用宿主机条件，其 \code{build\_context} 描述请求的输出目标。
+\pnum 在构建目标上调用 \code{define} 为该包的各个源文件提供指令的初始定义。定义不在包之间传播。构建脚本本身使用宿主机条件，其 \code{build\_context} 描述请求的输出目标。
 
 \end{draftclause}
 

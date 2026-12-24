@@ -227,6 +227,8 @@ namespace mamba {
         external_abi abi;
         std::vector<source_span> parameters;
         source_span result;
+        // A receiver occupies the first parameter slot at invocation.
+        bool receiver = false;
     };
 
     enum class import_mode { linked, dynamic, optional };

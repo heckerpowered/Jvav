@@ -1,6 +1,6 @@
 # Local development with KDJ
 
-[Lakers](../src/lakers/) (`lakers`) creates projects, builds and runs them. [Helicopter](../src/helicopter/) (`heli`) manages local and Git source packages. Both are native C++ commands. Fetching a Git package requires Git on `PATH`. There is no package registry.
+[Lakers](../src/lakers/) (`lakers`) creates projects, builds and runs them. [Helicopter](../src/helicopter/) (`heli`) manages local and remote source packages. Both are native C++ commands. Listing published packages and downloading sources require Git on `PATH`.
 
 ## Install and update
 
@@ -77,7 +77,7 @@ cmake --build build --config Release --target kdj
 cmake --install build --config Release --component KDJ --prefix "$PWD/build/kdj"
 ```
 
-The installation includes `bin/jvav`, `bin/mamba`, `bin/lsp`, `bin/lakers`, `bin/heli` and `stdlib/`. On Windows the executables have the `.exe` suffix.
+The installation includes `bin/jvav`, `bin/mamba`, `bin/lsp`, `bin/lakers`, `bin/heli` and `stdlib/`. Optional package sources are downloaded separately. On Windows the executables have the `.exe` suffix.
 
 For [cross-compilation with Mamba](llvm.md#native-executables), KDJ release builds use `-DMAMBA_REQUIRE_LLD=ON`. The compiler embeds LLVM's ELF, Mach-O and COFF linkers. A source build can select a matching LLD package with `-DLLD_DIR=/path/to/lib/cmake/lld`. With the release toolchain's LLVM 20.1.8, CMake can also build the linker libraries from pinned upstream sources when the development package is missing.
 
@@ -123,13 +123,15 @@ fun main(): int {
 
 ## Build and run
 
-The application template returns a `project` from `build.jvav`. A library can select a relocatable object as its default Lakers output.
+The application template calls `context.executable` in `build.jvav`. Declare a library with `context.library` to produce a relocatable object by default.
 
 ```jvav
 import std.build
 
-fun build(context: build_context): library {
-    return library("geometry", "0.1.0")
+fun build(context: build_context) {
+    context.library("geometry") {
+        version = "0.1.0"
+    }
 }
 ```
 
@@ -189,7 +191,9 @@ Lakers returns 0 for a successful run, including an empty suite, and 1 for test 
 
 ## Build scripts
 
-Define `fun build(context: build_context)` in `build.jvav`. Return a `project` for an application or a `library` for a library. Mamba compiles this file separately for the host, runs it in the directory containing the script and then discovers sources under `src/`. The script can use ordinary Jvav functions, read files, generate sources and choose dependencies at run time.
+Define `fun build(context: build_context)` in `build.jvav`. Call `context.executable` or `context.library` to declare each product. No return value is required. Mamba compiles this file separately for the host, runs it in the directory containing the script and then discovers sources under `src/`. The script can use ordinary Jvav functions, read files, generate sources and choose dependencies at run time.
+
+The configuration parameter has type `library.() -> void` or `project.() -> void`. The product is `this` inside the receiver closure. Its opening brace goes on the same line as the call. The block runs once, immediately after registration. Inside the block, assign fields such as `version` and call methods such as `package("vulkan")` directly on the product. You can still read `context` and refer to earlier declarations. Assign the expression to a local when another product needs the [configured library](#multiple-build-products). Calls without a block still accept an optional version argument.
 
 This example enables a local library when the package's `features.txt` contains at least one byte. An absent file selects the default configuration.
 
@@ -198,24 +202,24 @@ import std.build
 import std.io
 import std.io.file
 
-fun build(context: build_context): project {
-    val app = project("demo")
-    app.rerun_if_changed(path: "features.txt")
-    try {
-        val features = file.open("features.txt")
-        if (features.bytes.length != 0) app.dependency(path: "../geometry")
-    } catch (file_error.not_found) {
-        println("Using default features")
+fun build(context: build_context) {
+    context.executable("demo") {
+        rerun_if_changed(path: "features.txt")
+        try {
+            val features = file.open("features.txt")
+            if (features.bytes.length != 0) dependency(path: "../geometry")
+        } catch (file_error.not_found) {
+            println("Using default features")
+        }
     }
-    return app
 }
 ```
 
-Only dependencies added to the returned object participate. References to that object share its list. Lakers resolves each package description before compilation. Script output goes to standard error, so a command's JSON or output path stays on standard output. An unsuccessful script stops resolution before the lock is updated. Changes the script makes to other files persist.
+Each product has its own dependencies. All references to a product share its list. Lakers resolves each package description before compilation. Script output goes to standard error, so a command's JSON or output path stays on standard output. An unsuccessful script stops resolution before the lock is updated. Changes the script makes to other files persist.
 
 **Run build commands only for trusted code.** Scripts from the root and its dependencies run with your user permissions. Project checks and commands that resolve or describe packages can execute them too. `--locked`, `--offline` and `--read-only` govern how the package manager handles locks and downloads. They do not restrict code inside a script. Keep Git snapshots immutable. Use `lakers metadata --json --sources-only` to list sources from the last locked graph without executing scripts or fetching packages.
 
-Existing `consteval fun build` declarations continue to use the compile-time evaluator and work without a native backend. Remove `consteval` to use runtime operations. The native script needs an LLVM-enabled Mamba with a host linker such as the one bundled in KDJ. Even when producing JVM, MSIL or cross-compiled output, the script runs on the build machine.
+Scripts returning `project` or `library` remain supported. In that form the return value selects the sole product. Existing `consteval fun build` declarations continue to use the compile-time evaluator and work without a native backend. Remove `consteval` to use runtime operations. The native script needs an LLVM-enabled Mamba with a host linker such as the one bundled in KDJ. Even when producing JVM, MSIL or cross-compiled output, the script runs on the build machine.
 
 ### Package conditions
 
@@ -224,12 +228,12 @@ An ordinary `fun build` can set a boolean, integer or string for [conditional co
 ```jvav
 import std.build
 
-fun build(context: build_context): project {
-    val app = project("demo")
-    app.define("ENABLE_LOGGING", !context.release)
-    app.define("API_VERSION", 3)
-    app.define("FLAVOR", "desktop")
-    return app
+fun build(context: build_context) {
+    context.executable("demo") {
+        define("ENABLE_LOGGING", !context.release)
+        define("API_VERSION", 3)
+        define("FLAVOR", "desktop")
+    }
 }
 ```
 
@@ -243,7 +247,7 @@ In `src/main.jvav` the same names can guard declarations, imports and statements
 fun main(): int = 0
 ```
 
-Each package receives only its own definitions. A source file may add or remove names locally. A dependency may use the same name with a different value. The script itself is compiled as a host program in the debug profile. Use `context` inside the script to inspect the requested output. A returned definition cannot influence compilation of the script that creates it.
+Each package receives only its own definitions. A source file may add or remove names locally. A dependency may use the same name with a different value. The script itself is compiled as a host program in the debug profile. Use `context` inside the script to inspect the requested output. A project definition cannot influence compilation of the script that creates it.
 
 `lakers metadata --json` reports definitions under `defines` on the root and package entries. `--sources-only` reads the last successful snapshot for the selected target and profile without executing scripts. A cold or cleaned cache, or an edited script, may have no snapshot. Build again after changing watched inputs to update the snapshot. Values are stored in the user cache and visible to project tools. Keep secrets out of definitions.
 
@@ -251,17 +255,19 @@ Each package receives only its own definitions. A source file may add or remove 
 
 Mamba caches the host program and the last successful package description separately. With unchanged inputs it skips the script, including its output and side effects. An input change reruns the existing program. Editing `build.jvav` or changing the compiler rebuilds the program. Different workspaces, packages, targets and debug or release profiles have separate entries.
 
-By default Mamba tracks file names, sizes and modification times under the package directory, skipping `.git`, `.lakers` and `jvav.lock`. Declare inputs on the returned `project` or `library` to replace this scan with just those inputs. The script itself is always tracked.
+By default Mamba tracks file names, sizes and modification times under the package directory, skipping `.git`, `.lakers` and `jvav.lock`. Declare inputs on the corresponding application or library to replace this scan with just those inputs. The script itself is always tracked.
 
 ```jvav
-app.rerun_if_changed(path: "schemas")
-app.rerun_if_changed(path: "src/generated.jvav")
-app.rerun_if_env_changed(name: "DEMO_FEATURES")
+context.executable("demo") {
+    rerun_if_changed(path: "schemas")
+    rerun_if_changed(path: "src/generated.jvav")
+    rerun_if_env_changed(name: "DEMO_FEATURES")
+}
 ```
 
 - Paths are relative to the package directory unless absolute. Mamba checks file contents and metadata, including files in subdirectories. Creating a missing path or deleting a watched file triggers another run. Include generated files when the script needs to recreate missing outputs.
 - Declare each environment variable the script reads. An unset variable and an empty value are distinct. The cache fingerprints the watched values without recording them in the input list.
-- If the script reads the clock, queries remote data or must always produce a side effect, call `app.rerun_always()`. This disables reuse of the description and still allows reuse of the compiled program.
+- If the script reads the clock, queries remote data or must always produce a side effect, call `rerun_always()` in the block. This disables reuse of the description and still allows reuse of the compiled program.
 - A cache hit still discovers current sources and resolves package dependencies. Editing an unlisted source can change the application without rerunning the script. `--sources-only` skips script execution even on a cold cache.
 
 The cache lives under `jvav-build-scripts` in the user cache directory. On Unix, an absolute `XDG_CACHE_HOME` takes precedence over `~/Library/Caches` on macOS or `~/.cache` elsewhere. Windows uses `LOCALAPPDATA`. Run `lakers clean` to clear the current workspace's entries, including its dependency scripts. A failed run is retried on the next request. Without a usable cache, Mamba can run scripts in a temporary directory.
@@ -299,17 +305,148 @@ The [build context](../src/stdlib/build/project.jvav) provides the flags `window
 ```jvav
 import std.build
 
-fun build(context: build_context): project {
-    var app = project("demo")
-    if (context.windows && context.aarch64) {
-        app.dependency(path: "../windows_arm64")
+fun build(context: build_context) {
+    context.executable("demo") {
+        if (context.windows && context.aarch64) {
+            dependency(path: "../windows_arm64")
+        }
+        if (context.release) {
+            dependency(path: "../telemetry")
+        }
     }
-    if (context.release) {
-        app.dependency(path: "../telemetry")
-    }
-    return app
 }
 ```
+
+## Multiple build products
+
+A single product uses `src/`. With several declarations, place each product's sources in `<name>/src/` beside the shared `build.jvav`. In this example `graphics/src/` holds a library and `demo/src/` contains the application entry point.
+
+```jvav
+import std.build
+
+fun build(context: build_context) {
+    val graphics = context.library("graphics") {
+        version = "1.0.0"
+        package("vulkan")
+    }
+    context.executable("demo") {
+        version = "1.0.0"
+        dependency(graphics)
+    }
+}
+```
+
+Use `lakers build` or `lakers check` for all products and `heli install` to restore them. Use `--product demo` to select a single product, for example `lakers run --product demo` or `heli add --product demo ./vendor/geometry-0.1.0.jpkg`. The platform option `--target aarch64_windows` is independent of product selection. Single-output commands default to the first declared executable, then the first library. Use `heli pack --product NAME` when there are several libraries.
+
+## Local .jpkg archives
+
+In a library project, declare its version and optional metadata in `build.jvav`.
+
+```jvav
+import std.build
+
+fun build(context: build_context) {
+    context.library("geometry") {
+        version = "0.1.0"
+        description = "Geometry primitives"
+        license = "MIT"
+    }
+}
+```
+
+Run `heli pack` to create `.lakers/packages/geometry-0.1.0.jpkg`. Use `heli pack --product graphics --output-dir dist` to select a library and an output directory for CI. The command prints the archive path. A GitHub Actions workflow can upload that file as a release asset.
+
+Copy the archive into the consuming project, for example under `vendor/`, and run
+
+```sh
+heli add ./vendor/geometry-0.1.0.jpkg
+lakers build --locked --offline
+```
+
+This writes `dependency(path: "vendor/geometry-0.1.0.jpkg")` inside the application block. You can also add the line yourself and run `heli install`. Keep the archive at that relative path on every checkout. The lock records its SHA-256 digest. A locked restore rejects changed bytes before running the package script. Only install trusted packages. Build scripts execute with your account's permissions.
+
+The version 1 format uses deterministic, uncompressed ZIP entries. It includes `manifest.json`, `build.jvav`, the library's Jvav sources and optional `runtimes.json`, `LICENSE` and `README.md`. Use `heli pack` to create the archive. Repacking with a generic ZIP utility can change the format. Local path dependencies, sibling product dependencies and C++ sources cannot be packaged. Named and Git dependencies are resolved at install time. A fully offline build requires cached dependencies and target runtime archives.
+
+## Named packages
+
+Run `heli list` to read the package names under [packages/](https://github.com/heckerpowered/Jvav/tree/main/packages) at the remote repository's default revision. It works outside a project and runs no build scripts. The package sources are distributed separately from KDJ and the VSIX.
+
+Inside a project, choose either workflow. For example, to add CSV support with the CLI, run
+
+```sh
+heli add csv
+heli tree
+```
+
+To declare the same dependency manually, edit `build.jvav` and run `heli install`. A normal Lakers build also restores missing dependencies.
+
+```jvav
+import std.build
+
+fun build(context: build_context) {
+    context.executable("demo") {
+        package("csv")
+    }
+}
+```
+
+For example, read the second field of a CSV record in `src/main.jvav`.
+
+```jvav
+import csv
+import std.io
+
+fun main() {
+    val rows = try parse_csv("name,city\nAda,\"London, UK\"\n")
+    println(rows[1][1])
+}
+```
+
+The first installation fetches the named directory from `https://github.com/heckerpowered/Jvav.git` and caches it in `.lakers/git/`. Projects and libraries can select a branch, tag or full commit with `package("csv", rev: "main")`, equivalent to `heli add csv --rev main`. The default is `HEAD`. Use `heli list --rev main` to inspect that revision.
+
+Commit `build.jvav` and `jvav.lock`. Each named package has its own pinned commit and source checksum. Use `heli update csv` to follow a moving revision or `heli remove csv` to remove the direct dependency. On a fresh checkout, run `heli install --locked` with network access. With the snapshot cached, `lakers build --locked --offline` needs no Git fetch.
+
+Projects that used the earlier `app.bundled("csv")` prototype can replace it with `app.package("csv")` and run `heli install`. To use an unpublished checkout offline, use `heli add --path ../Jvav/packages/csv` with the appropriate local path instead.
+
+| Package | Included operations | Windows | Linux | macOS |
+| --- | --- | --- | --- | --- |
+| [csv](../packages/csv/src/csv.jvav) | Parse UTF-8 records, including quoted and multiline fields | Pure Jvav | Pure Jvav | Pure Jvav |
+| [sqlite](../packages/sqlite/src/sqlite.jvav) | Open databases, prepare SQL, bind values and read rows | `sqlite3.dll` | `libsqlite3.so.0` | `libsqlite3.dylib` |
+| [zstd](../packages/zstd/src/zstd.jvav) | Compress and decompress buffers, inspect frame sizes | `libzstd.dll` | `libzstd.so.1` | `libzstd.1.dylib` |
+| [vulkan](../packages/vulkan/src/vulkan.jvav) | Create instances, enumerate devices, select queues and create shader modules | `vulkan-1.dll` | `libvulkan.so.1` | `libvulkan.1.dylib` |
+| [glfw](../packages/glfw/src/glfw.jvav) | Create windows, process events, query keys and create Vulkan surfaces | `glfw3.dll` | `libglfw.so.3` | `libglfw.3.dylib` |
+
+The four native packages expose a subset of each C API for desktop LLVM targets. For a library that Lakers does not [install with your application](#runtime-libraries-for-an-explicit-target), make it available to the platform loader on the target machine. The first call to a missing library or export raises [`dynamic_import_error`](llvm.md#dynamic-native-imports). Pointer operations require `unsafe` and follow the native API's ownership rules.
+
+Use [SQLite's prepared statement API](https://www.sqlite.org/c3ref/stmt.html) to bind parameters and iterate over query results. For [zstd](https://github.com/meta/zstd/blob/dev/lib/zstd.h), check the result of each compression or decompression call with `ZSTD_isError` before using it as a byte count.
+
+Use `heli add vulkan` and `import vulkan` to call `enumerate_devices()` without raw pointers. The [vulkan-info example](../examples/vulkan-info/) prints device names, API versions and image limits. It requires a Vulkan loader and a compatible driver.
+
+For a Vulkan window, also run `heli add glfw`. Use [GLFW's required extensions](https://www.glfw.org/docs/latest/group__vulkan.html) when [creating the instance](https://docs.vulkan.org/refpages/latest/refpages/source/vkCreateInstance.html). The separate [`std.vulkan` shader namespace](llvm.md#vulkan-shaders) is for compiling shaders to SPIR-V.
+
+Each directory in [packages](../packages/) is a standalone library with its own `build.jvav` and `src/`. To distribute a library independently, put those two entries at the root of a Git repository and use [Git packages](#git-packages). For named packages, match the directory and library names. Reference other named packages with `package` since each downloaded directory forms its own source tree.
+
+### Runtime libraries for an explicit target
+
+With `package("sqlite")` in the application block, run `lakers build --target aarch64_windows` from any supported host. Lakers places the ARM64 `sqlite3.dll` beside the executable in `.lakers/build/aarch64_windows/debug/`. Distribute both files. The host needs no Windows installation.
+
+For an offline build, fetch the same target and profile in advance.
+
+```sh
+heli install --target aarch64_windows --release
+lakers build --target aarch64_windows --release --locked --offline
+```
+
+| Package | Targets with automatic runtime downloads | Source |
+| --- | --- | --- |
+| [sqlite](../packages/sqlite/runtimes.json) | x86-64 and ARM64 Windows, x86-64 and ARM64 glibc Linux | [SQLite Windows DLLs](https://www.sqlite.org/download.html) and [SQLite_jll Linux builds](https://github.com/JuliaBinaryWrappers/SQLite_jll.jl/releases/tag/SQLite-v3.55.0%2B0) |
+| [glfw](../packages/glfw/runtimes.json) | x86-64 Windows, Intel and Apple silicon macOS | [GLFW binary releases](https://www.glfw.org/download.html) |
+
+An explicit target selects the same files even when it matches the host. Without `--target`, or when the package has no entry for the selected target, the application uses the system loader as before. Vulkan still requires a target-side loader and driver. This feature covers single-target application builds. Checks, metadata queries, object files skip runtime downloads.
+
+Helicopter reads each dependency's optional `runtimes.json` alongside `build.jvav`. Each target maps dynamic import filenames to an HTTPS `url` ending in `.zip` or `.tar.gz`, the archive's lowercase hex `sha256`, and the exact `member` path of a regular file inside it. See the manifests linked above for examples. Run `heli resolve --json --read-only --target x86_64_windows` to inspect the selected URLs of locally available packages without downloading archives.
+
+The lock pins the entire runtime manifest. Helicopter uses `curl` on the host, checks the archive digest and caches it under `.lakers/runtimes/`. Cached archives are checked again on each restore and survive `lakers clean`. Lakers extracts only the requested files using `tar` (or `unzip` for ZIP files on Linux). A missing offline archive, a checksum mismatch or conflicting sources for the same output filename stops the build.
 
 ## Declare and restore dependencies
 
@@ -318,26 +455,27 @@ The only hand-written configuration is `build.jvav`. After running `heli add --p
 ```jvav
 import std.build
 
-fun build(context: build_context): project {
-    var app = project("demo", "0.1.0")
-    app.dependency(path: "../geometry")
-    return app
+fun build(context: build_context) {
+    context.executable("demo") {
+        version = "0.1.0"
+        dependency(path: "../geometry")
+    }
 }
 ```
 
-Mamba evaluates each script with the selected target flags. Only calls on the returned object contribute dependencies. Each local path is relative to its declaring script. The referenced project supplies the package name and version. A package can expose several namespaces. Use its package name with `heli remove` or `heli why`, and its namespace with `import`.
+Mamba evaluates each script with the selected target flags. Each local path is relative to its declaring script. The referenced project supplies the package name and version. A package can expose several namespaces. Use its package name with `heli remove` or `heli why`, and its namespace with `import`.
 
-The one-argument forms `project("demo")` and `library("geometry")` default to version `0.1.0`. Versions have three nonnegative decimal components. Dependency package names start with an ASCII letter and may also contain digits, underscores and hyphens.
+The one-argument forms `context.executable("demo")` and `context.library("geometry")` default to version `0.1.0`. Versions have three nonnegative decimal components. Dependency package names start with an ASCII letter and may also contain digits, underscores and hyphens.
 
-`heli add` accepts a direct constructor return (including an expression body) or a local project variable followed by literal dependency calls and a return. Helicopter uses Mamba's syntax ranges and evaluates the proposed edit before replacing the script. For computed paths, helper calls or conditional dependencies, edit the script directly. Use `heli install` to refresh the lock afterwards.
+`heli add` and `heli remove` can edit simple product blocks containing literal metadata and direct dependency calls. Use `--product NAME` to choose a block. Explicit calls on a local variable and the previous return-based form are still supported. Helicopter uses Mamba's syntax ranges and evaluates the proposed edit before replacing the script. For computed paths, helper calls or conditional dependencies, edit the script directly. Use `heli install` to refresh the lock afterwards.
 
-To migrate a project that used separate package settings, move its name and version into the constructor and add one call per local path. Start with the leaf libraries. The tools only read build scripts. Existing package settings are never imported or deleted automatically. Regenerate the lock after migration.
+To migrate a project that used separate package settings, declare the product by name and set its version in the block and add one call per local path. Start with the leaf libraries. The tools only read build scripts. Existing package settings are never imported or deleted automatically. Regenerate the lock after migration.
 
 - `heli tree` shows shared nodes with `(*)`. `heli why geometry` shows each path to that package.
 - `heli remove geometry` removes the direct edge. A remaining transitive dependency still participates in the build.
 - `heli install` and normal builds regenerate stale locks and reuse existing Git pins. `heli update` refreshes Git revisions and local versions. Supply a package name to update only that Git dependency while resolving the graph.
 - Commit `jvav.lock` and ignore `.lakers/`. The lock covers package identities, relative paths, evaluated description fingerprints and edges. Local source edits do not change the lock. Each root owns its lock and ignores locks inside dependencies.
-- `--locked` requires a matching lock when dependencies or a lock file are present. `--offline` prevents all Git fetches. Combine them for an offline build of a previously installed graph. After an interrupted update run `heli install` to reconcile the lock with the surviving build script.
+- `--locked` requires a matching lock when dependencies or a lock file are present. `--offline` prevents Git fetches and runtime downloads. Combine them for an offline build of a previously installed graph. After an interrupted update run `heli install` to reconcile the lock with the surviving build script.
 - `heli resolve --read-only --json` reports the plan without updating the lock or fetching dependencies. Omit `--read-only` to restore before printing it.
 
 Dependencies supply Jvav files under `src/`. Mamba skips nested projects, sorts files within a package and compiles dependencies before their consumers, breaking ties by package name. Cycles and different sources for one name are errors. Packages cannot contribute C++ files, a program entry point, unnamed or standard namespaces, or a namespace owned by a different package. Public transitive declarations may be visible because all files share one compilation.
@@ -354,7 +492,7 @@ heli install --locked
 lakers build --locked --offline
 ```
 
-This adds `app.dependency(git: "https://github.com/example/geometry.git", rev: "v1.0.0")`. Omitting `--rev` or the `rev` argument selects `HEAD`. You can also specify a branch, a tag or a full lowercase 40-digit commit ID. Use `heli update geometry` to follow a moving branch and `heli remove geometry` to remove the dependency. For a local Git repository, the root project can use an absolute `file:///` URL.
+This adds `dependency(git: "https://github.com/example/geometry.git", rev: "v1.0.0")`. Omitting `--rev` or the `rev` argument selects `HEAD`. You can also specify a branch, a tag or a full lowercase 40-digit commit ID. Use `heli update geometry` to follow a moving branch and `heli remove geometry` to remove the dependency. For a local Git repository, the root project can use an absolute `file:///` URL.
 
 Helicopter stores snapshots in `.lakers/git/`. A version 3 lock records the repository, requested revision, resolved commit and a SHA-256 digest of the checked-out files. Different dependency graphs can coexist by target and build profile. For a new target Helicopter reuses pins from existing profiles. A matching graph can satisfy `--locked` across targets. Local-only projects continue to use version 2. Pass the same target options to `heli install` as to the build when the script selects different dependencies. A cold `--locked` install can fetch the pinned commit. An offline build requires the corresponding cached files. `lakers clean` preserves these Git snapshots.
 
@@ -362,4 +500,4 @@ The Git subprocess uses an isolated configuration with prompting disabled. Use H
 
 Editor indexing, `heli tree`, `heli why`, `heli resolve --read-only --json` and `lakers metadata --json` never fetch sources. The JSON commands report uncached dependencies in `missing` and identify the selected configuration in `profile`, for example `aarch64_linux/release`. Run `heli install` before indexing a fresh checkout. Launching a project from the editor runs a normal host build and can fetch dependencies.
 
-The low-level `mamba --project` command works independently for projects with no declared packages. Lakers obtains output metadata with `--describe-project --json` and supplies resolved package roots with `--dependency-plan`. The description retains `packageVersion` and `dependencyPaths` for local paths. `dependencySources` lists all dependencies in declaration order as local path strings or objects with `git` and `rev`. The `--script-only` modifier evaluates an edit before publication. After resolving dependencies, Lakers uses Mamba's `--sources-only` to list, check or compile the files of the complete plan without executing the root again.
+The low-level `mamba --project` command works independently for projects with no declared packages. Lakers obtains output metadata with `--describe-project --json` and supplies resolved package roots with `--dependency-plan`. The description retains `packageVersion` and `dependencyPaths` for local paths. `dependencySources` lists all dependencies in declaration order as local path strings, objects with `package` and `rev`, or objects with `git` and `rev`. The `--script-only` modifier evaluates an edit before publication. After resolving dependencies, Lakers uses Mamba's `--sources-only` to list, check or compile the files of the complete plan without executing the root again.

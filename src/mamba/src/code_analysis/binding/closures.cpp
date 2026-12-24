@@ -12,17 +12,70 @@ namespace mamba::detail {
             return error;
         }
 
-        bool can_capture(const declaration_index& declarations, type_symbol type) {
+        bool can_capture(const declaration_index& declarations, type_symbol type, bool retain_handles = false) {
             type = optional_base(type);
+            if (retain_handles && is_class_type(type)) return !declarations.native_definition(type).opaque_class;
             if (is_struct_type(type)) {
                 const auto& definition = declarations.native_definition(type);
-                // Capture fields are copied as values. A reference or a
-                // hidden lifetime operation cannot be flattened into scalars.
-                if (definition.recursive || definition.is_union || declarations.contains_reference(type) ||
-                    declarations.indirect_result(type) || declarations.is_data_enum(type)) return false;
-                return std::ranges::all_of(definition.fields, [&](const auto& field) { return can_capture(declarations, field.second); });
+                // A receiver closure can retain class handles through ordinary
+                // record storage. User-defined copying and borrows stay excluded.
+                if (definition.recursive || definition.is_union || declarations.contains_reference(type) || declarations.is_data_enum(type)) return false;
+                if (declarations.indirect_result(type) && (!retain_handles || definition.hierarchy() || definition.erased() ||
+                    definition.has_destructor || definition.copy != special_member::implicit || definition.move != special_member::implicit)) return false;
+                return std::ranges::all_of(definition.fields, [&](const auto& field) { return can_capture(declarations, field.second, retain_handles); });
             }
             return type == boolean || is_enum_type(type) || (has_native_scalar_layout(type) && !is_pointer(type));
+        }
+
+        void bind_receiver(file_semantics& owner, node_id node, const function_signature* expected) {
+            auto& file = owner.file;
+            auto& closure = file.closures.at(node.index);
+            if (expected && expected->receiver && !closure.receiver) {
+                const auto type = expected->parameters.front();
+                const auto& syntax = owner.context.function_syntax(closure.function);
+                if (type == error) file.binding_diagnostics.push_back({ syntax.name, file.syntax.language(msg::lambda_context, "this") });
+                const bool reuse = implicit_receiver_slot(syntax, *expected);
+                if (!reuse) file.symbols.push_back({ "this", { syntax.name.offset, 0 }, parameter_symbol{ closure.function, type } });
+                auto& parameters = std::get<function_symbol>(file.symbols[closure.function.index].value).parameters;
+                if (!reuse) parameters.insert(parameters.begin(), symbol_id{ closure.function.file_index, file.symbols.size() - 1 });
+                const auto id = parameters.front();
+                auto& binding = file.symbols[id.index];
+                binding.name = "this";
+                auto& parameter = std::get<parameter_symbol>(binding.value);
+                parameter.type = type;
+                parameter.implicit_borrow = is_class_type(type);
+                closure.receiver = id;
+
+                // Name binding precedes contextual typing. A method enclosing
+                // this closure may already have supplied a provisional this.
+                const auto& lambda = std::get<lambda_expression>(file.syntax.tree[node].value);
+                std::erase_if(closure.captures, [&](const closure_capture& capture) {
+                    if (owner.context[capture.source].name != "this") return false;
+                    visit_closure_bindings(file, file.syntax.tree.nodes, lambda, [&](symbol_id& use) {
+                        if (use == capture.parameter) use = id;
+                    });
+                    std::erase(parameters, capture.parameter);
+                    return true;
+                });
+            }
+
+            if (!closure.receiver) return diagnose_unresolved_names(owner, closure);
+            auto& nodes = file.syntax.tree.nodes;
+            const auto id = *closure.receiver;
+            for (const auto use : closure.receiver_uses) {
+                auto& syntax = nodes[use.index];
+                if (auto* call = std::get_if<call_expression>(&syntax.value)) {
+                    const auto candidate = *call->implicit_receiver;
+                    if (!call->method) call->arguments.insert(call->arguments.begin(), candidate.argument);
+                    call->method = true;
+                    call->instruction = candidate.instruction;
+                    file.bindings.insert_or_assign(candidate.argument.index, id);
+                } else {
+                    if (std::holds_alternative<name_expression>(syntax.value) && syntax.span.text(owner.source) != "this")
+                        syntax.value = qualified_name_expression{ {}, syntax.span.offset, syntax.span };
+                    file.bindings.insert_or_assign(use.index, id);
+                }
+            }
         }
 
         type_symbol parameter_type(const compilation_context& context, type_symbol type, std::size_t position) {
@@ -30,6 +83,16 @@ namespace mamba::detail {
             if (callable == error) return error;
             const auto& params = context.declarations.signature(callable).parameters;
             return position < params.size() ? params[position] : error;
+        }
+    }
+
+    void diagnose_unresolved_names(file_semantics& owner, const closure_info& closure) {
+        auto& file = owner.file;
+        for (const auto use : closure.receiver_uses) {
+            const auto& syntax = file.syntax.tree[use];
+            const auto* call = std::get_if<call_expression>(&syntax.value);
+            const auto site = call ? call->name : syntax.span;
+            file.binding_diagnostics.push_back({ site, file.syntax.language(call ? msg::undeclared_function : msg::undeclared_name, site.text(owner.source)) });
         }
     }
 
@@ -174,27 +237,29 @@ namespace mamba::detail {
         auto& file = owner.file;
         const auto& context = owner.context;
         const auto& declarations = context.declarations;
+        bind_receiver(owner, node, expected ? &*expected : nullptr);
         const auto& closure = file.closures.at(node.index);
         const auto& fn = std::get<function_symbol>(context[closure.function].value);
         const auto& syntax = context.function_syntax(closure.function);
         auto report = [&](source_span site, auto message, auto... args) {
             file.binding_diagnostics.push_back({ site, file.syntax.language(message, args...) });
         };
-        const auto expected_arity = expected ? expected->parameters.size() : syntax.parameters.size();
+        const std::size_t offset = expected && expected->receiver && !implicit_receiver_slot(syntax, *expected);
+        const auto expected_arity = expected ? expected->parameters.size() - offset : syntax.parameters.size();
         function_signature signature;
         signature.result = error;
         if (expected) {
             signature = std::move(*expected);
-            if (signature.parameters.size() != syntax.parameters.size())
-                report(syntax.name, msg::lambda_arity, std::to_string(signature.parameters.size()), std::to_string(syntax.parameters.size()));
+            if (expected_arity != syntax.parameters.size())
+                report(syntax.name, msg::lambda_arity, std::to_string(expected_arity), std::to_string(syntax.parameters.size()));
         }
-        signature.parameters.resize(syntax.parameters.size(), error);
+        signature.parameters.resize(syntax.parameters.size() + offset, error);
         for (std::size_t i = 0; i < syntax.parameters.size(); ++i) {
-            auto& param = file.symbols[fn.parameters[i].index];
+            auto& param = file.symbols[fn.parameters[i + offset].index];
             const auto& written = syntax.parameters[i];
             auto& parameter = std::get<parameter_symbol>(param.value);
             auto& type = parameter.type;
-            auto& required = signature.parameters[i];
+            auto& required = signature.parameters[i + offset];
             if (!written.type.length) {
                 type = required;
                 if (type == error && i < expected_arity) report(written.name, msg::lambda_context, param.name);
@@ -220,9 +285,9 @@ namespace mamba::detail {
             std::get<parameter_symbol>(copy.value).type = type;
             const auto* param = std::get_if<parameter_symbol>(&original.value);
             const auto* variable = std::get_if<variable_symbol>(&original.value);
-            if ((variable && variable->alias()) || (param && param->inline_block)) report(syntax.name, msg::address_escape);
-            else if (param && param->by_address()) report(syntax.name, msg::lambda_borrow, original.name);
-            else if (type != error && !can_capture(declarations, type)) report(syntax.name, msg::lambda_capture, original.name, declarations.spelling(type));
+            if ((variable && (variable->alias() || variable->restricted_view)) || (param && param->inline_block)) report(syntax.name, msg::address_escape);
+            else if (param && (param->by_address() || param->borrow != borrow_kind::none)) report(syntax.name, msg::lambda_borrow, original.name);
+            else if (type != error && !can_capture(declarations, type, signature.receiver)) report(syntax.name, msg::lambda_capture, original.name, declarations.spelling(type));
         }
         return signature;
     }

@@ -15,6 +15,7 @@ namespace mamba::detail {
         scope globals;
         std::vector<symbol_id> functions;
         std::map<std::string, std::vector<node_id>, std::less<>> pending_calls;
+        std::unordered_map<std::size_t, node_id> lambda_lookups;
         std::size_t next_member_start = 0;
         std::vector<member_range> deferred_members;
         std::set<std::size_t> constant_bodies;

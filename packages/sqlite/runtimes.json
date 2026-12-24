@@ -1,0 +1,30 @@
+{
+  "x86_64_windows": {
+    "sqlite3.dll": {
+      "url": "https://www.sqlite.org/2026/sqlite-dll-win-x64-3550000.zip",
+      "sha256": "7a33322371a02704554eace07eeb93d05f424533bd58ca4208c982d944e5e046",
+      "member": "sqlite3.dll"
+    }
+  },
+  "aarch64_windows": {
+    "sqlite3.dll": {
+      "url": "https://www.sqlite.org/2026/sqlite-dll-win-arm64-3550000.zip",
+      "sha256": "d8efcd03a9307bfffa1073484436bdab49c2f16d8c5c0a0f0d4c1cbdd6c45ae3",
+      "member": "sqlite3.dll"
+    }
+  },
+  "x86_64_linux": {
+    "libsqlite3.so.0": {
+      "url": "https://github.com/JuliaBinaryWrappers/SQLite_jll.jl/releases/download/SQLite-v3.55.0+0/SQLite.v3.55.0.x86_64-linux-gnu.tar.gz",
+      "sha256": "82f447441a1f1ef6d843ad2aeeb33875f0ea32cc77f94b52ec5fa68feb258534",
+      "member": "lib/libsqlite3.so.3.55.0"
+    }
+  },
+  "aarch64_linux": {
+    "libsqlite3.so.0": {
+      "url": "https://github.com/JuliaBinaryWrappers/SQLite_jll.jl/releases/download/SQLite-v3.55.0+0/SQLite.v3.55.0.aarch64-linux-gnu.tar.gz",
+      "sha256": "19d33a013655b41c02ba7eb2983ccb718d1344231c17b1acc2260efa913435c6",
+      "member": "lib/libsqlite3.so.3.55.0"
+    }
+  }
+}

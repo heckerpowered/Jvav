@@ -432,7 +432,11 @@ val start = point.origin()
 
 \pnum 类型 \code{(A, B) -> R} 表示函数按值接收两个实参并返回类型为 \code{R} 的结果。空形参列表写作 \code{()}。箭头右结合，\code{->} 的两个字符必须相邻。要让函数值本身可空，先用圆括号括住函数类型，再加 \code{?}。给定 \code{using F = (int) -> int}，\code{F?} 与 \code{((int) -> int)?} 表示同一类型。
 
-\pnum 形参类型及其顺序、返回类型和调用约定共同决定函数类型。函数类型中的形参名仅供说明。原生回调默认使用 C 调用约定，写作 \code{extern "C"} 或 \code{extern ""}。\code{extern "system"} 是独立的调用约定，即使目标平台对两者采用相同的调用序列（\clause{platform.ffi}）。
+\pnum \code{T.(A) -> R} 是接收者类型为 \code{T} 的函数类型。接收者须满足普通值形参的类型要求。\code{T.() -> R} 除接收者外不接收实参。接收者函数类型与 \code{(T, A) -> R} 等普通函数类型有别，且不得用作原生回调。
+
+\pnum 若局部绑定或形参 \code{f} 具有接收者函数类型 \code{T.(A) -> R}，则 \code{x.f(a)} 与 \code{f(x, a)} 调用同一函数。先求得函数值，再依次对 \code{x} 和 \code{a} 各求值一次。接收者占据第一个实参位置。
+
+\pnum 接收者类型（若有）、形参类型及其顺序、返回类型和调用约定共同决定函数类型。函数类型中的形参名仅供说明。原生回调默认使用 C 调用约定，写作 \code{extern "C"} 或 \code{extern ""}。\code{extern "system"} 是独立的调用约定，即使目标平台对两者采用相同的调用序列（\clause{platform.ffi}）。
 
 \pnum 函数值可以携带捕获的绑定（\clause{expr.capture}）。原生回调（\clause{platform.abi}）接受 \code{bool}、\code{float}、\code{double}、宽度为 8、16、32 或 64 的整数、原始指针和原生回调。结果允许使用相同类型或 \code{void}。显式 \code{extern} 要求使用这样的原生签名。Jvav 函数值还允许类引用、其他 Jvav 函数值和上述非 \code{void} 类型的可选形式。在 \code{(int?) -> int?} 中，参数与结果都是可选值，函数本身必定存在。函数类型转换遵循 \clause{class.variance}。
 
@@ -527,9 +531,13 @@ val answer = Scale().f(n: 2, x: 21)
 
 \pnum 闭包表达式在运行时创建一个函数值。花括号内的 \code{->} 将形参列表与闭包体分开。闭包体是独立的语句作用域（\clause{grammar.closure}）。
 
-\pnum \code{return} 只结束当前闭包的调用。末尾的表达式语句可提供隐式返回值，末尾分号不影响结果。若预期返回类型为 \code{void}，末尾的隐式返回表达式也须为 \code{void} 类型。对于返回值类型非 \code{void} 的闭包，所有正常结束的路径都必须返回值。
+\pnum \code{return} 只结束当前闭包的调用。末尾的表达式语句可提供隐式返回值，末尾分号不影响结果。若预期返回类型为 \code{void}，接收者闭包求值并丢弃末尾表达式的结果，其他闭包的末尾隐式返回表达式须为 \code{void} 类型。对于返回值类型非 \code{void} 的闭包，所有正常结束的路径都必须返回值。
 
 \pnum 调用的最后一个形参为函数类型时，相应闭包可以紧跟在实参列表的右括号之后，左花括号与右括号须在同一行。若无其他显式实参，可以省略圆括号。\code{apply(2) \{ x -> x + 1 \}} 在安全上下文中等价于 \code{apply(2, \{ x -> x + 1 \})}。尾随闭包可以跟在具名实参之后，仍绑定到最后一个形参。省略箭头时，使用隐式形参 \code{it} 的闭包接收一个实参，否则不接收实参。原生回调的捕获限制仍然适用（\clause{platform.abi}）。
+
+\pnum 预期类型为接收者函数类型的闭包称为接收者闭包。调用时，\code{this} 指代本次调用的接收者，不能重新绑定。箭头前的形参列表仅列出其余形参。隐式形参 \code{it} 也只对应这些形参。
+
+\pnum 在接收者闭包体内，词法查找和命名空间查找未解析的非限定字段名或方法调用使用隐式接收者。可用 \code{this.} 显式选择接收者的成员。成员访问遵守通常的访问控制和可变性规则。
 
 \pnum 尾随闭包继承调用处显式的 \code{unsafe} 上下文。其他闭包不继承外层的 \code{unsafe}，需要在闭包体内显式标注不安全操作。
 
@@ -540,6 +548,25 @@ val answer = Scale().f(n: 2, x: 21)
 \pnum 若无预期函数类型，每个形参都必须显式指定类型。闭包体的类型决定返回类型。两种情况下，签名都必须符合 \clause{types.function}。
 
 \pnum 创建闭包时取得捕获值（\clause{expr.capture}）。每次调用按 \clause{expr.indirect} 对闭包体求值一次。闭包体的副作用发生在调用时。异常不得从闭包体逸出（\clause{except.infer}）。
+
+\begin{lstlisting}[language=Jvav]
+class counter {
+    var value: int
+}
+
+fun update(item: counter, action: counter.() -> void) {
+    item.action()
+}
+
+fun example(): int {
+    val item = counter(1)
+    update(item) { value = value + 2 }
+    val add_to: counter.(int) -> int = { n -> this.value + n }
+    return item.add_to(4)
+}
+\end{lstlisting}
+
+\example{调用 \code{update} 后，\code{item.value} 为 3。\code{example()} 返回 7。}
 
 \begin{lstlisting}[language=Jvav]
 fun add(x: int): (int) -> int = { y -> x + y }
@@ -557,7 +584,7 @@ val answer = { -> 42 }
 
 \pnum 对全局绑定的访问发生在闭包体执行时。全局绑定不参与捕获。
 
-\pnum 闭包可捕获 \clause{types.function} 中的布尔值和数值、无载荷的枚举值、函数，以及载荷允许捕获的可选值。结构体的每个字段都须允许捕获，且复制和析构均无需运行用户代码。闭包不能直接或间接捕获借用、指针、联合体、引用、视图、数组或自身。
+\pnum 闭包可捕获 \clause{types.function} 中的布尔值和数值、无载荷的枚举值、函数，以及载荷允许捕获的可选值。结构体的每个字段都须允许捕获，且复制和析构均无需运行用户代码。接收者闭包还可按值捕获非不透明类的句柄，包括符合上述要求的结构体中的句柄。复制句柄保持对象的身份，并使对象在捕获值的生存期内保持有效。闭包不能直接或间接捕获借用、指针、联合体、引用字段、视图、数组或自身。
 
 \pnum 复制、传递或返回闭包时，保留其捕获值。原绑定离开作用域后，这些值仍然有效。带捕获的闭包只可在 Jvav 内使用。它不能用作原生回调（\clause{platform.abi}），也不得对它进行比较或取址。
 

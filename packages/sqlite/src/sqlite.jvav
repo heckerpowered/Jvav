@@ -1,0 +1,66 @@
+namespace sqlite
+
+/** Owned database handle returned by sqlite3_open. Close even on failure if non-null. */
+using sqlite3 = void*
+/** Prepared statement owned by the caller until sqlite3_finalize. */
+using sqlite3_stmt = void*
+
+constexpr val SQLITE_OK: int = 0
+constexpr val SQLITE_BUSY: int = 5
+constexpr val SQLITE_ROW: int = 100
+constexpr val SQLITE_DONE: int = 101
+
+constexpr val SQLITE_INTEGER: int = 1
+constexpr val SQLITE_FLOAT: int = 2
+constexpr val SQLITE_TEXT: int = 3
+constexpr val SQLITE_BLOB: int = 4
+constexpr val SQLITE_NULL: int = 5
+
+#if target.windows
+extern "C" dynamic import "sqlite3.dll" {
+#elif target.linux
+extern "C" dynamic import "libsqlite3.so.0" {
+#elif target.darwin
+extern "C" dynamic import "libsqlite3.dylib" {
+#else
+#error "sqlite requires a native Windows, Linux or macOS target"
+#endif
+    fun sqlite3_libversion(): view char*
+    fun sqlite3_libversion_number(): int
+    /** Open or create the database at a zero-terminated UTF-8 path. Use :memory: for a private database. */
+    fun sqlite3_open(filename: view char*, database: sqlite3*): int
+    /** Finalize all statements first. SQLITE_BUSY leaves the connection open for a retry. */
+    fun sqlite3_close(database: sqlite3): int
+    /** Borrowed error message. Copy before the next operation on this connection. */
+    fun sqlite3_errmsg(database: sqlite3): view char*
+    fun sqlite3_changes(database: sqlite3): int
+    fun sqlite3_last_insert_rowid(database: sqlite3): int64
+
+    /** Compile the first statement. Pass a byte count or -1 for zero-terminated SQL. Tail may be null. */
+    fun sqlite3_prepare_v2(database: sqlite3, sql: view char*, bytes: int, statement: sqlite3_stmt*, tail: view char**): int
+    /** Parameter indices start at one. */
+    fun sqlite3_bind_null(statement: sqlite3_stmt, index: int): int
+    fun sqlite3_bind_int(statement: sqlite3_stmt, index: int, value: int): int
+    fun sqlite3_bind_int64(statement: sqlite3_stmt, index: int, value: int64): int
+    fun sqlite3_bind_double(statement: sqlite3_stmt, index: int, value: double): int
+    /** With a null destructor the text must remain valid until rebound, cleared or finalized. */
+    fun sqlite3_bind_text(statement: sqlite3_stmt, index: int, value: view char*, bytes: int, destroy: extern "C" (void*) -> void): int
+    fun sqlite3_clear_bindings(statement: sqlite3_stmt): int
+    /** SQLITE_ROW exposes one row. SQLITE_DONE indicates completion. */
+    fun sqlite3_step(statement: sqlite3_stmt): int
+    /** Rewind without clearing bindings. Returns the status of the previous execution. */
+    fun sqlite3_reset(statement: sqlite3_stmt): int
+    /** Destroys the statement even when reporting an execution error. */
+    fun sqlite3_finalize(statement: sqlite3_stmt): int
+
+    fun sqlite3_column_count(statement: sqlite3_stmt): int
+    /** Column indices start at zero. Read the type before requesting conversions. */
+    fun sqlite3_column_type(statement: sqlite3_stmt, column: int): int
+    fun sqlite3_column_int(statement: sqlite3_stmt, column: int): int
+    fun sqlite3_column_int64(statement: sqlite3_stmt, column: int): int64
+    fun sqlite3_column_double(statement: sqlite3_stmt, column: int): double
+    /** Borrowed UTF-8. Copy before converting the column, advancing, resetting or finalizing. */
+    fun sqlite3_column_text(statement: sqlite3_stmt, column: int): view uint8*
+    fun sqlite3_column_blob(statement: sqlite3_stmt, column: int): view void*
+    fun sqlite3_column_bytes(statement: sqlite3_stmt, column: int): int
+}

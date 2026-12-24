@@ -7,6 +7,7 @@
 #include <llvm/IR/Metadata.h>
 #include <llvm/TargetParser/Triple.h>
 
+#include <algorithm>
 #include <stdexcept>
 #include <type_traits>
 
@@ -175,7 +176,7 @@ namespace mamba::codegen {
         return resolver(module, ".jvav.resolve." + spec.library + "!" + std::string(compilation.external_name(id)));
     }
 
-    void emit_dynamic_imports(llvm::Module& module, const compilation_context& compilation) {
+    void emit_dynamic_imports(llvm::Module& module, const compilation_context& compilation, std::span<const std::string> runtime_libraries) {
         const llvm::Triple target(module.getTargetTriple());
         if (!target.isOSWindows() && !target.isOSLinux() && !target.isOSDarwin())
             throw std::invalid_argument(compilation.files.front().syntax.language(msg::dynamic_import_target));
@@ -191,7 +192,13 @@ namespace mamba::codegen {
                 // supplies the callee and no link-time declaration is needed.
                 if (wrapper.use_empty()) wrapper.eraseFromParent();
             } else emit_dispatch(wrapper, resolve, compilation, id);
-            if (resolve->empty()) define_resolver(*resolve, target, ext->imported->library, compilation.external_name(id));
+            if (!resolve->empty()) continue;
+            auto library = ext->imported->library;
+            // Windows already searches the application directory. Restrict relative
+            // loading on POSIX to the libraries staged for this particular build.
+            if (!target.isOSWindows() && std::ranges::find(runtime_libraries, library) != runtime_libraries.end())
+                library = (target.isOSDarwin() ? "@loader_path/" : "$ORIGIN/") + library;
+            define_resolver(*resolve, target, library, compilation.external_name(id));
         }
         if (target.isOSLinux() || target.isOSWindows()) {
             auto& context = module.getContext();
