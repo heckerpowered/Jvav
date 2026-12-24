@@ -5,205 +5,847 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#ffffff">
   <title>Jvav — 形式的纯粹，功能的纯粹。</title>
-  <meta name="description" content="语义清晰，计算纯粹，副作用显式。 了解 Jvav 的语言设计，阅读规范草案。">
+  <meta name="description" content="下载 Jvav，用 Lakers 运行第一个项目。在普通函数中写原生指令，直接导入 C 和 C++ 头文件。">
   <meta property="og:title" content="Jvav — 形式的纯粹，功能的纯粹。">
-  <meta property="og:description" content="语义清晰，计算纯粹，副作用显式。 了解 Jvav 的语言设计，阅读规范草案。">
+  <meta property="og:description" content="下载 Jvav，用 Lakers 运行第一个项目。在普通函数中写原生指令，直接导入 C 和 C++ 头文件。">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://jvav.heckerpowered.net/zh/">
   <link rel="canonical" href="https://jvav.heckerpowered.net/zh/">
   <link rel="alternate" hreflang="en" href="https://jvav.heckerpowered.net/">
   <link rel="alternate" hreflang="zh-Hans" href="https://jvav.heckerpowered.net/zh/">
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%2317191e'/%3E%3Cpath d='M39 15v26c0 8-5 12-13 12-5 0-9-2-12-5l6-6c2 2 3 3 6 3 4 0 5-2 5-5V15z' fill='white'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/styles.css">
-  <link rel="stylesheet" href="/pages.css">
-  <link rel="stylesheet" href="/surface.css">
-  <link rel="stylesheet" href="/visual-art.css">
-  <script src="/navigation.js" type="module"></script>
-  <script src="/capabilities.js" type="module"></script>
-  <script src="/app.js" type="module"></script>
-  <script src="/surface.js" type="module"></script>
+  <style>
+:root {
+  color-scheme: light;
+  --ink: #17191e;
+  --muted: #676b76;
+  --line: #e2e4e8;
+  --surface: #f5f6f8;
+  --accent: #3159d9;
+  --mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 100%;
+  color: var(--ink);
+  background: #fff;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; scroll-padding-top: 6rem; }
+body { margin: 0; }
+a { color: inherit; text-decoration: none; }
+button { font: inherit; cursor: pointer; }
+button, a { -webkit-tap-highlight-color: transparent; touch-action: manipulation; }
+button:focus-visible, a:focus-visible, pre:focus-visible, summary:focus-visible { outline: 3px solid var(--accent); outline-offset: 5px; }
+button:active, .button:active { transform: scale(.975); }
+button, .button { transition: background-color .18s ease, color .18s ease, transform .12s ease; }
+[hidden] { display: none !important; }
+::selection { color: var(--ink); background: #dce4ff; }
+h1, h2, h3, p { margin: 0; }
+code, pre { font-family: var(--mono); }
+.container { width: min(75rem, calc(100% - 6rem)); margin-inline: auto; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.skip-link { position: fixed; z-index: 30; top: 1rem; left: 1rem; padding: .8rem 1rem; border-radius: .5rem; color: white; background: var(--ink); transform: translateY(-180%); }
+.skip-link:focus { transform: none; }
+.icon { width: 1.1rem; height: 1.1rem; flex: 0 0 auto; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+main p, .feature-copy h3 { overflow-wrap: anywhere; }
+h1, h2, h3 { text-wrap: balance; }
+.hero { text-align: center; padding-top: 5.25rem; padding-bottom: 4.5rem; }
+.hero-language-name { color: #626774; font-size: .9375rem; font-weight: 500; line-height: 1.5; }
+.hero h1 { font-size: clamp(3.2rem, 6.5vw, 5.6rem); font-weight: 620; line-height: 1.055; letter-spacing: -.055em; margin-top: 1.7rem; }
+.hero h1 span { color: #8a8e98; }
+.hero-description { color: var(--muted); font-size: 1.1875rem; line-height: 1.65; letter-spacing: -.014em; margin: 1.9rem auto 0; max-width: 43rem; }
+.hero-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 1.9rem; margin-top: 2rem; }
+.hero-actions > a { white-space: nowrap; }
+.button { min-height: 3.15rem; border: 0; padding: .8rem 1.45rem; border-radius: 999px; font-size: .9rem; font-weight: 550; display: inline-flex; justify-content: center; align-items: center; gap: .85rem; line-height: 1.4; }
+.button-primary { color: white; background: var(--ink); }
+.button-primary:hover { background: #353943; }
+.button-light { background: white; color: var(--ink); }
+.button-light:hover { background: #e1e5ed; }
+.text-link { display: inline-flex; align-items: center; justify-content: center; gap: .4rem; min-height: 2.75rem; font-size: .9rem; font-weight: 550; }
+.text-link:hover { color: var(--accent); }
+.hero-status { color: var(--muted); font-size: .8125rem; margin-top: 1.6rem; }
+.hero-status a:hover { color: var(--accent); }
+.hero-status > [aria-hidden] { margin-inline: .3rem; }
+.hero-credit { display: inline-block; }
+.hero h1[lang="en"] { line-height: 1.055; letter-spacing: -.045em; }
+.practice-section { padding-block: 4rem; border-top: 1px solid var(--line); }
+.preview-link { flex-shrink: 0; }
+.section-introduction { max-width: 45rem; margin-bottom: 2.5rem; }
+.section-introduction h2 { font-size: clamp(2.3rem, 4.5vw, 3.7rem); line-height: 1.08; letter-spacing: -.045em; font-weight: 610; }
+.section-introduction p { max-width: 42rem; margin-top: 1.2rem; font-size: 1.125rem; line-height: 1.6; color: var(--muted); }
+.transition-lab { display: grid; grid-template-columns: minmax(0, 1.14fr) minmax(0, 1fr); border: 1px solid var(--line); border-radius: 1.5rem; overflow: hidden; box-shadow: 0 18px 60px -35px rgb(25 35 60 / .17); }
+.code-pane { background: #14161c; color: #e4e6ed; padding: 1.3rem 1.8rem 1.5rem; min-width: 0; }
+.code-toolbar { display: flex; justify-content: space-between; align-items: center; font-family: var(--mono); font-size: .8125rem; color: #aeb4c3; }
+.copy-button { border: 0; background: transparent; color: #bbc0ce; display: flex; align-items: center; gap: .5rem; min-height: 2.75rem; padding: .5rem 0 .5rem .8rem; font-family: inherit; font-size: .875rem; }
+.copy-button:hover { color: white; }
+.copy-button .icon { width: .9rem; height: .9rem; }
+.code-pane pre { margin: 1.05rem 0 1.8rem; font-size: .875rem; line-height: 1.85; overflow-x: auto; padding-bottom: .25rem; tab-size: 4; scrollbar-width: thin; }
+.syntax-keyword { color: #c1acff; }
+.syntax-function { color: #a9d8ed; }
+.syntax-type { color: #eacb91; }
+.syntax-number { color: #b3d4a0; }
+.syntax-comment { color: #919aaf; }
+.snippet .code-toolbar { gap: .5rem; margin-bottom: .85rem; }
+.snippet .code-toolbar > span { overflow-wrap: anywhere; }
+.snippet .copy-button { flex-shrink: 0; }
+.code-pane.snippet { border-radius: .85rem; }
+.transition-lab .code-pane { border-radius: 0; }
+.snippet pre { margin: 0; }
+.code-pane .code-explanation { color: #b9bfcd; border-color: #343945; }
+.code-pane .code-explanation code { color: #c4dcff; }
+.code-pane.snippet pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.feature-example .code-toolbar, .feature-example .copy-button { color: #596070; }
+.feature-example .copy-button:hover { color: var(--accent); }
+.feature-example .syntax-number { color: #287053; }
+.feature-example.snippet { padding-top: 1rem; }
+.state-pane { align-self: center; min-width: 0; padding: 2.5rem 2.6rem 2rem; }
+.state-pane h3 { font-size: clamp(1.6rem, 2.1vw, 2rem); line-height: 1.2; font-weight: 620; letter-spacing: -.035em; }
+.state-description { font-size: 1rem; line-height: 1.65; color: var(--muted); margin-top: .85rem; }
+.state-description code { color: #404652; font-size: .9em; }
+.state-table-label { display: flex; align-items: center; justify-content: space-between; margin-top: 1.7rem; margin-bottom: .7rem; font-size: .75rem; color: var(--muted); }
+.state-table-label code { color: var(--ink); font-size: .875rem; }
+.state-table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.state-table thead { border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+.state-table th { font-weight: 450; }
+.state-table thead th { padding: .65rem 0; font-size: .875rem; color: var(--muted); text-align: right; }
+.state-table thead th:first-child { text-align: left; }
+.state-table tbody th { font-family: var(--mono); text-align: left; font-size: .875rem; padding-block: .7rem; }
+.state-table td { font-family: var(--mono); text-align: right; font-size: 1.1rem; padding-block: .6rem; }
+.state-table .change-value { color: var(--accent); }
+.demo-controls { display: flex; align-items: center; gap: 1.1rem; margin-top: 1.3rem; }
+.demo-controls .button { min-height: 2.8rem; font-size: .875rem; padding-inline: 1.1rem; }
+.reset-button { border: 0; background: none; min-height: 2.75rem; padding: .5rem; font-size: .875rem; color: var(--muted); }
+.reset-button:hover { color: var(--ink); }
+.demo-status { margin-top: .9rem; color: var(--muted); font-size: .875rem; line-height: 1.6; min-height: 2.8rem; }
+.example-caption { display: flex; justify-content: space-between; gap: 1rem; color: var(--muted); font-size: .8125rem; margin-top: 1rem; line-height: 1.6; }
+.example-caption a:hover { color: var(--ink); }
+.language-section { padding-top: 1.25rem; padding-bottom: 0; }
+.section-heading { font-size: clamp(2.7rem, 4.7vw, 4.4rem); line-height: 1.08; font-weight: 610; letter-spacing: -.052em; margin-top: 1.25rem; }
+.language-feature { display: grid; grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr); gap: 4.5rem; align-items: center; padding-block: 4.5rem; border-top: 1px solid var(--line); }
+.feature-copy h3 { font-size: clamp(1.85rem, 3.1vw, 2.75rem); letter-spacing: -.043em; line-height: 1.12; font-weight: 600; }
+.feature-copy p { margin-top: 1.25rem; font-size: 1rem; line-height: 1.75; color: var(--muted); max-width: 29rem; }
+.feature-copy p code { font-size: .88em; color: #454b57; }
+.clause-link { display: inline-block; margin-top: 1.25rem; padding-block: .4rem; font-size: .875rem; font-weight: 500; }
+.clause-link > span:first-child { margin-left: .35rem; }
+.clause-link:hover { color: var(--accent); }
+.feature-example { min-width: 0; background: var(--surface); border-radius: .8rem; padding: 1.8rem 2rem; }
+.feature-example pre { overflow-x: auto; font-size: .875rem; line-height: 1.8; padding-bottom: .3rem; margin: 0; scrollbar-width: thin; }
+.feature-example .syntax-keyword { color: #7145a6; }
+.feature-example .syntax-type { color: #865a24; }
+.feature-example .syntax-function { color: #285c93; }
+.swap-result { display: flex; justify-content: space-between; gap: 1rem; align-items: center; border-top: 1px solid #dde0e6; padding-top: 1.25rem; margin-top: 1.4rem; }
+.swap-result > div { display: flex; flex-direction: column; gap: .45rem; }
+.swap-result > div > span { color: var(--muted); font-size: .8125rem; }
+.swap-result code { font-size: .875rem; }
+.swap-result > .icon { color: #8a91a0; }
+.code-explanation { font-size: .875rem; line-height: 1.65; color: var(--muted); margin-top: 1.5rem; padding-top: 1.25rem; border-top: 1px solid #dde0e6; }
+.code-explanation code { color: #454b57; font-size: .92em; }
+.modifier-reference { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 2rem; margin: 0; padding-top: 2rem; border-top: 1px solid var(--line); }
+.modifier-reference dt { font-size: .9375rem; }
+.modifier-reference dd { color: var(--muted); margin: .75rem 0 0; font-size: .875rem; line-height: 1.65; }
+.design-note { margin-top: 2rem; font-size: .8125rem; line-height: 1.7; color: var(--muted); max-width: 39rem; }
+.specification-section { background: #16191f; color: white; padding-block: 6.5rem; overflow: hidden; }
+.specification-inner { display: grid; grid-template-columns: 1fr 1fr; align-items: center; gap: 7rem; }
+.specification-copy .section-heading { margin-top: 0; }
+.specification-copy p { font-size: 1.0625rem; line-height: 1.65; color: #b6bdca; max-width: 27rem; margin: 1.6rem 0 2rem; }
+.download-link { display: inline-block; padding: .75rem; margin-left: .6rem; font-size: .875rem; color: #d2d7e1; }
+.download-link:hover { color: white; }
+.document-preview { background: #fff; color: var(--ink); display: flex; flex-direction: column; aspect-ratio: .83; width: min(100%, 25rem); padding: 2rem 2.2rem 1.5rem; justify-self: center; box-shadow: 0 25px 50px rgb(0 0 0 / .2); transition: transform .24s ease; }
+.document-preview:hover { transform: translateY(-5px); }
+.document-number { font-size: .8125rem; font-weight: 650; letter-spacing: -.02em; }
+.document-title { display: block; font-size: clamp(3rem, 5.4vw, 4.8rem); line-height: 1; font-weight: 650; letter-spacing: -.06em; margin-top: 3.5rem; }
+.document-title > span { display: block; font-size: 1.45rem; font-weight: 450; line-height: 1.3; letter-spacing: -.025em; margin-top: 1.2rem; max-width: 12rem; }
+.document-edition { display: block; margin-top: auto; padding-top: 3rem; font-size: .75rem; font-weight: 600; line-height: 1.8; letter-spacing: .01em; }
+.document-footer { display: flex; justify-content: space-between; font-size: .75rem; color: var(--muted); border-top: 1px solid var(--line); padding-top: 1rem; margin-top: 1.4rem; }
+.document-footer > span > span { margin-left: 1rem; }
+.site-footer { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 1rem; align-items: center; padding-block: 1.6rem; font-size: .8125rem; color: var(--muted); }
+.copyright { line-height: 1.6; }
+.language-picker { position: relative; color: var(--ink); }
+.language-picker summary { display: flex; align-items: center; gap: .55rem; min-height: 2.75rem; padding: .5rem 0 .5rem .5rem; cursor: pointer; list-style: none; }
+.language-picker summary::-webkit-details-marker { display: none; }
+.language-picker summary:hover { color: var(--accent); }
+.language-chevron { width: .8rem; height: .8rem; margin-left: .1rem; transition: transform .18s ease; }
+.language-picker[open] .language-chevron { transform: rotate(180deg); }
+.language-options { position: absolute; z-index: 25; right: 0; bottom: calc(100% + .5rem); min-width: 11rem; padding: .4rem; border: 1px solid var(--line); border-radius: .8rem; background: white; box-shadow: 0 8px 32px rgb(23 25 30 / .10); }
+.language-options a { display: flex; align-items: center; justify-content: space-between; gap: 1rem; min-height: 2.75rem; padding: .65rem .8rem; border-radius: .45rem; font-size: .875rem; }
+.language-options a:hover, .language-options a:focus-visible { background: var(--surface); }
+.language-options [aria-current="page"] { font-weight: 600; }
+html:lang(zh) { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; }
+html:lang(zh) .hero h1 { letter-spacing: -.035em; line-height: 1.22; }
+html:lang(zh) .section-heading, html:lang(zh) .section-introduction h2, html:lang(zh) .feature-copy h3 { letter-spacing: -.025em; line-height: 1.2; }
+html:lang(zh) .hero-description, html:lang(zh) .feature-copy p, html:lang(zh) .specification-copy p { line-height: 1.85; }
+@media (max-width: 1100px) {
+  .container { width: min(75rem, calc(100% - 4rem)); }
+  .code-pane { padding-inline: 1.4rem; }
+  .state-pane { padding-inline: 1.7rem; }
+  .specification-inner { gap: 4rem; }
+  .language-feature { gap: 2.5rem; }
+  .feature-example { padding-inline: 1.5rem; }
+}
+@media (min-width: 761px) and (max-width: 940px) {
+}
+@media (max-width: 800px) {
+  .transition-lab { grid-template-columns: minmax(0, 1fr); }
+  .code-pane { padding: 1.25rem 1.6rem 1.5rem; }
+  .code-pane pre { font-size: .875rem; }
+  .state-pane { padding: 2rem 2rem 1.6rem; }
+  .state-table { max-width: none; }
+  .state-table-label { margin-top: 1.5rem; }
+  .demo-status { min-height: 1.3rem; }
+  .specification-inner { gap: 2.5rem; }
+  .specification-copy .section-heading { font-size: 3rem; }
+  .document-preview { padding: 1.6rem; }
+  .document-title { margin-top: 2.5rem; }
+  .document-title > span { font-size: 1.2rem; }
+  .document-edition { padding-top: 2rem; }
+  .language-feature { grid-template-columns: minmax(0, 1fr); gap: 2rem; padding-block: 3rem; }
+  .feature-copy p { max-width: 36rem; }
+  .modifier-reference { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 760px) {
+  .container { width: calc(100% - 2.5rem); }
+}
+@media (max-width: 600px) {
+  .hero { padding-top: 3.5rem; padding-bottom: 3.75rem; }
+  .hero-language-name { font-size: .875rem; }
+  .hero h1 { font-size: clamp(1.8rem, 8.7vw, 3.3rem); letter-spacing: -.045em; margin-top: 1.4rem; line-height: 1.08; }
+  .hero-description { font-size: 1rem; margin-top: 1.4rem; line-height: 1.65; }
+  .hero-description br { display: none; }
+  .hero-actions { gap: .8rem 1.15rem; margin-top: 1.7rem; }
+  .hero-actions .button { min-height: 2.95rem; font-size: .875rem; padding-inline: 1.1rem; gap: .6rem; }
+  .text-link { font-size: .875rem; }
+  .hero-status { font-size: .75rem; line-height: 1.7; }
+  .hero-status > [aria-hidden] { display: none; }
+  .hero-credit { display: block; margin-top: .25rem; }
+  .transition-lab { border-radius: 1rem; }
+  .code-pane { padding-inline: 1.1rem; }
+  .snippet pre, .feature-example pre { font-size: .8125rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .snippet .code-toolbar { font-size: .75rem; }
+  .state-pane { padding: 1.8rem 1.4rem 1.4rem; }
+  .state-pane h3 { font-size: 1.75rem; }
+  .practice-section { padding-block: 3rem; }
+  .section-introduction { margin-bottom: 1.75rem; }
+  .section-introduction h2 { font-size: clamp(2rem, 8.5vw, 2.5rem); }
+  .section-introduction p { font-size: 1rem; }
+  .example-caption { flex-direction: column; gap: .2rem; font-size: .75rem; }
+  .language-section { padding-top: .25rem; }
+  .section-heading { font-size: 2.75rem; }
+  .feature-copy h3 { font-size: 2rem; }
+  .feature-example { padding: 1.4rem 1.2rem; }
+  .swap-result { gap: .75rem; }
+  .swap-result code { font-size: .8125rem; }
+  .swap-result > div > span { font-size: .75rem; }
+  .modifier-reference { column-gap: 1.4rem; }
+  .specification-section { padding-block: 4rem; }
+  .specification-inner { grid-template-columns: 1fr; gap: 3rem; }
+  .specification-copy .section-heading { font-size: 3rem; }
+  .specification-copy p { font-size: 1rem; }
+  .document-preview { width: min(100%, 21rem); aspect-ratio: .83; padding: 1.8rem; }
+  .document-title { font-size: 4.2rem; }
+  .document-title > span { font-size: 1.5rem; }
+  .site-footer { padding-block: 1.25rem; font-size: .75rem; }
+  .language-picker summary { gap: .4rem; }
+}
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  *, *::before, *::after { transition: none !important; animation: none !important; }
+  .document-preview:hover, button:active, .button:active { transform: none; }
+}
+@media (prefers-contrast: more) {
+  :root { --muted: #3c424e; --line: #777d88; }
+  .hero h1 span { color: #5a6070; }
+}
+</style>
+  <style>
+.feature-status { color: var(--muted); font-size: .75rem; font-weight: 550; letter-spacing: .025em; line-height: 1.6; }
+.feature-copy .feature-status { margin: 0 0 .8rem; font-size: .75rem; }
+.specification-details { display: block; width: fit-content; font-size: .875rem; padding-block: .75rem; margin-top: .9rem; color: #d2d7e1; }
+.specification-details:hover { color: white; }
+.capability-section { padding-block: 4rem; border-top: 1px solid var(--line); }
+.capability-introduction { margin-bottom: 2rem; }
+.capability-heading { display: grid; gap: .75rem; }
+.capability-heading :is(h2, h3) { font-size: clamp(1.85rem, 3.1vw, 2.75rem); letter-spacing: -.043em; line-height: 1.12; font-weight: 600; }
+.capability-lead { font-size: 1rem; line-height: 1.75; color: var(--muted); }
+.capability-description { max-width: 66rem; margin-top: 1.25rem; font-size: 1rem; line-height: 1.8; color: var(--muted); }
+.capability-description code { color: #454b57; font-size: .88em; }
+.capability-content { display: grid; grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr); gap: 3rem; align-items: start; }
+.capability-comparison { min-width: 0; }
+.capability-examples { min-width: 0; }
+.capability-examples.feature-example { padding: 1.5rem; }
+.cpu-examples, .install-examples { padding: 0; }
+.cpu-examples .capability-tabs, .install-examples .capability-tabs { width: fit-content; max-width: 100%; margin-bottom: 1rem; }
+.cpu-examples .capability-tab, .install-examples .capability-tab { padding-inline: 1.15rem; font-family: inherit; }
+.full-example summary { width: fit-content; padding-block: 1rem; font-size: .9rem; cursor: pointer; }
+.full-example summary:hover { color: var(--accent); }
+.capability-table-wrap { max-width: 100%; overflow-x: auto; border-block: 1px solid var(--line); }
+.capability-table-wrap:focus-visible { outline: 3px solid var(--accent); outline-offset: 4px; }
+.capability-table { width: 100%; border-collapse: collapse; font-size: .9rem; line-height: 1.5; text-align: left; }
+.capability-table th, .capability-table td { padding: 1.1rem .7rem; }
+.capability-table th:first-child { padding-left: .2rem; }
+.capability-table th:last-child, .capability-table td:last-child { padding-right: .2rem; }
+.capability-table thead { color: var(--muted); font-size: .8125rem; }
+.capability-table th { font-weight: 500; }
+.capability-table tbody tr { border-top: 1px solid var(--line); }
+.capability-table tbody th { color: #614190; font-size: .95rem; }
+.capability-table td { color: #515762; }
+.capability-table [colspan] { font-size: .8125rem; color: var(--muted); }
+.capability-tabs { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: .25rem; padding: .25rem; margin-bottom: 1.5rem; border-radius: .65rem; background: #e9ecf1; }
+.capability-tab { min-width: 0; min-height: 2.75rem; padding: .5rem .25rem; border: 1px solid transparent; border-radius: .45rem; background: transparent; color: #626874; font-family: var(--mono); font-size: .875rem; }
+.capability-tab:hover { color: var(--ink); background: rgb(255 255 255 / .5); }
+.capability-tab[aria-selected="true"] { color: var(--ink); background: #fff; border-color: #dce0e7; box-shadow: 0 1px 3px rgb(0 0 0 / .04); }
+.capability-tab:focus-visible { outline-offset: -3px; }
+.capability-panels { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2rem; }
+.capability-examples.is-enhanced .capability-panel { grid-area: 1 / 1; }
+.capability-panel { min-width: 0; }
+.capability-panel[inert] { visibility: hidden; }
+.capability-panel:focus-visible { outline: 3px solid var(--accent); outline-offset: 5px; border-radius: .2rem; }
+.capability-panel :is(h3, h4) { margin: 0 0 1.25rem; font-size: 1.0625rem; font-weight: 550; line-height: 1.5; letter-spacing: -.015em; }
+.roadmap { border-top: 1px solid var(--line); padding-block: 4rem; }
+.roadmap h2, .setup-section h2 { font-size: clamp(1.75rem, 3.2vw, 2.65rem); letter-spacing: -.035em; line-height: 1.2; font-weight: 600; }
+.roadmap > p:last-child, .setup-copy p { max-width: 42rem; margin-top: 1.2rem; color: #626874; line-height: 1.75; }
+.roadmap + .design-section { border-top: 0; padding-top: 0; }
+.proposal-example .feature-status { margin-bottom: 1.2rem; }
+.setup-section { display: grid; grid-template-columns: minmax(0, .85fr) minmax(0, 1.15fr); align-items: center; gap: 2.5rem 5rem; padding-block: 4rem; border-top: 1px solid var(--line); }
+.setup-copy code { color: #454b57; font-size: .9em; white-space: nowrap; }
+.installer { grid-template-areas: "heading commands" "notes commands"; row-gap: 0; }
+.installer h2 { grid-area: heading; align-self: end; }
+.installer .setup-copy { grid-area: notes; align-self: start; }
+.install-examples { grid-area: commands; }
+.install-examples .capability-panel > p { line-height: 1.65; margin-top: 1rem; color: var(--muted); font-size: .875rem; }
+.install-examples a { color: var(--accent); white-space: nowrap; }
+.package-links { display: flex; flex-wrap: wrap; gap: 0 1.5rem; }
+.package-table { width: 100%; border-collapse: collapse; font-size: .9375rem; }
+.package-table caption { text-align: left; padding-bottom: 1.25rem; font-weight: 600; font-size: 1.15rem; letter-spacing: -.015em; }
+.package-table tr { border-bottom: 1px solid var(--line); }
+.package-table th { text-align: left; font-weight: 550; padding: .85rem 0; }
+.package-table thead th { color: var(--muted); font-size: .8125rem; font-weight: 450; }
+.package-table th span { font-weight: 400; margin-left: .25rem; color: var(--muted); }
+.package-table :is(th, td):not(:first-child) { text-align: right; }
+.package-table a { color: var(--accent); display: inline-block; padding-block: .9rem; font-weight: 500; }
+.package-table a:hover, .install-examples a:hover { text-decoration: underline; text-underline-offset: .25em; }
+.compilation-map { margin: 0; min-width: 0; text-align: center; padding: 2rem 1.5rem; background: #f3f5fa; border-radius: .8rem; }
+.compilation-source, .compilation-ir { position: relative; display: flex; flex-direction: column; align-items: center; gap: .5rem; }
+.compilation-source strong { font-size: 2.4rem; font-weight: 660; letter-spacing: -.065em; }
+.compilation-source span, .compilation-ir span { color: #606978; font-size: .75rem; line-height: 1.7; }
+.compilation-ir { margin-top: 3rem; }
+.compilation-ir::before { content: ""; position: absolute; width: 1px; height: 1.9rem; top: -2.45rem; background: #aeb8cc; }
+.compilation-ir code { font-size: 1.125rem; color: #355397; }
+.compilation-targets { list-style: none; padding: 0; margin: 3rem 0 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); position: relative; gap: .75rem; }
+.compilation-targets::before { content: ""; position: absolute; left: calc(16.666% - .25rem); right: calc(16.666% - .25rem); top: -1.3rem; height: 1px; background: #aeb8cc; }
+.compilation-targets::after { content: ""; position: absolute; left: 50%; top: -2.3rem; height: 1rem; width: 1px; background: #aeb8cc; }
+.compilation-targets li { position: relative; display: flex; flex-direction: column; gap: .5rem; padding: .4rem 0 0; min-width: 0; }
+.compilation-targets li::before { content: ""; width: 1px; height: .9rem; background: #aeb8cc; position: absolute; left: 50%; top: -1.3rem; }
+.compilation-targets strong { font-size: .9rem; font-weight: 550; }
+.compilation-targets code { font-size: .6875rem; color: #5a6578; }
+.compilation-map figcaption { margin-top: 1.75rem; font-size: .6875rem; color: #626c7e; }
+.reading-page { padding-bottom: 1.5rem; }
+.page-introduction { padding: 5.5rem 0 5rem; max-width: 52rem; }
+.page-label { color: var(--muted); font-size: .875rem; font-weight: 550; margin-bottom: 1.5rem; }
+.page-introduction h1 { font-size: clamp(3rem, 5.7vw, 5rem); font-weight: 600; line-height: 1.08; letter-spacing: -.052em; }
+.page-introduction h1 span { color: #818793; }
+.page-introduction > p:not(.page-label) { margin-top: 2rem; max-width: 43rem; color: #626874; font-size: 1.1875rem; line-height: 1.75; }
+.download-intro { padding-block: 4rem 3rem; }
+.design-section { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 2rem 5rem; padding: 5rem 0; border-top: 1px solid var(--line); align-items: center; }
+.design-section h2, .page-next h2, .draft-download h2 { font-size: clamp(2rem, 3.3vw, 2.9rem); font-weight: 600; line-height: 1.13; letter-spacing: -.04em; }
+.design-section-copy > p:not(.feature-status) { color: #626874; font-size: 1.0625rem; line-height: 1.8; margin-top: 1.5rem; }
+.design-section-copy .feature-status { margin-bottom: .8rem; }
+.design-section-copy code { font-size: .9em; color: #464d5b; }
+.section-footnote { grid-column: 1 / -1; margin-top: .5rem; font-size: .8125rem; line-height: 1.8; color: var(--muted); max-width: 53rem; }
+.member-section { padding: 5rem 0; border-top: 1px solid var(--line); }
+.page-next { border-top: 1px solid var(--line); padding: 4rem 0; }
+.page-next p { color: var(--muted); font-size: 1.0625rem; line-height: 1.75; margin: 1.25rem 0 1.75rem; max-width: 40rem; }
+.draft-download { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4rem; align-items: center; padding: 3rem; background: var(--surface); border-radius: 1rem; }
+.draft-download h2 { margin-top: .7rem; }
+.draft-download p:not(.feature-status) { color: #626874; line-height: 1.75; font-size: 1.0625rem; max-width: 39rem; margin-top: 1.3rem; }
+.draft-metadata { display: block; color: var(--muted); font-size: .8125rem; margin-top: 1.5rem; }
+.draft-actions { display: flex; flex-direction: column; align-items: center; gap: .6rem; }
+.chapter-section { margin-top: 5rem; }
+.chapter-links { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 4rem; }
+.chapter-link { display: flex; align-items: center; justify-content: space-between; gap: 1.5rem; padding: 1.8rem 0; border-top: 1px solid var(--line); }
+.chapter-link h3 { font-size: 1.2rem; font-weight: 550; line-height: 1.4; letter-spacing: -.02em; }
+.chapter-link p { font-size: .875rem; line-height: 1.7; color: var(--muted); margin-top: .6rem; }
+.chapter-link > span { color: var(--muted); }
+.chapter-link:hover h3, .chapter-link:hover > span { color: var(--accent); }
+.specification-note { padding: 3rem 0 4rem; max-width: 48rem; }
+.specification-note h2 { font-size: 1.5rem; font-weight: 550; line-height: 1.3; letter-spacing: -.025em; }
+.specification-note p { font-size: .9375rem; line-height: 1.85; color: var(--muted); margin-top: 1.2rem; }
+html:lang(zh) :is(.page-introduction h1, .design-section h2, .page-next h2, .draft-download h2) { line-height: 1.23; letter-spacing: -.03em; }
+html:lang(zh) .capability-heading :is(h2, h3) { line-height: 1.2; letter-spacing: -.025em; }
+@media (max-width: 1000px) {
+  .design-section, .setup-section { gap: 2rem 3rem; }
+  .installer { row-gap: 0; }
+  .draft-download { gap: 2rem; padding: 2.25rem; }
+}
+@media (max-width: 800px) {
+  .design-section, .setup-section { grid-template-columns: minmax(0, 1fr); padding-block: 3.5rem; }
+  .installer { grid-template-areas: "heading" "commands" "notes"; row-gap: 1.5rem; }
+  .installer .setup-copy p:first-child { margin-top: 0; }
+  .design-section-copy { max-width: 40rem; }
+  .section-footnote { margin-top: 0; }
+  .draft-download { grid-template-columns: minmax(0, 1fr); }
+  .draft-actions { flex-direction: row; flex-wrap: wrap; gap: 1.5rem; }
+  .capability-content { grid-template-columns: minmax(0, 1fr); gap: 2rem; }
+  .capability-section { padding-block: 3rem; }
+}
+@media (max-width: 600px) {
+  .page-introduction { padding: 3rem 0 3.25rem; }
+  .download-intro { padding-block: 2rem; }
+  .download-intro .clause-link { margin-top: .75rem; }
+  .page-introduction h1 { font-size: clamp(2rem, 9.5vw, 3.5rem); }
+  .page-introduction > p:not(.page-label) { font-size: 1.0625rem; margin-top: 1.5rem; }
+  .page-label { font-size: .8125rem; margin-bottom: 1rem; }
+  .design-section h2, .page-next h2, .draft-download h2 { font-size: 2rem; }
+  .design-section-copy > p:not(.feature-status) { font-size: 1rem; }
+  .roadmap, .setup-section { padding-block: 2.75rem; }
+  .installer { padding-block: 2rem; }
+  .package-table { font-size: .8125rem; }
+  .package-table th span { display: block; margin: .3rem 0 0; }
+  .package-table thead th { font-size: .75rem; }
+  .capability-table th, .capability-table td { padding-inline: .45rem; font-size: .8125rem; }
+  .capability-examples.feature-example { padding: .9rem; }
+  .capability-tab { font-size: .75rem; }
+  .capability-section:lang(en) .capability-tabs { grid-template-columns: repeat(3, minmax(0, 1fr)) minmax(max-content, 1.5fr); }
+  .cpu-examples .capability-tab, .install-examples .capability-tab { padding-inline: .75rem; font-size: .8125rem; }
+  .compilation-map { padding: 1.5rem .85rem; }
+  .compilation-targets { gap: .4rem; }
+  .compilation-targets::before { left: calc(16.666% - .13rem); right: calc(16.666% - .13rem); }
+  .compilation-targets code { font-size: .625rem; }
+  .draft-download { padding: 1.6rem; }
+  .draft-download p:not(.feature-status) { font-size: 1rem; }
+  .chapter-section { margin-top: 3.5rem; }
+  .chapter-links { grid-template-columns: minmax(0, 1fr); }
+  .chapter-link { padding-block: 1.4rem; }
+  .page-next { padding-block: 3rem; }
+}
+</style>
+  <style>
+.hero { padding-top: 2.75rem; padding-bottom: 3.5rem; }
+.hero h1 { margin-top: 1.2rem; }
+.hero-description { margin-top: 1.35rem; }
+.hero-actions { margin-top: 1.45rem; }
+.hero-status { margin-top: 1.75rem; }
+.state-art { margin: .25rem 0 0; text-align: left; }
+.state-art-scene { position: relative; width: 100%; aspect-ratio: 3.2; isolation: isolate; background: radial-gradient(ellipse at 50% 58%, #edf4ff 0%, #f8faff 38%, #fff 72%); }
+.state-art-canvas, .state-art-outline { position: absolute; inset: 0; display: block; width: 100%; height: 100%; pointer-events: none; }
+.state-art-canvas { z-index: 1; }
+.state-art-outline { z-index: 2; overflow: visible; }
+.state-art[data-renderer="webgl"] .state-art-fallback { display: none; }
+.state-art[data-renderer="webgl"] .state-art-preview-area { fill: none; }
+.state-art-fallback { fill-rule: evenodd; }
+.state-art-contours { fill: none; stroke: #ebf7ff; stroke-opacity: .65; stroke-width: 1.2; }
+.state-art-preview-area { stroke: #94b0e7; stroke-width: 1; stroke-opacity: .6; }
+.state-art-footer { display: flex; align-items: center; justify-content: space-between; gap: 1.5rem; padding: .5rem 2rem 0; color: var(--muted); font-size: .8125rem; line-height: 1.6; }
+.state-art-controls { display: flex; align-items: center; gap: 1rem; flex-shrink: 0; }
+.surface-action, .surface-reset { border: 0; background: transparent; min-height: 2.75rem; padding: .5rem 0; font-size: .875rem; }
+.surface-action { color: #384f9d; font-weight: 550; display: flex; align-items: center; gap: .65rem; }
+.surface-action:hover { color: #172964; }
+.surface-reset { color: var(--muted); padding-inline: .25rem; }
+.surface-reset:hover { color: var(--ink); }
+.state-art[data-stage="initial"] .surface-reset { visibility: hidden; }
+@media (max-width: 600px) {
+  .hero { padding-top: 2.5rem; }
+  .state-art { margin-top: 1rem; }
+  .state-art-scene { aspect-ratio: 2.1; }
+  .state-art-footer { padding-inline: 0; flex-direction: column; gap: .2rem; text-align: center; }
+  .state-art-controls { justify-content: center; }
+  .surface-action, .surface-reset { min-height: 2.75rem; }
+}
+@media (prefers-contrast: more) {
+  .state-art-preview-area { stroke: #35468f; stroke-width: 2; stroke-opacity: 1; }
+  .state-art-contours { stroke-opacity: .7; }
+}
+</style>
+  <style>
+.hero[data-visual] { padding: 3.75rem clamp(1.25rem, 4vw, 3.75rem) 2rem; margin-top: 1rem; }
+.hero[data-visual] .state-art { margin-top: 1rem; }
+.hero[data-visual] .hero-status { margin-top: 1.25rem; }
+.state-art[data-visual] .state-art-scene { aspect-ratio: 2.85; background: none; }
+.visual-scene-svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; pointer-events: none; overflow: visible; }
+.visual-proposal { opacity: 0; transition: opacity .35s ease, transform .65s cubic-bezier(.22, .7, .2, 1); }
+.state-art[data-stage="computed"] .visual-proposal { opacity: 1; }
+.hero[data-visual] .state-art-footer { padding-inline: 0; }
+
+.hero[data-visual="imprint"] { background: #f5f2e9; color: #213f3a; text-align: left; }
+.hero[data-visual="imprint"] :is(h1, .hero-heading) { font-family: Georgia, "Songti SC", "Noto Serif CJK SC", serif; font-weight: 400; letter-spacing: -.05em; line-height: 1.12; }
+.hero[data-visual="imprint"] :is(h1, .hero-heading) span { color: #70817a; font-style: italic; }
+.hero[data-visual="imprint"] .hero-language-name { color: #667069; }
+.hero[data-visual="imprint"] .hero-description { margin-left: 0; color: #626b61; }
+.hero[data-visual="imprint"] .hero-actions { justify-content: flex-start; }
+.hero[data-visual="imprint"] .button-primary { background: #264940; border-radius: .2rem; }
+.hero[data-visual="imprint"] .state-art-footer, .hero[data-visual="imprint"] .hero-status { color: #6a6d60; }
+.hero[data-visual="imprint"] .surface-action { color: #25483e; }
+.imprint-change { opacity: 0; transition: opacity .45s ease; }
+.imprint-proposal { transform: translate(28px, -55px); }
+.state-art[data-stage="computed"] .imprint-proposal { transform: translate(18px, -36px); }
+.state-art[data-stage="applied"] .imprint-proposal { transform: translate(0, 0); }
+.state-art[data-stage="applied"] .imprint-change { opacity: 1; }
+
+.hero[data-visual="optics"] { background: #10181b; color: #f7faf4; }
+.hero[data-visual="optics"] :is(h1, .hero-heading) { font-weight: 500; letter-spacing: -.05em; }
+.hero[data-visual="optics"] :is(h1, .hero-heading) span { color: #b3c5bc; }
+.hero[data-visual="optics"] .hero-language-name, .hero[data-visual="optics"] .hero-description { color: #afbbb5; }
+.hero[data-visual="optics"] .button-primary { background: #e9f1e6; color: #13201b; }
+.hero[data-visual="optics"] .text-link:hover { color: #c9efce; }
+.hero[data-visual="optics"] .state-art-footer, .hero[data-visual="optics"] .hero-status, .hero[data-visual="optics"] .surface-reset { color: #afbbb5; }
+.hero[data-visual="optics"] .surface-action { color: #d5eccd; }
+.optics-current, .optics-turning, .optics-proposal, .optics-mirror-proposal { transform-origin: 865px 175px; }
+.optics-current, .optics-turning { transition: transform .8s cubic-bezier(.22, .7, .2, 1); }
+.optics-proposal { transform: rotate(-26deg); }
+.optics-mirror-proposal { transform: rotate(-13deg); }
+.state-art[data-stage="applied"] .optics-current { transform: rotate(-26deg); }
+.state-art[data-stage="applied"] .optics-turning { transform: rotate(-13deg); }
+
+.hero[data-visual="pixels"] { background: #edf0f2; color: #14262b; }
+.hero[data-visual="pixels"] :is(h1, .hero-heading) { font-weight: 780; letter-spacing: -.065em; line-height: 1.05; }
+.hero[data-visual="pixels"] :is(h1, .hero-heading) span { color: #3866cb; }
+.hero[data-visual="pixels"] .hero-language-name { font-family: var(--mono); font-size: .8125rem; color: #435761; }
+.hero[data-visual="pixels"] .hero-description { color: #5b6870; }
+.hero[data-visual="pixels"] .button-primary { border-radius: .25rem; background: #14262b; }
+.hero[data-visual="pixels"] .surface-action { color: #254c9c; }
+.pixels-moving { transform: translateY(-58px); transition: transform .65s cubic-bezier(.22, .7, .2, 1); }
+.state-art[data-stage="applied"] .pixels-moving { transform: translateY(0); }
+
+@media (max-width: 600px) {
+  .hero[data-visual] { margin-top: .25rem; padding-top: 2.5rem; }
+  .hero[data-visual] :is(h1, .hero-heading) { font-size: clamp(1.7rem, 7.8vw, 2.9rem); }
+  .hero[data-visual="imprint"] .hero-actions { justify-content: flex-start; gap: 1rem; }
+  .state-art[data-visual] .state-art-scene { aspect-ratio: 2.1; }
+  .hero[data-visual] .state-art-footer { gap: .3rem; }
+  .hero[data-visual] .state-art-controls { position: relative; }
+  .hero[data-visual] .state-art[data-stage="initial"] .surface-reset { display: none; }
+}
+@media (prefers-contrast: more) {
+  .hero[data-visual="imprint"] .hero-description, .hero[data-visual="imprint"] .state-art-footer { color: #39443a; }
+  .hero[data-visual="optics"] .hero-description, .hero[data-visual="optics"] .state-art-footer { color: #e0e8e1; }
+}
+</style>
+<link rel="stylesheet" href="../film/promo.css">
+<link rel="stylesheet" href="../film/showcase.css">
+<script defer src="../film/showcase.js"></script>
+<script defer src="../film/spring-frame.js"></script><style>
+.spring-frame {position:absolute;inset:0;display:block;width:100%;height:100%;pointer-events:none}
+.jvav-film {background:#f8f8f6}
+.jvav-outro {left:22%;right:22%;grid-template-columns: 31fr 43fr 26fr}
+.jvav-outro a:hover {background:#1d59f610}
+</style><link rel="stylesheet" href="../site-header.css">
+<link rel="stylesheet" href="../integer-width.css">
+<link rel="stylesheet" href="../array-layout.css">
+<link rel="stylesheet" href="../lifetime.css?v=3">
+<link rel="stylesheet" href="../qa.css?v=5">
+<script defer src="../integer-width.js"></script>
 </head>
 <body>
   <a class="skip-link" href="#main">跳至正文</a>
   <header class="site-header">
     <nav class="navigation container" aria-label="主导航">
-      <a class="wordmark" href="/zh/" aria-label="Jvav 首页">Jvav</a>
+      <a class="wordmark" href="index.html" aria-label="Jvav 首页">Jvav</a>
       <button class="menu-toggle" type="button" aria-expanded="false" aria-controls="navigation-links" aria-label="打开导航"><span></span><span></span></button>
       <div class="navigation-links" id="navigation-links">
-        <a href="/zh/" aria-current="page">首页</a>
-        <a href="/zh/tour/">语言导览</a>
-        <a href="/zh/design/">语言设计</a>
-        <a href="/zh/specification/">语言规范</a>
-        <a class="navigation-external" href="https://github.com/heckerpowered/Jvav" target="_blank" rel="noopener noreferrer">GitHub <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg><span class="sr-only">（在新标签页打开）</span></a>
+        <a href="index.html" aria-current="page">首页</a>
+        <a href="tour/index.html">语言导览</a>
+        <a href="design/index.html">语言设计</a>
+        <a href="specification/index.html">语言规范</a>
+        <a href="download/index.html">下载</a>
       </div>
+      <a class="navigation-external" href="https://github.com/heckerpowered/Jvav" target="_blank" rel="noopener noreferrer">GitHub <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg><span class="sr-only">（在新标签页打开）</span></a>
     </nav>
   </header>
 
   <main id="main">
+    <section class="showcase" aria-label="探索 Jvav" aria-roledescription="轮播">
+      <div class="showcase-stage">
+        <div class="showcase-slide" id="story-film" role="group" aria-label="宣传片">
+          <!-- film --><section class="jvav-film" aria-label="Jvav 短片 · 访客与官网">
+    <div class="jvav-screen">
+      <video autoplay muted playsinline disablepictureinpicture poster="../film/spring-zh.webp" aria-label="访客与官网的无声对话" src="../film/spring-zh.mp4"></video>
+      <div class="jvav-outro" data-start="68.703" hidden>
+        <a href="download/index.html" aria-label="Download"></a>
+        <a href="tour/index.html" aria-label="Documentation"></a>
+        <a href="https://github.com/heckerpowered/Jvav" aria-label="GitHub"></a>
+      </div>
+    </div>
+    <a class="jvav-transcript" href="../film/promo-zh.txt">阅读台词</a>
+    </section><!-- /film -->
+        </div>
+        <article class="showcase-slide showcase-boot" id="story-boot" data-dark aria-labelledby="story-boot-title" inert>
+          <div class="story-layout">
+            <div class="story-copy">
+              <h2 id="story-boot-title">宇宙诞生的时候<br>还没有文件夹。</h2>
+              <p>根据目前仅存的一条文字记载，这个世界已经会说 <span lang="en">Hello Jvav</span> 了。至于人类为什么要发明文件系统，等这里有人了再问。</p>
+              <a href="https://github.com/heckerpowered/Jvav/tree/main/examples/mini-os">查看 mini-OS 源码 <span aria-hidden="true">↗</span></a>
+            </div>
+          </div>
+        </article>
+        <article class="showcase-slide showcase-driver" id="story-driver" data-dark aria-labelledby="story-driver-title" inert>
+          <div class="story-layout">
+            <div class="story-copy">
+              <h2 id="story-driver-title">庄周梦蝶<br>已经有了硬件支持。</h2>
+              <p>庄周醒来以后仍然不知道自己是不是蝴蝶，不过这次醒来是有记录的。处理器管它叫 <span lang="en">VM Exit</span>，至于醒来的是谁，不影响测试结果。</p>
+              <a href="https://github.com/heckerpowered/Jvav/tree/main/examples/virtualization-driver">查看驱动源码 <span aria-hidden="true">↗</span></a>
+            </div>
+          </div>
+        </article>
+        <article class="showcase-slide showcase-asm" id="story-asm" aria-labelledby="story-asm-title" inert>
+          <div class="story-layout">
+            <div class="story-copy">
+              <h2 id="story-asm-title">柏拉图的理念世界<br>没有寄存器。</h2>
+              <p>变量 <code>y</code> 在理念世界中始终是 <code>y</code>，在物质世界中则由 Mamba 分配寄存器。您可以亲自决定处理器执行哪条指令。由于柏拉图没有留下反汇编，以上解释以实际生成的机器码为准。</p>
+              <a href="tour/index.html#native">看两种架构的写法 <span aria-hidden="true">→</span></a>
+            </div>
+            <div class="story-code" aria-label="AArch64 函数体节选">
+              <code><span>var <b>y</b> = 0</span>
+<span>add(register_of(<b>y</b>), x, step)</span>
+<span>return <b>y</b> * 2</span></code>
+            </div>
+          </div>
+        </article>
+        <article class="showcase-slide showcase-cpp" id="story-cpp" data-dark aria-labelledby="story-cpp-title" inert>
+          <div class="story-layout">
+            <div class="story-copy">
+              <h2 id="story-cpp-title">秦始皇<br>没有做消融实验。</h2>
+              <p>后来有人把书同文这一步去掉了，发现头文件递过去，六国各说各的也能办事。又把统一六国这一步去掉，程序依然正常运行，就是秦朝没有了。</p>
+              <a href="tour/index.html#interop">查看完整示例 <span aria-hidden="true">→</span></a>
+            </div>
+            <div class="story-code" aria-label="导入 C++ 和 C 头文件并调用 gcd 和 printf">
+              <code><span>import cpp <b>&lt;numeric&gt;</b></span>
+<span>import C <b>"stdio.h"</b></span></code>
+              <code><span>val step = <b>gcd</b>(84, 42)</span>
+<span><b>printf</b>(c"step=%d\n", step)</span></code>
+            </div>
+          </div>
+        </article>
+      </div>
+      <div class="showcase-controls" role="group" aria-label="切换宣传内容" hidden>
+        <button type="button" aria-controls="story-film" aria-current="true" aria-label="宣传片"></button>
+        <button type="button" aria-controls="story-boot" aria-label="mini-OS"></button>
+        <button type="button" aria-controls="story-driver" aria-label="虚拟化驱动"></button>
+        <button type="button" aria-controls="story-asm" aria-label="原生指令"></button>
+        <button type="button" aria-controls="story-cpp" aria-label="C / C++"></button>
+      </div>
+    </section>
+
     <section class="hero container" aria-labelledby="hero-heading">
       <p class="hero-language-name">Jvav 编程语言</p>
       <h1 id="hero-heading">形式的纯粹<br><span>功能的纯粹</span></h1>
       <p class="hero-description">语义清晰，计算纯粹，副作用显式。</p>
       <div class="hero-actions">
-        <a class="button button-primary" href="/zh/tour/">开始了解 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg></a>
-        <a class="text-link" href="/documents/J0001.pdf" target="_blank" rel="noopener">阅读草案 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg><span class="sr-only">（PDF，在新标签页打开）</span></a>
+        <a class="button button-primary" href="download/index.html">下载 Jvav <span aria-hidden="true">↓</span></a>
+        <a class="text-link" href="tour/index.html">语言导览 <span aria-hidden="true">→</span></a>
       </div>
       <figure class="state-art" id="visual" data-stage="initial" data-renderer="svg" aria-label="当前状态与计算所得变化的示意">
         <div class="state-art-scene">
           <canvas class="state-art-canvas" aria-hidden="true"></canvas>
           <svg class="state-art-outline" viewBox="0 0 1200 430" preserveAspectRatio="none" aria-hidden="true">
-            <defs>
-              <linearGradient id="surface-fill" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#536fce"/><stop offset=".42" stop-color="#94c9eb"/><stop offset=".7" stop-color="#536ad8"/><stop offset="1" stop-color="#3447ac"/></linearGradient>
-              <linearGradient id="surface-preview-fill" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#d9eeff" stop-opacity=".8"/><stop offset="1" stop-color="#a4b9e7" stop-opacity=".16"/></linearGradient>
-              <radialGradient id="surface-shadow"><stop stop-color="#758ab3" stop-opacity=".12"/><stop offset="1" stop-color="#758ab3" stop-opacity="0"/></radialGradient>
-            </defs>
-            <ellipse class="state-art-shadow" cx="615" cy="338" rx="340" ry="42" fill="url(#surface-shadow)"/>
-            <path class="state-art-fallback" d="M344.38 97.01 L371.60 96.78 L398.40 97.13 L424.87 97.63 L451.03 97.97 L476.92 97.97 L502.58 97.53 L528.02 96.62 L553.24 95.28 L578.27 93.59 L603.11 91.68 L627.76 89.70 L652.23 87.85 L676.52 86.34 L700.63 85.39 L724.55 85.24 L748.28 86.11 L771.81 88.22 L795.14 91.79 L818.24 96.99 L841.10 104.00 L863.70 112.93 L886.00 123.89 L907.95 136.93 L929.49 152.06 L948.91 167.88 L965.05 182.77 L978.46 196.54 L989.50 209.05 L998.44 220.24 L1005.48 230.08 L1010.76 238.57 L1014.39 245.74 L1016.45 251.60 L1017.01 256.21 L1016.09 259.61 L1013.73 261.85 L1009.94 263.00 L1004.70 263.13 L997.99 262.31 L989.77 260.63 L979.98 258.20 L968.55 255.13 L955.35 251.59 L940.26 247.76 L923.06 243.90 L903.50 240.34 L881.20 237.54 L855.62 236.15 L828.40 236.93 L801.60 240.02 L775.13 245.30 L748.97 252.64 L723.08 261.83 L697.42 272.66 L671.98 284.85 L646.76 298.13 L621.73 312.18 L596.89 326.67 L572.24 341.28 L547.77 355.64 L523.48 369.40 L499.37 382.24 L475.45 393.79 L451.72 403.75 L428.19 411.80 L404.86 417.65 L381.76 421.02 L358.90 421.66 L336.30 419.31 L314.00 413.72 L292.05 404.61 L270.51 391.63 L251.09 375.81 L234.95 358.92 L221.54 341.45 L210.50 323.74 L201.56 306.04 L194.52 288.52 L189.24 271.30 L185.61 254.49 L183.55 238.16 L182.99 222.39 L183.91 207.24 L186.27 192.79 L190.06 179.08 L195.30 166.19 L202.01 154.19 L210.23 143.15 L220.02 133.13 L231.45 124.22 L244.65 116.48 L259.74 109.98 L276.94 104.77 L296.50 100.89 L318.80 98.32 Z" fill="url(#surface-fill)"/>
-            <g class="state-art-contours"></g>
-            <g class="state-art-preview" opacity="0"><path class="state-art-preview-area" fill="url(#surface-preview-fill)"/></g>
+          <defs>
+          <linearGradient id="surface-fill" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#536fce"/><stop offset=".42" stop-color="#94c9eb"/><stop offset=".7" stop-color="#536ad8"/><stop offset="1" stop-color="#3447ac"/></linearGradient>
+          <linearGradient id="surface-preview-fill" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#d9eeff" stop-opacity=".8"/><stop offset="1" stop-color="#a4b9e7" stop-opacity=".16"/></linearGradient>
+          <radialGradient id="surface-shadow"><stop stop-color="#758ab3" stop-opacity=".12"/><stop offset="1" stop-color="#758ab3" stop-opacity="0"/></radialGradient>
+          </defs>
+          <ellipse class="state-art-shadow" cx="615" cy="338" rx="340" ry="42" fill="url(#surface-shadow)"/>
+          <path class="state-art-fallback" d="M344.38 97.01 L371.60 96.78 L398.40 97.13 L424.87 97.63 L451.03 97.97 L476.92 97.97 L502.58 97.53 L528.02 96.62 L553.24 95.28 L578.27 93.59 L603.11 91.68 L627.76 89.70 L652.23 87.85 L676.52 86.34 L700.63 85.39 L724.55 85.24 L748.28 86.11 L771.81 88.22 L795.14 91.79 L818.24 96.99 L841.10 104.00 L863.70 112.93 L886.00 123.89 L907.95 136.93 L929.49 152.06 L948.91 167.88 L965.05 182.77 L978.46 196.54 L989.50 209.05 L998.44 220.24 L1005.48 230.08 L1010.76 238.57 L1014.39 245.74 L1016.45 251.60 L1017.01 256.21 L1016.09 259.61 L1013.73 261.85 L1009.94 263.00 L1004.70 263.13 L997.99 262.31 L989.77 260.63 L979.98 258.20 L968.55 255.13 L955.35 251.59 L940.26 247.76 L923.06 243.90 L903.50 240.34 L881.20 237.54 L855.62 236.15 L828.40 236.93 L801.60 240.02 L775.13 245.30 L748.97 252.64 L723.08 261.83 L697.42 272.66 L671.98 284.85 L646.76 298.13 L621.73 312.18 L596.89 326.67 L572.24 341.28 L547.77 355.64 L523.48 369.40 L499.37 382.24 L475.45 393.79 L451.72 403.75 L428.19 411.80 L404.86 417.65 L381.76 421.02 L358.90 421.66 L336.30 419.31 L314.00 413.72 L292.05 404.61 L270.51 391.63 L251.09 375.81 L234.95 358.92 L221.54 341.45 L210.50 323.74 L201.56 306.04 L194.52 288.52 L189.24 271.30 L185.61 254.49 L183.55 238.16 L182.99 222.39 L183.91 207.24 L186.27 192.79 L190.06 179.08 L195.30 166.19 L202.01 154.19 L210.23 143.15 L220.02 133.13 L231.45 124.22 L244.65 116.48 L259.74 109.98 L276.94 104.77 L296.50 100.89 L318.80 98.32 Z" fill="url(#surface-fill)"/>
+          <g class="state-art-contours"></g>
+          <g class="state-art-preview" opacity="0"><path class="state-art-preview-area" fill="url(#surface-preview-fill)"/></g>
           </svg>
         </div>
         <div class="state-art-footer">
           <figcaption id="surface-caption" role="status" aria-live="polite" aria-atomic="true">曲面表示当前状态。</figcaption>
-          <div class="state-art-controls" hidden><button class="surface-action" type="button">预览变化 <span aria-hidden="true">→</span></button><button class="surface-reset" type="button" aria-label="重置曲面示意">重置</button></div>
+          <div class="state-art-controls" hidden><button class="surface-action" type="button">预览变化 <span aria-hidden="true">→</span></button><button class="surface-reset" type="button" aria-label="重置曲面示意">重置</button>
+          </div>
         </div>
       </figure>
-      <p class="hero-status">一门仍在设计中的语言。 <span class="hero-credit">最初由张浩扬博士提出。</span></p>
-    </section>
-
-    <section class="practice-section container" id="in-practice" aria-labelledby="practice-heading">
-      <div class="section-introduction">
-        <h2 id="practice-heading">值计算<br>与副作用。</h2>
-        <p>用 transition 描述一次计算，预览它对状态的影响。先看结果，再决定是否应用。</p>
-      </div>
-      <div class="transition-lab" data-stage="initial">
-        <div class="code-pane">
-          <div class="code-toolbar"><span>move.jvav</span><button class="copy-button" id="copy-example" type="button" aria-label="复制 Jvav transition 示例"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V4a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h4"/></svg><span>复制</span></button></div>
-          <pre tabindex="0" aria-label="Jvav 移动 transition 示例"><code id="transition-source"><span class="syntax-keyword">pure fun</span> <span class="syntax-function">move</span>(
-    entity: <span class="syntax-keyword">transition</span> <span class="syntax-type">Entity</span>,
-    dt: <span class="syntax-type">Float</span>
-): <span class="syntax-keyword">transition</span> <span class="syntax-type">Entity</span> {
-    <span class="syntax-keyword">val</span> nextVelocity = entity.velocity +
-        entity.acceleration * dt
-
-    <span class="syntax-keyword">return</span> {
-        position = entity.position +
-            nextVelocity * dt
-        velocity = nextVelocity
-    }
-}</code></pre>
-          <div class="code-application"><span class="code-application-label">在你决定应用变化时</span><code><span class="syntax-keyword">val</span> change = move(entity, <span class="syntax-number">1</span>)<br><span class="syntax-keyword">transition</span>(entity) = change</code></div>
-        </div>
-        <div class="state-pane">
-          <h3>下一步，先看清。</h3>
-          <p class="state-description">预览 <code>move</code> 算出的新位置与速度。决定应用时，实体才会更新。</p>
-          <div class="state-table-label"><code>entity</code><span>dt = 1</span></div>
-          <table class="state-table">
-            <caption class="sr-only">实体当前状态与计算所得的变化</caption>
-            <thead><tr><th scope="col">字段</th><th scope="col">当前值</th><th scope="col" id="change-column">预览值</th></tr></thead>
-            <tbody>
-              <tr><th scope="row">position</th><td id="position-value">10</td><td id="position-change" class="change-value">—</td></tr>
-              <tr><th scope="row">velocity</th><td id="velocity-value">3</td><td id="velocity-change" class="change-value">—</td></tr>
-              <tr><th scope="row">acceleration</th><td>2</td><td class="unchanged-value"><span aria-label="未改变">—</span></td></tr>
-            </tbody>
-          </table>
-          <div class="demo-controls" hidden>
-            <button class="button button-primary" id="advance-demo" type="button">预览结果 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg></button>
-            <button class="reset-button" id="reset-demo" type="button">重置</button>
-          </div>
-          <p class="demo-status" id="demo-status" role="status" aria-live="polite" aria-atomic="true">先预览计算结果，实体保持不变。</p>
-          <noscript><p class="demo-status">当 dt = 1 时，计算所得的变化为 position = 15、velocity = 5。应用这些变化后，实体才会更新；acceleration 保持为 2。</p></noscript>
-        </div>
-      </div>
-      <div class="example-caption"><span>根据规范草案设计的语义示例。</span><a href="/documents/J0001.pdf#page=24" target="_blank" rel="noopener">状态转换 · §12 <span aria-hidden="true">↗</span><span class="sr-only">（PDF，在新标签页打开）</span></a></div>
+      <p class="hero-status"><a href="download/index.html#packages">Jvav v0.1.22</a> <span aria-hidden="true">·</span> <span class="hero-credit">最初由张浩扬博士提出。</span></p>
     </section>
 
     <section class="language-section container" id="language" aria-labelledby="language-heading">
-      <h2 class="sr-only" id="language-heading">Jvav 的语言设计</h2>
-      <article class="language-feature" id="pure"><div class="feature-copy"><h3>输入确定，<br>结果确定。</h3><p><code>pure</code> 函数只描述一次纯粹的计算。同样的输入与上下文，始终得到同样的结果，不修改外部状态，也不产生可观察的副作用。</p><p>一套计算逻辑，可以用于预览、模拟、测试，也可以直接参与实际执行时的决策。</p><a class="clause-link" href="/zh/design/#pure">了解纯计算 <span aria-hidden="true">→</span></a></div><div class="feature-example"><pre tabindex="0" aria-label="纯计算：根据速度与时间计算距离"><code><span class="syntax-keyword">pure</span> <span class="syntax-keyword">fun</span> <span class="syntax-function">distance</span>(
-    speed: <span class="syntax-type">Float</span>,
-    time: <span class="syntax-type">Float</span>
-): <span class="syntax-type">Float</span> {
-    <span class="syntax-keyword">return</span> speed * time
-}</code></pre><p class="code-explanation">输入决定结果。<code>pure</code> 函数只进行计算并返回值，不读取隐藏状态，也不会改变外部世界。</p></div></article>
-      <article class="capability-section" id="capabilities" aria-labelledby="capabilities-heading">
-        <div class="capability-introduction">
-          <div class="capability-heading">
-            <h3 id="capabilities-heading">从纯计算开始。</h3>
-            <p class="capability-lead">越少的能力，意味着越少需要考虑的状态。</p>
-          </div>
-          <p class="capability-description"><code>pure</code> 函数只依赖输入并返回结果，因此更容易复用、测试、并行和优化；需要与外部状态交互时使用 <code>const</code>，仍然可以保证 <code>this</code> 不被修改；只有真正需要改变对象时，才使用 <code>mut</code>。如果你不关心，也可以使用 <code>auto</code>，让函数实现决定实际所需的能力。</p>
+      <h2 class="sr-only" id="language-heading">用 Jvav 编程</h2>
+      <article class="language-feature" id="integers" aria-labelledby="integers-heading">
+        <div class="feature-copy">
+          <p class="feature-status">任意位宽整数</p>
+          <h3 id="integers-heading">七个小矮人<br>没有扩编的必要。</h3>
+          <p class="feature-lead">第八个小矮人据说是为了对齐才来的，格林兄弟并不认识此人。Mamba 决定尊重原著，白雪公主对此没有发表意见。</p>
+          <p class="feature-note">通过 <code>bitint</code> 与 <code>ubitint</code> 定义任意受支持位宽的整数，不受传统机器字长限制。</p>
+          <a class="clause-link" href="tour/index.html#types">探索类型系统 <span aria-hidden="true">→</span></a>
         </div>
-        <div class="capability-content">
-          <div class="capability-comparison">
-            <div class="capability-table-wrap" role="region" aria-label="成员函数对 this 的访问与外部副作用" tabindex="0">
-          <table class="capability-table">
-            <caption class="sr-only">成员函数对 this 的访问与外部副作用</caption>
-            <thead><tr><th scope="col">修饰符</th><th scope="col">对 <code>this</code></th><th scope="col">外部副作用</th></tr></thead>
-            <tbody>
-              <tr><th scope="row"><code>pure</code></th><td>只读</td><td>无</td></tr>
-              <tr><th scope="row"><code>const</code></th><td>只读</td><td>允许</td></tr>
-              <tr><th scope="row"><code>mut</code></th><td>可修改</td><td>允许</td></tr>
-              <tr><th scope="row"><code>auto</code></th><td>由实现确定</td><td>由实现确定</td></tr>
-            </tbody>
-          </table>
-        </div>
-            <a class="clause-link" href="/zh/design/#capabilities">了解成员函数能力 <span aria-hidden="true">→</span></a>
+        <figure class="bit-example">
+          <div class="bit-row" role="group" aria-label="七位无符号整数">
+              <button type="button" disabled aria-label="第 6 位，位权 64" aria-pressed="true">1</button>
+              <button type="button" disabled aria-label="第 5 位，位权 32" aria-pressed="true">1</button>
+              <button type="button" disabled aria-label="第 4 位，位权 16" aria-pressed="true">1</button>
+              <button type="button" disabled aria-label="第 3 位，位权 8" aria-pressed="true">1</button>
+              <button type="button" disabled aria-label="第 2 位，位权 4" aria-pressed="true">1</button>
+              <button type="button" disabled aria-label="第 1 位，位权 2" aria-pressed="true">1</button>
+              <button type="button" disabled aria-label="第 0 位，位权 1" aria-pressed="true">1</button>
           </div>
-          <div class="capability-examples feature-example" data-capability-examples>
-          <div class="capability-tabs" role="tablist" aria-label="修饰符的典型用途" hidden>
-            <button class="capability-tab" type="button" role="tab" id="capability-tab-pure" aria-controls="capability-example-pure" aria-selected="true" tabindex="0">pure</button>
-            <button class="capability-tab" type="button" role="tab" id="capability-tab-const" aria-controls="capability-example-const" aria-selected="false" tabindex="-1">const</button>
-            <button class="capability-tab" type="button" role="tab" id="capability-tab-mut" aria-controls="capability-example-mut" aria-selected="false" tabindex="-1">mut</button>
-            <button class="capability-tab" type="button" role="tab" id="capability-tab-auto" aria-controls="capability-example-auto" aria-selected="false" tabindex="-1">auto</button>
-          </div>
-          <div class="capability-panels">
-            <div class="capability-panel" id="capability-example-pure">
-              <h4>计算返回值</h4>
-              <pre aria-label="pure: 计算返回值"><code><span class="syntax-keyword">pure</span> <span class="syntax-keyword">fun</span> <span class="syntax-function">doubled</span>(): <span class="syntax-type">Int</span> {
-    <span class="syntax-keyword">return</span> value * 2
-}</code></pre>
-              <p class="code-explanation"><code>doubled</code> 读取当前值，返回它的两倍。只进行计算，不修改对象，也不产生外部副作用。</p>
-            </div>
-            <div class="capability-panel" id="capability-example-const">
-              <h4>输出当前值</h4>
-              <pre aria-label="const: 输出当前值"><code><span class="syntax-keyword">const</span> <span class="syntax-keyword">fun</span> <span class="syntax-function">report</span>() {
-    <span class="syntax-function">println</span>(value)
-}</code></pre>
-              <p class="code-explanation"><code>report</code> 需要产生输出，但不需要修改当前对象，因此只获得它所需要的能力。</p>
-            </div>
-            <div class="capability-panel" id="capability-example-mut">
-              <h4>重置对象状态</h4>
-              <pre aria-label="mut: 重置对象状态"><code><span class="syntax-keyword">mut</span> <span class="syntax-keyword">fun</span> <span class="syntax-function">reset</span>() {
-    value = 0
-}</code></pre>
-              <p class="code-explanation"><code>reset</code> 将当前对象的 <code>value</code> 归零。需要改变对象时，用 <code>mut</code> 明确表达修改能力。</p>
-            </div>
-            <div class="capability-panel" id="capability-example-auto">
-              <h4>由实现确定能力</h4>
-              <pre aria-label="auto: 由实现确定能力"><code><span class="syntax-keyword">auto</span> <span class="syntax-keyword">fun</span> <span class="syntax-function">next</span>(): <span class="syntax-type">Int</span> {
-    <span class="syntax-keyword">return</span> value + 1
-}</code></pre>
-              <p class="code-explanation"><code>next</code> 只读取 <code>value</code> 并返回结果，因此可被推导为 <code>pure</code>。实际所需的能力由编译器根据实现判断。</p>
-            </div>
-          </div>
-        </div>
-        </div>
-
+          <figcaption>
+            <code>val flags: ubitint(7) = <output>127</output></code>
+            <small hidden>点按任意一位，看看数值如何变化。</small>
+          </figcaption>
+        </figure>
       </article>
-      <article class="language-feature" id="targets"><div class="feature-copy"><p class="feature-status">编译目标 · 规划中</p><h3>一份代码，<br>面向不同运行时。</h3><p>Jvav 计划支持原生代码、.NET 和 JVM 等不同编译目标。你可以根据项目选择运行平台，而不需要因此更换语言、重写核心逻辑，或重新适应另一套语义模型。</p><p><code>pure</code>、访问能力与状态转换等语言特性，会在不同编译目标上保持一致。</p><a class="clause-link" href="/zh/design/#targets">了解编译目标规划 <span aria-hidden="true">→</span></a></div><figure class="compilation-map" aria-label="规划中的多目标编译路径">
-      <div class="compilation-source"><strong>Jvav</strong><span>纯计算 · 修改能力 · 状态转换</span></div>
-      <div class="compilation-ir"><code>Jvav IR</code><span>保留语义，分目标编译</span></div>
-      <ul class="compilation-targets"><li><strong>原生代码</strong><code>LLVM IR</code></li><li><strong>.NET</strong><code>CIL (MSIL)</code></li><li><strong>JVM</strong><code>Bytecode</code></li></ul>
-      <figcaption>编译目标规划</figcaption>
-    </figure></article>
-      <p class="design-note">Jvav 仍在设计中。成员函数分类的完整规则与多目标后端仍在规划；当前草案中的待定问题继续保留。</p>
+
+      <article class="language-feature" id="layout" aria-labelledby="layout-heading">
+        <div class="feature-copy">
+          <p class="feature-status">自动数据布局</p>
+          <h3 id="layout-heading">死神来了。<br>四个四个来。</h3>
+          <p class="feature-lead">死神以前每次减寿都要翻阅一个人的完整档案，后来发现阳寿其实可以单独排成一列。至于学历和婚姻状况，人都快死了，还问这些干什么。</p>
+          <p class="feature-note">自动转换 AoS、SoA 与 AoSoA 数据布局，改善缓存局部性与 SIMD 效率。</p>
+          <a class="clause-link" href="tour/index.html#layout">探索数据布局 <span aria-hidden="true">→</span></a>
+        </div>
+        <figure class="layout-example">
+          <div class="layout-switch" role="radiogroup" aria-label="切换数据布局"><label><input class="sr-only" type="radio" name="layout" value="aos"><span>AoS</span></label><label><input class="sr-only" type="radio" name="layout" value="soa"><span>SoA</span></label><label><input class="sr-only" type="radio" name="layout" value="aosoa" checked><span>AoSoA</span></label></div>
+          <div class="layout-grid" aria-hidden="true">
+            <span></span><span></span><span></span>
+            <span></span><span></span><span></span>
+            <span></span><span></span><span></span>
+            <span></span><span></span><span></span>
+            <span></span><span></span><span></span>
+            <span></span><span></span><span></span>
+            <span></span><span></span><span></span>
+            <span></span><span></span><span></span>
+            <span></span><span></span><span></span>
+            <span></span><span></span><span></span>
+            <span></span><span></span><span></span>
+            <span></span><span></span><span></span>
+            <span></span><span></span><span></span>
+            <span></span><span></span><span></span>
+            <span></span><span></span><span></span>
+            <span></span><span></span><span></span>
+          </div>
+          <div class="layout-key"><span>阳寿</span><span>学历</span><span>婚姻状况</span></div>
+          <figcaption aria-live="polite">
+            <span class="layout-aos">按人排。每个人的三项资料放在一起。</span>
+            <span class="layout-soa">按字段排。十六个人的阳寿连在一起。</span>
+            <span class="layout-aosoa">四人一组。每组先排阳寿，再排学历和婚姻状况。</span>
+          </figcaption>
+        </figure>
+      </article>
+
+      <article class="language-feature" id="lifetime" aria-labelledby="lifetime-heading">
+        <div class="feature-copy">
+          <p class="feature-status">自动生命周期管理</p>
+          <h3 id="lifetime-heading">慢功出烂活，<br>欲速则一坨。</h3>
+          <p class="feature-lead">孟子吃完鱼和熊掌，既不想自己洗碗，又不想等碗堆成一座山再洗。正准备写下「二者不可得兼」，Mamba 已经把碗收走了。茶杯没动，他还要喝。</p>
+          <p class="feature-note">Mamba 通过逃逸分析，自动选择对象的存储方式与生命周期管理策略，兼顾自动内存管理的便利与手动管理的效率。</p>
+          <p class="lifetime-out">嫌慢？Mamba out！</p>
+          <small class="lifetime-aside">嫌慢可以自己写<code>struct</code></small>
+          <a class="clause-link" href="tour/index.html#lifetime">探索生命周期管理 <span aria-hidden="true">→</span></a>
+        </div>
+        <figure class="lifetime-table">
+          <div class="layout-switch" role="radiogroup" aria-label="在哪儿喝茶？">
+            <label><input class="sr-only" type="radio" name="cup-use" value="local"><span>函数内喝完</span></label>
+            <label><input class="sr-only" type="radio" name="cup-use" value="return" checked><span>带走茶杯</span></label>
+          </div>
+          <pre class="lifetime-code"><code><b>fun</b> serve()<span class="take-cup">: Cup</span> {
+    <b>val</b> bowl = Bowl()
+    <b>val</b> cup = Cup()
+    bowl.eat()
+    <mark><span class="drink-here">cup.drink()</span><span class="take-cup"><b>return</b> cup</span></mark>
+}
+
+<span class="drink-here">serve()</span><span class="take-cup">serve().<mark>drink()</mark></span></code></pre>
+          <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+            <defs>
+              <linearGradient id="porcelain">
+                <stop stop-color="#6484c3"/><stop offset=".09" stop-color="#aecafa"/><stop offset=".29" stop-color="#f8fbff"/><stop offset=".46" stop-color="#e7f1ff"/><stop offset=".87" stop-color="#7494d4"/><stop offset="1" stop-color="#b8d5ff"/>
+              </linearGradient>
+              <linearGradient id="glaze" x2="0" y2="1">
+                <stop stop-color="#4566ad"/><stop offset="1" stop-color="#edf5ff"/>
+              </linearGradient>
+              <linearGradient id="brew" x2="0.2" y2="1">
+                <stop stop-color="#90531a"/><stop offset="1" stop-color="#edaf48"/>
+              </linearGradient>
+              <radialGradient id="shade">
+                <stop stop-color="#163775" stop-opacity=".36"/><stop offset="1" stop-color="#537fca" stop-opacity="0"/>
+              </radialGradient>
+              <g id="saucer">
+                <ellipse cy="176" rx="137" ry="22" fill="url(#shade)"/>
+                <path d="M-114 159 Q-102 186 0 186 T114 159" fill="url(#porcelain)"/>
+                <ellipse cy="159" rx="114" ry="21" fill="#f6fbff" stroke="#b9d0f5"/>
+                <ellipse cy="159" rx="82" ry="14" fill="url(#glaze)"/>
+                <ellipse cy="160" rx="75" ry="11" fill="url(#shade)"/>
+              </g>
+            <g id="dish-bowl">
+              <g transform="translate(140 0)">
+                <use href="#saucer"/>
+                <path d="M-45 140v15c0 13 90 13 90 0v-15" fill="url(#porcelain)" stroke="#557eca" stroke-width="2"/>
+                <path d="M-110 73C-102 125-65 155 0 155S102 125 110 73" fill="url(#porcelain)"/>
+                <path d="M-107 87C-67 116 67 116 107 87" fill="none" stroke="#2a59b7" stroke-width="5"/>
+                <path d="M-104 96C-63 124 63 124 104 96" fill="none" stroke="#3463bb" stroke-width="1.5"/>
+                <ellipse cy="73" rx="110" ry="24" fill="url(#glaze)" stroke="#f8fbff" stroke-width="5"/>
+              </g>
+            </g>
+            <g id="dish-cup">
+              <g transform="translate(140 0)">
+                <use href="#saucer" transform="translate(0 43) scale(.74)"/>
+                <path d="M54 94C113 66 97 143 46 140" stroke="#7494ca" stroke-width="14" fill="none"/>
+                <path d="M54 91C113 63 97 140 46 137" stroke="#f3f8ff" stroke-width="10" fill="none"/>
+                <path d="M-63 82Q-57 162-31 162Q0 169 31 162Q57 162 63 82" fill="url(#porcelain)"/>
+                <path d="M-61 99C-36 112 36 112 61 99" fill="none" stroke="#2858ae" stroke-width="4"/>
+                <ellipse cy="82" rx="63" ry="14" fill="url(#glaze)" stroke="#f9fcff" stroke-width="4"/>
+                <ellipse cy="85" rx="57" ry="9.5" fill="url(#brew)"/>
+                <path d="M-43 84Q-29 80-12 81" fill="none" stroke="#fff5d0" stroke-width="2" stroke-linecap="round"/>
+                <path d="M-10 61C-29 43-2 39-15 21M10 58C-5 47 24 36 9 15" fill="none" stroke="#9ab6e4" stroke-width="3" opacity=".72" stroke-linecap="round"/>
+              </g>
+            </g>
+            </defs>
+          </svg>
+          <div class="lifetime-chart">
+            <div class="lifetime-axis"><span>serve() 内</span><span>返回后</span></div>
+            <div class="lifetime-row">
+              <code><svg viewBox="0 0 280 210" aria-hidden="true"><use href="#dish-bowl"/></svg>bowl</code>
+              <div class="lifetime-track"><span>当前函数的栈</span></div>
+            </div>
+            <div class="lifetime-row">
+              <code><svg viewBox="0 0 280 210" aria-hidden="true"><use href="#dish-cup"/></svg>cup</code>
+              <div class="lifetime-track cup-track"><span><span class="drink-here">当前函数的栈</span><span class="take-cup">调用方的栈</span></span></div>
+            </div>
+          </div>
+          <figcaption aria-live="polite">
+            <span class="drink-here">碗和茶杯都只在 <code>serve()</code> 里用。Mamba 可以把它们都放在这个函数的栈上。</span>
+            <span class="take-cup"><code>serve()</code> 返回时，碗就能收走了。调用方还要喝茶，Mamba 可以直接在调用方的栈上构造茶杯。</span>
+          </figcaption>
+        </figure>
+      </article>
     </section>
 
     <section class="specification-section" id="specification" aria-labelledby="specification-heading">
       <div class="specification-inner container">
-        <div class="specification-copy"><h2 class="section-heading" id="specification-heading">Jvav<br>语言规范。</h2><p>了解 Jvav 的语法、类型与求值规则。草案通过精确定义和示例，说明值、副作用与状态转换的行为。</p><a class="button button-light" href="/documents/J0001.pdf" target="_blank" rel="noopener">阅读草案 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg><span class="sr-only">（PDF，在新标签页打开）</span></a><a class="download-link" href="/documents/J0001.pdf" download="J0001.pdf">下载 PDF <span aria-hidden="true">↓</span></a><a class="specification-details" href="/zh/specification/">浏览规范目录 <span aria-hidden="true">→</span></a></div>
-        <a class="document-preview" href="/documents/J0001.pdf" target="_blank" rel="noopener" aria-label="阅读 Jvav 语言规范草案 PDF（在新标签页打开）"><span class="document-number">规范草案</span><span class="document-title">Jvav<br><span>语言规范</span></span><span class="document-edition">语法 · 类型 · 语义</span><span class="document-footer">PDF · 英文 <span>51 页 <span aria-hidden="true">↗</span></span></span></a>
+        <div class="specification-copy">
+          <h2 class="section-heading" id="specification-heading">Jvav<br>语言规范。</h2>
+          <p>查阅函数、类型和副作用的规则，了解标准库接口。状态转移、延迟求值等设计提案单独成章。</p>
+          <a class="button button-light" href="../documents/J0001R1-zh-CN.pdf" target="_blank" rel="noopener">阅读草案 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg><span class="sr-only">（PDF，在新标签页打开）</span></a>
+          <a class="download-link" href="../documents/J0001R1-zh-CN.pdf" download>下载 PDF <span aria-hidden="true">↓</span></a>
+          <a class="specification-details" href="specification/index.html">浏览规范目录 <span aria-hidden="true">→</span></a>
+        </div>
+        <a class="document-preview" href="../documents/J0001R1-zh-CN.pdf" target="_blank" rel="noopener" aria-label="阅读 Jvav 语言规范草案 PDF（在新标签页打开）"><span class="document-number">规范草案</span><span class="document-title">Jvav<br><span>语言规范</span></span><span class="document-edition">语法 · 类型 · 语义</span><span class="document-footer">PDF · 简体中文 <span>148 页 <span aria-hidden="true">↗</span></span></span></a>
+      </div>
+    </section>
+
+    <section class="faq-section container" id="qa" aria-labelledby="faq-heading">
+      <div class="section-introduction" id="faq"><h2 id="faq-heading">常见问题</h2></div>
+      <div class="faq-content">
+        <dl class="faq-list">
+          <div class="faq-entry"><dt>Jvav 的全称是什么？</dt><dd><p><strong>Judgmental Verification of Abstract Values</strong>，在对指称的朴素实在论预设施行现象学悬置之后，而且仅当这一悬置未连带撤销先验统觉据以把殊相涵摄于普遍者的图式时，所谓判断式验证（其「判断」既非对象语言中的真值赋予，亦非把元语言的可判定性反身兑现为内涵透明性〔此处若径将「内涵」等同于内包，便会把本应悬置的外延同一性以语用预设的形式重新偷渡进来〕）所意指的，毋宁是对抽象值之自返谓述的证成资格所作的一种逆向奠基，即在观察等价经由取商而消泯表示差异、但此消泯本身又受制于证明相关性的次结构约束而不可无条件收缩的那个层次上，使可通约者与其得以通约的条件，在彼此不具优先性的前提下各自以对方的优先性为前提，至于这种循环究竟系属于良基化之前的发生学构成，还是良基化之后被溯及性地投射回其自身起点的奠基层级，如果暂不对「之前」的先验地位作未经中介的判决，那么——</p></dd></div>
+          <div class="faq-entry"><dt>所以它其实是 Java 的拼写错误？</dt><dd><p>是</p></dd></div>
+          <div class="faq-entry"><dt>Jvav 与 Java 兼容吗？</dt><dd><p>不兼容</p></dd></div>
+          <div class="faq-entry"><dt>那为什么支持 JVM？</dt><dd><p>因为可以</p></dd></div>
+        </dl>
+        <dl class="faq-list">
+          <div class="faq-entry"><dt>Jvav 支持哪些处理器？</dt><dd><p>除了目前已经支持的处理器，用户还可以自行定义目标架构。</p></dd></div>
+          <div class="faq-entry"><dt>如果我想使用的处理器还不存在呢？</dt><dd><p>建议先解决处理器的问题。</p></dd></div>
+        </dl>
+        <dl class="faq-list">
+          <div class="faq-entry"><dt>为什么开发套件叫 KDJ？</dt><dd><p>Kit for Development in Jvav。</p></dd></div>
+          <div class="faq-entry"><dt>为什么不叫 JDK？</dt><dd><p>已经有人用了</p></dd></div>
+          <div class="faq-entry"><dt>为什么语言服务器叫 WhatCanISay？</dt><dd><p>编译器总得说点什么。</p></dd></div>
+        </dl>
+        <dl class="faq-list">
+          <div class="faq-entry"><dt>Jvav 支持面向对象编程吗？</dt><dd><p>支持</p></dd></div>
+          <div class="faq-entry"><dt>那么，对象存储在哪里？</dt><dd><p>根据 Jvav 语言草案，构造 class 将产生一个具有独立身份的对象，但对象的身份并不必然要求其具有独立的物理存储，其具体表示取决于对象的所有权、生命周期、逃逸情况以及相关操作的可观察性。</p><p>因此，对象可能位于堆上，也可能位于栈上；如果 Mamba 能够证明其独立物理存在并非必要，则可能在保留其抽象语义的同时，将其物理实体直接肘击至滚木区域。</p></dd></div>
+          <div class="faq-entry"><dt>Jvav 是否存在过度设计的问题？</dt><dd><p>目前还没有设计完。</p></dd></div>
+        </dl>
       </div>
     </section>
   </main>
@@ -212,8 +854,598 @@
     <span class="copyright">© 2026 Heckerpowered</span>
     <details class="language-picker">
       <summary aria-label="网站语言：简体中文"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg><span>简体中文</span><svg class="icon language-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 14 5-5 5 5"/></svg></summary>
-      <nav class="language-options" aria-label="选择语言"><a href="/" hreflang="en" lang="en">English</a><a href="/zh/" hreflang="zh-Hans" lang="zh-Hans" aria-current="page">简体中文<span aria-hidden="true">✓</span></a></nav>
+      <nav class="language-options" aria-label="选择语言"><a href="../index.html" hreflang="en" lang="en">English</a><a href="index.html" hreflang="zh-Hans" lang="zh-Hans" aria-current="page">简体中文<span aria-hidden="true">✓</span></a></nav>
     </details>
   </footer>
+<script>
+(() => {
+  // language.js
+  var translations = {
+    en: {
+      openNavigation: "Open navigation",
+      closeNavigation: "Close navigation",
+      surfaceInitial: "The surface is the current state.",
+      surfaceComputed: "New shape computed. The surface is unchanged.",
+      surfaceApplied: "Applied. The surface now has the computed shape.",
+      previewShape: "Preview a change",
+      applyShape: "Apply to state",
+      startAgain: "Start again"
+    },
+    zh: {
+      openNavigation: "打开导航",
+      closeNavigation: "关闭导航",
+      surfaceInitial: "曲面表示当前状态。",
+      surfaceComputed: "新形状已计算，原曲面保持不变。",
+      surfaceApplied: "变化已应用，曲面已更新。",
+      previewShape: "预览变化",
+      applyShape: "应用到状态",
+      startAgain: "再试一次"
+    }
+  };
+  var text = translations[document.documentElement.lang.startsWith("zh") ? "zh" : "en"];
+  var languagePicker = document.querySelector(".language-picker");
+  if (languagePicker) {
+    let updateLanguageLinks = function() {
+      for (const link of languageLinks) {
+        const destination = new URL(link.href);
+        destination.search = window.location.search;
+        destination.hash = window.location.hash;
+        link.href = destination.href;
+      }
+    };
+    const languageLinks = languagePicker.querySelectorAll("a[hreflang]");
+    languagePicker.addEventListener("toggle", updateLanguageLinks);
+    window.addEventListener("hashchange", updateLanguageLinks);
+    document.addEventListener("click", (event) => {
+      if (!languagePicker.contains(event.target)) languagePicker.open = false;
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape" || !languagePicker.open) return;
+      languagePicker.open = false;
+      languagePicker.querySelector("summary").focus();
+    });
+    updateLanguageLinks();
+  }
+
+  // navigation.js
+  var navigationToggle = document.querySelector(".menu-toggle");
+  var navigationLinks = document.querySelector("#navigation-links");
+  function setNavigationOpen(open) {
+    navigationToggle.setAttribute("aria-expanded", String(open));
+    navigationToggle.setAttribute("aria-label", open ? text.closeNavigation : text.openNavigation);
+    navigationLinks.classList.toggle("is-open", open);
+  }
+  navigationToggle.addEventListener("click", () => {
+    setNavigationOpen(navigationToggle.getAttribute("aria-expanded") !== "true");
+  });
+  navigationLinks.addEventListener("click", (event) => {
+    if (event.target.closest("a")) setNavigationOpen(false);
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || navigationToggle.getAttribute("aria-expanded") !== "true") return;
+    setNavigationOpen(false);
+    navigationToggle.focus();
+  });
+  document.documentElement.classList.add("has-js");
+
+  // surface-shapes.js
+  function flowPoint(along, across) {
+    const horizontal = along * Math.sqrt(1 - across * across * 0.5);
+    const depth = across * Math.sqrt(1 - along * along * 0.5);
+    const height = 0.62 * Math.sin(horizontal * 2.5 - 0.2) + 0.72 * horizontal * depth + 0.26 * depth * depth - 0.08;
+    return [horizontal * 4.1, height, depth * 1.8];
+  }
+  function orbitPoint(along, across) {
+    const angle = -(along + 1) * Math.PI;
+    const radius = 2.5 + across * 0.68;
+    const height = 0.22 * Math.sin(angle * 2) + 0.22 * across * Math.cos(angle) - 0.05;
+    return [Math.cos(angle) * radius * 1.22, height, Math.sin(angle) * radius * 0.64];
+  }
+  function foldPoint(along, across) {
+    const crease = along + across * 0.22;
+    const height = 0.95 * (Math.sqrt(crease * crease + 0.025) - 0.6) + across * 0.14;
+    return [along * 3.6, height, across * 1.45];
+  }
+  function ripplePoint(along, across) {
+    const horizontal = along * Math.sqrt(1 - across * across * 0.5);
+    const depth = across * Math.sqrt(1 - along * along * 0.5);
+    const radius = Math.hypot(horizontal, depth);
+    const height = 0.48 * Math.cos(radius * 6.2) * Math.exp(-radius * radius * 0.7) - 0.05;
+    return [horizontal * 3.6, height, depth * 2.05];
+  }
+  var surfaceShapes = {
+    flow: { point: flowPoint, closed: false },
+    orbit: { point: orbitPoint, closed: true },
+    fold: { point: foldPoint, closed: false },
+    ripple: { point: ripplePoint, closed: false }
+  };
+
+  // visual-scenes.js
+  function scene(content) {
+    return `<svg class="visual-scene-svg" data-visual-scene viewBox="0 0 1200 500" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">${content}</svg>`;
+  }
+  function imprintScene(prefix) {
+    const lines = Array.from({ length: 43 }, (_, index) => {
+      const height = 80 + index * 8;
+      return `<path d="M290 ${height} C435 ${height - 78} 596 ${height + 82} 895 ${height - 34}"/>`;
+    }).join("");
+    return scene(`
+    <defs>
+      <filter id="${prefix}-shadow" x="-20%" y="-25%" width="140%" height="160%"><feDropShadow dx="0" dy="13" stdDeviation="14" flood-color="#77664e" flood-opacity=".13"/></filter>
+      <pattern id="${prefix}-paper" width="7" height="7" patternUnits="userSpaceOnUse"><path d="M0 1h2M4 5h1" stroke="#827660" stroke-width=".7" opacity=".12"/></pattern>
+      <clipPath id="${prefix}-print"><path d="M330 279C334 143 434 116 555 133C678 150 807 89 865 189C926 294 797 373 668 373C516 373 326 414 330 279Z"/></clipPath>
+      <mask id="${prefix}-old"><rect width="1200" height="500" fill="white"/><rect x="665" y="171" width="168" height="130" fill="black"/></mask>
+      <clipPath id="${prefix}-patch"><rect x="665" y="171" width="168" height="130"/></clipPath>
+    </defs>
+    <g transform="rotate(-4 600 255)">
+      <rect x="251" y="58" width="698" height="387" rx="2" fill="#fffdf7" filter="url(#${prefix}-shadow)"/>
+      <rect x="251" y="58" width="698" height="387" rx="2" fill="url(#${prefix}-paper)"/>
+      <g fill="none" stroke="#ada797" stroke-width=".8"><path d="M281 93h20m-10-10v20M899 410h20m-10-10v20"/></g>
+      <g class="visual-current" clip-path="url(#${prefix}-print)" fill="none" stroke="#1d4542" stroke-width="3.1">
+        <g mask="url(#${prefix}-old)">${lines}</g>
+        <g class="imprint-change" clip-path="url(#${prefix}-patch)">${lines}</g>
+      </g>
+      <rect x="873" y="377" width="16" height="16" fill="#ce5337"/>
+      <g class="visual-proposal imprint-proposal">
+        <rect x="650" y="157" width="198" height="158" fill="#fffcf4" fill-opacity=".85" stroke="#cb5339" stroke-width="1"/>
+        <g clip-path="url(#${prefix}-patch)" fill="none" stroke="#c45336" stroke-width="2.5">${lines}</g>
+        <path d="M647 146v-12m-6 6h12M851 326v12m-6-6h12" stroke="#cb5339" fill="none"/>
+      </g>
+    </g>
+  `);
+  }
+  function opticsScene(prefix) {
+    const mirror = (horizontal, vertical, angle, depth) => `
+    <g transform="translate(${horizontal} ${vertical}) rotate(${angle})">
+      <path d="M-87 0H87L104 ${depth}H-70Z" fill="url(#${prefix}-glass)" stroke="#b3d6d2" stroke-opacity=".24" stroke-width=".9"/>
+      <path d="M-87 0H87L88 5H-86Z" fill="#bce8df" fill-opacity=".13"/>
+      <path d="M-70 ${depth}H104" stroke="#d4e9eb" stroke-opacity=".15" stroke-width=".7"/>
+      <path d="M-87 0H87" stroke="url(#${prefix}-edge)" stroke-width="2"/>
+    </g>`;
+    const beam = (path, gradient) => `
+    <g fill="none" stroke="url(#${prefix}-${gradient})" stroke-linejoin="round" stroke-linecap="round">
+      <path d="${path}" stroke-width="30" opacity=".28" filter="url(#${prefix}-atmosphere)"/>
+      <path d="${path}" stroke-width="12" opacity=".75" filter="url(#${prefix}-glow)"/>
+      <path d="${path}" stroke-width="3.2"/>
+      <path d="${path}" stroke="#fcfff2" stroke-width="1" opacity=".8"/>
+    </g>`;
+    const reflections = [[325, 190], [600, 350], [865, 175]].map(([horizontal, vertical]) => `
+    <circle cx="${horizontal}" cy="${vertical}" r="18" fill="#e0ffe8" opacity=".6" filter="url(#${prefix}-glow)"/>
+    <ellipse cx="${horizontal}" cy="${vertical}" rx="13" ry="2" fill="#f2ffe8" opacity=".9"/>
+    <circle cx="${horizontal}" cy="${vertical}" r="3.8" fill="#fffef0"/>
+  `).join("");
+    return scene(`
+    <defs>
+      <linearGradient id="${prefix}-incoming" gradientUnits="userSpaceOnUse" x1="85" y1="310" x2="865" y2="175"><stop stop-color="#ffd99a" stop-opacity=".2"/><stop offset=".13" stop-color="#ffefc2"/><stop offset=".55" stop-color="#eaffca"/><stop offset="1" stop-color="#b6f8e9"/></linearGradient>
+      <linearGradient id="${prefix}-outgoing" gradientUnits="userSpaceOnUse" x1="865" y1="175" x2="1115" y2="285"><stop stop-color="#c0ffe9"/><stop offset=".6" stop-color="#a9f4e4"/><stop offset="1" stop-color="#9cdded" stop-opacity=".12"/></linearGradient>
+      <linearGradient id="${prefix}-glass" x1="0" y1="0" x2=".3" y2="1"><stop stop-color="#b1d7dc" stop-opacity=".16"/><stop offset=".4" stop-color="#b0d1d8" stop-opacity=".045"/><stop offset="1" stop-color="#c6f5dd" stop-opacity=".13"/></linearGradient>
+      <linearGradient id="${prefix}-edge" gradientUnits="userSpaceOnUse" x1="-87" y1="0" x2="87" y2="0"><stop stop-color="#a4d3c7" stop-opacity=".12"/><stop offset=".5" stop-color="#edfdeb" stop-opacity=".9"/><stop offset="1" stop-color="#9ac5c9" stop-opacity=".15"/></linearGradient>
+      <radialGradient id="${prefix}-halo"><stop stop-color="#7aaf99" stop-opacity=".13"/><stop offset="1" stop-color="#59988e" stop-opacity="0"/></radialGradient>
+      <filter id="${prefix}-glow" filterUnits="userSpaceOnUse" x="0" y="0" width="1200" height="500"><feGaussianBlur stdDeviation="5"/></filter>
+      <filter id="${prefix}-atmosphere" filterUnits="userSpaceOnUse" x="0" y="0" width="1200" height="500"><feGaussianBlur stdDeviation="17"/></filter>
+    </defs>
+    <ellipse cx="598" cy="270" rx="487" ry="213" fill="url(#${prefix}-halo)"/>
+    ${mirror(325, 190, 1.8, -74)}
+    ${mirror(600, 350, -1.6, 70)}
+    <g class="optics-turning">${mirror(865, 175, -4.8, -74)}</g>
+    ${beam("M85 310 325 190 600 350 865 175", "incoming")}
+    <g class="visual-current optics-current">${beam("M865 175 1115 285", "outgoing")}</g>
+    <g class="visual-proposal optics-proposal" fill="none">
+      <path d="M865 175 1115 285" stroke="#cbfff3" stroke-width="2" stroke-dasharray="5 8"/>
+      <circle cx="1115" cy="285" r="6" stroke="#cbfff3" stroke-width="1.5"/>
+    </g>
+    <g class="visual-proposal optics-mirror-proposal" fill="none" stroke="#d1f8e7" stroke-opacity=".45" stroke-width="1" stroke-dasharray="3 5">
+      <path transform="translate(865 175) rotate(-4.8)" d="M-87 0H87L104 -74H-70Z"/>
+    </g>
+    ${reflections}
+  `);
+  }
+  function pixelsScene() {
+    const letters = [
+      ["11111", "00010", "00010", "00010", "10010", "10010", "01100"],
+      ["10001", "10001", "10001", "10001", "10001", "01010", "00100"],
+      ["01110", "10001", "10001", "11111", "10001", "10001", "10001"],
+      ["10001", "10001", "10001", "10001", "10001", "01010", "00100"]
+    ];
+    const fixed = [];
+    const moving = [];
+    const proposal = [];
+    for (const [letterIndex, rows] of letters.entries()) {
+      for (const [row, columns] of rows.entries()) {
+        for (const [column, filled] of [...columns].entries()) {
+          if (filled !== "1") continue;
+          const left = 232 + (letterIndex * 6 + column) * 32;
+          const top = 163 + row * 32;
+          const cell = `<rect x="${left}" y="${top}" width="26" height="26" rx=".8"/>`;
+          if (row === 0 && letterIndex !== 1) {
+            moving.push(cell);
+            proposal.push(cell);
+          } else fixed.push(cell);
+        }
+      }
+    }
+    const guides = Array.from({ length: 24 }, (_, index) => `<path d="M${229 + index * 32} 151v244"/>`).join("") + Array.from({ length: 8 }, (_, index) => `<path d="M229 ${160 + index * 32}h736"/>`).join("");
+    return scene(`
+    <g fill="none" stroke="#a1afb1" stroke-opacity=".2" stroke-width=".6">${guides}</g>
+    <g class="visual-current pixels-current">
+      <g fill="#14262b">${fixed.join("")}</g>
+      <g class="pixels-moving" fill="#bdd835">${moving.join("")}</g>
+    </g>
+    <g class="visual-proposal pixels-proposal" fill="none" stroke="#425762" stroke-width="1.3" stroke-dasharray="3 3">${proposal.join("")}</g>
+    <path d="M232 415h114" stroke="#14262b" stroke-width="2"/>
+    <path d="M861 415h106" stroke="#14262b" stroke-width=".7"/>
+    <path d="m961 411 6 4-6 4" fill="none" stroke="#14262b" stroke-width=".7"/>
+  `);
+  }
+  var visualDirections = {
+    imprint: {
+      render: imprintScene,
+      en: { name: "Imprint", initial: "The printed pattern is the current state.", computed: "The next impression is ready. The print is unchanged.", applied: "Applied. The new impression is part of the print." },
+      zh: { name: "纸面印记", initial: "纸上的印记表示当前状态。", computed: "新的印记已计算，纸面保持不变。", applied: "变化已应用，新的印记已落在纸上。" }
+    },
+    optics: {
+      render: opticsScene,
+      en: { name: "Optics", initial: "The light traces the current state.", computed: "A new path is ready. The light has not moved.", applied: "Applied. The light follows the new path." },
+      zh: { name: "光学叠影", initial: "光路表示当前状态。", computed: "新的光路已计算，光还未改变方向。", applied: "变化已应用，光沿着新的路径传播。" }
+    },
+    pixels: {
+      render: pixelsScene,
+      en: { name: "Pixels", initial: "The tiles form the current state.", computed: "The next arrangement is ready. The tiles have not moved.", applied: "Applied. The tiles are in their new positions." },
+      zh: { name: "像素排布", initial: "字块组成当前状态。", computed: "新的排列已计算，字块还未移动。", applied: "变化已应用，字块已经就位。" }
+    }
+  };
+
+  // visual-art.js
+  function initializeVisualArt(artwork, directionName) {
+    const direction = visualDirections[directionName];
+    const messages = direction[document.documentElement.lang.startsWith("zh") ? "zh" : "en"];
+    const scene2 = artwork.querySelector(".state-art-scene");
+    if (!scene2.querySelector("[data-visual-scene]")) {
+      scene2.innerHTML = direction.render(`visual-${artwork.id}`);
+    }
+    artwork.dataset.visual = directionName;
+    artwork.dataset.renderer = "vector";
+    artwork.setAttribute("aria-label", messages.name);
+    const hero = artwork.closest(".hero");
+    if (hero) hero.dataset.visual = directionName;
+    const caption = artwork.querySelector("figcaption");
+    const actionButton = artwork.querySelector(".surface-action");
+    const resetButton2 = artwork.querySelector(".surface-reset");
+    resetButton2.setAttribute("aria-label", document.documentElement.lang.startsWith("zh") ? "重置视觉示意" : "Reset the illustration");
+    function setStage(stage2) {
+      artwork.dataset.stage = stage2;
+      caption.textContent = messages[stage2];
+      const actions = { initial: text.previewShape, computed: text.applyShape, applied: text.startAgain };
+      actionButton.firstChild.textContent = `${actions[stage2]} `;
+    }
+    actionButton.addEventListener("click", () => {
+      const next = { initial: "computed", computed: "applied", applied: "initial" };
+      setStage(next[artwork.dataset.stage]);
+    });
+    resetButton2.addEventListener("click", () => setStage("initial"));
+    setStage("initial");
+    artwork.querySelector(".state-art-controls").hidden = false;
+  }
+
+  // surface.js
+  function initializeArtwork(artwork) {
+    const requestedVisual = artwork.dataset.visual || (artwork.dataset.shape ? null : new URLSearchParams(window.location.search).get("visual"));
+    if (Object.hasOwn(visualDirections, requestedVisual)) {
+      initializeVisualArt(artwork, requestedVisual);
+      return;
+    }
+    const requestedShape = artwork.dataset.shape || new URLSearchParams(window.location.search).get("shape") || "flow";
+    const shapeName = Object.hasOwn(surfaceShapes, requestedShape) ? requestedShape : "flow";
+    const shape = surfaceShapes[shapeName];
+    artwork.dataset.shape = shapeName;
+    const canvas = artwork.querySelector("canvas");
+    const outline = artwork.querySelector("svg");
+    const caption = artwork.querySelector("figcaption");
+    const actionButton = artwork.querySelector(".surface-action");
+    const resetButton2 = artwork.querySelector(".surface-reset");
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const vectorNamespace = "http://www.w3.org/2000/svg";
+    const yaw = -0.28;
+    const camera = new Float32Array([
+      0.175 * Math.cos(yaw),
+      0.36 * Math.sin(yaw),
+      -0.07 * Math.sin(yaw),
+      0,
+      0.68,
+      -0.07,
+      0.175 * Math.sin(yaw),
+      -0.36 * Math.cos(yaw),
+      0.07 * Math.cos(yaw)
+    ]);
+    function surfacePoint(along, across, change) {
+      const point = shape.point(along, across);
+      const alongDistance = Math.abs(along - 0.2);
+      const distanceFromChange = shape.closed ? Math.min(alongDistance, 2 - alongDistance) : alongDistance;
+      const distance = distanceFromChange ** 2 / 0.24 + (across + 0.18) ** 2 / 0.7;
+      point[1] += change * 0.75 * Math.exp(-distance);
+      return point;
+    }
+    function surfaceNormal(along, across, change) {
+      const point = surfacePoint(along, across, change);
+      const forward = surfacePoint(along + 1e-3, across, change);
+      const side = surfacePoint(along, across + 1e-3, change);
+      const tangent = forward.map((value, index) => (value - point[index]) * 1e3);
+      const crosswise = side.map((value, index) => (value - point[index]) * 1e3);
+      return [
+        crosswise[1] * tangent[2] - crosswise[2] * tangent[1],
+        crosswise[2] * tangent[0] - crosswise[0] * tangent[2],
+        crosswise[0] * tangent[1] - crosswise[1] * tangent[0]
+      ];
+    }
+    function project(point) {
+      const horizontal = camera[0] * point[0] + camera[3] * point[1] + camera[6] * point[2];
+      const vertical = camera[1] * point[0] + camera[4] * point[1] + camera[7] * point[2] - 0.07;
+      return [(horizontal + 1) * 600, (1 - vertical) * 215];
+    }
+    function curvePath(points, close = false) {
+      return points.map((point, index) => {
+        const [horizontal, vertical] = project(point);
+        return `${index === 0 ? "M" : "L"}${horizontal.toFixed(2)} ${vertical.toFixed(2)}`;
+      }).join(" ") + (close ? " Z" : "");
+    }
+    function makePath(parent) {
+      const path = document.createElementNS(vectorNamespace, "path");
+      parent.append(path);
+      return path;
+    }
+    const surfaceEdge = makePath(outline.querySelector(".state-art-contours"));
+    const previewGroup = outline.querySelector(".state-art-preview");
+    const previewArea = outline.querySelector(".state-art-preview-area");
+    const fallbackSurface = outline.querySelector(".state-art-fallback");
+    function drawOutline(change, previewOpacity) {
+      const border = [];
+      for (let index = 0; index <= 80; index++) border.push(surfacePoint(-1 + index / 40, -1, change));
+      for (let index = 1; index <= 80; index++) border.push(surfacePoint(1, -1 + index / 40, change));
+      for (let index = 79; index >= 0; index--) border.push(surfacePoint(-1 + index / 40, 1, change));
+      for (let index = 79; index > 0; index--) border.push(surfacePoint(-1, -1 + index / 40, change));
+      let boundary = curvePath(border, true);
+      if (shape.closed) {
+        const inner = [];
+        const outer = [];
+        for (let index = 0; index <= 160; index++) {
+          inner.push(surfacePoint(-1 + index / 80, -1, change));
+          outer.push(surfacePoint(-1 + index / 80, 1, change));
+        }
+        boundary = curvePath(inner, true) + " " + curvePath(outer, true);
+      }
+      fallbackSurface.setAttribute("d", boundary);
+      surfaceEdge.setAttribute("d", boundary);
+      const lift = (1 - change) * 0.24;
+      function previewPoint(along, across) {
+        const point = surfacePoint(along, across, 1);
+        point[1] += lift;
+        return point;
+      }
+      const patch = Array.from({ length: 81 }, (_, index) => {
+        const angle = index / 80 * Math.PI * 2;
+        return previewPoint(0.2 + Math.cos(angle) * 0.54, -0.18 + Math.sin(angle) * 0.69);
+      });
+      previewArea.setAttribute("d", curvePath(patch, true));
+      previewGroup.setAttribute("opacity", String(previewOpacity));
+    }
+    function createRenderer() {
+      const graphics = canvas.getContext("webgl", {
+        alpha: true,
+        antialias: true,
+        premultipliedAlpha: true,
+        preserveDrawingBuffer: true
+      });
+      if (!graphics) return null;
+      function compileShader(type, source) {
+        const shader = graphics.createShader(type);
+        graphics.shaderSource(shader, source);
+        graphics.compileShader(shader);
+        if (!graphics.getShaderParameter(shader, graphics.COMPILE_STATUS)) {
+          graphics.deleteShader(shader);
+          throw new Error("The surface shader could not be compiled.");
+        }
+        return shader;
+      }
+      const vertexShader = compileShader(graphics.VERTEX_SHADER, `
+      attribute vec3 oldPosition;
+      attribute vec3 newPosition;
+      attribute vec3 oldNormal;
+      attribute vec3 newNormal;
+      attribute vec2 coordinates;
+      uniform float change;
+      uniform float lift;
+      uniform mat3 camera;
+      varying vec3 normal;
+      varying vec3 position;
+      varying vec2 surfaceCoordinates;
+      void main() {
+        position = mix(oldPosition, newPosition, change);
+        position.y += lift;
+        normal = normalize(mix(oldNormal, newNormal, change));
+        surfaceCoordinates = coordinates;
+        vec3 projected = camera * position;
+        projected.y -= .07;
+        gl_Position = vec4(projected, 1.0);
+      }
+    `);
+      const fragmentShader = compileShader(graphics.FRAGMENT_SHADER, `
+      precision mediump float;
+      varying vec3 normal;
+      varying vec3 position;
+      varying vec2 surfaceCoordinates;
+      uniform float previewOpacity;
+      uniform float previewLayer;
+      void main() {
+        vec3 direction = normalize(normal);
+        vec3 light = normalize(vec3(-.6, 1.2, .8));
+        vec3 eye = normalize(vec3(.12, 1.5, 2.2));
+        vec3 reflection = reflect(-eye, direction);
+        float facing = max(dot(direction, eye), 0.0);
+        float rim = pow(1.0 - facing, 3.0);
+        float diffuse = .66 + .34 * max(dot(direction, light), 0.0);
+        float tone = smoothstep(-.85, .8, position.x * .15 - position.z * .39);
+        vec3 base = mix(vec3(.27, .22, .76), vec3(.12, .56, .93), tone);
+        vec3 color = base * diffuse;
+        float studioLight = exp(-pow((reflection.z + .35) / .22, 2.0));
+        float edgeLight = pow(max(dot(direction, normalize(light + eye)), 0.0), 65.0);
+        color = mix(color, vec3(.84, .94, 1.0), studioLight * .84);
+        color += vec3(.45, .53, .64) * edgeLight + vec3(.20, .25, .38) * rim;
+        float alpha = 1.0;
+        if (previewLayer > .5) {
+          vec2 patch = (surfaceCoordinates - vec2(.20, -.18)) / vec2(.54, .69);
+          float radius = length(patch);
+          if (radius > 1.0) discard;
+          float border = smoothstep(.86, 1.0, radius);
+          color = mix(color, vec3(.56, .74, 1.0), .65);
+          alpha = previewOpacity * (.38 + .12 * studioLight + .18 * border);
+        }
+        gl_FragColor = vec4(color, alpha);
+      }
+    `);
+      const program = graphics.createProgram();
+      graphics.attachShader(program, vertexShader);
+      graphics.attachShader(program, fragmentShader);
+      graphics.linkProgram(program);
+      graphics.deleteShader(vertexShader);
+      graphics.deleteShader(fragmentShader);
+      if (!graphics.getProgramParameter(program, graphics.LINK_STATUS)) {
+        graphics.deleteProgram(program);
+        throw new Error("The surface renderer could not be linked.");
+      }
+      graphics.useProgram(program);
+      const lengthSegments = 120;
+      const widthSegments = 36;
+      const vertices = [];
+      const indices = [];
+      for (let row = 0; row <= widthSegments; row++) {
+        const across = -1 + row / widthSegments * 2;
+        for (let column = 0; column <= lengthSegments; column++) {
+          const along = -1 + column / lengthSegments * 2;
+          vertices.push(...surfacePoint(along, across, 0), ...surfacePoint(along, across, 1));
+          vertices.push(...surfaceNormal(along, across, 0), ...surfaceNormal(along, across, 1), along, across);
+          if (row === widthSegments || column === lengthSegments) continue;
+          const index = row * (lengthSegments + 1) + column;
+          const nextRow = index + lengthSegments + 1;
+          indices.push(index, nextRow, index + 1, index + 1, nextRow, nextRow + 1);
+        }
+      }
+      const vertexBuffer = graphics.createBuffer();
+      graphics.bindBuffer(graphics.ARRAY_BUFFER, vertexBuffer);
+      graphics.bufferData(graphics.ARRAY_BUFFER, new Float32Array(vertices), graphics.STATIC_DRAW);
+      const attributes = [["oldPosition", 3, 0], ["newPosition", 3, 3], ["oldNormal", 3, 6], ["newNormal", 3, 9], ["coordinates", 2, 12]];
+      for (const [name, size, offset] of attributes) {
+        const location = graphics.getAttribLocation(program, name);
+        graphics.enableVertexAttribArray(location);
+        graphics.vertexAttribPointer(location, size, graphics.FLOAT, false, 14 * 4, offset * 4);
+      }
+      const indexBuffer = graphics.createBuffer();
+      graphics.bindBuffer(graphics.ELEMENT_ARRAY_BUFFER, indexBuffer);
+      graphics.bufferData(graphics.ELEMENT_ARRAY_BUFFER, new Uint16Array(indices), graphics.STATIC_DRAW);
+      graphics.uniformMatrix3fv(graphics.getUniformLocation(program, "camera"), false, camera);
+      const changeLocation = graphics.getUniformLocation(program, "change");
+      const liftLocation = graphics.getUniformLocation(program, "lift");
+      const previewLocation = graphics.getUniformLocation(program, "previewLayer");
+      const opacityLocation = graphics.getUniformLocation(program, "previewOpacity");
+      graphics.enable(graphics.DEPTH_TEST);
+      graphics.clearColor(0, 0, 0, 0);
+      return (change, previewOpacity) => {
+        const density = Math.min(window.devicePixelRatio || 1, 2);
+        const width = Math.round(canvas.clientWidth * density);
+        const height = Math.round(canvas.clientHeight * density);
+        if (canvas.width !== width || canvas.height !== height) {
+          canvas.width = width;
+          canvas.height = height;
+          graphics.viewport(0, 0, width, height);
+        }
+        graphics.uniform1f(changeLocation, change);
+        graphics.uniform1f(liftLocation, 0);
+        graphics.uniform1f(previewLocation, 0);
+        graphics.disable(graphics.BLEND);
+        graphics.depthMask(true);
+        graphics.clear(graphics.COLOR_BUFFER_BIT | graphics.DEPTH_BUFFER_BIT);
+        graphics.drawElements(graphics.TRIANGLES, indices.length, graphics.UNSIGNED_SHORT, 0);
+        if (previewOpacity <= 0) return;
+        graphics.uniform1f(changeLocation, 1);
+        graphics.uniform1f(liftLocation, (1 - change) * 0.24);
+        graphics.uniform1f(previewLocation, 1);
+        graphics.uniform1f(opacityLocation, previewOpacity);
+        graphics.enable(graphics.BLEND);
+        graphics.blendFuncSeparate(graphics.SRC_ALPHA, graphics.ONE_MINUS_SRC_ALPHA, graphics.ONE, graphics.ONE_MINUS_SRC_ALPHA);
+        graphics.depthMask(false);
+        graphics.drawElements(graphics.TRIANGLES, indices.length, graphics.UNSIGNED_SHORT, 0);
+      };
+    }
+    let renderSurface = null;
+    try {
+      renderSurface = createRenderer();
+    } catch {
+      canvas.hidden = true;
+    }
+    artwork.dataset.renderer = renderSurface ? "webgl" : "svg";
+    let currentChange = 0;
+    let currentPreview = 0;
+    let animation = 0;
+    let targetChange = 0;
+    let targetPreview = 0;
+    function draw(change, previewOpacity) {
+      currentChange = change;
+      currentPreview = previewOpacity;
+      if (renderSurface) renderSurface(change, previewOpacity);
+      drawOutline(change, previewOpacity);
+    }
+    function animateTo(change, previewOpacity) {
+      cancelAnimationFrame(animation);
+      targetChange = change;
+      targetPreview = previewOpacity;
+      if (reducedMotion.matches) {
+        draw(change, previewOpacity);
+        return;
+      }
+      const initialChange = currentChange;
+      const initialPreview = currentPreview;
+      const start = performance.now();
+      function frame(now) {
+        const progress = Math.min((now - start) / 600, 1);
+        const eased = 1 - (1 - progress) ** 3;
+        draw(initialChange + (change - initialChange) * eased, initialPreview + (previewOpacity - initialPreview) * eased);
+        if (progress < 1) animation = requestAnimationFrame(frame);
+      }
+      animation = requestAnimationFrame(frame);
+    }
+    function setStage(stage2) {
+      artwork.dataset.stage = stage2;
+      const messages = {
+        initial: text.surfaceInitial,
+        computed: text.surfaceComputed,
+        applied: text.surfaceApplied
+      };
+      const actions = { initial: text.previewShape, computed: text.applyShape, applied: text.startAgain };
+      caption.textContent = messages[stage2];
+      actionButton.firstChild.textContent = `${actions[stage2]} `;
+      animateTo(stage2 === "applied" ? 1 : 0, stage2 === "computed" ? 1 : 0);
+    }
+    actionButton.addEventListener("click", () => {
+      const next = { initial: "computed", computed: "applied", applied: "initial" };
+      setStage(next[artwork.dataset.stage]);
+    });
+    resetButton2.addEventListener("click", () => setStage("initial"));
+    reducedMotion.addEventListener("change", () => {
+      if (!reducedMotion.matches) return;
+      cancelAnimationFrame(animation);
+      draw(targetChange, targetPreview);
+    });
+    canvas.addEventListener("webglcontextlost", (event) => {
+      event.preventDefault();
+      renderSurface = null;
+      canvas.hidden = true;
+      artwork.dataset.renderer = "svg";
+    });
+    new ResizeObserver(() => draw(currentChange, currentPreview)).observe(canvas);
+    draw(0, 0);
+    artwork.querySelector(".state-art-controls").hidden = false;
+  }
+  document.querySelectorAll(".state-art").forEach(initializeArtwork);
+})();
+</script>
 </body>
 </html>

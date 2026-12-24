@@ -1,0 +1,68 @@
+.feature-copy .lifetime-out { margin-top: 1.25rem; color: var(--ink); font-weight: 550; }
+.lifetime-aside {
+  display: block;
+  margin-top: .18rem;
+  color: var(--muted);
+  /* Scale the whole line to 1px after layout so minimum font sizes don't enlarge it. */
+  font-size: 16px;
+  line-height: 1.6;
+  height: 2px;
+  transform: scale(.0625);
+  transform-origin: top left;
+}
+.lifetime-table {
+  margin: 0;
+  min-width: 0;
+  padding: clamp(1.4rem, 2.6vw, 2.25rem) clamp(1rem, 3vw, 2.75rem);
+  text-align: center;
+  color: #283457;
+  background: radial-gradient(ellipse at 50% 45%, #e7efff, transparent 76%), #f4f7fc;
+  border-radius: 1.35rem;
+}
+.lifetime-table:has([value="return"]:checked) .drink-here,
+.lifetime-table:has([value="local"]:checked) .take-cup { display: none; }
+.lifetime-code {
+  margin: 1.4rem 0;
+  padding: 1.1rem 1.4rem;
+  overflow-x: auto;
+  border-radius: .9rem;
+  background: #ffffffdb;
+  text-align: left;
+  font-size: clamp(.8125rem, 1.1vw, .95rem);
+  line-height: 1.55;
+}
+.lifetime-code b { color: #7243a7; font-weight: 500; }
+.lifetime-code mark { background: #e2ecff; color: #1944b0; border-radius: .25rem; padding: .12em .25em; margin-inline: -.25em; }
+.lifetime-chart { --label: clamp(5rem, 8vw, 6.75rem); }
+.lifetime-axis { margin-left: var(--label); display: grid; grid-template-columns: 1fr 1fr; color: #53627c; font-size: .8rem; }
+.lifetime-row { display: grid; grid-template-columns: var(--label) 1fr; align-items: center; height: 3.1rem; }
+.lifetime-row code { display: flex; align-items: center; gap: .35rem; font-size: .9rem; }
+.lifetime-row svg { width: 46%; }
+.lifetime-track { background: #dae2f1; border-radius: .55rem; position: relative; }
+.lifetime-track::after { content: ""; position: absolute; inset: -.72rem auto -.72rem 50%; border-left: 1px dashed #708bcc; }
+.lifetime-track > span {
+  display: block;
+  border-radius: inherit;
+  width: 50%;
+  background: #c4d5fb;
+  font-size: .8rem;
+  line-height: 1.9rem;
+  white-space: nowrap;
+}
+.lifetime-table:has([value="return"]:checked) .cup-track > span {
+  width: 100%;
+  padding-left: 50%;
+  background: linear-gradient(115deg, #547aff, #284cc6);
+  color: white;
+}
+.lifetime-table figcaption { font-size: .9rem; line-height: 1.65; margin-top: .9rem; color: #46597b; text-wrap: pretty; }
+@media (prefers-reduced-motion: no-preference) {
+  .cup-track > span { transition: width .38s ease, padding-left .38s ease; }
+}
+@media (max-width: 420px) {
+  .lifetime-axis, .lifetime-track > span { font-size: .72rem; }
+  .lifetime-table .layout-switch span { padding-inline: .65rem; }
+  .lifetime-row code { font-size: .8rem; }
+  .lifetime-chart { --label: 4.4rem; }
+  .lifetime-code { padding: 1rem; }
+}

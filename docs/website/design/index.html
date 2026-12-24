@@ -5,124 +5,796 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#ffffff">
   <title>Language design — Jvav</title>
-  <meta name="description" content="What a computation depends on. What it can change. Which effects it can produce. Jvav makes these intentions part of the language, for people to express and compilers to understand.">
+  <meta name="description" content="Start with what Mamba checks today. Then explore the proposed language rules for computing an update before applying it.">
   <meta property="og:title" content="Language design — Jvav">
-  <meta property="og:description" content="What a computation depends on. What it can change. Which effects it can produce. Jvav makes these intentions part of the language, for people to express and compilers to understand.">
+  <meta property="og:description" content="Start with what Mamba checks today. Then explore the proposed language rules for computing an update before applying it.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://jvav.heckerpowered.net/design/">
   <link rel="canonical" href="https://jvav.heckerpowered.net/design/">
   <link rel="alternate" hreflang="en" href="https://jvav.heckerpowered.net/design/">
   <link rel="alternate" hreflang="zh-Hans" href="https://jvav.heckerpowered.net/zh/design/">
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%2317191e'/%3E%3Cpath d='M39 15v26c0 8-5 12-13 12-5 0-9-2-12-5l6-6c2 2 3 3 6 3 4 0 5-2 5-5V15z' fill='white'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/styles.css">
-  <link rel="stylesheet" href="/pages.css">
-  <script src="/navigation.js" type="module"></script>
-  <script src="/capabilities.js" type="module"></script>
+  <style>
+:root {
+  color-scheme: light;
+  --ink: #17191e;
+  --muted: #676b76;
+  --line: #e2e4e8;
+  --surface: #f5f6f8;
+  --accent: #3159d9;
+  --mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 100%;
+  color: var(--ink);
+  background: #fff;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; scroll-padding-top: 6rem; }
+body { margin: 0; }
+a { color: inherit; text-decoration: none; }
+button { font: inherit; cursor: pointer; }
+button, a { -webkit-tap-highlight-color: transparent; touch-action: manipulation; }
+button:focus-visible, a:focus-visible, pre:focus-visible, summary:focus-visible { outline: 3px solid var(--accent); outline-offset: 5px; }
+button:active, .button:active { transform: scale(.975); }
+button, .button { transition: background-color .18s ease, color .18s ease, transform .12s ease; }
+[hidden] { display: none !important; }
+::selection { color: var(--ink); background: #dce4ff; }
+h1, h2, h3, p { margin: 0; }
+code, pre { font-family: var(--mono); }
+.container { width: min(75rem, calc(100% - 6rem)); margin-inline: auto; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.skip-link { position: fixed; z-index: 30; top: 1rem; left: 1rem; padding: .8rem 1rem; border-radius: .5rem; color: white; background: var(--ink); transform: translateY(-180%); }
+.skip-link:focus { transform: none; }
+.icon { width: 1.1rem; height: 1.1rem; flex: 0 0 auto; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+main p, .feature-copy h3 { overflow-wrap: anywhere; }
+h1, h2, h3 { text-wrap: balance; }
+.hero { text-align: center; padding-top: 5.25rem; padding-bottom: 4.5rem; }
+.hero-language-name { color: #626774; font-size: .9375rem; font-weight: 500; line-height: 1.5; }
+.hero h1 { font-size: clamp(3.2rem, 6.5vw, 5.6rem); font-weight: 620; line-height: 1.055; letter-spacing: -.055em; margin-top: 1.7rem; }
+.hero h1 span { color: #8a8e98; }
+.hero-description { color: var(--muted); font-size: 1.1875rem; line-height: 1.65; letter-spacing: -.014em; margin: 1.9rem auto 0; max-width: 43rem; }
+.hero-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 1.9rem; margin-top: 2rem; }
+.hero-actions > a { white-space: nowrap; }
+.button { min-height: 3.15rem; border: 0; padding: .8rem 1.45rem; border-radius: 999px; font-size: .9rem; font-weight: 550; display: inline-flex; justify-content: center; align-items: center; gap: .85rem; line-height: 1.4; }
+.button-primary { color: white; background: var(--ink); }
+.button-primary:hover { background: #353943; }
+.button-light { background: white; color: var(--ink); }
+.button-light:hover { background: #e1e5ed; }
+.text-link { display: inline-flex; align-items: center; justify-content: center; gap: .4rem; min-height: 2.75rem; font-size: .9rem; font-weight: 550; }
+.text-link:hover { color: var(--accent); }
+.hero-status { color: var(--muted); font-size: .8125rem; margin-top: 1.6rem; }
+.hero-status a:hover { color: var(--accent); }
+.hero-status > [aria-hidden] { margin-inline: .3rem; }
+.hero-credit { display: inline-block; }
+.hero h1[lang="en"] { line-height: 1.055; letter-spacing: -.045em; }
+.practice-section { padding-block: 4rem; border-top: 1px solid var(--line); }
+.preview-link { flex-shrink: 0; }
+.section-introduction { max-width: 45rem; margin-bottom: 2.5rem; }
+.section-introduction h2 { font-size: clamp(2.3rem, 4.5vw, 3.7rem); line-height: 1.08; letter-spacing: -.045em; font-weight: 610; }
+.section-introduction p { max-width: 42rem; margin-top: 1.2rem; font-size: 1.125rem; line-height: 1.6; color: var(--muted); }
+.transition-lab { display: grid; grid-template-columns: minmax(0, 1.14fr) minmax(0, 1fr); border: 1px solid var(--line); border-radius: 1.5rem; overflow: hidden; box-shadow: 0 18px 60px -35px rgb(25 35 60 / .17); }
+.code-pane { background: #14161c; color: #e4e6ed; padding: 1.3rem 1.8rem 1.5rem; min-width: 0; }
+.code-toolbar { display: flex; justify-content: space-between; align-items: center; font-family: var(--mono); font-size: .8125rem; color: #aeb4c3; }
+.copy-button { border: 0; background: transparent; color: #bbc0ce; display: flex; align-items: center; gap: .5rem; min-height: 2.75rem; padding: .5rem 0 .5rem .8rem; font-family: inherit; font-size: .875rem; }
+.copy-button:hover { color: white; }
+.copy-button .icon { width: .9rem; height: .9rem; }
+.code-pane pre { margin: 1.05rem 0 1.8rem; font-size: .875rem; line-height: 1.85; overflow-x: auto; padding-bottom: .25rem; tab-size: 4; scrollbar-width: thin; }
+.syntax-keyword { color: #c1acff; }
+.syntax-function { color: #a9d8ed; }
+.syntax-type { color: #eacb91; }
+.syntax-number { color: #b3d4a0; }
+.syntax-comment { color: #919aaf; }
+.snippet .code-toolbar { gap: .5rem; margin-bottom: .85rem; }
+.snippet .code-toolbar > span { overflow-wrap: anywhere; }
+.snippet .copy-button { flex-shrink: 0; }
+.code-pane.snippet { border-radius: .85rem; }
+.transition-lab .code-pane { border-radius: 0; }
+.snippet pre { margin: 0; }
+.code-pane .code-explanation { color: #b9bfcd; border-color: #343945; }
+.code-pane .code-explanation code { color: #c4dcff; }
+.code-pane.snippet pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.feature-example .code-toolbar, .feature-example .copy-button { color: #596070; }
+.feature-example .copy-button:hover { color: var(--accent); }
+.feature-example .syntax-number { color: #287053; }
+.feature-example.snippet { padding-top: 1rem; }
+.state-pane { align-self: center; min-width: 0; padding: 2.5rem 2.6rem 2rem; }
+.state-pane h3 { font-size: clamp(1.6rem, 2.1vw, 2rem); line-height: 1.2; font-weight: 620; letter-spacing: -.035em; }
+.state-description { font-size: 1rem; line-height: 1.65; color: var(--muted); margin-top: .85rem; }
+.state-description code { color: #404652; font-size: .9em; }
+.state-table-label { display: flex; align-items: center; justify-content: space-between; margin-top: 1.7rem; margin-bottom: .7rem; font-size: .75rem; color: var(--muted); }
+.state-table-label code { color: var(--ink); font-size: .875rem; }
+.state-table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.state-table thead { border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+.state-table th { font-weight: 450; }
+.state-table thead th { padding: .65rem 0; font-size: .875rem; color: var(--muted); text-align: right; }
+.state-table thead th:first-child { text-align: left; }
+.state-table tbody th { font-family: var(--mono); text-align: left; font-size: .875rem; padding-block: .7rem; }
+.state-table td { font-family: var(--mono); text-align: right; font-size: 1.1rem; padding-block: .6rem; }
+.state-table .change-value { color: var(--accent); }
+.demo-controls { display: flex; align-items: center; gap: 1.1rem; margin-top: 1.3rem; }
+.demo-controls .button { min-height: 2.8rem; font-size: .875rem; padding-inline: 1.1rem; }
+.reset-button { border: 0; background: none; min-height: 2.75rem; padding: .5rem; font-size: .875rem; color: var(--muted); }
+.reset-button:hover { color: var(--ink); }
+.demo-status { margin-top: .9rem; color: var(--muted); font-size: .875rem; line-height: 1.6; min-height: 2.8rem; }
+.example-caption { display: flex; justify-content: space-between; gap: 1rem; color: var(--muted); font-size: .8125rem; margin-top: 1rem; line-height: 1.6; }
+.example-caption a:hover { color: var(--ink); }
+.language-section { padding-top: 1.25rem; padding-bottom: 0; }
+.section-heading { font-size: clamp(2.7rem, 4.7vw, 4.4rem); line-height: 1.08; font-weight: 610; letter-spacing: -.052em; margin-top: 1.25rem; }
+.language-feature { display: grid; grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr); gap: 4.5rem; align-items: center; padding-block: 4.5rem; border-top: 1px solid var(--line); }
+.feature-copy h3 { font-size: clamp(1.85rem, 3.1vw, 2.75rem); letter-spacing: -.043em; line-height: 1.12; font-weight: 600; }
+.feature-copy p { margin-top: 1.25rem; font-size: 1rem; line-height: 1.75; color: var(--muted); max-width: 29rem; }
+.feature-copy p code { font-size: .88em; color: #454b57; }
+.clause-link { display: inline-block; margin-top: 1.25rem; padding-block: .4rem; font-size: .875rem; font-weight: 500; }
+.clause-link > span:first-child { margin-left: .35rem; }
+.clause-link:hover { color: var(--accent); }
+.feature-example { min-width: 0; background: var(--surface); border-radius: .8rem; padding: 1.8rem 2rem; }
+.feature-example pre { overflow-x: auto; font-size: .875rem; line-height: 1.8; padding-bottom: .3rem; margin: 0; scrollbar-width: thin; }
+.feature-example .syntax-keyword { color: #7145a6; }
+.feature-example .syntax-type { color: #865a24; }
+.feature-example .syntax-function { color: #285c93; }
+.swap-result { display: flex; justify-content: space-between; gap: 1rem; align-items: center; border-top: 1px solid #dde0e6; padding-top: 1.25rem; margin-top: 1.4rem; }
+.swap-result > div { display: flex; flex-direction: column; gap: .45rem; }
+.swap-result > div > span { color: var(--muted); font-size: .8125rem; }
+.swap-result code { font-size: .875rem; }
+.swap-result > .icon { color: #8a91a0; }
+.code-explanation { font-size: .875rem; line-height: 1.65; color: var(--muted); margin-top: 1.5rem; padding-top: 1.25rem; border-top: 1px solid #dde0e6; }
+.code-explanation code { color: #454b57; font-size: .92em; }
+.modifier-reference { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 2rem; margin: 0; padding-top: 2rem; border-top: 1px solid var(--line); }
+.modifier-reference dt { font-size: .9375rem; }
+.modifier-reference dd { color: var(--muted); margin: .75rem 0 0; font-size: .875rem; line-height: 1.65; }
+.design-note { margin-top: 2rem; font-size: .8125rem; line-height: 1.7; color: var(--muted); max-width: 39rem; }
+.specification-section { background: #16191f; color: white; padding-block: 6.5rem; overflow: hidden; }
+.specification-inner { display: grid; grid-template-columns: 1fr 1fr; align-items: center; gap: 7rem; }
+.specification-copy .section-heading { margin-top: 0; }
+.specification-copy p { font-size: 1.0625rem; line-height: 1.65; color: #b6bdca; max-width: 27rem; margin: 1.6rem 0 2rem; }
+.download-link { display: inline-block; padding: .75rem; margin-left: .6rem; font-size: .875rem; color: #d2d7e1; }
+.download-link:hover { color: white; }
+.document-preview { background: #fff; color: var(--ink); display: flex; flex-direction: column; aspect-ratio: .83; width: min(100%, 25rem); padding: 2rem 2.2rem 1.5rem; justify-self: center; box-shadow: 0 25px 50px rgb(0 0 0 / .2); transition: transform .24s ease; }
+.document-preview:hover { transform: translateY(-5px); }
+.document-number { font-size: .8125rem; font-weight: 650; letter-spacing: -.02em; }
+.document-title { display: block; font-size: clamp(3rem, 5.4vw, 4.8rem); line-height: 1; font-weight: 650; letter-spacing: -.06em; margin-top: 3.5rem; }
+.document-title > span { display: block; font-size: 1.45rem; font-weight: 450; line-height: 1.3; letter-spacing: -.025em; margin-top: 1.2rem; max-width: 12rem; }
+.document-edition { display: block; margin-top: auto; padding-top: 3rem; font-size: .75rem; font-weight: 600; line-height: 1.8; letter-spacing: .01em; }
+.document-footer { display: flex; justify-content: space-between; font-size: .75rem; color: var(--muted); border-top: 1px solid var(--line); padding-top: 1rem; margin-top: 1.4rem; }
+.document-footer > span > span { margin-left: 1rem; }
+.site-footer { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 1rem; align-items: center; padding-block: 1.6rem; font-size: .8125rem; color: var(--muted); }
+.copyright { line-height: 1.6; }
+.language-picker { position: relative; color: var(--ink); }
+.language-picker summary { display: flex; align-items: center; gap: .55rem; min-height: 2.75rem; padding: .5rem 0 .5rem .5rem; cursor: pointer; list-style: none; }
+.language-picker summary::-webkit-details-marker { display: none; }
+.language-picker summary:hover { color: var(--accent); }
+.language-chevron { width: .8rem; height: .8rem; margin-left: .1rem; transition: transform .18s ease; }
+.language-picker[open] .language-chevron { transform: rotate(180deg); }
+.language-options { position: absolute; z-index: 25; right: 0; bottom: calc(100% + .5rem); min-width: 11rem; padding: .4rem; border: 1px solid var(--line); border-radius: .8rem; background: white; box-shadow: 0 8px 32px rgb(23 25 30 / .10); }
+.language-options a { display: flex; align-items: center; justify-content: space-between; gap: 1rem; min-height: 2.75rem; padding: .65rem .8rem; border-radius: .45rem; font-size: .875rem; }
+.language-options a:hover, .language-options a:focus-visible { background: var(--surface); }
+.language-options [aria-current="page"] { font-weight: 600; }
+html:lang(zh) { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; }
+html:lang(zh) .hero h1 { letter-spacing: -.035em; line-height: 1.22; }
+html:lang(zh) .section-heading, html:lang(zh) .section-introduction h2, html:lang(zh) .feature-copy h3 { letter-spacing: -.025em; line-height: 1.2; }
+html:lang(zh) .hero-description, html:lang(zh) .feature-copy p, html:lang(zh) .specification-copy p { line-height: 1.85; }
+@media (max-width: 1100px) {
+  .container { width: min(75rem, calc(100% - 4rem)); }
+  .code-pane { padding-inline: 1.4rem; }
+  .state-pane { padding-inline: 1.7rem; }
+  .specification-inner { gap: 4rem; }
+  .language-feature { gap: 2.5rem; }
+  .feature-example { padding-inline: 1.5rem; }
+}
+@media (min-width: 761px) and (max-width: 940px) {
+}
+@media (max-width: 800px) {
+  .transition-lab { grid-template-columns: minmax(0, 1fr); }
+  .code-pane { padding: 1.25rem 1.6rem 1.5rem; }
+  .code-pane pre { font-size: .875rem; }
+  .state-pane { padding: 2rem 2rem 1.6rem; }
+  .state-table { max-width: none; }
+  .state-table-label { margin-top: 1.5rem; }
+  .demo-status { min-height: 1.3rem; }
+  .specification-inner { gap: 2.5rem; }
+  .specification-copy .section-heading { font-size: 3rem; }
+  .document-preview { padding: 1.6rem; }
+  .document-title { margin-top: 2.5rem; }
+  .document-title > span { font-size: 1.2rem; }
+  .document-edition { padding-top: 2rem; }
+  .language-feature { grid-template-columns: minmax(0, 1fr); gap: 2rem; padding-block: 3rem; }
+  .feature-copy p { max-width: 36rem; }
+  .modifier-reference { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 760px) {
+  .container { width: calc(100% - 2.5rem); }
+}
+@media (max-width: 600px) {
+  .hero { padding-top: 3.5rem; padding-bottom: 3.75rem; }
+  .hero-language-name { font-size: .875rem; }
+  .hero h1 { font-size: clamp(1.8rem, 8.7vw, 3.3rem); letter-spacing: -.045em; margin-top: 1.4rem; line-height: 1.08; }
+  .hero-description { font-size: 1rem; margin-top: 1.4rem; line-height: 1.65; }
+  .hero-description br { display: none; }
+  .hero-actions { gap: .8rem 1.15rem; margin-top: 1.7rem; }
+  .hero-actions .button { min-height: 2.95rem; font-size: .875rem; padding-inline: 1.1rem; gap: .6rem; }
+  .text-link { font-size: .875rem; }
+  .hero-status { font-size: .75rem; line-height: 1.7; }
+  .hero-status > [aria-hidden] { display: none; }
+  .hero-credit { display: block; margin-top: .25rem; }
+  .transition-lab { border-radius: 1rem; }
+  .code-pane { padding-inline: 1.1rem; }
+  .snippet pre, .feature-example pre { font-size: .8125rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .snippet .code-toolbar { font-size: .75rem; }
+  .state-pane { padding: 1.8rem 1.4rem 1.4rem; }
+  .state-pane h3 { font-size: 1.75rem; }
+  .practice-section { padding-block: 3rem; }
+  .section-introduction { margin-bottom: 1.75rem; }
+  .section-introduction h2 { font-size: clamp(2rem, 8.5vw, 2.5rem); }
+  .section-introduction p { font-size: 1rem; }
+  .example-caption { flex-direction: column; gap: .2rem; font-size: .75rem; }
+  .language-section { padding-top: .25rem; }
+  .section-heading { font-size: 2.75rem; }
+  .feature-copy h3 { font-size: 2rem; }
+  .feature-example { padding: 1.4rem 1.2rem; }
+  .swap-result { gap: .75rem; }
+  .swap-result code { font-size: .8125rem; }
+  .swap-result > div > span { font-size: .75rem; }
+  .modifier-reference { column-gap: 1.4rem; }
+  .specification-section { padding-block: 4rem; }
+  .specification-inner { grid-template-columns: 1fr; gap: 3rem; }
+  .specification-copy .section-heading { font-size: 3rem; }
+  .specification-copy p { font-size: 1rem; }
+  .document-preview { width: min(100%, 21rem); aspect-ratio: .83; padding: 1.8rem; }
+  .document-title { font-size: 4.2rem; }
+  .document-title > span { font-size: 1.5rem; }
+  .site-footer { padding-block: 1.25rem; font-size: .75rem; }
+  .language-picker summary { gap: .4rem; }
+}
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  *, *::before, *::after { transition: none !important; animation: none !important; }
+  .document-preview:hover, button:active, .button:active { transform: none; }
+}
+@media (prefers-contrast: more) {
+  :root { --muted: #3c424e; --line: #777d88; }
+  .hero h1 span { color: #5a6070; }
+}
+</style>
+  <style>
+.feature-status { color: var(--muted); font-size: .75rem; font-weight: 550; letter-spacing: .025em; line-height: 1.6; }
+.feature-copy .feature-status { margin: 0 0 .8rem; font-size: .75rem; }
+.specification-details { display: block; width: fit-content; font-size: .875rem; padding-block: .75rem; margin-top: .9rem; color: #d2d7e1; }
+.specification-details:hover { color: white; }
+.capability-section { padding-block: 4rem; border-top: 1px solid var(--line); }
+.capability-introduction { margin-bottom: 2rem; }
+.capability-heading { display: grid; gap: .75rem; }
+.capability-heading :is(h2, h3) { font-size: clamp(1.85rem, 3.1vw, 2.75rem); letter-spacing: -.043em; line-height: 1.12; font-weight: 600; }
+.capability-lead { font-size: 1rem; line-height: 1.75; color: var(--muted); }
+.capability-description { max-width: 66rem; margin-top: 1.25rem; font-size: 1rem; line-height: 1.8; color: var(--muted); }
+.capability-description code { color: #454b57; font-size: .88em; }
+.capability-content { display: grid; grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr); gap: 3rem; align-items: start; }
+.capability-comparison { min-width: 0; }
+.capability-examples { min-width: 0; }
+.capability-examples.feature-example { padding: 1.5rem; }
+.cpu-examples, .install-examples { padding: 0; }
+.cpu-examples .capability-tabs, .install-examples .capability-tabs { width: fit-content; max-width: 100%; margin-bottom: 1rem; }
+.cpu-examples .capability-tab, .install-examples .capability-tab { padding-inline: 1.15rem; font-family: inherit; }
+.full-example summary { width: fit-content; padding-block: 1rem; font-size: .9rem; cursor: pointer; }
+.full-example summary:hover { color: var(--accent); }
+.capability-table-wrap { max-width: 100%; overflow-x: auto; border-block: 1px solid var(--line); }
+.capability-table-wrap:focus-visible { outline: 3px solid var(--accent); outline-offset: 4px; }
+.capability-table { width: 100%; border-collapse: collapse; font-size: .9rem; line-height: 1.5; text-align: left; }
+.capability-table th, .capability-table td { padding: 1.1rem .7rem; }
+.capability-table th:first-child { padding-left: .2rem; }
+.capability-table th:last-child, .capability-table td:last-child { padding-right: .2rem; }
+.capability-table thead { color: var(--muted); font-size: .8125rem; }
+.capability-table th { font-weight: 500; }
+.capability-table tbody tr { border-top: 1px solid var(--line); }
+.capability-table tbody th { color: #614190; font-size: .95rem; }
+.capability-table td { color: #515762; }
+.capability-table [colspan] { font-size: .8125rem; color: var(--muted); }
+.capability-tabs { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: .25rem; padding: .25rem; margin-bottom: 1.5rem; border-radius: .65rem; background: #e9ecf1; }
+.capability-tab { min-width: 0; min-height: 2.75rem; padding: .5rem .25rem; border: 1px solid transparent; border-radius: .45rem; background: transparent; color: #626874; font-family: var(--mono); font-size: .875rem; }
+.capability-tab:hover { color: var(--ink); background: rgb(255 255 255 / .5); }
+.capability-tab[aria-selected="true"] { color: var(--ink); background: #fff; border-color: #dce0e7; box-shadow: 0 1px 3px rgb(0 0 0 / .04); }
+.capability-tab:focus-visible { outline-offset: -3px; }
+.capability-panels { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2rem; }
+.capability-examples.is-enhanced .capability-panel { grid-area: 1 / 1; }
+.capability-panel { min-width: 0; }
+.capability-panel[inert] { visibility: hidden; }
+.capability-panel:focus-visible { outline: 3px solid var(--accent); outline-offset: 5px; border-radius: .2rem; }
+.capability-panel :is(h3, h4) { margin: 0 0 1.25rem; font-size: 1.0625rem; font-weight: 550; line-height: 1.5; letter-spacing: -.015em; }
+.roadmap { border-top: 1px solid var(--line); padding-block: 4rem; }
+.roadmap h2, .setup-section h2 { font-size: clamp(1.75rem, 3.2vw, 2.65rem); letter-spacing: -.035em; line-height: 1.2; font-weight: 600; }
+.roadmap > p:last-child, .setup-copy p { max-width: 42rem; margin-top: 1.2rem; color: #626874; line-height: 1.75; }
+.roadmap + .design-section { border-top: 0; padding-top: 0; }
+.proposal-example .feature-status { margin-bottom: 1.2rem; }
+.setup-section { display: grid; grid-template-columns: minmax(0, .85fr) minmax(0, 1.15fr); align-items: center; gap: 2.5rem 5rem; padding-block: 4rem; border-top: 1px solid var(--line); }
+.setup-copy code { color: #454b57; font-size: .9em; white-space: nowrap; }
+.installer { grid-template-areas: "heading commands" "notes commands"; row-gap: 0; }
+.installer h2 { grid-area: heading; align-self: end; }
+.installer .setup-copy { grid-area: notes; align-self: start; }
+.install-examples { grid-area: commands; }
+.install-examples .capability-panel > p { line-height: 1.65; margin-top: 1rem; color: var(--muted); font-size: .875rem; }
+.install-examples a { color: var(--accent); white-space: nowrap; }
+.package-links { display: flex; flex-wrap: wrap; gap: 0 1.5rem; }
+.package-table { width: 100%; border-collapse: collapse; font-size: .9375rem; }
+.package-table caption { text-align: left; padding-bottom: 1.25rem; font-weight: 600; font-size: 1.15rem; letter-spacing: -.015em; }
+.package-table tr { border-bottom: 1px solid var(--line); }
+.package-table th { text-align: left; font-weight: 550; padding: .85rem 0; }
+.package-table thead th { color: var(--muted); font-size: .8125rem; font-weight: 450; }
+.package-table th span { font-weight: 400; margin-left: .25rem; color: var(--muted); }
+.package-table :is(th, td):not(:first-child) { text-align: right; }
+.package-table a { color: var(--accent); display: inline-block; padding-block: .9rem; font-weight: 500; }
+.package-table a:hover, .install-examples a:hover { text-decoration: underline; text-underline-offset: .25em; }
+.compilation-map { margin: 0; min-width: 0; text-align: center; padding: 2rem 1.5rem; background: #f3f5fa; border-radius: .8rem; }
+.compilation-source, .compilation-ir { position: relative; display: flex; flex-direction: column; align-items: center; gap: .5rem; }
+.compilation-source strong { font-size: 2.4rem; font-weight: 660; letter-spacing: -.065em; }
+.compilation-source span, .compilation-ir span { color: #606978; font-size: .75rem; line-height: 1.7; }
+.compilation-ir { margin-top: 3rem; }
+.compilation-ir::before { content: ""; position: absolute; width: 1px; height: 1.9rem; top: -2.45rem; background: #aeb8cc; }
+.compilation-ir code { font-size: 1.125rem; color: #355397; }
+.compilation-targets { list-style: none; padding: 0; margin: 3rem 0 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); position: relative; gap: .75rem; }
+.compilation-targets::before { content: ""; position: absolute; left: calc(16.666% - .25rem); right: calc(16.666% - .25rem); top: -1.3rem; height: 1px; background: #aeb8cc; }
+.compilation-targets::after { content: ""; position: absolute; left: 50%; top: -2.3rem; height: 1rem; width: 1px; background: #aeb8cc; }
+.compilation-targets li { position: relative; display: flex; flex-direction: column; gap: .5rem; padding: .4rem 0 0; min-width: 0; }
+.compilation-targets li::before { content: ""; width: 1px; height: .9rem; background: #aeb8cc; position: absolute; left: 50%; top: -1.3rem; }
+.compilation-targets strong { font-size: .9rem; font-weight: 550; }
+.compilation-targets code { font-size: .6875rem; color: #5a6578; }
+.compilation-map figcaption { margin-top: 1.75rem; font-size: .6875rem; color: #626c7e; }
+.reading-page { padding-bottom: 1.5rem; }
+.page-introduction { padding: 5.5rem 0 5rem; max-width: 52rem; }
+.page-label { color: var(--muted); font-size: .875rem; font-weight: 550; margin-bottom: 1.5rem; }
+.page-introduction h1 { font-size: clamp(3rem, 5.7vw, 5rem); font-weight: 600; line-height: 1.08; letter-spacing: -.052em; }
+.page-introduction h1 span { color: #818793; }
+.page-introduction > p:not(.page-label) { margin-top: 2rem; max-width: 43rem; color: #626874; font-size: 1.1875rem; line-height: 1.75; }
+.download-intro { padding-block: 4rem 3rem; }
+.design-section { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 2rem 5rem; padding: 5rem 0; border-top: 1px solid var(--line); align-items: center; }
+.design-section h2, .page-next h2, .draft-download h2 { font-size: clamp(2rem, 3.3vw, 2.9rem); font-weight: 600; line-height: 1.13; letter-spacing: -.04em; }
+.design-section-copy > p:not(.feature-status) { color: #626874; font-size: 1.0625rem; line-height: 1.8; margin-top: 1.5rem; }
+.design-section-copy .feature-status { margin-bottom: .8rem; }
+.design-section-copy code { font-size: .9em; color: #464d5b; }
+.section-footnote { grid-column: 1 / -1; margin-top: .5rem; font-size: .8125rem; line-height: 1.8; color: var(--muted); max-width: 53rem; }
+.member-section { padding: 5rem 0; border-top: 1px solid var(--line); }
+.page-next { border-top: 1px solid var(--line); padding: 4rem 0; }
+.page-next p { color: var(--muted); font-size: 1.0625rem; line-height: 1.75; margin: 1.25rem 0 1.75rem; max-width: 40rem; }
+.draft-download { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4rem; align-items: center; padding: 3rem; background: var(--surface); border-radius: 1rem; }
+.draft-download h2 { margin-top: .7rem; }
+.draft-download p:not(.feature-status) { color: #626874; line-height: 1.75; font-size: 1.0625rem; max-width: 39rem; margin-top: 1.3rem; }
+.draft-metadata { display: block; color: var(--muted); font-size: .8125rem; margin-top: 1.5rem; }
+.draft-actions { display: flex; flex-direction: column; align-items: center; gap: .6rem; }
+.chapter-section { margin-top: 5rem; }
+.chapter-links { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 4rem; }
+.chapter-link { display: flex; align-items: center; justify-content: space-between; gap: 1.5rem; padding: 1.8rem 0; border-top: 1px solid var(--line); }
+.chapter-link h3 { font-size: 1.2rem; font-weight: 550; line-height: 1.4; letter-spacing: -.02em; }
+.chapter-link p { font-size: .875rem; line-height: 1.7; color: var(--muted); margin-top: .6rem; }
+.chapter-link > span { color: var(--muted); }
+.chapter-link:hover h3, .chapter-link:hover > span { color: var(--accent); }
+.specification-note { padding: 3rem 0 4rem; max-width: 48rem; }
+.specification-note h2 { font-size: 1.5rem; font-weight: 550; line-height: 1.3; letter-spacing: -.025em; }
+.specification-note p { font-size: .9375rem; line-height: 1.85; color: var(--muted); margin-top: 1.2rem; }
+html:lang(zh) :is(.page-introduction h1, .design-section h2, .page-next h2, .draft-download h2) { line-height: 1.23; letter-spacing: -.03em; }
+html:lang(zh) .capability-heading :is(h2, h3) { line-height: 1.2; letter-spacing: -.025em; }
+@media (max-width: 1000px) {
+  .design-section, .setup-section { gap: 2rem 3rem; }
+  .installer { row-gap: 0; }
+  .draft-download { gap: 2rem; padding: 2.25rem; }
+}
+@media (max-width: 800px) {
+  .design-section, .setup-section { grid-template-columns: minmax(0, 1fr); padding-block: 3.5rem; }
+  .installer { grid-template-areas: "heading" "commands" "notes"; row-gap: 1.5rem; }
+  .installer .setup-copy p:first-child { margin-top: 0; }
+  .design-section-copy { max-width: 40rem; }
+  .section-footnote { margin-top: 0; }
+  .draft-download { grid-template-columns: minmax(0, 1fr); }
+  .draft-actions { flex-direction: row; flex-wrap: wrap; gap: 1.5rem; }
+  .capability-content { grid-template-columns: minmax(0, 1fr); gap: 2rem; }
+  .capability-section { padding-block: 3rem; }
+}
+@media (max-width: 600px) {
+  .page-introduction { padding: 3rem 0 3.25rem; }
+  .download-intro { padding-block: 2rem; }
+  .download-intro .clause-link { margin-top: .75rem; }
+  .page-introduction h1 { font-size: clamp(2rem, 9.5vw, 3.5rem); }
+  .page-introduction > p:not(.page-label) { font-size: 1.0625rem; margin-top: 1.5rem; }
+  .page-label { font-size: .8125rem; margin-bottom: 1rem; }
+  .design-section h2, .page-next h2, .draft-download h2 { font-size: 2rem; }
+  .design-section-copy > p:not(.feature-status) { font-size: 1rem; }
+  .roadmap, .setup-section { padding-block: 2.75rem; }
+  .installer { padding-block: 2rem; }
+  .package-table { font-size: .8125rem; }
+  .package-table th span { display: block; margin: .3rem 0 0; }
+  .package-table thead th { font-size: .75rem; }
+  .capability-table th, .capability-table td { padding-inline: .45rem; font-size: .8125rem; }
+  .capability-examples.feature-example { padding: .9rem; }
+  .capability-tab { font-size: .75rem; }
+  .capability-section:lang(en) .capability-tabs { grid-template-columns: repeat(3, minmax(0, 1fr)) minmax(max-content, 1.5fr); }
+  .cpu-examples .capability-tab, .install-examples .capability-tab { padding-inline: .75rem; font-size: .8125rem; }
+  .compilation-map { padding: 1.5rem .85rem; }
+  .compilation-targets { gap: .4rem; }
+  .compilation-targets::before { left: calc(16.666% - .13rem); right: calc(16.666% - .13rem); }
+  .compilation-targets code { font-size: .625rem; }
+  .draft-download { padding: 1.6rem; }
+  .draft-download p:not(.feature-status) { font-size: 1rem; }
+  .chapter-section { margin-top: 3.5rem; }
+  .chapter-links { grid-template-columns: minmax(0, 1fr); }
+  .chapter-link { padding-block: 1.4rem; }
+  .page-next { padding-block: 3rem; }
+}
+</style>
+<link rel="stylesheet" href="../site-header.css">
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
   <header class="site-header">
     <nav class="navigation container" aria-label="Main navigation">
-      <a class="wordmark" href="/" aria-label="Jvav home">Jvav</a>
+      <a class="wordmark" href="../index.html" aria-label="Jvav home">Jvav</a>
       <button class="menu-toggle" type="button" aria-expanded="false" aria-controls="navigation-links" aria-label="Open navigation"><span></span><span></span></button>
       <div class="navigation-links" id="navigation-links">
-        <a href="/">Home</a>
-        <a href="/tour/">Language tour</a>
-        <a href="/design/" aria-current="page">Language design</a>
-        <a href="/specification/">Specification</a>
-        <a class="navigation-external" href="https://github.com/heckerpowered/Jvav" target="_blank" rel="noopener noreferrer">GitHub <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg><span class="sr-only"> (opens in a new tab)</span></a>
+        <a href="../index.html">Home</a>
+        <a href="../tour/index.html">Language tour</a>
+        <a href="index.html" aria-current="page">Language design</a>
+        <a href="../specification/index.html">Specification</a>
+        <a href="../download/index.html">Download</a>
       </div>
+      <a class="navigation-external" href="https://github.com/heckerpowered/Jvav" target="_blank" rel="noopener noreferrer">GitHub <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg><span class="sr-only"> (opens in a new tab)</span></a>
     </nav>
   </header>
   <main class="reading-page container" id="main">
-    <header class="page-introduction"><p class="page-label">Language design</p><h1>Intent, built into<br><span>the language.</span></h1><p>What a computation depends on. What it can change. Which effects it can produce. Jvav makes these intentions part of the language, for people to express and compilers to understand.</p></header>
-    <section class="design-section" id="transitions" aria-labelledby="transitions-heading"><div class="design-section-copy"><h2 id="transitions-heading">See what happens.<br>Before it happens.</h2><p>A <code>transition</code> describes a computation over state whose result you can preview. Work out the next position, the next velocity, or the outcome of an action.</p><p>The same calculation can serve a preview, a simulation, and a real update. Applying its result is an explicit operation: that is when the target state changes.</p><a class="clause-link" href="/#in-practice">Try the movement calculation <span aria-hidden="true">→</span></a></div><div class="feature-example"><pre tabindex="0" aria-label="Try the movement calculation"><code><span class="syntax-keyword">val</span> result = move(entity, 1)
-<span class="syntax-keyword">transition</span>(entity) = result</code></pre><p class="code-explanation">The first line computes the result. The second applies it to the entity. During a preview, the current state is unchanged.</p></div></section>
-    <section class="design-section" id="pure" aria-labelledby="pure-heading"><div class="design-section-copy"><h2 id="pure-heading">Same inputs.<br>Same result.</h2><p>A <code>pure</code> function describes a pure computation. Given the same inputs and context, it always produces the same result, without modifying external state or producing observable side effects.</p><p>The same computation can support previews, simulations, and tests, and directly inform decisions during execution.</p></div><div class="feature-example"><pre tabindex="0" aria-label="Pure computation: calculate distance from speed and time"><code><span class="syntax-keyword">pure</span> <span class="syntax-keyword">fun</span> <span class="syntax-function">distance</span>(
-    speed: <span class="syntax-type">Float</span>,
-    time: <span class="syntax-type">Float</span>
-): <span class="syntax-type">Float</span> {
-    <span class="syntax-keyword">return</span> speed * time
-}</code></pre><p class="code-explanation">Inputs determine the result. A <code>pure</code> function only computes and returns a value. It neither reads hidden state nor changes the outside world.</p></div><p class="section-footnote">When observable behavior is preserved, pure computations can be reordered, shared, combined, or eliminated, and run in parallel where dependencies permit. Optimizations must still respect numerical results, failure, and termination behavior.</p></section>
-    <section class="capability-section member-section" id="capabilities" aria-labelledby="capabilities-heading">
-        <div class="capability-introduction">
-          <div class="capability-heading">
-            <h2 id="capabilities-heading">Start with pure computation.</h2>
-            <p class="capability-lead">Fewer capabilities mean less state to reason about.</p>
-          </div>
-          <p class="capability-description"><code>pure</code> functions depend only on their inputs and return results, making them easier to reuse, test, parallelize, and optimize. Use <code>const</code> when you need to interact with external state while guaranteeing that <code>this</code> stays unchanged. Use <code>mut</code> only when you need to change the object. If you prefer, use <code>auto</code> and let the implementation determine the capabilities it needs.</p>
+    <header class="page-introduction">
+      <p class="page-label">Language design</p>
+      <h1>What can a function<br><span>change?</span></h1>
+      <p>Start with what Mamba checks today. Then explore the proposed language rules for computing an update before applying it.</p>
+    </header>
+
+    <section class="design-section" id="pure" aria-labelledby="pure-heading">
+      <div class="design-section-copy">
+        <p class="feature-status">Implemented in Mamba</p>
+        <h2 id="pure-heading">Same inputs.<br>Same result.</h2>
+        <p>A <code>pure</code> function can depend on its arguments and constants. It can update local variables, use loops and call other pure functions.</p>
+        <p>Each call to <code>sum</code> has its own <code>total</code>. Reading a mutable global or calling <code>println</code> would break the purity rule.</p>
+        <a class="clause-link" href="../tour/index.html#values">Write a pure function <span aria-hidden="true">→</span></a>
+      </div>
+      <div class="feature-example snippet">
+        <div class="code-toolbar">
+          <span>sum.jvav</span>
+          <button class="copy-button" type="button" hidden data-copy="sum" aria-label="Copy code"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V4a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h4"/></svg><span aria-live="polite">Copy</span></button>
         </div>
-        <div class="capability-content">
-          <div class="capability-comparison">
-            <div class="capability-table-wrap" role="region" aria-label="Member access to this and external side effects" tabindex="0">
+        <pre tabindex="0" aria-label="sum.jvav"><code id="sum"><span class="syntax-keyword">pure</span> <span class="syntax-keyword">fun</span> <span class="syntax-function">sum</span>(n: <span class="syntax-type">int</span>): <span class="syntax-type">int</span> {
+    <span class="syntax-keyword">var</span> total = <span class="syntax-number">0</span>
+    <span class="syntax-keyword">for</span> (<span class="syntax-keyword">var</span> i = n; i &gt; <span class="syntax-number">0</span>; i -= <span class="syntax-number">1</span>) {
+        total += i
+    }
+    <span class="syntax-keyword">return</span> total
+}</code></pre>
+        <p class="code-explanation">For <code>sum(10)</code>, the loop adds 10 through 1 and returns <code>55</code>.</p>
+      </div>
+    </section>
+
+    <section class="capability-section" id="capabilities" aria-labelledby="capabilities-heading">
+      <div class="capability-introduction">
+        <div class="capability-heading">
+          <h2 id="capabilities-heading">Start with pure computation.</h2>
+          <p class="capability-lead">Fewer capabilities mean less state to reason about.</p>
+        </div>
+        <p class="capability-description">A counter can print its value without changing it. <code>view</code> allows that method to run on a read-only receiver. <code>pure</code> rules out the output itself. Use <code>mut</code> to require a writable receiver, or omit the access modifier and let Mamba infer it.</p>
+      </div>
+      <div class="capability-content">
+        <div class="capability-comparison">
           <table class="capability-table">
-            <caption class="sr-only">Member access to this and external side effects</caption>
-            <thead><tr><th scope="col">Modifier</th><th scope="col"><code>this</code></th><th scope="col">External effects</th></tr></thead>
+            <caption class="sr-only">Function properties</caption>
+            <thead><tr><th scope="col">Form</th><th scope="col">Applies to</th><th scope="col">Rule</th></tr></thead>
             <tbody>
-              <tr><th scope="row"><code>pure</code></th><td>Read-only</td><td>None</td></tr>
-              <tr><th scope="row"><code>const</code></th><td>Read-only</td><td>Allowed</td></tr>
-              <tr><th scope="row"><code>mut</code></th><td>May mutate</td><td>Allowed</td></tr>
-              <tr><th scope="row"><code>auto</code></th><td>From implementation</td><td>From implementation</td></tr>
+              <tr><th scope="row"><code>pure</code></th><td>Function</td><td>No observable effects</td></tr>
+              <tr><th scope="row"><code>view</code></th><td>Receiver</td><td>Read-only access</td></tr>
+              <tr><th scope="row"><code>mut</code></th><td>Receiver</td><td>Writable access required</td></tr>
+              <tr><th scope="row">Omitted</th><td>Receiver</td><td>Inferred from the body</td></tr>
             </tbody>
           </table>
-        </div>
+          <details class="full-example"><summary>Full example · Counter.jvav</summary><div class="feature-example snippet">
+              <div class="code-toolbar">
+                <span>Counter.jvav</span>
+                <button class="copy-button" type="button" hidden data-copy="counter-code" aria-label="Copy code"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V4a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h4"/></svg><span aria-live="polite">Copy</span></button>
+              </div>
+              <pre tabindex="0" aria-label="Counter.jvav"><code id="counter-code"><span class="syntax-keyword">import</span> std.io
 
-          </div>
-          <div class="capability-examples feature-example" data-capability-examples>
-          <div class="capability-tabs" role="tablist" aria-label="Typical uses of each modifier" hidden>
+<span class="syntax-keyword">pure</span> <span class="syntax-keyword">fun</span> <span class="syntax-function">doubled</span>(value: <span class="syntax-type">int</span>): <span class="syntax-type">int</span> = value * <span class="syntax-number">2</span>
+
+<span class="syntax-keyword">struct</span> <span class="syntax-type">Counter</span> {
+    <span class="syntax-keyword">var</span> value: <span class="syntax-type">int</span>
+
+    <span class="syntax-keyword">view</span> <span class="syntax-keyword">fun</span> <span class="syntax-function">report</span>() {
+        <span class="syntax-function">println</span>(value)
+    }
+
+    <span class="syntax-keyword">mut</span> <span class="syntax-keyword">fun</span> <span class="syntax-function">reset</span>() {
+        value = <span class="syntax-number">0</span>
+    }
+
+    <span class="syntax-keyword">fun</span> <span class="syntax-function">increment</span>() {
+        value += <span class="syntax-number">1</span>
+    }
+}
+
+<span class="syntax-keyword">fun</span> <span class="syntax-function">main</span>(): <span class="syntax-type">int</span> {
+    <span class="syntax-keyword">var</span> count = <span class="syntax-type">Counter</span>(<span class="syntax-number">21</span>)
+    <span class="syntax-function">println</span>(<span class="syntax-function">doubled</span>(count.value))
+    count.<span class="syntax-function">increment</span>()
+    count.<span class="syntax-function">report</span>()
+    count.<span class="syntax-function">reset</span>()
+    count.<span class="syntax-function">report</span>()
+    <span class="syntax-keyword">return</span> <span class="syntax-number">0</span>
+}</code></pre>
+              <p class="code-explanation">Prints <code>42</code>, <code>22</code> and <code>0</code> on separate lines.</p>
+            </div></details>
+        </div>
+        <div class="capability-examples feature-example" data-capability-examples>
+          <div class="capability-tabs" role="tablist" aria-label="Purity and receiver access" hidden>
             <button class="capability-tab" type="button" role="tab" id="capability-tab-pure" aria-controls="capability-example-pure" aria-selected="true" tabindex="0">pure</button>
-            <button class="capability-tab" type="button" role="tab" id="capability-tab-const" aria-controls="capability-example-const" aria-selected="false" tabindex="-1">const</button>
+            <button class="capability-tab" type="button" role="tab" id="capability-tab-view" aria-controls="capability-example-view" aria-selected="false" tabindex="-1">view</button>
             <button class="capability-tab" type="button" role="tab" id="capability-tab-mut" aria-controls="capability-example-mut" aria-selected="false" tabindex="-1">mut</button>
-            <button class="capability-tab" type="button" role="tab" id="capability-tab-auto" aria-controls="capability-example-auto" aria-selected="false" tabindex="-1">auto</button>
+            <button class="capability-tab" type="button" role="tab" id="capability-tab-inferred" aria-controls="capability-example-inferred" aria-selected="false" tabindex="-1">Inferred</button>
           </div>
           <div class="capability-panels">
             <div class="capability-panel" id="capability-example-pure">
-              <h3>Compute a return value</h3>
-              <pre aria-label="pure: Compute a return value"><code><span class="syntax-keyword">pure</span> <span class="syntax-keyword">fun</span> <span class="syntax-function">doubled</span>(): <span class="syntax-type">Int</span> {
-    <span class="syntax-keyword">return</span> value * 2
-}</code></pre>
-              <p class="code-explanation"><code>doubled</code> reads the current value and returns twice that value. It only computes, without changing the object or producing external side effects.</p>
+              <h3>Compute a value</h3>
+              <pre tabindex="0" aria-label="Compute a value"><code><span class="syntax-keyword">pure</span> <span class="syntax-keyword">fun</span> <span class="syntax-function">doubled</span>(value: <span class="syntax-type">int</span>): <span class="syntax-type">int</span> = value * <span class="syntax-number">2</span></code></pre>
+              <p class="code-explanation">This free function takes an integer and returns twice its value. Mamba checks its purity.</p>
             </div>
-            <div class="capability-panel" id="capability-example-const">
-              <h3>Output the current value</h3>
-              <pre aria-label="const: Output the current value"><code><span class="syntax-keyword">const</span> <span class="syntax-keyword">fun</span> <span class="syntax-function">report</span>() {
+            <div class="capability-panel" id="capability-example-view">
+              <h3>Print without changing the count</h3>
+              <pre tabindex="0" aria-label="Print without changing the count"><code><span class="syntax-keyword">view</span> <span class="syntax-keyword">fun</span> <span class="syntax-function">report</span>() {
     <span class="syntax-function">println</span>(value)
 }</code></pre>
-              <p class="code-explanation"><code>report</code> needs to produce output, but does not need to change the current object. It receives only the capabilities it needs.</p>
+              <p class="code-explanation">This method reads the counter. Printing is observable, even though the count stays the same.</p>
             </div>
             <div class="capability-panel" id="capability-example-mut">
-              <h3>Reset object state</h3>
-              <pre aria-label="mut: Reset object state"><code><span class="syntax-keyword">mut</span> <span class="syntax-keyword">fun</span> <span class="syntax-function">reset</span>() {
-    value = 0
+              <h3>Reset a writable counter</h3>
+              <pre tabindex="0" aria-label="Reset a writable counter"><code><span class="syntax-keyword">mut</span> <span class="syntax-keyword">fun</span> <span class="syntax-function">reset</span>() {
+    value = <span class="syntax-number">0</span>
 }</code></pre>
-              <p class="code-explanation"><code>reset</code> sets the current object’s <code>value</code> to zero. When an operation needs to change the object, <code>mut</code> makes that capability explicit.</p>
+              <p class="code-explanation">Calling <code>reset</code> requires a writable counter. The method sets the ordinary field <code>value</code> to zero.</p>
             </div>
-            <div class="capability-panel" id="capability-example-auto">
-              <h3>Let the implementation decide</h3>
-              <pre aria-label="auto: Let the implementation decide"><code><span class="syntax-keyword">auto</span> <span class="syntax-keyword">fun</span> <span class="syntax-function">next</span>(): <span class="syntax-type">Int</span> {
-    <span class="syntax-keyword">return</span> value + 1
+            <div class="capability-panel" id="capability-example-inferred">
+              <h3>Leave access to inference</h3>
+              <pre tabindex="0" aria-label="Leave access to inference"><code><span class="syntax-keyword">fun</span> <span class="syntax-function">increment</span>() {
+    value += <span class="syntax-number">1</span>
 }</code></pre>
-              <p class="code-explanation"><code>next</code> only reads <code>value</code> and returns a result, so it can be inferred as <code>pure</code>. The compiler determines the required capabilities from the implementation.</p>
+              <p class="code-explanation">The assignment to <code>value</code> means this method needs a writable receiver. Mamba infers that requirement from the body.</p>
             </div>
           </div>
         </div>
-        </div>
-        <p class="section-footnote">This is a Jvav member-function design direction. Complete inference and composition rules for classifications such as const and auto are not yet part of the current working draft. Member-function mut is also distinct from mut T on a parameter.</p>
-      </section>
-    <section class="design-section" id="targets" aria-labelledby="targets-heading"><div class="design-section-copy"><p class="feature-status">Compilation targets · Planned</p><h2 id="targets-heading">One codebase.<br>Different runtimes.</h2><p>Jvav plans to support compilation to native code, .NET, JVM, and other targets. Choose the runtime that suits your project without switching languages, rewriting your core logic, or learning a different semantic model.</p><p>Language features such as <code>pure</code>, access capabilities, and state transitions will remain consistent across compilation targets.</p></div><figure class="compilation-map" aria-label="Planned compilation paths">
-      <div class="compilation-source"><strong>Jvav</strong><span>Purity · Capabilities · Transitions</span></div>
-      <div class="compilation-ir"><code>Jvav IR</code><span>Preserve semantics. Lower for each target.</span></div>
-      <ul class="compilation-targets"><li><strong>Native code</strong><code>LLVM IR</code></li><li><strong>.NET</strong><code>CIL (MSIL)</code></li><li><strong>JVM</strong><code>Bytecode</code></li></ul>
-      <figcaption>Planned compilation targets</figcaption>
-    </figure><p class="section-footnote">These are planned compilation targets, not currently available backend claims. They do not imply identical object layouts or automatic interoperability between platforms.</p></section>
-    <section class="page-next"><h2>The details behind the promises.</h2><p>Read the established rules, examples, and open design questions in the working draft.</p><a class="button button-primary" href="/specification/">Explore the specification <span aria-hidden="true">→</span></a></section>
+      </div>
+    </section>
+
+    <section class="design-section" id="targets" aria-labelledby="targets-heading">
+      <div class="design-section-copy">
+        <p class="feature-status">Mamba output formats</p>
+        <h2 id="targets-heading">One function.<br>Three outputs.</h2>
+        <p>Mamba can emit native objects and LLVM IR. It can also turn a function like <code>area</code> into a static method in a JVM class or a .NET assembly.</p>
+        <p>The managed backends each support a subset of the language. Native register operands and calls through C or C++ headers need the native toolchain.</p>
+        <a class="clause-link" href="../tour/index.html#targets">Generate both libraries <span aria-hidden="true">→</span></a>
+      </div>
+      <figure class="compilation-map" aria-label="Output formats for Grid.jvav">
+        <div class="compilation-source"><strong>Grid.jvav</strong><span>area(6, 7)</span></div>
+        <div class="compilation-ir"><code>Mamba</code><span>Choose the output format</span></div>
+        <ul class="compilation-targets">
+          <li><strong>Native</strong><code>Grid.o</code></li>
+          <li><strong>JVM</strong><code>Grid.class</code></li>
+          <li><strong>.NET</strong><code>Grid.dll</code></li>
+        </ul>
+        <figcaption>Object file · JVM bytecode · CIL (MSIL)</figcaption>
+      </figure>
+    </section>
+
+    <section class="roadmap" id="roadmap" aria-labelledby="roadmap-heading">
+      <p class="page-label">Language roadmap</p>
+      <h2 id="roadmap-heading">Under discussion.</h2>
+      <p>The following proposals use provisional notation. They are outside the runnable examples for Mamba v0.1.22.</p>
+    </section>
+
+    <section class="design-section" id="transitions" aria-labelledby="transitions-heading">
+      <div class="design-section-copy">
+        <p class="feature-status">Proposal · §§19–21</p>
+        <h2 id="transitions-heading">See the next move.<br>Choose when to apply it.</h2>
+        <p>A <code>transition</code> would describe a computation over a particular object. You could preview a new position and velocity, keep the result, then apply it to that object later.</p>
+        <p>What if the velocity changes in between? The validity of a saved result is still open under issue O12.</p>
+        <a class="clause-link" href="../documents/J0001R1.pdf#page=126">Read the transitions proposal <span aria-hidden="true">→</span></a>
+      </div>
+      <div class="feature-example proposal-example"><p class="feature-status">Draft notation · illustration only</p><pre tabindex="0" aria-label="Proposed transition"><code><span class="syntax-keyword">val</span> change = <span class="syntax-function">advance</span>(point, <span class="syntax-number">1</span>)
+<span class="syntax-function">transition</span>(point) = change</code></pre>
+        <p class="code-explanation">Only the second line would update <code>point</code>. The caller would still need permission to modify it.</p>
+      </div>
+    </section>
+
+    <section class="specification-note"><h2>Deferred evaluation and context parameters</h2>
+      <p>Sections 22 and 23 explore when to demand a result and how a caller might supply context. Capture and lifetime rules remain open.</p>
+      <a class="clause-link" href="../documents/J0001R1.pdf#page=129" target="_blank" rel="noopener">Read the proposals <span aria-hidden="true">↗</span><span class="sr-only"> (PDF, opens in a new tab)</span></a></section>
+
+    <section class="page-next">
+      <h2>Follow a rule to its source.</h2>
+      <p>The draft groups language rules, library interfaces, proposals and open issues separately.</p>
+      <a class="button button-primary" href="../specification/index.html">Explore the draft <span aria-hidden="true">→</span></a>
+    </section>
   </main>
+
   <footer class="site-footer container">
     <span class="copyright">© 2026 Heckerpowered</span>
     <details class="language-picker">
       <summary aria-label="Site language: English"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg><span>English</span><svg class="icon language-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 14 5-5 5 5"/></svg></summary>
-      <nav class="language-options" aria-label="Choose a language"><a href="/design/" hreflang="en" lang="en" aria-current="page">English<span aria-hidden="true">✓</span></a><a href="/zh/design/" hreflang="zh-Hans" lang="zh-Hans">简体中文</a></nav>
+      <nav class="language-options" aria-label="Choose a language"><a href="index.html" hreflang="en" lang="en" aria-current="page">English<span aria-hidden="true">✓</span></a><a href="../zh/design/index.html" hreflang="zh-Hans" lang="zh-Hans">简体中文</a></nav>
     </details>
   </footer>
+<script>
+(() => {
+  // language.js
+  var translations = {
+    en: {
+      openNavigation: "Open navigation",
+      closeNavigation: "Close navigation",
+      changeColumn: "Preview",
+      appliedColumn: "Applied",
+      computeChange: "Preview the result",
+      applyChange: "Apply change",
+      tryAgain: "Try again",
+      entityInitial: "Preview the next position and velocity without moving the point.",
+      entityComputed: "The result is ready. The point is still at 10.",
+      entityApplied: "The point is now at 15 with a velocity of 5.",
+      copied: "Copied",
+      copiedLabel: "Code copied",
+      selected: "Selected",
+      selectedLabel: "Code selected. Use your browser to copy it.",
+      surfaceInitial: "The surface is the current state.",
+      surfaceComputed: "New shape computed. The surface is unchanged.",
+      surfaceApplied: "Applied. The surface now has the computed shape.",
+      previewShape: "Preview a change",
+      applyShape: "Apply to state",
+      startAgain: "Start again"
+    },
+    zh: {
+      openNavigation: "打开导航",
+      closeNavigation: "关闭导航",
+      changeColumn: "预览值",
+      appliedColumn: "已应用",
+      computeChange: "预览结果",
+      applyChange: "应用变化",
+      tryAgain: "再试一次",
+      entityInitial: "预览下一步的位置和速度，点仍留在原处。",
+      entityComputed: "已算出下一步，点的位置仍为 10。",
+      entityApplied: "变化已应用。当前位置为 15，速度为 5。",
+      copied: "已复制",
+      copiedLabel: "代码已复制",
+      selected: "已选中",
+      selectedLabel: "代码已选中，可使用浏览器复制",
+      surfaceInitial: "曲面表示当前状态。",
+      surfaceComputed: "新形状已计算，原曲面保持不变。",
+      surfaceApplied: "变化已应用，曲面已更新。",
+      previewShape: "预览变化",
+      applyShape: "应用到状态",
+      startAgain: "再试一次"
+    }
+  };
+  var text = translations[document.documentElement.lang.startsWith("zh") ? "zh" : "en"];
+  var languagePicker = document.querySelector(".language-picker");
+  if (languagePicker) {
+    let updateLanguageLinks = function() {
+      for (const link of languageLinks) {
+        const destination = new URL(link.href);
+        destination.search = window.location.search;
+        destination.hash = window.location.hash;
+        link.href = destination.href;
+      }
+    };
+    const languageLinks = languagePicker.querySelectorAll("a[hreflang]");
+    languagePicker.addEventListener("toggle", updateLanguageLinks);
+    window.addEventListener("hashchange", updateLanguageLinks);
+    document.addEventListener("click", (event) => {
+      if (!languagePicker.contains(event.target)) languagePicker.open = false;
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape" || !languagePicker.open) return;
+      languagePicker.open = false;
+      languagePicker.querySelector("summary").focus();
+    });
+    updateLanguageLinks();
+  }
+
+  // navigation.js
+  var navigationToggle = document.querySelector(".menu-toggle");
+  var navigationLinks = document.querySelector("#navigation-links");
+  function setNavigationOpen(open) {
+    navigationToggle.setAttribute("aria-expanded", String(open));
+    navigationToggle.setAttribute("aria-label", open ? text.closeNavigation : text.openNavigation);
+    navigationLinks.classList.toggle("is-open", open);
+  }
+  navigationToggle.addEventListener("click", () => {
+    setNavigationOpen(navigationToggle.getAttribute("aria-expanded") !== "true");
+  });
+  navigationLinks.addEventListener("click", (event) => {
+    if (event.target.closest("a")) setNavigationOpen(false);
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || navigationToggle.getAttribute("aria-expanded") !== "true") return;
+    setNavigationOpen(false);
+    navigationToggle.focus();
+  });
+  document.documentElement.classList.add("has-js");
+
+  // capabilities.js
+  document.querySelectorAll("[data-capability-examples]").forEach((examples) => {
+    const tabList = examples.querySelector('[role="tablist"]');
+    const tabs = Array.from(tabList.querySelectorAll('[role="tab"]'));
+    const panels = tabs.map((tab) => document.getElementById(tab.getAttribute("aria-controls")));
+    function selectTab(selectedTab) {
+      tabs.forEach((tab, index) => {
+        const selected = tab === selectedTab;
+        tab.setAttribute("aria-selected", String(selected));
+        tab.tabIndex = selected ? 0 : -1;
+        panels[index].inert = !selected;
+        panels[index].setAttribute("aria-hidden", String(!selected));
+        panels[index].tabIndex = selected ? 0 : -1;
+      });
+    }
+    tabs.forEach((tab, index) => {
+      panels[index].setAttribute("role", "tabpanel");
+      panels[index].setAttribute("aria-labelledby", tab.id);
+      tab.addEventListener("click", () => selectTab(tab));
+      tab.addEventListener("keydown", (event) => {
+        let nextIndex;
+        switch (event.key) {
+          case "ArrowLeft":
+            nextIndex = (index + tabs.length - 1) % tabs.length;
+            break;
+          case "ArrowRight":
+            nextIndex = (index + 1) % tabs.length;
+            break;
+          case "Home":
+            nextIndex = 0;
+            break;
+          case "End":
+            nextIndex = tabs.length - 1;
+            break;
+          default:
+            return;
+        }
+        event.preventDefault();
+        selectTab(tabs[nextIndex]);
+        tabs[nextIndex].focus();
+      });
+    });
+    selectTab(tabs[0]);
+    examples.classList.add("is-enhanced");
+    tabList.hidden = false;
+  });
+
+  // copy.js
+  for (const button of document.querySelectorAll("[data-copy]")) {
+    const source = document.getElementById(button.dataset.copy);
+    const label = button.querySelector("span");
+    const originalText = label.textContent;
+    const originalLabel = button.getAttribute("aria-label");
+    let reset;
+    button.hidden = false;
+    button.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(source.textContent);
+        label.textContent = text.copied;
+        button.setAttribute("aria-label", text.copiedLabel);
+      } catch {
+        const selection = window.getSelection();
+        const range = document.createRange();
+        range.selectNodeContents(source);
+        selection.removeAllRanges();
+        selection.addRange(range);
+        label.textContent = text.selected;
+        button.setAttribute("aria-label", text.selectedLabel);
+      }
+      clearTimeout(reset);
+      reset = setTimeout(() => {
+        label.textContent = originalText;
+        button.setAttribute("aria-label", originalLabel);
+      }, 2500);
+    });
+  }
+})();
+</script>
 </body>
 </html>

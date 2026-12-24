@@ -1,0 +1,15 @@
+
+.jvav-film {position:relative;display:grid;align-content:center;overflow:hidden;max-height:max(44vw,calc(100svh - var(--site-header-height, 44px)));color:#fff;background:#020307}
+.jvav-screen {position:relative;width:100%;margin:auto;aspect-ratio:16/9}
+.jvav-screen video {display:block;width:100%;height:100%;object-fit:contain;pointer-events:none}
+.jvav-film [hidden] {display:none}
+.jvav-film :focus-visible {outline:2px solid #9ad7fc;outline-offset:-4px}
+.jvav-film .jvav-toggle {position:absolute;inset:0;width:100%;height:100%;border:0;padding:0;background:none;color:white;cursor:pointer}
+.jvav-toggle svg {position:absolute;bottom:clamp(4%,calc(28.125vw - 48svh + 54px),14%);right:3%;width:clamp(35px,4vw,52px);height:auto;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;padding:11px;border-radius:50%;background:#04081b80;opacity:0}
+.jvav-toggle[data-state="play"] svg,.jvav-toggle[data-state="replay"] svg,.jvav-toggle:focus-visible svg {opacity:1}
+.jvav-outro {position:absolute;inset:56% 20% 33%;display:grid;grid-template-columns:repeat(3,1fr)}
+.jvav-outro a {height:100%;border-radius:.5rem}
+.jvav-outro a:hover {background:#a1c5ff16}
+.jvav-film .jvav-transcript:not(:focus){position:absolute;width:1px;height:1px;clip-path:inset(50%);overflow:hidden}
+.jvav-film .jvav-transcript:focus{position:absolute;top:8px;left:8px;background:#020307;color:white;padding:1rem}
+@media(max-width:650px){.jvav-screen{width:100%}.jvav-outro{inset:52% 20% 28%}}

@@ -11,39 +11,413 @@
   <link rel="alternate" hreflang="en" href="https://jvav.heckerpowered.net/visuals/">
   <link rel="alternate" hreflang="zh-Hans" href="https://jvav.heckerpowered.net/zh/visuals/">
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%2317191e'/%3E%3Cpath d='M39 15v26c0 8-5 12-13 12-5 0-9-2-12-5l6-6c2 2 3 3 6 3 4 0 5-2 5-5V15z' fill='white'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/styles.css">
-  <link rel="stylesheet" href="/surface.css">
-  <link rel="stylesheet" href="/visual-art.css">
-  <link rel="stylesheet" href="/visuals/directions.css">
-  <script src="/navigation.js" type="module"></script>
-  <script src="/surface.js" type="module"></script>
+  <style>
+:root {
+  color-scheme: light;
+  --ink: #17191e;
+  --muted: #676b76;
+  --line: #e2e4e8;
+  --surface: #f5f6f8;
+  --accent: #3159d9;
+  --mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 100%;
+  color: var(--ink);
+  background: #fff;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; scroll-padding-top: 6rem; }
+body { margin: 0; }
+a { color: inherit; text-decoration: none; }
+button { font: inherit; cursor: pointer; }
+button, a { -webkit-tap-highlight-color: transparent; touch-action: manipulation; }
+button:focus-visible, a:focus-visible, pre:focus-visible, summary:focus-visible { outline: 3px solid var(--accent); outline-offset: 5px; }
+button:active, .button:active { transform: scale(.975); }
+button, .button { transition: background-color .18s ease, color .18s ease, transform .12s ease; }
+[hidden] { display: none !important; }
+::selection { color: var(--ink); background: #dce4ff; }
+h1, h2, h3, p { margin: 0; }
+code, pre { font-family: var(--mono); }
+.container { width: min(75rem, calc(100% - 6rem)); margin-inline: auto; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.skip-link { position: fixed; z-index: 30; top: 1rem; left: 1rem; padding: .8rem 1rem; border-radius: .5rem; color: white; background: var(--ink); transform: translateY(-180%); }
+.skip-link:focus { transform: none; }
+.icon { width: 1.1rem; height: 1.1rem; flex: 0 0 auto; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+main p, .feature-copy h3 { overflow-wrap: anywhere; }
+h1, h2, h3 { text-wrap: balance; }
+.hero { text-align: center; padding-top: 5.25rem; padding-bottom: 4.5rem; }
+.hero-language-name { color: #626774; font-size: .9375rem; font-weight: 500; line-height: 1.5; }
+.hero h1 { font-size: clamp(3.2rem, 6.5vw, 5.6rem); font-weight: 620; line-height: 1.055; letter-spacing: -.055em; margin-top: 1.7rem; }
+.hero h1 span { color: #8a8e98; }
+.hero-description { color: var(--muted); font-size: 1.1875rem; line-height: 1.65; letter-spacing: -.014em; margin: 1.9rem auto 0; max-width: 43rem; }
+.hero-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 1.9rem; margin-top: 2rem; }
+.hero-actions > a { white-space: nowrap; }
+.button { min-height: 3.15rem; border: 0; padding: .8rem 1.45rem; border-radius: 999px; font-size: .9rem; font-weight: 550; display: inline-flex; justify-content: center; align-items: center; gap: .85rem; line-height: 1.4; }
+.button-primary { color: white; background: var(--ink); }
+.button-primary:hover { background: #353943; }
+.button-light { background: white; color: var(--ink); }
+.button-light:hover { background: #e1e5ed; }
+.text-link { display: inline-flex; align-items: center; justify-content: center; gap: .4rem; min-height: 2.75rem; font-size: .9rem; font-weight: 550; }
+.text-link:hover { color: var(--accent); }
+.hero-status { color: var(--muted); font-size: .8125rem; margin-top: 1.6rem; }
+.hero-status a:hover { color: var(--accent); }
+.hero-status > [aria-hidden] { margin-inline: .3rem; }
+.hero-credit { display: inline-block; }
+.hero h1[lang="en"] { line-height: 1.055; letter-spacing: -.045em; }
+.practice-section { padding-block: 4rem; border-top: 1px solid var(--line); }
+.preview-link { flex-shrink: 0; }
+.section-introduction { max-width: 45rem; margin-bottom: 2.5rem; }
+.section-introduction h2 { font-size: clamp(2.3rem, 4.5vw, 3.7rem); line-height: 1.08; letter-spacing: -.045em; font-weight: 610; }
+.section-introduction p { max-width: 42rem; margin-top: 1.2rem; font-size: 1.125rem; line-height: 1.6; color: var(--muted); }
+.transition-lab { display: grid; grid-template-columns: minmax(0, 1.14fr) minmax(0, 1fr); border: 1px solid var(--line); border-radius: 1.5rem; overflow: hidden; box-shadow: 0 18px 60px -35px rgb(25 35 60 / .17); }
+.code-pane { background: #14161c; color: #e4e6ed; padding: 1.3rem 1.8rem 1.5rem; min-width: 0; }
+.code-toolbar { display: flex; justify-content: space-between; align-items: center; font-family: var(--mono); font-size: .8125rem; color: #aeb4c3; }
+.copy-button { border: 0; background: transparent; color: #bbc0ce; display: flex; align-items: center; gap: .5rem; min-height: 2.75rem; padding: .5rem 0 .5rem .8rem; font-family: inherit; font-size: .875rem; }
+.copy-button:hover { color: white; }
+.copy-button .icon { width: .9rem; height: .9rem; }
+.code-pane pre { margin: 1.05rem 0 1.8rem; font-size: .875rem; line-height: 1.85; overflow-x: auto; padding-bottom: .25rem; tab-size: 4; scrollbar-width: thin; }
+.syntax-keyword { color: #c1acff; }
+.syntax-function { color: #a9d8ed; }
+.syntax-type { color: #eacb91; }
+.syntax-number { color: #b3d4a0; }
+.syntax-comment { color: #919aaf; }
+.snippet .code-toolbar { gap: .5rem; margin-bottom: .85rem; }
+.snippet .code-toolbar > span { overflow-wrap: anywhere; }
+.snippet .copy-button { flex-shrink: 0; }
+.code-pane.snippet { border-radius: .85rem; }
+.transition-lab .code-pane { border-radius: 0; }
+.snippet pre { margin: 0; }
+.code-pane .code-explanation { color: #b9bfcd; border-color: #343945; }
+.code-pane .code-explanation code { color: #c4dcff; }
+.code-pane.snippet pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.feature-example .code-toolbar, .feature-example .copy-button { color: #596070; }
+.feature-example .copy-button:hover { color: var(--accent); }
+.feature-example .syntax-number { color: #287053; }
+.feature-example.snippet { padding-top: 1rem; }
+.state-pane { align-self: center; min-width: 0; padding: 2.5rem 2.6rem 2rem; }
+.state-pane h3 { font-size: clamp(1.6rem, 2.1vw, 2rem); line-height: 1.2; font-weight: 620; letter-spacing: -.035em; }
+.state-description { font-size: 1rem; line-height: 1.65; color: var(--muted); margin-top: .85rem; }
+.state-description code { color: #404652; font-size: .9em; }
+.state-table-label { display: flex; align-items: center; justify-content: space-between; margin-top: 1.7rem; margin-bottom: .7rem; font-size: .75rem; color: var(--muted); }
+.state-table-label code { color: var(--ink); font-size: .875rem; }
+.state-table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.state-table thead { border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+.state-table th { font-weight: 450; }
+.state-table thead th { padding: .65rem 0; font-size: .875rem; color: var(--muted); text-align: right; }
+.state-table thead th:first-child { text-align: left; }
+.state-table tbody th { font-family: var(--mono); text-align: left; font-size: .875rem; padding-block: .7rem; }
+.state-table td { font-family: var(--mono); text-align: right; font-size: 1.1rem; padding-block: .6rem; }
+.state-table .change-value { color: var(--accent); }
+.demo-controls { display: flex; align-items: center; gap: 1.1rem; margin-top: 1.3rem; }
+.demo-controls .button { min-height: 2.8rem; font-size: .875rem; padding-inline: 1.1rem; }
+.reset-button { border: 0; background: none; min-height: 2.75rem; padding: .5rem; font-size: .875rem; color: var(--muted); }
+.reset-button:hover { color: var(--ink); }
+.demo-status { margin-top: .9rem; color: var(--muted); font-size: .875rem; line-height: 1.6; min-height: 2.8rem; }
+.example-caption { display: flex; justify-content: space-between; gap: 1rem; color: var(--muted); font-size: .8125rem; margin-top: 1rem; line-height: 1.6; }
+.example-caption a:hover { color: var(--ink); }
+.language-section { padding-top: 1.25rem; padding-bottom: 0; }
+.section-heading { font-size: clamp(2.7rem, 4.7vw, 4.4rem); line-height: 1.08; font-weight: 610; letter-spacing: -.052em; margin-top: 1.25rem; }
+.language-feature { display: grid; grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr); gap: 4.5rem; align-items: center; padding-block: 4.5rem; border-top: 1px solid var(--line); }
+.feature-copy h3 { font-size: clamp(1.85rem, 3.1vw, 2.75rem); letter-spacing: -.043em; line-height: 1.12; font-weight: 600; }
+.feature-copy p { margin-top: 1.25rem; font-size: 1rem; line-height: 1.75; color: var(--muted); max-width: 29rem; }
+.feature-copy p code { font-size: .88em; color: #454b57; }
+.clause-link { display: inline-block; margin-top: 1.25rem; padding-block: .4rem; font-size: .875rem; font-weight: 500; }
+.clause-link > span:first-child { margin-left: .35rem; }
+.clause-link:hover { color: var(--accent); }
+.feature-example { min-width: 0; background: var(--surface); border-radius: .8rem; padding: 1.8rem 2rem; }
+.feature-example pre { overflow-x: auto; font-size: .875rem; line-height: 1.8; padding-bottom: .3rem; margin: 0; scrollbar-width: thin; }
+.feature-example .syntax-keyword { color: #7145a6; }
+.feature-example .syntax-type { color: #865a24; }
+.feature-example .syntax-function { color: #285c93; }
+.swap-result { display: flex; justify-content: space-between; gap: 1rem; align-items: center; border-top: 1px solid #dde0e6; padding-top: 1.25rem; margin-top: 1.4rem; }
+.swap-result > div { display: flex; flex-direction: column; gap: .45rem; }
+.swap-result > div > span { color: var(--muted); font-size: .8125rem; }
+.swap-result code { font-size: .875rem; }
+.swap-result > .icon { color: #8a91a0; }
+.code-explanation { font-size: .875rem; line-height: 1.65; color: var(--muted); margin-top: 1.5rem; padding-top: 1.25rem; border-top: 1px solid #dde0e6; }
+.code-explanation code { color: #454b57; font-size: .92em; }
+.modifier-reference { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 2rem; margin: 0; padding-top: 2rem; border-top: 1px solid var(--line); }
+.modifier-reference dt { font-size: .9375rem; }
+.modifier-reference dd { color: var(--muted); margin: .75rem 0 0; font-size: .875rem; line-height: 1.65; }
+.design-note { margin-top: 2rem; font-size: .8125rem; line-height: 1.7; color: var(--muted); max-width: 39rem; }
+.specification-section { background: #16191f; color: white; padding-block: 6.5rem; overflow: hidden; }
+.specification-inner { display: grid; grid-template-columns: 1fr 1fr; align-items: center; gap: 7rem; }
+.specification-copy .section-heading { margin-top: 0; }
+.specification-copy p { font-size: 1.0625rem; line-height: 1.65; color: #b6bdca; max-width: 27rem; margin: 1.6rem 0 2rem; }
+.download-link { display: inline-block; padding: .75rem; margin-left: .6rem; font-size: .875rem; color: #d2d7e1; }
+.download-link:hover { color: white; }
+.document-preview { background: #fff; color: var(--ink); display: flex; flex-direction: column; aspect-ratio: .83; width: min(100%, 25rem); padding: 2rem 2.2rem 1.5rem; justify-self: center; box-shadow: 0 25px 50px rgb(0 0 0 / .2); transition: transform .24s ease; }
+.document-preview:hover { transform: translateY(-5px); }
+.document-number { font-size: .8125rem; font-weight: 650; letter-spacing: -.02em; }
+.document-title { display: block; font-size: clamp(3rem, 5.4vw, 4.8rem); line-height: 1; font-weight: 650; letter-spacing: -.06em; margin-top: 3.5rem; }
+.document-title > span { display: block; font-size: 1.45rem; font-weight: 450; line-height: 1.3; letter-spacing: -.025em; margin-top: 1.2rem; max-width: 12rem; }
+.document-edition { display: block; margin-top: auto; padding-top: 3rem; font-size: .75rem; font-weight: 600; line-height: 1.8; letter-spacing: .01em; }
+.document-footer { display: flex; justify-content: space-between; font-size: .75rem; color: var(--muted); border-top: 1px solid var(--line); padding-top: 1rem; margin-top: 1.4rem; }
+.document-footer > span > span { margin-left: 1rem; }
+.site-footer { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 1rem; align-items: center; padding-block: 1.6rem; font-size: .8125rem; color: var(--muted); }
+.copyright { line-height: 1.6; }
+.language-picker { position: relative; color: var(--ink); }
+.language-picker summary { display: flex; align-items: center; gap: .55rem; min-height: 2.75rem; padding: .5rem 0 .5rem .5rem; cursor: pointer; list-style: none; }
+.language-picker summary::-webkit-details-marker { display: none; }
+.language-picker summary:hover { color: var(--accent); }
+.language-chevron { width: .8rem; height: .8rem; margin-left: .1rem; transition: transform .18s ease; }
+.language-picker[open] .language-chevron { transform: rotate(180deg); }
+.language-options { position: absolute; z-index: 25; right: 0; bottom: calc(100% + .5rem); min-width: 11rem; padding: .4rem; border: 1px solid var(--line); border-radius: .8rem; background: white; box-shadow: 0 8px 32px rgb(23 25 30 / .10); }
+.language-options a { display: flex; align-items: center; justify-content: space-between; gap: 1rem; min-height: 2.75rem; padding: .65rem .8rem; border-radius: .45rem; font-size: .875rem; }
+.language-options a:hover, .language-options a:focus-visible { background: var(--surface); }
+.language-options [aria-current="page"] { font-weight: 600; }
+html:lang(zh) { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; }
+html:lang(zh) .hero h1 { letter-spacing: -.035em; line-height: 1.22; }
+html:lang(zh) .section-heading, html:lang(zh) .section-introduction h2, html:lang(zh) .feature-copy h3 { letter-spacing: -.025em; line-height: 1.2; }
+html:lang(zh) .hero-description, html:lang(zh) .feature-copy p, html:lang(zh) .specification-copy p { line-height: 1.85; }
+@media (max-width: 1100px) {
+  .container { width: min(75rem, calc(100% - 4rem)); }
+  .code-pane { padding-inline: 1.4rem; }
+  .state-pane { padding-inline: 1.7rem; }
+  .specification-inner { gap: 4rem; }
+  .language-feature { gap: 2.5rem; }
+  .feature-example { padding-inline: 1.5rem; }
+}
+@media (min-width: 761px) and (max-width: 940px) {
+}
+@media (max-width: 800px) {
+  .transition-lab { grid-template-columns: minmax(0, 1fr); }
+  .code-pane { padding: 1.25rem 1.6rem 1.5rem; }
+  .code-pane pre { font-size: .875rem; }
+  .state-pane { padding: 2rem 2rem 1.6rem; }
+  .state-table { max-width: none; }
+  .state-table-label { margin-top: 1.5rem; }
+  .demo-status { min-height: 1.3rem; }
+  .specification-inner { gap: 2.5rem; }
+  .specification-copy .section-heading { font-size: 3rem; }
+  .document-preview { padding: 1.6rem; }
+  .document-title { margin-top: 2.5rem; }
+  .document-title > span { font-size: 1.2rem; }
+  .document-edition { padding-top: 2rem; }
+  .language-feature { grid-template-columns: minmax(0, 1fr); gap: 2rem; padding-block: 3rem; }
+  .feature-copy p { max-width: 36rem; }
+  .modifier-reference { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 760px) {
+  .container { width: calc(100% - 2.5rem); }
+}
+@media (max-width: 600px) {
+  .hero { padding-top: 3.5rem; padding-bottom: 3.75rem; }
+  .hero-language-name { font-size: .875rem; }
+  .hero h1 { font-size: clamp(1.8rem, 8.7vw, 3.3rem); letter-spacing: -.045em; margin-top: 1.4rem; line-height: 1.08; }
+  .hero-description { font-size: 1rem; margin-top: 1.4rem; line-height: 1.65; }
+  .hero-description br { display: none; }
+  .hero-actions { gap: .8rem 1.15rem; margin-top: 1.7rem; }
+  .hero-actions .button { min-height: 2.95rem; font-size: .875rem; padding-inline: 1.1rem; gap: .6rem; }
+  .text-link { font-size: .875rem; }
+  .hero-status { font-size: .75rem; line-height: 1.7; }
+  .hero-status > [aria-hidden] { display: none; }
+  .hero-credit { display: block; margin-top: .25rem; }
+  .transition-lab { border-radius: 1rem; }
+  .code-pane { padding-inline: 1.1rem; }
+  .snippet pre, .feature-example pre { font-size: .8125rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .snippet .code-toolbar { font-size: .75rem; }
+  .state-pane { padding: 1.8rem 1.4rem 1.4rem; }
+  .state-pane h3 { font-size: 1.75rem; }
+  .practice-section { padding-block: 3rem; }
+  .section-introduction { margin-bottom: 1.75rem; }
+  .section-introduction h2 { font-size: clamp(2rem, 8.5vw, 2.5rem); }
+  .section-introduction p { font-size: 1rem; }
+  .example-caption { flex-direction: column; gap: .2rem; font-size: .75rem; }
+  .language-section { padding-top: .25rem; }
+  .section-heading { font-size: 2.75rem; }
+  .feature-copy h3 { font-size: 2rem; }
+  .feature-example { padding: 1.4rem 1.2rem; }
+  .swap-result { gap: .75rem; }
+  .swap-result code { font-size: .8125rem; }
+  .swap-result > div > span { font-size: .75rem; }
+  .modifier-reference { column-gap: 1.4rem; }
+  .specification-section { padding-block: 4rem; }
+  .specification-inner { grid-template-columns: 1fr; gap: 3rem; }
+  .specification-copy .section-heading { font-size: 3rem; }
+  .specification-copy p { font-size: 1rem; }
+  .document-preview { width: min(100%, 21rem); aspect-ratio: .83; padding: 1.8rem; }
+  .document-title { font-size: 4.2rem; }
+  .document-title > span { font-size: 1.5rem; }
+  .site-footer { padding-block: 1.25rem; font-size: .75rem; }
+  .language-picker summary { gap: .4rem; }
+}
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  *, *::before, *::after { transition: none !important; animation: none !important; }
+  .document-preview:hover, button:active, .button:active { transform: none; }
+}
+@media (prefers-contrast: more) {
+  :root { --muted: #3c424e; --line: #777d88; }
+  .hero h1 span { color: #5a6070; }
+}
+</style>
+  <style>
+.hero { padding-top: 2.75rem; padding-bottom: 3.5rem; }
+.hero h1 { margin-top: 1.2rem; }
+.hero-description { margin-top: 1.35rem; }
+.hero-actions { margin-top: 1.45rem; }
+.hero-status { margin-top: 1.75rem; }
+.state-art { margin: .25rem 0 0; text-align: left; }
+.state-art-scene { position: relative; width: 100%; aspect-ratio: 3.2; isolation: isolate; background: radial-gradient(ellipse at 50% 58%, #edf4ff 0%, #f8faff 38%, #fff 72%); }
+.state-art-canvas, .state-art-outline { position: absolute; inset: 0; display: block; width: 100%; height: 100%; pointer-events: none; }
+.state-art-canvas { z-index: 1; }
+.state-art-outline { z-index: 2; overflow: visible; }
+.state-art[data-renderer="webgl"] .state-art-fallback { display: none; }
+.state-art[data-renderer="webgl"] .state-art-preview-area { fill: none; }
+.state-art-fallback { fill-rule: evenodd; }
+.state-art-contours { fill: none; stroke: #ebf7ff; stroke-opacity: .65; stroke-width: 1.2; }
+.state-art-preview-area { stroke: #94b0e7; stroke-width: 1; stroke-opacity: .6; }
+.state-art-footer { display: flex; align-items: center; justify-content: space-between; gap: 1.5rem; padding: .5rem 2rem 0; color: var(--muted); font-size: .8125rem; line-height: 1.6; }
+.state-art-controls { display: flex; align-items: center; gap: 1rem; flex-shrink: 0; }
+.surface-action, .surface-reset { border: 0; background: transparent; min-height: 2.75rem; padding: .5rem 0; font-size: .875rem; }
+.surface-action { color: #384f9d; font-weight: 550; display: flex; align-items: center; gap: .65rem; }
+.surface-action:hover { color: #172964; }
+.surface-reset { color: var(--muted); padding-inline: .25rem; }
+.surface-reset:hover { color: var(--ink); }
+.state-art[data-stage="initial"] .surface-reset { visibility: hidden; }
+@media (max-width: 600px) {
+  .hero { padding-top: 2.5rem; }
+  .state-art { margin-top: 1rem; }
+  .state-art-scene { aspect-ratio: 2.1; }
+  .state-art-footer { padding-inline: 0; flex-direction: column; gap: .2rem; text-align: center; }
+  .state-art-controls { justify-content: center; }
+  .surface-action, .surface-reset { min-height: 2.75rem; }
+}
+@media (prefers-contrast: more) {
+  .state-art-preview-area { stroke: #35468f; stroke-width: 2; stroke-opacity: 1; }
+  .state-art-contours { stroke-opacity: .7; }
+}
+</style>
+  <style>
+.hero[data-visual] { padding: 3.75rem clamp(1.25rem, 4vw, 3.75rem) 2rem; margin-top: 1rem; }
+.hero[data-visual] .state-art { margin-top: 1rem; }
+.hero[data-visual] .hero-status { margin-top: 1.25rem; }
+.state-art[data-visual] .state-art-scene { aspect-ratio: 2.85; background: none; }
+.visual-scene-svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; pointer-events: none; overflow: visible; }
+.visual-proposal { opacity: 0; transition: opacity .35s ease, transform .65s cubic-bezier(.22, .7, .2, 1); }
+.state-art[data-stage="computed"] .visual-proposal { opacity: 1; }
+.hero[data-visual] .state-art-footer { padding-inline: 0; }
+
+.hero[data-visual="imprint"] { background: #f5f2e9; color: #213f3a; text-align: left; }
+.hero[data-visual="imprint"] :is(h1, .hero-heading) { font-family: Georgia, "Songti SC", "Noto Serif CJK SC", serif; font-weight: 400; letter-spacing: -.05em; line-height: 1.12; }
+.hero[data-visual="imprint"] :is(h1, .hero-heading) span { color: #70817a; font-style: italic; }
+.hero[data-visual="imprint"] .hero-language-name { color: #667069; }
+.hero[data-visual="imprint"] .hero-description { margin-left: 0; color: #626b61; }
+.hero[data-visual="imprint"] .hero-actions { justify-content: flex-start; }
+.hero[data-visual="imprint"] .button-primary { background: #264940; border-radius: .2rem; }
+.hero[data-visual="imprint"] .state-art-footer, .hero[data-visual="imprint"] .hero-status { color: #6a6d60; }
+.hero[data-visual="imprint"] .surface-action { color: #25483e; }
+.imprint-change { opacity: 0; transition: opacity .45s ease; }
+.imprint-proposal { transform: translate(28px, -55px); }
+.state-art[data-stage="computed"] .imprint-proposal { transform: translate(18px, -36px); }
+.state-art[data-stage="applied"] .imprint-proposal { transform: translate(0, 0); }
+.state-art[data-stage="applied"] .imprint-change { opacity: 1; }
+
+.hero[data-visual="optics"] { background: #10181b; color: #f7faf4; }
+.hero[data-visual="optics"] :is(h1, .hero-heading) { font-weight: 500; letter-spacing: -.05em; }
+.hero[data-visual="optics"] :is(h1, .hero-heading) span { color: #b3c5bc; }
+.hero[data-visual="optics"] .hero-language-name, .hero[data-visual="optics"] .hero-description { color: #afbbb5; }
+.hero[data-visual="optics"] .button-primary { background: #e9f1e6; color: #13201b; }
+.hero[data-visual="optics"] .text-link:hover { color: #c9efce; }
+.hero[data-visual="optics"] .state-art-footer, .hero[data-visual="optics"] .hero-status, .hero[data-visual="optics"] .surface-reset { color: #afbbb5; }
+.hero[data-visual="optics"] .surface-action { color: #d5eccd; }
+.optics-current, .optics-turning, .optics-proposal, .optics-mirror-proposal { transform-origin: 865px 175px; }
+.optics-current, .optics-turning { transition: transform .8s cubic-bezier(.22, .7, .2, 1); }
+.optics-proposal { transform: rotate(-26deg); }
+.optics-mirror-proposal { transform: rotate(-13deg); }
+.state-art[data-stage="applied"] .optics-current { transform: rotate(-26deg); }
+.state-art[data-stage="applied"] .optics-turning { transform: rotate(-13deg); }
+
+.hero[data-visual="pixels"] { background: #edf0f2; color: #14262b; }
+.hero[data-visual="pixels"] :is(h1, .hero-heading) { font-weight: 780; letter-spacing: -.065em; line-height: 1.05; }
+.hero[data-visual="pixels"] :is(h1, .hero-heading) span { color: #3866cb; }
+.hero[data-visual="pixels"] .hero-language-name { font-family: var(--mono); font-size: .8125rem; color: #435761; }
+.hero[data-visual="pixels"] .hero-description { color: #5b6870; }
+.hero[data-visual="pixels"] .button-primary { border-radius: .25rem; background: #14262b; }
+.hero[data-visual="pixels"] .surface-action { color: #254c9c; }
+.pixels-moving { transform: translateY(-58px); transition: transform .65s cubic-bezier(.22, .7, .2, 1); }
+.state-art[data-stage="applied"] .pixels-moving { transform: translateY(0); }
+
+@media (max-width: 600px) {
+  .hero[data-visual] { margin-top: .25rem; padding-top: 2.5rem; }
+  .hero[data-visual] :is(h1, .hero-heading) { font-size: clamp(1.7rem, 7.8vw, 2.9rem); }
+  .hero[data-visual="imprint"] .hero-actions { justify-content: flex-start; gap: 1rem; }
+  .state-art[data-visual] .state-art-scene { aspect-ratio: 2.1; }
+  .hero[data-visual] .state-art-footer { gap: .3rem; }
+  .hero[data-visual] .state-art-controls { position: relative; }
+  .hero[data-visual] .state-art[data-stage="initial"] .surface-reset { display: none; }
+}
+@media (prefers-contrast: more) {
+  .hero[data-visual="imprint"] .hero-description, .hero[data-visual="imprint"] .state-art-footer { color: #39443a; }
+  .hero[data-visual="optics"] .hero-description, .hero[data-visual="optics"] .state-art-footer { color: #e0e8e1; }
+}
+</style>
+  <style>
+.visual-directions { padding-block: 4rem 3rem; }
+.directions-heading { max-width: 44rem; margin-bottom: 4.5rem; }
+.directions-heading h1 { font-size: clamp(2.5rem, 5vw, 4rem); font-weight: 600; letter-spacing: -.045em; line-height: 1.2; }
+.directions-heading p { margin-top: 1.25rem; font-size: 1.0625rem; line-height: 1.85; color: var(--muted); }
+.direction-jumps { display: flex; flex-wrap: wrap; column-gap: 2rem; row-gap: .5rem; margin-top: 1.6rem; }
+.direction-jumps a { display: flex; align-items: center; gap: 1rem; min-height: 2.75rem; font-size: .875rem; }
+.direction-jumps a:hover { color: var(--accent); }
+.visual-direction + .visual-direction { margin-top: 5rem; }
+.direction-description { display: flex; align-items: flex-end; justify-content: space-between; gap: 2rem; padding-top: 1.5rem; border-top: 1px solid var(--line); margin-bottom: 1.5rem; }
+.direction-description h2 { font-size: 1.6rem; font-weight: 600; letter-spacing: -.03em; }
+.direction-description p { margin-top: .7rem; color: var(--muted); line-height: 1.7; font-size: .9375rem; }
+.direction-description .text-link { flex-shrink: 0; }
+.direction-preview { margin-top: 0 !important; }
+.direction-preview .hero-heading { font-size: clamp(2.5rem, 6vw, 5.3rem); margin-top: 1.2rem; }
+.direction-preview .hero-description { font-size: 1.0625rem; }
+.direction-preview .state-art-footer { font-size: .75rem; }
+.previous-studies { display: inline-flex; align-items: center; gap: 1rem; margin-top: 3rem; min-height: 2.75rem; color: var(--muted); font-size: .875rem; }
+.previous-studies:hover { color: var(--ink); }
+.visual-directions + .site-footer { border-top: 1px solid var(--line); }
+@media (max-width: 700px) {
+  .visual-directions { padding-top: 2.5rem; }
+  .directions-heading { margin-bottom: 2.75rem; }
+  .direction-description { flex-direction: column; align-items: flex-start; gap: .4rem; }
+  .direction-preview .hero-heading { font-size: clamp(1.55rem, 6.7vw, 2.7rem); }
+  .direction-preview .hero-description { font-size: .9375rem; }
+  .visual-direction + .visual-direction { margin-top: 3rem; }
+  .direction-preview .hero-actions { gap: .65rem 1rem; }
+  .direction-preview .hero-actions .button { padding-inline: 1rem; font-size: .8125rem; }
+  .direction-preview .text-link { font-size: .8125rem; }
+  .direction-preview .state-art-footer { flex-direction: column; align-items: center; text-align: center; }
+}
+</style>
+<link rel="stylesheet" href="../../site-header.css">
 </head>
 <body>
   <a class="skip-link" href="#main">跳至正文</a>
   <header class="site-header">
     <nav class="navigation container" aria-label="主导航">
-      <a class="wordmark" href="/zh/" aria-label="Jvav 首页">Jvav</a>
+      <a class="wordmark" href="../index.html" aria-label="Jvav 首页">Jvav</a>
       <button class="menu-toggle" type="button" aria-expanded="false" aria-controls="navigation-links" aria-label="打开导航"><span></span><span></span></button>
       <div class="navigation-links" id="navigation-links">
-        <a href="/zh/">首页</a>
-        <a href="/zh/tour/">语言导览</a>
-        <a href="/zh/design/">语言设计</a>
-        <a href="/zh/specification/">语言规范</a>
-        <a class="navigation-external" href="https://github.com/heckerpowered/Jvav" target="_blank" rel="noopener noreferrer">GitHub <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg><span class="sr-only">（在新标签页打开）</span></a>
+        <a href="../index.html">首页</a>
+        <a href="../tour/index.html">语言导览</a>
+        <a href="../design/index.html">语言设计</a>
+        <a href="../specification/index.html">语言规范</a>
+        <a href="../download/index.html">下载</a>
       </div>
+      <a class="navigation-external" href="https://github.com/heckerpowered/Jvav" target="_blank" rel="noopener noreferrer">GitHub <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg><span class="sr-only">（在新标签页打开）</span></a>
     </nav>
   </header>
   <main class="visual-directions container" id="main">
     <header class="directions-heading"><h1>三种视觉方向。</h1><p>从材质、排印和构图出发，重新理解 Jvav 的首屏。每个方向都保留“计算变化，再决定何时应用”的交互。</p><nav class="direction-jumps" aria-label="视觉方向"><a href="#imprint">纸面印记<span aria-hidden="true">↓</span></a><a href="#optics">光学叠影<span aria-hidden="true">↓</span></a><a href="#pixels">像素排布<span aria-hidden="true">↓</span></a></nav></header>
     <article class="visual-direction" id="imprint" aria-labelledby="direction-imprint">
-      <header class="direction-description"><div><h2 id="direction-imprint">纸面印记</h2><p>纸张、油墨与衬线排印，构图更偏印刷海报。</p></div><a class="text-link" href="/zh/?visual=imprint#main" aria-label="纸面印记：在首页预览">在首页预览 <span aria-hidden="true">↗</span></a></header>
+      <header class="direction-description"><div><h2 id="direction-imprint">纸面印记</h2><p>纸张、油墨与衬线排印，构图更偏印刷海报。</p></div><a class="text-link" href="../index.html?visual=imprint#main" aria-label="纸面印记：在首页预览">在首页预览 <span aria-hidden="true">↗</span></a></header>
       <section class="hero direction-preview" data-visual="imprint" aria-labelledby="headline-imprint">
       <p class="hero-language-name">Jvav 编程语言</p>
       <h3 class="hero-heading" id="headline-imprint">形式的纯粹<br><span>功能的纯粹</span></h3>
       <p class="hero-description">语义清晰，计算纯粹，副作用显式。</p>
       <div class="hero-actions">
-        <a class="button button-primary" href="/zh/tour/">开始了解 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg></a>
-        <a class="text-link" href="/documents/J0001.pdf" target="_blank" rel="noopener">阅读草案 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg><span class="sr-only">（PDF，在新标签页打开）</span></a>
+        <a class="button button-primary" href="../tour/index.html">开始了解 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg></a>
+        <a class="text-link" href="../../documents/J0001R1-zh-CN.pdf" target="_blank" rel="noopener">阅读草案 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg><span class="sr-only">（PDF，在新标签页打开）</span></a>
       </div>
       <figure class="state-art" id="study-imprint" data-visual="imprint" data-stage="initial" data-renderer="vector" aria-label="纸面印记">
         <div class="state-art-scene"><svg class="visual-scene-svg" data-visual-scene viewBox="0 0 1200 500" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -75,18 +449,18 @@
           <div class="state-art-controls" hidden><button class="surface-action" type="button">预览变化 <span aria-hidden="true">→</span></button><button class="surface-reset" type="button" aria-label="重置视觉示意">重置</button></div>
         </div>
       </figure>
-      <p class="hero-status">一门仍在设计中的语言。 <span class="hero-credit">最初由张浩扬博士提出。</span></p>
+      <p class="hero-status">Jvav v0.1.22 · <span class="hero-credit">最初由张浩扬博士提出。</span></p>
     </section>
     </article>
     <article class="visual-direction" id="optics" aria-labelledby="direction-optics">
-      <header class="direction-description"><div><h2 id="direction-optics">光学叠影</h2><p>深色背景、半透明镜面与连续反射的光束。</p></div><a class="text-link" href="/zh/?visual=optics#main" aria-label="光学叠影：在首页预览">在首页预览 <span aria-hidden="true">↗</span></a></header>
+      <header class="direction-description"><div><h2 id="direction-optics">光学叠影</h2><p>深色背景、半透明镜面与连续反射的光束。</p></div><a class="text-link" href="../index.html?visual=optics#main" aria-label="光学叠影：在首页预览">在首页预览 <span aria-hidden="true">↗</span></a></header>
       <section class="hero direction-preview" data-visual="optics" aria-labelledby="headline-optics">
       <p class="hero-language-name">Jvav 编程语言</p>
       <h3 class="hero-heading" id="headline-optics">形式的纯粹<br><span>功能的纯粹</span></h3>
       <p class="hero-description">语义清晰，计算纯粹，副作用显式。</p>
       <div class="hero-actions">
-        <a class="button button-primary" href="/zh/tour/">开始了解 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg></a>
-        <a class="text-link" href="/documents/J0001.pdf" target="_blank" rel="noopener">阅读草案 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg><span class="sr-only">（PDF，在新标签页打开）</span></a>
+        <a class="button button-primary" href="../tour/index.html">开始了解 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg></a>
+        <a class="text-link" href="../../documents/J0001R1-zh-CN.pdf" target="_blank" rel="noopener">阅读草案 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg><span class="sr-only">（PDF，在新标签页打开）</span></a>
       </div>
       <figure class="state-art" id="study-optics" data-visual="optics" data-stage="initial" data-renderer="vector" aria-label="光学叠影">
         <div class="state-art-scene"><svg class="visual-scene-svg" data-visual-scene viewBox="0 0 1200 500" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -161,18 +535,18 @@
           <div class="state-art-controls" hidden><button class="surface-action" type="button">预览变化 <span aria-hidden="true">→</span></button><button class="surface-reset" type="button" aria-label="重置视觉示意">重置</button></div>
         </div>
       </figure>
-      <p class="hero-status">一门仍在设计中的语言。 <span class="hero-credit">最初由张浩扬博士提出。</span></p>
+      <p class="hero-status">Jvav v0.1.22 · <span class="hero-credit">最初由张浩扬博士提出。</span></p>
     </section>
     </article>
     <article class="visual-direction" id="pixels" aria-labelledby="direction-pixels">
-      <header class="direction-description"><div><h2 id="direction-pixels">像素排布</h2><p>用字块构成 Jvav，让对齐和重排成为画面的一部分。</p></div><a class="text-link" href="/zh/?visual=pixels#main" aria-label="像素排布：在首页预览">在首页预览 <span aria-hidden="true">↗</span></a></header>
+      <header class="direction-description"><div><h2 id="direction-pixels">像素排布</h2><p>用字块构成 Jvav，让对齐和重排成为画面的一部分。</p></div><a class="text-link" href="../index.html?visual=pixels#main" aria-label="像素排布：在首页预览">在首页预览 <span aria-hidden="true">↗</span></a></header>
       <section class="hero direction-preview" data-visual="pixels" aria-labelledby="headline-pixels">
       <p class="hero-language-name">Jvav 编程语言</p>
       <h3 class="hero-heading" id="headline-pixels">形式的纯粹<br><span>功能的纯粹</span></h3>
       <p class="hero-description">语义清晰，计算纯粹，副作用显式。</p>
       <div class="hero-actions">
-        <a class="button button-primary" href="/zh/tour/">开始了解 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg></a>
-        <a class="text-link" href="/documents/J0001.pdf" target="_blank" rel="noopener">阅读草案 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg><span class="sr-only">（PDF，在新标签页打开）</span></a>
+        <a class="button button-primary" href="../tour/index.html">开始了解 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg></a>
+        <a class="text-link" href="../../documents/J0001R1-zh-CN.pdf" target="_blank" rel="noopener">阅读草案 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg><span class="sr-only">（PDF，在新标签页打开）</span></a>
       </div>
       <figure class="state-art" id="study-pixels" data-visual="pixels" data-stage="initial" data-renderer="vector" aria-label="像素排布">
         <div class="state-art-scene"><svg class="visual-scene-svg" data-visual-scene viewBox="0 0 1200 500" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -191,17 +565,631 @@
           <div class="state-art-controls" hidden><button class="surface-action" type="button">预览变化 <span aria-hidden="true">→</span></button><button class="surface-reset" type="button" aria-label="重置视觉示意">重置</button></div>
         </div>
       </figure>
-      <p class="hero-status">一门仍在设计中的语言。 <span class="hero-credit">最初由张浩扬博士提出。</span></p>
+      <p class="hero-status">Jvav v0.1.22 · <span class="hero-credit">最初由张浩扬博士提出。</span></p>
     </section>
     </article>
-    <a class="previous-studies" href="/zh/visuals/forms/">查看之前的曲面造型 <span aria-hidden="true">→</span></a>
+    <a class="previous-studies" href="forms/index.html">查看之前的曲面造型 <span aria-hidden="true">→</span></a>
   </main>
   <footer class="site-footer container">
     <span class="copyright">© 2026 Heckerpowered</span>
     <details class="language-picker">
       <summary aria-label="网站语言：简体中文"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg><span>简体中文</span><svg class="icon language-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 14 5-5 5 5"/></svg></summary>
-      <nav class="language-options" aria-label="选择语言"><a href="/visuals/" hreflang="en" lang="en">English</a><a href="/zh/visuals/" hreflang="zh-Hans" lang="zh-Hans" aria-current="page">简体中文<span aria-hidden="true">✓</span></a></nav>
+      <nav class="language-options" aria-label="选择语言"><a href="../../visuals/index.html" hreflang="en" lang="en">English</a><a href="index.html" hreflang="zh-Hans" lang="zh-Hans" aria-current="page">简体中文<span aria-hidden="true">✓</span></a></nav>
     </details>
   </footer>
+<script>
+(() => {
+  // language.js
+  var translations = {
+    en: {
+      openNavigation: "Open navigation",
+      closeNavigation: "Close navigation",
+      changeColumn: "Preview",
+      appliedColumn: "Applied",
+      computeChange: "Preview the result",
+      applyChange: "Apply change",
+      tryAgain: "Try again",
+      entityInitial: "Preview the next position and velocity without moving the point.",
+      entityComputed: "The result is ready. The point is still at 10.",
+      entityApplied: "The point is now at 15 with a velocity of 5.",
+      copied: "Copied",
+      copiedLabel: "Code copied",
+      selected: "Selected",
+      selectedLabel: "Code selected. Use your browser to copy it.",
+      surfaceInitial: "The surface is the current state.",
+      surfaceComputed: "New shape computed. The surface is unchanged.",
+      surfaceApplied: "Applied. The surface now has the computed shape.",
+      previewShape: "Preview a change",
+      applyShape: "Apply to state",
+      startAgain: "Start again"
+    },
+    zh: {
+      openNavigation: "打开导航",
+      closeNavigation: "关闭导航",
+      changeColumn: "预览值",
+      appliedColumn: "已应用",
+      computeChange: "预览结果",
+      applyChange: "应用变化",
+      tryAgain: "再试一次",
+      entityInitial: "预览下一步的位置和速度，点仍留在原处。",
+      entityComputed: "已算出下一步，点的位置仍为 10。",
+      entityApplied: "变化已应用。当前位置为 15，速度为 5。",
+      copied: "已复制",
+      copiedLabel: "代码已复制",
+      selected: "已选中",
+      selectedLabel: "代码已选中，可使用浏览器复制",
+      surfaceInitial: "曲面表示当前状态。",
+      surfaceComputed: "新形状已计算，原曲面保持不变。",
+      surfaceApplied: "变化已应用，曲面已更新。",
+      previewShape: "预览变化",
+      applyShape: "应用到状态",
+      startAgain: "再试一次"
+    }
+  };
+  var text = translations[document.documentElement.lang.startsWith("zh") ? "zh" : "en"];
+  var languagePicker = document.querySelector(".language-picker");
+  if (languagePicker) {
+    let updateLanguageLinks = function() {
+      for (const link of languageLinks) {
+        const destination = new URL(link.href);
+        destination.search = window.location.search;
+        destination.hash = window.location.hash;
+        link.href = destination.href;
+      }
+    };
+    const languageLinks = languagePicker.querySelectorAll("a[hreflang]");
+    languagePicker.addEventListener("toggle", updateLanguageLinks);
+    window.addEventListener("hashchange", updateLanguageLinks);
+    document.addEventListener("click", (event) => {
+      if (!languagePicker.contains(event.target)) languagePicker.open = false;
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape" || !languagePicker.open) return;
+      languagePicker.open = false;
+      languagePicker.querySelector("summary").focus();
+    });
+    updateLanguageLinks();
+  }
+
+  // navigation.js
+  var navigationToggle = document.querySelector(".menu-toggle");
+  var navigationLinks = document.querySelector("#navigation-links");
+  function setNavigationOpen(open) {
+    navigationToggle.setAttribute("aria-expanded", String(open));
+    navigationToggle.setAttribute("aria-label", open ? text.closeNavigation : text.openNavigation);
+    navigationLinks.classList.toggle("is-open", open);
+  }
+  navigationToggle.addEventListener("click", () => {
+    setNavigationOpen(navigationToggle.getAttribute("aria-expanded") !== "true");
+  });
+  navigationLinks.addEventListener("click", (event) => {
+    if (event.target.closest("a")) setNavigationOpen(false);
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || navigationToggle.getAttribute("aria-expanded") !== "true") return;
+    setNavigationOpen(false);
+    navigationToggle.focus();
+  });
+  document.documentElement.classList.add("has-js");
+
+  // surface-shapes.js
+  function flowPoint(along, across) {
+    const horizontal = along * Math.sqrt(1 - across * across * 0.5);
+    const depth = across * Math.sqrt(1 - along * along * 0.5);
+    const height = 0.62 * Math.sin(horizontal * 2.5 - 0.2) + 0.72 * horizontal * depth + 0.26 * depth * depth - 0.08;
+    return [horizontal * 4.1, height, depth * 1.8];
+  }
+  function orbitPoint(along, across) {
+    const angle = -(along + 1) * Math.PI;
+    const radius = 2.5 + across * 0.68;
+    const height = 0.22 * Math.sin(angle * 2) + 0.22 * across * Math.cos(angle) - 0.05;
+    return [Math.cos(angle) * radius * 1.22, height, Math.sin(angle) * radius * 0.64];
+  }
+  function foldPoint(along, across) {
+    const crease = along + across * 0.22;
+    const height = 0.95 * (Math.sqrt(crease * crease + 0.025) - 0.6) + across * 0.14;
+    return [along * 3.6, height, across * 1.45];
+  }
+  function ripplePoint(along, across) {
+    const horizontal = along * Math.sqrt(1 - across * across * 0.5);
+    const depth = across * Math.sqrt(1 - along * along * 0.5);
+    const radius = Math.hypot(horizontal, depth);
+    const height = 0.48 * Math.cos(radius * 6.2) * Math.exp(-radius * radius * 0.7) - 0.05;
+    return [horizontal * 3.6, height, depth * 2.05];
+  }
+  var surfaceShapes = {
+    flow: { point: flowPoint, closed: false },
+    orbit: { point: orbitPoint, closed: true },
+    fold: { point: foldPoint, closed: false },
+    ripple: { point: ripplePoint, closed: false }
+  };
+
+  // visual-scenes.js
+  function scene(content) {
+    return `<svg class="visual-scene-svg" data-visual-scene viewBox="0 0 1200 500" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">${content}</svg>`;
+  }
+  function imprintScene(prefix) {
+    const lines = Array.from({ length: 43 }, (_, index) => {
+      const height = 80 + index * 8;
+      return `<path d="M290 ${height} C435 ${height - 78} 596 ${height + 82} 895 ${height - 34}"/>`;
+    }).join("");
+    return scene(`
+    <defs>
+      <filter id="${prefix}-shadow" x="-20%" y="-25%" width="140%" height="160%"><feDropShadow dx="0" dy="13" stdDeviation="14" flood-color="#77664e" flood-opacity=".13"/></filter>
+      <pattern id="${prefix}-paper" width="7" height="7" patternUnits="userSpaceOnUse"><path d="M0 1h2M4 5h1" stroke="#827660" stroke-width=".7" opacity=".12"/></pattern>
+      <clipPath id="${prefix}-print"><path d="M330 279C334 143 434 116 555 133C678 150 807 89 865 189C926 294 797 373 668 373C516 373 326 414 330 279Z"/></clipPath>
+      <mask id="${prefix}-old"><rect width="1200" height="500" fill="white"/><rect x="665" y="171" width="168" height="130" fill="black"/></mask>
+      <clipPath id="${prefix}-patch"><rect x="665" y="171" width="168" height="130"/></clipPath>
+    </defs>
+    <g transform="rotate(-4 600 255)">
+      <rect x="251" y="58" width="698" height="387" rx="2" fill="#fffdf7" filter="url(#${prefix}-shadow)"/>
+      <rect x="251" y="58" width="698" height="387" rx="2" fill="url(#${prefix}-paper)"/>
+      <g fill="none" stroke="#ada797" stroke-width=".8"><path d="M281 93h20m-10-10v20M899 410h20m-10-10v20"/></g>
+      <g class="visual-current" clip-path="url(#${prefix}-print)" fill="none" stroke="#1d4542" stroke-width="3.1">
+        <g mask="url(#${prefix}-old)">${lines}</g>
+        <g class="imprint-change" clip-path="url(#${prefix}-patch)">${lines}</g>
+      </g>
+      <rect x="873" y="377" width="16" height="16" fill="#ce5337"/>
+      <g class="visual-proposal imprint-proposal">
+        <rect x="650" y="157" width="198" height="158" fill="#fffcf4" fill-opacity=".85" stroke="#cb5339" stroke-width="1"/>
+        <g clip-path="url(#${prefix}-patch)" fill="none" stroke="#c45336" stroke-width="2.5">${lines}</g>
+        <path d="M647 146v-12m-6 6h12M851 326v12m-6-6h12" stroke="#cb5339" fill="none"/>
+      </g>
+    </g>
+  `);
+  }
+  function opticsScene(prefix) {
+    const mirror = (horizontal, vertical, angle, depth) => `
+    <g transform="translate(${horizontal} ${vertical}) rotate(${angle})">
+      <path d="M-87 0H87L104 ${depth}H-70Z" fill="url(#${prefix}-glass)" stroke="#b3d6d2" stroke-opacity=".24" stroke-width=".9"/>
+      <path d="M-87 0H87L88 5H-86Z" fill="#bce8df" fill-opacity=".13"/>
+      <path d="M-70 ${depth}H104" stroke="#d4e9eb" stroke-opacity=".15" stroke-width=".7"/>
+      <path d="M-87 0H87" stroke="url(#${prefix}-edge)" stroke-width="2"/>
+    </g>`;
+    const beam = (path, gradient) => `
+    <g fill="none" stroke="url(#${prefix}-${gradient})" stroke-linejoin="round" stroke-linecap="round">
+      <path d="${path}" stroke-width="30" opacity=".28" filter="url(#${prefix}-atmosphere)"/>
+      <path d="${path}" stroke-width="12" opacity=".75" filter="url(#${prefix}-glow)"/>
+      <path d="${path}" stroke-width="3.2"/>
+      <path d="${path}" stroke="#fcfff2" stroke-width="1" opacity=".8"/>
+    </g>`;
+    const reflections = [[325, 190], [600, 350], [865, 175]].map(([horizontal, vertical]) => `
+    <circle cx="${horizontal}" cy="${vertical}" r="18" fill="#e0ffe8" opacity=".6" filter="url(#${prefix}-glow)"/>
+    <ellipse cx="${horizontal}" cy="${vertical}" rx="13" ry="2" fill="#f2ffe8" opacity=".9"/>
+    <circle cx="${horizontal}" cy="${vertical}" r="3.8" fill="#fffef0"/>
+  `).join("");
+    return scene(`
+    <defs>
+      <linearGradient id="${prefix}-incoming" gradientUnits="userSpaceOnUse" x1="85" y1="310" x2="865" y2="175"><stop stop-color="#ffd99a" stop-opacity=".2"/><stop offset=".13" stop-color="#ffefc2"/><stop offset=".55" stop-color="#eaffca"/><stop offset="1" stop-color="#b6f8e9"/></linearGradient>
+      <linearGradient id="${prefix}-outgoing" gradientUnits="userSpaceOnUse" x1="865" y1="175" x2="1115" y2="285"><stop stop-color="#c0ffe9"/><stop offset=".6" stop-color="#a9f4e4"/><stop offset="1" stop-color="#9cdded" stop-opacity=".12"/></linearGradient>
+      <linearGradient id="${prefix}-glass" x1="0" y1="0" x2=".3" y2="1"><stop stop-color="#b1d7dc" stop-opacity=".16"/><stop offset=".4" stop-color="#b0d1d8" stop-opacity=".045"/><stop offset="1" stop-color="#c6f5dd" stop-opacity=".13"/></linearGradient>
+      <linearGradient id="${prefix}-edge" gradientUnits="userSpaceOnUse" x1="-87" y1="0" x2="87" y2="0"><stop stop-color="#a4d3c7" stop-opacity=".12"/><stop offset=".5" stop-color="#edfdeb" stop-opacity=".9"/><stop offset="1" stop-color="#9ac5c9" stop-opacity=".15"/></linearGradient>
+      <radialGradient id="${prefix}-halo"><stop stop-color="#7aaf99" stop-opacity=".13"/><stop offset="1" stop-color="#59988e" stop-opacity="0"/></radialGradient>
+      <filter id="${prefix}-glow" filterUnits="userSpaceOnUse" x="0" y="0" width="1200" height="500"><feGaussianBlur stdDeviation="5"/></filter>
+      <filter id="${prefix}-atmosphere" filterUnits="userSpaceOnUse" x="0" y="0" width="1200" height="500"><feGaussianBlur stdDeviation="17"/></filter>
+    </defs>
+    <ellipse cx="598" cy="270" rx="487" ry="213" fill="url(#${prefix}-halo)"/>
+    ${mirror(325, 190, 1.8, -74)}
+    ${mirror(600, 350, -1.6, 70)}
+    <g class="optics-turning">${mirror(865, 175, -4.8, -74)}</g>
+    ${beam("M85 310 325 190 600 350 865 175", "incoming")}
+    <g class="visual-current optics-current">${beam("M865 175 1115 285", "outgoing")}</g>
+    <g class="visual-proposal optics-proposal" fill="none">
+      <path d="M865 175 1115 285" stroke="#cbfff3" stroke-width="2" stroke-dasharray="5 8"/>
+      <circle cx="1115" cy="285" r="6" stroke="#cbfff3" stroke-width="1.5"/>
+    </g>
+    <g class="visual-proposal optics-mirror-proposal" fill="none" stroke="#d1f8e7" stroke-opacity=".45" stroke-width="1" stroke-dasharray="3 5">
+      <path transform="translate(865 175) rotate(-4.8)" d="M-87 0H87L104 -74H-70Z"/>
+    </g>
+    ${reflections}
+  `);
+  }
+  function pixelsScene() {
+    const letters = [
+      ["11111", "00010", "00010", "00010", "10010", "10010", "01100"],
+      ["10001", "10001", "10001", "10001", "10001", "01010", "00100"],
+      ["01110", "10001", "10001", "11111", "10001", "10001", "10001"],
+      ["10001", "10001", "10001", "10001", "10001", "01010", "00100"]
+    ];
+    const fixed = [];
+    const moving = [];
+    const proposal = [];
+    for (const [letterIndex, rows] of letters.entries()) {
+      for (const [row, columns] of rows.entries()) {
+        for (const [column, filled] of [...columns].entries()) {
+          if (filled !== "1") continue;
+          const left = 232 + (letterIndex * 6 + column) * 32;
+          const top = 163 + row * 32;
+          const cell = `<rect x="${left}" y="${top}" width="26" height="26" rx=".8"/>`;
+          if (row === 0 && letterIndex !== 1) {
+            moving.push(cell);
+            proposal.push(cell);
+          } else fixed.push(cell);
+        }
+      }
+    }
+    const guides = Array.from({ length: 24 }, (_, index) => `<path d="M${229 + index * 32} 151v244"/>`).join("") + Array.from({ length: 8 }, (_, index) => `<path d="M229 ${160 + index * 32}h736"/>`).join("");
+    return scene(`
+    <g fill="none" stroke="#a1afb1" stroke-opacity=".2" stroke-width=".6">${guides}</g>
+    <g class="visual-current pixels-current">
+      <g fill="#14262b">${fixed.join("")}</g>
+      <g class="pixels-moving" fill="#bdd835">${moving.join("")}</g>
+    </g>
+    <g class="visual-proposal pixels-proposal" fill="none" stroke="#425762" stroke-width="1.3" stroke-dasharray="3 3">${proposal.join("")}</g>
+    <path d="M232 415h114" stroke="#14262b" stroke-width="2"/>
+    <path d="M861 415h106" stroke="#14262b" stroke-width=".7"/>
+    <path d="m961 411 6 4-6 4" fill="none" stroke="#14262b" stroke-width=".7"/>
+  `);
+  }
+  var visualDirections = {
+    imprint: {
+      render: imprintScene,
+      en: { name: "Imprint", initial: "The printed pattern is the current state.", computed: "The next impression is ready. The print is unchanged.", applied: "Applied. The new impression is part of the print." },
+      zh: { name: "纸面印记", initial: "纸上的印记表示当前状态。", computed: "新的印记已计算，纸面保持不变。", applied: "变化已应用，新的印记已落在纸上。" }
+    },
+    optics: {
+      render: opticsScene,
+      en: { name: "Optics", initial: "The light traces the current state.", computed: "A new path is ready. The light has not moved.", applied: "Applied. The light follows the new path." },
+      zh: { name: "光学叠影", initial: "光路表示当前状态。", computed: "新的光路已计算，光还未改变方向。", applied: "变化已应用，光沿着新的路径传播。" }
+    },
+    pixels: {
+      render: pixelsScene,
+      en: { name: "Pixels", initial: "The tiles form the current state.", computed: "The next arrangement is ready. The tiles have not moved.", applied: "Applied. The tiles are in their new positions." },
+      zh: { name: "像素排布", initial: "字块组成当前状态。", computed: "新的排列已计算，字块还未移动。", applied: "变化已应用，字块已经就位。" }
+    }
+  };
+
+  // visual-art.js
+  function initializeVisualArt(artwork, directionName) {
+    const direction = visualDirections[directionName];
+    const messages = direction[document.documentElement.lang.startsWith("zh") ? "zh" : "en"];
+    const scene2 = artwork.querySelector(".state-art-scene");
+    if (!scene2.querySelector("[data-visual-scene]")) {
+      scene2.innerHTML = direction.render(`visual-${artwork.id}`);
+    }
+    artwork.dataset.visual = directionName;
+    artwork.dataset.renderer = "vector";
+    artwork.setAttribute("aria-label", messages.name);
+    const hero = artwork.closest(".hero");
+    if (hero) hero.dataset.visual = directionName;
+    const caption = artwork.querySelector("figcaption");
+    const actionButton = artwork.querySelector(".surface-action");
+    const resetButton = artwork.querySelector(".surface-reset");
+    resetButton.setAttribute("aria-label", document.documentElement.lang.startsWith("zh") ? "重置视觉示意" : "Reset the illustration");
+    function setStage(stage) {
+      artwork.dataset.stage = stage;
+      caption.textContent = messages[stage];
+      const actions = { initial: text.previewShape, computed: text.applyShape, applied: text.startAgain };
+      actionButton.firstChild.textContent = `${actions[stage]} `;
+    }
+    actionButton.addEventListener("click", () => {
+      const next = { initial: "computed", computed: "applied", applied: "initial" };
+      setStage(next[artwork.dataset.stage]);
+    });
+    resetButton.addEventListener("click", () => setStage("initial"));
+    setStage("initial");
+    artwork.querySelector(".state-art-controls").hidden = false;
+  }
+
+  // surface.js
+  function initializeArtwork(artwork) {
+    const requestedVisual = artwork.dataset.visual || (artwork.dataset.shape ? null : new URLSearchParams(window.location.search).get("visual"));
+    if (Object.hasOwn(visualDirections, requestedVisual)) {
+      initializeVisualArt(artwork, requestedVisual);
+      return;
+    }
+    const requestedShape = artwork.dataset.shape || new URLSearchParams(window.location.search).get("shape") || "flow";
+    const shapeName = Object.hasOwn(surfaceShapes, requestedShape) ? requestedShape : "flow";
+    const shape = surfaceShapes[shapeName];
+    artwork.dataset.shape = shapeName;
+    const canvas = artwork.querySelector("canvas");
+    const outline = artwork.querySelector("svg");
+    const caption = artwork.querySelector("figcaption");
+    const actionButton = artwork.querySelector(".surface-action");
+    const resetButton = artwork.querySelector(".surface-reset");
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const vectorNamespace = "http://www.w3.org/2000/svg";
+    const yaw = -0.28;
+    const camera = new Float32Array([
+      0.175 * Math.cos(yaw),
+      0.36 * Math.sin(yaw),
+      -0.07 * Math.sin(yaw),
+      0,
+      0.68,
+      -0.07,
+      0.175 * Math.sin(yaw),
+      -0.36 * Math.cos(yaw),
+      0.07 * Math.cos(yaw)
+    ]);
+    function surfacePoint(along, across, change) {
+      const point = shape.point(along, across);
+      const alongDistance = Math.abs(along - 0.2);
+      const distanceFromChange = shape.closed ? Math.min(alongDistance, 2 - alongDistance) : alongDistance;
+      const distance = distanceFromChange ** 2 / 0.24 + (across + 0.18) ** 2 / 0.7;
+      point[1] += change * 0.75 * Math.exp(-distance);
+      return point;
+    }
+    function surfaceNormal(along, across, change) {
+      const point = surfacePoint(along, across, change);
+      const forward = surfacePoint(along + 1e-3, across, change);
+      const side = surfacePoint(along, across + 1e-3, change);
+      const tangent = forward.map((value, index) => (value - point[index]) * 1e3);
+      const crosswise = side.map((value, index) => (value - point[index]) * 1e3);
+      return [
+        crosswise[1] * tangent[2] - crosswise[2] * tangent[1],
+        crosswise[2] * tangent[0] - crosswise[0] * tangent[2],
+        crosswise[0] * tangent[1] - crosswise[1] * tangent[0]
+      ];
+    }
+    function project(point) {
+      const horizontal = camera[0] * point[0] + camera[3] * point[1] + camera[6] * point[2];
+      const vertical = camera[1] * point[0] + camera[4] * point[1] + camera[7] * point[2] - 0.07;
+      return [(horizontal + 1) * 600, (1 - vertical) * 215];
+    }
+    function curvePath(points, close = false) {
+      return points.map((point, index) => {
+        const [horizontal, vertical] = project(point);
+        return `${index === 0 ? "M" : "L"}${horizontal.toFixed(2)} ${vertical.toFixed(2)}`;
+      }).join(" ") + (close ? " Z" : "");
+    }
+    function makePath(parent) {
+      const path = document.createElementNS(vectorNamespace, "path");
+      parent.append(path);
+      return path;
+    }
+    const surfaceEdge = makePath(outline.querySelector(".state-art-contours"));
+    const previewGroup = outline.querySelector(".state-art-preview");
+    const previewArea = outline.querySelector(".state-art-preview-area");
+    const fallbackSurface = outline.querySelector(".state-art-fallback");
+    function drawOutline(change, previewOpacity) {
+      const border = [];
+      for (let index = 0; index <= 80; index++) border.push(surfacePoint(-1 + index / 40, -1, change));
+      for (let index = 1; index <= 80; index++) border.push(surfacePoint(1, -1 + index / 40, change));
+      for (let index = 79; index >= 0; index--) border.push(surfacePoint(-1 + index / 40, 1, change));
+      for (let index = 79; index > 0; index--) border.push(surfacePoint(-1, -1 + index / 40, change));
+      let boundary = curvePath(border, true);
+      if (shape.closed) {
+        const inner = [];
+        const outer = [];
+        for (let index = 0; index <= 160; index++) {
+          inner.push(surfacePoint(-1 + index / 80, -1, change));
+          outer.push(surfacePoint(-1 + index / 80, 1, change));
+        }
+        boundary = curvePath(inner, true) + " " + curvePath(outer, true);
+      }
+      fallbackSurface.setAttribute("d", boundary);
+      surfaceEdge.setAttribute("d", boundary);
+      const lift = (1 - change) * 0.24;
+      function previewPoint(along, across) {
+        const point = surfacePoint(along, across, 1);
+        point[1] += lift;
+        return point;
+      }
+      const patch = Array.from({ length: 81 }, (_, index) => {
+        const angle = index / 80 * Math.PI * 2;
+        return previewPoint(0.2 + Math.cos(angle) * 0.54, -0.18 + Math.sin(angle) * 0.69);
+      });
+      previewArea.setAttribute("d", curvePath(patch, true));
+      previewGroup.setAttribute("opacity", String(previewOpacity));
+    }
+    function createRenderer() {
+      const graphics = canvas.getContext("webgl", {
+        alpha: true,
+        antialias: true,
+        premultipliedAlpha: true,
+        preserveDrawingBuffer: true
+      });
+      if (!graphics) return null;
+      function compileShader(type, source) {
+        const shader = graphics.createShader(type);
+        graphics.shaderSource(shader, source);
+        graphics.compileShader(shader);
+        if (!graphics.getShaderParameter(shader, graphics.COMPILE_STATUS)) {
+          graphics.deleteShader(shader);
+          throw new Error("The surface shader could not be compiled.");
+        }
+        return shader;
+      }
+      const vertexShader = compileShader(graphics.VERTEX_SHADER, `
+      attribute vec3 oldPosition;
+      attribute vec3 newPosition;
+      attribute vec3 oldNormal;
+      attribute vec3 newNormal;
+      attribute vec2 coordinates;
+      uniform float change;
+      uniform float lift;
+      uniform mat3 camera;
+      varying vec3 normal;
+      varying vec3 position;
+      varying vec2 surfaceCoordinates;
+      void main() {
+        position = mix(oldPosition, newPosition, change);
+        position.y += lift;
+        normal = normalize(mix(oldNormal, newNormal, change));
+        surfaceCoordinates = coordinates;
+        vec3 projected = camera * position;
+        projected.y -= .07;
+        gl_Position = vec4(projected, 1.0);
+      }
+    `);
+      const fragmentShader = compileShader(graphics.FRAGMENT_SHADER, `
+      precision mediump float;
+      varying vec3 normal;
+      varying vec3 position;
+      varying vec2 surfaceCoordinates;
+      uniform float previewOpacity;
+      uniform float previewLayer;
+      void main() {
+        vec3 direction = normalize(normal);
+        vec3 light = normalize(vec3(-.6, 1.2, .8));
+        vec3 eye = normalize(vec3(.12, 1.5, 2.2));
+        vec3 reflection = reflect(-eye, direction);
+        float facing = max(dot(direction, eye), 0.0);
+        float rim = pow(1.0 - facing, 3.0);
+        float diffuse = .66 + .34 * max(dot(direction, light), 0.0);
+        float tone = smoothstep(-.85, .8, position.x * .15 - position.z * .39);
+        vec3 base = mix(vec3(.27, .22, .76), vec3(.12, .56, .93), tone);
+        vec3 color = base * diffuse;
+        float studioLight = exp(-pow((reflection.z + .35) / .22, 2.0));
+        float edgeLight = pow(max(dot(direction, normalize(light + eye)), 0.0), 65.0);
+        color = mix(color, vec3(.84, .94, 1.0), studioLight * .84);
+        color += vec3(.45, .53, .64) * edgeLight + vec3(.20, .25, .38) * rim;
+        float alpha = 1.0;
+        if (previewLayer > .5) {
+          vec2 patch = (surfaceCoordinates - vec2(.20, -.18)) / vec2(.54, .69);
+          float radius = length(patch);
+          if (radius > 1.0) discard;
+          float border = smoothstep(.86, 1.0, radius);
+          color = mix(color, vec3(.56, .74, 1.0), .65);
+          alpha = previewOpacity * (.38 + .12 * studioLight + .18 * border);
+        }
+        gl_FragColor = vec4(color, alpha);
+      }
+    `);
+      const program = graphics.createProgram();
+      graphics.attachShader(program, vertexShader);
+      graphics.attachShader(program, fragmentShader);
+      graphics.linkProgram(program);
+      graphics.deleteShader(vertexShader);
+      graphics.deleteShader(fragmentShader);
+      if (!graphics.getProgramParameter(program, graphics.LINK_STATUS)) {
+        graphics.deleteProgram(program);
+        throw new Error("The surface renderer could not be linked.");
+      }
+      graphics.useProgram(program);
+      const lengthSegments = 120;
+      const widthSegments = 36;
+      const vertices = [];
+      const indices = [];
+      for (let row = 0; row <= widthSegments; row++) {
+        const across = -1 + row / widthSegments * 2;
+        for (let column = 0; column <= lengthSegments; column++) {
+          const along = -1 + column / lengthSegments * 2;
+          vertices.push(...surfacePoint(along, across, 0), ...surfacePoint(along, across, 1));
+          vertices.push(...surfaceNormal(along, across, 0), ...surfaceNormal(along, across, 1), along, across);
+          if (row === widthSegments || column === lengthSegments) continue;
+          const index = row * (lengthSegments + 1) + column;
+          const nextRow = index + lengthSegments + 1;
+          indices.push(index, nextRow, index + 1, index + 1, nextRow, nextRow + 1);
+        }
+      }
+      const vertexBuffer = graphics.createBuffer();
+      graphics.bindBuffer(graphics.ARRAY_BUFFER, vertexBuffer);
+      graphics.bufferData(graphics.ARRAY_BUFFER, new Float32Array(vertices), graphics.STATIC_DRAW);
+      const attributes = [["oldPosition", 3, 0], ["newPosition", 3, 3], ["oldNormal", 3, 6], ["newNormal", 3, 9], ["coordinates", 2, 12]];
+      for (const [name, size, offset] of attributes) {
+        const location = graphics.getAttribLocation(program, name);
+        graphics.enableVertexAttribArray(location);
+        graphics.vertexAttribPointer(location, size, graphics.FLOAT, false, 14 * 4, offset * 4);
+      }
+      const indexBuffer = graphics.createBuffer();
+      graphics.bindBuffer(graphics.ELEMENT_ARRAY_BUFFER, indexBuffer);
+      graphics.bufferData(graphics.ELEMENT_ARRAY_BUFFER, new Uint16Array(indices), graphics.STATIC_DRAW);
+      graphics.uniformMatrix3fv(graphics.getUniformLocation(program, "camera"), false, camera);
+      const changeLocation = graphics.getUniformLocation(program, "change");
+      const liftLocation = graphics.getUniformLocation(program, "lift");
+      const previewLocation = graphics.getUniformLocation(program, "previewLayer");
+      const opacityLocation = graphics.getUniformLocation(program, "previewOpacity");
+      graphics.enable(graphics.DEPTH_TEST);
+      graphics.clearColor(0, 0, 0, 0);
+      return (change, previewOpacity) => {
+        const density = Math.min(window.devicePixelRatio || 1, 2);
+        const width = Math.round(canvas.clientWidth * density);
+        const height = Math.round(canvas.clientHeight * density);
+        if (canvas.width !== width || canvas.height !== height) {
+          canvas.width = width;
+          canvas.height = height;
+          graphics.viewport(0, 0, width, height);
+        }
+        graphics.uniform1f(changeLocation, change);
+        graphics.uniform1f(liftLocation, 0);
+        graphics.uniform1f(previewLocation, 0);
+        graphics.disable(graphics.BLEND);
+        graphics.depthMask(true);
+        graphics.clear(graphics.COLOR_BUFFER_BIT | graphics.DEPTH_BUFFER_BIT);
+        graphics.drawElements(graphics.TRIANGLES, indices.length, graphics.UNSIGNED_SHORT, 0);
+        if (previewOpacity <= 0) return;
+        graphics.uniform1f(changeLocation, 1);
+        graphics.uniform1f(liftLocation, (1 - change) * 0.24);
+        graphics.uniform1f(previewLocation, 1);
+        graphics.uniform1f(opacityLocation, previewOpacity);
+        graphics.enable(graphics.BLEND);
+        graphics.blendFuncSeparate(graphics.SRC_ALPHA, graphics.ONE_MINUS_SRC_ALPHA, graphics.ONE, graphics.ONE_MINUS_SRC_ALPHA);
+        graphics.depthMask(false);
+        graphics.drawElements(graphics.TRIANGLES, indices.length, graphics.UNSIGNED_SHORT, 0);
+      };
+    }
+    let renderSurface = null;
+    try {
+      renderSurface = createRenderer();
+    } catch {
+      canvas.hidden = true;
+    }
+    artwork.dataset.renderer = renderSurface ? "webgl" : "svg";
+    let currentChange = 0;
+    let currentPreview = 0;
+    let animation = 0;
+    let targetChange = 0;
+    let targetPreview = 0;
+    function draw(change, previewOpacity) {
+      currentChange = change;
+      currentPreview = previewOpacity;
+      if (renderSurface) renderSurface(change, previewOpacity);
+      drawOutline(change, previewOpacity);
+    }
+    function animateTo(change, previewOpacity) {
+      cancelAnimationFrame(animation);
+      targetChange = change;
+      targetPreview = previewOpacity;
+      if (reducedMotion.matches) {
+        draw(change, previewOpacity);
+        return;
+      }
+      const initialChange = currentChange;
+      const initialPreview = currentPreview;
+      const start = performance.now();
+      function frame(now) {
+        const progress = Math.min((now - start) / 600, 1);
+        const eased = 1 - (1 - progress) ** 3;
+        draw(initialChange + (change - initialChange) * eased, initialPreview + (previewOpacity - initialPreview) * eased);
+        if (progress < 1) animation = requestAnimationFrame(frame);
+      }
+      animation = requestAnimationFrame(frame);
+    }
+    function setStage(stage) {
+      artwork.dataset.stage = stage;
+      const messages = {
+        initial: text.surfaceInitial,
+        computed: text.surfaceComputed,
+        applied: text.surfaceApplied
+      };
+      const actions = { initial: text.previewShape, computed: text.applyShape, applied: text.startAgain };
+      caption.textContent = messages[stage];
+      actionButton.firstChild.textContent = `${actions[stage]} `;
+      animateTo(stage === "applied" ? 1 : 0, stage === "computed" ? 1 : 0);
+    }
+    actionButton.addEventListener("click", () => {
+      const next = { initial: "computed", computed: "applied", applied: "initial" };
+      setStage(next[artwork.dataset.stage]);
+    });
+    resetButton.addEventListener("click", () => setStage("initial"));
+    reducedMotion.addEventListener("change", () => {
+      if (!reducedMotion.matches) return;
+      cancelAnimationFrame(animation);
+      draw(targetChange, targetPreview);
+    });
+    canvas.addEventListener("webglcontextlost", (event) => {
+      event.preventDefault();
+      renderSurface = null;
+      canvas.hidden = true;
+      artwork.dataset.renderer = "svg";
+    });
+    new ResizeObserver(() => draw(currentChange, currentPreview)).observe(canvas);
+    draw(0, 0);
+    artwork.querySelector(".state-art-controls").hidden = false;
+  }
+  document.querySelectorAll(".state-art").forEach(initializeArtwork);
+})();
+</script>
 </body>
 </html>
