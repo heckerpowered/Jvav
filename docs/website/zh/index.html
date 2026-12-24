@@ -528,7 +528,7 @@ html:lang(zh) .capability-heading :is(h2, h3) { line-height: 1.2; letter-spacing
 <link rel="stylesheet" href="../site-header.css">
 <link rel="stylesheet" href="../integer-width.css">
 <link rel="stylesheet" href="../array-layout.css">
-<link rel="stylesheet" href="../lifetime.css?v=3">
+<link rel="stylesheet" href="../lifetime.css?v=4">
 <link rel="stylesheet" href="../qa.css?v=5">
 <script defer src="../integer-width.js"></script>
 <link rel="stylesheet" href="../mobile.css">
@@ -729,12 +729,12 @@ html:lang(zh) .capability-heading :is(h2, h3) { line-height: 1.2; letter-spacing
           <small class="lifetime-aside">嫌慢可以自己写<code>struct</code></small>
           <a class="clause-link" href="tour/index.html#lifetime">探索生命周期管理 <span aria-hidden="true">→</span></a>
         </div>
-        <figure class="lifetime-table">
+        <figure class="feature-demo lifetime-table">
           <div class="layout-switch" role="radiogroup" aria-label="在哪儿喝茶？">
             <label><input class="sr-only" type="radio" name="cup-use" value="local"><span>函数内喝完</span></label>
             <label><input class="sr-only" type="radio" name="cup-use" value="return" checked><span>带走茶杯</span></label>
           </div>
-          <pre class="lifetime-code"><code><b>fun</b> serve()<span class="take-cup">: Cup</span> {
+          <pre class="demo-code"><code><b>fun</b> serve()<span class="take-cup">: Cup</span> {
     <b>val</b> bowl = Bowl()
     <b>val</b> cup = Cup()
     bowl.eat()
@@ -802,6 +802,40 @@ html:lang(zh) .capability-heading :is(h2, h3) { line-height: 1.2; letter-spacing
           <figcaption aria-live="polite">
             <span class="drink-here">碗和茶杯都只在 <code>serve()</code> 里用。Mamba 可以把它们都放在这个函数的栈上。</span>
             <span class="take-cup"><code>serve()</code> 返回时，碗就能收走了。调用方还要喝茶，Mamba 可以直接在调用方的栈上构造茶杯。</span>
+          </figcaption>
+        </figure>
+      </article>
+
+      <article class="language-feature" id="exceptions" aria-labelledby="exceptions-heading">
+        <div class="feature-copy">
+          <p class="feature-status">自动异常推导</p>
+          <h3 id="exceptions-heading">他杀也是一个<br>很严肃的哲学问题。</h3>
+          <p class="feature-lead">加缪认为唯一真正严肃的哲学问题是自杀。我觉得他杀也挺严肃的。您今天只安排了去见个朋友，Mamba 顺便看了一眼您朋友今天打算干什么，回来问您死了怎么办。您说我也没打算死啊。那不然为什么叫他杀呢？</p>
+          <p class="feature-note">根据函数实现及其间接调用自动推导异常集合，无需手动声明，并静态检查是否存在未处理的异常。</p>
+          <a class="clause-link" href="tour/index.html#exceptions">探索异常推导 <span aria-hidden="true">→</span></a>
+        </div>
+        <figure class="feature-demo exception-example">
+          <div class="layout-switch" role="radiogroup" aria-label="是否在 visit() 中捕获异常？">
+            <label><input class="sr-only" type="radio" name="handler" value="propagate" checked><span>未捕获</span></label>
+            <label><input class="sr-only" type="radio" name="handler" value="catch"><span>已捕获</span></label>
+          </div>
+          <pre class="demo-code"><code><b>enum</b> fate { murder }
+
+<b>fun</b> friends_plans() {
+    <b>throw</b> fate.murder
+}
+
+<b>fun</b> visit() {
+<span class="handler-lines"><span class="uncaught">    friends_plans()</span><span class="caught">    <b>try</b> { friends_plans() }
+    <b>catch</b> (fate.murder) {}</span></span>
+}
+
+<mark>noexcept</mark> <b>fun</b> today() {
+    visit()
+}</code></pre>
+          <figcaption aria-live="polite">
+            <span class="uncaught"><code>visit()</code> 没写 <code>throw</code>，但朋友写了。<code>fate.murder</code> 传到 <code>today()</code>，违反了 <code>noexcept</code>。</span>
+            <span class="caught"><code>visit()</code> 捕获了 <code>fate.murder</code>。没有异常传出，<code>today()</code> 通过检查。</span>
           </figcaption>
         </figure>
       </article>

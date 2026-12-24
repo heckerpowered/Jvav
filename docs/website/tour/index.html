@@ -499,6 +499,7 @@ html:lang(zh) .capability-heading :is(h2, h3) { line-height: 1.2; letter-spacing
         <a href="#types">Type system</a>
         <a href="#layout">Automatic data layout</a>
         <a href="#lifetime">Automatic lifetime management</a>
+        <a href="#exceptions">Exception inference</a>
         <a href="#editor">VS Code and debugging</a>
         <a href="#dependencies">Local packages</a>
         <a href="#native">Native instructions</a>
@@ -586,6 +587,28 @@ lakers run</code></pre>
           <p>A diner serves soup and coffee. In our example, <code>serve()</code> creates two <code>class</code> instances. The soup bowl stays at the diner, but the coffee cup goes home with the caller.</p>
           <p>Mamba follows the objects through calls. When eligible, the bowl can live on the function’s stack and the cup can be constructed directly on the caller’s stack. Different calls to the same function can use different storage.</p>
           <p>If the object needs heap storage and Mamba can prove exclusive ownership, it can omit shared reference counting. Otherwise, it retains shared ownership.</p>
+        </section>
+
+        <section id="exceptions" aria-labelledby="exceptions-heading">
+          <h2 id="exceptions-heading">Whose exception is it, anyway?</h2>
+          <p>All <code>today()</code> does is call <code>visit()</code>. One call further down, <code>friends_plans()</code> throws the enum value <code>fate.murder</code>. Mamba infers that value from the function body. Neither caller has to list it.</p>
+          <div class="code-pane snippet">
+            <pre tabindex="0" aria-label="Jvav"><code><span class="syntax-keyword">enum</span> fate { murder }
+
+<span class="syntax-keyword">fun</span> friends_plans() {
+    <span class="syntax-keyword">throw</span> fate.murder
+}
+
+<span class="syntax-keyword">fun</span> visit() {
+    <span class="syntax-keyword">try</span> { friends_plans() }
+    <span class="syntax-keyword">catch</span> (fate.murder) {}
+}
+
+<span class="syntax-keyword">noexcept</span> <span class="syntax-keyword">fun</span> today() {
+    visit()
+}</code></pre>
+          </div>
+          <p>The handler catches the only exception that could escape. Replace the body of <code>visit()</code> with a plain call to <code>friends_plans()</code> and the exception propagates to <code>today()</code>. That’s allowed for an ordinary function. Here, <code>today()</code> explicitly promises <code>noexcept</code>, so Mamba reports a compile-time error.</p>
         </section>
 
         <section id="editor" aria-labelledby="editor-heading">

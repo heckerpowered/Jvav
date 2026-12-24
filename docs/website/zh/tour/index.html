@@ -499,6 +499,7 @@ html:lang(zh) .capability-heading :is(h2, h3) { line-height: 1.2; letter-spacing
         <a href="#types">类型系统</a>
         <a href="#layout">自动数据布局</a>
         <a href="#lifetime">自动生命周期管理</a>
+        <a href="#exceptions">自动异常推导</a>
         <a href="#editor">编辑与调试</a>
         <a href="#dependencies">本地依赖</a>
         <a href="#native">原生指令</a>
@@ -586,6 +587,28 @@ lakers run</code></pre>
           <p>假设一个函数创建了碗和茶杯两个 <code>class</code> 实例。碗只在函数里用，茶杯则返回给调用方。函数结束时，调用方还得能用这只茶杯。</p>
           <p>Mamba 会沿着调用关系分析对象的去向。符合条件时，碗可以放在当前函数的栈上，茶杯可以直接在调用方的栈上构造。即使从同一个函数返回，不同调用点也可以采用不同的存储方式。</p>
           <p>需要在堆上分配时，如果能证明对象由一方独占，Mamba 可以省去共享引用计数。无法证明时，就保留共享所有权。</p>
+        </section>
+
+        <section id="exceptions" aria-labelledby="exceptions-heading">
+          <h2 id="exceptions-heading">今天的异常，谁来处理？</h2>
+          <p><code>today()</code> 只调用了 <code>visit()</code>。沿着调用链再往下看，<code>friends_plans()</code> 会抛出枚举值 <code>fate.murder</code>。Mamba 从函数体推导出这个值，调用方无需再声明一遍。</p>
+          <div class="code-pane snippet">
+            <pre tabindex="0" aria-label="Jvav"><code><span class="syntax-keyword">enum</span> fate { murder }
+
+<span class="syntax-keyword">fun</span> friends_plans() {
+    <span class="syntax-keyword">throw</span> fate.murder
+}
+
+<span class="syntax-keyword">fun</span> visit() {
+    <span class="syntax-keyword">try</span> { friends_plans() }
+    <span class="syntax-keyword">catch</span> (fate.murder) {}
+}
+
+<span class="syntax-keyword">noexcept</span> <span class="syntax-keyword">fun</span> today() {
+    visit()
+}</code></pre>
+          </div>
+          <p>这里的 <code>catch</code> 捕获了唯一可能传出的异常。去掉 <code>try</code> 和 <code>catch</code>，让 <code>visit()</code> 直接调用 <code>friends_plans()</code>，异常就会继续向上传播。普通函数允许这样做，但 <code>today()</code> 显式承诺了 <code>noexcept</code>，因此 Mamba 会在编译时报错。</p>
         </section>
 
         <section id="editor" aria-labelledby="editor-heading">

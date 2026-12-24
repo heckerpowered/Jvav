@@ -528,7 +528,7 @@ html:lang(zh) .capability-heading :is(h2, h3) { line-height: 1.2; letter-spacing
 <link rel="stylesheet" href="site-header.css">
 <link rel="stylesheet" href="integer-width.css">
 <link rel="stylesheet" href="array-layout.css">
-<link rel="stylesheet" href="lifetime.css?v=3">
+<link rel="stylesheet" href="lifetime.css?v=4">
 <link rel="stylesheet" href="qa.css?v=5">
 <script defer src="integer-width.js"></script>
 <link rel="stylesheet" href="mobile.css">
@@ -729,12 +729,12 @@ html:lang(zh) .capability-heading :is(h2, h3) { line-height: 1.2; letter-spacing
           <small class="lifetime-aside">Fine. Write your own <code>struct</code>.</small>
           <a class="clause-link" href="tour/index.html#lifetime">Explore lifetime management <span aria-hidden="true">→</span></a>
         </div>
-        <figure class="lifetime-table">
+        <figure class="feature-demo lifetime-table">
           <div class="layout-switch" role="radiogroup" aria-label="How would you like your coffee?">
             <label><input class="sr-only" type="radio" name="cup-use" value="local"><span>For here</span></label>
             <label><input class="sr-only" type="radio" name="cup-use" value="return" checked><span>To go</span></label>
           </div>
-          <pre class="lifetime-code"><code><b>fun</b> serve()<span class="take-cup">: Cup</span> {
+          <pre class="demo-code"><code><b>fun</b> serve()<span class="take-cup">: Cup</span> {
     <b>val</b> bowl = Bowl()
     <b>val</b> cup = Cup()
     bowl.eat()
@@ -802,6 +802,40 @@ html:lang(zh) .capability-heading :is(h2, h3) { line-height: 1.2; letter-spacing
           <figcaption aria-live="polite">
             <span class="drink-here">You finish your coffee before <code>serve()</code> returns. Both the bowl and the cup can stay on its stack.</span>
             <span class="take-cup">When <code>serve()</code> returns, the bowl can go. You’re taking your coffee to go, so Mamba can build the cup on the caller’s stack.</span>
+          </figcaption>
+        </figure>
+      </article>
+
+      <article class="language-feature" id="exceptions" aria-labelledby="exceptions-heading">
+        <div class="feature-copy">
+          <p class="feature-status">Exception inference</p>
+          <h3 id="exceptions-heading">Murder is a serious philosophical question, too.</h3>
+          <p class="feature-lead">Camus thought suicide was the only serious philosophical question. I’d give murder a little more thought. All you’ve got on your calendar is lunch with a friend. Mamba checks your friend’s calendar. “What if you die?” “That’s not on my calendar.” “It’s on theirs.”</p>
+          <p class="feature-note">Mamba follows calls to infer which exceptions can escape each function. There’s no list to maintain. If an exception could slip past a <code>noexcept</code> boundary, Mamba flags it at compile time.</p>
+          <a class="clause-link" href="tour/index.html#exceptions">Explore exception inference <span aria-hidden="true">→</span></a>
+        </div>
+        <figure class="feature-demo exception-example">
+          <div class="layout-switch" role="radiogroup" aria-label="Catch the exception in visit()?">
+            <label><input class="sr-only" type="radio" name="handler" value="propagate" checked><span>Uncaught</span></label>
+            <label><input class="sr-only" type="radio" name="handler" value="catch"><span>Caught</span></label>
+          </div>
+          <pre class="demo-code"><code><b>enum</b> fate { murder }
+
+<b>fun</b> friends_plans() {
+    <b>throw</b> fate.murder
+}
+
+<b>fun</b> visit() {
+<span class="handler-lines"><span class="uncaught">    friends_plans()</span><span class="caught">    <b>try</b> { friends_plans() }
+    <b>catch</b> (fate.murder) {}</span></span>
+}
+
+<mark>noexcept</mark> <b>fun</b> today() {
+    visit()
+}</code></pre>
+          <figcaption aria-live="polite">
+            <span class="uncaught">You didn’t write a <code>throw</code> in <code>visit()</code>. Your friend did. Now <code>fate.murder</code> can escape <code>today()</code>, breaking its <code>noexcept</code> promise.</span>
+            <span class="caught">Now <code>visit()</code> catches <code>fate.murder</code>. Nothing escapes, so <code>today()</code> passes the check.</span>
           </figcaption>
         </figure>
       </article>
