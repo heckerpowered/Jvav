@@ -225,6 +225,32 @@ namespace jvav {
         return {};
     }
 
+    std::string analysis::hover_type_names(std::string text) const {
+        using enum token_kind;
+        if (!text.contains('.')) return text;
+
+        // Match declared types inside compound spellings. Keep member suffixes
+        // such as the enum case in a throws clause, and leave literals intact.
+        const auto tokens = parts(text, { 0, text.size() });
+        std::string result;
+        std::size_t copied = 0;
+        for (std::size_t i = 0; i < tokens.size(); ++i) {
+            if (tokens[i].kind != identifier) continue;
+            const auto start = tokens[i].span.offset;
+            while (i + 2 < tokens.size() && tokens[i + 1].kind == dot && tokens[i + 2].kind == identifier) {
+                i += 2;
+                const auto path = path_name(std::string_view(text).substr(start, end_of(tokens[i].span) - start));
+                if (!context.declarations.types.contains(path) && !record_templates.contains(path)) continue;
+                result.append(text, copied, start - copied);
+                copied = tokens[i].span.offset;
+                break;
+            }
+        }
+        if (!copied) return text;
+        result.append(text, copied);
+        return result;
+    }
+
     void analysis::index_type_names(std::size_t index, source_span span) {
         using enum token_kind;
         auto& file = files[index];
@@ -390,6 +416,7 @@ namespace jvav {
                 } else if (const auto* lambda = std::get_if<lambda_expression>(&syntax.value)) {
                     const auto& decl = std::get<function_declaration>(tree[lambda->declaration].value);
                     for (const auto& param : decl.parameters) {
+                        if (mamba::symbol::implicit_local_name(param.name.text(text))) continue;
                         auto detail = std::string(param.name.text(text));
                         if (param.type.length) detail += ": " + std::string(param.type.text(text));
                         declare({ param.name, syntax.span, binding_kind::closure_parameter, std::move(detail), false, false });
@@ -398,7 +425,7 @@ namespace jvav {
                     declare({ loop->element, tree[loop->body].span, binding_kind::pack_item,
                               std::string(loop->element.text(text)) + " in " + std::string(loop->pack.text(text)) });
                 } else if (const auto* local = std::get_if<variable_declaration>(&syntax.value)) {
-                    if (mamba::symbol::implicit_local_name(local->name.text(text))) continue;
+                    if (local->ignored_binding || mamba::symbol::implicit_local_name(local->name.text(text))) continue;
                     const auto start = end_of(syntax.span);
                     const auto end = std::max(start, end_of(scopes.back()));
                     const bool immutable = local->keyword == token_kind::val_keyword;
@@ -580,6 +607,7 @@ namespace jvav {
             }
             if (const auto* call = std::get_if<call_expression>(&syntax.value)) {
                 if (call->invoke_value || call->assemble_fields) continue;
+                if (!call->protocol_member.empty() && call->name.text(text) == "for") continue;
                 if (const auto id = unit.symbol_for({j}); id && std::holds_alternative<function_symbol>(context[*id].value)) {
                     const auto op = context.function_syntax(*id).overloaded_operator;
                     if (op != token_kind::bad_token) {
@@ -607,8 +635,8 @@ namespace jvav {
                     if (const auto* id = std::get_if<symbol_id>(&*target); id && id->file_index == index) {
                         const auto offset = context[*id].name_span.offset;
                         if (file.locals.contains(offset)) {
-                            const auto type = binding_type(*target);
-                            if (is_function_pointer(type)) file.parameter_types[offset].insert(type);
+                            const auto signature = context.declarations.callable_type(binding_type(*target));
+                            if (signature != type_symbol::error) file.parameter_types[offset].insert(signature);
                             *target = binding_name{ index, offset };
                         }
                     }
@@ -628,6 +656,7 @@ namespace jvav {
                     if (context.declarations.is_variant(bound->type)) add(op->operator_span, bound->type);
                     continue;
                 }
+                if (op->binding_arity) continue;
                 member = op->operator_span;
             }
             // A projection of a variant uses its tag as an operation index.
@@ -1032,7 +1061,10 @@ namespace jvav {
                 // Both optional imports and function values use f?.(args).
                 const bool optional = kind == open_parenthesis && i >= 3 && tokens[i - 1].kind == dot && tokens[i - 2].kind == question;
                 const auto before = optional ? i - 2 : i;
-                auto callable = [&](type_symbol type) { return optional && is_optional(type) ? element_type(type) : type; };
+                auto callable = [&](type_symbol type) {
+                    if (optional && is_optional(type)) type = element_type(type);
+                    return is_optional(type) ? type : context.declarations.callable_type(type);
+                };
                 if (kind == open_parenthesis && before && (tokens[before - 1].kind == close_parenthesis || tokens[before - 1].kind == close_bracket || tokens[before - 1].kind == close_brace)) {
                     // The callee can be an expression, as in factory()(value).
                     const auto end = end_of(tokens[before - 1].span);
@@ -1213,6 +1245,116 @@ namespace jvav {
         return choices;
     }
 
+    void analysis::signature_preview::remember(std::string_view text, const json::value& params, const json::value& result) {
+        const auto before = text_before_cursor(text, params);
+        if (!before.ends_with('(') || result.is_null() || result.at("signatures").as_array().size() != 1) return;
+        prefix = before;
+        suffix = text.substr(before.size());
+        signature = result;
+    }
+
+    json::value analysis::signature_preview::lookup(std::string_view text, const json::value& params) const {
+        if (signature.is_null() || !text.starts_with(prefix) || !text.ends_with(suffix)) return nullptr;
+        const auto before = text_before_cursor(text, params);
+        if (before.size() < prefix.size() || before.size() + suffix.size() != text.size()) return nullptr;
+        if (before.size() == prefix.size()) return signature;
+        // Positional arguments cannot change a unique, non-template
+        // signature. Only count top-level commas in this exact call.
+        const auto args = before.substr(prefix.size());
+        if (!args.ends_with(',')) return nullptr;
+        const auto tokens = parts(args, {0, args.size()});
+        if (tokens.empty() || tokens.back().kind != token_kind::comma || end_of(tokens.back().span) != args.size()) return nullptr;
+        std::size_t position = 0;
+        for (const auto& token : tokens) {
+            using enum token_kind;
+            switch (token.kind) {
+                case comma: ++position; break;
+                case open_parenthesis: case close_parenthesis: case open_brace: case close_brace:
+                case open_bracket: case close_bracket: case less: case greater: case colon: case semicolon:
+                case function_keyword: case unterminated_character: case unterminated_string: return nullptr;
+                default: break;
+            }
+        }
+        auto result = signature;
+        auto& item = result.at("signatures").as_array().front();
+        const auto count = item.at("parameters").as_array().size();
+        const auto active = count ? std::min(position, count - 1) : 0;
+        item.at("activeParameter") = active;
+        result.at("activeParameter") = active;
+        return result;
+    }
+
+    json::value analysis::edited_signature(std::string_view uri, std::string_view text, const json::value& params) const {
+        using enum token_kind;
+        const auto prefix = text_before_cursor(text, params);
+        if (prefix.empty() || !std::string_view("(:,").contains(prefix.back())) return nullptr;
+        const auto file = std::ranges::lower_bound(files, uri, {}, &file::uri);
+        if (file == files.end() || file->uri != uri) return nullptr;
+        const auto index = static_cast<std::size_t>(file - files.begin());
+        const std::string_view previous = *file->text;
+        const auto tokens = parts(prefix, {0, prefix.size()});
+        if (tokens.empty() || end_of(tokens.back().span) != prefix.size()) return nullptr;
+
+        // Only reuse a previously visible callee. The lexer keeps punctuation
+        // inside strings and comments out of the argument count. Leave nested
+        // calls, generic arguments and initializers to the full parser.
+        auto open = tokens.size();
+        while (open) {
+            const auto kind = tokens[--open].kind;
+            if (kind == open_parenthesis) break;
+            if (kind == close_parenthesis || kind == open_brace || kind == close_brace || kind == open_bracket ||
+                kind == close_bracket || kind == less || kind == greater || kind == semicolon || kind == function_keyword ||
+                kind == unterminated_string || kind == unterminated_character) return nullptr;
+        }
+        if (!open || tokens[open - 1].kind != identifier) return nullptr;
+        const auto name = tokens[open - 1].span;
+        const auto offset = tokens[open].span.offset;
+        if (!previous.starts_with(prefix.substr(0, name.offset)) || !caller_at(index, name.offset)) return nullptr;
+        const auto* hit = file->name_at(name.offset);
+        const bool qualified = open >= 2 && tokens[open - 2].kind == dot;
+        // Rapid typing may have added the last few letters and '(' in
+        // the same batch. An existing binding must still match exactly.
+        const auto callee = prefix.substr(name.offset, offset - name.offset);
+        const auto prior = previous.substr(name.offset);
+        const auto matched = static_cast<std::size_t>(std::ranges::mismatch(callee, prior).in1 - callee.begin());
+        if (matched != callee.size() && (hit || qualified)) return nullptr;
+        const auto suffix = text.substr(prefix.size());
+        const auto old = prior.substr(matched);
+        if (old != suffix && !(suffix.starts_with(')') && old == suffix.substr(1))) {
+            if (!old.starts_with('(') || !old.ends_with(suffix)) return nullptr;
+            const auto replaced = old.substr(0, old.size() - suffix.size());
+            if (replaced.find_first_of("){};\r\n") != replaced.npos) return nullptr;
+        }
+
+        std::optional<symbol_id> target;
+        if (hit) {
+            if (hit->declaration || !hit->selections.empty() || hit->span.offset != name.offset || hit->span.length != name.length) return nullptr;
+            const auto* id = std::get_if<symbol_id>(&hit->target);
+            if (!id || !std::holds_alternative<function_symbol>(context[*id].value)) return nullptr;
+            target = *id;
+        } else {
+            if (qualified) return nullptr;
+            bool ambiguous = false;
+            const auto fn = context.lookup_call(context.files[index].scope, name.text(prefix), ambiguous);
+            if (ambiguous || fn == context.functions.end()) return nullptr;
+            target = fn->second;
+        }
+        if (!context.function_overloads(*target).empty() || !context.function_syntax(*target).patterns.empty() ||
+            context.files[target->file_index].function_arguments.contains(target->index)) return nullptr;
+        argument_list list{context.function_source(*target), 0, false, name.offset};
+        for (auto i = open + 1; i < tokens.size(); ++i) {
+            if (tokens[i].kind == comma) {
+                ++list.position;
+                if (!list.argument_label.empty()) list.supplied_labels.push_back(list.argument_label);
+                list.argument_label = {};
+            } else if (tokens[i].kind == colon) {
+                if (i < open + 2 || tokens[i - 1].kind != identifier || (i != open + 2 && tokens[i - 2].kind != comma)) return nullptr;
+                list.argument_label = tokens[i - 1].span.text(prefix);
+            }
+        }
+        return signature_help(index, name.offset, list);
+    }
+
     json::value analysis::signature_help(std::size_t index, std::size_t byte) const {
         auto list = arguments_at(index, byte, true);
         if (!list) return nullptr;
@@ -1248,10 +1390,14 @@ namespace jvav {
             }
             return nullptr;
         }
+        return signature_help(index, byte, *list);
+    }
+
+    json::value analysis::signature_help(std::size_t index, std::size_t byte, const argument_list& list) const {
         json::array signatures;
         std::optional<std::size_t> selected;
-        for (const auto& entry : call_signatures(index, byte, *list)) {
-            if (!selected && entry.accepts_labels(*list)) selected = signatures.size();
+        for (const auto& entry : call_signatures(index, byte, list)) {
+            if (!selected && entry.accepts_labels(list)) selected = signatures.size();
             json::array params;
             for (const auto& parameter : entry.parameters)
                 params.push_back(json::object{ { "label", parameter.label } });

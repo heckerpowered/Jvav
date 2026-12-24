@@ -112,20 +112,30 @@ namespace jvav {
             scope = local.scope;
         }
         if (field) {
-            if (!primary_of(field->owner)) return nullptr;
             const auto& record = std::get<native_type_declaration>(definition(field->owner).value);
             if (!field->declaration(record).name.length) return nullptr;
             scope = definition(field->owner).span;
         }
+        bool function = false;
         if (!family && !scope) {
             const auto* id = std::get_if<symbol_id>(&name.target);
             if (!id) return nullptr;
+            scope_file = id->file_index;
+            if (const auto* fn = std::get_if<function_symbol>(&context[*id].value)) {
+                const auto& decl = context.function_syntax(*id);
+                if (!decl.body() || decl.is_lambda || decl.destructor || decl.constructor != constructor_kind::none ||
+                    decl.overloaded_operator != token_kind::bad_token || decl.is_instruction || decl.modifiers.dispatch() ||
+                    !decl.accessor_name.empty() || !fn->overrides.empty() || !fn->dispatch_targets.empty() ||
+                    decl.name.text(*files[scope_file].text) == "main") return nullptr;
+                function = true;
+                scope = context.files[scope_file].syntax.tree[fn->declaration].span;
+            }
             const auto* param = std::get_if<parameter_symbol>(&context[*id].value);
             if (param) {
                 if (const auto owner = template_origin(param->function)) scope = definition(*owner).span;
             }
             if (!scope) {
-                scope = closure_rename_scope(*id);
+                scope = local_rename_scope(*id);
                 if (scope) scope_file = id->file_index;
             }
             if (!scope) {
@@ -148,22 +158,50 @@ namespace jvav {
         }
         const auto old = name.span.text(*files[index].text);
         const std::string_view word = replacement ? std::string_view(replacement->as_string()) : old;
+        if (!family && !binding && !field && (!identifier(old) || old == "this" || old == "super")) return nullptr;
         if (replacement && !identifier(word)) return nullptr;
         auto matches = [&](const name_target& target) {
             if (family) return primary_of(target) == family;
             if (field) return same_field(name.target, target);
             return target == name.target;
         };
+        auto shorthand_field = [&](const name_target& target) -> std::optional<field_name> {
+            const auto* id = std::get_if<symbol_id>(&target);
+            const auto* local = id ? std::get_if<variable_symbol>(&context[*id].value) : nullptr;
+            if (!local) return {};
+            const auto& unit = context.files[id->file_index];
+            const auto& tree = unit.syntax.tree;
+            const auto* decl = std::get_if<variable_declaration>(&tree[local->declaration].value);
+            const auto* access = decl ? std::get_if<unary_expression>(&tree[decl->initializer].value) : nullptr;
+            if (!access || !access->named_binding || access->operator_span.offset != decl->name.offset) return {};
+            const auto* source = unit.expression_for(access->operand);
+            return source ? find_field(source->type, old) : std::nullopt;
+        };
         json::object changes;
         bool declared = false;
         for (std::size_t i = 0; i < files.size(); ++i) {
             const auto& file = files[i];
             json::array edits;
+            bool conflict = false;
             for (const auto& hit : file.names) {
                 const auto spelling = hit.span.text(*file.text);
+                // Renaming either half of [x] must preserve the other half.
+                if (replacement && word != old && hit.declaration && spelling == old) {
+                    const auto member = shorthand_field(hit.target);
+                    const bool rename_local = matches(hit.target);
+                    if (member && (rename_local || (field && matches(*member)))) {
+                        if (!editable(file.uri)) return nullptr;
+                        declared |= rename_local;
+                        const auto alias = rename_local ? std::string(old) + ": " + std::string(word)
+                                                        : std::string(word) + ": " + std::string(old);
+                        edits.push_back(json::object{ { "range", range(i, hit.span) }, { "newText", alias } });
+                        continue;
+                    }
+                }
                 if (!matches(hit.target)) {
                     if (std::ranges::any_of(hit.selections, matches)) return nullptr;
                     if (replacement && word != old && spelling == word) {
+                        if (function) conflict = true;
                         if (family && hit.declaration && context.files[i].scope.name == context.files[family->file_index].scope.name &&
                             (primary_of(hit.target) || std::holds_alternative<type_symbol>(hit.target))) return nullptr;
                         if (scope && i == scope_file && hit.span.offset >= scope->offset &&
@@ -177,13 +215,14 @@ namespace jvav {
                 if (replacement) edits.push_back(json::object{ { "range", range(i, hit.span) }, { "newText", word } });
             }
             if (edits.empty()) continue;
+            if (conflict) return nullptr;
             if (word != old) {
                 bool ambiguous = false;
                 const auto& ns = context.files[i].scope;
                 const auto& types = context.declarations;
-                if ((family || binding) && (types.resolve(ns, word, ambiguous) != type_symbol::error ||
+                if ((family || binding || function) && (types.resolve(ns, word, ambiguous) != type_symbol::error ||
                     ambiguous || types.scalar(ns, word) || lookup_template(i, word))) return nullptr;
-                if (family && (ns.lookup_function(context.functions, word, ambiguous) != context.functions.end() || ambiguous))
+                if ((family || function) && (ns.lookup_function(context.functions, word, ambiguous) != context.functions.end() || ambiguous))
                     return nullptr;
             }
             changes[file.uri] = std::move(edits);

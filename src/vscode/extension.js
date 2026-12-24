@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vscode = require('vscode');
 const { LanguageClient, State } = require('vscode-languageclient/node');
+const { registerTesting } = require('./testing');
 const { registerDebugging } = require('./debug');
 const { mixedTarget, indexMixedProject } = require('./cpp');
 
@@ -172,6 +173,7 @@ function registerProofs(context, getClient, readFile) {
 }
 
 async function activate(context) {
+    const testing = registerTesting(context);
     const stopDebugging = registerDebugging(context, () => update());
     const inactive = vscode.window.createTextEditorDecorationType({ opacity: '0.5' });
     const regions = new Map();
@@ -189,8 +191,8 @@ async function activate(context) {
         vscode.commands.registerCommand('jvav.selectTarget', async () => {
             const config = vscode.workspace.getConfiguration('jvav.server');
             const choices = context.extension.packageJSON.contributes.configuration.properties['jvav.server.target'].enum;
-            const choice = await vscode.window.showQuickPick(choices.map(target => ({ label: target || 'Host', target })),
-                { title: 'Jvav Analysis Target', placeHolder: config.get('target') || 'Host' });
+            const choice = await vscode.window.showQuickPick(choices.map(target => ({ label: target || 'No target', target })),
+                { title: 'Jvav Analysis Target', placeHolder: config.get('target') || 'No target' });
             if (choice) await config.update('target', choice.target, vscode.workspace.workspaceFolders?.length ?
                 vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global);
         })
@@ -291,6 +293,7 @@ async function activate(context) {
         const watched = new Set();
         const binary = context.asAbsolutePath(process.platform === 'win32' ? 'dist/mamba.exe' : 'dist/mamba');
         const builds = [...paths.values()].filter(uri => uri.scheme === 'file' && path.basename(uri.fsPath) === 'build.jvav');
+        testing.updateProjects(builds);
         for (const build of builds) {
             const root = path.dirname(build.fsPath);
             const folder = vscode.workspace.getWorkspaceFolder(build);
@@ -412,6 +415,7 @@ async function activate(context) {
             synchronize: { fileEvents: headerWatchers },
             documentSelector: [{ language: 'jvav', scheme: 'file' }, { language: 'jvav', scheme: 'untitled' }]
         });
+        client.onNotification('jvav/testCases', testing.updateDocument);
         client.onNotification('jvav/inactiveRegions', snapshot => {
             regions.set(snapshot.uri, snapshot);
             for (const editor of vscode.window.visibleTextEditors)
@@ -478,7 +482,7 @@ async function activate(context) {
             }
         }
         const settings = { command: custom || bundled, options: {
-            cHeaders, cIncludePaths: [...paths], inactiveRegions: true,
+            cHeaders, cIncludePaths: [...paths], inactiveRegions: true, testDiscovery: true,
             target: config.get('target', ''), release: config.get('release', false), defines: config.get('defines', {})
         } };
         const changed = JSON.stringify(configuration) !== JSON.stringify(settings);

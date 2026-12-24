@@ -60,7 +60,8 @@ namespace jvav {
         if (!path.starts_with(root)) return {};
         path.remove_prefix(root.size());
         const auto platform = path.substr(0, path.find('/'));
-        const auto display = platform_name(platform);
+        const bool kernel = path.starts_with("windows/wdk/");
+        const auto display = kernel ? std::string_view("Windows WDK") : platform_name(platform);
         if (display.empty()) return {};
 
         const auto* view = std::get_if<documentation_view>(&request);
@@ -92,7 +93,7 @@ namespace jvav {
         }
 
         const bool zh = instructions.chinese;
-        const std::string prefix = platform == "windows" ? "windows/" : platform == "uefi" ? "uefi/" : "posix/";
+        const std::string prefix = kernel ? "wdk/" : platform == "windows" ? "windows/" : platform == "uefi" ? "uefi/" : "posix/";
         const auto key = prefix + std::string(name);
         if (const auto* parameter = std::get_if<std::string_view>(&request)) {
             if (!fn) return {};
@@ -147,12 +148,19 @@ namespace jvav {
             }
             docs += zh ? "\n\n**要求**  " : "\n\n**Requirements**  ";
             docs += display;
-            if (path.contains("/headers/")) {
+            if (kernel) {
+                docs += " · `" + std::string(header) + ".h`";
+            } else if (path.contains("/headers/")) {
                 const auto native = path.substr(path.find("/headers/") + 9);
                 docs += " · `" + std::string(native.substr(0, native.rfind('.'))) + ".h`";
             }
             if (!library.empty()) docs += " · `" + std::string(library) + "`";
             if (!symbol.empty() && symbol != name) docs += " · `" + std::string(symbol) + "`";
+            if (kernel && fn && !note(key + "@learn", zh).empty()) {
+                const std::string locale = zh ? "zh-cn" : "en-us";
+                docs += "\n\n[Microsoft Learn](https://learn.microsoft.com/" + locale + "/windows-hardware/drivers/ddi/" +
+                    std::string(note(key + "@learn", zh)) + ")";
+            }
         }
         return docs;
     }

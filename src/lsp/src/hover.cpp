@@ -280,11 +280,14 @@ namespace jvav {
             if (!at_declaration && !at_name && !contains(site.anchor)) {
                 if (name || !contains(expr.span) || std::holds_alternative<call_expression>(expr.value)) continue;
             }
-            const auto info = hint_at(index, site);
+            auto info = hint_at(index, site);
             if (!info) continue;
-            if (info->kind == hint_kind::arguments && name) {
-                const auto original = template_origin(name->target);
-                if (original && abbreviated_template(*original)) continue;
+            if (info->kind == hint_kind::arguments) {
+                if (name) {
+                    const auto original = template_origin(name->target);
+                    if (original && abbreviated_template(*original)) continue;
+                }
+                info->text = hover_type_names(std::move(info->text));
             }
             if (!name) target = contains(site.anchor) ? site.anchor : expr.span;
             if (!summary.empty()) summary += " · ";
@@ -329,7 +332,7 @@ namespace jvav {
         };
         auto append_signature = [&] {
             if (!message.empty()) message += "\n\n---\n\n";
-            message += "```jvav\n" + code + "\n```";
+            message += "```jvav\n" + hover_type_names(std::move(code)) + "\n```";
             if (!description.empty()) message += "\n\n---\n\n" + description;
             if (!origin.empty()) message += "\n\n---\n\n" + origin;
             code.clear();
@@ -457,8 +460,10 @@ namespace jvav {
             if (const auto* fn = std::get_if<function_symbol>(&item.value)) {
                 for (const auto& condition : fn->inferred.missing) suggest(*id, condition);
                 if (facts && !facts->mathematics.empty()) add_detail("```text\n" + facts->mathematics + "\n```");
-                if (facts && facts->complexity)
-                    add_detail("```text\n" + proof::format_complexity(*facts->complexity) + "\n```");
+                if (facts && facts->complexity) {
+                    const auto bounds = proof::format_complexity(*facts->complexity, proof::detail_level::hover);
+                    if (!bounds.empty()) add_detail("```text\n" + bounds + "\n```");
+                }
             } else if (const auto* param = std::get_if<parameter_symbol>(&item.value); param && param->function.file_index == index) {
                 const auto& owner = std::get<function_symbol>(context[param->function].value);
                 for (const auto& condition : owner.inferred.missing) {
@@ -467,7 +472,8 @@ namespace jvav {
                 }
             }
             const auto type = binding_type(*id);
-            if (is_function_pointer(optional_base(type)) && !code.contains("->")) add_detail("`" + declarations.spelling(type) + "`");
+            if (is_function_pointer(optional_base(type)) && !code.contains("->"))
+                add_detail("`" + hover_type_names(declarations.spelling(type)) + "`");
         } else if (const auto* closure = std::get_if<closure_site>(&name.target)) {
             code = closure_signature(index, closure->node);
             origin = instructions.localized("Jvav · Closure");
@@ -561,8 +567,9 @@ namespace jvav {
                 const auto layout = declarations.layout_of(field->receiver);
                 if (field->ordinal < layout.offsets.size()) {
                     const auto offset = std::to_string(layout.offsets[field->ordinal]);
-                    add_detail(instructions.chinese ? "在 `" + entry.name + "` 中的字节偏移量为 " + offset + "。" :
-                               "Byte offset " + offset + " in `" + entry.name + "`.");
+                    const auto owner_name = hover_type_names(entry.name);
+                    add_detail(instructions.chinese ? "在 `" + owner_name + "` 中的字节偏移量为 " + offset + "。" :
+                               "Byte offset " + offset + " in `" + owner_name + "`.");
                 }
             }
             if (auto docs = system_documentation(*field, documentation_view::hover); !docs.empty()) {
@@ -580,9 +587,8 @@ namespace jvav {
                 code = (member->method() ? "fun " : "val ") + member->signature();
                 if (access->receiver == type_symbol::error) origin = instructions.localized("Jvav · Parameter pack");
                 else if (access->receiver == type_symbol::reflection) origin = instructions.chinese ? "Jvav · 编译期反射" : "Jvav · Compile-time reflection";
-                else if (is_text(access->receiver)) origin = "Jvav · `" + declarations.spelling(access->receiver) + "`";
-                else if (is_optional(access->receiver) || is_fixed_array(access->receiver))
-                    origin = "Jvav · `" + declarations.spelling(access->receiver) + "`";
+                else if (is_text(access->receiver) || is_optional(access->receiver) || is_fixed_array(access->receiver))
+                    origin = "Jvav · `" + hover_type_names(declarations.spelling(access->receiver)) + "`";
                 else if (is_array_type(access->receiver)) origin = instructions.localized("Jvav · Array");
                 else if (access->receiver == type_symbol::register_value) origin = instructions.localized("Jvav · Register");
                 else origin = instructions.localized("Jvav · Operand");
@@ -649,11 +655,12 @@ namespace jvav {
                     describe(entry.file_index, node.span, record.name);
                     const auto& instances = context.files[entry.file_index].record_arguments;
                     if (const auto it = instances.find(*type); it != instances.end()) {
-                        code = record.is_interface ? "interface " : !record.variants.empty() ? "enum " : record.is_class ? "class " : record.is_union ? "union " : "struct ";
+                        code = record.implicit_copy ? "copy struct " : record.is_interface ? "interface " : !record.variants.empty() ? "enum " : record.is_class ? "class " : record.is_union ? "union " : "struct ";
                         code += instance_name(record.local_name(text), it->second);
                     } else if (record.enum_owner.length) {
                         code = std::string(record.enum_owner.text(text)) + "." + machine_signature(node.span.text(text));
                     } else code = machine_signature(node.span.text(text));
+                    if (record.is_annotation) code = "annotation " + code;
                     if (entry.incomplete) add_detail(instructions.chinese ? "不完整结构体 · 仅可通过指针使用" : "Incomplete structure · Use through a pointer");
                 }
                 const auto layout = declarations.layout_of(*type);
@@ -703,7 +710,7 @@ namespace jvav {
             if (entry.callable) {
                 code = entry.name;
                 if (entry.label == "__addressof" && is_class_type(use.operand)) {
-                    code = "unsafe fun __addressof(obj: " + declarations.spelling(use.operand) + "): view void*";
+                    code = "fun __addressof(obj: " + declarations.spelling(use.operand) + "): view void*";
                 } else if (entry.label == "__fence" && is_enum_type(use.operand)) {
                     code = "__fence(order: " + declarations.spelling(use.operand) + "): void";
                 } else if (entry.label == "__assume_bounds" && is_pointer(use.operand)) {
@@ -732,7 +739,7 @@ namespace jvav {
             } else {
                 if (!description.empty()) description += "\n\n";
                 description += instructions.localized("Types in current instances");
-                for (const auto type : types) description += " `" + declarations.spelling(type) + "`";
+                for (const auto type : types) description += " `" + hover_type_names(declarations.spelling(type)) + "`";
             }
         }
         if (!code.empty()) append_signature();

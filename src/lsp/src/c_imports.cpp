@@ -413,7 +413,7 @@ namespace jvav {
         update(inputs, edited_uri);
     }
 
-    void analysis::update_with_headers(documents& inputs, const mamba::language_pack& language, std::span<const std::string> flags) {
+    void analysis::update_with_headers(documents& inputs, const mamba::language_pack& language, std::span<const std::string> flags, const token_consumer& on_tokens) {
         const header_sources sources(inputs);
         const auto& paths = sources.paths;
         const auto& texts = sources.texts;
@@ -459,8 +459,8 @@ namespace jvav {
         };
         include(headers, false);
         include(cpp_headers, true);
+        if (!bindings.plan || !cpp_environment) return update(inputs, {}, on_tokens);
         update(inputs);
-        if (!bindings.plan || !cpp_environment) return;
 
         // Reuse the same Clang environment for every incremental revision.
         // A change in a Jvav argument can need a new specialization without

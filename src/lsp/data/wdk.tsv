@@ -1,0 +1,50 @@
+# WDK header summaries, parameter contracts and common entry points
+@wdm	Windows Driver Model kernel routine	Windows 驱动模型内核例程
+@ntddk	Kernel driver support routine	内核驱动支持例程
+@ntifs	File system driver routine	文件系统驱动例程
+@fltkernel	File system minifilter routine	文件系统微筛选器例程
+@ndis @nblapi	NDIS network driver routine	NDIS 网络驱动例程
+@usbdlib	USB driver support routine	USB 驱动支持例程
+@wmilib	WMI driver support routine	WMI 驱动支持例程
+@mdlapi	Memory descriptor list operation	内存描述符列表操作
+@wdfassert	Driver assertion routine	驱动断言例程
+*.DriverObject *.Driver	Driver object supplied by the I/O manager.	I/O 管理器提供的驱动对象。
+*.DeviceObject	Device object associated with this operation.	与本次操作关联的设备对象。
+*.Irp	I/O request packet for this operation.	本次操作的 I/O 请求包。
+*.NumberOfBytes	Requested allocation size in bytes.	请求分配的字节数。
+*.HighestAcceptableAddress	Highest physical byte address permitted for the allocation.	这次分配允许的最高物理字节地址。
+*.LowestAcceptableAddress	Lowest physical byte address permitted for the allocation.	这次分配允许的最低物理字节地址。
+*.Tag	Four-byte pool tag for tracking this allocation.	用于追踪本次分配的四字节池标记。
+*.RegistryPath	Counted UTF-16 path to the driver's registry key.	驱动注册表项的 UTF-16 计数字符串路径。
+DriverUnload	Releases driver resources before the image is unloaded.	在卸载驱动映像前释放驱动资源。
+KeGetCurrentProcessorNumberEx	Identifies the logical processor running this thread.	获取当前线程正在使用的逻辑处理器。
+KeGetCurrentProcessorNumberEx.ProcNumber	Optional destination for the group and processor number within the group.	可选输出，接收处理器组和组内编号。
+KeGetCurrentProcessorNumberEx@return	System-wide processor index.	系统范围内的处理器索引。
+KeSetSystemGroupAffinityThread	Restricts the current thread to processors in one group.	将当前线程限制到同一组中的指定处理器上。
+KeSetSystemGroupAffinityThread.Affinity	Group and nonempty mask of active processors.	处理器组及非空的活动处理器掩码。
+KeSetSystemGroupAffinityThread.PreviousAffinity	Receives the state needed to restore the previous affinity.	接收恢复原线程亲和性所需的状态。
+KeRevertToUserGroupAffinityThread	Restores the calling thread's previous group affinity.	恢复调用线程先前的处理器组亲和性。
+KeRevertToUserGroupAffinityThread.PreviousAffinity	State returned by the matching KeSetSystemGroupAffinityThread call.	配对调用 KeSetSystemGroupAffinityThread 时保存的状态。
+MmAllocateContiguousMemory	Allocates physically contiguous nonpaged memory.	分配物理地址连续的非分页内存。
+MmAllocateContiguousMemory@return	Kernel virtual address, or null if allocation fails.	返回内核虚拟地址，分配失败时返回 null。
+MmAllocateContiguousMemory@note	Initialize the contents before use. Release the original address with MmFreeContiguousMemory.	使用前先初始化内存。用 MmFreeContiguousMemory 释放原始地址。
+MmAllocateContiguousMemorySpecifyCache	Allocates physically contiguous memory with the requested cache policy.	按指定缓存策略分配物理地址连续的内存。
+MmFreeContiguousMemory	Releases a contiguous allocation.	释放整块连续内存。
+MmFreeContiguousMemory.BaseAddress	Original virtual address returned by MmAllocateContiguousMemory.	MmAllocateContiguousMemory 返回的原始虚拟地址。
+MmGetPhysicalAddress	Translates a valid nonpaged virtual address.	将有效的非分页虚拟地址转换为物理地址。
+MmGetPhysicalAddress.BaseAddress	Resident virtual address to translate.	待转换的常驻虚拟地址。
+MmGetPhysicalAddress@return	Physical byte address of the specified location.	指定位置的物理字节地址。
+MmGetPhysicalAddress@note	Use DMA adapter services for DMA mappings.	DMA 映射应使用 DMA 适配器服务。
+ExAllocatePool2	Allocates kernel pool memory with the supplied flags and tag.	按照指定标志和池标记分配内核池内存。
+ExFreePool ExFreePoolWithTag	Releases an allocation from kernel pool memory.	释放从内核内存池分配的内存。
+IoCreateDevice	Creates a device object for the driver.	为驱动创建设备对象。
+IoDeleteDevice	Marks the device object for deletion.	将设备对象标记为待删除。
+IoCompleteRequest IofCompleteRequest	Completes the specified I/O request.	完成指定的 I/O 请求。
+RtlInitUnicodeString	Initializes a counted string that borrows the supplied buffer.	初始化借用传入缓冲区的计数字符串。
+FltRegisterFilter	Registers a file system minifilter with the filter manager.	向筛选器管理器注册文件系统微筛选器。
+KeGetCurrentProcessorNumberEx@learn	ntddk/nf-ntddk-kegetcurrentprocessornumberex	ntddk/nf-ntddk-kegetcurrentprocessornumberex
+MmAllocateContiguousMemory@learn	ntddk/nf-ntddk-mmallocatecontiguousmemory	ntddk/nf-ntddk-mmallocatecontiguousmemory
+MmFreeContiguousMemory@learn	ntddk/nf-ntddk-mmfreecontiguousmemory	ntddk/nf-ntddk-mmfreecontiguousmemory
+MmGetPhysicalAddress@learn	ntddk/nf-ntddk-mmgetphysicaladdress	ntddk/nf-ntddk-mmgetphysicaladdress
+KeSetSystemGroupAffinityThread@learn	wdm/nf-wdm-kesetsystemgroupaffinitythread	wdm/nf-wdm-kesetsystemgroupaffinitythread
+KeRevertToUserGroupAffinityThread@learn	wdm/nf-wdm-kereverttousergroupaffinitythread	wdm/nf-wdm-kereverttousergroupaffinitythread

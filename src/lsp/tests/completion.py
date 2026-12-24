@@ -274,6 +274,38 @@ def check_completion_context():
         editor.close()
 
 
+def check_async_iteration():
+    editor = Editor()
+    try:
+        source = """import std.concurrency.async
+struct Point(val x: int, val y: int)
+async fun read(input: async_receiver<Point>): awaitable<int> {
+    val found = for await ([x: left] in input) {
+        if (left > 0) break left
+    }
+    return found ?: 0
+}
+async fun run(tasks: async_receiver<awaitable<int>>): awaitable<int> {
+    return await for await (task in tasks) { break task }!!
+}
+"""
+        editor.edit(main, source)
+        hover = editor.query("hover", "break lef")
+        assert not editor.diagnostics[main, editor.versions[main]], editor.diagnostics
+        assert "left: int" in hover["contents"]["value"], hover
+        assert "found: int?" in editor.query("hover", "return fou")["contents"]["value"]
+        visible(editor, "for aw", "await")
+        visible(editor, "for await (task i", "in")
+        visible(editor, "for await ([x: left] i", "in")
+        visible(editor, "break lef", "left")
+        visible(editor, "break tas", "task")
+        assert not editor.complete("return fou", "left")
+        target = editor.query("definition", "break lef")
+        assert target["range"]["start"] == {"line": 3, "character": source.splitlines()[3].index("left")}, target
+    finally:
+        editor.close()
+
+
 def check_member_templates():
     source = """namespace sample
 import std.meta
@@ -604,6 +636,7 @@ if __name__ == "__main__":
     check_invalidation()
     check_namespaces()
     check_completion_context()
+    check_async_iteration()
     check_member_templates()
     check_entry_point_members()
     check_literal_members()

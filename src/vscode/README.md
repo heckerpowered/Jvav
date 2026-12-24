@@ -16,7 +16,7 @@ For an untitled document, select **Jvav** as the language mode. To associate ano
 
 Type `std.` to browse namespaces, then `std.io.` to see names in that module. Selecting a namespace leaves the imports alone. Selecting a declaration from a bundled module adds its import if needed.
 
-The server limits bundled system headers to the editing target. It matches auto-imports when you request completion or an import quick fix. Imported modules still participate in normal diagnostics. A workspace module that replaces a bundled namespace takes precedence.
+By default, completion includes bundled system headers for all platforms. Choosing an analysis target limits the list to that platform. It matches auto-imports when you request completion or an import quick fix. Imported modules still participate in normal diagnostics. A workspace module that replaces a bundled namespace takes precedence.
 
 For a value or a call result, completion checks extension methods and functions that accept the receiver as their first argument. This includes functions from indexed Jvav modules you have yet to import. For example, `1.` offers `is_even` from `std.math` and `format_int` from `std.format`. A read-only receiver rules out calls that need a mutable borrow.
 
@@ -101,6 +101,17 @@ F5 on Windows and both commands on macOS and Linux use a C toolchain for the fin
 
 For source debugging, install [CodeLLDB](https://marketplace.visualstudio.com/items?itemName=vadimcn.vscode-lldb). F5 builds with [`-g -O0`](https://github.com/heckerpowered/Jvav/blob/main/docs/llvm.md#command-line). On macOS, install the Xcode Command Line Tools for Clang and `dsymutil`. The **Run and Debug** view also accepts a `jvav` launch configuration with optional `args` and `stopOnEntry`.
 
+F5 stops on uncaught Jvav exceptions by default. Set `jvav.debug.exceptionBreakpoints` in Settings or override it with `exceptionBreakpoints` in a `jvav` launch configuration. Restart debugging after changing the mode.
+
+| Mode | When execution pauses |
+| --- | --- |
+| `uncaught` | An exception escapes the entry point. The top frame points to the original expression, including failures propagated through `await`. |
+| `all` | At each throw or failed runtime check, even if a handler or `try?` consumes the exception. Select the caller frame to inspect live locals. |
+| `runtime` | Only on a failed check such as `value!!`, a failing cast or a missing required dynamic import. |
+| `none` | Automatic exception breakpoints are disabled. Ordinary breakpoints remain available. |
+
+The uncaught stop uses a compiler-generated frame. The throwing function may already have returned, so its locals are no longer available. Continue to print the usual error and exit. These stops require a matching Mamba build and source debug information for the failing expression.
+
 Even at `-O0`, Mamba can inline calls such as `println`. The first time the debugger stops on a line where Mamba reported an optimization, the extension shows a warning with the file and line number. Stepping may revisit that line or skip a call. The warning appears at most once per debug session. Older compilers that omit the report still work without the warning.
 
 ## Explore a file
@@ -122,8 +133,18 @@ val answer = sum(10)
 - **Find All References** (Shift+F12) shows where a symbol is used. **Go to Symbol in Editor** lists top-level functions and variables.
 - **Signature Help** lists ordinary overloads with the selected signature first. Hover, F12 and references follow that overload. If no overload matches, you can still inspect the candidate signatures.
 - **Trigger Suggest** offers keywords, types and names visible at the cursor.
-- TextMate provides syntax highlighting. Semantic highlighting distinguishes functions, parameters, variables, read-only bindings, types and enum members. Your theme controls the colors.
+- **Go to Symbol in Workspace** searches indexed projects. **Go to Type Definition** follows a binding or a function result. **Go to Implementations** follows overrides and concrete subtypes.
+- **Show Call Hierarchy** lists direct calls that Mamba resolved. Calls through function pointers and runtime dispatch may have additional targets. **Show Type Hierarchy** shows base types, interfaces and derived types.
+- **Rename Symbol** updates ordinary functions, parameters, locals and fields across indexed sources. The server declines entry points, virtual method families, conflicting names and shared references with different targets.
+- TextMate highlights nested type arguments in source and hover examples. Semantic highlighting distinguishes classes, structs, interfaces, enum members, namespaces, annotations, methods and functions. Your theme controls the colors.
+- **Format Document** and **Format Selection** adjust indentation and common separators using your tab settings. Formatting preserves line breaks. You can also fold blocks, expand selections and toggle line or block comments.
 - Mamba reports diagnostics as you edit. The server supports English and Simplified Chinese and uses the client locale when available. See [diagnostic language packs](https://github.com/heckerpowered/Jvav/blob/main/docs/diagnostics.md#default-language) for locale selection and custom translations.
+
+## Run tests in VS Code
+
+Open a trusted workspace containing a Lakers project. The **Testing** view shows tests marked with `[test]` from `std.testing` in open source files. Discovery while editing uses the same analysis as the editor.
+
+Save your changes before running. **Refresh Tests** calls `lakers test --list` to discover the saved project, including unopened files. Refresh and Run can execute the project build script. Use **Run Test** on a project or an individual test. Lakers uses substring filters, so the extension declines an individual selection if it could run another test too.
 
 ## Read and write properties
 
@@ -143,6 +164,23 @@ struct counter {
 ```
 
 A setter runs its expression and discards the result. Use `field` to access the backing storage directly. Writing `set(n) = field = n` names the incoming value `n` instead of `it`.
+
+## Pointer safety in the editor
+
+Mamba checks the memory operation at its use site. A pointer cast or address conversion does not require an unsafe block. The editor reports the missing proof, such as the extent of a buffer or alignment of an atomic word. An address obtained from a literal has no storage guarantee.
+
+```jvav
+var word: uint32 = 0
+val address = &word as uintptr
+val ptr = address as uint32*
+__store_release(ptr, 1)
+```
+
+Hover over the atomic operations for their exact access requirements. A known null or out-of-bounds access remains an error inside `unsafe`. Raw native assembly requires an explicit unsafe context. Instructions with checked register operands retain their own access rules.
+
+## Windows driver APIs
+
+Import `std.system.windows.wdk.ntddk` and type `MmAllocateContiguousMemory(`. Signature help describes the byte count and the upper address bound. Hover shows the target header and kernel image. These notes use the language server's English or Chinese locale. Build the [driver example](../../examples/virtualization-driver/) with Lakers. Run and Debug launch user processes only.
 
 ## Inspect storage mappings
 
@@ -177,7 +215,7 @@ For an integer `x`, hover over the opening bracket of `x[0]` or `x[4..7]` to see
 Place the cursor inside a function definition and open the editor context menu or Command Palette.
 
 - **Jvav: Analyze Function** opens the analysis output with the signature, proved properties and any limitations. Hover uses a smaller budget and can display mathematical identities, loop invariants and counterexamples.
-- **Complexity** shows time, auxiliary space, output space, stack depth, peak heap and total allocation. It appears only when at least one bound is known. A partial report marks the remaining bounds as `unknown`.
+- **Complexity** shows time, auxiliary space, output space, stack depth, peak heap and total allocation. Hover shows only known bounds, including zero. The full report marks unresolved bounds as `unknown`. Both omit the section when all six bounds are unknown.
 - Open **Quick Fix** or **Refactor** inside a function to see verified rewrites. For example, Mamba can replace a counted sum with a closed form after checking the integer widths and all admitted inputs. The edit is applied only when selected.
 - Hover over a function with two possible integer results to see which condition selects each value. For example, `ensures result == (net >= 9900 ? 0 : 800)` means the fee is 0 at or above 9900 and 800 below it. This shorthand appears only when the compiler proves both cases. It is display notation for inferred contracts.
 - Hover over an integer local or parameter to see what the compiler knows at that point. For example, if `shipping_fee` returns only `0` or `800`, hovering over `val fee = shipping_fee(total)` shows `fee == 0 || fee == 800`. Inside `if (fee == 0)`, a read shows `val fee: int = 0`. In the `else` branch it shows `val fee: int = 800`. Larger sets can appear as bounds. These hints leave the declared type unchanged.
@@ -234,6 +272,8 @@ Use **Refactor** on a call to insert inferred arguments or generate a full speci
 
 ## Documentation on hover
 
+Hover signatures use short type names, including in template arguments and exception lists. For example, `std.memory.span<uint8>` appears as `span<uint8>` and `std.cryptography.crypto_error.random_failed` appears as `crypto_error.random_failed`. The source link still shows where the declaration comes from.
+
 Place a `/** ... */` comment immediately before a declaration. Hover over its name at the declaration or a use site to see the signature, documentation, namespace and source location. The completion list also displays documentation for functions and individual enum members.
 
 For standard library functions, completion shows the first paragraph. Hover over the function or open Signature Help on a template call to read the full documentation, including examples and return values where provided.
@@ -266,7 +306,7 @@ In an AArch64 or x86-64 instruction that accepts Jvav values, type `regi` to com
 
 Type `__` to select `aarch64`, `x86_64`, `jvm` or `msil`, then narrow the list with a mnemonic. For example, `__x86_64_vmread` shows operand forms and `__msil_ldc_i4` shows the encoding and stack behavior of `ldc.i4`. Hover over an instruction for its signature or operand details. The search term `__vmenter` finds the Intel VMX and AMD SVM entry instructions. The [catalog](https://github.com/heckerpowered/Jvav/blob/main/src/stdlib/intrinsic/README.md) explains the reference data.
 
-Items marked “reference only” are reserved spellings. Calling them produces a diagnostic. To insert a callable fence, use `thread_fence` from `std.intrinsic` or `atomic_thread_fence` from `std.atomic`.
+Items marked “reference only” are reserved spellings. Calling them produces a diagnostic. To insert a callable fence, use `thread_fence` from `std.intrinsic` or `atomic_thread_fence` from `std.concurrency.atomic`.
 
 ## How workspace files interact
 
@@ -290,9 +330,11 @@ The server lexes and parses only files whose contents change. When a function na
 
 ## Conditional compilation
 
-Run **Jvav: Select Analysis Target** to switch between the host, six native targets, JVM and MSIL. This sets `jvav.server.target`. Set `jvav.server.release` for the release profile. These settings change analysis only. Run and Debug continue to build for the host.
+The default **No target** setting leaves the build target open. For example, you can edit Windows driver sources on macOS and navigate to WDK declarations. A platform guard only reports an error when it fails for every applicable target. The editor dims code only when all applicable targets skip it.
 
-The editor dims inactive lines and completes directives, `target.` conditions, file-local names and package definitions. After a terminal build, run **Jvav: Refresh Project Sources and Conditions** to load the latest cached `build.jvav` definitions for the selected target and profile. The editor never runs a build script to collect these values. Before the first build, optional `jvav.server.defines` values override the project snapshot for editor analysis.
+The server binds one implementation at a time when declarations are mutually exclusive. Editing or requesting hover in another conditional branch switches the file to a compatible view. Use **Jvav: Select Analysis Target** to check a specific platform across the project. Select **No target** to clear the setting. Build scripts still use host conditions. These settings do not change the target passed to the compiler.
+
+Set `jvav.server.release` for the release profile. The editor completes directives, `target.` conditions, file-local names and package definitions. After a terminal build, run **Jvav: Refresh Project Sources and Conditions** to load the latest cached `build.jvav` definitions for the selected target and profile. The editor never runs a build script to collect these values. Before the first build, optional `jvav.server.defines` values override the project snapshot for editor analysis.
 
 ```json
 {
@@ -326,7 +368,7 @@ The extension indexes `.jvav` files in the workspace, including unopened files. 
 
 Type `import ` to list indexed namespaces. After a dot, completion replaces only the unfinished segment. Hover over an enum to see its members or press F12 to open its declaration.
 
-Choose `memory_order` or `atomic_thread_fence` from completion to insert `import std.atomic` after the file's namespace and existing imports. Typing `memory_order.` lists the enum members. Changes to saved dependencies update the index. Mamba automatically selects imported standard library modules. Pass other dependencies explicitly on the command line.
+Choose `memory_order` or `atomic_thread_fence` from completion to insert `import std.concurrency.atomic` after the file's namespace and existing imports. Typing `memory_order.` lists the enum members. Changes to saved dependencies update the index. Mamba automatically selects imported standard library modules. Pass other dependencies explicitly on the command line.
 
 ## Use a local language server
 

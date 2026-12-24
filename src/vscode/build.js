@@ -146,8 +146,10 @@ async function build(target, directory, tools, debug, output, signal, onOptimiza
     const program = path.join(directory, windows ? 'main.exe' : 'main');
     const compiler = tools.compiler || (await isFile(tools.bundled) ? tools.bundled : 'mamba');
     const linker = tools.linker || (mac ? '/usr/bin/clang' : windows ? 'clang.exe' : 'cc');
+    const debugEnv = debug ? { MAMBA_DEBUG_EXCEPTIONS: tools.exceptionBreakpoints ?? 'uncaught' } : {};
     if (target.managed) {
         const { command, args, env } = lakers.invocation(tools.bundled, compiler, tools.linker);
+        Object.assign(env, debugEnv);
         args.push('build', '--launch', '--output-dir', directory);
         if (!debug) args.push('--no-debug');
         const stdout = await runTool(command, args, target.cwd, output, signal, { env, captureStdout: true });
@@ -158,7 +160,7 @@ async function build(target, directory, tools, debug, output, signal, onOptimiza
     if (target.mixed || await importsCpp(target)) {
         const args = ['-O0', ...target.inputs, '-o', program];
         if (debug) args.unshift('-g');
-        await runTool(compiler, args, target.cwd, output, signal);
+        await runTool(compiler, args, target.cwd, output, signal, { env: { ...process.env, ...debugEnv } });
         return program;
     }
     const args = ['-c', '-O0', ...target.inputs, '-o', object];
@@ -170,10 +172,10 @@ async function build(target, directory, tools, debug, output, signal, onOptimiza
             await runTool(compiler, [...target.inputs, '-o', program], target.cwd, output, signal);
             return program;
         }
-        const env = { ...process.env };
+        const env = { ...process.env, ...debugEnv };
         if (debug && onOptimizations) env.MAMBA_DEBUG_OPTIMIZATIONS = '1';
         if (linux) env.MAMBA_ELF_LIBRARIES = '1';
-        const request = linux || (debug && onOptimizations) ? { env, captureStdout: true } : undefined;
+        const request = { env, captureStdout: linux || (debug && !!onOptimizations) };
         const stdout = await runTool(compiler, args, target.cwd, output, signal, request);
         if (stdout) {
             const report = buildReport(stdout);

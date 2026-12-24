@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -159,6 +160,10 @@ namespace jvav {
             return result;
         }
 
+        bool token_request(std::string_view method) {
+            return method == "textDocument/semanticTokens/full" || method == "textDocument/semanticTokens/full/delta";
+        }
+
         // Full-document sync lets us keep just the newest edit. A request
         // belongs to the version that was current when the client sent it.
         class analysis_queue {
@@ -167,6 +172,7 @@ namespace jvav {
             struct revision {
                 json::value params;
                 std::atomic_bool analyzed{false};
+                std::shared_ptr<const json::array> tokens; // Guarded by the queue mutex.
             };
             struct batch {
                 std::shared_ptr<revision> edit;
@@ -184,16 +190,51 @@ namespace jvav {
                     fail(message.at("id"), -32801, "Document changed before analysis");
             }
 
-            void defer(const std::shared_ptr<revision>& edit) {
-                replace(batch{ edit, {}, clock::now() + std::chrono::milliseconds(100) });
+            void defer(const std::shared_ptr<revision>& edit, bool overlapping) {
+                // Allow trigger requests to use the previous snapshot. Only
+                // debounce a burst while an earlier edit is still outstanding.
+                const auto grace = std::chrono::milliseconds(overlapping ? 35 : 4);
+                replace(batch{ edit, {}, clock::now() + grace });
             }
 
             void enqueue(const json::object& request, bool immediate = false) {
                 std::lock_guard lock(mutex);
-                if (!pending) pending = batch{ {}, {}, clock::now() };
-                if (immediate) pending->due = clock::now();
-                pending->requests.push_back(request);
-                wake.notify_one();
+                enqueue_locked(request, immediate);
+            }
+
+            std::shared_ptr<const json::array> request_tokens(const revision& edit, const json::object& request) {
+                std::lock_guard lock(mutex);
+                if (!edit.tokens) enqueue_locked(request, false);
+                return edit.tokens;
+            }
+
+            // Requests may arrive before take(), during binding or after it.
+            // Transfer the first two groups atomically with publishing the
+            // snapshot for the third. A pending edit owns a newer revision.
+            std::vector<json::object> tokens_ready(batch& active, std::shared_ptr<const json::array> tokens) {
+                std::lock_guard lock(mutex);
+                active.edit->tokens = std::move(tokens);
+                std::vector<json::object> ready;
+                auto collect = [&](batch& work) {
+                    std::erase_if(work.requests, [&](const json::object& request) {
+                        if (!token_request(request.at("method").as_string())) return false;
+                        ready.push_back(request);
+                        return true;
+                    });
+                };
+                collect(active);
+                if (pending && !pending->edit) {
+                    collect(*pending);
+                    if (pending->requests.empty()) pending.reset();
+                }
+                return ready;
+            }
+
+            bool has_newer_edit(const std::string& uri, std::int64_t version) {
+                std::lock_guard lock(mutex);
+                if (!pending || !pending->edit) return false;
+                const auto& document = pending->edit->params.at("textDocument");
+                return document.at("uri").as_string() == uri && document.at("version").to_number<std::int64_t>() > version;
             }
 
             bool cancel(const json::value& id) {
@@ -225,9 +266,50 @@ namespace jvav {
             }
 
         private:
+            void enqueue_locked(const json::object& request, bool immediate) {
+                if (!pending) pending = batch{ {}, {}, clock::now() };
+                if (immediate) pending->due = clock::now();
+                pending->requests.push_back(request);
+                wake.notify_one();
+            }
+
             std::optional<batch> pending;
             std::mutex mutex;
             std::condition_variable_any wake;
+        };
+
+        constexpr unsigned target_bit(mamba::source_target target) {
+            return 1u << static_cast<unsigned>(target);
+        }
+
+        constexpr unsigned all_targets = (target_bit(mamba::source_target::vulkan) << 1) - 1;
+
+        // Index every platform namespace. Within a namespace keep a coherent
+        // set of implementations so mutually exclusive providers never collide.
+        class source_variants {
+            struct variants {
+                unsigned common = all_targets;
+                unsigned available = 0;
+            };
+            unsigned allowed;
+            std::map<std::string_view, variants> providers;
+        public:
+            explicit source_variants(unsigned targets) : allowed(targets) {}
+
+            void offer(std::string_view name, unsigned targets) {
+                if (targets == allowed) return;
+                auto& options = providers[name];
+                options.common &= targets;
+                options.available |= targets;
+            }
+
+            bool includes(std::string_view name, unsigned targets) const {
+                if (targets == allowed) return true;
+                const auto& options = providers.at(name);
+                // Where no implementation covers every provider, use the
+                // library index order as a stable tie-breaker across hosts.
+                return options.common || (targets & (1u << std::countr_zero(options.available)));
+            }
         };
 
         class server {
@@ -279,7 +361,7 @@ namespace jvav {
             mamba::language_pack language;
             documents inputs;
             std::string machine;
-            bool release = false, inactive_regions = false;
+            bool release = false, inactive_regions = false, test_discovery = false;
             mamba::definitions editor_flags;
             std::map<std::string, mamba::definitions> package_flags;
             std::map<std::string, condition_view> conditions;
@@ -290,8 +372,35 @@ namespace jvav {
                 std::optional<analysis::name_completion> choices;
                 bool preview = false;
                 std::string preview_prefix{};
+                analysis::edit_hovers hovers{};
+                analysis::signature_preview signature{};
 
-                std::string_view text() const { return edit->params.at("contentChanges").as_array().back().at("text").as_string(); }
+                std::optional<condition_view::body> body{condition_view::body{0, 0}};
+                std::string prefix{}, masked_prefix{}, masked_text{};
+
+                std::string_view raw_text() const { return edit->params.at("contentChanges").as_array().back().at("text").as_string(); }
+                std::string_view text() const { return masked_text.empty() ? raw_text() : std::string_view(masked_text); }
+
+                // Keep raw bytes for the next incremental change. Only the
+                // completion preview consumes the selected branch.
+                void update_preview() {
+                    const auto raw = raw_text();
+                    if (!body || !raw.starts_with(prefix) || !body->accepts(raw, prefix.size())) {
+                        body.reset();
+                        choices.reset();
+                        return;
+                    }
+                    if (body->offset) {
+                        masked_text = masked_prefix;
+                        masked_text.append(raw.substr(body->offset));
+                    }
+                    if (choices && !choices->update(text())) choices.reset();
+                }
+
+                bool can_preview(const json::value& params) const {
+                    const auto line = params.try_at_pointer("/position/line");
+                    return body && (!body->line || (line && line->to_number<std::size_t>() >= body->line));
+                }
             };
             struct project_preview {
                 struct page {
@@ -330,9 +439,19 @@ namespace jvav {
                 std::unique_ptr<analysis> snapshot;
                 std::shared_ptr<project_work> pending;
                 std::set<std::string_view> overridden_modules;
+                // Canonical inputs before Clang adds generated headers. The
+                // worker and completion previews take independent snapshots.
+                documents sources;
             };
-            using scope = std::pair<std::string, mamba::source_target>;
+            using scope = std::pair<std::string, unsigned>;
             std::map<scope, workspace> workspaces;
+            struct token_snapshot {
+                std::string id;
+                json::array data;
+            };
+            std::mutex token_mutex;
+            std::map<std::string, token_snapshot> token_history;
+            std::size_t token_revision = 0;
             std::vector<folder> folders;
 
             // Only the input thread touches the current completion list. It
@@ -349,8 +468,12 @@ namespace jvav {
                 if (!batch) return;
                 if (batch->edit) {
                     try {
-                        update_editor("textDocument/didChange", batch->edit->params);
-                        refresh_projects();
+                        update_editor("textDocument/didChange", batch->edit->params, [&](const std::string& uri, json::array data) {
+                            if (uri != batch->edit->params.at("textDocument").at("uri").as_string()) return;
+                            auto tokens = std::make_shared<const json::array>(std::move(data));
+                            for (const auto& message : queue.tokens_ready(*batch, tokens))
+                                send({{"id", message.at("id")}, {"result", publish_tokens(uri, message.at("params"), *tokens)}});
+                        });
                     } catch (...) {
                         for (const auto& message : batch->requests) fail(message.at("id"), -32603, "Analysis failed");
                         throw;
@@ -384,19 +507,17 @@ namespace jvav {
                 const auto version = document.at("version").to_number<std::int64_t>();
                 const auto& edits = params.at("contentChanges").as_array();
                 if (edits.empty() || edits.back().as_object().contains("range")) return false;
-                // Incremental name completion cannot operate on a raw edit that
-                // changes which parts of the source even exist.
-                if (std::string_view(edits.back().at("text").as_string()).contains('#')) return false;
                 if (typing && typing->uri != uri) return false;
                 if (typing && version <= typing->version) return true;
 
                 // Clients without stale-request support may consume diagnostics
                 // for every revision, including two consecutive notifications.
-                if (!typing || !cancels_stale_requests || typing->edit->analyzed) {
+                const bool overlapping = typing && cancels_stale_requests && !typing->edit->analyzed;
+                if (!overlapping) {
                     std::lock_guard access(compiler);
                     if (typing) finish_pending();
                     const auto input = inputs.find(uri);
-                    if (input == inputs.end() || !input->second.editor || version <= input->second.editor->version || conditions.contains(uri)) return false;
+                    if (input == inputs.end() || !input->second.editor || version <= input->second.editor->version) return false;
                     const auto workspace = workspaces.find(scope_for(uri));
                     if (workspace == workspaces.end()) return false;
                     auto& project = workspace->second;
@@ -404,6 +525,20 @@ namespace jvav {
                     if (work && (!cancels_stale_requests || work->loading_headers || !work->requests.empty() ||
                                  !work->preview || work->preview->clipped || work->preview->uri != uri)) return false;
                     typing.emplace(pending_edit{uri, version, {}, {}});
+                    if (cancels_stale_requests && !work) {
+                        try {
+                            typing->hovers = project.snapshot->capture_hovers(uri);
+                        } catch (const std::exception& error) {
+                            log_error("hover preview", error);
+                        }
+                    }
+                    if (const auto view = conditions.find(uri); view != conditions.end()) {
+                        typing->body = view->second.plain_body();
+                        if (typing->body) {
+                            typing->prefix = input->second.original()->substr(0, typing->body->offset);
+                            typing->masked_prefix = input->second.text()->substr(0, typing->body->offset);
+                        }
+                    }
                     if (work) {
                         // The first index is still being built. Consecutive
                         // characters can filter its current list just as
@@ -416,8 +551,8 @@ namespace jvav {
                 typing->version = version;
                 typing->edit = std::make_shared<analysis_queue::revision>();
                 typing->edit->params = params;
-                if (typing->choices && !typing->choices->update(typing->text())) typing->choices.reset();
-                queue.defer(typing->edit);
+                typing->update_preview();
+                queue.defer(typing->edit, overlapping);
                 return true;
             }
 
@@ -429,7 +564,7 @@ namespace jvav {
                     const auto trigger = params.try_at_pointer("/context/triggerKind");
                     return trigger && *trigger == 2;
                 }
-                return name == "textDocument/semanticTokens/full" || name == "textDocument/inlayHint" ||
+                return name.starts_with("textDocument/semanticTokens/") || name == "textDocument/inlayHint" ||
                        name == "textDocument/codeLens" || name == "textDocument/documentSymbol";
             }
 
@@ -483,10 +618,12 @@ namespace jvav {
                 }
             }
 
-            // A definition tab can request any target's source. Only materialize
-            // strings and completion metadata for the target currently in use.
+            // A definition tab can request any platform's source. Keep the
+            // selector mask with the text so project edits need not rescan it.
             struct library_document {
+                std::string_view path;
                 std::string_view original;
+                unsigned targets;
                 source_text text{};
                 std::shared_ptr<const source_index> index{};
                 signature_index signatures{};
@@ -496,7 +633,7 @@ namespace jvav {
             std::map<std::string, library_document> library = [] {
                 std::map<std::string, library_document> sources;
                 for (const auto& file : mamba::all_library_sources())
-                    sources.emplace(std::string("jvav-stdlib:/") + file.path, library_document{file.text});
+                    sources.emplace(std::string("jvav-stdlib:/") + file.path, library_document{file.path, file.text, source_targets(file.text)});
                 return sources;
             }();
 
@@ -525,8 +662,8 @@ namespace jvav {
 
             scope scope_for(const std::string& uri) const {
                 if (const auto it = inputs.find(uri); it != inputs.end())
-                    return { it->second.project, scope_target(uri, *it->second.text()) };
-                return { "jvav-stdlib:", mamba::editing_target(library.at(uri).original) };
+                    return { it->second.project, scope_targets(uri, *it->second.text(), it->second.index->targets) };
+                return { "jvav-stdlib:", scope_targets(uri, library.at(uri).original, library.at(uri).targets) };
             }
 
             std::optional<json::value> complete_pending(const json::value& params) {
@@ -548,18 +685,25 @@ namespace jvav {
                 // previous revision under the lock, then bind the edit outside it.
                 if (cancels_stale_requests) {
                     try {
-                        std::unique_lock access(compiler);
-                        if (typing->edit->analyzed) return {};
+                        std::unique_lock access(compiler, std::try_to_lock);
+                        if (!access || typing->edit->analyzed) return {};
                         const auto key = scope_for(typing->uri);
                         const auto workspace = workspaces.find(key);
                         if (workspace != workspaces.end() && !workspace->second.pending) {
                             auto& project = workspace->second;
+                            if (auto member = project.snapshot->edited_member(typing->uri, typing->text(), params)) {
+                                typing->choices = std::move(member);
+                                typing->preview = true;
+                                return matches();
+                            }
                             if (auto scope = project.snapshot->capture_scope(typing->uri, typing->text(), params)) {
-                                scope->sources = include_library(key, project.overridden_modules);
                                 access.unlock();
                                 typing->choices = analysis::complete_edit(*scope, typing->uri, typing->text(), params, language);
                                 typing->preview = true;
                                 if (auto items = matches()) return items;
+                                // A changed receiver needs the pending revision.
+                                // Do not look it up against the old binding again.
+                                if (analysis::preview_qualifier(typing->text(), params)) return {};
                             }
                         }
                     } catch (const std::exception& error) {
@@ -567,7 +711,9 @@ namespace jvav {
                         log_error("completion preview", error);
                     }
                 }
-                std::lock_guard access(compiler);
+                std::unique_lock access(compiler, std::defer_lock);
+                if (!cancels_stale_requests) access.lock();
+                else if (!access.try_lock()) return {};
                 if (typing->edit->analyzed) return {};
                 const auto workspace = workspaces.find(scope_for(typing->uri));
                 if (workspace == workspaces.end()) return {};
@@ -579,18 +725,54 @@ namespace jvav {
                 return matches();
             }
 
+            json::value signature_pending(const json::value& params) {
+                if (typing->edit->analyzed) return nullptr;
+                auto cached = typing->signature.lookup(typing->text(), params);
+                if (!cached.is_null()) return cached;
+                std::unique_lock access(compiler, std::try_to_lock);
+                if (!access || typing->edit->analyzed) return nullptr;
+                const auto workspace = workspaces.find(scope_for(typing->uri));
+                if (workspace == workspaces.end() || workspace->second.pending) return nullptr;
+                auto result = workspace->second.snapshot->edited_signature(typing->uri, typing->text(), params);
+                typing->signature.remember(typing->text(), params, result);
+                return result;
+            }
+
             void request(const json::value& id, std::string_view name, const json::object& message) {
                 if (typing && state == phase::running && message.contains("params")) {
                     const auto& params = message.at("params");
                     const auto uri = params.try_at_pointer("/textDocument/uri");
                     if (uri && uri->is_string() && uri->as_string() == typing->uri) {
-                        if (name == "textDocument/completion") {
+                        if (name == "textDocument/completion" && typing->can_preview(params)) {
+                            // VS Code can send completion before signatureHelp
+                            // for the same keystroke. Keep reading requests
+                            // while the ordinary list waits for diagnostics.
+                            const auto trigger = params.try_at_pointer("/context/triggerCharacter");
+                            if (cancels_stale_requests && trigger && (*trigger == "(" || *trigger == "," || *trigger == ":")) {
+                                queue.enqueue(message);
+                                return;
+                            }
                             if (auto items = complete_pending(params))
                                 return send({ { "id", id }, { "result", std::move(*items) } });
-                        } else if (cancels_stale_requests && (name == "textDocument/signatureHelp" || name == "textDocument/hover")) {
+                            if (cancels_stale_requests) {
+                                queue.enqueue(message, true);
+                                return;
+                            }
+                        } else if (cancels_stale_requests && (name == "textDocument/signatureHelp" || name == "textDocument/hover") && typing->can_preview(params)) {
+                            if (name == "textDocument/signatureHelp") {
+                                auto result = signature_pending(params);
+                                if (!result.is_null()) return send({ { "id", id }, { "result", std::move(result) } });
+                            } else if (!typing->edit->analyzed) {
+                                auto result = typing->hovers.lookup(typing->text(), params, language);
+                                if (!result.is_null()) return send({ { "id", id }, { "result", std::move(result) } });
+                            }
                             // Start the exact analysis now, but keep reading the
                             // next keystroke or completion request while it runs.
                             queue.enqueue(message, true);
+                            return;
+                        } else if (cancels_stale_requests && token_request(name) && !typing->edit->analyzed) {
+                            if (auto tokens = queue.request_tokens(*typing->edit, message))
+                                send({{"id", id}, {"result", publish_tokens(typing->uri, params, *tokens)}});
                             return;
                         } else if (background_request(name, params)) {
                             queue.enqueue(message);
@@ -600,7 +782,49 @@ namespace jvav {
                 }
                 std::lock_guard access(compiler);
                 finish_pending();
+                if (state == phase::running && machine.empty() && message.contains("params")) {
+                    const auto& params = message.at("params");
+                    const auto uri = params.try_at_pointer("/textDocument/uri");
+                    const auto line = params.try_at_pointer("/position/line");
+                    if (uri && uri->is_string() && line) {
+                        const auto path = string_from(*uri);
+                        const auto view = conditions.find(path);
+                        if (view != conditions.end() && view->second.select_line(line->to_number<std::size_t>())) {
+                            auto& input = inputs.at(path);
+                            const auto previous = input.index;
+                            select_source(input, view->second);
+                            refresh_edit(path, *previous);
+                        }
+                    }
+                }
                 respond(id, name, message);
+            }
+
+            json::object publish_tokens(const std::string& uri, const json::value& params, const json::array& data) {
+                std::lock_guard lock(token_mutex);
+                auto& previous = token_history[uri];
+                const auto* requested = params.as_object().if_contains("previousResultId");
+                const auto id = std::to_string(++token_revision);
+                json::object result{{"resultId", id}};
+                if (!requested || previous.id.empty() || !requested->is_string() || requested->as_string() != previous.id) {
+                    result["data"] = data;
+                } else {
+                    const auto& old = previous.data;
+                    const auto common = std::min(old.size(), data.size());
+                    std::size_t prefix = 0, suffix = 0;
+                    while (prefix < common && old[prefix] == data[prefix]) ++prefix;
+                    prefix -= prefix % 5;
+                    while (suffix < common - prefix && old[old.size() - suffix - 1] == data[data.size() - suffix - 1]) ++suffix;
+                    suffix -= suffix % 5;
+                    json::array edits;
+                    if (prefix + suffix != data.size() || data.size() != old.size()) {
+                        json::array replacement(data.begin() + prefix, data.end() - suffix);
+                        edits.push_back(json::object{{"start", prefix}, {"deleteCount", old.size() - prefix - suffix}, {"data", std::move(replacement)}});
+                    }
+                    result["edits"] = std::move(edits);
+                }
+                previous = {id, data};
+                return result;
             }
 
             void respond(const json::value& id, std::string_view name, const json::object& message) {
@@ -612,6 +836,7 @@ namespace jvav {
                         if (const auto target = params->try_at_pointer("/initializationOptions/target"); target && target->is_string())
                             machine = string_from(*target);
                         if (const auto profile = params->try_at_pointer("/initializationOptions/release")) release = *profile == true;
+                        if (const auto tests = params->try_at_pointer("/initializationOptions/testDiscovery")) test_discovery = *tests == true;
                         if (const auto regions = params->try_at_pointer("/initializationOptions/inactiveRegions")) inactive_regions = *regions == true;
                         if (const auto values = params->try_at_pointer("/initializationOptions/defines")) editor_flags = editor_definitions(*values);
                         if (const auto enabled = params->try_at_pointer("/initializationOptions/cHeaders"))
@@ -634,6 +859,19 @@ namespace jvav {
                     return fail(id, -32600, "Invalid request");
                 } else if (name == "shutdown") {
                     state = phase::shutdown;
+                } else if (name == "workspace/symbol") {
+                    for (auto& [key, project] : workspaces) {
+                        if (!project.pending) continue;
+                        project.pending->requests.push_back(message);
+                        return;
+                    }
+                    json::array items;
+                    for (const auto& [key, project] : workspaces) {
+                        if (!project.snapshot) continue;
+                        auto matches = project.snapshot->workspace_symbols(message.at("params").at("query").as_string());
+                        for (auto& match : matches) items.push_back(std::move(match));
+                    }
+                    result = std::move(items);
                 } else if (name == "jvav/stdlibSource") {
                     const auto uri = string_from(message.at("params").at("uri"));
                     if (const auto file = library.find(uri); file != library.end()) result = file->second.original;
@@ -644,9 +882,15 @@ namespace jvav {
                            name == "textDocument/inlayHint" || name == "textDocument/codeLens" ||
                            name == "textDocument/codeAction" || name == "textDocument/prepareRename" ||
                            name == "textDocument/rename" || name == "textDocument/signatureHelp" ||
-                           name == "textDocument/documentSymbol" || name == "textDocument/semanticTokens/full") {
+                           name == "textDocument/formatting" || name == "textDocument/rangeFormatting" || name == "textDocument/onTypeFormatting" ||
+                           name == "textDocument/foldingRange" || name == "textDocument/selectionRange" || name == "textDocument/documentHighlight" ||
+                           name == "textDocument/typeDefinition" || name == "textDocument/implementation" || name == "textDocument/prepareCallHierarchy" ||
+                           name == "textDocument/prepareTypeHierarchy" || name == "typeHierarchy/supertypes" || name == "typeHierarchy/subtypes" ||
+                           name == "callHierarchy/incomingCalls" || name == "callHierarchy/outgoingCalls" ||
+                           name == "textDocument/documentSymbol" || token_request(name)) {
                     const auto& params = message.at("params");
-                    const auto uri = string_from(params.at("textDocument").at("uri"));
+                    const bool hierarchy = name.starts_with("callHierarchy/") || name.starts_with("typeHierarchy/");
+                    const auto uri = string_from(params.at(hierarchy ? "item" : "textDocument").at("uri"));
                     if (inputs.contains(uri) || library.contains(uri)) {
                         if (name == "jvav/analyzeFunction" || name == "jvav/compareFunction") {
                             const auto* version = params.at("textDocument").as_object().if_contains("version");
@@ -666,7 +910,7 @@ namespace jvav {
                         if (project.pending) {
                             if (name == "textDocument/completion") {
                                 try {
-                                    result = preview_completion(project, key, uri, params, search);
+                                    result = preview_completion(project, uri, params, search);
                                 } catch (const std::exception& error) {
                                     // A partial project can fail to bind a dependency.
                                     // Let the complete project answer this request.
@@ -682,8 +926,10 @@ namespace jvav {
                             if (cancels_stale_requests && result.is_array())
                                 result = json::object{{"isIncomplete", true}, {"items", std::move(result)}};
                         } else result = project.snapshot->request(name, params, &search);
+                        if (name.starts_with("textDocument/semanticTokens/") && result.is_object())
+                            result = publish_tokens(uri, params, result.at("data").as_array());
                         if (search) {
-                            auto& work = start_analysis(project, include_library(key, project.overridden_modules), true);
+                            auto& work = start_analysis(project, project.sources, true);
                             work.searches.insert(*search);
                             work.requests.push_back(message);
                             return;
@@ -711,7 +957,27 @@ namespace jvav {
                 }
                 if (name != "workspace/didChangeWatchedFiles" && name != "jvav/workspaceFiles" && name != "textDocument/didOpen" &&
                     name != "textDocument/didChange" && name != "textDocument/didClose") return;
-                if (name == "textDocument/didChange" && defer_edit(params)) return;
+                if (name == "textDocument/didChange") {
+                    const auto& changes = params.at("contentChanges").as_array();
+                    if (changes.empty()) return;
+                    if (changes.back().as_object().contains("range")) {
+                        // A keystroke can arrive before the previous revision reaches the compiler.
+                        const auto& document = params.at("textDocument");
+                        const auto uri = string_from(document.at("uri"));
+                        std::string text;
+                        if (typing && typing->uri == uri) text = typing->raw_text();
+                        else {
+                            std::lock_guard access(compiler);
+                            const auto file = inputs.find(uri);
+                            if (file == inputs.end() || !file->second.editor) return;
+                            text = *file->second.original();
+                        }
+                        analysis::apply_changes(text, changes);
+                        json::array full{json::object{{"text", std::move(text)}}};
+                        return notify(name, json::object{{"textDocument", document}, {"contentChanges", std::move(full)}});
+                    }
+                    if (defer_edit(params)) return;
+                }
 
                 std::lock_guard access(compiler);
                 if (typing && name == "textDocument/didClose" && params.at("textDocument").at("uri").as_string() == typing->uri)
@@ -732,12 +998,39 @@ namespace jvav {
                     return;
                 }
                 if (name == "jvav/workspaceFiles") {
-                    update_saved_files(params);
+                    if (!update_saved_files(params)) return;
                 } else {
                     update_editor(name, params);
+                    if (name == "textDocument/didChange") return;
                 }
-
                 refresh_projects();
+            }
+
+            void refresh_edit(const std::string& uri, const source_index& previous, const analysis::token_consumer& on_tokens = {}) {
+                const auto& input = inputs.at(uri);
+                // Membership can change even for a project which previously
+                // excluded this file (entry point or competing platform file).
+                if (input.index->entry_point != previous.entry_point || input.index->scope.name != previous.scope.name ||
+                    input.index->targets != previous.targets) return refresh_projects();
+
+                const bool imports_changed = previous.scope.imports != input.index->scope.imports ||
+                    previous.qualified_namespaces != input.index->qualified_namespaces ||
+                    previous.default_hash != input.index->default_hash;
+                for (auto& [key, project] : workspaces) {
+                    const auto found = project.sources.find(uri);
+                    if (found == project.sources.end()) continue;
+                    auto& cached = found->second;
+                    // An explicit architecture declaration can shadow the
+                    // built-in machine even when the imports have not changed.
+                    const bool machine_changed = !machine.empty() &&
+                        (cached.text()->contains("architecture") || input.text()->contains("architecture"));
+                    if (!imports_changed && !machine_changed) {
+                        cached.saved = input.text();
+                        cached.index = input.index;
+                        if (on_tokens && key == scope_for(uri)) refresh(key, false, on_tokens);
+                        else refresh(key, false);
+                    } else refresh(key);
+                }
             }
 
             void refresh_projects() {
@@ -763,7 +1056,7 @@ namespace jvav {
                 project.pending.reset();
             }
 
-            json::value preview_completion(workspace& project, const scope& key, const std::string& uri, const json::value& params, std::optional<analysis::header_language>& search) {
+            json::value preview_completion(workspace& project, const std::string& uri, const json::value& params, std::optional<analysis::header_language>& search) {
                 auto& work = *project.pending;
                 const auto current = inputs.find(uri);
                 auto prefix = cancels_stale_requests && current != inputs.end() ? analysis::preview_prefix(*current->second.text(), params) : std::string{};
@@ -790,7 +1083,7 @@ namespace jvav {
                     reuse = false;
                 }
                 if (!reuse) {
-                    auto sources = include_library(key, project.overridden_modules);
+                    auto sources = project.sources;
                     if (!sources.contains(uri)) return nullptr;
                     project_preview next{uri, prefix, sources, {}, qualifier};
                     if (qualifier) project.snapshot->select_member_sources(sources, uri, *qualifier);
@@ -828,34 +1121,44 @@ namespace jvav {
                 return *project.pending;
             }
 
-            void refresh(const scope& key) {
+            void refresh(const scope& key, bool rebuild_sources = true, const analysis::token_consumer& on_tokens = {}) {
                 try {
                     const auto [it, created] = workspaces.try_emplace(key, language);
                     auto& project = it->second;
-                    auto sources = include_library(key, project.overridden_modules);
-                    const bool headers = enable_headers && key.second != mamba::source_target::vulkan;
-                    const bool native = headers && analysis::needs_headers(sources);
-                    const bool warming = cancels_stale_requests && (created || (project.pending && !project.pending->loading_headers));
-                    if (project.pending && !native && !warming) {
-                        cancel_analysis(project);
-                        project.snapshot = std::make_unique<analysis>(language);
-                    }
-                    if (headers) {
-                        const auto* owner = folder_for(key.first);
-                        const auto nested = owner ? std::span<const std::string>(owner->projects) : std::span<const std::string>{};
-                        project.snapshot->configure_headers(sources, header_flags, owner ? key.first : std::string_view{}, nested);
-                    }
-                    if (native || warming) {
-                        if (project.pending) cancel_requests(*project.pending);
-                        start_analysis(project, std::move(sources), native);
-                        return;
-                    }
-                    if (headers) project.snapshot->update_with_headers(sources, language, header_flags);
-                    else project.snapshot->update(sources);
-                    finish_refresh(key, project, sources);
+                    if (created || rebuild_sources) project.sources = include_library(key, project.overridden_modules);
+                    refresh_snapshot(key, project, created, on_tokens);
                 } catch (...) {
                     workspaces.erase(key);
                     throw;
+                }
+            }
+
+            void refresh_snapshot(const scope& key, workspace& project, bool created, const analysis::token_consumer& on_tokens) {
+                const auto& sources = project.sources;
+                const bool headers = enable_headers && key.second != target_bit(mamba::source_target::vulkan);
+                const bool native = headers && analysis::needs_headers(sources);
+                const bool warming = cancels_stale_requests && (created || (project.pending && !project.pending->loading_headers));
+                if (project.pending && !native && !warming) {
+                    cancel_analysis(project);
+                    project.snapshot = std::make_unique<analysis>(language);
+                }
+                if (headers) {
+                    const auto* owner = folder_for(key.first);
+                    const auto nested = owner ? std::span<const std::string>(owner->projects) : std::span<const std::string>{};
+                    project.snapshot->configure_headers(sources, header_flags, owner ? key.first : std::string_view{}, nested);
+                }
+                if (native || warming) {
+                    if (project.pending) cancel_requests(*project.pending);
+                    start_analysis(project, sources, native);
+                    return;
+                }
+                if (headers) {
+                    auto with_headers = sources;
+                    project.snapshot->update_with_headers(with_headers, language, header_flags, on_tokens);
+                    finish_refresh(key, project, with_headers);
+                } else {
+                    project.snapshot->update(sources, {}, on_tokens);
+                    finish_refresh(key, project, sources);
                 }
             }
 
@@ -867,6 +1170,11 @@ namespace jvav {
                     const auto it = inputs.find(uri);
                     if (it == inputs.end() || !it->second.editor || scope_for(uri) != key) continue;
                     auto& editor = *it->second.editor;
+                    if (cancels_stale_requests && queue.has_newer_edit(uri, editor.version)) continue;
+                    if (test_discovery) {
+                        auto tests = project.snapshot->test_cases(current);
+                        send({{"method", "jvav/testCases"}, {"params", json::object{{"uri", uri}, {"version", editor.version}, {"tests", std::move(tests)}}}});
+                    }
                     auto diagnostics = project.snapshot->diagnostics(current);
                     if (auto view = conditions.find(uri); view != conditions.end())
                         view->second.diagnostics(diagnostics, *it->second.original());
@@ -895,7 +1203,7 @@ namespace jvav {
                     try {
                         for (const auto mode : searches) work->snapshot->load_system_paths(mode, language);
                         if (!changes.empty()) work->snapshot->headers_changed(changes, false);
-                        if (enable_headers && key.second != mamba::source_target::vulkan)
+                        if (enable_headers && key.second != target_bit(mamba::source_target::vulkan))
                             work->snapshot->update_with_headers(sources, language, header_flags);
                         else work->snapshot->update(sources);
                         lock.lock();
@@ -948,8 +1256,61 @@ namespace jvav {
                 return true;
             }
 
+            std::set<std::string_view> linked_library(const documents& sources, unsigned targets) const {
+                std::set<std::string_view> linked;
+                if (std::has_single_bit(targets)) {
+                    std::vector<std::string_view> texts;
+                    for (const auto& [uri, input] : sources) texts.push_back(*input.text());
+                    const auto platform = static_cast<mamba::source_target>(std::countr_zero(targets));
+                    for (const auto& file : mamba::standard_library_for(texts, machine, platform)) linked.insert(file.path);
+                    return linked;
+                }
+
+                // Same closure as standard_library_for on each platform, using
+                // the scopes already indexed by the editor. Carry platform
+                // bits along edges so unrelated variants cannot enable one
+                // another's extensions.
+                std::multimap<std::string_view, const library_document*> modules;
+                for (const auto& [uri, file] : library)
+                    if (file.targets & targets) modules.emplace(file.index->scope.name, &file);
+                std::map<std::string_view, unsigned> provided;
+                std::vector<std::pair<std::string_view, unsigned>> pending;
+                for (const auto& [uri, input] : sources) {
+                    const auto& scope = input.index->scope;
+                    if (!scope.name.empty()) provided[scope.name] = targets;
+                    for (const auto& name : scope.imports) pending.emplace_back(name, targets);
+                    if (input.index->default_hash) pending.emplace_back("std.utility", targets);
+                }
+                std::map<const library_document*, unsigned> extensions;
+                while (!pending.empty()) {
+                    const auto [name, requested] = pending.back();
+                    pending.pop_back();
+                    auto& seen = provided[name];
+                    const auto fresh = requested & ~seen;
+                    if (!fresh) continue;
+                    seen |= fresh;
+                    const auto [first, last] = modules.equal_range(name);
+                    for (auto it = first; it != last; ++it) {
+                        const auto* file = it->second;
+                        const auto available = fresh & file->targets;
+                        if (!available) continue;
+                        if (file->path.ends_with(".extension.jvav")) {
+                            extensions[file] |= available;
+                            continue;
+                        }
+                        linked.insert(file->path);
+                        for (const auto& dependency : file->index->scope.imports) pending.emplace_back(dependency, available);
+                    }
+                }
+                for (auto [file, available] : extensions) {
+                    for (const auto& dependency : file->index->scope.imports) available &= provided[dependency];
+                    if (available) linked.insert(file->path);
+                }
+                return linked;
+            }
+
             documents include_library(const scope& key, std::set<std::string_view> provided) {
-                const auto& [project, target] = key;
+                const auto& [project, targets] = key;
                 const auto* owner = folder_for(project);
                 const std::set<std::string>* members = nullptr;
                 if (owner) {
@@ -957,13 +1318,16 @@ namespace jvav {
                     if (it != owner->project_files.end()) members = &it->second;
                 }
                 documents sources;
+                source_variants variants(targets);
                 for (const auto& [uri, input] : inputs) {
                     if (uri != project && (uri.ends_with("/build.jvav") || project.ends_with("/build.jvav"))) continue;
                     if (members) {
                         if (!members->contains(uri)) continue;
                     } else if (input.project != project && (!owner || !std::ranges::any_of(owner->dependencies,
                         [&](const auto& root) { return contains_uri(root, uri); }))) continue;
-                    if (!mamba::source_enabled(*input.text(), target)) continue;
+                    const auto available = input.index->targets & targets;
+                    if (!available) continue;
+                    variants.offer(input.index->scope.name, available);
                     auto& source = sources[uri];
                     source.saved = input.text();
                     source.index = input.index;
@@ -972,23 +1336,32 @@ namespace jvav {
                         for (const auto& root : owner->dependencies)
                             if (contains_uri(root, uri) && (source.project == project || root.size() > source.project.size())) source.project = root;
                     }
-                    if (!input.index->scope.name.empty()) provided.insert(input.index->scope.name);
                 }
-                std::vector<std::string_view> texts;
+                if (!std::has_single_bit(targets)) {
+                    std::erase_if(sources, [&](const auto& entry) {
+                        const auto& source = entry.second;
+                        return !variants.includes(source.index->scope.name, source.index->targets & targets);
+                    });
+                }
                 std::set<std::string_view> qualified;
                 for (const auto& [path, source] : sources) {
-                    texts.push_back(*source.text());
+                    if (!source.index->scope.name.empty()) provided.insert(source.index->scope.name);
                     const auto& names = source.index->qualified_namespaces;
                     qualified.insert(names.begin(), names.end());
                 }
-                std::set<std::string_view> linked;
-                for (const auto& selected : mamba::standard_library_for(texts, machine, target)) linked.insert(selected.path);
+                source_variants modules(targets);
+                for (auto& [uri, file] : library) {
+                    if (!(file.targets & targets)) continue;
+                    load_library_source(uri, file);
+                    modules.offer(file.index->scope.name, file.targets & targets);
+                }
+                const auto linked = linked_library(sources, targets);
                 // Project replacements can change inferred contracts even
                 // in other modules. Use the live binder for that configuration.
                 bool overridden = false;
                 for (auto& [uri, file] : library) {
-                    if (!mamba::source_enabled(file.original, target)) continue;
-                    load_library_source(uri, file);
+                    const auto available = file.targets & targets;
+                    if (!available || !modules.includes(file.index->scope.name, available)) continue;
                     if (provided.contains(file.index->scope.name)) {
                         overridden = true;
                         continue;
@@ -997,11 +1370,11 @@ namespace jvav {
                     source.saved = file.text;
                     source.index = file.index;
                     source.project = "$std";
-                    source.index_only = !linked.contains(std::string_view(uri).substr(std::string_view("jvav-stdlib:/").size()));
+                    source.index_only = !linked.contains(file.path);
 #ifdef JVAV_BUNDLED_INDEX
                     if (project != "jvav-stdlib:" && !(source.index_only && qualified.contains(file.index->scope.name))) {
                         source.signatures = file.signatures;
-                        source.signatures.target = 1u << static_cast<unsigned>(target);
+                        source.signatures.target = available;
                     }
 #endif
                 }
@@ -1025,43 +1398,62 @@ namespace jvav {
                 return sources;
             }
 
-            mamba::source_target scope_target(const std::string& uri, std::string_view text) const {
-                if (uri.ends_with("/build.jvav") || machine.empty() || machine == "jvm" || machine == "msil")
-                    return mamba::editing_target(text);
+            unsigned scope_targets(const std::string& uri, std::string_view text, unsigned available) const {
+                if (uri.ends_with("/build.jvav")) return target_bit(mamba::editing_target(text));
+                if (machine.empty()) return available;
+                if (machine == "jvm" || machine == "msil") return target_bit(mamba::editing_target(text));
                 const auto target = machine == "vulkan" ? mamba::source_target::vulkan : mamba::source_target_for(machine);
-                return mamba::source_enabled(text, target) ? target : mamba::editing_target(text);
+                return target_bit(mamba::source_enabled(text, target) ? target : mamba::editing_target(text));
             }
 
-            void index_input(const std::string& uri, document& input) {
+            static void select_source(document& input, const condition_view& view) {
+                input.selected = std::make_shared<const std::string>(*view.selection.masked);
+                input.index = index_source(*input.selected);
+            }
+
+            void index_input(const std::string& uri, document& input, std::optional<std::size_t> edited = {}) {
                 const auto& raw = *input.original();
                 input.selected.reset();
-                const bool previous = conditions.erase(uri);
-                if (raw.contains('#')) {
+                const auto existing = conditions.find(uri);
+                const bool previous = existing != conditions.end();
+                if (previous && edited && existing->second.update_body(raw, *edited)) {
+                    select_source(input, existing->second);
+                } else if (raw.contains('#')) {
+                    if (previous) conditions.erase(existing);
                     const bool script = uri.ends_with("/build.jvav");
-                    auto flags = script ? mamba::target_conditions({}, false) : mamba::target_conditions(machine, release);
-                    if (!script) {
+                    std::optional<std::string_view> target;
+                    mamba::definitions flags;
+                    if (script) target = std::string_view{};
+                    else {
+                        if (!machine.empty()) target = machine;
                         flags.insert(editor_flags.begin(), editor_flags.end());
                         if (const auto it = package_flags.find(uri); it != package_flags.end())
                             flags.insert(it->second.begin(), it->second.end());
                     }
-                    auto& view = conditions.try_emplace(uri, raw, std::move(flags), language).first->second;
-                    if (view.selection.masked) input.selected = std::make_shared<const std::string>(std::move(*view.selection.masked));
-                    else conditions.erase(uri);
-                }
-                input.index = index_source(*input.text());
+                    auto& view = conditions.try_emplace(uri, raw, std::move(flags), target, !script && release, language).first->second;
+                    if (view.selection.masked) {
+                        if (edited) view.select_line(std::ranges::upper_bound(view.starts, *edited) - view.starts.begin() - 1);
+                        select_source(input, view);
+                    } else conditions.erase(uri);
+                } else if (previous) conditions.erase(existing);
+                if (!input.selected) input.index = index_source(raw);
                 if (inactive_regions && input.editor && (previous || input.selected)) {
                     json::array ranges;
                     if (input.selected)
-                        for (auto range : conditions.at(uri).selection.inactive) ranges.emplace_back(json::array{range.first, range.end});
+                        for (auto range : conditions.at(uri).inactive) ranges.emplace_back(json::array{range.first, range.end});
                     send({{"method", "jvav/inactiveRegions"}, {"params", json::object{{"uri", uri}, {"version", input.editor->version}, {"ranges", std::move(ranges)}}}});
                 }
             }
 
-            void update_editor(std::string_view name, const json::value& params) {
+            void update_editor(std::string_view name, const json::value& params, const analysis::token_consumer& on_tokens = {}) {
                 const auto& item = params.at("textDocument");
                 const auto uri = string_from(item.at("uri"));
                 if (uri.starts_with("jvav-stdlib:")) return;
                 if (name == "textDocument/didClose") {
+                    {
+                        std::lock_guard lock(token_mutex);
+                        token_history.erase(uri);
+                    }
                     if (auto it = inputs.find(uri); it != inputs.end()) {
                         it->second.editor.reset();
                         if (!it->second.saved) {
@@ -1085,13 +1477,18 @@ namespace jvav {
                     text = string_from(changes.back().at("text"));
                 }
                 auto& input = inputs[uri];
+                const auto previous = input.index;
+                std::optional<std::size_t> edited;
+                if (input.editor && machine.empty() && text.contains('#'))
+                    edited = std::ranges::mismatch(text, *input.original()).in1 - text.begin();
                 input.editor = buffer{ std::make_shared<const std::string>(std::move(text)), version, std::nullopt };
-                index_input(uri, input);
+                index_input(uri, input, edited);
+                if (name == "textDocument/didChange") refresh_edit(uri, *previous, on_tokens);
             }
 
             // VS Code reads workspace files through its filesystem provider.
             // A disk update must never overwrite an unsaved editor buffer.
-            void update_saved_files(const json::value& params) {
+            bool update_saved_files(const json::value& params) {
                 std::map<std::string, source_text> changes;
                 const bool reset = params.at("reset").as_bool();
                 if (reset) package_flags.clear();
@@ -1105,9 +1502,12 @@ namespace jvav {
                     if (const auto* roots = params.as_object().if_contains("folders")) folders = read_folders(roots->as_array());
                     for (auto& [uri, input] : inputs) input.saved.reset();
                 }
+                bool changed = reset;
                 for (auto& [uri, text] : changes) {
                     if (uri.starts_with("jvav-stdlib:")) continue;
                     auto& input = inputs[uri];
+                    if (!reset && input.saved && text && *input.saved == *text) continue;
+                    if (!input.editor || bool(input.saved) != bool(text)) changed = true;
                     input.saved = std::move(text);
                     if (!input.editor && input.saved) index_input(uri, input);
                     if (!input.saved && !input.editor) conditions.erase(uri);
@@ -1120,6 +1520,7 @@ namespace jvav {
                     for (auto& [uri, input] : inputs)
                         if (input.editor && input.original()->contains('#')) index_input(uri, input);
                 }
+                return changed;
             }
         };
     } // namespace

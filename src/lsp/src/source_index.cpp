@@ -3,10 +3,20 @@
 #include <code_analysis/standard_library.h>
 
 namespace jvav {
+    unsigned source_targets(std::string_view text) {
+        unsigned mask = 0;
+        for (unsigned i = 0; i <= static_cast<unsigned>(mamba::source_target::vulkan); ++i)
+            if (mamba::source_enabled(text, static_cast<mamba::source_target>(i))) mask |= 1u << i;
+        return mask;
+    }
+
     // Use the lexer so comments, strings and methods cannot split a project.
     std::shared_ptr<const source_index> index_source(std::string_view text) {
         auto result = std::make_shared<source_index>();
         result->scope = mamba::source_scope(text);
+        result->targets = source_targets(text);
+        // standard_library_for implicitly imports std.utility for default hash_code.
+        result->default_hash = text.contains("hash_code") && text.contains("default");
         const bool entry = result->scope.name.empty() && text.contains("main");
         std::visit([&](const auto& tokens) {
             using enum mamba::token_kind;
@@ -35,9 +45,11 @@ namespace jvav {
                 if (kind == struct_keyword || kind == enum_keyword || kind == consteval_keyword ||
                     (kind == identifier && (spelling(i) == "class" || spelling(i) == "using" || spelling(i) == "distinct" ||
                                             spelling(i) == "concept" || spelling(i) == "interface"))) result->declares_types = true;
-                if (kind != function_keyword) continue;
+                const bool getter = kind == val_keyword && i + 2 < tokens.kinds.size() &&
+                    (tokens.kinds[i + 2] == dot || tokens.kinds[i + 2] == less);
+                if (kind != function_keyword && !getter) continue;
                 const auto name = spelling(i + 1);
-                if (entry && tokens.kinds[i + 1] == identifier && name == "main") result->entry_point = true;
+                if (!getter && entry && tokens.kinds[i + 1] == identifier && name == "main") result->entry_point = true;
                 for (auto j = i + 1; j < tokens.kinds.size(); ++j) {
                     const auto part = tokens.kinds[j];
                     if (part == open_parenthesis) {
@@ -54,7 +66,7 @@ namespace jvav {
                     // to appear in an otherwise empty editor.
                     if (mamba::lookup_type(name) != mamba::type_symbol::error) result->open_receiver = true;
                     if (j + 2 < tokens.kinds.size() && tokens.kinds[j + 2] == less) {
-                        for (auto k = j + 3; k < tokens.kinds.size() && tokens.kinds[k] != open_parenthesis; ++k) {
+                        for (auto k = j + 3; k < tokens.kinds.size() && tokens.kinds[k] != open_parenthesis && tokens.kinds[k] != greater; ++k) {
                             if (tokens.kinds[k] == identifier && spelling(k) == name) result->open_receiver = true;
                         }
                     }

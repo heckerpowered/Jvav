@@ -158,7 +158,7 @@ fixes("namespace-fix", "io.println")
 change("// jvav:target hosted\nfun example(value: int) { val answer = value.saturating_add(2) }")
 query("extension", "completion", "value.", ".")
 fixes("extension-fix", "saturating_add")
-change("import std.numeric\nfun example(value: int) { val answer = value.saturating_add(2) }")
+change("import std.math\nfun example(value: int) { val answer = value.saturating_add(2) }")
 query("imported-extension", "completion", "value.", ".")
 fixes("imported-fix", "saturating_add")
 send("textDocument/didOpen", {"textDocument": {
@@ -321,8 +321,8 @@ assert [edit["newText"] for edit in replies["rename-only"][0]["edit"]["changes"]
 assert items("unsupported", "__jvm_invokedynamic") and not items("unsupported", "invokedynamic")
 assert not replies["unsupported-fix"] and not items("non-statement", "vmlaunch")
 assert "additionalTextEdits" not in items("builtin", "__fence")[0]
-assert items("unimported-enum", "release")[0]["additionalTextEdits"][0]["newText"] == "import std.atomic\n"
-assert replies["enum-fix"][0]["title"] == "Import std.atomic" and not items("shadowed-enum", "release")
+assert items("unimported-enum", "release")[0]["additionalTextEdits"][0]["newText"] == "import std.concurrency.atomic\n"
+assert replies["enum-fix"][0]["title"] == "Import std.concurrency.atomic" and not items("shadowed-enum", "release")
 assert items("platform-enum", "vmx")[0]["labelDetails"]["description"] == "std.intrinsic.x86_64"
 assert items("static-method", "open")[0]["additionalTextEdits"][0]["newText"] == "import std.io.file\n"
 assert items("short-namespace", "println")[0]["additionalTextEdits"][0]["newText"] == "import std.io\n"
@@ -331,8 +331,8 @@ assert items("extension", "saturating_add")[0]["additionalTextEdits"][0]["range"
 # The int64 extension doesn't match int, but the free function accepts a
 # widening conversion of its first argument.
 fits, = items("extension", "fits_int")
-assert fits["additionalTextEdits"][0]["newText"] == "import std.numeric\n"
-assert replies["extension-fix"][0]["title"] == "Import std.numeric"
+assert fits["additionalTextEdits"][0]["newText"] == "import std.math\n"
+assert replies["extension-fix"][0]["title"] == "Import std.math"
 assert "additionalTextEdits" not in items("imported-extension", "saturating_add")[0] and not replies["imported-fix"]
 assert items("workspace", "resize")[0]["additionalTextEdits"][0]["newText"] == "import tools\n"
 assert not items("workspace", "internal_only") and replies["constant-fix"][0]["title"] == "Import tools"
@@ -348,7 +348,7 @@ assert "additionalTextEdits" not in items("accepted", "vmlaunch")[0]
 assert "vmlaunch" in replies["accepted-hover"]["contents"]["value"]
 assert items("initializer", "temp") and not items("initializer", "t")
 for key in ("typing-member", "typing-extension"):
-    assert items(key, "saturating_add")[0]["additionalTextEdits"][0]["newText"] == "import std.numeric\n"
+    assert items(key, "saturating_add")[0]["additionalTextEdits"][0]["newText"] == "import std.math\n"
 for key in ("abbreviation", "before-library-edit"):
     assert items(key, "resize")[0]["additionalTextEdits"][0]["newText"] == "import tools\n"
 assert not items("after-library-edit", "resize")

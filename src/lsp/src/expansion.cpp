@@ -336,6 +336,25 @@ namespace jvav {
             const auto* bound = unit.expression_for(node);
             const auto symbol = unit.symbol_for(node);
             if (const auto* block = std::get_if<block_statement>(&v)) {
+                // Reconstruct an iterable loop from its cursor and while body.
+                if (block->statements.size() == 2) {
+                    const auto* local = std::get_if<variable_declaration>(&tree[block->statements.front()].value);
+                    const auto* cursor = local && local->name.text(text) == "for" ? std::get_if<call_expression>(&tree[local->initializer].value) : nullptr;
+                    if (cursor && (cursor->protocol_member == "async_iterator" || cursor->protocol_member == "iterator")) {
+                        const auto& loop = std::get<while_statement>(tree[block->statements.back()].value);
+                        const auto& visit = std::get<block_statement>(tree[loop.body].value).statements;
+                        const auto& item = std::get<variable_declaration>(tree[visit.front()].value);
+                        const auto binding = item.name.text(text);
+                        out += cursor->protocol_member == "async_iterator" ? "for await (" : "for (";
+                        out += binding;
+                        out += " in ";
+                        print(cursor->arguments.front());
+                        out += ") ";
+                        if (binding.starts_with('(') || binding.starts_with('[')) print(std::get<block_statement>(tree[visit.back()].value).statements.back());
+                        else print(visit.back());
+                        return;
+                    }
+                }
                 if (block->requires_constant) out += "constexpr ";
                 out += "{";
                 ++indent;
@@ -343,13 +362,21 @@ namespace jvav {
                     line();
                     out += it->second ? "// if constexpr => true" : "// if constexpr => false";
                 }
-                for (auto child : block->statements) { line(); print(child); }
+                for (auto child : block->statements) {
+                    if (const auto* local = std::get_if<variable_declaration>(&tree[child].value)) {
+                        const auto* field = std::get_if<unary_expression>(&tree[local->initializer].value);
+                        if (field && (field->binding_arity || field->named_binding)) continue;
+                    }
+                    line();
+                    print(child);
+                }
                 --indent;
                 line();
                 out += "}";
             } else if (const auto* local = std::get_if<variable_declaration>(&v)) {
                 if (local->requires_constant) out += "constexpr ";
-                if (local->explicit_alias) out += local->keyword == token_kind::val_keyword ? "ref " : "mut ref ";
+                if (local->binding_source) out += n.span.text(text).starts_with("var") ? "var " : "val ";
+                else if (local->explicit_alias) out += local->keyword == token_kind::val_keyword ? "ref " : "mut ref ";
                 else out += local->keyword == token_kind::val_keyword ? "val " : "var ";
                 out += local->name.text(text);
                 if (local->type && symbol) {
@@ -423,16 +450,9 @@ namespace jvav {
                             print(std::get<binary_expression>(tree[op.right].value).right);
                         }
                     }
-                    if (!arm.bindings.empty() && !std::get<variable_declaration>(tree[arm.bindings.front()].value).match_receiver) {
-                        out += "val { ";
-                        for (auto binding : arm.bindings) {
-                            if (binding.index != arm.bindings.front().index) out += ", ";
-                            const auto& var = std::get<variable_declaration>(tree[binding].value);
-                            const auto field = std::get<unary_expression>(tree[var.initializer].value).operator_span;
-                            out += field.text(text);
-                            if (field.offset != var.name.offset) { out += ": "; out += var.name.text(text); }
-                        }
-                        out += " }";
+                    if (arm.pattern.length) {
+                        out += "val ";
+                        out += arm.pattern.text(text);
                     }
                     if (arm.guard) { out += " if "; print(*arm.guard); }
                     arm_body(arm.body);
@@ -575,6 +595,7 @@ namespace jvav {
                     if (op->operation != token_kind::safe_chain) out += op->operation == token_kind::unwrap ? "!!" : "?";
                 } else {
                     out += op->operator_span.text(text);
+                    if (op->operation == token_kind::await_expression) out += " ";
                     print(op->operand);
                 }
             } else if (std::holds_alternative<literal_expression>(v) &&

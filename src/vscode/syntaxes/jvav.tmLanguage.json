@@ -3,6 +3,17 @@
     "scopeName": "source.jvav",
     "patterns": [
         { "include": "#comments" },
+        { "include": "#type-arguments" },
+        {
+            "begin": "^\\s*(?=\\[\\s*[A-Za-z_])\\[",
+            "end": "\\]|$",
+            "patterns": [
+                { "include": "#comments" },
+                { "include": "#payload" },
+                { "name": "entity.name.namespace.jvav", "match": "\\b[A-Za-z_][A-Za-z_0-9]*\\b(?=\\s*\\.)" },
+                { "name": "entity.name.function.decorator.jvav", "match": "\\b[A-Za-z_][A-Za-z_0-9]*\\b" }
+            ]
+        },
         {
             "match": "^\\s*(#\\s*(?:if|elif|else|endif|warning|error|define|undef))\\b",
             "captures": { "1": { "name": "keyword.control.directive.jvav" } }
@@ -84,6 +95,17 @@
             }
         },
         {
+            "begin": "\\b(fun)\\s+([A-Za-z_][A-Za-z_0-9]*)\\s*(<)(?=[^;{}\\n]*>)",
+            "beginCaptures": {
+                "1": { "name": "storage.type.function.jvav" },
+                "2": { "name": "entity.name.function.jvav" },
+                "3": { "name": "punctuation.definition.typeparameters.begin.jvav" }
+            },
+            "end": ">|$",
+            "endCaptures": { "0": { "name": "punctuation.definition.typeparameters.end.jvav" } },
+            "patterns": [{ "include": "#type-argument-content" }]
+        },
+        {
             "match": "\\b(fun)\\s+([A-Za-z_][A-Za-z_0-9]*)",
             "captures": {
                 "1": { "name": "storage.type.function.jvav" },
@@ -131,7 +153,19 @@
             }
         },
         {
-            "match": "(:|(?<=\\))\\s*->)\\s*(?:[A-Za-z_][A-Za-z_0-9]*\\s*\\.\\s*)*([A-Za-z_][A-Za-z_0-9]*)\\b(?=\\s*(?:[*;,){]|->|=(?!=)|$))",
+            "begin": "(:|(?<=\\))\\s*->)\\s*((?:[A-Za-z_][A-Za-z_0-9]*\\s*\\.\\s*)*)([A-Za-z_][A-Za-z_0-9]*)\\s*(<)(?=[^;{}\\n]*>)",
+            "beginCaptures": {
+                "1": { "name": "punctuation.separator.type.jvav" },
+                "2": { "name": "entity.name.namespace.jvav" },
+                "3": { "name": "entity.name.type.jvav" },
+                "4": { "name": "punctuation.definition.typeparameters.begin.jvav" }
+            },
+            "end": ">|$",
+            "endCaptures": { "0": { "name": "punctuation.definition.typeparameters.end.jvav" } },
+            "patterns": [{ "include": "#type-argument-content" }]
+        },
+        {
+            "match": "(:|(?<=\\))\\s*->)\\s*(?:[A-Za-z_][A-Za-z_0-9]*\\s*\\.\\s*)*([A-Za-z_][A-Za-z_0-9]*)\\b(?=\\s*(?:[<\\[?*;,){]|->|=(?!=)|$))",
             "captures": {
                 "1": { "name": "punctuation.separator.type.jvav" },
                 "2": { "name": "entity.name.type.jvav" }
@@ -156,11 +190,10 @@
             }
         },
         {
-            "match": "\\b([A-Za-z_][A-Za-z_0-9]*)\\s*(\\.)\\s*(?!encoding\\b)([A-Za-z_][A-Za-z_0-9]*)\\b(?!\\s*[.(])",
+            "match": "(\\.)\\s*(?!encoding\\b)([A-Za-z_][A-Za-z_0-9]*)\\b(?!\\s*[<(])",
             "captures": {
-                "1": { "name": "entity.name.type.enum.jvav" },
-                "2": { "name": "punctuation.separator.jvav" },
-                "3": { "name": "variable.other.enummember.jvav" }
+                "1": { "name": "punctuation.separator.jvav" },
+                "2": { "name": "variable.other.property.jvav" }
             }
         },
         { "name": "storage.modifier.jvav", "match": "\\bfriend\\b(?=\\s*\\(.*\\)\\s*(?:public|private|protected|internal|friend)\\b)" },
@@ -183,8 +216,17 @@
         { "name": "storage.type.jvav", "match": "\\bregister\\b(?=\\s*(?:\\[\\s*\\]|(?:\\([^{};]*\\)\\s*)?[A-Za-z_][A-Za-z_0-9]*\\s*[:=]))" },
         { "name": "storage.modifier.jvav", "match": "\\bearly\\b(?=\\s+(?:out|inout)\\b)" },
         { "name": "storage.modifier.jvav", "match": "\\blink\\b(?=\\s*\")" },
+        { "name": "storage.modifier.jvav", "match": "\\bbatch_for\\b(?=\\s*\\()" },
+        {
+            "match": "\\b(ensures)\\s+(result)\\s+(from)\\b",
+            "captures": {
+                "1": { "name": "storage.modifier.jvav" },
+                "2": { "name": "variable.language.jvav" },
+                "3": { "name": "keyword.operator.jvav" }
+            }
+        },
         { "name": "storage.modifier.jvav", "match": "\\bdynamic\\b(?=\\s+import\\b)" },
-        { "name": "storage.modifier.jvav", "match": "\\bannotation\\b(?=\\s+struct\\b)" },
+        { "name": "storage.modifier.jvav", "match": "\\b(?:annotation|copy)\\b(?=\\s+struct\\b)" },
         { "name": "storage.modifier.jvav", "match": "\\b(?:constant_time|naked|async)\\b(?=\\s+(?:fun|static|noalloc|isolated|noreturn|nodiscard|unsafe|constexpr|consteval|pure|noexcept|inline|forceinline|constant_time|naked|async)\\b)" },
         { "name": "storage.modifier.jvav", "match": "\\b(?:in|out|inout|temporary)\\b(?=\\s*(?:\\([^{};]*\\)\\s*)?[A-Za-z_][A-Za-z_0-9]*\\s*:)" },
         { "name": "storage.type.jvav", "match": "\\b(?:fun|enum|struct|class|concept|interface|type|is|var|val)\\b" },
@@ -223,6 +265,24 @@
         { "name": "punctuation.separator.jvav", "match": "[:,;.]" }
     ],
     "repository": {
+        "type-arguments": {
+            "begin": "(?<=\\w)<(?=[^;{}\\n]*>)",
+            "beginCaptures": { "0": { "name": "punctuation.definition.typeparameters.begin.jvav" } },
+            "end": ">|$",
+            "endCaptures": { "0": { "name": "punctuation.definition.typeparameters.end.jvav" } },
+            "patterns": [{ "include": "#type-argument-content" }]
+        },
+        "type-argument-content": {
+            "patterns": [
+                { "include": "#comments" },
+                { "include": "#type-arguments" },
+                { "name": "storage.modifier.jvav", "match": "\\b(?:view|mut|ref|volatile)\\b" },
+                { "name": "storage.type.primitive.jvav", "match": "\\b(?:bool|char(?:8|16|32)?|float|double|never|object|usize|isize|uintptr|int|u?int(?:8|16|32|64)|u?bitint|string(?:8|16|32)?(?:_view)?|void)\\b" },
+                { "name": "entity.name.namespace.jvav", "match": "\\b[A-Za-z_][A-Za-z_0-9]*\\b(?=\\s*\\.)" },
+                { "name": "entity.name.type.jvav", "match": "\\b[A-Za-z_][A-Za-z_0-9]*\\b" },
+                { "name": "constant.numeric.decimal.jvav", "match": "\\b[0-9]+\\b" }
+            ]
+        },
         "payload": {
             "begin": "\\(",
             "end": "\\)",

@@ -118,6 +118,28 @@ broken = change("fun make(base: int): (int) -> int = { amount -> ")
 query("partial", "completion", "amount -> ")
 change("fun make(base: int): (int) -> int = { amount -> base + amount }")
 query("edited", "definition", "amount -> base")
+bindings = """struct Point(val x: int, val y: int)
+struct Box(val low: Point, val high: Point)
+fun span(box: Box): int {
+    val [low: (left, _), high: [x: right]] = box
+    val apply = { [y: height]: Point -> height + left }
+    return match (box) {
+        val (_, [y: top]) if top > 0 -> right - left + top
+        val [low] -> apply(low)
+    }
+}
+"""
+change(bindings)
+query("bound-uses", "references", "(lef")
+query("bound-type", "hover", "-> right")
+query("bound-field", "definition", "high: [x")
+query("bound-param", "definition", "-> height")
+query("bound-lambda", "hover", "val appl")
+query("bound-call", "signatureHelp", "-> apply(")
+query("bound-guard", "definition", "if top")
+query("bound-tokens", "semanticTokens/full")
+query("bound-local-rename", "rename", "apply(lo", newName="origin")
+query("bound-field-rename", "rename", "Box(val lo", newName="minimum")
 restored = change(program)
 query("again", "references", "last -> seed")
 send("shutdown", {}, "end")
@@ -156,11 +178,11 @@ def edits(key):
     return replies[key]["changes"][URI]
 
 
-def tokens():
+def tokens(key="tokens", text=program):
     legend = replies["init"]["capabilities"]["semanticTokensProvider"]["legend"]["tokenTypes"]
-    data = replies["tokens"]["data"]
+    data = replies[key]["data"]
     line = column = 0
-    lines = program.splitlines()
+    lines = text.splitlines()
     result = []
     for i in range(0, len(data), 5):
         rows, offset, width, kind, flags = data[i:i + 5]
@@ -227,3 +249,16 @@ semantic = tokens()
 assert (0, "->", "operator", 0) in semantic and (0, "delta", "parameter", 1) in semantic
 assert (8, "seed", "parameter", 0) in semantic and (7, "adjust", "function", 0) in semantic
 assert not any(row == 9 and kind in ("operator", "parameter") and spelling != "seed" for row, spelling, kind, _ in semantic)
+
+assert [row for row, _ in positions(replies["bound-uses"])] == [3, 4, 6]
+assert "right: int" in replies["bound-type"]["contents"]["value"]
+assert "val apply: (Point) -> int" in replies["bound-lambda"]["contents"]["value"]
+assert "[y: height]: Point" in replies["bound-call"]["signatures"][0]["label"]
+for key, row, word in (("bound-field", 0, "x:"), ("bound-param", 4, "height"), ("bound-guard", 6, "top")):
+    assert positions([replies[key]]) == [(row, bindings.splitlines()[row].index(word))], replies[key]
+bound_tokens = tokens("bound-tokens", bindings)
+for name in ("left", "right", "height", "top", "low"):
+    assert any(word == name and kind == "variable" and flags & 1 for _, word, kind, flags in bound_tokens), bound_tokens
+assert not any(word == "_" and kind == "variable" for _, word, kind, _ in bound_tokens)
+assert {item["newText"] for item in edits("bound-local-rename")} == {"low: origin", "origin"}
+assert {item["newText"] for item in edits("bound-field-rename")} == {"minimum: low", "minimum"}

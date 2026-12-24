@@ -10,8 +10,8 @@ namespace jvav {
         }
 
         constexpr instruction_reference builtins[] = {
-            builtin("__addressof", "unsafe fun __addressof(obj: C): view void*",
-                    "Borrows the start of a class object including its header. Use &obj for the address of the variable holding the reference."),
+            builtin("__addressof", "fun __addressof(obj: C): view void*",
+                    "Borrows a stable address identifying the class object. The address grants no access to its bytes. Use &obj for the address of the variable holding the reference."),
             builtin("__aligned", "__aligned(ptr: T*, bytes: usize): bool",
                     "Inside __assume, promises a power-of-two byte alignment. The alignment must be constant."),
             builtin("__assume", "fun __assume(condition: bool): void",
@@ -20,9 +20,9 @@ namespace jvav {
             builtin("__assume_bounds", "fun __assume_bounds(ptr: T*, count: usize): T*",
                     "Compatibility form returning the same pointer. Prefer __assume with __readable or __writable. "
                     "Unproven bounds require unsafe."),
-            builtin("__exchange_acquire", "unsafe fun __exchange_acquire(ptr: uint32*, value: uint32): uint32",
+            builtin("__exchange_acquire", "fun __exchange_acquire(ptr: uint32*, value: uint32): uint32",
                     "Atomically replaces the word at ptr with value and returns the previous value. "
-                    "Uses acquire ordering. Requires an unsafe context and a writable, 4-byte-aligned word."),
+                    "Uses acquire ordering. Requires a live, readable and writable word aligned to 4 bytes. Use unsafe only for unproven requirements."),
             builtin("__exclusive", "__exclusive(resource): bool",
                     "Compile-time exclusive access to a named resource. Use in requires, unsafe requires, ensures or a standalone __assume."),
             builtin("__fastfail", "noreturn fun __fastfail(): void",
@@ -31,9 +31,9 @@ namespace jvav {
                     "Emits a thread fence. The five enum members select relaxed (no fence), acquire, release, acquire-release and sequentially consistent ordering, in declaration order."),
             builtin("__readable", "__readable(ptr: T*, count: usize): bool",
                     "Inside __assume, promises count readable elements starting at a named pointer."),
-            builtin("__store_release", "unsafe fun __store_release(ptr: uint32*, value: uint32): void",
+            builtin("__store_release", "fun __store_release(ptr: uint32*, value: uint32): void",
                     "Atomically stores value at ptr with release ordering. "
-                    "Requires an unsafe context and a writable, 4-byte-aligned word."),
+                    "Requires a live, writable word aligned to 4 bytes. Use unsafe only for unproven requirements."),
             builtin("__syscall3", "unsafe fun __syscall3(number: usize, a: usize, b: usize, c: usize): isize",
                     "Issues a native three-argument system call. Use the target kernel ABI. Errors return negative errno."),
             builtin("__syscall6", "unsafe fun __syscall6(number: usize, a: usize, b: usize, c: usize, d: usize, e: usize, f: usize): isize",

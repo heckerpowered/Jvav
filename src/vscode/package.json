@@ -17,7 +17,7 @@
     "keywords": ["Jvav", "Mamba", "language server", "debugging"],
     "engines": { "vscode": "^1.85.0" },
     "categories": ["Programming Languages", "Debuggers"],
-    "activationEvents": ["onDebugResolve:jvav", "workspaceContains:.jvav/cpp/compile_commands.json"],
+    "activationEvents": ["onDebugResolve:jvav", "workspaceContains:**/build.jvav", "workspaceContains:.jvav/cpp/compile_commands.json"],
     "main": "./dist/extension.js",
     "files": [
         "dist/extension.js",
@@ -42,6 +42,7 @@
                     "launch": {
                         "properties": {
                             "args": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Arguments passed to the program." },
+                            "exceptionBreakpoints": { "type": "string", "enum": ["uncaught", "all", "runtime", "none"], "description": "Override jvav.debug.exceptionBreakpoints for this launch." },
                             "stopOnEntry": { "type": "boolean", "default": false, "description": "Stop at the program entry point." }
                         }
                     }
@@ -102,6 +103,19 @@
                     "scope": "resource",
                     "description": "C++ driver for mixed builds and editor indexing."
                 },
+                "jvav.debug.exceptionBreakpoints": {
+                    "type": "string",
+                    "enum": ["uncaught", "all", "runtime", "none"],
+                    "enumDescriptions": [
+                        "Stop at the original source location when an exception escapes the program.",
+                        "Stop as soon as an exception is thrown, including failed runtime checks and caught exceptions.",
+                        "Stop only on failed runtime checks such as an empty optional, an invalid cast or a missing dynamic import.",
+                        "Disable automatic exception breakpoints."
+                    ],
+                    "default": "uncaught",
+                    "scope": "resource",
+                    "description": "Choose when CodeLLDB stops on Jvav exceptions in native debug builds."
+                },
                 "jvav.compiler.path": {
                     "type": "string",
                     "default": "",
@@ -118,7 +132,7 @@
                     "type": "string",
                     "default": "",
                     "enum": ["", "x86_64_windows", "aarch64_windows", "x86_64_linux", "aarch64_linux", "x86_64_darwin", "aarch64_darwin", "x86_64_android", "aarch64_android", "aarch64_ios", "x86_64_uefi", "aarch64_uefi", "jvm", "msil"],
-                    "description": "Target used for editor analysis and conditional compilation. An empty value selects the host. Run and Debug always use the host."
+                    "description": "Leave empty to analyze without a fixed target. Select a target to check its conditional branches and platform imports. This setting only affects the editor."
                 },
                 "jvav.server.release": {
                     "type": "boolean",

@@ -81,25 +81,22 @@ namespace jvav {
             const auto& fn = std::get<function_symbol>(context[it->second.function].value);
             for (std::size_t i = 0; i < std::min(decl.parameters.size(), fn.parameters.size()); ++i) {
                 const auto name = decl.parameters[i].name.text(text);
-                if (!name.empty()) visible.insert_or_assign(std::string(name), fn.parameters[i]);
+                if (!name.empty() && !mamba::symbol::implicit_local_name(name)) visible.insert_or_assign(std::string(name), fn.parameters[i]);
             }
             if (const auto* body = decl.body()) visit(*body);
         }
     }
 
-    std::optional<source_span> analysis::closure_rename_scope(symbol_id id) const {
+    std::optional<source_span> analysis::local_rename_scope(symbol_id id) const {
         const auto& unit = context.files[id.file_index];
         const auto& tree = unit.syntax.tree;
         const auto& item = context[id];
         const auto* param = std::get_if<parameter_symbol>(&item.value);
         const auto* variable = std::get_if<variable_symbol>(&item.value);
         if (!param && !variable) return {};
-        bool captured = false;
         for (const auto& [node, closure] : unit.closures) {
             if (param && param->function == closure.function) return tree.nodes[node].span;
-            if (std::ranges::contains(closure.captures, id, &closure_capture::source)) captured = true;
         }
-        if (!captured && !is_function_pointer(optional_base(binding_type(id)))) return {};
         if (param) {
             const auto& fn = std::get<function_symbol>(context[param->function].value);
             return tree[fn.declaration].span;

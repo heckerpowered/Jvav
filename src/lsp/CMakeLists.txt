@@ -19,6 +19,7 @@ file(GLOB windows_modules CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../stdl
 set(system_notes
     "${CMAKE_CURRENT_SOURCE_DIR}/data/posix.tsv"
     "${CMAKE_CURRENT_SOURCE_DIR}/data/windows.tsv"
+    "${CMAKE_CURRENT_SOURCE_DIR}/data/wdk.tsv"
     "${CMAKE_CURRENT_SOURCE_DIR}/data/uefi.tsv")
 add_custom_command(OUTPUT "${system_index}"
     COMMAND Python3::Interpreter "${system_compiler}" "${system_index}" "${translations}" ${system_notes}
@@ -47,6 +48,8 @@ add_library(lsp_analysis STATIC
     src/template_actions.cpp
     src/machine.cpp
     src/hover.cpp
+    src/editing.cpp
+    src/navigation.cpp
 )
 target_include_directories(lsp_analysis PUBLIC "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(lsp_analysis PUBLIC mamba_headers mamba mamba_messages Boost::json)

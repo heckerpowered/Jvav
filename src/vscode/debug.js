@@ -6,6 +6,15 @@ const vscode = require('vscode');
 const { selectTarget, build } = require('./build');
 const { mixedTarget } = require('./cpp');
 
+function exceptionBreakpoint(mode) {
+    switch (mode) {
+        case 'none': return;
+        case 'all': return "breakpoint set -r '^__jvav_debug_(throw|check)_' -K false";
+        case 'runtime': return "breakpoint set -r '^__jvav_debug_check_' -K false";
+        default: return "breakpoint set -r '^__jvav_debug_uncaught_' -K false";
+    }
+}
+
 async function activeSource() {
     if (!vscode.workspace.isTrusted) throw new Error('请先信任当前工作区，再运行 Jvav 程序。');
     let document = vscode.window.activeTextEditor?.document;
@@ -179,12 +188,16 @@ function registerDebugging(context, onProjectBuilt) {
         output.appendLine(target.cwd);
         const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'jvav-'));
         try {
+            const { exceptionBreakpoints = settings.get('debug.exceptionBreakpoints', 'uncaught'), ...options } = config;
+            tools.exceptionBreakpoints = exceptionBreakpoints;
             const { program, optimizations } = await compile(target, directory, tools, !config.noDebug, output, token, controller);
             if (target.managed) onProjectBuilt();
             const launch = {
-                ...config, type: 'lldb', request: 'launch', name: config.name || 'Jvav · ' + target.name,
+                ...options, type: 'lldb', request: 'launch', name: config.name || 'Jvav · ' + target.name,
                 program, cwd: target.cwd, args: config.args ?? [], terminal: 'integrated'
             };
+            const breakpoint = exceptionBreakpoint(exceptionBreakpoints);
+            if (!config.noDebug && breakpoint) launch.preRunCommands = [...(config.preRunCommands ?? []), breakpoint];
             programs.set(program, { directory, optimizations });
             return { folder, launch };
         } catch (error) {
@@ -246,4 +259,4 @@ function registerDebugging(context, onProjectBuilt) {
     };
 }
 
-module.exports = { registerDebugging };
+module.exports = { registerDebugging, toolPaths };
