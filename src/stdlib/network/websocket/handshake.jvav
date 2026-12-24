@@ -1,0 +1,91 @@
+// jvav:target desktop
+namespace std.network.websocket
+
+import std.memory
+import std.memory.buffer
+import std.text
+import std.text.encoding
+import std.network
+import std.math.bit
+
+// RFC 6455 section 4.2.2 fixes the input to 24 ASCII key bytes and the 36-byte GUID.
+// SHA-1 is only used to validate the Upgrade response, never for peer authentication.
+fun websocket_accept(key: string_view): string {
+    if (key.size() != 24) throw network_error.invalid_header
+    val input = byte_array(128)
+    val message = key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    input.put(0, message.as_bytes())
+    input.writable[60] = 128
+    input.writable[126] = 1
+    input.writable[127] = 224
+    var hash: uint32[5] = {0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0}
+    for (var block: usize = 0; block < 128; block += 64) {
+        var words: uint32[80] = {}
+        val w = span<uint32>(words)
+        for (var i: usize = 0; i < 16; i += 1) {
+            for (var j: usize = 0; j < 4; j += 1) w[i] = (w[i] << 8) | input.bytes[block + i * 4 + j] as uint32
+        }
+        for (var i: usize = 16; i < 80; i += 1) w[i] = rotate_left(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1)
+        var a = hash[0]
+        var b = hash[1]
+        var c = hash[2]
+        var d = hash[3]
+        var e = hash[4]
+        for (var i: usize = 0; i < 80; i += 1) {
+            var f = b ^ c ^ d
+            var k: uint32 = 0xca62c1d6
+            if (i < 20) {
+                f = (b & c) | (~b & d)
+                k = 0x5a827999
+            } else if (i < 40) k = 0x6ed9eba1
+            else if (i < 60) {
+                f = (b & c) | (b & d) | (c & d)
+                k = 0x8f1bbcdc
+            }
+            val next = rotate_left(a, 5) + f + e + k + w[i]
+            e = d
+            d = c
+            c = rotate_left(b, 30)
+            b = a
+            a = next
+        }
+        hash[0] += a
+        hash[1] += b
+        hash[2] += c
+        hash[3] += d
+        hash[4] += e
+    }
+    val digest = byte_array(20)
+    val values = span<view uint32>(hash)
+    for (var i: usize = 0; i < 20; i += 1) digest.writable[i] = (values[i / 4] >> (24 - 8 * (i % 4) as int)) as uint8
+    return base64.encode(digest.bytes)
+}
+
+private fun header_contains(value: string_view, expected: string_view): bool {
+    for (token in split(value, ",")) if (http_equal(trim_view(token), expected)) return true
+    return false
+}
+
+fun check_upgrade(response: string_view, key: string_view): bool {
+    val lines = split(response, "\r\n")
+    if (lines.empty() || !starts_with(lines[0], "HTTP/1.1 101 ")) return false
+    var upgrade = false
+    var connection = false
+    var accepted = false
+    for (var i: usize = 1; i < lines.size(); i += 1) {
+        val line = lines[i]
+        if (line.empty()) break
+        val colon = find(line, ":")
+        if (colon == 0 || colon == line.size()) return false
+        val name = line.slice(0, colon)
+        val value = trim_view(line.slice(colon + 1, line.size()))
+        if (http_equal(name, "Upgrade")) upgrade = upgrade || header_contains(value, "websocket")
+        if (http_equal(name, "Connection")) connection = connection || header_contains(value, "upgrade")
+        if (http_equal(name, "Sec-WebSocket-Extensions") || http_equal(name, "Sec-WebSocket-Protocol")) return false
+        if (http_equal(name, "Sec-WebSocket-Accept")) {
+            if (accepted || value != websocket_accept(key)) return false
+            accepted = true
+        }
+    }
+    return upgrade && connection && accepted
+}

@@ -1,7 +1,7 @@
-import std.net
+import std.network
 import std.cryptography
 import std.io.file
-import std.string_view
+import std.text
 import std.collections
 
 fun read_file(path: string_view): crypto_bytes {

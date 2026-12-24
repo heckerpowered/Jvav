@@ -1,0 +1,273 @@
+// jvav:target desktop
+namespace std.network
+
+import std.cryptography
+import std.memory
+import std.network.tcp
+import std.network.tls
+import std.network.wire
+import std.io
+
+// Grows only as data arrives, even with an untrusted Content-Length.
+class network_buffer {
+    val limit: usize
+    var data: crypto_bytes
+    var size: usize
+
+    static fun create(limit: usize): network_buffer = network_buffer(limit, crypto_bytes.create(0), 0)
+
+    fun append(part: span<view uint8>): bool {
+        if (part.length > this.limit - this.size) return false
+        val total = this.size + part.length
+        if (total > this.data.size()) {
+            val old = this.data
+            var capacity = this.limit
+            if (old.size() <= this.limit / 2) capacity = old.size() * 2
+            if (capacity < total) capacity = total
+            this.data = crypto_bytes.create(capacity)
+            discard wire_copy(this.data.writable, old.bytes.subspan(0, this.size))
+        }
+        discard wire_copy(this.data.writable.subspan(this.size, part.length), part)
+        this.size = total
+        return true
+    }
+
+    fun bytes(): crypto_bytes {
+        val data = this.data
+        if (this.size == data.size()) return data
+        return crypto_bytes.copy_from(data.bytes.subspan(0, this.size))
+    }
+}
+
+// TLS records and handshake messages have independent boundaries. Retain unread bytes
+// from the current record when returning one complete handshake message.
+class tls_transport {
+    val socket: tcp_socket
+    val record: crypto_bytes
+    val fragment: crypto_bytes
+    var message: crypto_bytes
+    var offset: usize
+    var end: usize
+    var kind: uint8
+    var error: network_error
+
+    static fun create(socket: tcp_socket): tls_transport =
+        tls_transport(socket, crypto_bytes.create(16645), crypto_bytes.create(16384), crypto_bytes.create(16384), 0, 0, 0, network_error.none)
+
+    fun fail(error: network_error): bool {
+        if (this.error == network_error.none) this.error = error
+        return false
+    }
+
+    fun send(size: usize): bool {
+        if (size == 0) return this.fail(network_error.protocol_error)
+        val packet = this.record
+        if (this.socket.write_all(packet.bytes.subspan(0, size)).error != 0) return this.fail(network_error.write_failed)
+        return true
+    }
+
+    fun send_message(state: mut tls_state, data: crypto_bytes, size: usize, plain: bool): bool {
+        if (size == 0) return this.fail(network_error.handshake_failed)
+        var offset: usize = 0
+        while (offset < size) {
+            var n = size - offset
+            if (n > 16384) n = 16384
+            val part = data.bytes.subspan(offset, n)
+            var count: usize = 0
+            if (plain) count = tls_plaintext(this.record.writable, tls_handshake, part)
+            else count = tls_seal(state.outbound, this.record.writable, tls_handshake, part, 0)
+            if (!this.send(count)) return false
+            offset += n
+        }
+        return true
+    }
+
+    fun receive_bytes(dst: span<uint8>): bool {
+        val status = read_exact(this.socket, dst)
+        if (status.error == -2) return this.fail(network_error.unexpected_eof)
+        if (status.error != 0) return this.fail(network_error.read_failed)
+        return true
+    }
+
+    fun receive_record(state: mut tls_state, used: usize): bool {
+        val record = this.record
+        val fragment = this.fragment
+        this.offset = 0
+        this.end = 0
+        while (!state.read_closed) {
+            if (!this.receive_bytes(record.writable.subspan(0, 5))) return false
+            val size = tls_record_size(record.bytes.subspan(0, 5))
+            if (size == 0) return this.fail(network_error.protocol_error)
+            if (!this.receive_bytes(record.writable.subspan(5, size - 5))) return false
+            val packet = record.bytes.subspan(0, size)
+            if (used == 0 && tls_ignore_ccs(state, packet)) continue
+            if (state.phase == tls_phase.initial || state.phase == tls_phase.server_hello) {
+                if (!tls_plaintext_valid(packet) || packet[0] != tls_handshake) return this.fail(network_error.handshake_failed)
+                this.kind = tls_handshake
+                this.end = size - 5
+                return wire_copy(fragment.writable, packet.subspan(5, this.end))
+            }
+            val result = tls_receive_record(state, fragment.writable, packet, used)
+            if (result.status == tls_record_status.bad_record_mac) return this.fail(network_error.authentication_failed)
+            if (result.status != tls_record_status.success || state.phase == tls_phase.failed) return this.fail(network_error.protocol_error)
+            if (result.kind == tls_alert || result.length == 0) continue
+            this.end = result.length
+            this.kind = result.kind
+            return true
+        }
+        return false
+    }
+
+    /** Returns one complete handshake message or one nonempty application fragment. */
+    fun next(state: mut tls_state): crypto_bytes {
+        var used: usize = 0
+        while (this.error == network_error.none) {
+            if (this.offset == this.end && !this.receive_record(state, used)) break
+            val fragment = this.fragment
+            val part = fragment.bytes.subspan(this.offset, this.end - this.offset)
+            if (this.kind == tls_application_data) {
+                this.offset = this.end
+                return crypto_bytes.copy_from(part)
+            }
+            val result = tls_collect(this.message.writable, used, part)
+            if (result.status == tls_fragment_status.too_large) {
+                // tls_collect has already copied the four-byte header. Retry this fragment
+                // with the original prefix and a bounded, exact-size destination.
+                val old = this.message
+                val need = tls_message_size(old.bytes)
+                if (need > 262144 || need <= old.size()) {
+                    discard this.fail(network_error.limit_exceeded)
+                    break
+                }
+                this.message = crypto_bytes.create(need)
+                discard wire_copy(this.message.writable, old.bytes.subspan(0, used))
+                continue
+            }
+            if (result.status == tls_fragment_status.unexpected_message) {
+                discard this.fail(network_error.protocol_error)
+                break
+            }
+            this.offset += result.consumed
+            used = result.buffered
+            if (result.status == tls_fragment_status.complete) {
+                val message = this.message
+                return crypto_bytes.copy_from(message.bytes.subspan(0, used))
+            }
+        }
+        return crypto_bytes.create(0)
+    }
+
+    fun abort(state: mut tls_state) {
+        val n = tls_take_alert(state, this.record.writable)
+        if (n != 0 && this.error != network_error.write_failed) discard this.send(n)
+        state.clear()
+        this.fragment.clear()
+        this.message.clear()
+        discard this.socket.close()
+    }
+
+    fun read_data(state: mut tls_state): crypto_bytes {
+        while (!state.read_closed) {
+            val data = this.next(state)
+            if (data.size() == 0 || this.kind == tls_application_data) return data
+            if (!tls_accept_post_handshake(state, data.bytes)) {
+                discard this.fail(network_error.protocol_error)
+                break
+            }
+            if (state.update_requested && !this.send(tls_send_key_update(state, this.record.writable, false))) break
+        }
+        return crypto_bytes.create(0)
+    }
+
+    fun write_data(state: mut tls_state, data: crypto_bytes): bool {
+        var offset: usize = 0
+        while (offset < data.size()) {
+            if (state.outbound.sequence >= tls_record_limit - 1 && !this.send(tls_send_key_update(state, this.record.writable, false))) return false
+            var n = data.size() - offset
+            if (n > 16384) n = 16384
+            if (!this.send(tls_send_data(state, this.record.writable, data.bytes.subspan(offset, n), 0))) return false
+            offset += n
+        }
+        return true
+    }
+}
+
+/**
+ * One authenticated blocking connection. References share the same keys and socket.
+ * Serialize operations and close explicitly. A transport or protocol error retires the stream.
+ */
+class tls_stream {
+    val transport: tls_transport
+    var state: tls_state
+
+    fun is_open(): bool = this.transport.socket.is_open()
+
+    /** Writes the complete UTF-8 text or binary value, splitting records automatically. */
+    fun write<T>(data: T) {
+        if (!this.is_open()) throw network_error.closed
+        val bytes = as_bytes(data)
+        val io = this.transport
+        var active = this.state
+        if (!io.write_data(active, bytes)) {
+            io.abort(active)
+            this.state = active
+            throw io.error
+        }
+        this.state = active
+        active.clear()
+    }
+
+    /** Returns the next nonempty block. Empty means authenticated close_notify, never a bare TCP EOF. */
+    nodiscard fun read(): crypto_bytes {
+        if (!this.is_open()) throw network_error.closed
+        val data = this.read_block()
+        if (this.transport.error != network_error.none) throw this.transport.error
+        return data
+    }
+
+    // The HTTP reader must distinguish authenticated shutdown from a transport failure.
+    fun read_block(): crypto_bytes {
+        val io = this.transport
+        var active = this.state
+        val data = io.read_data(active)
+        if (io.error != network_error.none) io.abort(active)
+        this.state = active
+        active.clear()
+        return data
+    }
+
+    /** Reads until close_notify, closing on overflow. Use read for protocols that keep the stream open. */
+    nodiscard fun read_to_end(limit: usize = 8388608): crypto_bytes {
+        val buffer = network_buffer.create(limit)
+        while (true) {
+            val data = try this.read()
+            if (data.size() == 0) return buffer.bytes()
+            if (!buffer.append(data.bytes)) {
+                var active = this.state
+                this.transport.abort(active)
+                this.state = active
+                throw network_error.limit_exceeded
+            }
+        }
+    }
+
+    /** Decodes one complete close-delimited UTF-8 stream. The limit counts bytes. */
+    nodiscard fun read_text(limit: usize = 8388608): string {
+        val data = try this.read_to_end(limit)
+        return try data.to_utf8()
+    }
+
+    /** Sends close_notify once and releases the socket even if the final write fails. */
+    fun close() {
+        if (!this.is_open()) return
+        val io = this.transport
+        var active = this.state
+        val sent = io.send(tls_send_close(active, io.record.writable))
+        active.clear()
+        this.state = active
+        io.fragment.clear()
+        io.message.clear()
+        val status = io.socket.close()
+        if (!sent || status != 0) throw network_error.close_failed
+    }
+}

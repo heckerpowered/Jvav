@@ -1,4 +1,4 @@
-import std.net
+import std.network
 
 fun main(): int {
     val base = "http://127.0.0.1:TEST_PORT"

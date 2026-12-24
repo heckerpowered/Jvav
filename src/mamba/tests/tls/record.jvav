@@ -1,5 +1,5 @@
 import std.memory
-import std.net.tls
+import std.network.tls
 
 unsafe fun record_run(dst: uint8*, cap: usize, suite: uint16, secret: view uint8*, n: usize, seq: uint64, kind: uint8, data: view uint8*, size: usize, padding: usize, update: int): int {
     unsafe {

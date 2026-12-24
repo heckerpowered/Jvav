@@ -1,0 +1,87 @@
+// jvav:target desktop
+namespace std.network.udp
+
+import std.memory
+import std.memory.buffer
+import std.network
+import std.network.tcp.device
+import std.cryptography
+
+/** A zero-byte datagram is valid. Ignore the sender when error is nonzero. */
+class udp_datagram(val address: string, val port: int, val bytes: usize, val truncated: bool, val error: int)
+
+/** Blocking UDP endpoint. Copies share one socket. The last reference closes it. */
+class udp_socket {
+    private var handle: uintptr
+    val port: int
+    val error: int
+
+    private udp_socket(handle: uintptr, port: int, error: int) {
+        this.handle = handle
+        this.port = port
+        this.error = error
+    }
+
+    ~udp_socket() { discard this.close() }
+
+    fun is_open(): bool = this.handle != ~(0 as uintptr)
+
+    /** Binds a numeric IPv4 or IPv6 address. Pass port zero to let the system select it. */
+    static fun bind(address: string_view, port: int): udp_socket {
+        var peer: uint8[28] = {}
+        val length = jvav_ip_endpoint(address, port, span<uint8>(peer))
+        if (length < 0) return udp_socket(~(0 as uintptr), 0, -1)
+        var handle = ~(0 as uintptr)
+        var assigned = 0
+        unsafe {
+            val status = udp_open(&peer[0], length, &handle, &assigned)
+            return udp_socket(handle, assigned, status)
+        }
+    }
+
+    /** Sends one complete datagram. Returns zero on success or an error code. */
+    nodiscard fun send_to(address: string_view, port: int, data: span<view uint8>): int {
+        if (!this.is_open() || port == 0 || data.length > 65535) return -1
+        var peer: uint8[28] = {}
+        val length = jvav_ip_endpoint(address, port, span<uint8>(peer))
+        if (length < 0) return -1
+        var empty: uint8 = 0
+        unsafe {
+            if (data.length == 0) return udp_send(this.handle, &empty, 0, &peer[0], length)
+            return udp_send(this.handle, data.data, data.length, &peer[0], length)
+        }
+    }
+
+    /** Consumes one datagram, copying only the prefix that fits. */
+    nodiscard fun receive_from(dst: span<uint8>): udp_datagram {
+        if (!this.is_open()) return udp_datagram("", 0, 0, false, -1)
+        // One extra byte distinguishes exact fits from truncated messages, even on Darwin.
+        val capacity: usize = dst.length >= 65535 ? 65535 : dst.length + 1
+        val packet = byte_array(capacity)
+        var peer: uint8[28] = {}
+        var size = 28
+        var n: isize = 0
+        unsafe { n = udp_receive(this.handle, packet.writable.data, capacity, &peer[0], &size) }
+        if (n < 0) return udp_datagram("", 0, 0, false, -n as int)
+        if (size != 16 && size != 28) return udp_datagram("", 0, 0, false, -1)
+        val remote = span<view uint8>(peer)
+        var address = remote.subspan(4, 4)
+        if (size == 28) address = remote.subspan(8, 16)
+        val host = ip_address(crypto_bytes.copy_from(address)).to_string()
+        val port = peer[2] as int * 256 + peer[3] as int
+        val truncated = n as usize > dst.length
+        val copied = truncated ? dst.length : n as usize
+        if (copied != 0) unsafe { copy_bytes(dst.data, packet.bytes.data, copied) }
+        return udp_datagram(host, port, copied, truncated, 0)
+    }
+
+    /** Retry a failed close only if is_open() still reports true. */
+    nodiscard fun close(): int {
+        var handle = this.handle
+        unsafe {
+            val status = jvav_tcp_close(&handle)
+            this.handle = handle
+            return status
+        }
+    }
+}

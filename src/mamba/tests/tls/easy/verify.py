@@ -1,4 +1,4 @@
-"""Run hosted std.net application tests against local peers without changing system trust."""
+"""Run hosted std.network application tests against local peers without changing system trust."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor

@@ -1,0 +1,198 @@
+// jvav:target desktop
+namespace std.network.websocket
+
+import std.network
+import std.network.tcp
+import std.cryptography
+import std.cryptography.primitives.random
+import std.memory
+import std.text
+import std.text.encoding
+import std.text.utf8
+import std.runtime
+
+enum websocket_kind { text, binary, close }
+
+class websocket_message(val kind: websocket_kind, val data: crypto_bytes) {
+    fun text(): string = this.data.to_utf8()
+}
+
+private fun valid_close(data: span<view uint8>): bool {
+    if (data.length == 0) return true
+    if (data.length < 2) return false
+    val code = data[0] as int * 256 + data[1] as int
+    if (code < 1000 || code >= 5000 || (code >= 1016 && code < 3000)) return false
+    if (code == 1004 || code == 1005 || code == 1006 || code == 1015) return false
+    return is_valid_utf8(data.subspan(2, data.length - 2))
+}
+
+/** Blocking RFC 6455 client. Serialize calls. The limit applies to each complete incoming message. */
+class websocket {
+    private val socket: tcp_socket
+    private val secure: tls_stream?
+    private val limit: usize
+    private var buffer: crypto_bytes = crypto_bytes.create(0)
+    private var offset: usize = 0
+
+    private websocket(socket: tcp_socket, secure: tls_stream?, limit: usize) {
+        this.socket = socket
+        this.secure = secure
+        this.limit = limit
+    }
+
+    ~websocket() { discard this.socket.close() }
+
+    /** Accepts an absolute ws or wss URL. Does not negotiate extensions or subprotocols. */
+    static fun connect(url: string_view, limit: usize = 8388608): websocket {
+        if (contains(url, "#")) throw network_error.invalid_url
+        var target: string = ""
+        if (starts_with(url, "ws://")) target = "http" + url.slice(2, url.size())
+        else if (starts_with(url, "wss://")) target = "https" + url.slice(3, url.size())
+        else throw network_error.invalid_url
+        val parsed = http_url.parse(target)
+        val nonce = crypto_bytes.create(16)
+        if (!secure_random(nonce.writable)) throw network_error.handshake_failed
+        val key = base64.encode(nonce.bytes)
+        val request = "GET " + parsed.target + " HTTP/1.1\r\nHost: " + parsed.authority + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " + key + "\r\n\r\n"
+        if (parsed.secure) {
+            val stream = tls_client.connect(parsed.host, parsed.port)
+            val client = websocket(stream.transport.socket, stream, limit)
+            client.upgrade(request, key)
+            return client
+        }
+        val client = websocket(connect_tcp(parsed.host, parsed.port), null, limit)
+        client.upgrade(request, key)
+        return client
+    }
+
+    private fun fail(error: network_error) {
+        discard this.socket.close()
+        throw error
+    }
+
+    private fun write(data: crypto_bytes) {
+        if (!this.socket.is_open()) throw network_error.closed
+        if (this.secure.has_value) {
+            val stream = this.secure ?: fastfail()
+            stream.write(data)
+        } else if (this.socket.write_all(data.bytes).error != 0) this.fail(network_error.write_failed)
+    }
+
+    private fun read_byte(): uint8 {
+        if (this.offset == this.buffer.size()) {
+            if (this.secure.has_value) {
+                val stream = this.secure ?: fastfail()
+                this.buffer = stream.read()
+            } else {
+                val chunk = crypto_bytes.create(8192)
+                val result = this.socket.read_some(chunk.writable)
+                if (result.error != 0) this.fail(network_error.read_failed)
+                this.buffer = crypto_bytes.copy_from(chunk.bytes.subspan(0, result.bytes))
+            }
+            this.offset = 0
+            if (this.buffer.size() == 0) this.fail(network_error.unexpected_eof)
+        }
+        val data = this.buffer
+        val pos = this.offset
+        this.offset += 1
+        return data.bytes[pos]
+    }
+
+    private fun upgrade(request: string_view, key: string_view) {
+        this.write(crypto_bytes.from_utf8(request))
+        val head = crypto_bytes.create(16384)
+        var last: uint32 = 0
+        for (var i: usize = 0; i < head.size(); i += 1) {
+            val c = this.read_byte()
+            if (c > 127 || c == 0) this.fail(network_error.invalid_header)
+            head.writable[i] = c
+            last = (last << 8) | c as uint32
+            if (last == 0x0d0a0d0a) {
+                val text = decode_utf8(head.bytes.subspan(0, i + 1))
+                if (!check_upgrade(text, key)) this.fail(network_error.handshake_failed)
+                return
+            }
+        }
+        this.fail(network_error.limit_exceeded)
+    }
+
+    private fun frame(opcode: int, data: span<view uint8>) {
+        val n = data.length
+        if (n > usize.max_value / 2) throw network_error.limit_exceeded
+        val extra: usize = n < 126 ? 0 : (n <= 65535 ? 2 : 8)
+        val out = crypto_bytes.create(6 + extra + n)
+        val bytes = out.writable
+        bytes[0] = (128 | opcode) as uint8
+        bytes[1] = extra == 0 ? (128 | n as int) as uint8 : (extra == 2 ? 254 : 255) as uint8
+        for (var i: usize = 0; i < extra; i += 1) bytes[1 + extra - i] = (n >> (8 * i as int)) as uint8
+        val mask = bytes.subspan(2 + extra, 4)
+        if (!secure_random(mask)) this.fail(network_error.write_failed)
+        for (var i: usize = 0; i < n; i += 1) bytes[6 + extra + i] = data[i] ^ mask[i % 4]
+        this.write(out)
+    }
+
+    fun send_text(text: string_view) { this.frame(1, text.as_bytes()) }
+    fun send_binary(data: span<view uint8>) { this.frame(2, data) }
+
+    private fun shutdown() {
+        if (this.secure.has_value) {
+            val stream = this.secure ?: fastfail()
+            stream.close()
+        } else if (this.socket.close() != 0) throw network_error.close_failed
+    }
+
+    /** Sends a close frame and releases the connection without waiting for a reply. */
+    fun close() {
+        if (!this.socket.is_open()) return
+        val empty = crypto_bytes.create(0)
+        this.frame(8, empty.bytes)
+        this.shutdown()
+    }
+
+    /** Reassembles fragments, answers ping, ignores pong and returns the peer's close payload. */
+    fun receive(): websocket_message {
+        if (!this.socket.is_open()) throw network_error.closed
+        val message = network_buffer.create(this.limit)
+        var kind = 0
+        while (true) {
+            val first = this.read_byte() as int
+            val second = this.read_byte() as int
+            if ((first & 112) != 0 || second >= 128) this.fail(network_error.protocol_error)
+            val final_frame = first >= 128
+            val opcode = first & 15
+            if (opcode >= 8 && (!final_frame || second > 125)) this.fail(network_error.protocol_error)
+            if (opcode == 1 || opcode == 2) {
+                if (kind != 0) this.fail(network_error.protocol_error)
+                kind = opcode
+            } else if (opcode == 0) {
+                if (kind == 0) this.fail(network_error.protocol_error)
+            } else if (opcode < 8 || opcode > 10) this.fail(network_error.protocol_error)
+            var length = second as usize
+            if (second >= 126) {
+                val extra = second == 126 ? 2 : 8
+                length = 0
+                for (var i = 0; i < extra; i += 1) length = (length << 8) | this.read_byte() as usize
+                if (length < 126 || (second == 127 && length <= 65535) || length > usize.max_value / 2) this.fail(network_error.protocol_error)
+            }
+            if (opcode < 8 && length > this.limit - message.size) this.fail(network_error.limit_exceeded)
+            val data = crypto_bytes.create(length)
+            for (var i: usize = 0; i < length; i += 1) data.writable[i] = this.read_byte()
+            if (opcode == 8) {
+                if (!valid_close(data.bytes)) this.fail(network_error.protocol_error)
+                this.frame(8, data.bytes)
+                this.shutdown()
+                return websocket_message(websocket_kind.close, data)
+            }
+            if (opcode == 9) this.frame(10, data.bytes)
+            if (opcode >= 8) continue
+            if (!message.append(data.bytes)) this.fail(network_error.limit_exceeded)
+            if (!final_frame) continue
+            val result = message.bytes()
+            if (kind == 1) {
+                if (!is_valid_utf8(result.bytes)) this.fail(network_error.protocol_error)
+                return websocket_message(websocket_kind.text, result)
+            }
+            return websocket_message(websocket_kind.binary, result)
+        }
+    }
+}

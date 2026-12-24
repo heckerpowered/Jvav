@@ -1,8 +1,8 @@
-import std.net
+import std.network
 import std.cryptography
 import std.io
 import std.system
-import std.string_view
+import std.text
 
 fun main(): int {
     val server = try tls_server.from_ed25519_files("leaf.pem", "seed.bin")

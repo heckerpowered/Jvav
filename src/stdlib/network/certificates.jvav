@@ -1,0 +1,109 @@
+// jvav:target desktop
+namespace std.network
+
+import std.cryptography
+import std.network.host
+import std.network.wire
+import std.network.hostname
+import std.cryptography.primitives.der
+import std.cryptography.primitives.x509
+import std.cryptography.primitives.hybrid
+import std.network.tls
+import std.io.file
+import std.memory
+
+fun certificate_error(status: x509_status): network_error {
+    if (status == x509_status.unknown_ca) return network_error.unknown_authority
+    if (status == x509_status.invalid_time) return network_error.certificate_time
+    if (status == x509_status.wrong_identity || status == x509_status.name_constraint) return network_error.identity_mismatch
+    return network_error.invalid_certificate
+}
+
+// Distribution bundles can include human-readable descriptions between PEM blocks.
+// Accept that format only at the configured system path. Application bundles stay strict.
+private fun system_certificates(path: string_view): crypto_bytes {
+    if (path.empty()) throw network_error.unknown_authority
+    val mapped = try file.open(path)
+    val data = as_bytes(mapped.bytes)
+    val src = data.bytes
+    val begin = crypto_bytes.from_utf8("-----BEGIN CERTIFICATE-----")
+    val end = crypto_bytes.from_utf8("-----END CERTIFICATE-----")
+    val der = crypto_bytes.create(data.size())
+    var pos: usize = 0
+    var start = src.length
+    var used: usize = 0
+    while (pos < src.length) {
+        val line = pos
+        while (pos < src.length && src[pos] != 10 && src[pos] != 13) pos += 1
+        val value = src.subspan(line, pos - line)
+        if (wire_equal(value, begin.bytes)) start = line
+        if (wire_equal(value, end.bytes) && start < line) {
+            val n = x509_decode_pem(der.writable.subspan(used, der.size() - used), src.subspan(start, pos - start))
+            if (n == 0) throw network_error.invalid_certificate
+            used += n
+            start = src.length
+        }
+        while (pos < src.length && (src[pos] == 10 || src[pos] == 13)) pos += 1
+    }
+    if (used == 0 || start != src.length) throw network_error.invalid_certificate
+    return crypto_bytes.copy_from(der.bytes.subspan(0, used))
+}
+
+/** A leaf-first certificate chain or a separate, caller-trusted bundle of CA certificates. */
+class certificates {
+    val der: crypto_bytes
+
+    nodiscard static fun from_pem<T>(pem: T): certificates {
+        val input = as_bytes(pem)
+        val decoded = crypto_bytes.create(input.size())
+        val size = x509_decode_pem(decoded.writable, input.bytes)
+        if (size == 0) throw network_error.invalid_certificate
+        return certificates(crypto_bytes.copy_from(decoded.bytes.subspan(0, size)))
+    }
+
+    nodiscard static fun from_der(data: crypto_bytes): certificates {
+        var reader = wire_reader(data.bytes, 0, data.size(), true)
+        while (reader.remaining() != 0) {
+            if (der_expect(reader, 48).length == 0) throw network_error.invalid_certificate
+        }
+        if (!reader.done() || data.size() == 0) throw network_error.invalid_certificate
+        return certificates(crypto_bytes.copy_from(data.bytes))
+    }
+
+    /** Reads a PEM or DER file into independent storage. */
+    nodiscard static fun load(path: string_view): certificates {
+        val mapped = try file.open(path)
+        val data = as_bytes(mapped.bytes)
+        if (data.size() != 0 && data.bytes[0] == 48) return try from_der(data)
+        return try from_pem(data)
+    }
+
+    /** Loads the platform PEM bundle. Supply explicit roots where no bundle is available. */
+    nodiscard static fun system(): certificates {
+        return certificates(try system_certificates(ca_bundle_path()))
+    }
+
+    /** Verifies this server chain against independent roots at the current system time. */
+    nodiscard fun verify(host: string_view, roots: certificates): bool {
+        val ip = numeric_address(host)
+        var name = ip
+        if (ip.size() == 0) name = crypto_bytes.from_utf8(host)
+        val now = unix_seconds()
+        if (now < 0) return false
+        return x509_verify_chain(this.der.bytes, roots.der.bytes, name.bytes, ip.size() != 0, now) == x509_status.success
+    }
+}
+
+/** Client defaults use X25519MLKEM768 and AES-128-GCM. Trust is always checked. */
+class tls_options {
+    val roots: certificates
+    var group: uint16
+    var suite: uint16
+    var require_ml_dsa: bool
+
+    nodiscard static fun create(roots: certificates): tls_options =
+        tls_options(roots, x25519_mlkem768, tls_aes_128_gcm_sha256, false)
+
+    nodiscard static fun create(): tls_options = create(try certificates.system())
+    nodiscard static fun with_ca_file(path: string_view): tls_options = create(try certificates.load(path))
+}

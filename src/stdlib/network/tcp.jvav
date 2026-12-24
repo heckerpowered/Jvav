@@ -1,0 +1,228 @@
+// jvav:target desktop
+namespace std.network.tcp
+
+import std.memory
+import std.network.tcp.device
+
+/**
+ * Represents a TCP connection shared by all references. Check `error` after connecting or
+ * accepting, then call `close` when done.
+ */
+class tcp_socket {
+    /**
+     * Stores the native socket handle shared by all references. Use `close()` to release it and
+     * leave this field unchanged.
+     */
+    var handle: uintptr
+    /** Gets the status of the operation that produced this result. Zero indicates success. */
+    val error: int
+}
+
+/**
+ * Listens for TCP connections on one local address. Check `error` before using the listener and
+ * close it when done.
+ */
+class tcp_listener {
+    /**
+     * Stores the native socket handle shared by all references. Use `close()` to release it and
+     * leave this field unchanged.
+     */
+    var handle: uintptr
+    /** Gets the local port assigned by the system after a successful bind, in host byte order. */
+    val port: int
+    /** Gets the status of the operation that produced this result. Zero indicates success. */
+    val error: int
+}
+
+/** Reports how many bytes were sent or received and whether the transfer failed. */
+struct tcp_transfer {
+    /** Gets the number of bytes transferred, including any progress before an error. */
+    val bytes: usize
+    /** Gets the status of the operation that produced this result. Zero indicates success. */
+    val error: int
+}
+
+/**
+ * Connects to a numeric IPv4 or IPv6 address and waits for the operation to finish.
+ *
+ * Pass a port from 1 through 65535 in host byte order. Check `error` on the returned socket
+ * before use. Hostnames are not resolved.
+ */
+nodiscard fun tcp_connect(address: string_view, port: int): tcp_socket {
+    if (port < 1 || port > 65535) {
+        return tcp_socket(~(0 as uintptr), -1)
+    }
+    var handle = ~(0 as uintptr)
+    unsafe {
+        val status = jvav_tcp_connect(address, port, &handle)
+        return tcp_socket(handle, status)
+    }
+}
+
+/**
+ * Connects to a packed IPv4 or IPv6 address, such as one address from dns_addresses.
+ * Supply exactly 4 or 16 network-order bytes and a port in host order from 1 through 65535.
+ * The socket retains no pointer to the supplied address. Check error before use.
+ */
+nodiscard fun tcp_connect(address: span<view uint8>, port: int): tcp_socket {
+    var handle = ~(0 as uintptr)
+    unsafe {
+        val status = jvav_tcp_connect(address, port, &handle)
+        return tcp_socket(handle, status)
+    }
+}
+
+/**
+ * Starts listening for TCP connections on a local IPv4 or IPv6 address.
+ *
+ * Pass a port from 0 through 65535. Port zero lets the system choose a free port. On success
+ * `error` is zero and `port` contains the assigned port.
+ */
+nodiscard fun tcp_listen(address: string_view, port: int): tcp_listener {
+    if (port < 0 || port > 65535) {
+        return tcp_listener(~(0 as uintptr), 0, -1)
+    }
+    var handle = ~(0 as uintptr)
+    var bound_port = 0
+    unsafe {
+        val status = jvav_tcp_listen(address, port, &handle, &bound_port)
+        return tcp_listener(handle, bound_port, status)
+    }
+}
+
+/**
+ * Indicates whether the local socket still has an open handle. This does not check the state of
+ * the peer.
+ */
+fun tcp_socket.is_open(): bool = this.handle != ~(0 as uintptr)
+/**
+ * Indicates whether the local socket still has an open handle. This does not check the state of
+ * the peer.
+ */
+fun tcp_listener.is_open(): bool = this.handle != ~(0 as uintptr)
+
+/**
+ * Waits for one incoming connection and returns a separate socket. The listener remains open.
+ *
+ * Check `error` before using the returned socket. Close each accepted connection separately.
+ */
+nodiscard fun tcp_accept(listener: tcp_listener): tcp_socket {
+    if (!listener.is_open()) return tcp_socket(~(0 as uintptr), -1)
+    var handle = ~(0 as uintptr)
+    unsafe {
+        val status = jvav_tcp_accept(listener.handle, &handle)
+        return tcp_socket(handle, status)
+    }
+}
+
+/**
+ * Receives up to `dst.length` bytes from the TCP connection. A read can return fewer bytes than
+ * requested.
+ *
+ * **Returns** For a nonempty destination, zero bytes with no error means the peer has finished
+ * sending.
+ */
+nodiscard fun tcp_socket.read_some(dst: span<uint8>): tcp_transfer {
+    if (!this.is_open()) return tcp_transfer(0, -1)
+    if (dst.length == 0) return tcp_transfer(0, 0)
+    var received: usize = 0
+    unsafe {
+        val status = jvav_tcp_read(this.handle, dst.data, dst.length, &received)
+        return tcp_transfer(received, status)
+    }
+}
+
+/**
+ * Sends part or all of `src` over the TCP connection. Check `bytes` even if `error` is zero.
+ *
+ * Use `write_all` when the entire range must be sent.
+ */
+nodiscard fun tcp_socket.write_some(src: span<view uint8>): tcp_transfer {
+    if (!this.is_open()) return tcp_transfer(0, -1)
+    if (src.length == 0) return tcp_transfer(0, 0)
+    var sent: usize = 0
+    unsafe {
+        val status = jvav_tcp_write(this.handle, src.data, src.length, &sent)
+        return tcp_transfer(sent, status)
+    }
+}
+
+/**
+ * Sends all bytes in `src` or stops at the first error.
+ *
+ * **Returns** `bytes` counts the successfully sent prefix. Resume at that offset to avoid sending
+ * the same data twice.
+ */
+nodiscard fun tcp_socket.write_all(src: span<view uint8>): tcp_transfer {
+    if (!this.is_open()) return tcp_transfer(0, -1)
+    var sent: usize = 0
+    while (sent < src.length) {
+        val part = this.write_some(src.subspan(sent, src.length - sent))
+        if (part.error != 0) return tcp_transfer(sent, part.error)
+        sent += part.bytes
+    }
+    return tcp_transfer(sent, 0)
+}
+
+/**
+ * Sends the UTF-8 bytes of `text`, including embedded zeros. No terminator or newline is added.
+ *
+ * On failure `bytes` reports progress in bytes, which can end inside a multibyte character.
+ */
+nodiscard fun tcp_socket.write_text(text: string_view): tcp_transfer {
+    if (!this.is_open()) return tcp_transfer(0, -1)
+    var chunk: uint8[2048] = {}
+    var sent: usize = 0
+    while (sent < text.size()) {
+        var count: usize = 0
+        for (var i = sent; i < text.size(); i += 1) {
+            if (count >= chunk.length) break
+            chunk[count] = text[i]
+            count += 1
+        }
+        val bytes = span<view uint8>(chunk)
+        val part = this.write_all(bytes.subspan(0, count))
+        sent += part.bytes
+        if (part.error != 0) return tcp_transfer(sent, part.error)
+    }
+    return tcp_transfer(sent, 0)
+}
+
+/**
+ * Ends the sending half of the connection after queued bytes have been sent. The socket remains
+ * available for reading.
+ *
+ * Returns zero on success. Call `close()` to release the handle when reading is complete.
+ */
+nodiscard fun tcp_socket.shutdown_write(): int {
+    if (!this.is_open()) return -1
+    return jvav_tcp_shutdown_write(this.handle)
+}
+
+/**
+ * Closes this TCP connection for all references.
+ *
+ * Returns zero on success. Retry a failed close only if `is_open()` still returns `true`.
+ */
+nodiscard fun tcp_socket.close(): int {
+    var handle = this.handle
+    unsafe {
+        val status = jvav_tcp_close(&handle)
+        this.handle = handle
+        return status
+    }
+}
+
+/**
+ * Stops accepting connections. Sockets already returned by `tcp_accept` remain open.
+ *
+ * Returns zero on success. Retry a failed close only if `is_open()` still returns `true`.
+ */
+nodiscard fun tcp_listener.close(): int {
+    var handle = this.handle
+    unsafe {
+        val status = jvav_tcp_close(&handle)
+        this.handle = handle
+        return status
+    }
+}

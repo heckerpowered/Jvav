@@ -1,0 +1,43 @@
+// jvav:target desktop_posix
+namespace std.network.udp
+
+import std.network.tcp.device
+import std.system.posix
+
+unsafe fun udp_open(peer: uint8*, length: int, handle: uintptr*, port: int*): int {
+    val family = length == 28 ? inet6_family : 2
+    unsafe {
+        val socket = __syscall3(socket_number, family as usize, datagram_flags, 17)
+        if (socket < 0) return -socket as int
+        val fd = socket as uintptr
+        var size = length
+        var status = prepare_socket(fd)
+        if (status == 0) status = -__syscall3(bind_number, fd, peer as uintptr, length as usize) as int
+        if (status == 0) status = -__syscall3(getsockname_number, fd, peer as uintptr, &size as uintptr) as int
+        if (status != 0 || size != length) {
+            discard __syscall3(close_number, fd, 0, 0)
+            return status == 0 ? -1 : status
+        }
+        __assume(__readable(peer, 4))
+        *port = peer[2] as int * 256 + peer[3] as int
+        *handle = fd
+        return 0
+    }
+}
+
+unsafe fun udp_send(fd: uintptr, data: view uint8*, count: usize, peer: uint8*, length: int): int {
+    unsafe {
+        var n: isize = -4
+        while (n == -4) n = __syscall6(sendto_number, fd, data as uintptr, count, send_flags, peer as uintptr, length as usize)
+        if (n < 0) return -n as int
+        return n as usize == count ? 0 : -1
+    }
+}
+
+unsafe fun udp_receive(fd: uintptr, data: uint8*, capacity: usize, peer: uint8*, size: int*): isize {
+    unsafe {
+        var n: isize = -4
+        while (n == -4) n = __syscall6(recvfrom_number, fd, data as uintptr, capacity, 0, peer as uintptr, size as uintptr)
+        return n
+    }
+}

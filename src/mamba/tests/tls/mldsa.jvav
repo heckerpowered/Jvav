@@ -1,5 +1,5 @@
 import std.memory
-import std.crypto.mldsa
+import std.cryptography.primitives.mldsa
 
 unsafe fun dsa_keygen(pk: uint8*, np: usize, sk: uint8*, ns: usize, seed: view uint8*): int {
     unsafe { return mldsa_keygen(span<uint8>(pk, np), span<uint8>(sk, ns), span<view uint8>(seed, 32)) as int }

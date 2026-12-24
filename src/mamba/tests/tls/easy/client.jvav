@@ -1,4 +1,4 @@
-import std.net
+import std.network
 import std.cryptography
 
 fun main(): int {

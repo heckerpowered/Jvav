@@ -1,5 +1,5 @@
 import std.memory
-import std.crypto.x509
+import std.cryptography.primitives.x509
 
 unsafe fun validate_chain(chain: view uint8*, n: usize, roots: view uint8*, m: usize, name: view uint8*, size: usize, ip: int, now: int64): int {
     unsafe {

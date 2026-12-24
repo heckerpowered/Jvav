@@ -434,7 +434,7 @@ def check_hybrid(lib):
 
 
 def check_random_failure(lib):
-    run = lib["std.crypto.random.device.run_failure"]
+    run = lib["std.cryptography.primitives.random.device.run_failure"]
     run.argtypes = [P, N]
     run.restype = I
     output = c.create_string_buffer(b"\xaa" * 258, 258)
@@ -442,7 +442,7 @@ def check_random_failure(lib):
     assert output.raw == b"\x5a" * 256 + b"\xaa\xaa"
     assert not run(output, 257)
     assert output.raw == bytes(257) + b"\xaa"
-    generate = lib["std.crypto.random.device.run_invalid_samples"]
+    generate = lib["std.cryptography.primitives.random.device.run_invalid_samples"]
     generate.argtypes = [P, P]
     generate.restype = I
     pk = c.create_string_buffer(b"\xaa" * 65, 65)

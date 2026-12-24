@@ -1,10 +1,10 @@
-# 用 Jvav 写一个 curl
+# A curl-style client in Jvav
 
-这是用 KDJ 的 `lakers new curl` 创建的命令行项目。请求、TLS 和文件读写都走 Jvav 标准库。程序不调用系统 curl、libcurl 或 OpenSSL。在 `main()` 中调用 `try arguments()` 就能取得命令行参数，无需处理原生指针。
+This command-line project was created with `lakers new curl`. It uses the Jvav standard library for requests, TLS and file I/O. It runs independently of system curl, libcurl and OpenSSL. In `main()`, `try arguments()` reads the command line without exposing native pointers.
 
-## 构建
+## Build
 
-在仓库根目录执行以下命令。需要支持 `std.net` 和 `std.system.command_line` 的 Mamba。如果安装的 KDJ 已包含这两个模块，可以省略 `export`。
+Start in the repository root. Use a Mamba compiler with `std.network` and `std.system.command_line`. Skip the `export` if your installed KDJ already includes both modules.
 
 ```sh
 cd examples/curl
@@ -13,9 +13,9 @@ lakers build --release
 lakers run --release -- --help
 ```
 
-`lakers build --release` 输出可执行文件的路径。下面用 `lakers run --release --` 运行项目，单独的 `--` 后面都是程序参数。直接运行生成的二进制可以省去 Lakers 的启动信息。
+`lakers build --release` prints the executable path. In the examples below, everything after the standalone `--` goes to the program. Run the binary directly to omit Lakers startup messages.
 
-## 常用命令
+## Common commands
 
 ```sh
 lakers run --release -- -I google.com
@@ -23,9 +23,9 @@ lakers run --release -- -sSL -o page.html https://google.com/
 lakers run --release -- -fsS -o /dev/null -w '%{http_code} %{size_download}\n' https://google.com/
 ```
 
-省略协议时默认使用 HTTPS。需要明文 HTTP 时，请写完整的 `http://` 地址。对照系统 `curl --http1.1` 时，给两者传入同一个完整 URL。
+The default scheme is HTTPS. Specify `http://` for plain HTTP. When comparing the client with system `curl --http1.1`, pass the same complete URL to both.
 
-用本机测试服务时，让 `--cacert` 指向签发服务端证书的独立可信 CA 文件。以下命令假设服务监听 9443 端口。
+For a local service, point `--cacert` at a separate trusted CA file for the issuer of the server certificate. These examples assume port 9443.
 
 ```sh
 lakers run --release -- --cacert root.pem -G -d 'page=1' -d 'limit=10' https://localhost:9443/items
@@ -34,25 +34,25 @@ lakers run --release -- --cacert root.pem -X PATCH --data-binary @changes.bin ht
 lakers run --release -- --cacert root.pem -T upload.bin https://localhost:9443/file
 ```
 
-- `-d` 默认发送表单，多次指定用 `&` 连接。以 `@` 开头时读文件，去掉 CR、LF 和 NUL，按 UTF-8 解码。用 `--data-raw` 发送字面的 `@`，用 `--data-binary @文件` 保留原始字节。
-- `-i` 包含响应头，`-I` 发送 HEAD。默认把正文原样写到标准输出。诊断写到标准错误。`-f` 遇到 400 及以上状态时返回 22 并抑制正文。
-- `-L` 最多跟随 50 次跳转。默认输出最终响应正文，`-iL` 和 `-IL` 还保留沿途各次响应的状态行和头字段。拒绝从 HTTPS 跳转到明文 HTTP。跨源跳转不转发自定义请求头，也不重发请求体。相对路径支持常见的绝对路径、同目录文件名和查询串。
-- `-o` 和 `-O` 通过 `file.create` 创建新文件。已有文件保持不变，返回 23。`-o -` 写标准输出，`-o /dev/null` 丢弃响应。
-- `-w` 支持 `%{http_code}`、`%{response_code}`、`%{size_download}`、`%{url_effective}`、`%%`、`\n` 和 `\t`。
-- `--require-ml-dsa` 额外要求 ML-DSA 签名。默认 TLS 1.3 使用 X25519MLKEM768 和 AES-128-GCM。HTTPS 始终验证服务端证书，`--require-ml-dsa` 会拒绝明文 HTTP。
+- `-d` sends form data by default. Repeated values are joined with `&`. A leading `@` reads a file, strips CR, LF and NUL, then decodes UTF-8. Use `--data-raw` for a literal `@` or `--data-binary @file` to preserve the original bytes.
+- `-i` includes response headers. `-I` sends HEAD. By default, the body goes to standard output unchanged and diagnostics go to standard error. For status 400 or higher, `-f` suppresses the body and exits with 22.
+- `-L` follows up to 50 redirects and outputs the final body. With `-iL` or `-IL`, the output also includes each intermediate status line and headers. The client rejects HTTPS downgrades to HTTP. Across origins it drops custom headers and does not resend the body. Supported redirect references include absolute paths, filenames in the same directory and query strings.
+- `-o` and `-O` use `file.create`. An existing file stays untouched and the program exits with 23. Use `-o -` for standard output or `-o /dev/null` to discard the response.
+- `-w` accepts `%{http_code}`, `%{response_code}`, `%{size_download}`, `%{url_effective}`, `%%`, `\n` and `\t`.
+- TLS 1.3 defaults to X25519MLKEM768 and AES-128-GCM. HTTPS always verifies the server certificate. `--require-ml-dsa` also requires ML-DSA signatures and rejects plain HTTP.
 
-## 范围和对照结果
+## Scope and recorded comparisons
 
-这是单 URL 的 HTTP 和 HTTPS 示例。程序按 HTTP/1.1 发送请求，完整缓存最多 8 MiB 的正文。没有代理、进度条、HTTP/2、HTTP/3、连接超时或其他传输协议。
+The client handles one HTTP or HTTPS URL per invocation. It sends HTTP/1.1 requests and buffers the entire body up to 8 MiB. Proxies, progress bars, HTTP/2, HTTP/3, connection timeouts and other protocols are outside this example's scope.
 
-| 场景 | 实际观察 |
+| Case | Recorded result |
 | --- | --- |
-| 本机同一 HTTPS 服务下载二进制 | 和系统 curl 的 23,044 个字节完全相同 |
-| 本机 404 和 `-fsS` | 两者标准输出为空，退出码都是 22 |
-| `-i` 和 `-I` | 直接输出 `response.status_line`，本机固定内容服务的状态行、响应头和正文与系统 curl 逐字节一致 |
-| `https://google.com/` | 复测收到 `HTTP/1.1 301 Moved Permanently`，跟随到 `https://www.google.com/` 后收到 200。公网内容可能随时间和地区变化 |
-| 命令行 | `std.system.command_line` 返回独立的 `vector<string>`，保留中文、空参数和参数中的空格 |
+| Binary download from the same local HTTPS service | All 23,044 bytes matched system curl. |
+| Local 404 with `-fsS` | Both clients left standard output empty and exited with 22. |
+| `-i` and `-I` | The client writes `response.status_line` directly. The status line, headers and body matched system curl byte for byte on a local service with fixed content. |
+| `https://google.com/` | One run returned `HTTP/1.1 301 Moved Permanently`, then 200 at `https://www.google.com/`. Public responses can vary by time and region. |
+| Arguments | `std.system.command_line` returned an independent `vector<string>` preserving Chinese text, empty arguments and embedded spaces. |
 
-## 阅读代码
+## Source guide
 
-从 [main.jvav](src/main.jvav) 的 `transfer` 开始。[options.jvav](src/options.jvav) 负责参数和选项组合，[request.jvav](src/request.jvav) 负责请求、文件输入和跳转地址，[output.jvav](src/output.jvav) 负责二进制输出、文件关闭和统计格式。
+Start with `transfer` in [main.jvav](src/main.jvav). [options.jvav](src/options.jvav) parses arguments and option combinations. [request.jvav](src/request.jvav) handles requests, file input and redirect URLs. [output.jvav](src/output.jvav) handles binary output, file closure and statistics.

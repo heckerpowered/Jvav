@@ -1,8 +1,8 @@
 // jvav:target desktop
 namespace std.io
 
-import std.net.tcp
-import std.net.tcp.device
+import std.network.tcp
+import std.network.tcp.device
 import std.memory
 
 /**

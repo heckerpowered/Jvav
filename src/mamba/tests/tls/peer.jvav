@@ -1,9 +1,9 @@
 // C ABI for the local interoperability tests. Python transports opaque records. All protocol
 // computations and peer verification run in the embedded Jvav standard library.
 import std.memory
-import std.net.tls
-import std.net.wire
-import std.crypto.x509
+import std.network.tls
+import std.network.wire
+import std.cryptography.primitives.x509
 
 fun peer_size(): usize = sizeof(tls_state)
 

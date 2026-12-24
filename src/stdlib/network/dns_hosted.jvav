@@ -1,0 +1,85 @@
+// jvav:target desktop
+namespace std.network.dns
+
+import std.io
+import std.memory
+import std.cryptography.primitives.random
+import std.network.wire
+import std.network.hostname
+import std.network.tcp
+import std.network.tcp.device
+import std.network.dns.device
+
+/** length is the encoded query size in bytes. Retain id and the original question for dns_addresses. */
+struct dns_question {
+    val status: dns_status
+    val length: usize
+    val id: uint16
+}
+
+/** length excludes transport framing. error is the native or stream status for I/O failures, otherwise zero. */
+struct dns_exchange_result {
+    val status: dns_status
+    val length: usize
+    val error: int
+}
+
+/** Creates an IN A or AAAA query with a fresh transaction ID from the system random source. */
+nodiscard fun dns_random_query(dst: span<uint8>, name: span<view uint8>, kind: uint16): dns_question {
+    if ((kind != dns_a && kind != dns_aaaa) || !hostname_valid(name)) return dns_question(dns_status.invalid_argument, 0, 0)
+    if (dst.length < 18 + name.length) return dns_question(dns_status.short_buffer, 0, 0)
+    var bytes: uint8[2] = {}
+    if (!secure_random(span<uint8>(bytes))) return dns_question(dns_status.entropy_failure, 0, 0)
+    val id = (bytes[0] as uint16 << 8) | bytes[1] as uint16
+    return dns_question(dns_status.success, dns_query(dst, name, id, kind), id)
+}
+
+/**
+ * Exchanges one classic DNS datagram with a numeric resolver address on a new connected
+ * UDP socket. timeout_ms is a positive per-operation timeout in milliseconds. This profile
+ * uses the 512-byte limit without EDNS. Retry over TCP on truncated. Check the returned
+ * packet with dns_addresses before using it. Only success writes to the disjoint response.
+ */
+nodiscard fun dns_exchange_udp(address: string_view, port: int, response: span<uint8>, query: span<view uint8>, timeout_ms: int): dns_exchange_result {
+    if (port <= 0 || port > 65535 || timeout_ms <= 0 || query.length < 12 || query.length > 512) return dns_exchange_result(dns_status.invalid_argument, 0, 0)
+    if (response.length < 12) return dns_exchange_result(dns_status.short_buffer, 0, 0)
+    var peer: uint8[28] = {}
+    val length = jvav_ip_endpoint(address, port, span<uint8>(peer))
+    if (length < 0) return dns_exchange_result(dns_status.invalid_argument, 0, 0)
+    var packet: uint8[513] = {}
+    val n = dns_datagram(span<uint8>(peer).subspan(0, length as usize), span<uint8>(packet), query, timeout_ms)
+    if (n < 0) {
+        val error = -n as int
+        if (dns_socket_timeout(error)) return dns_exchange_result(dns_status.timeout, 0, error)
+        if (dns_socket_truncated(error)) return dns_exchange_result(dns_status.truncated, 0, error)
+        return dns_exchange_result(dns_status.io_error, 0, error)
+    }
+    if (n < 12) return dns_exchange_result(dns_status.malformed, 0, 0)
+    if (packet[0] != query[0] || packet[1] != query[1] || (packet[2] & 128) == 0) return dns_exchange_result(dns_status.unmatched, 0, 0)
+    if (n > 512 || (packet[2] & 2) != 0) return dns_exchange_result(dns_status.truncated, 0, 0)
+    if (!wire_copy(response, span<view uint8>(packet).subspan(0, n as usize))) return dns_exchange_result(dns_status.short_buffer, 0, 0)
+    return dns_exchange_result(dns_status.success, n as usize, 0)
+}
+
+/**
+ * Exchanges one length-prefixed DNS message over an already connected TCP socket. The query
+ * excludes the two-byte length. Use separate buffers and exclusive access until the call returns.
+ * Verify the returned packet using dns_addresses. Discard output and close the connection on
+ * any framing, capacity or I/O failure before retrying.
+ */
+nodiscard fun dns_exchange_tcp(socket: tcp_socket, response: span<uint8>, query: span<view uint8>): dns_exchange_result {
+    if (query.length < 12 || query.length > 65535) return dns_exchange_result(dns_status.invalid_argument, 0, 0)
+    if (response.length < 12) return dns_exchange_result(dns_status.short_buffer, 0, 0)
+    var header: uint8[2] = { (query.length >> 8) as uint8, query.length as uint8 }
+    var error = socket.write_all(span<view uint8>(header)).error
+    if (error == 0) error = socket.write_all(query).error
+    if (error == 0) error = read_exact(socket, span<uint8>(header)).error
+    if (error != 0) return dns_exchange_result(dns_status.io_error, 0, error)
+    val n = (header[0] as usize << 8) | header[1] as usize
+    if (n < 12) return dns_exchange_result(dns_status.malformed, 0, 0)
+    if (n > response.length) return dns_exchange_result(dns_status.short_buffer, 0, 0)
+    error = read_exact(socket, response.subspan(0, n)).error
+    if (error != 0) return dns_exchange_result(dns_status.io_error, 0, error)
+    if (response[0] != query[0] || response[1] != query[1] || (response[2] & 128) == 0) return dns_exchange_result(dns_status.unmatched, 0, 0)
+    return dns_exchange_result(dns_status.success, n, 0)
+}

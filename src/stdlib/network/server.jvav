@@ -1,0 +1,110 @@
+// jvav:target desktop
+namespace std.network
+
+import std.io.file
+import std.network.tcp
+import std.network.tls
+import std.cryptography
+import std.cryptography.primitives.hybrid
+import std.cryptography.primitives.x509
+
+/** A reusable server identity. Each accepted connection has an independent TLS state. */
+class tls_server {
+    val chain: certificates
+    val key: crypto_bytes
+    val scheme: uint16
+    var group: uint16
+    var suite: uint16
+
+    nodiscard static fun create(chain: certificates, key: ed25519): tls_server {
+        if (key.seed.size() != 32) throw network_error.invalid_key
+        return tls_server(chain, key.seed, 0x0807, x25519_mlkem768, tls_aes_128_gcm_sha256)
+    }
+
+    nodiscard static fun create(chain: certificates, key: ml_dsa): tls_server {
+        var id: uint16 = 0
+        if (key.private_key.size() == 2560) id = 0x0904
+        if (key.private_key.size() == 4032) id = 0x0905
+        if (key.private_key.size() == 4896) id = 0x0906
+        if (id == 0) throw network_error.invalid_key
+        return tls_server(chain, key.private_key, id, x25519_mlkem768, tls_aes_128_gcm_sha256)
+    }
+
+    /** Loads a PEM or DER chain and a raw 32-byte Ed25519 seed from separate files. */
+    nodiscard static fun from_ed25519_files(chain_path: string_view, seed_path: string_view): tls_server {
+        val chain = try certificates.load(chain_path)
+        val seed = try file.open(seed_path)
+        return try create(chain, ed25519(as_bytes(seed.bytes)))
+    }
+
+    /** Loads a chain and the raw 32-byte seed for its ML-DSA signing key. */
+    nodiscard static fun from_ml_dsa_files(chain_path: string_view, seed_path: string_view, algorithm: ml_dsa_algorithm = ml_dsa_algorithm.ml_dsa_65): tls_server {
+        val chain = try certificates.load(chain_path)
+        val seed = try file.open(seed_path)
+        val key = try ml_dsa.from_seed(as_bytes(seed.bytes), algorithm)
+        return try create(chain, key)
+    }
+
+    /** Binds a numeric address. Pass port zero to let the operating system choose. */
+    nodiscard fun listen(address: string_view, port: int): tls_listener {
+        val listener = tcp_listen(address, port)
+        if (listener.error != 0) throw network_error.listen_failed
+        return tls_listener(this, listener, listener.port)
+    }
+
+    /** Accepts one client. The listener remains with the caller. */
+    nodiscard fun accept(listener: tcp_listener): tls_stream {
+        val socket = tcp_accept(listener)
+        if (socket.error != 0) throw network_error.connect_failed
+        return try this.authenticate(socket)
+    }
+
+    /** Takes ownership of a connected socket even if the handshake fails. */
+    nodiscard fun authenticate(socket: tcp_socket): tls_stream {
+        if (!socket.is_open()) throw network_error.connect_failed
+        val io = tls_transport.create(socket)
+        var state = tls_init()
+        val ok = server_handshake(this, io, state)
+        return try finish_connection(io, state, ok)
+    }
+}
+
+/** Close the listener independently of previously accepted streams. */
+class tls_listener {
+    val server: tls_server
+    val socket: tcp_listener
+    val port: int
+
+    nodiscard fun accept(): tls_stream = try this.server.accept(this.socket)
+
+    fun close() {
+        if (this.socket.is_open() && this.socket.close() != 0) throw network_error.close_failed
+    }
+}
+
+private fun server_handshake(server: tls_server, io: mut tls_transport, state: mut tls_state): bool {
+    val client = io.next(state)
+    if (client.size() == 0) return false
+    val hello = crypto_bytes.create(4096)
+    val size = tls_reply_server_hello(state, hello.writable, client.bytes, server.suite, server.group)
+    if (!io.send_message(state, hello, size, true)) return false
+    val out = crypto_bytes.create(5120)
+    val ext = tls_write_extensions(out.writable, false, crypto_bytes.create(0).bytes)
+    if (!tls_commit_extensions(state, client.bytes, out.bytes.subspan(0, ext)).valid) return false
+    if (!io.send_message(state, out, ext, false)) return false
+    val chain = server.chain.der
+    if (chain.size() > 262144 - 88) return io.fail(network_error.limit_exceeded)
+    val message = crypto_bytes.create(chain.size() + 88)
+    val n = tls_write_certificate(message.writable, chain.bytes)
+    val scratch = crypto_bytes.create(chain.size())
+    val id = tls_commit_local_certificate(state, message.bytes.subspan(0, n), scratch.writable)
+    if (id.status != x509_status.success) return io.fail(network_error.invalid_certificate)
+    if (!io.send_message(state, message, n, false)) return false
+    val key = scratch.bytes.subspan(id.spki.start, id.spki.length)
+    val signed_size = tls_sign_server(state, out.writable, key, server.scheme, server.key.bytes)
+    if (signed_size == 0) return io.fail(network_error.invalid_key)
+    if (!io.send_message(state, out, signed_size, false)) return false
+    if (!io.send(tls_send_finished(state, io.record.writable))) return false
+    val finished = io.next(state)
+    return tls_accept_finished(state, finished.bytes)
+}

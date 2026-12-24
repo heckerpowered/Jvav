@@ -1,0 +1,392 @@
+namespace std.network.tls
+
+import std.memory
+import std.network.wire
+import std.cryptography.primitives
+import std.cryptography.primitives.sha2
+import std.cryptography.primitives.tls13
+import std.cryptography.primitives.hybrid
+import std.cryptography.primitives.x509
+
+/** The next message expected by a single, certificate-authenticated one-RTT exchange. */
+enum tls_phase {
+    initial,
+    server_hello,
+    encrypted_extensions,
+    certificate,
+    certificate_verify,
+    server_finished,
+    client_finished,
+    application,
+    closed,
+    failed
+}
+
+constexpr val tls_unexpected_message: uint8 = 10
+constexpr val tls_bad_record_mac: uint8 = 20
+constexpr val tls_record_overflow: uint8 = 22
+constexpr val tls_handshake_failure: uint8 = 40
+constexpr val tls_bad_certificate: uint8 = 42
+constexpr val tls_certificate_expired: uint8 = 45
+constexpr val tls_illegal_parameter: uint8 = 47
+constexpr val tls_unknown_ca: uint8 = 48
+constexpr val tls_decode_error: uint8 = 50
+constexpr val tls_decrypt_error: uint8 = 51
+constexpr val tls_internal_error: uint8 = 80
+constexpr val tls_no_application_protocol: uint8 = 120
+
+/**
+ * One non-resumable TLS 1.3 connection. Initialize with tls_init(). Keep one mutable instance,
+ * never copy a live state or mutate its fields directly. No caller buffers are retained.
+ * error holds the alert description on failure. clear() retires both traffic directions.
+ */
+struct tls_state {
+    var phase: tls_phase
+    var serving: bool
+    var suite: uint16
+    var group: uint16
+    var error: uint8
+    var signatures: uint32
+    var certificate_signatures: uint32
+    var transcript256: sha2_state<uint32>
+    var transcript384: sha2_state<uint64>
+    var inbound: tls_traffic
+    var outbound: tls_traffic
+    var binding: uint8[32]
+    var pending: uint8[48]
+    var update_requested: bool
+    var read_closed: bool
+    var write_closed: bool
+    var alert_size: usize
+    var alert_record: uint8[24]
+
+    mut fun clear() {
+        this.alert_size = 0
+        this.inbound.clear()
+        this.outbound.clear()
+        this.transcript256.clear()
+        this.transcript384.clear()
+        secure_zero(span<uint8>(this.binding))
+        secure_zero(span<uint8>(this.pending))
+        this.read_closed = true
+        this.write_closed = true
+        this.update_requested = false
+        this.phase = tls_phase.closed
+    }
+
+    /** Terminates the exchange, erases traffic keys and returns false for propagation. */
+    mut fun fail(description: uint8): bool {
+        if (this.phase != tls_phase.failed) {
+            val alert: uint8[2] = {2, description}
+            var size: usize = 0
+            if (!this.write_closed && this.outbound.suite != 0) {
+                size = tls_seal(this.outbound, span<uint8>(this.alert_record), tls_alert, span<view uint8>(alert), 0)
+            } else if (this.phase == tls_phase.initial || this.phase == tls_phase.server_hello) {
+                size = tls_plaintext(span<uint8>(this.alert_record), tls_alert, span<view uint8>(alert))
+            }
+            this.clear()
+            this.alert_size = size
+            this.phase = tls_phase.failed
+            this.error = description
+        }
+        return false
+    }
+
+    /** Hashes a complete encoded handshake message, without its record header or padding. */
+    mut fun append_message(message: span<view uint8>) {
+        if (this.suite == tls_aes_256_gcm_sha384) this.transcript384.update(message)
+        else this.transcript256.update(message)
+    }
+
+    /** Takes a nondestructive transcript digest. The output must fit the selected suite. */
+    view fun transcript_hash(dst: span<uint8>): bool {
+        val size = tls_hash_size(this.suite)
+        if (size == 0 || dst.length < size || this.phase == tls_phase.closed || this.phase == tls_phase.failed) return false
+        if (size == 48) this.transcript384.digest(dst)
+        else this.transcript256.digest(dst)
+        return true
+    }
+
+    /** Checks an input against the saved ClientHello or leaf SubjectPublicKeyInfo digest. */
+    view fun matches_binding(data: span<view uint8>): bool {
+        var digest: uint8[32] = {}
+        sha256(span<uint8>(digest), data)
+        return constant_time_equal(span<view uint8>(digest), span<view uint8>(this.binding))
+    }
+}
+
+/** Creates an empty state with no active keys. */
+fun tls_init(): tls_state {
+    val z: uint8 = 0
+    return tls_state(tls_phase.initial, false, 0, 0, 0, 0, 0, sha256_init(), sha384_init(), tls_empty_traffic(), tls_empty_traffic(), {z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z}, {z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z}, false, false, false, 0, {z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z})
+}
+
+private fun derive_handshake_keys(state: mut tls_state, shared: span<view uint8>): bool {
+    val n = tls_hash_size(state.suite)
+    var early: uint8[48] = {}
+    var handshake: uint8[48] = {}
+    var client: uint8[48] = {}
+    var server: uint8[48] = {}
+    var digest: uint8[48] = {}
+    val hash = span<view uint8>(digest).subspan(0, n)
+    val hs = span<view uint8>(handshake).subspan(0, n)
+    val empty = shared.subspan(0, 0)
+    var ok = state.transcript_hash(span<uint8>(digest)) && tls13_early_secret(span<uint8>(early).subspan(0, n), empty)
+    if (ok) ok = tls13_advance_secret(span<uint8>(handshake).subspan(0, n), span<view uint8>(early).subspan(0, n), shared)
+    if (ok) ok = tls13_derive_secret(span<uint8>(client).subspan(0, n), hs, "c hs traffic", hash)
+    if (ok) ok = tls13_derive_secret(span<uint8>(server).subspan(0, n), hs, "s hs traffic", hash)
+    if (ok) ok = tls13_advance_secret(span<uint8>(state.pending).subspan(0, n), hs, empty)
+    val client_secret = span<view uint8>(client).subspan(0, n)
+    val server_secret = span<view uint8>(server).subspan(0, n)
+    if (ok && state.serving) {
+        ok = tls_install_traffic(state.inbound, state.suite, client_secret, false) && tls_install_traffic(state.outbound, state.suite, server_secret, true)
+    } else if (ok) {
+        ok = tls_install_traffic(state.inbound, state.suite, server_secret, false) && tls_install_traffic(state.outbound, state.suite, client_secret, true)
+    }
+    secure_zero(span<uint8>(early))
+    secure_zero(span<uint8>(handshake))
+    secure_zero(span<uint8>(client))
+    secure_zero(span<uint8>(server))
+    return ok
+}
+
+/**
+ * Binds the exact encoded Hello messages to a successful RFC 10024 exchange, then installs
+ * handshake traffic keys. shared must be the validated output of that exchange and must be
+ * erased by the caller immediately afterwards. The hosted exchange operations do this for you.
+ */
+nodiscard fun tls_start_handshake(state: mut tls_state, client: span<view uint8>, server: span<view uint8>, shared: span<view uint8>, serving: bool): bool {
+    if (state.phase == tls_phase.server_hello) {
+        if (serving || !state.matches_binding(client)) return state.fail(tls_illegal_parameter)
+    } else if (state.phase != tls_phase.initial) return state.fail(tls_unexpected_message)
+    val selection = tls_read_server_hello(server)
+    if (!selection.valid) return state.fail(tls_illegal_parameter)
+    val offer = tls_read_client_hello(client, selection.suite, selection.group)
+    if (!offer.valid) return state.fail(tls_handshake_failure)
+    if (!wire_equal(client.subspan(offer.session_id.start, offer.session_id.length), server.subspan(selection.session_id.start, selection.session_id.length))) return state.fail(tls_illegal_parameter)
+    val layout = tls13_hybrid_layout(selection.group)
+    if (shared.length != layout.scalar_size + 32) return state.fail(tls_internal_error)
+    val zeros: uint8[48] = {}
+    if (constant_time_equal(shared.subspan(layout.point_offset(32), layout.scalar_size), span<view uint8>(zeros).subspan(0, layout.scalar_size))) return state.fail(tls_illegal_parameter)
+    state.serving = serving
+    state.suite = selection.suite
+    state.group = selection.group
+    state.signatures = tls_signature_mask(client.subspan(offer.signatures.start, offer.signatures.length)) & 8191
+    state.certificate_signatures = tls_signature_mask(client.subspan(offer.certificate_signatures.start, offer.certificate_signatures.length))
+    if (state.signatures == 0 || state.certificate_signatures == 0) return state.fail(tls_handshake_failure)
+    sha256(span<uint8>(state.binding), client)
+    state.append_message(client)
+    state.append_message(server)
+    if (!derive_handshake_keys(state, shared)) return state.fail(tls_internal_error)
+    state.phase = tls_phase.encrypted_extensions
+    return true
+}
+
+/**
+ * Commits the sent or received EncryptedExtensions. Pass the original ClientHello. Check the
+ * returned protocol range in message before using an application protocol that requires ALPN.
+ */
+nodiscard fun tls_commit_extensions(state: mut tls_state, client: span<view uint8>, message: span<view uint8>): tls_extension_selection {
+    val invalid = tls_extension_selection(false, false, wire_range(0, 0))
+    if (state.phase != tls_phase.encrypted_extensions) {
+        discard state.fail(tls_unexpected_message)
+        return invalid
+    }
+    if (!state.matches_binding(client)) {
+        discard state.fail(tls_illegal_parameter)
+        return invalid
+    }
+    val offer = tls_read_client_hello(client, state.suite, state.group)
+    val selected = tls_read_extensions(message, offer.server_name.length != 0, client.subspan(offer.protocols.start, offer.protocols.length))
+    if (!offer.valid || !selected.valid) {
+        discard state.fail(tls_illegal_parameter)
+        return invalid
+    }
+    state.append_message(message)
+    state.phase = tls_phase.certificate
+    return selected
+}
+
+/** spki indexes the leaf key on success. On short_buffer, length gives the required DER storage size. */
+struct tls_identity {
+    val status: x509_status
+    val length: usize
+    val spki: wire_range
+}
+
+private fun reject_identity(state: mut tls_state, status: x509_status): tls_identity {
+    var alert = tls_bad_certificate
+    if (status == x509_status.unknown_ca) alert = tls_unknown_ca
+    else if (status == x509_status.invalid_time) alert = tls_certificate_expired
+    discard state.fail(alert)
+    return tls_identity(status, 0, wire_range(0, 0))
+}
+
+private fun certificate_read_failure(state: mut tls_state, message: span<view uint8>): tls_identity {
+    val needed = tls_certificate_size(message)
+    if (needed != 0) return tls_identity(x509_status.short_buffer, needed, wire_range(0, 0))
+    return reject_identity(state, x509_status.malformed)
+}
+
+// Apply the offer to every presented certificate, even an unnecessary peer-supplied root.
+// X.509 encodes PSS parameters in the signature and the RSA key type separately.
+private fun certificate_schemes(chain: span<view uint8>, allowed: uint32): bool {
+    var offset: usize = 0
+    while (offset < chain.length) {
+        val cert = x509_read(chain, offset)
+        if (!cert.valid) return false
+        var bit = tls_signature_bit(cert.scheme)
+        if (cert.scheme >= 0x0804 && cert.scheme <= 0x0806) bit |= tls_signature_bit(cert.scheme + 5)
+        if ((bit & allowed) == 0) return false
+        offset = cert.encoded.end()
+    }
+    return true
+}
+
+private fun bind_certificate(state: mut tls_state, message: span<view uint8>, chain: span<view uint8>): tls_identity {
+    if (!certificate_schemes(chain, state.certificate_signatures)) return reject_identity(state, x509_status.malformed)
+    val leaf = x509_read(chain, 0)
+    if (!leaf.valid || leaf.ca || !leaf.digital_signature || !leaf.server_auth) return reject_identity(state, x509_status.wrong_usage)
+    sha256(span<uint8>(state.binding), chain.subspan(leaf.spki.start, leaf.spki.length))
+    state.append_message(message)
+    state.phase = tls_phase.certificate_verify
+    return tls_identity(x509_status.success, chain.length, leaf.spki)
+}
+
+/**
+ * Client path. Validates Certificate against independent local DER anchors and the intended
+ * DNS or IP identity at now (Unix seconds). The caller supplies disjoint chain storage and must
+ * keep the returned leaf key unchanged until CertificateVerify. Only short_buffer permits retry.
+ */
+nodiscard fun tls_accept_certificate(state: mut tls_state, message: span<view uint8>, storage: span<uint8>, roots: span<view uint8>, reference: span<view uint8>, ip: bool, now: int64): tls_identity {
+    if (state.phase != tls_phase.certificate || state.serving) {
+        discard state.fail(tls_unexpected_message)
+        return tls_identity(x509_status.malformed, 0, wire_range(0, 0))
+    }
+    val size = tls_read_certificate(storage, message)
+    if (size == 0) return certificate_read_failure(state, message)
+    unsafe {
+        val chain = span<view uint8>(storage.data, size)
+        val status = x509_verify_chain(chain, roots, reference, ip, now)
+        if (status != x509_status.success) return reject_identity(state, status)
+        return bind_certificate(state, message, chain)
+    }
+}
+
+/** Server path. Binds the local certificate being sent to the signature to follow. Does not establish peer trust. */
+nodiscard fun tls_commit_local_certificate(state: mut tls_state, message: span<view uint8>, storage: span<uint8>): tls_identity {
+    if (state.phase != tls_phase.certificate || !state.serving) {
+        discard state.fail(tls_unexpected_message)
+        return tls_identity(x509_status.malformed, 0, wire_range(0, 0))
+    }
+    val size = tls_read_certificate(storage, message)
+    if (size == 0) return certificate_read_failure(state, message)
+    unsafe { return bind_certificate(state, message, span<view uint8>(storage.data, size)) }
+}
+
+/** Builds the exact TLS server CertificateVerify input for a local signer. The result is 130 or 146 bytes. */
+nodiscard fun tls_signature_input(state: view tls_state, dst: span<uint8>): usize {
+    val n = tls_hash_size(state.suite)
+    if (state.phase != tls_phase.certificate_verify || dst.length < 98 + n) return 0
+    var digest: uint8[48] = {}
+    if (!state.transcript_hash(span<uint8>(digest))) return 0
+    if (!tls13_certificate_verify_input(dst.subspan(0, 98 + n), tls13_role.server, span<view uint8>(digest).subspan(0, n))) return 0
+    return 98 + n
+}
+
+/**
+ * Verifies a received or locally constructed CertificateVerify using the previously bound
+ * leaf key. Rejects a different key, an unoffered scheme or a signature over another transcript.
+ */
+nodiscard fun tls_commit_certificate_verify(state: mut tls_state, spki: span<view uint8>, message: span<view uint8>): bool {
+    if (state.phase != tls_phase.certificate_verify) return state.fail(tls_unexpected_message)
+    if (!tls_message_valid(message, tls_certificate_verify)) return state.fail(tls_decode_error)
+    if (!state.matches_binding(spki)) return state.fail(tls_bad_certificate)
+    var r = wire_reader(message, 4, message.length, true)
+    val scheme = r.u16() as uint16
+    val signature = r.vector(2)
+    if (!r.done() || signature.length == 0) return state.fail(tls_decode_error)
+    if ((state.signatures & tls_signature_bit(scheme)) == 0) return state.fail(tls_illegal_parameter)
+    var input: uint8[146] = {}
+    val n = tls_signature_input(state, span<uint8>(input))
+    if (n == 0) return state.fail(tls_internal_error)
+    if (!x509_verify_signature(spki, scheme, message.subspan(signature.start, signature.length), span<view uint8>(input).subspan(0, n), true)) return state.fail(tls_decrypt_error)
+    state.append_message(message)
+    state.phase = tls_phase.server_finished
+    return true
+}
+
+// Both application traffic secrets use the transcript through the server Finished.
+// Install the server direction now and hold the client secret until its Finished.
+private fun server_keys(state: mut tls_state): bool {
+    val n = tls_hash_size(state.suite)
+    var digest: uint8[48] = {}
+    var client: uint8[48] = {}
+    var server: uint8[48] = {}
+    val master = span<view uint8>(state.pending).subspan(0, n)
+    val hash = span<view uint8>(digest).subspan(0, n)
+    var ok = state.transcript_hash(span<uint8>(digest))
+    if (ok) ok = tls13_derive_secret(span<uint8>(client).subspan(0, n), master, "c ap traffic", hash)
+    if (ok) ok = tls13_derive_secret(span<uint8>(server).subspan(0, n), master, "s ap traffic", hash)
+    secure_zero(span<uint8>(state.pending))
+    val secret = span<view uint8>(server).subspan(0, n)
+    if (ok && state.serving) ok = tls_install_traffic(state.outbound, state.suite, secret, true)
+    else if (ok) ok = tls_install_traffic(state.inbound, state.suite, secret, false)
+    if (ok) discard wire_copy(span<uint8>(state.pending), span<view uint8>(client).subspan(0, n))
+    secure_zero(span<uint8>(server))
+    secure_zero(span<uint8>(client))
+    if (!ok) return state.fail(tls_internal_error)
+    state.phase = tls_phase.client_finished
+    return true
+}
+
+private fun commit_finished(state: mut tls_state, message: span<view uint8>): bool {
+    state.append_message(message)
+    if (state.phase == tls_phase.server_finished) return server_keys(state)
+    val secret = span<view uint8>(state.pending).subspan(0, tls_hash_size(state.suite))
+    var ok = false
+    if (state.serving) ok = tls_install_traffic(state.inbound, state.suite, secret, false)
+    else ok = tls_install_traffic(state.outbound, state.suite, secret, true)
+    secure_zero(span<uint8>(state.pending))
+    if (!ok) return state.fail(tls_internal_error)
+    state.phase = tls_phase.application
+    return true
+}
+
+/**
+ * Writes a whole encrypted Finished record, then changes write keys. Returns zero on failure.
+ * If the destination is short the state is unchanged. Send the returned bytes exactly once,
+ * retaining unsent bytes on partial writes. Do not regenerate the record.
+ */
+nodiscard fun tls_send_finished(state: mut tls_state, dst: span<uint8>): usize {
+    if ((state.serving && state.phase != tls_phase.server_finished) || (!state.serving && state.phase != tls_phase.client_finished)) {
+        discard state.fail(tls_unexpected_message)
+        return 0
+    }
+    val n = tls_hash_size(state.suite)
+    var message: uint8[52] = {}
+    var digest: uint8[48] = {}
+    message[0] = tls_finished
+    message[3] = n as uint8
+    val secret = span<view uint8>(state.outbound.secret).subspan(0, n)
+    if (!state.transcript_hash(span<uint8>(digest)) || !tls13_finished(span<uint8>(message).subspan(4, n), secret, span<view uint8>(digest).subspan(0, n))) {
+        discard state.fail(tls_internal_error)
+        return 0
+    }
+    val encoded = span<view uint8>(message).subspan(0, 4 + n)
+    val size = tls_seal(state.outbound, dst, tls_handshake, encoded, 0)
+    if (size == 0 || !commit_finished(state, encoded)) return 0
+    return size
+}
+
+/** Checks the peer's decrypted, record-aligned Finished before advancing its traffic direction. */
+nodiscard fun tls_accept_finished(state: mut tls_state, message: span<view uint8>): bool {
+    if ((state.serving && state.phase != tls_phase.client_finished) || (!state.serving && state.phase != tls_phase.server_finished)) return state.fail(tls_unexpected_message)
+    val n = tls_hash_size(state.suite)
+    if (!tls_message_valid(message, tls_finished) || message.length != 4 + n) return state.fail(tls_decode_error)
+    var digest: uint8[48] = {}
+    if (!state.transcript_hash(span<uint8>(digest))) return state.fail(tls_internal_error)
+    val secret = span<view uint8>(state.inbound.secret).subspan(0, n)
+    if (!tls13_verify_finished(message.subspan(4, n), secret, span<view uint8>(digest).subspan(0, n))) return state.fail(tls_decrypt_error)
+    return commit_finished(state, message)
+}

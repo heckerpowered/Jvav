@@ -1,0 +1,48 @@
+// jvav:target windows
+namespace std.network.udp
+
+import std.network.tcp.device
+
+extern "system" import "ws2_32.dll" {
+    fun sendto(fd: uintptr, data: view uint8*, count: int, flags: int, address: uint8*, length: int): int
+    fun recvfrom(fd: uintptr, data: uint8*, count: int, flags: int, address: uint8*, length: int*): int
+}
+
+unsafe fun udp_open(peer: uint8*, length: int, handle: uintptr*, port: int*): int {
+    var info: uint64[64] = {}
+    val family = length == 28 ? inet6_family : 2
+    unsafe {
+        val status = WSAStartup(0x0202, &info[0])
+        if (status != 0) return status
+        val fd = WSASocketW(family, 2, 17, null, 0, 128)
+        var size = length
+        if (fd == ~(0 as uintptr) || bind(fd, peer, length) != 0 || getsockname(fd, peer, &size) != 0 || size != length) {
+            val error = WSAGetLastError()
+            if (fd != ~(0 as uintptr)) discard closesocket(fd)
+            discard WSACleanup()
+            return error == 0 ? -1 : error
+        }
+        __assume(__readable(peer, 4))
+        *port = peer[2] as int * 256 + peer[3] as int
+        *handle = fd
+        return 0
+    }
+}
+
+unsafe fun udp_send(fd: uintptr, data: view uint8*, count: usize, peer: uint8*, length: int): int {
+    unsafe {
+        val n = sendto(fd, data, count as int, 0, peer, length)
+        if (n < 0) return WSAGetLastError()
+        return n as usize == count ? 0 : -1
+    }
+}
+
+unsafe fun udp_receive(fd: uintptr, data: uint8*, capacity: usize, peer: uint8*, size: int*): isize {
+    unsafe {
+        val n = recvfrom(fd, data, capacity as int, 0, peer, size)
+        if (n >= 0) return n as isize
+        val error = WSAGetLastError()
+        if (error == 10040) return capacity as isize
+        return -error as isize
+    }
+}

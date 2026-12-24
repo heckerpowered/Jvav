@@ -1,6 +1,6 @@
 import std.memory
-import std.net.dns
-import std.net.tcp
+import std.network.dns
+import std.network.tcp
 
 unsafe fun dns_run(dst: uint8*, cap: usize, msg: view uint8*, n: usize, host: view uint8*, size: usize, id: uint16, kind: uint16, ttl: uint32*): int {
     unsafe {

@@ -1,4 +1,4 @@
-import std.net
+import std.network
 
 // These examples should type check with a single import, including inferred string arguments.
 fun download(url: string_view): string = try https.get_string(url)
