@@ -1,5 +1,5 @@
 import std.detail.native
-import std.crypto
+import std.cryptography.primitives
 import std.memory
 import std.memory.allocator
 

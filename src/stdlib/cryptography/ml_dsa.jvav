@@ -1,7 +1,7 @@
 // jvav:target hosted
 namespace std.cryptography
 
-import std.crypto.mldsa
+import std.cryptography.primitives.mldsa
 
 enum ml_dsa_algorithm {
     ml_dsa_44,

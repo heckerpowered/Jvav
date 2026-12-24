@@ -1,7 +1,7 @@
 namespace std.cryptography
 
-import std.crypto.hmac
-import std.crypto.hkdf
+import std.cryptography.primitives.hmac
+import std.cryptography.primitives.hkdf
 
 /** HMAC-SHA-256 over UTF-8 text or bytes. Keep the key secret. */
 class hmac_sha256 {

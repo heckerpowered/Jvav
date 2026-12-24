@@ -1,7 +1,7 @@
 // jvav:target hosted
 namespace std.cryptography
 
-import std.crypto.mlkem
+import std.cryptography.primitives.mlkem
 
 /** Identifies the FIPS 203 parameter set chosen by the protocol. */
 enum ml_kem_algorithm {

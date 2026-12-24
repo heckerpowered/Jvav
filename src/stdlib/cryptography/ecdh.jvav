@@ -1,8 +1,8 @@
 // jvav:target hosted
 namespace std.cryptography
 
-import std.crypto.keygen
-import std.crypto.nist
+import std.cryptography.primitives.keygen
+import std.cryptography.primitives.nist
 
 private fun scalar_size(curve: named_curve): usize {
     if (curve == named_curve.p256) return 32

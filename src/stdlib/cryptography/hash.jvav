@@ -1,7 +1,7 @@
 namespace std.cryptography
 
-import std.crypto.sha2
-import std.crypto.sha3
+import std.cryptography.primitives.sha2
+import std.cryptography.primitives.sha3
 
 /** Accumulates a SHA-2 digest. Copy the state to continue with a different suffix. */
 struct incremental_hash<Word> {

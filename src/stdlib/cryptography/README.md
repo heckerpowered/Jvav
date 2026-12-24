@@ -1,6 +1,8 @@
 # Application cryptography
 
-Use `import std.cryptography` on hosted native LLVM targets. These APIs call the [Jvav cryptographic primitives](../crypto/README.md) and manage output buffers. Names follow the library's `snake_case` convention.
+Use `import std.cryptography` on hosted native LLVM targets. These APIs manage output buffers. For example, `sha256.hash_data(text)` returns a `crypto_bytes` object.
+
+If you already have input and output buffers, import the corresponding [primitive module](primitives/README.md). For example, `std.cryptography.primitives.sha2` provides `sha256(dst, data)`. The application types and the primitive functions have separate imports so callers can choose which names are in scope.
 
 Save this example as `main.jvav`. It prints the SHA-256 digest of `abc` in lowercase hex and the recovered message.
 
@@ -62,7 +64,7 @@ fun encrypted_message(): string {
 - `encrypt(plaintext)` uses empty associated data. If you supply `aad`, pass exactly the same bytes to `decrypt(packet, aad)`. The packet contains the 12-byte nonce, ciphertext and 16-byte authentication tag in that order. Associated data is authenticated and stays outside the packet. An empty plaintext gives a valid 28-byte packet.
 - Automatic AES-GCM nonces come from the system random source. Limit use to at most 2³² encryptions per key across all writers, including other processes and devices. Use a separate key for the explicit nonce method. See [NIST SP 800-38D, sections 8.2 and 8.3](https://csrc.nist.gov/pubs/sp/800/38/d/final).
 - For protocols that supply a unique 12-byte nonce per encryption under a key, call `encrypt_with_nonce(nonce, plaintext, aad)`. All three ciphers return the same packet layout and use `decrypt(packet, aad)`. For [ChaCha20-Poly1305](https://www.rfc-editor.org/rfc/rfc8439.html#section-2.8) use a protocol-managed sequence such as a counter. Never repeat a nonce for the same key, including after a restart.
-- [TLS records](../crypto/README.md) have their own nonce and framing rules. Use the underlying `*_seal` and `*_open` APIs for those records.
+- [TLS records](primitives/README.md) have their own nonce and framing rules. Use the underlying `*_seal` and `*_open` APIs for those records.
 
 | Cipher | Key bytes | Maximum plaintext bytes per packet | Nonce |
 | --- | ---: | ---: | --- |
@@ -118,7 +120,7 @@ All lengths are byte counts. Copy an incremental hash to continue on different s
 
 ## Signatures and key agreement
 
-Use [`ml_dsa`](ml_dsa.jvav) on hosted targets for post-quantum signatures. Verification takes the public key alone. For a complete authenticated connection, use the [TLS or HTTPS client](../net/README.md#reuse-configuration).
+Use [`ml_dsa`](ml_dsa.jvav) on hosted targets for post-quantum signatures. Verification takes the public key alone. For a complete authenticated connection, use the [TLS or HTTPS client](../network/README.md#reuse-configuration).
 
 ```jvav
 import std.cryptography
@@ -204,6 +206,6 @@ MAC and signature verification return `false` on mismatch. Authenticated decrypt
 | `random_failed` | Random generation failed. Discard the output. |
 | `authentication_failed` | A well-sized packet could not be authenticated with the supplied key and associated data. |
 
-The native allocator stops execution on allocation failure. Bound untrusted sizes before allocating. The [native vector tests](../crypto/README.md#native-vector-tests) exercise these APIs, including simulated randomness failures. The implementations are experimental. Only the underlying functions marked `constant_time` pass through that checker.
+The native allocator stops execution on allocation failure. Bound untrusted sizes before allocating. The [native vector tests](primitives/README.md#native-vector-tests) exercise these APIs, including simulated randomness failures. The implementations are experimental. Only the underlying functions marked `constant_time` pass through that checker.
 
 On Linux and macOS, link against a system library providing `getentropy`. On Windows, link `Bcrypt.lib` for `BCryptGenRandom`.

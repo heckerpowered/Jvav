@@ -1,5 +1,5 @@
 import std.memory
-import std.crypto.rsa
+import std.cryptography.primitives.rsa
 
 unsafe fun run_rsa(sig: view uint8*, n: usize, key: view uint8*, size: usize, exponent: uint64,
                    src: view uint8*, length: usize, op: int): int {

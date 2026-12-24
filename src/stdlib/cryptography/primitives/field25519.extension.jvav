@@ -1,0 +1,29 @@
+namespace std.cryptography.primitives
+
+import std.cryptography.primitives.field25519
+
+/**
+ * Returns `when_true` if `condition` is true, or `when_false` otherwise. Preserves all five
+ * digits exactly.
+ */
+constant_time noalloc fun constant_time_select<field_element>(condition: bool, when_true: field_element, when_false: field_element): field_element {
+    return field_element(
+        constant_time_select(condition, when_true.limb0, when_false.limb0),
+        constant_time_select(condition, when_true.limb1, when_false.limb1),
+        constant_time_select(condition, when_true.limb2, when_false.limb2),
+        constant_time_select(condition, when_true.limb3, when_false.limb3),
+        constant_time_select(condition, when_true.limb4, when_false.limb4))
+}
+
+/**
+ * Exchanges two field elements if `condition` is true. Both locations must be disjoint and are
+ * read and written on every call.
+ */
+constant_time noalloc fun constant_time_swap<field_element>(condition: bool, left: mut field_element, right: mut field_element) {
+    // Binding a borrowed field element to a local keeps the borrow. Compute both
+    // value results before changing either input.
+    val next_left = constant_time_select(condition, right, left)
+    val next_right = constant_time_select(condition, left, right)
+    left = next_left
+    right = next_right
+}

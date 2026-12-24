@@ -1,12 +1,12 @@
 namespace std.cryptography
 
 import std.meta
-import std.ascii
-import std.crypto
+import std.text.ascii
+import std.cryptography.primitives
 import std.cryptography.storage
 import std.memory
 import std.runtime
-import std.utf8
+import std.text.utf8
 
 /** Describes a failed conversion, key operation or authenticated decryption. */
 enum crypto_error {

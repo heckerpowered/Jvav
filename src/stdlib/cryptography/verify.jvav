@@ -1,7 +1,7 @@
 namespace std.cryptography
 
-import std.crypto.nist
-import std.crypto.rsa
+import std.cryptography.primitives.nist
+import std.cryptography.primitives.rsa
 
 /** The named NIST curve required by the application or protocol. */
 enum named_curve {

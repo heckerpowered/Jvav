@@ -1,7 +1,7 @@
 // jvav:target hosted
 namespace std.cryptography
 
-import std.crypto.random
+import std.cryptography.primitives.random
 import std.memory
 
 /** Supplies fresh bytes from the operating system. */

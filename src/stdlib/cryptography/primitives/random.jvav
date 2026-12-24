@@ -1,0 +1,29 @@
+// jvav:target hosted
+namespace std.cryptography.primitives.random
+
+import std.memory
+import std.cryptography.primitives
+import std.cryptography.primitives.random.device
+
+/**
+ * Fills `dst` with random bytes from the operating system. An empty request succeeds.
+ *
+ * **Returns** `true` when every byte is available. On failure the entire destination is wiped and
+ * the function returns `false`. Discard that output.
+ */
+nodiscard fun secure_random(dst: span<uint8>): bool {
+    var offset: usize = 0
+    while (offset < dst.length) {
+        // getentropy accepts at most 256 bytes per call.
+        var n = dst.length - offset
+        if (n > 256) n = 256
+        unsafe {
+            if (!random_chunk(&dst[offset], n)) {
+                secure_zero(dst)
+                return false
+            }
+        }
+        offset += n
+    }
+    return true
+}

@@ -1,5 +1,5 @@
 import std.memory
-import std.crypto.aes
+import std.cryptography.primitives.aes
 
 unsafe fun run_aes(dst: uint8*, src: view uint8*, raw: view uint8*, size: usize, decrypt: int): int {
     unsafe {

@@ -1,5 +1,5 @@
-import std.crypto.sha2
-import std.crypto.sha3
+import std.cryptography.primitives.sha2
+import std.cryptography.primitives.sha3
 import std.memory
 
 unsafe fun run_sha(dst: uint8*, size: usize, src: view uint8*, length: usize, op: int) {

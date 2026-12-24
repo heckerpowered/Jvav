@@ -1,8 +1,8 @@
 import std.memory
-import std.crypto.sha2
-import std.crypto.hmac
-import std.crypto.hkdf
-import std.crypto.tls13
+import std.cryptography.primitives.sha2
+import std.cryptography.primitives.hmac
+import std.cryptography.primitives.hkdf
+import std.cryptography.primitives.tls13
 
 unsafe fun run_nonce(dst: uint8*, iv: view uint8*, sequence: uint64): int {
     unsafe { return tls13_record_nonce(span<uint8>(dst, 12), span<view uint8>(iv, 12), sequence) as int }

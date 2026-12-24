@@ -1,5 +1,5 @@
 import std.memory
-import std.crypto.nist
+import std.cryptography.primitives.nist
 
 unsafe fun run_ec(dst: uint8*, length: usize, private_key: view uint8*, size: usize,
                   peer: view uint8*, n: usize, op: int): int {

@@ -1,11 +1,11 @@
 // Reuse the same published vectors as the span APIs. All conversions here are at
 // the test runner's C boundary. The operations under test own their outputs.
 import std.cryptography
-import std.crypto
-import std.crypto.aes_gcm
-import std.crypto.random.device
-import std.crypto.sha2
-import std.crypto.x25519
+import std.cryptography.primitives
+import std.cryptography.primitives.aes_gcm
+import std.cryptography.primitives.random.device
+import std.cryptography.primitives.sha2
+import std.cryptography.primitives.x25519
 import std.memory
 import std.memory.resource
 

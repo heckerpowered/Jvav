@@ -1,6 +1,6 @@
 // Supply a single ACVP random input on request. Without a supplied input, complete the
 // first chunk of a long request and fail after writing partial output on the next call.
-namespace std.crypto.random.device
+namespace std.cryptography.primitives.random.device
 
 import std.memory
 import std.runtime

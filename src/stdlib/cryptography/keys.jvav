@@ -1,7 +1,7 @@
 // jvav:target hosted
 namespace std.cryptography
 
-import std.crypto.ed25519
+import std.cryptography.primitives.ed25519
 
 /** Signs messages with Ed25519. Verification requires only a public key. */
 class ed25519 {

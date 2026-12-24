@@ -1,4 +1,4 @@
-import std.crypto.ed25519
+import std.cryptography.primitives.ed25519
 import std.memory
 
 unsafe fun run_ed(dst: uint8*, key: view uint8*, src: view uint8*, length: usize, op: int): int {

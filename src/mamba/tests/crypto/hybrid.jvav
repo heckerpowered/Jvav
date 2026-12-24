@@ -1,5 +1,5 @@
 import std.memory
-import std.crypto.hybrid
+import std.cryptography.primitives.hybrid
 
 private fun status_code(status: hybrid_status): int {
     if (status == hybrid_status.success) return 0

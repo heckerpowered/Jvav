@@ -1,8 +1,8 @@
 import std.memory
-import std.crypto.random
-import std.crypto.keygen
-import std.crypto.nist
-import std.crypto.x25519
+import std.cryptography.primitives.random
+import std.cryptography.primitives.keygen
+import std.cryptography.primitives.nist
+import std.cryptography.primitives.x25519
 
 unsafe fun run_random(dst: uint8*, size: usize): int {
     unsafe { return secure_random(span<uint8>(dst, size)) as int }
