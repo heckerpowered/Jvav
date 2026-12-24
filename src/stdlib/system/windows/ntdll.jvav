@@ -7,6 +7,8 @@ import std.system.windows
 constexpr val STATUS_SUCCESS: NTSTATUS = 0
 
 extern "system" import "ntdll.dll" {
+    /** Query names or metadata on an open directory. Keep the output buffer and I/O status block alive until the request completes. */
+    fun NtQueryDirectoryFile(handle: HANDLE, event: HANDLE, apc: extern "system" (void*, void*, uint32) -> void, context: void*, io: void*, buffer: void*, length: uint32, kind: uint32, single: uint8, pattern: UNICODE_STRING*, restart: uint8): NTSTATUS
     /** Writes the running Windows version. Set the size field to `sizeof(RTL_OSVERSIONINFOW)` first. Returns `STATUS_SUCCESS` on success. */
     fun RtlGetVersion(info: RTL_OSVERSIONINFOW*): NTSTATUS
     /** Borrows a zero-terminated UTF-16 string without copying. Keep the source alive and limit it to 32766 code units before the terminator. */

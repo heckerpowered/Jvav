@@ -1,0 +1,5 @@
+KeCancelTimer Timer
+callback.PDRIVER_UNLOAD DriverObject
+callback.PDRIVER_INITIALIZE DriverObject RegistryPath
+callback.PDRIVER_STARTIO DeviceObject Irp
+callback.PDRIVER_DISPATCH DeviceObject Irp

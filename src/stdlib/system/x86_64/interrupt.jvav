@@ -1,0 +1,191 @@
+// jvav:target provider
+namespace std.system.x86_64.interrupt
+
+import std.intrinsic.x86_64
+
+/** Saved kernel registers, valid only until the handler returns. The CPU restores the last five fields. */
+struct interrupt_frame {
+    var r15: uint64
+    var r14: uint64
+    var r13: uint64
+    var r12: uint64
+    var r11: uint64
+    var r10: uint64
+    var r9: uint64
+    var r8: uint64
+    var rdi: uint64
+    var rsi: uint64
+    var rbp: uint64
+    var rbx: uint64
+    var rdx: uint64
+    var rcx: uint64
+    var rax: uint64
+    var error_code: uint64
+    var rip: uint64
+    var cs: uint64
+    var rflags: uint64
+    var rsp: uint64
+    var ss: uint64
+}
+
+using interrupt_handler = (interrupt_frame*) -> void
+using exception_handler = (interrupt_frame*, uint64) -> void
+
+private constexpr fun pushes_error(vector: uint8): bool {
+    return vector == 8 || (vector >= 10 && vector <= 14) || vector == 17 || vector == 21 || vector == 29 || vector == 30
+}
+
+// Normalize the error slot before saving registers. RBX is preserved by
+// the System V handler and holds the pre-alignment stack pointer.
+private noalloc unsafe naked fun interrupt_entry(constexpr handler: interrupt_handler) {
+    push(0)
+    push(rax)
+    push(rcx)
+    push(rdx)
+    push(rbx)
+    push(rbp)
+    push(rsi)
+    push(rdi)
+    push(r8)
+    push(r9)
+    push(r10)
+    push(r11)
+    push(r12)
+    push(r13)
+    push(r14)
+    push(r15)
+    cld()
+    mov(rbx, rsp)
+    mov(rdi, rsp)
+    and(rsp, -16)
+    call(symbol_of(handler))
+    mov(rsp, rbx)
+    pop(r15)
+    pop(r14)
+    pop(r13)
+    pop(r12)
+    pop(r11)
+    pop(r10)
+    pop(r9)
+    pop(r8)
+    pop(rdi)
+    pop(rsi)
+    pop(rbp)
+    pop(rbx)
+    pop(rdx)
+    pop(rcx)
+    pop(rax)
+    add(rsp, 8)
+    iretq()
+}
+
+private noalloc unsafe naked fun exception_entry(constexpr handler: exception_handler) {
+    push(rax)
+    push(rcx)
+    push(rdx)
+    push(rbx)
+    push(rbp)
+    push(rsi)
+    push(rdi)
+    push(r8)
+    push(r9)
+    push(r10)
+    push(r11)
+    push(r12)
+    push(r13)
+    push(r14)
+    push(r15)
+    cld()
+    mov(rbx, rsp)
+    mov(rdi, rsp)
+    mov(rsi, qword([rsp + 120]))
+    and(rsp, -16)
+    call(symbol_of(handler))
+    mov(rsp, rbx)
+    pop(r15)
+    pop(r14)
+    pop(r13)
+    pop(r12)
+    pop(r11)
+    pop(r10)
+    pop(r9)
+    pop(r8)
+    pop(rdi)
+    pop(rsi)
+    pop(rbp)
+    pop(rbx)
+    pop(rdx)
+    pop(rcx)
+    pop(rax)
+    add(rsp, 8)
+    iretq()
+}
+
+pack(1) struct idt_descriptor {
+    val limit: uint16
+    val base: uintptr
+}
+
+private unsafe naked fun load_idt(descriptor: idt_descriptor*) {
+    lidt([rdi])
+    ret()
+}
+
+/** Read the faulting linear address before another page fault can change it. */
+noalloc unsafe naked fun read_cr2(): uintptr {
+    mov(rax, cr2)
+    ret()
+}
+
+/** Storage for 256 kernel-only interrupt gates. Zero-initialize before installing vectors. */
+alignas(16) struct idt_storage {
+    var gates: uint64[512] = {}
+}
+
+/**
+ * A local view of a statically allocated IDT. Keep the storage at a fixed
+ * address while loaded. Updating a live descriptor is not atomic.
+ */
+struct interrupt_table(private val storage: idt_storage*) {
+    private unsafe fun set_gate(vector: uint8, address: uintptr, selector: uint16, ist: uint8) {
+        val slot = (vector as usize) * 2
+        unsafe {
+            this.storage.gates[slot] = (address & 65535) | ((selector as uint64) << 16) | ((ist as uint64) << 32) | 0x8e0000000000 | ((address & 0xffff0000) << 32)
+            this.storage.gates[slot + 1] = address >> 32
+        }
+    }
+
+    /** Install a vector for which the CPU supplies no error code. IST zero keeps the current stack. */
+    unsafe fun install(constexpr vector: uint8, constexpr handler: interrupt_handler) {
+        unsafe this.install_gate(vector, handler, 8, 0)
+    }
+
+    unsafe fun install_gate(constexpr vector: uint8, constexpr handler: interrupt_handler, constexpr selector: uint16, constexpr ist: uint8 = 0) {
+        constexpr {
+            assert(!pushes_error(vector), "This exception pushes an error code.")
+            assert(ist < 8 && selector != 0 && (selector & 3) == 0, "Invalid kernel gate selector or IST index.")
+        }
+        val address = unsafe __entry_address(interrupt_entry(handler))
+        unsafe this.set_gate(vector, address, selector, ist)
+    }
+
+    /** Install an exception whose error code is also passed as the second argument. */
+    unsafe fun install(constexpr vector: uint8, constexpr handler: exception_handler) {
+        unsafe this.install_gate(vector, handler, 8, 0)
+    }
+
+    unsafe fun install_gate(constexpr vector: uint8, constexpr handler: exception_handler, constexpr selector: uint16, constexpr ist: uint8 = 0) {
+        constexpr {
+            assert(pushes_error(vector), "This vector does not push an error code.")
+            assert(ist < 8 && selector != 0 && (selector & 3) == 0, "Invalid kernel gate selector or IST index.")
+        }
+        val address = unsafe __entry_address(exception_entry(handler))
+        unsafe this.set_gate(vector, address, selector, ist)
+    }
+
+    /** Load this CPU's IDTR. Requires stable storage, valid selectors and kernel-mode stacks. */
+    unsafe fun load() {
+        var descriptor = idt_descriptor(4095, this.storage as uintptr)
+        unsafe load_idt(&descriptor)
+    }
+}

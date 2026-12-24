@@ -1,0 +1,185 @@
+// jvav:target provider
+namespace std.system.aarch64.interrupt
+
+import std.intrinsic.aarch64
+
+/**
+ * The 31 integer registers and EL1 return state. The vector number is the
+ * VBAR slot (0..15). ESR and FAR are snapshots, valid only for faults that
+ * define them. The frame expires when the handler returns.
+ */
+struct interrupt_frame {
+    var x: uint64[31]
+    val vector: uint64
+    var elr: uint64
+    var spsr: uint64
+    val esr: uint64
+    val far: uint64
+}
+
+using interrupt_handler = (interrupt_frame*) -> void
+
+// A VBAR table has four groups of four 128-byte slots. Preserve x0 and
+// x1 before using x0 to carry the slot number to the common prologue.
+private noalloc unsafe naked fun vectors(constexpr synchronous: interrupt_handler, constexpr irq: interrupt_handler, constexpr fiq: interrupt_handler, constexpr serror: interrupt_handler) {
+    code_align(2048)
+    sub(sp, sp, 288)
+    stp(x0, x1, [sp])
+    mov(x0, 0)
+    b(save_state)
+    code_align(128)
+    sub(sp, sp, 288)
+    stp(x0, x1, [sp])
+    mov(x0, 1)
+    b(save_state)
+    code_align(128)
+    sub(sp, sp, 288)
+    stp(x0, x1, [sp])
+    mov(x0, 2)
+    b(save_state)
+    code_align(128)
+    sub(sp, sp, 288)
+    stp(x0, x1, [sp])
+    mov(x0, 3)
+    b(save_state)
+    code_align(128)
+    sub(sp, sp, 288)
+    stp(x0, x1, [sp])
+    mov(x0, 4)
+    b(save_state)
+    code_align(128)
+    sub(sp, sp, 288)
+    stp(x0, x1, [sp])
+    mov(x0, 5)
+    b(save_state)
+    code_align(128)
+    sub(sp, sp, 288)
+    stp(x0, x1, [sp])
+    mov(x0, 6)
+    b(save_state)
+    code_align(128)
+    sub(sp, sp, 288)
+    stp(x0, x1, [sp])
+    mov(x0, 7)
+    b(save_state)
+    code_align(128)
+    sub(sp, sp, 288)
+    stp(x0, x1, [sp])
+    mov(x0, 8)
+    b(save_state)
+    code_align(128)
+    sub(sp, sp, 288)
+    stp(x0, x1, [sp])
+    mov(x0, 9)
+    b(save_state)
+    code_align(128)
+    sub(sp, sp, 288)
+    stp(x0, x1, [sp])
+    mov(x0, 10)
+    b(save_state)
+    code_align(128)
+    sub(sp, sp, 288)
+    stp(x0, x1, [sp])
+    mov(x0, 11)
+    b(save_state)
+    code_align(128)
+    sub(sp, sp, 288)
+    stp(x0, x1, [sp])
+    mov(x0, 12)
+    b(save_state)
+    code_align(128)
+    sub(sp, sp, 288)
+    stp(x0, x1, [sp])
+    mov(x0, 13)
+    b(save_state)
+    code_align(128)
+    sub(sp, sp, 288)
+    stp(x0, x1, [sp])
+    mov(x0, 14)
+    b(save_state)
+    code_align(128)
+    sub(sp, sp, 288)
+    stp(x0, x1, [sp])
+    mov(x0, 15)
+    b(save_state)
+    code_align(128)
+    label(save_state)
+    stp(x2, x3, [sp, 16])
+    stp(x4, x5, [sp, 32])
+    stp(x6, x7, [sp, 48])
+    stp(x8, x9, [sp, 64])
+    stp(x10, x11, [sp, 80])
+    stp(x12, x13, [sp, 96])
+    stp(x14, x15, [sp, 112])
+    stp(x16, x17, [sp, 128])
+    stp(x18, x19, [sp, 144])
+    stp(x20, x21, [sp, 160])
+    stp(x22, x23, [sp, 176])
+    stp(x24, x25, [sp, 192])
+    stp(x26, x27, [sp, 208])
+    stp(x28, x29, [sp, 224])
+    stp(x30, x0, [sp, 240])
+    mrs(x2, elr_el1)
+    mrs(x3, spsr_el1)
+    stp(x2, x3, [sp, 256])
+    mrs(x2, esr_el1)
+    mrs(x3, far_el1)
+    stp(x2, x3, [sp, 272])
+
+    and(x1, x0, 3)
+    mov(x0, sp)
+    cbz(x1, handle_sync)
+    cmp(x1, 1)
+    b_eq(handle_irq)
+    cmp(x1, 2)
+    b_eq(handle_fiq)
+    bl(symbol_of(serror))
+    b(restore_state)
+    label(handle_sync)
+    bl(symbol_of(synchronous))
+    b(restore_state)
+    label(handle_irq)
+    bl(symbol_of(irq))
+    b(restore_state)
+    label(handle_fiq)
+    bl(symbol_of(fiq))
+
+    label(restore_state)
+    ldp(x2, x3, [sp, 256])
+    msr(elr_el1, x2)
+    msr(spsr_el1, x3)
+    ldr(x30, [sp, 240])
+    ldp(x28, x29, [sp, 224])
+    ldp(x26, x27, [sp, 208])
+    ldp(x24, x25, [sp, 192])
+    ldp(x22, x23, [sp, 176])
+    ldp(x20, x21, [sp, 160])
+    ldp(x18, x19, [sp, 144])
+    ldp(x16, x17, [sp, 128])
+    ldp(x14, x15, [sp, 112])
+    ldp(x12, x13, [sp, 96])
+    ldp(x10, x11, [sp, 80])
+    ldp(x8, x9, [sp, 64])
+    ldp(x6, x7, [sp, 48])
+    ldp(x4, x5, [sp, 32])
+    ldp(x2, x3, [sp, 16])
+    ldp(x0, x1, [sp])
+    add(sp, sp, 288)
+    eret()
+}
+
+private unsafe naked fun load_vectors(base: uintptr) {
+    msr(vbar_el1, x0)
+    isb()
+    ret()
+}
+
+/** Returns the address of a statically aligned EL1 table without changing VBAR_EL1. */
+fun vector_address(constexpr synchronous: interrupt_handler, constexpr irq: interrupt_handler, constexpr fiq: interrupt_handler, constexpr serror: interrupt_handler): uintptr {
+    return unsafe __entry_address(vectors(synchronous, irq, fiq, serror))
+}
+
+/** Installs this CPU's EL1 vectors. Requires a valid 16-byte aligned exception stack and general-register-only code. */
+unsafe fun install_vectors(constexpr synchronous: interrupt_handler, constexpr irq: interrupt_handler, constexpr fiq: interrupt_handler, constexpr serror: interrupt_handler) {
+    unsafe load_vectors(vector_address(synchronous, irq, fiq, serror))
+}

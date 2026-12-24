@@ -1,4 +1,4 @@
-"""Convert shared x64/ARM64 declarations from MinGW-w64 into Jvav header modules."""
+"""Project shared x64 and ARM64 declarations from MinGW-w64 or the WDK."""
 import argparse
 from collections import Counter, defaultdict
 from dataclasses import dataclass
@@ -82,7 +82,7 @@ def existing():
     # Keep identical native signatures when the original DLL modules, providers
     # and a generated header all declare the same export in one program.
     result = {}
-    for path in [STDLIB / p for p in ("net/windows.jvav", "system/arguments_windows.jvav", "crypto/random_windows.jvav")] + sorted(WINDOWS.glob("*.jvav")):
+    for path in [STDLIB / p for p in ("network/windows.jvav", "system/arguments_windows.jvav", "cryptography/primitives/random_windows.jvav")] + sorted(WINDOWS.glob("*.jvav")):
         for match in re.finditer(r"^    (?:/\*\* ([^\n]+) \*/\n    )?(fun (\w+)\(.*)$", path.read_text(), re.M):
             comment, signature, name = match.groups()
             result[name] = (f"/** {comment} */\n    " if comment else "") + signature
@@ -184,7 +184,11 @@ class Projection:
                 size = (size + boundary - 1) // boundary * boundary
                 if field.get_field_offsetof() != size * 8:
                     return None
-                typ = self.convert(field_type, cursor=field, site=f"{name}.{field.spelling}")
+                if name == "DRIVER_OBJECT" and field.spelling == "MajorFunction" and width == 28 * 8 and boundary == 8:
+                    # Keep all 28 dispatch slots even where callback arrays are unavailable.
+                    typ = "uintptr[28]"
+                else:
+                    typ = self.convert(field_type, cursor=field, site=f"{name}.{field.spelling}")
                 field_name = f"padding{len(fields)}" if field.spelling == "___MISSING_ALIGNMENT__" else field.spelling
                 fields.append(f"    var {field_name}: {typ}")
                 offsets.append(size)
@@ -195,8 +199,9 @@ class Projection:
             layout = (node.type.get_size(), align, *offsets)
             text = "struct " + name + " {\n" + "\n".join(fields) + "\n}"
             self.records[key] = Entry(source, text, layout=layout)
-        except Unsupported:
-            pass
+        except Unsupported as exc:
+            if name == "DRIVER_OBJECT":
+                raise Unsupported(f"{name}.{field.spelling}: {exc}") from exc
         return self.records[key]
 
     def function(self, node):
@@ -217,9 +222,9 @@ class Projection:
         return f"fun {node.spelling}({', '.join(args)}){suffix}"
 
 
-def constants(flags):
+def constants(flags, source_file):
     # -dD retains source markers as well as the active macro definitions.
-    output = subprocess.check_output(["clang", *flags, "-E", "-dD", HERE / "headers.c"], text=True)
+    output = subprocess.check_output(["clang", *flags, "-E", "-dD", source_file], text=True)
     source = None
     result = {}
     aliases = {}
@@ -242,6 +247,14 @@ def constants(flags):
             _, name, expression = parts
             result.pop(name, None)
             aliases.pop(name, None)
+            if source == "ntstatus":
+                code = re.fullmatch(r"\(\(NTSTATUS\)(0x[0-9a-fA-F]+)L\)", expression)
+                if code:
+                    value = int(code[1], 16)
+                    if value >= (1 << 31):
+                        value -= 1 << 32
+                    result[name] = Entry(source, f"constexpr val {name}: NTSTATUS = {value}")
+                    continue
             if name in curated:
                 result[name] = Entry(source, curated[name])
                 continue
@@ -270,10 +283,19 @@ def constants(flags):
     return result
 
 
-def project(root, arch, symbols, overrides, skipped):
-    flags = ["-target", f"{arch}-w64-windows-gnu", "-isystem", str(root / "include"),
-             "-resource-dir", subprocess.check_output(["clang", "-print-resource-dir"], text=True).strip()]
-    unit = cindex.Index.create().parse(str(HERE / "headers.c"), args=flags, options=cindex.TranslationUnit.PARSE_SKIP_FUNCTION_BODIES)
+def project(root, arch, symbols, overrides, skipped, *, wdk=False):
+    resource = subprocess.check_output(["clang", "-print-resource-dir"], text=True).strip()
+    source_file = HERE / ("wdk.c" if wdk else "headers.c")
+    if wdk:
+        include = root / "Include" / "10.0.26100.0"
+        flags = ["-target", f"{arch}-pc-windows-msvc", "-fms-compatibility-version=19.40", "-fms-extensions",
+                 "-Wno-pragma-pack", "-Wno-ignored-attributes", "-D_AMD64_" if arch == "x86_64" else "-D_ARM64_",
+                 "-resource-dir", resource]
+        for path in [include / "km", include / "shared", include / "km/crt", include / "ucrt", root / "Include/wdf/kmdf/1.35"]:
+            flags.extend(["-isystem", str(path)])
+    else:
+        flags = ["-target", f"{arch}-w64-windows-gnu", "-isystem", str(root / "include"), "-resource-dir", resource]
+    unit = cindex.Index.create().parse(str(source_file), args=flags, options=cindex.TranslationUnit.PARSE_SKIP_FUNCTION_BODIES)
     diagnostics = [str(d) for d in unit.diagnostics if d.severity >= cindex.Diagnostic.Error]
     if diagnostics:
         raise SystemExit("\n".join(diagnostics))
@@ -294,6 +316,19 @@ def project(root, arch, symbols, overrides, skipped):
             result[name] = Entry(header(node), signature, symbols[name])
         except Unsupported as error:
             skipped[name] = str(error)
+    if wdk:
+        # DriverEntry uses this record even when no imported routine takes it.
+        for key, (name, node, _) in projection.tags.items():
+            if name != "DRIVER_OBJECT":
+                continue
+            definition = node.get_definition() or node
+            projection.tags[key] = (name, definition, header(definition))
+            projection.records.pop(key, None)
+            if not projection.record(key):
+                raise SystemExit(f"Unsupported DRIVER_OBJECT layout for {arch}")
+            break
+        else:
+            raise SystemExit(f"Missing DRIVER_OBJECT for {arch}")
     # Materialize only the records required by the selected API signatures.
     for key, entry in projection.records.items():
         if entry:
@@ -308,7 +343,9 @@ def project(root, arch, symbols, overrides, skipped):
                 if -(1 << 31) < value < (1 << 32):
                     typ = "int" if value < (1 << 31) else "uint32"
                     result.setdefault(field.spelling, Entry(header(node), f"constexpr val {field.spelling}: {typ} = {value}"))
-    for name, entry in constants(flags).items():
+    if wdk:
+        headers.add("ntstatus")
+    for name, entry in constants(flags, source_file).items():
         if entry.header in headers and name not in SHARED:
             result.setdefault(name, entry)
     return result
@@ -333,7 +370,8 @@ def common_entries(left, right, skipped):
             del entries[name]
 
 
-def render(entries):
+def render(entries, *, wdk=False):
+    namespace = "std.system.windows.wdk" if wdk else "std.system.windows"
     headers = defaultdict(list)
     owners = {}
     for name, entry in entries.items():
@@ -349,37 +387,62 @@ def render(entries):
                 if word in SHARED:
                     imports.add("std.system.windows")
                 elif word in owners and owners[word] != header_name:
-                    imports.add("std.system.windows." + owners[word])
+                    imports.add(namespace + "." + owners[word])
             if entry.dll:
                 functions[entry.dll].append("    " + entry.text)
             elif entry.layout:
                 records.append(entry.text)
             else:
                 values.append(entry.text)
-        sections = [f"{BANNER}{header_name}.h\nnamespace std.system.windows.{header_name}"]
+        sections = [f"{BANNER}{header_name}.h\nnamespace {namespace}.{header_name}"]
         if imports:
             sections.append("\n".join(f"import {name}" for name in sorted(imports)))
         sections.extend(records)
         if values:
             sections.append("\n".join(values))
         for dll, methods in sorted(functions.items()):
-            sections.append(f'extern "system" import "{dll}.dll" {{\n' + "\n".join(methods) + "\n}")
+            image = dll if wdk else dll + ".dll"
+            sections.append(f'extern "system" import "{image}" {{\n' + "\n".join(methods) + "\n}")
         yield header_name + ".jvav", "\n\n".join(sections) + "\n"
+
+
+def wdk_exports(root, arch):
+    directory = root / "Lib" / "10.0.26100.0" / "km" / arch
+    names = "ntoskrnl hal fltMgr ndis usbd hidclass hidparse netio cng fwpkclnt storport wmilib"
+    libraries = [directory / (name + ".lib") for name in names.split()]
+    output = subprocess.check_output(["llvm-nm", "-A", "--defined-only", "--extern-only", "--format=just-symbols", *libraries], text=True)
+    symbols = {}
+    for image, symbol in re.findall(r"\.lib:([\w-]+\.(?:exe|sys|dll)): __imp_(\w+)$", output, re.M | re.I):
+        symbols.setdefault(symbol, image.lower())
+    return symbols
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mingw", type=Path, required=True, help="MinGW-w64 prefix containing include/ and lib/")
-    parser.add_argument("--output", type=Path, default=WINDOWS / "headers")
+    kits = parser.add_mutually_exclusive_group(required=True)
+    kits.add_argument("--mingw", type=Path, help="MinGW-w64 prefix containing include/ and lib/")
+    kits.add_argument("--wdk", type=Path, help="Combined SDK and WDK prefix containing Include/ and Lib/")
+    parser.add_argument("--output", type=Path)
     parser.add_argument("--report", type=Path, help="write omitted names and reasons as TSV")
     args = parser.parse_args()
-    symbols = exports(args.mingw)
-    overrides = existing()
     skipped = {}
-    x64 = project(args.mingw, "x86_64", symbols, overrides, skipped)
-    arm64 = project(args.mingw, "aarch64", symbols, overrides, skipped)
+    if args.wdk:
+        args.output = args.output or WINDOWS / "wdk"
+        LABELS.update(read_labels(HERE / "wdk_parameters.txt"))
+        COMMON.update({"struct _DRIVER_OBJECT": "DRIVER_OBJECT", "PHYSICAL_ADDRESS": "int64", "ULONGLONG": "uint64", "PUNICODE_STRING": "UNICODE_STRING*",
+                       "PCUNICODE_STRING": "view UNICODE_STRING*", "PDRIVER_OBJECT": "DRIVER_OBJECT*"})
+        x64 = project(args.wdk, "x86_64", wdk_exports(args.wdk, "x64"), {}, skipped, wdk=True)
+        arm64 = project(args.wdk, "aarch64", wdk_exports(args.wdk, "ARM64"), {}, skipped, wdk=True)
+    else:
+        args.output = args.output or WINDOWS / "headers"
+        symbols = exports(args.mingw)
+        overrides = existing()
+        x64 = project(args.mingw, "x86_64", symbols, overrides, skipped)
+        arm64 = project(args.mingw, "aarch64", symbols, overrides, skipped)
     entries = common_entries(x64, arm64, skipped)
-    files = dict(render(entries))
+    if args.wdk and "DRIVER_OBJECT" not in entries:
+        raise SystemExit("Driver object layouts differ between x64 and ARM64")
+    files = dict(render(entries, wdk=bool(args.wdk)))
     if not files or not any(e.dll for e in entries.values()):
         raise SystemExit("No DLL imports found. Check llvm-nm and the MinGW-w64 prefix.")
     args.output.mkdir(parents=True, exist_ok=True)

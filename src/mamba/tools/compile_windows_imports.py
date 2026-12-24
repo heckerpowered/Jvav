@@ -1,4 +1,4 @@
-"""Index the DLL blocks in the bundled Windows header and compatibility modules."""
+"""Index Windows user-mode and kernel-mode imports separately."""
 import collections
 import re
 import sys
@@ -19,7 +19,7 @@ def declarations(path):
                 raise ValueError(f"{path}:{number}: expected one system function per line")
             yield dll, function[1]
         elif text.startswith("extern "):
-            block = re.fullmatch(r'extern "system" import "([a-zA-Z0-9_]+)\.dll" \{', text)
+            block = re.fullmatch(r'extern "system" import "([a-zA-Z0-9_]+\.(?:dll|exe|sys))" \{', text)
             if not block:
                 raise ValueError(f"{path}:{number}: expected a system DLL import block")
             dll = block[1].upper()
@@ -29,15 +29,15 @@ def declarations(path):
 
 def main(output, root):
     libraries = collections.defaultdict(set)
-    for source in [*root.glob("*.jvav"), *root.glob("headers/*.jvav")]:
+    for source in [*root.glob("*.jvav"), *root.glob("headers/*.jvav"), *root.glob("wdk/*.jvav")]:
         for dll, name in declarations(source):
-            libraries[dll].add(name)
+            libraries[(source.parent.name == "wdk", dll)].add(name)
     # The stack probe and resolver use compiler/provider-specific declarations.
-    libraries["KERNELBASE"].add("__chkstk")
-    libraries["WS2_32"].update(("getaddrinfo", "freeaddrinfo"))
+    libraries[False, "KERNELBASE.DLL"].add("__chkstk")
+    libraries[False, "WS2_32.DLL"].update(("getaddrinfo", "freeaddrinfo"))
     with output.open("w", encoding="utf-8") as index:
-        for dll, names in sorted(libraries.items()):
-            index.write(f'{{ "{dll}", {{\n')
+        for (kernel, dll), names in sorted(libraries.items()):
+            index.write(f'{{ "{dll}", {str(kernel).lower()}, {{\n')
             for name in sorted(names):
                 index.write(f'    "{name}",\n')
             index.write('} },\n')
