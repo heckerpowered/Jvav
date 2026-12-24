@@ -89,6 +89,7 @@ namespace mamba {
         bool inferred_noreturn = false;
         inferred_contracts inferred{};
         bool mutable_receiver = false;
+        bool atomic_receiver = false;
         // For a default expression, each input is a converted argument of
         // the enclosing call. An empty capture list still denotes a default.
         std::optional<std::vector<std::size_t>> default_inputs{};
@@ -151,7 +152,7 @@ namespace mamba {
         std::variant<function_symbol, parameter_symbol, variable_symbol> value;
         // A match subject, iteration cursor or saved bound has no source name.
         [[nodiscard]] static bool implicit_local_name(std::string_view name) {
-            return name == "(" || name == "for" || name == ".." || name == "..<";
+            return name.starts_with("(") || name.starts_with("[") || name == "for" || name == ".." || name == "..<";
         }
         [[nodiscard]] bool is_implicit_local() const { return implicit_local_name(name); }
 

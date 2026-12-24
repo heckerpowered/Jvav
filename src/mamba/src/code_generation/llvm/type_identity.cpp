@@ -63,25 +63,35 @@ namespace mamba::codegen {
                 } else throw std::logic_error("invalid runtime template value");
             }
 
+            void named_type(const auto& record) {
+                const auto& types = context.declarations;
+                std::string_view name = record.name;
+                if (!record.type_arguments.empty()) name = name.substr(0, name.find('<'));
+                declaration(record.file_index, name);
+                number(record.type_arguments.size());
+                for (const auto& arg : record.type_arguments) {
+                    bytes += arg.read_only ? 'r' : 'w';
+                    type(arg.type);
+                    if (arg.scalar) {
+                        bytes += '+';
+                        const auto& scalar = types.scalars[*arg.scalar];
+                        declaration(scalar.file_index, scalar.name);
+                    } else bytes += '-';
+                    constant(arg.value);
+                }
+            }
+
             void type(type_symbol id) {
                 const auto& types = context.declarations;
                 if (is_native_type(id)) {
                     const auto& record = types.native_definition(id);
                     bytes += is_class_type(id) ? 'C' : record.is_interface ? 'I' : 'S';
-                    std::string_view name = record.name;
-                    if (!record.type_arguments.empty()) name = name.substr(0, name.find('<'));
-                    declaration(record.file_index, name);
-                    number(record.type_arguments.size());
-                    for (const auto& arg : record.type_arguments) {
-                        bytes += arg.read_only ? 'r' : 'w';
-                        type(arg.type);
-                        if (arg.scalar) {
-                            bytes += '+';
-                            const auto& scalar = types.scalars[*arg.scalar];
-                            declaration(scalar.file_index, scalar.name);
-                        } else bytes += '-';
-                        constant(arg.value);
-                    }
+                    named_type(record);
+                } else if (is_distinct_type(id)) {
+                    bytes += 'D';
+                    const auto& scalar = types.distinct_definition(id);
+                    named_type(scalar);
+                    type(scalar.base);
                 } else if (is_enum_type(id)) {
                     bytes += 'E';
                     const auto& e = types.definition(id);

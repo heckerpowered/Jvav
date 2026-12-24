@@ -164,7 +164,7 @@ namespace mamba::codegen {
             }
             auto* type = llvm::FunctionType::get(function.getReturnType(), function.getFunctionType()->params().take_front(args.size()), false);
             auto* call = ir.CreateCall(type, address, args);
-            apply_callback_abi(*call, native);
+            apply_callback_abi(*call, native, compilation.declarations);
             if (type->getReturnType()->isVoidTy()) ir.CreateRetVoid();
             else ir.CreateRet(call);
             function.setLinkage(linkage::InternalLinkage);

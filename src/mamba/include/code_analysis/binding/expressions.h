@@ -113,6 +113,7 @@ namespace mamba {
         field_write write = field_write::assignment;
         bool initializes_field() const { return write == field_write::initialization; }
         bool reference_result = false;
+        bool distinct_construction = false;
 
         // type and constant describe the original expression. Only the parent
         // sees the conversion required by an operator, parameter or destination.

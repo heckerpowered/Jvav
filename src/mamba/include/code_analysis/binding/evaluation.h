@@ -49,11 +49,12 @@ namespace mamba::detail {
 
     // Run after cross-file name resolution. Results are separate from local
     // constant folding because a callee body can change without a signature edit.
-    void check_memory(compilation_context& context);
+    void check_memory(compilation_context& context, std::size_t worker_count = 0);
     void check_view_lifetimes(compilation_context& context);
     constant_value template_constant(const compilation_context& context, const compilation_unit_result& file, node_id node);
     // Completion can bind an intact condition while another function in
     // the same source is mid-edit. Callee files must still be valid.
     constant_value probe_constant(const compilation_context& context, const compilation_unit_result& file, node_id node);
-    void evaluate_constants(compilation_context& context);
+    struct analysis_functions;
+    void evaluate_constants(compilation_context& context, const analysis_functions& functions, std::size_t worker_count = 0);
 }

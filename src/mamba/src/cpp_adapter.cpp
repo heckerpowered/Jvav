@@ -41,7 +41,7 @@ namespace mamba::cpp {
 
 import std.memory
 import std.io.buffer
-import std.utf8
+import std.text.utf8
 
 enum cpp_error { out_of_range, allocation_failed, length_error, other }
 

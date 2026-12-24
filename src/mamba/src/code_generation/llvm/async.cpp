@@ -44,11 +44,25 @@ namespace mamba::codegen {
         llvm::IRBuilder<> ir(llvm::BasicBlock::Create(module.getContext(), "entry", &entry));
         auto* ptr = ir.getPtrTy();
         auto* i32 = ir.getInt32Ty();
+        const auto method = signature.coroutine_method;
+        if (method == "wait_all" || method == "when_any") {
+            auto* word = ir.getIntPtrTy(module.getDataLayout());
+            const auto count = signature.parameters.size();
+            auto* length = llvm::ConstantInt::get(word, count);
+            auto* tasks = ir.CreateAlloca(ptr, length);
+            for (std::size_t i = 0; i < count; ++i)
+                ir.CreateStore(entry.getArg(i), ir.CreateConstGEP1_64(ptr, tasks, i));
+            // Only awaiting the join can raise an input's exception.
+            if (!signature.is_noexcept()) ir.CreateStore(ir.getInt32(0), entry.getArg(count));
+            const auto operation = method == "when_any" ? "std.detail.native.async_any" : "std.detail.native.async_join";
+            ir.CreateRet(ir.CreateCall(module.getOrInsertFunction(operation, ptr, ptr, word), {tasks, length}));
+            return;
+        }
         llvm::Value* owner = entry.getArg(0);
         const auto& self = std::get<parameter_symbol>(compilation[signature.parameters.front()].value);
         if (self.by_address()) owner = ir.CreateLoad(ptr, owner);
-        const auto method = signature.coroutine_method;
-        const auto name = "std.detail.native.coroutine_" + std::string(method);
+        const bool async = compilation.declarations.awaited_type(self.type) != type_symbol::error;
+        const auto name = (async ? "std.detail.native.async_" : "std.detail.native.coroutine_") + std::string(method);
         const bool reads_value = method == "result" || method == "next";
         const bool may_resume = method == "next" || method == "resume" || method == "has_next";
         const bool borrowed = self.by_address() || self.borrowed_handle();
@@ -95,8 +109,16 @@ namespace mamba::codegen {
         auto* word = start.getIntPtrTy(module.getDataLayout());
         auto* i32 = start.getInt32Ty();
         auto* unit = start.getVoidTy();
-        if (entry.getName() == "std.async.sleep" && compilation.module(id.file_index) == "$std") {
-            start.CreateRet(start.CreateCall(module.getOrInsertFunction("std.detail.native.async_sleep", ptr, i32), {entry.getArg(0)}));
+        if (entry.getName().starts_with("std.concurrency.async.sleep_nanoseconds$private") && compilation.module(id.file_index) == "$std") {
+            start.CreateRet(start.CreateCall(module.getOrInsertFunction("std.detail.native.async_sleep", ptr, start.getInt64Ty()), {entry.getArg(0)}));
+            return;
+        }
+        if (compilation.module(id.file_index) == "$std" && entry.getName().starts_with("std.concurrency.async.new_signal$private")) {
+            start.CreateRet(start.CreateCall(module.getOrInsertFunction("std.detail.native.async_new_signal", ptr)));
+            return;
+        }
+        if (compilation.module(id.file_index) == "$std" && entry.getName() == "std.concurrency.async.yield_now") {
+            start.CreateRet(start.CreateCall(module.getOrInsertFunction("std.detail.native.async_yield_now", ptr)));
             return;
         }
 

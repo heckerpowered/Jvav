@@ -2,13 +2,14 @@
 #include <messages.h>
 
 #include <algorithm>
+#include <iterator>
 
 namespace mamba {
     // Encode resolved names, not type table indices. File and declaration
     // order must not affect the symbol chosen by separately emitted calls.
-    void detail::append_overload_type(std::string& name, const declaration_index& declarations, type_symbol type, std::optional<std::size_t> scalar) {
-        const auto distinct = scalar && declarations.scalars[*scalar].distinct();
-        const auto spelling = distinct ? declarations.scalars[*scalar].name : declarations.spelling(type);
+    void detail::append_overload_type(std::string& name, const declaration_index& declarations, type_symbol type) {
+        const auto distinct = is_distinct_type(type);
+        const auto spelling = declarations.spelling(type);
         name += distinct ? "$d" : "$t";
         for (const unsigned char c : spelling) {
             if (('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || ('0' <= c && c <= '9')) {
@@ -32,10 +33,10 @@ namespace mamba {
                 const auto& value = std::get<parameter_symbol>(symbol.value);
                 if (context.function_syntax(id).overloaded_operator != token_kind::bad_token && value.reference)
                     name += value.borrow == borrow_kind::mut ? "$mutref" : "$ref";
-                detail::append_overload_type(name, context.declarations, value.type, symbol.scalar);
+                detail::append_overload_type(name, context.declarations, value.type);
             }
             if (context.function_syntax(id).overloaded_operator == token_kind::conversion_operator)
-                detail::append_overload_type(name, context.declarations, std::get<function_symbol>(item.value).return_type, item.scalar);
+                detail::append_overload_type(name, context.declarations, std::get<function_symbol>(item.value).return_type);
             return name;
         }
 
@@ -76,14 +77,17 @@ namespace mamba {
     }
 
     void detail::publish_functions(compilation_context& context, std::span<const symbol_id> functions, std::string_view source, bool diagnose_duplicates) {
+        auto hint = context.functions.end();
         for (const auto id : functions) {
             const auto& declaration = context[id];
             // An incremental compilation can remove the last sibling of a
             // cached function. Restore its original external name in that case.
             if (!std::get<function_symbol>(declaration.value).overload_linkage.empty()) set_linkage(context, id, {});
-            const auto [it, inserted] = context.functions.emplace(declaration.name, id);
+            const auto count = context.functions.size();
+            const auto it = context.functions.emplace_hint(hint, declaration.name, id);
+            hint = std::next(it);
             std::optional<symbol_id> duplicate;
-            if (!inserted) duplicate = add_overload(context, it->second, id);
+            if (context.functions.size() == count) duplicate = add_overload(context, it->second, id);
             if (diagnose_duplicates && (duplicate || context.declarations.types.contains(declaration.name))) {
                 auto& file = context.files[id.file_index];
                 const auto name = declaration.name.contains('$') ? declaration.name_span.text(source) : std::string_view(declaration.name);

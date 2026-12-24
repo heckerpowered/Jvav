@@ -1,6 +1,7 @@
 #include <code_analysis/binding/templates.h>
 #include <code_analysis/binding/operators.h>
 #include <messages.h>
+#include "file_jobs.h"
 #include "pattern_names.h"
 
 namespace mamba::detail {
@@ -369,17 +370,26 @@ namespace mamba::detail {
         });
     }
 
-    std::vector<template_registry::default_match> template_registry::find_defaults(file_semantics& caller, type_symbol receiver, std::string_view member) {
-        std::vector<default_match> result;
-        bool declared = false;
+    std::vector<template_registry::default_match> template_registry::find_defaults(file_semantics& caller, type_symbol receiver, std::optional<std::string_view> member) {
+        struct selection {
+            bool declared = false;
+            std::vector<default_match> matches;
+        };
+        selection single;
+        std::map<std::string_view, selection> by_name;
         for (const auto& [path, entry] : interfaces) {
-            const auto [first, last] = defaults.equal_range(method_key(path, member));
+            // For the editor index, match the receiver once per interface
+            // and share the substitutions across all its default methods.
+            const auto key = method_key(path, member.value_or(""));
+            auto [first, last] = defaults.equal_range(key);
+            if (!member) {
+                while (last != defaults.end() && last->first.starts_with(key)) ++last;
+            }
             if (first == last) continue;
             substitutions types;
             bool direct = false;
             if (!implements(entry, receiver, types, direct)) continue;
             if (!direct) {
-                if (declared) continue;
                 const auto& scope = caller.file.scope;
                 const auto local = interfaces.find(qualify(scope.name, short_name(path)));
                 if (local != interfaces.end()) {
@@ -387,43 +397,79 @@ namespace mamba::detail {
                 } else if (!std::ranges::contains(scope.imports, entry.owner->semantics.file.scope.name)) {
                     continue;
                 }
-            } else if (!declared) {
-                result.clear();
-                declared = true;
             }
-            // One interface can provide several primary templates. Their
-            // enclosing substitutions agree but method deduction is independent.
-            for (auto it = first; it != last; ++it)
-                result.push_back({ it->second, std::next(it) == last ? std::move(types) : types });
+            // Explicit implementations shadow structural matches only for
+            // the same member. Preserve interface order within each overload set.
+            for (auto it = first; it != last; ++it) {
+                const auto name = std::string_view(it->first).substr(key.size());
+                if (!member && !default_names.contains(name)) continue;
+                auto& group = member ? single : by_name[name];
+                if (group.declared && !direct) continue;
+                if (direct && !group.declared) {
+                    group.matches.clear();
+                    group.declared = true;
+                }
+                group.matches.push_back({ it->second, std::next(it) == last ? std::move(types) : types });
+            }
         }
-        return result;
+        for (auto& [name, group] : by_name)
+            for (auto& match : group.matches) single.matches.push_back(std::move(match));
+        return std::move(single.matches);
+    }
+
+    static std::set<type_symbol> default_receivers(const compilation_unit_result& file) {
+        std::set<type_symbol> types;
+        auto add = [&](type_symbol type) {
+            if (is_native_type(type) || is_array_type(type) || is_fixed_array(type)) types.insert(type);
+        };
+        for (const auto& expression : file.expressions)
+            if (expression) add(expression->type);
+        for (const auto& symbol : file.symbols) {
+            if (const auto* param = std::get_if<parameter_symbol>(&symbol.value)) add(param->type);
+            if (const auto* variable = std::get_if<variable_symbol>(&symbol.value); variable && variable->type) add(*variable->type);
+        }
+        return types;
     }
 
     void template_registry::index_defaults(file_semantics& caller) {
+        if (!defaults.empty()) index_defaults(caller, default_receivers(caller.file));
+    }
+
+    void template_registry::index_defaults(std::span<file_binding*> files) {
         if (defaults.empty()) return;
-        std::set<std::string_view> names;
-        for (const auto& [key, group] : defaults) {
-            const auto& method = group->declaration;
-            names.insert(method.name.text(method.owner->semantics.source));
+        // Matching can instantiate dependent types. Only the traversal of
+        // completed expressions and symbols is independent across files.
+        struct scan {
+            file_semantics* caller;
+            std::size_t expressions;
+            std::size_t symbols;
+            std::set<type_symbol> types;
+        };
+        std::vector<scan> scans;
+        std::size_t entries = 0;
+        for (auto* binding : files) {
+            if (!binding) continue;
+            const auto& file = binding->semantics.file;
+            scans.push_back({ &binding->semantics, file.expressions.size(), file.symbols.size(), {} });
+            entries += file.expressions.size() + file.symbols.size();
         }
-        std::set<type_symbol> types;
-        for (const auto& expression : caller.file.expressions) {
-            if (!expression) continue;
-            const auto type = expression->type;
-            if (is_struct_type(type) || is_class_type(type) || is_array_type(type) || is_fixed_array(type))
-                types.insert(type);
+        const auto weight = [&](std::size_t i) { return scans[i].expressions + scans[i].symbols; };
+        for_each_file_group(scans.size(), 0, entries / 2048, weight, [&](std::size_t i) {
+            scans[i].types = default_receivers(scans[i].caller->file);
+        });
+        for (const auto& item : scans) {
+            const auto& file = item.caller->file;
+            // An earlier match may have appended an instance to this file.
+            if (file.symbols.size() != item.symbols || file.expressions.size() != item.expressions)
+                index_defaults(*item.caller);
+            else index_defaults(*item.caller, item.types);
         }
-        for (const auto& symbol : caller.file.symbols) {
-            if (const auto* param = std::get_if<parameter_symbol>(&symbol.value)) types.insert(param->type);
-            if (const auto* variable = std::get_if<variable_symbol>(&symbol.value); variable && variable->type)
-                types.insert(*variable->type);
-        }
+    }
+
+    void template_registry::index_defaults(file_semantics& caller, const std::set<type_symbol>& types) {
         for (auto type : types) {
-            if (!is_struct_type(type) && !is_class_type(type) && !is_array_type(type) && !is_fixed_array(type)) continue;
-            for (auto name : names) {
-                for (auto& match : find_defaults(caller, type, name)) {
-                    caller.file.interface_methods[type].push_back({ match.method->declaration.id, std::move(match.types.types) });
-                }
+            for (auto& match : find_defaults(caller, type, std::nullopt)) {
+                caller.file.interface_methods[type].push_back({ match.method->declaration.id, std::move(match.types.types) });
             }
         }
     }

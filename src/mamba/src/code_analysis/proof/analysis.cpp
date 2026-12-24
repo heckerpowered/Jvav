@@ -1,3 +1,4 @@
+#include <code_analysis/binding/allocation.h>
 #include "discovery.h"
 #include "induction.h"
 #include "model.h"
@@ -278,6 +279,7 @@ namespace mamba::proof {
             if (!fn.well_formed()) throw incomplete::invalid;
             if (!fn.syntax.external() && fn.syntax.body() && fn.file.flow_for(fn.signature.declaration))
                 output.complexity = analyze_complexity(fn, level);
+            for (auto& effect : detail::describe_allocations(context, id)) output.properties.push_back(std::move(effect));
             if (describe_state(fn, output)) return output;
             if (induction(context, id, output)) {
                 if (!output.ensures.empty()) {

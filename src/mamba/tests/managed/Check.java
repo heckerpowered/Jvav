@@ -90,6 +90,7 @@ public class Check {
         check(Calc.present_int(Calc.make_int(1)) && !Calc.present_int(Calc.make_int(-1)));
         check(Calc.fallback(Calc.make_int(-1)) == 42 && Calc.fallback(Calc.make_int(4)) == 4);
         check(Calc.attempt_float(Calc.checked_float(16777217)) == 3.5f && Calc.attempt_float(Calc.checked_float(42)) == 42f);
+        check(Calc.attempt_void(Calc.make_int(42)) == 42 && Calc.attempt_void(Calc.make_int(-1)) == -1);
         check(Calc.must_int(Calc.make_int(-1)) == 7 && Calc.must_int(Calc.make_int(41)) == 42);
         check(Calc.nested_optional(Calc.make_int(-1))[0].length == 0);
         check(Calc.find_value(2).length == 0 && Calc.find_value(8)[0] == 4);

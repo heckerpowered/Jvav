@@ -25,6 +25,6 @@ namespace mamba {
     namespace detail {
         // Effects of the operation itself, excluding evaluation of operands.
         exception_set operation_exceptions(const compilation_context& context, const compilation_unit_result& file, node_id node, bool explicit_throw);
-        void infer_exceptions(compilation_context& context);
+        void infer_exceptions(compilation_context& context, std::size_t worker_count = 0);
     }
 }

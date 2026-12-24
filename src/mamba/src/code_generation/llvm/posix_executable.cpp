@@ -30,6 +30,8 @@ namespace mamba::codegen {
             "fopen", "fclose", "fread", "fwrite", "fflush", "fputs", "perror", "strerror", "qsort", "bsearch",
             "abs", "labs", "llabs", "atoi", "strtol", "strtoul", "strtoll", "strtoull", "strtod", "getenv",
             "getpid", "getppid", "getentropy", "getrlimit", "setrlimit", "clock_gettime", "time", "sleep",
+            "posix_spawn", "posix_spawn_file_actions_init", "posix_spawn_file_actions_destroy",
+            "posix_spawn_file_actions_adddup2", "posix_spawn_file_actions_addchdir_np", "waitpid", "kill",
             "read", "write", "open", "close", "mmap", "munmap", "mprotect", "poll", "socket", "connect",
             "send", "recv", "bind", "listen", "accept", "shutdown", "getsockname", "getaddrinfo", "freeaddrinfo"
         };
@@ -59,6 +61,7 @@ namespace mamba::codegen {
             // Keep the original desktop ABI available to handwritten extern declarations.
             if (platform == "darwin" || library == "libc.so.6")
                 names.insert(std::begin(libc_functions), std::end(libc_functions));
+            if (platform == "darwin") names.insert("_NSGetEnviron");
             if (platform == "darwin" || library == "libdl.so.2")
                 names.insert(std::begin(loader_functions), std::end(loader_functions));
             if (platform == "darwin" || library == "libm.so.6") {

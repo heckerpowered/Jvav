@@ -14,6 +14,8 @@ namespace mamba::detail {
     // append the implicit return without invalidating a parser callback.
     void lower_main_return(compilation_unit_result& file, symbol_id main);
 
+    struct analysis_functions;
+
     // A constant call can remove the only path to the end of a non-void function.
-    void finish_control_flow(compilation_context& context);
+    void finish_control_flow(compilation_context& context, const analysis_functions& functions, std::size_t worker_count);
 } // namespace mamba::detail

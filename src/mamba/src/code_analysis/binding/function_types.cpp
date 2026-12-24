@@ -1,7 +1,10 @@
 #include <code_analysis/binding/namespaces.h>
 
+#include "file_jobs.h"
+
 #include <algorithm>
 #include <set>
+#include <unordered_map>
 
 namespace mamba {
     namespace {
@@ -14,19 +17,26 @@ namespace mamba {
             return type_symbol::error;
         }
 
-        type_symbol intern(declaration_index& declarations, const namespace_scope& scope, const pending_types::signature_reference& ref) {
-            if (ref.abi == external_abi::invalid) return type_symbol::error;
+        std::optional<function_signature> resolve_signature(const pending_types::signature_reference& ref, const auto& resolve_component) {
+            if (ref.abi == external_abi::invalid) return {};
             function_signature signature;
             signature.abi = ref.abi;
             signature.receiver = ref.receiver;
-            signature.result = component(declarations, scope, ref.result);
-            if (signature.result == type_symbol::error) return type_symbol::error;
+            signature.result = resolve_component(ref.result);
+            if (signature.result == type_symbol::error) return {};
+            signature.parameters.reserve(ref.parameters.size());
             for (const auto& name : ref.parameters) {
-                const auto type = component(declarations, scope, name);
-                if (type == type_symbol::error || type == type_symbol::void_type) return type_symbol::error;
+                const auto type = resolve_component(name);
+                if (type == type_symbol::error || type == type_symbol::void_type) return {};
                 signature.parameters.push_back(type);
             }
-            const auto type = declarations.intern_signature(std::move(signature));
+            return signature;
+        }
+
+        type_symbol intern(declaration_index& declarations, const pending_types::signature_reference& ref, const auto& resolve_component) {
+            auto signature = resolve_signature(ref, resolve_component);
+            if (!signature) return type_symbol::error;
+            const auto type = declarations.intern_signature(std::move(*signature));
             if (ref.spelling.starts_with("extern\"") && !declarations.native_callback_type(type)) return type_symbol::error;
             return type;
         }
@@ -40,7 +50,7 @@ namespace mamba {
             const auto item = pending.back();
             pending.pop_back();
             if (!is_function_pointer(item)) {
-                if (item != type_symbol::void_type && item != type_symbol::boolean && !has_native_scalar_layout(item)) return false;
+                if (item != type_symbol::void_type && item != type_symbol::boolean && !has_native_scalar_layout(representation(item))) return false;
                 continue;
             }
             if (!visited.insert(item).second) continue;
@@ -75,24 +85,28 @@ namespace mamba {
         return found == written_callbacks.end() ? callback_paths{} : found->second;
     }
 
+    void declaration_index::publish_signature(const pending_types& pending, const pending_types::signature_reference& ref, type_symbol type) {
+        written_signatures.emplace(std::pair{ ref.file_index, ref.spelling }, type);
+        callback_paths paths;
+        auto append = [&](std::size_t position, const std::string& component) {
+            for (auto& path : callback_requirements(pending.scopes[ref.file_index], component)) {
+                path.insert(path.begin(), position);
+                paths.push_back(std::move(path));
+            }
+        };
+        append(0, ref.result);
+        for (std::size_t i = 0; i < ref.parameters.size(); ++i) append(i + 1, ref.parameters[i]);
+        if (!paths.empty()) written_callbacks.emplace(std::pair{ ref.file_index, ref.spelling }, std::move(paths));
+    }
+
     void declaration_index::resolve_signatures_and_aliases(pending_types& pending) {
         // Aliases and callback signatures can depend on each other across files.
         // Leave cycles and references to unpublished specializations pending.
         while (!pending.function_types.empty() || !pending.aliases.empty()) {
             const auto signatures_added = std::erase_if(pending.function_types, [&](const pending_types::signature_reference& ref) {
-                const auto type = intern(*this, pending.scopes[ref.file_index], ref);
+                const auto type = intern(*this, ref, [&](std::string_view name) { return component(*this, pending.scopes[ref.file_index], name); });
                 if (type == type_symbol::error) return false;
-                written_signatures.emplace(std::pair{ ref.file_index, ref.spelling }, type);
-                callback_paths paths;
-                auto append = [&](std::size_t position, const std::string& component) {
-                    for (auto& path : callback_requirements(pending.scopes[ref.file_index], component)) {
-                        path.insert(path.begin(), position);
-                        paths.push_back(std::move(path));
-                    }
-                };
-                append(0, ref.result);
-                for (std::size_t i = 0; i < ref.parameters.size(); ++i) append(i + 1, ref.parameters[i]);
-                if (!paths.empty()) written_callbacks.emplace(std::pair{ ref.file_index, ref.spelling }, std::move(paths));
+                publish_signature(pending, ref, type);
                 return true;
             });
             const auto aliases_added = std::erase_if(pending.aliases, [&](const auto& alias) {
@@ -111,6 +125,27 @@ namespace mamba {
             });
             if (!signatures_added && !aliases_added) break;
         }
-        for (const auto& ref : pending.functions) intern(*this, pending.scopes[ref.file_index], ref);
+        // Scopes are now stable. Resolve each file against the same snapshot,
+        // then intern in declaration order so callback IDs remain deterministic.
+        const std::span<const pending_types::signature_reference> functions = pending.functions;
+        if (functions.empty()) return;
+        std::vector<std::size_t> starts{0};
+        for (std::size_t i = 1; i < functions.size(); ++i)
+            if (functions[i].file_index != functions[i - 1].file_index) starts.push_back(i);
+        starts.push_back(functions.size());
+        std::vector<std::optional<function_signature>> resolved(functions.size());
+        const auto size = [&](std::size_t i) { return starts[i + 1] - starts[i]; };
+        detail::for_each_file_group(starts.size() - 1, pending.worker_count, functions.size() / 128, size, [&](std::size_t i) {
+            const auto& scope = pending.scopes[functions[starts[i]].file_index];
+            std::unordered_map<std::string_view, type_symbol> components;
+            auto lookup = [&](std::string_view name) {
+                const auto [it, inserted] = components.try_emplace(name);
+                if (inserted) it->second = component(*this, scope, name);
+                return it->second;
+            };
+            for (auto j = starts[i]; j < starts[i + 1]; ++j) resolved[j] = resolve_signature(functions[j], lookup);
+        });
+        for (auto& signature : resolved)
+            if (signature) intern_signature(std::move(*signature));
     }
 } // namespace mamba

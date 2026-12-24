@@ -1,0 +1,101 @@
+import std.collections
+import std.memory.resource
+
+var drops = 0
+class token(val number: int) {
+    ~token() { drops += 1 }
+}
+class pair(val first: token, val second: token)
+class triple(val first: pair, val second: pair, val third: pair)
+class padded(val first: pair, val second: pair, val code: int, val extra: uint64)
+class leaf(val value: int)
+class link(val left: leaf, val right: leaf)
+class cell(var current: link)
+class record { val first: token, val second: token }
+class copies { val first: record, val second: record, val third: record }
+
+fun replace(target: mut cell, move item: link) {
+    target.current = move item
+}
+
+fun churn(n: usize): int {
+    val rows = vector<pair>()
+    val shared = pair(token(41), token(42))
+    val identity = unsafe __addressof(shared)
+    for (var i: usize = 0; i < n; i += 1) rows.push_back(shared)
+    // Saturate a single side count, replace every alias, then drain multiple pages.
+    for (var i: usize = 0; i < n; i += 1) {
+        rows[i] = rows[i]
+        rows[i] = pair(token(i as int), token(1))
+    }
+    if (drops != 0) return 1
+    val pin = rows[3]
+    val group = triple(pin, rows[5], pin)
+    val other = padded(rows[5], pin, 7, 8)
+    rows.clear()
+    if (drops != (n as int - 2) * 2) return 2
+    if (group.first != group.third || other.first != group.second) return 3
+    if (other.extra != 8 || other.code != 7 || pin.first.number != 3) return 4
+    if (unsafe __addressof(shared) != identity || shared.second.number != 42) return 5
+    return 0
+}
+
+enum failure { stop }
+fun fail(): token { throw failure.stop }
+
+fun unwind() {
+    val a = pair(token(1), token(2))
+    val b = pair(token(3), fail())
+    if (a == b) drops = -1
+}
+
+// The first copy precedes publication. Later aliases must still keep the
+// children alive when all three owning fields name the same object.
+fun duplicate(): copies {
+    val first = token(17)
+    val second = token(19)
+    val item = record(first, second)
+    return copies(item, item, item)
+}
+
+fun reuse(): int {
+    val guard = record(token(1), token(2))
+    for (var i = 0; i < 256; i += 1) {
+        val copies = duplicate()
+        if (copies.first != copies.third || copies.second.second.number != 19) return 9
+        if (drops != i * 3) return 10
+        // The recycled slot can contain stale handles when the second
+        // argument throws. Only the completed first child may be dropped.
+        try {
+            val partial = record(token(3), fail())
+            if (partial == guard) return 11
+        } catch (failure.stop) {
+            if (drops != i * 3 + 1) return 12
+        }
+    }
+    if (guard.first.number != 1 || drops != 768) return 13
+    return 0
+}
+
+fun main(): int {
+    try { unwind() } catch (failure.stop) {
+        if (drops != 3) return 8
+    }
+    drops = 0
+    val result = reuse()
+    if (result != 0) return result
+    if (drops != 770) return 14
+    val a = link(leaf(3), leaf(4))
+    val holder = cell(a)
+    replace(holder, a)
+    replace(holder, link(a.right, a.left))
+    if (holder.current.left != a.right || holder.current.right != a.left) return 6
+    for (var i = 0; i < 3; i += 1) {
+        drops = 0
+        val result = churn(18000)
+        if (result != 0) return result
+        if (drops != 36002) return 7
+        heap.trim()
+    }
+    return 0
+}

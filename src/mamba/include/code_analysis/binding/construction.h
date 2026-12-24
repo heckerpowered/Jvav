@@ -28,11 +28,11 @@ namespace mamba::detail {
     void check_construction(compilation_context& context, bool after_inference = false);
     std::set<type_symbol> required_copies(compilation_context& context);
     using source_lookup = std::function<std::string_view(std::size_t)>;
-    void bind_lifetimes(compilation_context& context, const source_lookup& source);
+    void bind_lifetimes(compilation_context& context, const source_lookup& source, std::size_t worker_count = 0);
     void check_lifetime_paths(compilation_context& context);
     void check_references(compilation_context& context);
     // The call site supplies the copy operation only if a borrow is
     // promoted to an owned value somewhere along the call chain.
     using restricted_copies = std::map<const bound_expression*, inaccessible_member>;
-    void check_borrow_requirements(compilation_context& context, const restricted_copies& restrictions);
+    void check_borrow_requirements(compilation_context& context, const restricted_copies& restrictions, std::size_t worker_count = 0);
 }

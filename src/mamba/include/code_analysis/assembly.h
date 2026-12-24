@@ -52,7 +52,7 @@ namespace mamba {
     [[nodiscard]] bool returns_to_caller(const assembly_expression& code);
     // A terminating sequence occupying the whole body owns the return.
     [[nodiscard]] const assembly_expression* instruction_body(const compilation_context& context, symbol_id function);
-    void check_instruction_safety(compilation_context& context, bool strict);
+    void check_instruction_safety(compilation_context& context);
     [[nodiscard]] bool native_instruction_signature(const compilation_context& context, symbol_id function);
 
     [[nodiscard]] constexpr bool native_instructions(instruction_set target) {

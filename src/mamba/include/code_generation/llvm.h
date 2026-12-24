@@ -2,12 +2,13 @@
 
 #include <code_analysis/compilation.h>
 #include <code_generation/source_error.h>
+#include <project_target.h>
 
 #include <map>
 #include <span>
 
 namespace mamba {
-    enum class llvm_output { ir, object, windows_executable, posix_executable };
+    enum class llvm_output { ir, object, windows_executable, posix_executable, windows_driver };
     enum class llvm_optimization { unspecified, O0, O1, O2, O3, Os, Oz };
 
     struct llvm_runtime_options {
@@ -19,6 +20,7 @@ namespace mamba {
         std::optional<std::span<const symbol_id>> tests{};
         // Dynamic imports installed beside the executable by the project manager.
         std::span<const std::string> libraries{};
+        native_options native{};
     };
 
     // Use the same ABI for external header parsing and object emission.

@@ -268,6 +268,7 @@ namespace mamba {
         source_span base;
         scalar_kind kind;
         std::optional<decimal_bound> lower, upper;
+        std::vector<template_pattern> patterns{};
     };
 
     // Parameter positions refer to entry values, even after local reassignment.
@@ -286,10 +287,16 @@ namespace mamba {
     };
     using contract_operand = std::variant<decimal_bound, std::size_t, result_operand, contract_call>;
 
-    enum class instruction_kind { none, fence, assume, assume_bounds, object_address, exclusive, readable, writable, aligned, native_syscall, fastfail, exchange_acquire, store_release, constant_assertion, emit, use_register, supports, choose,
+    enum class instruction_kind { none, fence, assume, assume_bounds, object_address, exclusive, readable, writable, aligned, native_syscall, link_address, entry_address, fastfail, exchange_acquire, store_release, constant_assertion, emit, use_register, supports, choose,
         text_construct, text_size, text_bytes, text_empty, text_units, text_as_bytes, text_boundary, text_slice,
         span_array, span_subspan,
-        indexed_iterator, trailing_block };
+        indexed_iterator, trailing_block,
+        atomic_load, atomic_store, atomic_exchange, atomic_compare_exchange,
+        atomic_fetch_add, atomic_fetch_sub, atomic_fetch_and, atomic_fetch_or, atomic_fetch_xor };
+
+    constexpr bool atomic_instruction(instruction_kind kind) {
+        return kind >= instruction_kind::atomic_load && kind <= instruction_kind::atomic_fetch_xor;
+    }
 
     constexpr bool iteration_instruction(instruction_kind kind) {
         return kind == instruction_kind::trailing_block;
@@ -484,6 +491,9 @@ namespace mamba {
         bool constructing = false;
         bool match_subject = false;
         bool match_receiver = false;
+        bool binding_source = false;
+        bool ignored_binding = false;
+        bool ends_binding = false;
     };
 
     struct block_statement {
@@ -511,6 +521,7 @@ namespace mamba {
         std::vector<node_id> bindings;
         std::optional<node_id> guard;
         node_id body;
+        source_span pattern{};
     };
 
     struct match_statement {
@@ -796,6 +807,10 @@ namespace mamba {
         std::optional<std::size_t> payload_index{};
         cast_kind cast = cast_kind::convert;
         bool case_projection = false;
+        // A pattern projects either a named field or a position with exact arity.
+        bool named_binding = false;
+        std::size_t binding_arity = 0;
+        std::size_t binding_index = 0;
     };
 
     struct binary_expression {

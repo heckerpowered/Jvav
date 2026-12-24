@@ -429,7 +429,7 @@ namespace mamba::codegen {
                 builder.SetInsertPoint(some);
             } else if (input.throws_empty || input.operation->operation == token_kind::safe_unwrap) {
                 auto* value = builder.CreateAlignedLoad(llvm_type(builder.getContext(), type, compilation), optional, llvm::Align(1));
-                check_presence(type, value, input.operation->operation == token_kind::safe_unwrap);
+                check_presence(type, value, input.operation->operation == token_kind::safe_unwrap, node);
             }
             transfer(input.type, payload_address(type, optional), target, input.transfer);
             // A destructive move ends the original payload's lifetime.

@@ -1,0 +1,57 @@
+import std.collections
+
+var drops = 0
+class Item(val value: int) {
+    ~Item() { drops += 1 }
+}
+
+fun pick(source: vector<Item>, n: int, mask: int): int {
+    val dst = vector<Item>()
+    dst.reserve(n as usize)
+    var count = 0
+    for (var i = 0; i < n; i += 1) {
+        if ((i & mask) == 0) {
+            dst.push_back(source[i as usize])
+            count += 1
+        }
+    }
+    var total = 0
+    for (var j = 0; j < count; j += 1) total += dst[((j * 17 + 3) & (count - 1)) as usize].value
+    return total
+}
+
+fun repeated(source: vector<Item>, n: int, rounds: int): int {
+    var total = 0
+    for (var i = 0; i < rounds; i += 1) {
+        if (i != 0) total += pick(source, n, i & 1)
+    }
+    return total
+}
+
+fun changing(source: vector<Item>, rounds: int): int {
+    var total = 0
+    for (var i = 0; i < rounds; i += 1) total += pick(source, i, 0)
+    return total
+}
+
+fun revision(source: vector<Item>, n: int): usize {
+    val dst = vector<Item>()
+    dst.reserve(n as usize)
+    for (var i = 0; i < n; i += 1) dst.push_back(source[i as usize])
+    return dst.version()
+}
+
+fun main(): int {
+    {
+        val source = vector<Item>()
+        for (var i = 1; i <= 8; i += 1) source.push_back(Item(i))
+        // A speculative reservation would overflow even though pick never runs.
+        discard repeated(source, -1, 0)
+        discard repeated(source, -1, 1)
+        if (repeated(source, 0, 4) != 0 || repeated(source, 8, 5) != 104) return 2
+        if (pick(source, 6, 0) != 25 || changing(source, 3) != 4) return 3
+        if (revision(source, 8) != 8 || drops != 0) return 4
+    }
+    if (drops != 8) return 5
+    return 0
+}

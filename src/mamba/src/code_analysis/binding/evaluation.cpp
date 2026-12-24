@@ -1,9 +1,15 @@
+#include <code_analysis/binding/allocation.h>
+#include <code_analysis/assembly.h>
 #include <code_analysis/binding/evaluation.h>
 #include <code_analysis/binding/exceptions.h>
 #include <code_analysis/binding/operators.h>
 #include <code_analysis/binding/semantics.h>
 #include <code_analysis/flow/lowering.h>
 #include <messages.h>
+
+#include "analysis_functions.h"
+#include "file_jobs.h"
+#include "incremental_analysis.h"
 
 #include <algorithm>
 #include <bit>
@@ -36,6 +42,11 @@ namespace mamba::detail {
 
         bool known(const constant_value& value) {
             return !std::holds_alternative<std::monostate>(value);
+        }
+
+        bool requires_runtime_memory(const bound_expression& bound, type_symbol result_class = type_symbol::error) {
+            auto dynamic = [&](type_symbol t) { return native_memory(t) && !is_struct_type(t) && t != result_class; };
+            return dynamic(bound.type) || (bound.operation && dynamic(bound.operation->operand_type));
         }
 
         bool valid_source(const compilation_unit_result& file) {
@@ -108,7 +119,7 @@ namespace mamba::detail {
                     if (!known(result)) throw failure::operation;
                     return result;
                 }
-                if (file.expression_for(node)->scalar && !file.symbol_for(node))
+                if (file.expression_for(node)->distinct_construction)
                     return expression(file, call.arguments.front(), locals, depth);
                 if ((is_struct_type(type) || type == result_class) && !file.symbol_for(node)) {
                     if (context.declarations.span_pointer(type) != type_symbol::error) throw failure::dynamic;
@@ -276,16 +287,19 @@ namespace mamba::detail {
                 return exception_code(context, exception);
             }
 
-            constant_value attempt_value(const function_body& file, const try_expression& attempt, frame& locals, unsigned depth) {
+            constant_value attempt_value(const function_body& file, const try_expression& attempt, type_symbol type, frame& locals, unsigned depth) {
                 try {
                     auto value = expression(file, attempt.body, locals, depth);
-                    if (attempt.kind != try_kind::optional) return value;
+                    if (attempt.kind != try_kind::optional || type == type_symbol::void_type) return value;
                     auto one = std::make_shared<array_value>();
                     one->elements.push_back(std::move(value));
                     return one;
                 } catch (exception_value raised) {
                     if (attempt.kind == try_kind::forced) throw failure::operation;
-                    if (attempt.kind == try_kind::optional) return std::make_shared<array_value>();
+                    if (attempt.kind == try_kind::optional) {
+                        if (type == type_symbol::void_type) return {};
+                        return std::make_shared<array_value>();
+                    }
                     for (const auto& handler : attempt.handlers) {
                         if (!exception_pattern(context, file.source, handler.pattern).contains(code(raised))) continue;
                         if (handler.binding) locals[file.symbol_for(*handler.binding)->index] = raised.ordinal;
@@ -318,8 +332,7 @@ namespace mamba::detail {
                 if (!info || info->type == type_symbol::error) throw failure::invalid_source;
                 const auto& bound = *info;
                 if (during_binding && known(bound.constant)) return bound.constant;
-                auto dynamic = [&](type_symbol t) { return native_memory(t) && !is_struct_type(t) && t != result_class; };
-                if (dynamic(bound.type) || (bound.operation && dynamic(bound.operation->operand_type))) throw failure::dynamic;
+                if (requires_runtime_memory(bound, result_class)) throw failure::dynamic;
                 if (known(bound.constant) || bound.evaluated_void) return bound.constant;
                 const auto& syntax = file.syntax.tree[node].value;
                 if (const auto* control = std::get_if<control_expression>(&syntax)) {
@@ -337,7 +350,7 @@ namespace mamba::detail {
                     throw jump;
                 }
                 if (const auto* selection = std::get_if<match_statement>(&syntax)) return match_value(file, *selection, locals, depth + 1);
-                if (const auto* attempt = std::get_if<try_expression>(&syntax)) return attempt_value(file, *attempt, locals, depth + 1);
+                if (const auto* attempt = std::get_if<try_expression>(&syntax)) return attempt_value(file, *attempt, bound.type, locals, depth + 1);
                 if (const auto* array = std::get_if<array_expression>(&syntax)) {
                     auto result = std::make_shared<array_value>();
                     for (const auto element : array->elements) result->elements.push_back(expression(file, element, locals, depth + 1));
@@ -610,7 +623,20 @@ namespace mamba::detail {
             frame parameters;
             std::size_t remaining_concat_bytes = 4 * 1024 * 1024;
 
+            using trace_entries = std::vector<std::pair<node_id, std::vector<evaluation_step>>>;
             std::size_t trace_budget = 4096;
+            trace_entries* deferred_trace = nullptr;
+
+            evaluator(const evaluator& parent, trace_entries& trace) :
+                context(parent.context), valid(parent.valid), deferred_trace(&trace) {}
+
+            void record_steps(compilation_unit_result& file, node_id node, std::vector<evaluation_step> steps) {
+                if (!trace_budget) return;
+                if (steps.size() > trace_budget) steps.resize(trace_budget);
+                trace_budget -= steps.size();
+                if (deferred_trace) deferred_trace->emplace_back(node, std::move(steps));
+                else file.evaluation_steps.insert_or_assign(node.index, std::move(steps));
+            }
 
             void require(compilation_unit_result& file, evaluation_result& result, node_id node, const auto& diagnostic, bool optional = false) {
                 const auto* bound = function_body(file, result).expression_for(node);
@@ -620,11 +646,7 @@ namespace mamba::detail {
                     const bool trace = context.trace_evaluation && trace_budget && &result == &file.evaluated;
                     auto value = interpreter(context, valid, false, trace ? &steps : nullptr)
                         .evaluate(function_body(file, result), node, parameters);
-                    if (!steps.empty()) {
-                        if (steps.size() > trace_budget) steps.resize(trace_budget);
-                        trace_budget -= steps.size();
-                        file.evaluation_steps.insert_or_assign(node.index, std::move(steps));
-                    }
+                    if (!steps.empty()) record_steps(file, node, std::move(steps));
                     if (!bound) return; // A constexpr block has no run-time value.
                     auto folded = *bound;
                     folded.evaluated_void = bound->type == type_symbol::void_type;
@@ -692,6 +714,24 @@ namespace mamba::detail {
                 instances.push_back({ std::move(arguments), {} });
             }
 
+            // Optional folding normally fails by unwinding the interpreter.
+            // A direct runtime argument already rules it out. Do not descend
+            // into subexpressions, which may be short-circuited or conditional.
+            bool runtime_call(const function_body& body, node_id node, const call_expression& call) const {
+                if (const auto* bound = body.expression_for(node); bound && requires_runtime_memory(*bound)) return true;
+                if (call.instruction != instruction_kind::none || call.defaults_used) return false;
+                for (const auto arg : call.arguments) {
+                    if (body.syntax.tree.copied_argument(arg)) continue;
+                    const auto* value = body.expression_for(arg);
+                    if (!value || known(value->constant) || value->evaluated_void) continue;
+                    if (requires_runtime_memory(*value)) return true;
+                    if (!std::holds_alternative<name_expression>(body.syntax.tree[arg].value)) continue;
+                    const auto id = body.symbol_for(arg);
+                    if (id && std::holds_alternative<parameter_symbol>(context[*id].value) && !parameters.contains(id->index)) return true;
+                }
+                return false;
+            }
+
             void check_call(compilation_unit_result& file, evaluation_result& result, node_id node) {
                 const auto& language = file.syntax.language;
                 if (const auto it = file.instruction_calls.find(node.index); it != file.instruction_calls.end()) {
@@ -718,11 +758,31 @@ namespace mamba::detail {
                     if (!declaration.parameters[i].requires_constant) continue;
                     const auto& param = context[params[i]];
                     const auto argument = file.syntax.tree.argument_source(call.arguments[i]);
+                    // A callback without an environment is identified by its declaration,
+                    // independent of the address assigned at link time.
+                    if (is_function_pointer(std::get<parameter_symbol>(param.value).type)) {
+                        if (const auto id = file.symbol_for(argument); id && id->file_index == file.scope.file_index) {
+                            if (const auto it = parameters.find(id->index); it != parameters.end() && std::holds_alternative<static_address>(it->second)) {
+                                arguments.push_back(it->second);
+                                continue;
+                            }
+                        }
+                        std::optional<symbol_id> target;
+                        if (const auto it = file.function_addresses.find(argument.index); it != file.function_addresses.end())
+                            target = it->second;
+                        else if (const auto it = file.closures.find(argument.index); it != file.closures.end() && it->second.captures.empty())
+                            target = it->second.function;
+                        if (target) {
+                            context.files[target->file_index].address_arguments.insert(target->index);
+                            arguments.emplace_back(static_address{target->file_index, target->index});
+                            continue;
+                        }
+                    }
                     require(file, result, argument, [&] { return language(msg::constant_argument, param.name); });
                     arguments.push_back(body.expression_for(argument)->converted_constant());
                 }
                 if (!std::ranges::all_of(arguments, known)) return;
-                if (declaration.evaluation == constant_capable) {
+                if (declaration.evaluation == constant_capable && !runtime_call(body, node, call)) {
                     require(file, result, node, [&] { return language(msg::constant_required); }, true);
                 }
                 if (!arguments.empty() && !result.values.contains(node.index)) {
@@ -730,18 +790,22 @@ namespace mamba::detail {
                 }
             }
 
+            struct required_expression {
+                node_id node;
+                std::optional<symbol_id> instance;
+            };
+
             // A complete subtree is contiguous in the parser's postorder.
             // Nested calls in required expressions execute in the interpreter,
             // including the selected arms of short-circuit operators.
-            void check_member(compilation_unit_result& file, evaluation_result& result, std::size_t first, node_id root) {
+            void collect_member(const compilation_unit_result& file, std::size_t first, node_id root, std::optional<symbol_id> instance, std::vector<required_expression>& requests) const {
                 const auto& tree = file.syntax.tree;
-                const auto& language = file.syntax.language;
                 if (const auto* argument = std::get_if<expression_statement>(&tree[root].value); argument && argument->requires_constant) {
-                    require(file, result, argument->expression, [&] { return language(msg::constant_required); });
+                    requests.push_back({ root, instance });
                     return;
                 }
 
-                std::vector<node_id> requests;
+                const auto start = requests.size();
                 for (std::size_t i = root.index + 1; i > first;) {
                     const node_id node{ --i };
                     const auto& syntax = tree[node].value;
@@ -753,11 +817,16 @@ namespace mamba::detail {
                         if (!block->requires_constant) continue;
                     } else if (const auto* var = std::get_if<variable_declaration>(&syntax)) {
                         if (!var->requires_constant) continue;
-                        if (const auto* init = file.expression_for(var->initializer); init && init->type == type_symbol::reflection) continue;
+                        const auto* init = file.expression_for(var->initializer);
+                        if (init && init->type == type_symbol::reflection) continue;
+                        if (init && (known(init->constant) || init->evaluated_void)) {
+                            while (i > first && tree.nodes[i - 1].span.offset >= tree[node].span.offset) --i;
+                            continue;
+                        }
                     } else if (std::holds_alternative<call_expression>(syntax)) {
                         if (std::get<call_expression>(syntax).contract) continue;
                         if (file.instruction_calls.contains(node.index)) {
-                            requests.push_back(node);
+                            requests.push_back({ node, instance });
                             continue;
                         }
                         const auto id = file.symbol_for(node);
@@ -768,28 +837,39 @@ namespace mamba::detail {
                         for (const auto position : std::span(invocation.evaluation_order).last(invocation.defaults_used)) {
                             const auto arg = invocation.arguments[position];
                             if (const auto helper = file.symbol_for(arg); helper && context.function_syntax(*helper).has_constant_parameters())
-                                requests.push_back(arg);
+                                requests.push_back({ arg, instance });
                         }
                         const auto& function = context.function_syntax(*id);
                         if (function.evaluation != immediate) {
-                            if (function.evaluation == constant_capable || function.has_constant_parameters()) requests.push_back(node);
+                            if (function.evaluation == constant_capable || function.has_constant_parameters()) requests.push_back({ node, instance });
                             continue;
                         }
                     } else {
                         continue;
                     }
-                    requests.push_back(node);
+                    requests.push_back({ node, instance });
                     while (i > first && tree.nodes[i - 1].span.offset >= tree[node].span.offset) --i;
                 }
-                for (auto it = requests.rbegin(); it != requests.rend(); ++it) {
-                    const auto node = *it;
-                    const auto& syntax = tree[node].value;
-                    if (const auto* var = std::get_if<variable_declaration>(&syntax)) {
+                std::ranges::reverse(std::span(requests).subspan(start));
+            }
+
+            void evaluate_required(compilation_unit_result& file, evaluation_result& result, std::span<const required_expression> requests) {
+                const auto& language = file.syntax.language;
+                for (const auto& [node, instance] : requests) {
+                    const auto start = file.binding_diagnostics.size();
+                    const auto& syntax = file.syntax.tree[node].value;
+                    if (const auto* argument = std::get_if<expression_statement>(&syntax)) {
+                        require(file, result, argument->expression, [&] { return language(msg::constant_required); });
+                    } else if (const auto* var = std::get_if<variable_declaration>(&syntax)) {
                         require(file, result, var->initializer, [&] { return language(msg::constant_required); });
                     } else if (std::holds_alternative<block_statement>(syntax)) {
                         require(file, result, node, [&] { return language(msg::constant_block); });
                     } else {
                         check_call(file, result, node);
+                    }
+                    if (instance) {
+                        for (auto& diagnostic : std::span(file.binding_diagnostics).subspan(start))
+                            if (!diagnostic.instance) diagnostic.instance = instance;
                     }
                 }
             }
@@ -801,10 +881,11 @@ namespace mamba::detail {
                 for (std::size_t i = first; i < end; ++i) {
                     const auto& syntax = nodes[i].value;
                     const auto* bound = file.expression_for({ i });
+                    if (!bound || known(bound->constant)) continue;
                     // A consteval call in a different unit can finish only
                     // after binding. Import its value before folding parents.
                     if (const auto ref = source.constant_references.find(i);
-                        ref != source.constant_references.end() && bound && !known(bound->constant)) {
+                        ref != source.constant_references.end()) {
                         const auto id = ref->second;
                         const auto& owner = context.files[id.file_index];
                         const auto& variable = std::get<variable_symbol>(context[id].value);
@@ -817,14 +898,14 @@ namespace mamba::detail {
                         }
                         continue;
                     }
-                    const bool member = bound && bound->operation && bound->operation->operation == token_kind::dot;
+                    const bool member = bound->operation && bound->operation->operation == token_kind::dot;
                     // A constexpr operator can produce a record after binding. Its
                     // local has no runtime slot, so also fold reads of its fields.
-                    const bool record = bound && is_struct_type(member ? bound->operation->operand_type : bound->type);
-                    if (bound && !record && (native_memory(bound->type) || (bound->operation && native_memory(bound->operation->operand_type)))) continue;
+                    const bool record = is_struct_type(member ? bound->operation->operand_type : bound->type);
+                    if (!record && (native_memory(bound->type) || (bound->operation && native_memory(bound->operation->operand_type)))) continue;
                     if (std::holds_alternative<name_expression>(syntax) || (member && std::holds_alternative<qualified_name_expression>(syntax))) {
                         const auto id = file.symbol_for({ i });
-                        if (!id || !bound || known(bound->constant)) continue;
+                        if (!id) continue;
                         const auto& owner = context.files[id->file_index];
                         const bool local = &owner == &source;
                         if (const auto param = parameters.find(id->index); local && param != parameters.end()) {
@@ -847,7 +928,6 @@ namespace mamba::detail {
                     }
                     // Revisit parents of late constants in postorder, without
                     // executing calls or assignments a second time.
-                    if (!bound || known(bound->constant)) continue;
                     auto folded = *bound;
                     if (const auto* group = std::get_if<parenthesized_expression>(&syntax)) {
                         const auto* inner = file.expression_for(group->expression);
@@ -880,38 +960,87 @@ namespace mamba::detail {
                 }
             }
 
+            // Local calls can follow any of their nested bindings. Check the
+            // whole file, and keep specialization and address publication serial.
+            bool independent_constants(const compilation_unit_result& file, std::span<const required_expression> requests) const {
+                if (!file.constant_references.empty() || !file.evaluated.values.empty() || !file.instruction_calls.empty()) return false;
+                for (const auto& [node, id] : file.bindings)
+                    if (id.file_index != file.scope.file_index) return false;
+                for (const auto& request : requests) {
+                    if (!std::holds_alternative<call_expression>(file.syntax.tree[request.node].value)) continue;
+                    const auto id = file.symbol_for(request.node);
+                    if (!id || context.function_syntax(*id).has_constant_parameters()) return false;
+                }
+                return true;
+            }
+
+            void collect_file(const compilation_unit_result& file, std::vector<required_expression>& requests) const {
+                const auto& tree = file.syntax.tree;
+                std::size_t first = 0;
+                for (const auto root : std::get<compilation_unit>(tree[tree.root].value).members) {
+                    const auto* function = std::get_if<function_declaration>(&tree[root].value);
+                    if (!function || (function->patterns.empty() && function->evaluation != immediate && !function->has_constant_parameters())) {
+                        const auto instance = function && function->template_origin ? file.symbol_for(root) : std::nullopt;
+                        collect_member(file, first, root, instance, requests);
+                        if (const auto it = file.expanded_iterations.find(root.index); it != file.expanded_iterations.end()) {
+                            for (const auto& [begin, body] : it->second) collect_member(file, begin, body, instance, requests);
+                        }
+                    }
+                    first = root.index + 1;
+                }
+            }
+
         public:
             explicit evaluator(compilation_context& context) : context(context) {
                 for (const auto& file : context.files) valid.push_back(valid_source(file));
             }
 
-            void run() {
-                for (std::size_t i = 0; i < context.files.size(); ++i) {
-                    if (!valid[i]) continue;
-                    auto& file = context.files[i];
-                    const auto& tree = file.syntax.tree;
-                    std::size_t first = 0;
-                    for (const auto root : std::get<compilation_unit>(tree[tree.root].value).members) {
-                        const auto* function = std::get_if<function_declaration>(&tree[root].value);
-                        if (!function || (function->patterns.empty() && function->evaluation != immediate && !function->has_constant_parameters())) {
-                            const auto start = file.binding_diagnostics.size();
-                            check_member(file, file.evaluated, first, root);
-                            if (const auto it = file.expanded_iterations.find(root.index); it != file.expanded_iterations.end()) {
-                                for (const auto& [begin, body] : it->second) check_member(file, file.evaluated, begin, body);
-                            }
-                            if (function && function->template_origin) {
-                                for (auto j = start; j < file.binding_diagnostics.size(); ++j) {
-                                    auto& diagnostic = file.binding_diagnostics[j];
-                                    if (!diagnostic.instance) diagnostic.instance = file.symbol_for(root);
-                                }
-                            }
+            void run(std::optional<std::size_t> changed, std::size_t worker_count) {
+                std::vector<required_expression> requests;
+                if (changed || worker_count == 1 || context.files.size() == 1) {
+                    for (std::size_t i = 0; i < context.files.size(); ++i) {
+                        if ((changed && *changed != i) || !valid[i]) continue;
+                        auto& file = context.files[i];
+                        requests.clear();
+                        collect_file(file, requests);
+                        evaluate_required(file, file.evaluated, requests);
+                    }
+                } else {
+                    // Discover requests in parallel even in files with calls.
+                    // Publish local values in order: an earlier caller must not
+                    // see a later file's results before its turn.
+                    struct file_work {
+                        std::vector<required_expression> requests;
+                        decltype(evaluation_result::values) values;
+                        trace_entries trace;
+                    };
+                    std::vector<file_work> work(context.files.size());
+                    for_each_file(context, worker_count, [&](std::size_t i) {
+                        if (!valid[i]) return;
+                        auto& file = context.files[i];
+                        auto& job = work[i];
+                        collect_file(file, job.requests);
+                        if (job.requests.empty() || !independent_constants(file, job.requests)) return;
+                        evaluator local(*this, job.trace);
+                        local.evaluate_required(file, file.evaluated, job.requests);
+                        job.values.swap(file.evaluated.values);
+                        job.requests.clear();
+                    });
+                    for (std::size_t i = 0; i < context.files.size(); ++i) {
+                        auto& file = context.files[i];
+                        auto& job = work[i];
+                        if (!job.requests.empty()) evaluate_required(file, file.evaluated, job.requests);
+                        else {
+                            if (!job.values.empty()) file.evaluated.values.swap(job.values);
+                            for (auto& [node, steps] : job.trace) record_steps(file, node, std::move(steps));
                         }
-                        first = root.index + 1;
                     }
                 }
                 // Instructions in one file may use an array evaluated in another.
                 // Propagate only after the required values exist in every file.
-                for (auto& file : context.files) {
+                for (std::size_t i = 0; i < context.files.size(); ++i) {
+                    if (changed && i != *changed) continue;
+                    auto& file = context.files[i];
                     const auto& machines = file.syntax.machines;
                     if (file.evaluated.values.empty() && file.constant_references.empty() && machines.architectures.empty() && machines.instructions.empty()) continue;
                     propagate(file, file.evaluated, 0, file.syntax.tree.nodes.size());
@@ -933,17 +1062,13 @@ namespace mamba::detail {
                     const auto root = *context.function_syntax(id).body();
                     auto first = root.index;
                     while (first && tree.nodes[first - 1].span.offset >= tree[root].span.offset) --first;
-                    const auto start = file.binding_diagnostics.size();
-                    check_member(file, instance.evaluated, first, root);
+                    requests.clear();
+                    const auto origin = context.function_syntax(id).template_origin ? std::optional{id} : std::nullopt;
+                    collect_member(file, first, root, origin, requests);
                     if (const auto it = file.expanded_iterations.find(function.declaration.index); it != file.expanded_iterations.end()) {
-                        for (const auto& [begin, body] : it->second) check_member(file, instance.evaluated, begin, body);
+                        for (const auto& [begin, body] : it->second) collect_member(file, begin, body, origin, requests);
                     }
-                    if (context.function_syntax(id).template_origin) {
-                        for (auto j = start; j < file.binding_diagnostics.size(); ++j) {
-                            auto& diagnostic = file.binding_diagnostics[j];
-                            if (!diagnostic.instance) diagnostic.instance = id;
-                        }
-                    }
+                    evaluate_required(file, instance.evaluated, requests);
                     propagate(file, instance.evaluated, first, root.index);
                 }
             }
@@ -1000,12 +1125,43 @@ namespace mamba::detail {
         }
     }
 
-    void evaluate_constants(compilation_context& context) {
-        if (std::ranges::any_of(context.files, [](const auto& file) { return file.syntax.has_constant_evaluation || !file.instruction_calls.empty(); })) {
-            evaluator(context).run();
-        }
-        finish_control_flow(context);
-        check_memory(context);
+    static void evaluate(compilation_context& context, std::optional<std::size_t> changed, std::size_t worker_count = 0) {
+        if (std::ranges::any_of(context.files, [](const auto& file) { return file.syntax.has_constant_evaluation || !file.instruction_calls.empty(); }))
+            evaluator(context).run(changed, worker_count);
+    }
+
+    static void finish_evaluation(compilation_context& context, const analysis_functions& functions, std::size_t worker_count) {
+        finish_control_flow(context, functions, worker_count);
+        infer_allocations(context, functions.allocations);
+    }
+
+    void evaluate_constants(compilation_context& context, const analysis_functions& functions, std::size_t worker_count) {
+        evaluate(context, {}, worker_count);
+        finish_evaluation(context, functions, worker_count);
+        check_memory(context, worker_count);
         check_view_lifetimes(context);
+    }
+
+    void evaluate_constants(compilation_context& context, const analysis_functions& functions, incremental_analysis& cache, std::optional<std::size_t>& changed) {
+        cache.constants.update(context, changed, [&](auto local) {
+            if (local) {
+                for (std::size_t i = 0; i < context.files.size(); ++i) {
+                    if (i == *local) continue;
+                    auto& file = context.files[i];
+                    auto& previous = cache.saved[i];
+                    previous.evaluated.flows = std::move(file.evaluated.flows);
+                    file.evaluated = std::move(previous.evaluated);
+                    file.evaluation_steps = std::move(previous.steps);
+                    file.instances = std::move(previous.instances);
+                    for (auto& [owner, instances] : file.instances)
+                        for (auto& instance : instances) instance.evaluated.flows.clear();
+                }
+            }
+            evaluate(context, local);
+        });
+        cache.saved.clear();
+        finish_evaluation(context, functions, changed ? 1 : 0);
+        check_memory(context, cache, changed);
+        check_view_lifetimes(context, cache, changed);
     }
 }

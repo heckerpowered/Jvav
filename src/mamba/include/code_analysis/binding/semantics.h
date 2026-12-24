@@ -82,6 +82,7 @@ namespace mamba::detail {
         type_symbol bind_field_initializer(type_symbol owner, const substitutions& values);
         void bind_defaults(symbol_id function);
         bool argument_order(const call_expression& call, symbol_id id, std::vector<std::size_t>& order, bool diagnose);
+        bool try_bind_integer_constant(std::span<const syntax_node> nodes, member_range member);
         void bind(std::span<const syntax_node> nodes, member_range member, const substitutions* bindings = nullptr,
                   std::optional<node_id> through = {});
     };

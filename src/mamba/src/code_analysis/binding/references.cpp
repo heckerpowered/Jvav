@@ -4,6 +4,9 @@
 #include <code_analysis/parser/syntax_children.h>
 #include <messages.h>
 
+#include "file_jobs.h"
+#include "incremental_analysis.h"
+
 #include <algorithm>
 #include <deque>
 #include <set>
@@ -19,9 +22,17 @@ namespace mamba::detail {
             compilation_context& context;
             compilation_unit_result& file;
             const syntax_tree& tree;
-            indices globals;
+            global_variables globals;
             indices reported;
             indices explicit_copies;
+
+            // Only these signatures can participate in the fixed point.
+            // Symbol storage is stable until this reference pass returns.
+            struct result_source {
+                function_symbol* function;
+                bool bearing;
+            };
+            std::vector<result_source> results;
 
             void report(node_id node, message_id<0> message) {
                 if (reported.insert(node.index).second)
@@ -111,7 +122,7 @@ namespace mamba::detail {
                         } else local = true;
                     } else if (visit_alternatives(file, node, syntax, [&](node_id value) { work.emplace_back(value, slot); })) {
                         continue;
-                    } else if (id && id->file_index == file.scope.file_index && !globals.contains(id->index)) {
+                    } else if (id && id->file_index == file.scope.file_index && !globals.contains(file, id->index)) {
                         const auto& source = context[*id].value;
                         const auto& field = bound->operation;
                         const bool member = field && field->operation == token_kind::dot;
@@ -230,8 +241,7 @@ namespace mamba::detail {
                             }
                         } else {
                             const auto previous = pending.size();
-                            auto copy = syntax;
-                            visit_children(copy, [&](node_id& child) { pending.push_back(child); });
+                            visit_children(syntax, [&](node_id child) { pending.push_back(child); });
                             std::reverse(pending.begin() + previous, pending.end());
                         }
                     }
@@ -307,28 +317,17 @@ namespace mamba::detail {
                     } else if (const auto* end = std::get_if<return_statement>(&syntax); end && end->expression && !tree[*end->expression].ref_prefix)
                         escaping(*end->expression);
                     else if (const auto* thrown = std::get_if<throw_statement>(&syntax)) escaping(thrown->expression);
-                    auto copy = syntax;
-                    visit_children(copy, [&](node_id& child) { pending.push_back(child); });
+                    visit_children(syntax, [&](node_id child) { pending.push_back(child); });
                 }
             }
 
         public:
-            reference_analysis(compilation_context& context, compilation_unit_result& file) : context(context), file(file), tree(file.syntax.tree) {
-                if (file.syntax.has_errors() || tree.nodes.empty()) return;
-                for (auto member : std::get<compilation_unit>(tree[tree.root].value).members)
-                    if (std::holds_alternative<variable_declaration>(tree[member].value))
-                        if (auto id = file.symbol_for(member)) globals.insert(id->index);
-            }
+            reference_analysis(compilation_context& context, compilation_unit_result& file) : context(context), file(file), tree(file.syntax.tree) {}
 
             // A borrowed `object` can designate an uncopyable value. An
             // operation on it imposes a requirement on the actual argument,
             // including through aliases, returned references and overrides.
-            struct requirement {
-                enum action { copy, replace, whole_value, escape } operation;
-                type_symbol base = type_symbol::error;
-                requirement(action operation, type_symbol base = type_symbol::error) : operation(operation), base(base) {}
-                auto operator<=>(const requirement&) const = default;
-            };
+            using requirement = borrow_requirement;
             struct use {
                 reference_analysis* owner;
                 node_id node;
@@ -340,7 +339,7 @@ namespace mamba::detail {
                 std::vector<std::pair<use, requirement>> pending;
             };
 
-            void collect_requirements(requirements& work) {
+            void collect_requirements(borrow_sites& work) {
                 if (file.syntax.has_errors() || tree.nodes.empty()) return;
                 const auto& types = context.declarations;
                 for (const auto& symbol : file.symbols) {
@@ -349,7 +348,7 @@ namespace mamba::detail {
                     const auto& decl = std::get<function_declaration>(tree[fn->declaration].value);
                     if (decl.external() || !decl.patterns.empty() || !decl.body()) continue;
                     collect_escapes(*decl.body(), [&](node_id node) {
-                        work.pending.push_back({ { this, node }, requirement::escape });
+                        work.pending.push_back({ node, requirement::escape });
                     });
                 }
                 for (std::size_t i = 0; i < file.expressions.size(); ++i) {
@@ -360,10 +359,10 @@ namespace mamba::detail {
                     auto require = [&](node_id argument, requirement::action mode, bool erasing = false) {
                         const auto* input = file.expression_for(argument);
                         if (!input) return;
-                        if (types.erased(input->type)) work.pending.push_back({ { this, argument }, mode });
+                        if (types.erased(input->type)) work.pending.push_back({ argument, mode });
                         else if (is_struct_type(input->type) && types.native_definition(input->type).has_derived) {
                             if (!erasing && mode == requirement::copy) mode = requirement::whole_value;
-                            work.pending.push_back({ { this, argument }, { mode, input->type } });
+                            work.pending.push_back({ argument, { mode, input->type } });
                         }
                     };
                     if (value.transfer == value_transfer::copy) require(node, requirement::copy, value.conversion == implicit_conversion::interface_wrap);
@@ -377,7 +376,7 @@ namespace mamba::detail {
                         if (call->copy_construction && !call->arguments.empty()) {
                             auto source = call->arguments.front();
                             while (const auto* group = std::get_if<parenthesized_expression>(&tree[source].value)) source = group->expression;
-                            explicit_copies.insert(source.index);
+                            work.explicit_copies.insert(source.index);
                         }
                         const auto id = file.symbol_for(node);
                         const auto* fn = id ? std::get_if<function_symbol>(&context[*id].value) : nullptr;
@@ -388,13 +387,22 @@ namespace mamba::detail {
                                 if (parameter.reference || (j == 0 && call->method) || types.erased(parameter.type) ||
                                     types.contains_reference(parameter.type) ||
                                     (parameter.by_address() && is_struct_type(parameter.type) && types.native_definition(parameter.type).has_derived))
-                                    work.inputs[&parameter].push_back({ this, call->arguments[j] });
+                                    work.inputs.emplace_back(callee.parameters[j], call->arguments[j]);
                             }
                         };
                         connect(*fn);
                         for (const auto& [type, target] : fn->dispatch_targets)
                             connect(std::get<function_symbol>(context[target].value));
                     }
+                }
+            }
+
+            void connect_requirements(requirements& work, const borrow_sites& uses) {
+                explicit_copies = uses.explicit_copies;
+                for (const auto& [node, mode] : uses.pending) work.pending.push_back({ { this, node }, mode });
+                for (const auto& [id, node] : uses.inputs) {
+                    const auto& parameter = std::get<parameter_symbol>(context[id].value);
+                    work.inputs[&parameter].push_back({ this, node });
                 }
             }
 
@@ -478,14 +486,23 @@ namespace mamba::detail {
                     context.declarations.has_mutable_fields(param.type);
             }
 
-            bool run(bool diagnose) {
-                if (file.syntax.has_errors() || tree.nodes.empty()) return false;
-                bool changed = false;
+            void collect_results() {
+                if (file.syntax.has_errors() || tree.nodes.empty()) return;
                 for (auto& symbol : file.symbols) {
                     auto* fn = std::get_if<function_symbol>(&symbol.value);
                     if (!fn) continue;
                     const auto& decl = std::get<function_declaration>(tree[fn->declaration].value);
                     if (!decl.patterns.empty()) continue;
+                    const bool bearing = returns_borrow(*fn, decl);
+                    if (bearing || !decl.contracts.result_sources.parameters.empty() || !fn->overrides.empty())
+                        results.push_back({ fn, bearing });
+                }
+            }
+
+            bool run(bool diagnose) {
+                bool changed = false;
+                for (const auto [fn, bearing] : results) {
+                    const auto& decl = std::get<function_declaration>(tree[fn->declaration].value);
                     auto contract = decl.contracts.result_sources;
                     for (auto inherited : fn->overrides) {
                         const auto& requirement = context.function_syntax(inherited).contracts.result_sources;
@@ -495,7 +512,6 @@ namespace mamba::detail {
                             !std::ranges::all_of(contract.parameters, [&](auto i) { return std::ranges::contains(requirement.parameters, i); })))
                             report(fn->declaration, msg::ref_source_mismatch);
                     }
-                    const bool bearing = returns_borrow(*fn, decl);
                     if (!contract.parameters.empty()) {
                         if (diagnose && (!bearing || std::ranges::any_of(contract.parameters, [&](auto i) { return !valid_source(*fn, decl, i); }) ||
                             (contract.condition && (*contract.condition >= fn->parameters.size() ||
@@ -550,11 +566,28 @@ namespace mamba::detail {
         };
     }
 
-    void check_borrow_requirements(compilation_context& context, const restricted_copies& restrictions) {
+    void check_borrow_requirements(compilation_context& context, const restricted_copies& restrictions, std::size_t worker_count) {
+        std::vector<borrow_sites> sites;
+        check_borrow_requirements(context, restrictions, sites, {}, worker_count);
+    }
+
+    void check_borrow_requirements(compilation_context& context, const restricted_copies& restrictions, std::vector<borrow_sites>& sites, std::optional<std::size_t> changed, std::size_t worker_count) {
         std::vector<reference_analysis> analyses;
         analyses.reserve(context.files.size());
+        sites.resize(context.files.size());
+        for (auto& file : context.files) analyses.emplace_back(context, file);
+
+        // Collection only reads settled transfers and signatures. Connect
+        // the resulting edges in file order before propagating requirements.
+        auto collect = [&](std::size_t i) {
+            sites[i] = {};
+            analyses[i].collect_requirements(sites[i]);
+        };
+        if (changed) collect(*changed);
+        else for_each_file(context, worker_count, collect);
         reference_analysis::requirements work{ restrictions, {}, {}, {} };
-        for (auto& file : context.files) analyses.emplace_back(context, file).collect_requirements(work);
+        for (std::size_t i = 0; i < analyses.size(); ++i)
+            analyses[i].connect_requirements(work, sites[i]);
         while (!work.pending.empty()) {
             const auto [use, mode] = work.pending.back();
             work.pending.pop_back();
@@ -563,9 +596,14 @@ namespace mamba::detail {
     }
 
     void check_references(compilation_context& context) {
+        check_references(context, {});
+    }
+
+    void check_references(compilation_context& context, std::optional<std::size_t> changed_file) {
         // A struct nested in a heap object must not extend a scoped loan.
         // Check after specialization, when inferred field types are available.
         for (const auto& record : context.declarations.native_types) {
+            if (changed_file && record.file_index != *changed_file) continue;
             if (record.fields.empty() || record.closure_environment || record.file_index >= context.files.size()) continue;
             auto& file = context.files[record.file_index];
             const auto& tree = file.syntax.tree;
@@ -578,7 +616,8 @@ namespace mamba::detail {
         }
 
         std::vector<reference_analysis> analyses;
-        for (auto& file : context.files) analyses.emplace_back(context, file);
+        for (std::size_t i = 0; i < context.files.size(); ++i)
+            if (!changed_file || i == *changed_file) analyses.emplace_back(context, context.files[i]).collect_results();
         bool changed;
         do {
             changed = false;

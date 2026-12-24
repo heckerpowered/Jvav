@@ -551,7 +551,7 @@ namespace mamba::detail {
         const auto possible_operand = [&](token_kind op, bool left) {
             // The unknown operand may select an asymmetric operator overload.
             if (!context.lookup_operators(owner.file.scope, op, 2, std::span(&receiver.type, 1)).empty()) return true;
-            if (receiver.scalar && context.declarations.scalars[*receiver.scalar].distinct())
+            if (is_distinct_type(receiver.type))
                 return op == token_kind::double_equals || op == token_kind::bang_equals;
             if (op == token_kind::coalesce) return !left || is_optional(receiver.type);
             if (bind_binary(op, receiver.type, receiver.type)) return true;

@@ -23,7 +23,7 @@ namespace mamba::machine {
         // backed by a literal or a borrowed range travels as address + bytes.
         if (is_text(type)) return { usize_type, usize_type };
         if (!is_struct_type(type)) {
-            const auto scalar = register_type(type);
+            const auto scalar = register_type(context.declarations.representation(type));
             if (scalar == type_symbol::error) return {};
             return { scalar };
         }
@@ -41,7 +41,7 @@ namespace mamba::machine {
                 components.insert(components.end(), nested.begin(), nested.end());
                 continue;
             }
-            const auto scalar = register_type(field);
+            const auto scalar = register_type(context.declarations.representation(field));
             if (scalar == type_symbol::error) return {};
             // The private record convention returns every component through
             // a general register. Preserve the bits of a floating field.

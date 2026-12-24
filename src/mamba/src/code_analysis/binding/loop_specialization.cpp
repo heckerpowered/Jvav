@@ -41,15 +41,31 @@ namespace mamba::detail {
             }
             return true;
         }
+
+        // Container growth and cleanup must not invoke a replacement allocator
+        // or a user specialization that could invalidate the lending slots.
+        std::optional<std::size_t> bundled_vector(const compilation_context& context, const std::function<std::string_view(std::size_t)>& source) {
+            if (!context.declarations.namespaces.contains("std.collections")) return {};
+            std::optional<std::size_t> vector;
+            const auto library = all_library_sources();
+            for (const auto& file : context.files) {
+                if (!file.scope.name.starts_with("std.")) continue;
+                const auto text = source(file.scope.file_index);
+                auto it = std::ranges::find_if(library, [&](const auto& item) { return text == item.text; });
+                if (it == library.end()) return {};
+                if (std::string_view(it->path) == "stdlib/collections/vector.jvav") vector = file.scope.file_index;
+            }
+            return vector;
+        }
     }
 
-    void bind_loop_specializations(compilation_context& context, const std::function<std::string_view(std::size_t)>& source) {
+    void bind_loop_specializations(compilation_context& context, const std::function<std::string_view(std::size_t)>& source, std::span<const symbol_id> batches) {
+        context.vector_source = bundled_vector(context, source);
         auto& rules = context.loop_specializations;
         rules.clear();
-        for (const auto& [name, batch] : context.functions) {
+        for (const auto batch : batches) {
             const auto& declaration = context.function_syntax(batch);
             const auto& contracts = declaration.contracts;
-            if (!contracts.batch) continue;
             auto& owner = context.files[batch.file_index];
             const auto& scope = owner.scope;
             if (!original_dependencies(context, scope, source)) continue;

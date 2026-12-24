@@ -25,6 +25,8 @@ namespace mamba::detail {
         const compilation_context& context;
         const syntax_tree& tree;
         std::string_view source;
+        const file_semantics* owner = nullptr;
+        unsigned alias_depth = 0;
 
         const function_type_syntax* function_pattern(std::string_view spelling) const;
         // No match contributes no information. An error means that the
@@ -91,10 +93,19 @@ namespace mamba::detail {
     // Signatures are published immediately. Bodies are queued until no
     // active semantic binder borrows the defining file's syntax vector.
     class template_registry {
+        friend struct type_deduction;
     public:
         explicit template_registry(compilation_context& context) : context(context) {}
+        std::size_t instance_count() const { return count; }
+        // A single consumer may append plain records without publishing new
+        // callable symbols. The caller must discard its references before
+        // releasing this suffix of the native type table.
+        bool can_release_records(std::size_t first) const;
+        // If the suffix no longer matches, discard the binding session.
+        bool release_records(std::size_t first);
         void collect_concepts(file_binding& binding);
         void index_defaults(file_semantics& caller);
+        void index_defaults(std::span<file_binding*> files);
         type_symbol block_input(file_semantics& caller, type_symbol receiver, source_span method);
         struct specialized_method {
             symbol_id id;
@@ -124,8 +135,9 @@ namespace mamba::detail {
         std::optional<std::vector<std::string>> variant_fields(const namespace_scope& scope, std::string_view path) const;
         type_symbol common_enum(std::span<const type_symbol> members);
         bool has_record(const namespace_scope& scope, std::string_view name, bool* ambiguous = nullptr) const;
-        type_symbol record_type(const file_semantics& caller, std::string_view name, const substitutions* bindings, bool& ambiguous);
-        type_symbol construct(file_semantics& caller, const call_expression& call, const substitutions* bindings);
+        type_symbol record_type(const file_semantics& caller, std::string_view name, const substitutions* bindings, bool& ambiguous, type_argument* applied = nullptr);
+        std::optional<std::size_t> scalar_type(const file_semantics& caller, std::string_view name, const substitutions* bindings);
+        type_symbol construct(file_semantics& caller, const call_expression& call, const substitutions* bindings, type_argument& applied);
         void collect(std::size_t index, file_binding& binding);
         void publish();
         type_symbol indexed_iterator(type_symbol receiver);
@@ -151,6 +163,7 @@ namespace mamba::detail {
             bool record = false;
             bool is_class = false;
             std::size_t receiver_arguments = 0;
+            std::optional<scalar_kind> scalar{};
         };
 
         struct pattern {
@@ -184,6 +197,7 @@ namespace mamba::detail {
             std::vector<candidate> overloads;
             instance_list instances;
             std::vector<std::pair<arguments, type_symbol>> records;
+            std::vector<std::pair<arguments, type_argument>> aliases;
         };
         struct request {
             definition declaration;
@@ -244,7 +258,8 @@ namespace mamba::detail {
         void register_override(symbol_id method, symbol_id inherited, type_symbol type);
         bool implements(const interface_entry& entry, type_symbol type, substitutions& types, bool& explicit_match);
         bool check_interface(file_semantics& owner, const substitutions& values, type_symbol type, source_span bound);
-        std::vector<default_match> find_defaults(file_semantics& caller, type_symbol receiver, std::string_view name);
+        void index_defaults(file_semantics& caller, const std::set<type_symbol>& types);
+        std::vector<default_match> find_defaults(file_semantics& caller, type_symbol receiver, std::optional<std::string_view> name);
         std::vector<symbol_id> probing_calls;
         using atoms = std::set<std::string>;
         struct constraint_check {
@@ -282,6 +297,8 @@ namespace mamba::detail {
         bool complete_record_arguments(const candidate& primary, arguments& actual);
         std::optional<symbol_id> instantiate_selected(file_semantics& caller, const call_expression& call, symbol_id primary, const substitutions* bindings, arguments actual, bool* rejected = nullptr, const substitutions* enclosing = nullptr);
         arguments receiver_arguments(type_symbol receiver) const;
+        std::string applied_name(const std::string& name, const arguments& actual, std::size_t slot) const;
+        type_argument apply_type(family& group, const std::string& name, arguments actual);
         type_symbol instantiate_record(family& group, const std::string& name, arguments actual);
         bool constant_argument(pattern& result, const pattern& parameter, const bound_expression& value);
         bool explicit_argument(pattern& result, const pattern& parameter, file_semantics& caller, node_id node, const substitutions* bindings);

@@ -459,7 +459,7 @@ namespace mamba::codegen {
             return copy_reference_result(target, source, destination);
         };
         if (kind == cast_kind::convert) {
-            require_value(matches, bad_cast);
+            require_value(matches, bad_cast, argument);
             return convert();
         }
         return emit_checked_result(target, matches, convert);

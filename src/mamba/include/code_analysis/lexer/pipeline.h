@@ -52,6 +52,10 @@ namespace mamba {
         // Consume the current token. Throws std::logic_error if peek() is empty.
         token take();
 
+        // Original columns for this delivery, independent of cursor position.
+        // A lookahead token carried from a prior chunk is not included again.
+        [[nodiscard]] const lexed_chunk& input_chunk() const { return chunk; }
+
     private:
         friend class detail::lexer_pipeline;
 

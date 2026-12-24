@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <limits>
 
 namespace mamba::codegen {
     void record_optimization(llvm_debug_report& report, const llvm::DebugLoc& location, llvm_debug_change change) {
@@ -17,8 +18,8 @@ namespace mamba::codegen {
         else lines.try_emplace(location.getLine(), change);
     }
 
-    debug_info::debug_info(llvm::Module& module, const compilation_context& compilation, std::size_t index, const std::string& path, bool optimized) :
-        module(module), symbols(module), compilation(compilation), tree(compilation.files[index].syntax.tree), lines(compilation.files[index].syntax.lexical.line_starts), optimized(optimized) {
+    debug_info::debug_info(llvm::Module& module, const compilation_context& compilation, std::size_t index, const std::string& path, bool optimized, exception_breakpoints exceptions) :
+        module(module), symbols(module), compilation(compilation), tree(compilation.files[index].syntax.tree), lines(compilation.files[index].syntax.lexical.line_starts), optimized(optimized), exceptions(exceptions) {
         const auto absolute = std::filesystem::absolute(path).lexically_normal();
         file = symbols.createFile(absolute.filename().string(), absolute.parent_path().string());
         module.setSourceFileName(absolute.string());
@@ -93,6 +94,156 @@ namespace mamba::codegen {
         builder.SetCurrentDebugLocation(location(span, scope_at(span.offset)));
     }
 
+    namespace {
+        constexpr llvm::StringLiteral site_marker = ".jvav.debug.site";
+        constexpr llvm::StringLiteral decoder_name = ".jvav.debug.exception";
+    }
+
+    llvm::Function* debug_info::exception_hook(llvm::StringRef prefix, source_span span) {
+        const auto name = prefix.str() + std::to_string(span.offset);
+        auto* hook = llvm::Function::Create(llvm::FunctionType::get(llvm::Type::getVoidTy(module.getContext()), false), llvm::GlobalValue::InternalLinkage, name, module);
+        hook->addFnAttr(llvm::Attribute::NoInline);
+        const auto start = line(span.offset);
+        auto* type = symbols.createSubroutineType(symbols.getOrCreateTypeArray({nullptr}));
+        auto* scope = symbols.createFunction(file, hook->getName(), hook->getName(), file, start, type, start, llvm::DINode::FlagArtificial, llvm::DISubprogram::SPFlagDefinition | llvm::DISubprogram::SPFlagLocalToUnit);
+        hook->setSubprogram(scope);
+        llvm::IRBuilder<> ir(llvm::BasicBlock::Create(module.getContext(), "entry", hook));
+        ir.SetCurrentDebugLocation(location(span, scope));
+        // Give LLDB a source-mapped instruction without trapping outside a debugger.
+        ir.CreateIntrinsic(llvm::Intrinsic::sideeffect, llvm::ArrayRef<llvm::Type*>{}, {});
+        ir.CreateRetVoid();
+        return hook;
+    }
+
+    llvm::Value* debug_info::check_failure(llvm::IRBuilder<>& ir, std::int32_t code, source_span span) {
+        return record_exception(ir, ir.getInt32(code), span, code, 1, true);
+    }
+
+    llvm::Value* debug_info::raise(llvm::IRBuilder<>& ir, llvm::Value* code, source_span span, std::int32_t first, std::size_t count) {
+        return record_exception(ir, code, span, first, count, false);
+    }
+
+    llvm::Value* debug_info::record_exception(llvm::IRBuilder<>& ir, llvm::Value* code, source_span span, std::int32_t first, std::size_t count, bool check) {
+        if (exceptions == exception_breakpoints::none) return code;
+        llvm::IRBuilderBase::InsertPointGuard guard(ir);
+        mark(ir, span);
+        if (exceptions == exception_breakpoints::selectable || exceptions == exception_breakpoints::all || (exceptions == exception_breakpoints::runtime && check))
+            ir.CreateCall(exception_hook(check ? "__jvav_debug_check_" : "__jvav_debug_throw_", span));
+        if (exceptions != exception_breakpoints::uncaught && exceptions != exception_breakpoints::selectable) return code;
+        if (auto* constant = llvm::dyn_cast<llvm::ConstantInt>(code)) {
+            first = constant->getSExtValue();
+            count = 1;
+        }
+        auto* i32 = ir.getInt32Ty();
+        auto marker = module.getOrInsertFunction(site_marker, i32, i32, i32, i32, ir.getPtrTy());
+        return ir.CreateCall(marker, {code, ir.getInt32(first), ir.getInt32(count), exception_hook("__jvav_debug_uncaught_", span)});
+    }
+
+    void debug_info::declare_exception_decoder(llvm::Module& module) {
+        auto* i32 = llvm::Type::getInt32Ty(module.getContext());
+        module.getOrInsertFunction(decoder_name, i32, i32, llvm::Type::getInt1Ty(module.getContext()));
+    }
+
+    llvm::Value* debug_info::caught_code(llvm::IRBuilder<>& ir, llvm::Value* status) {
+        auto* decode = ir.GetInsertBlock()->getModule()->getFunction(decoder_name);
+        return decode ? ir.CreateCall(decode, {status, ir.getFalse()}) : status;
+    }
+
+    llvm::Value* debug_info::uncaught_code(llvm::IRBuilder<>& ir, llvm::Value* status) {
+        auto& module = *ir.GetInsertBlock()->getModule();
+        if (!module.getFunction(site_marker)) return status;
+        // The linker drops unused declarations from the worker modules.
+        declare_exception_decoder(module);
+        auto* entry = ir.GetInsertBlock()->getParent();
+        auto* check = ir.GetInsertBlock();
+        auto* failed = llvm::BasicBlock::Create(module.getContext(), "failed", entry);
+        auto* join = llvm::BasicBlock::Create(module.getContext(), "status", entry);
+        ir.CreateCondBr(ir.CreateIsNull(status), join, failed);
+        ir.SetInsertPoint(failed);
+        auto* code = ir.CreateCall(module.getFunction(decoder_name), {status, ir.getTrue()});
+        ir.CreateBr(join);
+        ir.SetInsertPoint(join);
+        auto* result = ir.CreatePHI(ir.getInt32Ty(), 2);
+        result->addIncoming(status, check);
+        result->addIncoming(code, failed);
+        return result;
+    }
+
+    // Exception codes are positive and local to the linked program. Reserve a
+    // negative range per site after linking the worker modules. This preserves
+    // the i32 slots used by calls and suspended tasks, including simultaneous
+    // failures with the same enum value. Only handlers and entry points decode.
+    void debug_info::link_exception_sites(llvm::Module& module) {
+        auto* marker = module.getFunction(site_marker);
+        auto* decode = module.getFunction(decoder_name);
+        if (!marker || !decode) {
+            // A library without a handler or an entry point needs no site IDs.
+            for (auto* declaration : {marker, decode}) {
+                if (!declaration) continue;
+                while (!declaration->use_empty()) {
+                    auto* call = llvm::cast<llvm::CallInst>(declaration->user_back());
+                    call->replaceAllUsesWith(call->getArgOperand(0));
+                    call->eraseFromParent();
+                }
+                declaration->eraseFromParent();
+            }
+            return;
+        }
+        decode->setLinkage(llvm::GlobalValue::InternalLinkage);
+        auto block = [&](const char* name) { return llvm::BasicBlock::Create(module.getContext(), name, decode); };
+        llvm::IRBuilder<> ir(block("entry"));
+        auto* status = decode->getArg(0);
+        auto* plain = block("plain");
+        auto* lookup = block("lookup");
+        ir.CreateCondBr(ir.CreateICmpSLT(status, ir.getInt32(0)), lookup, plain);
+        ir.SetInsertPoint(plain);
+        ir.CreateRet(status);
+        ir.SetInsertPoint(lookup);
+        auto* dispatch = ir.CreateSwitch(status, plain);
+        std::uint64_t used = 0;
+        while (!marker->use_empty()) {
+            auto* call = llvm::cast<llvm::CallInst>(marker->user_back());
+            auto* code = call->getArgOperand(0);
+            auto* first = llvm::cast<llvm::ConstantInt>(call->getArgOperand(1));
+            const auto count = llvm::cast<llvm::ConstantInt>(call->getArgOperand(2))->getZExtValue();
+            auto* hook = llvm::cast<llvm::Function>(call->getArgOperand(3));
+            used += count;
+            if (used > std::numeric_limits<std::int32_t>::max()) {
+                call->replaceAllUsesWith(code);
+                call->eraseFromParent();
+                continue;
+            }
+            auto* base = ir.getInt32(-used);
+            llvm::IRBuilder<> origin(call);
+            auto* ordinal = origin.CreateSub(code, first);
+            auto* tagged = origin.CreateAdd(base, ordinal);
+            if (!llvm::isa<llvm::ConstantInt>(code))
+                tagged = origin.CreateSelect(origin.CreateICmpULT(ordinal, ir.getInt32(count)), tagged, code);
+            call->replaceAllUsesWith(tagged);
+            call->eraseFromParent();
+
+            auto* site = block("site");
+            if (count == 1) dispatch->addCase(base, site);
+            else {
+                // A dynamic throw can select any member of a large enum.
+                auto* range = block("range");
+                ir.SetInsertPoint(range);
+                ir.CreateCondBr(ir.CreateICmpULT(ir.CreateSub(status, base), ir.getInt32(count)), site, dispatch->getDefaultDest());
+                dispatch->setDefaultDest(range);
+            }
+            auto* notify = block("uncaught");
+            auto* result = block("decoded");
+            ir.SetInsertPoint(site);
+            ir.CreateCondBr(decode->getArg(1), notify, result);
+            ir.SetInsertPoint(notify);
+            ir.CreateCall(hook);
+            ir.CreateBr(result);
+            ir.SetInsertPoint(result);
+            ir.CreateRet(ir.CreateAdd(first, ir.CreateSub(status, base)));
+        }
+        marker->eraseFromParent();
+    }
+
     void debug_info::begin_function(llvm::Function& target, std::optional<symbol_id> id, std::span<const symbol_id> parameters, const control_flow_graph& graph) {
         std::vector<llvm::Metadata*> signature;
         signature.push_back(id ? describe(std::get<function_symbol>(compilation[*id].value).return_type) : nullptr);
@@ -164,6 +315,8 @@ namespace mamba::codegen {
             result = symbols.createBasicType(name, 8, llvm::dwarf::DW_ATE_boolean);
         } else if (is_floating(type)) {
             result = symbols.createBasicType(name, stride(type) * 8, llvm::dwarf::DW_ATE_float);
+        } else if (is_distinct_type(type)) {
+            result = symbols.createTypedef(describe(compilation.declarations.representation(type)), name, file, 0, file);
         } else if (is_enum_type(type)) {
             std::vector<llvm::Metadata*> members;
             for (const auto& member : compilation.declarations.definition(type).members)

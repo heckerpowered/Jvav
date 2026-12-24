@@ -5,6 +5,25 @@
 #include <functional>
 
 namespace mamba::detail {
+    // Only a loan or a transfer involving local storage needs to distinguish
+    // global variables. Symbol indices are dense and stable during these passes.
+    class global_variables {
+        mutable std::vector<bool> members;
+
+    public:
+        bool contains(const compilation_unit_result& file, std::size_t index) const {
+            if (members.empty()) {
+                members.resize(file.symbols.size());
+                const auto& tree = file.syntax.tree;
+                for (auto node : std::get<compilation_unit>(tree[tree.root].value).members) {
+                    if (!std::holds_alternative<variable_declaration>(tree[node].value)) continue;
+                    if (auto id = file.symbol_for(node)) members[id->index] = true;
+                }
+            }
+            return members[index];
+        }
+    };
+
     // Route a transfer at the point it occurs. Later operands in the
     // containing expression do not contribute to the state at the exit.
     template<class State>

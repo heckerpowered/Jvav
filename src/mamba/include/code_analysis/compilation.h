@@ -115,7 +115,12 @@ namespace mamba {
         std::unordered_map<std::size_t, pointer_limit> pointer_limits;
         std::set<std::size_t> pointer_origins;
 
+        // Settled proofs belong to a single evaluated body, including a
+        // particular specialization of a function with constant inputs.
+        std::set<std::size_t> proven_span_indices;
+
         void clear_pointer_checks() {
+            proven_span_indices.clear();
             pointer_limits.clear();
             pointer_origins.clear();
         }
@@ -185,7 +190,16 @@ namespace mamba {
         constant_array arguments;
     };
 
+    struct native_symbol_attributes {
+        source_span site{};
+        std::string section;
+        std::string export_name;
+        bool keep = false;
+    };
+
     struct compilation_unit_result {
+        // Indexed by the source name offset, like reflected annotations.
+        std::unordered_map<std::size_t, native_symbol_attributes> native_symbols;
         std::unordered_map<std::size_t, std::vector<bound_annotation>> annotations;
         // Editors need the category after binding, not the descriptor's fields
         // or the values of compile-time sequences.
@@ -401,7 +415,7 @@ namespace mamba {
 
     [[nodiscard]] std::vector<detailed_diagnostic_view> detailed_diagnostics_for(const compilation_unit_result& result);
 
-    namespace detail { struct closure_plan; }
+    namespace detail { struct closure_plan; struct allocation_summaries; }
 
     struct compilation_context {
         c_header_calls c_calls;
@@ -418,6 +432,8 @@ namespace mamba {
             symbol_id batch;
         };
         std::vector<loop_specialization> loop_specializations;
+        // Available only with the bundled collection and allocation semantics.
+        std::optional<std::size_t> vector_source;
         declaration_index declarations;
         std::map<std::string, machine::target, std::less<>> machines;
         std::map<std::string, machine::overload_set, std::less<>> machine_functions;
@@ -436,6 +452,7 @@ namespace mamba {
             symbol_id deallocate;
         };
         std::optional<heap_provider> heap;
+        std::shared_ptr<const detail::allocation_summaries> allocations;
         std::map<type_symbol, symbol_id> class_destructors;
         std::map<type_symbol, symbol_id> copy_constructors;
         std::map<type_symbol, symbol_id> move_constructors;

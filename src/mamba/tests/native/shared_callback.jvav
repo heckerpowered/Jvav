@@ -1,0 +1,33 @@
+import std.collections
+import std.concurrency.atomic
+
+// The only entry into concurrent code is a callback passed to an external
+// function. Neither a named thread API nor a shared-view import is required.
+extern "C" { fun launch(worker: extern "C" (index: int) -> int): int }
+var drops = atomic<int>(0)
+class value(val n: int) {
+    ~value() { discard drops.fetch_add(1) }
+}
+class pair(val a: value, val b: value)
+val roots = vector<pair>()
+
+fun work(id: int): int {
+    val list = vector<pair>()
+    for (var k = 0; k < 8; k += 1) {
+        for (var i = 0; i < 1024; i += 1) list.push_back(roots[0])
+        if (list[id as usize].b.n != 42) return 1
+        list.clear()
+    }
+    return 0
+}
+
+fun main(): int {
+    for (var k = 0; k < 3; k += 1) {
+        roots.push_back(pair(value(41), value(42)))
+        if (unsafe launch(work) != 0) return 2
+        if (drops.load() != k * 2) return 3
+        roots.clear()
+        if (drops.load() != k * 2 + 2) return 4
+    }
+    return 0
+}

@@ -55,6 +55,7 @@ namespace mamba::machine {
                   machine.architecture != "aarch64_darwin" && machine.architecture != "aarch64_windows"))) return false;
             const auto boundary = exported || context.function_syntax(id).external();
             auto supports = [&](type_symbol type) {
+                type = context.declarations.representation(type);
                 if (!native) return supports_scalar(type, machine);
                 if (boundary && register_type(type) == type_symbol::error) return false;
                 const auto components = value_components(context, type);
@@ -70,7 +71,7 @@ namespace mamba::machine {
                     if (!native || !supports(usize_type) || value_components(context, parameter.type).empty()) return false;
                     continue;
                 }
-                if (parameter.borrow != borrow_kind::none && (!native || !has_native_scalar_layout(parameter.type))) return false;
+                if (parameter.borrow != borrow_kind::none && (!native || !has_native_scalar_layout(context.declarations.representation(parameter.type)))) return false;
                 if (!supports(parameter.type)) return false;
             }
             return true;
@@ -101,6 +102,7 @@ namespace mamba::machine {
             }
 
             unsigned storage_width(type_symbol type) const {
+                type = context.declarations.representation(type);
                 return scalar_width(object ? register_type(type) : type);
             }
 
@@ -135,6 +137,7 @@ namespace mamba::machine {
             // Truncation is observable before a comparison, shift or subsequent cast.
             integer normalize(integer input, type_symbol type) {
                 if (!object) return input;
+                type = context.declarations.representation(type);
                 const auto bits = type == type_symbol::boolean ? 1u : integer_width(type);
                 if (!bits || bits >= 32) return input;
                 const bool sign = is_integer(type) && !is_unsigned_integer(type);
@@ -142,6 +145,8 @@ namespace mamba::machine {
             }
 
             integer convert(integer input, type_symbol from, type_symbol to) {
+                from = context.declarations.representation(from);
+                to = context.declarations.representation(to);
                 if (from == to || (is_text(from) && is_string_view(to))) return input;
                 const auto width = storage_width(to);
                 if (!width || input.empty()) unsupported();
@@ -292,6 +297,7 @@ namespace mamba::machine {
             }
 
             unsigned memory_bits(type_symbol type) const {
+                type = context.declarations.representation(type);
                 if (type == type_symbol::boolean) return 8;
                 if (is_enum_type(type)) return 32;
                 if (!has_native_scalar_layout(type)) unsupported();
@@ -317,6 +323,7 @@ namespace mamba::machine {
             }
 
             integer load(value_id address, type_symbol type) {
+                type = context.declarations.representation(type);
                 if (is_struct_type(type)) {
                     const auto& fields = context.declarations.native_definition(type).fields;
                     const auto layout = context.declarations.layout_of(type);
@@ -422,6 +429,7 @@ namespace mamba::machine {
             }
 
             integer constant(const constant_value& value, type_symbol type) {
+                type = context.declarations.representation(type);
                 if (const auto* text = std::get_if<constant_string>(&value)) {
                     if (object && is_pointer(type)) {
                         const auto unit = stride(pointee(type));
@@ -527,7 +535,7 @@ namespace mamba::machine {
                         unsupported();
                     }
                     if (bound->converted_type() != bound->type && value_components(context, bound->converted_type()).empty()) unsupported();
-                } else if (!supports_scalar(bound->converted_type(), machine) || !supports_scalar(bound->type, machine)) {
+                } else if (!supports_scalar(context.declarations.representation(bound->converted_type()), machine) || !supports_scalar(context.declarations.representation(bound->type), machine)) {
                     unsupported();
                 }
                 if (!std::holds_alternative<std::monostate>(bound->constant)) return constant(bound->converted_constant(), bound->converted_type());
@@ -785,7 +793,7 @@ namespace mamba::machine {
                     if (const auto it = file.source.indirect_calls.find(node.index); it != file.source.indirect_calls.end())
                         return emit_indirect(file, bindings, *call, it->second);
                     const auto callee = file.symbol_for(node);
-                    if (!callee && bound->scalar) return expression(file, bindings, call->arguments.front());
+                    if (bound->distinct_construction) return expression(file, bindings, call->arguments.front());
                     if (object && call->instruction == instruction_kind::text_as_bytes) return text_call(file, bindings, *call, bound->type);
                     if (!callee && is_struct_type(bound->type)) {
                         if (call->instruction == instruction_kind::span_array) {
@@ -899,7 +907,8 @@ namespace mamba::machine {
                     for (const auto param : context.runtime_parameters(id)) {
                         const auto& p = std::get<parameter_symbol>(context[param].value);
                         const auto& location = layout.locations.at(i++);
-                        const bool narrow = p.type == type_symbol::boolean || (is_integer(p.type) && integer_width(p.type) < 32);
+                        const auto type = context.declarations.representation(p.type);
+                        const bool narrow = type == type_symbol::boolean || (is_integer(type) && integer_width(type) < 32);
                         if (!p.by_address() && narrow && location.position >= limit) {
                             throw std::invalid_argument(language(msg::machine_entry, context[id].name));
                         }
@@ -912,14 +921,14 @@ namespace mamba::machine {
                 const encoder metadata(code, machine, language);
                 std::vector<type_symbol> types;
                 for (const auto param : signature.parameters) {
-                    const auto type = register_type(param);
+                    const auto type = register_type(context.declarations.representation(param));
                     if (type == type_symbol::error) unsupported();
                     types.push_back(type);
                 }
                 auto result = classify_arguments(metadata, language, types);
                 const auto limit = metadata.property("argument_register_count", { 0 });
                 for (std::size_t i = 0; i < types.size(); ++i) {
-                    const auto param = signature.parameters[i];
+                    const auto param = context.declarations.representation(signature.parameters[i]);
                     const bool narrow = param == type_symbol::boolean || (is_integer(param) && integer_width(param) < 32);
                     if (narrow && result.locations[i].position >= limit) unsupported();
                 }
@@ -954,7 +963,7 @@ namespace mamba::machine {
             }
 
             integer emit_native_call(call_target target, const argument_layout& placements, type_symbol type, const std::vector<integer>& args) {
-                native_call call{ std::move(target), {}, {}, type == type_symbol::real };
+                native_call call{ std::move(target), {}, {}, context.declarations.representation(type) == type_symbol::real };
                 code.frame->outgoing_bytes = std::max(code.frame->outgoing_bytes, placements.stack_bytes);
                 std::optional<unsigned> storage;
                 if (placements.indirect_result) {
@@ -1280,6 +1289,7 @@ namespace mamba::machine {
                 const auto left = scalar(expression(file, bindings, *yes));
                 const auto right = scalar(expression(file, bindings, *no));
                 const auto result = code.create({ bits });
+                type = context.declarations.representation(type);
                 code.steps.emplace_back(operation{ "select", result, left, right, type, type, type_symbol::error, false, condition });
                 return integer{ result };
             }
@@ -1383,7 +1393,7 @@ namespace mamba::machine {
                     const encoder metadata(code, machine, language);
                     auto& frame = code.frame.emplace();
                     frame.call_relocation = metadata.property("call_relocation");
-                    frame.floating = function.return_type == type_symbol::real;
+                    frame.floating = context.declarations.representation(function.return_type) == type_symbol::real;
                     const auto placements = layout(entry);
                     if (placements.indirect_result) {
                         const auto& location = placements.locations.front();

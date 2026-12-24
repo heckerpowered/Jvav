@@ -97,7 +97,45 @@ fun main(): int {
     reject("fun bad(value: int?): int = value", "expected int")
     reject("fun bad(value: int?): int = value.length", "has no member")
     reject('fun bad(): int? = "text"', "expected int?")
-    reject("fun work() {} fun bad(): int? = try? work()", "try? requires")
+    reject("fun work() {} fun bad(): int? = try? work()", "expected int?")
+    reject("fun work() {} fun bad() { val result = try? work() }", "a variable cannot have type void")
+    reject("fun work() {} fun bad() { try? work() ?: work() }", "stored in an optional")
+    run("""
+enum Failure { failed }
+var calls = 0
+fun work(fail: bool) {
+    calls += 1
+    if (fail) throw Failure.failed
+    calls += 10
+}
+noexcept fun ignore(fail: bool) { try? work(fail) }
+fun main(): int {
+    ignore(true)
+    if (calls != 1) return 1
+    ignore(false)
+    if (calls != 12) return 2
+    try {
+        try? work(true)
+        try work(true)
+        return 3
+    } catch (Failure.failed) {
+        if (calls != 14) return 4
+    }
+    return 0
+}
+""")
+    run("""
+enum Failure { failed }
+constexpr fun work(fail: bool) {
+    if (fail) throw Failure.failed
+}
+consteval fun check(): int {
+    try? work(true)
+    try? work(false)
+    return 42
+}
+fun main(): int = check()
+""", status=42)
     run("""
 struct Point(val x: int, val y: int)
 class Box(var number: int) {

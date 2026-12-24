@@ -96,15 +96,21 @@ namespace mamba {
     }
 
     namespace {
+        source_span declaration_name(const syntax_node& node) {
+            if (const auto* fn = std::get_if<function_declaration>(&node.value)) return fn->name;
+            if (const auto* scalar = std::get_if<scalar_declaration>(&node.value)) return scalar->name;
+            return std::get<native_type_declaration>(node.value).name;
+        }
+
         std::string declaration_title(const syntax_node& node, std::string_view text,
                                       std::span<const machine::operand> operands) {
             const auto* fn = std::get_if<function_declaration>(&node.value);
             const auto* record = std::get_if<native_type_declaration>(&node.value);
-            const auto& patterns = fn ? fn->patterns : record->patterns;
+            const auto& patterns = fn ? fn->patterns : record ? record->patterns : std::get<scalar_declaration>(node.value).patterns;
             std::string title;
             if (fn && !fn->machine_target.empty()) title = fn->machine_target + ".";
             if (fn && fn->owner.length) title += std::string(fn->owner.text(text)) + ".";
-            title += (fn ? fn->name : record->name).text(text);
+            title += declaration_name(node).text(text);
             if (!patterns.empty()) {
                 title += '<';
                 for (std::size_t j = 0; j < patterns.size(); ++j) {
@@ -154,7 +160,7 @@ namespace mamba {
             const auto& file = context.files[site.file_index];
             const auto& node = file.syntax.tree.nodes[site.node_index];
             const auto* fn = std::get_if<function_declaration>(&node.value);
-            const auto name = fn ? fn->name : std::get<native_type_declaration>(node.value).name;
+            const auto name = declaration_name(node);
             const auto info = file.template_definitions.find(site.node_index);
             auto label = selected ? msg::selected_overload : msg::candidate_overload;
             if (info != file.template_definitions.end()) {
@@ -267,7 +273,7 @@ namespace mamba {
             if (i == 3) {
                 const auto& node = context.files[candidate.file_index].syntax.tree.nodes[candidate.node_index];
                 const auto* fn = std::get_if<function_declaration>(&node.value);
-                const auto name = fn ? fn->name : std::get<native_type_declaration>(node.value).name;
+                const auto name = declaration_name(node);
                 const auto label = fn && !fn->machine_target.empty() ? msg::more_overloads : msg::template_more_candidates;
                 result.related.push_back({ candidate.file_index, name,
                     language(label, std::to_string(diagnostic.candidates.size() - i)) });

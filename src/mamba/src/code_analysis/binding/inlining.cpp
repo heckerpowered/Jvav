@@ -79,14 +79,14 @@ namespace mamba::detail {
         }
     } // namespace
 
-    void plan_inlining(compilation_context& context) {
+    void plan_inlining(compilation_context& context, std::span<const symbol_id> definitions) {
         context.inline_order.clear();
         std::vector<function> graph;
         std::vector<std::size_t> roots;
         std::unordered_map<std::string_view, std::size_t> indices;
-        for (const auto& [name, id] : context.functions) {
+        for (const auto id : definitions) {
             const auto& syntax = context.function_syntax(id);
-            if (!syntax.patterns.empty() || !syntax.body() || syntax.evaluation == evaluation_policy::immediate || syntax.inlining == inline_policy::none) continue;
+            if (!syntax.patterns.empty() || syntax.evaluation == evaluation_policy::immediate || syntax.inlining == inline_policy::none) continue;
             indices.emplace(context.linkage_name(id), graph.size());
             roots.push_back(graph.size());
             graph.push_back({ id, syntax.inlining == inline_policy::required, {}, {} });

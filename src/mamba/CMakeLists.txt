@@ -88,7 +88,7 @@ if(remainder)
     message(FATAL_ERROR "MAMBA_FREESTANDING_HEAP_BYTES must be a multiple of 4096")
 endif()
 set(windows_root "${CMAKE_CURRENT_SOURCE_DIR}/../stdlib/system/windows")
-file(GLOB windows_sources CONFIGURE_DEPENDS "${windows_root}/*.jvav" "${windows_root}/headers/*.jvav")
+file(GLOB windows_sources CONFIGURE_DEPENDS "${windows_root}/*.jvav" "${windows_root}/headers/*.jvav" "${windows_root}/wdk/*.jvav")
 set(windows_modules "")
 foreach(source IN LISTS windows_sources)
     file(RELATIVE_PATH header "${windows_root}" "${source}")
@@ -109,18 +109,24 @@ foreach(platform IN ITEMS linux darwin android ios uefi)
 endforeach()
 set(library_entries "")
 foreach(module IN ITEMS
-    algorithm/algorithm algorithm/ordering algorithm/ranges ascii/ascii atomic/atomic bit/bit build/project functional/functional
-    crypto/primitives crypto/field25519 crypto/field25519.extension crypto/x25519
-    crypto/aes crypto/sha2 crypto/sha3 crypto/ed25519 crypto/mlkem crypto/mldsa
-    crypto/hmac crypto/hkdf crypto/tls13 crypto/aes_gcm crypto/aes_ccm
-    crypto/chacha20 crypto/poly1305 crypto/chacha20_poly1305
-    crypto/nist crypto/rsa crypto/hybrid
-    crypto/x509/der crypto/x509/pem crypto/x509/keys crypto/x509/certificate crypto/x509/constraints crypto/x509/path
-    crypto/random crypto/random_posix crypto/random_mobile crypto/random_windows crypto/keygen
+    algorithm/algorithm algorithm/ordering algorithm/ranges build/project functional/functional
+    build/artifacts build/images build/link link/symbols image/buffer image/fat image/iso
+    cryptography/primitives/primitives cryptography/primitives/field25519 cryptography/primitives/field25519.extension
+    cryptography/primitives/x25519
+    cryptography/primitives/aes cryptography/primitives/sha2 cryptography/primitives/sha3
+    cryptography/primitives/ed25519 cryptography/primitives/mlkem cryptography/primitives/mldsa
+    cryptography/primitives/hmac cryptography/primitives/hkdf cryptography/primitives/tls13
+    cryptography/primitives/aes_gcm cryptography/primitives/aes_ccm
+    cryptography/primitives/chacha20 cryptography/primitives/poly1305 cryptography/primitives/chacha20_poly1305
+    cryptography/primitives/nist cryptography/primitives/rsa cryptography/primitives/hybrid
+    cryptography/primitives/x509/der cryptography/primitives/x509/pem cryptography/primitives/x509/keys
+    cryptography/primitives/x509/certificate cryptography/primitives/x509/constraints cryptography/primitives/x509/path
+    cryptography/primitives/random cryptography/primitives/random_posix cryptography/primitives/random_mobile
+    cryptography/primitives/random_windows cryptography/primitives/keygen
     cryptography/storage cryptography/bytes cryptography/hash cryptography/mac
     cryptography/random cryptography/aead cryptography/keys cryptography/x25519.extension
     cryptography/ecdh cryptography/verify cryptography/ml_kem cryptography/ml_dsa
-    collections/vector collections/maps collections/tree collections/queues collections/list collections/bit_set sequence/sequence
+    collections/vector collections/maps collections/tree collections/queues collections/list collections/bit_set collections/sequence
     format/integer format/print intrinsic/intrinsic
     intrinsic/architecture intrinsic/aarch64/aarch64 intrinsic/aarch64/abi
     intrinsic/aarch64/atomic intrinsic/aarch64/cpu_feature intrinsic/aarch64/floating
@@ -128,16 +134,32 @@ foreach(module IN ITEMS
     intrinsic/aarch64/branch
     intrinsic/x86_64/cpu_feature intrinsic/jvm/instructions intrinsic/msil/instructions
     memory/pages_posix memory/pages_mobile memory/pages_windows memory/pages_provider
-    math/integer math/floating math/hosted memory/bytes memory/span memory/resource memory/allocator memory/indirect meta/meta net/tcp net/device net/posix net/darwin net/linux net/windows
-    net/wire net/hostname net/dns net/dns_hosted net/dns_posix net/dns_windows
-    net/host_darwin net/host_linux net/host_windows net/resolver net/certificates
-    net/stream net/client net/server net/http net/response
-    net/tls/record net/tls/handshake net/tls/hello net/tls/authentication
-    net/tls/state net/tls/exchange net/tls/traffic
-    async/async coroutine/coroutine numeric/conversion random/random testing/testing testing/runner vulkan/shader
+    math/integer math/floating math/hosted math/conversion math/bit math/random math/distribution math/complex
+    memory/bytes memory/span memory/resource memory/allocator memory/indirect memory/buffer meta/meta
+    network/tcp network/device network/posix network/darwin network/linux network/windows
+    network/wire network/hostname network/dns network/dns_hosted network/dns_posix network/dns_windows
+    network/host_darwin network/host_linux network/host_windows network/resolver network/certificates
+    network/stream network/client network/server network/http network/response
+    network/tls/record network/tls/handshake network/tls/hello network/tls/authentication
+    network/tls/state network/tls/exchange network/tls/traffic
+    network/udp/socket network/udp/posix network/udp/windows network/websocket/handshake network/websocket/client
+    concurrency/completion concurrency/thread concurrency/thread_device concurrency/thread_posix concurrency/thread_linux concurrency/thread_darwin concurrency/thread_windows
+    concurrency/async concurrency/executor concurrency/coroutine concurrency/atomic concurrency/cell concurrency/shared testing/testing testing/runner vulkan/shader
+    time/duration time/instant time/timestamp time/stopwatch time/posix time/windows time/freestanding time/print.extension
     runtime/fastfail io/io io/transfer io/scatter io/vector io/scan io/buffer io/decimal_arm64 io/file io/file_device
-    io/print_buffer io/buffer.extension io/file.extension io/tcp.extension string/view string/utf8 utility/utility utility/hash
+    io/print_buffer io/buffer.extension io/file.extension io/tcp.extension
+    io/filesystem/path io/filesystem/path_posix io/filesystem/path_windows io/filesystem/path_freestanding
+    io/filesystem/file io/filesystem/device io/filesystem/directory io/filesystem/print.extension
+    io/filesystem/posix io/filesystem/darwin io/filesystem/linux io/filesystem/linux_x86_64 io/filesystem/linux_arm64
+    io/filesystem/windows io/filesystem/windows_entries
+    io/compression/codec io/compression/detail io/compression/deflate io/compression/inflate io/compression/owned
+    text/ascii_operations text/view text/utf8 text/operations text/encoding utility/utility utility/hash
+    utility/uuid utility/uuid_random
+    system/dynamic_library/library system/dynamic_library/posix system/dynamic_library/windows
+    system/process/process system/process/streams system/process/print.extension
+    system/process/posix system/process/darwin system/process/linux system/process/windows
     io/device io/hosted io/posix io/mobile io/windows io/provider system/streams system/provider
+    system/x86_64/interrupt system/aarch64/interrupt
     system/arguments_posix system/arguments_windows system/android/errno system/ios/errno
     ${windows_modules} ${system_modules} system/uefi/status
     system/posix/syscall system/posix/darwin_arm64 system/posix/darwin_x86_64 system/posix/linux_arm64 system/posix/linux_x86_64
@@ -157,6 +179,7 @@ foreach(module IN ITEMS
     string(APPEND library_entries "{ \"stdlib/${module}.jvav\", R\"jvav(${contents})jvav\"sv },\n")
 endforeach()
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/stdlib.inc" CONTENT "@library_entries@" @ONLY)
+set_property(SOURCE src/code_analysis/standard_library.cpp APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/stdlib.inc")
 target_include_directories(mamba PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 
 add_library(mamba_managed STATIC
@@ -220,6 +243,10 @@ if(MAMBA_ENABLE_LLVM)
             src/code_generation/llvm/lock_retention.cpp
             src/code_generation/llvm/record_abi.cpp
             src/code_generation/llvm/reference_elision.cpp
+            src/code_generation/llvm/container_borrows.cpp
+            src/code_generation/llvm/temporary_storage.cpp
+            src/code_generation/llvm/selection.cpp
+            src/code_generation/llvm/class_arrays.cpp
             src/code_generation/llvm/escape.cpp
             src/code_generation/llvm/spirv.cpp
             src/code_generation/llvm/posix_executable.cpp
@@ -255,13 +282,14 @@ if(MAMBA_ENABLE_LLVM)
         # Native helpers are ordinary Jvav translation units. Keep their raw
         # ownership interfaces out of the application's namespace.
         set(native_sources "")
-        foreach(module IN ITEMS async async_linux async_darwin async_windows coroutine bytes object text buffer crypto cpp exception file file_posix file_darwin file_linux file_windows)
+        foreach(module IN ITEMS async async_executor async_provider async_process async_reactor async_linux async_linux_arm64 async_linux_x86_64 async_darwin async_windows coroutine thread bytes object settlement object_concurrent object_posix text buffer crypto cpp exception file file_posix file_darwin file_linux file_windows)
             set(source "${CMAKE_CURRENT_SOURCE_DIR}/../stdlib/detail/${module}.jvav")
             set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source}")
             file(READ "${source}" contents)
             string(APPEND native_sources "{ \"stdlib/detail/${module}.jvav\", R\"jvav(${contents})jvav\" },\n")
         endforeach()
         file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/native.inc" CONTENT "@native_sources@" @ONLY)
+        set_property(SOURCE src/code_generation/llvm/backend.cpp APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/native.inc")
         target_include_directories(mamba_llvm PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
         target_include_directories(mamba_llvm SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
         include(cmake/lld.cmake)

@@ -8,6 +8,8 @@ import std.system.posix
 constexpr val page_bytes: usize = 65536
 /** Gets the number of size classes for small heap allocations. */
 constexpr val bucket_count: usize = 11
+/** Maximum bytes the serialized heap may retain in one idle mapping, including its metadata. */
+constexpr fun idle_mapping_limit(): usize = 2097152
 
 /**
  * Reserves a contiguous writable region of at least `bytes` bytes. Pass a positive size. Failure

@@ -74,7 +74,7 @@ namespace mamba {
             if (found != entries.end() || ambiguous || dot == path.npos) return found;
             const auto imported = imported_namespace(path.substr(0, dot), ambiguous);
             if (imported.empty()) return entries.end();
-            return entries.find(qualify(imported, path.substr(dot + 1)));
+            return find_qualified(entries, imported, path.substr(dot + 1));
         }
 
         // An enum case may name its enclosing type through an import.
@@ -83,33 +83,42 @@ namespace mamba {
         auto lookup_type_path(const Table& entries, std::string_view path, bool& ambiguous) const {
             auto found = lookup(entries, path, ambiguous);
             if (found != entries.end() || ambiguous || path.find('.') == path.npos || path.find('.') != path.rfind('.')) return found;
-            auto local = entries.find(qualify(name, path));
-            if (local != entries.end()) return local;
-            for (const auto& space : imports) {
-                const auto candidate = entries.find(qualify(space, path));
-                if (candidate == entries.end()) continue;
-                if (found != entries.end() && found != candidate) {
-                    ambiguous = true;
-                    return entries.end();
-                }
-                found = candidate;
-            }
-            return found;
+            return lookup_relative(entries, path, ambiguous);
         }
 
         // A qualified path is absolute. Current-namespace declarations take
         // precedence over imports. Never use import order to resolve a tie.
         template<class Table>
         auto lookup(const Table& entries, std::string_view path, bool& ambiguous) const {
+            if (entries.empty()) return entries.end();
             if (path.contains('.')) {
                 const auto exact = entries.find(path);
                 if (exact != entries.end() || !path.starts_with("cpp.") || !path.substr(4).contains('.')) return exact;
                 return entries.find("cpp." + cpp_import_name(path.substr(4)));
             }
-            auto result = entries.find(qualify(name, path));
+            return lookup_relative(entries, path, ambiguous);
+        }
+
+    private:
+        // Transparent lookup only needs the qualified spelling for the
+        // duration of find. Long generated names still use the full spelling.
+        template<class Table>
+        static auto find_qualified(const Table& entries, std::string_view space, std::string_view path) {
+            if (space.empty()) return entries.find(path);
+            char key[128];
+            if (space.size() + 1 + path.size() > sizeof(key)) return entries.find(qualify(space, path));
+            space.copy(key, space.size());
+            key[space.size()] = '.';
+            path.copy(key + space.size() + 1, path.size());
+            return entries.find(std::string_view(key, space.size() + 1 + path.size()));
+        }
+
+        template<class Table>
+        auto lookup_relative(const Table& entries, std::string_view path, bool& ambiguous) const {
+            auto result = find_qualified(entries, name, path);
             if (result != entries.end()) return result;
             for (const auto& imported : imports) {
-                const auto candidate = entries.find(qualify(imported, path));
+                const auto candidate = find_qualified(entries, imported, path);
                 if (candidate == entries.end()) continue;
                 if (result != entries.end() && result != candidate) {
                     ambiguous = true;
@@ -231,10 +240,11 @@ namespace mamba {
         scalar_kind kind;
         std::optional<decimal_bound> lower, upper;
         std::size_t file_index, node_index;
-        // Only aliases of a range or distinct type need a scalar identity.
+        // Only aliases of a range need a separate constraint.
         std::optional<std::size_t> alias_of{};
         callback_paths callbacks{};
         bool read_only = false;
+        std::vector<template_argument> type_arguments{};
         bool distinct() const { return kind == scalar_kind::distinct; }
         bool operator==(const named_scalar&) const = default;
     };
@@ -281,13 +291,28 @@ namespace mamba {
         std::vector<signature_reference> functions;
         std::map<std::size_t, reference> aliases;
         std::map<std::pair<std::size_t, std::size_t>, reference> fields;
+        std::size_t worker_count = 0;
+    };
+
+    // Per-file inputs can be gathered before global type IDs exist.
+    struct file_declarations {
+        namespace_scope scope;
+        std::vector<token_kind> operators;
+        std::vector<node_id> type_directives;
+        std::vector<pending_types::signature_reference> function_types;
+        std::vector<pending_types::signature_reference> functions;
+
+        file_declarations(std::size_t index, std::string_view source, const syntax_tree& tree);
     };
 
     struct declaration_index {
         declaration_index();
         std::set<token_kind> overloaded_operators;
         std::vector<named_scalar> scalars;
+        const named_scalar& distinct_definition(type_symbol type) const { return scalars.at(distinct_index(type)); }
+        type_symbol representation(type_symbol type) const { return is_distinct_type(type) ? distinct_definition(type).base : type; }
         std::map<std::string, std::size_t, std::less<>> scalar_names;
+        std::set<std::string, std::less<>> scalar_short_names;
         // Navigation follows the written name. Binding follows its target.
         std::optional<std::size_t> named_type(const namespace_scope& scope, std::string_view name) const;
         std::optional<std::size_t> scalar(const namespace_scope& scope, std::string_view name) const;
@@ -313,18 +338,20 @@ namespace mamba {
         bool native_callback_type(type_symbol type) const;
         type_symbol function_type(const function_signature& signature) const;
         type_symbol intern_signature(function_signature signature);
+        void publish_signature(const pending_types& pending, const pending_types::signature_reference& ref, type_symbol type);
         void resolve_signatures_and_aliases(pending_types& pending);
         bool read_only_alias(const namespace_scope& scope, std::string_view name) const;
 
         bool operator==(const declaration_index&) const = default;
         void collect(std::size_t index, std::string_view source, const syntax_tree& tree, pending_types& pending);
+        void publish(file_declarations&& file, std::string_view source, const syntax_tree& tree, pending_types& pending);
         void resolve_types(pending_types& pending);
         type_symbol resolve(const namespace_scope& scope, std::string_view name, bool& ambiguous) const;
         const enumeration& definition(type_symbol type) const;
         const native_type& native_definition(type_symbol type) const;
-        type_symbol awaited_type(type_symbol type) const { return handle_argument(type, "std.async.awaitable<"); }
-        type_symbol coroutine_result(type_symbol type) const { return handle_argument(type, "std.coroutine.coroutine<"); }
-        type_symbol generator_element(type_symbol type) const { return handle_argument(type, "std.coroutine.generator<"); }
+        type_symbol awaited_type(type_symbol type) const { return handle_argument(type, "std.concurrency.async.awaitable<"); }
+        type_symbol coroutine_result(type_symbol type) const { return handle_argument(type, "std.concurrency.coroutine.coroutine<"); }
+        type_symbol generator_element(type_symbol type) const { return handle_argument(type, "std.concurrency.coroutine.generator<"); }
 
         type_symbol body_result(type_symbol type) const {
             if (const auto result = awaited_type(type); result != type_symbol::error) return result;

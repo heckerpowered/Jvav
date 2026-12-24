@@ -3,9 +3,9 @@ import std.format.integer
 import std.intrinsic.x86_64
 import std.cryptography
 import std.intrinsic.aarch64
-import std.net
+import std.network
+import std.system.windows.kernel32
 
 fun main(): int {
-    
     return 0
 }

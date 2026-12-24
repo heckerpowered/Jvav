@@ -1,9 +1,13 @@
+#include "class_storage.h"
+#include <code_analysis/binding/atomics.h>
 #include <code_analysis/binding/exceptions.h>
 #include <code_analysis/parser/syntax_children.h>
 #include <code_generation/fixed_division.h>
+#include <code_generation/llvm/debug_info.h>
 #include <code_generation/llvm/emitter.h>
 #include <code_generation/llvm/escape.h>
 #include <code_generation/llvm/reference_elision.h>
+#include <code_generation/source_error.h>
 #include <messages.h>
 
 #include <llvm/ADT/SmallVector.h>
@@ -107,7 +111,7 @@ namespace mamba::codegen {
             if (bound.noreturn && bound.converted_type() != type_symbol::void_type)
                 value = llvm::PoisonValue::get(llvm_type(module.getContext(), bound.converted_type(), compilation));
             if (bound.narrowed_from != type_symbol::error && bound.transfer == value_transfer::none) {
-                if (bound.throws_empty) check_presence(bound.narrowed_from, value, false);
+                if (bound.throws_empty) check_presence(bound.narrowed_from, value, false, node);
                 value = optional_payload(bound.narrowed_from, value);
             }
             if (bound.conversion == implicit_conversion::interface_wrap || bound.conversion == implicit_conversion::borrow_erased) {
@@ -271,14 +275,14 @@ namespace mamba::codegen {
             auto* slot = emit_reference(std::get<unary_expression>(syntax).operand);
             auto* storage = llvm_type(builder.getContext(), type, compilation);
             if (field.throws_empty || field.operation->operation == safe_unwrap)
-                check_presence(type, builder.CreateAlignedLoad(storage, slot, llvm::Align(1)), field.operation->operation == safe_unwrap);
+                check_presence(type, builder.CreateAlignedLoad(storage, slot, llvm::Align(1)), field.operation->operation == safe_unwrap, node);
             return payload_address(type, slot);
         }
         if (field.narrowed_from != type_symbol::error && std::holds_alternative<name_expression>(syntax)) {
             auto* slot = address(*file.symbol_for(node));
             const auto type = field.narrowed_from;
             auto* storage = llvm_type(builder.getContext(), type, compilation);
-            if (field.throws_empty) check_presence(type, builder.CreateAlignedLoad(storage, slot, llvm::Align(1)), false);
+            if (field.throws_empty) check_presence(type, builder.CreateAlignedLoad(storage, slot, llvm::Align(1)), false, node);
             return payload_address(type, slot);
         }
         if (field.reference_result) return emit_reference(node);
@@ -344,7 +348,8 @@ namespace mamba::codegen {
             if (file.evaluated.pointer_origins.contains(node.index)) builder.CreateStore(ptr, pointer_origin_slot(node.index));
             auto* index = emit_expression(item->index);
             if (compilation.declarations.span_pointer(base) != type_symbol::error) {
-                check_span_bounds(builder.CreateICmpULT(index, builder.CreateExtractValue(ptr, 1)));
+                if (!file.evaluated.proven_span_indices.contains(node.index))
+                    check_span_bounds(builder.CreateICmpULT(index, builder.CreateExtractValue(ptr, 1)));
                 ptr = builder.CreateExtractValue(ptr, 0);
             }
             index = builder.CreateIntCast(index, builder.getIntNTy(integer_width(usize_type)), !is_unsigned_integer(file.expression_for(item->index)->type));
@@ -507,7 +512,7 @@ namespace mamba::codegen {
                 return emit_indirect(*call, target->second);
             if (call->instruction == instruction_kind::indexed_iterator) return emit_indexed_iterator(*call, bound.type);
             if (iteration_instruction(call->instruction)) return emit_call(node, *call);
-            if (bound.scalar && !file.symbol_for(node)) return emit_expression(call->arguments.front());
+            if (bound.distinct_construction) return emit_expression(call->arguments.front());
             if (compilation.declarations.erased(bound.type) && !file.symbol_for(node))
                 return emit_expression(call->arguments.front());
             if (is_class_type(bound.type) && !file.symbol_for(node)) {
@@ -642,7 +647,7 @@ namespace mamba::codegen {
             auto* value = emit_expression(unary->operand);
             if (unary->operation == unwrap || unary->operation == safe_unwrap) {
                 const auto type = bound.operation->operand_type;
-                if (bound.throws_empty || unary->operation == safe_unwrap) check_presence(type, value, unary->operation == safe_unwrap);
+                if (bound.throws_empty || unary->operation == safe_unwrap) check_presence(type, value, unary->operation == safe_unwrap, node);
                 return optional_payload(type, value);
             }
             if (unary->operation == star) return load_owned_slot(value, bound.type, volatile_access(node));
@@ -674,9 +679,9 @@ namespace mamba::codegen {
         throw std::logic_error(file.syntax.language(msg::emit_expression));
     }
 
-    void function_emitter::check_presence(type_symbol type, llvm::Value* value, bool safe) {
+    void function_emitter::check_presence(type_symbol type, llvm::Value* value, bool safe, node_id node) {
         auto* present = optional_present(type, value);
-        if (!safe) return require_value(present, empty_optional);
+        if (!safe) return require_value(present, empty_optional, node);
         auto* next = llvm::BasicBlock::Create(builder.getContext(), "chain.next", &function);
         builder.CreateCondBr(present, next, skipped_chains.back());
         builder.SetInsertPoint(next);
@@ -752,7 +757,7 @@ namespace mamba::codegen {
         return inline_optional(type) ? builder.CreateExtractValue(value, 1) : value;
     }
 
-    void function_emitter::initialize_fixed_array(type_symbol type, llvm::Value* slot, const array_expression& array) {
+    void function_emitter::initialize_fixed_array(type_symbol type, llvm::Value* slot, const array_expression& array, bool native_symbol) {
         auto* layout = llvm_type(module.getContext(), type, compilation);
         if (array.elements.empty()) {
             // The empty state of a nullable handle may need a sentinel.
@@ -775,15 +780,33 @@ namespace mamba::codegen {
         const auto item = fixed_element(type);
         const bool indirect = compilation.declarations.indirect_result(item);
         const bool rollback = compilation.declarations.needs_drop(item);
+        // Keep the original stores if any element needs runtime evaluation.
+        // A partially initialized array must still unwind in source order.
+        bool static_data = native_symbol && !indirect && !rollback;
+        llvm::SmallVector<llvm::StoreInst*, 8> stores;
+        llvm::SmallVector<llvm::Constant*, 8> constants;
         std::vector<std::size_t> guards;
         for (std::size_t i = 0; i < array.elements.size(); ++i) {
             auto* target = builder.CreateGEP(layout, slot, { builder.getInt32(0), builder.getInt32(i) });
             auto* value = emit_expression(array.elements[i], indirect ? target : nullptr);
-            builder.CreateAlignedStore(value, target, llvm::Align(1));
+            auto* store = builder.CreateAlignedStore(value, target, llvm::Align(1));
+            if (static_data) {
+                auto* constant = llvm::dyn_cast<llvm::Constant>(value);
+                if (!constant || std::holds_alternative<std::monostate>(file.expression_for(array.elements[i])->constant)) {
+                    static_data = false;
+                } else {
+                    stores.push_back(store);
+                    constants.push_back(constant);
+                }
+            }
             if (rollback) {
                 guards.push_back(temporary_owners.size());
                 temporary_owners.push_back({ item, target });
             }
+        }
+        if (static_data && constants.size() == fixed_length(type)) {
+            llvm::cast<llvm::GlobalVariable>(slot)->setInitializer(llvm::ConstantArray::get(llvm::cast<llvm::ArrayType>(layout), constants));
+            for (auto* store : stores) store->eraseFromParent();
         }
         for (auto guard : std::views::reverse(guards)) temporary_owners.erase(temporary_owners.begin() + guard);
     }
@@ -879,8 +902,10 @@ namespace mamba::codegen {
             alignment = std::max<std::uint64_t>(word, align);
             prefix = llvm::alignTo(4 * word, alignment);
         }
+        const bool side = prefix == 8 && use_side_counts(data, payload, references) && supports_class_pages(compilation, module);
+        if (side) prefix = 1;
         storage.insert(storage.begin(), llvm::ArrayType::get(builder.getInt8Ty(), prefix));
-        auto* record = llvm::StructType::get(context, storage);
+        auto* record = llvm::StructType::get(context, storage, side);
         return class_layouts.emplace(type, class_layout{ record, std::move(indices), references, prefix, alignment }).first->second;
     }
 
@@ -1006,7 +1031,11 @@ namespace mamba::codegen {
 
     llvm::Value* function_emitter::load_owned_slot(llvm::Value* slot, type_symbol type, bool device) {
         auto* value = builder.CreateAlignedLoad(llvm_type(module.getContext(), type, compilation), slot, llvm::Align(1), device);
-        if (is_class_type(type) && !device) value->setMetadata(class_handle_load, llvm::MDNode::get(builder.getContext(), {}));
+        if (is_class_type(type) && !device) {
+            value->setMetadata(class_handle_load, llvm::MDNode::get(builder.getContext(), {}));
+            if (!compilation.declarations.native_definition(type).opaque_class)
+                mark_count_layout(*value, layout_for(type).header_bytes == 1);
+        }
         if (owns_handle(type)) retain(value);
         return value;
     }
@@ -1058,6 +1087,8 @@ namespace mamba::codegen {
         llvm::Value* replaced = nullptr;
         if (owns_handle(bound.type)) {
             replaced = builder.CreateAlignedLoad(builder.getPtrTy(), slot, llvm::Align(1), device);
+            if (!device && is_class_type(bound.type) && !compilation.declarations.native_definition(bound.type).opaque_class)
+                mark_count_layout(*llvm::cast<llvm::LoadInst>(replaced), layout_for(bound.type).header_bytes == 1);
             retain(value);
         }
         auto* write = builder.CreateAlignedStore(value, slot, llvm::Align(1), device);
@@ -1067,6 +1098,23 @@ namespace mamba::codegen {
         if (!device && class_field && is_class_type(bound.type) && !compilation.declarations.native_definition(bound.type).opaque_class &&
             !finalizable(bound.type) && layout_for(bound.type).references == 0) {
             write->setMetadata(leaf_field_replacement, llvm::MDNode::get(builder.getContext(), {}));
+        }
+        // A consuming assignment may donate its temporary only if dropping
+        // the previous value cannot run a callback that writes the slot again.
+        if (replaced && !device && is_class_type(bound.type) && detail::uses_native_heap(compilation)) {
+            unsigned budget = 64;
+            auto plain = [&](this auto&& self, type_symbol type) -> bool {
+                if (!budget || !is_class_type(type)) return false;
+                --budget;
+                const auto& record = compilation.declarations.native_definition(type);
+                if (record.opaque_class || finalizable(type)) return false;
+                for (std::size_t i = 0; i < record.fields.size(); ++i) {
+                    const auto field = record.storage_type(i);
+                    if (owns_handle(field) && !self(field)) return false;
+                }
+                return true;
+            };
+            if (plain(bound.type)) write->setMetadata(nonreentrant_replacement, llvm::MDNode::get(builder.getContext(), {}));
         }
         if (replaced) release(replaced);
         return assignment.postfix ? previous : value;
@@ -1124,6 +1172,7 @@ namespace mamba::codegen {
         }
         if (const auto* pointer = std::get_if<static_address>(&value)) {
             if (!pointer->file) return llvm::ConstantPointerNull::get(builder.getPtrTy());
+            if (is_function_pointer(type)) return &declare_function(module, compilation, { *pointer->file, pointer->symbol }, 0);
             const auto name = ".template.global." + std::to_string(*pointer->file) + "." + std::to_string(pointer->symbol);
             return module.getOrInsertGlobal(name, llvm_type(module.getContext(), pointee(type), compilation));
         }
@@ -1161,6 +1210,107 @@ namespace mamba::codegen {
             return literal;
         }
         return emit_text_literal(*std::get<constant_string>(value), type);
+    }
+
+    static llvm::AtomicOrdering atomic_ordering(fence_order order) {
+        using A = llvm::AtomicOrdering;
+        switch (order) {
+            case fence_order::relaxed: return A::Monotonic;
+            case fence_order::acquire: return A::Acquire;
+            case fence_order::release: return A::Release;
+            case fence_order::acquire_release: return A::AcquireRelease;
+            case fence_order::sequentially_consistent: return A::SequentiallyConsistent;
+        }
+        throw std::logic_error("invalid atomic order");
+    }
+
+    llvm::Value* function_emitter::emit_atomic(const call_expression& call) {
+        using enum instruction_kind;
+        using RMW = llvm::AtomicRMWInst;
+        const auto op = call.instruction;
+        const auto& args = call.arguments;
+        const bool compare = op == atomic_compare_exchange;
+        const auto type = pointee(file.expression_for(args.front())->type);
+        const bool flag = type == type_symbol::boolean;
+        // LLVM requires a whole number of bytes even for a boolean atomic.
+        auto* storage = flag ? builder.getInt8Ty() : llvm_type(builder.getContext(), type, compilation);
+        const llvm::Align alignment(flag ? 1 : stride(type));
+        auto* address = emit_expression(args[0]);
+        auto operand = [&](node_id arg) -> llvm::Value* {
+            auto* value = emit_expression(arg);
+            return flag ? builder.CreateZExt(value, storage) : value;
+        };
+        auto* value = op == atomic_load ? nullptr : operand(args[1]);
+        auto* desired = compare ? operand(args[2]) : nullptr;
+        auto* order = emit_expression(args[args.size() - (compare ? 2 : 1)]);
+        auto* failure = compare ? emit_expression(args.back()) : builder.getInt32(0);
+
+        auto emit_operation = [&](fence_order success, fence_order failed) -> llvm::Value* {
+            const auto ordering = atomic_ordering(success);
+            if (op == atomic_load) {
+                auto* load = builder.CreateAlignedLoad(storage, address, alignment);
+                load->setAtomic(ordering);
+                return load;
+            }
+            if (op == atomic_store) {
+                builder.CreateAlignedStore(value, address, alignment)->setAtomic(ordering);
+                return nullptr;
+            }
+            if (compare) {
+                auto* pair = builder.CreateAtomicCmpXchg(address, value, desired, alignment, ordering, atomic_ordering(failed));
+                return builder.CreateExtractValue(pair, 0);
+            }
+            RMW::BinOp operation;
+            switch (op) {
+                case atomic_exchange: operation = RMW::Xchg; break;
+                case atomic_fetch_add: operation = RMW::Add; break;
+                case atomic_fetch_sub: operation = RMW::Sub; break;
+                case atomic_fetch_and: operation = RMW::And; break;
+                case atomic_fetch_or: operation = RMW::Or; break;
+                case atomic_fetch_xor: operation = RMW::Xor; break;
+                default: throw std::logic_error("invalid atomic instruction");
+            }
+            return builder.CreateAtomicRMW(operation, address, value, alignment, ordering);
+        };
+
+        // Order operands may be computed at runtime. Evaluate all arguments once,
+        // then select an instruction with literal orderings. Invalid pairs trap.
+        const auto* known = llvm::dyn_cast<llvm::ConstantInt>(order);
+        const auto* known_failure = llvm::dyn_cast<llvm::ConstantInt>(failure);
+        if (known && known_failure) {
+            const auto a = static_cast<fence_order>(known->getSExtValue());
+            const auto b = static_cast<fence_order>(known_failure->getSExtValue());
+            if (valid_atomic_order(op, a, b)) {
+                auto* result = emit_operation(a, b);
+                return flag && result ? builder.CreateTrunc(result, builder.getInt1Ty()) : result;
+            }
+        }
+        auto* invalid = llvm::BasicBlock::Create(builder.getContext(), "atomic.invalid", &function);
+        auto* done = llvm::BasicBlock::Create(builder.getContext(), "atomic.end", &function);
+        auto* key = compare ? builder.CreateOr(builder.CreateShl(builder.CreateZExt(order, builder.getInt64Ty()), 32),
+                                               builder.CreateZExt(failure, builder.getInt64Ty())) : order;
+        auto* dispatch = builder.CreateSwitch(key, invalid);
+        builder.SetInsertPoint(invalid);
+        builder.CreateIntrinsic(llvm::Intrinsic::trap, llvm::ArrayRef<llvm::Type*>{}, {});
+        builder.CreateUnreachable();
+        builder.SetInsertPoint(done);
+        auto* result = op == atomic_store ? nullptr : builder.CreatePHI(storage, 5);
+        constexpr auto last = static_cast<unsigned>(fence_order::sequentially_consistent);
+        for (unsigned i = 0; i <= last; ++i) {
+            for (unsigned j = 0; j <= (compare ? last : 0); ++j) {
+                const auto a = static_cast<fence_order>(i);
+                const auto b = static_cast<fence_order>(j);
+                if (!valid_atomic_order(op, a, b)) continue;
+                auto* block = llvm::BasicBlock::Create(builder.getContext(), "atomic", &function, done);
+                dispatch->addCase(compare ? builder.getInt64((std::uint64_t{i} << 32) | j) : builder.getInt32(i), block);
+                builder.SetInsertPoint(block);
+                auto* previous = emit_operation(a, b);
+                if (result) result->addIncoming(previous, block);
+                builder.CreateBr(done);
+            }
+        }
+        builder.SetInsertPoint(done);
+        return flag && result ? builder.CreateTrunc(result, builder.getInt1Ty()) : result;
     }
 
     void function_emitter::emit_thread_fence(node_id argument) {
@@ -1261,6 +1411,7 @@ namespace mamba::codegen {
 
     llvm::Value* function_emitter::emit_try(const try_expression& attempt, type_symbol type, llvm::Value* destination) {
         const bool optional = attempt.kind == try_kind::optional;
+        const bool wrap = optional && type != type_symbol::void_type;
         const bool forced = attempt.kind == try_kind::forced;
         std::vector<handler> targets;
         const auto count = optional || forced ? 1 : attempt.handlers.size();
@@ -1270,9 +1421,9 @@ namespace mamba::codegen {
             targets.push_back({ pattern, destination, pending_references.size(), temporary_owners.size() });
         }
         handlers.insert(handlers.begin(), targets.begin(), targets.end());
-        auto* value = emit_expression(attempt.body, optional ? payload_address(type, destination) : destination);
+        auto* value = emit_expression(attempt.body, wrap ? payload_address(type, destination) : destination);
         handlers.erase(handlers.begin(), handlers.begin() + targets.size());
-        if (optional) value = optional_some(type, value);
+        if (wrap) value = optional_some(type, value);
 
         auto* join = llvm::BasicBlock::Create(builder.getContext(), "try.end", &function);
         llvm::PHINode* result = nullptr;
@@ -1290,7 +1441,7 @@ namespace mamba::codegen {
                 continue;
             }
             if (optional) {
-                value = optional_none(type);
+                if (wrap) value = optional_none(type);
             } else {
                 const auto& arm = attempt.handlers[i];
                 if (arm.binding) {
@@ -1475,7 +1626,7 @@ namespace mamba::codegen {
         builder.SetInsertPoint(invoke);
         auto* result = llvm_type(module.getContext(), signature.result, compilation);
         auto* instruction = builder.CreateCall(llvm::FunctionType::get(result, parameters, false), callee, arguments);
-        apply_callback_abi(*instruction, signature);
+        apply_callback_abi(*instruction, signature, compilation.declarations);
         return instruction;
     }
 
@@ -1527,10 +1678,12 @@ namespace mamba::codegen {
             return emit_syscall(builder, module, file.syntax.language, words);
         }
         if (text_instruction(call.instruction)) return emit_text_call(node, call);
+        if (atomic_instruction(call.instruction)) return emit_atomic(call);
         if (call.instruction == instruction_kind::exchange_acquire || call.instruction == instruction_kind::store_release) {
             auto* ptr = emit_expression(call.arguments[0]);
             auto* value = emit_expression(call.arguments[1]);
-            if (call.instruction == instruction_kind::exchange_acquire)
+            if (atomic_instruction(call.instruction)) return emit_atomic(call);
+        if (call.instruction == instruction_kind::exchange_acquire)
                 return builder.CreateAtomicRMW(llvm::AtomicRMWInst::Xchg, ptr, value, llvm::Align(4), llvm::AtomicOrdering::Acquire);
             auto* store = builder.CreateAlignedStore(value, ptr, llvm::Align(4));
             store->setAtomic(llvm::AtomicOrdering::Release);
@@ -1557,6 +1710,25 @@ namespace mamba::codegen {
             auto* pointer = emit_expression(call.arguments.front());
             emit_expression(call.arguments.back());
             return pointer;
+        }
+        if (call.instruction == instruction_kind::entry_address) {
+            // Resolve the invocation just like a call, but only take the
+            // specialization's address. No native entry may run here.
+            const auto invocation = call.arguments.front();
+            auto& entry = declare_function(module, compilation, *file.symbol_for(invocation), file.callee_index(invocation));
+            return builder.CreatePtrToInt(&entry, builder.getIntPtrTy(module.getDataLayout()));
+        }
+        if (call.instruction == instruction_kind::link_address) {
+            const auto* name = std::get_if<constant_string>(&file.expression_for(call.arguments.front())->constant);
+            if (!name || !*name || (*name)->empty() || (*name)->starts_with("llvm.") ||
+                std::ranges::any_of(**name, [](unsigned char c) { return c <= 32 || c == 127; }))
+                throw source_error(file.source.scope.file_index, call.name, file.syntax.language(msg::link_symbol));
+            // A linker symbol designates an address, not a stored integer.
+            // Resolve the public name after all translation units publish their exports.
+            const auto reference = ".jvav.link_address." + **name;
+            auto* symbol = module.getNamedValue(reference);
+            if (!symbol) symbol = new llvm::GlobalVariable(module, builder.getInt8Ty(), false, llvm::GlobalValue::ExternalLinkage, nullptr, reference);
+            return builder.CreatePtrToInt(symbol, builder.getIntPtrTy(module.getDataLayout()));
         }
         if (call.instruction == instruction_kind::fastfail) {
             builder.CreateIntrinsic(llvm::Intrinsic::trap, llvm::ArrayRef<llvm::Type*>{}, {});
@@ -1702,6 +1874,11 @@ namespace mamba::codegen {
         auto* instruction = resolved ? builder.CreateCall(signature, resolved, arguments) : builder.CreateCall(&target, arguments);
         instruction->setCallingConv(target.getCallingConv());
         instruction->setAttributes(target.getAttributes());
+        if (!resolved && relations) {
+            const auto guard = relations->false_at_call.find(node.index);
+            if (guard != relations->false_at_call.end())
+                instruction->setMetadata("jvav.field.guard", llvm::MDNode::get(builder.getContext(), llvm::MDString::get(builder.getContext(), std::to_string(guard->second))));
+        }
         if (!call.base_init && target.hasFnAttribute("jvav.class_destination") && compilation.declarations.native_definition(fn.return_type).hierarchy())
             mark_complete_class(*instruction, fn.return_type);
         if (call.checked_conversion) {
@@ -1716,7 +1893,11 @@ namespace mamba::codegen {
             auto* succeeded = can_throw ? builder.CreateIsNull(builder.CreateLoad(builder.getInt32Ty(), exception_address())) : builder.getTrue();
             return emit_checked_result(type, succeeded, convert);
         }
-        if (can_throw) check_exception();
+        if (can_throw) {
+            const auto* ext = declaration.external();
+            if (debug && ext && ext->dynamic() && !ext->fallback) check_exception(node);
+            else check_exception();
+        }
         if (indirect) return builder.CreateAlignedLoad(llvm_type(builder.getContext(), fn.return_type, compilation), destination, llvm::Align(1));
         if (reading_index && call.read_modify_write == std::nullopt && declaration.result_reference == borrow_kind::none)
             current_index->previous = instruction;
@@ -1725,13 +1906,14 @@ namespace mamba::codegen {
         return instruction;
     }
 
-    void function_emitter::check_exception() {
+    void function_emitter::check_exception(std::optional<node_id> import_site) {
         auto* code = builder.CreateLoad(builder.getInt32Ty(), exception_address());
         auto* success = llvm::BasicBlock::Create(builder.getContext(), "call.ok", &function);
         auto* failure = llvm::BasicBlock::Create(builder.getContext(), "call.failed", &function);
         builder.CreateCondBr(builder.CreateIsNull(code), success, failure);
         builder.SetInsertPoint(failure);
-        propagate(code);
+        if (import_site) propagate(debug->check_failure(builder, import_failure_code, file.syntax.tree[*import_site].span));
+        else propagate(code);
         builder.SetInsertPoint(success);
     }
 

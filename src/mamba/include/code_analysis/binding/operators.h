@@ -11,6 +11,7 @@ namespace mamba::detail {
         if (op == call_operator && arity >= 1) return "call";
         if (arity == 1) {
             switch (op) {
+                case await_expression: return "await";
                 case conversion_operator: return "convert";
                 case increment_operator: return "inc";
                 case decrement_operator: return "dec";

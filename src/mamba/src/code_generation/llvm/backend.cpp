@@ -1,8 +1,10 @@
+#include "class_storage.h"
 #include <code_generation/llvm.h>
 #include <code_analysis/flow/closures.h>
 #include <code_analysis/standard_library.h>
 #include <llvm/ADT/StringSet.h>
 #include <llvm/Linker/Linker.h>
+#include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #include <llvm/Transforms/Utils/ModuleUtils.h>
 #include <algorithm>
 #include <messages.h>
@@ -15,11 +17,14 @@
 #include <code_generation/llvm/lock_retention.h>
 #include <code_generation/llvm/loop_specialization.h>
 #include <code_generation/llvm/reference_elision.h>
+#include "temporary_storage.h"
 #include "executable.h"
 #include <llvm/Transforms/IPO/GlobalDCE.h>
 
 #include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/SmallString.h>
+#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/Config/llvm-config.h>
 #include <llvm/IR/DiagnosticInfo.h>
@@ -27,6 +32,7 @@
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/ValueHandle.h>
 #include <llvm/IR/Verifier.h>
+#include <llvm/MC/MCSubtargetInfo.h>
 #include <llvm/MC/TargetRegistry.h>
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Passes/StandardInstrumentations.h>
@@ -45,17 +51,199 @@
 
 namespace mamba::codegen {
     namespace {
+        // Only the remaining shared allocations need bookkeeping. Do not
+        // specialize unknown sizes or layouts with dynamic field cleanup.
+        void select_class_pages(llvm::Module& module, bool finalizable) {
+            auto* make = module.getFunction(finalizable ? "std.detail.native.new_finalizable_class" : "std.detail.native.new_shared_class");
+            if (!make || !make->isDeclaration()) return;
+            for (auto* user : llvm::make_early_inc_range(make->users())) {
+                auto* call = llvm::dyn_cast<llvm::CallInst>(user);
+                if (!call || call->getCalledFunction() != make || call->arg_size() != 4 ||
+                    !llvm::all_of(call->args(), [](auto& arg) { return llvm::isa<llvm::ConstantInt>(arg.get()); })) continue;
+                auto value = [&](unsigned index) { return llvm::cast<llvm::ConstantInt>(call->getArgOperand(index))->getZExtValue(); };
+                const auto bytes = value(0), children = value(1), prefix = value(2), alignment = value(3);
+                if (bytes < 8 || bytes > 136 || children > 8 || alignment > 8) continue;
+                // A finalizer can use the same slot as an ordinary object
+                // without children. Its callback still owns all field cleanup.
+                if (finalizable ? (children || prefix != 40 || alignment != 8) : prefix > 8) continue;
+                llvm::IRBuilder<> builder(call);
+                builder.SetCurrentDebugLocation(call->getDebugLoc());
+                auto* type = llvm::FunctionType::get(call->getType(), llvm::SmallVector<llvm::Type*, 6>(6, builder.getInt64Ty()), false);
+                auto pooled = module.getOrInsertFunction("std.detail.native.new_pooled_class", type);
+                // Until proven otherwise clear every owned field and start
+                // with no owners beyond the constructor's own reference.
+                llvm::SmallVector<llvm::Value*, 6> args(call->args());
+                args.push_back(builder.getInt64(children));
+                args.push_back(builder.getInt64(0));
+                auto* allocation = builder.CreateCall(pooled, args);
+                allocation->setMetadata("jvav.pooled_class", llvm::MDNode::get(module.getContext(), {}));
+                call->replaceAllUsesWith(allocation);
+                call->eraseFromParent();
+            }
+        }
+
+        // Track the owned prefix while a new allocation is private. Only
+        // constant field stores are allowed to use derived addresses. A
+        // call that can unwind or expose the object ends the proof.
+        void fold_private_initialization(llvm::CallInst& allocation, llvm::Function* retain, unsigned children, unsigned prefix) {
+            const auto& layout = allocation.getModule()->getDataLayout();
+            const auto stride = layout.getPointerSize();
+            llvm::SmallDenseMap<llvm::Value*, std::uint64_t, 8> offsets;
+            unsigned missing = (1u << children) - 1;
+            unsigned budget = 128;
+            for (auto* op = allocation.getNextNode(); op && budget && !op->isTerminator(); op = op->getNextNode(), --budget) {
+                if (auto* field = llvm::dyn_cast<llvm::GetElementPtrInst>(op); field && field->getPointerOperand() == &allocation) {
+                    llvm::APInt offset(64, 0);
+                    if (!field->accumulateConstantOffset(layout, offset)) break;
+                    offsets[field] = offset.getZExtValue();
+                    continue;
+                }
+                if (auto* call = llvm::dyn_cast<llvm::CallInst>(op)) {
+                    if (call->hasOperandBundles()) break;
+                    if (call->getCalledFunction() == allocation.getCalledFunction()) continue;
+                    if (!retain || !retain->hasLocalLinkage() || call->getCalledFunction() != retain || call->arg_size() != 1) break;
+                    auto* value = call->getArgOperand(0);
+                    if (offsets.contains(value)) break;
+                    if (value != &allocation) continue;
+                    // No observation of the fresh count precedes this copy.
+                    // Preserve the copy itself by starting with two owners.
+                    allocation.setArgOperand(5, llvm::ConstantInt::get(allocation.getArgOperand(5)->getType(), 1));
+                    call->eraseFromParent();
+                    break;
+                }
+                if (auto* store = llvm::dyn_cast<llvm::StoreInst>(op)) {
+                    auto* value = store->getValueOperand();
+                    if (!store->isSimple() || value == &allocation || offsets.contains(value) || store->getPointerOperand() == &allocation) break;
+                    auto it = offsets.find(store->getPointerOperand());
+                    if (it == offsets.end()) continue;
+                    const auto offset = it->second - prefix;
+                    if (offset >= children * stride) continue;
+                    if (offset % stride || !value->getType()->isPointerTy()) break;
+                    missing &= ~(1u << (offset / stride));
+                    continue;
+                }
+                if (op->mayHaveSideEffects() || llvm::any_of(op->operands(), [&](auto& use) {
+                    return use.get() == &allocation || offsets.contains(use.get());
+                })) break;
+            }
+            if (children && !missing) allocation.setArgOperand(4, llvm::ConstantInt::get(allocation.getArgOperand(4)->getType(), 0));
+        }
+
+        void specialize_class_initializers(llvm::Module& module) {
+            auto* pooled = module.getFunction("std.detail.native.new_pooled_class");
+            if (!pooled || !pooled->hasLocalLinkage()) return;
+            auto* retain = module.getFunction("std.detail.native.retain");
+            llvm::SmallVector<llvm::CallInst*> allocations;
+            for (auto* user : pooled->users()) {
+                auto* call = llvm::dyn_cast<llvm::CallInst>(user);
+                if (!call || !call->getMetadata("jvav.pooled_class") || call->getFunction()->hasFnAttribute(llvm::Attribute::OptimizeNone)) continue;
+                allocations.push_back(call);
+                const auto children = llvm::cast<llvm::ConstantInt>(call->getArgOperand(1))->getZExtValue();
+                const auto prefix = llvm::cast<llvm::ConstantInt>(call->getArgOperand(2))->getZExtValue();
+                if (prefix <= 8) fold_private_initialization(*call, retain, children, prefix);
+            }
+            // Recover alignment only after the proof so the ptrtoint cannot
+            // be confused with an escape of the handle into user code.
+            for (auto* call : allocations) {
+                const bool side = llvm::cast<llvm::ConstantInt>(call->getArgOperand(2))->isOne();
+                llvm::IRBuilder<> builder(call->getNextNode());
+                auto* address = builder.CreatePtrToInt(call, builder.getInt64Ty());
+                auto* bits = builder.CreateAnd(address, builder.getInt64(7));
+                builder.CreateAssumption(builder.CreateICmpEQ(bits, builder.getInt64(side ? 7 : 0)));
+            }
+        }
+
+        // Attach the layout fact only after ownership promotion. Headerless
+        // borrows must never inherit assumptions about a managed address.
+        void specialize_counted_loads(llvm::Module& module) {
+            auto* retain = module.getFunction("std.detail.native.retain");
+            auto* release = module.getFunction("std.detail.native.release");
+            llvm::SmallPtrSet<llvm::LoadInst*, 32> seen;
+            for (auto* counter : {retain, release}) {
+                if (!counter || !counter->hasLocalLinkage()) continue;
+                for (auto* user : counter->users()) {
+                    auto* call = llvm::dyn_cast<llvm::CallInst>(user);
+                    if (!call || call->getCalledFunction() != counter || call->getFunction()->hasFnAttribute(llvm::Attribute::OptimizeNone)) continue;
+                    auto* load = llvm::dyn_cast<llvm::LoadInst>(call->getArgOperand(0));
+                    if (!load) continue;
+                    const auto* fact = load->getMetadata("jvav.count_layout");
+                    if (!fact) continue;
+                    const bool side = llvm::mdconst::extract<llvm::ConstantInt>(fact->getOperand(0))->isOne();
+                    if (side) {
+                        // A cleared slot is null. Put the tag fact on the
+                        // non-null edge, where LLVM can remove inline RC.
+                        llvm::IRBuilder<> guard(call);
+                        auto* end = llvm::SplitBlockAndInsertIfThen(guard.CreateIsNotNull(load), call, false);
+                        call->moveBefore(*end->getParent(), end->getIterator());
+                        guard.SetInsertPoint(call);
+                        auto* bits = guard.CreatePtrToInt(load, guard.getInt64Ty());
+                        guard.CreateAssumption(guard.CreateTrunc(bits, guard.getInt1Ty()));
+                        continue;
+                    }
+                    if (!seen.insert(load).second) continue;
+                    llvm::IRBuilder<> builder(load->getNextNode());
+                    auto* address = builder.CreatePtrToInt(load, builder.getInt64Ty());
+                    auto* tag = builder.CreateAnd(address, builder.getInt64(1));
+                    builder.CreateAssumption(builder.CreateIsNull(tag));
+                }
+            }
+        }
+
+        // Foreign hosts can also enter a module without a visible launch.
+        // Importing the shared-view library declares that boundary explicitly.
+        bool concurrent_entries(const compilation_context& compilation, const llvm::Module& module) {
+            for (const auto& unit : compilation.files)
+                if (unit.scope.name == "std.concurrency.shared" || std::ranges::find(unit.scope.imports, "std.concurrency.shared") != unit.scope.imports.end()) return true;
+            for (const auto& fn : module) {
+                if (fn.getMetadata("jvav.export")) return true;
+                if (!fn.isDeclaration() || fn.use_empty() || fn.isIntrinsic()) continue;
+                const auto name = fn.getName();
+                if (name == "pthread_create" || name == "pthread_create_suspended_np" || name == "CreateThread" ||
+                    name == "_beginthreadex" || name == "thrd_create") return true;
+                if (name.starts_with("std.detail.native.")) continue;
+                for (const auto* user : fn.users()) {
+                    const auto* call = llvm::dyn_cast<llvm::CallBase>(user);
+                    if (!call || call->getCalledFunction() != &fn) continue;
+                    for (const auto& arg : call->args())
+                        if (const auto* callback = llvm::dyn_cast<llvm::Function>(arg->stripPointerCasts()); callback && !callback->isDeclaration()) return true;
+                }
+            }
+            return false;
+        }
+
+        // Only guard the trusted allocator. All entry points share its page
+        // lists. A replacement owns its synchronization and reentrancy policy.
+        void serialize_heap(llvm::Module& module) {
+            for (auto name : {"std.memory.resource.heap$allocate", "std.memory.resource.heap$deallocate", "std.memory.resource.heap$trim"}) {
+                auto* fn = module.getFunction(name);
+                if (!fn || fn->isDeclaration()) continue;
+                llvm::IRBuilder<> builder(&*fn->getEntryBlock().getFirstInsertionPt());
+                builder.CreateCall(module.getOrInsertFunction("std.detail.native.lock_heap", builder.getVoidTy()));
+                auto unlock = module.getOrInsertFunction("std.detail.native.unlock_heap", builder.getVoidTy());
+                for (auto& block : *fn) {
+                    if (!llvm::isa<llvm::ReturnInst>(block.getTerminator())) continue;
+                    builder.SetInsertPoint(block.getTerminator());
+                    builder.CreateCall(unlock);
+                }
+            }
+        }
+
         // Build the implementation in a separate name scope. Only definitions
         // required by this program cross the module boundary, including calls
         // from generated retain/release operations and opaque I/O owners.
         void link_native_library(llvm::Module& module, const llvm::TargetMachine& target,
                                  std::span<const std::string_view> features, source_target platform,
-                                 const language_pack& language, bool standalone_bytes) {
-            const auto needed = [](const llvm::Function& fn) {
+                                 const language_pack& language, bool standalone_bytes, bool concurrent) {
+            const auto async_entry = [](llvm::StringRef name) {
+                return name == "jvav_async_step" || name == "jvav_async_clock" || name == "jvav_async_wait" ||
+                       name == "jvav_async_watch" || name == "jvav_async_unwatch" || name == "jvav_async_post";
+            };
+            const auto needed = [&](const llvm::Function& fn) {
                 const auto name = fn.getName();
                 return fn.isDeclaration() && !fn.use_empty() &&
-                    (name.starts_with("std.detail.native.") || name == "jvav_io_storage" || name == "jvav_crypto_storage" ||
+                    (name.starts_with("std.detail.native.") || async_entry(name) || name == "jvav_thread_execute" || name == "jvav_io_storage" || name == "jvav_crypto_storage" ||
                      name == "jvav_cpp_region" || name == "jvav_open_file_mapping" || name == "jvav_create_file" ||
+                     name == "jvav_adopt_output" || name == "jvav_map_descriptor" ||
                      name == "jvav_close_output_file" || name == "jvav_write_file");
             };
             const bool freestanding = platform == source_target::provider || platform == source_target::uefi || standalone_bytes;
@@ -73,10 +261,13 @@ namespace mamba::codegen {
             const bool manual_frames = llvm::any_of(module, [](const llvm::Function& fn) {
                 return fn.getName().starts_with("std.detail.native.coroutine_");
             });
+            const bool async_frames = llvm::any_of(module, [&](const llvm::Function& fn) {
+                return fn.getName().starts_with("std.detail.native.async_") || async_entry(fn.getName());
+            });
             for (const auto& file : native) {
-                if (!manual_frames && std::string_view(file.path) == "stdlib/detail/coroutine.jvav") continue;
-                if (std::string_view(file.path).starts_with("stdlib/detail/async") &&
-                    !manual_frames && !module.getFunction("std.detail.native.async_create") && !module.getFunction("std.detail.native.async_sleep")) continue;
+                if (!concurrent && std::string_view(file.path) == "stdlib/detail/object_concurrent.jvav") continue;
+                if (!manual_frames && (std::string_view(file.path) == "stdlib/detail/coroutine.jvav" || std::string_view(file.path) == "stdlib/detail/thread.jvav")) continue;
+                if (std::string_view(file.path).starts_with("stdlib/detail/async") && !manual_frames && !async_frames) continue;
                 // Only a throwing entry point needs the standard error stream.
                 if (std::string_view(file.path) == "stdlib/detail/exception.jvav" &&
                     !module.getFunction("std.detail.native.report_uncaught_exception")) continue;
@@ -96,6 +287,22 @@ namespace mamba::codegen {
             part->setDataLayout(module.getDataLayout());
             const native_assembly assembly(library, target, features);
             emit_module(*part, library, assembly);
+            if (concurrent) serialize_heap(*part);
+            // Apply only to private runtime definitions before linking. Leave
+            // application replacements and general heap calls untouched.
+            for (auto& fn : *part) {
+                auto name = fn.getName();
+                if (fn.isDeclaration() || !name.consume_front("std.detail.native.")) continue;
+                name = name.split('$').first;
+                if (name == "record_exchange" || name == "record_indexed" || name == "find_change" ||
+                    name == "new_pooled_class" || name == "side_counter" || name == "drop_reference" ||
+                    name == "change_shared" || name == "change_count" || name == "retain" || name == "release" || name == "destroy_object") fn.addFnAttr(llvm::Attribute::AlwaysInline);
+                if (name == "destroy_pooled_class" || name == "destroy_other_object" || name == "open_class_page") fn.addFnAttr(llvm::Attribute::NoInline);
+                if (name == "retain_overflow" || name == "drop_overflow") {
+                    fn.addFnAttr(llvm::Attribute::NoInline);
+                    fn.addFnAttr(llvm::Attribute::Cold);
+                }
+            }
 
             // Code generation may introduce byte operations after IR linking.
             // Keep a weak definition for each unless the board supplies one.
@@ -161,6 +368,7 @@ namespace mamba::codegen {
                 else if (platform == "_android") return llvm::Triple(arm ? "aarch64-unknown-linux-android28" : "x86_64-unknown-linux-android28");
                 else if (platform == "_ios" && arm) return llvm::Triple("arm64-apple-ios15.0");
                 else if (platform == "_uefi") return llvm::Triple(arm ? "aarch64-unknown-uefi-coff" : "x86_64-unknown-uefi-coff");
+                else if (platform == "_freestanding") return llvm::Triple(arm ? "aarch64-unknown-none-elf" : "x86_64-unknown-none-elf");
                 else if (platform == "_linux") return llvm::Triple(arm ? "aarch64-unknown-linux-gnu" : "x86_64-unknown-linux-gnu");
                 else if (platform == "_windows") return llvm::Triple(arm ? "aarch64-pc-windows-msvc" : "x86_64-pc-windows-msvc");
                 else throw std::invalid_argument(language(msg::llvm_target, name));
@@ -197,14 +405,22 @@ namespace mamba::codegen {
         }
 
         std::unique_ptr<llvm::TargetMachine> native_target(std::string_view name, std::string_view host_triple, std::span<const std::string_view> features,
-            llvm::CodeGenOptLevel level, bool executable, const language_pack& language) {
+            llvm::CodeGenOptLevel level, bool executable, const native_options& native_settings, const language_pack& language) {
             static const bool native = initialize_targets();
             if (!native && name.empty()) throw std::runtime_error(language(msg::llvm_unavailable));
             auto triple = host_triple.empty() ? target_triple(name, language) : llvm::Triple(llvm::StringRef(host_triple));
             std::string error;
             const auto* target = llvm::TargetRegistry::lookupTarget("", triple, error);
             if (!target) throw std::runtime_error(error);
-            const auto flags = target_features(*target, triple, features, language);
+            auto flags = target_features(*target, triple, features, language);
+            if (!native_settings.simd) {
+                if (!flags.empty()) flags += ',';
+                flags += triple.isAArch64() ? "-fp-armv8,-neon" : "-x87,-mmx,-sse";
+            }
+            // Keep AArch64 atomic sequences in the object even on platforms
+            // where LLVM would select compiler-rt's out-of-line LSE helpers.
+            if (triple.getArch() == llvm::Triple::aarch64)
+                flags += flags.empty() ? "-outline-atomics" : ",-outline-atomics";
 
 #if LLVM_VERSION_MAJOR >= 21
             const auto& architecture = triple;
@@ -214,8 +430,12 @@ namespace mamba::codegen {
             llvm::TargetOptions options;
             options.FunctionSections = executable;
             options.DataSections = executable;
-            auto* machine = target->createTargetMachine(architecture, "generic", flags, options,
-                llvm::Reloc::PIC_, std::nullopt, level);
+            std::optional<llvm::CodeModel::Model> model;
+            if (native_settings.code_model == "small") model = llvm::CodeModel::Small;
+            else if (native_settings.code_model == "large") model = llvm::CodeModel::Large;
+            else if (native_settings.code_model == "kernel") model = llvm::CodeModel::Kernel;
+            const auto relocation = triple.isOSUnknown() || model == llvm::CodeModel::Kernel ? llvm::Reloc::Static : llvm::Reloc::PIC_;
+            auto* machine = target->createTargetMachine(architecture, "generic", flags, options, relocation, model, level);
             if (!machine) throw std::runtime_error(language(msg::target_machine));
             return std::unique_ptr<llvm::TargetMachine>(machine);
         }
@@ -296,8 +516,41 @@ namespace mamba::codegen {
             }
         }
 
+        void apply_register_policy(llvm::Module& module, const llvm::TargetMachine& target, const native_options& options) {
+            if (options.red_zone && options.simd) return;
+            for (auto& fn : module) {
+                if (fn.isDeclaration()) continue;
+                if (!options.red_zone) fn.addFnAttr(llvm::Attribute::NoRedZone);
+                if (!options.simd) {
+                    fn.addFnAttr(llvm::Attribute::NoImplicitFloat);
+                    fn.addFnAttr("target-features", target.getTargetFeatureString());
+                }
+            }
+        }
+
+        bool requires_fp_registers(llvm::Type* type) {
+            if (type->isFloatingPointTy() || type->isVectorTy()) return true;
+            if (type->isStructTy() || type->isArrayTy())
+                return llvm::any_of(type->subtypes(), requires_fp_registers);
+            return false;
+        }
+
+        // Reject unsupported ABIs before instruction selection. A backend
+        // error here can otherwise abort the entire compiler process.
+        void check_register_policy(const llvm::Module& module, const language_pack& language) {
+            for (const auto& fn : module) {
+                if (fn.isDeclaration()) continue;
+                const auto invalid = [](const llvm::Instruction& op) {
+                    return requires_fp_registers(op.getType()) ||
+                        llvm::any_of(op.operands(), [](const llvm::Use& input) { return requires_fp_registers(input->getType()); });
+                };
+                if (llvm::any_of(fn.getFunctionType()->subtypes(), requires_fp_registers) || llvm::any_of(llvm::instructions(fn), invalid))
+                    throw std::invalid_argument(language(msg::native_simd_abi, fn.getName().str()));
+            }
+        }
+
         void prepare_module(llvm::Module& module, llvm::TargetMachine& target, llvm::OptimizationLevel level,
-            llvm_optimization optimization, llvm_debug_report* report, bool executable, const language_pack& language) {
+            llvm_optimization optimization, llvm_debug_report* report, bool executable, bool driver, bool simd, const language_pack& language) {
             // WeakVH becomes null when an instruction is erased, even if its
             // uses were replaced. Keep the original line across that rewrite.
             struct source_instruction {
@@ -335,7 +588,12 @@ namespace mamba::codegen {
             llvm::FunctionAnalysisManager functions;
             llvm::CGSCCAnalysisManager call_graph;
             llvm::ModuleAnalysisManager modules;
-            llvm::PassBuilder builder(&target, llvm::PipelineTuningOptions{}, std::nullopt, &callbacks);
+            llvm::PipelineTuningOptions tuning;
+            if (!simd) {
+                tuning.LoopVectorization = false;
+                tuning.SLPVectorization = false;
+            }
+            llvm::PassBuilder builder(&target, tuning, std::nullopt, &callbacks);
             // Jvav allows user-defined functions with C library names. Their
             // spelling alone cannot establish the C library's semantics.
             functions.registerPass([&] {
@@ -353,15 +611,20 @@ namespace mamba::codegen {
             } else {
                 if (optimization == llvm_optimization::O3) split_local_record_arrays(module, functions);
                 elide_local_references(module, functions, optimization == llvm_optimization::O3);
+                if (optimization == llvm_optimization::O2 || optimization == llvm_optimization::O3)
+                    optimize_temporary_storage(module, functions, target.getTargetTriple().isX86() && target.getMCSubtargetInfo().checkFeatures("+bmi2"));
+                specialize_class_initializers(module);
+                specialize_counted_loads(module);
+                functions.clear();
                 auto pipeline = builder.buildPerModuleDefaultPipeline(level);
                 pipeline.run(module, modules);
-                if (optimization == llvm_optimization::O3) vectorize_record_blocks(module, functions);
+                if (simd && optimization == llvm_optimization::O3) vectorize_record_blocks(module, functions);
             }
 
             if (executable) {
                 // Once the normal Jvav pipeline has simplified the individual
                 // functions, close the program over its process entry point.
-                prepare_executable(module, language);
+                prepare_executable(module, language, driver);
                 modules.clear();
                 functions.clear();
                 call_graph.clear();
@@ -375,7 +638,7 @@ namespace mamba::codegen {
 
             // The language permits lock retention at every optimization level.
             retain_adjacent_locks(module);
-            if (optimization == llvm_optimization::O3 && target.getTargetTriple().isAArch64())
+            if (simd && optimization == llvm_optimization::O3 && target.getTargetTriple().isAArch64())
                 fold_literal_copies(module);
             for (const auto& original : originals) {
                 if (!original.instruction) record_optimization(*report, original.location, llvm_debug_change::optimized);
@@ -456,19 +719,23 @@ namespace mamba {
 
         const auto language = compilation.files.empty() ? language_pack{} : compilation.files.front().syntax.language;
         const auto platform = source_target_for(target_name);
-        const bool freestanding = platform == source_target::provider || platform == source_target::uefi;
+        const bool driver = format == llvm_output::windows_driver;
+        if (driver && platform != source_target::windows) throw std::invalid_argument(language(msg::driver_options));
+        const bool freestanding = driver || platform == source_target::provider || platform == source_target::uefi;
         if (compilation.has_dynamic_imports && freestanding)
             throw std::invalid_argument(language(msg::dynamic_import_target));
         if (runtime.crash_dump && (freestanding || platform == source_target::ios || platform == source_target::android_arm64 || platform == source_target::android_x86_64))
             throw std::invalid_argument(language(msg::crash_dump_option));
         const auto settings = codegen::settings_for(optimization);
-        const bool windows = format == llvm_output::windows_executable;
+        const bool windows = driver || format == llvm_output::windows_executable;
         const bool executable = windows || format == llvm_output::posix_executable;
-        auto target = codegen::native_target(target_name, host_triple, cpu_features, settings.codegen, executable, language);
+        auto target = codegen::native_target(target_name, host_triple, cpu_features, settings.codegen, executable, runtime.native, language);
         const auto& triple = target->getTargetTriple();
+        if (runtime.native.custom_layout() && (!triple.isOSUnknown() || !triple.isOSBinFormatELF()))
+            throw std::invalid_argument(language(msg::native_setting, "layout"));
         if (executable) {
             const bool supported_arch = triple.getArch() == llvm::Triple::x86_64 || triple.getArch() == llvm::Triple::aarch64;
-            const bool supported_os = windows ? triple.isOSWindows() || triple.isUEFI() : triple.isOSLinux() || triple.isMacOSX() || triple.isiOS();
+            const bool supported_os = windows ? triple.isOSWindows() || triple.isUEFI() : triple.isOSLinux() || triple.isMacOSX() || triple.isiOS() || triple.isOSUnknown();
             if (!supported_arch || !supported_os) throw std::invalid_argument(language(msg::llvm_target, triple.str()));
         }
         llvm::LLVMContext context;
@@ -487,15 +754,29 @@ namespace mamba {
             compilation.require_portable_storage();
         }
         const codegen::native_assembly assembly(compilation, *target, cpu_features);
+        if (driver) module.addModuleFlag(llvm::Module::Error, "jvav.driver", 1);
         const bool specialize_loops = optimization == llvm_optimization::O3;
-        codegen::emit_module(module, compilation, assembly, { specialize_loops, settings.ir != llvm::OptimizationLevel::O0, debug_sources, report, runtime.crash_dump, runtime.script, runtime.tests, runtime.libraries });
-        codegen::promote_local_classes(module);
+        codegen::emit_module(module, compilation, assembly, { specialize_loops, settings.ir != llvm::OptimizationLevel::O0, debug_sources, report, runtime.crash_dump, runtime.script, runtime.tests, runtime.libraries, runtime.native.custom_layout() });
+        const bool group_arrays = optimization == llvm_optimization::unspecified || optimization == llvm_optimization::O2 || optimization == llvm_optimization::O3;
+        codegen::promote_local_classes(module, group_arrays);
+        if (group_arrays) codegen::infer_container_borrows(module);
+        if (codegen::supports_class_pages(compilation, module)) {
+            codegen::select_class_pages(module, false);
+            codegen::select_class_pages(module, true);
+        }
         const bool shared = triple.isAndroid() || triple.isiOS();
-        codegen::link_native_library(module, *target, cpu_features, platform, language, executable && !shared && !triple.isMacOSX());
+        const bool concurrent = !driver && !shared && (triple.isMacOSX() || triple.isOSLinux() || triple.isOSWindows()) && codegen::concurrent_entries(compilation, module);
+        if (concurrent && detail::uses_default_heap(compilation)) codegen::serialize_heap(module);
+        codegen::link_native_library(module, *target, cpu_features, driver ? source_target::provider : platform, language, executable && !shared && !triple.isMacOSX(), concurrent);
         codegen::finalize_native_assembly(module);
+        if (!runtime.native.code_model.empty()) module.setCodeModel(target->getCodeModel());
+        codegen::apply_register_policy(module, *target, runtime.native);
 
         codegen::verify_module(module, language);
-        codegen::prepare_module(module, *target, settings.ir, optimization, report, executable && !shared, language);
+        codegen::prepare_module(module, *target, settings.ir, optimization, report, executable && !shared && !runtime.native.custom_layout(), driver, runtime.native.simd, language);
+        // The final pipeline can synthesize new functions, including the entry wrapper.
+        codegen::apply_register_policy(module, *target, runtime.native);
+        if (!runtime.native.simd) codegen::check_register_policy(module, language);
         if (runtime.crash_dump) {
             // A fault may interrupt any instruction, including in a leaf function.
             // Include linked runtime code and the generated entry wrapper.
@@ -510,7 +791,7 @@ namespace mamba {
         llvm::SmallVector<char, 0> bytes;
         if (format != llvm_output::ir) codegen::emit_object(module, *target, bytes, assembly, language);
         if (executable) {
-            codegen::link_executable(*target, bytes, output, compilation.native_libraries, language);
+            codegen::link_executable(*target, bytes, output, compilation.native_libraries, language, driver, runtime.native);
             return;
         }
         auto error = llvm::writeToOutput(llvm::StringRef(output), [&](llvm::raw_ostream& stream) -> llvm::Error {

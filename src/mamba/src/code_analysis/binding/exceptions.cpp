@@ -2,9 +2,12 @@
 #include <code_analysis/binding/construction.h>
 #include <messages.h>
 
+#include "file_jobs.h"
+
 #include <algorithm>
 #include <deque>
 #include <limits>
+#include <unordered_map>
 
 namespace mamba {
     exception_range exception_pattern(const compilation_context& context, const compilation_unit_result& file, std::optional<node_id> pattern) {
@@ -89,6 +92,13 @@ namespace mamba::detail {
                 if (bound && bound->throws_empty) result.insert(empty_optional);
                 if (bound && bound->throws_bad_cast) result.insert(bad_cast);
                 if (call && !call->checked_conversion) {
+                    // A concrete closure has exactly one target, even before
+                    // closure lowering synthesizes the invocation dispatcher.
+                    if (const auto indirect = file.indirect_calls.find(node.index); indirect != file.indirect_calls.end() && is_struct_type(indirect->second.type)) {
+                        const auto& record = context.declarations.native_definition(indirect->second.type);
+                        if (record.closure_signature != type_symbol::error)
+                            include_call(context.files[record.file_index].closures.at(record.node_index).function, result);
+                    }
                     const auto id = file.symbol_for(node);
                     if (id && std::holds_alternative<function_symbol>(context[*id].value) && !context.function_syntax(*id).resumable()) include_call(*id, result);
                 }
@@ -214,7 +224,7 @@ namespace mamba::detail {
         return raised;
     }
 
-    void infer_exceptions(compilation_context& context) {
+    void infer_exceptions(compilation_context& context, std::size_t worker_count) {
         // Rebuild even for unchanged callers. A callee can gain or lose a
         // throw without changing its name, parameters or normal result.
         const bool active = std::ranges::any_of(context.files, [](const auto& file) { return file.syntax.has_exception_syntax; });
@@ -222,7 +232,15 @@ namespace mamba::detail {
             std::vector<symbol_id> callers;
             bool queued = false;
         };
-        std::vector<std::vector<dependencies>> functions(context.files.size());
+        // Most symbols are variables, parameters or signatures without a
+        // body. Only functions reached by inference need reverse edges.
+        std::vector<std::unordered_map<std::size_t, dependencies>> functions(context.files.size());
+        struct file_work {
+            std::vector<std::size_t> bodies;
+            std::vector<std::size_t> contracts;
+            std::vector<node_id> queries;
+        };
+        std::vector<file_work> work(context.files.size());
         std::deque<symbol_id> pending;
         auto enqueue = [&](symbol_id id) {
             auto& entry = functions[id.file_index][id.index];
@@ -230,9 +248,11 @@ namespace mamba::detail {
             entry.queued = true;
             pending.push_back(id);
         };
-        for (std::size_t i = 0; i < context.files.size(); ++i) {
+        // Seed each file independently, then enqueue bodies in declaration
+        // order once every callee has its initial exception set.
+        for_each_file(context, worker_count, [&](std::size_t i) {
             auto& file = context.files[i];
-            if (active) functions[i].resize(file.symbols.size());
+            auto& local = work[i];
             for (std::size_t j = 0; j < file.symbols.size(); ++j) {
                 auto* fn = std::get_if<function_symbol>(&file.symbols[j].value);
                 if (!fn) continue;
@@ -243,10 +263,20 @@ namespace mamba::detail {
                     if (external && external->dynamic() && !external->optional() && !external->fallback)
                         fn->exceptions.insert(import_failure);
                 }
-                if (active && file.flow_for(fn->declaration)) enqueue({ i, j });
+                if (!active) continue;
+                const bool body = file.flow_for(fn->declaration) != nullptr;
+                if (body) local.bodies.push_back(j);
+                // Only an enqueued body can gain exceptions during propagation.
+                if (body || !fn->is_noexcept() || !fn->dispatch_targets.empty()) local.contracts.push_back(j);
             }
-        }
+            if (!active) return;
+            const auto& nodes = file.syntax.tree.nodes;
+            for (std::size_t j = 0; j < nodes.size(); ++j)
+                if (std::holds_alternative<noexcept_expression>(nodes[j].value)) local.queries.push_back({ j });
+        });
         if (!active) return;
+        for (std::size_t i = 0; i < work.size(); ++i)
+            for (const auto j : work[i].bodies) enqueue({ i, j });
         // Traverse the same graph for dependencies and exceptions. Implicit
         // copies, supplied defaults and synthesized operators may have no
         // call node in the original source range.
@@ -267,14 +297,16 @@ namespace mamba::detail {
             }
             // A frame defers exceptions until the caller advances it. Each
             // concrete method can receive any producer of the same type.
-            const bool manual = fn.coroutine_method == "resume" || fn.coroutine_method == "result";
-            if (manual || fn.coroutine_method == "has_next" || fn.coroutine_method == "next") {
+            const bool iterator = fn.coroutine_method == "has_next" || fn.coroutine_method == "next";
+            if (iterator || fn.coroutine_method == "resume" || fn.coroutine_method == "result" || fn.coroutine_method == "wait_all") {
                 const auto receiver = std::get<parameter_symbol>(context[fn.parameters.front()].value).type;
-                const auto element = context.declarations.handle_argument(receiver, "std.coroutine.generator_iterator<");
+                const bool async = context.declarations.awaited_type(receiver) != type_symbol::error;
+                const auto element = context.declarations.handle_argument(receiver, "std.concurrency.coroutine.generator_iterator<");
                 for (const auto& [name, candidate] : context.functions) {
-                    if (!context.function_syntax(candidate).yielding) continue;
+                    const auto& syntax = context.function_syntax(candidate);
+                    if (async ? !syntax.asynchronous : !syntax.yielding) continue;
                     const auto& producer = std::get<function_symbol>(context[candidate].value);
-                    if (manual ? producer.return_type != receiver : context.declarations.generator_element(producer.return_type) != element) continue;
+                    if (iterator ? context.declarations.generator_element(producer.return_type) != element : producer.return_type != receiver) continue;
                     callees.push_back(candidate);
                     fn.exceptions.insert(producer.exceptions.begin(), producer.exceptions.end());
                 }
@@ -288,7 +320,8 @@ namespace mamba::detail {
             for (const auto caller : entry.callers) enqueue(caller);
         }
 
-        for (auto& file : context.files) {
+        for (std::size_t i = 0; i < context.files.size(); ++i) {
+            auto& file = context.files[i];
             const auto& tree = file.syntax.tree;
             const auto& language = file.syntax.language;
             exception_analysis analysis(context, file);
@@ -298,9 +331,25 @@ namespace mamba::detail {
                 if (!std::get<function_symbol>(context[target].value).is_noexcept())
                     file.binding_diagnostics.push_back({ tree.nodes[node].span, language(msg::function_address_throwing, context[target].name) });
             }
-            for (const auto& symbol : file.symbols) {
-                const auto* fn = std::get_if<function_symbol>(&symbol.value);
-                if (!fn) continue;
+            // Only an inline worker body can transfer its exception to the
+            // joining thread. Erased callbacks still have a nonthrowing ABI.
+            std::set<std::size_t> workers;
+            if (!file.closures.empty()) {
+                for (const auto& [site, callee] : file.bindings) {
+                    if (!context[callee].name.starts_with("std.concurrency.thread.thread$") || context.module(callee.file_index) != "$std") continue;
+                    const auto* call = std::get_if<call_expression>(&tree.nodes[site].value);
+                    if (!call || call->arguments.empty()) continue;
+                    const auto action = call->arguments.back();
+                    const auto closure = file.closures.find(action.index);
+                    if (closure == file.closures.end()) continue;
+                    const auto* bound = file.expression_for(action);
+                    if (bound && is_struct_type(bound->type) && context.declarations.native_definition(bound->type).closure_signature != type_symbol::error)
+                        workers.insert(closure->second.function.index);
+                }
+            }
+            for (const auto index : work[i].contracts) {
+                const auto& symbol = file.symbols[index];
+                const auto* fn = &std::get<function_symbol>(symbol.value);
                 const auto& declaration = std::get<function_declaration>(tree[fn->declaration].value);
                 // A concrete virtual body defines its own exception set. Do
                 // not use the union of dispatch targets as the allowed set.
@@ -317,6 +366,7 @@ namespace mamba::detail {
                 }
                 if (fn->is_noexcept()) continue;
                 if (declaration.is_lambda) {
+                    if (workers.contains(index)) continue;
                     file.binding_diagnostics.push_back({ symbol.name_span, language(msg::lambda_throw) });
                 } else if (declaration.declared_noexcept || !declaration.machine_target.empty()) {
                     file.binding_diagnostics.push_back({ symbol.name_span, language(msg::noexcept_violation, symbol.name, exception_name(context, *fn->exceptions.begin())) });
@@ -335,14 +385,14 @@ namespace mamba::detail {
                 analysis.collect(*graph, escaping);
                 if (!escaping.empty()) file.binding_diagnostics.push_back({ tree[tree.root].span, language(msg::uncaught_exception, exception_name(context, *escaping.begin())) });
             }
-            for (std::size_t i = 0; i < tree.nodes.size(); ++i) {
-                const auto* query = std::get_if<noexcept_expression>(&tree.nodes[i].value);
-                if (!query || !file.expression_for({ i })) continue;
+            for (const auto node : work[i].queries) {
+                const auto* value = file.expression_for(node);
+                if (!value) continue;
                 exception_set escaping;
-                analysis.collect(query->operand, escaping);
-                auto result = *file.expression_for({ i });
+                analysis.collect(std::get<noexcept_expression>(tree[node].value).operand, escaping);
+                auto result = *value;
                 result.constant = escaping.empty();
-                file.evaluated.values.insert_or_assign(i, std::move(result));
+                file.evaluated.values.insert_or_assign(node.index, std::move(result));
             }
         }
         check_construction(context, true);

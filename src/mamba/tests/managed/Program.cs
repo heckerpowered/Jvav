@@ -93,6 +93,7 @@ Check(Calc.checked_bits(-4096) == -4096 && Calc.checked_bits(-4097) == 0 && Calc
 Check(Calc.present_int(Calc.make_int(1)) && !Calc.present_int(Calc.make_int(-1)));
 Check(Calc.fallback(Calc.make_int(-1)) == 42 && Calc.fallback(Calc.make_int(4)) == 4);
 Check(Calc.attempt_float(Calc.checked_float(16777217)) == 3.5f && Calc.attempt_float(Calc.checked_float(42)) == 42f);
+Check(Calc.attempt_void(Calc.make_int(42)) == 42 && Calc.attempt_void(Calc.make_int(-1)) == -1);
 Check(Calc.must_int(Calc.make_int(-1)) == 7 && Calc.must_int(Calc.make_int(41)) == 42);
 Check(Calc.nested_optional(Calc.make_int(-1))[0].Length == 0);
 Check(Calc.find_value(2).Length == 0 && Calc.find_value(8)[0] == 4);

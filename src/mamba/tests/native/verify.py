@@ -44,6 +44,223 @@ def verify(compiler, directory, flags):
     ir = emit([ordinary], "--emit-llvm", output="plain.ll").read_text()
     assert "report_uncaught_exception" not in ir
 
+    # Inspect the frontend's decision before LLVM can simplify the loop.
+    if "-O0" in flags:
+        counters = """import std.memory
+unsafe fun select_one(p: int*, n: usize, mask: usize): int unsafe requires __readable(p, n) {
+    val values = span<view int>(p, n)
+    var total = 0
+    var used: usize = 0
+    for (var i: usize = 0; i < n; i += 1) {
+        if ((i & mask) == 0) {
+            total += values[used]
+            used += 1
+        }
+    }
+    return total
+}
+"""
+        for step in (1, 2):
+            case = source("step", counters.replace("used += 1", f"used += {step}"))
+            ir = emit([case], "--emit-llvm", output="step.ll").read_text()
+            body = re.search(r"^define [^\n]*@select_one\(.*?^}", ir, re.M | re.S)
+            assert body and ("span.out_of_range" in body[0]) == (step == 2), ir
+
+    # Inspect front-end guarantees before LLVM infers attributes itself.
+    if "-O2" in flags and "-g" not in flags:
+        wrappers = source("allocations", """
+import std.memory.resource
+import std.memory.allocator
+fun acquire(n: usize): int* = allocator<int>().allocate(n)
+fun allocate(n: usize, old: int*): int* = old
+fun choose(old: int*, grow: bool, n: usize): int* {
+    if (!grow) return old
+    return acquire(n)
+}
+fun bytes(tag: int, n: usize): void* {
+    unsafe { return heap.allocate(n, 8) }
+}
+fun optional_bytes(n: usize): void* {
+    if (n < 4) return null
+    return bytes(1, n)
+}
+""")
+        path = directory / "allocations.ll"
+        subprocess.run([compiler, "--emit-llvm", wrappers, "-o", path], check=True)
+        ir = path.read_text()
+        def signature(name):
+            return re.search(r"^define .*@" + name + r"\(.*$", ir, re.M)[0]
+        assert "noalias" in signature("acquire")
+        assert "returned" in signature("allocate") and "noalias" not in signature("allocate")
+        assert "noalias" not in signature("choose") and "returned" not in signature("choose")
+        assert "noalias" in signature("bytes")
+        group = re.search(r"#(\d+)", signature("bytes"))[1]
+        assert re.search(r"^attributes #" + group + r" = .*allocsize\(1\)", ir, re.M)
+        assert "#" + group + " " not in signature("optional_bytes")
+
+    # A conditional append may run fewer than n times. Only the proven
+    # call may ignore the full-buffer path, even in the same module.
+    if "-O2" in flags and "-g" not in flags:
+        case = source("field_bounds", """class buffer() {
+    var position = 0
+    var bound = 0
+    var misses = 0
+    fun ensure(n: int) {
+        if (this.bound < n) this.bound = n
+    }
+    fun size(): int = this.position
+    fun submit() {
+        if (this.size() >= this.bound) this.misses += 1
+        this.position += 1
+    }
+}
+fun measured(n: int, mask: int): int {
+    val b = buffer()
+    b.ensure(n)
+    for (var i = 0; i < n; i += 1) {
+        if ((i & mask) == 0) b.submit()
+    }
+    return b.misses
+}
+fun unbounded(n: int): int {
+    val b = buffer()
+    for (var i = 0; i < n; i += 1) b.submit()
+    return b.misses
+}
+""")
+        ir = emit([case], "--emit-llvm", output="field_bounds.ll").read_text()
+        for name, zero in (("measured", True), ("unbounded", False)):
+            body = re.search(r"^define [^\n]*@" + name + r"\(.*?^}", ir, re.M | re.S)
+            assert body and ("ret i32 0" in body[0]) == zero, ir
+        assert "jvav.field.guard" not in ir
+
+    def body(ir, name):
+        return re.search(r"^define [^\n]*@" + name + r"\(.*?^}", ir, re.M | re.S)[0]
+
+    storage = HERE / "temporary_storage.jvav"
+    run([storage])
+    if "-O2" in flags and "-g" not in flags:
+        # A counter that advances twice per append cannot prove the mask safe.
+        for step in (1, 2):
+            case = source("slots", storage.read_text().replace("count += 1", f"count += {step}"))
+            ir = emit([case], "--emit-llvm", output="slots.ll").read_text()
+
+            assert "!jvav.borrowed_slot" in body(ir, "pick")
+            assert ("!jvav.slots_check" in body(ir, "pick")) == (step == 2)
+            assert "loop.slots" in body(ir, "repeated")
+            assert "loop.slots" not in body(ir, "changing")
+            assert "!jvav.borrowed_slot" not in body(ir, "revision")
+
+    selection = (HERE / "selection.jvav").read_text()
+    for stride in (5, 6, 257, 255):
+        # Even strides can hit the same low-bit residue more than once
+        # per period. They must never use the odd-stride capacity formula.
+        case = source("selection", selection.replace("pos * 5", f"pos * {stride}"))
+        run([case])
+        if "-O2" in flags and "-g" not in flags:
+            ir = emit([case], "--emit-llvm", output="selection.ll").read_text()
+            assert ("selection.stride" in ir) == (stride % 2 == 1)
+            assert ("selection.capacity" in ir) == (stride % 2 == 1)
+            if stride == 5:
+                assert "selection.residues" in ir and "selection.pattern" in ir
+                assert "selection.partial" in ir
+                assert "@llvm.umin.i32" in body(ir, "fresh") or ".mapped" in body(ir, "fresh")
+                assert ".mapped" not in body(ir, "many") and "@llvm.umin.i32" not in body(ir, "many")
+
+    # Reversing the reads and their weights keeps the positional checksum.
+    # An optimizer that substitutes the reader's induction variable for
+    # the requested rank will get a different result.
+    reverse = selection.replace("result[j as usize].value * (j + 1)", "result[(count - 1 - j) as usize].value * (count - j)")
+    run([source("reverse_selection", reverse)])
+
+    reader = (HERE / "selection_reader.jvav").read_text()
+    for nonlinear in (False, True):
+        text = reader
+        if nonlinear:
+            text = text.replace("j * factor", "j * j").replace("j * (factor - 2)", "j * (j - 2)")
+        case = source("selection_reader", text)
+        run([case])
+        if "-O2" in flags and "-g" not in flags:
+            ir = emit([case], "--emit-llvm", output="reader.ll").read_text()
+            assert ("selection.composed" in ir) == (not nonlinear)
+
+    shared_storage = HERE / "shared_storage.jvav"
+    run([shared_storage])
+    if "-O3" in flags and "-g" not in flags:
+        # Before LLVM inlining, distinguish side counts, padded inline storage
+        # and a finalizer whose callback must still run on the last release.
+        layout = directory / "shared_layout.ll"
+        subprocess.run([compiler, "--emit-llvm", shared_storage, "-o", layout], check=True)
+        ir = layout.read_text()
+        for args in ((24, 2, 1, 8), (40, 2, 8, 8), (48, 0, 40, 8)):
+            signature = ", ".join(f"i64 {x}" for x in (*args, args[1], 0))
+            assert f"call ptr @std.detail.native.new_pooled_class({signature})" in ir, args
+        optimized = emit([shared_storage], "--emit-llvm", output="shared_optimized.ll").read_text()
+        replacement = re.search(r"^define [^\n]*@replace\(.*?^}", optimized, re.M | re.S)
+        assert replacement and "store ptr %item" in replacement[0] and "retain_overflow" not in replacement[0]
+        # A fresh side count can start with the first additional owner.
+        duplicate = re.search(r"^define [^\n]*@duplicate\(.*?^}", optimized, re.M | re.S)
+        assert duplicate and "store i8 1," in duplicate[0]
+        custom = source("custom_storage", """
+import std.memory.resource
+class leaf(val n: int)
+class pair(val a: leaf, val b: leaf)
+fun check(): int {
+    val a = pair(leaf(1), leaf(2))
+    val first = a.a
+    unsafe {
+        if (__addressof(a) == __addressof(first)) return 1
+        if (remaining() != 3) return 2
+    }
+    return a.a.n + a.b.n - 3
+}
+fun main(): int {
+    val r = check()
+    if (r != 0) return r
+    return remaining()
+}""")
+        run([custom, HERE.parent / "crypto" / "cryptography_heap.jvav"])
+    print("Shared class identity, replacement, counter overflow and cleanup passed")
+
+    workers = HERE / "shared_workers.jvav"
+    deferred = HERE / "deferred_slots.jvav"
+    merge = HERE / "owner_merge.jvav"
+    for threaded in (workers, HERE / "shared_callback.jvav", deferred, merge):
+        obj = emit([threaded], "-c", output="workers.o")
+        exe = directory / "workers"
+        subprocess.run(["cc", obj, HERE / "shared_workers.c", "-pthread", "-o", exe], check=True)
+        subprocess.run([exe], timeout=30, check=True)
+    if "-O3" in flags and "-g" not in flags:
+        # Inspect ownership effects before LLVM expands the runtime calls.
+        path = directory / "deferred.ll"
+        subprocess.run([compiler, "--emit-llvm", deferred, "-o", path], check=True)
+        ir = path.read_text()
+        assert "!jvav.contained_borrow" in body(ir, "private_row")
+        assert ".exchange" in body(ir, "private_row")
+        for name in ("overwrite", "conditional", "changing", "readback", "unknown"):
+            assert "!jvav.deferred_settlement" in body(ir, name), name
+        for name in ("observable", "immediate", "finalizable", "invalidate"):
+            assert "!jvav.deferred_settlement" not in body(ir, name), name
+            assert ".exchange" not in body(ir, name), name
+        subprocess.run([compiler, "--emit-llvm", merge, "-o", path], check=True)
+        ir = path.read_text()
+        assert re.search(r"@std\.detail\.native\.settle_slots\(.*i\d+ 16\)", body(ir, "compact"))
+        assert "@std.detail.native.settle_owners" in body(ir, "wrapped")
+        for name in ("large", "scatter"):
+            assert "@std.detail.native.settle_indexed" in body(ir, name), name
+        assert "call void @std.detail.native.merge_owners" in ir
+    if "-O3" in flags:
+        for threaded in (workers, HERE / "shared_callback.jvav"):
+            worker_ir = emit([threaded], "--emit-llvm", output="workers.ll").read_text()
+            for word in ("i8", "i32"):
+                assert re.search(r"cmpxchg ptr [^,]+, " + word + r" .*acq_rel acquire", worker_ir)
+            assert "pool_locks" in worker_ir and "heap_lock" in worker_ir
+        explicit = source("shared_import", "import std.concurrency.shared\n" + shared_storage.read_text())
+        assert "cmpxchg" in emit([explicit], "--emit-llvm", output="explicit.ll").read_text()
+        serial_ir = emit([shared_storage], "--emit-llvm", output="serial.ll").read_text()
+        assert "cmpxchg" not in serial_ir and "pool_locks" not in serial_ir
+    print("Concurrent class storage, saturation, sparse and parallel publication passed")
+
     # A caller can use a local slot across a factory, handle alias and view
     # without changing the last-release semantics of the destructor.
     local = source("local_class", """var total = 0

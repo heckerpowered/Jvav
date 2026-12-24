@@ -1,4 +1,5 @@
 #include <code_generation/llvm/assembly.h>
+#include <code_generation/llvm/emitter.h>
 #include <code_generation/llvm/x86.h>
 #include <code_generation/source_error.h>
 #include <code_analysis/assembly.h>
@@ -30,6 +31,8 @@
 #include <llvm/Target/TargetMachine.h>
 
 #include <algorithm>
+#include <bit>
+#include <charconv>
 #include <set>
 #include <stdexcept>
 #include <type_traits>
@@ -179,6 +182,8 @@ namespace mamba::codegen {
             std::vector<const assembly_instruction*> lines;
             std::set<std::string> written;
             std::optional<source_error> error;
+            std::vector<std::string> callback_names;
+            unsigned alignment = 1;
 
             void render(const assembly_expression& code, std::span<const std::string_view> features, std::string_view label_prefix) {
                 const bool arm = code.target == instruction_set::aarch64;
@@ -209,6 +214,31 @@ namespace mamba::codegen {
                         ++i;
                     }
                     const auto& op = code.instructions[i];
+                    if (op.mnemonic == "code_align") {
+                        unsigned bytes = 0;
+                        if (op.operands.size() != 1 || mixed) throw source_error(file, op.span, language(msg::native_code_alignment));
+                        const auto& value = op.operands.front();
+                        const auto end = value.data() + value.size();
+                        const auto parsed = std::from_chars(value.data(), end, bytes);
+                        if (parsed.ec != std::errc{} || parsed.ptr != end || !std::has_single_bit(bytes) || bytes > 4096)
+                            throw source_error(file, op.span, language(msg::native_code_alignment));
+                        alignment = std::max(alignment, bytes);
+                        text += ".balign " + value + "\n";
+                        lines.push_back(&op);
+                        continue;
+                    }
+                    if (op.mnemonic == (arm ? "bl" : "call") && op.operands.size() == 1 && op.operands.front().starts_with("symbol_of(")) {
+                        const auto& operand = op.operands.front();
+                        if (mixed || !operand.ends_with(')')) throw source_error(file, op.span, language(msg::native_symbol_operand));
+                        // Check the direct-call encoding with a local label. Only the
+                        // final LLVM operand can introduce a symbol relocation.
+                        const auto target = std::string(label_prefix) + "callee" + std::to_string(callback_names.size());
+                        callback_names.push_back(operand.substr(10, operand.size() - 11));
+                        text += op.mnemonic + " " + target + "\n" + target + ":\n";
+                        lines.push_back(&op);
+                        lines.push_back(&op);
+                        continue;
+                    }
                     if (!arm) {
                         const auto feature = virtualization_feature(op.mnemonic);
                         if (!feature.empty() && !std::ranges::contains(features, feature))
@@ -250,16 +280,28 @@ namespace mamba::codegen {
             }
 
             std::string inline_template(std::string_view label_prefix) && {
-                const bool local_labels = mixed && text.contains(label_prefix);
+                const bool local_labels = text.contains(label_prefix);
                 if (!local_labels && !text.contains('$')) return std::move(text);
                 std::string result;
                 result.reserve(text.size());
                 for (std::string_view rest = text; !rest.empty();) {
                     if (local_labels && rest.starts_with(label_prefix)) {
-                        // Inlining and loop unrolling can duplicate this sequence.
+                        rest.remove_prefix(label_prefix.size());
+                        if (rest.starts_with("callee")) {
+                            // Render only the reference as an LLVM operand. The
+                            // second occurrence defines the encoding probe's label.
+                            const auto end = rest.find_first_of(":\n");
+                            if (rest[end] == ':') rest.remove_prefix(end + 1);
+                            else {
+                                // Even an exported name such as rax denotes a symbol here.
+                                result += "\"${" + std::string(rest.substr(6, end - 6)) + ":c}\"";
+                                rest.remove_prefix(end);
+                            }
+                            continue;
+                        }
+                        // Inlining, unrolling and specialization can all duplicate labels.
                         result += label_prefix;
                         result += "${:uid}_";
-                        rest.remove_prefix(label_prefix.size());
                     } else {
                         if (rest.front() == '$') result += '$';
                         result += rest.front();
@@ -460,7 +502,7 @@ namespace mamba::codegen {
     }
 
     native_assembly::native_assembly(const compilation_context& compilation, const llvm::TargetMachine& target, std::span<const std::string_view> features) :
-        feature_flags(target.getTargetFeatureString().str()) {
+        context(compilation), feature_flags(target.getTargetFeatureString().str()) {
         const auto& triple = target.getTargetTriple();
         std::vector<symbol_id> pending;
         for (std::size_t index = 0; index < compilation.files.size(); ++index) {
@@ -496,7 +538,18 @@ namespace mamba::codegen {
                             locations.push_back({ index, line->span });
                             sequence.lines.push_back(static_cast<unsigned>(locations.size()));
                         }
+                        sequence.alignment = source.alignment;
                         sequence.text = std::move(source).inline_template(prefix);
+                        for (std::size_t i = 0; i < source.callback_names.size(); ++i) {
+                            const auto& declaration = compilation.function_syntax(*function);
+                            const auto& parameters = std::get<function_symbol>(compilation[*function].value).parameters;
+                            const auto param = std::ranges::find_if(parameters, [&](auto p) { return compilation[p].name == source.callback_names[i]; });
+                            if (!declaration.naked || param == parameters.end() || !std::get<parameter_symbol>(compilation[*param].value).requires_constant)
+                                throw source_error(index, tree[node].span, language(msg::native_symbol_operand));
+                            const auto slot = std::count_if(parameters.begin(), param, [&](auto p) { return std::get<parameter_symbol>(compilation[p].value).requires_constant; });
+                            sequence.callback_indices.push_back(slot);
+                            sequence.constraints = "s," + sequence.constraints;
+                        }
                     }
                 }
             };
@@ -506,8 +559,22 @@ namespace mamba::codegen {
                 const auto* declaration = std::get_if<function_declaration>(&tree[node].value);
                 if (!declaration || declaration->external()) continue;
                 const auto id = file.symbol_for(node).value();
-                for (const auto instance : compilation.runtime_instances(id))
-                    collect(*compilation.runtime_body(id, instance).flow_for(node), id);
+                for (const auto instance : compilation.runtime_instances(id)) {
+                    const auto& graph = *compilation.runtime_body(id, instance).flow_for(node);
+                    collect(graph, id);
+                    if (!declaration->naked || !declaration->has_constant_parameters()) continue;
+                    auto& targets = callbacks[compilation.runtime_name(id, instance)];
+                    for (const auto& argument : file.instances.at(node.index)[instance].arguments) {
+                        const auto* address = std::get_if<static_address>(&argument);
+                        if (!address || !address->file) throw source_error(index, declaration->name, language(msg::native_symbol_operand));
+                        const symbol_id target{ *address->file, address->symbol };
+                        const auto& callee = compilation[target];
+                        const auto& signature = std::get<function_symbol>(callee.value);
+                        if (declaration->contracts.noalloc && !signature.inferred_noalloc)
+                            throw source_error(target.file_index, callee.name_span, language(msg::noalloc_effect, callee.name));
+                        targets.push_back(target);
+                    }
+                }
             }
         }
         if (!pending.empty()) collect_callers(compilation, std::move(pending));
@@ -555,7 +622,10 @@ namespace mamba::codegen {
         function.addFnAttr(llvm::Attribute::NoInline);
         function.addFnAttr(llvm::Attribute::NoUnwind);
         builder.SetInsertPoint(llvm::BasicBlock::Create(builder.getContext(), "entry", &function));
-        emit(builder, *found->second);
+        const auto& code = sequences.at(found->second);
+        if (code.alignment > 1) function.setAlignment(llvm::Align(code.alignment));
+        const auto it = callbacks.find(function.getName().str());
+        emit_sequence(builder, code, it == callbacks.end() ? std::span<const symbol_id>{} : std::span<const symbol_id>{it->second});
         builder.CreateUnreachable();
         return true;
     }
@@ -578,6 +648,12 @@ namespace mamba::codegen {
         // ABI lowering copies declaration attributes to call sites. Denormal
         // modes belong only on definitions, after those calls have been built.
         for (auto& function : module) {
+            // LLVM wraps a leading '$' in parentheses when printing a symbol
+            // operand. Give only local assembly targets a neutral prefix.
+            if (function.hasLocalLinkage() && function.getName().starts_with("$") && llvm::any_of(function.users(), [](const llvm::User* user) {
+                const auto* call = llvm::dyn_cast<llvm::CallBase>(user);
+                return call && call->isInlineAsm();
+            })) function.setName(".jvav." + function.getName());
             if (function.isDeclaration() || !function.hasFnAttribute(llvm::Attribute::StrictFP)) continue;
 #if LLVM_VERSION_MAJOR >= 23
             llvm::AttrBuilder attributes(function.getContext());
@@ -593,13 +669,24 @@ namespace mamba::codegen {
     }
 
     void native_assembly::emit(llvm::IRBuilder<>& builder, const assembly_expression& expression) const {
-        const auto& code = sequences.at(&expression);
+        emit_sequence(builder, sequences.at(&expression), {});
+    }
+
+    void native_assembly::emit_sequence(llvm::IRBuilder<>& builder, const sequence& code, std::span<const symbol_id> targets) const {
         auto& function = *builder.GetInsertBlock()->getParent();
         if (!feature_flags.empty()) function.addFnAttr("target-features", feature_flags);
-        auto* signature = llvm::FunctionType::get(builder.getVoidTy(), false);
+        llvm::SmallVector<llvm::Value*, 4> arguments;
+        llvm::SmallVector<llvm::Type*, 4> types;
+        for (auto index : code.callback_indices) {
+            if (index >= targets.size()) throw std::logic_error("missing native callback specialization");
+            auto& callee = declare_function(*function.getParent(), context, targets[index], 0);
+            arguments.push_back(&callee);
+            types.push_back(callee.getType());
+        }
+        auto* signature = llvm::FunctionType::get(builder.getVoidTy(), types, false);
         const auto dialect = code.intel ? llvm::InlineAsm::AD_Intel : llvm::InlineAsm::AD_ATT;
         auto* instruction = llvm::InlineAsm::get(signature, code.text, code.constraints, true, code.calls, dialect);
-        auto* call = builder.CreateCall(signature, instruction);
+        auto* call = builder.CreateCall(signature, instruction, arguments);
         llvm::SmallVector<llvm::Metadata*, 8> lines;
         // LLVM puts an .intel_syntax directive on the first line.
         if (dialect == llvm::InlineAsm::AD_Intel) lines.push_back(llvm::ConstantAsMetadata::get(builder.getInt32(code.lines.front())));

@@ -32,10 +32,15 @@ namespace mamba::codegen {
             std::string text;
             std::string constraints;
             std::vector<unsigned> lines;
+            std::vector<std::size_t> callback_indices;
+            unsigned alignment = 1;
             bool intel = false;
             bool calls = false;
         };
 
+        const compilation_context& context;
+        std::unordered_map<std::string, std::vector<symbol_id>> callbacks;
+        void emit_sequence(llvm::IRBuilder<>& builder, const sequence& code, std::span<const symbol_id> targets) const;
         std::vector<location> locations;
         std::unordered_map<const assembly_expression*, sequence> sequences;
         std::unordered_map<const control_flow_graph*, const assembly_expression*> bodies;

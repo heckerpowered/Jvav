@@ -29,10 +29,12 @@ namespace mamba::managed {
         // are private immutable arrays. Sharing the array preserves snapshot
         // semantics because all captured values have already been flattened.
         type_symbol host_type(const compilation_context& context, type_symbol type) {
-            if (!is_struct_type(type)) return type;
+            if (is_array_type(type)) return array_of(host_type(context, element_type(type)));
+            if (is_optional(type)) return optional_of(host_type(context, element_type(type)));
+            if (!is_struct_type(type)) return context.declarations.representation(type);
             const auto& record = context.declarations.native_definition(type);
             if (!record.closure_environment) return type;
-            return record.fields.size() == 1 ? record.fields.front().second : array_of(capture_word);
+            return record.fields.size() == 1 ? host_type(context, record.fields.front().second) : array_of(capture_word);
         }
 
         opcode binary_operation(token_kind token) {
@@ -357,7 +359,7 @@ namespace mamba::managed {
                 handlers.insert(handlers.begin(), targets.begin(), targets.end());
                 expression(attempt.body, depth);
                 handlers.erase(handlers.begin(), handlers.begin() + targets.size());
-                if (optional) wrap_optional(type, depth);
+                if (optional && type != void_type) wrap_optional(type, depth);
                 emit(opcode::jump, void_type, join);
                 for (std::size_t i = 0; i < count; ++i) {
                     emit(opcode::label, void_type, targets[i].label);
@@ -366,7 +368,7 @@ namespace mamba::managed {
                         continue;
                     }
                     if (optional) {
-                        empty_value(type);
+                        if (type != void_type) empty_value(type);
                     } else {
                         const auto& arm = attempt.handlers[i];
                         if (arm.binding) {
@@ -725,7 +727,7 @@ namespace mamba::managed {
                 } else value(node, input, depth);
                 for (;;) {
                     const auto& current = *file.expression_for(node);
-                    const auto bits = integer_width(current.type);
+                    const auto bits = integer_width(context.declarations.representation(current.type));
                     if (bits && bits != 32 && bits != 64) emit(opcode::normalize, current.type);
                     if (current.conversion == implicit_conversion::optional_wrap) wrap_optional(current.converted_type(), depth);
                     if (current.conversion == implicit_conversion::integer_to_float || current.conversion == implicit_conversion::float_to_double ||
@@ -830,7 +832,7 @@ namespace mamba::managed {
                 if (args.size() == 1) return expression(args.front(), depth);
                 array_literal(storage, args.size(), depth, [&](std::size_t i) {
                     expression(args[i], depth + 3);
-                    const auto type = file.expression_for(args[i])->type;
+                    const auto type = context.declarations.representation(file.expression_for(args[i])->type);
                     if (is_floating(type)) {
                         if (type == single) emit(opcode::to_double, single);
                         emit(opcode::double_to_bits);
@@ -843,11 +845,12 @@ namespace mamba::managed {
                 if (!has_array_storage(host_type(context, field.operand_type))) return;
                 scalar(integer, static_cast<std::int32_t>(field.field_index));
                 emit(opcode::load_element, capture_word);
-                if (is_floating(field.result_type)) {
+                const auto type = context.declarations.representation(field.result_type);
+                if (is_floating(type)) {
                     emit(opcode::bits_to_double);
-                    if (field.result_type == single) emit(opcode::to_float, real);
+                    if (type == single) emit(opcode::to_float, real);
                 }
-                else if (integer_width(field.result_type) <= 32) emit(opcode::narrow);
+                else if (integer_width(type) <= 32) emit(opcode::narrow);
             }
 
             void value(node_id node, const bound_expression& bound, std::size_t depth, std::span<const std::size_t> inputs = {}) {
@@ -900,8 +903,9 @@ namespace mamba::managed {
                 } else if (const auto* group = std::get_if<parenthesized_expression>(&syntax)) {
                     expression(group->expression, depth);
                 } else if (const auto* call = std::get_if<call_expression>(&syntax)) {
-                    if (storage != bound.type && !file.symbol_for(node)) return environment(storage, call->arguments, depth);
-                    if (bound.scalar && !file.symbol_for(node)) return expression(call->arguments.front(), depth);
+                    if (bound.distinct_construction) return expression(call->arguments.front(), depth);
+                    if (is_struct_type(bound.type) && storage != bound.type && !file.symbol_for(node)) return environment(storage, call->arguments, depth);
+                    if (atomic_instruction(call->instruction)) throw std::invalid_argument(file.syntax.language(msg::managed_record));
                     if (call->instruction == instruction_kind::fence) return thread_fence(call->arguments.front(), depth);
                     const auto id = file.symbol_for(node).value();
                     if (context.is_fence_call(id)) return thread_fence(call->arguments.front(), depth);

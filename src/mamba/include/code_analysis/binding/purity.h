@@ -26,6 +26,6 @@ namespace mamba::detail {
         void collect(const compilation_context& context, const compilation_unit_result& file, std::span<const syntax_node> nodes, member_range member);
     };
 
-    void check_purity(compilation_context& context, std::span<const file_effects> files);
+    void check_purity(compilation_context& context, std::span<const file_effects> files, std::span<const symbol_id> flows, std::size_t worker_count);
     void check_constant_time(compilation_context& context, std::span<const file_effects> files);
 } // namespace mamba::detail

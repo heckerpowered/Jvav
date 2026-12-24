@@ -99,6 +99,13 @@ fun checked_bits(x: int): int = (x as? bitint(13) ?: 0) as int
 fun present_int(x: int?): bool = x != null && x > 0
 fun fallback(x: int?): int = x ?: 42
 fun attempt_float(x: float?): float = try? x!! ?: 3.5f
+var recorded = 0
+fun record_optional(x: int?) { recorded = x!! }
+noexcept fun attempt_void(x: int?): int {
+    recorded = -1
+    try? record_optional(x)
+    return recorded
+}
 fun must_int(x: int?): int = try { 1 + x!! } catch { 7 }
 fun make_int(x: int): int? {
     if (x < 0) return null

@@ -13,6 +13,10 @@ namespace mamba::detail {
         scope() = default;
         explicit scope(const scope* parent) : parent(parent) {}
 
+        void reserve(std::size_t additional) {
+            names.reserve(names.size() + additional);
+        }
+
         // Keep the first declaration available for recovery after a duplicate.
         [[nodiscard]] bool declare(std::string_view name, symbol_id id) {
             return names.emplace(name, id).second;

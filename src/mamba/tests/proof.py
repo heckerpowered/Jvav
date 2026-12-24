@@ -574,6 +574,35 @@ fun powers(n: int) {
         assert fields(name, 3)[0] == "unknown"
 
 
+def allocation_effects():
+    path = source("allocations", """import std.memory.allocator
+fun obtain(length: usize): int* = allocator<int>().allocate(length)
+fun indirect(tag: int, count: usize): int* = obtain(count)
+fun choose(existing: int*, grow: bool, n: usize): int* {
+    if (!grow) return existing
+    return obtain(n)
+}
+fun allocate(n: usize, old: int*): int* = old
+fun give_back(n: usize, p: int*) {
+    unsafe { allocator<int>().deallocate(p, n) }
+}
+fun repeated(n: usize) {
+    for (var i: usize = 0; i < n; i += 1) {
+        val p = indirect(1, n)
+        give_back(n, p)
+    }
+}
+""")
+    text = analyze("indirect", path)
+    assert "count * 4" in text and "fresh storage" in text, text
+    text = analyze("choose", path)
+    assert "aliases existing" in text and "grow" in text and "fresh storage" in text, text
+    text = analyze("allocate", path)
+    assert "aliases old" in text and "fresh storage" not in text, text
+    text = analyze("repeated", path)
+    assert "O(n²)" in text and "O(n)" in text, text
+
+
 def resources():
     locks = source("locks", """import std.system
 import std.io
@@ -601,7 +630,7 @@ fun bad(s: stream) {
 }""")
     text = compile_source(twice, status=1)
     assert "already held" in text and "already been released" in text, text
-    sockets = source("sockets", """import std.net.tcp
+    sockets = source("sockets", """import std.network.tcp
 fun closed(s: mut tcp_socket): int {
     val alias = s
     val status = s.close()
@@ -638,5 +667,6 @@ with tempfile.TemporaryDirectory() as directory:
     properties()
     discovery()
     complexity()
+    allocation_effects()
     resources()
 print("Function equivalence, contracts, inference, induction and resource diagnostics passed.")

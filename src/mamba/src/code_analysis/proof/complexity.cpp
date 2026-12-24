@@ -1,3 +1,4 @@
+#include <code_analysis/binding/allocation.h>
 #include "growth.h"
 #include "model.h"
 
@@ -6,9 +7,11 @@
 #include <map>
 
 namespace mamba::proof {
-    std::string format_complexity(const complexity_bounds& bounds) {
-        std::string result = "Complexity";
+    std::string format_complexity(const complexity_bounds& bounds, detail_level level) {
+        std::string result;
         auto line = [&](std::string_view label, const std::string& value) {
+            if (level == detail_level::hover && value == "unknown") return;
+            if (result.empty()) result = "Complexity";
             result += "\n    ";
             result += label;
             result.append(18 - label.size(), ' ');
@@ -163,7 +166,7 @@ namespace mamba::proof {
                 const auto& record = fn.context.declarations.native_definition(t);
                 if (!record.name.starts_with("std.collections.vector<") || record.type_arguments.size() != 2) return false;
                 const auto allocator = record.type_arguments[1].type;
-                return is_struct_type(allocator) && fn.context.declarations.native_definition(allocator).name.starts_with("std.memory.allocator.allocator<");
+                return detail::uses_default_storage(fn.context, allocator, record.type_arguments[0].type);
             }
 
             std::string_view sequence_method(node_id node, const call_expression& call) const {
@@ -586,13 +589,15 @@ namespace mamba::proof {
                     return {};
                 }
                 const function other(fn.context, *id);
-                if (other.signature.allocation == allocation_effect::allocate && inputs.size() == 2) {
-                    if (target) target->buffer = storage{ inputs[1].size, {}, times, loops.size(), false };
-                    else allocate(inputs[1].size, times, true, output);
-                    return inputs[1];
+                const auto& allocation = detail::allocation_for(fn.context, *id);
+                if (const auto count = allocation.elements ? allocation.elements : allocation.bytes; allocation.single_request && count && *count < inputs.size()) {
+                    const auto& extent = inputs[*count];
+                    if (target) target->buffer = storage{ extent.size, {}, times, loops.size(), false };
+                    else allocate(extent.size, times, true, output);
+                    return extent;
                 }
-                if (other.signature.allocation == allocation_effect::deallocate && inputs.size() == 3) {
-                    if (auto address = name(callee.arguments[1]); address && locals.contains(*address)) {
+                if (allocation.release && allocation.release->first < callee.arguments.size()) {
+                    if (auto address = name(callee.arguments[allocation.release->first]); address && locals.contains(*address)) {
                         auto& buffer = locals.at(*address).buffer;
                         if (buffer && !conditional && buffer->depth == loops.size() && !early_exit) buffer->released = true;
                     }

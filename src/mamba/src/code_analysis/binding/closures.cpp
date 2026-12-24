@@ -24,7 +24,7 @@ namespace mamba::detail {
                     definition.has_destructor || definition.copy != special_member::implicit || definition.move != special_member::implicit)) return false;
                 return std::ranges::all_of(definition.fields, [&](const auto& field) { return can_capture(declarations, field.second, retain_handles); });
             }
-            return type == boolean || is_enum_type(type) || (has_native_scalar_layout(type) && !is_pointer(type));
+            return type == boolean || is_enum_type(type) || (has_native_scalar_layout(declarations.representation(type)) && !is_pointer(type));
         }
 
         void bind_receiver(file_semantics& owner, node_id node, const function_signature* expected) {

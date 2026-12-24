@@ -3,6 +3,8 @@
 #include <code_analysis/binding/evaluation.h>
 #include <messages.h>
 
+#include "file_jobs.h"
+
 #include <algorithm>
 #include <deque>
 
@@ -18,7 +20,7 @@ namespace mamba::detail {
         if (declaration.contracts.constant_time) constant_time.push_back(member);
         const auto& signature = std::get<function_symbol>(file.symbols.at(function->index).value);
         const auto method = signature.coroutine_method;
-        if (declaration.resumable() || method == "iterator" || signature.allocation == allocation_effect::allocate)
+        if (declaration.resumable() || method == "iterator")
             sites.push_back({ *function, std::nullopt, declaration.name, effect_kind::allocation });
         // The native operations can resume arbitrary user code or run destructors.
         if (method == "resume" || method == "next" || method == "has_next" || method == "close")
@@ -235,7 +237,7 @@ namespace mamba::detail {
                     !call->arguments.empty() && is_string_view(file.expression_for(call->arguments.front())->type))
                     sites.push_back({ *function, std::nullopt, call->name, effect_kind::allocation });
                 const bool raw_view = call->instruction == instruction_kind::text_construct && call->arguments.size() == 2;
-                if (raw_view || call->instruction == instruction_kind::object_address || call->instruction == instruction_kind::exchange_acquire || call->instruction == instruction_kind::store_release ||
+                if (raw_view || atomic_instruction(call->instruction) || call->instruction == instruction_kind::object_address || call->instruction == instruction_kind::exchange_acquire || call->instruction == instruction_kind::store_release ||
                     call->instruction == instruction_kind::fastfail || call->instruction == instruction_kind::assume_bounds ||
                     memory_predicate(call->instruction) || call->instruction == instruction_kind::exclusive || call->instruction == instruction_kind::native_syscall) {
                     sites.push_back({ *function, std::nullopt, call->name, effect_kind::memory });
@@ -294,9 +296,15 @@ namespace mamba::detail {
         public:
             explicit effect_checker(compilation_context& context) : context(context), summaries(context.files.size()) {}
 
-            void check(std::span<const file_effects> files, std::span<const effect_site> transfers, property rule, std::vector<symbol_id> file_effects::* requests) {
+            void check(std::span<const file_effects> files, std::span<const effect_site> transfers, std::span<const symbol_id> bodies, property rule, std::vector<symbol_id> file_effects::* requests) {
                 auto collect = [&](std::span<const effect_site> sites) {
                     for (const auto& site : sites) {
+                        // An explicitly noalloc naked body owns the machine code.
+                        // Direct symbol operands are checked against each specialization.
+                        if (rule == property::noalloc && site.kind == effect_kind::instruction) {
+                            const auto& fn = context.function_syntax(site.function);
+                            if (fn.naked && fn.unsafe_call && fn.contracts.noalloc) continue;
+                        }
                         if (calls_function(site.kind) && !context.function_syntax(*site.target).external() && context.function_syntax(*site.target).body()) {
                             // In a consteval build the interpreter records this edge without executing the mutating method.
                             if (rule == property::purity && context.function_syntax(site.function).evaluation == evaluation_policy::immediate &&
@@ -322,10 +330,9 @@ namespace mamba::detail {
                         if ((call->kind == effect_kind::super_call) == direct) mark_unproven(*call);
                 }
 
-                for (const auto& [name, id] : context.functions) {
-                    auto& file = context.files[id.file_index];
-                    auto& fn = std::get<function_symbol>(file.symbols[id.index].value);
-                    const bool proven = !context.function_syntax(id).external() && file.flow_for(fn.declaration) && !summary(id).cause;
+                for (const auto id : bodies) {
+                    auto& fn = std::get<function_symbol>(context.files[id.file_index].symbols[id.index].value);
+                    const bool proven = !summary(id).cause;
                     if (rule == property::purity) fn.inferred_pure = proven;
                     if (rule == property::isolated) fn.inferred_isolated = proven;
                     if (rule == property::noalloc) fn.inferred_noalloc = proven;
@@ -400,28 +407,49 @@ namespace mamba::detail {
         };
     } // namespace
 
-    void check_purity(compilation_context& context, std::span<const file_effects> files) {
+    void check_purity(compilation_context& context, std::span<const file_effects> files, std::span<const symbol_id> flows, std::size_t worker_count) {
         // Cached file effects predate overload and lifetime resolution.
         // Re-evaluate implicit transfers against the current constructors.
         std::vector<effect_site> transfers;
-        destructor_index destructors(context);
-        auto release = [&](symbol_id function, source_span span, type_symbol type) {
-            for (auto id : destructors.lookup(type)) transfers.push_back({ function, id, span, effect_kind::call });
-        };
-        for (const auto& file : context.files) {
+        if (context.heap) {
+            const auto id = context.heap->allocate;
+            transfers.push_back({ id, {}, context[id].name_span, effect_kind::allocation });
+        }
+        // Classify parameters and virtual targets independently. The first
+        // failing effect determines the diagnostic, so merge in symbol order.
+        std::vector<std::vector<effect_site>> implicit(context.files.size());
+        const auto weight = [&](std::size_t i) { return context.files[i].symbols.size(); };
+        std::size_t symbols = 0;
+        for (const auto& file : context.files) symbols += file.symbols.size();
+        for_each_file_group(context.files.size(), worker_count, symbols / 8192, weight, [&](std::size_t index) {
+            const auto& file = context.files[index];
+            auto& sites = implicit[index];
+            destructor_index destructors(context);
             for (std::size_t i = 0; i < file.symbols.size(); ++i) {
                 const auto& symbol = file.symbols[i];
                 if (const auto* fn = std::get_if<function_symbol>(&symbol.value)) {
                     const symbol_id method{ file.scope.file_index, i };
                     for (const auto& [type, target] : fn->dispatch_targets)
-                        transfers.push_back({ method, target, symbol.name_span, effect_kind::override_target });
+                        sites.push_back({ method, target, symbol.name_span, effect_kind::override_target });
                     continue;
                 }
                 const auto* param = std::get_if<parameter_symbol>(&symbol.value);
-                if (!param || param->by_address() || param->borrowed_handle() || param->requires_constant) continue;
-                release(param->function, symbol.name_span, param->type);
+                if (!param || context.class_destructors.empty() || param->by_address() || param->borrowed_handle() || param->requires_constant) continue;
+                // evaluate_build supplies only the flags. The host-side product
+                // registry and its vector destructors never exist in this frame.
+                if (is_struct_type(param->type) && context[param->function].name == "build" &&
+                    context.function_syntax(param->function).evaluation == evaluation_policy::immediate &&
+                    context.declarations.native_definition(param->type).name == "std.build.build_context") continue;
+                for (auto id : destructors.lookup(param->type))
+                    sites.push_back({ param->function, id, symbol.name_span, effect_kind::call });
             }
-        }
+        });
+        for (const auto& sites : implicit) transfers.insert(transfers.end(), sites.begin(), sites.end());
+
+        destructor_index destructors(context);
+        auto release = [&](symbol_id function, source_span span, type_symbol type) {
+            for (auto id : destructors.lookup(type)) transfers.push_back({ function, id, span, effect_kind::call });
+        };
         for (const auto& effects : files) {
             for (const auto& [function, node] : effects.releases) {
                 const auto& file = context.files[function.file_index];
@@ -449,8 +477,18 @@ namespace mamba::detail {
                 for (const auto id : actions.calls) transfers.push_back({ function, id, syntax.span, effect_kind::call });
             }
         }
+        // All three properties require the same locally defined body.
+        std::vector<symbol_id> bodies;
+        bodies.reserve(flows.size());
+        for (const auto id : flows) {
+            auto& fn = std::get<function_symbol>(context.files[id.file_index].symbols[id.index].value);
+            if (!context.function_syntax(id).external())
+                bodies.push_back(id);
+            else
+                fn.inferred_pure = fn.inferred_isolated = fn.inferred_noalloc = false;
+        }
         auto check = [&](property rule, auto requests) {
-            effect_checker(context).check(files, transfers, rule, requests);
+            effect_checker(context).check(files, transfers, bodies, rule, requests);
         };
         check(property::purity, &file_effects::contracts);
         check(property::noalloc, &file_effects::noalloc);

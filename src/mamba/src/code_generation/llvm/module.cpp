@@ -1,7 +1,9 @@
+#include <code_analysis/binding/allocation.h>
 #include <code_generation/llvm/emitter.h>
 #include "async.h"
 #include <code_analysis/binding/exceptions.h>
 #include <code_generation/llvm/debug_info.h>
+#include <code_generation/llvm/escape.h>
 #include <code_generation/llvm/lock_retention.h>
 #include <code_generation/llvm/loop_specialization.h>
 #include <code_generation/native_libraries.h>
@@ -10,17 +12,20 @@
 
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
+#include <llvm/Config/llvm-config.h>
 #include <llvm/IR/DebugInfoMetadata.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Metadata.h>
 #include <llvm/Linker/Linker.h>
 #include <llvm/Transforms/Utils/Cloning.h>
+#include <llvm/Transforms/Utils/Local.h>
 #include <llvm/Support/MemoryBufferRef.h>
 #include <llvm/Support/ThreadPool.h>
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/TargetParser/Triple.h>
 #include <llvm/Transforms/Utils/ModuleUtils.h>
 
+#include <cstdlib>
 #include <deque>
 #include <future>
 #include <stdexcept>
@@ -34,6 +39,67 @@ namespace mamba::codegen {
 
         std::string initializer_name(std::size_t index) {
             return ".jvav.init." + std::to_string(index);
+        }
+
+        void apply_native_attributes(llvm::GlobalObject& object, const compilation_unit_result& file, source_span name) {
+            const auto found = file.native_symbols.find(name.offset);
+            if (found == file.native_symbols.end()) return;
+            const auto& attrs = found->second;
+            auto& module = *object.getParent();
+            const llvm::Triple triple(module.getTargetTriple());
+            if (!attrs.section.empty()) {
+                std::string section = attrs.section;
+                if (triple.isOSBinFormatMachO()) {
+                    // Mach-O requires a segment even when only the section was specified.
+                    if (!section.contains(','))
+                        section = (llvm::isa<llvm::Function>(object) ? "__TEXT," : "__DATA,") + section;
+                    const auto comma = section.find(',');
+                    if (comma == 0 || comma > 16 || comma + 1 == section.size() ||
+                        section.size() - comma - 1 > 16 || section.find(',', comma + 1) != section.npos)
+                        throw source_error(file.scope.file_index, attrs.site, file.syntax.language(msg::native_attr_section, attrs.section));
+                }
+                object.setSection(section);
+            } else if (attrs.keep && attrs.export_name.empty() && triple.isOSBinFormatCOFF()) {
+                // COFF /INCLUDE cannot refer to local symbols. Explicit sections
+                // keep these definitions out of discardable per-symbol COMDATs.
+                object.setSection(llvm::isa<llvm::Function>(object) ? ".text$jvav_keep" : ".data$jvav_keep");
+            }
+            if (attrs.keep || !attrs.export_name.empty()) llvm::appendToUsed(module, {&object});
+            if (!attrs.export_name.empty()) {
+                // Cross-file calls and ABI lowering still look up the Jvav linkage name.
+                auto& context = module.getContext();
+                object.setMetadata("jvav.export", llvm::MDNode::get(context, llvm::MDString::get(context, attrs.export_name)));
+            }
+        }
+
+        void publish_exports(llvm::Module& module, const language_pack& language) {
+            for (auto& object : module.global_objects()) {
+                const auto* metadata = object.getMetadata("jvav.export");
+                if (!metadata) continue;
+                const auto name = llvm::cast<llvm::MDString>(metadata->getOperand(0))->getString();
+                if (const auto* existing = module.getNamedValue(name); existing && existing != &object)
+                    throw std::invalid_argument(language(msg::native_attr_conflict, name.str()));
+                object.setName(name);
+                object.setLinkage(llvm::GlobalValue::ExternalLinkage);
+                object.setVisibility(llvm::GlobalValue::DefaultVisibility);
+                if (llvm::Triple(module.getTargetTriple()).isOSWindows())
+                    object.setDLLStorageClass(llvm::GlobalValue::DLLExportStorageClass);
+            }
+            // An address may refer to either an exported definition or a symbol
+            // provided by the script. Only the latter needs an external declaration.
+            for (auto& reference : llvm::make_early_inc_range(module.globals())) {
+                auto name = reference.getName();
+                if (!reference.isDeclaration() || !name.consume_front(".jvav.link_address.")) continue;
+                if (auto* definition = module.getNamedValue(name)) {
+                    reference.replaceAllUsesWith(definition);
+                    reference.eraseFromParent();
+                } else {
+                    reference.setName(name);
+                    // A standalone ELF has no dynamic interposition. Use a direct
+                    // relocation so addressing a boundary needs no GOT entry.
+                    if (llvm::Triple(module.getTargetTriple()).isOSUnknown()) reference.setDSOLocal(true);
+                }
+            }
         }
 
         addresses declare_globals(llvm::Module& module, const compilation_context& compilation, const compilation_unit_result& file, const compilation_unit& unit, const native_assembly& assembly, debug_info* debug) {
@@ -56,6 +122,7 @@ namespace mamba::codegen {
                 if (is_struct_type(type) || is_fixed_array(type))
                     global->setAlignment(llvm::Align(compilation.declarations.layout_of(type).alignment));
                 if (addressed) global->setVisibility(llvm::GlobalValue::HiddenVisibility);
+                apply_native_attributes(*global, file, variable->name);
                 if (debug) debug->declare_global(*global, id, type);
                 globals.emplace(id.index, global);
                 if (compilation.declarations.needs_drop(type)) references.push_back(id);
@@ -68,13 +135,48 @@ namespace mamba::codegen {
             return globals;
         }
 
+        // Authenticate the actual specialization, not a user method named
+        // push_back. A custom allocator may reenter the source collection.
+        void register_vector_operation(llvm::Function& function, const compilation_context& compilation, symbol_id id) {
+            const auto& fn = std::get<function_symbol>(compilation[id].value);
+            const auto& syntax = compilation.function_syntax(id);
+            const bool create = syntax.constructor != constructor_kind::none && fn.parameters.empty();
+            if (!create && (!syntax.has_receiver() || fn.parameters.size() != 2)) return;
+            auto type = create ? fn.return_type : std::get<parameter_symbol>(compilation[fn.parameters.front()].value).type;
+            if (!is_class_type(type)) return;
+            const auto& record = compilation.declarations.native_definition(type);
+            if (!record.name.starts_with("std.collections.vector<") || record.type_arguments.size() != 2 || record.hierarchy()) return;
+            const auto element = record.type_arguments[0].type;
+            const auto pool = record.type_arguments[1].type;
+            if (!is_class_type(element) || !is_struct_type(pool)) return;
+            if (!detail::uses_default_storage(compilation, pool, element)) return;
+            function.addFnAttr("jvav.vector.pool", std::to_string(static_cast<std::size_t>(pool)));
+            if (create) function.addFnAttr("jvav.vector.empty");
+            else if (syntax.result_reference != borrow_kind::none && function.getName().starts_with("std.collections.$operator_get$"))
+                function.addFnAttr("jvav.vector.get");
+            else if (function.getName().starts_with("std.collections.vector$reserve$")) function.addFnAttr("jvav.vector.reserve");
+            else if (function.getName().starts_with("std.collections.vector$push_back$")) {
+                // The default vector has no managed fields before the buffer.
+                // Record the emitted field index so teardown uses the same layout.
+                for (std::size_t i = 0; i < record.fields.size(); ++i) {
+                    const auto& [name, field] = record.fields[i];
+                    if (name == "length" && field == usize_type)
+                        function.addFnAttr("jvav.vector.append", std::to_string(i + class_header_fields));
+                }
+            }
+        }
+
         void emit_file(llvm::Module& module, const compilation_context& compilation, const native_assembly& assembly, std::size_t index, module_options options) {
             const auto& file = compilation.files[index];
             const auto& tree = file.syntax.tree;
             const auto& unit = std::get<compilation_unit>(tree[tree.root].value);
+            // An embedded library can catch an exception from a user callback
+            // even when the library itself has no source-level debug info.
+            if (options.exceptions == exception_breakpoints::uncaught || options.exceptions == exception_breakpoints::selectable)
+                debug_info::declare_exception_decoder(module);
             std::unique_ptr<debug_info> debug;
             if (index < options.debug_sources.size())
-                debug = std::make_unique<debug_info>(module, compilation, index, options.debug_sources[index], options.optimized);
+                debug = std::make_unique<debug_info>(module, compilation, index, options.debug_sources[index], options.optimized, options.exceptions);
             const auto globals = declare_globals(module, compilation, file, unit, assembly, debug.get());
 
             if (const auto* graph = function_body(file).initializer()) {
@@ -91,6 +193,27 @@ namespace mamba::codegen {
                 for (const auto instance : compilation.runtime_instances(id)) {
                     auto& function = declare_function(module, compilation, id, instance);
                     if (!declaration->body()) continue;
+                    apply_native_attributes(function, file, declaration->name);
+                    const auto& allocation = detail::allocation_for(compilation, id);
+                    if (function.getReturnType()->isPointerTy() && !function.isInterposable()) {
+                        if (allocation.fresh) function.addRetAttr(llvm::Attribute::NoAlias);
+                        const auto& fn = std::get<function_symbol>(compilation[id].value);
+                        if (function.arg_size() == fn.parameters.size()) {
+                            if (allocation.alias && function.getArg(*allocation.alias)->getType() == function.getReturnType())
+                                function.addParamAttr(*allocation.alias, llvm::Attribute::Returned);
+                            if (allocation.bytes && function.getArg(*allocation.bytes)->getType()->isIntegerTy())
+                                function.addFnAttr(llvm::Attribute::getWithAllocSizeArgs(module.getContext(), *allocation.bytes, std::nullopt));
+                        }
+                    }
+                    if (!debug && compilation.vector_source) {
+                        if (*compilation.vector_source == index) register_vector_operation(function, compilation, id);
+                        const auto& fn = std::get<function_symbol>(compilation[id].value);
+                        if (fn.allocation == allocation_effect::allocate || fn.allocation == allocation_effect::deallocate) {
+                            const auto pool = std::get<parameter_symbol>(compilation[fn.parameters.front()].value).type;
+                            function.addFnAttr(fn.allocation == allocation_effect::allocate ? "jvav.pool.allocate" : "jvav.pool.release",
+                                std::to_string(static_cast<std::size_t>(pool)));
+                        }
+                    }
                     if (options.optimized && !debug && !file.text_library_source.empty()) register_text_consumer(function, compilation, id);
                     // Keep compiler hooks alive until the per-file modules link.
                     const bool private_test = options.tests && declaration->contracts.file_private && std::ranges::contains(*options.tests, id);
@@ -108,11 +231,68 @@ namespace mamba::codegen {
                         continue;
                     }
                     if (debug) debug->begin_function(function, id, parameters, graph);
-                    function_emitter(function, compilation, body, globals, assembly, debug.get()).emit(graph, parameters);
+                    function_emitter(function, compilation, body, globals, assembly, debug.get()).emit(graph, parameters, options.relations.empty() ? nullptr : &options.relations[index]);
                     mark_mutex_operations(function, declaration->contracts);
                 }
             }
             if (debug) debug->finalize();
+            if (options.preserve_sections) {
+                // KEEP and ENTRY are resolved by LLD. Preserve sectioned definitions
+                // through IR optimization without marking their sections SHF_GNU_RETAIN.
+                llvm::SmallVector<llvm::GlobalValue*, 16> placed;
+                for (auto& object : module.global_objects())
+                    if (!object.isDeclaration() && object.hasSection() && !object.getName().starts_with("llvm."))
+                        placed.push_back(&object);
+                if (!placed.empty()) llvm::appendToCompilerUsed(module, placed);
+            }
+        }
+
+        // File emission can be parallel. Match proof sites only after linking,
+        // when calls and definitions belong to the same LLVM context.
+        void specialize_field_guards(llvm::Module& module) {
+#if LLVM_VERSION_MAJOR >= 23
+            using conditional_branch = llvm::CondBrInst;
+#else
+            using conditional_branch = llvm::BranchInst;
+#endif
+            using key = std::pair<llvm::Function*, llvm::MDNode*>;
+            std::map<key, conditional_branch*> guards;
+            std::vector<std::pair<llvm::CallInst*, key>> sites;
+            for (auto& function : module) {
+                for (auto& op : llvm::instructions(function)) {
+                    auto* tag = op.getMetadata("jvav.field.guard");
+                    if (!tag) continue;
+                    op.setMetadata("jvav.field.guard", nullptr);
+                    if (auto* test = llvm::dyn_cast<conditional_branch>(&op)) guards[{ &function, tag }] = test;
+                    if (auto* call = llvm::dyn_cast<llvm::CallInst>(&op)) sites.emplace_back(call, key{ call->getCalledFunction(), tag });
+                }
+            }
+            std::map<key, llvm::Function*> variants;
+            for (auto& [site, id] : sites) {
+                const auto found = guards.find(id);
+                if (found == guards.end() || id.first->isInterposable()) continue;
+                auto*& variant = variants[id];
+                if (!variant) {
+                    llvm::ValueToValueMapTy mapping;
+                    variant = llvm::CloneFunction(id.first, mapping);
+                    variant->setLinkage(llvm::GlobalValue::InternalLinkage);
+                    variant->setDSOLocal(true);
+                    variant->setComdat(nullptr);
+                    variant->setName(id.first->getName() + ".bounded");
+                    if (variant->hasFnAttribute("jvav.vector.append")) variant->addFnAttr("jvav.bounded_append");
+                    auto* branch = llvm::cast<conditional_branch>(mapping.lookup(found->second));
+                    // The source induction proves both operands nonnegative
+                    // and ordered, a stronger fact than just inequality.
+                    if (auto* test = llvm::dyn_cast<llvm::ICmpInst>(branch->getCondition())) {
+                        llvm::IRBuilder<> ir(branch);
+                        ir.CreateAssumption(ir.CreateICmpULT(test->getOperand(0), test->getOperand(1)));
+                    }
+                    branch->setCondition(llvm::ConstantInt::getFalse(module.getContext()));
+                    llvm::ConstantFoldTerminator(branch->getParent(), true);
+                    llvm::removeUnreachableBlocks(*variant);
+                }
+                site->setCalledFunction(variant);
+            }
         }
 
         void emit_script_entry(llvm::Module& module, const language_pack& language) {
@@ -157,7 +337,7 @@ namespace mamba::codegen {
             auto* code = ir.CreateLoad(ir.getInt32Ty(), slot);
             auto* normal = llvm::BasicBlock::Create(context, "normal", entry);
             auto* unknown = llvm::BasicBlock::Create(context, "unknown", entry);
-            auto* dispatch = ir.CreateSwitch(code, unknown, exceptions.size() + 1);
+            auto* dispatch = ir.CreateSwitch(debug_info::uncaught_code(ir, code), unknown, exceptions.size() + 1);
             dispatch->addCase(ir.getInt32(0), normal);
             ir.SetInsertPoint(normal);
             if (!result || result->getType()->isVoidTy()) ir.CreateRet(ir.getInt32(0));
@@ -390,11 +570,13 @@ namespace mamba::codegen {
             // the destination module. Workers publish complete bitcode buffers.
             const auto triple = module.getTargetTriple();
             const auto layout = module.getDataLayout();
+            const bool driver = module.getModuleFlag("jvav.driver") != nullptr;
             auto generate = [&](std::size_t index) {
                 llvm::LLVMContext context;
                 llvm::Module part("jvav." + std::to_string(index), context);
                 part.setTargetTriple(triple);
                 part.setDataLayout(layout);
+                if (driver) part.addModuleFlag(llvm::Module::Error, "jvav.driver", 1);
                 emit_file(part, compilation, assembly, index, options);
 
                 bitcode bytes;
@@ -425,6 +607,21 @@ namespace mamba::codegen {
     } // namespace
 
     void emit_module(llvm::Module& module, const compilation_context& compilation, const native_assembly& assembly, module_options options) {
+        // Editors request just one mode so ordinary line breakpoints do not
+        // also hit hooks for other modes. Standalone LLDB can choose at launch.
+        if (!options.optimized && !options.debug_sources.empty()) {
+            const auto* request = std::getenv("MAMBA_DEBUG_EXCEPTIONS");
+            const std::string_view mode = request ? request : "";
+            if (mode == "uncaught") options.exceptions = exception_breakpoints::uncaught;
+            else if (mode == "all") options.exceptions = exception_breakpoints::all;
+            else if (mode == "runtime") options.exceptions = exception_breakpoints::runtime;
+            else if (mode != "none") options.exceptions = exception_breakpoints::selectable;
+        }
+        std::vector<detail::field_relations> relations;
+        if (options.optimized && options.debug_sources.empty()) {
+            relations = detail::infer_field_relations(compilation);
+            options.relations = relations;
+        }
         if (compilation.files.size() == 1) {
             emit_file(module, compilation, assembly, 0, options);
         } else if (!compilation.files.empty()) {
@@ -435,7 +632,7 @@ namespace mamba::codegen {
         for (const auto& [name, id] : compilation.functions) {
             const auto& contracts = compilation.function_syntax(id).contracts;
             if (!contracts.batch && !std::get<function_symbol>(compilation[id].value).default_inputs &&
-                !(contracts.file_private && (compilation.closure_layouts || compilation.files[id.file_index].function_arguments.contains(id.index)))) continue;
+                !(contracts.file_private && (compilation.closure_layouts || compilation.files[id.file_index].address_arguments.contains(id.index) || compilation.files[id.file_index].function_arguments.contains(id.index)))) continue;
             for (const auto instance : compilation.runtime_instances(id))
                 declare_function(module, compilation, id, instance).setLinkage(llvm::GlobalValue::InternalLinkage);
         }
@@ -444,16 +641,19 @@ namespace mamba::codegen {
         emit_main_cleanup(module, compilation);
         if (compilation.has_dynamic_imports) emit_dynamic_imports(module, compilation, options.runtime_libraries);
         // Match the resolved scalar operations before inlining erases their identity.
+        if (!relations.empty()) specialize_field_guards(module);
         if (options.specialize_loops) specialize_counted_loops(module, compilation, options.report);
         if (options.optimized) defer_text_materialization(module);
         expand_calls(module, compilation, options.report);
         if (options.optimized) forward_result_storage(module);
         lower_record_abi(module, compilation);
         if (!options.tests && !async_entry) emit_main_wrapper(module, compilation);
+        if (!options.optimized && !options.debug_sources.empty()) debug_info::link_exception_sites(module);
         if (options.script) emit_script_entry(module, compilation.files.at(0).syntax.language);
         emit_argument_entry(module, compilation);
         emit_native_libraries(module, compilation.native_libraries);
         if (options.crash_dump) emit_crash_dump(module, compilation.files.at(0).syntax.language);
         emit_startup(module, compilation.files.size());
+        if (!compilation.files.empty()) publish_exports(module, compilation.files.front().syntax.language);
     }
 } // namespace mamba::codegen

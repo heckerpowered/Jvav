@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <limits>
+#include <iterator>
+#include <unordered_map>
 
 namespace mamba {
     // A generated receiver applies the owner's parameters. Variance, type
@@ -49,7 +51,11 @@ namespace mamba {
 
     std::string qualify(std::string_view space, std::string_view name) {
         if (space.empty()) return std::string(name);
-        return std::string(space).append(".").append(name);
+        std::string result;
+        result.reserve(space.size() + 1 + name.size());
+        result.append(space).push_back('.');
+        result.append(name);
+        return result;
     }
 
     std::string_view short_name(std::string_view name) {
@@ -92,46 +98,73 @@ namespace mamba {
     }
 
     void declaration_index::collect(std::size_t index, std::string_view source, const syntax_tree& tree, pending_types& pending) {
-        if (pending.scopes.size() <= index) pending.scopes.resize(index + 1);
-        auto& scope = pending.scopes[index];
+        publish(file_declarations(index, source, tree), source, tree, pending);
+    }
+
+    file_declarations::file_declarations(std::size_t index, std::string_view source, const syntax_tree& tree) {
         scope.file_index = index;
-        auto& space = scope.name;
         const auto spelling = [&](source_span span) { return path_name(span.text(source)); };
         for (const auto& type : tree.function_types) {
-            auto& ref = pending.function_types.emplace_back(index, spelling(type.span), type.abi,
+            auto& ref = function_types.emplace_back(index, spelling(type.span), type.abi,
                 std::vector<std::string>{}, spelling(type.result), type.receiver);
+            ref.parameters.reserve(type.parameters.size());
             for (auto parameter : type.parameters) ref.parameters.push_back(spelling(parameter));
         }
         for (const auto node : std::get<compilation_unit>(tree[tree.root].value).members) {
             const auto& value = tree[node].value;
             if (const auto* fn = std::get_if<function_declaration>(&value)) {
                 if (fn->overloaded_operator != token_kind::bad_token) {
-                    overloaded_operators.insert(fn->overloaded_operator);
+                    operators.push_back(fn->overloaded_operator);
                     continue;
                 }
                 // A local can infer a callback type from a bare function name.
                 if (!fn->patterns.empty() || fn->has_receiver() || !fn->machine_target.empty() || fn->template_origin) continue;
                 const auto abi = fn->external() ? fn->external()->abi : external_abi::c;
-                auto& ref = pending.functions.emplace_back(index, std::string{}, abi,
+                auto& ref = functions.emplace_back(index, std::string{}, abi,
                     std::vector<std::string>{}, fn->return_type ? spelling(*fn->return_type) : "void");
+                ref.parameters.reserve(fn->parameters.size());
                 for (const auto& parameter : fn->parameters) ref.parameters.push_back(spelling(parameter.type));
                 continue;
             }
             if (const auto* directive = std::get_if<namespace_directive>(&value)) {
-                if (!directive->is_import) {
-                    space = path_name(directive->name.text(source));
-                    if (!space.empty()) namespaces.insert(space);
-                } else scope.imports.push_back(path_name(directive->name.text(source)));
+                if (directive->is_import) scope.imports.push_back(path_name(directive->name.text(source)));
+                else type_directives.push_back(node);
+                continue;
+            }
+            if (std::holds_alternative<scalar_declaration>(value) || std::holds_alternative<native_type_declaration>(value) ||
+                std::holds_alternative<enum_declaration>(value)) type_directives.push_back(node);
+        }
+    }
+
+    // Preserve first declarations, forward completions and exception ordinals
+    // by assigning IDs only on the caller in source order.
+    void declaration_index::publish(file_declarations&& file, std::string_view source, const syntax_tree& tree, pending_types& pending) {
+        const auto index = file.scope.file_index;
+        if (pending.scopes.size() <= index) pending.scopes.resize(index + 1);
+        auto& scope = pending.scopes[index];
+        scope.file_index = index;
+        std::ranges::move(file.scope.imports, std::back_inserter(scope.imports));
+        overloaded_operators.insert(file.operators.begin(), file.operators.end());
+        std::ranges::move(file.function_types, std::back_inserter(pending.function_types));
+        std::ranges::move(file.functions, std::back_inserter(pending.functions));
+        auto& space = scope.name;
+        for (const auto node : file.type_directives) {
+            const auto& value = tree[node].value;
+            if (const auto* directive = std::get_if<namespace_directive>(&value)) {
+                space = path_name(directive->name.text(source));
+                if (!space.empty()) namespaces.insert(space);
                 continue;
             }
             if (const auto* decl = std::get_if<scalar_declaration>(&value); decl && decl->name.length) {
+                if (!decl->patterns.empty()) continue;
                 auto name = qualify(space, decl->name.text(source));
                 const auto target = path_name(decl->base.text(source));
                 const auto base = lookup_type(target);
-                if (!types.emplace(name, base).second) continue;
+                if (!types.emplace(name, decl->kind == scalar_kind::distinct ? distinct_type(scalars.size()) : base).second) continue;
                 if (base == type_symbol::error && decl->kind == scalar_kind::alias)
                     pending.aliases.emplace(scalars.size(), pending_types::reference{ index, target });
                 scalar_names.emplace(name, scalars.size());
+                scalar_short_names.emplace(short_name(name));
                 scalars.push_back({ std::move(name), base, decl->kind, decl->lower, decl->upper, index, node.index });
                 continue;
             }
@@ -172,12 +205,16 @@ namespace mamba {
                     entry.variant_index = record->variant_index;
                     entry.enum_parameters = record->enum_parameters;
                 }
+                const auto field_count = entry.fields.size() + (record->fields ? record->fields->size() : 0) + record->variants.size();
+                entry.fields.reserve(field_count);
+                entry.access.reserve(field_count);
+                entry.visibility.reserve(field_count);
                 if (record->fields) {
                     for (const auto& field : *record->fields) {
-                        const auto target = path_name(field.type.text(source));
+                        auto target = path_name(field.type.text(source));
                         const auto item = lookup_type(target);
                         if (!record->is_class && field.type.length && item == type_symbol::error)
-                            pending.fields.emplace(std::pair{ slot, entry.fields.size() }, pending_types::reference{ index, target });
+                            pending.fields.emplace(std::pair{ slot, entry.fields.size() }, pending_types::reference{ index, std::move(target) });
                         entry.fields.emplace_back(field.name.length ? field.name.text(source) : "it", item);
                         entry.access.push_back(field.access);
                         entry.visibility.push_back(field.visibility);
@@ -221,16 +258,32 @@ namespace mamba {
     void declaration_index::resolve_types(pending_types& pending) {
         types.try_emplace(native_definition(object_type).name, object_type);
         resolve_signatures_and_aliases(pending);
+        // Aliases are fixed for this pass. Repeated fields in a single file
+        // resolve against the same imports, even across different records.
+        struct field_type {
+            type_symbol type = type_symbol::error;
+            bool read_only = false;
+        };
+        std::unordered_map<std::string_view, field_type> fields;
+        std::size_t file = pending.scopes.size();
         for (const auto& [position, ref] : pending.fields) {
-            const auto& scope = pending.scopes[ref.file_index];
-            if (scalar(scope, ref.target)) continue;
-            bool ambiguous = false;
-            const auto field = resolve(scope, ref.target, ambiguous);
-            if (native_field_type(field)) {
-                auto& record = native_types[position.first];
-                record.fields[position.second].second = field;
-                if (read_only_alias(scope, ref.target)) record.access[position.second] = field_access::val;
+            if (file != ref.file_index) {
+                fields.clear();
+                file = ref.file_index;
             }
+            const auto [it, fresh] = fields.try_emplace(ref.target);
+            auto& field = it->second;
+            if (fresh) {
+                const auto& scope = pending.scopes[file];
+                if (scalar(scope, ref.target)) continue;
+                bool ambiguous = false;
+                const auto type = resolve(scope, ref.target, ambiguous);
+                if (native_field_type(type)) field = { type, read_only_alias(scope, ref.target) };
+            }
+            if (field.type == type_symbol::error) continue;
+            auto& record = native_types[position.first];
+            record.fields[position.second].second = field.type;
+            if (field.read_only) record.access[position.second] = field_access::val;
         }
         resolve_record_layouts();
     }
@@ -350,12 +403,16 @@ namespace mamba {
 
     std::optional<std::size_t> declaration_index::scalar(const namespace_scope& scope, std::string_view name) const {
         const auto id = named_type(scope, name);
+        // Only range constraints travel separately from the value type.
         if (id && scalars[*id].kind == scalar_kind::alias) return scalars[*id].alias_of;
-        return id;
+        return id && scalars[*id].distinct() ? std::nullopt : id;
     }
 
     std::optional<std::size_t> declaration_index::named_type(const namespace_scope& scope, std::string_view name) const {
         if (scalars.empty()) return {};
+        // Reject absent names before qualifying them against every import.
+        // C++ paths may be rewritten to a single generated identifier.
+        if (!name.starts_with("cpp.") && !scalar_short_names.contains(short_name(name))) return {};
         bool ambiguous = false;
         const auto found = scope.lookup_type_path(types, name, ambiguous);
         if (found == types.end()) return {};
@@ -620,6 +677,7 @@ namespace mamba {
     }
 
     storage_layout declaration_index::layout_of(type_symbol type) const {
+        type = representation(type);
         // Keep byte offsets and the corresponding backend bit counts in range.
         constexpr auto max_size = std::numeric_limits<std::size_t>::max() / 8;
         if (is_fixed_array(type)) {
@@ -702,6 +760,7 @@ namespace mamba {
     }
 
     std::string declaration_index::spelling(type_symbol type) const {
+        if (is_distinct_type(type)) return distinct_definition(type).name;
         if (is_function_pointer(type)) {
             const auto& fn = signature(type);
             std::string text = fn.abi == external_abi::system ? "extern \"system\" (" : "(";

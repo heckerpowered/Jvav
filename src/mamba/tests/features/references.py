@@ -153,7 +153,7 @@ fun bad(): int {
 struct Record(val value: int)
 extern "C" fun locate(ref data: Record): ref Record
 """
-    reject(foreign + "fun read(ref r: Record): int = locate(ref r).value", "explicit unsafe")
+    reject(foreign + "fun read(ref r: Record): int = locate(ref r).value", "external function does not specify the source of the returned reference")
     reject(foreign + """
 fun bad(): ref Record {
     val local = Record(42)
@@ -553,6 +553,43 @@ fun main(): int { var a = "hello"; val v: string_view = pass(ref a); return v ==
 fun ok(s: string_view): string_view = try { val v: string_view = s; v } catch { string_view("") }
 fun main(): int = ok("hello") == "hello" ? 42 : 1
 """, status=42)
+    # Local scatter arrays retain the loans of every stored element. A span
+    # created before filling the array cannot account for later loans.
+    scatter = "import std.io\nimport std.memory\n"
+    reject(scatter + """
+fun bad(input: string) {
+    var parts: io_scatter[2] = {}
+    {
+        val text = input + "!"
+        parts[0] = io_scatter(string_view(text).as_bytes())
+    }
+}
+""", "string view may outlive")
+    reject(scatter + """
+fun bad(input: string, other: string): usize {
+    var owner = input
+    var parts: io_scatter[2] = {}
+    parts[0] = io_scatter(string_view(owner).as_bytes())
+    parts[1] = io_scatter(string_view(other).as_bytes())
+    owner = "changed"
+    return parts[0].bytes.length
+}
+""", "may have been reassigned")
+    reject(scatter + """
+fun bad(input: string): usize {
+    var owner = input
+    var parts: io_scatter[1] = {}
+    val earlier = span<view io_scatter>(parts)
+    parts[0] = io_scatter(string_view(owner).as_bytes())
+    owner = "changed"
+    return earlier[0].bytes.length
+}
+""", "string view may outlive")
+    reject(scatter + """
+fun bad(input: string, storage: span<io_scatter>) {
+    if (storage.length > 0) storage[0] = io_scatter(string_view(input).as_bytes())
+}
+""", "string view may outlive")
     reject("""
 fun change(mut ref str: string) { str = "bye" }
 fun main(): int { var a = "hello"; val v: string_view = a; change(ref a); return v == "hello" ? 42 : 1 }

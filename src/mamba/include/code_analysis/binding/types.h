@@ -83,15 +83,26 @@ namespace mamba {
     // 24-bit width/sign index so they cannot alias record or function slots.
     constexpr std::size_t pointer_tag = std::size_t{1} << 31;
     constexpr std::size_t first_function_type = pointer_tag / 8 * 5;
+    // Distinct values have nominal IDs even inside structural types. Only
+    // the declaring compilation maps these IDs to numeric representations.
+    constexpr std::size_t first_distinct_type = pointer_tag / 2;
+    constexpr bool is_distinct_type(type_symbol type) {
+        const auto id = static_cast<std::size_t>(type);
+        return id >= first_distinct_type && id < first_function_type;
+    }
+    constexpr type_symbol distinct_type(std::size_t index) { return static_cast<type_symbol>(first_distinct_type + index); }
+    constexpr std::size_t distinct_index(type_symbol type) { return static_cast<std::size_t>(type) - first_distinct_type; }
     constexpr std::size_t first_struct_type = pointer_tag / 4 * 3;
     // Slot zero in every native type table describes the built-in type `object`.
     // Pointer conversions can recognize it independently of user declarations.
     constexpr type_symbol object_type = static_cast<type_symbol>(first_struct_type);
-    static_assert(first_enum_type < first_function_type);
+    static_assert(first_enum_type < first_distinct_type && first_distinct_type < first_function_type);
     constexpr std::size_t compact_struct_base = static_cast<std::size_t>(integer_type(64, true)) + 1;
     constexpr std::size_t compact_function_base = std::size_t{7} << 15;
     constexpr std::size_t fixed_tag = first_machine_record / 2;
     constexpr unsigned compact_base_bits = 18;
+    // The two nominal tables share the compact pointer digit for enums.
+    constexpr std::size_t distinct_pointer_base = std::size_t{1} << (compact_base_bits - 1);
     constexpr unsigned wide_base_bits = std::bit_width(2 * max_integer_width - 1);
     constexpr unsigned max_pointer_depth = 6;
     constexpr unsigned wide_pointer_bits = wide_base_bits + 2 * max_pointer_depth + 1;
@@ -192,7 +203,10 @@ namespace mamba {
         const auto bits = wide ? wide_base_bits : compact_base_bits;
         const auto chain = (id - tag) >> (bits + 2);
         const auto base = id & ((1u << bits) - 1);
-        if (chain == enum_pointer_chain) return static_cast<type_symbol>(first_enum_type + base);
+        if (chain == enum_pointer_chain) {
+            if (base >= distinct_pointer_base) return distinct_type(base - distinct_pointer_base);
+            return static_cast<type_symbol>(first_enum_type + base);
+        }
         if (chain == class_pointer_chain) return static_cast<type_symbol>(first_class_type + base);
         if (chain != 1) return static_cast<type_symbol>(tag | base | (chain << bits));
         if (wide) return static_cast<type_symbol>(integer_base + base);
@@ -202,7 +216,7 @@ namespace mamba {
     }
 
     constexpr bool is_struct_pointer(type_symbol type) { return is_pointer(type) && is_struct_type(pointee(type)); }
-    constexpr bool is_enum_type(type_symbol type) { return static_cast<std::size_t>(type) >= first_enum_type && static_cast<std::size_t>(type) < first_function_type; }
+    constexpr bool is_enum_type(type_symbol type) { return static_cast<std::size_t>(type) >= first_enum_type && static_cast<std::size_t>(type) < first_distinct_type; }
     constexpr bool is_machine_record(type_symbol type) { return static_cast<std::size_t>(type) >= first_machine_record && !has_array_storage(type); }
     constexpr bool is_character(type_symbol type) {
         return type == type_symbol::char8 || type == type_symbol::char16 || type == type_symbol::char32;
@@ -239,7 +253,7 @@ namespace mamba {
         if (is_fixed_array(type) || (item >= optional_fixed_tag && item < optional_tag)) return optional_fixed(type);
         const auto base = static_cast<type_symbol>(item % optional_unit);
         if (item >= optional_unit && item < optional_tag) return type_symbol::error;
-        if (!is_integer(base) && !is_enum_type(base) && !is_floating(base) && !is_native_type(base) &&
+        if (!is_integer(base) && !is_distinct_type(base) && !is_enum_type(base) && !is_floating(base) && !is_native_type(base) &&
             !is_pointer(base) && !is_function_pointer(base) && !is_text(base) && base != type_symbol::boolean)
             return type_symbol::error;
         const auto inner = item >= optional_tag ? (item - optional_tag) / optional_unit + 1 : 0;
@@ -318,10 +332,10 @@ namespace mamba {
     }
     constexpr bool function_value_type(type_symbol type) {
         type = optional_base(type);
-        return type == type_symbol::boolean || is_class_type(type) || has_native_scalar_layout(type);
+        return type == type_symbol::boolean || is_class_type(type) || is_distinct_type(type) || has_native_scalar_layout(type);
     }
     constexpr bool has_layout(type_symbol type) {
-        return is_integer(type) || has_native_scalar_layout(type);
+        return is_integer(type) || is_distinct_type(type) || has_native_scalar_layout(type);
     }
     // Match LLVM's i8, i16, i32, i64 and i128 ABI alignments. Larger
     // integers retain i128 alignment even when they span several units.
@@ -381,9 +395,10 @@ namespace mamba {
         if (is_class_type(type)) {
             id -= first_class_type;
             if (id >= (1u << compact_base_bits)) return type_symbol::error;
-        } else if (is_enum_type(type)) {
-            id -= first_enum_type;
-            if (id >= (1u << compact_base_bits)) return type_symbol::error;
+        } else if (is_enum_type(type) || is_distinct_type(type)) {
+            id -= is_enum_type(type) ? first_enum_type : first_distinct_type;
+            if (id >= distinct_pointer_base) return type_symbol::error;
+            if (is_distinct_type(type)) id += distinct_pointer_base;
         } else if (is_struct_type(type)) {
             id = compact_struct_base + (id - first_struct_type);
             if (id >= compact_function_base) return type_symbol::error;
@@ -396,7 +411,7 @@ namespace mamba {
         const auto tag = wide ? wide_pointer_tag : pointer_tag;
         const auto bits = wide ? wide_base_bits : compact_base_bits;
         const auto chain = is_pointer(type) ? (id - tag) >> bits :
-            is_class_type(type) ? class_pointer_chain : is_enum_type(type) ? enum_pointer_chain : 1;
+            is_class_type(type) ? class_pointer_chain : (is_enum_type(type) || is_distinct_type(type)) ? enum_pointer_chain : 1;
         // Leave the tag bit clear when appending the next qualifier pair.
         if (chain >= (tag >> (bits + 2))) return type_symbol::error;
         if (wide && !is_pointer(type)) {

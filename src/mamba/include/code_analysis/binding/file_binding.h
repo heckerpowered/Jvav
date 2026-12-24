@@ -14,6 +14,7 @@ namespace mamba::detail {
         file_effects& effects;
         scope globals;
         std::vector<symbol_id> functions;
+        std::vector<symbol_id> constants;
         std::map<std::string, std::vector<node_id>, std::less<>> pending_calls;
         std::unordered_map<std::size_t, node_id> lambda_lookups;
         std::size_t next_member_start = 0;
@@ -70,9 +71,12 @@ namespace mamba::detail {
     void infer_receivers(compilation_context& context);
     void bind_heap_provider(compilation_context& context);
     void bind_native_imports(compilation_context& context, const std::set<std::size_t>& index_only = {});
-    void bind_loop_specializations(compilation_context& context, const std::function<std::string_view(std::size_t)>& source);
+    void bind_loop_specializations(compilation_context& context, const std::function<std::string_view(std::size_t)>& source, std::span<const symbol_id> batches);
+    // Null slots are reused incremental files. Publish each completed batch before the next barrier.
+    void bind_files(std::span<file_binding*> files, std::size_t worker_count, const std::function<void(std::span<file_binding*>)>& publish = {});
     void finish_bindings(std::span<file_binding*> files, template_registry& templates);
-    void append_overload_type(std::string& name, const declaration_index& declarations, type_symbol type, std::optional<std::size_t> scalar);
-    void publish_constants(compilation_context& context, std::size_t index, bool diagnose_duplicates = true);
+    void append_overload_type(std::string& name, const declaration_index& declarations, type_symbol type);
+    void publish_symbols(compilation_context& context, std::span<file_binding*> files, std::size_t worker_count);
+    void publish_constants(compilation_context& context, std::span<const symbol_id> constants, bool diagnose_duplicates = true);
     void publish_functions(compilation_context& context, std::span<const symbol_id> functions, std::string_view source, bool diagnose_duplicates = true);
 } // namespace mamba::detail

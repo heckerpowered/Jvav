@@ -3,6 +3,9 @@
 #include <code_analysis/parser/syntax_children.h>
 #include <messages.h>
 
+#include "../binding/analysis_functions.h"
+#include "../binding/file_jobs.h"
+
 #include <utility>
 
 namespace mamba::detail {
@@ -334,7 +337,8 @@ namespace mamba::detail {
                     }
                     return lower_effect(expression->expression, start);
                 }
-                if (std::holds_alternative<variable_declaration>(statement)) {
+                if (const auto* local = std::get_if<variable_declaration>(&statement)) {
+                    if (local->ignored_binding) return local->ends_binding ? finish_binding(start) : start;
                     const auto id = file.symbol_for(node);
                     if (id && std::get<variable_symbol>(file.symbols[id->index].value).borrowed_from) return start;
                     const auto initializer = std::get<variable_declaration>(statement).initializer;
@@ -345,8 +349,23 @@ namespace mamba::detail {
                         return lower_effect(initializer, start);
                     graph.blocks[start.index].operations.push_back(node);
                     track_owner(node);
+                    if (local->ends_binding) return finish_binding(start);
                 }
                 return start;
+            }
+
+            // Release only the saved source. The projected locals belong to
+            // the surrounding scope and must survive the binding statement.
+            block_id finish_binding(block_id start) {
+                const auto source = std::ranges::find_if(owners, [&](node_id id) {
+                    return std::get<variable_declaration>(nodes[id.index].value).binding_source;
+                });
+                if (source == owners.end()) return start;
+                const auto cleanup = new_block();
+                graph.blocks[cleanup.index].release_on_entry.push_back(*source);
+                owners.erase(source);
+                connect(start, cleanup);
+                return cleanup;
             }
 
             std::optional<block_id> lower_effect(node_id expression, block_id start) {
@@ -657,9 +676,12 @@ namespace mamba::detail {
             return intrinsic && intrinsic->instruction == instruction_kind::fastfail;
         }
 
-        void check_discarded_results(const compilation_context& context, compilation_unit_result& file) {
+        void check_statements(const compilation_context& context, compilation_unit_result& file, std::vector<const syntax_node*>& instructions) {
             const auto& tree = file.syntax.tree;
+            const bool recovery = file.syntax.has_errors();
             for (const auto& syntax : tree.nodes) {
+                if (std::holds_alternative<assembly_expression>(syntax.value)) instructions.push_back(&syntax);
+                if (recovery) continue;
                 const auto* statement = std::get_if<expression_statement>(&syntax.value);
                 const auto* loop = std::get_if<for_statement>(&syntax.value);
                 if (loop ? loop->discard_update : !statement || statement->discarded) continue;
@@ -709,17 +731,64 @@ namespace mamba::detail {
         }
     }
 
-    void finish_control_flow(compilation_context& context) {
+    static void check_returns(const compilation_context& context, compilation_unit_result& file) {
+        resolve_conditions(context, file, file.syntax.tree.root, file.evaluated);
+        // Closure bodies have their own graphs before they become unit members.
+        for (const auto& [index, closure] : file.closures) {
+            const auto& fn = std::get<function_symbol>(context[closure.function].value);
+            if (fn.return_type == type_symbol::error || fn.return_type == type_symbol::void_type || !file.flow_for(fn.declaration)) continue;
+            resolve_conditions(context, file, fn.declaration, file.evaluated);
+            if (function_body(file).flow_for(fn.declaration)->can_fall_through())
+                file.binding_diagnostics.push_back({ context.function_syntax(closure.function).name, file.syntax.language(msg::missing_result, context.declarations.spelling(fn.return_type)) });
+        }
+        const auto& tree = file.syntax.tree;
+        for (const auto node : std::get<compilation_unit>(tree[tree.root].value).members) {
+            const auto* declaration = std::get_if<function_declaration>(&tree[node].value);
+            if (!declaration || !declaration->body() || !file.flow_for(node)) continue;
+            const auto id = *file.symbol_for(node);
+            const auto& symbol = file.symbols[id.index];
+            const auto* body = instruction_body(context, id);
+            if (declaration->naked && (!declaration->unsafe_call || !body || !native_instructions(body->target)))
+                file.binding_diagnostics.push_back({ declaration->name, file.syntax.language(msg::native_naked) });
+            if (body && native_instructions(body->target)) {
+                const auto span = body->instructions.front().span;
+                if (!native_instruction_signature(context, id))
+                    file.binding_diagnostics.push_back({ span, file.syntax.language(msg::llvm_assembly_signature) });
+                if (declaration->inlining == inline_policy::required)
+                    file.binding_diagnostics.push_back({ span, file.syntax.language(msg::forceinline_failed, symbol.name) });
+            }
+            auto result = std::get<function_symbol>(symbol.value).return_type;
+            if (declaration->resumable()) result = context.declarations.body_result(result);
+            auto falls_through = [&](evaluation_result& evaluation) {
+                resolve_conditions(context, file, node, evaluation);
+                const auto& graph = *function_body(file, evaluation).flow_for(node);
+                return graph.can_fall_through() || (declaration->contracts.noreturn && has_return(graph, tree));
+            };
+            bool missing = false;
+            if (const auto it = file.instances.find(node.index); it != file.instances.end()) {
+                for (auto& instance : it->second) missing |= falls_through(instance.evaluated);
+            } else {
+                missing = falls_through(file.evaluated);
+            }
+            if (declaration->contracts.noreturn && (missing || result != type_symbol::void_type)) {
+                file.binding_diagnostics.push_back({ declaration->name, file.syntax.language(msg::contract_return, symbol.name) });
+            } else if (missing && !declaration->dynamic_dispatch && result != type_symbol::void_type && result != type_symbol::error) {
+                file.binding_diagnostics.push_back({ declaration->name, file.syntax.language(msg::missing_return, symbol.name) });
+            }
+        }
+    }
+
+    void finish_control_flow(compilation_context& context, const analysis_functions& functions, std::size_t worker_count) {
         // Only an absence of normal exits proves noreturn. Propagate it
         // through call statements without assuming that recursion diverges.
         std::vector<symbol_id> pending;
         std::vector<std::unordered_map<std::size_t, std::vector<symbol_id>>> callers(context.files.size());
-        for (const auto& [name, id] : context.functions) {
+        for (const auto id : functions.flows) {
             auto& file = context.files[id.file_index];
             auto& fn = std::get<function_symbol>(file.symbols[id.index].value);
             fn.inferred_noreturn = false;
             const auto* graph = file.flow_for(fn.declaration);
-            if (!graph || context.function_syntax(id).resumable() || !fn.coroutine_method.empty() || context.function_syntax(id).has_constant_parameters() || file.syntax.has_errors()) continue;
+            if (context.function_syntax(id).resumable() || !fn.coroutine_method.empty() || context.function_syntax(id).has_constant_parameters() || file.syntax.has_errors()) continue;
             pending.push_back(id);
             for (const auto& block : graph->blocks) {
                 for (auto op : block.operations) {
@@ -741,55 +810,16 @@ namespace mamba::detail {
             fn.inferred_noreturn = true;
             for (auto caller : callers[id.file_index][id.index]) pending.push_back(caller);
         }
-        for (auto& file : context.files) {
-            // Recovery can leave a constant condition unresolved. Avoid a
-            // spurious missing-return error while the user is still typing.
-            if (file.syntax.has_errors()) continue;
-            check_discarded_results(context, file);
-            resolve_conditions(context, file, file.syntax.tree.root, file.evaluated);
-            // Closure bodies have their own graphs before they become unit members.
-            for (const auto& [index, closure] : file.closures) {
-                const auto& fn = std::get<function_symbol>(context[closure.function].value);
-                if (fn.return_type == type_symbol::error || fn.return_type == type_symbol::void_type || !file.flow_for(fn.declaration)) continue;
-                resolve_conditions(context, file, fn.declaration, file.evaluated);
-                if (function_body(file).flow_for(fn.declaration)->can_fall_through())
-                    file.binding_diagnostics.push_back({ context.function_syntax(closure.function).name, file.syntax.language(msg::missing_result, context.declarations.spelling(fn.return_type)) });
-            }
-            const auto& tree = file.syntax.tree;
-            for (const auto node : std::get<compilation_unit>(tree[tree.root].value).members) {
-                const auto* declaration = std::get_if<function_declaration>(&tree[node].value);
-                if (!declaration || !declaration->body() || !file.flow_for(node)) continue;
-                const auto id = *file.symbol_for(node);
-                const auto& symbol = file.symbols[id.index];
-                const auto* body = instruction_body(context, id);
-                if (declaration->naked && (!declaration->unsafe_call || !body || !native_instructions(body->target)))
-                    file.binding_diagnostics.push_back({ declaration->name, file.syntax.language(msg::native_naked) });
-                if (body && native_instructions(body->target)) {
-                    const auto span = body->instructions.front().span;
-                    if (!native_instruction_signature(context, id))
-                        file.binding_diagnostics.push_back({ span, file.syntax.language(msg::llvm_assembly_signature) });
-                    if (declaration->inlining == inline_policy::required)
-                        file.binding_diagnostics.push_back({ span, file.syntax.language(msg::forceinline_failed, symbol.name) });
-                }
-                auto result = std::get<function_symbol>(symbol.value).return_type;
-                if (declaration->resumable()) result = context.declarations.body_result(result);
-                auto falls_through = [&](evaluation_result& evaluation) {
-                    resolve_conditions(context, file, node, evaluation);
-                    const auto& graph = *function_body(file, evaluation).flow_for(node);
-                    return graph.can_fall_through() || (declaration->contracts.noreturn && has_return(graph, tree));
-                };
-                bool missing = false;
-                if (const auto it = file.instances.find(node.index); it != file.instances.end()) {
-                    for (auto& instance : it->second) missing |= falls_through(instance.evaluated);
-                } else {
-                    missing = falls_through(file.evaluated);
-                }
-                if (declaration->contracts.noreturn && (missing || result != type_symbol::void_type)) {
-                    file.binding_diagnostics.push_back({ declaration->name, file.syntax.language(msg::contract_return, symbol.name) });
-                } else if (missing && !declaration->dynamic_dispatch && result != type_symbol::void_type && result != type_symbol::error) {
-                    file.binding_diagnostics.push_back({ declaration->name, file.syntax.language(msg::missing_return, symbol.name) });
-                }
-            }
-        }
+        // Noreturn inference has settled. Refinement only writes the
+        // evaluated graphs and diagnostics of the file being visited.
+        for_each_file(context, worker_count, [&](std::size_t file_index) {
+            auto& file = context.files[file_index];
+            // Keep instruction diagnostics after return diagnostics, including
+            // in recovery where unresolved conditions rule out flow checks.
+            std::vector<const syntax_node*> instructions;
+            check_statements(context, file, instructions);
+            if (!file.syntax.has_errors()) check_returns(context, file);
+            for (const auto* node : instructions) check_instruction(file, *node, functions.unsafe_bodies);
+        });
     }
 } // namespace mamba::detail

@@ -2,6 +2,8 @@
 #include <code_analysis/compilation.h>
 #include <messages.h>
 
+#include "binding/analysis_functions.h"
+
 #include <algorithm>
 #include <array>
 #include <unordered_set>
@@ -147,26 +149,26 @@ namespace mamba {
         }
     }
 
-    void check_instruction_safety(compilation_context& context, bool strict) {
+    void detail::check_instruction(compilation_unit_result& file, const syntax_node& node, const std::unordered_set<const assembly_expression*>& unsafe_bodies) {
+        const auto& code = std::get<assembly_expression>(node.value);
+        if (!native_instructions(code.target) || code.bound_operands || node.unsafe_context || unsafe_bodies.contains(&code)) return;
+        const auto op = std::ranges::find_if(code.instructions, [&](const auto& inst) { return privileged(code.target, inst); });
+        const auto& language = file.syntax.language;
+        if (op != code.instructions.end())
+            file.binding_diagnostics.push_back({ op->span, language(msg::native_privilege, op->mnemonic) });
+        else
+            file.binding_diagnostics.push_back({ node.span, language(msg::native_unsafe) });
+    }
+
+    void check_instruction_safety(compilation_context& context) {
         std::unordered_set<const assembly_expression*> unsafe_bodies;
         for (const auto& [name, id] : context.functions) {
             if (context.files[id.file_index].syntax.tree.nodes.empty() || !context.function_syntax(id).unsafe_call) continue;
             if (const auto* code = instruction_body(context, id)) unsafe_bodies.insert(code);
         }
-        for (auto& file : context.files) {
-            const auto& language = file.syntax.language;
-            for (const auto& node : file.syntax.tree.nodes) {
-                const auto* code = std::get_if<assembly_expression>(&node.value);
-                if (!code || !native_instructions(code->target) || code->bound_operands || node.unsafe_context || unsafe_bodies.contains(code)) continue;
-                const auto op = std::ranges::find_if(code->instructions, [&](const auto& inst) { return privileged(code->target, inst); });
-                if (op != code->instructions.end()) {
-                    const auto severity = strict ? diagnostic_severity::error : diagnostic_severity::warning;
-                    file.binding_diagnostics.push_back({ op->span, language(msg::native_privilege, op->mnemonic), severity });
-                } else if (strict) {
-                    file.binding_diagnostics.push_back({ node.span, language(msg::native_unsafe) });
-                }
-            }
-        }
+        for (auto& file : context.files)
+            for (const auto& node : file.syntax.tree.nodes)
+                if (std::holds_alternative<assembly_expression>(node.value)) detail::check_instruction(file, node, unsafe_bodies);
     }
 
     bool native_instruction_signature(const compilation_context& context, symbol_id function) {
@@ -180,7 +182,7 @@ namespace mamba {
         if (signature.return_type != type_symbol::void_type && !scalar(signature.return_type)) return false;
         return std::ranges::all_of(signature.parameters, [&](symbol_id id) {
             const auto& param = std::get<parameter_symbol>(context[id].value);
-            return param.borrow == borrow_kind::none && !param.requires_constant && scalar(param.type);
+            return param.borrow == borrow_kind::none && (param.requires_constant ? is_function_pointer(param.type) : scalar(param.type));
         });
     }
 

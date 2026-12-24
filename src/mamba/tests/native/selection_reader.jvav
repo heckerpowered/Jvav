@@ -1,0 +1,74 @@
+import std.collections
+
+var drops = 0
+class Entry(val value: int) {
+    ~Entry() { drops += 1 }
+}
+
+fun select_read(source: vector<Entry>, n: int, mask: int, phase: int, factor: int): int {
+    val target = vector<Entry>()
+    target.reserve(n as usize)
+    var count = 0
+    for (var i = 0; i < n; i += 1) {
+        val index = (i * 13 + phase) & (n - 1)
+        if ((index & mask) == 0) {
+            target.push_back(source[index as usize])
+            count += 1
+        }
+    }
+    var sum = 0
+    for (var j = 0; j < count; j += 1) {
+        val rank = (phase + j * factor - (j << 1)) & (count - 1)
+        sum += target[rank as usize].value * (j + 1)
+    }
+    return sum
+}
+
+fun repeated(n: int, mask: int, factor: int): int {
+    val source = vector<Entry>()
+    source.reserve(n as usize)
+    for (var i = 0; i < n; i += 1) source.push_back(Entry(i + 1))
+    var sum = 0
+    for (var phase = -4; phase <= 4; phase += 1) sum += select_read(source, n, mask, phase, factor)
+    return sum
+}
+
+// Materialize integer values so the reference never uses borrowed slots.
+fun expected(n: int, mask: int, factor: int): int {
+    var sum = 0
+    for (var phase = -4; phase <= 4; phase += 1) {
+        val values = vector<int>()
+        var count = 0
+        for (var i = 0; i < n; i += 1) {
+            val index = (i * 13 + phase) & (n - 1)
+            if ((index & mask) == 0) {
+                values.push_back(index + 1)
+                count += 1
+            }
+        }
+        for (var j = 0; j < count; j += 1) {
+            val rank = (phase + j * (factor - 2)) & (count - 1)
+            sum += values[rank as usize] * (j + 1)
+        }
+    }
+    return sum
+}
+
+fun check(n: int, mask: int, factor: int): bool {
+    val before = drops
+    val actual = repeated(n, mask, factor)
+    return drops == before + n && actual == expected(n, mask, factor)
+}
+
+fun main(): int {
+    for (var factor = -2; factor <= 7; factor += 1) {
+        // Whole periods with non-power-of-two counts still need the inner mask.
+        if (!check(96, 5, factor)) return 1
+        if (!check(80, 11, factor)) return 2
+        if (!check(64, 5, factor)) return 3
+        if (!check(128, 13, factor)) return 4
+        if (!check(63, 5, factor)) return 5
+    }
+    if (!check(64, 5, 2147483647)) return 6
+    return 0
+}

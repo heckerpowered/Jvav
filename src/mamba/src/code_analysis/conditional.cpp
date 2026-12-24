@@ -22,7 +22,7 @@ namespace mamba {
             {"target.uefi", !provider && native.os == "uefi"},
             {"target.aarch64", native.arch == "aarch64"}, {"target.x86_64", native.arch == "x86_64"},
             {"target.jvm", machine == "jvm"}, {"target.msil", machine == "msil"}, {"target.vulkan", shader},
-            {"target.hosted", hosted}, {"target.provider", provider},
+            {"target.hosted", hosted}, {"target.provider", provider}, {"target.freestanding", provider || native.os == "uefi"},
             {"target.debug", !release}, {"target.release", release}
         };
     }

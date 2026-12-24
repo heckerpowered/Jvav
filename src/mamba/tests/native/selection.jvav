@@ -1,0 +1,81 @@
+import std.collections
+
+var destroyed = 0
+class Sample(val value: int) {
+    ~Sample() { destroyed += 1 }
+}
+
+fun gather(source: vector<Sample>, n: int, offset: int, bits: int): int {
+    val result = vector<Sample>()
+    result.reserve(n as usize)
+    var count = 0
+    for (var pos = 0; pos < n; pos += 1) {
+        val index = (pos * 5 + offset) & (n - 1)
+        if ((index & bits) == 0) {
+            result.push_back(source[index as usize])
+            count += 1
+        }
+    }
+    var sum = 0
+    for (var j = 0; j < count; j += 1) sum += result[j as usize].value * (j + 1)
+    return sum
+}
+
+fun many(source: vector<Sample>, n: int, bits: int): int {
+    var sum = 0
+    for (var offset = -5; offset <= 5; offset += 1) sum += gather(source, n, offset, bits)
+    return sum
+}
+
+// A complete fill is visible to the repeated caller. The reader sees
+// exactly the same order as the version with an unknown source extent.
+fun fresh(n: int, bits: int): int {
+    val source = vector<Sample>()
+    source.reserve(n as usize)
+    for (var i = 0; i < n; i += 1) source.push_back(Sample(i + 1))
+    var sum = 0
+    for (var offset = -5; offset <= 5; offset += 1) sum += gather(source, n, offset, bits)
+    return sum
+}
+
+// Compute the positional checksum while selecting, without a temporary.
+fun expected(n: int, bits: int): int {
+    var sum = 0
+    for (var offset = -5; offset <= 5; offset += 1) {
+        var weight = 1
+        for (var pos = 0; pos < n; pos += 1) {
+            val index = (pos * 5 + offset) & (n - 1)
+            if ((index & bits) == 0) {
+                sum += (index + 1) * weight
+                weight += 1
+            }
+        }
+    }
+    return sum
+}
+
+fun main(): int {
+    {
+        val source = vector<Sample>()
+        source.push_back(Sample(1))
+        // The source is shorter than the traversal. Only slot zero is read.
+        if (many(source, 16, -1) != expected(16, -1)) return 1
+        for (var i = 1; i < 256; i += 1) source.push_back(Sample(i + 1))
+        for (var n = 0; n <= 48; n += 1) {
+            for (var mask = -1; mask <= 15; mask += 1) {
+                if (many(source, n, mask) != expected(n, mask)) return 2
+            }
+        }
+        for (var mask = 0; mask < 256; mask += 1) {
+            if (many(source, 256, mask) != expected(256, mask)) return 5
+            if (many(source, 190, mask) != expected(190, mask)) return 6
+        }
+        if (destroyed != 0) return 3
+    }
+    if (destroyed != 256) return 4
+    for (var mask = 0; mask < 64; mask += 1) {
+        if (fresh(64, mask) != expected(64, mask)) return 7
+        if (destroyed != 256 + (mask + 1) * 64) return 8
+    }
+    return 0
+}

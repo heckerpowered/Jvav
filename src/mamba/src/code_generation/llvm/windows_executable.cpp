@@ -16,47 +16,49 @@ namespace mamba::codegen {
         // Only bundled declarations enter this index. Compatibility modules
         // and compiler-generated calls can use a DLL without an explicit import.
         struct windows_library {
-            const char* dll;
+            const char* image;
+            bool kernel;
             std::initializer_list<const char*> symbols;
         };
         constexpr windows_library system_libraries[] = {
 #include <windows_imports.inc>
         };
 
-        std::string system_imports(const fs::path& directory, llvm::COFF::MachineTypes machine, const std::string& dll, std::initializer_list<const char*> names) {
+        std::string system_imports(const fs::path& directory, llvm::COFF::MachineTypes machine, const std::string& image, std::initializer_list<const char*> names) {
             std::vector<llvm::object::COFFShortExport> exports;
             exports.reserve(names.size());
             for (const auto* name : names) exports.emplace_back().Name = name;
-            const auto path = (directory / (dll + ".lib")).string();
-            if (auto error = llvm::object::writeImportLibrary(dll + ".dll", path, exports, machine, false))
+            const auto path = (directory / coff_library_name(image)).string();
+            if (auto error = llvm::object::writeImportLibrary(image, path, exports, machine, false))
                 throw std::runtime_error(llvm::toString(std::move(error)));
             return path;
         }
     }
 
-    void append_windows_inputs(std::vector<std::string>& command, const fs::path& directory, const llvm::Triple& target, std::span<const std::string> libraries) {
+    void append_windows_inputs(std::vector<std::string>& command, const fs::path& directory, const llvm::Triple& target, std::span<const std::string> libraries, bool driver) {
         const bool arm = target.isAArch64();
         const auto machine = arm ? llvm::COFF::IMAGE_FILE_MACHINE_ARM64 : llvm::COFF::IMAGE_FILE_MACHINE_AMD64;
-        command.insert(command.end(), {
-            arm ? "/machine:arm64" : "/machine:x64", "/subsystem:console", "/entry:.jvav.entry",
-            "/nodefaultlib", "/opt:ref", "/opt:icf"
-        });
-        std::set<std::string, std::less<>> requested{"KERNEL32", "KERNELBASE", "USER32", "NTDLL", "WS2_32", "BCRYPT", "SHELL32"};
-        for (const auto& library : libraries) {
-            const llvm::StringRef image(library);
-            if (image.ends_with_insensitive(".dll")) requested.insert(image.drop_back(4).upper());
+        command.insert(command.end(), {arm ? "/machine:arm64" : "/machine:x64", "/nodefaultlib", "/opt:ref", "/opt:icf"});
+        std::set<std::string, std::less<>> requested;
+        if (driver) {
+            command.insert(command.end(), {"/driver", "/subsystem:native", "/entry:DriverEntry", "/fixed:no", "/dynamicbase", "/nxcompat", "/release"});
+        } else {
+            command.insert(command.end(), {"/subsystem:console", "/entry:.jvav.entry"});
+            requested = {"KERNEL32.DLL", "KERNELBASE.DLL", "USER32.DLL", "NTDLL.DLL", "WS2_32.DLL", "BCRYPT.DLL", "SHELL32.DLL"};
         }
+        for (const auto& library : libraries)
+            if (coff_import_image(library)) requested.insert(llvm::StringRef(library).upper());
         std::set<std::string, std::less<>> imports;
-        for (const auto& [dll, symbols] : system_libraries) {
-            if (!requested.contains(dll)) continue;
-            command.push_back(system_imports(directory, machine, dll, symbols));
-            imports.insert(dll);
+        for (const auto& [image, kernel, symbols] : system_libraries) {
+            if (kernel != driver || !requested.contains(image)) continue;
+            command.push_back(system_imports(directory, machine, image, symbols));
+            imports.insert(image);
         }
         // /nodefaultlib also disables .drectve requests. Honor explicit user
         // libraries, but don't search the host for a DLL import we just supplied.
         for (const auto& library : libraries) {
             const llvm::StringRef image(library);
-            if (image.ends_with_insensitive(".dll") && imports.contains(image.drop_back(4).upper())) continue;
+            if (coff_import_image(library) && imports.contains(image.upper())) continue;
             command.push_back(coff_library_name(library));
         }
     }

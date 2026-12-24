@@ -1,10 +1,11 @@
 namespace std.detail.native
 
 import std.memory.resource
+import std.memory.pages
 import std.memory
 import std.runtime
 
-// Only the first four bytes are common to all shared objects. The low
+// Inline headers share the first four bytes. The low
 // byte selects the layout, the other 24 bits count additional owners.
 // A zero word belongs to immortal storage and must never be written.
 struct object_header {
@@ -54,6 +55,166 @@ unsafe noexcept fun allocate_elements(length: usize, stride: usize, child_stride
         p.length = length
         p.child_stride = child_stride
         return p as void* as object_header*
+    }
+}
+
+// A page contains a single shape. The payload alignment makes the low
+// handle bit available for side counts. Odd handles are identity tokens,
+// never addresses at which an object_header can be loaded.
+// Windows reserves at 64 KiB granularity. POSIX can trim an oversized
+// mapping, so amortize mapping operations over four times as many slots.
+private constexpr fun pool_page_bytes(): usize {
+    if constexpr (requires { map_aligned_class_page(65536) }) return 262144
+    else return 65536
+}
+constexpr val class_page_size: usize = pool_page_bytes()
+constexpr val class_page_mask: usize = class_page_size - 1
+// Ordinary size tags are multiples of four.
+constexpr val pooled_tag: uint32 = 5
+constexpr val pooled_finalizer: usize = 2
+
+struct class_page {
+    var previous: class_page*
+    var next: class_page*
+    var free: uintptr
+    var live: usize
+    var cursor: usize
+    var limit: usize
+    var key: usize
+    var children: usize
+}
+
+// 18 stride indices (in words), nine child counts and two count layouts.
+private var class_pages: class_page*[324] = {}
+private var recent_slots: uintptr[324] = {}
+
+private unsafe noexcept fun link_class_page(p: class_page*, key: usize) {
+    if (key >= class_pages.length) fastfail()
+    unsafe {
+        p.previous = null
+        p.next = class_pages[key]
+        if (p.next != null) p.next.previous = p
+        class_pages[key] = p
+    }
+}
+
+private unsafe noexcept fun unlink_class_page(p: class_page*, key: usize) {
+    if (key >= class_pages.length) fastfail()
+    unsafe {
+        if (p.previous != null) p.previous.next = p.next
+        else class_pages[key] = p.next
+        if (p.next != null) p.next.previous = p.previous
+    }
+}
+
+private unsafe noexcept fun open_class_page(key: usize, stride: usize, children: usize, side: bool): class_page* {
+    unsafe {
+        var p: class_page* = null
+        if constexpr (requires { map_aligned_class_page(class_page_size) }) p = map_aligned_class_page(class_page_size) as class_page*
+        else p = map_pages(class_page_size) as class_page*
+        if (p == null || (p as uintptr & class_page_mask) != 0) fastfail()
+        p.free = 0
+        p.live = 0
+        p.key = key
+        p.children = children
+        // One counter per 16 bytes is sufficient for every side layout.
+        p.cursor = sizeof(class_page) + (side ? class_page_size / 16 : 0)
+        p.limit = (class_page_size - p.cursor) / stride
+        link_class_page(p, key)
+        return p
+    }
+}
+
+unsafe noexcept fun side_counter(owner: object_header*): uint8* {
+    val slot = owner as uintptr + 1
+    val base = slot & ~class_page_mask
+    unsafe { return (base + sizeof(class_page) + ((slot & class_page_mask) >> 4)) as uint8* }
+}
+
+// The compiler supplies constants after local and unique promotion. Stride,
+// key, field displacement and the amount to clear fold at the allocation site.
+unsafe noexcept fun new_pooled_class(bytes: usize, children: usize, prefix: usize, alignment: usize, clear: usize, extra: usize): object_header* {
+    val side = prefix == 1
+    if (bytes < 8 || bytes > 136 || children > 8 || alignment > 8 || clear > children || extra > 1) fastfail()
+    val stride = side ? bytes - 8 : (bytes + 7) & ~(7 as usize)
+    if (side && (stride < 16 || stride % 8 != 0)) fastfail()
+    val key = (stride / 8 * 9 + children) * 2 + (side ? 1 as usize : 0)
+    unsafe {
+        if constexpr (requires { lock_pool(key) }) lock_pool(key)
+        var slot = recent_slots[key]
+        if (slot != 0) recent_slots[key] = 0
+        else {
+            var p = class_pages[key]
+            if (p == null) p = open_class_page(key, stride, children, side)
+            slot = p.free
+            if (slot == 0) {
+                slot = p as uintptr + p.cursor
+                p.cursor += stride
+            } else p.free = *(slot as uintptr*)
+            p.live += 1
+            if (p.live == p.limit) unlink_class_page(p, key)
+        }
+        if constexpr (requires { unlock_pool(key) }) unlock_pool(key)
+        val owner = (side ? slot - 1 : slot) as object_header*
+        if (side) {
+            // Anonymous mappings start at zero. Only a zero count can
+            // reach destruction, and the freelist never touches the table.
+            if (extra != 0) { *side_counter(owner) = extra as uint8 }
+        } else if (prefix == sizeof(extended_header) + sizeof(finalizer)) {
+            // Keep the regular callback ABI. Only the storage provider
+            // changes. A failed initializer must see an empty callback.
+            val header = extended(owner)
+            header.state = wide_class_tag + owner_unit * (extra as uint32)
+            header.bytes = bytes
+            header.length = 0
+            header.child_stride = alignment | 1 | pooled_finalizer
+            val callback = payload(owner) as void* as finalizer*
+            callback.destroy = null
+        } else owner.state = pooled_tag + owner_unit * (extra as uint32)
+        if (clear != 0) fill_bytes((owner as uintptr + prefix) as uint8*, 0, clear * sizeof(object_header*))
+        return owner
+    }
+}
+
+private unsafe noexcept fun destroy_pooled_class(owner: object_header*) {
+    val side = (owner as uintptr & 1) != 0
+    val slot = side ? owner as uintptr + 1 : owner as uintptr
+    unsafe {
+        val p = (slot & ~class_page_mask) as class_page*
+        val count = p.children
+        val data = side ? slot : slot + 8
+        if (count > 2) release_slots(data as void*, count, sizeof(object_header*))
+        else {
+            if (count == 2) release(*((data + 8) as object_header**))
+            if (count != 0) release(*(data as object_header**))
+        }
+        // Child destruction may reenter this pool. Reload the cache only
+        // after all children are gone. A cached slot still counts as live.
+        val key = p.key
+        if (key >= class_pages.length) fastfail()
+        if constexpr (requires { lock_pool(key) }) lock_pool(key)
+        val recent = recent_slots[key]
+        if (recent == 0 && p.live > 1) {
+            recent_slots[key] = slot
+            if constexpr (requires { unlock_pool(key) }) unlock_pool(key)
+            return
+        }
+        if (p.live == p.limit) link_class_page(p, key)
+        p.live -= 1
+        if (p.live == 1 && (recent & ~class_page_mask) == p as uintptr) {
+            recent_slots[key] = 0
+            p.live = 0
+        }
+        if (p.live == 0) {
+            unlink_class_page(p, key)
+            if constexpr (requires { unlock_pool(key) }) unlock_pool(key)
+            unmap_pages(p as void*, class_page_size)
+            return
+        }
+        val recycled = slot as uintptr*
+        *recycled = p.free
+        p.free = slot
+        if constexpr (requires { unlock_pool(key) }) unlock_pool(key)
     }
 }
 
@@ -143,6 +304,15 @@ unsafe noexcept fun release_slots(data: void*, count: usize, stride: usize) {
     }
 }
 
+// The compiler has preserved the initial owners of every changed slot.
+// Acquire all endpoints first because two slots may exchange their owners.
+unsafe noexcept fun settle_slots(initial: object_header**, current: object_header**, count: usize) {
+    unsafe {
+        for (var i: usize = 0; i < count; i += 1) retain(current[i])
+        release_slots(initial as void*, count, sizeof(object_header*))
+    }
+}
+
 unsafe noexcept fun destroy_unique_class(p: void*, bytes: usize, alignment: usize, children: usize) {
     if (p == null) return
     unsafe {
@@ -218,8 +388,8 @@ unsafe noexcept fun own_region(data: void*, length: usize, destroy: destructor):
     }
 }
 
-// The native heap uses serialized access. Only saturated counts enter
-// this list. The extra storage disappears as soon as the count fits again.
+// Only saturated counts enter this list. The concurrent runtime holds
+// overflow_lock across the recheck and every list operation.
 struct overflow_count {
     var owner: object_header*
     var extra: usize
@@ -228,7 +398,7 @@ struct overflow_count {
 
 var overflows: overflow_count* = null
 
-private unsafe noexcept fun retain_overflow(owner: object_header*) {
+unsafe noexcept fun retain_overflow(owner: object_header*) {
     unsafe {
         var item = overflows
         while (item != null) {
@@ -248,7 +418,7 @@ private unsafe noexcept fun retain_overflow(owner: object_header*) {
     }
 }
 
-private unsafe noexcept fun drop_overflow(owner: object_header*): bool {
+unsafe noexcept fun drop_overflow(owner: object_header*): bool {
     unsafe {
         var previous: overflow_count* = null
         var item = overflows
@@ -271,9 +441,17 @@ private unsafe noexcept fun drop_overflow(owner: object_header*): bool {
 
 unsafe noexcept fun retain(owner: object_header*) {
     unsafe {
-        if (owner == null || owner.state == 0) return
-        if (owner.state >= count_mask) retain_overflow(owner)
-        else owner.state += owner_unit
+        if constexpr (requires { change_shared(owner, true) }) {
+            discard change_shared(owner, true)
+        } else if ((owner as uintptr & 1) != 0) {
+            val count = side_counter(owner)
+            if (*count == 255) retain_overflow(owner)
+            else *count += 1
+        } else {
+            if (owner == null || owner.state == 0) return
+            if (owner.state >= count_mask) retain_overflow(owner)
+            else owner.state += owner_unit
+        }
     }
 }
 
@@ -314,11 +492,20 @@ unsafe noexcept fun end_object_borrows(head: object_borrow*) {
 
 private unsafe noexcept fun drop_reference(owner: object_header*): bool {
     unsafe {
-        if (owner == null || owner.state == 0) return false
-        if (owner.state < owner_unit) return true
-        if (owner.state >= count_mask && drop_overflow(owner)) return false
-        owner.state -= owner_unit
-        return false
+        if constexpr (requires { change_shared(owner, false) }) return change_shared(owner, false)
+        else if ((owner as uintptr & 1) != 0) {
+            val count = side_counter(owner)
+            if (*count == 0) return true
+            if (*count == 255 && drop_overflow(owner)) return false
+            *count -= 1
+            return false
+        } else {
+            if (owner == null || owner.state == 0) return false
+            if (owner.state < owner_unit) return true
+            if (owner.state >= count_mask && drop_overflow(owner)) return false
+            owner.state -= owner_unit
+            return false
+        }
     }
 }
 
@@ -330,6 +517,13 @@ unsafe noexcept fun release(owner: object_header*) {
 
 // Keep recursive destruction off the common path of a temporary borrow.
 private unsafe noexcept fun destroy_object(owner: object_header*) {
+    unsafe {
+        if ((owner as uintptr & 1) != 0 || owner.state == pooled_tag) destroy_pooled_class(owner)
+        else destroy_other_object(owner)
+    }
+}
+
+private unsafe noexcept fun destroy_other_object(owner: object_header*) {
     unsafe {
         // The last owner has zero additional owners, leaving just the tag.
         val tag = owner.state
@@ -348,7 +542,7 @@ private unsafe noexcept fun destroy_object(owner: object_header*) {
         val p = extended(owner)
         val step = p.child_stride
         if (tag == wide_class_tag) {
-            val alignment = step & ~(1 as usize)
+            val alignment = step & ~(1 as usize | pooled_finalizer)
             var header = sizeof(extended_header)
             if ((step & 1) != 0) {
                 header += sizeof(finalizer)
@@ -361,7 +555,8 @@ private unsafe noexcept fun destroy_object(owner: object_header*) {
             }
             val prefix = (header + alignment - 1) & ~(alignment - 1)
             release_slots((owner as uintptr + prefix) as void*, p.length, sizeof(object_header*))
-            heap.deallocate(owner as void*, p.bytes, alignment)
+            if ((step & pooled_finalizer) != 0) destroy_pooled_class(owner)
+            else heap.deallocate(owner as void*, p.bytes, alignment)
             return
         }
         if (step == region_tag) {

@@ -2,6 +2,8 @@
 #include <code_analysis/binding/match.h>
 #include <messages.h>
 
+#include "incremental_analysis.h"
+
 #include <algorithm>
 #include <deque>
 #include <map>
@@ -9,25 +11,22 @@
 #include <utility>
 
 namespace mamba::detail {
+    bool view_summary::merge(const view_summary& other) {
+        bool changed = false;
+        for (auto index : other.returned) changed |= returned.insert(index).second;
+        for (const auto& [target, inputs] : other.writes) {
+            auto [entry, added] = writes.try_emplace(target);
+            changed |= added;
+            for (auto index : inputs) changed |= entry->second.insert(index).second;
+        }
+        return changed;
+    }
+
     namespace {
         using key = std::size_t;
-        using parameters = std::set<key>;
-        struct summary {
-            parameters returned;
-            std::map<key, parameters> writes;
-
-            bool merge(const summary& other) {
-                bool changed = false;
-                for (auto index : other.returned) changed |= returned.insert(index).second;
-                for (const auto& [target, inputs] : other.writes) {
-                    auto [entry, added] = writes.try_emplace(target);
-                    changed |= added;
-                    for (auto index : inputs) changed |= entry->second.insert(index).second;
-                }
-                return changed;
-            }
-        };
-        using summaries = std::map<std::pair<key, key>, summary>;
+        using parameters = view_summary::parameters;
+        using summary = view_summary;
+        using summaries = view_summaries;
 
         // An empty set denotes static storage. A parameter of view type
         // names the caller's storage. An owning parameter is a local copy.
@@ -50,6 +49,8 @@ namespace mamba::detail {
 
         struct state {
             std::map<key, loans> views;
+            // A previously created span would not carry loans added later.
+            std::set<key> exposed_arrays;
             // Fresh construction sites distinguish independent objects. For
             // borrowed parameters the caller may have passed the same object.
             std::map<key, std::set<key>> handles;
@@ -57,6 +58,7 @@ namespace mamba::detail {
 
         bool merge(state& into, const state& from) {
             bool changed = false;
+            for (auto id : from.exposed_arrays) changed |= into.exposed_arrays.insert(id).second;
             for (const auto& [id, value] : from.views) changed |= into.views[id].merge(value);
             for (const auto& [id, sites] : from.handles) {
                 auto& seen = into.handles[id];
@@ -228,7 +230,7 @@ namespace mamba::detail {
                 const auto array = ungroup(item->array);
                 if (!std::holds_alternative<name_expression>(tree[array].value)) return false;
                 const auto id = file.symbol_for(array);
-                if (!id || id->file_index != source.scope.file_index || !scopes.ends.contains(id->index)) return false;
+                if (!id || id->file_index != source.scope.file_index || !scopes.ends.contains(id->index) || values.exposed_arrays.contains(id->index)) return false;
                 const auto* local = std::get_if<variable_symbol>(&source.symbols[id->index].value);
                 if (!local || local->alias() || !local->type || !is_fixed_array(*local->type) || !carries_loan(types, *local->type)) return false;
 
@@ -458,11 +460,14 @@ namespace mamba::detail {
                 return std::move(inner.result);
             }
 
-            loans evaluate(state& values, node_id node) {
+            loans evaluate(state& values, node_id node, bool element_destination = false) {
                 const auto& syntax = tree[node].value;
                 if (const auto* var = std::get_if<variable_declaration>(&syntax)) {
                     auto initial = evaluate(values, var->initializer);
-                    if (const auto id = file.symbol_for(node)) write(values, id->index, initial, var->initializer);
+                    if (const auto id = file.symbol_for(node)) {
+                        values.exposed_arrays.erase(id->index);
+                        write(values, id->index, initial, var->initializer);
+                    }
                     return {};
                 }
                 const auto* bound = file.expression_for(node);
@@ -480,6 +485,8 @@ namespace mamba::detail {
                     const auto id = file.symbol_for(node);
                     if (!id) return {};
                     if (borrow) return from_owner(node);
+                    if (!element_destination && view && is_fixed_array(bound->type) && id->file_index == source.scope.file_index)
+                        values.exposed_arrays.insert(id->index);
                     if (view || field) {
                         auto value = values.views[id->index];
                         if (value.invalid) error(node, msg::view_invalidated);
@@ -488,7 +495,7 @@ namespace mamba::detail {
                     return {};
                 }
                 if (const auto* group = std::get_if<parenthesized_expression>(&syntax)) {
-                    auto result = evaluate(values, group->expression);
+                    auto result = evaluate(values, group->expression, element_destination);
                     return borrow ? from_owner(node) : result;
                 }
                 loans result;
@@ -498,7 +505,7 @@ namespace mamba::detail {
                     result = call(values, node, *invoke, view);
                 } else if (const auto* assignment = std::get_if<assignment_expression>(&syntax)) {
                     const auto target = ungroup(assignment->target);
-                    if (!assignment->overloaded_compound() && !file.symbol_for(target)) evaluate(values, target);
+                    if (!assignment->overloaded_compound() && !file.symbol_for(target)) evaluate(values, target, true);
                     result = evaluate(values, assignment->value);
                     const auto id = file.symbol_for(target);
                     if (id && id->file_index == source.scope.file_index && std::holds_alternative<name_expression>(tree[target].value))
@@ -534,7 +541,7 @@ namespace mamba::detail {
                     active = saved;
                 } else if (const auto* item = std::get_if<subscript_expression>(&syntax)) {
                     const auto saved = active;
-                    result = evaluate(values, item->array);
+                    result = evaluate(values, item->array, element_destination);
                     active.merge(result);
                     evaluate(values, item->index);
                     active = saved;
@@ -626,7 +633,7 @@ namespace mamba::detail {
         };
     }
 
-    void check_view_lifetimes(compilation_context& context) {
+    static void analyze_views(compilation_context& context, summaries& results, std::optional<key> changed_file) {
         struct task {
             key file_index;
             node_id owner;
@@ -635,10 +642,12 @@ namespace mamba::detail {
         };
         std::vector<task> tasks;
         std::map<key, lifetimes> scopes;
-        summaries results;
+        if (changed_file) std::erase_if(results, [&](const auto& entry) { return entry.first.first == *changed_file; });
+        else results.clear();
         for (key i = 0; i < context.files.size(); ++i) {
+            if (changed_file && i != *changed_file) continue;
             auto& source = context.files[i];
-            if (source.syntax.has_errors() ||
+            if (source.control_flow.empty() || source.syntax.has_errors() ||
                 std::ranges::any_of(source.binding_diagnostics, [](const auto& d) { return d.severity == diagnostic_severity::error; }))
                 continue;
             const auto& tree = source.syntax.tree;
@@ -689,5 +698,14 @@ namespace mamba::detail {
             }
         } while (changed);
         for (const auto& item : tasks) analyze(item, true);
+    }
+
+    void check_view_lifetimes(compilation_context& context) {
+        summaries results;
+        analyze_views(context, results, {});
+    }
+
+    void check_view_lifetimes(compilation_context& context, incremental_analysis& cache, std::optional<std::size_t>& changed) {
+        cache.views.update(context, changed, [&](auto local) { analyze_views(context, cache.view_results, local); });
     }
 } // namespace mamba::detail

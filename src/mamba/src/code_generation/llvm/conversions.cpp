@@ -1,16 +1,18 @@
 #include <code_analysis/binding/exceptions.h>
+#include <code_generation/llvm/debug_info.h>
 #include <code_generation/llvm/emitter.h>
 
 #include <llvm/IR/Intrinsics.h>
 #include <cmath>
 
 namespace mamba::codegen {
-    void function_emitter::require_value(llvm::Value* condition, exception_value failure) {
+    void function_emitter::require_value(llvm::Value* condition, exception_value failure, node_id node) {
         auto* success = llvm::BasicBlock::Create(builder.getContext(), "check.ok", &function);
         auto* failed = llvm::BasicBlock::Create(builder.getContext(), "check.failed", &function);
         builder.CreateCondBr(condition, success, failed);
         builder.SetInsertPoint(failed);
-        propagate(builder.getInt32(exception_code(compilation, failure)));
+        const auto code = exception_code(compilation, failure);
+        propagate(debug ? debug->check_failure(builder, code, file.syntax.tree[node].span) : builder.getInt32(code));
         builder.SetInsertPoint(success);
     }
 

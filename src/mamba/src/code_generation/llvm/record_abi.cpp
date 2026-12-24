@@ -46,6 +46,7 @@ namespace mamba::codegen {
 
             void inspect(classification& out, type_symbol type, std::size_t offset) const {
                 const auto& decl = compilation.declarations;
+                type = decl.representation(type);
                 const auto layout = decl.layout_of(type);
                 if (offset % layout.alignment) out.unaligned = true;
                 if (is_struct_type(type)) {

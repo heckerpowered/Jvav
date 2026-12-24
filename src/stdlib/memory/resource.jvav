@@ -37,6 +37,39 @@ union slot {
 /** Lists pages with free slots by size class. */
 var available: page*[11] = {}
 
+/** One unused dedicated mapping. It is never linked into a size class. */
+private var idle_page: page* = null
+
+// Page providers opt in. Fixed arenas and replacement providers must be
+// able to recover their entire address space immediately on release.
+private noexcept fun cache_limit(): usize {
+    if constexpr (requires { idle_mapping_limit() }) return idle_mapping_limit()
+    else return 0
+}
+
+private noexcept fun discard_idle_page() {
+    unsafe {
+        val p = idle_page
+        if (p == null) return
+        idle_page = null
+        unmap_pages(p as void*, p.bytes)
+    }
+}
+
+private unsafe noexcept fun dedicated_page(size: usize): page* {
+    unsafe {
+        if (idle_page != null) {
+            val p = idle_page
+            if (p.bytes == size) {
+                idle_page = null
+                return p
+            }
+            discard_idle_page()
+        }
+        return map_pages(size) as page*
+    }
+}
+
 private unsafe noexcept fun insert_page(p: page*) {
     unsafe {
         val bucket = p.bucket
@@ -73,7 +106,7 @@ private unsafe noexcept fun reserve_slot(bytes: usize): slot* {
         if (bucket == bucket_count) {
             if (bytes > ~(0 as usize) - sizeof(page)) fastfail()
             val size = sizeof(page) + bytes
-            val p = map_pages(size) as page*
+            val p = dedicated_page(size)
             p.bucket = bucket
             p.bytes = size
             val item = (p as uintptr + sizeof(page)) as slot*
@@ -108,6 +141,9 @@ private unsafe noexcept fun reserve_slot(bytes: usize): slot* {
  * Replace `std.memory.resource` to supply both allocation and release operations.
  */
 struct heap {
+    /** Returns the idle mapping to the provider. Requires serialized heap access and leaves live allocations untouched. */
+    static noexcept fun trim() = discard_idle_page()
+
     /**
      * Reserves `bytes` uninitialized bytes at an address aligned to `alignment` bytes.
      *
@@ -144,7 +180,8 @@ struct heap {
             if (alignment > alignof(slot)) item = *((address as uintptr - sizeof(slot*)) as slot**)
             val p = item.owner
             if (p.bucket == bucket_count) {
-                unmap_pages(p as void*, p.bytes)
+                if (p.bytes <= cache_limit() && idle_page == null) idle_page = p
+                else unmap_pages(p as void*, p.bytes)
                 return
             }
             if (p.live == p.capacity) insert_page(p)

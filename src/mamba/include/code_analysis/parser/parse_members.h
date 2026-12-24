@@ -10,6 +10,7 @@ namespace mamba::detail {
     // Files can overlap, members of one file cannot.
     using member_consumer = std::function<void(std::size_t, node_id, std::span<const syntax_node>)>;
 
-    std::vector<parse_result> parse_members(
-        std::span<const std::string_view> sources, lexer_options options, const member_consumer& on_member, const language_pack& language);
+    // Each chunk is observed once in source order before the parser consumes it.
+    using chunk_consumer = std::function<void(std::size_t, const lexed_chunk&)>;
+    std::vector<parse_result> parse_members(std::span<const std::string_view> sources, lexer_options options, const member_consumer& on_member, const language_pack& language, const chunk_consumer& on_chunk = {});
 } // namespace mamba::detail

@@ -1,4 +1,4 @@
-import std.atomic
+import std.concurrency.atomic
 import std.intrinsic.aarch64
 
 fun pick(x: int64, y: int64, index: int): int64 {

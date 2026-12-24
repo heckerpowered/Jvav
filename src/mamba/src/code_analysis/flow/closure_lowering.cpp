@@ -344,6 +344,10 @@ namespace mamba::detail {
                 const auto member = build.append(std::move(declaration));
                 auto& fn = std::get<function_symbol>(file.symbols[id.index].value);
                 fn.declaration = member;
+                for (const auto& body : storage.cases) {
+                    const auto& errors = std::get<function_symbol>(context[body.producer.function].value).exceptions;
+                    fn.exceptions.insert(errors.begin(), errors.end());
+                }
                 fn.parameters = std::move(parameters);
                 file.bindings.emplace(member.index, id);
                 std::get<compilation_unit>(tree.nodes[tree.root.index].value).members.push_back(member);

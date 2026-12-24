@@ -47,7 +47,10 @@ namespace mamba::proof {
         std::string total_allocation;
     };
 
-    [[nodiscard]] std::string format_complexity(const complexity_bounds& bounds);
+    enum class detail_level { hover, full };
+
+    // Hover omits unknown bounds and returns an empty string if none are known.
+    [[nodiscard]] std::string format_complexity(const complexity_bounds& bounds, detail_level level = detail_level::full);
 
     struct rewrite {
         source_span range;
@@ -73,8 +76,6 @@ namespace mamba::proof {
         std::optional<complexity_bounds> complexity;
         std::string mathematics;
     };
-
-    enum class detail_level { hover, full };
 
     // Hover uses a smaller analysis budget. Neither mode mutates bindings.
     [[nodiscard]] report analyze(const compilation_context& context, symbol_id id, detail_level level = detail_level::full);

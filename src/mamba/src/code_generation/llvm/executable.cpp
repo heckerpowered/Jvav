@@ -98,8 +98,38 @@ namespace mamba::codegen {
         }
     }
 
-    void prepare_executable(llvm::Module& module, const language_pack& language) {
+    void prepare_executable(llvm::Module& module, const language_pack& language, bool driver) {
         const llvm::Triple triple(module.getTargetTriple());
+        if (triple.isOSUnknown() && triple.isOSBinFormatELF()) {
+            // The platform supplies the entry ABI and owns the initialization tables.
+            auto* entry = module.getFunction("_start");
+            if (!entry || entry->isDeclaration() || entry->hasLocalLinkage())
+                throw std::invalid_argument(language(msg::freestanding_entry));
+            llvm::internalizeModule(module, [entry](const llvm::GlobalValue& value) { return &value == entry; });
+            return;
+        }
+        if (driver) {
+            auto* entry = module.getFunction("DriverEntry");
+            if (!entry || entry->isDeclaration() || entry->isVarArg() || entry->arg_size() != 2 ||
+                !entry->getArg(0)->getType()->isPointerTy() || !entry->getArg(1)->getType()->isPointerTy() ||
+                !entry->getReturnType()->isIntegerTy(32))
+                throw std::invalid_argument(language(msg::driver_entry));
+            // The loader has no process exit hook. Never drop an actual destructor.
+            if (auto* table = module.getNamedGlobal("llvm.global_dtors"); table && table->getInitializer()->getNumOperands())
+                throw std::invalid_argument(language(msg::driver_entry));
+            entry->setName(".jvav.driver");
+            auto* start = llvm::Function::Create(entry->getFunctionType(), llvm::GlobalValue::ExternalLinkage, "DriverEntry", module);
+            llvm::IRBuilder<> ir(llvm::BasicBlock::Create(module.getContext(), "entry", start));
+            emit_registrations(module, ir, "llvm.global_ctors", false);
+            // Keep a base relocation even for a completely PC-relative driver.
+            auto* address = new llvm::GlobalVariable(module, entry->getType(), true, llvm::GlobalValue::InternalLinkage, entry, ".jvav.driver.address");
+            auto* target = ir.CreateLoad(entry->getType(), address, true);
+            ir.CreateRet(ir.CreateCall(entry->getFunctionType(), target, {start->getArg(0), start->getArg(1)}));
+            llvm::internalizeModule(module, [start](const llvm::GlobalValue& value) {
+                return &value == start || value.hasDLLExportStorageClass();
+            });
+            return;
+        }
         if (triple.isUEFI()) {
             auto* main = module.getFunction("efi_main");
             if (!main || main->isDeclaration() || main->arg_size() != 2 || main->isVarArg() ||
@@ -154,7 +184,7 @@ namespace mamba::codegen {
         });
     }
 
-    void link_executable(llvm::TargetMachine& target, llvm::ArrayRef<char> object, std::string_view output, std::span<const std::string> libraries, const language_pack& language) {
+    void link_executable(llvm::TargetMachine& target, llvm::ArrayRef<char> object, std::string_view output, std::span<const std::string> libraries, const language_pack& language, bool driver, const native_options& options) {
         const auto& triple = target.getTargetTriple();
         const bool windows = triple.isOSWindows() || triple.isUEFI();
         const link_directory work(output);
@@ -173,7 +203,24 @@ namespace mamba::codegen {
                 if (!libraries.empty()) throw std::invalid_argument(language(msg::uefi_entry));
                 command.insert(command.end(), {triple.isAArch64() ? "/machine:arm64" : "/machine:x64", "/subsystem:efi_application",
                     "/entry:.jvav.entry", "/nodefaultlib", "/opt:ref", "/opt:icf", "/fixed:no", "/base:0"});
-            } else append_windows_inputs(command, work.path, triple, libraries);
+            } else append_windows_inputs(command, work.path, triple, libraries, driver);
+        } else if (triple.isOSUnknown() && triple.isOSBinFormatELF()) {
+            if (!libraries.empty()) throw std::invalid_argument(language(msg::freestanding_entry));
+            command = {"ld.lld", "-static", "--gc-sections", "-o", image.string(), input.string()};
+            if (options.custom_layout()) {
+                auto script = fs::path(options.linker_script);
+                if (!options.layout.empty()) {
+                    script = work.path / "layout.ld";
+                    std::ofstream stream;
+                    stream.exceptions(std::ios::badbit | std::ios::failbit);
+                    stream.open(script, std::ios::binary);
+                    stream << options.layout;
+                    stream.close();
+                }
+                // Let ENTRY select the start symbol. Missing entries must
+                // fail the build instead of publishing an ELF with entry 0.
+                command.insert(command.end(), {"--fatal-warnings", "-L", fs::absolute(script).parent_path().string(), "-T", script.string()});
+            } else command.insert(command.end(), {"-e", "_start"});
         } else {
             command = {triple.isOSLinux() ? "ld.lld" : "ld64.lld", "-o", image.string(), input.string()};
             append_posix_inputs(command, work.path, fs::path(output).filename().string(), target, object, libraries, language);

@@ -1,0 +1,76 @@
+import std.collections
+import std.memory
+
+extern "C" { fun launch(worker: extern "C" (index: int) -> int): int }
+
+class leaf(val number: usize)
+class pair(val first: leaf, val second: leaf)
+val roots = vector<pair>()
+val rows = vector<vector<pair>>()
+
+class ring(val storage: pair*) {
+    fun put(i: usize, move value: pair) {
+        unsafe { span<pair>(this.storage, 4096)[i % 37] = move value }
+    }
+}
+
+fun wrapped(source: vector<pair>, row: ring, n: usize) {
+    for (var i: usize = 0; i < n; i += 1) row.put(i, source[i & 4095])
+}
+
+fun scatter(source: vector<pair>, row: vector<pair>, n: usize, mask: usize, shift: usize) {
+    for (var i: usize = 0; i < n; i += 1) row[i & mask] = source[(i + shift) & 4095]
+}
+
+fun compact(source: vector<pair>, row: vector<pair>, n: usize) {
+    for (var i: usize = 0; i < n; i += 1) row[(i & 15) * 256 + 7] = source[i & 4095]
+}
+
+fun large(source: vector<pair>, row: vector<pair>, n: usize) {
+    for (var i: usize = 0; i < n; i += 1) row[i & 4095] = source[(i + 1) & 4095]
+}
+
+fun worker(id: int): int {
+    val row = rows[id as usize]
+    val window = unsafe ring(&row[0])
+    wrapped(roots, window, 131)
+    if (row[0].first.number != 111 || row[19].first.number != 130 || row[20].first.number != 94) return 5
+    compact(roots, row, 64)
+    if (row[3847].first.number != 63) return 1
+    scatter(roots, row, 0, 0, 0)
+    large(roots, row, 4096)
+    if (row[4095].first.number != 0) return 2
+    if (id == 0) return 0
+    for (var pass: usize = 0; pass < 6; pass += 1) scatter(roots, row, 8192, 4095, pass + id as usize)
+    return 0
+}
+
+fun main(): int {
+    for (var i: usize = 0; i < 4096; i += 1) roots.push_back(pair(leaf(i), leaf(i + 1)))
+    for (var i: usize = 0; i < 4; i += 1) {
+        val row = vector<pair>()
+        // Keep a saturated shared count and also give each worker the
+        // last reference to objects allocated by the launching thread.
+        for (var j: usize = 0; j < 2048; j += 1) row.push_back(roots[0])
+        for (var j: usize = 2048; j < 4096; j += 1) row.push_back(pair(leaf(j), leaf(j + 1)))
+        rows.push_back(row)
+    }
+    val status = unsafe launch(worker)
+    if (status != 0) return status
+    roots.clear()
+    for (var i: usize = 0; i < 4; i += 1) {
+        val offset = i == 0 ? 1 : i + 5
+        for (var j: usize = 0; j < 4096; j += 1) {
+            val expected = (j + offset) & 4095
+            if (rows[i][j].first.number != expected || rows[i][j].second.number != expected + 1) return 3
+        }
+    }
+    // Aliasing changes the source during the loop. The last slot sees
+    // the new first value and its old value may lose its final owner.
+    val last = rows[0]
+    rows.clear()
+    large(last, last, 4096)
+    if (last[4095].first.number != 2) return 4
+    last.clear()
+    return 0
+}
