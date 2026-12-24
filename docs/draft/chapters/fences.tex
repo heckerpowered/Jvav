@@ -12,7 +12,7 @@
 
 \begin{draftclause}{Memory orders}{atomics.order}
 
-\pnum The enumeration \code{memory\_order} in \code{std.atomic} has the five distinct values listed below. A qualified name consists of the type name, the token \code{.} and a member name from the first column.
+\pnum The enumeration \code{memory\_order} in \code{std.concurrency.atomic} has the five distinct values listed below. A qualified name consists of the type name, the token \code{.} and a member name from the first column.
 
 \pnum Two memory orders compare equal if they denote the same value. The operators \code{==} and \code{!=} are the only comparisons defined for this type.
 
@@ -28,7 +28,7 @@
 
 \begin{draftclause}{Thread fences}{atomics.fences}
 
-\pnum The \code{forceinline} function \code{atomic\_thread\_fence} in \code{std.atomic} takes one argument of type \code{memory\_order} and returns \code{void}.
+\pnum The \code{forceinline} function \code{atomic\_thread\_fence} in \code{std.concurrency.atomic} takes one argument of type \code{memory\_order} and returns \code{void}.
 
 \pnum The call evaluates its argument once and applies the ordering in \clause{atomics.order}. Earlier and later refer to evaluations in the calling thread. The total order of sequentially consistent fences respects their order in each thread.
 

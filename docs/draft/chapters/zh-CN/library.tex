@@ -13,6 +13,7 @@
 
 \begin{draftclause}{命名空间索引}{lib.index}
 \input{chapters/generated/index}
+\note{异步结果见 \code{std.concurrency.async}（\clause{lib.async}），协程和生成器见 \code{std.concurrency.coroutine}（\clause{lib.coroutine}、\clause{lib.generator}）。}
 \end{draftclause}
 
 \begin{draftclause}{类型查询与归约}{lib.meta}
@@ -59,6 +60,7 @@ struct point(val x: int, val y: int) {
 
 \pnum \code{iterable<T>} 的默认方法 \code{map} 和 \code{filter} 立即按遍历顺序产生使用默认分配器的新向量。前者收集每次变换的结果，后者保留谓词为真的原值。若源满足 \code{sized}，\code{map} 先按 \code{size()} 预留空间。\code{for\_each} 对每个元素执行一次操作。空序列不执行回调。异常终止遍历并向调用方传播。
 
+\clausebreak
 \pnum 向量保存原生值和拥有引用。复制元素时复制结构体值或类引用。重新分配缓冲区时移动存活的元素，指向旧存储的借用随之失效。移除元素使对相应槽位的借用失效。通过别名操作或在求值实参期间也遵循这些规则。游标持有来源容器。改变元素个数使原有游标失效，替换元素值保留游标。使用失效游标或越过末尾会终止执行。
 
 \pnum 向量持有一个分配器实例。传入的分配器遵循一般的构造、复制和移动规则。有字段的分配器须显式传入，无字段的分配器可以使用可访问的默认构造方式。分配器和元素均不得含借用字段。扩容期间分配器的地址保持不变。最后一个引用释放时，先逆序析构剩余元素，再通过该分配器释放缓冲区，最后析构分配器。
@@ -71,7 +73,8 @@ struct point(val x: int, val y: int) {
 
 \pnum 每个分配器按其存储类型的元素个数分配空间。链表每次分配一个节点。树和有序数组分别批量分配节点和条目。哈希容器分别持有条目和桶数组的分配器。\code{bit\_set} 使用默认分配器存储 32 位字。\code{basic\_bit\_set<A>} 接受类型为 \code{A} 的字分配器。
 
-\pnum 在 \code{std.sequence} 中，\code{range(first, end)} 从 \code{first} 开始递增遍历整数，不含 \code{end}。向量的 \code{as\_sequence()} 保留向量并记录其版本。结构修改会使后续对源的访问失效。每次调用 \code{iterator()} 都会开始一次独立遍历。筛选游标可在 \code{has\_next()} 中预读并缓存一个匹配项。映射游标在 \code{next()} 请求元素时执行变换。\code{take(n)} 产出 \code{n} 个元素后停止读取源。带尾随块的调用根据接收者类型选择方法。序列的 \code{filter \{ it > 0 \}} 和 \code{map \{ it * 2 \}} 保存闭包，遍历时才执行。保留空实参列表的写法具有相同行为。\code{to\_vector()} 立即遍历序列并收集结果。
+\clausebreak
+\pnum 在 \code{std.collections.sequence} 中，\code{range(first, end)} 从 \code{first} 开始递增遍历整数，不含 \code{end}。向量的 \code{as\_sequence()} 保留向量并记录其版本。结构修改会使后续对源的访问失效。每次调用 \code{iterator()} 都会开始一次独立遍历。筛选游标可在 \code{has\_next()} 中预读并缓存一个匹配项。映射游标在 \code{next()} 请求元素时执行变换。\code{take(n)} 产出 \code{n} 个元素后停止读取源。带尾随块的调用根据接收者类型选择方法。序列的 \code{filter \{ it > 0 \}} 和 \code{map \{ it * 2 \}} 保存闭包，遍历时才执行。保留空实参列表的写法具有相同行为。\code{to\_vector()} 立即遍历序列并收集结果。
 
 \pnum 调用 \code{to<C>()} 以空实参列表构造新的 \code{C<T>}，其中 \code{T} 是序列元素类型。遍历一次序列，按 \code{push\_back}、\code{insert}、\code{push} 的顺序选择第一个可用操作，逐个传入元素。目标容器决定遍历顺序和重复元素的处理方式。\code{to\_vector()} 等价于 \code{to<vector>()}。
 
@@ -83,6 +86,117 @@ struct point(val x: int, val y: int) {
 \end{draftclause}
 
 \input{chapters/generated/collections}
+
+\begin{draftclause}{异步结果与定时器}{lib.async}
+
+\pnum 对于 \code{awaitable<T>}，\code{done()} 表示任务是否已经完成，包括失败的情形。任务完成后，\code{result()} 返回保存的结果或抛出保存的异常。\code{awaitable<void>} 成功完成时不产生值。两项操作均不驱动事件循环，也不消耗结果。任务完成前调用 \code{result()} 会触发陷阱。
+
+\pnum 在 \code{std.concurrency.async} 中，\code{sleep(milliseconds: int)} 返回 \code{awaitable<void>}。非正延时同步完成。正延时以单调时钟经过的毫秒数计量。定时器分辨率和同一线程上的其他工作可能推迟恢复执行的时间。
+
+\pnum \code{when\_all} 和 \code{when\_any} 的每个输入以及 \code{wait\_for} 和 \code{wait\_until} 的任务实参在模板推导前按 \clause{stmt.async} 转换。等待时长等价于调用 \code{sleep} 并等待结果，等待事件等价于等待其 \code{wait()} 返回的任务，等待子进程等价于等待其 \code{wait\_async()} 返回的任务。
+
+\pnum \code{when\_all} 接受一个或多个类型相同的 \code{awaitable<T>} 句柄，等待所有输入完成。若有输入失败，等待合并结果时按实参顺序抛出第一个异常。全部成功时，若 \code{T} 非 \code{void}，结果为按实参顺序排列的 \code{vector<T>}。若输入均为 \code{awaitable<void>}，结果为 \code{void}。
+
+\pnum \code{when\_any} 接受一个或多个任务，允许结果类型不同。它返回 \code{awaitable<usize>}，值为最先完成的任务从零起算的下标。失败也算完成。调用时已有任务完成的，取其中最小的下标。同一句柄出现多次时取首次出现的位置。选择不消耗任何结果，也不取消其他任务。
+
+\pnum \code{yield\_now()} 将完成操作放入当前事件循环的就绪队列。\code{cancellation\_source} 的 \code{cancel()} 只向其 \code{token} 发出一次取消请求。所有副本均可观察到该请求。此时令牌的 \code{wait()} 正常完成，\code{cancelled()} 返回真，\code{throw\_if\_cancelled()} 抛出 \code{async\_error.cancelled}。带令牌的休眠在取消先发生时移除计时器并抛出该异常。
+
+\pnum \code{wait\_for} 接受任务以及时长、取消令牌或两者。\code{wait\_until} 接受任务、单调时钟截止点和可选的取消令牌。等待返回任务的结果或传播其异常，超时时抛出 \code{async\_error.timeout}，收到取消请求时抛出 \code{async\_error.cancelled}。调用时已有多个条件满足的，按上述顺序选择。超时或取消等待后，原任务继续执行。
+
+\pnum \code{async\_queue<T>} 在同一事件循环中最多缓冲 \code{capacity} 个元素。容量为零时抛出 \code{async\_error.invalid\_capacity}。\code{push\_async} 等待空位并向队尾写入一个元素。\code{pop\_async} 等待并取出最早入队的元素。等待写入的任务之间、等待读取的任务之间各自按调用顺序执行。等待写入的任务保留自己的实参，该值不计入 \code{size()}。
+
+\pnum 写入或读取可接受取消令牌。若在传递元素前观察到取消请求，即使已经被唤醒，操作也抛出 \code{async\_error.cancelled}，不传递元素。未取消的操作遵循以下关闭规则。调用 \code{close()} 后，等待中和后续的写入均抛出 \code{async\_error.closed}。读取仍可取出已入队的元素，队列变空后读取抛出 \code{async\_error.closed}。重复关闭无额外效果。
+
+\pnum 队列按顺序包含 \code{sender} 和 \code{receiver} 两个端点。释放最后一份发送端与调用 \code{close()} 等效。释放最后一份接收端会丢弃未读元素并唤醒等待的写入者。
+
+\pnum \code{async\_receiver<T>} 实现 \code{async\_iterable<T>}。每个迭代器与其他迭代器及直接读取者竞争同一队列的元素。等待 \code{has\_next\_async()} 成功得到真时，为本迭代器保留一个元素，直到 \code{next()} 取走它或迭代器被释放。同一迭代器上的检查不得重叠。重复检查不会多取元素。队列关闭且读空时，检查得到假，循环自然结束。
+
+\begin{lstlisting}[language=Jvav]
+import std.concurrency.async
+import std.collections
+import std.io
+
+async fun load(n: int): awaitable<int> {
+    await sleep(n)
+    return n
+}
+
+async fun main() {
+    val a = load(40)
+    val b = load(1)
+    val results = await when_all(a, b)
+    println(results[0], " ", results[1])
+}
+\end{lstlisting}
+
+\example{在 \code{main} 等待合并结果之前，两个定时器都已启动（\clause{stmt.async}）。即使第二个先完成，输出仍是 \code{40 1}。若等第一次调用完成后再发起第二次调用，两段延时就会依次执行。}
+\end{draftclause}
+
+\begin{draftclause}{原生线程}{lib.thread}
+
+\pnum 在桌面平台，\code{std.concurrency.thread} 的 \code{thread \{ expression \}} 立即启动一个原生线程，返回共享句柄 \code{thread<T>}。同步 Lambda 按值捕获，结果类型为 \code{T}。可选参数 \code{name} 请求设置线程名，\code{stack\_size} 指定栈的字节数，零表示使用系统默认值。
+
+\pnum 在创建句柄的执行器上，\code{join()} 阻塞调用线程，\code{await} 挂起当前异步调用。两者均在线程结束后读取同一结果或重新抛出同一异常。异步等待保留句柄。最后一个句柄释放时隐式汇合。隐式汇合失败或发现尚未观察的工作线程异常时触发陷阱。
+\end{draftclause}
+
+\begin{draftclause}{手动恢复的协程}{lib.coroutine}
+
+\pnum \code{std.concurrency.coroutine} 中的 \code{coroutine<T>} 句柄及其副本共享一次计算。首次启动前和每次执行 \code{yield} 后，\code{suspended()} 为真。\code{resume()} 执行函数体直至挂起或结束（\clause{stmt.yield}）。执行期间 \code{running()} 为真。成功、失败或关闭后 \code{done()} 为真。
+
+\pnum 正常完成后，多次调用 \code{result()} 得到相同结果。未处理的异常由推进到该处的 \code{resume()} 抛出，随后调用 \code{result()} 会再次抛出该异常。
+
+\pnum \code{close()} 释放帧和结果，对所有副本生效。重复关闭无副作用。恢复未处于挂起状态的协程、关闭正在执行的协程、在完成前或关闭后读取结果，都会终止程序。
+
+\begin{lstlisting}[language=Jvav]
+import std.concurrency.coroutine
+
+fun compute(n: int): coroutine<int> {
+    var value = n
+    yield
+    value += 2
+    yield
+    return value
+}
+
+fun main(): int {
+    val task = compute(40)
+    while (!task.done()) task.resume()
+    return task.result()
+}
+\end{lstlisting}
+
+\example{前两次推进分别在两条挂起语句处暂停。第三次推进完成计算，\code{main} 返回 42。}
+\end{draftclause}
+
+\begin{draftclause}{生成器与迭代器}{lib.generator}
+
+\pnum 对 \code{std.concurrency.coroutine} 中的 \code{generator<T>} 每次调用 \code{iterator()} 都使用原始实参开始一次独立遍历。共享引用仍指向同一对象。同一 \code{generator\_iterator<T>} 的副本共享游标和缓冲的元素。
+
+\pnum 仅当没有缓冲的元素时，\code{has\_next()} 才推进到下一个元素。重复查询保留该元素。\code{next()} 取走元素，必要时先推进。未处理的异常由推进迭代器的操作抛出。耗尽或关闭后，\code{has\_next()} 返回假，调用 \code{next()} 会终止程序。
+
+\pnum 调用 \code{close()} 关闭迭代器或释放最后一个副本时，释放帧内的局部变量、捕获的实参和缓冲的元素。关闭会跳过挂起处 \code{yield} 之后的普通语句。退出循环时若仍持有迭代器副本，帧一直保留到关闭或释放最后一个副本。
+
+\begin{lstlisting}[language=Jvav]
+import std.concurrency.coroutine
+import std.collections.sequence
+
+fun numbers(n: int): generator<int> {
+    var i = 0
+    while (i < n) {
+        yield i
+        i += 1
+    }
+}
+
+fun main(): int {
+    var sum = 0
+    for (x in numbers(100).as_sequence().take(3)) sum += x
+    return sum
+}
+\end{lstlisting}
+
+\example{直接遍历 \code{numbers(100)} 能产生 100 个元素。这里的 \code{take(3)} 只请求 0、1 和 2（\clause{lib.iterable}）。}
+\end{draftclause}
 
 \begin{draftclause}{数学与转换}{lib.numbers}
 
@@ -164,6 +278,15 @@ struct point(val x: int, val y: int) {
 
 \pnum \code{span<T>} 和 \code{span<mut T>} 允许写入，\code{span<view T>} 只允许读取。\code{size()} 返回 \code{length}，\code{size\_bytes()} 将其乘以元素步长，\code{empty()} 判断是否为零。\code{usize} 下标选取单个元素。\code{subspan(offset,count)} 保留权限，要求 $offset\le length$ 且 $count\le length-offset$。已知越界非良构，动态越界触发陷阱。这些操作耗时常数，不分配或释放元素。
 
+\end{draftclause}
+
+\begin{draftclause}{类型化分配}{lib.allocator}
+
+\pnum 在 \code{std.memory.allocator} 中，默认的 \code{allocator<T>} 为支持可写原生指针的非空类型保留存储。\code{allocate(n)} 返回能容纳 \code{n} 个元素、满足对齐要求的未初始化存储。个数为零时返回空指针。大小溢出或分配失败会终止程序。
+
+\pnum 读取元素前，每条到达读取处的路径都必须已初始化该元素。最后一次使用并完成必要的元素析构后，每次非空分配都须用原始指针和元素个数调用 \code{deallocate(p,n)}，恰好释放一次。该操作不析构元素。传入空指针且个数为零时无副作用。
+
+\example{分配四个整数后，若只给 \code{p[0]} 赋过值，可以读取 \code{p[0]}，不能读取 \code{p[1]}。释放时的个数仍为四。}
 \end{draftclause}
 
 \begin{draftclause}{字节操作与终止}{lib.bytes}

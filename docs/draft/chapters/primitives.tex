@@ -5,13 +5,13 @@
 \pnum \code{constant\_time\_equal} treats lengths as public. Different lengths return false. For equal lengths it reads every byte of both spans and returns true exactly when all corresponding bytes match. \code{secure\_zero} writes zero to every supplied byte through volatile access. It does not erase other copies. Both traversals take linear time in the number of bytes visited.
 
 \pnum The restrictions on annotated functions appear in \clause{expr.constant.time}.
-\pnum In \code{std.crypto.field25519}, \code{field\_element} holds five unsigned 64-bit limbs in order of increasing weight. Limb $i$ has weight $2^{51i}$. The constructor stores the supplied limbs unchanged. The arithmetic functions accept every such representation and return canonical residues modulo $p=2^{255}-19$, with each limb below $2^{51}$. \code{invert} returns the multiplicative inverse for a nonzero residue and zero for zero.
+\pnum In \code{std.cryptography.primitives.field25519}, \code{field\_element} holds five unsigned 64-bit limbs in order of increasing weight. Limb $i$ has weight $2^{51i}$. The constructor stores the supplied limbs unchanged. The arithmetic functions accept every such representation and return canonical residues modulo $p=2^{255}-19$, with each limb below $2^{51}$. \code{invert} returns the multiplicative inverse for a nonzero residue and zero for zero.
 
 \pnum \code{from\_bytes} reads the first 32 bytes of its span in little-endian order, clears bit 255 and reduces the result modulo $p$. \code{to\_bytes} writes the canonical little-endian representation to the first 32 bytes. A shorter span traps and a destination may have been partly written.
 
-\pnum When both namespaces are imported, the \code{std.crypto} specializations of selection and exchange preserve the exact limbs of each selected value.
+\pnum When both namespaces are imported, the \code{std.cryptography.primitives} specializations of selection and exchange preserve the exact limbs of each selected value.
 
-\pnum In \code{std.crypto.x25519}, \code{x25519} computes the function defined by RFC 7748, Section 5. It uses the first 32 bytes of each span, clamps the scalar on read and writes a canonical little-endian coordinate. A shorter span traps and a destination may have been partly written. \code{x25519\_public\_key} uses the base coordinate 9.
+\pnum In \code{std.cryptography.primitives.x25519}, \code{x25519} computes the function defined by RFC 7748, Section 5. It uses the first 32 bytes of each span, clamps the scalar on read and writes a canonical little-endian coordinate. A shorter span traps and a destination may have been partly written. \code{x25519\_public\_key} uses the base coordinate 9.
 
 \pnum \code{x25519\_shared\_secret} writes the same result as \code{x25519} and returns false exactly when all 32 output bytes are zero. The caller shall abort the exchange on false. Private key generation and subsequent key derivation are the caller's responsibility.
 \end{draftclause}

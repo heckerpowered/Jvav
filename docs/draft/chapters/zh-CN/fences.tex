@@ -12,7 +12,7 @@
 
 \begin{draftclause}{内存顺序的取值}{atomics.order}
 
-\pnum 命名空间 \code{std.atomic} 中的枚举 \code{memory\_order} 有下表所列的五个不同的值。限定名由类型名、记号 \code{.} 和第一列中的成员名依次组成。
+\pnum 命名空间 \code{std.concurrency.atomic} 中的枚举 \code{memory\_order} 有下表所列的五个不同的值。限定名由类型名、记号 \code{.} 和第一列中的成员名依次组成。
 
 \pnum 两个内存顺序的值相同时，两者相等。此类型仅定义了 \code{==} 和 \code{!=} 两种比较运算。
 
@@ -28,7 +28,7 @@
 
 \begin{draftclause}{线程屏障}{atomics.fences}
 
-\pnum 命名空间 \code{std.atomic} 中的函数 \code{atomic\_thread\_fence} 标有 \code{forceinline}，接受一个类型为 \code{memory\_order} 的实参，返回类型为 \code{void}。
+\pnum 命名空间 \code{std.concurrency.atomic} 中的函数 \code{atomic\_thread\_fence} 标有 \code{forceinline}，接受一个类型为 \code{memory\_order} 的实参，返回类型为 \code{void}。
 
 \pnum 调用对实参求值一次，并施加 \clause{atomics.order} 规定的顺序约束。先前和后续均以调用线程内的求值顺序为准。顺序一致屏障的全序须与各线程内这些屏障的先后顺序一致。
 

@@ -42,6 +42,18 @@ fun shipping_fee(total: int): int {
 
 \pnum \code{\_\_exclusive(h)} describes exclusive access to a resource identified by a by-value pointer, enumeration or handle parameter. A requirement demands that access on entry. \code{ensures \_\_exclusive(h)} establishes it on normal return and \code{ensures !\_\_exclusive(h)} releases it. A parameter admits at most one exclusive access condition at entry and one at exit. Copies naming the same tracked resource share its state. A second acquisition while held or a use requiring exclusive access after release is invalid.
 
+\pnum In an \code{unsafe requires} clause, \code{disjoint(a,b,n)} requires the two ranges of \code{n} elements starting at \code{a} and \code{b} to be disjoint. This condition alone grants no read or write permission.
+
+\begin{lstlisting}[language=Jvav]
+unsafe fun read_at(data: view uint8*, count: usize, i: usize): uint8
+    requires i < count
+    unsafe requires __readable(data, count) {
+    return data[i]
+}
+\end{lstlisting}
+
+\example{Even in \code{unsafe}, a call must establish \code{i < count}. The caller can take responsibility for an unproved readability requirement.}
+
 \note{An access requirement can bound the permitted region without identifying every access. For a loop that writes zero once to each element with index $0\leq i<n$, a stronger summary can state both the written region and the value of every element on normal return. A release that can fail requires a check of its result or the resource state before retrying.}
 
 \end{draftclause}

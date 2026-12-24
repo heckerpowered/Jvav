@@ -145,6 +145,7 @@ struct color {
 }
 \end{lstlisting}
 
+\clausebreak
 \pnum Number bits and interpret bounds as in \clause{expr.bits}. For a bit field with no declared type, a single bit index implies \code{bool} and an interval implies an unsigned integer of the selected width. An explicit type must be \code{bool} (one bit) or an integer. A single index then locates the low bit of the declared type. An interval must match its width exactly. All bits must fit in the selected integer. Interpret a signed field in two's complement at its declared width. A bit field has no independent address. Taking its address or binding a \code{ref} to it is ill-formed.
 
 \begin{lstlisting}[language=Jvav]
@@ -197,9 +198,9 @@ pack(1) struct packet {
 
 \pnum For classes, owning strings and dynamic arrays, indexing and pointer arithmetic count stored references. Taking the address of a variable of any of these types does not expose the layout of the referenced object.
 
-\pnum In an \code{unsafe} context, \code{\_\_addressof(obj)} yields a borrowed \code{view void*} to the start of the class object, including its header. The header shall be present when observed by this operation. Its representation and size are implementation-defined. The operation grants no permission to overwrite the header.
+\pnum \code{\_\_addressof(obj)} yields a borrowed address of type \code{view void*} identifying the object. During overlapping borrows, two such addresses compare equal if and only if they designate the same object. Obtaining the address grants no access to the object representation.
 
-\pnum A native implementation may omit metadata derivable from the allocation site or the class layout. The compact shared layout uses eight bytes. A small instance with no owned fields may encode its size and ownership count together in four bytes. A proven exclusive instance may omit the entire header if no operation observes it. Special storage, large layouts and stricter alignment may require more space.
+\pnum The lifetime guarantee for class objects (\clause{temp.class}) requires no object header, reference count or particular storage layout. An implementation may store lifetime metadata separately, share it or omit it while preserving object identity, the validity of borrows and the specified destruction behavior.
 
 \pnum Changes in the number of owners may require auxiliary storage, but shall not invalidate a borrowed address, change object identity or relocate the fields. The field order and offsets are unspecified.
 
@@ -216,13 +217,17 @@ pack(1) struct packet {
 
 \pnum \code{T* view} prevents reassignment of the pointer itself. \code{view T* view} restricts both the pointer and its pointee. \code{T* view*} points to a read-only pointer slot. A copy of a pointer retains the access restrictions on its pointee.
 
-\pnum \code{void*} can carry an object address but has no element stride. Recovering a typed pointer, converting between addresses and integers, and exposing the representation of a pointer or structure as bytes require \code{unsafe}. A byte view measures the original extent in bytes. A round trip cannot enlarge an extent, restore write permission or revive expired storage.
+\pnum A \code{void*} can carry an object address but has no element stride. Taking or copying an address, converting a pointer while preserving its qualifiers, and explicitly converting between a pointer and \code{uintptr} do not require \code{unsafe}. These operations neither access the pointed-to storage nor confer permission to do so. A lossless round trip of an unchanged address preserves its traceable origin, lifetime, extent, alignment and permissions. Only whole elements within the extent count after a change of element size. An integer literal alone establishes no valid storage.
 
 \end{draftclause}
 
 \begin{draftclause}{Unsafe operations and loans}{storage.safety}
 
 \pnum A read requires live, aligned, readable storage for the entire access. A write also requires write permission. Concurrent argument borrows may overlap only when both allow shared access. An address derived from a borrowed object cannot escape the loan. The element permissions in a span are independent of the borrow on its descriptor (\clause{lib.span}).
+
+\pnum A safety obligation is checked where the operation depends on it. A proved obligation requires no explicit \code{unsafe}. For an unproved obligation without a corresponding run-time check, the programmer shall assume responsibility in an explicit \code{unsafe} context. A proved violation is ill-formed even in that context. Array checks and access restrictions remain in effect.
+
+\pnum Dereferencing, indexing, indirect member access and access through a pointer argument require live storage usable as the accessed type over the required range. Equal sizes alone do not establish type compatibility. A conversion cannot establish stronger alignment or access rights or a longer lifetime.
 
 \pnum \code{unsafe fun} places an obligation on the caller. An ordinary call is permitted when a nonescaping access summary establishes all required bounds, permissions, alignments and separation of conflicting ranges at that call. If the summary is unavailable or proof fails, the operation requires an explicit \code{unsafe} context. The same rule applies to foreign calls with pointer parameters or results. See \clause{effect.safety} for explicit safety requirements.
 
@@ -231,6 +236,20 @@ pack(1) struct packet {
 \example{In \code{unsafe f(x) + g(y)}, only \code{f(x)} is in the unsafe context. In \code{unsafe (f(x) + g(y))}, both calls and the addition are in that context.}
 
 \pnum Within \code{unsafe} the programmer guarantees the validity of unchecked operations, including lifetimes and foreign retention rules. Neither form grants additional write permission. Known invalid accesses and violations of static type rules remain ill-formed.
+
+\clausebreak
+\pnum If \code{p} points at index $k$ in a sequence of $N$ elements, both \code{p[i]} and \code{*(p+i)} require the mathematical sum to satisfy $0\leq k+i<N$. The one-past address may be formed but cannot be read or written. A proof concerns the current pointer and index values. Replacing either value does not transfer facts about the old value to the new one.
+
+\begin{lstlisting}[language=Jvav]
+fun put(bytes: mut uint8[4], index: usize, value: uint8): bool {
+    if (index >= bytes.length) return false
+    val p = &bytes[0]
+    p[index] = value
+    return true
+}
+\end{lstlisting}
+
+\example{The type \code{usize} supplies the lower bound. The early return establishes that the index is less than four at the write. The binding \code{val} fixes the pointer and still permits the write through it.}
 
 \end{draftclause}
 

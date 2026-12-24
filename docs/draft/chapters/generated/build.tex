@@ -23,15 +23,24 @@ struct build_context(private val flags: uint16) {
     val android at flags[8]
     val ios at flags[9]
     val uefi at flags[10]
+    val freestanding at flags[11]
 }
 fun executable(context: build_context, name: string, version: string = "0.1.0"): project
 fun executable(context: build_context, name: string,
     configure: project.() -> void): project
+fun executable(name: string, version: string = "0.1.0"): project
 
 class project {
     val name: string
     var version: string
     var dependency_data: string
+    var target: string
+    var environment: string
+    var red_zone: bool
+    var simd: bool
+    var code_model: string
+    var linker_script: string
+    fun build_data(): string
     fun dependency(target: library)
     fun dependency(path: string)
     fun dependency(git: string, rev: string = "HEAD")
@@ -50,6 +59,12 @@ class library {
     var dependency_data: string
     var description: string
     var license: string
+    var target: string
+    var environment: string
+    var red_zone: bool
+    var simd: bool
+    var code_model: string
+    fun build_data(): string
     fun dependency(target: library)
     fun dependency(path: string)
     fun dependency(git: string, rev: string = "HEAD")
@@ -67,4 +82,49 @@ class build_targets {
     fun add_library(name: string, version: string): library
     fun encode(): string
 }
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\phantomsection\label{libns:std.build.link}
+\begin{lstlisting}[style=synopsis]
+// jvav:target desktop
+namespace std.build.link
+import std.build
+import std.collections
+import std.format
+import std.text.ascii
+
+class elf_section(private val symbols: vector<string>) {
+    fun include<P...>(patterns: P...)
+    fun keep<P...>(patterns: P...)
+    fun symbol(name: string)
+    fun align(bytes: uint64)
+    fun reserve(bytes: uint64)
+    fun contents(): string
+    fun diagnostic(): string
+}
+
+class elf_layout {
+    var entry: string = "_start"
+    var address: uint64 = 0
+    var load_address: uint64 = unspecified()
+    fun segment(name: string, read: bool = true, write: bool = false,
+        execute: bool = false, configure: elf_layout.() -> void)
+    fun section(name: string, align: uint64 = 1, noload: bool = false,
+        address: uint64 = unspecified(), load_address: uint64 = unspecified(),
+        configure: elf_section.() -> void)
+    fun symbol(name: string)
+    fun align(bytes: uint64)
+    fun discard_sections<P...>(patterns: P...)
+    fun diagnostic(): string
+    fun script(): string
+}
+fun project.layout(configure: elf_layout.() -> void)
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\phantomsection\label{libns:std.link}
+\begin{lstlisting}[style=synopsis]
+// jvav:target freestanding
+namespace std.link
+
+forceinline fun symbol_address(constexpr name: string): uintptr
 \end{lstlisting}

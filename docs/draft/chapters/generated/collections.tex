@@ -340,7 +340,7 @@ class list_iterator<T, A = allocator<list_node<T>>> : iterator<T> {
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
 namespace std.collections
-import std.bit
+import std.math.bit
 import std.memory.allocator
 import std.runtime
 
@@ -373,9 +373,9 @@ class basic_bit_iterator<A = allocator<uint32>>(private val source: basic_bit_se
 }
 \end{lstlisting}
 \Needspace{6\baselineskip}
-\phantomsection\label{libns:std.sequence}
+\phantomsection\label{libns:std.collections.sequence}
 \begin{lstlisting}[style=synopsis]
-namespace std.sequence
+namespace std.collections.sequence
 import std.collections
 import std.algorithm
 import std.runtime

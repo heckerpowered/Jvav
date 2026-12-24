@@ -19,7 +19,7 @@
 
 \pnum A selected \code{\#define} introduces a name for subsequent directives in the file. The name can be followed by an expression, optionally preceded by \code{=}. The default value is \code{true}. Redefinition requires prior removal by \code{\#undef}. The expression \code{defined(name)} tests presence even when the value is false. Evaluating an unbound name is ill-formed. These definitions do not substitute source tokens.
 
-\pnum The reserved prefix \code{target.} provides the boolean properties \code{windows}, \code{linux}, \code{darwin}, \code{posix}, \code{hosted}, \code{provider}, \code{x86\_64}, \code{aarch64}, \code{jvm}, \code{msil}, \code{vulkan}, \code{debug} and \code{release}. Managed and shader targets clear native platform and architecture properties. The build profile is independent of optimization.
+\pnum The reserved prefix \code{target.} provides the boolean properties \code{windows}, \code{linux}, \code{darwin}, \code{posix}, \code{hosted}, \code{provider}, \code{freestanding}, \code{uefi}, \code{x86\_64}, \code{aarch64}, \code{jvm}, \code{msil}, \code{vulkan}, \code{debug} and \code{release}. Managed and shader targets clear native platform and architecture properties. The build profile is independent of optimization.
 
 \pnum A selected \code{\#error} makes the program ill-formed. A selected \code{\#warning} requests a warning. Each directive supplies a diagnostic message.
 
@@ -39,7 +39,7 @@ fun build(context: build_context) {
 }
 \end{lstlisting}
 
-\pnum The read-only flags of \code{build\_context} map onto one \code{uint16} (\clause{storage.bits}). Bits 0 through 10 in order are \code{jvm}, \code{msil}, \code{windows}, \code{linux}, \code{darwin}, \code{aarch64}, \code{x86\_64}, \code{release}, \code{android}, \code{ios}, \code{uefi}.
+\pnum The read-only flags of \code{build\_context} map onto one \code{uint16} (\clause{storage.bits}). Bits 0 through 11 in order are \code{jvm}, \code{msil}, \code{windows}, \code{linux}, \code{darwin}, \code{aarch64}, \code{x86\_64}, \code{release}, \code{android}, \code{ios}, \code{uefi}, \code{freestanding}.
 
 \pnum An ordinary build function executes on the host in the package directory before source discovery. A \code{consteval} build function is evaluated during translation. In either case the context describes the requested output. For JVM or MSIL output all native platform flags are false. The \code{release} flag records the requested build profile.
 
@@ -53,6 +53,24 @@ fun build(context: build_context) {
 
 \pnum Calls to \code{define} on a product supply initial directive definitions to each source file of that package. These definitions do not propagate between packages. The build script itself uses the host conditions. Its \code{build\_context} describes the requested output.
 
+\pnum An ordinary build function may set \code{target}, \code{environment}, \code{red\_zone}, \code{simd} and \code{code\_model} independently on each application or library. Unspecified settings retain the requested target's defaults. The build context describes the incoming request. Conditional compilation of the product uses the resolved target.
+
+\pnum \code{environment = freestanding} selects standalone ELF. Both \code{target.provider} and \code{target.freestanding} are true for this target. UEFI also satisfies \code{target.freestanding}. Setting \code{red\_zone = false} disables use of the red zone in generated functions. Setting \code{simd = false} restricts compiler-generated code to general-purpose registers. The \code{kernel\_model} setting controls addressing on x86-64 Linux and standalone x86-64 ELF. The link layout determines the load address.
+
+\end{draftclause}
+
+\begin{draftclause}{Standalone ELF layout}{lib.build.link}
+
+\pnum For a standalone ELF application, an ordinary build function may call \code{layout} from \code{std.build.link} once or set \code{linker\_script} to the path of an external script. A relative path starts at the package directory. Without either setting the entry is \code{\_start} and the implementation selects the layout.
+
+\pnum The \code{entry} property names the entry symbol and defaults to \code{\_start}. Before the first output section, \code{address} sets the virtual base, initially zero, and \code{load\_address} sets the physical base, initially equal to the virtual base. A section inherits the difference between the bases unless given an explicit load address. Sizes and alignments count bytes. An alignment shall be a positive power of two.
+
+\pnum Each \code{section} collects input sections in declaration order. The operations \code{include}, \code{keep} and \code{discard\_sections} select, retain and discard matching inputs, respectively. A pattern may contain \code{*} and \code{?}. Within a section, \code{reserve} advances the location counter. A \code{noload} section occupies memory without file contents. A \code{symbol} names the current virtual address. The operation \code{align} rounds it up to a multiple of the given alignment.
+
+\pnum If any explicit \code{segment} occurs, each output section shall belong to one such segment. A segment is readable by default and shall not request both write and execute permission. Otherwise the linker derives the segments from output sections.
+
+\pnum In freestanding code, \code{symbol\_address} from \code{std.link} takes a constant string naming a symbol and returns its address as a \code{uintptr}. The operation performs no memory access. A referenced symbol shall be resolved at final link.
+
 \end{draftclause}
 
 \input{chapters/generated/build}
@@ -61,11 +79,33 @@ fun build(context: build_context) {
 
 \pnum Memory predicates and assumptions follow \clause{storage.assume}. \code{\_\_fastfail} follows \clause{lib.bytes} and \code{\_\_syscall3} follows \clause{lib.syscall}. The placeholders \code{T} and \code{enum} below depend on the operation. These reserved names need no import.
 
-\pnum \code{\_\_exchange\_acquire} atomically replaces a word with acquire ordering and returns the previous value. \code{\_\_store\_release} atomically stores with release ordering. Both require \code{unsafe} and a live writable four-byte-aligned \code{uint32}. \code{\_\_fence} applies the order indicated by the enumeration position in \clause{atomics.order}.
+\pnum \code{\_\_exchange\_acquire} atomically replaces a word with acquire ordering and returns the previous value. \code{\_\_store\_release} atomically stores with release ordering. Both require a live writable four-byte-aligned \code{uint32}. Exchange also requires read access. Only unproved requirements need \code{unsafe} (\clause{storage.safety}). \code{\_\_fence} applies the order indicated by the enumeration position in \clause{atomics.order}.
 
 \end{draftclause}
 
 \input{chapters/generated/builtins}
+
+\begin{draftclause}{Native symbol attributes}{lib.symbols}
+
+\pnum A native symbol attribute uses the bracketed syntax of \clause{temp.annotation}. A visible type of the same name takes precedence. The built-in attributes do not contribute to reflected annotations. Each may occur at most once per definition.
+
+\pnum The subject shall be a top-level runtime variable or a top-level function definition with a single runtime implementation. Members, templates, external declarations, coroutines and compile-time-only declarations are excluded. Each name argument shall be a nonempty UTF-8 string literal without control characters.
+
+\pnum \code{[section("name")]} selects the input section of the object file for the definition. This alone does not require the definition to survive unused code elimination. The target determines valid section names and the linker determines the final layout.
+
+\pnum \code{[keep]} preserves the definition through optimization and section garbage collection when the object file participates in the link. It leaves linkage and visibility unchanged.
+
+\pnum \code{[export]} gives the definition external linkage under its unqualified name. \code{[export("name")]} supplies the external name explicitly. The name shall be unique. Both forms imply \code{[keep]} and preserve the calling convention, representation and source-level access rules.
+
+\begin{lstlisting}[language=Jvav]
+[section(".meta"), keep]
+private val signature: uint8[4] = {74, 86, 65, 86}
+
+[export("boot_entry"), section(".init.text")]
+private fun start(): int = 0
+\end{lstlisting}
+
+\end{draftclause}
 
 \begin{draftclause}{Instruction statements}{lib.assembly}
 
@@ -84,9 +124,17 @@ fun build(context: build_context) {
 
 \pnum A native sequence that forms the entire function body and ends in a control transfer implements the calling convention. It receives arguments in their entry locations and must preserve the registers and stack state required by the caller.
 
-\pnum Such a function must be non-throwing and take a fixed number of scalar arguments by value. Its result must be scalar or \code{void}. Integer types in the signature may be at most 64 bits wide. The function must not be declared \code{forceinline}.
+\pnum Such a function must be non-throwing and take a fixed number of scalar runtime arguments by value. Its result must be scalar or \code{void}. Integer types in the signature may be at most 64 bits wide. The function must not be declared \code{forceinline}.
 
-\pnum The declaration \code{unsafe naked fun} explicitly requires such a complete body. Existing bodies may omit \code{naked}. In strict mode raw instructions require an \code{unsafe} block or a complete instruction body of an \code{unsafe} function. Compatibility mode warns about recognized privileged instructions outside these contexts.
+\pnum The declaration \code{unsafe naked fun} explicitly requires such a complete body. Existing bodies may omit \code{naked}. Raw native instructions require an \code{unsafe} context or the complete instruction body of an \code{unsafe} function. Instructions with checked bound operands follow the rules below.
+
+\pnum A \code{constexpr} parameter of function type can designate a named function or a closure without captures. Its declaration identifies the specialization. It occupies no argument register. Within a naked body, \code{call(symbol\_of(f))} on x86-64 and \code{bl(symbol\_of(f))} on AArch64 issue a direct call to such a parameter. The author supplies the argument registers, stack alignment and required register saves.
+
+\pnum In a naked body, \code{code\_align(N)} aligns the next instruction and raises the alignment of the entry to at least \code{N} bytes. The integer literal \code{N} shall be a power of two from 1 through 4096.
+
+\pnum The unsafe expression \code{\_\_entry\_address(f(args))} selects a naked function with only compile-time arguments. It returns the entry address as a \code{uintptr} without executing the function.
+
+\pnum In a \code{noalloc unsafe naked} function, the author guarantees that the machine instructions do not allocate. The implementation checks the allocation effects of each compile-time callback bound to the function.
 
 \pnum The operand \code{register\_of(name)} binds an integer value to a compiler-allocated register. A bound instruction forms its own sequence. A bound first operand must designate a writable local. Inputs may also name by-value parameters. The values must have the same width, either 32 or 64 bits. A control-register transfer may name a local directly and requires a 64-bit value and an explicit \code{unsafe} block.
 
@@ -103,6 +151,37 @@ fun sum(a: int64, b: int64): int64 {
 \example{On AArch64 the arguments arrive in \code{x0} and \code{x1}. The sum replaces the first argument. On x86-64, with the arguments in \code{rdi} and \code{rsi} and the result in \code{rax}, the corresponding body is \code{mov(rax, rdi); add(rax, rsi); ret()}.}
 
 \end{draftclause}
+
+\begin{draftclause}{Kernel interrupt entries}{lib.interrupts}
+
+\pnum The standalone ELF interrupt modules require general-register-only code. On x86-64, code that can be interrupted on its own stack shall disable the red zone. The frame pointer passed to the handler is valid only for the duration of that invocation. The handler shall not throw or allocate.
+
+\pnum In \code{std.system.x86\_64.interrupt}, \code{install} selects an interrupt gate with kernel code selector 8 and IST index zero. The error-code overload applies to vectors 8, 10 through 14, 17, 21, 29 and 30. The other overload supplies a zero error slot in the frame. The table shall remain at the same address while loaded.
+
+\pnum The \code{interrupt\_table} view borrows an \code{idt\_storage} object. Loading the IDTR retains the address of the storage. The following example assumes only software interrupt 32 can occur. A kernel shall install every required gate before loading the table and synchronize changes to live gates.
+
+\begin{lstlisting}[language=Jvav]
+import std.system.x86_64.interrupt
+
+var storage: idt_storage = idt_storage()
+var ticks: uint64 = 0
+
+noalloc noexcept fun tick(frame: interrupt_frame*) {
+    ticks += 1
+}
+
+fun initialize() {
+    val idt = interrupt_table(&storage)
+    unsafe idt.install(32, tick)
+    unsafe idt.load()
+}
+\end{lstlisting}
+
+\pnum In \code{std.system.aarch64.interrupt}, \code{install\_vectors} installs the EL1 vector base on the current processor. The slot number divided by four identifies the exception origin. The remainder selects synchronous exception, IRQ, FIQ or SError in that order.
+
+\end{draftclause}
+
+\input{chapters/generated/interrupts}
 
 \begin{draftclause}{Operand stacks}{lib.stack}
 

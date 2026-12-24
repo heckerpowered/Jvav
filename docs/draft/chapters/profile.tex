@@ -99,7 +99,7 @@ When \code{scale(7)} expands, \code{factor} still denotes the private function i
 
 \begin{lstlisting}[language=Jvav]
 namespace example
-import std.atomic
+import std.concurrency.atomic
 
 fun publish() {
     atomic_thread_fence(memory_order.release)
@@ -173,7 +173,7 @@ noalloc    isolated   noreturn   nodiscard  discard    static
 
 \pnum Identifiers are case-sensitive. The keyword \code{mut} introduces a mutable borrow. In a parameter declaration, \code{view T} borrows a value for reading. For a pointer, \code{view T*} qualifies the pointee and \code{view (T*)} borrows the pointer itself.
 
-\pnum Contextual identifiers have special meanings only in the corresponding constructs. These include \code{public}, \code{private}, \code{protected}, \code{internal}, \code{friend}, \code{using}, \code{distinct}, \code{class}, \code{interface}, \code{concept}, \code{union}, \code{pack}, \code{alignas}, \code{view}, \code{ref}, \code{move}, \code{delete}, \code{default}, \code{init}, \code{virtual}, \code{abstract}, \code{override}, \code{final}, \code{operator}, \code{explicit}, \code{constant\_time}, \code{volatile}, \code{requires} and \code{ensures}. Expression forms include \code{null}, \code{as}, \code{is}, \code{match}, \code{sizeof}, \code{alignof}, \code{offsetof} and \code{typeof}.
+\pnum Contextual identifiers have special meanings only in the corresponding constructs. These include \code{public}, \code{private}, \code{protected}, \code{internal}, \code{friend}, \code{using}, \code{distinct}, \code{class}, \code{interface}, \code{concept}, \code{union}, \code{pack}, \code{alignas}, \code{view}, \code{ref}, \code{move}, \code{delete}, \code{default}, \code{init}, \code{virtual}, \code{abstract}, \code{override}, \code{final}, \code{operator}, \code{explicit}, \code{constant\_time}, \code{annotation}, \code{async}, \code{await}, \code{yield}, \code{volatile}, \code{requires} and \code{ensures}. Expression forms include \code{null}, \code{as}, \code{is}, \code{match}, \code{sizeof}, \code{alignof}, \code{offsetof} and \code{typeof}.
 \end{draftclause}
 
 \begin{draftclause}{Token boundaries}{lex}
@@ -200,7 +200,7 @@ noalloc    isolated   noreturn   nodiscard  discard    static
 
 \pnum Expressions can span lines after operators and inside parentheses. Outside parentheses, only \code{.}, \code{\&\&} and \code{||} can continue a left operand on a new line.
 
-\pnum The operand of \code{return} or \code{break} must start on the same line as the keyword. A line break immediately after either keyword leaves it without an operand.
+\pnum An operand of \code{return}, \code{break} or \code{yield} must start on the same line. An immediate line break leaves the statement without an operand.
 
 \example{\code{val n = read(); use(n)} places two statements on one line.}
 \end{draftclause}
@@ -311,11 +311,31 @@ val estimate: double = area
 
 \pnum Each \code{distinct} declaration gives a built-in integer or floating-point type a separate identity. Its name constructs a value from one argument implicitly convertible to the underlying type. Values of the same identity support copying, equality and inequality. An explicit cast to the underlying type extracts the original value.
 
+\pnum The size, alignment and representation of a distinct type are those of its underlying type. Fields, array elements, optional payloads, borrows, pointees and function signatures preserve its identity. Extension member lookup and template argument deduction use that identity. Identical representation alone permits no implicit conversion. For example, \code{port<uint8>*} does not implicitly convert to \code{uint16*} or \code{port<uint32>*}.
+
 \pnum Without an interval, \code{using} gives an existing type another name. The right operand is a type as in a type annotation, including a pointer, a fixed array, a function type or a specialization. For example, \code{using Buffer = uint8[16]} names a sixteen-element array. Alias chains must be acyclic. An alias preserves the identity and value constraints of its target.
 
 \pnum With an interval, \code{using} declares a closed interval over a built-in integer of at most 64 bits. Each endpoint may be a decimal integer or a limit of a built-in integer type (\clause{types.integer}). An omitted endpoint denotes the corresponding extreme of the underlying type. At least one endpoint must appear. The interval must be nonempty and within the underlying domain.
 
-\pnum A range value can stand for its underlying integer. Initialization, assignment, argument passing and return into a range additionally require static proof of membership. Arithmetic produces ordinary integers. Distinct types and ranges preserve representation and initially apply to by-value scalar bindings and function results.
+\pnum A range value can stand for its underlying integer. Initialization, assignment, argument passing and return into a range additionally require static proof of membership. Arithmetic produces ordinary integers. Ranges preserve the underlying representation and are restricted to by-value scalar bindings and function results.
+
+\pnum Both \code{distinct} and \code{using} may take template parameters. Resolve the right-hand side in the declaration's scope after substituting the template arguments. An alias without an interval denotes the resulting type, including any access restrictions. For \code{distinct}, the same template with the same completed arguments designates the same type. Different arguments designate different types even if the underlying representations agree.
+
+\example{The two overloads accept different port types. The alias \code{io\_port<uint8>} selects the first overload. The integer argument of \code{buffer} gives the array extent.}
+
+\begin{lstlisting}[language=Jvav]
+distinct port<T> = uint16
+using io_port<T> = port<T>
+using buffer<T, N: int> = T[N]
+
+fun width(p: port<uint8>): int = 8
+fun width(p: port<uint32>): int = 32
+fun port<T>.number<T>(): uint16 = this as uint16
+struct uart(var data: io_port<uint8>)
+val serial = uart(port<uint8>(0x3f8))
+val bits = width(serial.data)
+val number = serial.data.number()
+\end{lstlisting}
 
 \begin{lstlisting}[language=Jvav]
 using Byte = uint8
@@ -347,6 +367,20 @@ val progress: Percentage = 50
 \pnum A local binding may shadow a variable in the same or an enclosing scope. Resolve its initializer before introducing the new binding. The new type and permissions may differ. Shadowing does not end the old lifetime (\clause{access.owner}). Otherwise declarations of the same name in one scope must belong to one overload set (\clause{expr.overload}) or template (\clause{temp.decl}) or be permitted redeclarations.
 
 \example{Two sibling blocks can each declare their own \code{area}.}
+
+\pnum A local declaration, iteration variable, closure parameter or match arm can bind a non-union structure by pattern. Parentheses select fields in declaration order and require exactly one position per field. Square brackets select fields by name in any order and may omit fields. For example, \code{[x: left]} binds field \code{x} to local \code{left}. Both forms may nest and mix. Each named field occurs at most once per level. Each local name occurs at most once per pattern. A placeholder \code{\_} introduces no local and copies no value.
+
+\pnum Evaluate the source once. Infer and initialize each independent local in pattern order using ordinary member access and initialization rules. Only a \code{var} declaration makes the bindings mutable. A local declaration reads fields directly from an existing place and destroys a temporary source structure at the end of the binding.
+
+\begin{lstlisting}[language=Jvav]
+struct point(val x: int, val y: int)
+struct box(val low: point, val high: point)
+
+fun width(b: box): int {
+    val [low: (left, _), high: [x: right]] = b
+    return right - left
+}
+\end{lstlisting}
 \end{draftclause}
 
 \topic{Functions and calls}
@@ -356,7 +390,7 @@ val progress: Percentage = 50
 
 \pnum Parameter names must be distinct. Each ordinary parameter of a function definition without a default or an explicit type introduces a separate type parameter (\clause{temp.deduct}). A closure may obtain parameter types from context (\clause{expr.closure}). Ordinary parameters grant read-only access (\clause{access.param}). A result declared \code{ref T} or \code{mut ref T} borrows storage under \clause{access.source}.
 
-\pnum When a definition omits its result type, deduce it from all returns of that function, excluding nested closures and discarded compile-time branches. Deduction takes place separately for each template instance. If no return has an operand, the result is \code{void}. Mixing a return with an operand and a return without one is ill-formed. A non-\code{void} function must return a value on each path that completes normally.
+\pnum For asynchronous functions and functions containing \code{yield}, see \clause{stmt.async} and \clause{stmt.yield}. Otherwise, when a definition omits its result type, deduce it from all returns of that function, excluding nested closures and discarded compile-time branches. Deduction takes place separately for each template instance. If no return has an operand, the result is \code{void}. Mixing a return with an operand and a return without one is ill-formed. A non-\code{void} function must return a value on each path that completes normally.
 
 \pnum Return operands must have a common type under \clause{types.general}. Preserve a common named scalar type, otherwise use the underlying types of ranges. Distinct types must match. For integers use the smallest width covering all operand types, signed if any operand is signed. If any operand is floating-point, require exact conversion of the rest to the widest floating-point format present. For object pointers combine qualifiers and use \code{void} for differing pointee types, subject to \clause{types.identity}. \code{null} follows its context. Apply \clause{dcl.enum} to cases and \clause{expr.control} to nonreturning branches. Absence of a common type is ill-formed.
 
@@ -541,6 +575,7 @@ val answer = Scale().f(n: 2, x: 21)
 
 \pnum A trailing closure inherits the explicit \code{unsafe} context of its call. Other closures require their own \code{unsafe} context for unsafe operations.
 
+\clausebreak
 \pnum A binding, assignment, argument or return context can supply a function type. Its arity and explicit parameter types must match the closure. It supplies omitted parameter types. The body must yield a value convertible to the expected result.
 
 \pnum In a template call, explicit template arguments and deductions from other arguments can supply parameter types (\clause{temp.deduct}). The body can then determine the result type. Evaluation order is unchanged.
@@ -721,7 +756,7 @@ constexpr { assert(square(3) == 9) }
 
 \pnum Built-in integer conversions, addition, subtraction, multiplication, bitwise operations, logical negation, comparisons and shifts are permitted. Built-in integer division and remainder are subject to \clause{expr.constant.flow}. Short-circuit evaluation, other runtime control flow, exceptions, globals, pointer operations and inline assembly are excluded.
 
-\pnum Calls may target other checked definitions or the bundled \code{std.crypto} primitives. The call graph of checked definitions must be acyclic. The byte comparison may reject unequal lengths immediately. For equal lengths it reads all byte pairs.
+\pnum Calls may target other checked definitions or the bundled \code{std.cryptography.primitives} primitives. The call graph of checked definitions must be acyclic. The byte comparison may reject unequal lengths immediately. For equal lengths it reads all byte pairs.
 
 \pnum The check restricts control flow, addressing and arithmetic (\clause{expr.constant.flow}). It gives no bound on elapsed time or processor cycles. The caller is responsible for argument evaluation, the use of results and the timing properties of the target.
 \end{draftclause}
@@ -756,7 +791,7 @@ constexpr { assert(square(3) == 9) }
 \begin{drafttable}{P{.19\linewidth}P{.315\linewidth}Y}
 \textbf{Level} & \textbf{Operators} & \textbf{Meaning} \\\midrule
 Postfix & \code{() [] . ?. ?[i] !! ++ --} & Call, access, check or update. \\
-Prefix & \code{+ - ! \textasciitilde{} \& * ++ --} \code{unsafe} & Unary operation or unsafe context. \\
+Prefix & \code{+ - ! \textasciitilde{} \& * ++ --} \code{unsafe} \code{await} & Unary operation, unsafe context or wait. \\
 Conversion & \code{as as?} & \clause{expr.cast} \\
 Product & \code{* / \%} & Remainder requires integers. \\
 Sum & \code{+ -} & Numbers or string concatenation. \\
@@ -867,7 +902,7 @@ struct meters(val value: double) {
 
 \pnum A runtime conversion can recover a derived type or another interface implemented by the actual object. It uses the complete runtime identity (\clause{types.identity}) and preserves class identity. A failed runtime type check in \code{as} throws a catchable exception. A copy needed for a value result can also throw. Either failure yields an empty result in \code{as?} after source evaluation.
 
-\pnum Reinterpreting a raw pointer by \code{as} or \code{as?} requires \code{unsafe}. The checked form tests alignment and verifiable bounds of the storage. Failure yields an empty result. Success cannot establish that a live object of the target type exists. The caller remains responsible for valid access. Neither form increases permissions or extends a lifetime.
+\pnum Forming a raw pointer value with \code{as} or \code{as?} does not require \code{unsafe}. Access through the result is governed by \clause{storage.safety}. The checked form tests alignment and verifiable bounds of the storage. Failure yields an empty result. Success cannot establish that a live object of the target type exists. The caller remains responsible for valid access. Neither form increases permissions or extends a lifetime.
 \end{draftclause}
 
 \begin{draftclause}{Shifts and bit intervals}{expr.bits}
@@ -950,7 +985,7 @@ constexpr val hundreds = digit(2)
 \pnum A successful label skips the remaining labels in the arm. Only then is the optional \code{if} guard evaluated, once. The guard must have type \code{bool}. A false guard resumes selection at the next arm. Only the first matching arm whose guard succeeds executes. Each arm has its own scope. If no arm matches, the final \code{else} arm executes if present. A \code{break} or \code{continue} still targets the enclosing loop.
 
 \clausebreak
-\pnum For a structure value, \code{val \{ x, y: v \}} reads fields \code{x} and \code{y} by name, introducing read-only locals \code{x} and \code{v} in that order. Other fields may be omitted. A field may appear only once. Ordinary member access and local declaration rules apply. Fields are read only on reaching the arm. The guard and body can use these bindings. An unguarded destructuring arm covers all values and must come last.
+\pnum A structure pattern binds by position with \code{val (x, y)} or by name with \code{val [x, y: v]} (\clause{stmt.block}). Fields are read only on reaching the arm. The guard and body can use these read-only bindings. An unguarded destructuring arm covers all values and must come last.
 
 \pnum A \code{bool} or enumeration subject requires exhaustive coverage in a statement as well as in an expression. Only unguarded labels count. \code{else} covers the remaining values. Repeated unguarded labels and arms already completely covered are ill-formed. Execution stops if a foreign enumeration ordinal matches no arm and there is no \code{else}.
 
@@ -988,8 +1023,8 @@ struct Point {
 }
 
 fun axis(p: Point): int = match (p) {
-    val { x, y: height } if x == 0 -> height
-    val { x } -> x
+    val [x, y: height] if x == 0 -> height
+    val [x] -> x
 }
 \end{lstlisting}
 \end{draftclause}
@@ -1040,6 +1075,10 @@ fun sum_except(limit: int, skip: int): int {
 
 \pnum For an iterable source, \code{for (x in source)} traverses the source as specified in \clause{lib.iterable}. For a parameter pack, it expands the body as specified in \clause{temp.pack}.
 
+\pnum In an asynchronous function, \code{for await (x in source)} evaluates the source once and calls its \code{async\_iterator()} once. Each iteration first awaits the cursor's \code{has\_next\_async()}, which shall return \code{awaitable<bool>}. A false result ends the loop naturally. On a true result, call \code{next()} once, initialize the iteration variable or binding pattern from its result, then execute the body. Exceptions propagate as for ordinary calls and awaits.
+
+\pnum In \code{await for await}, the first \code{await} applies to the loop expression with its postfix operations. The second modifies iteration. The loop result follows \clause{expr.loop}. If its type is \code{awaitable<T>?}, handle absence before awaiting the task.
+
 \begin{drafttable}{P{.18\linewidth}YP{.38\linewidth}}
 \textbf{Loop} & \textbf{Initial operation} & \textbf{Destination of \code{continue}} \\\midrule
 \code{while} & Condition test & Next condition test \\
@@ -1047,6 +1086,7 @@ fun sum_except(limit: int, skip: int): int {
 Three-part \code{for} & Initialize and test & Update and test again \\
 Range & Evaluate both endpoints & Next value or end of loop \\
 Iterable & Obtain the iterator & Next call to \code{has\_next()} \\
+Async iterable & Obtain the async iterator & Await \code{has\_next\_async()} again \\
 \end{drafttable}
 \end{draftclause}
 
@@ -1073,7 +1113,27 @@ fun take(n: int): int = while (true) {
 
 \pnum \code{break} and \code{continue} target the innermost enclosing loop. \code{break} exits without an update. \code{break expression} evaluates the operand once and supplies its result to the loop. A \code{continue} resumes as in \clause{stmt.iteration}. The transfer itself has type \code{never} (\clause{expr.control}).
 
-\pnum A \code{return} statement requires an enclosing function. It takes an operand exactly when the result type differs from \code{void} (\clause{lex.syntax}). A \code{void} function can also fall through.
+\pnum A \code{return} statement requires an enclosing function. It takes an operand exactly when the result type differs from \code{void} (\clause{lex.syntax}). A \code{void} function can also fall through. For a body that can suspend, apply these rules to its completion value as specified in \clause{stmt.async} and \clause{stmt.yield}.
+\end{draftclause}
+
+\begin{draftclause}{Asynchronous functions}{stmt.async}
+
+\pnum A top-level \code{async fun} returns an \code{awaitable<T>} from \code{std.concurrency.async} (\clause{lib.async}). Omitting the result type specifies \code{awaitable<void>}. The body follows the return rules for \code{T}. Each call starts the body immediately and returns a handle to that invocation when the body first suspends or finishes.
+
+\pnum The prefix expression \code{await h} requires an asynchronous function. It evaluates the operand once. An operand of type \code{awaitable<T>} supplies the handle directly. Otherwise unary operator overload resolution selects \code{operator await}. The selected function is called once and shall return an \code{awaitable<T>}. This conversion does not recurse. If the invocation is pending, the function suspends with its locals intact until the outcome is available. An already completed invocation requires no suspension.
+
+\pnum An exception from argument evaluation propagates at the call. An unhandled exception in the body becomes the outcome of the invocation, even before the first suspension. Each \code{await} on the same handle obtains the same result of type \code{T} or raises the same exception (\clause{except.infer}).
+
+\pnum An asynchronous entry point \code{main} takes no parameters. Its result type must be \code{awaitable<void>} or \code{awaitable<int>}. The program waits for this invocation to complete. Success gives exit status zero for the former and the returned integer for the latter. The entry point must await any work that needs to finish before exit.
+\end{draftclause}
+
+\begin{draftclause}{Yield statements}{stmt.yield}
+
+\pnum A top-level function containing \code{yield} must declare a result of type \code{coroutine<T>} or \code{generator<T>} from \code{std.concurrency.coroutine}. It cannot be asynchronous. A call captures the arguments. The body starts on the first advance and executes on the advancing thread. Each \code{yield} suspends only the enclosing function. The next advance continues after that statement.
+
+\pnum A coroutine uses \code{yield} without an operand. Its body follows the return rules for \code{T} (\clause{lib.coroutine}). A generator uses \code{yield} with an operand to supply one element of non-\code{void} type \code{T}. Its body ends with a bare \code{return} or by reaching the closing brace (\clause{lib.generator}).
+
+\note{An ordinary function without a yield can return an existing handle. Returning that handle does not start the suspended computation.}
 \end{draftclause}
 
 \topic{Foreign functions}

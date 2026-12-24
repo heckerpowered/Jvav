@@ -19,7 +19,7 @@
 
 \pnum 选入的 \code{\#define} 为本文件的后续指令引入名字。名字后可跟表达式，表达式前可写 \code{=}。默认值为 \code{true}。重新定义前须用 \code{\#undef} 移除原定义。表达式 \code{defined(name)} 检查名字是否已定义，即使值为假也可成立。对未绑定的名字求值非良构。定义不替换源码中的词法单元。
 
-\pnum 保留前缀 \code{target.} 提供布尔属性 \code{windows}、\code{linux}、\code{darwin}、\code{posix}、\code{hosted}、\code{provider}、\code{x86\_64}、\code{aarch64}、\code{jvm}、\code{msil}、\code{vulkan}、\code{debug} 和 \code{release}。托管目标和着色器目标的原生平台与架构属性均为假。构建配置独立于优化级别。
+\pnum 保留前缀 \code{target.} 提供布尔属性 \code{windows}、\code{linux}、\code{darwin}、\code{posix}、\code{hosted}、\code{provider}、\code{freestanding}、\code{uefi}、\code{x86\_64}、\code{aarch64}、\code{jvm}、\code{msil}、\code{vulkan}、\code{debug} 和 \code{release}。托管目标和着色器目标的原生平台与架构属性均为假。构建配置独立于优化级别。
 
 \pnum 选入的 \code{\#error} 使程序非良构。选入的 \code{\#warning} 请求发出警告。两种指令均须提供诊断消息。
 
@@ -39,7 +39,7 @@ fun build(context: build_context) {
 }
 \end{lstlisting}
 
-\pnum \code{build\_context} 的只读标志映射到同一个 \code{uint16}（\clause{storage.bits}）。按位号从 0 到 10 依次为 \code{jvm}、\code{msil}、\code{windows}、\code{linux}、\code{darwin}、\code{aarch64}、\code{x86\_64}、\code{release}、\code{android}、\code{ios}、\code{uefi}。
+\pnum \code{build\_context} 的只读标志映射到同一个 \code{uint16}（\clause{storage.bits}）。按位号从 0 到 11 依次为 \code{jvm}、\code{msil}、\code{windows}、\code{linux}、\code{darwin}、\code{aarch64}、\code{x86\_64}、\code{release}、\code{android}、\code{ios}、\code{uefi}、\code{freestanding}。
 
 \pnum 普通构建函数在发现源文件之前，以包目录为工作目录在宿主机上执行。\code{consteval} 构建函数在翻译期间求值。两种情况下，上下文均描述请求的输出目标。输出为 JVM 或 MSIL 时，所有原生平台标志均为假。\code{release} 标志表示是否请求发布构建。
 
@@ -53,6 +53,24 @@ fun build(context: build_context) {
 
 \pnum 在构建目标上调用 \code{define} 为该包的各个源文件提供指令的初始定义。定义不在包之间传播。构建脚本本身使用宿主机条件，其 \code{build\_context} 描述请求的输出目标。
 
+\pnum 普通构建函数可以分别给应用或库设置 \code{target}、\code{environment}、\code{red\_zone}、\code{simd} 和 \code{code\_model}。未设置的选项沿用请求目标的默认值。构建上下文描述传入的请求，产物源码的条件编译使用解析后的目标。
+
+\pnum \code{environment = freestanding} 选择独立 ELF 目标。此时 \code{target.provider} 与 \code{target.freestanding} 为真。UEFI 也满足 \code{target.freestanding}。\code{red\_zone = false} 禁止生成的函数使用栈指针下方的保留区。\code{simd = false} 限制编译器生成的代码只使用通用寄存器。\code{kernel\_model} 适用于 x86-64 的 Linux 和独立 ELF 目标，控制寻址方式。程序的装载地址由链接布局决定。
+
+\end{draftclause}
+
+\begin{draftclause}{独立 ELF 链接布局}{lib.build.link}
+
+\pnum 对独立 ELF 应用，普通构建函数可以调用一次 \code{std.build.link} 的 \code{layout}，也可以用 \code{linker\_script} 指定外部脚本路径。两者互斥。相对路径以包目录为基准。均未指定时，入口是 \code{\_start}，布局由实现决定。
+
+\pnum \code{entry} 指定入口符号，默认为 \code{\_start}。在声明首个输出节之前，\code{address} 设置虚拟基址，默认为零；\code{load\_address} 设置物理基址，默认与虚拟基址相同。未显式指定装载地址的输出节沿用两个基址之差。大小和对齐量以字节为单位。对齐量须为二的非负整数次幂。
+
+\pnum \code{section} 按声明顺序收集输入节。\code{include} 选取匹配的输入节，\code{keep} 还使其免于链接时的垃圾回收，\code{discard\_sections} 丢弃匹配的输入节。模式可包含 \code{*} 和 \code{?}。节内的 \code{reserve} 推进位置计数器。\code{noload} 节占用内存而无文件内容。\code{symbol} 为当前虚拟地址命名，\code{align} 将当前位置向上取整到给定对齐量的整数倍。
+
+\pnum 若显式声明了 \code{segment}，则每个输出节须位于一个这样的段内。段默认可读，不得同时请求写入与执行权限。若未显式声明段，链接器根据输出节生成段。
+
+\pnum 在独立环境的代码中，\code{std.link} 的 \code{symbol\_address} 接收表示符号名的常量字符串，以 \code{uintptr} 返回该符号的地址。此操作不读写内存。引用的符号须在最终链接时解析。
+
 \end{draftclause}
 
 \input{chapters/generated/build}
@@ -61,11 +79,33 @@ fun build(context: build_context) {
 
 \pnum 内存谓词及假定见 \clause{storage.assume}。\code{\_\_fastfail} 见 \clause{lib.bytes}，\code{\_\_syscall3} 见 \clause{lib.syscall}。下列 \code{T} 与 \code{enum} 是各操作的类型占位记号。使用这些保留名字无需导入。
 
-\pnum \code{\_\_exchange\_acquire} 以获取顺序原子替换一个字并返回旧值。\code{\_\_store\_release} 以释放顺序原子写入。两者都要求 \code{unsafe} 及存活、可写、按四字节对齐的 \code{uint32}。\code{\_\_fence} 按 \clause{atomics.order} 中的枚举位置应用相应顺序。
+\pnum \code{\_\_exchange\_acquire} 以获取顺序原子替换一个字并返回旧值。\code{\_\_store\_release} 以释放顺序原子写入。两者都要求存活、可写、按四字节对齐的 \code{uint32}。替换还要求可读。仅在无法证明这些前提时要求 \code{unsafe}（\clause{storage.safety}）。\code{\_\_fence} 按 \clause{atomics.order} 中的枚举位置应用相应顺序。
 
 \end{draftclause}
 
 \input{chapters/generated/builtins}
+
+\begin{draftclause}{原生符号属性}{lib.symbols}
+
+\pnum 原生符号属性沿用 \clause{temp.annotation} 的方括号语法。可见的同名类型优先。内建属性不计入反射所得的注解。每种属性在同一定义上至多出现一次。
+
+\pnum 属性可用于顶层运行期变量和只有一个运行期实现的顶层函数定义。成员、模板、外部声明、协程和仅在编译期存在的声明均不得使用这些属性。名字实参须为非空且不含控制字符的 UTF-8 字符串字面量。
+
+\pnum \code{[section("name")]} 指定定义在目标文件中所属的输入段。单独使用此属性时，未使用的定义仍可被消除。段名须符合目标格式的要求，最终布局由链接器决定。
+
+\pnum \code{[keep]} 要求在优化和链接器回收未使用的段时保留该定义，前提是其目标文件参与链接。此属性保持原有的链接属性和可见性。
+
+\pnum \code{[export]} 使定义以其非限定名参与外部链接。\code{[export("name")]} 显式指定外部名字。外部名字须唯一。两种形式均隐含 \code{[keep]}，并保持原有的调用约定、数据表示和源码访问规则。
+
+\begin{lstlisting}[language=Jvav]
+[section(".meta"), keep]
+private val signature: uint8[4] = {74, 86, 65, 86}
+
+[export("boot_entry"), section(".init.text")]
+private fun start(): int = 0
+\end{lstlisting}
+
+\end{draftclause}
 
 \begin{draftclause}{指令语句}{lib.assembly}
 
@@ -84,9 +124,17 @@ fun build(context: build_context) {
 
 \pnum 原生指令序列若构成整个函数体并以控制转移结束，则由该序列履行调用约定。序列从函数入口规定的位置取得实参，并须按约定保留寄存器和栈状态。
 
-\pnum 此类函数不得抛出异常。形参数量须固定，各形参均按值接收标量。返回类型须为标量类型或 \code{void}。签名中的整数类型宽度不得超过 64 位。此类函数不得声明为 \code{forceinline}。
+\pnum 此类函数不得抛出异常。形参数量须固定，各运行时形参均按值接收标量。返回类型须为标量类型或 \code{void}。签名中的整数类型宽度不得超过 64 位。此类函数不得声明为 \code{forceinline}。
 
-\pnum \code{unsafe naked fun} 显式要求上述完整指令体。为兼容已有程序，允许省略 \code{naked}。严格模式下，原始指令须位于 \code{unsafe} 块中，或构成 \code{unsafe} 函数的完整指令体。兼容模式下，实现对识别到的未经标记的特权指令发出警告。
+\pnum \code{unsafe naked fun} 显式要求上述完整指令体。为兼容已有程序，允许省略 \code{naked}。原生裸指令须位于 \code{unsafe} 上下文中，或构成 \code{unsafe} 函数的完整指令体。使用受检绑定操作数的指令遵循下述规则。
+
+\pnum 函数类型的 \code{constexpr} 形参可指代具名函数或无捕获闭包。声明身份决定特化，该形参不占用实参寄存器。在裸函数体中，x86-64 的 \code{call(symbol\_of(f))} 与 AArch64 的 \code{bl(symbol\_of(f))} 直接调用该形参指定的函数。编写者负责准备实参寄存器、对齐栈并按需保存寄存器。
+
+\pnum 在裸函数体中，\code{code\_align(N)} 将下一条指令对齐到 \code{N} 字节边界，并将入口对齐量提高到至少 \code{N} 字节。整数字面量 \code{N} 须为 1 至 4096 之间的二次幂。
+
+\pnum 不安全表达式 \code{\_\_entry\_address(f(args))} 选择仅有编译期实参的裸函数，以 \code{uintptr} 返回入口地址，不执行该函数。
+
+\pnum 对于声明为 \code{noalloc unsafe naked} 的函数，编写者须保证手写指令不分配动态存储。实现检查该函数所绑定的每个编译期回调的分配效应。
 
 \pnum \code{register\_of(name)} 将本地整数值绑定到编译器分配的寄存器。绑定指令独立成序列。第一操作数若绑定到值，须为可写局部变量。输入还可使用按值形参。整数位宽须相同，且为 32 或 64。访问控制寄存器时可直接写局部名字，须使用 64 位值并置于显式 \code{unsafe} 块内。
 
@@ -103,6 +151,37 @@ fun sum(a: int64, b: int64): int64 {
 \example{在 AArch64 上，两个实参分别位于 \code{x0} 和 \code{x1}。加法用两数之和替换第一个实参。在 x86-64 上，若实参位于 \code{rdi} 和 \code{rsi}，结果应写入 \code{rax}，则相应的函数体为 \code{mov(rax, rdi); add(rax, rsi); ret()}。}
 
 \end{draftclause}
+
+\begin{draftclause}{内核中断入口}{lib.interrupts}
+
+\pnum 独立 ELF 中断模块要求代码只使用通用寄存器。x86-64 上可在当前栈被中断的代码须禁用红区。传给处理函数的现场指针仅在本次调用期间有效。处理函数不得抛出异常或分配动态存储。
+
+\pnum 在 \code{std.system.x86\_64.interrupt} 中，\code{install} 使用内核代码选择子 8 和 IST 索引零设置中断门。带错误码的重载适用于向量 8、10 至 14、17、21、29、30。另一重载把现场中的错误码槽置零。表在装载期间须保持地址不变。
+
+\pnum \code{interrupt\_table} 是借用 \code{idt\_storage} 的视图。装载后，IDTR 保存该存储的地址。下例假设只会出现向量号为 32 的软件中断。内核须在装载前设置所有可能用到的门，修改生效中的门时须做好同步。
+
+\begin{lstlisting}[language=Jvav]
+import std.system.x86_64.interrupt
+
+var storage: idt_storage = idt_storage()
+var ticks: uint64 = 0
+
+noalloc noexcept fun tick(frame: interrupt_frame*) {
+    ticks += 1
+}
+
+fun initialize() {
+    val idt = interrupt_table(&storage)
+    unsafe idt.install(32, tick)
+    unsafe idt.load()
+}
+\end{lstlisting}
+
+\pnum 在 \code{std.system.aarch64.interrupt} 中，\code{install\_vectors} 设置当前处理器的 EL1 向量基址。向量槽号除以四的商表示异常来源，余数依次选择同步异常、IRQ、FIQ 或 SError。
+
+\end{draftclause}
+
+\input{chapters/generated/interrupts}
 
 \begin{draftclause}{操作数栈}{lib.stack}
 

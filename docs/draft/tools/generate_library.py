@@ -16,21 +16,23 @@ SUPPLEMENT = {"text/ascii", "text/decimal", "numeric/integer",
               "intrinsic/stack32/stack32", "intrinsic/tiny8/tiny8"}
 # Keep declarations in source order within each group. Grouping is editorial.
 GROUPS = {
-    "build": "build/project",
+    "build": "build/project build/link link/symbols",
     "meta": "meta/meta algorithm/algorithm algorithm/ordering algorithm/ranges utility/utility utility/hash functional/functional",
-    "collections": "collections/vector collections/maps collections/tree collections/queues collections/list collections/bit_set sequence/sequence",
-    "numbers": "math/integer math/floating math/hosted numeric/conversion bit/bit random/random",
-    "text": "ascii/ascii string/view",
+    "collections": "collections/vector collections/maps collections/tree collections/queues collections/list collections/bit_set collections/sequence",
+    "numbers": "math/integer math/floating math/hosted math/conversion math/bit math/random",
+    "text": "text/ascii_operations text/view",
     "format": "format/integer format/print",
-    "primitives": "crypto/primitives crypto/field25519 crypto/field25519.extension crypto/x25519",
+    "primitives": "cryptography/primitives/primitives cryptography/primitives/field25519 "
+                  "cryptography/primitives/field25519.extension cryptography/primitives/x25519",
     "memory": "memory/span memory/bytes memory/indirect runtime/fastfail",
-    "fences": "atomic/atomic intrinsic/intrinsic",
+    "fences": "concurrency/atomic intrinsic/intrinsic",
     "streams": "system/streams system/provider",
     "io": "io/io",
-    "network": "net/tcp net/device",
+    "network": "network/tcp network/device",
     "device": "io/device io/provider io/posix io/windows",
     "syscalls": "system/posix/syscall system/posix/linux_arm64 system/posix/linux_x86_64 "
                 "system/posix/darwin_arm64 system/posix/darwin_x86_64",
+    "interrupts": "system/x86_64/interrupt system/aarch64/interrupt",
     "features": "intrinsic/aarch64/cpu_feature intrinsic/x86_64/cpu_feature",
     "machines": "intrinsic/architecture",
     "aarch64": "intrinsic/aarch64/aarch64 intrinsic/aarch64/abi",
@@ -109,7 +111,7 @@ def synopsis(source, *, show_constants=False):
             if depth == body:
                 body = None
             continue
-        if line.startswith("private ") or (not show_constants and not scope and re.match(r"(?:constexpr )?(val|var) ", line)):
+        if re.match(r"(?:friend\(.*\) +)?private ", line) or (not show_constants and not scope and re.match(r"(?:constexpr )?(val|var) ", line)):
             if depth > scope:
                 body = scope
             continue
@@ -180,8 +182,12 @@ def namespace_index(names):
     def entry(name):
         label = "libns:" + name
         display = name.replace("_", r"\_")
+        # Long names may wrap at a component boundary. Keep the page
+        # number on the same line as the final component.
+        if len(name) > 32:
+            display = display.replace(".", r".\allowbreak{}")
         return (r"\hyperref[" + label + r"]{\texttt{" + display + r"}}"
-                + r"\hfill\pageref{" + label + "}")
+                + r"\nobreak\hfill\kern.5em\pageref{" + label + "}")
 
     entries = [entry(name) for name in sorted(names)]
     # A draftclause keeps its body together. Keep each column pair short
@@ -232,7 +238,7 @@ def inferred(executable, sources):
         try:
             send("initialize", {"capabilities": {}, "rootUri": None}, True)
             send("initialized", {})
-            for module in (GROUPS["numbers"] + " ascii/ascii format/integer").split():
+            for module in (GROUPS["numbers"] + " text/ascii_operations format/integer").split():
                 source = sources[module]
                 doc = {"uri": (LIBRARY / (module + ".jvav")).as_uri()}
                 send("textDocument/didOpen", {"textDocument": dict(

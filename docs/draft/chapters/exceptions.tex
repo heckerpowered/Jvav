@@ -6,7 +6,7 @@
 \begin{draftclause}{Throwing and propagation}{except.throw}
 \pnum The operand of \code{throw} must have enumeration type without payloads. The statement evaluates the operand once and raises the resulting value. If evaluation itself raises an exception, that exception propagates instead.
 
-\pnum Raising an exception abandons the remaining operations on the current path up to the matching handler (\clause{except.handle}). If no handler matches in this invocation, the call propagates the same value to the caller. An ordinary call needs no marker. Side effects already performed remain in effect.
+\pnum Raising an exception abandons the remaining operations on the current path up to the matching handler (\clause{except.handle}). If no handler matches in this invocation, an ordinary call propagates the same value to the caller. An ordinary call needs no marker. Side effects already performed remain in effect.
 
 \pnum The prefix \code{try} in \code{try file.open(path)} makes propagation explicit. It preserves the operand's value and exception set. An enclosing handler may catch the exception.
 
@@ -14,7 +14,7 @@
 \end{draftclause}
 
 \begin{draftclause}{Inferred exception sets}{except.infer}
-\pnum The exception set contains the enumeration values that may escape. A throw of a known member contributes that member. Otherwise a throw contributes every member of its operand type. A call contributes the exceptions from argument evaluation and the callee's set. External calls admit no Jvav exception across the foreign boundary (\issue{O22}).
+\pnum The exception set contains the enumeration values that may escape. A throw of a known member contributes that member. Otherwise a throw contributes every member of its operand type. Argument evaluation contributes its exceptions at the call. An ordinary call also contributes the callee's set. For a body that can suspend, its escaping exceptions contribute at the operations that can raise them (\clause{stmt.async}, \clause{lib.coroutine}, \clause{lib.generator}). External calls admit no Jvav exception across the foreign boundary (\issue{O22}).
 
 \pnum A required dynamic import without a fallback contributes \code{dynamic\_import\_error} on resolution failure (\clause{platform.dynamic}). With a fallback include its escaping exceptions. A potentially failing \code{!!}, access to an optional payload or checked runtime downcast by \code{as} contributes its check exception. These runtime exceptions match a patternless \code{catch} or \code{try?}. A proven successful check has no such contribution.
 
@@ -87,5 +87,5 @@ fun distinct_states(): bool {
 \pnum \code{?.}, \code{?[i]} and \code{?.(args)} start or continue a safe chain. An absent receiver skips the remaining accesses, indices, arguments and the right operand of a conditional write. On a present receiver apply ordinary access, write and bounds checks. A subsequent plain member access can continue the chain. Parentheses end it. An optional result acquires no additional layer merely from the chain.
 
 \clausebreak
-\pnum \code{try? e} evaluates \code{e} once and supplies a present result on success or an empty result on a catchable exception. \code{try! e} evaluates \code{e} once and turns an escaping exception into an uncatchable failure. Neither catches traps. Handling applies during constant evaluation. An exception escaping required constant evaluation or a file initializer makes the program ill-formed.
+\pnum \code{try? e} evaluates \code{e} once. If \code{e} has type \code{void}, the expression has type \code{void} and completes normally on success or on a catchable exception. Otherwise it supplies a present result on success or an empty result on a catchable exception. \code{try! e} evaluates \code{e} once and turns an escaping exception into an uncatchable failure. Neither catches traps. Handling applies during constant evaluation. An exception escaping required constant evaluation or a file initializer makes the program ill-formed.
 \end{draftclause}

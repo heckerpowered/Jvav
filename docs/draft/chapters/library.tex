@@ -13,6 +13,7 @@
 
 \begin{draftclause}{Namespace index}{lib.index}
 \input{chapters/generated/index}
+\note{For \code{std.concurrency.async} see \clause{lib.async}. For \code{std.concurrency.coroutine} see \clause{lib.coroutine} and \clause{lib.generator}.}
 \end{draftclause}
 
 \begin{draftclause}{Type queries and reductions}{lib.meta}
@@ -59,6 +60,7 @@ struct point(val x: int, val y: int) {
 
 \pnum The \code{iterable<T>} defaults for \code{map} and \code{filter} eagerly produce a fresh vector with the default allocator in traversal order. The former collects every transformed value. The latter retains values for which the predicate returns true. For a \code{sized} source, \code{map} first reserves \code{size()} elements. \code{for\_each} executes one action per element. Empty inputs invoke no callback. An exception stops traversal and propagates to the caller.
 
+\clausebreak
 \pnum A vector stores native values and owning references. Copying an element copies a structure value or a class reference. Reallocation moves the live elements and invalidates borrows of their old storage. Removing an element ends borrows of its slot. These rules also apply through aliases and during argument evaluation. A cursor retains its source. Changing the element count invalidates cursors. Replacing a value preserves them. Using an invalidated cursor or advancing past the end stops execution.
 
 \pnum The vector owns one allocator instance. A supplied allocator obeys the usual construction, copy and move rules. An allocator with fields requires an explicit value. An allocator without fields may use its accessible default construction. Neither the allocator nor an element may contain a borrowed field. The allocator stays at the same address during growth. On final release destroy the remaining elements in reverse order, release the buffer through that allocator, then destroy the allocator.
@@ -71,7 +73,8 @@ struct point(val x: int, val y: int) {
 
 \pnum Each allocator counts elements of its storage type. A list allocates one node at a time. Tree and flat containers allocate arrays of nodes and entries respectively. Hash containers own separate entry and bucket allocators. A \code{bit\_set} uses the default allocator for 32-bit words. A \code{basic\_bit\_set<A>} accepts a word allocator of type \code{A}.
 
-\pnum In \code{std.sequence}, \code{range(first, end)} visits integers in the half-open interval from \code{first} to \code{end}. A vector's \code{as\_sequence()} retains the vector and records its version. Structural changes invalidate subsequent source access. Each call to \code{iterator()} starts an independent traversal. A filter may buffer one match during \code{has\_next()}. A map transforms an item when \code{next()} requests it. After yielding \code{n} items, \code{take(n)} stops reading its source. A trailing block selects the method on the receiver. For a sequence, \code{filter \{ it > 0 \}} and \code{map \{ it * 2 \}} store closures for traversal. The forms with an empty argument list have the same behavior. Calling \code{to\_vector()} collects the sequence immediately.
+\clausebreak
+\pnum In \code{std.collections.sequence}, \code{range(first, end)} visits integers in the half-open interval from \code{first} to \code{end}. A vector's \code{as\_sequence()} retains the vector and records its version. Structural changes invalidate subsequent source access. Each call to \code{iterator()} starts an independent traversal. A filter may buffer one match during \code{has\_next()}. A map transforms an item when \code{next()} requests it. After yielding \code{n} items, \code{take(n)} stops reading its source. A trailing block selects the method on the receiver. For a sequence, \code{filter \{ it > 0 \}} and \code{map \{ it * 2 \}} store closures for traversal. The forms with an empty argument list have the same behavior. Calling \code{to\_vector()} collects the sequence immediately.
 
 \pnum The call \code{to<C>()} creates a fresh \code{C<T>} with no constructor arguments, where \code{T} is the sequence element type. During one traversal it passes each element to the first applicable operation among \code{push\_back}, \code{insert} and \code{push}. The destination determines order and duplicate handling. The call \code{to\_vector()} is equivalent to \code{to<vector>()}.
 
@@ -83,6 +86,117 @@ struct point(val x: int, val y: int) {
 \end{draftclause}
 
 \input{chapters/generated/collections}
+
+\begin{draftclause}{Awaitable results and timers}{lib.async}
+
+\pnum For an \code{awaitable<T>}, \code{done()} reports completion, including failure. Once complete, \code{result()} returns the stored value or raises the stored exception. A successful \code{awaitable<void>} supplies no value. Neither operation drives the event loop or consumes the result. Calling \code{result()} before completion traps.
+
+\pnum In \code{std.concurrency.async}, \code{sleep(milliseconds: int)} returns an \code{awaitable<void>}. A nonpositive delay completes synchronously. A positive delay uses elapsed milliseconds on a monotonic clock. Timer resolution and work on the same thread can delay resumption.
+
+\pnum Each input of \code{when\_all} and \code{when\_any} and the task argument of \code{wait\_for} and \code{wait\_until} undergo the conversion in \clause{stmt.async} before template deduction. Awaiting a duration awaits the result of \code{sleep} for that duration. Awaiting an event or a child process awaits the result of its \code{wait()} or \code{wait\_async()}, respectively.
+
+\pnum \code{when\_all} accepts one or more handles of the same type \code{awaitable<T>}. It waits for every input. If any failed, awaiting the join raises the first exception in argument order. Otherwise the result is a \code{vector<T>} in argument order for non-\code{void} \code{T}, or \code{void} for \code{awaitable<void>} inputs.
+
+\pnum \code{when\_any} accepts one or more tasks, possibly of different result types. It returns an \code{awaitable<usize>} whose value is the zero-based index of the first completion, including failure. If any inputs are already complete, the lowest such index wins. Repeated handles select their first occurrence. Selection leaves all outcomes available and does not cancel other tasks.
+
+\pnum \code{yield\_now()} queues completion on the current event loop. A \code{cancellation\_source} signals its \code{token} once on \code{cancel()}. All copies observe the request. The token's \code{wait()} completes normally, \code{cancelled()} returns true and \code{throw\_if\_cancelled()} raises \code{async\_error.cancelled}. A sleep with a token removes its timer and raises this exception if cancellation wins.
+
+\pnum \code{wait\_for} accepts a task and a duration, a cancellation token or both. \code{wait\_until} accepts a monotonic deadline and an optional token. The wait supplies the task's outcome, raises \code{async\_error.timeout} on expiry or raises \code{async\_error.cancelled} on cancellation. Already satisfied conditions take priority in that order. The underlying task continues after timeout or cancellation.
+
+\pnum An \code{async\_queue<T>} buffers up to \code{capacity} values on one event loop. A capacity of zero raises \code{async\_error.invalid\_capacity}. A \code{push\_async} waits for space and appends one value. A \code{pop\_async} waits for a value and removes the oldest. Waiting producers and waiting consumers each proceed in call order. Pending pushes retain their arguments outside the buffer and do not contribute to \code{size()}.
+
+\pnum The optional token cancels a push or pop if cancellation is observed before transfer, even after wakeup. The operation raises \code{async\_error.cancelled} without transferring a value. Otherwise, after \code{close()}, pending and subsequent pushes raise \code{async\_error.closed}. Pops continue to remove buffered values, then raise \code{async\_error.closed} once the queue is empty. Repeated calls to \code{close()} have no effect.
+
+\pnum A queue contains the endpoints \code{sender} and \code{receiver}, in that order. Releasing the last sender has the effect of \code{close()}. Releasing the last receiver discards unread values and wakes waiting writers.
+
+\pnum An \code{async\_receiver<T>} implements \code{async\_iterable<T>}. Each cursor competes with other cursors and direct readers for the same values. A true result from awaiting \code{has\_next\_async()} reserves one value until \code{next()} takes it or the cursor is released. Checks on one cursor shall not overlap. Repeated checks preserve the reservation. A closed, drained queue yields false, ending the loop naturally.
+
+\begin{lstlisting}[language=Jvav]
+import std.concurrency.async
+import std.collections
+import std.io
+
+async fun load(n: int): awaitable<int> {
+    await sleep(n)
+    return n
+}
+
+async fun main() {
+    val a = load(40)
+    val b = load(1)
+    val results = await when_all(a, b)
+    println(results[0], " ", results[1])
+}
+\end{lstlisting}
+
+\example{Both delays start before \code{main} awaits the join (\clause{stmt.async}). The output is \code{40 1} even if the second delay completes first. Awaiting the first call before making the second would serialize the delays.}
+\end{draftclause}
+
+\begin{draftclause}{Native threads}{lib.thread}
+
+\pnum On desktop targets, \code{thread \{ expression \}} in \code{std.concurrency.thread} starts a native thread immediately and returns a shared handle of type \code{thread<T>}. The synchronous lambda captures by value and returns \code{T}. The optional \code{name} requests a thread name. The optional \code{stack\_size} specifies bytes, with zero selecting the system default.
+
+\pnum On the creating executor, \code{join()} blocks the caller and \code{await} suspends the current asynchronous invocation. Both read the same result or rethrow the same exception after the worker exits. An asynchronous wait retains the handle. Releasing the last handle implicitly joins the worker. Failure of the implicit join or an unobserved worker exception at that join causes a trap.
+\end{draftclause}
+
+\begin{draftclause}{Manually resumed coroutines}{lib.coroutine}
+
+\pnum Copies of a \code{std.concurrency.coroutine} handle of type \code{coroutine<T>} share one computation. Initially and at each \code{yield}, \code{suspended()} is true. Calling \code{resume()} runs the body until suspension or completion (\clause{stmt.yield}). During execution \code{running()} is true. The query \code{done()} reports success, failure or closure.
+
+\pnum After success, repeated calls to \code{result()} give the same result. An unhandled exception escapes the advancing \code{resume()} and is rethrown by \code{result()}.
+
+\pnum Calling \code{close()} releases the frame and result for all copies. Repeated closure has no effect. Resuming a coroutine that is not suspended, closing a running coroutine or requesting a result before completion or after closure terminates execution.
+
+\begin{lstlisting}[language=Jvav]
+import std.concurrency.coroutine
+
+fun compute(n: int): coroutine<int> {
+    var value = n
+    yield
+    value += 2
+    yield
+    return value
+}
+
+fun main(): int {
+    val task = compute(40)
+    while (!task.done()) task.resume()
+    return task.result()
+}
+\end{lstlisting}
+
+\example{The first two advances suspend. The third completes the computation and \code{main} returns 42.}
+\end{draftclause}
+
+\begin{draftclause}{Generators and iterators}{lib.generator}
+
+\pnum Each call to \code{iterator()} on a \code{generator<T>} from \code{std.concurrency.coroutine} starts an independent traversal with the original arguments. Shared references still designate the same objects. Copies of one \code{generator\_iterator<T>} share its position and buffered element.
+
+\pnum The query \code{has\_next()} advances to the next element only if none is buffered. Repeated queries preserve that element. Calling \code{next()} consumes it, advancing first if necessary. An unhandled exception escapes the operation that advances the iterator. After exhaustion or closure, \code{has\_next()} returns false and \code{next()} terminates execution.
+
+\pnum Closing an iterator with \code{close()} or releasing its last copy releases its locals, captured arguments and any buffered element. Closing skips the ordinary statements following the suspended \code{yield}. Leaving a loop with a live copy of the iterator preserves the frame until closure or final release.
+
+\begin{lstlisting}[language=Jvav]
+import std.concurrency.coroutine
+import std.collections.sequence
+
+fun numbers(n: int): generator<int> {
+    var i = 0
+    while (i < n) {
+        yield i
+        i += 1
+    }
+}
+
+fun main(): int {
+    var sum = 0
+    for (x in numbers(100).as_sequence().take(3)) sum += x
+    return sum
+}
+\end{lstlisting}
+
+\example{Direct iteration over \code{numbers(100)} can produce 100 elements. Here \code{take(3)} requests only 0, 1 and 2 (\clause{lib.iterable}).}
+\end{draftclause}
 
 \begin{draftclause}{Mathematics and conversions}{lib.numbers}
 
@@ -164,6 +278,15 @@ struct point(val x: int, val y: int) {
 
 \pnum \code{span<T>} and \code{span<mut T>} allow writes. \code{span<view T>} allows reads only. \code{size()} returns \code{length}, \code{size\_bytes()} multiplies it by the element stride and \code{empty()} tests for zero. A \code{usize} subscript selects one element. \code{subspan(offset,count)} preserves permissions and requires $offset\le length$ and $count\le length-offset$. A known violation is ill-formed. Dynamic bounds failure traps. These operations take constant time and neither allocate nor free the elements.
 
+\end{draftclause}
+
+\begin{draftclause}{Typed allocation}{lib.allocator}
+
+\pnum In \code{std.memory.allocator}, the default \code{allocator<T>} reserves storage for a nonempty type with a writable native pointer. The operation \code{allocate(n)} returns suitably aligned, uninitialized storage for \code{n} elements, or a null pointer for zero. Size overflow and allocation failure terminate execution.
+
+\pnum A read requires prior initialization of the selected element on every path reaching the read. After the last use and any required element destruction, release each nonempty allocation exactly once with \code{deallocate(p,n)} using the original pointer and element count. This operation does not destroy elements. A null pointer with count zero has no effect.
+
+\example{After allocating four integers and assigning only \code{p[0]}, the program may read \code{p[0]} but may not read \code{p[1]}. The count for release remains four.}
 \end{draftclause}
 
 \begin{draftclause}{Byte operations and termination}{lib.bytes}

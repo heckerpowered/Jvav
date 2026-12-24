@@ -12,8 +12,14 @@ unit       = { ";" } [ "namespace" path { ";" } ]
 importSpec = path | "C" string [ link ] | "cpp" ( string | "<" headerName ">" )
 link       = "link" string
 path       = name { "." name }
-global     = [ visibility ] ( function | binding | enum | named | record
-                            | conceptDecl | interfaceDecl ) | external
+global     = { group } [ visibility ] ( function | enum | record
+                                      | annotationDecl | interfaceDecl )
+           | { group } [ "private" ] binding
+           | [ visibility ] ( named | conceptDecl )
+           | external
+group      = "[" annotation { "," annotation } "]"
+annotation = path [ "(" [ arguments ] ")" ]
+annotationDecl = "annotation" "struct" name primaryCtor
 enum       = "enum" name [ patterns ] "{" variant { "," variant } [ "," ] "}"
 variant    = name [ "(" payload ")" ] [ "{" { method | ";" } "}" ]
 payload    = type | fieldParam { "," fieldParam } [ "," ]
@@ -24,14 +30,17 @@ function   = { specifier } ( header | opHeader ) [ constraint ] { contract }
 definition = block | "=" ( expression | "default" )
 specifier  = inlining | "pure" | "noexcept" | "constexpr" | "consteval"
            | "noalloc" | "isolated" | "noreturn" | "nodiscard" | "unsafe"
-           | "constant_time" | "naked"
+           | "constant_time" | "naked" | "async"
 inlining   = "inline" | "forceinline"
+\end{lstlisting}
+\clausebreak
+\begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
 external   = "extern" string [ "import" string ]
              ( decl | "{" { decl | ";" } "}" )
            | "extern" string "dynamic" "import" [ "?" ] string
              ( dynDecl | "{" { dynDecl | ";" } "}" )
 dynDecl    = decl [ "else" ( path | block ) ]
-decl       = { inlining | "noexcept" | "nodiscard" | "unsafe" } header
+decl       = { group } { inlining | "noexcept" | "nodiscard" | "unsafe" } header
              { precondition | resultSource }
 header     = "fun" [ receiver "." ] name [ patterns ]
              "(" [ parameters [ "," "..." ] ] ")" [ resultType ]
@@ -58,20 +67,22 @@ functionType = [ "extern" string | receiver "." ] "(" [ inputs ] ")" "->" type
 inputs     = input { "," input } [ "," ]
 input      = [ name ":" ] type
 parameters = parameter { "," parameter } [ "," ]
-parameter  = [ "constexpr" ] name [ typeClause [ "..." | "=" expression ] ]
+parameter  = { group } param
+param      = [ "constexpr" ] name [ typeClause [ "..." | "=" expression ] ]
            | name ":" ( "view" | "mut" ) type [ "..." ]
            | "view" name typeClause
            | name ":" "view" "(" pointerType ")"
            | reference name typeClause | "inline" name ":" functionType
 typeClause = ":" type
 bitType    = ( "bitint" | "ubitint" ) "(" width ")"
-width      = ( digits | name ) [ ( "+" | "-" | "*" | "/" | "%" ) ( digits | name ) ]
+width      = ( digits | name ) [ ( "+" | "-" | "*" | "/" | "%" )
+                                 ( digits | name ) ]
 binding    = kind name [ typeClause ] "=" ( expression | "{" "}" )
 alias      = reference name [ typeClause ] "=" expression
 kind       = [ "constexpr" ] "val" | "var"
 \end{lstlisting}
 
-\pnum Widths follow \clause{types.integer}. Specifiers and constant evaluation follow \clause{expr.constant} and \clause{expr.inline}.
+\pnum Widths follow \clause{types.integer}. Specifiers and constant evaluation follow \clause{expr.constant} and \clause{expr.inline}. Annotations follow \clause{temp.annotation}. For the restrictions on \code{async}, \code{await} and \code{yield}, see \clause{stmt.async} and \clause{stmt.yield}.
 
 \pnum Visibility follows \clause{basic.scope}. External declarations follow \clause{platform.ffi}. Only a linked external function may use \code{, ...} after its fixed parameters (\clause{platform.abi}).
 
@@ -84,7 +95,7 @@ kind       = [ "constexpr" ] "val" | "var"
 opHeader   = "operator" opName [ patterns ] "(" [ parameters ] ")"
              [ resultType ]
            | [ "explicit" ] "operator" [ patterns ] "(" parameter ")" typeClause
-opName     = unaryOp | binaryOp | compoundOp | "[" "]" [ "=" ] | "(" ")"
+opName     = [ "fun" ] "await" | unaryOp | binaryOp | compoundOp | "[" "]" [ "=" ] | "(" ")"
 unaryOp    = "+" | "-" | "!" | "~" | "*" | "++" | "--"
 binaryOp   = "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>"
            | compareOp | "<=>"
@@ -92,18 +103,23 @@ compoundOp = "+=" | "-=" | "*=" | "/=" | "%=" | "<<=" | ">>="
            | "&=" | "|=" | "^="
 \end{lstlisting}
 
-\pnum The contextual identifier \code{operator} introduces an operator declaration without \code{fun}. The token and operand count distinguish unary, binary, call and subscript forms. A conversion has no operator token and requires an explicit result type. See \clause{expr.operator}, \clause{expr.conversion} and \clause{expr.subscript} for permitted operands and results.
+\pnum The contextual identifier \code{operator} introduces an operator declaration. Only \code{operator await} permits an optional \code{fun} before the operator name. The token and operand count distinguish unary, binary, call and subscript forms. A conversion has no operator token and requires an explicit result type. See \clause{expr.operator}, \clause{expr.conversion} and \clause{expr.subscript} for permitted operands and results.
 \end{draftclause}
 
 \begin{draftclause}{Statements}{grammar.statement}
 
 \begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
-block      = "{" { statement | ";" } "}"
+block      = "{" { statement | localBind | ";" } "}"
+localBind  = ( "val" | "var" ) bindGroup "=" expression
+bindGroup  = "(" bindItem { "," bindItem } [ "," ] ")"
+           | "[" fieldBind { "," fieldBind } [ "," ] "]"
+bindItem   = name | bindGroup
+fieldBind  = name [ ":" bindItem ]
 body       = statement | ";"
 statement  = binding | alias | action
 action     = [ "constexpr" | "unsafe" ] block | [ "discard" ] expression
            | selection | iteration | instructionStatement | transfer
-           | "try" block handler { handler }
+           | "try" block handler { handler } | "yield" [ expression ]
 transfer   = "break" [ expression ] | "continue" | "throw" expression
            | "return" [ [ "ref" ] expression ]
 instructionStatement = name "(" [ targetOperands ] ")"
@@ -115,9 +131,8 @@ matchHead  = "match" [ "(" expression ")" ]
 labels     = ( alternatives | unpack ) [ "if" expression ] | "else"
 alternatives = label { "," label }
 label      = expression [ ( ".." | "..<" ) expression ]
-unpack     = "val" "{" fieldBind { "," fieldBind } [ "," ] "}"
+unpack     = "val" bindGroup
            | "val" path "(" name { "," name } ")"
-fieldBind  = name [ ":" name ]
 arm        = labels "->" body
 valueMatch = matchHead "{" valueArm { valueArm } "}"
 valueArm   = labels "->" branch
@@ -126,7 +141,8 @@ branch     = expression | valueBlock
 
 \begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
 iteration  = "while" expression body
-           | "for" [ "constexpr" ] "(" name "in" iterationSource ")" body
+           | "for" [ "constexpr" ] "(" bindItem "in" iterationSource ")" body
+           | "for" "await" "(" bindItem "in" expression ")" body
            | "do" statement "while" expression
            | "for" "(" statement ";" expression ";"
                    [ "discard" ] expression ")" body
@@ -156,10 +172,11 @@ access     = [ grant ] ( visibility | "protected" | "internal"
 grant      = "friend" "(" target { "," target } ")"
 target     = path [ "(" [ type { "," type } ] ")" ]
 recordBody = "{" { member | ";" } "}"
-member     = [ access ] ( field [ "," ] | method | constructor | function )
+member     = { group } [ access ] ( field [ "," ] | method
+                                   | constructor | function )
            | "init" block | "~" name "(" ")" block
 primaryCtor = "(" [ primaryParam { "," primaryParam } [ "," ] ] ")"
-primaryParam = [ [ access ] ( "val" | [ "mut" ] "var" ) ]
+primaryParam = { group } [ [ access ] ( "val" | [ "mut" ] "var" ) ]
                name typeClause [ "=" expression ]
              | [ access ] reference name typeClause
 bases      = ":" interfaceId [ "(" [ arguments ] ")" ] { "," interfaceId }
@@ -174,7 +191,8 @@ accessor   = "get" [ "(" ")" ] accessorBody
            | setterAccess "set"
 setterAccess = "private" | "protected" | "internal"
 accessorBody = "=" expression | block
-storagePath = name { "." name | "[" expression [ ( ".." | "..<" ) expression ] "]" }
+storagePath = name { "." name
+                   | "[" expression [ ( ".." | "..<" ) expression ] "]" }
 constructor = name "(" [ ctorParams ] ")" [ delegation ] { contract }
               [ block | "=" ( "default" | "delete" ) ]
 ctorParams = parameters | ( "view" | "move" ) name typeClause
@@ -186,9 +204,9 @@ method     = { specifier | "view" | "mut" | "static" | "virtual"
 \end{lstlisting}
 \clausebreak
 \begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
-named      = "distinct" name "=" scalar
-           | "using" name "=" type
-           | "using" name "=" scalar "[" [ bound ] ".." [ bound ] "]"
+named      = "distinct" name [ patterns ] "=" scalar
+           | "using" name [ patterns ] "=" type
+           | "using" name [ patterns ] "=" scalar "[" [ bound ] ".." [ bound ] "]"
 scalar     = name | bitType
 bound      = [ "-" ] digits | typeLimit
 typeLimit  = name "." ( "min_value" | "max_value" )
@@ -218,6 +236,7 @@ pre        = guarded | exclusive
 post       = relation | [ "!" ] exclusive
 exclusive  = "__exclusive" "(" name ")"
 safety     = pre | predicate "(" name "," ( name | digits ) ")"
+           | "disjoint" "(" name "," name "," ( name | digits ) ")"
 predicate  = "__readable" | "__writable" | "__aligned"
 guarded    = [ [ "!" ] name "||" ] relation
 relation   = term compareOp term
@@ -257,15 +276,16 @@ shift       = sum { ( "<<" | ">>" ) sum }
 sum         = product { ( "+" | "-" ) product }
 product     = conversion { ( "*" | "/" | "%" ) conversion }
 conversion  = unary { "as" [ "?" ] type }
-unary       = ( unaryOp | "&" | "move" | "unsafe" ) unary | postfix
+unary       = ( unaryOp | "&" | "move" | "unsafe" | "await" ) unary | postfix
             | "try" [ "?" | "!" ] unary
             | "try" valueBlock valueHandler { valueHandler }
-valueBlock  = "{" { statement | ";" } [ expression ] [ ";" ] "}"
+valueBlock  = "{" { statement | localBind | ";" } [ expression ] [ ";" ] "}"
 valueHandler = catchHead valueBlock
 postfix     = primary { [ "?" ] "[" indices "]" | "!" "!" | "++" | "--"
                       | callSuffix | "?" "." callSuffix
                       | [ "?" ] "." name [ [ templateArgs ] callSuffix ] }
-indices     = expression { "," expression } | expression ( ".." | "..<" ) expression
+indices     = expression { "," expression }
+            | expression ( ".." | "..<" ) expression
 callSuffix  = "(" [ arguments ] ")" [ trailingBlock ] | trailingBlock
 trailingBlock = closure | block
 primary     = valueMatch | "if" expression branch "else" branch
@@ -298,9 +318,9 @@ exponent    = ( "e" | "E" ) [ "+" | "-" ] digits
 \begin{draftclause}{Closure expressions}{grammar.closure}
 
 \begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
-closure     = "{" [ formals ] "->" { statement | ";" } "}"
+closure     = "{" [ formals ] "->" { statement | localBind | ";" } "}"
 formals     = formal { "," formal }
-formal      = name [ ":" type ]
+formal      = bindItem [ ":" type ]
 \end{lstlisting}
 
 \pnum The characters of \code{->} must be adjacent. Outside a trailing block, a closure with no parameters still requires the arrow. In expression position, \code{\{ x, y \}} is an array literal (\clause{expr.array}) and \code{\{ x, y -> x + y \}} is a closure expression (\clause{expr.closure}).

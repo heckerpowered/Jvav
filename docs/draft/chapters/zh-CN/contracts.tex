@@ -42,6 +42,18 @@ fun shipping_fee(total: int): int {
 
 \pnum \code{\_\_exclusive(h)} 表示对按值传入的指针、枚举或句柄形参所标识资源的独占访问。前置条件要求入口时持有该权限。\code{ensures \_\_exclusive(h)} 在正常返回时建立权限，\code{ensures !\_\_exclusive(h)} 释放权限。每个形参在入口和出口各至多有一个持有条件。同一受跟踪资源的副本共享状态。持有时再次获取，或释放后执行要求持有的操作，均无效。
 
+\pnum \code{unsafe requires} 中的 \code{disjoint(a,b,n)} 要求从 \code{a} 和 \code{b} 开始、各含 \code{n} 个元素的两个区间互不重叠。该条件本身不授予读写权限。
+
+\begin{lstlisting}[language=Jvav]
+unsafe fun read_at(data: view uint8*, count: usize, i: usize): uint8
+    requires i < count
+    unsafe requires __readable(data, count) {
+    return data[i]
+}
+\end{lstlisting}
+
+\example{即使调用处位于 \code{unsafe} 中，仍须证明 \code{i < count}。调用方可承担尚未证明的可读性要求。}
+
 \note{访问要求可以限定许可区域，无须指明每次实际访问。若循环对下标满足 $0\leq i<n$ 的每个元素恰好写入一次零，则更强的摘要可以同时给出写入区域和正常返回时各元素的值。若释放操作可能失败，则重试前须检查返回结果或资源状态。}
 
 \end{draftclause}

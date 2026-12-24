@@ -416,6 +416,55 @@ fun print_fields<T>(obj: view T) {
 \example{With \code{println} in scope the calls print the visible instance fields of \code{T}. Field selection occurs at compile time. The reads and output occur when \code{print\_fields} runs.}
 \end{draftclause}
 
+\begin{draftclause}{Compile-time annotations}{temp.annotation}
+
+\pnum An annotation attaches a typed constant to a declaration. An \code{annotation struct} has a primary constructor with only public \code{val} fields, no type parameters and no body. An empty parameter list declares a marker.
+
+\pnum Each bracketed group precedes the declaration or parameter it annotates. An annotation names its type, optionally qualified, and supplies constant arguments under \clause{expr.args}. Omitting the argument list supplies no arguments. Occurrences retain source order across groups. A type may occur more than once on a declaration only if its definition carries \code{[repeatable]}.
+
+\begin{lstlisting}[language=Jvav]
+annotation struct route(val path: string, val method: string = "GET")
+annotation struct body()
+
+[route("/demo")]
+class demo {
+    [route(method: "POST", path: "/upload")]
+    fun post([body] value: int): int = value
+}
+\end{lstlisting}
+
+\example{\code{typeof(demo).annotations.get<route>().method} is \code{"GET"}. The method has its own route with method \code{"POST"}. The descriptor of its parameter carries \code{body}.}
+\end{draftclause}
+
+\begin{draftclause}{Querying annotations}{temp.annotation.query}
+
+\pnum Descriptors of types, fields, methods, constructors, parameters and top-level functions expose a compile-time sequence \code{.annotations} (\clause{temp.reflect}). Its \code{length} counts all occurrences. The query \code{has<T>()} tests for at least one occurrence of type \code{T}. The query \code{get<T>()} returns the unique such constant and is ill-formed for zero or multiple matches. The sequence \code{get\_all<T>()} contains all matches in source order and may be empty.
+
+\pnum \code{current\_package.functions} enumerates ordinary top-level function definitions in the current module. It includes private functions only from the querying file and excludes templates, extension functions, operators and external declarations. Calling \code{invoke} on a function descriptor follows the ordinary call rules. A compile-time query requires no runtime registry.
+
+\begin{lstlisting}[language=Jvav]
+[repeatable]
+annotation struct tag(val name: string)
+
+[tag("math"), tag("fast")]
+fun addition(): int = 2 + 2
+
+fun main(): int {
+    var result = 0
+    for constexpr (fn in current_package.functions) {
+        if constexpr (fn.annotations.has<tag>()) {
+            for constexpr (label in fn.annotations.get_all<tag>()) {
+                if constexpr (label.name == "fast") result += fn.invoke()
+            }
+        }
+    }
+    return result
+}
+\end{lstlisting}
+
+\example{The loop expands at compile time (\clause{temp.for}). Only the second tag selects the call to \code{addition}. When the program runs, \code{main} returns 4.}
+\end{draftclause}
+
 \begin{draftclause}{Fold expressions}{temp.fold}
 
 \pnum Let \code{p} contain a, b and c in order. Each \code{op} denotes the same binary operator. The parentheses are required. Ordinary typing, evaluation order and short-circuit rules apply.
@@ -438,7 +487,7 @@ consteval fun product<N: int...>(): int = (1 * ... * N)
 \clearpage
 \begin{draftclause}{Classes, objects and class templates}{temp.class}
 
-\pnum A \code{class} declares a named reference type. Each fieldwise construction creates a fresh object with distinct identity (\clause{storage.construct}). References are non-null. Initialization, assignment and argument passing of references preserve object identity. The object remains valid while reachable through a usable reference.
+\pnum A \code{class} declares a named reference type. Each fieldwise construction creates a fresh object with distinct identity (\clause{storage.construct}). References are non-null. Initialization, assignment and argument passing of references preserve object identity. The lifetime of a class object is automatically extended while the object remains reachable through a usable owning reference. Borrowed access is governed by \clause{storage.access}.
 
 \pnum Field names must be unique within a class. A \code{val} field is initialized only during construction. A \code{var} field may be written through a writable path. \code{val b = a} fixes the reference stored in \code{b}, preserving the original permissions on the object. Without an overload, \code{==} compares references of the same class type by identity and \code{!=} negates that result. A class reference cannot be a value template argument.
 

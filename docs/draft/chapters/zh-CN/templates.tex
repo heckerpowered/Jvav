@@ -416,6 +416,55 @@ fun print_fields<T>(obj: view T) {
 \example{当 \code{println} 可见时，各调用输出 \code{T} 的可见实例字段。编译期完成字段选择。字段读取和输出发生在执行 \code{print\_fields} 时。}
 \end{draftclause}
 
+\begin{draftclause}{编译期注解}{temp.annotation}
+
+\pnum 注解给声明附加一个有类型的常量。\code{annotation struct} 必须有主构造函数，字段只能是公开的 \code{val}，不能有类型参数或结构体主体。空参数列表声明标记注解。
+
+\pnum 每组注解用方括号括起，写在所修饰的声明或参数之前。注解用可带限定的名字指明类型，按 \clause{expr.args} 提供常量实参。省略实参列表等同于传入零个实参。各组内及组间的注解均保留源码顺序。只有定义时标有 \code{[repeatable]} 的注解类型才可在同一声明上重复出现。
+
+\begin{lstlisting}[language=Jvav]
+annotation struct route(val path: string, val method: string = "GET")
+annotation struct body()
+
+[route("/demo")]
+class demo {
+    [route(method: "POST", path: "/upload")]
+    fun post([body] value: int): int = value
+}
+\end{lstlisting}
+
+\example{\code{typeof(demo).annotations.get<route>().method} 为 \code{"GET"}。成员函数有自己的路由，方法为 \code{"POST"}。其参数描述符带有 \code{body} 注解。}
+\end{draftclause}
+
+\begin{draftclause}{查询注解}{temp.annotation.query}
+
+\pnum 类型、字段、方法、构造函数、参数和顶层函数的描述符提供编译期序列 \code{.annotations}（\clause{temp.reflect}）。其 \code{length} 统计全部注解，重复项分别计数。\code{has<T>()} 判断是否至少有一个类型为 \code{T} 的注解。\code{get<T>()} 返回唯一匹配的常量，匹配零项或多项时程序非良构。\code{get\_all<T>()} 按源码顺序给出全部匹配项，结果可以为空。
+
+\pnum \code{current\_package.functions} 枚举当前模块的普通顶层函数定义。私有函数仅包括查询所在文件中的定义。枚举跳过模板、扩展函数、运算符和外部声明。在函数描述符上调用 \code{invoke} 遵循普通调用规则。编译期查询无需运行时注册表。
+
+\begin{lstlisting}[language=Jvav]
+[repeatable]
+annotation struct tag(val name: string)
+
+[tag("math"), tag("fast")]
+fun addition(): int = 2 + 2
+
+fun main(): int {
+    var result = 0
+    for constexpr (fn in current_package.functions) {
+        if constexpr (fn.annotations.has<tag>()) {
+            for constexpr (label in fn.annotations.get_all<tag>()) {
+                if constexpr (label.name == "fast") result += fn.invoke()
+            }
+        }
+    }
+    return result
+}
+\end{lstlisting}
+
+\example{循环在编译期展开（\clause{temp.for}）。只有第二个标签选中对 \code{addition} 的调用。程序运行时，\code{main} 返回 4。}
+\end{draftclause}
+
 \begin{draftclause}{折叠表达式}{temp.fold}
 
 \pnum 设包 \code{p} 依次含有 a、b、c，\code{op} 表示同一个二元运算符。圆括号是语法的一部分。运算符按普通表达式的类型、求值顺序及短路规则解释。
@@ -438,7 +487,7 @@ consteval fun product<N: int...>(): int = (1 * ... * N)
 \clearpage
 \begin{draftclause}{类、对象与类模板}{temp.class}
 
-\pnum \code{class} 声明具名引用类型。每次成功的逐字段构造产生具有独立身份的新对象（\clause{storage.construct}）。引用非空；构造、赋值和传参不隐式复制对象。对象在仍有可用引用时必须保持有效。
+\pnum \code{class} 声明具名引用类型。每次成功的逐字段构造产生具有独立身份的新对象（\clause{storage.construct}）。引用非空；构造、赋值和传参不隐式复制对象。只要仍可通过有效的持有引用到达类对象，其生存期就自动延长。借用的有效期遵循 \clause{storage.access}。
 
 \pnum 类内字段名须唯一。\code{val} 字段只在构造期间初始化。通过可写路径可以写入 \code{var} 字段。\code{val b = a} 固定 \code{b} 保存的引用，保留对对象的原有权限。无重载时，同一类的引用用 \code{==} 比较对象身份，\code{!=} 取反。类引用不能用作值模板实参。
 

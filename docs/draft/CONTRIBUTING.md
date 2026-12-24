@@ -66,6 +66,8 @@ Reserve advice for explanatory material. Avoid *shall* and indirect introduction
 
 ## Keep the editions in sync
 
+Write Markdown documentation in English, including the [design notes](discussion.md). Keep both English and Simplified Chinese editions of the specification itself.
+
 Update the [Simplified Chinese edition](chapters/zh-CN/) with the English text. Keep clause identifiers, numbered paragraphs, issue identifiers, code examples and productions aligned. Translate *side effect* as 副作用 and *syntax* as 语法.
 
 ## Make the rule easy to cite

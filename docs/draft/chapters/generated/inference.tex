@@ -13,7 +13,7 @@ pure constexpr noalloc isolated noexcept fun is_infinite(value: double): bool
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
-namespace std.numeric
+namespace std.math
 
 pure constexpr noalloc isolated noexcept fun sign(value: int): int
     ensures result >= -1 && result <= 1
@@ -28,7 +28,7 @@ pure constexpr noalloc isolated noexcept fun saturating_mul(left: int, right: in
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
-namespace std.bit
+namespace std.math.bit
 
 pure constexpr noalloc isolated noexcept fun popcount(value: uint32): int
     ensures result >= 0
@@ -49,13 +49,13 @@ pure constexpr noalloc isolated noexcept fun byteswap(value: uint32): uint32
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
-namespace std.random
+namespace std.math.random
 
 pure constexpr noalloc isolated noexcept fun xorshift32(state: uint32): uint32
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
-namespace std.ascii
+namespace std.text.ascii
 
 pure constexpr noalloc isolated noexcept fun is_ascii(code: int): bool
     ensures !result || code >= 0
