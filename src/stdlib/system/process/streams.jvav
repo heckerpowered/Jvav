@@ -1,0 +1,95 @@
+// jvav:target desktop
+namespace std.system.process
+
+import std.system.process.device
+import std.io
+import std.memory
+import std.memory.buffer
+import std.text.utf8
+
+fun process_text(data: view byte_array): string {
+    if (!is_valid_utf8(data.bytes)) throw process_error.invalid_encoding
+    return data.as_string()
+}
+
+/** Parent end of the child's standard input. Close to send EOF. */
+class process_input {
+    private var handle: uintptr = 0
+
+    unsafe fun attach(handle: uintptr) { this.handle = handle }
+    fun is_open(): bool = this.handle != 0
+    fun close() {
+        if (this.is_open()) close_pipe(this.handle)
+        this.handle = 0
+    }
+    ~process_input() { this.close() }
+
+    fun write_some(src: span<view uint8>): io_result {
+        if (!this.is_open()) return io_result(0, -1)
+        return pipe_write(this.handle, src)
+    }
+}
+
+/** Parent end of a redirected output stream. Copies share the read position. */
+class process_reader {
+    private var handle: uintptr = 0
+
+    unsafe fun attach(handle: uintptr) { this.handle = handle }
+    fun is_open(): bool = this.handle != 0
+    fun close() {
+        if (this.is_open()) close_pipe(this.handle)
+        this.handle = 0
+    }
+    ~process_reader() { this.close() }
+
+    fun read_some(dst: span<uint8>): io_result {
+        if (!this.is_open()) return io_result(0, -1)
+        return pipe_read(this.handle, dst)
+    }
+
+    fun ready(): bool = this.is_open() && pipe_ready(this.handle)
+
+    /** Read to EOF and close the pipe. Use command.output when capturing both streams. */
+    fun read_bytes(): byte_array {
+        if (!this.is_open()) throw process_error.pipe_failed
+        val data = process_buffer()
+        while (this.is_open()) discard data.receive(this)
+        return data.finish()
+    }
+
+    fun read_all(): string = process_text(this.read_bytes())
+}
+
+fun read_all(input: mut process_reader): string = input.read_all()
+
+class process_streams {
+    val input = process_input()
+    val output = process_reader()
+    val error = process_reader()
+}
+
+class process_buffer {
+    private var data = byte_array(8192)
+    private var used: usize = 0
+
+    fun pump(input: mut process_reader): bool {
+        if (!input.ready()) return false
+        return this.receive(input)
+    }
+
+    fun receive(input: mut process_reader): bool {
+        if (this.used == this.data.length) {
+            if (this.used > usize.max_value / 2) throw process_error.output_too_large
+            val next = byte_array(this.used * 2)
+            next.put(0, this.data.bytes)
+            this.data = next
+        }
+        val result = input.read_some(this.data.writable.subspan(this.used, this.data.length - this.used))
+        if (result.error != 0) throw process_error.pipe_failed
+        if (result.bytes == 0) input.close()
+        this.used += result.bytes
+        return true
+    }
+
+    fun finish(): byte_array = byte_array.copy_from(this.data.bytes.subspan(0, this.used))
+}

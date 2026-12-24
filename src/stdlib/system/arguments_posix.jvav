@@ -3,7 +3,7 @@ namespace std.system.command_line
 
 import std.collections
 import std.memory
-import std.utf8
+import std.text.utf8
 
 enum argument_error {
     invalid_utf8,

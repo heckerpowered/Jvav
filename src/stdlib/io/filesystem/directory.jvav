@@ -1,0 +1,152 @@
+// jvav:target desktop
+namespace std.io.filesystem
+
+import std.io.filesystem.device
+import std.io.filesystem.syntax
+import std.concurrency.coroutine
+import std.memory
+
+/** Entries own their names. A handle enumeration reports paths relative to the handle. */
+class directory_entry {
+    val name: string
+    val location: path
+    val info: file_info
+    fun is_file(): bool = this.info.is_file()
+    fun is_directory(): bool = this.info.is_directory()
+    fun is_symlink(): bool = this.info.is_symlink()
+}
+
+private fun make_directories(base: uintptr, value: string_view) {
+    val name = checked_path(base, value)
+    try { native_mkdir(base, name) }
+    catch (file_error.not_found) {
+        val parent = path(value).parent
+        if (parent == value || parent == ".") throw file_error.not_found
+        make_directories(base, parent)
+        native_mkdir(base, name)
+    }
+}
+
+// Each iteration opens an independent directory cursor. A recursive step
+// resolves one entry against the parent descriptor and refuses final links.
+private fun walk(cursor: fs_descriptor, prefix: string, recursive: bool): generator<directory_entry> {
+    val storage = byte_array(16384)
+    while (true) {
+        val count = native_entries(cursor.borrow(), storage)
+        if (count == 0) break
+        var offset: usize = 0
+        while (offset < count) {
+            var consumed: usize = 0
+            val name = unsafe entry_name(storage.bytes.subspan(offset, count - offset), &consumed)
+            offset += consumed
+            if (name == "." || name == "..") continue
+            val info = native_info(cursor.borrow(), checked_path(cursor.borrow(), name))
+            val location = path.join(prefix, name)
+            yield directory_entry(name, location, info)
+            if (recursive && info.is_directory()) {
+                val child = fs_descriptor(cursor.borrow(), name, fs_access.child_directory)
+                for (item in walk(child, location.text, true)) yield item
+            }
+        }
+    }
+}
+
+private fun files(entries: generator<directory_entry>): generator<path> {
+    for (entry in entries) {
+        if (entry.is_file()) yield entry.location
+    }
+}
+
+private fun separator_at(value: string_view, index: usize): bool = index < value.size() && separator(value[index])
+
+private fun remove_tree(base: uintptr, value: string_view, recursive: bool) {
+    val target = path(value)
+    if (target.name.empty() || target.name == "." || target.name == "..") throw file_error.invalid_path
+    // Strip trailing separators so the last component is subject to no-follow.
+    var end = value.size()
+    while (end > 0 && separator_at(value, end - 1)) end -= 1
+    val name = string(value.slice(0, end))
+    if (recursive) {
+        val cursor = fs_descriptor(base, name, fs_access.child_directory)
+        for (entry in walk(cursor, "", false)) {
+            if (entry.is_directory()) remove_tree(cursor.borrow(), entry.name, true)
+            else discard remove_at(cursor.borrow(), entry.name, false, false)
+        }
+    }
+    discard remove_at(base, name, true, false)
+}
+
+/** An open directory shared by all references, even across renames.
+ * Pass relative names. Parent components and intermediate links may lead outside the directory.
+ */
+class directory_handle {
+    private val descriptor: fs_descriptor
+
+    directory_handle(name: string_view) {
+        this.descriptor = fs_descriptor(working_directory, name, fs_access.directory)
+    }
+
+    private directory_handle(base: uintptr, name: string_view) {
+        this.descriptor = fs_descriptor(base, name, fs_access.directory)
+    }
+
+    /** Close all references. Repeated calls are harmless. The last reference closes automatically. */
+    fun close() { this.descriptor.close() }
+    fun is_open(): bool = this.descriptor.is_open()
+    fun open_directory(name: string_view): directory_handle = directory_handle(this.descriptor.borrow(), name)
+    fun open_file(name: string_view): mapped_file = mapped_at(this.descriptor.borrow(), name)
+    fun create_file(name: string_view): output_file = output_at(this.descriptor.borrow(), name, fs_access.create)
+    fun overwrite_file(name: string_view): output_file = output_at(this.descriptor.borrow(), name, fs_access.overwrite)
+    fun append_file(name: string_view): output_file = output_at(this.descriptor.borrow(), name, fs_access.append)
+    fun create_directory(name: string_view) { make_directories(this.descriptor.borrow(), name) }
+    fun info(name: string_view): file_info = native_info(this.descriptor.borrow(), checked_path(this.descriptor.borrow(), name))
+    fun read_bytes(name: string_view): byte_array = read_at(this.descriptor.borrow(), name)
+    fun read_text(name: string_view): string = text_at(this.descriptor.borrow(), name)
+    fun write_bytes(name: string_view, data: span<view uint8>) { write_at(this.descriptor.borrow(), name, data, fs_access.overwrite) }
+    fun write_text(name: string_view, text: string_view) { write_at(this.descriptor.borrow(), name, text.as_bytes(), fs_access.overwrite) }
+    fun append_bytes(name: string_view, data: span<view uint8>) { write_at(this.descriptor.borrow(), name, data, fs_access.append) }
+    fun append_text(name: string_view, text: string_view) { write_at(this.descriptor.borrow(), name, text.as_bytes(), fs_access.append) }
+    fun remove_file(name: string_view) { discard remove_at(this.descriptor.borrow(), name, false, false) }
+    fun remove_if_exists(name: string_view): bool = remove_at(this.descriptor.borrow(), name, false, true)
+    fun remove_directory(name: string_view, recursive: bool = false) { remove_tree(this.descriptor.borrow(), name, recursive) }
+    fun copy(source: string_view, destination: string_view, overwrite: bool = false) { copy_at(this.descriptor.borrow(), source, destination, overwrite) }
+    fun move(source: string_view, destination: string_view, overwrite: bool = false) { move_at(this.descriptor.borrow(), source, destination, overwrite) }
+    fun replace(source: string_view, destination: string_view) { move_at(this.descriptor.borrow(), source, destination, true) }
+
+    /** Start a fresh traversal when iteration begins. Do not close the handle before iteration. */
+    fun enumerate(recursive: bool = false): generator<directory_entry> = enumerate_handle(this.descriptor, recursive)
+    fun enumerate_files(recursive: bool = false): generator<path> = files(this.enumerate(recursive))
+}
+
+class directory {
+    static fun open(name: string_view): directory_handle = directory_handle(name)
+    /** Create missing parents. An existing directory is accepted. */
+    static fun create(name: string_view) { make_directories(working_directory, name) }
+    static fun exists(name: string_view): bool {
+        try { return file.info(name).is_directory() }
+        catch (file_error.not_found) { return false }
+    }
+    /** Remove an empty directory, or recursively delete its contents. Failure can leave a partial tree. */
+    static fun remove(name: string_view, recursive: bool = false) { remove_tree(working_directory, name, recursive) }
+    static fun move(source: string_view, destination: string_view) { move_at(working_directory, source, destination, false) }
+
+    /** Lazy depth-first traversal in native directory order. Never descend through child symlinks. */
+    static fun enumerate(name: string_view, recursive: bool = false): generator<directory_entry> = enumerate_path(string(name), recursive)
+    static fun enumerate_files(name: string_view, recursive: bool = false): generator<path> = files(directory.enumerate(name, recursive))
+}
+
+private fun enumerate_handle(parent: fs_descriptor, recursive: bool): generator<directory_entry> {
+    val cursor = fs_descriptor(parent.borrow(), ".", fs_access.directory)
+    for (entry in walk(cursor, "", recursive)) yield entry
+}
+
+private fun enumerate_path(name: string, recursive: bool): generator<directory_entry> {
+    val cursor = fs_descriptor(working_directory, name, fs_access.directory)
+    for (entry in walk(cursor, name, recursive)) yield entry
+}
+
+fun path.open_directory(): directory_handle = directory.open(this.text)
+fun path.create_directory() { directory.create(this.text) }
+fun path.remove_directory(recursive: bool = false) { directory.remove(this.text, recursive) }
+fun path.enumerate(recursive: bool = false): generator<directory_entry> = directory.enumerate(this.text, recursive)
+fun path.enumerate_files(recursive: bool = false): generator<path> = directory.enumerate_files(this.text, recursive)

@@ -1,0 +1,52 @@
+namespace stdlib_tests.process
+
+import std.system.process
+import std.io
+import std.time
+import std.testing
+
+[test]
+fun invalid_launch_and_environment_are_not_exit_codes() {
+    try {
+        discard command("tool").env("bad=name", "value")
+        fail()
+    } catch (process_error.invalid_argument) {}
+    try {
+        discard process.start("./missing-jvav-process-test-program", stdout: redirect.pipe)
+        fail()
+    } catch (process_error.start_failed) {}
+}
+
+#if !target.windows
+[test, timeout(5000)]
+fun arguments_preserve_empty_values_spaces_and_shell_characters() {
+    val result = process.output("/usr/bin/printf", "%s:%s:%s", "a b", "", "$HOME;*")
+    assert_true(result.success)
+    assert_true(result.stdout == "a b::$HOME;*")
+    assert_true(result.stderr == "")
+    assert_false(process.run("/usr/bin/false").success)
+}
+
+[test, timeout(5000)]
+fun pipe_close_delivers_eof_and_wait_is_repeatable() {
+    val child = process.start("/bin/cat", stdin: redirect.pipe, stdout: redirect.pipe)
+    assert_true(println(child.stdin, "hello ", 42))
+    child.stdin.close()
+    child.stdin.close()
+    val data = child.stdout.read_bytes()
+    assert_true(data.length == 9 && data.bytes[8] == 10)
+    assert_true(child.wait().success)
+    assert_true(child.wait(milliseconds(0)))
+    assert_equals(0, child.exit_code)
+}
+
+[test, timeout(5000)]
+fun waiting_with_timeout_does_not_terminate_the_child() {
+    val child = process.start("/bin/cat", stdin: redirect.pipe)
+    assert_false(child.wait(milliseconds(2)))
+    assert_false(child.has_exited())
+    child.kill()
+    assert_false(child.wait().success)
+    assert_false(println(child.stdin, "broken pipe"))
+}
+#endif

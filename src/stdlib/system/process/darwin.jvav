@@ -1,0 +1,30 @@
+// jvav:target darwin
+namespace std.system.process.device
+
+import std.system.process
+import std.system.posix.pthread
+import std.system.posix.sys.socket
+
+extern "C" import "libSystem.dylib!__error" fun process_errno(): int*
+extern "C" import "libSystem.dylib" {
+    fun _NSGetEnviron(): char***
+}
+
+fun interrupted(): bool { unsafe { return *process_errno() == 4 } }
+unsafe fun inherited_env(): char** { unsafe { return *_NSGetEnviron() } }
+constexpr val no_signal = 0
+constexpr val no_hang = 1
+
+unsafe fun prepare_writer(fd: int): bool {
+    var yes = 1
+    unsafe { return setsockopt(fd, SOL_SOCKET, 0x1022, &yes as view void*, 4) == 0 }
+}
+
+unsafe fun background_wait(pid: int): bool {
+    var thread: void* = null
+    unsafe {
+        if (pthread_create(&thread, null, reap_child, pid as uintptr as void*) != 0) return false
+        discard pthread_detach(thread)
+        return true
+    }
+}

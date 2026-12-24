@@ -1,0 +1,97 @@
+namespace std.io.compression.detail
+
+import std.memory
+
+// The reflected CRC-32 polynomial, four input bits per lookup.
+fun update_crc(crc: uint32, value: uint8): uint32 {
+    val table: uint32[16] = {
+        0, 0x1db71064, 0x3b6e20c8, 0x26d930ac, 0x76dc4190, 0x6b6b51f4, 0x4db26158, 0x5005713c,
+        0xedb88320, 0xf00f9344, 0xd6d6a3e8, 0xcb61b38c, 0x9b64c2b0, 0x86d3d2d4, 0xa00ae278, 0xbdbdf21c
+    }
+    val codes = span<view uint32>(table)
+    var n = crc ^ value as uint32
+    n = (n >> 4) ^ codes[(n & 15) as usize]
+    return (n >> 4) ^ codes[(n & 15) as usize]
+}
+
+fun update_crc(crc: uint32, bytes: span<view uint8>): uint32 {
+    var value = crc
+    for (var i: usize = 0; i < bytes.length; i += 1) value = update_crc(value, bytes[i])
+    return value
+}
+
+fun update_adler(check: uint32, value: uint8): uint32 {
+    var a = (check & 65535) + value as uint32
+    if (a >= 65521) a -= 65521
+    var b = (check >> 16) + a
+    if (b >= 65521) b -= 65521
+    return (b << 16) | a
+}
+
+// Each byte contributes once to A and once per remaining position to B.
+// The two sums are independent reductions. Even all-255 input fits uint32
+// when reduced every 4096 bytes.
+fun update_adler(check: uint32, bytes: span<view uint8>): uint32 {
+    if (bytes.length == 1) return update_adler(check, bytes[0])
+    var a = check & 65535
+    var b = check >> 16
+    var start: usize = 0
+    while (start < bytes.length) {
+        val end = bytes.length - start > 4096 ? start + 4096 : bytes.length
+        b += a * ((end - start) as uint32)
+        for (var i = start; i < end; i += 1) {
+            val value = bytes[i] as uint32
+            a += value
+            b += value * ((end - i) as uint32)
+        }
+        a %= 65521
+        b %= 65521
+        start = end
+    }
+    return (b << 16) | a
+}
+
+// RFC 1951, sections 3.2.5 and 3.2.7. Length indices start at symbol 257.
+fun length_bits(index: int): int = index < 8 || index == 28 ? 0 : index / 4 - 1
+
+fun length_base(index: int): int {
+    if (index == 28) return 258
+    if (index < 8) return index + 3
+    return 3 + ((4 + index % 4) << length_bits(index))
+}
+
+fun distance_bits(index: int): int = index < 4 ? 0 : index / 2 - 1
+
+fun distance_base(index: int): int {
+    if (index < 4) return index + 1
+    return 1 + ((2 + index % 2) << distance_bits(index))
+}
+
+fun code_order(index: int): usize {
+    val order: uint8[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15}
+    return span<view uint8>(order)[index as usize] as usize
+}
+
+fun fixed_length(symbol: int): int {
+    if (symbol < 144) return 8
+    if (symbol < 256) return 9
+    if (symbol < 280) return 7
+    return 8
+}
+
+// One 16 KiB input block, pending output including both wrappers, then two
+// 16-bit tables. Once the hash chains are complete the heads become tokens.
+constexpr val block_size: int = 16384
+constexpr val pending_start: usize = 16384
+constexpr val heads_start: usize = 32800
+constexpr val links_start: usize = 65568
+
+// The two data alphabets occupy adjacent ranges. Reserve the final 19 slots
+// for the tree describing their code lengths.
+constexpr val distance_start: int = 286
+constexpr val alphabet_start: int = 316
+
+// After tokenization the chain table holds 335 reversed codes, then the
+// code-length runs and their extra bits. No separate scratch allocation.
+constexpr val runs_start: usize = links_start + 670
+constexpr val extras_start: usize = runs_start + 316

@@ -1,0 +1,152 @@
+// jvav:target desktop
+namespace std.io.filesystem.device
+
+import std.io.file
+import std.io.file.device
+import std.memory
+import std.memory.buffer
+import std.text.utf8
+
+enum file_kind { regular, directory, symlink, other }
+
+/** Snapshot of one directory entry. Size is in bytes for a regular file. */
+struct file_info(val kind: file_kind, val size: uint64) {
+    fun is_file(): bool = this.kind == file_kind.regular
+    fun is_directory(): bool = this.kind == file_kind.directory
+    fun is_symlink(): bool = this.kind == file_kind.symlink
+}
+
+enum fs_access { read, create, overwrite, append, directory, child_directory, metadata, remove_file, remove_directory, rename, mkdir }
+
+fun checked_path(base: uintptr, name: string_view): byte_array {
+    if (name.empty() || name.size() >= 4096) throw file_error.invalid_path
+    if (base != working_directory && rooted_name(name)) throw file_error.invalid_path
+    for (var i: usize = 0; i < name.size(); i += 1) if (name[i] == 0) throw file_error.invalid_path
+    val bytes = byte_array(name.size() + 1)
+    bytes.put(0, name.as_bytes())
+    return bytes
+}
+
+/** Owns a native descriptor across early returns and exceptions. */
+class fs_descriptor {
+    private var handle: uintptr = usize.max_value
+
+    fs_descriptor(base: uintptr, name: string_view, access: fs_access) {
+        this.handle = native_open(base, checked_path(base, name), access)
+    }
+
+    ~fs_descriptor() {
+        if (this.handle != usize.max_value) discard native_close(this.handle)
+    }
+
+    fun borrow(): uintptr {
+        if (this.handle == usize.max_value) throw file_error.closed
+        return this.handle
+    }
+
+    fun is_open(): bool = this.handle != usize.max_value
+
+    fun close() {
+        if (!this.is_open()) return
+        val handle = this.handle
+        this.handle = usize.max_value
+        if (!native_close(handle)) throw file_error.close_failed
+    }
+}
+
+fun read_at(base: uintptr, name: string_view): byte_array {
+    val source = fs_descriptor(base, name, fs_access.read)
+    val handle = source.borrow()
+    val info = descriptor_info(handle)
+    if (!info.is_file()) throw file_error.not_regular
+    if (info.size > (isize.max_value as uint64)) throw file_error.too_large
+    var bytes = byte_array(info.size as usize)
+    var used: usize = 0
+    // A descriptor can grow or shrink after stat. Probe for more input before
+    // growing the buffer so a stable file needs only one allocation.
+    while (true) {
+        if (used == bytes.length) {
+            var probe: uint8[1] = {}
+            if (native_read(handle, span<uint8>(probe)) == 0) break
+            if (used > (isize.max_value as usize) / 2) throw file_error.too_large
+            val bigger = byte_array(used < 4096 ? 4096 : used * 2)
+            bigger.put(0, bytes.bytes)
+            bigger.writable[used] = probe[0]
+            used += 1
+            bytes = bigger
+        }
+        val n = native_read(handle, bytes.writable.subspan(used, bytes.length - used))
+        if (n == 0) break
+        used += n
+    }
+    source.close()
+    if (used == bytes.length) return bytes
+    return byte_array.copy_from(bytes.bytes.subspan(0, used))
+}
+
+fun text_at(base: uintptr, name: string_view): string {
+    val bytes = read_at(base, name)
+    if (!is_valid_utf8(bytes.bytes)) throw file_error.invalid_encoding
+    return bytes.as_string()
+}
+
+fun map_existing(name: string_view, loading: file_loading): mapped_file = file.map(name, loading)
+
+fun mapped_at(base: uintptr, name: string_view): mapped_file {
+    val source = fs_descriptor(base, name, fs_access.read)
+    var data: uint8* = null
+    var length: usize = 0
+    var status = 0
+    unsafe {
+        val owner = jvav_map_descriptor(source.borrow(), &data, &length, &status)
+        if (status == 4) throw file_error.not_regular
+        if (status == 5) throw file_error.too_large
+        if (status != 0) throw file_error.mapping_failed
+        source.close()
+        return mapped_file(span<uint8>(data, length), owner)
+    }
+}
+
+fun output_at(base: uintptr, name: string_view, access: fs_access): output_file {
+    val handle = native_open(base, checked_path(base, name), access)
+    var slot: uintptr* = null
+    unsafe {
+        val owner = jvav_adopt_output(handle, &slot)
+        return output_file(owner, slot)
+    }
+}
+
+fun write_at(base: uintptr, name: string_view, bytes: span<view uint8>, access: fs_access) {
+    val output = output_at(base, name, access)
+    var offset: usize = 0
+    while (offset < bytes.length) {
+        var sent: usize = 0
+        unsafe {
+            if (jvav_write_file(output.slot, &bytes.data[offset], bytes.length - offset, &sent) != 0 || sent == 0) throw file_error.write_failed
+        }
+        offset += sent
+    }
+    if (output.close() != 0) throw file_error.close_failed
+}
+
+fun remove_at(base: uintptr, name: string_view, folder: bool, missing_ok: bool): bool {
+    try {
+        native_remove(base, checked_path(base, name), folder)
+        return true
+    } catch (file_error.not_found) {
+        if (missing_ok) return false
+        throw file_error.not_found
+    }
+}
+
+fun move_at(base: uintptr, source: string_view, destination: string_view, overwrite: bool) {
+    val from = checked_path(base, source)
+    val to = checked_path(base, destination)
+    native_move(base, from, to, overwrite)
+}
+
+fun copy_at(base: uintptr, source: string_view, destination: string_view, overwrite: bool) {
+    val data = read_at(base, source)
+    write_at(base, destination, data.bytes, overwrite ? fs_access.overwrite : fs_access.create)
+}
+

@@ -1,0 +1,9 @@
+namespace std.io
+
+import std.io.filesystem
+
+/** Print the path spelling without resolving or normalizing it. */
+unsafe fun print_value_nolock<Output, path>(channel: Output, item: path): bool
+    unsafe requires __exclusive(channel) {
+    return print_value_nolock(channel, string_view(item.text))
+}

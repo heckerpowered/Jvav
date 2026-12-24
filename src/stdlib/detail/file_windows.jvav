@@ -66,7 +66,7 @@ private unsafe noexcept fun preload(address: void*, bytes: usize) {
     }
 }
 
-private unsafe noexcept fun map_file(handle: uintptr, loading: int, data: uint8**, length: usize*): int {
+unsafe noexcept fun map_file(handle: uintptr, loading: int, data: uint8**, length: usize*): int {
     var size: int64 = 0
     unsafe {
         if (GetFileType(handle) != 1) return 4

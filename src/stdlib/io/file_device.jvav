@@ -22,6 +22,10 @@ extern "C" {
      * owner lives.
      */
     unsafe fun jvav_create_file(path: view uint8*, slot: uintptr**, status: int*): file_owner
+    /** Transfers an open output descriptor to a shared, closeable owner. */
+    unsafe fun jvav_adopt_output(handle: uintptr, slot: uintptr**): file_owner
+    /** Borrows a descriptor to map an existing regular file. */
+    unsafe fun jvav_map_descriptor(handle: uintptr, data: uint8**, length: usize*, status: int*): file_mapping
     /**
      * Attempts to write up to `count` bytes and reports the number written through `sent`. Check
      * the returned status before continuing.

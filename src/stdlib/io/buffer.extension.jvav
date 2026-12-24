@@ -53,7 +53,7 @@ fun println<byte_buffer, T...>(buffer: mut byte_buffer, items: view T...): bool 
  * **Returns** `true` on success. If the output does not fit or formatting fails, returns
  * `false` and leaves `size` unchanged.
  */
-fun byte_buffer.print<T...>(items: view T...): bool = print(this, items...)
+fun byte_buffer.print<T...>(items: view T...): bool = print_memory(this, false, items...)
 
 /**
  * Appends the values to the byte buffer and appends a line feed (LF). No separators are
@@ -62,7 +62,7 @@ fun byte_buffer.print<T...>(items: view T...): bool = print(this, items...)
  * **Returns** `true` on success. If the output does not fit or formatting fails, returns
  * `false` and leaves `size` unchanged.
  */
-fun byte_buffer.println<T...>(items: view T...): bool = println(this, items...)
+fun byte_buffer.println<T...>(items: view T...): bool = print_memory(this, true, items...)
 
 // The compiler supplies the checked byte count of the borrowed parts.
 // Reserve the whole range before writing and publish its size only once.

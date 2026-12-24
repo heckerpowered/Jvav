@@ -1,0 +1,29 @@
+// jvav:target linux
+namespace std.system.process.device
+
+import std.system.process
+import std.system.posix.pthread
+import std.system.posix.dlfcn
+
+extern "C" import "libc.so.6!__errno_location" fun process_errno(): int*
+
+fun interrupted(): bool { unsafe { return *process_errno() == 4 } }
+unsafe fun inherited_env(): char** {
+    unsafe {
+        val address = dlsym(null, c"environ")
+        if (address == null) return null
+        return *(address as char***)
+    }
+}
+constexpr val no_signal = 0x4000
+constexpr val no_hang = 1
+unsafe fun prepare_writer(fd: int): bool = true
+
+unsafe fun background_wait(pid: int): bool {
+    var thread: uint64 = 0
+    unsafe {
+        if (pthread_create(&thread, null, reap_child, pid as uintptr as void*) != 0) return false
+        discard pthread_detach(thread)
+        return true
+    }
+}

@@ -13,6 +13,17 @@ unsafe noexcept fun jvav_open_file_mapping(path: view uint8*, loading: int, data
     }
 }
 
+// Borrow an already opened handle. The mapping survives closing the handle.
+unsafe noexcept fun jvav_map_descriptor(handle: uintptr, data: uint8**, length: usize*, status: int*): object_header* {
+    unsafe {
+        *data = null
+        *length = 0
+        *status = map_file(handle, 0, data, length)
+        if (*status != 0 || *length == 0) return null
+        return own_region(*data as void*, *length, unmap_file)
+    }
+}
+
 private noexcept fun release_file(data: void*, length: usize) {
     unsafe {
         val owner = data as object_header*
@@ -28,6 +39,12 @@ unsafe noexcept fun jvav_create_file(path: view uint8*, slot: uintptr**, status:
         *slot = null
         *status = create_path(path, &handle)
         if (*status != 0) return null
+        return jvav_adopt_output(handle, slot)
+    }
+}
+
+unsafe noexcept fun jvav_adopt_output(handle: uintptr, slot: uintptr**): object_header* {
+    unsafe {
         val owner = allocate_elements(1, sizeof(uintptr), 0)
         val address = payload(owner) as void* as uintptr*
         *address = handle

@@ -21,7 +21,7 @@ private unsafe noexcept fun open_path(path: view uint8*, flags: usize): isize {
     }
 }
 
-private unsafe noexcept fun map_file(fd: usize, loading: int, data: uint8**, length: usize*): int {
+unsafe noexcept fun map_file(fd: usize, loading: int, data: uint8**, length: usize*): int {
     var info: uint64[32] = {}
     unsafe {
         val base = &info[0] as uintptr

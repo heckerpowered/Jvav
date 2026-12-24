@@ -1,0 +1,161 @@
+namespace stdlib_tests.filesystem
+
+import std.io
+import std.io.filesystem
+import std.memory
+import std.testing
+import std.utility.uuid
+
+private fun scratch_name(): string = "fs-" + uuid_v4().to_string()
+
+[test]
+fun lexical_paths_preserve_spelling_and_component_boundaries() {
+    val root = path("assets")
+    val image = root / "图标" / "dark.icon.png"
+    assert_true(image.name == "dark.icon.png")
+    assert_true(image.stem == "dark.icon")
+    assert_true(image.extension == ".png")
+    assert_true(image.parent == (root / "图标").text)
+    assert_true(image.with_extension(".svg").name == "dark.icon.svg")
+    assert_true(image.with_name("small").name == "small")
+    assert_true(path(".config").extension == "")
+    assert_true(path("a/./b/../c").normalize().text == (path("a") / "c").text)
+    assert_true(image.relative_to(root).text == (path("图标") / "dark.icon.png").text)
+    try {
+        discard path("assets2").relative_to(root)
+        fail()
+    } catch (path_error.invalid_component) {}
+}
+
+[test]
+fun writes_append_and_exclusive_creation_preserve_existing_bytes() {
+    val name = scratch_name()
+    val created = file.create(name)
+    assert_equals(0, created.close())
+    file.write_text(name, "hello")
+    try {
+        discard file.create(name)
+        fail()
+    } catch (file_error.already_exists) {}
+    path(name).append_text(" 世界")
+    assert_true(file.read_text(name) == "hello 世界")
+    assert_true(file.info(name).size == 12)
+    val data: uint8[3] = {255, 0, 7}
+    file.write_bytes(name, span<view uint8>(data))
+    assert_true(file.read_bytes(name).bytes[2] == 7)
+    try {
+        discard file.read_text(name)
+        fail()
+    } catch (file_error.invalid_encoding) {}
+    file.write_text(name, "")
+    assert_true(file.read_bytes(name).length == 0)
+    assert_true(file.remove_if_exists(name))
+    assert_false(file.remove_if_exists(name))
+}
+
+[test]
+fun copy_and_move_require_explicit_replacement() {
+    val source = scratch_name()
+    val destination = scratch_name()
+    file.write_text(source, "first")
+    file.copy(source, destination)
+    file.write_text(source, "second")
+    try {
+        file.copy(source, destination)
+        fail()
+    } catch (file_error.already_exists) {}
+    try {
+        file.move(source, destination)
+        fail()
+    } catch (file_error.already_exists) {}
+    assert_true(file.read_text(destination) == "first")
+    file.replace(source, destination)
+    assert_false(file.exists(source))
+    assert_true(file.read_text(destination) == "second")
+    file.remove(destination)
+}
+
+[test]
+fun directory_handle_survives_rename_and_reuse_of_the_original_name() {
+    val first = scratch_name()
+    val second = scratch_name()
+    directory.create(first)
+    val folder = directory.open(first)
+    directory.move(first, second)
+    directory.create(first)
+    folder.write_text("child", "original")
+    assert_false((path(first) / "child").remove_if_exists())
+    assert_true((path(second) / "child").read_text() == "original")
+    assert_true(folder.open_file("child").bytes.length == 8)
+    folder.remove_file("child")
+    folder.close()
+    folder.close()
+    try {
+        discard folder.read_text("child")
+        fail()
+    } catch (file_error.closed) {}
+    directory.remove(first)
+    directory.remove(second)
+}
+
+[test]
+fun handle_streams_share_close_state_and_reject_rooted_names() {
+    val root = path(scratch_name())
+    root.create_directory()
+    val folder = root.open_directory()
+    try {
+        discard folder.info("/")
+        fail()
+    } catch (file_error.invalid_path) {}
+    val child = root / "leaf"
+    assert_false(child.exists())
+    val writer = folder.overwrite_file(child.name)
+    val alias = writer
+    print(writer, path("a"))
+    assert_equals(0, alias.close())
+    assert_false(writer.is_open())
+    val tail = folder.append_file(child.name)
+    print(tail, "b")
+    assert_equals(0, tail.close())
+    assert_true(root.is_directory())
+    assert_true(child.is_file())
+    assert_true(child.read_text() == "ab")
+    try {
+        root.remove_directory()
+        fail()
+    } catch (file_error.directory_not_empty) {}
+    folder.close()
+    root.remove_directory(recursive: true)
+}
+
+[test]
+fun enumeration_restarts_and_recursive_removal_visits_nested_children() {
+    val root = path(scratch_name())
+    val nested = root / "one" / "two"
+    nested.create_directory()
+    nested.create_directory()
+    val handle = root.open_directory()
+    val child = handle.open_directory("one")
+    child.write_text("two/nested.txt", "A")
+    child.close()
+    handle.write_text("root.txt", "B")
+    val entries = handle.enumerate_files(recursive: true)
+    for (item in entries) {
+        assert_true(item.extension == ".txt")
+        break
+    }
+    var count = 0
+    for (item in entries) {
+        assert_true(handle.read_text(item.text).size() == 1)
+        count += 1
+    }
+    assert_equals(2, count)
+    handle.close()
+    var directories = 0
+    for (entry in root.enumerate(recursive: true)) {
+        if (entry.is_directory()) directories += 1
+    }
+    assert_equals(2, directories)
+    root.remove_directory(recursive: true)
+    assert_false(directory.exists(root.text))
+}

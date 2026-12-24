@@ -1,0 +1,11 @@
+namespace std.io.compression
+
+enum compression_format { zlib, gzip, raw_deflate }
+enum compression_error { unavailable, invalid_level, invalid_input, limit_exceeded, codec_failure, workspace_too_small }
+enum compression_status { need_input, need_output, finished, invalid_input, limit_exceeded, workspace_too_small, invalid_level, failed }
+
+/** Advance both spans by the reported byte counts. A finished decoder leaves trailing input untouched. */
+struct compression_progress(val consumed: usize, val written: usize, val status: compression_status)
+
+/** Byte count for the rolling history passed to decompressor.process. */
+constexpr val decompression_workspace_size: usize = 32768

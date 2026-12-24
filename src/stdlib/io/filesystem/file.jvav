@@ -1,0 +1,77 @@
+// jvav:target desktop
+namespace std.io.filesystem
+
+import std.io.file
+import std.io.filesystem.device
+import std.memory
+import std.memory.buffer
+
+using file_error = std.io.file.file_error
+using file_loading = std.io.file.file_loading
+using mapped_file = std.io.file.mapped_file
+using output_file = std.io.file.output_file
+using byte_array = std.memory.buffer.byte_array
+
+using file_info = std.io.filesystem.device.file_info
+using file_kind = std.io.filesystem.device.file_kind
+
+/** Whole-file operations use UTF-8 and report failures as file_error. */
+class file {
+    /** Map an existing regular file privately. Keep its size stable while mapped. */
+    static fun open(name: string_view): mapped_file = map_existing(name, file_loading.automatic)
+    static fun map(name: string_view, loading: file_loading): mapped_file = map_existing(name, loading)
+    /** Create exclusively. A pre-existing name raises already_exists. */
+    static fun create(name: string_view): output_file = output_at(working_directory, name, fs_access.create)
+    /** Open an output stream, truncating an existing file or creating a missing one. */
+    static fun overwrite(name: string_view): output_file = output_at(working_directory, name, fs_access.overwrite)
+    /** Open a stream that writes at the end of the file, creating it when missing. */
+    static fun append(name: string_view): output_file = output_at(working_directory, name, fs_access.append)
+    /** Read a regular file into an owned buffer using one open descriptor. */
+    static fun read_bytes(name: string_view): byte_array = read_at(working_directory, name)
+    /** Read strict UTF-8. Malformed text throws file_error.invalid_encoding. */
+    static fun read_text(name: string_view): string = text_at(working_directory, name)
+    static fun write_bytes(name: string_view, data: span<view uint8>) { write_at(working_directory, name, data, fs_access.overwrite) }
+    static fun write_text(name: string_view, text: string_view) { write_at(working_directory, name, text.as_bytes(), fs_access.overwrite) }
+    static fun append_bytes(name: string_view, data: span<view uint8>) { write_at(working_directory, name, data, fs_access.append) }
+    static fun append_text(name: string_view, text: string_view) { write_at(working_directory, name, text.as_bytes(), fs_access.append) }
+    /** Reports the entry itself, including a final symbolic link. */
+    static fun info(name: string_view): file_info = native_info(working_directory, checked_path(working_directory, name))
+    /** A snapshot only. To create exclusively call create directly. */
+    static fun exists(name: string_view): bool {
+        try { return file.info(name).is_file() }
+        catch (file_error.not_found) { return false }
+    }
+    static fun remove(name: string_view) { discard remove_at(working_directory, name, false, false) }
+    /** Return false only when the name was missing. Other failures throw file_error. */
+    static fun remove_if_exists(name: string_view): bool = remove_at(working_directory, name, false, true)
+    /** Copy the contents in memory. Existing destinations require explicit overwrite. */
+    static fun copy(source: string_view, destination: string_view, overwrite: bool = false) { copy_at(working_directory, source, destination, overwrite) }
+    /** Rename without replacing an existing destination unless overwrite is set. */
+    static fun move(source: string_view, destination: string_view, overwrite: bool = false) { move_at(working_directory, source, destination, overwrite) }
+    /** Publish the source by a single rename, replacing the destination if present. No copy fallback. */
+    static fun replace(source: string_view, destination: string_view) { move_at(working_directory, source, destination, true) }
+}
+
+fun path.open(): mapped_file = file.open(this.text)
+fun path.map(loading: file_loading): mapped_file = file.map(this.text, loading)
+fun path.create(): output_file = file.create(this.text)
+fun path.info(): file_info = file.info(this.text)
+/** Report any entry, including a dangling link. A later operation can observe a different entry. */
+fun path.exists(): bool {
+    try {
+        discard this.info()
+        return true
+    } catch (file_error.not_found) { return false }
+}
+fun path.is_file(): bool = file.exists(this.text)
+fun path.is_directory(): bool = directory.exists(this.text)
+fun path.read_bytes(): byte_array = file.read_bytes(this.text)
+fun path.read_text(): string = file.read_text(this.text)
+fun path.write_bytes(data: span<view uint8>) { file.write_bytes(this.text, data) }
+fun path.write_text(text: string_view) { file.write_text(this.text, text) }
+fun path.append_bytes(data: span<view uint8>) { file.append_bytes(this.text, data) }
+fun path.append_text(text: string_view) { file.append_text(this.text, text) }
+fun path.copy_to(destination: string_view, overwrite: bool = false) { file.copy(this.text, destination, overwrite) }
+fun path.move_to(destination: string_view, overwrite: bool = false) { file.move(this.text, destination, overwrite) }
+fun path.remove() { file.remove(this.text) }
+fun path.remove_if_exists(): bool = file.remove_if_exists(this.text)

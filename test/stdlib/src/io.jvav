@@ -21,13 +21,13 @@ fun scatter_ranges_borrow_live_strings_across_array_writes() {
 [test]
 fun failed_print_keeps_the_published_buffer_prefix() {
     val buffer = memory_buffer(4)
-    assert_true(print(buffer, "12"))
-    assert_false(println(buffer, "34"))
+    assert_true(buffer.print("12"))
+    assert_false(buffer.println("34"))
     assert_true(buffer.size == 2)
-    assert_true(print(buffer, "34"))
-    var number = 0
-    assert_true(scan(buffer, number))
-    assert_equals(1234, number)
+    assert_true(buffer.print("34"))
+    assert_true(buffer.size == 4)
+    assert_true(buffer.bytes[0] == 0x31 && buffer.bytes[1] == 0x32)
+    assert_true(buffer.bytes[2] == 0x33 && buffer.bytes[3] == 0x34)
 }
 
 [test]

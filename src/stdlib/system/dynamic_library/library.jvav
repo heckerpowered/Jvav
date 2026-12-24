@@ -1,0 +1,87 @@
+// jvav:target desktop
+namespace std.system.dynamic_library
+
+import std.memory
+import std.memory.buffer
+
+enum library_error { invalid_name, load_failed, symbol_not_found, closed, in_use, unload_failed }
+
+private fun terminated(name: string_view): byte_array {
+    if (name.empty() || name.size() == usize.max_value) throw library_error.invalid_name
+    for (var i: usize = 0; i < name.size(); i += 1) if (name[i] == 0) throw library_error.invalid_name
+    val data = byte_array(name.size() + 1)
+    data.put(0, name.as_bytes())
+    return data
+}
+
+/** Owns one native loader reference. Explicit close fails while a symbol is retained. */
+class dynamic_library {
+    private var handle: uintptr
+    private var users: usize = 0
+
+    private dynamic_library(value: uintptr) { this.handle = value }
+
+    /** Loads a trusted library. Loading and unloading can execute native code. */
+    static fun open(path: string_view): dynamic_library {
+        val bytes = terminated(path)
+        unsafe {
+            val handle = load_module(bytes)
+            if (handle == 0) throw library_error.load_failed
+            return dynamic_library(handle)
+        }
+    }
+
+    ~dynamic_library() {
+        if (this.handle != 0) unsafe { discard unload_module(this.handle) }
+    }
+
+    /** Resolves an exact export name and keeps this library alive for the symbol. */
+    fun symbol(name: string_view): library_symbol = library_symbol.resolve(this, name)
+
+    /** Internal lease acquisition. Call release_symbol once after the last use of the address. */
+    unsafe fun acquire_symbol(name: string_view): uintptr {
+        if (this.handle == 0) throw library_error.closed
+        val bytes = terminated(name)
+        unsafe {
+            val pointer = lookup_symbol(this.handle, bytes)
+            if (pointer == 0) throw library_error.symbol_not_found
+            this.users += 1
+            return pointer
+        }
+    }
+
+    /** Releases a symbol lease. Called by library_symbol on its last release. */
+    unsafe fun release_symbol() { this.users -= 1 }
+
+    fun is_open(): bool = this.handle != 0
+
+    /** On failure the library stays open. A second successful close has no effect. */
+    fun close() {
+        if (this.handle == 0) return
+        if (this.users != 0) throw library_error.in_use
+        unsafe { if (!unload_module(this.handle)) throw library_error.unload_failed }
+        this.handle = 0
+    }
+}
+
+class library_symbol {
+    private val owner: dynamic_library
+    private val pointer: uintptr
+
+    private library_symbol(owner: dynamic_library, pointer: uintptr) {
+        this.owner = owner
+        this.pointer = pointer
+    }
+
+    static fun resolve(owner: dynamic_library, name: string_view): library_symbol {
+        unsafe {
+            val pointer = owner.acquire_symbol(name)
+            return library_symbol(owner, pointer)
+        }
+    }
+
+    ~library_symbol() { unsafe { this.owner.release_symbol() } }
+
+    /** Borrowed address. Keep the symbol alive for every native access and match the export ABI. */
+    unsafe fun address(): void* { unsafe { return this.pointer as void* } }
+}

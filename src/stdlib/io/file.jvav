@@ -18,7 +18,7 @@ enum file_loading {
     preload
 }
 
-/** Identifies the reason a file could not be opened, mapped or created. */
+/** Identifies a failed file or directory operation. */
 enum file_error {
     /** The path is invalid, empty, longer than 4095 UTF-8 bytes or contains a zero byte. */
     invalid_path,
@@ -35,7 +35,22 @@ enum file_error {
     /** The file was opened but its contents could not be mapped into memory. */
     mapping_failed,
     /** The requested path already exists. Creation leaves the existing file untouched. */
-    already_exists
+    already_exists,
+    /** A directory was required at this path component. */
+    not_directory,
+    /** The directory still contains entries. */
+    directory_not_empty,
+    /** File contents or a directory entry could not be decoded as UTF-8. */
+    invalid_encoding,
+    read_failed,
+    write_failed,
+    close_failed,
+    /** The shared handle was already closed. */
+    closed,
+    /** The operating system or filesystem does not support the requested operation. */
+    unsupported,
+    /** The system cannot rename across these locations. */
+    rename_failed
 }
 
 /**
@@ -63,6 +78,23 @@ class output_file {
     val owner: file_owner
     /** Refers to the handle storage managed by `owner`. Do not release it separately. */
     val slot: uintptr*
+
+    /** Indicates whether this file still has an open output handle. */
+    fun is_open(): bool {
+        val slot = this.slot
+        unsafe { return slot != null && *slot != ~(0 as uintptr) }
+    }
+
+    /**
+     * Closes the file for all references and returns the close status.
+     *
+     * Zero means success or an already closed file. After an error retry only if `is_open()` remains
+     * true.
+     */
+    nodiscard fun close(): int {
+        if (this.slot == null) return -1
+        unsafe { return jvav_close_output_file(this.slot) }
+    }
 }
 
 /** Provides static methods for mapping an existing file or creating a new output file. */
@@ -151,23 +183,6 @@ nodiscard fun map(path: string_view, loading: file_loading): mapped_file = try f
  * **Exceptions** Throws `file_error` on failure, including `already_exists` if the path is taken.
  */
 nodiscard fun create(path: string_view): output_file = try file.create(path)
-
-/** Indicates whether this file still has an open output handle. */
-fun output_file.is_open(): bool {
-    val slot = this.slot
-    unsafe { return slot != null && *slot != ~(0 as uintptr) }
-}
-
-/**
- * Closes the file for all references and returns the close status.
- *
- * Zero means success or an already closed file. After an error retry only if `is_open()` remains
- * true.
- */
-nodiscard fun output_file.close(): int {
-    if (this.slot == null) return -1
-    unsafe { return jvav_close_output_file(this.slot) }
-}
 
 // Keep the maximum path off the stack so Windows needs no stack probe.
 private fun copy_path(path: string_view, pool: allocator<uint8>): uint8* {

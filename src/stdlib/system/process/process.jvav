@@ -1,0 +1,207 @@
+// jvav:target desktop
+namespace std.system.process
+
+import std.system.process.device
+import std.collections
+import std.concurrency.async
+import std.concurrency.completion
+import std.memory.buffer
+import std.time
+
+enum process_error { invalid_argument, start_failed, wait_failed, still_running, kill_failed, pipe_failed, invalid_encoding, output_too_large }
+enum redirect { inherit, pipe, null_device }
+
+/** A signal termination on POSIX has exit_code 128 + signal. */
+class process_result {
+    val exit_code: int
+    val success: bool get() = this.exit_code == 0
+}
+
+/** Streams are captured independently as bytes. Text access requires valid UTF-8. */
+class process_output {
+    val exit_code: int
+    val stdout_bytes: byte_array
+    val stderr_bytes: byte_array
+
+    val success: bool get() = this.exit_code == 0
+    val stdout: string get() = process_text(this.stdout_bytes)
+    val stderr: string get() = process_text(this.stderr_bytes)
+}
+
+private fun checked_text(value: string_view): string {
+    for (var i: usize = 0; i < value.size(); i += 1)
+        if (value[i] == 0) throw process_error.invalid_argument
+    return string(value)
+}
+
+/** Reusable launch settings. The program and each argument are separate strings, with no shell expansion. */
+class command {
+    val program: string
+    private val arguments = vector<string>()
+    private val keys = vector<string>()
+    private val values = vector<string>()
+    private var directory: string = ""
+
+    command(program: string_view) {
+        if (program.empty()) throw process_error.invalid_argument
+        this.program = checked_text(program)
+    }
+
+    fun arg(value: string_view): command {
+        this.arguments.push_back(checked_text(value))
+        return this
+    }
+
+    fun working_directory(path: string_view): command {
+        this.directory = checked_text(path)
+        return this
+    }
+
+    /** Override one inherited variable for this child only. Later values take precedence. */
+    fun env(name: string_view, value: string_view): command {
+        for (var i: usize = 0; i < name.size(); i += 1) if (name[i] == 61) throw process_error.invalid_argument
+        if (name.empty()) throw process_error.invalid_argument
+        val key = checked_text(name)
+        val text = checked_text(value)
+        for (var i: usize = 0; i < this.keys.size(); i += 1) {
+            if (same_env_key(this.keys[i], key)) {
+                this.values[i] = text
+                return this
+            }
+        }
+        this.keys.push_back(key)
+        this.values.push_back(text)
+        return this
+    }
+
+    /** Starts without waiting. Drain redirected output before waiting on a child that can fill a pipe. */
+    fun spawn(stdin: redirect = redirect.inherit, stdout: redirect = redirect.inherit, stderr: redirect = redirect.inherit): process {
+        val streams = process_streams()
+        val child = launch(this.program, this.arguments, this.directory, this.keys, this.values, stdin, stdout, stderr, streams)
+        return process(child, streams)
+    }
+
+    /** Wait for completion with inherited streams. A nonzero exit is a result. */
+    fun run(): process_result = this.spawn().wait()
+    fun run_async(): awaitable<process_result> = this.spawn().wait_async()
+
+    /** Drain both pipes concurrently. Standard input is the null device. */
+    fun output(): process_output {
+        val child = this.spawn(redirect.null_device, redirect.pipe, redirect.pipe)
+        val out = process_buffer()
+        val err = process_buffer()
+        while (child.stdout.is_open() || child.stderr.is_open()) {
+            val a = out.pump(child.stdout)
+            val b = err.pump(child.stderr)
+            if (!a && !b) pause_wait()
+        }
+        return process_output(child.wait().exit_code, out.finish(), err.finish())
+    }
+}
+
+private fun invocation<T...>(program: string_view, args: T...): command {
+    val cmd = command(program)
+    for (item in args) discard cmd.arg(item)
+    return cmd
+}
+
+/** Copies share the same child and cached exit status. Dropping the last handle never kills the child. */
+class process {
+    private val child: native_child
+    val stdin: process_input
+    val stdout: process_reader
+    val stderr: process_reader
+    private mut var result: int? = null
+
+    friend(command) private process(child: native_child, streams: process_streams) {
+        this.child = child
+        this.stdin = streams.input
+        this.stdout = streams.output
+        this.stderr = streams.error
+    }
+
+    val id: uint32 get() = this.child.id
+
+    static fun start<T...>(program: string_view, args: T...): process = invocation(program, args...).spawn()
+    static fun run<T...>(program: string_view, args: T...): process_result = invocation(program, args...).run()
+    static fun run_async<T...>(program: string_view, args: T...): awaitable<process_result> = invocation(program, args...).run_async()
+    static fun output<T...>(program: string_view, args: T...): process_output = invocation(program, args...).output()
+
+    // A parameter pack must be last. Longer argument lists with options use command.spawn.
+    static fun start(program: string_view, arg1: string? = null, arg2: string? = null, arg3: string? = null, stdin: redirect = redirect.inherit, stdout: redirect = redirect.inherit, stderr: redirect = redirect.inherit, working_directory: string_view = ""): process {
+        val cmd = command(program).working_directory(working_directory)
+        if (arg1 != null) discard cmd.arg(arg1)
+        if (arg2 != null) discard cmd.arg(arg2)
+        if (arg3 != null) discard cmd.arg(arg3)
+        return cmd.spawn(stdin, stdout, stderr)
+    }
+
+    private fun observe(block: bool): bool {
+        if (this.result != null) return true
+        val code = this.child.status(block)
+        if (code == null) return false
+        this.result = code
+        notify_exit(this.child.wait_source)
+        return true
+    }
+
+    /** Poll once and cache the result for all copies. */
+    fun has_exited(): bool = this.observe(false)
+    /** Raises still_running if the process has not exited yet. */
+    val exit_code: int get() {
+        if (!this.observe(false)) throw process_error.still_running
+        return this.result!!
+    }
+
+    fun wait(): process_result {
+        discard this.observe(true)
+        return process_result(this.result!!)
+    }
+
+    /** Timeout leaves the child running. Nonpositive intervals poll once. */
+    fun wait(timeout: duration): bool {
+        if (this.has_exited()) return true
+        if (timeout.nanoseconds <= 0) return false
+        val start = instant.now()
+        while (start.elapsed() < timeout) {
+            pause_wait()
+            if (this.has_exited()) return true
+        }
+        return false
+    }
+
+    /** Share one OS notification across waits. A timed-out wait leaves the child and other waits intact. */
+    operator await(): awaitable<process_result> = this.wait_async()
+    fun wait_async(): awaitable<process_result> = await_exit(this, this.child.wait_source)
+    fun wait_async(timeout: duration): awaitable<bool> = await_timeout(this, this.child.wait_source, timeout.nanoseconds)
+
+    /** Request forced termination of this child. Use wait to observe completion. */
+    fun kill() {
+        if (!this.has_exited()) this.child.terminate()
+    }
+}
+
+// Recheck after notification, including a failed registration. A short-lived
+// child may have exited between the initial status check and registration.
+private async fun await_exit(child: process, source: uintptr): awaitable<process_result> {
+    if (!child.has_exited()) {
+        val watch = subscribe_exit(source)
+        await watch.event.wait()
+        if (!child.has_exited()) throw process_error.wait_failed
+    }
+    return child.wait()
+}
+
+private async fun await_timeout(child: process, source: uintptr, limit: int64): awaitable<bool> {
+    if (child.has_exited()) return true
+    if (limit <= 0) return false
+    val watch = subscribe_exit(source)
+    try {
+        await wait_for(watch.event.wait(), nanoseconds(limit))
+    } catch (async_error.timeout) {
+        withdraw_exit(watch)
+        return false
+    }
+    if (!child.has_exited()) throw process_error.wait_failed
+    return true
+}

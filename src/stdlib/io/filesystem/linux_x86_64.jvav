@@ -1,0 +1,8 @@
+// jvav:target linux_x86_64
+namespace std.io.filesystem.device
+
+constexpr val fs_stat: usize = 262
+constexpr val fs_unlink: usize = 263
+constexpr val fs_mkdir: usize = 258
+constexpr val fs_rename: usize = 316
+constexpr val fs_entries: usize = 217

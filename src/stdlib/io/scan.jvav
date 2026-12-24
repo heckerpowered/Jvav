@@ -3,7 +3,7 @@ namespace std.io
 import std.meta
 import std.system
 import std.memory
-import std.ascii
+import std.text.ascii
 
 // The three public scanning operations hold the stream lock across the
 // entire request. Other devices control their own buffering and lifetime.

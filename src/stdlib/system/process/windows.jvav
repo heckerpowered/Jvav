@@ -1,0 +1,302 @@
+// jvav:target windows
+namespace std.system.process.device
+
+import std.system.process
+import std.collections
+import std.io
+import std.memory
+import std.memory.buffer
+import std.system.windows
+import std.system.windows.kernel32
+import std.system.windows.processthreadsapi
+import std.system.windows.handleapi
+import std.system.windows.namedpipeapi
+import std.system.windows.processenv
+
+extern "system" import "kernel32.dll!CompareStringOrdinal" fun CompareStringOrdinal(a: view char16*, n: int, b: view char16*, m: int, ignore_case: int): int
+
+fun pause_wait() { unsafe { Sleep(1) } }
+fun close_pipe(handle: uintptr) { unsafe { discard kernel32.CloseHandle(handle) } }
+
+fun pipe_write(handle: uintptr, src: span<view uint8>): io_result {
+    var sent: uint32 = 0
+    var size = src.length
+    if (size > 65536) size = 65536
+    unsafe {
+        if (size != 0 && WriteFile(handle, src.data, size as uint32, &sent, null) == 0) return io_result(0, -1)
+    }
+    return io_result(sent as usize, 0)
+}
+
+fun pipe_read(handle: uintptr, dst: span<uint8>): io_result {
+    var received: uint32 = 0
+    var size = dst.length
+    if (size > 65536) size = 65536
+    unsafe {
+        if (size != 0 && ReadFile(handle, dst.data, size as uint32, &received, null) == 0 && GetLastError() != 109) return io_result(0, -1)
+    }
+    return io_result(received as usize, 0)
+}
+
+fun pipe_ready(handle: uintptr): bool {
+    var available: uint32 = 0
+    unsafe {
+        if (PeekNamedPipe(handle, null, 0, null, &available, null) != 0) return available != 0
+        if (GetLastError() == 109) return true
+        throw process_error.pipe_failed
+    }
+}
+
+class native_child {
+    val id: uint32
+    val wait_source: uintptr get() = this.handle
+    private val handle: uintptr
+    friend(launch) private native_child(pid: uint32, handle: uintptr) {
+        this.id = pid
+        this.handle = handle
+    }
+    ~native_child() { close_pipe(this.handle) }
+
+    fun status(block: bool): int? {
+        var timeout: uint32 = 0
+        if (block) timeout = uint32.max_value
+        unsafe {
+            val result = WaitForSingleObject(this.handle, timeout)
+            if (result == 258) return null
+            var code: uint32 = 0
+            if (result != 0 || GetExitCodeProcess(this.handle, &code) == 0) throw process_error.wait_failed
+            return code as int
+        }
+    }
+
+    fun terminate() {
+        unsafe {
+            if (TerminateProcess(this.handle, 1) == 0 && WaitForSingleObject(this.handle, 0) != 0) throw process_error.kill_failed
+        }
+    }
+}
+
+private fun wide(bytes: span<view uint8>, trailing: usize): byte_array {
+    if (bytes.length == 0) return byte_array(trailing)
+    if (bytes.length > int.max_value as usize) throw process_error.invalid_argument
+    unsafe {
+        val n = MultiByteToWideChar(65001, 8, bytes.data, bytes.length as int, null, 0)
+        if (n <= 0) throw process_error.invalid_encoding
+        val result = byte_array(n as usize * 2 + trailing)
+        if (MultiByteToWideChar(65001, 8, bytes.data, bytes.length as int, result.writable.data as void* as char16*, n) != n) throw process_error.invalid_encoding
+        return result
+    }
+}
+
+private fun terminated(text: string_view): byte_array = wide(text.as_bytes(), 2)
+private fun wide_key(text: string_view): byte_array = wide(text.as_bytes(), 0)
+
+// Quote every argument for the Windows C runtime. Double a run of
+// backslashes only before a literal quote or the closing delimiter.
+private fun command_line(program: string_view, args: vector<string>): byte_array {
+    // Reject batch files rather than letting CreateProcess select cmd.exe.
+    val n = program.size()
+    if (n > 131068) throw process_error.invalid_argument
+    if (n >= 4 && program[n - 4] == 46) {
+        val suffix = program.slice(n - 4, n)
+        if (same_env_key(suffix, ".bat") || same_env_key(suffix, ".cmd")) throw process_error.invalid_argument
+    }
+    var capacity = n + 2
+    for (arg in args) {
+        if (arg.size() > 131068 || capacity > 131068) throw process_error.invalid_argument
+        capacity += 3 + 2 * arg.size()
+    }
+    if (capacity > 262144) throw process_error.invalid_argument
+    val storage = byte_array(capacity)
+    val dst = storage.writable
+    dst[0] = 34
+    for (var i: usize = 0; i < program.size(); i += 1) {
+        if (program[i] == 34) throw process_error.invalid_argument
+        dst[i + 1] = program[i] as uint8
+    }
+    dst[program.size() + 1] = 34
+    var used = program.size() + 2
+    for (arg in args) {
+        dst[used] = 32
+        dst[used + 1] = 34
+        used += 2
+        val bytes = arg.as_bytes()
+        var slashes: usize = 0
+        for (var i: usize = 0; i <= bytes.length; i += 1) {
+            if (i < bytes.length && bytes[i] == 92) {
+                slashes += 1
+                continue
+            }
+            if (i == bytes.length || bytes[i] == 34) {
+                slashes *= 2
+                if (i < bytes.length) slashes += 1
+            }
+            while (slashes != 0) {
+                dst[used] = 92
+                used += 1
+                slashes -= 1
+            }
+            if (i == bytes.length) dst[used] = 34
+            else dst[used] = bytes[i]
+            used += 1
+        }
+    }
+    val line = wide(storage.bytes.subspan(0, used), 2)
+    if (line.length > 65534) throw process_error.invalid_argument
+    return line
+}
+
+private fun compare_keys(a: byte_array, b: byte_array): int {
+    unsafe {
+        val left = a.bytes.data as view void* as view char16*
+        val right = b.bytes.data as view void* as view char16*
+        val result = CompareStringOrdinal(left, (a.length / 2) as int, right, (b.length / 2) as int, 1)
+        if (result == 0) throw process_error.start_failed
+        return result - 2
+    }
+}
+
+fun same_env_key(a: string_view, b: string_view): bool = compare_keys(wide_key(a), wide_key(b)) == 0
+
+class environment_snapshot {
+    val address: char16*
+    ~environment_snapshot() { unsafe { discard FreeEnvironmentStringsW(this.address) } }
+}
+
+// Preserve inherited UTF-16 (including drive-specific entries) verbatim.
+// Insert overrides in case-insensitive ordinal order and keep the final NUL.
+private fun environment_block(keys: vector<string>, values: vector<string>): byte_array {
+    val names = vector<byte_array>()
+    val entries = vector<byte_array>()
+    unsafe {
+        val raw = GetEnvironmentStringsW()
+        if (raw == null) throw process_error.start_failed
+        val snapshot = environment_snapshot(raw)
+        var index: usize = 0
+        while (snapshot.address[index] != 0) {
+            val start = index
+            index += 1
+            while (raw[index] != 0 && raw[index] != 61) index += 1
+            val key_length = index - start
+            while (raw[index] != 0) index += 1
+            val bytes = span<view uint8>(&raw[start] as view void* as view uint8*, (index - start + 1) * 2)
+            names.push_back(byte_array.copy_from(bytes.subspan(0, key_length * 2)))
+            entries.push_back(byte_array.copy_from(bytes))
+            index += 1
+        }
+    }
+    for (var i: usize = 0; i < keys.size(); i += 1) {
+        val name = wide_key(keys[i])
+        val entry = terminated(keys[i] + "=" + values[i])
+        var pos: usize = 0
+        while (pos < names.size() && compare_keys(names[pos], name) < 0) pos += 1
+        if (pos == names.size() || compare_keys(names[pos], name) != 0) {
+            names.push_back(name)
+            entries.push_back(entry)
+            for (var j = names.size() - 1; j > pos; j -= 1) {
+                names[j] = names[j - 1]
+                entries[j] = entries[j - 1]
+            }
+            names[pos] = name
+        }
+        entries[pos] = entry
+    }
+    var size: usize = 2
+    for (entry in entries) size += entry.length
+    val result = byte_array(size)
+    var used: usize = 0
+    for (entry in entries) {
+        result.put(used, entry.bytes)
+        used += entry.length
+    }
+    return result
+}
+
+struct extended_startup(var info: STARTUPINFOW, var attributes: void*)
+
+class spawn_handles {
+    var input: uintptr = 0
+    var output: uintptr = 0
+    var error: uintptr = 0
+    var attributes: byte_array? = null
+    ~spawn_handles() {
+        val storage = this.attributes
+        if (storage != null) unsafe { DeleteProcThreadAttributeList(storage.writable.data as void*) }
+        if (this.input != 0) close_pipe(this.input)
+        if (this.output != 0) close_pipe(this.output)
+        if (this.error != 0) close_pipe(this.error)
+    }
+}
+
+private fun redirect_handle(mode: redirect, index: int, streams: mut process_streams): uintptr {
+    unsafe {
+        if (mode == redirect.pipe) {
+            var reader: uintptr = 0
+            var writer: uintptr = 0
+            if (CreatePipe(&reader, &writer, null, 0) == 0) throw process_error.pipe_failed
+            var child = writer
+            if (index == 0) child = reader
+            if (handleapi.SetHandleInformation(child, 1, 1) == 0) {
+                close_pipe(reader)
+                close_pipe(writer)
+                throw process_error.pipe_failed
+            }
+            if (index == 0) streams.input.attach(writer)
+            else if (index == 1) streams.output.attach(reader)
+            else streams.error.attach(reader)
+            return child
+        }
+        if (mode == redirect.inherit) {
+            val original = kernel32.GetStdHandle((-10 - index) as uint32)
+            if (original != 0 && original != uintptr.max_value) {
+                val current = kernel32.GetCurrentProcess()
+                var duplicate: uintptr = 0
+                if (DuplicateHandle(current, original, current, &duplicate, 0, 1, 2) == 0) throw process_error.pipe_failed
+                return duplicate
+            }
+        }
+        val name = terminated("NUL")
+        val file = CreateFileW(name.bytes.data as view void* as view char16*, 0xc0000000, 3, null, 3, 0, 0)
+        if (file == uintptr.max_value) throw process_error.pipe_failed
+        if (handleapi.SetHandleInformation(file, 1, 1) == 0) {
+            close_pipe(file)
+            throw process_error.pipe_failed
+        }
+        return file
+    }
+}
+
+fun launch(program: string, args: vector<string>, directory: string, keys: vector<string>, values: vector<string>, stdin: redirect, stdout: redirect, stderr: redirect, streams: mut process_streams): native_child {
+    val line = command_line(program, args)
+    val cwd = terminated(directory)
+    val handles = spawn_handles()
+    handles.input = redirect_handle(stdin, 0, streams)
+    handles.output = redirect_handle(stdout, 1, streams)
+    handles.error = redirect_handle(stderr, 2, streams)
+    unsafe {
+        // Restrict inheritance to these three handles, even in a host with
+        // other inheritable files or simultaneous redirected launches.
+        var size: uintptr = 0
+        discard InitializeProcThreadAttributeList(null, 1, 0, &size)
+        if (size == 0) throw process_error.start_failed
+        val storage = byte_array(size)
+        val attributes = storage.writable.data as void*
+        if (InitializeProcThreadAttributeList(attributes, 1, 0, &size) == 0) throw process_error.start_failed
+        handles.attributes = storage
+        var list: uintptr[3] = {handles.input, handles.output, handles.error}
+        if (UpdateProcThreadAttribute(attributes, 0, 0x20002, &list[0] as void*, 3 * sizeof(uintptr), null, null) == 0) throw process_error.start_failed
+        var startup = extended_startup(STARTUPINFOW(sizeof(extended_startup) as uint32, null, null, null, 0, 0, 0, 0, 0, 0, 0, 256, 0, 0, null, handles.input, handles.output, handles.error), attributes)
+        var info = PROCESS_INFORMATION(0, 0, 0, 0)
+        var path: view char16* = null
+        if (directory.size() != 0) path = cwd.bytes.data as view void* as view char16*
+        var environment: byte_array? = null
+        var block: void* = null
+        if (keys.size() != 0) {
+            environment = environment_block(keys, values)
+            block = environment!!.writable.data as void*
+        }
+        if (CreateProcessW(null, line.writable.data as void* as char16*, null, null, 1, 0x80400, block, path, &startup.info, &info) == 0) throw process_error.start_failed
+        close_pipe(info.hThread)
+        return native_child(info.dwProcessId, info.hProcess)
+    }
+}

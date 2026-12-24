@@ -1,0 +1,137 @@
+namespace std.io.filesystem
+
+import std.collections
+import std.io.filesystem.syntax
+
+private fun path_byte(s: string_view, i: usize): uint8 {
+    if (i >= s.size()) return 0
+    return s[i]
+}
+
+private fun root_size(s: string_view): usize {
+    if (s.empty()) return 0
+    if (drive(s)) return s.size() > 2 && separator(s[2]) ? 3 : 2
+    if (!separator(s[0])) return 0
+    return unc_root(s)
+}
+
+private fun join_text(base: string_view, child: string_view): string {
+    if (child.empty()) return string(base)
+    if (base.empty() || root_size(child) != 0) return string(child)
+    if (separator(path_byte(base, base.size() - 1)) || (drive(base) && base.size() == 2)) return string(base) + string(child)
+    return string(base) + slash() + string(child)
+}
+
+private fun check_component(s: string_view) {
+    if (s.empty() || s == "." || s == ".." || drive(s)) throw path_error.invalid_component
+    for (var i: usize = 0; i < s.size(); i += 1) {
+        if (separator(s[i]) || s[i] == 0) throw path_error.invalid_component
+    }
+}
+
+enum path_error { invalid_component }
+
+/** An owned lexical path. Construction and transformations never query the filesystem. */
+class path {
+    val text: string
+    val name: string
+    val stem: string
+    /** Last suffix including the dot. A single leading dot does not form an extension. */
+    val extension: string
+    /** Parent spelling. A bare name has parent "." and a root is its own parent. */
+    val parent: string
+
+    path(value: string_view) {
+        this.text = string(value)
+        val root = root_size(value)
+        var end = value.size()
+        while (end > root && separator(path_byte(value, end - 1))) end -= 1
+        var start = end
+        while (start > root && !separator(path_byte(value, start - 1))) start -= 1
+        this.name = string(value.slice(start, end))
+        var dot = end
+        if (end > start && path_byte(value, end - 1) != 46) {
+            var i = end
+            while (i > start + 1) {
+                i -= 1
+                if (path_byte(value, i) == 46) {
+                    dot = i
+                    break
+                }
+            }
+        }
+        this.stem = string(value.slice(start, dot))
+        this.extension = string(value.slice(dot, end))
+        while (start > root && separator(path_byte(value, start - 1))) start -= 1
+        this.parent = start == 0 ? "." : string(value.slice(0, start))
+    }
+
+    /** A rooted child replaces the base. No normalization is implicit. */
+    static fun join(base: string_view, child: string_view): path = path(join_text(base, child))
+    operator /(base: path, child: string_view): path = path.join(base.text, child)
+    operator /(base: path, child: path): path = path.join(base.text, child.text)
+
+    fun is_absolute(): bool {
+        val root = root_size(this.text)
+        return absolute_root(root)
+    }
+
+    fun with_name(value: string_view): path {
+        check_component(value)
+        if (this.name.empty()) throw path_error.invalid_component
+        if (this.parent == ".") return path(value)
+        return path.join(this.parent, value)
+    }
+
+    /** Replace the last suffix with ".ext", or remove it with an empty string. */
+    fun with_extension(value: string_view): path {
+        if (!value.empty() && value[0] != 46) throw path_error.invalid_component
+        return this.with_name(this.stem + string(value))
+    }
+
+    /** Collapse separators, "." and lexical "..". Symlinks are never resolved. */
+    fun normalize(): path {
+        val s = this.text
+        val root = root_size(s)
+        val parts = vector<string>()
+        var i = root
+        while (i < s.size()) {
+            if (separator(s[i])) {
+                i += 1
+                continue
+            }
+            val start = i
+            while (i < s.size() && !separator(s[i])) i += 1
+            val part = string(s.slice(start, i))
+            if (part == ".") continue
+            if (part == "..") {
+                if (!parts.empty() && parts[parts.size() - 1] != "..") {
+                    discard parts.pop_back()
+                    continue
+                }
+                if (root != 0 && !(drive(s) && root == 2)) continue
+            }
+            parts.push_back(part)
+        }
+        var result = string(s.slice(0, root))
+        for (part in parts) result = join_text(result, part)
+        return path(result.empty() ? "." : result)
+    }
+
+    /** Strip a matching lexical ancestor at a component boundary. */
+    fun relative_to(base: path): path {
+        val full = this.normalize().text
+        val prefix = base.normalize().text
+        if (full == prefix) return path(".")
+        if (prefix == "." && root_size(full) == 0) {
+            val escapes = full == ".." || (full.size() >= 3 && full[0] == 46 && full[1] == 46 && separator(full[2]))
+            if (escapes) throw path_error.invalid_component
+            return path(full)
+        }
+        val end = prefix.size()
+        if (end >= full.size() || !full.is_boundary(end) || full.slice(0, end) != prefix) throw path_error.invalid_component
+        if (separator(path_byte(prefix, end - 1))) return path(full.slice(end, full.size()))
+        if (!separator(full[end])) throw path_error.invalid_component
+        return path(full.slice(end + 1, full.size()))
+    }
+}

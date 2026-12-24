@@ -1,0 +1,81 @@
+import std.system.command_line
+import std.system.process
+import std.concurrency.async
+import std.io
+import std.time
+
+extern "C" unsafe fun waitpid(pid: int, status: int*, flags: int): int
+
+private fun release_early(python: string): int {
+    val child = process.start(python, "probe.py", "drop")
+    return child.id as int
+}
+
+private fun failed_launch(): bool {
+    try { discard process.start("./missing", stdin: redirect.pipe, stdout: redirect.pipe, stderr: redirect.pipe) }
+    catch (process_error.start_failed) { return true }
+    return false
+}
+
+async fun main(): awaitable<int> {
+    val python = arguments()[0]
+    val cmd = command(python).arg("../probe.py").arg("env").arg("").arg("a b").arg("q\"uote").arg("hello\\").arg("猫").arg("$HOME;*")
+    discard cmd.working_directory("work here").env("JVAV_TEST", "first").env("JVAV_TEST", "override")
+    if (cmd.output().stdout != "ok" || cmd.output().stdout != "ok") return 1
+
+    val output = process.output(python, "probe.py", "bulk")
+    if (output.exit_code != 29 || output.stdout_bytes.length != 4194304 || output.stderr_bytes.length != 4194304) return 2
+    for (byte in output.stdout_bytes.bytes) if (byte != 97) return 3
+    for (byte in output.stderr_bytes.bytes) if (byte != 98) return 4
+    val binary = process.output(python, "probe.py", "binary")
+    if (binary.stdout_bytes.length != 2) return 5
+    try { discard binary.stdout; return 6 } catch (process_error.invalid_encoding) {}
+
+    // The runner limits open descriptors so even a single leaked pipe per
+    // iteration would exhaust the available descriptors before completion.
+    for (var i = 0; i < 80; i += 1) {
+        if (!failed_launch()) return 7
+        if (!process.output("true").success) return 8
+    }
+    val child = process.start("/bin/cat", stdin: redirect.pipe)
+    val task = child.wait_async()
+    if (await child.wait_async(milliseconds(3))) return 9
+    if (task.done()) return 10
+    child.stdin.close()
+    if (!(await task).success || !child.wait().success) return 11
+    if (!(await process.run_async("true")).success) return 12
+
+    val pid = release_early(python)
+    await sleep(700)
+    unsafe { if (waitpid(pid, null, 1) != -1) return 13 }
+    if (!command("test-runner").arg("-V").env("PATH", "work here").output().success) return 14
+    try { discard process.run("./no-interpreter"); return 15 }
+    catch (process_error.start_failed) {}
+
+    // The second child exits first. A continuously runnable continuation
+    // must not starve notifications for it or accidentally wake the first.
+    val first = process.start("/bin/cat", stdin: redirect.pipe)
+    val second = process.start("/bin/cat", stdin: redirect.pipe)
+    val pending = first.wait_async()
+    val other = second.wait_async()
+    val timed = second.wait_async(seconds(5))
+    second.stdin.close()
+    while (!other.done()) await yield_now()
+    if (pending.done() || !(await timed) || !(await other).success) return 16
+    first.stdin.close()
+    if (!first.wait().success || !(await pending).success) return 17
+
+    // Removing the final subscriber must close the native registration.
+    // Repeat on a single live PID under the descriptor limit, then rearm.
+    val blocked = process.start("/bin/cat", stdin: redirect.pipe)
+    for (var i = 0; i < 64; i += 1) {
+        if (await blocked.wait_async(milliseconds(1))) return 18
+    }
+    val again = blocked.wait_async(seconds(5))
+    blocked.stdin.close()
+    if (!(await again) || !(await blocked.wait_async()).success) return 19
+    for (var i = 0; i < 64; i += 1) {
+        if (!(await process.run_async("true")).success) return 20
+    }
+    return 0
+}

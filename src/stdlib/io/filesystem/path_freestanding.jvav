@@ -1,0 +1,8 @@
+// jvav:target freestanding
+namespace std.io.filesystem.syntax
+
+fun separator(c: uint8): bool = c == 47
+fun drive(s: string_view): bool = false
+fun slash(): string = "/"
+fun absolute_root(size: usize): bool = size != 0
+fun unc_root(s: string_view): usize = 1

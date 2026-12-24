@@ -1,0 +1,191 @@
+namespace stdlib_tests.compression
+
+import std.io.compression
+import std.memory
+import std.memory.buffer
+import std.testing
+
+private fun round_trip(format: compression_format, level: int) {
+    val input = byte_array(33001)
+    for (var i: usize = 0; i < input.length; i += 1) input.writable[i] = (i * i + i / 16000) as uint8
+    val encoded = compress(input.bytes, format, level)
+    if (level != 0) assert_true(encoded.length < input.length)
+    val plain = decompress(encoded.bytes, format, limit: input.length)
+    assert_equals(input.length, plain.length)
+    for (var i: usize = 0; i < input.length; i += 1) assert_equals(input.bytes[i], plain.bytes[i])
+    try {
+        discard decompress(encoded.bytes, format, limit: input.length - 1)
+        fail()
+    } catch (compression_error.limit_exceeded) {}
+    try {
+        discard decompress(encoded.bytes.subspan(0, encoded.length - 1), format)
+        fail()
+    } catch (compression_error.invalid_input) {}
+}
+
+[test]
+fun round_trips_across_blocks_and_checks_exact_limits() {
+    round_trip(compression_format.zlib, -1)
+    round_trip(compression_format.gzip, 9)
+    round_trip(compression_format.raw_deflate, 0)
+}
+
+[test]
+fun zero_length_and_short_destinations() {
+    val empty = byte_array(0)
+    val encoded = compress(empty.bytes)
+    val plain = decompress(encoded.bytes, limit: 0)
+    assert_equals(0 as usize, plain.length)
+    val work = byte_array(compression_workspace_size)
+    try {
+        discard compress(empty.writable, empty.bytes, work.writable)
+        fail()
+    } catch (compression_error.limit_exceeded) {}
+    try {
+        discard compress(empty.bytes, level: 10)
+        fail()
+    } catch (compression_error.invalid_level) {}
+    try {
+        discard compress(empty.writable, empty.bytes, empty.writable)
+        fail()
+    } catch (compression_error.workspace_too_small) {}
+}
+
+[test]
+fun dynamic_alphabet_and_overlapping_matches_across_one_byte_chunks() {
+    // A zlib-generated dynamic block expanding to 4096 copies of 'A'.
+    val encoded: uint8[28] = {120, 218, 237, 193, 1, 13, 0, 0, 0, 194, 160, 108, 239, 95, 202, 30, 14, 40, 0, 0, 0, 224, 221, 0, 255, 173, 16, 61}
+    val input = span<view uint8>(encoded)
+    val history = byte_array(decompression_workspace_size)
+    var decoder = decompressor(compression_format.zlib, 4096)
+    var output: uint8[1] = {}
+    var read: usize = 0
+    var written: usize = 0
+    while (true) {
+        val n: usize = read < input.length ? 1 : 0
+        val part = decoder.process(span<uint8>(output), input.subspan(read, n), history.writable, read + n == input.length)
+        read += part.consumed
+        written += part.written
+        if (part.written != 0) assert_equals(65 as uint8, output[0])
+        if (part.status == compression_status.finished) break
+        assert_true(part.status == compression_status.need_input || part.status == compression_status.need_output)
+        assert_true(part.consumed + part.written > 0)
+    }
+    assert_equals(input.length, read)
+    assert_equals(4096 as usize, written)
+}
+
+[test]
+fun drains_gzip_and_preserves_trailing_input() {
+    val raw: string_view = "hello hello hello"
+    val input = raw.as_bytes()
+    val work = byte_array(compression_workspace_size)
+    val encoded = byte_array(100)
+    var encoder = compressor(compression_format.gzip)
+    var read: usize = 0
+    var written: usize = 0
+    while (true) {
+        val n: usize = read < input.length ? 1 : 0
+        val part = encoder.process(encoded.writable.subspan(written, 1), input.subspan(read, n), work.writable, read + n == input.length)
+        read += part.consumed
+        written += part.written
+        if (part.status == compression_status.finished) break
+        assert_true(part.status == compression_status.need_input || part.status == compression_status.need_output)
+        assert_true(part.consumed + part.written > 0)
+    }
+    val data = encoded.bytes.subspan(0, written + 1)
+    val plain = byte_array(input.length)
+    var decoder = decompressor(compression_format.gzip)
+    val step = decoder.process(plain.writable, data, work.writable, true)
+    assert_true(step.status == compression_status.finished)
+    assert_equals(written, step.consumed)
+    assert_equals(input.length, step.written)
+    assert_true(plain.as_string() == raw)
+    try {
+        discard decompress(data, compression_format.gzip)
+        fail()
+    } catch (compression_error.invalid_input) {}
+    encoded.writable[written - 8] ^= 1
+    try {
+        discard decompress(encoded.bytes.subspan(0, written), compression_format.gzip)
+        fail()
+    } catch (compression_error.invalid_input) {}
+}
+
+[test]
+fun raw_end_marker_leaves_the_following_byte_unconsumed() {
+    // Six nine-bit literals leave the entire seven-bit end marker buffered.
+    val data: uint8[9] = {59, 113, 242, 212, 233, 51, 103, 1, 255}
+    val work = byte_array(decompression_workspace_size)
+    var decoder = decompressor(compression_format.raw_deflate)
+    var out: uint8[6] = {}
+    val step = decoder.process(span<uint8>(out), span<view uint8>(data), work.writable, true)
+    assert_true(step.status == compression_status.finished)
+    assert_equals(8 as usize, step.consumed)
+    assert_equals(6 as usize, step.written)
+    for (var i: usize = 0; i < 6; i += 1) assert_equals((200 + i) as uint8, span<uint8>(out)[i])
+}
+
+[test]
+fun resumes_a_match_across_the_history_wrap_and_current_output() {
+    // zlib level 6, "abcdefghijk" repeated 3020 times. Resume a distance-11
+    // match three bytes into the next lap of the history ring.
+    val data: uint8[99] = {
+        120, 156, 237, 198, 183, 13, 0, 32, 12, 0, 176, 91, 3, 161, 133, 255,
+        119, 238, 64, 178, 39, 71, 235, 57, 230, 218, 167, 110, 168,
+        170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170,
+        170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170,
+        170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170,
+        170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170,
+        254, 218, 7, 228, 20, 183, 22
+    }
+    val src = span<view uint8>(data)
+    val work = byte_array(decompression_workspace_size)
+    val first = byte_array(32771)
+    val last = byte_array(449)
+    var decoder = decompressor(compression_format.zlib, 33220)
+    val a = decoder.process(first.writable, src, work.writable, true)
+    assert_true(a.status == compression_status.need_output)
+    assert_equals(first.length, a.written)
+    val b = decoder.process(last.writable, src.subspan(a.consumed, src.length - a.consumed), work.writable, true)
+    assert_true(b.status == compression_status.finished)
+    assert_equals(src.length, a.consumed + b.consumed)
+    assert_equals(last.length, b.written)
+    for (var i: usize = 0; i < b.written; i += 1) assert_equals((97 + (a.written + i) % 11) as uint8, last.bytes[i])
+}
+
+[test]
+fun stored_blocks_stop_at_the_limit_before_writing_an_extra_byte() {
+    val input = byte_array(8193)
+    for (var i: usize = 0; i < input.length; i += 1) input.writable[i] = 255
+    val encoded = compress(input.bytes, level: 0)
+    val output = byte_array(input.length)
+    var decoder = decompressor(compression_format.zlib, 8192)
+    val result = decoder.decode_all(output.writable, encoded.bytes)
+    assert_true(result.status == compression_status.limit_exceeded)
+    assert_equals(8192 as usize, result.written)
+    assert_equals(255 as uint8, output.bytes[8191])
+    assert_equals(0 as uint8, output.bytes[8192])
+}
+
+private fun reject(data: span<view uint8>) {
+    var out: uint8[32] = {}
+    try {
+        discard decompress(span<uint8>(out), data, compression_format.raw_deflate)
+        fail()
+    } catch (compression_error.invalid_input) {}
+}
+
+[test]
+fun rejects_reserved_blocks_bad_lengths_impossible_distances_and_truncated_trees() {
+    val reserved: uint8[1] = {7}
+    val bad_size: uint8[5] = {1, 0, 0, 0, 0}
+    val bad_distance: uint8[3] = {3, 2, 0}
+    val incomplete: uint8[4] = {5, 0, 0, 0}
+    val oversubscribed: uint8[4] = {5, 0, 146, 4}
+    reject(span<view uint8>(reserved))
+    reject(span<view uint8>(bad_size))
+    reject(span<view uint8>(bad_distance))
+    reject(span<view uint8>(incomplete))
+    reject(span<view uint8>(oversubscribed))
+}

@@ -1,0 +1,457 @@
+namespace std.io.compression
+
+import std.memory
+import std.io.compression.detail
+
+constexpr val compression_workspace_size: usize = 98336
+
+private fun word_at(work: span<uint8>, base: usize, index: int): int {
+    val i = base + index as usize * 2
+    return work[i] as int | (work[i + 1] as int << 8)
+}
+
+private fun put_word(work: span<uint8>, base: usize, index: int, value: int) {
+    val i = base + index as usize * 2
+    work[i] = value as uint8
+    work[i + 1] = (value >> 8) as uint8
+}
+
+private fun reverse_code(code: int, width: int): int {
+    var bits = code
+    var result = 0
+    for (var i = 0; i < width; i += 1) {
+        result = result * 2 + (bits & 1)
+        bits >>= 1
+    }
+    return result
+}
+
+private fun length_index(length: int): int {
+    if (length == 258) return 28
+    var i = 0
+    while (i < 27 && length >= length_base(i + 1)) i += 1
+    return i
+}
+
+private fun distance_index(distance: int): int {
+    var i = 0
+    while (i < 29 && distance >= distance_base(i + 1)) i += 1
+    return i
+}
+
+/**
+ * Incremental encoder. Calls borrow the same exclusive workspace until the
+ * final output drains. A level of zero stores bytes. Higher levels search
+ * more candidates in each hash chain. The default (-1) uses level six.
+ */
+struct compressor(private val format: compression_format = compression_format.zlib, private val level: int = -1) {
+    private var frequencies: uint16[335] = {}
+    private var widths: uint8[335] = {}
+    private var runs: int = 0
+    private var literals: int = 0
+    private var distances: int = 0
+    private var alphabet: int = 0
+
+    private var checksum: uint32 = 1
+    private var size: uint32 = 0
+    private var used: int = 0
+    private var tokens: int = 0
+    private var queued: usize = 0
+    private var sent: usize = 0
+    private var bits: int = 0
+    private var available: int = 0
+    private var started: bool = false
+    private var last: bool = false
+
+    private mut fun reset() {
+        val freq = span<uint16>(this.frequencies)
+        for (var i: usize = 0; i < freq.length; i += 1) freq[i] = 0
+        freq[256] = 1
+        this.runs = 0
+    }
+
+    // Build a bounded tree. Halving positive weights with upward rounding
+    // preserves the alphabet and eventually gives an equal-weight tree.
+    private mut fun build(work: span<uint8>, start: int, count: int, maximum: int): int {
+        val freq = span<view uint16>(this.frequencies)
+        val widths = span<uint8>(this.widths)
+        var weights: uint16[572] = {}
+        var parents: uint16[572] = {}
+        val weight = span<uint16>(weights)
+        val parent = span<uint16>(parents)
+        var shift = 0
+        var used = 0
+        while (true) {
+            var live = 0
+            for (var i = 0; i < count; i += 1) {
+                val f = freq[(start + i) as usize] as int
+                weight[i as usize] = ((f + (1 << shift) - 1) >> shift) as uint16
+                if (f != 0) live += 1
+            }
+            // A complete code-length alphabet needs at least two leaves.
+            for (var i: usize = 0; live < 2; i += 1) {
+                if (weight[i] == 0) {
+                    weight[i] = 1
+                    live += 1
+                }
+            }
+            var next = count
+            while (live > 1) {
+                var a = -1
+                var b = -1
+                for (var i = 0; i < next; i += 1) {
+                    val f = weight[i as usize]
+                    if (f == 0) continue
+                    if (a < 0 || f < weight[a as usize]) {
+                        b = a
+                        a = i
+                    } else if (b < 0 || f < weight[b as usize]) b = i
+                }
+                weight[next as usize] = weight[a as usize] + weight[b as usize]
+                weight[a as usize] = 0
+                weight[b as usize] = 0
+                parent[a as usize] = next as uint16
+                parent[b as usize] = next as uint16
+                next += 1
+                live -= 1
+            }
+            // Parents always have larger indices than their children.
+            weight[(next - 1) as usize] = 0
+            var deepest = 0
+            used = 0
+            for (var i = next - 2; i >= 0; i -= 1) {
+                if (i < count && freq[(start + i) as usize] == 0 && parent[i as usize] == 0) {
+                    widths[(start + i) as usize] = 0
+                    continue
+                }
+                val depth = weight[parent[i as usize] as usize] as int + 1
+                weight[i as usize] = depth as uint16
+                if (i >= count) continue
+                if (depth > deepest) deepest = depth
+                if (used == 0) used = i + 1
+                widths[(start + i) as usize] = depth as uint8
+            }
+            if (deepest <= maximum) break
+            shift += 1
+        }
+        var code = 0
+        for (var width = 1; width <= maximum; width += 1) {
+            code <<= 1
+            for (var i = start; i < start + used; i += 1) {
+                if (widths[i as usize] as int != width) continue
+                put_word(work, links_start, i, reverse_code(code, width))
+                code += 1
+            }
+        }
+        return used
+    }
+
+    private mut fun add_run(work: span<uint8>, symbol: int, extra: int) {
+        work[runs_start + this.runs as usize] = symbol as uint8
+        work[extras_start + this.runs as usize] = extra as uint8
+        span<uint16>(this.frequencies)[(alphabet_start + symbol) as usize] += 1
+        this.runs += 1
+    }
+
+    private mut fun encode_run(work: span<uint8>, value: int, count: int) {
+        var n = count
+        if (value != 0) {
+            this.add_run(work, value, 0)
+            n -= 1
+        }
+        while (n >= 3) {
+            if (value != 0) {
+                val step = n > 6 ? 6 : n
+                this.add_run(work, 16, step - 3)
+                n -= step
+            } else if (n >= 11) {
+                val step = n > 138 ? 138 : n
+                this.add_run(work, 18, step - 11)
+                n -= step
+            } else {
+                this.add_run(work, 17, n - 3)
+                n = 0
+            }
+        }
+        while (n > 0) {
+            this.add_run(work, value, 0)
+            n -= 1
+        }
+    }
+
+    private mut fun prepare(work: span<uint8>) {
+        this.literals = this.build(work, 0, 286, 15)
+        this.distances = this.build(work, distance_start, 30, 15)
+        val sizes = span<view uint8>(this.widths)
+        var last = -1
+        var run = 0
+        for (var i = 0; i < this.literals + this.distances; i += 1) {
+            val index = i < this.literals ? i : distance_start + i - this.literals
+            val width = sizes[index as usize] as int
+            if (width != last) {
+                if (run != 0) this.encode_run(work, last, run)
+                last = width
+                run = 0
+            }
+            run += 1
+        }
+        this.encode_run(work, last, run)
+        discard this.build(work, alphabet_start, 19, 7)
+        this.alphabet = 19
+        while (this.alphabet > 4 && sizes[316 + code_order(this.alphabet - 1)] == 0) this.alphabet -= 1
+    }
+
+    // Costs exclude the common three-bit block prefix.
+    private view fun cost(dynamic_tree: bool): int {
+        val freq = span<view uint16>(this.frequencies)
+        val sizes = span<view uint8>(this.widths)
+        var total = 0
+        for (var i = 0; i < alphabet_start; i += 1) {
+            if (freq[i as usize] == 0) continue
+            var width = i < distance_start ? fixed_length(i) : 5
+            if (dynamic_tree) width = sizes[i as usize] as int
+            if (i >= distance_start) width += distance_bits(i - distance_start)
+            else if (i >= 257) width += length_bits(i - 257)
+            total += width * freq[i as usize] as int
+        }
+        if (dynamic_tree) {
+            total += 14 + this.alphabet * 3
+            for (var i: usize = 316; i < 335; i += 1) total += sizes[i] as int * freq[i] as int
+            total += freq[332] as int * 2 + freq[333] as int * 3 + freq[334] as int * 7
+        }
+        return total
+    }
+
+    private mut fun byte_out(work: span<uint8>, n: uint8) {
+        work[pending_start + this.queued] = n
+        this.queued += 1
+    }
+
+    private mut fun put(work: span<uint8>, n: int, width: int) {
+        this.bits |= n << this.available
+        this.available += width
+        while (this.available >= 8) {
+            this.byte_out(work, this.bits as uint8)
+            this.bits >>= 8
+            this.available -= 8
+        }
+    }
+
+    private mut fun align_byte(work: span<uint8>) {
+        if (this.available != 0) this.put(work, 0, 8 - this.available)
+    }
+
+    private mut fun begin_stream(work: span<uint8>) {
+        this.started = true
+        if (this.format == compression_format.zlib) {
+            this.byte_out(work, 120)
+            var flag: uint8 = 156
+            if (this.level >= 0 && this.level < 2) flag = 1
+            else if (this.level >= 2 && this.level < 6) flag = 94
+            else if (this.level > 6) flag = 218
+            this.byte_out(work, flag)
+        } else if (this.format == compression_format.gzip) {
+            this.checksum = 0xffffffff
+            this.byte_out(work, 31)
+            this.byte_out(work, 139)
+            this.byte_out(work, 8)
+            for (var i = 0; i < 6; i += 1) this.byte_out(work, 0)
+            this.byte_out(work, 255)
+        }
+    }
+
+    private mut fun end_stream(work: span<uint8>) {
+        this.align_byte(work)
+        if (this.format == compression_format.zlib) {
+            for (var i = 24; i >= 0; i -= 8) this.byte_out(work, (this.checksum >> i) as uint8)
+        } else if (this.format == compression_format.gzip) {
+            for (var i = 0; i < 32; i += 8) this.byte_out(work, (~this.checksum >> i) as uint8)
+            for (var i = 0; i < 32; i += 8) this.byte_out(work, (this.size >> i) as uint8)
+        }
+    }
+
+    private mut fun tokenize(work: span<uint8>) {
+        // Links use position + 1. A zero ends the chain. Build all links
+        // first, including positions inside matches, then reuse head storage.
+        for (var i = 0; i < block_size; i += 1) put_word(work, heads_start, i, 0)
+        for (var i = 0; i + 2 < this.used; i += 1) {
+            val pos = i as usize
+            val key = ((work[pos] as int * 251 + work[pos + 1] as int) * 251 + work[pos + 2] as int) & 16383
+            put_word(work, links_start, i, word_at(work, heads_start, key))
+            put_word(work, heads_start, key, i + 1)
+        }
+        this.reset()
+        this.tokens = 0
+        val freq = span<uint16>(this.frequencies)
+        val depth = 1 << (this.level == -1 ? 6 : this.level)
+        var pos = 0
+        while (pos < this.used) {
+            var best = 2
+            var distance = 0
+            val end = this.used - pos < 258 ? this.used - pos : 258
+            if (end >= 3) {
+                var prev = word_at(work, links_start, pos) - 1
+                var budget = depth
+                while (prev >= 0 && budget != 0) {
+                    if (work[(prev + best) as usize] == work[(pos + best) as usize]) {
+                        var n = 0
+                        while (n < end && work[(prev + n) as usize] == work[(pos + n) as usize]) n += 1
+                        if (n > best) {
+                            best = n
+                            distance = pos - prev
+                            if (best == end) break
+                        }
+                    }
+                    prev = word_at(work, links_start, prev) - 1
+                    budget -= 1
+                }
+            }
+            if (distance == 0) {
+                val literal = work[pos as usize] as int
+                put_word(work, heads_start, this.tokens, literal)
+                this.tokens += 1
+                freq[literal as usize] += 1
+                pos += 1
+            } else {
+                put_word(work, heads_start, this.tokens, 256 + best)
+                put_word(work, heads_start, this.tokens + 1, distance)
+                this.tokens += 2
+                freq[(257 + length_index(best)) as usize] += 1
+                freq[(distance_start + distance_index(distance)) as usize] += 1
+                pos += best
+            }
+        }
+    }
+
+    private mut fun write_code(work: span<uint8>, index: int, dynamic_tree: bool) {
+        if (dynamic_tree) {
+            val code = word_at(work, links_start, index)
+            val width = span<view uint8>(this.widths)[index as usize]
+            this.put(work, code, width as int)
+        } else if (index >= distance_start) {
+            this.put(work, reverse_code(index - distance_start, 5), 5)
+        } else {
+            val width = fixed_length(index)
+            var code = index - 256
+            if (index < 144) code = index + 48
+            else if (index < 256) code = index + 256
+            else if (index >= 280) code = index - 88
+            this.put(work, reverse_code(code, width), width)
+        }
+    }
+
+    private mut fun write_alphabet(work: span<uint8>) {
+        this.put(work, this.literals - 257, 5)
+        this.put(work, this.distances - 1, 5)
+        this.put(work, this.alphabet - 4, 4)
+        for (var i = 0; i < this.alphabet; i += 1) {
+            val width = span<view uint8>(this.widths)[316 + code_order(i)]
+            this.put(work, width as int, 3)
+        }
+        for (var i = 0; i < this.runs; i += 1) {
+            val symbol = work[runs_start + i as usize] as int
+            this.write_code(work, alphabet_start + symbol, true)
+            if (symbol >= 16) {
+                val extra = work[extras_start + i as usize] as int
+                this.put(work, extra, symbol == 16 ? 2 : (symbol == 17 ? 3 : 7))
+            }
+        }
+    }
+
+    private mut fun write_tokens(work: span<uint8>, dynamic_tree: bool) {
+        var i = 0
+        while (i < this.tokens) {
+            val token = word_at(work, heads_start, i)
+            i += 1
+            if (token < 256) {
+                this.write_code(work, token, dynamic_tree)
+                continue
+            }
+            val length = token - 256
+            val distance = word_at(work, heads_start, i)
+            i += 1
+            val l = length_index(length)
+            val d = distance_index(distance)
+            this.write_code(work, 257 + l, dynamic_tree)
+            this.put(work, length - length_base(l), length_bits(l))
+            this.write_code(work, distance_start + d, dynamic_tree)
+            this.put(work, distance - distance_base(d), distance_bits(d))
+        }
+        this.write_code(work, 256, dynamic_tree)
+    }
+
+    private mut fun block(work: span<uint8>, final_block: bool) {
+        this.last = final_block
+        this.put(work, final_block ? 1 : 0, 1)
+        var kind = 0
+        if (this.level != 0) {
+            this.tokenize(work)
+            val stored = this.used * 8 + 32 + ((14 - this.available) % 8)
+            val fixed = this.cost(false)
+            if (fixed <= stored) kind = 1
+            if (this.used >= 32) {
+                this.prepare(work)
+                val size = this.cost(true)
+                if (size < fixed && size <= stored) kind = 2
+            }
+        }
+        this.put(work, kind, 2)
+        if (kind == 0) {
+            this.align_byte(work)
+            this.put(work, this.used, 16)
+            this.put(work, 65535 - this.used, 16)
+            for (var i = 0; i < this.used; i += 1) this.byte_out(work, work[i as usize])
+        } else {
+            if (kind == 2) this.write_alphabet(work)
+            this.write_tokens(work, kind == 2)
+        }
+        this.used = 0
+        if (final_block) this.end_stream(work)
+    }
+
+    /** Set finish for the last input and keep it set while draining the remaining output. */
+    noalloc noexcept mut fun process(dst: span<uint8>, src: span<view uint8>, work: span<uint8>, finish: bool = false): compression_progress {
+        if (work.length < compression_workspace_size) return compression_progress(0, 0, compression_status.workspace_too_small)
+        if (this.level < -1 || this.level > 9) return compression_progress(0, 0, compression_status.invalid_level)
+        if (!this.started) this.begin_stream(work)
+        var read: usize = 0
+        var written: usize = 0
+        while (true) {
+            if (this.sent < this.queued) {
+                val pending = this.queued - this.sent
+                val n = pending < dst.length - written ? pending : dst.length - written
+                if (n != 0) unsafe { copy_bytes(&dst.data[written], &work.data[pending_start + this.sent], n) }
+                written += n
+                this.sent += n
+                if (this.sent < this.queued) return compression_progress(read, written, compression_status.need_output)
+            }
+            this.sent = 0
+            this.queued = 0
+            if (this.last) return compression_progress(read, written, compression_status.finished)
+            if (read < src.length) {
+                val room = (block_size - this.used) as usize
+                val n = room < src.length - read ? room : src.length - read
+                val chunk = src.subspan(read, n)
+                unsafe { copy_bytes(&work.data[this.used as usize], chunk.data, n) }
+                if (this.format == compression_format.gzip) this.checksum = update_crc(this.checksum, chunk)
+                else if (this.format == compression_format.zlib) this.checksum = update_adler(this.checksum, chunk)
+                this.used += n as int
+                this.size += n as uint32
+                read += n
+            }
+            val end = finish && read == src.length
+            if (this.used < block_size && !end) return compression_progress(read, written, compression_status.need_input)
+            this.block(work, end)
+        }
+    }
+}
+
+/** Compresses into a disjoint destination with caller-provided scratch space. */
+noalloc fun compress(dst: span<uint8>, src: span<view uint8>, work: span<uint8>, format: compression_format = compression_format.zlib, level: int = -1): usize {
+    var encoder = compressor(format, level)
+    val result = encoder.process(dst, src, work, true)
+    if (result.status == compression_status.workspace_too_small) throw compression_error.workspace_too_small
+    if (result.status == compression_status.invalid_level) throw compression_error.invalid_level
+    if (result.status != compression_status.finished) throw compression_error.limit_exceeded
+    return result.written
+}
