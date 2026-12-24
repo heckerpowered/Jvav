@@ -1,0 +1,14 @@
+import std.build
+import std.build.artifacts
+import std.build.images
+
+fun build(context: build_context): project {
+    val app = project("mini_os")
+    if (context.uefi) return app
+
+    val esp = fat16_image()
+    esp.add("EFI/BOOT/BOOTX64.EFI", context.executable("BOOTX64.EFI", target: "x86_64_uefi"))
+    esp.add("EFI/BOOT/BOOTAA64.EFI", context.executable("BOOTAA64.EFI", target: "aarch64_uefi"))
+    try app.install(iso9660(esp), "Hello-Jvav.iso")
+    return app
+}

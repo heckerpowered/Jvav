@@ -1,5 +1,5 @@
 #if !target.uefi
-#error "Build mini-os for a UEFI target"
+#error "Build mini-os with --target x86_64_uefi or --target aarch64_uefi"
 #endif
 import std.system.uefi
 #if target.x86_64
