@@ -1,0 +1,50 @@
+namespace std.utility.uuid
+
+import std.memory
+import std.memory.buffer
+import std.text.ascii
+
+enum uuid_error { invalid_text, random_failed }
+
+/** RFC 9562 UUID in network order, most significant 64 bits first. */
+struct uuid(val high: uint64, val low: uint64) {
+    fun version(): int = ((this.high >> 12) & 15) as int
+    fun is_nil(): bool = this.high == 0 && this.low == 0
+
+    /** Reads 8-4-4-4-12 hexadecimal digits. Either letter case is accepted. */
+    static fun parse(text: string_view): uuid {
+        if (text.size() != 36) throw uuid_error.invalid_text
+        var a: uint64 = 0
+        var b: uint64 = 0
+        for (var i: usize = 0; i < text.size(); i += 1) {
+            if (i == 8 || i == 13 || i == 18 || i == 23) {
+                if (text[i] != 45) throw uuid_error.invalid_text
+                continue
+            }
+            val digit = hex_value(text[i] as int)
+            if (digit < 0) throw uuid_error.invalid_text
+            if (i < 18) a = (a << 4) | digit as uint64
+            else b = (b << 4) | digit as uint64
+        }
+        return uuid(a, b)
+    }
+
+    fun to_string(): string {
+        val out = byte_array(36)
+        val digits: string_view = "0123456789abcdef"
+        var word = this.high
+        for (var i: usize = 0; i < 36; i += 1) {
+            if (i == 8 || i == 13 || i == 18 || i == 23) {
+                out.writable[i] = 45
+                if (i == 18) word = this.low
+            } else {
+                out.writable[i] = digits[(word >> 60) as usize]
+                word <<= 4
+            }
+        }
+        return out.as_string()
+    }
+}
+
+operator ==(a: uuid, b: uuid): bool = a.high == b.high && a.low == b.low
+operator <(a: uuid, b: uuid): bool = a.high < b.high || (a.high == b.high && a.low < b.low)

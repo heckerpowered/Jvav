@@ -1,0 +1,110 @@
+namespace stdlib_tests.time
+
+import std.time
+import std.io
+import std.io.buffer
+import std.concurrency.async
+import std.testing
+
+[test]
+fun duration_units_and_arithmetic() {
+    constexpr val limit = seconds(5) + milliseconds(500)
+    assert_true(limit.nanoseconds == 5500000000)
+    assert_true(limit.seconds_f64 == 5.5)
+    assert_true(limit.milliseconds == 5500)
+    assert_true((-limit).seconds == -5)
+    assert_true(days(1) == hours(24))
+    assert_true((hours(1) + minutes(30)).minutes == 90)
+    assert_true(minutes(1) / 60 == seconds(1))
+    assert_true(2 * limit == limit * 2)
+    assert_true(microseconds(1) > nanoseconds(999))
+    assert_true(nanoseconds(-5) / 2 == nanoseconds(-2))
+}
+
+[test]
+fun checked_intervals_do_not_wrap() {
+    val low = nanoseconds(int64.min_value)
+    val high = nanoseconds(int64.max_value)
+    try { discard -low; fail() } catch (time_error.overflow) {}
+    try { discard low / -1; fail() } catch (time_error.overflow) {}
+    try { discard high / 0; fail() } catch (time_error.division_by_zero) {}
+    try { discard high + nanoseconds(1); fail() } catch (time_error.overflow) {}
+    try { discard low - nanoseconds(1); fail() } catch (time_error.overflow) {}
+    try { discard high * 2; fail() } catch (time_error.overflow) {}
+    try { discard days(int64.max_value); fail() } catch (time_error.overflow) {}
+}
+
+[test]
+fun unix_components_normalize_across_the_epoch() {
+    val epoch = timestamp.from_unix_seconds(0)
+    val prior = epoch - nanoseconds(1)
+    assert_true(prior.unix_seconds == -1 && prior.nanosecond == 999999999)
+    assert_true(prior.unix_milliseconds == -1)
+    assert_true(prior < epoch && prior + nanoseconds(1) == epoch)
+    assert_true(epoch - prior == nanoseconds(1))
+    assert_true(timestamp.from_unix_milliseconds(int64.min_value).unix_milliseconds == int64.min_value)
+    assert_true(timestamp.from_unix_milliseconds(int64.max_value).unix_milliseconds == int64.max_value)
+    val low = nanoseconds(int64.min_value)
+    assert_true(epoch - (epoch - low) == low)
+    val last = timestamp.from_unix_seconds(int64.max_value, 999999999)
+    try { discard last + nanoseconds(1); fail() } catch (time_error.overflow) {}
+    try { discard last - epoch; fail() } catch (time_error.overflow) {}
+    try { discard last.unix_milliseconds; fail() } catch (time_error.overflow) {}
+    try { discard timestamp.from_unix_seconds(0, -1); fail() } catch (time_error.invalid_nanoseconds) {}
+    try { discard timestamp.from_unix_seconds(0, 1000000000); fail() } catch (time_error.invalid_nanoseconds) {}
+}
+
+[test]
+fun monotonic_deadlines_and_stopwatch_state() {
+    val start = instant.now()
+    val deadline = start - seconds(1)
+    assert_true(start - deadline == seconds(1))
+    assert_true(deadline.expired() && deadline.remaining() == nanoseconds(0))
+    assert_true(start.elapsed() >= nanoseconds(0))
+    val watch = stopwatch()
+    assert_false(watch.is_running)
+    watch.start()
+    watch.start()
+    watch.stop()
+    val frozen = watch.elapsed
+    watch.stop()
+    assert_true(watch.elapsed == frozen)
+    watch.start()
+    assert_true(watch.elapsed >= frozen)
+    watch.restart()
+    assert_true(watch.is_running)
+    watch.reset()
+    assert_true(!watch.is_running && watch.elapsed == nanoseconds(0))
+    assert_true(timestamp.now().nanosecond >= 0)
+}
+
+[test]
+fun time_values_print_into_a_fixed_buffer() {
+    val buffer = memory_buffer(64)
+    val expected: string_view = "1.5s 42µs 1969-12-31T23:59:59.999Z"
+    assert_true(buffer.print(milliseconds(1500), " ", microseconds(42), " ", timestamp.from_unix_milliseconds(-1)))
+    assert_true(buffer.size == expected.size())
+    val bytes = buffer.bytes
+    for (var i: usize = 0; i < expected.size(); i += 1) {
+        if (i >= bytes.length) fail()
+        assert_true(bytes[i] == expected[i])
+    }
+    val short_buffer = memory_buffer(2)
+    assert_false(short_buffer.print(milliseconds(123)))
+    assert_true(short_buffer.size == 0)
+}
+
+private var completed = false
+
+private async fun immediate() {
+    await sleep(0)
+    await sleep(nanoseconds(-1))
+    await sleep(milliseconds(0))
+    completed = true
+}
+
+[test]
+fun nonpositive_delays_complete_inline() {
+    discard immediate()
+    assert_true(completed)
+}

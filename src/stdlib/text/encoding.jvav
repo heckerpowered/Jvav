@@ -1,0 +1,196 @@
+namespace std.text.encoding
+
+import std.memory
+import std.memory.buffer
+import std.text.ascii
+import std.text.utf8
+import std.runtime
+
+enum encoding_error { invalid_hex, invalid_base64, invalid_unicode }
+
+/** RFC 4648 hexadecimal. Output is lowercase. Input must contain complete pairs. */
+class hex_encoding {
+    static fun encode(data: span<view uint8>): string {
+        if (data.length > usize.max_value / 2) fastfail()
+        val out = byte_array(data.length * 2)
+        val digits: string_view = "0123456789abcdef"
+        for (var i: usize = 0; i < data.length; i += 1) {
+            out.writable[2 * i] = digits[(data[i] >> 4) as usize]
+            out.writable[2 * i + 1] = digits[(data[i] & 15) as usize]
+        }
+        return out.as_string()
+    }
+
+    static fun decode(text: string_view): byte_array {
+        if (text.size() % 2 != 0) throw encoding_error.invalid_hex
+        val out = byte_array(text.size() / 2)
+        for (var i: usize = 0; i < text.size(); i += 2) {
+            val a = hex_value(text[i] as int)
+            if (i + 1 >= text.size()) throw encoding_error.invalid_hex
+            val b = hex_value(text[i + 1] as int)
+            if (a < 0 || b < 0) throw encoding_error.invalid_hex
+            out.writable[i / 2] = (a * 16 + b) as uint8
+        }
+        return out
+    }
+}
+
+private fun encode64(data: span<view uint8>, alphabet: string_view, padded: bool): string {
+    if (data.length > usize.max_value / 4 * 3) fastfail()
+    val tail = data.length % 3
+    var length = data.length / 3 * 4
+    if (tail != 0) {
+        if (padded) length += 4
+        else length += tail + 1
+    }
+    val out = byte_array(length)
+    var bits: uint32 = 0
+    var count = 0
+    var pos: usize = 0
+    for (var i: usize = 0; i < data.length; i += 1) {
+        bits = (bits << 8) | data[i] as uint32
+        count += 8
+        while (count >= 6) {
+            count -= 6
+            val index = ((bits >> count) & 63) as usize
+            if (index >= alphabet.size()) fastfail()
+            out.writable[pos] = alphabet[index]
+            pos += 1
+        }
+    }
+    if (count != 0) {
+        val index = ((bits << (6 - count)) & 63) as usize
+        if (index >= alphabet.size()) fastfail()
+        out.writable[pos] = alphabet[index]
+        pos += 1
+    }
+    while (pos < length) {
+        out.writable[pos] = 61
+        pos += 1
+    }
+    return out.as_string()
+}
+
+private fun digit64(c: int, url: bool): int {
+    if (c >= 65 && c <= 90) return c - 65
+    if (c >= 97 && c <= 122) return c - 71
+    if (c >= 48 && c <= 57) return c + 4
+    if (c == (url ? 45 : 43)) return 62
+    if (c == (url ? 95 : 47)) return 63
+    throw encoding_error.invalid_base64
+}
+
+private fun decode64(text: string_view, url: bool): byte_array {
+    var end = text.size()
+    if (!url) {
+        if (end % 4 != 0) throw encoding_error.invalid_base64
+        if (end != 0 && text[end - 1] == 61) end -= 1
+        if (end != 0 && text[end - 1] == 61) end -= 1
+    }
+    if (end % 4 == 1) throw encoding_error.invalid_base64
+    val out = byte_array(end / 4 * 3 + end % 4 * 3 / 4)
+    var bits: uint32 = 0
+    var count = 0
+    var position: usize = 0
+    for (var i: usize = 0; i < end; i += 1) {
+        if (i >= text.size()) throw encoding_error.invalid_base64
+        bits = (bits << 6) | digit64(text[i] as int, url) as uint32
+        count += 6
+        if (count >= 8) {
+            count -= 8
+            out.writable[position] = (bits >> count) as uint8
+            position += 1
+        }
+    }
+    if ((bits & (((1 as uint32) << count) - 1)) != 0) throw encoding_error.invalid_base64
+    return out
+}
+
+/** Standard alphabet. Requires canonical padding and zero unused bits. */
+class base64 {
+    static fun encode(data: span<view uint8>): string = encode64(data, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", true)
+    static fun encode(text: string_view): string = encode(text.as_bytes())
+    static fun decode(text: string_view): byte_array = decode64(text, false)
+}
+
+/** URL-safe alphabet without padding. Rejects whitespace and the standard alphabet's + and /. */
+class base64url {
+    static fun encode(data: span<view uint8>): string = encode64(data, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", false)
+    static fun encode(text: string_view): string = encode(text.as_bytes())
+    static fun decode(text: string_view): byte_array = decode64(text, true)
+}
+
+/** Strict UTF-8. Invalid input throws before constructing a string. */
+fun decode_utf8(data: span<view uint8>): string {
+    if (!is_valid_utf8(data)) throw encoding_error.invalid_unicode
+    unsafe { return string(string_view(data.data as view void* as view char8*, data.length)) }
+}
+
+fun encode_utf8(text: string_view): byte_array = byte_array.copy_from(text.as_bytes())
+
+// Explicit byte order. A BOM is treated like any other scalar.
+private fun put_unit(dst: span<uint8>, unit: uint32, big_endian: bool) {
+    for (var i: usize = 0; i < dst.length; i += 1) {
+        val index = big_endian ? dst.length - 1 - i : i
+        dst[index] = (unit >> (8 * i as int)) as uint8
+    }
+}
+
+private fun wide_encode(text: string_view, width: usize, big_endian: bool): byte_array {
+    var units = code_point_count(text)
+    if (width == 2) {
+        for (var i: usize = 0; i < text.size(); i += 1) if (text[i] >= 240) units += 1
+    }
+    if (units > usize.max_value / width) fastfail()
+    val out = byte_array(units * width)
+    var pos: usize = 0
+    for (var i: usize = 0; i < text.size(); i += 1) {
+        if (!text.is_boundary(i)) continue
+        var scalar = code_point_at(text, i) ?: fastfail()
+        if (width == 2 && scalar >= 65536) {
+            scalar -= 65536
+            put_unit(out.writable.subspan(pos, 2), 0xd800 + (scalar >> 10), big_endian)
+            pos += 2
+            scalar = 0xdc00 + (scalar & 1023)
+        }
+        put_unit(out.writable.subspan(pos, width), scalar, big_endian)
+        pos += width
+    }
+    return out
+}
+
+private fun read_unit(data: span<view uint8>, big_endian: bool): uint32 {
+    var value: uint32 = 0
+    for (var i: usize = 0; i < data.length; i += 1) {
+        val index = big_endian ? i : data.length - 1 - i
+        value = (value << 8) | data[index] as uint32
+    }
+    return value
+}
+
+private fun wide_decode(data: span<view uint8>, width: usize, big_endian: bool): string {
+    if (data.length % width != 0 || data.length / width > usize.max_value / 4) throw encoding_error.invalid_unicode
+    val out = byte_array(data.length / width * 4)
+    var pos: usize = 0
+    var i: usize = 0
+    while (i < data.length) {
+        var value = read_unit(data.subspan(i, width), big_endian)
+        i += width
+        if (width == 2 && value >= 0xd800 && value <= 0xdbff) {
+            if (i == data.length) throw encoding_error.invalid_unicode
+            val low = read_unit(data.subspan(i, width), big_endian)
+            if (low < 0xdc00 || low > 0xdfff) throw encoding_error.invalid_unicode
+            value = 65536 + ((value - 0xd800) << 10) + (low - 0xdc00)
+            i += width
+        }
+        val n = encode_scalar(out.writable.subspan(pos, out.length - pos), value)
+        if (n == 0) throw encoding_error.invalid_unicode
+        pos += n
+    }
+    return decode_utf8(out.bytes.subspan(0, pos))
+}
+
+fun encode_utf16(text: string_view, big_endian: bool = false): byte_array = wide_encode(text, 2, big_endian)
+fun encode_utf32(text: string_view, big_endian: bool = false): byte_array = wide_encode(text, 4, big_endian)
+fun decode_utf16(data: span<view uint8>, big_endian: bool = false): string = wide_decode(data, 2, big_endian)
+fun decode_utf32(data: span<view uint8>, big_endian: bool = false): string = wide_decode(data, 4, big_endian)

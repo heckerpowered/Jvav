@@ -2,7 +2,7 @@ namespace stdlib_tests.utf8
 
 import std.memory
 import std.testing
-import std.utf8
+import std.text.utf8
 
 [test]
 fun accepts_empty_input_embedded_zero_and_last_unicode_scalar() {

@@ -39,3 +39,19 @@ constexpr fun double.is_nan(): bool = is_nan(this)
 constexpr fun double.is_finite(): bool = is_finite(this)
 /** Returns `true` for positive or negative infinity. */
 constexpr fun double.is_infinite(): bool = is_infinite(this)
+
+/** Square root of two. */
+constexpr val sqrt2: double = 1.4142135623730951
+/** Natural logarithm of two. */
+constexpr val ln2: double = 0.6931471805599453
+/** Natural logarithm of ten. */
+constexpr val ln10: double = 2.302585092994046
+/** Difference between one and the next larger double. */
+constexpr val epsilon: double = 2.220446049250313e-16
+
+/** Returns true for nonzero, finite values below the normal range. */
+constexpr fun is_subnormal(value: double): bool = value != 0.0 && abs(value) < 2.2250738585072014e-308
+constexpr fun is_normal(value: double): bool = is_finite(value) && abs(value) >= 2.2250738585072014e-308
+
+constexpr fun double.is_normal(): bool = is_normal(this)
+constexpr fun double.is_subnormal(): bool = is_subnormal(this)

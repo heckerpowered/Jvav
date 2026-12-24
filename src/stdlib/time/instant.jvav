@@ -1,0 +1,30 @@
+namespace std.time
+
+import std.time.clock
+
+/** A point on a monotonic clock with an unspecified origin. Never persist its ticks. */
+struct instant {
+    private val ticks: int64
+
+    static fun now(): instant = instant(monotonic_nanoseconds())
+
+    /** Signed time since this point. A future point gives a negative interval. */
+    fun elapsed(): duration = instant.now() - this
+    fun expired(): bool = instant.now() >= this
+    /** Time until this point, clamped to zero after expiration. */
+    fun remaining(): duration {
+        val now = instant.now()
+        if (now >= this) return nanoseconds(0)
+        return this - now
+    }
+
+    operator +(a: instant, b: duration): instant = instant(checked_duration(a.ticks as bitint(128) + b.nanoseconds).nanoseconds)
+    operator -(a: instant, b: duration): instant = instant(checked_duration(a.ticks as bitint(128) - b.nanoseconds).nanoseconds)
+    operator -(a: instant, b: instant): duration = checked_duration(a.ticks as bitint(128) - b.ticks)
+    operator ==(a: instant, b: instant): bool = a.ticks == b.ticks
+    operator !=(a: instant, b: instant): bool = !(a == b)
+    operator <(a: instant, b: instant): bool = a.ticks < b.ticks
+    operator >(a: instant, b: instant): bool = b < a
+    operator <=(a: instant, b: instant): bool = !(b < a)
+    operator >=(a: instant, b: instant): bool = !(a < b)
+}

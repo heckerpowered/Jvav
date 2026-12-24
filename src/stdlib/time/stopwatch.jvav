@@ -1,0 +1,45 @@
+// jvav:target desktop
+namespace std.time
+
+/** A shared stopwatch, initially stopped. Calling start or stop twice has no extra effect. */
+class stopwatch {
+    private var accumulated: duration = nanoseconds(0)
+    private var started: instant? = null
+
+    static fun start_new(): stopwatch {
+        val watch = stopwatch()
+        watch.start()
+        return watch
+    }
+
+    val is_running: bool get() = this.started.has_value
+
+    /** Total time spent running, including the current interval. Reading never resets the watch. */
+    val elapsed: duration get() {
+        val since = this.started
+        if (since == null) return this.accumulated
+        return this.accumulated + since.elapsed()
+    }
+
+    fun start() {
+        if (!this.started.has_value) this.started = instant.now()
+    }
+
+    fun stop() {
+        if (!this.started.has_value) return
+        this.accumulated = this.elapsed
+        this.started = null
+    }
+
+    /** Clear the elapsed time and begin a new interval. */
+    fun restart() {
+        this.started = instant.now()
+        this.accumulated = nanoseconds(0)
+    }
+
+    /** Stop and clear all accumulated time. */
+    fun reset() {
+        this.started = null
+        this.accumulated = nanoseconds(0)
+    }
+}

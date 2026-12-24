@@ -2,7 +2,7 @@ namespace std.detail.native
 
 import std.memory
 import std.runtime
-import std.utf8
+import std.text.utf8
 
 // Handles store byte counts, including for UTF-16 and UTF-32. A null handle
 // denotes the empty string. Input ranges are borrowed for the duration of a call.

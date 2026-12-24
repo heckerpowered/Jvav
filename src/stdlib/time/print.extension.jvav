@@ -1,0 +1,80 @@
+namespace std.io
+
+import std.time
+
+// Emit fractional digits from the most significant place, stopping at the last nonzero digit.
+private unsafe fun print_fraction<Output>(channel: Output, remainder: uint64, scale: uint64): bool
+    unsafe requires __exclusive(channel) {
+    if (remainder == 0) return true
+    if (!print_value_nolock(channel, '.' as char8)) return false
+    var value = remainder
+    var place = scale
+    while (value != 0) {
+        place /= 10
+        if (!print_value_nolock(channel, ('0' + (value / place) as int) as char8)) return false
+        value %= place
+    }
+    return true
+}
+
+/** Print a signed interval exactly in seconds, milliseconds, microseconds or nanoseconds. */
+unsafe fun print_value_nolock<Output, duration>(channel: Output, item: duration): bool
+    unsafe requires __exclusive(channel) {
+    val ns = item.nanoseconds
+    if (ns < 0 && !print_value_nolock(channel, '-' as char8)) return false
+    val size = ns < 0 ? (-(ns + 1)) as uint64 + 1 : ns as uint64
+    var scale: uint64 = 1
+    if (size >= 1000000000) scale = 1000000000
+    else if (size >= 1000000) scale = 1000000
+    else if (size >= 1000) scale = 1000
+    if (!print_value_nolock(channel, size / scale)) return false
+    if (!print_fraction(channel, size % scale, scale)) return false
+    if (scale == 1000000000) return print_value_nolock(channel, 's' as char8)
+    if (scale == 1000000) return print_value_nolock(channel, string_view("ms"))
+    if (scale == 1000) return print_value_nolock(channel, string_view("µs"))
+    return print_value_nolock(channel, string_view("ns"))
+}
+
+private unsafe fun print_pair<Output>(channel: Output, number: int): bool
+    unsafe requires __exclusive(channel) {
+    return print_value_nolock(channel, ('0' + number / 10) as char8) && print_value_nolock(channel, ('0' + number % 10) as char8)
+}
+
+/** Print UTC with a four-digit year and optional fractional seconds. Outside years 1 to 9999 print the Unix components. */
+unsafe fun print_value_nolock<Output, timestamp>(channel: Output, item: timestamp): bool
+    unsafe requires __exclusive(channel) {
+    val unix = item.unix_seconds
+    if (unix < -62135596800 || unix >= 253402300800) {
+        return print_value_nolock(channel, string_view("unix(")) && print_value_nolock(channel, unix) &&
+            print_value_nolock(channel, string_view(", ")) && print_value_nolock(channel, item.nanosecond) &&
+            print_value_nolock(channel, ')' as char8)
+    }
+    // Count from 0001-01-01. The last leap day of a cycle belongs to
+    // its fourth century or year, never to a fifth one.
+    val total = unix + 62135596800
+    val day = (total / 86400) as int
+    val clock = (total % 86400) as int
+    var ordinal = day % 146097
+    val centuries = ordinal / 36524 == 4 ? 3 : ordinal / 36524
+    ordinal -= centuries * 36524
+    val groups = ordinal / 1461
+    ordinal %= 1461
+    val years = ordinal / 365 == 4 ? 3 : ordinal / 365
+    ordinal -= years * 365
+    val year = day / 146097 * 400 + centuries * 100 + groups * 4 + years + 1
+    var lengths: int[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}
+    if (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)) lengths[1] = 29
+    var month: usize = 0
+    while (month < 11) {
+        if (ordinal < lengths[month]) break
+        ordinal -= lengths[month]
+        month += 1
+    }
+    return print_pair(channel, year / 100) && print_pair(channel, year % 100) &&
+        print_value_nolock(channel, '-' as char8) && print_pair(channel, month as int + 1) &&
+        print_value_nolock(channel, '-' as char8) && print_pair(channel, ordinal + 1) &&
+        print_value_nolock(channel, 'T' as char8) && print_pair(channel, clock / 3600) &&
+        print_value_nolock(channel, ':' as char8) && print_pair(channel, clock / 60 % 60) &&
+        print_value_nolock(channel, ':' as char8) && print_pair(channel, clock % 60) &&
+        print_fraction(channel, item.nanosecond as uint64, 1000000000) && print_value_nolock(channel, 'Z' as char8)
+}

@@ -1,4 +1,4 @@
-namespace std.numeric
+namespace std.math
 
 /** Returns `-1` for a negative integer, `0` for zero and `1` for a positive integer. */
 constexpr fun sign(value: int): int {

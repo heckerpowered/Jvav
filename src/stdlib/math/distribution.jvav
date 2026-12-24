@@ -1,0 +1,12 @@
+// jvav:target hosted
+namespace std.math.random
+
+import std.math
+import std.runtime
+
+/** Draws a normal variate. The standard deviation must be finite and nonnegative. */
+fun normal(engine: mut random_engine, mean: double = 0.0, deviation: double = 1.0): double {
+    if (!is_finite(deviation) || deviation < 0.0) fastfail()
+    val radius = sqrt(-2.0 * log(1.0 - engine.next_double()))
+    return mean + deviation * radius * cos(tau * engine.next_double())
+}

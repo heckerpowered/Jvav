@@ -1,0 +1,90 @@
+namespace std.text.utf8
+
+import std.memory
+import std.runtime
+
+/** Returns true for well-formed UTF-8, including an empty input or embedded zeros. */
+noalloc noexcept fun is_valid_utf8(data: span<view uint8>): bool {
+    val count = data.length
+    var i: usize = 0
+    while (i < count) {
+        val lead = data[i]
+        i += 1
+        if (lead < 0x80) continue
+        if (lead < 0xc2 || lead > 0xf4) return false
+        var extra: usize = 1
+        if (lead >= 0xf0) extra = 3
+        else if (lead >= 0xe0) extra = 2
+        if (i >= count || extra > count - i) return false
+        val next = data[i]
+        if ((lead == 0xe0 && next < 0xa0) || (lead == 0xed && next >= 0xa0) ||
+            (lead == 0xf0 && next < 0x90) || (lead == 0xf4 && next >= 0x90)) return false
+        while (extra != 0) {
+            if (i >= count || (data[i] & 0xc0) != 0x80) return false
+            i += 1
+            extra -= 1
+        }
+    }
+    return true
+}
+
+/** Decodes a scalar at a UTF-8 code-unit boundary. Returns null for an invalid position. */
+noalloc fun code_point_at(text: string_view, offset: usize): uint32? {
+    if (offset >= text.size() || !text.is_boundary(offset)) return null
+    val lead = text[offset] as uint32
+    if (lead < 128) return lead
+    var scalar = lead & (lead < 224 ? 31 : (lead < 240 ? 15 : 7)) as uint32
+    var i = offset + 1
+    while (i < text.size() && !text.is_boundary(i)) {
+        scalar = (scalar << 6) | (text[i] as uint32 & 63)
+        i += 1
+    }
+    return scalar
+}
+
+/** Counts Unicode scalars, including embedded NUL. Combining marks count separately. */
+noalloc fun code_point_count(text: string_view): usize {
+    var count: usize = 0
+    for (var i: usize = 0; i < text.size(); i += 1) if (text.is_boundary(i)) count += 1
+    return count
+}
+
+/** Iterates over the scalar values of an owned snapshot. Each traversal starts at byte zero. */
+fun code_points(text: string_view): code_point_range = code_point_range(string(text))
+
+struct code_point_range(private val text: string) {
+    fun iterator(): code_point_iterator = code_point_iterator(this.text)
+}
+
+struct code_point_iterator(private val text: string) {
+    private var offset: usize = 0
+
+    view fun has_next(): bool = this.offset < this.text.size()
+
+    mut fun next(): uint32 {
+        val scalar = code_point_at(this.text, this.offset) ?: fastfail()
+        this.offset += 1
+        while (this.offset < this.text.size() && !this.text.is_boundary(this.offset)) this.offset += 1
+        return scalar
+    }
+}
+
+/** Writes one scalar, returning its byte length or zero without modifying dst on failure. */
+noalloc fun encode_scalar(dst: span<uint8>, value: uint32): usize {
+    if (value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff)) return 0
+    var n: usize = 1
+    if (value >= 0x10000) n = 4
+    else if (value >= 0x800) n = 3
+    else if (value >= 128) n = 2
+    if (dst.length < n) return 0
+    var rest = value
+    for (var i = n; i > 1; i -= 1) {
+        dst[i - 1] = (128 | (rest & 63)) as uint8
+        rest >>= 6
+    }
+    if (n == 2) rest |= 192
+    if (n == 3) rest |= 224
+    if (n == 4) rest |= 240
+    dst[0] = rest as uint8
+    return n
+}

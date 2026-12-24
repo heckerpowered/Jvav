@@ -1,0 +1,57 @@
+namespace std.math.random
+
+import std.runtime
+
+/**
+ * Returns the next pseudorandom 32-bit value in a xorshift sequence. Pass it back as the next
+ * state.
+ *
+ * **Example** `state = xorshift32(state)` advances by one step. Seeds `0` and `1` start the same
+ * sequence. Use this generator for simulation only.
+ */
+constexpr fun xorshift32(state: uint32): uint32 {
+    var state: uint32 = state == 0 ? 1 : state
+    state ^= state << 13
+    state ^= state >> 17
+    state ^= state << 5
+    return state
+}
+
+/**
+ * Returns the next pseudorandom 32-bit value in a xorshift sequence. Pass it back as the next
+ * state.
+ *
+ * **Example** `state = xorshift32(state)` advances by one step. Seeds `0` and `1` start the same
+ * sequence. Use this generator for simulation only.
+ */
+constexpr fun uint32.xorshift32(): uint32 = xorshift32(this)
+
+/** Reproducible SplitMix64 source for simulations. Copies have independent state. */
+struct random_engine(private var state: uint64) {
+    mut fun next_uint64(): uint64 {
+        this.state += 0x9e3779b97f4a7c15
+        var z = this.state
+        z = (z ^ (z >> 30)) * (0xbf58476d1ce4e5b9 as uint64)
+        z = (z ^ (z >> 27)) * (0x94d049bb133111eb as uint64)
+        return z ^ (z >> 31)
+    }
+
+    /** Uniform in [0, bound). A zero bound is invalid. */
+    mut fun below(bound: uint64): uint64 {
+        if (bound == 0) fastfail()
+        val cutoff = (0 as uint64 - bound) % bound
+        var value = this.next_uint64()
+        while (value < cutoff) value = this.next_uint64()
+        return value % bound
+    }
+
+    /** Uniform in [first, end). Requires first < end. */
+    mut fun next_int(first: int, end: int): int {
+        if (end <= first) fastfail()
+        val width = (end as int64 - first) as uint64
+        return (first as int64 + this.below(width) as int64) as int
+    }
+
+    /** Uniform in [0, 1), with 53 bits of precision. */
+    mut fun next_double(): double = (this.next_uint64() >> 11) as double / 9007199254740992.0
+}

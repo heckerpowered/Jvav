@@ -1,0 +1,31 @@
+// jvav:target hosted
+namespace std.math.complex
+
+import std.math
+
+/** Cartesian components. Use float or double. Angles are in radians. */
+struct complex<T>(val real: T, val imaginary: T) {
+    fun conjugate(): complex<T> = complex<T>(this.real, -this.imaginary)
+    fun norm(): T = this.real * this.real + this.imaginary * this.imaginary
+    fun abs(): T = hypot(this.real as double, this.imaginary as double) as T
+    fun arg(): T = atan2(this.imaginary as double, this.real as double) as T
+
+    operator +(a: complex<T>, b: complex<T>): complex<T> = complex<T>(a.real + b.real, a.imaginary + b.imaginary)
+    operator -(a: complex<T>, b: complex<T>): complex<T> = complex<T>(a.real - b.real, a.imaginary - b.imaginary)
+    operator *(a: complex<T>, b: complex<T>): complex<T> = complex<T>(a.real * b.real - a.imaginary * b.imaginary, a.real * b.imaginary + a.imaginary * b.real)
+    operator /(a: complex<T>, b: complex<T>): complex<T> {
+        // Scale before squaring to avoid overflow for large finite divisors.
+        val x = b.real as double
+        val y = b.imaginary as double
+        val scale = max(x < 0.0 ? -x : x, y < 0.0 ? -y : y)
+        val u = x / scale
+        val v = y / scale
+        val d = u * u + v * v
+        val r = (a.real as double / scale) / d
+        val i = (a.imaginary as double / scale) / d
+        return complex<T>((r * u + i * v) as T, (i * u - r * v) as T)
+    }
+}
+
+/** Constructs a value from a radius and angle in radians. */
+fun polar(radius: double, angle: double): complex<double> = complex<double>(radius * cos(angle), radius * sin(angle))

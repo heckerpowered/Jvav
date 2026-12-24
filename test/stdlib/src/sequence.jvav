@@ -1,6 +1,6 @@
 namespace stdlib_tests.sequence
 
-import std.sequence
+import std.collections.sequence
 import std.testing
 
 var visits = 0

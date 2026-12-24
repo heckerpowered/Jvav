@@ -1,0 +1,8 @@
+// jvav:target freestanding
+namespace std.time.clock
+
+import std.time
+
+// A board has no implicit time source. Pure arithmetic needs no provider symbols.
+fun monotonic_nanoseconds(): int64 { throw time_error.clock_unavailable }
+fun wall_time(): timestamp { throw time_error.clock_unavailable }

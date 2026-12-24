@@ -353,6 +353,27 @@ class vector<T, A = allocator<T>>(private var pool: A) : iterable<T>, sized {
         this.resizing = false
     }
 
+    /** Inserts before index, including size() for append. Invalidates iterators. */
+    fun insert(index: usize, move value: T) {
+        if (index > this.size()) fastfail()
+        this.push_back(move value)
+        for (var i = this.length - 1; i > index; i -= 1) this.swap_at(i, i - 1)
+    }
+
+    /** Transfers element index to the caller and preserves the order of the remaining elements. */
+    fun remove_at(index: usize): T {
+        if (index >= this.size()) fastfail()
+        for (var i = index + 1; i < this.length; i += 1) this.swap_at(i - 1, i)
+        return this.pop_back()
+    }
+
+    /** Removes an element in constant time by moving the last element into its place. */
+    fun swap_remove(index: usize): T {
+        if (index >= this.size()) fastfail()
+        this.swap_at(index, this.length - 1)
+        return this.pop_back()
+    }
+
     /** Transfers the last element to the caller. An empty vector stops execution. */
     fun pop_back(): T {
         this.check_access()

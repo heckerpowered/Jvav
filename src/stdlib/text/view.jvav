@@ -1,4 +1,4 @@
-namespace std.string_view
+namespace std.text
 
 /**
  * Returns `true` if the text begins with the specified prefix. An empty prefix always matches.

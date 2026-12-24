@@ -1,0 +1,53 @@
+namespace std.time
+
+/** Arithmetic never wraps. A failed clock read cannot be mistaken for the Unix epoch. */
+enum time_error { overflow, division_by_zero, invalid_nanoseconds, clock_unavailable }
+
+/** A signed interval with one nanosecond resolution. One day is exactly 24 hours. */
+struct duration {
+    val nanoseconds: int64
+}
+
+// Widen before arithmetic, including the product of two signed 64-bit values.
+constexpr fun checked_duration(value: bitint(128)): duration {
+    if (value < int64.min_value || value > int64.max_value) throw time_error.overflow
+    return duration(value as int64)
+}
+
+noalloc constexpr fun nanoseconds(value: int64): duration = duration(value)
+constexpr fun microseconds(value: int64): duration = checked_duration(value as bitint(128) * 1000)
+constexpr fun milliseconds(value: int64): duration = checked_duration(value as bitint(128) * 1000000)
+constexpr fun seconds(value: int64): duration = checked_duration(value as bitint(128) * 1000000000)
+constexpr fun minutes(value: int64): duration = checked_duration(value as bitint(128) * 60000000000)
+constexpr fun hours(value: int64): duration = checked_duration(value as bitint(128) * 3600000000000)
+constexpr fun days(value: int64): duration = checked_duration(value as bitint(128) * 86400000000000)
+
+/** Total whole microseconds, truncated toward zero. */
+noalloc constexpr val duration.microseconds: int64 = this.nanoseconds / 1000
+/** Total whole milliseconds, truncated toward zero. */
+noalloc constexpr val duration.milliseconds: int64 = this.nanoseconds / 1000000
+/** Total whole seconds, truncated toward zero. */
+noalloc constexpr val duration.seconds: int64 = this.nanoseconds / 1000000000
+noalloc constexpr val duration.minutes: int64 = this.nanoseconds / 60000000000
+noalloc constexpr val duration.hours: int64 = this.nanoseconds / 3600000000000
+noalloc constexpr val duration.days: int64 = this.nanoseconds / 86400000000000
+/** Total seconds including a fractional part, rounded to double precision. */
+val duration.seconds_f64: double = this.nanoseconds as double / 1000000000.0
+
+constexpr operator +(a: duration, b: duration): duration = checked_duration(a.nanoseconds as bitint(128) + b.nanoseconds)
+constexpr operator -(a: duration, b: duration): duration = checked_duration(a.nanoseconds as bitint(128) - b.nanoseconds)
+constexpr operator -(a: duration): duration = checked_duration(-(a.nanoseconds as bitint(128)))
+constexpr operator *(a: duration, factor: int64): duration = checked_duration(a.nanoseconds as bitint(128) * factor)
+constexpr operator *(factor: int64, a: duration): duration = a * factor
+constexpr operator /(a: duration, divisor: int64): duration {
+    if (divisor == 0) throw time_error.division_by_zero
+    if (divisor == -1 && a.nanoseconds == int64.min_value) throw time_error.overflow
+    return duration(a.nanoseconds / divisor)
+}
+
+noalloc constexpr operator ==(a: duration, b: duration): bool = a.nanoseconds == b.nanoseconds
+noalloc constexpr operator !=(a: duration, b: duration): bool = !(a == b)
+noalloc constexpr operator <(a: duration, b: duration): bool = a.nanoseconds < b.nanoseconds
+noalloc constexpr operator >(a: duration, b: duration): bool = b < a
+noalloc constexpr operator <=(a: duration, b: duration): bool = !(b < a)
+noalloc constexpr operator >=(a: duration, b: duration): bool = !(a < b)

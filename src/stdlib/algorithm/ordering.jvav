@@ -1,8 +1,9 @@
 namespace std.algorithm
 
 import std.collections
-import std.random
+import std.math.random
 import std.runtime
+import std.utility
 
 // Indexed algorithms use half-open intervals. Prefer the container's own
 // exchange so a vector can reorder elements that cannot be copied.
@@ -264,4 +265,52 @@ fun sort_by<T, A, K, F: (T) -> K>(items: mut vector<T, A>, key: F) {
     keys.reserve(items.size())
     for (item in items) keys.push_back(key(item))
     reorder(items, ordered_indices(keys))
+}
+
+/** Returns the first inversion, or the size if the entire range is sorted. */
+fun is_sorted_until<C>(items: view C): usize {
+    val n = extent(items)
+    for (var i: usize = 1; i < n; i += 1) if (less_at(items, i, i - 1)) return i
+    return n
+}
+
+fun is_sorted<C>(items: view C): bool = is_sorted_until(items) == extent(items)
+
+/** Returns the half-open range of equivalent elements in ascending input. */
+fun equal_range<C, T>(items: view C, value: T): pair<usize, usize> =
+    pair<usize, usize>(lower_bound(items, value), upper_bound(items, value))
+
+/** Selects count uniformly distributed distinct positions, preserving input order. */
+fun sample<T, A>(items: vector<T, A>, count: usize, seed: uint64): vector<T> {
+    var engine = random_engine(seed)
+    val result = vector<T>()
+    var remaining = items.size()
+    var needed = count < remaining ? count : remaining
+    result.reserve(needed)
+    for (item in items) {
+        if (needed == 0) break
+        if (engine.below(remaining as uint64) < needed as uint64) {
+            result.push_back(item)
+            needed -= 1
+        }
+        remaining -= 1
+    }
+    return result
+}
+
+/** Visits sorted k-element index combinations in lexicographic order. On exhaustion resets to 0..k-1. */
+fun next_combination(indices: mut vector<usize>, size: usize): bool {
+    val k = indices.size()
+    if (k > size) fastfail()
+    for (var i: usize = 0; i < k; i += 1) {
+        if (indices[i] >= size || (i != 0 && indices[i - 1] >= indices[i])) fastfail()
+    }
+    var end = k
+    while (end != 0 && indices[end - 1] == size - k + end - 1) end -= 1
+    if (end != 0) indices[end - 1] = indices[end - 1] + 1
+    for (var i = end; i < k; i += 1) {
+        if (end == 0) indices[i] = i
+        else indices[i] = indices[i - 1] + 1
+    }
+    return end != 0
 }

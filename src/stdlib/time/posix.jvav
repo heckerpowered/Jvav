@@ -1,0 +1,22 @@
+// jvav:target posix
+namespace std.time.clock
+
+import std.time
+import std.system.posix.types
+import std.system.posix.time
+
+fun monotonic_nanoseconds(): int64 {
+    var sample = timespec(0, 0)
+    unsafe {
+        if (clock_gettime(CLOCK_MONOTONIC, &sample) != 0) throw time_error.clock_unavailable
+    }
+    return checked_duration(sample.tv_sec as bitint(128) * 1000000000 + sample.tv_nsec).nanoseconds
+}
+
+fun wall_time(): timestamp {
+    var sample = timespec(0, 0)
+    unsafe {
+        if (clock_gettime(CLOCK_REALTIME, &sample) != 0) throw time_error.clock_unavailable
+    }
+    return timestamp.from_unix_seconds(sample.tv_sec, sample.tv_nsec as int)
+}

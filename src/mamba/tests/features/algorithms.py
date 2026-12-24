@@ -5,7 +5,7 @@ def verify(run, reject):
     run("""
 import std.algorithm
 import std.collections
-import std.sequence
+import std.collections.sequence
 fun main(): int {
     val v = range(0, 10).map { (7 * it + 1) % 5 }.to_vector()
     sort(v)
@@ -32,7 +32,7 @@ fun main(): int {
     run("""
 import std.algorithm
 import std.collections
-import std.sequence
+import std.collections.sequence
 noalloc fun check(items: mut vector<int>): int {
     sort(items)
     reverse(items)
@@ -65,7 +65,7 @@ fun main(): int {
     run("""
 import std.algorithm
 import std.collections
-import std.sequence
+import std.collections.sequence
 var calls = 0
 fun key(n: int): int {
     calls += 1
@@ -132,7 +132,7 @@ fun main(): int {
     run("""
 import std.algorithm
 import std.collections
-import std.sequence
+import std.collections.sequence
 fun main(): int {
     val x = range(0, 8).to_vector()
     if (find(x, 9) != 8 || find(x, 3) != 3) return 1
@@ -153,7 +153,7 @@ fun main(): int {
     run("""
 import std.algorithm
 import std.collections
-import std.sequence
+import std.collections.sequence
 fun main(): int {
     val x = range(0, 6).map { it / 2 }.to_vector()
     val y = range(1, 5).to_vector()

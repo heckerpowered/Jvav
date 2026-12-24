@@ -1,6 +1,6 @@
 namespace stdlib_tests.bit
 
-import std.bit
+import std.math.bit
 import std.testing
 
 [test]

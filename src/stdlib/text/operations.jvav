@@ -1,0 +1,91 @@
+namespace std.text
+
+import std.text.ascii
+import std.memory
+import std.memory.buffer
+import std.collections
+import std.runtime
+
+enum text_error { empty_separator }
+
+/** Removes leading and trailing ASCII whitespace without copying. */
+noalloc fun trim_view(text: string_view): string_view {
+    var first: usize = 0
+    var end = text.size()
+    while (first < text.size() && is_space(text[first])) first += 1
+    while (end > first && is_space(text[end - 1])) end -= 1
+    return text.slice(first, end)
+}
+
+fun trim(text: string_view): string = string(trim_view(text))
+fun string.trim(): string = trim(this)
+fun string_view.trim(): string = trim(this)
+fun string.index_of(pattern: string_view): usize = find(this, pattern)
+fun string_view.index_of(pattern: string_view): usize = find(this, pattern)
+
+/** Non-overlapping matches. Empty fields are preserved, including at both ends. */
+fun split(text: string_view, separator: string_view): vector<string> {
+    if (separator.empty()) throw text_error.empty_separator
+    val result = vector<string>()
+    var start: usize = 0
+    while (start <= text.size()) {
+        val end = start + find(text.slice(start, text.size()), separator)
+        result.push_back(string(text.slice(start, end)))
+        if (end == text.size()) break
+        start = end + separator.size()
+    }
+    return result
+}
+
+fun string.split(separator: string_view): vector<string> = split(this, separator)
+fun string_view.split(separator: string_view): vector<string> = split(this, separator)
+
+private fun checked_sum(a: usize, b: usize): usize {
+    if (b > usize.max_value - a) fastfail()
+    return a + b
+}
+
+/** Joins fields without adding a trailing separator. */
+fun join<A>(fields: vector<string, A>, separator: string_view): string {
+    var size: usize = 0
+    var first = true
+    for (field in fields) {
+        if (!first) size = checked_sum(size, separator.size())
+        size = checked_sum(size, field.size())
+        first = false
+    }
+    val result = byte_array(size)
+    var position: usize = 0
+    first = true
+    for (field in fields) {
+        if (!first) {
+            result.put(position, separator.as_bytes())
+            position += separator.size()
+        }
+        result.put(position, field.as_bytes())
+        position += field.size()
+        first = false
+    }
+    return result.as_string()
+}
+
+fun vector<string, A>.join<A>(separator: string_view): string = join(this, separator)
+
+/** Replaces all non-overlapping occurrences. An empty search string is invalid. */
+fun replace(text: string_view, pattern: string_view, replacement: string_view): string =
+    join(split(text, pattern), replacement)
+
+fun string.replace(pattern: string_view, replacement: string_view): string = replace(this, pattern, replacement)
+fun string_view.replace(pattern: string_view, replacement: string_view): string = replace(this, pattern, replacement)
+
+/** Returns count copies. A size overflow stops execution before allocation. */
+fun repeat(text: string_view, count: usize): string {
+    if (text.empty() || count == 0) return ""
+    if (count > usize.max_value / text.size()) fastfail()
+    val result = byte_array(count * text.size())
+    for (var i: usize = 0; i < count; i += 1) result.put(i * text.size(), text.as_bytes())
+    return result.as_string()
+}
+
+fun string.repeat(count: usize): string = repeat(this, count)
+fun string_view.repeat(count: usize): string = repeat(this, count)

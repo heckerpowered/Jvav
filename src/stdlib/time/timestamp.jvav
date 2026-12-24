@@ -1,0 +1,65 @@
+namespace std.time
+
+import std.time.clock
+
+/** A Unix time point. Seconds round down, so half a second before the epoch is (-1, 500000000). */
+struct timestamp {
+    val unix_seconds: int64
+    private val fraction: int
+
+    /** Nanoseconds since the start of the current second, in [0, 1000000000). */
+    val nanosecond: int get() = this.fraction
+
+    /** Read the system wall clock. Adjusting the clock can move this value backwards. */
+    static fun now(): timestamp = wall_time()
+
+    static constexpr fun from_unix_seconds(value: int64, nanoseconds: int = 0): timestamp {
+        if (nanoseconds < 0 || nanoseconds >= 1000000000) throw time_error.invalid_nanoseconds
+        return timestamp(value, nanoseconds)
+    }
+
+    static constexpr fun from_unix_milliseconds(value: int64): timestamp {
+        var whole = value / 1000
+        var part = value % 1000
+        if (part < 0) {
+            whole -= 1
+            part += 1000
+        }
+        return timestamp(whole, (part * 1000000) as int)
+    }
+}
+
+/** Whole Unix milliseconds rounded down. Throws time_error.overflow outside int64. */
+val timestamp.unix_milliseconds: int64 get {
+    val value = this.unix_seconds as bitint(128) * 1000 + this.nanosecond / 1000000
+    if (value < int64.min_value || value > int64.max_value) throw time_error.overflow
+    return value as int64
+}
+
+// Splitting first avoids negating int64.min_value or narrowing an absolute timestamp to nanoseconds.
+private fun shift(point: timestamp, interval: duration, subtract: bool): timestamp {
+    val whole = interval.seconds
+    val part = (interval.nanoseconds % 1000000000) as int
+    var s = point.unix_seconds as bitint(128) + (subtract ? -whole : whole)
+    var ns = point.nanosecond + (subtract ? -part : part)
+    if (ns < 0) {
+        s -= 1
+        ns += 1000000000
+    } else if (ns >= 1000000000) {
+        s += 1
+        ns -= 1000000000
+    }
+    if (s < int64.min_value || s > int64.max_value) throw time_error.overflow
+    return timestamp.from_unix_seconds(s as int64, ns)
+}
+
+operator +(a: timestamp, b: duration): timestamp = shift(a, b, false)
+operator -(a: timestamp, b: duration): timestamp = shift(a, b, true)
+operator -(a: timestamp, b: timestamp): duration = checked_duration((a.unix_seconds as bitint(128) - b.unix_seconds) * 1000000000 + (a.nanosecond - b.nanosecond))
+
+operator ==(a: timestamp, b: timestamp): bool = a.unix_seconds == b.unix_seconds && a.nanosecond == b.nanosecond
+operator !=(a: timestamp, b: timestamp): bool = !(a == b)
+operator <(a: timestamp, b: timestamp): bool = a.unix_seconds < b.unix_seconds || (a.unix_seconds == b.unix_seconds && a.nanosecond < b.nanosecond)
+operator >(a: timestamp, b: timestamp): bool = b < a
+operator <=(a: timestamp, b: timestamp): bool = !(b < a)
+operator >=(a: timestamp, b: timestamp): bool = !(a < b)

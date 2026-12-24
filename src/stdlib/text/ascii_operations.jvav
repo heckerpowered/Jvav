@@ -1,4 +1,4 @@
-namespace std.ascii
+namespace std.text.ascii
 
 /** Returns `true` for an ASCII code from `0` through `127`, including control characters. */
 constexpr fun is_ascii(code: int): bool = code >= 0 && code <= 0x7f
@@ -251,3 +251,21 @@ constexpr fun char16.hex_value(): int = hex_value(this)
  * Both `'A'` and `'a'` represent `10`.
  */
 constexpr fun char32.hex_value(): int = hex_value(this as int)
+
+/** Tests every code unit. Empty text is ASCII. */
+constexpr fun is_ascii(text: string_view): bool {
+    for (var i: usize = 0; i < text.size(); i += 1) if (text[i] >= 128) return false
+    return true
+}
+
+/** Compares bytes after folding ASCII uppercase letters only. */
+constexpr fun equals_ignore_case(left: string_view, right: string_view): bool {
+    if (left.size() != right.size()) return false
+    for (var i: usize = 0; i < left.size(); i += 1) {
+        if (to_lower(left[i]) != to_lower(right[i])) return false
+    }
+    return true
+}
+
+constexpr fun is_binary_digit(code: int): bool = code == 48 || code == 49
+constexpr fun is_octal_digit(code: int): bool = code >= 48 && code <= 55

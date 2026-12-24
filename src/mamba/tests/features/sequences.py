@@ -4,7 +4,7 @@
 def verify(run, reject):
     run("""
 import std.collections
-import std.sequence
+import std.collections.sequence
 var visits = 0
 var transforms = 0
 fun accepted(x: int, threshold: int): bool {
@@ -40,7 +40,7 @@ fun main(): int {
 }
 """)
     run("""
-import std.sequence
+import std.collections.sequence
 fun build(offset: int) {
     val x = offset + 1
     val y = offset + 2
@@ -58,7 +58,7 @@ fun main(): int {
 }
 """)
     run("""
-import std.sequence
+import std.collections.sequence
 noalloc fun sum(low: int, factor: int, plus: int, more: int): int {
     val s = range(1, 7).filter { it > low }.map { it * factor + plus + more }.take(2)
     var total = 0
@@ -68,7 +68,7 @@ noalloc fun sum(low: int, factor: int, plus: int, more: int): int {
 fun main(): int = sum(2, 3, 1, 2) - 27
 """)
     run("""
-import std.sequence
+import std.collections.sequence
 fun make(offset: int) = { x: int -> x + offset }
 noalloc fun sum(offset: int): int {
     val add = make(offset)
@@ -81,7 +81,7 @@ noalloc fun sum(offset: int): int {
 fun main(): int = sum(2) - 14
 """)
     run("""
-import std.sequence
+import std.collections.sequence
 struct Holder<F>(val callback: F) {
     fun run(x: int): int = this.callback(x)
 }
@@ -97,7 +97,7 @@ noalloc fun compute(delta: int): int {
 fun main(): int = compute(3)
 """)
     run("""
-import std.sequence
+import std.collections.sequence
 fun choose(n: int, first: bool): (int) -> int {
     var a = n
     val f = { x: int -> x + a + n }
@@ -117,7 +117,7 @@ fun main(): int {
 """)
     reject("""
 import std.collections
-import std.sequence
+import std.collections.sequence
 noalloc fun sum(): int {
     val s = range(0, 3).map() { vector<int>().size() as int + it }
     var total = 0
@@ -134,7 +134,7 @@ fun main(): int {
 }
 """, "Unsatisfied requirement")
     run("""
-import std.sequence
+import std.collections.sequence
 fun plus(x: int): int = x + 1
 fun main(): int {
     val factor = 2
@@ -146,7 +146,7 @@ fun main(): int {
 }
 """)
     run("""
-import std.sequence
+import std.collections.sequence
 fun even(n: int): bool = n % 2 == 0
 fun twice(n: int): int = n * 2
 fun main(): int {
@@ -158,7 +158,7 @@ fun main(): int {
 }
 """)
     run("""
-import std.sequence
+import std.collections.sequence
 struct Above(val min: int) {
     operator ()(item: int): bool = item > this.min
 }
@@ -178,7 +178,7 @@ fun main(): int {
 """)
     run("""
 import std.collections
-import std.sequence
+import std.collections.sequence
 struct Keep(val keep: bool) {
     operator ()(item: int?): bool = this.keep
 }
@@ -193,7 +193,7 @@ fun main(): int {
 """)
     run("""
 import std.collections
-import std.sequence
+import std.collections.sequence
 var drops = 0
 class Item(val id: int) { ~Item() { drops += 1 } }
 fun run(): int {
@@ -222,7 +222,7 @@ fun main(): int {
 """)
     run("""
 import std.collections
-import std.sequence
+import std.collections.sequence
 import std.memory.allocator
 var drops = 0
 class Item(val id: int) { ~Item() { drops += 1 } }
@@ -265,7 +265,7 @@ fun main(): int {
 }
 """)
     reject("""
-import std.sequence
+import std.collections.sequence
 fun f(view x: int): int {
     val s = range(1, 5).map { it + x }
     return 0
@@ -273,7 +273,7 @@ fun f(view x: int): int {
 """, "cannot capture borrowed parameter")
     run("""
 import std.collections
-import std.sequence
+import std.collections.sequence
 var calls = 0
 fun scale(value: int, factor: int): int {
     calls += 1
@@ -300,7 +300,7 @@ fun main(): int {
 """)
     run("""
 import std.collections
-import std.sequence
+import std.collections.sequence
 fun main(): int {
     val numbers: int[3] = {1, -1, 20}
     var total = 0
@@ -331,7 +331,7 @@ noalloc fun main(): int {
 """)
     run("""
 import std.collections
-import std.sequence
+import std.collections.sequence
 var visits = 0
 fun count(x: int): int {
     visits += 1
@@ -355,7 +355,7 @@ fun main(): int {
 """)
     run("""
 import std.collections
-import std.sequence
+import std.collections.sequence
 fun main(): int {
     val s = range(1, 6).map { it % 3 }
     val q = s.to<queue>()
@@ -370,7 +370,7 @@ fun main(): int {
 """)
     run("""
 import std.collections
-import std.sequence
+import std.collections.sequence
 var drops = 0
 class Item(val value: int) { ~Item() { drops += 1 } }
 fun run(): int {
@@ -394,7 +394,7 @@ class Sink<T> {
     fun push_back(value: T) { this.values.push_back(value) }
 }
 """, """
-import std.sequence
+import std.collections.sequence
 import sinks
 fun forward<C<class T>, T, I>(items: sequence<T, I>): C<T> = items.to<C>()
 fun main(): int {
@@ -406,7 +406,7 @@ fun main(): int {
 """])
     run("""
 import std.collections
-import std.sequence
+import std.collections.sequence
 struct Bucket<T> {
     var size: int = 0
     mut fun push_back(value: T) { this.size += 1 }
@@ -427,7 +427,7 @@ fun main(): int {
 """)
     run("""
 import std.collections
-import std.sequence
+import std.collections.sequence
 fun collect<A<class T>, B<class T>, T, I>(items: sequence<T, I>): int {
     val all = items.to<A>()
     val unique = items.to<B>()
@@ -447,14 +447,14 @@ fun main(): int = 0
     for destination in ("int", "vector<int>", "map"):
         reject("""
 import std.collections
-import std.sequence
+import std.collections.sequence
 fun main(): int {
     val items = range(0, 3).to<""" + destination + """>()
     return 0
 }
 """, "expects a class or struct template")
     reject("""
-import std.sequence
+import std.collections.sequence
 class Invalid<T> { val count: int = 0 }
 fun main(): int {
     val items = range(1, 3).to<Invalid>()
@@ -463,7 +463,7 @@ fun main(): int {
 """, "push_back, insert or push")
     # Shared terminals, lazy cursors, capture lifetimes and independent traversals.
     run("""
-import std.sequence
+import std.collections.sequence
 import std.collections
 fun main(): int {
     val s = range(1, 6)
@@ -485,7 +485,7 @@ fun main(): int {
 }
 """)
     run("""
-import std.sequence
+import std.collections.sequence
 import std.collections
 fun main(): int {
     val s = range(1, 1)
@@ -509,7 +509,7 @@ fun main(): int {
 }
 """)
     run("""
-import std.sequence
+import std.collections.sequence
 import std.collections
 var reads = 0
 fun read(i: int): int {
@@ -531,7 +531,7 @@ fun main(): int = compute(3)
 """)
     run("""
 import std.collections
-import std.sequence
+import std.collections.sequence
 var visits = 0
 fun visit(x: int): int { visits += 1
     return x
@@ -558,7 +558,7 @@ fun main(): int {
 """)
     run("""
 import std.collections
-import std.sequence
+import std.collections.sequence
 var reads = 0
 fun read(x: int): int {
     reads += 1
@@ -579,7 +579,7 @@ fun main(): int {
 """)
     run("""
 import std.collections
-import std.sequence
+import std.collections.sequence
 fun main(): int {
     val a = range(1, 5).to<list>().as_sequence()
     var x = a.iterator()
@@ -595,7 +595,7 @@ fun main(): int {
 }
 """)
     run("""
-import std.sequence
+import std.collections.sequence
 import std.collections
 fun main(): int {
     val s = range(1, 5)
@@ -612,7 +612,7 @@ fun main(): int {
 """)
     run("""
 import std.collections
-import std.sequence
+import std.collections.sequence
 fun main(): int {
     val v = range(0, 4).flat_map { range(0, it) }.to_vector()
     if (v.size() != 6 || v[2] != 1 || v[5] != 2) return 1
@@ -623,7 +623,7 @@ fun main(): int {
 """)
     run("""
 import std.collections
-import std.sequence
+import std.collections.sequence
 fun main(): int {
     val s = range(0, 4).map { range(0, it).to_vector() }.flatten()
     if (s.sum() != 4 || s.count() != 6) return 1
@@ -634,7 +634,7 @@ fun main(): int {
 """)
     run("""
 import std.collections
-import std.sequence
+import std.collections.sequence
 var reads = 0
 fun key(x: int): int {
     reads += 1
@@ -651,7 +651,7 @@ fun main(): int {
 }
 """)
     run("""
-import std.sequence
+import std.collections.sequence
 import std.collections
 fun odd(i: int): bool = (i % 2) == 1
 fun twice(i: int): int = i * 2
@@ -665,7 +665,7 @@ fun main(): int {
 }
 """)
     run("""
-import std.sequence
+import std.collections.sequence
 import std.collections
 fun main(): int {
     val v = vector<uint64>()
@@ -681,7 +681,7 @@ fun main(): int {
 }
 """)
     run("""
-import std.sequence
+import std.collections.sequence
 import std.collections
 var drops = 0
 class Item(val id: int) { ~Item() { drops += 1 } }

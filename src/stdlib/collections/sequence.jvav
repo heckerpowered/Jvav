@@ -1,4 +1,4 @@
-namespace std.sequence
+namespace std.collections.sequence
 
 import std.collections
 import std.algorithm
@@ -33,6 +33,29 @@ struct unary_function<T, R> {
  */
 struct sequence<T, I>(private val initial: I) : iterable<T> {
     fun iterator(): I = this.initial
+
+    /** Returns null on exhaustion. Stops as soon as the requested item is available. */
+    fun element_at(index: usize): T? {
+        var it = this.iterator()
+        var left = index
+        while (it.has_next()) {
+            if (left == 0) return it.next()
+            discard it.next()
+            left -= 1
+        }
+        return null
+    }
+
+    /** Accumulates values lazily. Each traversal starts by emitting initial. */
+    fun running_fold<U, F: (U, T) -> U>(initial: U, combine: F) {
+        if constexpr (typeof(F) == typeof((U, T) -> U)) {
+            return cumulative(this, initial, binary_function<U, T, U>(combine))
+        } else return cumulative(this, initial, combine)
+    }
+
+    /** Emits adjacent pairs, retaining at most one previous element. */
+    fun zip_with_next(): sequence<pair<T, T>, adjacent_cursor<T, I>> =
+        sequence<pair<T, T>, adjacent_cursor<T, I>>(adjacent_cursor<T, I>(this.initial, null))
 
     /** Stores the predicate and tests values on demand, as in filter { it > 0 }. */
     fun filter<P: (T) -> bool>(predicate: P) {
@@ -573,5 +596,33 @@ struct order_cursor<T, I, F>(private val source: I, private val order: F,
         val index = this.position
         this.position += 1
         return items[index]
+    }
+}
+
+private fun cumulative<T, U, I, F>(s: sequence<T, I>, initial: U, combine: F): sequence<U, fold_cursor<T, U, I, F>> =
+    sequence<U, fold_cursor<T, U, I, F>>(fold_cursor<T, U, I, F>(s.iterator(), initial, combine, true))
+
+struct fold_cursor<T, U, I, F>(private var source: I, private var value: U, private val combine: F, private var first: bool) {
+    mut fun has_next(): bool = this.first || this.source.has_next()
+    mut fun next(): U {
+        if (!this.has_next()) fastfail()
+        if (this.first) this.first = false
+        else this.value = (this.combine)(this.value, this.source.next())
+        return this.value
+    }
+}
+
+struct adjacent_cursor<T, I>(private var source: I, private var previous: T?) {
+    mut fun has_next(): bool {
+        if (!this.previous.has_value && this.source.has_next()) this.previous = this.source.next()
+        return this.previous.has_value && this.source.has_next()
+    }
+
+    mut fun next(): pair<T, T> {
+        if (!this.has_next()) fastfail()
+        val left = this.previous ?: fastfail()
+        val right = this.source.next()
+        this.previous = right
+        return pair<T, T>(left, right)
     }
 }

@@ -1,6 +1,6 @@
 namespace std.collections
 
-import std.bit
+import std.math.bit
 import std.memory.allocator
 import std.runtime
 
