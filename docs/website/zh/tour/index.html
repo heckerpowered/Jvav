@@ -465,6 +465,7 @@ html:lang(zh) .capability-heading :is(h2, h3) { line-height: 1.2; letter-spacing
 }
 </style>
 <link rel="stylesheet" href="../../site-header.css">
+<link rel="stylesheet" href="../../mobile.css">
 </head>
 <body>
   <a class="skip-link" href="#main">跳至正文</a>
@@ -501,6 +502,8 @@ html:lang(zh) .capability-heading :is(h2, h3) { line-height: 1.2; letter-spacing
         <a href="#editor">编辑与调试</a>
         <a href="#dependencies">本地依赖</a>
         <a href="#native">原生指令</a>
+        <a href="#mini-os">mini-OS 启动</a>
+        <a href="#vm-exit">虚拟机退出</a>
         <a href="#interop">C 与 C++</a>
         <a href="#targets">Java 与 C#</a>
       </nav>
@@ -702,6 +705,18 @@ cd frame</code></pre>
           <p>指令算出 <code>18 + 3</code>。Jvav 读取 <code>y</code> 的新值，再乘以 2 得到 <code>42</code>。LLVM 后端为 <code>register_of(y)</code> 分配寄存器，并将结果写回局部变量。</p>
           <p>这里使用 32 位整数。绑定到寄存器的整数位宽须相同，只能是 32 位或 64 位，目标局部变量必须可写。含有指令语句的函数不能声明为 <code>pure</code>。</p>
           <a class="clause-link" href="https://github.com/heckerpowered/Jvav/blob/v0.1.22/src/stdlib/intrinsic/README.md#native-function-bodies-and-register-operands">寄存器操作数与调用约定 <span aria-hidden="true">→</span></a>
+        </section>
+
+        <section id="mini-os" aria-labelledby="mini-os-heading">
+          <h2 id="mini-os-heading">第一行字是谁写到屏幕上的？</h2>
+          <p>平时调用 <code>println</code>，终端就能显示文字。mini-OS 刚启动时还没有终端。用 Jvav 写的加载器先从 UEFI 取得帧缓冲区的地址，再把它交给内核。</p>
+          <p>UEFI 启动服务结束后，内核直接往帧缓冲区里画出「Hello Jvav」。x86-64 和 Arm64 共用同一份内核源码。这行字会一直留在屏幕上，直到关机。</p>
+        </section>
+
+        <section id="vm-exit" aria-labelledby="vm-exit-heading">
+          <h2 id="vm-exit-heading">四个字节，一次退出。</h2>
+          <p>这个实验性的 Windows 驱动给虚拟机准备了两条指令。<code>mov ax, 0x4a56</code> 往寄存器里写入一个数，接着执行 <code>hlt</code>。驱动配置了对停机指令的拦截，此时控制权应当交还给宿主，这就是 VM Exit。</p>
+          <p>宿主会核对退出原因、指令指针和寄存器里留下的数。反汇编可以看到这些检查，完整的进入与退出过程尚未在硬件上验证。</p>
         </section>
 
         <section id="interop" aria-labelledby="interop-heading">
