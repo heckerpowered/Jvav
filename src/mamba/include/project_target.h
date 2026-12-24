@@ -4,6 +4,19 @@
 #include <string_view>
 
 namespace mamba {
+    struct native_options {
+        bool red_zone = true;
+        bool simd = true;
+        std::string code_model;
+
+        // The std.build generator supplies text. An external script keeps
+        // its original location for linker diagnostics and search paths.
+        std::string layout, linker_script;
+
+        bool custom_layout() const { return !layout.empty() || !linker_script.empty(); }
+        bool configured() const { return !red_zone || !simd || !code_model.empty() || custom_layout(); }
+    };
+
     // Project descriptions are evaluated even when no LLVM back end is loaded.
     struct project_target {
         std::string_view arch, os;
@@ -41,7 +54,7 @@ namespace mamba {
         const auto os = name.substr(separator + 1);
         if (arch != "aarch64" && arch != "x86_64") return {};
         if (os == "ios" && arch == "aarch64") return {arch, os};
-        if (os != "windows" && os != "darwin" && os != "linux" && os != "android" && os != "uefi") return {};
+        if (os != "windows" && os != "darwin" && os != "linux" && os != "android" && os != "uefi" && os != "freestanding") return {};
         return {arch, os};
     }
 }

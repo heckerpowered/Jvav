@@ -1,0 +1,140 @@
+namespace std.image.fat
+
+import std.image
+import std.memory
+
+// One reserved sector, two 32-sector FATs and 512 root entries.
+// The remaining 16287 sectors contain 8143 whole 1 KiB clusters.
+private fun cluster_offset(cluster: usize): usize {
+    if (cluster == 0) return 65 * 512
+    return 97 * 512 + (cluster - 2) * 1024
+}
+
+private fun new_volume(): image_buffer {
+    val disk = image_buffer(8 * 1024 * 1024)
+    disk.bytes[0] = 0xeb
+    disk.bytes[1] = 0x3c
+    disk.bytes[2] = 0x90
+    disk.ascii(3, "JVAV    ")
+    disk.le16(11, 512)
+    disk.bytes[13] = 2
+    disk.le16(14, 1)
+    disk.bytes[16] = 2
+    disk.le16(17, 512)
+    disk.le16(19, 16384)
+    disk.bytes[21] = 0xf8
+    disk.le16(22, 32)
+    disk.le16(24, 32)
+    disk.le16(26, 64)
+    disk.bytes[36] = 0x80
+    disk.bytes[38] = 0x29
+    disk.le32(39, 0x4a564156)
+    disk.ascii(43, "NO NAME    FAT16   ")
+    disk.le16(510, 0xaa55)
+    disk.le32(512, 0xfffffff8)
+    disk.le32(33 * 512, 0xfffffff8)
+    return disk
+}
+
+private fun short_name(path: string_view, start: usize, end: usize, name: span<uint8>) {
+    for (var i: usize = 0; i < 11; i += 1) name[i] = 32
+    var pos: usize = 0
+    var extension = false
+    for (var i = start; i < path.size(); i += 1) {
+        if (i >= end) break
+        var c = path[i] as uint8
+        if (c == 46 && !extension && pos > 0) {
+            extension = true
+            pos = 8
+            continue
+        }
+        if (c >= 97 && c <= 122) c -= 32
+        if (!(c >= 65 && c <= 90 || c >= 48 && c <= 57 || c == 45 || c == 95)) throw image_error.invalid_name
+        if ((!extension && pos == 8) || pos == 11) throw image_error.invalid_name
+        name[pos] = c
+        pos += 1
+    }
+    if (pos == 0 || (extension && pos == 8)) throw image_error.invalid_name
+}
+
+/** Creates an 8 MiB FAT16 volume. The root holds 512 entries and subdirectories hold 30 each. */
+class fat16 {
+    val image: image_buffer = new_volume()
+    private var next_cluster: usize = 2
+
+    private fun allocate(count: usize): usize {
+        if (count == 0) return 0
+        val first = this.next_cluster
+        if (count > 8145 - first) throw image_error.full
+        this.next_cluster += count
+        for (var cluster = first; cluster < this.next_cluster; cluster += 1) {
+            var link = cluster + 1
+            if (link == this.next_cluster) link = 0xffff
+            this.image.le16(512 + cluster * 2, link)
+            this.image.le16(33 * 512 + cluster * 2, link)
+        }
+        return first
+    }
+
+    private fun entry(offset: usize, cluster: usize, attributes: uint8) {
+        this.image.bytes[offset + 11] = attributes
+        this.image.le16(offset + 24, 0x21)
+        this.image.le16(offset + 26, cluster)
+    }
+
+    private fun insert(parent: usize, name: span<uint8>, directory: bool, size: usize): usize {
+        val disk = this.image
+        var slots: usize = 32
+        if (parent == 0) slots = 512
+        var offset = cluster_offset(parent)
+        for (var i: usize = 0; i < slots; i += 1) {
+            if (disk.bytes[offset] == 0) {
+                var count = (size + 1023) / 1024
+                if (directory) count = 1
+                val cluster = try this.allocate(count)
+                disk.put(offset, name)
+                if (directory) {
+                    this.entry(offset, cluster, 16)
+                    val child = cluster_offset(cluster)
+                    disk.ascii(child, ".          ")
+                    this.entry(child, cluster, 16)
+                    disk.ascii(child + 32, "..         ")
+                    this.entry(child + 32, parent, 16)
+                } else {
+                    this.entry(offset, cluster, 32)
+                    disk.le32(offset + 28, size)
+                }
+                return cluster
+            }
+            var equal = true
+            for (var j: usize = 0; j < 11; j += 1) {
+                if (disk.bytes[offset + j] != name[j]) equal = false
+            }
+            if (equal) {
+                if (!directory || disk.bytes[offset + 11] != 16) throw image_error.duplicate
+                return (disk.bytes[offset + 26] as usize) | ((disk.bytes[offset + 27] as usize) << 8)
+            }
+            offset += 32
+        }
+        throw image_error.full
+    }
+
+    /** Copies data into a relative slash-separated 8.3 path. Accepts ASCII letters, digits, '-' and '_'.
+     * Throws image_error on collisions, invalid paths or a full volume. Created parent directories remain. */
+    fun add(path: string_view, data: span<uint8>) {
+        if (data.length > this.image.length) throw image_error.full
+        var name: uint8[11] = {}
+        var start: usize = 0
+        var parent: usize = 0
+        for (var i: usize = 0; i <= path.size(); i += 1) {
+            if (i < path.size() && path[i] != '/') continue
+            try short_name(path, start, i, span<uint8>(name))
+            val directory = i < path.size()
+            var size: usize = 0
+            if (!directory) size = data.length
+            parent = try this.insert(parent, span<uint8>(name), directory, size)
+            start = i + 1
+        }
+        if (data.length != 0) this.image.put(cluster_offset(parent), data)
+    }
+}

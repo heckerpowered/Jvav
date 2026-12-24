@@ -2,6 +2,7 @@
 
 #include <project_target.h>
 #include <algorithm>
+#include <future>
 #include <boost/nowide/iostream.hpp>
 
 namespace jvav::lakers {
@@ -84,6 +85,7 @@ fun main(): int {
 
         std::string suffix(const std::string& kind, std::string_view os) {
             const bool windows = os == "windows" || os == "uefi";
+            if (kind == "driver") return ".sys";
             if (kind == "object") return windows ? ".obj" : ".o";
             if (kind == "llvm") return ".ll";
             if (kind == "msil") return ".dll";
@@ -94,6 +96,21 @@ fun main(): int {
             return windows ? ".exe" : "";
         }
 
+        void append_cpu_features(strings& command, const arguments& args) {
+            if (args.has("--cpu-features")) {
+                const auto selected = args.get("--cpu-features");
+                std::string_view features = selected;
+                for (;;) {
+                    const auto comma = features.find(',');
+                    const auto name = features.substr(0, comma);
+                    if (name.empty() || name.starts_with('-')) throw usage_error(message(msg::machine_feature_option));
+                    command.insert(command.end(), {"--cpu-feature", std::string(name)});
+                    if (comma == features.npos) break;
+                    features.remove_prefix(comma + 1);
+                }
+            }
+        }
+
         fs::path emit(const helicopter::resolution& graph, strings command, const arguments& args) {
             const auto& project = graph.root;
             const auto& options = graph.build;
@@ -101,15 +118,19 @@ fun main(): int {
             const bool library = text(project.description.at("kind")) == "library";
             const bool mixed = project.description.at("mixed").as_bool();
             const bool editor = args.has("--launch");
+            if ((editor || args.command == "run") && !options.target.empty() && options.target != mamba::host_project_target.name())
+                throw error(message(msg::lakers_target_launch));
             if (library && (editor || args.command == "run"))
                 throw error(message(msg::lakers_library));
             const auto kind = !options.emit.empty() ? options.emit : library ? "object" : "executable";
             if (mixed && kind != "executable") throw error(message(msg::lakers_mixed));
             const auto os = mamba::native_project_target(options.target).os;
+            if (kind == "driver" && (os != "windows" || editor)) throw error(message(msg::driver_options));
+            append_cpu_features(command, args);
             const auto name = path_from(project.name + suffix(kind, os));
             if (name.empty() || name.has_parent_path() || name == "." || name == "..") throw error(message(msg::lakers_output_name));
             const bool direct = !options.target.empty() && kind == "executable" && !mixed;
-            const bool debug = !options.release && !args.has("--no-debug") && !(direct && (os == "windows" || os == "uefi"));
+            const bool debug = kind != "driver" && !options.release && !args.has("--no-debug") && !(direct && (os == "windows" || os == "uefi"));
             if (kind != "jvm" && kind != "msil") {
                 command.push_back(options.release ? "-O2" : "-O0");
                 if (debug) command.push_back("-g");
@@ -174,12 +195,192 @@ fun main(): int {
         strings source_command(const fs::path& root, const json::object& plan, std::optional<temporary_directory>& temporary) {
             const auto* directory = plan.if_contains("sourceRoot");
             auto command = compiler_command({"--project", directory ? text(*directory) : utf8(root), "--sources-only"});
+            auto scratch = [&]() {
+                if (!temporary) temporary.emplace();
+                return temporary->path();
+            };
+            if (const auto* native = plan.if_contains("native")) {
+                if (const auto* layout = native->as_object().if_contains("layout")) {
+                    const auto script = scratch() / "layout.ld";
+                    create_file(script, text(*layout));
+                    command.insert(command.end(), {"--linker-script", utf8(script)});
+                } else if (const auto* path = native->as_object().if_contains("linkerScript")) {
+                    command.insert(command.end(), {"--linker-script", text(*path)});
+                }
+                if (!native->at("redZone").as_bool()) command.push_back("--no-red-zone");
+                if (!native->at("simd").as_bool()) command.push_back("--no-simd");
+                const auto model = text(native->at("codeModel"));
+                if (!model.empty()) command.insert(command.end(), {"--code-model", model});
+            }
             if (!plan.at("packages").as_array().empty() || plan.contains("defines")) {
-                const auto file = temporary.emplace().path() / "plan.json";
+                const auto file = scratch() / "plan.json";
                 create_file(file, json::serialize(plan));
                 command.insert(command.end(), {"--dependency-plan", utf8(file)});
             }
             return command;
+        }
+
+        // Target resolution can select different imports, sources and package versions.
+        // Keep the dependency plan alive until the corresponding compiler exits.
+        struct executable_input {
+            std::string name;
+            helicopter::resolution graph;
+            std::string key;
+            bool cached = false;
+        };
+
+        struct artifact_plan {
+            std::vector<executable_input> inputs;
+            std::string output;
+        };
+
+        std::string compilation_key(const helicopter::resolution& graph, const arguments& args) {
+            const auto tool = compiler();
+            const auto modified = std::chrono::duration_cast<std::chrono::nanoseconds>(fs::last_write_time(tool).time_since_epoch());
+            std::string key = json::serialize(graph.plan()) + script_digest(utf8(tool)) +
+                std::to_string(modified.count()) + ":" + args.get("--cpu-features");
+            const auto add = [&](const helicopter::project& package) {
+                for (const auto& source : package.description.at("sources").as_array()) {
+                    const auto path = path_from(text(source));
+                    key += script_digest(utf8(path)) + file_digest(path);
+                }
+            };
+            if (const auto* native = graph.root.description.if_contains("native")) {
+                if (const auto* file = native->as_object().if_contains("linkerScript")) {
+                    const auto path = path_from(text(*file));
+                    const auto script = read_file(path);
+                    // External scripts may pull in inputs unknown to the source graph.
+                    if (script.contains("INCLUDE") || script.contains("INPUT") || script.contains("GROUP")) return {};
+                    key += script_digest(script);
+                }
+            }
+            add(graph.root);
+            for (const auto& [_, package] : graph.packages) add(package);
+            return script_digest(key);
+        }
+
+        bool reusable(const json::object& state, const fs::path& path, const std::string& key) {
+            if (key.empty() || !fs::is_regular_file(fs::symlink_status(path))) return false;
+            const auto* value = state.if_contains(utf8(path.filename()));
+            return value && value->is_string() && value->as_string() == key + file_digest(path);
+        }
+
+        artifact_plan resolve_artifacts(const helicopter::resolution& graph, const arguments& args) {
+            const auto& root = graph.root.root;
+            const auto& artifacts = graph.root.description.at("artifacts").as_object();
+            std::set<std::string> names;
+            artifact_plan plan;
+            for (const auto& [field, target] : artifacts) {
+                const std::string name(field);
+                auto folded = name;
+                for (auto& c : folded) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+                if (name.empty() || name.front() == '.' || name.back() == '.' ||
+                    name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") != name.npos ||
+                    !names.insert(folded).second) throw error(message(msg::lakers_output_name));
+                if (target.is_null()) {
+                    if (!plan.output.empty()) throw error(message(msg::lakers_output_name));
+                    plan.output = name;
+                    continue;
+                }
+                helicopter::request request;
+                request.locked = args.has("--locked");
+                request.offline = args.has("--offline");
+                request.build = graph.build;
+                request.build.target = text(target);
+                const auto native = mamba::native_project_target(request.build.target);
+                if (native.os.empty()) throw error(message(msg::llvm_target, request.build.target));
+                request.build.target = native.name();
+                auto selected = helicopter::restore(root, request);
+                if (selected.root.script != graph.root.script) throw error(message(msg::heli_script_changed, utf8(root / "build.jvav")));
+                if (selected.root.description.at("mixed").as_bool()) throw error(message(msg::lakers_mixed));
+                auto key = args.command == "check" ? std::string{} : compilation_key(selected, args);
+                plan.inputs.push_back({name, std::move(selected), std::move(key)});
+            }
+            if (plan.output.empty()) throw error(message(msg::lakers_output_name));
+            return plan;
+        }
+
+        void compile_inputs(std::vector<executable_input>& inputs, const arguments& args,
+                            const fs::path& stage, const json::object& previous) {
+            const bool check = args.command == "check";
+            std::vector<std::future<void>> jobs;
+            for (auto& input : inputs) {
+                input.cached = !check && reusable(previous, stage.parent_path() / input.name, input.key);
+                if (input.cached) continue;
+                jobs.push_back(std::async(std::launch::async, [&, item = &input] {
+                    std::optional<temporary_directory> temporary;
+                    auto command = source_command(item->graph.root.root, item->graph.plan(), temporary);
+                    item->graph.build.append_to(command);
+                    if (!check) {
+                        append_cpu_features(command, args);
+                        command.insert(command.end(), {item->graph.build.release ? "-O2" : "-O0", "-o", utf8(stage / item->name)});
+                    }
+                    invoke(compiler(), command, item->graph.root.root);
+                }));
+                if (jobs.size() == 4) {
+                    for (auto& job : jobs) job.get();
+                    jobs.clear();
+                }
+            }
+            for (auto& job : jobs) job.get();
+        }
+
+        fs::path build_artifacts(const helicopter::resolution& graph, const arguments& args) {
+            const auto& root = graph.root.root;
+            const auto& description = graph.root.description;
+            const auto& artifacts = description.at("artifacts").as_object();
+            const bool check = args.command == "check";
+            if ((!check && args.command != "build") || args.has("--launch"))
+                throw usage_error(message(msg::lakers_artifact_launch));
+
+            auto [inputs, output] = resolve_artifacts(graph, args);
+            workspace_lock guard(state_directory(root) / "build.lock");
+            const auto directory = check ? state_directory(root) : output_directory(root, args, graph.build);
+            temporary_directory stage(directory);
+            const auto state_file = directory / ".artifacts.json";
+            json::object previous, next;
+            if (!check && fs::is_regular_file(fs::symlink_status(state_file))) {
+                boost::system::error_code ec;
+                auto data = json::parse(read_file(state_file), ec);
+                if (!ec && data.is_object()) previous = std::move(data.as_object());
+            }
+
+            compile_inputs(inputs, args, stage.path(), previous);
+            if (check) return {};
+
+            std::string key = json::serialize(artifacts);
+            for (const auto& input : inputs) {
+                const auto digest = file_digest((input.cached ? directory : stage.path()) / input.name);
+                next[input.name] = input.key + digest;
+                key += digest;
+            }
+            const auto* watched = description.if_contains("artifactKey");
+            key = watched ? script_digest(key + text(*watched)) : std::string{};
+            const auto installed = directory / output;
+            const auto generated = stage.path() / output;
+            if (!reusable(previous, installed, key)) {
+                for (const auto& input : inputs) {
+                    if (input.cached) fs::copy_file(directory / input.name, stage.path() / input.name);
+                }
+                auto command = compiler_command({"--describe-project", "--json", "--project", utf8(root),
+                                                 "--materialize-artifacts", utf8(stage.path())});
+                graph.build.append_to(command);
+                if (!graph.build.product.empty()) command.insert(command.end(), {"--product", graph.build.product});
+                const auto result = compiler_report(command, root);
+                if (result.at("artifacts") != artifacts || read_file(root / "build.jvav") != graph.root.script)
+                    throw error(message(msg::heli_script_changed, utf8(root / "build.jvav")));
+                if (!fs::is_regular_file(fs::symlink_status(generated))) throw error(message(msg::project_script_result));
+                next[output] = key + file_digest(generated);
+            } else next[output] = previous.at(output);
+
+            // Publish only after all compilation and packaging steps succeed.
+            for (const auto& input : inputs) {
+                if (!input.cached) fs::rename(stage.path() / input.name, directory / input.name);
+            }
+            if (fs::exists(generated)) fs::rename(generated, installed);
+            if (previous != next && !args.has("--output-dir")) replace_file(state_file, json::serialize(next));
+            boost::nowide::cout << utf8(installed) << '\n';
+            return installed;
         }
     }
 
@@ -228,7 +429,9 @@ fun main(): int {
     fs::path build(const helicopter::resolution& graph, const arguments& args) {
         const auto& root = graph.root.root;
         auto plan = graph.plan();
+        const auto* artifacts = graph.root.description.if_contains("artifacts");
         if (args.command == "metadata") {
+            if (artifacts) plan["artifacts"] = *artifacts;
             if (!graph.order.empty()) list_sources(root, std::move(plan));
             else {
                 plan["sources"] = graph.root.description.at("sources");
@@ -236,6 +439,8 @@ fun main(): int {
             }
             return {};
         }
+        if (artifacts && graph.build.target.empty() && graph.build.emit.empty())
+            return build_artifacts(graph, args);
         // Helicopter already ran the root script while resolving this graph.
         std::optional<temporary_directory> temporary;
         auto command = source_command(root, plan, temporary);

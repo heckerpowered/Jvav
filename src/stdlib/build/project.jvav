@@ -3,8 +3,25 @@ namespace std.build
 import std.format
 import std.collections
 
+/** Architectures and native output settings for project and library declarations. */
+constexpr val x86_64: string = "x86_64"
+constexpr val aarch64: string = "aarch64"
+constexpr val freestanding: string = "freestanding"
+constexpr val small_model: string = "small"
+constexpr val kernel_model: string = "kernel"
+constexpr val large_model: string = "large"
+
 // Lengths count UTF-8 bytes. Paths and revisions may contain quotes, colons and line breaks.
 private fun build_field(value: string): string = decimal(value.size() as int64) + ":" + value
+
+private fun native_settings(target: string, environment: string, red_zone: bool, simd: bool, code_model: string): string {
+    if (target == "" && environment == "" && red_zone && simd && code_model == "") return ""
+    var result = "H" + build_field(target) + build_field(environment) + build_field(code_model)
+    if (red_zone) result = result + "1"
+    else result = result + "0"
+    if (simd) return result + "1"
+    return result + "0"
+}
 
 /** Describes the requested build, including when checking a project without emitting code. */
 struct build_context(private val flags: uint16) {
@@ -55,6 +72,8 @@ struct build_context(private val flags: uint16) {
     val ios at flags[9]
     /** Indicates a UEFI firmware application. */
     val uefi at flags[10]
+    /** Indicates a standalone ELF target with no host operating system. */
+    val freestanding at flags[11]
 }
 
 /**
@@ -65,17 +84,39 @@ struct build_context(private val flags: uint16) {
 fun executable(context: build_context, name: string, version: string = "0.1.0"): project = context.application(name, version)
 fun executable(context: build_context, name: string, configure: project.() -> void): project = context.application(name, configure)
 
+/** Constructs the single application returned by a build function. */
+fun executable(name: string, version: string = "0.1.0"): project = project(name, version)
+
 /**
  * Describes a project built from the `src/` directory beside `build.jvav`. The project name
  * supplies the default output name.
  */
 class project {
-    /** Gets the name assigned to the package at construction. */
+    /** Package name and default output stem. */
     val name: string
-    /** Package version, initially `0.1.0` when omitted. */
+    /** Package version, initially 0.1.0 when omitted. */
     var version: string
-    /** Holds the dependency and input records collected by the build script. */
     var dependency_data: string
+
+    /** Architecture or complete target name. Empty inherits the requested platform. */
+    var target: string
+    /** Set to freestanding for standalone ELF output. */
+    var environment: string
+    /** False disables storage below the stack pointer in every generated function. */
+    var red_zone: bool
+    /** False restricts compiler-generated code to general-purpose registers. */
+    var simd: bool
+    /** Empty uses the target default. kernel_model requires x86-64 ELF. */
+    var code_model: string
+
+    /** An external ELF linker script relative to build.jvav. Mutually exclusive with layout. */
+    var linker_script: string
+
+    fun build_data(): string {
+        val data = this.dependency_data + native_settings(this.target, this.environment, this.red_zone, this.simd, this.code_model)
+        if (this.linker_script == "") return data
+        return data + "R" + build_field(this.linker_script)
+    }
 
     /** Compiles a library declared in the same build before the application. */
     fun dependency(target: library) {
@@ -137,16 +178,26 @@ class project {
  * the library sources.
  */
 class library {
-    /** Gets the name assigned to the package at construction. */
+    /** Package name and default output stem. */
     val name: string
-    /** Package version, initially `0.1.0` when omitted. */
+    /** Package version, initially 0.1.0 when omitted. */
     var version: string
-    /** Holds the dependency and input records collected by the build script. */
     var dependency_data: string
-    /** Short description included in the package manifest. */
     var description: string
-    /** License identifier included in the package manifest. */
     var license: string
+
+    /** Architecture or complete target name. Empty inherits the requested platform. */
+    var target: string
+    /** Set to freestanding for standalone ELF output. */
+    var environment: string
+    /** False disables storage below the stack pointer in every generated function. */
+    var red_zone: bool
+    /** False restricts compiler-generated code to general-purpose registers. */
+    var simd: bool
+    /** Empty uses the target default. kernel_model requires x86-64 ELF. */
+    var code_model: string
+
+    fun build_data(): string = this.dependency_data + native_settings(this.target, this.environment, this.red_zone, this.simd, this.code_model)
 
     /** Adds a library declared in the same build. */
     fun dependency(target: library) {
@@ -223,10 +274,10 @@ class build_targets {
     fun encode(): string {
         var result = "!"
         for (app in this.applications) {
-            result = result + "P" + build_field(app.name) + build_field(app.version) + build_field(app.dependency_data)
+            result = result + "P" + build_field(app.name) + build_field(app.version) + build_field(app.build_data())
         }
         for (lib in this.libraries) {
-            result = result + "L" + build_field(lib.name) + build_field(lib.version) + build_field(lib.dependency_data) + build_field(lib.description) + build_field(lib.license)
+            result = result + "L" + build_field(lib.name) + build_field(lib.version) + build_field(lib.build_data()) + build_field(lib.description) + build_field(lib.license)
         }
         return result
     }

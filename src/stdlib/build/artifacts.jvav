@@ -1,0 +1,29 @@
+// jvav:target desktop
+namespace std.build.artifacts
+
+import std.build
+import std.format
+import std.system.command_line
+import std.collections
+
+/** A named executable produced from the project sources for one native target. */
+struct artifact(val name: string, val target: string)
+
+/** Declare an executable. Only artifacts consumed by the installed recipe are built. */
+fun build_context.executable(name: string, target: string): artifact = artifact(name, target)
+
+private fun field_bytes(value: string): string = decimal(value.size() as int64) + ":" + value
+
+/**
+ * Declares one final output. The recipe supplies inputs() and write(directory, output_path).
+ * Lakers calls write only after all the named inputs exist in directory.
+ * Throw on failure. The caller publishes the completed file after the build script succeeds.
+ */
+fun project.install<Recipe>(recipe: Recipe, name: string) {
+    for (input in recipe.inputs()) {
+        this.dependency_data = this.dependency_data + "X" + field_bytes(input.name) + field_bytes(input.target)
+    }
+    this.dependency_data = this.dependency_data + "O" + field_bytes(name)
+    val args = try arguments()
+    if (args.size() == 1) try recipe.write(args[0], args[0] + "/" + name)
+}

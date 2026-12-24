@@ -1,0 +1,59 @@
+// jvav:target desktop
+namespace std.build.images
+
+import std.build.artifacts
+import std.collections
+import std.image
+import std.image.fat
+import std.image.iso
+import std.io
+import std.io.file
+import std.memory
+
+struct image_entry(val path: string, val source: artifact)
+
+/** Describes files to place on a FAT16 volume when the build runs. */
+class fat16_image {
+    private val entries: vector<image_entry> = vector<image_entry>()
+
+    /** Adds a relative 8.3 path and its compiler-produced contents. */
+    fun add(path: string, source: artifact) {
+        this.entries.push_back(image_entry(path, source))
+    }
+
+    fun inputs(): vector<artifact> = this.entries.map { it.source }
+
+    fun render(directory: string): image_buffer {
+        val volume = fat16()
+        for (entry in this.entries) {
+            val input = try file.open(directory + "/" + entry.source.name)
+            try {
+                volume.add(entry.path, input.bytes)
+            } catch (image_error.duplicate) {
+                println("Duplicate FAT16 path ", entry.path)
+                throw image_error.duplicate
+            } catch (image_error.invalid_name) {
+                println("Invalid FAT16 short name in ", entry.path)
+                throw image_error.invalid_name
+            } catch (image_error.full) {
+                println("FAT16 volume or directory full while adding ", entry.path)
+                throw image_error.full
+            }
+        }
+        return volume.image
+    }
+}
+
+/** A bootable ISO recipe using a FAT16 image as the UEFI system partition. */
+struct iso9660(val boot: fat16_image) {
+    fun inputs(): vector<artifact> = this.boot.inputs()
+
+    fun write(directory: string, path: string) {
+        val esp = try this.boot.render(directory)
+        val disc = try uefi_iso9660(esp.bytes)
+        val output = try file.create(path)
+        val result = unsafe write_all(output, span<view uint8>(disc.bytes.data, disc.length))
+        val status = output.close()
+        if (status != 0 || result.error != 0 || result.bytes != disc.length) throw image_error.write_failed
+    }
+}

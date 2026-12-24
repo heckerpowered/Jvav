@@ -1,0 +1,107 @@
+namespace std.image.iso
+
+import std.image
+import std.memory
+
+private fun be16(disk: image_buffer, offset: usize, value: usize) {
+    disk.bytes[offset] = (value >> 8) as uint8
+    disk.bytes[offset + 1] = value as uint8
+}
+
+private fun be32(disk: image_buffer, offset: usize, value: usize) {
+    be16(disk, offset, value >> 16)
+    be16(disk, offset + 2, value)
+}
+
+// ISO 9660 stores both byte orders in the primary descriptor and directory.
+private fun both16(disk: image_buffer, offset: usize, value: usize) {
+    disk.le16(offset, value)
+    be16(disk, offset + 2, value)
+}
+
+private fun both32(disk: image_buffer, offset: usize, value: usize) {
+    disk.le32(offset, value)
+    be32(disk, offset + 4, value)
+}
+
+private fun descriptor(disk: image_buffer, sector: usize, kind: uint8) {
+    val offset = sector * 2048
+    disk.bytes[offset] = kind
+    disk.ascii(offset + 1, "CD001")
+    disk.bytes[offset + 6] = 1
+}
+
+private fun record(disk: image_buffer, offset: usize, sector: usize, size: usize, name: string_view): usize {
+    var length = name.size()
+    if (length == 0) length = 1
+    val bytes = 34 + (length / 2) * 2
+    disk.bytes[offset] = bytes as uint8
+    both32(disk, offset + 2, sector)
+    both32(disk, offset + 10, size)
+    disk.bytes[offset + 18] = 100
+    disk.bytes[offset + 19] = 1
+    disk.bytes[offset + 20] = 1
+    if (name.size() == 0) disk.bytes[offset + 25] = 2
+    both16(disk, offset + 28, 1)
+    disk.bytes[offset + 32] = length as uint8
+    disk.ascii(offset + 33, name)
+    return offset + bytes
+}
+
+private fun boot_catalog(disk: image_buffer, sectors: usize) {
+    val base = 22 * 2048
+    disk.bytes[base] = 1
+    disk.bytes[base + 1] = 0xef
+    disk.le16(base + 30, 0xaa55)
+    // The validation entry must sum to zero modulo 65536.
+    disk.le16(base + 28, 0x20000 - 0xef01 - 0xaa55)
+    disk.bytes[base + 32] = 0x88
+    disk.le16(base + 38, sectors)
+    disk.le32(base + 40, 23)
+}
+
+/**
+ * Builds an ISO 9660 disc with one UEFI no-emulation El Torito boot image.
+ * Supply a complete FAT volume in 512-byte sectors (1 to 65535). Its contents are copied.
+ * The root exposes BOOT.CAT and EFI.IMG. Throws image_error.invalid_size for an invalid extent.
+ */
+fun uefi_iso9660(volume: span<uint8>): image_buffer {
+    if (volume.length == 0 || volume.length % 512 != 0 || volume.length / 512 > 65535) throw image_error.invalid_size
+    val sectors = 23 + (volume.length + 2047) / 2048
+    val disk = image_buffer(sectors * 2048)
+    descriptor(disk, 16, 1)
+    descriptor(disk, 17, 0)
+    descriptor(disk, 18, 255)
+    val pvd: usize = 16 * 2048
+    disk.spaces(pvd + 8, 64)
+    disk.ascii(pvd + 40, "JVAV")
+    both32(disk, pvd + 80, sectors)
+    both16(disk, pvd + 120, 1)
+    both16(disk, pvd + 124, 1)
+    both16(disk, pvd + 128, 2048)
+    both32(disk, pvd + 132, 10)
+    disk.le32(pvd + 140, 19)
+    be32(disk, pvd + 148, 20)
+    val end_record = record(disk, pvd + 156, 21, 2048, "")
+    disk.spaces(end_record, 813 - 190)
+    for (var i: usize = 0; i < 4; i += 1) disk.ascii(pvd + 813 + i * 17, "0000000000000000")
+    disk.bytes[pvd + 881] = 1
+    disk.ascii(17 * 2048 + 7, "EL TORITO SPECIFICATION")
+    disk.le32(17 * 2048 + 71, 22)
+
+    // Little- and big-endian path tables each contain just the root.
+    disk.bytes[19 * 2048] = 1
+    disk.le32(19 * 2048 + 2, 21)
+    disk.le16(19 * 2048 + 6, 1)
+    disk.bytes[20 * 2048] = 1
+    be32(disk, 20 * 2048 + 2, 21)
+    be16(disk, 20 * 2048 + 6, 1)
+    var pos = record(disk, 21 * 2048, 21, 2048, "")
+    disk.bytes[pos + 33] = 1
+    pos = record(disk, pos, 21, 2048, "")
+    pos = record(disk, pos, 22, 2048, "BOOT.CAT;1")
+    pos = record(disk, pos, 23, volume.length, "EFI.IMG;1")
+    boot_catalog(disk, volume.length / 512)
+    disk.put(23 * 2048, volume)
+    return disk
+}

@@ -36,7 +36,7 @@ fun main(): int {{
         return 1
     }}
 }}
-)", target.flags(), declarations ? "build(context)" : "val app = build(context)", result, declarations ? "context.declarations()" : R"(app.name.size(), ":", app.name, app.version.size(), ":", app.version, app.dependency_data)");
+)", target.flags(), declarations ? "build(context)" : "val app = build(context)", result, declarations ? "context.declarations()" : R"(app.name.size(), ":", app.name, app.version.size(), ":", app.version, app.build_data())");
     }
 
     // Parse lengths against bytes already read, never allocate from an unchecked length.
@@ -94,9 +94,46 @@ fun main(): int {{
                 always = true;
                 continue;
             }
+            if (kind == 'D' || kind == 'R' || kind == 'V') {
+                auto value = field();
+                if (kind == 'V') throw std::invalid_argument(language(msg::link_layout, value));
+                if (value.empty() || result.native.custom_layout())
+                    throw std::invalid_argument(language(msg::native_setting, "layout / linker_script"));
+                if (kind == 'D') result.native.layout = std::move(value);
+                else {
+                    files.push_back(value);
+                    result.native.linker_script = jvav::utf8(fs::absolute(root / jvav::path_from(value)));
+                }
+                continue;
+            }
+            if (kind == 'H') {
+                result.target = field();
+                result.environment = field();
+                result.native.code_model = field();
+                if (remaining.size() < 2 || remaining.substr(0, 2).find_first_not_of("01") != remaining.npos) throw invalid();
+                result.native.red_zone = remaining[0] == '1';
+                result.native.simd = remaining[1] == '1';
+                remaining.remove_prefix(2);
+                continue;
+            }
+            if (kind == 'X') {
+                auto name = field();
+                auto target = field();
+                if (name.empty() || target.empty()) throw invalid();
+                // The same executable can feed several entries in a recipe.
+                const auto [it, added] = result.artifacts.emplace(name, target);
+                if (!added && it->value() != boost::json::value(target)) throw invalid();
+                continue;
+            }
+            if (kind == 'O') {
+                auto name = field();
+                if (name.empty() || !result.artifacts.emplace(name, nullptr).second) throw invalid();
+                continue;
+            }
             if (kind == 'F' || kind == 'E') {
                 auto input = field();
                 if (input.empty() || (kind == 'E' && input.contains('='))) throw invalid();
+                declared_inputs = true;
                 (kind == 'F' ? files : environment).push_back(std::move(input));
                 continue;
             }
@@ -153,7 +190,8 @@ fun main(): int {{
     }
 
     project_description build_script::evaluate(const signature& info, const language_pack& language) {
-        auto project = cached_result(language);
+        // A description cache hit must never substitute for materializing an output.
+        auto project = artifact_directory.empty() ? cached_result(language) : std::optional<project_description>{};
         if (!project || !project->valid_name()) {
             prepare_run();
             project = run(language);
@@ -161,6 +199,8 @@ fun main(): int {{
             if (!always || !project->defines.empty()) record_result(project->defines);
         }
         if (project->products.empty()) project->library = info.library;
+        if (!project->artifacts.empty() && !always && guard)
+            project->artifact_key = jvav::script_digest(key + inputs());
         if (info.edit && info.edit->dependencies.size() == project->dependencies.size()) project->edit = info.edit;
         return std::move(*project);
     }
@@ -168,7 +208,9 @@ fun main(): int {{
     project_description build_script::run(const language_pack& language) {
         // stdout belongs to the compiler's JSON protocol. Both script streams are diagnostics.
         boost::asio::io_context context;
-        bp::process child(context, executable, std::vector<std::string>{}, bp::process_start_dir(root), bp::process_stdio{{}, stderr, {}});
+        jvav::strings args;
+        if (!artifact_directory.empty()) args.push_back(jvav::utf8(fs::canonical(artifact_directory)));
+        bp::process child(context, executable, args, bp::process_start_dir(root), bp::process_stdio{{}, stderr, {}});
         if (const auto status = child.wait())
             throw std::invalid_argument(language(msg::project_script_failed, std::to_string(status)));
         const auto result = directory / "result";

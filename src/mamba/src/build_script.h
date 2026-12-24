@@ -24,11 +24,12 @@ namespace mamba {
     private:
         std::optional<jvav::workspace_lock> guard;
         std::optional<jvav::temporary_directory> scratch;
-        std::filesystem::path root, cache_root, directory, executable;
+        std::filesystem::path root, cache_root, directory, executable, artifact_directory;
         std::string key, bytes, script_id, product;
         std::size_t source_size;
         jvav::strings files, environment;
         bool always = false;
+        bool declared_inputs = false;
 
         void prepare_run();
         void record_program(const signature& info) const;

@@ -1,0 +1,5 @@
+// jvav:target freestanding
+namespace std.link
+
+/** Returns the address assigned to a symbol at link time. No memory is read. */
+forceinline fun symbol_address(constexpr name: string): uintptr = __link_address(name)

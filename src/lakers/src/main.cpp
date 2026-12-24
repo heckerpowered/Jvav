@@ -35,7 +35,7 @@ namespace {
         } else if (command == "check") {
             args.require_options({"--locked", "--offline", "--target", "--release", "--product"});
         } else if (command == "build") {
-            args.require_options({"--locked", "--offline", "--release", "--emit", "--target", "--launch", "--output-dir", "--no-debug", "--product"});
+            args.require_options({"--locked", "--offline", "--release", "--emit", "--target", "--launch", "--output-dir", "--no-debug", "--cpu-features", "--product"});
             if (args.has("--launch") && args.has("--target")) throw usage_error(message(msg::lakers_target_launch));
         } else if (command == "test") {
             args.require_options({"--locked", "--offline", "--release", "--list", "--product"}, 1);
@@ -92,7 +92,7 @@ namespace {
 
 int main(int argc, char** argv) try {
     boost::nowide::args utf8_args(argc, argv);
-    return execute(jvav::parse_arguments(argc, argv, {"--emit", "--target", "--output-dir", "--report", "--product"}));
+    return execute(jvav::parse_arguments(argc, argv, {"--emit", "--target", "--output-dir", "--report", "--cpu-features", "--product"}));
 } catch (const jvav::usage_error& e) {
     boost::nowide::cerr << "lakers: " << jvav::message(jvav::msg::error) << ": " << e.what() << '\n';
     return 2;

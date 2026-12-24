@@ -89,10 +89,13 @@ namespace mamba {
             };
             auto metadata = [&](node_id node) {
                 const auto* assignment = std::get_if<assignment_expression>(&tree[node].value);
-                if (!assignment || !std::holds_alternative<literal_expression>(tree[assignment->value].value)) return false;
+                if (!assignment) return false;
+                const auto& input = tree[assignment->value].value;
+                if (!std::holds_alternative<literal_expression>(input) && !std::holds_alternative<name_expression>(input)) return false;
                 const auto field = tree[assignment->target].span.text(source);
                 const auto member = field.substr(field.rfind('.') + 1);
-                return member == "version" || member == "description" || member == "license";
+                return member == "version" || member == "description" || member == "license" ||
+                    member == "target" || member == "environment" || member == "red_zone" || member == "simd" || member == "code_model" || member == "linker_script";
             };
             const auto end = declarations ? statements.size() : statements.size() - 1;
             for (std::size_t i = 0; i < end; ++i) {
@@ -264,6 +267,17 @@ namespace mamba {
             project.version = *std::get<constant_string>(fields.at(1));
             project.dependencies = std::move(result.dependencies);
             project.library = is_library;
+            // The product-specific metadata precedes the common native fields.
+            const std::size_t base = is_library ? 5 : 3;
+            project.target = *std::get<constant_string>(fields.at(base));
+            project.environment = *std::get<constant_string>(fields.at(base + 1));
+            project.native.red_zone = std::get<bool>(fields.at(base + 2));
+            project.native.simd = std::get<bool>(fields.at(base + 3));
+            project.native.code_model = *std::get<constant_string>(fields.at(base + 4));
+            if (!is_library) {
+                const auto& script_path = *std::get<constant_string>(fields.at(base + 5));
+                if (!script_path.empty()) project.native.linker_script = std::filesystem::absolute(root / script_path).string();
+            }
             if (edit && edit->dependencies.size() == project.dependencies.size()) project.edit = std::move(edit);
             if (project.valid_name()) return project;
             print_diagnostic(path, source, script, { span, language(msg::project_name) });

@@ -38,6 +38,10 @@ namespace mamba {
         std::vector<detail::build_dependency> dependencies;
         std::optional<build_edit> edit;
         definitions defines;
+        boost::json::object artifacts;
+        std::string artifact_key;
+        std::string target, environment;
+        native_options native;
         std::string description, license;
         // In a multi-product project each product has its own <name>/src tree.
         boost::json::object products;
@@ -49,6 +53,7 @@ namespace mamba {
         std::optional<managed_target> managed;
         project_target native;
         bool release;
+        std::filesystem::path artifact_directory{};
         std::string product;
 
         std::string machine() const {
@@ -72,6 +77,7 @@ namespace mamba {
             if (native.os == "android") result |= 1u << 8;
             if (native.os == "ios") result |= 1u << 9;
             if (native.os == "uefi") result |= 1u << 10;
+            if (native.os == "freestanding") result |= 1u << 11;
             return result;
         }
     };

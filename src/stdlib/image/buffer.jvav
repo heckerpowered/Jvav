@@ -1,0 +1,48 @@
+namespace std.image
+
+import std.memory
+import std.memory.allocator
+
+/** A writer rejected an invalid name, duplicate entry, unsupported size or exhausted volume. */
+enum image_error { invalid_name, duplicate, invalid_size, full, write_failed }
+
+private fun zeroed(length: usize): span<uint8> {
+    val data = allocator<uint8>().allocate(length)
+    unsafe {
+        fill_bytes(data, 0, length)
+        return span<uint8>(data, length)
+    }
+}
+
+/** Owns a zero-filled image. Byte offsets are relative to its start. Keep this owner alive while using bytes. */
+class image_buffer(val length: usize) {
+    val bytes: span<uint8> = zeroed(this.length)
+
+    ~image_buffer() {
+        unsafe { allocator<uint8>().deallocate(this.bytes.data, this.length) }
+    }
+
+    fun le16(at_byte: usize, value: usize) {
+        this.bytes[at_byte] = value as uint8
+        this.bytes[at_byte + 1] = (value >> 8) as uint8
+    }
+
+    fun le32(at_byte: usize, value: usize) {
+        this.le16(at_byte, value)
+        this.le16(at_byte + 2, value >> 16)
+    }
+
+    fun ascii(offset: usize, text: string_view) {
+        for (var i: usize = 0; i < text.size(); i += 1) this.bytes[offset + i] = text[i] as uint8
+    }
+
+    fun spaces(offset: usize, count: usize) {
+        val dest = this.bytes.subspan(offset, count)
+        unsafe { fill_bytes(dest.data, 32, count) }
+    }
+
+    fun put(offset: usize, source: span<uint8>) {
+        val dest = this.bytes.subspan(offset, source.length)
+        unsafe { move_bytes(dest.data, source.data, source.length) }
+    }
+}

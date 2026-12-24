@@ -97,7 +97,7 @@ namespace mamba {
     }
 
     build_script::build_script(const fs::path& workspace, const fs::path& package, std::string_view source, build_context target)
-        : root(fs::canonical(package)), product(target.product), source_size(source.size()) {
+        : root(fs::canonical(package)), artifact_directory(target.artifact_directory), product(target.product), source_size(source.size()) {
         // Candidate edits and machines without a usable cache still run in isolation.
         try {
             const auto cache = workspace.empty() ? fs::path{} : jvav::script_cache_directory(workspace, true);
@@ -133,9 +133,9 @@ namespace mamba {
 
     std::string build_script::inputs() const {
         fingerprint hash;
-        const bool declared = !files.empty() || !environment.empty();
-        input_tree tree(hash, declared, cache_root);
-        if (!declared) tree.add(root);
+        // An implicit linker input must not opt the script out of package tracking.
+        input_tree tree(hash, declared_inputs, cache_root);
+        if (!declared_inputs) tree.add(root);
         for (const auto& file : files) tree.add(root / jvav::path_from(file));
         for (const auto& name : environment) {
             hash.add(name);
@@ -185,6 +185,7 @@ namespace mamba {
 
     void build_script::prepare_run() {
         always = false;
+        declared_inputs = false;
         files.clear();
         environment.clear();
         if (!guard) return;

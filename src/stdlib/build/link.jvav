@@ -1,0 +1,215 @@
+// jvav:target desktop
+namespace std.build.link
+
+import std.build
+import std.collections
+import std.format
+import std.text.ascii
+
+private constexpr fun unspecified(): uint64 = 0xffffffffffffffff
+
+// Kernel virtual addresses may exceed the signed range of format_int.
+private fun address_text(value: uint64): string {
+    val digits = { "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f" }
+    var remaining = value
+    var result = ""
+    do {
+        result = digits[(remaining % 16) as int] + result
+        remaining /= 16
+    } while (remaining != 0)
+    return "0x" + result
+}
+
+private fun valid_name(name: string, pattern: bool = false): bool {
+    if (name == "" || name == ".") return false
+    for (var i: usize = 0; i < name.size(); i++) {
+        val c = name[i] as int
+        if (c == '.' || c == '_' || is_alpha(c)) continue
+        if (i != 0 && is_digit(c)) continue
+        if (pattern && (c == '*' || c == '?')) continue
+        return false
+    }
+    return true
+}
+
+private fun declare(names: mut vector<string>, name: string): bool {
+    if (!valid_name(name)) return false
+    for (previous in names) {
+        if (previous == name) return false
+    }
+    names.push_back(name)
+    return true
+}
+
+private fun power_of_two(value: uint64): bool = value != 0 && (value & (value - 1)) == 0
+
+/** Commands in one output section run in declaration order. */
+class elf_section(private val symbols: vector<string>) {
+    private var commands: string = ""
+    private var error: string = ""
+
+    private fun select(pattern: string, retain: bool) {
+        if (!valid_name(pattern, true)) this.error = "invalid input section pattern " + pattern
+        else if (retain) this.commands = this.commands + "KEEP(*(" + pattern + ")) "
+        else this.commands = this.commands + "*(" + pattern + ") "
+    }
+
+    /** Matches input sections. Wildcards * and ? are allowed. */
+    fun include<P...>(patterns: P...) {
+        for (pattern in patterns) this.select(pattern, false)
+    }
+
+    /** Also retains the matched inputs during linker garbage collection. */
+    fun keep<P...>(patterns: P...) {
+        for (pattern in patterns) this.select(pattern, true)
+    }
+
+    /** Defines a linker symbol at the current virtual address. */
+    fun symbol(name: string) {
+        if (!declare(this.symbols, name)) this.error = "invalid or duplicate symbol " + name
+        else this.commands = this.commands + name + " = .; "
+    }
+
+    /** Advances to the next multiple of a power of two, in bytes. */
+    fun align(bytes: uint64) {
+        if (!power_of_two(bytes)) this.error = "alignment must be a positive power of two"
+        else this.commands = this.commands + ". = ALIGN(" + address_text(bytes) + "); "
+    }
+
+    /** Advances the section by bytes. Use noload for uninitialized storage. */
+    fun reserve(bytes: uint64) {
+        if (bytes == 0) this.error = "reservation must be positive"
+        else this.commands = this.commands + ". += " + address_text(bytes) + "; "
+    }
+
+    fun contents(): string = this.commands
+    fun diagnostic(): string = this.error
+}
+
+/** A freestanding ELF image. Addresses and alignments are measured in bytes. */
+class elf_layout {
+    /** Name of the entry symbol in the linked image. */
+    var entry: string = "_start"
+    /** Virtual base. Set before declaring sections or symbols. */
+    var address: uint64 = 0
+    /** Optional physical base. The maximum uint64 value means to follow the virtual base. */
+    var load_address: uint64 = unspecified()
+
+    private val symbols: vector<string> = vector<string>()
+    private val sections: vector<string> = vector<string>()
+    private val segments: vector<string> = vector<string>()
+    private var virtual_base: uint64 = 0
+    private var physical_base: uint64 = unspecified()
+    private var headers: string = ""
+    private var active: string = ""
+    private var commands: string = ""
+    private var error: string = ""
+
+    /** With explicit segments, every section must belong to one segment. */
+    fun segment(name: string, read: bool = true, write: bool = false, execute: bool = false, configure: elf_layout.() -> void) {
+        if (this.active != "" || (this.headers == "" && this.sections.size() != 0)) {
+            this.error = "cannot nest segments or mix explicit and implicit segments"
+            return
+        }
+        if (!declare(this.segments, name)) {
+            this.error = "invalid or duplicate segment " + name
+            return
+        }
+        if (write && execute) {
+            this.error = "writable executable segment " + name
+            return
+        }
+        var flags = 0
+        if (read) flags += 4
+        if (write) flags += 2
+        if (execute) flags += 1
+        this.headers = this.headers + name + " PT_LOAD FLAGS(" + decimal(flags as int64) + "); "
+        val count = this.sections.size()
+        this.active = name
+        this.configure()
+        if (this.sections.size() == count && this.error == "") this.error = "empty segment " + name
+        this.active = ""
+    }
+
+    /**
+     * Places an output section. Explicit addresses override the bases for this section only.
+     * The maximum uint64 value denotes an omitted address. A noload section occupies memory
+     * without storing its contents in the file.
+     */
+    fun section(name: string, align: uint64 = 1, noload: bool = false, address: uint64 = unspecified(), load_address: uint64 = unspecified(), configure: elf_section.() -> void) {
+        if (this.sections.size() == 0) {
+            this.virtual_base = this.address
+            this.physical_base = this.load_address
+        }
+        if (this.headers != "" && this.active == "") this.error = "section outside explicit segment " + name
+        else if (!declare(this.sections, name)) this.error = "invalid or duplicate section " + name
+        else if (!power_of_two(align)) this.error = "alignment must be a positive power of two for " + name
+        else if (address != unspecified() && address % align != 0) this.error = "misaligned address for " + name
+        if (this.error != "") return
+        val body = elf_section(this.symbols)
+        body.configure()
+        if (body.diagnostic() != "") {
+            this.error = body.diagnostic()
+            return
+        }
+        var line = name + " "
+        if (address != unspecified()) line = line + address_text(address)
+        if (noload) line = line + " (NOLOAD)"
+        line = line + " : "
+        if (load_address != unspecified()) line = line + "AT(" + address_text(load_address) + ") "
+        else if (this.physical_base != unspecified()) line = line + "AT(ADDR(" + name + ") - " + address_text(this.virtual_base) + " + " + address_text(this.physical_base) + ") "
+        line = line + "ALIGN(" + address_text(align) + ") { " + body.contents() + "} "
+        if (this.active != "") line = line + ":" + this.active + " "
+        this.commands = this.commands + line
+    }
+
+    /** Defines a symbol between output sections. */
+    fun symbol(name: string) {
+        if (!declare(this.symbols, name)) this.error = "invalid or duplicate symbol " + name
+        else this.commands = this.commands + name + " = .; "
+    }
+
+    /** Rounds the virtual address up to a multiple of bytes between sections. */
+    fun align(bytes: uint64) {
+        if (!power_of_two(bytes)) this.error = "alignment must be a positive power of two"
+        else this.commands = this.commands + ". = ALIGN(" + address_text(bytes) + "); "
+    }
+
+    /** Removes inputs that have not been matched by an earlier section. */
+    fun discard_sections<P...>(patterns: P...) {
+        this.commands = this.commands + "/DISCARD/ : { "
+        for (pattern in patterns) {
+            if (!valid_name(pattern, true)) this.error = "invalid discard pattern " + pattern
+            else this.commands = this.commands + "*(" + pattern + ") "
+        }
+        this.commands = this.commands + "} "
+    }
+
+    fun diagnostic(): string {
+        if (this.error != "") return this.error
+        if (!valid_name(this.entry)) return "invalid entry symbol " + this.entry
+        if (this.sections.size() == 0) return "layout requires an output section"
+        if (this.virtual_base != this.address || this.physical_base != this.load_address) return "set image bases before declaring sections"
+        return ""
+    }
+
+    /** Returns the ELF linker script. Call diagnostic() first to check for a layout error. */
+    fun script(): string {
+        var result = "ENTRY(" + this.entry + ") "
+        if (this.headers != "") result = result + "PHDRS { " + this.headers + "} "
+        return result + "SECTIONS { . = " + address_text(this.address) + "; " + this.commands + "}"
+    }
+}
+
+/** Configures one freestanding ELF layout instead of an external linker_script. */
+fun project.layout(configure: elf_layout.() -> void) {
+    val image = elf_layout()
+    image.configure()
+    var value = image.diagnostic()
+    var tag = "V"
+    if (value == "") {
+        tag = "D"
+        value = image.script()
+    }
+    this.dependency_data = this.dependency_data + tag + decimal(value.size() as int64) + ":" + value
+}

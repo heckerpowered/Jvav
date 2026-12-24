@@ -256,6 +256,11 @@ namespace jvav::helicopter {
         if (writable) guard.emplace(state_directory(root) / "install.lock");
         std::optional<std::string> old;
         if (fs::exists(lock)) old = read_file(lock);
+        auto item = load(root, options.build);
+        // Resolve dependencies and select the lock profile for the product,
+        // even when the caller did not pass --target.
+        if (const auto* native = item.description.if_contains("native"); native && options.build.target.empty())
+            options.build.target = text(native->at("target"));
         project_lock previous(old, options.build);
         if (fs::exists(pending)) {
             if (!writable) throw error(message(msg::heli_interrupted));
@@ -270,7 +275,6 @@ namespace jvav::helicopter {
             previous = project_lock(old, options.build);
         }
 
-        auto item = load(root, options.build);
         const auto original = item.script;
         const auto selected = previous.select(options);
         edit(item, options, selected.direct);

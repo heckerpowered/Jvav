@@ -68,6 +68,7 @@ namespace jvav {
     }
 
     std::string output_flag(std::string_view format) {
+        if (format == "driver") return "--driver";
         if (format == "object") return "-c";
         if (format == "llvm") return "--emit-llvm";
         if (format == "jvm") return "--emit-jvm";
