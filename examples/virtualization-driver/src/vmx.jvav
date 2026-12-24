@@ -1,0 +1,192 @@
+import std.intrinsic.x86_64
+
+// Windows x64 passes two scalar arguments in RCX and RDX. VMX instructions
+// report VMfailInvalid in CF and VMfailValid in ZF. Check both immediately.
+unsafe naked fun vmx_on(address: uint64*): int {
+    vmxon(qword([rcx]))
+    seta(al)
+    movzx(eax, al)
+    ret()
+}
+
+unsafe naked fun clear_vmcs(address: uint64*): int {
+    vmclear(qword([rcx]))
+    seta(al)
+    movzx(eax, al)
+    ret()
+}
+
+unsafe naked fun load_vmcs(address: uint64*): int {
+    vmptrld(qword([rcx]))
+    seta(al)
+    movzx(eax, al)
+    ret()
+}
+
+unsafe naked fun invalidate_ept(eptp: uint64): int {
+    mov(qword([rsp + 8]), rcx)
+    mov(qword([rsp + 16]), 0)
+    mov(eax, 1)
+    invept(rax, [rsp + 8])
+    seta(al)
+    movzx(eax, al)
+    ret()
+}
+
+unsafe naked fun vmx_off() {
+    vmxoff()
+    ret()
+}
+
+unsafe naked fun write_vmcs(field_id: uint64, value: uint64): bool {
+    vmwrite(rcx, rdx)
+    seta(al)
+    movzx(eax, al)
+    ret()
+}
+
+unsafe naked fun host_cr0(): uint64 {
+    mov(rax, cr0)
+    ret()
+}
+
+unsafe naked fun host_cr3(): uint64 {
+    mov(rax, cr3)
+    ret()
+}
+
+unsafe naked fun host_cr4(): uint64 {
+    mov(rax, cr4)
+    ret()
+}
+
+unsafe naked fun change_cr4(value: uint64) {
+    mov(cr4, rcx)
+    ret()
+}
+
+// The VM-exit host fields require GDT selectors with RPL zero.
+unsafe naked fun host_segments(): int {
+    xor(eax, eax)
+    mov(ax, es)
+    and(eax, -8)
+    mov(ecx, 0x0c00)
+    vmwrite(rcx, rax)
+    jbe(failed)
+    mov(ax, cs)
+    mov(ecx, 0x0c02)
+    vmwrite(rcx, rax)
+    jbe(failed)
+    mov(ax, ss)
+    mov(ecx, 0x0c04)
+    vmwrite(rcx, rax)
+    jbe(failed)
+    mov(ax, ds)
+    and(eax, -8)
+    mov(ecx, 0x0c06)
+    vmwrite(rcx, rax)
+    jbe(failed)
+    mov(ax, fs)
+    and(eax, -8)
+    mov(ecx, 0x0c08)
+    vmwrite(rcx, rax)
+    jbe(failed)
+    mov(ax, gs)
+    and(eax, -8)
+    mov(ecx, 0x0c0a)
+    vmwrite(rcx, rax)
+    jbe(failed)
+    str(ax)
+    mov(ecx, 0x0c0c)
+    vmwrite(rcx, rax)
+    jbe(failed)
+    sgdt([rsp + 8])
+    mov(rdx, qword([rsp + 10]))
+    mov(ecx, 0x6c0c)
+    vmwrite(rcx, rdx)
+    jbe(failed)
+    // The 64-bit TSS descriptor splits its base across four fields.
+    add(rdx, rax)
+    movzx(eax, word([rdx + 2]))
+    movzx(ecx, byte([rdx + 4]))
+    shl(rcx, 16)
+    or(rax, rcx)
+    movzx(ecx, byte([rdx + 7]))
+    shl(rcx, 24)
+    or(rax, rcx)
+    mov(ecx, dword([rdx + 8]))
+    shl(rcx, 32)
+    or(rax, rcx)
+    mov(ecx, 0x6c0a)
+    vmwrite(rcx, rax)
+    jbe(failed)
+    sidt([rsp + 8])
+    mov(ecx, 0x6c0e)
+    vmwrite(rcx, qword([rsp + 10]))
+    jbe(failed)
+    mov(eax, 1)
+    ret()
+    label(failed)
+    xor(eax, eax)
+    ret()
+}
+
+// VM exit restores the host RSP and jumps to returned. The fixed guest
+// changes only AX. Fall-through from VMLAUNCH always means failure.
+unsafe naked fun launch_vmx(): int {
+    sgdt([rsp + 8])
+    sidt([rsp + 18])
+    // All scratch slots are inside the caller's 32-byte home area.
+    mov(word([rsp + 28]), ds)
+    mov(word([rsp + 30]), es)
+    mov(word([rsp + 32]), fs)
+    mov(word([rsp + 34]), gs)
+    sldt(ax)
+    test(ax, ax)
+    jnz(failed)
+    mov(r10, dr7)
+    mov(ecx, 0x6c14)
+    vmwrite(rcx, rsp)
+    jbe(failed)
+    lea(rax, [rip + returned])
+    mov(ecx, 0x6c16)
+    vmwrite(rcx, rax)
+    jbe(failed)
+    xor(eax, eax)
+    vmlaunch()
+    jmp(failed)
+    label(returned)
+    lgdt([rsp + 8])
+    lidt([rsp + 18])
+    mov(dr7, r10)
+    mov(r11d, eax)
+    // VM exit clears the RPL bits. Reloading FS/GS also changes their
+    // hidden bases, so preserve the host MSR values across those loads.
+    mov(ds, word([rsp + 28]))
+    mov(es, word([rsp + 30]))
+    mov(ecx, 0xc0000100)
+    rdmsr()
+    mov(fs, word([rsp + 32]))
+    wrmsr()
+    mov(ecx, 0xc0000101)
+    rdmsr()
+    mov(gs, word([rsp + 34]))
+    wrmsr()
+    cmp(r11d, 0x4a56)
+    jne(failed)
+    mov(ecx, 0x4402)
+    vmread(rax, rcx)
+    jbe(failed)
+    cmp(eax, 12)
+    jne(failed)
+    mov(ecx, 0x681e)
+    vmread(rax, rcx)
+    jbe(failed)
+    cmp(rax, 3)
+    jne(failed)
+    mov(eax, 1)
+    ret()
+    label(failed)
+    xor(eax, eax)
+    ret()
+}

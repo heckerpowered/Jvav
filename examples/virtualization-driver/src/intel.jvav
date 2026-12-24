@@ -1,0 +1,82 @@
+import std.memory
+import std.system.windows
+import std.system.windows.wdk.ntstatus
+
+// A bit set in the low half must be one. The high half gives allowed ones.
+private unsafe fun control(id: uint64, msr_index: uint32, required: uint64): bool {
+    unsafe {
+        val limits = read_msr(msr_index)
+        val enabled = (required | limits) & (limits >> 32)
+        return (enabled & required) == required && write_vmcs(id, enabled)
+    }
+}
+
+private unsafe fun configure_vmcs(eptp: uint64, cr0_fixed: uint64, cr4_fixed: uint64): bool {
+    unsafe {
+        // True controls, HLT exiting, secondary controls, EPT, unrestricted guest.
+        if (!control(0x4000, 0x48d, 0) || !control(0x4002, 0x48e, 0x80000080) ||
+            !control(0x401e, 0x48b, 0x82) || !control(0x400c, 0x48f, 0x200) ||
+            !control(0x4012, 0x490, 0)) return false
+        if (!write_vmcs(0x201a, eptp) || !write_vmcs(0x4004, 0xffffffff) || !write_vmcs(0x4006, 0) || !write_vmcs(0x4008, 0) ||
+            !write_vmcs(0x400a, 0) || !write_vmcs(0x400e, 0) || !write_vmcs(0x4010, 0) || !write_vmcs(0x4014, 0) ||
+            !write_vmcs(0x4016, 0) || !write_vmcs(0x6000, 0) || !write_vmcs(0x6002, 0) || !write_vmcs(0x6004, 0) || !write_vmcs(0x6006, 0)) return false
+
+        // Reset-like real mode with code at 0000:0000. No stack or events.
+        for (var i: uint64 = 0; i < 12; i += 2) {
+            if (!write_vmcs(0x800 + i, 0) || !write_vmcs(0x6806 + i, 0) || !write_vmcs(0x4800 + i, 0xffff)) return false
+            if (!write_vmcs(0x4814 + i, (i == 2 ? 0x9b : 0x93) as uint64)) return false
+        }
+        // LDTR unusable, busy TSS, GDTR and IDTR.
+        if (!write_vmcs(0x80c, 0) || !write_vmcs(0x80e, 0) || !write_vmcs(0x4820, 0x10000) || !write_vmcs(0x4822, 0x8b) ||
+            !write_vmcs(0x480c, 0) || !write_vmcs(0x480e, 0x67) || !write_vmcs(0x4810, 0xffff) || !write_vmcs(0x4812, 0x3ff) ||
+            !write_vmcs(0x6812, 0) || !write_vmcs(0x6814, 0) || !write_vmcs(0x6816, 0) || !write_vmcs(0x6818, 0)) return false
+        if (!write_vmcs(0x2800, 0xffffffffffffffff) || !write_vmcs(0x2802, 0) || !write_vmcs(0x6800, (cr0_fixed & 0x7ffffffe) | 0x10) ||
+            !write_vmcs(0x6802, 0) || !write_vmcs(0x6804, cr4_fixed) || !write_vmcs(0x681a, 0x400) || !write_vmcs(0x681c, 0) ||
+            !write_vmcs(0x681e, 0) || !write_vmcs(0x6820, 2) || !write_vmcs(0x6822, 0) || !write_vmcs(0x4824, 0) || !write_vmcs(0x4826, 0) ||
+            !write_vmcs(0x482a, 0) || !write_vmcs(0x6824, 0) || !write_vmcs(0x6826, 0)) return false
+
+        return host_segments() != 0 && write_vmcs(0x6c00, host_cr0()) && write_vmcs(0x6c02, host_cr3()) &&
+            write_vmcs(0x6c04, host_cr4()) && write_vmcs(0x6c06, read_msr(0xc0000100)) && write_vmcs(0x6c08, read_msr(0xc0000101)) &&
+            write_vmcs(0x4c00, read_msr(0x174)) && write_vmcs(0x6c10, read_msr(0x175)) && write_vmcs(0x6c12, read_msr(0x176))
+    }
+}
+
+unsafe fun intel_roundtrip(pages: span<uint64>, physical: uint64): NTSTATUS {
+    unsafe {
+        val original = host_cr4()
+        if ((original & 0x802000) != 0 || (read_msr(0x3a) & 5) != 5) return STATUS_NOT_SUPPORTED
+        val basic = read_msr(0x480)
+        // Require true controls, a write-back VMCS and full physical addresses.
+        if ((basic & 0x00bd000000000000) != 0x0098000000000000 || ((basic >> 32) & 0x1fff) > 4096)
+            return STATUS_NOT_SUPPORTED
+        if ((read_msr(0x48e) >> 63) == 0 || ((read_msr(0x48b) >> 32) & 0x82) != 0x82)
+            return STATUS_NOT_SUPPORTED
+        if ((read_msr(0x48c) & 0x2104040) != 0x2104040) return STATUS_NOT_SUPPORTED
+        val cr0_fixed = read_msr(0x486)
+        val cr4_fixed = read_msr(0x488)
+        val enabled = original | 0x2000
+        if (((host_cr0() | cr0_fixed) & read_msr(0x487)) != host_cr0() ||
+            ((enabled | cr4_fixed) & read_msr(0x489)) != enabled) return STATUS_NOT_SUPPORTED
+
+        pages[0] = basic & 0x7fffffff
+        pages[512] = basic & 0x7fffffff
+        var root = physical
+        var vmcs = physical + 0x1000
+        val eptp = (physical + 0x2000) | 0x1e
+        var status: NTSTATUS = STATUS_UNSUCCESSFUL
+        val debug_control = read_msr(0x1d9)
+        change_cr4(enabled)
+        if (vmx_on(&root) != 0) {
+            if (clear_vmcs(&vmcs) != 0 && load_vmcs(&vmcs) != 0) {
+                if (configure_vmcs(eptp, cr0_fixed, cr4_fixed) && invalidate_ept(eptp) != 0 && launch_vmx() != 0)
+                    status = STATUS_SUCCESS
+                if (invalidate_ept(eptp) == 0) status = STATUS_UNSUCCESSFUL
+                if (clear_vmcs(&vmcs) == 0) status = STATUS_UNSUCCESSFUL
+            }
+            vmx_off()
+            write_msr(0x1d9, debug_control)
+        }
+        change_cr4(original)
+        return status
+    }
+}

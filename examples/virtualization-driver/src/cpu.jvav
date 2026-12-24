@@ -1,0 +1,84 @@
+import std.intrinsic.x86_64
+
+// 1 = Intel VMX, 2 = AMD SVM with nested paging. Decline an existing
+// hypervisor. Never change firmware authorization or a feature lock.
+unsafe naked fun virtualization_vendor(): int {
+    push(rbx)
+    xor(eax, eax)
+    cpuid()
+    cmp(eax, 1)
+    jb(unavailable)
+    cmp(ebx, 0x756e6547)
+    jne(check_amd)
+    cmp(edx, 0x49656e69)
+    jne(unavailable)
+    cmp(ecx, 0x6c65746e)
+    jne(unavailable)
+    mov(eax, 1)
+    cpuid()
+    and(ecx, 0x80000020)
+    cmp(ecx, 0x20)
+    jne(unavailable)
+    mov(eax, 1)
+    pop(rbx)
+    ret()
+    label(check_amd)
+    cmp(ebx, 0x68747541)
+    jne(unavailable)
+    cmp(edx, 0x69746e65)
+    jne(unavailable)
+    cmp(ecx, 0x444d4163)
+    jne(unavailable)
+    mov(eax, 1)
+    cpuid()
+    test(ecx, ecx)
+    js(unavailable)
+    mov(eax, 0x80000000)
+    cpuid()
+    cmp(eax, 0x8000000a)
+    jb(unavailable)
+    mov(eax, 0x80000001)
+    cpuid()
+    test(ecx, 4)
+    jz(unavailable)
+    mov(eax, 0x8000000a)
+    cpuid()
+    test(edx, 1)
+    jz(unavailable)
+    cmp(ebx, 2)
+    jb(unavailable)
+    mov(eax, 2)
+    pop(rbx)
+    ret()
+    label(unavailable)
+    xor(eax, eax)
+    pop(rbx)
+    ret()
+}
+
+unsafe naked fun mask_interrupts(): uint64 {
+    pushfq()
+    pop(rax)
+    cli()
+    ret()
+}
+
+unsafe naked fun restore_flags(flags: uint64) {
+    push(rcx)
+    popfq()
+    ret()
+}
+
+unsafe naked fun read_msr(index: uint32): uint64 {
+    rdmsr()
+    shl(rdx, 32)
+    or(rax, rdx)
+    ret()
+}
+
+unsafe naked fun write_msr(index: uint32, value: uint64) {
+    mov(rax, rdx)
+    shr(rdx, 32)
+    wrmsr()
+    ret()
+}

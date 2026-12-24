@@ -1,0 +1,5 @@
+import std.build
+
+fun build(context: build_context): project {
+    return project("vm_roundtrip", "0.1.0")
+}
