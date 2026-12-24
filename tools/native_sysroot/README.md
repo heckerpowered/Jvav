@@ -1,6 +1,6 @@
 # Generating native system modules
 
-KDJ builds from the checked-in [Jvav modules](../../src/stdlib/system/). Only maintainers refreshing them need the headers and target export lists. For user examples see [English](../../docs/native-sysroots.md) or [简体中文](../../docs/native-sysroots.zh-CN.md). Windows has its own generator.
+KDJ builds from the checked-in [Jvav modules](../../src/stdlib/system/). Only maintainers refreshing them need the headers and target export lists. For examples see the [native sysroot guide](../../docs/native-sysroots.md). Windows has its own generator.
 
 Use Python 3.10 or newer, Clang, matching Python `clang.cindex` bindings and libclang, and `llvm-nm`. Put the tool binaries on PATH and the bindings and shared library on their respective search paths. Run at the repository root. Select one or more platforms. Linux requires both roots together.
 

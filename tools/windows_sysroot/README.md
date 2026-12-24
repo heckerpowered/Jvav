@@ -1,6 +1,6 @@
 # Regenerating Windows header modules
 
-KDJ builds use the checked-in [Jvav modules](../../src/stdlib/system/windows/headers/). Only maintainers regenerating the modules need Clang or MinGW-w64. The application guides are available in [English](../../docs/windows-sysroot.md) and [简体中文](../../docs/windows-sysroot.zh-CN.md).
+KDJ builds use the checked-in [Jvav modules](../../src/stdlib/system/windows/headers/). Only maintainers regenerating the modules need Clang or MinGW-w64. See the [Windows sysroot guide](../../docs/windows-sysroot.md) for application examples.
 
 ## Inputs
 
@@ -46,3 +46,15 @@ The example shows an excerpt. Keep each DLL opening line, each function signatur
 The generator compares signatures and record layouts across x64 and ARM64. It checks field offsets and alignment against natural layout. It omits unrepresentable by-value records and dependent signatures. A pointer to a union, an opaque record or an unsupported layout can be exposed as `void*` or `view void*`. Such pointers still require storage of the correct size, alignment and lifetime. Scalar aliases may be reduced to their ABI widths. The generator supports simple integer macros, aliases and enumerators. It does not translate arbitrary preprocessor expressions, inline bodies or COM methods.
 
 The optional TSV records omissions during conversion and architecture selection. It does not enumerate declarations outside the selected headers, DLLs or macro subset. A linkable import does not guarantee that a target Windows version exports it. Use an optional dynamic import when availability varies.
+
+## Kernel declarations
+
+[wdk.c](wdk.c) selects the kernel headers. Use the [Microsoft WDK NuGet packages](https://learn.microsoft.com/windows-hardware/drivers/install-the-wdk-using-nuget) for x64 and ARM64 and a matching `Microsoft.Windows.SDK.CPP`. The checked-in projection uses version `10.0.26100.6584` of all three. Extract `c/Include` from the SDK and x64 WDK, and `c/Lib/10.0.26100.0/km/{x64,ARM64}` from the two WDKs into the same directory. Preserve the original header casing on a case-insensitive volume. Use the Clang environment above.
+
+```sh
+python3 tools/windows_sysroot/generate.py --wdk build/wdk-input/c --report build/wdk-input/skipped.tsv
+```
+
+The generator parses both MSVC targets and matches real COFF import records in the corresponding architecture's libraries. It keeps imports with the same image name, signature and projected layout. Import images retain their `.exe`, `.sys` or `.dll` suffix. [wdk_parameters.txt](wdk_parameters.txt) supplies names missing from declarations. `DRIVER_OBJECT` retains its 28 dispatch slots as pointer-sized words. Inline WDF function tables require a separate framework binding.
+
+Only the projected declarations in [wdk](../../src/stdlib/system/windows/wdk/) are bundled. Keep the NuGet packages, original headers and libraries outside the source tree. The [editor catalog](../../src/lsp/data/wdk.tsv) supplies localized summaries, argument descriptions, return values and requirements, with a per-header fallback.

@@ -1,6 +1,6 @@
 # Built-in native sysroots
 
-[简体中文](native-sysroots.zh-CN.md) · [Windows APIs](windows-sysroot.md) · [Regeneration](../tools/native_sysroot/README.md)
+[Windows APIs](windows-sysroot.md) · [Regeneration](../tools/native_sysroot/README.md)
 
 KDJ embeds generated Jvav modules and the symbol lists used by its linker. Pure Jvav programs using the covered APIs can cross-compile without installing a target SDK. The target supplies the implementation at runtime. For additional libraries, C/C++ headers or custom startup code, emit an object with `-c` and use the appropriate target toolchain.
 

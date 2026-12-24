@@ -1,6 +1,6 @@
 # Instructions
 
-Import `std.intrinsic` and call `thread_fence(order)` to issue a portable fence. Import `std.atomic` to use `memory_order` by name. Mamba includes [intrinsic.jvav](intrinsic.jvav) and [atomic.jvav](../atomic/atomic.jvav) automatically. Both the intrinsic and the public atomic wrapper use `forceinline`. A constant order can therefore select the instruction at the original call site. A dynamic order is evaluated once.
+Import `std.intrinsic` and call `thread_fence(order)` to issue a portable fence. Import `std.concurrency.atomic` to use `memory_order` by name. Mamba includes [intrinsic.jvav](intrinsic.jvav) and [atomic.jvav](../concurrency/atomic.jvav) automatically. Both the intrinsic and the public atomic wrapper use `forceinline`. A constant order can therefore select the instruction at the original call site. A dynamic order is evaluated once.
 
 ## Instruction statements
 
@@ -69,7 +69,7 @@ For native objects, [the LLVM backend](../../../docs/llvm.md) checks encodings f
 
 ### Native function bodies and register operands
 
-Declare a complete, hand-written native body with `unsafe naked fun`. It must implement the ABI itself, including the final control transfer. Existing unmarked complete instruction bodies remain valid in compatibility mode. Recognized privileged operations outside an unsafe context produce a warning. Pass `--strict-asm` to require raw native sequences to be inside `unsafe { ... }` or to form the complete body of an `unsafe` function. This option does not validate hardware state or catch processor faults.
+Declare a complete, hand-written native body with `unsafe naked fun`. It must implement the ABI itself, including the final control transfer. Raw native sequences require an `unsafe` block or the complete body of an `unsafe` function. Mamba still accepts `--strict-asm` in existing build scripts. The compiler cannot validate hardware state or catch processor faults.
 
 For ordinary functions on the LLVM backend, use `register_of(name)` to request a register for a local integer or a by-value parameter. The compiler selects a register for this instruction and writes the result back to a writable local. The selected register can differ from the one used to pass the argument at function entry. This keeps `add(a, b)` available for ordinary function calls.
 
@@ -89,6 +89,61 @@ Each bound instruction stands alone. All bound integers must have the same width
 The [native ABI checks](../../mamba/tests/machine/native_abi.py) compile privileged examples without running them. The host checks run ordinary arithmetic and C calls only.
 
 The [direct encoding checks](../../mamba/tests/machine/direct.py) also run without LLVM. The [LLVM checks](../../mamba/tests/machine/llvm_instructions.py) cover both processors and three object formats. The [managed coverage checks](../../mamba/tests/managed/instructions_coverage.py) exercise every row of both opcode tables.
+
+## Standalone interrupt entries
+
+Build for `x86_64_freestanding` or `aarch64_freestanding` with `--no-simd --no-red-zone`. In `build.jvav`, set `simd = false` and `red_zone = false`. Use the same restrictions for separately compiled code that runs in a handler or can be interrupted on the same stack. The entries save integer state only.
+
+### x86-64 IDT
+
+```jvav
+import std.system.x86_64.interrupt
+
+var storage: idt_storage = idt_storage()
+var ticks: uint64 = 0
+
+noalloc noexcept fun tick(frame: interrupt_frame*) {
+    ticks += 1
+}
+
+fun initialize() {
+    val idt = interrupt_table(&storage)
+    unsafe idt.install(32, tick)
+    unsafe idt.load()
+}
+```
+
+This example assumes a software interrupt in a kernel using selector 8 for 64-bit code. The local view may go out of scope after loading. The CPU continues reading the gates from the global `storage` object. Configure every vector that may arrive before loading the table. Leave interrupts masked until the table, stacks and interrupt controller are ready. A device handler must acknowledge the device and controller as required. Loading the table only changes the current CPU's IDTR.
+
+Use `install_gate(vector, handler, selector, ist)` to change the selector or select a configured IST stack. The default is a ring-zero interrupt gate with IST zero. Keep the table at a fixed address. Coordinate updates before any CPU can use the affected descriptor. The library provides kernel-mode entries and does not switch user address spaces or GS bases.
+
+The vector is a compile-time value. For exceptions with an error code, supply a handler of type `(interrupt_frame*, uint64) -> void`. For all other vectors, supply `(interrupt_frame*) -> void`. The entry normalizes the error slot, saves integer registers, clears the direction flag and aligns the stack for the System V call. It restores the saved state and executes `iretq`. A software INT does not synthesize a hardware exception error code.
+
+### AArch64 EL1
+
+```jvav
+import std.system.aarch64.interrupt
+
+noalloc noexcept fun stop(frame: interrupt_frame*) {
+    while (true) {}
+}
+
+fun initialize() {
+    unsafe install_vectors(stop, stop, stop, stop)
+}
+```
+
+Pass the synchronous, IRQ, FIQ and SError handlers in that order. The example stops on any exception. Provide an aligned exception stack before loading VBAR_EL1. Each of the 16 slots enters a common prologue. The frame records x0 through x30, the slot number, ELR_EL1, SPSR_EL1, ESR_EL1 and FAR_EL1. Only interpret syndrome and fault registers for exceptions that define them. Returning restores the integer registers and exception return state before `eret`. Use `vector_address` to obtain the table address without loading it.
+
+Both modules accept named functions and noncapturing closures known at compile time. The frame belongs to the interrupted stack. Do not retain a frame pointer after returning. Handlers must be nonthrowing and allocation-free. The kernel remains responsible for preventing blocking, synchronizing shared state and providing enough stack space.
+
+### Direct calls from naked functions
+
+A naked function may declare compile-time callback parameters. The compiler emits a distinct entry for each callback combination. Write `call(symbol_of(handler))` on x86-64 or `bl(symbol_of(handler))` on AArch64. A direct call requires the caller to preserve live state and implement the target ABI. `code_align(128)` pads to the next 128-byte boundary. The function alignment covers its largest requested alignment.
+
+Use `unsafe __entry_address(stub(handler))` to obtain the entry address of a naked function with only compile-time arguments. The expression specializes the body without executing it. The operand names a declaration even if its symbol is private or renamed during linking.
+
+When you declare an `unsafe naked` function `noalloc`, you guarantee that its raw instructions and any calls made through raw addresses do not allocate. Mamba checks the allocation effects of the compile-time callbacks bound to that function.
 
 ## Experimental machine architectures
 
@@ -183,7 +238,7 @@ The caller passes a pointer to the 256-slot frame in `x16` and a return address 
 
 During instruction selection or encoding, `target.choose(count: int): int` draws a uniform index in `[0, count)` at compile time. The count must be positive. A count of one always gives zero. Save the result in a local when several steps must use the same choice. The compiler diagnoses a choice during a target property query or a branch fixup.
 
-List only alternatives that work for the current operands and CPU features. The architecture author is responsible for preserving the result, register constraints and observable effects. Each evaluation makes a new draw, so builds using this operation can differ. The [Carnival example](../../../examples/aarch64-carnival/) applies this to an order total while keeping the business logic independent of the target.
+List only alternatives that work for the current operands and CPU features. The architecture author is responsible for preserving the result, register constraints and observable effects. Each evaluation makes a new draw, so builds using this operation can differ.
 
 ### Target features and verification
 

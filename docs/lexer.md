@@ -271,6 +271,20 @@ Top-level variables are local to their file. The binder processes the initialize
 
 The [`compilation_context`](../src/mamba/include/code_analysis/compilation.h) owns each file's syntax tree, symbols and diagnostics. Use `files[i].symbol_for(node)` to get a `symbol_id` from a declaration or reference in the current file, then read the target symbol with `context[id]`. For cross-file references, the ID identifies the target file. The `loop_targets` map associates each valid `break` or `continue` node index with the node ID of its innermost enclosing loop.
 
+### Read-only extension properties
+
+A file-scope `val` with a receiver declares a computed property. Each read evaluates its receiver once and calls the getter. The receiver is available as `this`. A getter has no backing field and adds no storage to the receiver.
+
+```jvav
+struct Size { val width: int, val height: int }
+val Size.area: int64 = this.width as int64 * this.height
+val Size.square: bool get() = this.width == this.height
+
+fun pixels(): int64 = Size(640, 480).area
+```
+
+The expression after `=` is shorthand for a getter. A block getter uses `get() { return expression }`. Ordinary fields and member properties take precedence. Extension lookup uses the static receiver type and the file's visible namespaces. Two equally applicable imported getters make a read ambiguous. A property and a method can share a spelling because `item.value` and `item.value()` request different declarations. Assignment to an extension property is rejected.
+
 ### Function templates
 
 The [working draft](draft/chapters/templates.tex) defines deduction, specialization and instantiation. A visible type name such as `int` in a declaration pattern matches that type. A fresh name introduces a type parameter. A parameter such as `N: int` binds a compile-time value.
@@ -417,7 +431,13 @@ fun bounded(n: int): int {
 
 `bounded` is inferred to be `noexcept`. A handler may also bind all values of one type with `catch (e: input_error)` or handle all remaining exceptions with `catch`. A value-producing block yields its final expression. An earlier `return`, `throw`, `break` or `continue` transfers control and contributes no value.
 
-`try? check(n)` yields an `int?`. Use `?:` for a lazy default or `try!` to make failure a trap. The LLVM, JVM and CIL backends support exception propagation. The experimental machine backend cannot lower live exception paths.
+`try? check(n)` yields an `int?`. Use `?:` for a lazy default or `try!` to make failure a trap.
+
+When the operand returns `void`, `try?` evaluates it once and continues after either success or a catchable exception. The expression has type `void`, so it cannot supply a value or take a `?:` fallback. For example, `try? await task` waits for an `awaitable<void>` and ignores any exception from that await. A later `await task` still observes the original outcome. Plain `try await task` propagates the exception.
+
+The LLVM, JVM and CIL backends support exception propagation. The experimental machine backend cannot lower live exception paths.
+
+For a [suspending function](draft/chapters/profile.tex), the call still contributes argument exceptions. When the producer of an awaitable is unknown, the checker combines exceptions from async functions returning the same handle type. It also combines matching producers for coroutine `resume` and `result`, and for generator iterator `has_next` and `next`.
 
 ## 11.2 Function contracts and named scalars
 
@@ -448,7 +468,7 @@ The [range analysis](../src/mamba/src/code_analysis/binding/memory.cpp) uses the
 
 Use comparisons between integer parameters, decimal literals and, in postconditions, `result`. Combine comparisons with `&&`. The checker tracks integer intervals up to 64 bits and direct comparisons. Integer arithmetic follows the width and signedness of the operation. When wraparound splits a range, the checker can fall back to the full type range. It can reject a true condition when the available facts are insufficient. There is no automatic runtime fallback.
 
-An `unsafe fun` can specify `unsafe requires` alongside ordinary `requires`. Only the former allows the caller to take responsibility for an unproven condition in an `unsafe` block. A known contradiction remains an error. The compiler can infer safety requirements from bounded pointer accesses, simple integer assumptions and calls that forward parameters. An opaque unsafe function without a complete safety contract still requires an explicit block. See [memory access and ownership](memory-access.zh-CN.md#谁承担安全前提).
+An `unsafe fun` can specify `unsafe requires` alongside ordinary `requires`. Only the former allows the caller to take responsibility for an unproven condition in an `unsafe` block. A known contradiction remains an error. The compiler can infer safety requirements from bounded pointer accesses, simple integer assumptions and calls that forward parameters. An opaque unsafe function without a complete safety contract still requires an explicit block. See `[effect.safety]` and `[storage.safety]` in the [draft](draft/J0001R1.pdf).
 
 A `private fun` is visible in its defining file. Public and private functions acquire ordinary preconditions only through explicit `requires` clauses. A hover suggestion leaves the signature and the caller's obligations unchanged. Explicit callee preconditions, range conversions, memory bounds and safety requirements still need proof.
 
@@ -489,7 +509,25 @@ The language server reads these facts from the bound function symbol. Hover and 
 
 `using byte = uint8` gives `uint8` another name. Values pass between `byte` and `uint8` in both directions without conversion. An alias may refer to a built-in type, a named type or another alias, including a qualified name from a different namespace. Alias chains must resolve to a type without cycling. Aliasing a distinct type preserves its identity. Aliasing a range preserves its bounds.
 
-Distinct types and ranges use the underlying representation. `channel_id(7)` explicitly constructs an ID and `id as uint64` extracts its value. The binder tracks the declaration identity separately from the storage type. Distinct types and ranges currently support by-value bindings and function results. They cannot be borrowed, addressed or used directly in foreign declarations. Callers outside Jvav must uphold the input contracts themselves.
+A distinct value has the size, alignment and representation of its underlying type. `channel_id(7)` constructs an ID and `id as uint64` extracts the number. Fields, arrays, optionals, borrows, pointers and function signatures retain the ID's type. In particular, `&id` points to a `channel_id` slot. Passing it to a function expecting `uint64*` would let that function bypass the explicit constructor and is rejected.
+
+Range constraints still apply to by-value scalar bindings and function results. A range cannot be borrowed, addressed or used directly in a foreign declaration.
+
+Both declarations accept template parameters. A `distinct` specialization includes the arguments in its identity even when they do not change its storage. A `using` specialization resolves to its target in the scope that declared the alias.
+
+```jvav
+distinct port<T> = uint16
+using io_port<T> = port<T>
+using buffer<T, N: int> = T[N]
+
+fun width(p: port<uint8>): int = 8
+fun width(p: port<uint32>): int = 32
+fun raw<T>(p: port<T>): uint16 = p as uint16
+fun port<T>.number<T>(): uint16 = this as uint16
+struct uart(var data: io_port<uint8>)
+```
+
+`io_port<uint8>(0x3f8)` selects the 8-bit overload of `width`. Passing the same value to `raw` deduces `T` as `uint8`. The extension `uart(io_port<uint8>(0x3f8)).data.number()` deduces the same argument from the receiver. Both port types store one `uint16`. An object of type `buffer<uint8, 4>` has the same type as `uint8[4]`.
 
 ## 12. Evaluating performance
 

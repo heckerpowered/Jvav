@@ -1,8 +1,14 @@
 # Windows sysroot for Jvav
 
-[简体中文](windows-sysroot.zh-CN.md)
-
 For a pure Jvav program using the APIs below, KDJ can produce a Windows x64 or ARM64 console executable on a supported host without installing the Windows SDK or MinGW. Mamba embeds the Jvav declarations and builds COFF import libraries for the selected target. The target machine supplies the Windows DLLs at run time.
+
+## Kernel drivers
+
+Import [WDK modules](../src/stdlib/system/windows/wdk/) by header name. `std.system.windows.wdk.wdm` supplies `DRIVER_OBJECT`, `std.system.windows.wdk.ntddk` supplies kernel memory APIs, and `std.system.windows.wdk.ntstatus` supplies status constants. Other modules include `ntifs`, `fltkernel` and `ndis`. The compiler embeds Jvav declarations and writes COFF import libraries for the selected Windows architecture. No local WDK is needed for these imports.
+
+Use `mamba --driver --target x86_64_windows` or `lakers build --emit driver --target aarch64_windows` for a native subsystem image. Supply a global `fun DriverEntry(driver: DRIVER_OBJECT*, registry_path: UNICODE_STRING*): NTSTATUS`. The [virtualization project](../examples/virtualization-driver/) shows the x64 build, CPU features and offline inspection.
+
+Coverage is limited to shared, representable declarations and direct imports. Framework dispatch through KMDF and UMDF, INF generation and signing are outside this projection. Review target OS availability and the [WDK source selection](../tools/windows_sysroot/README.md) before using a routine.
 
 ## Build a dialog
 

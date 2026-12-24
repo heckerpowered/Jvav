@@ -221,6 +221,105 @@ Each product has its own dependencies. All references to a product share its lis
 
 Scripts returning `project` or `library` remain supported. In that form the return value selects the sole product. Existing `consteval fun build` declarations continue to use the compile-time evaluator and work without a native backend. Remove `consteval` to use runtime operations. The native script needs an LLVM-enabled Mamba with a host linker such as the one bundled in KDJ. Even when producing JVM, MSIL or cross-compiled output, the script runs on the build machine.
 
+### Per-product native settings
+
+An ordinary build function can configure each application or library independently. This example produces a statically linked x86-64 ELF file.
+
+```jvav
+import std.build
+
+fun build(context: build_context): project {
+    val kernel = executable("kernel")
+    kernel.target = x86_64
+    kernel.environment = freestanding
+    kernel.red_zone = false
+    kernel.simd = false
+    kernel.code_model = kernel_model
+    return kernel
+}
+```
+
+In a build function returning `void`, use `context.executable("kernel")` or `context.library("kernel")` to register the product. A library emits an object file by default. Source dependencies are compiled with the consuming product's settings. The build script itself runs on the host.
+
+| Field | Default | Effect |
+| --- | --- | --- |
+| `target` | Requested platform | `x86_64` or `aarch64` selects the architecture. A complete target string such as `"x86_64_linux"` selects both architecture and platform. An explicit command-line target overrides the product target and environment. |
+| `environment` | Inherited | `freestanding` selects standalone ELF and the freestanding provider. |
+| `red_zone` | Target ABI | `false` disables use of the red zone throughout generated code. |
+| `simd` | Target features | `false` limits generated code to general-purpose registers. Floating-point or vector operations that survive optimization are diagnosed. |
+| `code_model` | LLVM default | `small_model`, `kernel_model` or `large_model`. The kernel model requires x86-64 Linux or standalone ELF. On AArch64 the large model requires standalone ELF. |
+
+The standalone targets are `x86_64_freestanding` and `aarch64_freestanding`. With the default layout a standalone executable requires an external `_start` function, for example `[export("_start")]` on the platform entry. The entry is responsible for the stack, global initialization and control transfer. The ELF has no host startup code or default system libraries. The code model controls address generation and does not place the image at a particular address.
+
+`lakers metadata --json` includes the product's explicit settings under `native`. The `build_context` flags describe the incoming request. Source conditions such as `#if target.freestanding` use the resolved product target.
+
+### Custom ELF layouts
+
+For a standalone executable, import `std.build.link` in `build.jvav` and configure the product before returning it. Both `layout` and `linker_script` require an ordinary `fun build`. The `consteval` evaluator cannot assign these product settings. This example maps the first virtual page to physical address `0x200000`. The loader must establish that mapping before transferring control to `boot_entry`.
+
+```jvav
+import std.build
+import std.build.link
+
+fun build(context: build_context): project {
+    val kernel = executable("kernel")
+    kernel.target = x86_64
+    kernel.environment = freestanding
+    kernel.code_model = kernel_model
+    kernel.red_zone = false
+    kernel.simd = false
+    kernel.layout {
+        entry = "boot_entry"
+        address = 0xffffffff80000000
+        load_address = 0x200000
+        segment("code", execute: true) {
+            section(".text", align: 4096) {
+                keep(".boot")
+                include(".text", ".text.*")
+            }
+        }
+        segment("constants") {
+            section(".rodata", align: 4096) { include(".rodata", ".rodata.*") }
+        }
+        segment("data", write: true) {
+            section(".data", align: 4096) { include(".data", ".data.*", ".got", ".got.*") }
+            section(".bss", align: 4096, noload: true) {
+                symbol("bss_start")
+                include(".bss", ".bss.*")
+                symbol("bss_end")
+            }
+            section(".stack", align: 4096, noload: true) {
+                symbol("stack_bottom")
+                reserve(64 * 1024)
+                symbol("stack_top")
+            }
+        }
+        discard_sections(".comment", ".note.*")
+    }
+    return kernel
+}
+```
+
+Set the virtual base (default zero) and optional physical base before declaring sections. Each section inherits the difference between the bases. The named arguments `address` and `load_address` override placement for one section. For optional addresses, the maximum `uint64` value means to inherit placement. All sizes are bytes. Alignments must be positive powers of two. A `noload` section reserves memory without storing its contents in the file.
+
+For automatic program headers, put every `section` directly in `layout`. For explicit permissions, group all sections in `segment` blocks. Each block declares one readable load segment by default. A segment may enable writing or execution. The author must account for any unmatched sections the linker places automatically.
+
+Input patterns match in declaration order. Use `include` for ordinary inputs, `keep` to retain matching inputs through garbage collection, and `discard_sections` to remove matching inputs. Patterns accept `*` and `?`. A source-level `[section]` supplies an input name. A source-level `[keep]` roots the definition independently of a layout's retention rules.
+
+In kernel code, import `std.link` and use a constant symbol name. `symbol_address` returns a `uintptr` without reading memory. For example, the stack occupies the half-open range from `stack_bottom` to `stack_top`.
+
+```jvav
+import std.link
+
+[section(".boot"), export("boot_entry")]
+private fun boot() { while (true) {} }
+
+[export]
+fun stack_size(): uintptr = symbol_address("stack_top") - symbol_address("stack_bottom")
+```
+
+To use an existing script, replace the whole `layout` block with `kernel.linker_script = "kernel.ld"`. Paths resolve relative to the package directory. Supply an `ENTRY` directive for a custom entry point. Lakers tracks changes to the script. Inspect `native.layout` or `native.linkerScript` in `lakers metadata --json`. For separate linking, use `lakers build --emit object`.
+
 ### Package conditions
 
 An ordinary `fun build` can set a boolean, integer or string for [conditional compilation](lexer.md#conditional-compilation). Both `project` and `library` support `define`. Omitting the value sets it to true.
@@ -272,6 +371,36 @@ context.executable("demo") {
 
 The cache lives under `jvav-build-scripts` in the user cache directory. On Unix, an absolute `XDG_CACHE_HOME` takes precedence over `~/Library/Caches` on macOS or `~/.cache` elsewhere. Windows uses `LOCALAPPDATA`. Run `lakers clean` to clear the current workspace's entries, including its dependency scripts. A failed run is retried on the next request. Without a usable cache, Mamba can run scripts in a temporary directory.
 
+### Build multiple executables into one artifact
+
+A runtime project script can declare inputs with `context.executable` and install one result with `app.install`. For example, [mini-os](../examples/mini-os/build.jvav) builds two firmware applications and installs one bootable disc.
+
+```jvav
+import std.build
+import std.build.artifacts
+import std.build.images
+
+fun build(context: build_context): project {
+    val app = project("mini_os")
+    if (context.uefi) return app
+
+    val esp = fat16_image()
+    esp.add("EFI/BOOT/BOOTX64.EFI", context.executable("BOOTX64.EFI", target: "x86_64_uefi"))
+    esp.add("EFI/BOOT/BOOTAA64.EFI", context.executable("BOOTAA64.EFI", target: "aarch64_uefi"))
+    try app.install(iso9660(esp), "Hello-Jvav.iso")
+    return app
+}
+```
+
+Run `lakers build` in the project directory. It prints the installed file path. Inputs appear alongside it. The default build resolves the project separately for each declared native target, honors the selected profile and runs up to four compilers in parallel. Use `lakers check` to check each target without packaging. Explicit `--target` or `--emit` selects the normal single-target path. Mixed C++ inputs and launching the packaged file with `lakers run` are unsupported.
+
+A recipe is a Jvav value with two methods.
+
+- `inputs()` returns an iterable of `artifact` values. Use portable file names containing ASCII letters, digits, underscores, hyphens and interior dots. Names are unique ignoring case. Multiple uses of the same name and target share one compilation.
+- `write(directory: string, output_path: string)` reads the named inputs from a temporary directory and creates the specified output. Throw if writing or closing fails. Lakers publishes the result only after the script succeeds.
+
+The build function can run both during project resolution and again to write the artifact. Put output side effects inside `write`. Declare any additional recipe files and environment variables as [script inputs](#incremental-build-scripts). Lakers checks source and output contents before reusing executable inputs. The packaging cache also tracks the script, watched inputs and executable contents. `rerun_always()` disables packaging reuse.
+
 ## Cross-compile a project
 
 Use the same `--target` and `--release` settings for package resolution, checks and builds. Lakers passes them to the root build script and every dependency. For example, run these commands in the application directory.
@@ -292,11 +421,11 @@ lakers metadata --target aarch64_linux --release --json
 | iOS / iPadOS device | — | `aarch64_ios` | `.dylib` | `.o` |
 | UEFI | `x86_64_uefi` | `aarch64_uefi` | `.efi` | `.obj` |
 
-See [native sysroots](native-sysroots.md) ([简体中文](native-sysroots.zh-CN.md)) for mobile library integration and the firmware entry point. A Lakers library project still defaults to an object file.
+See [native sysroots](native-sysroots.md) for mobile library integration and the firmware entry point. A Lakers library project still defaults to an object file.
 
 An explicit native target writes to `.lakers/build/<target>/<debug-or-release>/`. The short forms `aarch64` and `x86_64` select the host operating system. For pure Jvav applications, Mamba uses its [embedded LLD drivers](llvm.md#native-executables). The host linker and `JVAV_LINKER` do not participate. A direct Windows debug executable uses `-O0` without `-g`. Use a host debug build for Windows debugger symbols.
 
-For Windows x64 and ARM64, the [built-in Windows sysroot](windows-sysroot.md) ([简体中文](windows-sysroot.zh-CN.md)) lets pure Jvav applications call the covered system APIs without installing the Windows SDK or MinGW.
+For Windows x64 and ARM64, the [built-in Windows sysroot](windows-sysroot.md) lets pure Jvav applications call the covered system APIs without installing the Windows SDK or MinGW.
 
 Use `--emit object` or `--emit llvm` with a native target. The managed outputs `--emit jvm` and `--emit msil` select their own targets. Mixed C++ projects retain [Mamba's separate toolchain requirements](llvm.md). `lakers run` and editor launches always build for the host.
 
@@ -337,6 +466,8 @@ fun build(context: build_context) {
 ```
 
 Use `lakers build` or `lakers check` for all products and `heli install` to restore them. Use `--product demo` to select a single product, for example `lakers run --product demo` or `heli add --product demo ./vendor/geometry-0.1.0.jpkg`. The platform option `--target aarch64_windows` is independent of product selection. Single-output commands default to the first declared executable, then the first library. Use `heli pack --product NAME` when there are several libraries.
+
+The `std.build.artifacts` import reserves `context.executable(name, target: ...)` for recipe inputs. With that import, use `context.application(name) { ... }` to declare an application.
 
 ## Local .jpkg archives
 
@@ -442,7 +573,7 @@ lakers build --target aarch64_windows --release --locked --offline
 | [sqlite](../packages/sqlite/runtimes.json) | x86-64 and ARM64 Windows, x86-64 and ARM64 glibc Linux | [SQLite Windows DLLs](https://www.sqlite.org/download.html) and [SQLite_jll Linux builds](https://github.com/JuliaBinaryWrappers/SQLite_jll.jl/releases/tag/SQLite-v3.55.0%2B0) |
 | [glfw](../packages/glfw/runtimes.json) | x86-64 Windows, Intel and Apple silicon macOS | [GLFW binary releases](https://www.glfw.org/download.html) |
 
-An explicit target selects the same files even when it matches the host. Without `--target`, or when the package has no entry for the selected target, the application uses the system loader as before. Vulkan still requires a target-side loader and driver. This feature covers single-target application builds. Checks, metadata queries, object files skip runtime downloads.
+An explicit target selects the same files even when it matches the host. Without `--target`, or when the package has no entry for the selected target, the application uses the system loader as before. Vulkan still requires a target-side loader and driver. This feature covers single-target application builds. Checks, metadata queries, object files and custom artifact recipes skip runtime downloads.
 
 Helicopter reads each dependency's optional `runtimes.json` alongside `build.jvav`. Each target maps dynamic import filenames to an HTTPS `url` ending in `.zip` or `.tar.gz`, the archive's lowercase hex `sha256`, and the exact `member` path of a regular file inside it. See the manifests linked above for examples. Run `heli resolve --json --read-only --target x86_64_windows` to inspect the selected URLs of locally available packages without downloading archives.
 

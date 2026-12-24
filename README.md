@@ -147,13 +147,11 @@ Mamba collects `.jvav` files recursively under `src/` in lexicographic path orde
 | --- | --- |
 | Look up integer types, constant evaluation, the standard library and target architectures | [Working draft](docs/draft/J0001R1.pdf), §§5, 6, 12–17 and 25 |
 | Generate LLVM IR, compile native objects or call C functions | [LLVM backend](docs/llvm.md) |
-| Write and run tests with `std.testing` | [Lakers tests](docs/kdj.md#run-tests) · [简体中文](docs/annotations.zh-CN.md#使用-lakers-运行测试) |
-| Start and await concurrent work | [Async functions](docs/async.md) · [简体中文](docs/async.zh-CN.md) |
-| Pause a computation or generate a lazy sequence with `yield` | [Coroutines and generators](docs/coroutines.md) · [简体中文](docs/coroutines.zh-CN.md) |
-| Find and inspect annotated declarations at compile time | [Annotations](docs/annotations.md) · [简体中文](docs/annotations.zh-CN.md) |
-| Cross-compile with built-in system APIs | [Native sysroots](docs/native-sysroots.md) · [简体中文](docs/native-sysroots.zh-CN.md) |
+| Write and run tests with `std.testing` | [Lakers tests](docs/kdj.md#run-tests) |
+| Inspect a Windows driver with Intel VMX and AMD SVM guest transitions | [Virtualization driver](examples/virtualization-driver/) · [Windows sysroot](docs/windows-sysroot.md) |
+| Cross-compile with built-in system APIs | [Native sysroots](docs/native-sysroots.md) |
 | Capture a native crash and inspect every thread's stack and registers | [Native crash dumps](docs/llvm.md#native-crash-dumps) |
-| Use C++ headers, `vector<int>`, `map<string, int>` and `cout` | [C++ header imports](docs/llvm.md#c-header-imports-and-the-stl) · [Sequences](examples/stl/main.jvav) · [Maps and algorithms](examples/cpp-headers/main.jvav) |
+| Use C++ headers, `vector<int>`, `map<string, int>` and `cout` | [C++ header imports](docs/llvm.md#c-header-imports-and-the-stl) |
 | Call C++ from Jvav and Jvav from C++ in one host build | [Mixed C++ builds](docs/llvm.md#mixed-c-builds) |
 | Write AArch64, x86-64, JVM or MSIL instructions in a function | [Instruction statements](src/stdlib/intrinsic/README.md#instruction-statements) |
 | Build a freestanding program | [Freestanding programs](docs/llvm.md#freestanding-programs) |
@@ -169,6 +167,15 @@ Mamba collects `.jvav` files recursively under `src/` in lexicographic path orde
 ## Language specification
 
 Read the J0001R1 working draft in [English](docs/draft/J0001R1.pdf) or [Simplified Chinese](docs/draft/J0001R1-zh-CN.pdf). The draft separates language rules from proposals. A feature described in a proposal may be unavailable in Mamba.
+
+Use the same clause identifiers in either edition.
+
+| Topic | Draft clauses |
+| --- | --- |
+| Compile-time annotations and reflection | `[temp.annotation]`, `[temp.annotation.query]` |
+| Async functions, timers and joining results | `[stmt.async]`, `[lib.async]` · [Native scheduling](docs/llvm.md#async-functions-and-coroutines) |
+| Coroutines and generators | `[stmt.yield]`, `[lib.coroutine]`, `[lib.generator]` |
+| Pointer access, assumptions and safety contracts | `[storage.access]`, `[storage.safety]`, `[storage.assume]`, `[effect.safety]` |
 
 ## Contributing
 

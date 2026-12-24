@@ -41,6 +41,18 @@ The `-c` option stops at the object file. Supply an entry point appropriate for 
 
 Use `-g` with `-c` or `--emit-llvm` to include debug information for the input files. Pair it with `-O0` for source stepping. Optimizations can remove variables or combine several source statements. On macOS, run `dsymutil app -o app.dSYM` after linking while the object file is still available. The [VS Code extension](../src/vscode/README.md#run-and-debug) performs these steps for F5.
 
+For native `-g -O0` builds, select a Jvav exception breakpoint in LLDB before running the program.
+
+| Stop condition | LLDB command |
+| --- | --- |
+| Uncaught exception | `breakpoint set -r '^__jvav_debug_uncaught_' -K false` |
+| Any throw or failed check | `breakpoint set -r '^__jvav_debug_(throw\|check)_' -K false` |
+| Failed runtime check | `breakpoint set -r '^__jvav_debug_check_' -K false` |
+
+The uncaught breakpoint maps a synthetic frame to the source expression after propagation, including across suspended tasks. To inspect live locals, stop at the throw and select its caller frame. The hooks do not capture stacks or trigger traps without a debugger.
+
+By default the compiler emits sites for all three commands. Set `MAMBA_DEBUG_EXCEPTIONS` on the compiler process to `uncaught`, `all`, `runtime` or `none` to emit only the requested sites. This also avoids extra locations for ordinary line breakpoints on the same expression. Optimized builds and builds without `-g` omit the hooks and site tracking.
+
 For debugger integration, set `MAMBA_DEBUG_OPTIMIZATIONS=1` on the compiler process and use `-g` with a file output. After successful emission, Mamba writes a JSON object to stdout. For example, `{"jvavDebugOptimizations":{"/src/main.jvav":{"5":"inline"}}}` records an inlined call on line 5. Paths are absolute and lines start at 1. Explicit inlining takes precedence over `optimized`, which covers loop batching and instructions removed during IR optimization. The report excludes machine-level changes and locations without source lines. With `-o -`, stdout remains reserved for the generated code.
 
 Both `-c` and `--emit-llvm` accept `--target`. Choose `aarch64` or `x86_64` to keep the host operating system, or append `_darwin`, `_linux` or `_windows`. LLVM must include the requested target. The selection also determines which platform sources enter the program. Link with a toolchain and libraries for the target. For example, `x86_64-w64-mingw32-clang app.obj -o app.exe` links the Windows object for [hello.jvav](../src/mamba/tests/machine/hello.jvav).
@@ -164,7 +176,7 @@ Use `mamba main.jvav -o app` for the host. Add `--target` to select the operatin
 | iOS / iPadOS device | — | `aarch64_ios` | Mach-O dynamic library |
 | UEFI | `x86_64_uefi` | `aarch64_uefi` | PE32+ EFI application |
 
-See [native sysroots](native-sysroots.md) ([简体中文](native-sysroots.zh-CN.md)) for the generated header modules, sample programs and platform limits.
+See [native sysroots](native-sysroots.md) for the generated header modules, sample programs and platform limits.
 
 For example, build [hello.jvav](../src/mamba/tests/machine/hello.jvav) for three different machines from a single installation.
 
@@ -192,7 +204,7 @@ Mamba links a Mach-O executable for macOS 11 or newer and requests an ad hoc sig
 
 ### Windows executables
 
-The [Windows sysroot](windows-sysroot.md) ([简体中文](windows-sysroot.zh-CN.md)) supplies Jvav declarations grouped by their [source headers](../src/stdlib/system/windows/headers/). The original Kernel32, User32 and Ntdll modules remain available. Mamba generates import libraries for the selected architecture from the bundled declarations, so the examples need neither a Windows SDK nor MinGW. Set `MAMBA_LLD_LINK` to an absolute executable path to override the embedded COFF driver.
+The [Windows sysroot](windows-sysroot.md) supplies Jvav declarations grouped by their [source headers](../src/stdlib/system/windows/headers/). The original Kernel32, User32 and Ntdll modules remain available. Mamba generates import libraries for the selected architecture from the bundled declarations, so the examples need neither a Windows SDK nor MinGW. Set `MAMBA_LLD_LINK` to an absolute executable path to override the embedded COFF driver.
 
 The entry point initializes globals, calls the global parameterless `main`, runs cleanup and calls `ExitProcess`. An `int` result becomes the process status and a `void` result yields zero. Executables default to `-O2`, remove unreachable definitions and omit debug information. Explicit optimization levels still apply.
 
@@ -282,7 +294,7 @@ Unsupported declarations are omitted and a reference can produce an undeclared-n
 
 Import any header that the host C++20 compiler can include with your build flags. This includes standard headers, third-party libraries and project files with or without a conventional header extension. Mamba passes the include directives to external Clang++, indexes names and checks the C++ expressions your Jvav program uses. Unrelated declarations do not need a Jvav representation.
 
-The [sequence example](../examples/stl/main.jvav) prints `value=42,8`.
+Save the following program as `sequence.jvav`. It prints `value=42,8`.
 
 ```jvav
 import cpp <vector>
@@ -302,7 +314,7 @@ fun main(): int {
 ```
 
 ```sh
-mamba examples/stl/main.jvav -o stl
+mamba sequence.jvav -o stl
 ./stl
 ```
 
@@ -312,7 +324,7 @@ Header imports contribute names to `cpp`. If a Jvav library also provides `vecto
 
 ### Calls checked by Clang++
 
-The [map example](../examples/cpp-headers/main.jvav) combines several headers. A subscript write can insert a new key. Reads call `at` and return a copy, so a missing key raises `cpp_error.out_of_range` without modifying the map.
+A subscript write can insert a new key. Reads call `at` and return a copy, so a missing key raises `cpp_error.out_of_range` without modifying the map.
 
 ```jvav
 import cpp <algorithm>
@@ -587,7 +599,7 @@ build/project -Oz -c --project . -o small.o
 
 | Option | Behavior |
 | --- | --- |
-| Omitted | Skip LLVM's default IR optimization pipeline and use its default machine code generation level. |
+| Omitted | Executables and release builds default to `-O2`. Plain `-c` and `--emit-llvm` still optimize eligible local class arrays, skip LLVM's default IR pipeline and use the default machine code generation level. |
 | `-O0` | Skip LLVM's default IR optimization pipeline and select its lowest machine code generation level. |
 | `-O1` | Favor short compilation times. |
 | `-O2` | Balance execution speed, compilation time and code size. |
@@ -664,6 +676,14 @@ When LLVM's default pipeline is off, Mamba promotes local slots to SSA values, s
 
 ## Freestanding programs
 
+To generate standalone ELF for a board or kernel, select `--target x86_64_freestanding` or `--target aarch64_freestanding`. These targets select the provider sources without changing the compiler build. Use `-c` for a relocatable object, `--emit-llvm` for IR or `-o` alone to link a static ELF with an external `_start` entry. The loader and entry must establish the stack, initialize the platform, run any required constructors and avoid returning to a nonexistent caller.
+
+```sh
+build/project --target x86_64_freestanding --no-red-zone --no-simd --code-model kernel -O2 -c kernel.jvav -o kernel.o
+```
+
+Each option is independent. `--no-red-zone` covers module startup and linked support functions. `--no-simd` suppresses automatic vectorization and disables x87, MMX and SSE on x86-64 or FP and NEON on AArch64. Explicit assembly and separately linked objects remain the author's responsibility. `--code-model` accepts `small`, `kernel` and `large`. Standalone ELF and the x86-64 kernel model use static relocation. For standalone ELF, pass `--linker-script kernel.ld` when linking with `-o` to control section placement and the entry point. The linker also searches the script directory for included files. A [custom ELF layout](kdj.md#custom-elf-layouts) in `build.jvav` can generate the script or select an existing one.
+
 Mamba compiles the required [native support](../src/stdlib/detail/) from Jvav and links it into the LLVM module before optimization. Strings, managed arrays, classes, vectors and buffers use the [same heap](#native-allocation). There is no separate Jvav runtime archive. The `extern "C"` declarations for opaque owners describe the calling convention between Jvav translation units.
 
 On Linux and macOS the [page provider](../src/stdlib/memory/pages_posix.jvav) uses direct system calls. The [Windows provider](../src/stdlib/memory/pages_windows.jvav) calls the operating system directly. Link the appropriate platform import libraries when using those APIs.
@@ -676,6 +696,12 @@ For an arena, choose a positive multiple of 4096 bytes. The [freestanding provid
 
 The target supplies startup code, zero-initializes static storage and runs any module constructors before invoking Jvav functions. Programs with global references also have module destructors. The target toolchain may require its own arithmetic or other compiler support routines.
 
+### Freestanding atomics
+
+The [native atomic API](../src/stdlib/README.md#atomic-operations) lowers directly to LLVM atomic loads, stores, `atomicrmw`, strong `cmpxchg` and `fence`. Booleans occupy a byte in memory. The compiler accepts naturally aligned words of 1, 2, 4 or 8 bytes, including native data pointers. It rejects wider integer cells to avoid implicit runtime calls. A runtime order selects among instructions with fixed orderings. Constant orders allow the optimizer to remove that selection.
+
+On x86-64 a returning integer addition can use `lock xadd`. On AArch64 the default target uses exclusive loads and stores with retry on interference. Enabling LSE allows a single instruction such as `ldadd`. Mamba disables out-of-line atomic helpers on AArch64, so the sequence remains in the object. Lock-free operations can still retry under contention. Use ordinary coherent memory with the alignment required by the value type.
+
 ## Native allocation
 
 [`allocator<T>`](../src/stdlib/README.md#typed-allocation) and managed objects share one heap. A program can replace the [bundled provider](../src/stdlib/memory/resource.jvav) by passing a source file declaring `namespace std.memory.resource` to the compiler. Define both public methods on `struct heap` with these signatures and supply their bodies.
@@ -687,27 +713,111 @@ static unsafe noexcept fun deallocate(address: void*, bytes: usize, alignment: u
 
 Alignment is a nonzero power of two in bytes. Return `null` for zero bytes. For a positive size, return a distinct writable region of at least that size with the requested alignment or stop execution. The region must stay at the same address until released. Deallocation receives the original pointer, size and alignment. Accept a null pointer with zero bytes as a no-op.
 
-The provider can run during global initialization and cleanup. Keep its backing storage available throughout that interval. Avoid recursively calling the heap through `allocator<T>`, managed allocations or their cleanup. The default pool and reference counts assume single-threaded use.
+The provider can run during global initialization and cleanup. Keep its backing storage available throughout that interval. Avoid recursively calling the heap through `allocator<T>`, managed allocations or their cleanup. A replacement heap must provide its own synchronization when used by multiple threads. The default heap serializes allocation, deallocation and trimming in [concurrent modules](#concurrent-class-lifetimes).
+
+On desktop POSIX and Windows the pool can keep one idle dedicated mapping of up to 2 MiB including metadata. A request of the same size reuses it. A different dedicated request discards it first. The allocation lifetime still ends at deallocation. Use `heap.trim()` from `std.memory.resource` to release the idle mapping at a phase boundary. Replacement heaps need only the two operations above. Page providers opt into caching by defining `constexpr fun idle_mapping_limit(): usize` in `std.memory.pages`. The fixed arena releases blocks immediately.
 
 The compiler resolves both methods by their qualified Jvav names. The generated ownership code uses the same definitions as explicit allocator calls.
 
-Before linking the native library, the LLVM backend follows each class construction with a complete field list. It checks where the instance escapes and who owns it. A local instance without owned fields can use a stack slot containing only the fields. An empty instance still gets a distinct address. A loop can reuse the slot when no reference survives to the next iteration. LLVM can subsequently eliminate the slot itself.
+Before linking the native library, the LLVM backend chooses storage for each construction and ownership for each use. A caller keeps an ordinary borrowed class argument alive throughout the call. The compiler follows each such parameter through direct calls, including recursive calls. Field access, identity comparison and forwarding to another proven borrower allow local copies to share the caller's lifetime without updating a counter. Returning the handle, publishing it to another owner or passing it to unknown code prevents this inference for that parameter and the arguments that feed it.
+
+For a reference loaded from a replaceable slot, a borrower could still invalidate the source through another alias. Removing the temporary protection also requires proof that the source stays alive until the matching release. In particular, the compiler checks the effects of a call even if its parameter never escapes.
+
+The [container analysis](../src/mamba/src/code_generation/llvm/container_borrows.cpp) applies this rule to groups of class references. A private destination can borrow all its elements when their original owners keep them alive through the destination's last use. The source can expose a slot by reference or return a copy through a visible read-only getter. For the latter, only the proven call site uses a private borrowing version. Other callers still receive owning results.
+
+```jvav
+fun sample(source: vector<Item>): int {
+    val selected = vector<Item>()
+    selected.push_back(source[0])
+    selected.push_back(source[0])
+    return selected[1].value
+}
+```
+
+Here both slots refer to the same object. The destination still owns and releases its buffer. It can omit the two element retains and the corresponding releases. A nested selection can borrow in turn if its entire lifetime fits inside the outer selection. The compiler also handles private fixed arrays and local array literals. A fixed slot may be replaced if every replacement is covered. A private vector with the bundled default allocator can append or replace slots when every value is covered by the loan. Returning the destination, clearing a source through an alias, unknown side effects or an incomplete proof keep normal ownership. Unoptimized LLVM IR emitted without a level marks qualifying writes with `!jvav.contained_borrow`.
+
+### Deferred reference updates in ordinary containers
+
+The native optimizer can also combine reference updates when the destination remains live after a loop. No import or annotation is needed. For example, if `Item` has a plain layout and `row` already contains four elements, this function can settle at most four slot changes on return.
+
+```jvav
+fun refresh(source: vector<Item>, row: vector<Item>, n: usize) {
+    for (var i: usize = 0; i < n; i += 1) row[i & 3] = source[i & 127]
+}
+```
+
+Each subscript still performs its bounds checks. Every store takes effect at its original position, so a later read sees the current value even when both parameters refer to the same container. A skipped store contributes no ownership change.
+
+The compiler examines the body of a setter, including user-defined methods. It looks for one owning store to a receiver field or an indexed element of its buffer and the corresponding retain and release operations. It requires an invariant receiver, one replacement site in an innermost loop and a dedicated exit. Unknown effects, potentially observable destruction, thread synchronization inside the loop and escaping writes keep ordinary ownership operations. A private container whose entire contents are borrowed can still use the earlier lifetime proof.
+
+The index determines how the compiler records changes.
+
+- For a constant or invariant slot, keep the original and final owners. For a varying index, discard high and low bits proven constant. For example, `(i & 15) * 256 + 7` needs just 16 pairs of owners. Compact arrays share a 1 KiB budget per function.
+- For larger or unknown ranges, accumulate a signed balance per object identity. Each exchange subtracts one from the displaced owner and adds one to the incoming owner. Intermediate changes cancel, including when a setter computes its own subscript. The table grows on demand, independently of the largest subscript. When the index is available and the budget permits, cache low indices locally and include their endpoints in the same settlement.
+
+Workers may share stable source objects and edit independent destinations. In the concurrent desktop runtime, writers with sufficiently large logs can join a group while partitioning their records at loop exit. The first writer to finish partitioning closes admission. Only admitted writers wait for one another. Each object belongs to one of 64 hash partitions, distributed among the participants. More writers can contribute than there are partitions. A lone writer settles locally. All positive balances take effect before the group releases any displaced references, and all workers finish using the records before their storage is reclaimed.
+
+Grouping is opportunistic. It does not synchronize application accesses to a mutable slot or provide an application-visible rendezvous. Use [shared views](../src/stdlib/README.md#shared-views) when the application needs published counts across workers.
+
+The analysis runs at the default native optimization level and at `-O2` and `-O3` for eligible functions without debug information. Inspect `--emit-llvm` without an explicit level for `!jvav.deferred_settlement` on exit operations. The private exchange variant preserves the original public signature for unoptimized callers.
+
+### Temporary container storage
+
+At `-O2` and `-O3`, [temporary storage analysis](../src/mamba/src/code_generation/llvm/temporary_storage.cpp) can replace a local borrowing vector with a buffer and a length. This requires a single initial reservation, bounded appends and indexed reads. Observing the vector's identity, capacity or version prevents replacement. The typed allocator still checks size and alignment. Reads retain their bounds checks unless the compiler proves the index is in range. For example, `index & (count - 1)` is bounded when the loop establishes a positive count and each append advances the count exactly once on the same control-flow paths.
+
+For repeated calls with an invariant reservation and no observable intervening effects, the caller can acquire the buffer on the first executed call and release it on loop exit. Each call starts with an empty buffer. A skipped call requires no allocation. Other callers keep the original entry point.
+
+The [selection pass](../src/mamba/src/code_generation/llvm/selection.cpp) follows the induction variable, the selected index and the number of committed slots. It can merge counters that start at zero and advance together on every incoming edge. For a fresh source filled once per iteration of a preceding loop, it can also prove the source extent and the final accessor state at the call. Otherwise it checks the range and state before entering a faster loop. A failed range check selects the original loop. This matters when the predicate skips every out-of-range index.
+
+For an index of the form `(i * a + b) & (n - 1)`, testing whether `index & mask` is zero only depends on the effective mask `mask & (n - 1)`. An odd `a` visits each low-bit residue exactly once per power-of-two period. When the effective mask has contiguous low bits and the traversal covers whole periods, the compiler can compute the first hit, step directly between hits and reserve the exact number of output slots. The unmasked induction variable also supports this optimization. A caller sharing storage across invocations needs an invariant capacity. Both allocation and release use the same count.
+
+A noncontiguous effective mask repeats with period `P`, the smallest power of two greater than the mask. For whole periods, the hit count is `n >> popcount(mask)`. For example, mask `0b0101` permits address residues 0 and 2 modulo 8. With two or four hits per period, the compiler inverts the odd multiplier modulo `P`, subtracts the phase before multiplication by the inverse and sorts the resulting **iteration** positions. This preserves order even when the addresses wrap or repeat.
+
+A step congruent to 1 or −1 modulo `P` also permits direct enumeration of the allowed bit patterns. On LLVM 23 with an x86 BMI2 target, 32-bit and 64-bit indices can use bit extraction and deposition. Other small periods can use a 64-bit bitmap, clearing the lowest remaining hit at each step. If only the trailing run of mask bits covers complete periods, the compiler can step over known misses and check the remaining bits. An even multiplier keeps the original traversal.
+
+For repeated calls with a proven source extent and one read-only traversal of the private result, a two-hit period can avoid the buffer entirely. Rank `k` selects period `k >> 1` and ordered offset `k & 1`. The compiler computes the two starting addresses and address increment once per call, then applies the original wrap mask to each result. Reader bounds checks still require their own proof. The compiler keeps a buffered path for calls that fail the runtime guards.
+
+The compiler can compose an affine reader index with that two-hit mapping. Let the first two source addresses before wrapping be `start` and `start + delta`, with a step of `2*S` between periods. Rank `k` then addresses `start + k*S + (k & 1)*(delta - S)`. For `k = a*j + b`, the compiler computes the starting address, stride and two parity corrections before the loop. The coefficients can include loop-invariant values, sums, differences, scaling and left shifts. The calculation uses the original integer width.
+
+When the writer wraps at `n` and the reader masks the rank with `count - 1`, a positive power-of-two `n` lets the final address mask absorb the rank mask. The hit count is even, and advancing by `count` ranks changes the unwrapped address by a multiple of `n`. For other lengths, bit masking can change the address differently from modular reduction. The compiler keeps the rank mask in that case. Nonlinear reader indices also keep the original rank mapping.
+
+Other masks retain the original selection order. Where there is room for every candidate and all input slots are initialized, a dense selection can overwrite the unused tail of the private buffer and advance only on a match. Targets with legal masked gathers and compress stores can process groups of four. Unknown effects, observable container state and unmatched counter updates prevent these rewrites.
+
+A local instance without owned fields can use a stack slot containing only the fields. An empty instance still gets a distinct address. A loop can reuse the slot when no reference survives to the next iteration. When a plain instance is passed to a proven borrower that remains out of line, its stack slot preserves the ordinary field offsets without initializing a reference count. LLVM can subsequently eliminate the slot itself.
 
 When every return transfers the same fresh instance, the analysis follows its result through direct callers, including functions that forward the result. Each call site is checked separately. A caller using a stack slot passes its address down to the constructor through private versions of the factories. An exclusive heap allocation stays at the original construction site. The original entry point keeps the shared ABI for unknown callers.
 
-An exclusive heap object needs only its fields. The compiler supplies the allocation size, alignment and owned field count at each final release. This also applies to local instances with owned fields or instances exceeding the 4 KiB stack budget per function. A transfer into a module-private global qualifies only when all assignments supply fresh instances of the same layout, all readers keep the handle private, and the compiler can identify every replacement and final cleanup. A single unverified writer or reader keeps the shared layout for the entire global.
+An exclusive heap object normally needs only its fields. The compiler supplies the allocation size, alignment and owned field count at each final release. This also applies to local instances with owned fields or instances exceeding the 4 KiB stack budget per function. A direct allocation can keep padding for an out-of-line borrower. A factory that can only supply a packed exclusive layout falls back to shared storage when the caller needs those offsets and cannot supply a stack slot.
+
+A transfer into a module-private global qualifies only when all assignments supply fresh instances of the same layout, all readers keep the handle private, and the compiler can identify every replacement and final cleanup. A single unverified writer or reader keeps the shared layout for the entire global.
+
+The native backend follows class references through local arrays by default, including with `-c` and `--emit-llvm`. Explicit `-O2` and `-O3` also enable this step. Functions with debug information and builds with `-O0`, `-O1`, `-Os` or `-Oz` keep the ordinary array layout.
+
+When every slot holds a known fresh instance of the same layout, each allocation site runs at most once and all uses stay private, the function can store the payloads together without headers. The array slots then hold 8- or 16-bit indices into that pool. A cleared slot uses index zero. Equal immutable sequences can share a constant index table. Writable arrays keep separate slots even if their initial contents agree.
+
+For instances without owned fields or observable cleanup, the pool expires with the function. A private destructor requires separate counts sized for the maximum number of live references. Replacing a slot still releases its old value at the assignment. When an immutable array expires, the compiler combines repeated releases of each identity at its last use in reverse element order. Unknown aliases, escaping references, unproven cleanup, inheritance, owned fields and groups exceeding the remaining stack budget keep the ordinary layout. This optimization does not change the shared calling convention or make concurrent reference updates safe.
 
 The compact shared class ABI uses a 32-bit state word. The low byte identifies the layout and the high 24 bits count additional owners. A class without owned fields whose payload fits in 248 bytes at alignment 4 or less stores its allocation size directly in the low byte. Other compact classes use a second 32-bit word for the allocation size, alignment flag and number of leading owned handles. The allocation must fit in 20 bits and the count in 12 bits. The eight-byte header includes no type pointer. For 16-byte alignment, eight bytes of padding follow the header. Larger layouts use full-width metadata. Runtime regions retain their own layout.
 
 For a class variable `a`, `&a` points to the variable holding the reference. Reading `*p` loads the current reference. Assigning through a writable pointer replaces it with the same ownership rules as assigning to `a`. Two distinct variables can refer to the same object and have different addresses. A pointer to a field such as `&a.item` continues to address the original field if `a` is reassigned.
 
-Only the unsafe operation `__addressof(a)` exposes the object's starting address, including its header, as a borrowed `view void*`. When the count saturates, the serialized runtime stores additional retains in a separate record and frees it as soon as the inline count suffices. Neither operation moves the payload. Recompile all native objects together when changing this ABI.
+The borrowed `view void*` returned by `__addressof(a)` identifies the object. It grants no access to its representation and implies no header or fixed offset to any field. When a count saturates, the runtime stores additional retains in a separate record and releases the record when its last high digit is consumed. Neither operation moves the payload. Recompile all native objects together when changing this ABI.
 
 A compact class groups its owned handles first. Inheritance and nontrivial cleanup may require the extended layout. A polymorphic structure has a dispatch pointer, while a plain structure needs no runtime type header. An owning `object` or interface value carries a descriptor and a second word holding a small value, a class reference or a pointer to separate storage. A borrowed value can refer directly to existing storage. These are internal implementation layouts.
 
 The compiler evaluates explicit arguments in source order, followed by omitted defaults in parameter order. Each completed field participates in cleanup. A failing initializer unwinds just the completed fields in reverse order. On final release the user destructor runs before field cleanup and the base destructor runs last.
 
 This analysis also runs at `-O0` and can inline small leaf methods to inspect their uses. Merging handles at a control-flow join or passing one to an unanalyzed call keeps the shared layout. Functions with debug information skip the transformation. Source-level `noalloc` checking remains independent of this optimization.
+
+## Concurrent class lifetimes
+
+On desktop macOS, Linux and Windows, Mamba selects one lifetime policy for the native module. A visible thread launch, a Jvav function passed directly as a callback to an external declaration, an exported entry point marked by Mamba or an import of `std.concurrency.shared` selects the concurrent policy. Explicitly import that module when the host can reenter through an indirect callback, an opaque context or another boundary that the compiler cannot see. Compile all code sharing managed references together. A synchronous callback can conservatively select this policy too. The single-threaded async loop by itself requires no change.
+
+Local lifetime and borrowing optimizations precede this choice. For remaining shared objects, concurrent retain and release use atomic updates to a compact state word or a side byte. At 255, an additional retain transfers 64 units to the overflow record. A decrement at 128 checks for a digit to borrow. Both transitions recheck the counter under the overflow lock. The last owning thread still runs cleanup immediately, outside the allocator and pool locks. Each pool shape has a separate lock. A module without a concurrency signal keeps the ordinary counter and pool operations.
+
+A thread must already have a live reference, or acquire it through a synchronized handoff. Synchronize concurrent access to a mutable reference slot, to fields and to container bookkeeping separately. Join all workers before global cleanup. This policy does not supply a scheduler, protect arbitrary library globals or make a raw pointer an owning reference.
+
+For independent rows of references to a fixed set of live objects, the [shared view API](../src/stdlib/README.md#shared-views) tracks slot counts at explicit publication boundaries. Its root snapshot keeps every registration alive even at a slot count of zero. Mamba therefore keeps ordinary assignments on their original destruction schedule. The view selects sparse block lists or dense scans per row and sizes the merge team from the number of touched blocks. Each output block belongs to one participant. A common reset snapshot is counted once with the writer multiplicity and copied on the first independent change. Exchanging two slots preserves their histogram.
 
 ## Native vectors
 
@@ -743,6 +853,22 @@ A local `val b = a` fixes the stored value independently of `a`. A structure fol
 Ordinary structure methods borrow the receiver. A `view fun` accepts read-only or writable receivers. A `mut fun` requires writable access. Omitted access modes are inferred from the body. A method without virtual dispatch needs no dispatch slot. The [polymorphism backend](../src/mamba/src/code_generation/llvm/polymorphism.cpp) handles virtual calls and erased values. The [lifetime backend](../src/mamba/src/code_generation/llvm/lifetime.cpp) tracks completed construction, destructive moves and cleanup on normal and exceptional exits.
 
 The [stream API](../src/stdlib/README.md#system-streams-and-integer-formatting) uses buffered input and output without the managed object allocator. Hosted builds line-buffer terminal output and fully buffer redirected output. Normal returns from `main` flush standard output after computing the return value. Check an explicit flush when write errors should affect that value. The optional external provider uses [three stream getters](../src/stdlib/system/stream.h) and retains control of buffering and final delivery.
+
+## Async functions and coroutines
+
+On desktop and freestanding native targets, the [LLVM backend](../src/mamba/src/code_generation/llvm/async.cpp) uses stackless suspension. Manual coroutines and generators run on the calling thread without an event loop. A parameterless `async fun main()` drives a single-threaded executor until its own completion. A synchronous entry point does not implicitly run it. Blocking calls and CPU-intensive work delay other tasks, even after a timer expires.
+
+Each [executor step](../src/stdlib/detail/async.jvav) waits at most until the first timer deadline, delivers external events, completes expired timers and resumes at most one queued frame. Runnable work limits the wait to zero so a yielding task cannot starve child exits. The [desktop reactor](../src/stdlib/detail/async_reactor.jvav) opens its OS queue on the first child or worker registration and closes it after the last one. The [freestanding provider](../src/stdlib/detail/async_provider.jvav) accepts application callbacks for the clock and idle wait. Firmware and kernel entry points can [drive the executor explicitly](../src/stdlib/README.md#events-and-freestanding-execution) without a system clock or an OS event queue. Frames still require storage from the program's heap.
+
+The frame must own its arguments. Borrowed parameters, raw pointers, structures and fixed arrays are unsupported as parameters. Results and generator elements can be booleans, integers up to 64 bits, floating-point values, enumerations or non-optional shared references. Async functions and manual coroutines also support `void` completion. Cancellation is cooperative. Forced cancellation and scheduling a single executor across multiple threads are unsupported.
+
+[Custom await operators](../src/stdlib/README.md#asynchronous-tasks) produce an ordinary task before the suspension point. The same protocol works with a freestanding executor. [Native threads](../src/stdlib/README.md#native-threads) require a desktop host. A worker resumes a private manual frame, which stores either the return value or the exception. Only the joining thread reads it after the OS join. On Darwin and Linux an atomic handshake between registration and completion sends one kqueue user event or one eventfd write, even when the worker finishes first. Windows registers the thread handle with the existing completion port. The executor dispatches these notifications and resumes the waiting tasks.
+
+`when_all` joins tasks that have already started. The [runtime](../src/stdlib/detail/async.jvav) consumes completed inputs in argument order and records the first failure. It saves the remaining handles in one frame only if an input is pending. The same continuation handles subsequent inputs. A join of void tasks returns this completion directly. A value join awaits it once and reads the shared results only on success.
+
+`when_any` scans for ready inputs once. If all are pending, one frame holds a separate observer for each input. The first completion records its index and queues that frame once. On resumption the frame detaches every observer and releases the input handles. The operation neither reads their results nor cancels the remaining work. Timeout helpers remove their own losing timers. `yield_now` queues a continuation without reading the clock.
+
+See the [draft](draft/J0001R1.pdf) for `[stmt.async]` and `[stmt.yield]`. The library examples in `[lib.async]`, `[lib.coroutine]` and `[lib.generator]` show how to join timers, resume a computation and stop iteration early.
 
 ## Exception propagation
 
@@ -790,6 +916,35 @@ Mamba expands direct calls after linking the input files, before it writes IR or
 Use `atomic_thread_fence(memory_order.release)` to emit a release fence. The argument has type `memory_order` and can also come from a variable or a function call. A fence orders memory accesses. It does not make a load or store atomic.
 
 Mamba emits no fence for `relaxed`. The remaining orders `acquire`, `release`, `acquire_release` and `sequentially_consistent` map to LLVM `acquire`, `release`, `acq_rel` and `seq_cst` fences respectively. A runtime order is evaluated once and dispatched to the corresponding fence. External signatures cannot use `memory_order`.
+
+## Native symbol attributes
+
+Use the LLVM backend to place a top-level function or global in an object-file section, preserve it during linking or publish a stable symbol name.
+
+```jvav
+[section(".meta"), keep]
+private val signature: uint8[4] = {74, 86, 65, 86}
+
+[export("boot_entry"), section(".init.text")]
+private fun start(): int = 0
+
+[export]
+var boot_count: uint32 = 0
+```
+
+- `[section("name")]` selects an input section. An unused private definition may still disappear. The linker controls the final section name, address and permissions. On Mach-O a single name uses `__TEXT` for code and `__DATA` for data. An explicit pair such as `"__DATA,__meta"` selects both names, with a limit of 16 bytes each.
+- `[keep]` preserves the definition during optimization and section garbage collection, with its existing linkage. The linker must support retention for the target (for example, GNU retain on ELF). An archive member still has to be selected for linking.
+- `[export]` uses the unqualified declaration name. `[export("name")]` sets the name explicitly. Both imply retention and give the symbol external linkage. Windows uses DLL export directives. Platform symbol decoration and the final linker's dynamic export policy still apply. The Jvav visibility, calling convention and data layout are unchanged.
+
+For bytes that a loader reads before initialization, use a fixed array of integer literals as above. The array occupies the section directly. A pointer or handle places only its value there. Dynamic initializers still require module startup.
+
+Save the example as `symbols.jvav` and inspect its ELF data with an LLVM toolchain.
+
+```sh
+build/project -c -O2 --target x86_64_linux symbols.jvav -o symbols.o
+llvm-objdump -s -j .meta symbols.o
+llvm-nm symbols.o
+```
 
 ## External functions
 
@@ -854,7 +1009,7 @@ A linked variadic function needs at least one fixed parameter. Handwritten varia
 
 Managed values are excluded except for an opaque class returned by an explicitly `unsafe` native factory. A declaration such as [`class file_mapping`](../src/stdlib/io/file_device.jvav) has no field list or Jvav constructor. The factory transfers one owned reference or a null handle for an absent resource. An ordinary OS handle or data pointer cannot serve as that reference. The [file implementation](../src/stdlib/detail/file.jvav) attaches the original address, byte count and unmap operation to this reference.
 
-A heap class instance starts with one owner. Local aliases and `view` parameters borrow the handle. Passing a class reference to an ordinary parameter permits retention when the source allows it. Storing the reference in a separate owning slot acquires a share. Returning a named local owner transfers it to the caller. Scope exit releases owning slots only. The shared layout reserves a word for additional owners and the last release destroys the object. For [mapped files](../src/stdlib/README.md#memory-mapped-files), the span borrows storage from the owner. A temporary owner lasts through the full expression. Bind the file to a local `val` to keep a span across expressions.
+A newly constructed class instance starts with one owner. A local copy can borrow when another owner keeps the instance alive for all its uses. Passing a class reference to an ordinary parameter permits retention when the source allows it. Storing the reference in a separate owning slot acquires a share. Returning a named local owner transfers it to the caller. Scope exit releases owning slots only. When the compiler cannot prove a shorter lifetime or exclusive ownership, the shared layout counts additional owners and the last release destroys the object. For [mapped files](../src/stdlib/README.md#memory-mapped-files), the span borrows storage from the owner. A temporary owner lasts through the full expression. Bind the file to a local `val` to keep a span across expressions.
 
 By default the external symbol is the unqualified function name. Mamba checks calls against the Jvav declaration. Check the parameters, return type and calling convention against the external library and supply the implementation at link time.
 
@@ -924,6 +1079,8 @@ Use literal filenames without paths and exact export names. The hosted backends 
 | Linux | [dlopen](https://man7.org/linux/man-pages/man3/dlopen.3.html) and `dlsym` use the system loader. Link standalone objects with `cc main.o -ldl -o main`. The VS Code build and mixed Jvav/C++ driver supply `-ldl`. |
 | macOS | `dlopen` and `dlsym` use the platform loader. Supply the export name without a Mach-O underscore prefix. |
 
+For [runtime libraries installed by Lakers](kdj.md#runtime-libraries-for-an-explicit-target), Mamba prefixes the filename passed to `dlopen` with [`$ORIGIN/`](https://man7.org/linux/man-pages/man8/ld.so.8.html) on glibc Linux and `@loader_path/` on macOS. This lets the executable find a sibling library from any working directory. Windows already searches the application directory.
+
 The standalone machine-code and managed backends reject dynamic imports.
 
 ## From control-flow graphs to a module
@@ -957,4 +1114,4 @@ The [lifetime analysis](../src/mamba/src/code_analysis/binding/view_lifetime.cpp
 
 - Each owning string slot owns one reference to the underlying storage. Reading retains a reference. Writing releases the old value and takes ownership of the new one.
 - Jvav functions take ownership of string arguments and transfer one reference to the caller when returning a string. Discarded expression results are released after evaluation.
-- Local string slots are cleaned up on function exit and global slots at module destruction. Allocation and reference counting assume that the generated program runs on a single thread. The allocator stops execution on allocation failure or length overflow.
+- Local string slots are cleaned up on function exit and global slots at module destruction. The [native lifetime policy](#concurrent-class-lifetimes) also applies to the underlying managed storage. The allocator stops execution on allocation failure or length overflow.
