@@ -1,5 +1,7 @@
 namespace std.memory
 
+import std.runtime
+
 /**
  * Provides a view of contiguous elements without copying or owning them. Use `span<view T>` for
  * read-only access.
@@ -25,4 +27,47 @@ struct span<T> {
     view fun empty(): bool = this.length == 0
     /** Returns the total size of the elements in bytes, computed as `length * sizeof(T)`. */
     view fun size_bytes(): usize = this.length * sizeof(T)
+
+    /** Split at an element boundary. Either half may be empty. */
+    view fun split_at(index: usize): span_parts<T> {
+        if (index > this.length) fastfail()
+        return span_parts<T>(this.subspan(0, index), this.subspan(index, this.length - index))
+    }
+    /** Borrow nonoverlapping groups of at most count elements. A zero count is invalid. */
+    view fun chunks(count: usize): span_chunks<T> {
+        if (count == 0) fastfail()
+        return span_chunks<T>(this, count)
+    }
+    view fun ref_iterator(): span_ref_cursor<T> = span_ref_cursor<T>(this, 0)
+}
+
+struct span_parts<T>(val left: span<T>, val right: span<T>)
+struct span_chunks<T>(val source: span<T>, val count: usize) {
+    view fun iterator(): chunk_cursor<T> = chunk_cursor<T>(this.source, this.count, 0)
+}
+struct chunk_cursor<T>(val source: span<T>, val count: usize, var offset: usize) {
+    view fun has_next(): bool = this.offset < this.source.length
+    mut fun next(): span<T> {
+        if (!this.has_next() || this.count == 0) fastfail()
+        val remaining = this.source.length - this.offset
+        val size = remaining < this.count ? remaining : this.count
+        val result = this.source.subspan(this.offset, size)
+        this.offset += size
+        return result
+    }
+}
+struct span_ref_cursor<T>(val source: span<T>, var offset: usize) {
+    view fun has_next(): bool = this.offset < this.source.length
+    mut fun next_ref(): ref T {
+        if (!this.has_next()) fastfail()
+        val i = this.offset
+        this.offset += 1
+        return ref this.source[i]
+    }
+    mut fun next_mut(): mut ref T {
+        if (!this.has_next()) fastfail()
+        val i = this.offset
+        this.offset += 1
+        return ref this.source[i]
+    }
 }

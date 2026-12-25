@@ -1,0 +1,182 @@
+namespace std.io
+
+import std.memory
+import std.format.integer
+import std.runtime
+import std.text.utf8
+
+// The caller fills the private storage before publishing the immutable result.
+extern "C" unsafe fun jvav_string_storage(capacity: usize, result: string*): uint8*
+
+struct string_output(val data: uint8*, val capacity: usize, var used: usize)
+
+private fun output_size<T>(item: view T): usize {
+    if constexpr (typeof(T) == typeof(string) || typeof(T) == typeof(string_view)) return item.size()
+    else if constexpr (typeof(T) == typeof(integer_format)) return formatted_size(item)
+    else if constexpr (typeof(T) == typeof(bool)) return item ? 4 : 5
+    else if constexpr (typeof(T) == typeof(char8)) return 1
+    else if constexpr (typeof(T).kind == "integer" && requires { dec(item) }) return formatted_size(dec(item))
+    else return usize.max_value
+}
+
+private fun required_bytes<T...>(newline: bool, items: view T...): usize {
+    var count: usize = newline ? 1 : 0
+    for (item in items) {
+        val n = output_size(item)
+        if (n == usize.max_value) return n
+        if (n > usize.max_value - count) fastfail()
+        count += n
+    }
+    return count
+}
+
+/** Unsynchronized UTF-8 output. Copies share the buffer. Snapshots are independent of later mutations. */
+class string_buffer {
+    private mut var storage: string = ""
+    private mut var address: uintptr = 0
+    private mut var shared = false
+    private mut var length: usize = 0
+
+    val size: usize get() = length
+    val capacity: usize get() = storage.size()
+
+    view fun reserve(bytes: usize) {
+        if (bytes <= capacity) return
+        var next: string = ""
+        unsafe {
+            val data = jvav_string_storage(bytes, &next)
+            if (length != 0) copy_bytes(data, address as uint8*, length)
+            address = data as uintptr
+            storage = next
+            shared = false
+        }
+    }
+
+    fun clear() {
+        if (shared) {
+            storage = ""
+            address = 0
+            shared = false
+        }
+        length = 0
+    }
+    /** Return stable text. A full buffer shares the immutable payload and detaches on clear. */
+    view fun view(): string {
+        if (length != capacity) return this.to_string()
+        shared = true
+        return storage
+    }
+    view fun to_string(): string {
+        if (length == 0) return ""
+        unsafe { return string(string_view(address as view char8*, length)) }
+    }
+    fun take(): string {
+        if (length == capacity) {
+            val text = storage
+            storage = ""
+            address = 0
+            length = 0
+            shared = false
+            return text
+        }
+        val text = this.to_string()
+        this.clear()
+        return text
+    }
+
+    private view fun grow(count: usize) {
+        if (length + count > capacity) {
+            var bytes = length + count
+            if (capacity <= usize.max_value / 2 && capacity * 2 > bytes) bytes = capacity * 2
+            this.reserve(bytes)
+        }
+    }
+
+    friend(write_print_chunk) private view fun append_chunk(src: span<view uint8>): bool {
+        if (src.length > usize.max_value - length) return false
+        this.grow(src.length)
+        unsafe { copy_bytes((address + length) as uint8*, src.data, src.length) }
+        length += src.length
+        return true
+    }
+
+    private view fun append_stream<T...>(newline: bool, items: view T...): bool {
+        var scratch: uint8[256] = {}
+        unsafe {
+            var output = string_stream(&scratch[0], scratch.length, 0, string_buffer())
+            if (!print_buffered(&output, newline, items...) || !drain_print_buffer(&output)) return false
+            if (output.target.size == 0) return true
+            return this.append_chunk(span<view uint8>(output.target.address as uint8*, output.target.size))
+        }
+    }
+
+    view fun append<T...>(newline: bool, items: view T...): bool {
+        val count = required_bytes(newline, items...)
+        val start = length
+        if (count == usize.max_value) {
+            if (!this.append_stream(newline, items...)) {
+                length = start
+                return false
+            }
+            unsafe {
+                if (is_valid_utf8(span<view uint8>((address + start) as uint8*, length - start))) return true
+            }
+            length = start
+            return false
+        }
+        if (count > usize.max_value - length) return false
+        if (count == 0) return true
+        this.grow(count)
+        unsafe {
+            var output = string_output(address as uint8*, capacity, length)
+            if (!print_buffered(&output, newline, items...)) return false
+            if (output.used != length + count || !is_valid_utf8(span<view uint8>((address + length) as uint8*, count))) return false
+            length = output.used
+        }
+        return true
+    }
+    fun print<T...>(items: view T...): bool = this.append(false, items...)
+    fun println<T...>(items: view T...): bool = this.append(true, items...)
+}
+
+fun print<string_buffer, T...>(buffer: string_buffer, items: view T...): bool = buffer.append(false, items...)
+fun println<string_buffer, T...>(buffer: string_buffer, items: view T...): bool = buffer.append(true, items...)
+
+fun format<T...>(items: view T...): string {
+    val count = required_bytes(false, items...)
+    if (count == 0) return ""
+    if (count != usize.max_value) {
+        var text: string = ""
+        unsafe {
+            val data = jvav_string_storage(count, &text)
+            var output = string_output(data, count, 0)
+            if (!print_buffered(&output, false, items...) || output.used != count) fastfail()
+            if (!is_valid_utf8(span<view uint8>(data, count))) fastfail()
+        }
+        return text
+    }
+    val buffer = string_buffer()
+    if (!buffer.append(false, items...)) fastfail()
+    return buffer.take()
+}
+
+fun build_string(write: string_buffer.() -> void): string {
+    val buffer = string_buffer()
+    buffer.write()
+    return buffer.take()
+}
+
+struct string_stream {
+    val data: uint8*
+    val capacity: usize
+    var used: usize
+    val target: string_buffer
+}
+
+unsafe fun write_print_chunk<string_stream*>(output: string_stream*, src: span<view uint8>): io_result
+    unsafe requires __exclusive(output) {
+    unsafe {
+        if (!output.target.append_chunk(src)) return io_result(0, -5)
+        return io_result(src.length, 0)
+    }
+}

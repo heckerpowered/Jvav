@@ -4,7 +4,7 @@ namespace std.cryptography
 import std.cryptography.primitives.aes_ccm
 import std.cryptography.primitives.aes_gcm
 import std.cryptography.primitives.chacha20_poly1305
-import std.meta
+import std.type_traits
 
 // The packet layout is nonce || ciphertext || full authentication tag.
 constexpr val nonce_size: usize = 12

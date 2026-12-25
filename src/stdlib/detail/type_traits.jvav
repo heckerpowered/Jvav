@@ -1,0 +1,5 @@
+namespace std.detail.type_traits
+
+// Select the projection only when the outer type has the requested kind.
+using unwrap_if<T, Unwrap: bool> = T
+using unwrap_if<T, true> = typeof(T).element_type

@@ -1,0 +1,197 @@
+namespace std.memory.allocator
+
+import std.memory
+import std.memory.pages
+import std.runtime
+
+enum allocation_error { out_of_memory, size_overflow, invalid_alignment, checkpoint_active }
+
+struct linear_block(var next: linear_block*, val bytes: usize)
+struct cleanup_node(val previous: uintptr, val value: void*, val destroy: (void*) -> void)
+struct linear_position(val block: uintptr, val offset: usize, val used: usize, var last: uintptr)
+
+/** Borrow writable storage until destruction. Keep it alive and exclusively available. Exhaustion never falls back to the heap. */
+fun fixed_linear_allocator<T>(storage: mut T): linear_allocator = fixed_linear_allocator(span<uint8>(storage))
+fun fixed_linear_allocator(storage: span<uint8>): linear_allocator { unsafe { return linear_allocator(storage.data as uintptr, storage.length) } }
+
+private fun linear_destroyer<T>(): (void*) -> void = { value -> unsafe { allocator<T>().destroy_at(value as T*) } }
+
+/** Grow by appending blocks. Existing allocations never move. Capacity counts payload bytes. */
+struct linear_allocator {
+    private var fixed = false
+    private var first: uintptr = 0
+    private var tail: uintptr = 0
+    private var external: uintptr = 0
+    private var initial: usize = 0
+    private var reserved: usize = 0
+    private var cursor: linear_position = linear_position(0, 0, 0, 0)
+    private var depth: usize = 0
+    private var clearing = false
+
+    linear_allocator(capacity: usize = 4096) {
+        this.initial = capacity
+    }
+
+    friend(fixed_linear_allocator) private linear_allocator(base: uintptr, length: usize) {
+        this.fixed = true
+        this.external = base
+        this.reserved = length
+    }
+
+    linear_allocator(view other: linear_allocator) = delete
+    linear_allocator(move other: linear_allocator) = delete
+
+    val used_bytes: usize get() = this.cursor.used
+    val capacity: usize get() = this.reserved
+
+    private mut fun append_block(size: usize, alignment: usize): linear_block* {
+        val overhead = sizeof(linear_block) + alignment - 1
+        if (size > usize.max_value - overhead) throw allocation_error.size_overflow
+        var count = this.initial
+        if (count < size + alignment - 1) count = size + alignment - 1
+        if (count > usize.max_value - sizeof(linear_block) || count > usize.max_value - this.reserved) throw allocation_error.size_overflow
+        unsafe {
+            var block: linear_block* = null
+            if constexpr (requires { try_map_pages(count) }) block = try_map_pages(count + sizeof(linear_block)) as linear_block*
+            else block = map_pages(count + sizeof(linear_block)) as linear_block*
+            if (block == null) throw allocation_error.out_of_memory
+            *block = linear_block(null, count)
+            if (this.tail == 0) this.first = block as uintptr
+            else (this.tail as linear_block*).next = block
+            this.tail = block as uintptr
+            this.reserved += count
+            return block
+        }
+    }
+
+    private mut fun reserve_bytes(size: usize, alignment: usize): void* {
+        if (this.clearing) fastfail()
+        if (size == 0) return null
+        if (alignment == 0 || (alignment & (alignment - 1)) != 0) throw allocation_error.invalid_alignment
+        var block: linear_block* = null
+        var offset = this.cursor.offset
+        unsafe {
+            block = this.cursor.block as linear_block*
+            if (block == null) block = this.first as linear_block*
+            while (true) {
+                var base = this.external as uint8*
+                var limit = this.reserved
+                if (!this.fixed) {
+                    if (block == null) block = this.append_block(size, alignment)
+                    base = (block + 1) as void* as uint8*
+                    limit = block.bytes
+                }
+                val address = base as uintptr + offset
+                val pad = (alignment - address % alignment) % alignment
+                if (pad <= limit - offset && size <= limit - offset - pad) {
+                    this.cursor = linear_position(block as uintptr, offset + pad + size, this.cursor.used + pad + size, this.cursor.last)
+                    return (address + pad) as void*
+                }
+                if (this.fixed) throw allocation_error.out_of_memory
+                else {
+                    block = block.next
+                    offset = 0
+                }
+            }
+        }
+    }
+
+    /** Uninitialized slots. A reset, rollback or release invalidates affected pointers. */
+    mut fun allocate<T>(count: usize): T* {
+        if (sizeof(T) == 0 || count > usize.max_value / sizeof(T)) throw allocation_error.size_overflow
+        unsafe { return this.reserve_bytes(sizeof(T) * count, alignof(T)) as T* }
+    }
+
+    mut fun try_allocate<T>(count: usize): T* = try? this.allocate<T>(count) ?: null
+
+    /** Construct a single value. Cleanups run in reverse order, including on rollback. */
+    mut fun create<T, Args...>(args: Args...): T* {
+        val saved = this.cursor
+        var cp = this.checkpoint()
+        val address = this.allocate<T>(1)
+        unsafe {
+            if constexpr (!typeof(T).is_trivially_destructible) {
+                val node = this.allocate<cleanup_node>(1)
+                val drop = linear_destroyer<T>()
+                allocator<T>().construct_at(address, T(args...))
+                *node = cleanup_node(saved.last, address as void*, drop)
+                this.cursor.last = node as uintptr
+            } else allocator<T>().construct_at(address, T(args...))
+        }
+        cp.commit()
+        return address
+    }
+
+    private mut fun rewind(saved: linear_position) {
+        if (this.clearing) fastfail()
+        this.clearing = true
+        unsafe {
+            while (this.cursor.last != saved.last) {
+                val node = this.cursor.last as cleanup_node*
+                this.cursor.last = node.previous
+                val destroy = node.destroy
+                destroy(node.value)
+            }
+        }
+        this.cursor = saved
+        this.clearing = false
+    }
+
+    /** Destroy live objects and keep all blocks for reuse. */
+    mut fun reset() {
+        if (this.depth != 0) throw allocation_error.checkpoint_active
+        this.rewind(linear_position(0, 0, 0, 0))
+    }
+
+    private mut fun free_blocks() {
+        if (!this.fixed) {
+            unsafe {
+                while (this.first != 0) {
+                    val current = this.first as linear_block*
+                    this.first = current.next as uintptr
+                    unmap_pages(current as void*, current.bytes + sizeof(linear_block))
+                }
+            }
+            this.tail = 0
+            this.reserved = 0
+        }
+    }
+
+    mut fun release() {
+        this.reset()
+        this.free_blocks()
+    }
+
+    ~linear_allocator() {
+        this.rewind(linear_position(0, 0, 0, 0))
+        this.free_blocks()
+    }
+
+    /** Close in reverse order. Uncommitted allocations are destroyed on scope exit. */
+    nodiscard mut fun checkpoint(): linear_checkpoint {
+        this.depth += 1
+        return linear_checkpoint(ref this, this.cursor, this.depth)
+    }
+
+    friend(linear_checkpoint) private mut fun finish(saved: linear_position, depth: usize, committed: bool) {
+        if (this.depth != depth) fastfail()
+        if (!committed) this.rewind(saved)
+        this.depth -= 1
+    }
+}
+
+struct linear_checkpoint {
+    private mut ref region: linear_allocator
+    private val saved: linear_position
+    private val depth: usize
+    private var committed = false
+
+    friend(linear_allocator) private linear_checkpoint(mut ref region: linear_allocator, saved: linear_position, depth: usize) {
+        this.region = ref region
+        this.saved = saved
+        this.depth = depth
+    }
+    linear_checkpoint(view other: linear_checkpoint) = delete
+    mut fun commit() { this.committed = true }
+    ~linear_checkpoint() { this.region.finish(this.saved, this.depth, this.committed) }
+}

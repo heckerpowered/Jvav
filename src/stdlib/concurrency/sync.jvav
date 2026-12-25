@@ -1,0 +1,92 @@
+// jvav:target desktop
+namespace std.concurrency.sync
+
+import std.concurrency.sync.device
+import std.time
+
+enum sync_error { creation_failed, wait_failed }
+
+/** Copies of the handle share one nonrecursive mutex and its stored value. */
+using mutex<T> = protected_value<T>
+using mutex<void> = basic_mutex
+
+/** Protect a critical section spanning several independent objects. */
+fun mutex(): mutex<void> = basic_mutex()
+
+/** Store the initial value in a new mutex. Class values keep their object identity. */
+fun mutex<T>(value: T): mutex<T> = protected_value<T>(value)
+
+class basic_mutex {
+    private val gate = native_mutex()
+
+    /** Block until acquired. Keep the guard in scope for the whole critical section. */
+    nodiscard fun lock(): lock_guard {
+        this.gate.acquire()
+        return lock_guard(this)
+    }
+
+    /** Try once, or wait up to the given positive interval. Null means contention or timeout. */
+    nodiscard fun try_lock(timeout: duration = nanoseconds(0)): lock_guard? {
+        if (!this.gate.try_acquire(timeout.nanoseconds)) return null
+        return lock_guard(this)
+    }
+
+    /** Run a synchronous block, releasing the lock even when the block throws. */
+    fun with_lock<R, F: () -> R>(action: F): R {
+        val guard = this.lock()
+        if constexpr (typeof(R) == typeof(void)) { action() }
+        else return action()
+    }
+
+    friend(lock_guard) private fun release() { this.gate.release() }
+}
+
+/** Owns one acquisition. Destruction on the acquiring thread releases the mutex. */
+struct lock_guard {
+    private val owner: basic_mutex
+    friend(basic_mutex) private lock_guard(owner: basic_mutex) { this.owner = owner }
+    lock_guard(view other: lock_guard) = delete
+    ~lock_guard() { this.owner.release() }
+}
+
+class protected_value<T> {
+    private val gate = native_mutex()
+    private mut var data: T
+
+    protected_value(initial: T) { this.data = initial }
+
+    /** Bind the result to a var to modify guard.value while holding the lock. */
+    nodiscard fun lock(): value_guard<T> {
+        this.gate.acquire()
+        return value_guard<T>(this, ref this.data)
+    }
+
+    /** Return a guard on success, or null if the timeout expires first. */
+    nodiscard fun try_lock(timeout: duration = nanoseconds(0)): value_guard<T>? {
+        if (!this.gate.try_acquire(timeout.nanoseconds)) return null
+        return value_guard<T>(this, ref this.data)
+    }
+
+    /** The synchronous block borrows the protected slot for this call only. */
+    fun with_lock<R, F: (T) -> R>(action: F): R {
+        var guard = this.lock()
+        if constexpr (typeof(R) == typeof(void)) { action(guard.value) }
+        else return action(guard.value)
+    }
+
+    friend(value_guard) private fun release() { this.gate.release() }
+}
+
+/** The reference is valid only during this acquisition. */
+struct value_guard<T> {
+    private val owner: protected_value<T>
+    mut ref value: T
+
+    friend(protected_value) private value_guard(owner: protected_value<T>, mut ref data: T) {
+        this.owner = owner
+        this.value = ref data
+    }
+
+    value_guard(view other: value_guard<T>) = delete
+    ~value_guard() { this.owner.release() }
+}

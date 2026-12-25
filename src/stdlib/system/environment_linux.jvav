@@ -1,0 +1,19 @@
+// jvav:target linux
+namespace std.system.host
+
+import std.system
+import std.system.posix.unistd
+import std.memory.buffer
+
+constexpr val cpu_query = 84
+fun host_os(): operating_system = operating_system.linux
+fun application_data_path(): string = read_variable("XDG_DATA_HOME") ?: home_path() + "/.local/share"
+fun program_path(): string {
+    val data = byte_array(65536)
+    unsafe {
+        val p = data.writable.data as void* as char*
+        val n = readlink(c"/proc/self/exe", p, data.length - 1)
+        if (n < 0 || n as usize >= data.length - 1) throw environment_error.unavailable
+        return copy_native(p)
+    }
+}

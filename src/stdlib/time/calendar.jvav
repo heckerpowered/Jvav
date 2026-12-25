@@ -1,0 +1,191 @@
+namespace std.time
+
+import std.collections
+
+enum calendar_error { invalid_date, invalid_time, invalid_offset, invalid_transition, skipped_time, repeated_time }
+
+/** Calendar months are applied first, clamping to the last day, then days are added. */
+struct calendar_period {
+    val months: int64
+    val days: int64
+}
+
+constexpr fun weeks(value: int64): duration = checked_duration(value as bitint(128) * 604800000000000)
+constexpr fun calendar_days(value: int64): calendar_period = calendar_period(0, value)
+constexpr fun months(value: int64): calendar_period = calendar_period(value, 0)
+constexpr fun calendar_weeks(value: int64): calendar_period {
+    if (value > int64.max_value / 7 || value < int64.min_value / 7) throw time_error.overflow
+    return calendar_days(value * 7)
+}
+constexpr fun years(value: int64): calendar_period {
+    if (value > int64.max_value / 12 || value < int64.min_value / 12) throw time_error.overflow
+    return months(value * 12)
+}
+
+constexpr val int.nanoseconds: duration = nanoseconds(this)
+constexpr val int.microseconds: duration = microseconds(this)
+constexpr val int.milliseconds: duration = milliseconds(this)
+constexpr val int.seconds: duration = seconds(this)
+constexpr val int.minutes: duration = minutes(this)
+constexpr val int.hours: duration = hours(this)
+constexpr val int.days: duration = days(this)
+constexpr val int.weeks: duration = weeks(this)
+constexpr val int.calendar_days: calendar_period = calendar_days(this)
+constexpr val int.calendar_weeks: calendar_period = calendar_weeks(this)
+constexpr val int.months: calendar_period = months(this)
+constexpr val int.years: calendar_period = years(this)
+
+constexpr val int64.nanoseconds: duration = nanoseconds(this)
+constexpr val int64.microseconds: duration = microseconds(this)
+constexpr val int64.milliseconds: duration = milliseconds(this)
+constexpr val int64.seconds: duration = seconds(this)
+constexpr val int64.minutes: duration = minutes(this)
+constexpr val int64.hours: duration = hours(this)
+constexpr val int64.days: duration = days(this)
+constexpr val int64.weeks: duration = weeks(this)
+constexpr val int64.calendar_days: calendar_period = calendar_days(this)
+constexpr val int64.calendar_weeks: calendar_period = calendar_weeks(this)
+constexpr val int64.months: calendar_period = months(this)
+constexpr val int64.years: calendar_period = years(this)
+
+private constexpr fun month_length(y: int, m: int): int {
+    if (m == 2) return y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) ? 29 : 28
+    return m == 4 || m == 6 || m == 9 || m == 11 ? 30 : 31
+}
+
+private constexpr fun before_year(year: int): int {
+    val y = year - 1
+    return y * 365 + y / 4 - y / 100 + y / 400
+}
+
+/** Proleptic Gregorian calendar, years 1 through 9999. Months and days start at one. */
+struct calendar_date {
+    val year: int
+    val month: int
+    val day: int
+
+    calendar_date(year: int, month: int, day: int) {
+        if (year < 1 || year > 9999 || month < 1 || month > 12 || day < 1 || day > month_length(year, month)) throw calendar_error.invalid_date
+        this.year = year
+        this.month = month
+        this.day = day
+    }
+
+    val unix_days: int get {
+        var n = before_year(year) - before_year(1970) + day - 1
+        for (var i = 1; i < month; i += 1) n += month_length(year, i)
+        return n
+    }
+
+    static fun from_unix_days(days: int64): calendar_date {
+        if (days < -719162 || days > 2932896) throw time_error.overflow
+        var n = days as int + before_year(1970)
+        var y = 1
+        var end = 10000
+        while (y + 1 < end) {
+            val mid = (y + end) / 2
+            if (before_year(mid) <= n) y = mid
+            else end = mid
+        }
+        n -= before_year(y)
+        var m = 1
+        while (n >= month_length(y, m)) {
+            n -= month_length(y, m)
+            m += 1
+        }
+        return calendar_date(y, m, n + 1)
+    }
+}
+
+operator +(date: calendar_date, delta: calendar_period): calendar_date {
+    val index = (date.year - 1) * 12 + date.month - 1 + delta.months as bitint(128)
+    if (index < 0 || index >= 9999 * 12) throw time_error.overflow
+    val y = index as int / 12 + 1
+    val m = index as int % 12 + 1
+    val last = month_length(y, m)
+    val shifted = calendar_date(y, m, date.day > last ? last : date.day)
+    if (delta.days < -3652058 || delta.days > 3652058) throw time_error.overflow
+    return calendar_date.from_unix_days(shifted.unix_days + delta.days)
+}
+
+struct clock_time {
+    val hour: int
+    val minute: int
+    val second: int
+    val nanosecond: int
+    clock_time(hour: int, minute: int, second: int = 0, nanosecond: int = 0) {
+        if (hour < 0 || hour >= 24 || minute < 0 || minute >= 60 || second < 0 || second >= 60 || nanosecond < 0 || nanosecond >= 1000000000) throw calendar_error.invalid_time
+        this.hour = hour
+        this.minute = minute
+        this.second = second
+        this.nanosecond = nanosecond
+    }
+}
+
+struct date_time(val date: calendar_date, val time: clock_time)
+operator +(local: date_time, delta: calendar_period): date_time = date_time(local.date + delta, local.time)
+
+/** Seconds east of UTC, up to 18 hours in either direction. */
+struct utc_offset {
+    val seconds: int
+    utc_offset(seconds: int) {
+        if (seconds < -64800 || seconds > 64800) throw calendar_error.invalid_offset
+        this.seconds = seconds
+    }
+}
+
+struct offset_date_time(val local: date_time, val offset: utc_offset) {
+    fun to_timestamp(): timestamp {
+        val t = local.time
+        return timestamp.from_unix_seconds(local.date.unix_days as int64 * 86400 + t.hour * 3600 + t.minute * 60 + t.second - offset.seconds, t.nanosecond)
+    }
+    static fun from_timestamp(point: timestamp, offset: utc_offset): offset_date_time {
+        val shifted = point + seconds(offset.seconds)
+        var rest = (shifted.unix_seconds % 86400) as int
+        if (rest < 0) rest += 86400
+        val date = calendar_date.from_unix_days((shifted.unix_seconds / 86400) - (shifted.unix_seconds < 0 && rest != 0 ? 1 : 0))
+        return offset_date_time(date_time(date, clock_time(rest / 3600, rest / 60 % 60, rest % 60, point.nanosecond)), offset)
+    }
+}
+
+struct zone_transition(val at: timestamp, val offset: utc_offset)
+
+/** Transitions are supplied in UTC order. Each offset takes effect at its transition. */
+class time_zone(val name: string, private val initial: utc_offset) {
+    private val rules: vector<zone_transition> = vector<zone_transition>()
+    fun transition(at: timestamp, offset: utc_offset) {
+        if (!rules.empty() && rules[rules.size() - 1].at >= at) throw calendar_error.invalid_transition
+        rules.push_back(zone_transition(at, offset))
+    }
+    view fun offset_at(point: timestamp): utc_offset {
+        var result = initial
+        for (var i: usize = 0; i < rules.size(); i += 1) {
+            val rule = rules[i]
+            if (rule.at > point) break
+            result = rule.offset
+        }
+        return result
+    }
+    /** Require a unique local time. Use an explicit offset to disambiguate a repeated hour. */
+    view fun resolve(local: date_time): timestamp {
+        var found: timestamp? = null
+        var offset = initial
+        for (var i: usize = 0; i <= rules.size(); i += 1) {
+            val candidate = offset_date_time(local, offset).to_timestamp()
+            if ((i == 0 || candidate >= rules[i - 1].at) && (i == rules.size() || candidate < rules[i].at)) {
+                if (found != null) throw calendar_error.repeated_time
+                found = candidate
+            }
+            if (i < rules.size()) offset = rules[i].offset
+        }
+        if (found == null) throw calendar_error.skipped_time
+        return found!!
+    }
+}
+
+struct zoned_date_time(val point: timestamp, val zone: time_zone) {
+    val local: date_time get() = offset_date_time.from_timestamp(point, zone.offset_at(point)).local
+}
+
+operator +(value: zoned_date_time, delta: duration): zoned_date_time = zoned_date_time(value.point + delta, value.zone)
+operator +(value: zoned_date_time, delta: calendar_period): zoned_date_time = zoned_date_time(value.zone.resolve(value.local + delta), value.zone)

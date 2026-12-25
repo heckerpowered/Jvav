@@ -41,8 +41,13 @@ enum network_error {
 }
 
 /** An IPv4 or IPv6 address in network byte order. */
-class ip_address {
-    val packed: crypto_bytes
+class ip_address(val packed: crypto_bytes) {
+    /** Parse numeric text without consulting DNS. */
+    static fun parse(text: string_view): ip_address {
+        val bytes = numeric_address(text)
+        if (bytes.size() == 0) throw network_error.invalid_host
+        return ip_address(bytes)
+    }
 
     fun is_ipv6(): bool = this.packed.size() == 16
 

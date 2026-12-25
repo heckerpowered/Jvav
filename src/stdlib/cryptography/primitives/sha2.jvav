@@ -1,6 +1,6 @@
 namespace std.cryptography.primitives.sha2
 
-import std.meta
+import std.type_traits
 import std.memory
 import std.runtime
 

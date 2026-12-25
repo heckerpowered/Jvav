@@ -1,0 +1,326 @@
+namespace std.serialization.binary
+
+import std.memory
+import std.collections
+import std.memory.buffer
+import std.serialization
+import std.text.utf8
+import std.type_traits
+
+enum endian { little, big, inherit }
+
+/** A record sets the inherited order. A field can override its order or limit its UTF-8 byte count or vector length. */
+annotation struct binary_field(val endian: endian = endian.inherit, val max_length: usize = usize.max_value)
+
+private fun select_order(inner: endian, outer: endian): endian = inner == endian.inherit ? outer : inner
+
+enum binary_error { truncated, read_failed, write_failed, trailing_data, invalid_value, byte_limit, element_limit, depth_limit, invalid_encoding }
+
+struct variable_integer(val bits: uint64)
+
+/** Unsigned values use ULEB128. Signed values use ZigZag before ULEB128. */
+fun varint<T>(value: T): variable_integer {
+    constexpr { assert(is_integer<T>() && sizeof(T) <= 8) }
+    if constexpr (is_unsigned<T>()) return variable_integer(value as uint64)
+    else {
+        val n = value as int64
+        return variable_integer(((n as uint64) << 1) ^ ((n >> 63) as uint64))
+    }
+}
+
+// Only used by requires and typeof to identify vector specializations.
+private fun vector_element<T, A>(items: vector<T, A>): T = items[0]
+
+private consteval fun fixed_size<T>(): usize {
+    if constexpr (typeof(T).kind == "fixed_array") {
+        constexpr val t = typeof(T)
+        return fixed_size<t.element_type>() * t.extent
+    } else if constexpr (is_integer<T>() || is_floating_point<T>() || typeof(T) == typeof(bool)) return sizeof(T)
+    else {
+        constexpr { assert(typeof(T).is_struct && !typeof(T).contains_reference && typeof(T) != typeof(variable_integer)) }
+        var n: usize = 0
+        for constexpr (field in typeof(T).fields) {
+            if constexpr (!field.is_static) {
+                n += fixed_size<field.type>()
+            }
+        }
+        return n
+    }
+}
+
+// The same traversal counts and writes so nested strings cannot drift from their prefixes.
+struct binary_writer(val dst: span<uint8>, val sizing: bool, var offset: usize) {
+    private mut fun byte(value: uint8) {
+        if (this.offset == usize.max_value) throw binary_error.byte_limit
+        if (!this.sizing) {
+            if (this.offset >= this.dst.length) throw binary_error.truncated
+            this.dst[this.offset] = value
+        }
+        this.offset += 1
+    }
+
+    private mut fun prefix(value: uint64) {
+        var n = value
+        while (n >= 128) {
+            this.byte(((n & 127) | 128) as uint8)
+            n >>= 7
+        }
+        this.byte(n as uint8)
+    }
+
+    mut fun put<T>(view value: T, order: endian, maximum: usize = usize.max_value) {
+        if constexpr (typeof(T).kind == "fixed_array") {
+            for (var i: usize = 0; i < value.length; i += 1) this.put(value[i], order)
+        } else if constexpr (typeof(T) == typeof(variable_integer)) this.prefix(value.bits)
+        else if constexpr (typeof(T) == typeof(bool)) this.byte(value ? 1 : 0)
+        else if constexpr (is_floating_point<T>()) {
+            if constexpr (sizeof(T) == 4) this.put(bit_cast<uint32>(value), order)
+            else this.put(bit_cast<uint64>(value), order)
+        } else if constexpr (is_integer<T>()) {
+            constexpr { assert(sizeof(T) <= 8) }
+            for (var i: usize = 0; i < sizeof(T); i += 1) {
+                val index = order == endian.little ? i : sizeof(T) - 1 - i
+                this.byte(((value as uint64) >> (index * 8)) as uint8)
+            }
+        } else if constexpr (typeof(T) == typeof(string) || typeof(T) == typeof(string_view)) {
+            if (value.size() > maximum) throw binary_error.byte_limit
+            this.prefix(value.size() as uint64)
+            for (var i: usize = 0; i < value.size(); i += 1) this.byte(value[i] as uint8)
+        } else if constexpr (requires { vector_element(value) }) {
+            if (value.size() > maximum) throw binary_error.element_limit
+            this.prefix(value.size() as uint64)
+            for (var i: usize = 0; i < value.size(); i += 1) {
+                val item = value[i]
+                this.put(item, order)
+            }
+        } else {
+            constexpr { assert(typeof(T).is_struct && !typeof(T).contains_reference) }
+            var inherited = order
+            if constexpr (typeof(T).annotations.has<binary_field>()) {
+                constexpr val settings = typeof(T).annotations.get<binary_field>()
+                inherited = select_order(settings.endian, order)
+            }
+            for constexpr (field in typeof(T).fields) {
+                if constexpr (!field.is_static) {
+                    if constexpr (field.annotations.has<binary_field>()) {
+                        constexpr val local = field.annotations.get<binary_field>()
+                        this.put(field.get(value), select_order(local.endian, inherited), local.max_length)
+                    } else this.put(field.get(value), inherited)
+                }
+            }
+        }
+    }
+}
+
+class decode_state {
+    mut var offset: usize = 0
+    mut var elements: usize = 0
+    mut var depth = 0
+}
+
+struct binary_reader<Input>(val data: Input, val limits: decode_limits, val state: decode_state) {
+    private fun byte(): uint64 {
+        val offset = this.state.offset
+        if (offset >= this.limits.max_bytes) throw binary_error.byte_limit
+        if constexpr (typeof(Input) == typeof(span<view uint8>)) {
+            if (offset >= this.data.length) throw binary_error.truncated
+            this.state.offset += 1
+            return this.data[offset] as uint64
+        } else {
+            var buf: uint8[1] = {}
+            val part = this.data.read_some(span<uint8>(buf))
+            if (part.error != 0 || part.bytes > 1) throw binary_error.read_failed
+            if (part.bytes == 0) throw binary_error.truncated
+            this.state.offset += 1
+            return buf[0] as uint64
+        }
+    }
+
+    private fun prefix(): uint64 {
+        var n: uint64 = 0
+        for (var shift = 0; shift <= 63; shift += 7) {
+            val b = this.byte()
+            if (shift == 63 && b > 1) throw binary_error.invalid_value
+            n |= (b & 127) << shift
+            if (b < 128) {
+                if (shift != 0 && b == 0) throw binary_error.invalid_value
+                return n
+            }
+        }
+        throw binary_error.invalid_value
+    }
+
+    private fun read_record<T, Args...>(order: endian, args: Args...): T {
+        if constexpr (Args.length == typeof(T).fields.length) return T(args...)
+        else {
+            if (this.state.elements >= this.limits.max_elements) throw binary_error.element_limit
+            this.state.elements += 1
+            for constexpr (ctor in typeof(T).constructors) {
+                if constexpr (ctor.parameters.length == typeof(T).fields.length) {
+                    for constexpr (field in ctor.parameters) {
+                        if constexpr (field.index == Args.length) {
+                            if constexpr (field.annotations.has<binary_field>()) {
+                                constexpr val local = field.annotations.get<binary_field>()
+                                val item = this.take<field.type>(select_order(local.endian, order), local.max_length)
+                                return this.read_record<T>(order, args..., item)
+                            } else return this.read_record<T>(order, args..., this.take<field.type>(order))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun take<T>(order: endian, maximum: usize = usize.max_value): T {
+        if constexpr (typeof(T) == typeof(variable_integer)) return variable_integer(this.prefix())
+        else if constexpr (typeof(T) == typeof(bool)) {
+            val v = this.byte()
+            if (v > 1) throw binary_error.invalid_value
+            return v != 0
+        } else if constexpr (is_integer<T>()) {
+            constexpr { assert(sizeof(T) <= 8) }
+            var n: uint64 = 0
+            for (var i: usize = 0; i < sizeof(T); i += 1) {
+                val index = order == endian.little ? i : sizeof(T) - 1 - i
+                n |= this.byte() << (index * 8)
+            }
+            return n as T
+        } else if constexpr (is_floating_point<T>()) {
+            if constexpr (sizeof(T) == 4) return bit_cast<T>(this.take<uint32>(order))
+            else return bit_cast<T>(this.take<uint64>(order))
+        } else if constexpr (typeof(T) == typeof(string)) {
+            val n = this.prefix()
+            val offset = this.state.offset
+            if (n > maximum as uint64) throw binary_error.byte_limit
+            if (n > (this.limits.max_bytes - offset) as uint64) throw binary_error.byte_limit
+            if constexpr (typeof(Input) == typeof(span<view uint8>)) {
+                if (n > (this.data.length - offset) as uint64) throw binary_error.truncated
+                val bytes = this.data.subspan(offset, n as usize)
+                if (!is_valid_utf8(bytes)) throw binary_error.invalid_encoding
+                this.state.offset += n as usize
+                unsafe { return string(string_view(bytes.data as view void* as view char8*, bytes.length)) }
+            } else {
+                val size = n as usize
+                var storage = byte_array(size < 1048576 ? size : 1048576)
+                var used: usize = 0
+                while (used < size) {
+                    if (used == storage.length) {
+                        val grown = byte_array(used > size / 2 ? size : used * 2)
+                        grown.put(0, storage.bytes)
+                        storage = grown
+                    }
+                    val available = storage.length - used
+                    val part = this.data.read_some(storage.writable.subspan(used, available))
+                    if (part.error != 0 || part.bytes > available) throw binary_error.read_failed
+                    if (part.bytes == 0) throw binary_error.truncated
+                    used += part.bytes
+                    this.state.offset += part.bytes
+                }
+                if (!is_valid_utf8(storage.bytes)) throw binary_error.invalid_encoding
+                return storage.as_string()
+            }
+        } else if constexpr (requires { vector_element(T()) }) {
+            if (this.state.depth >= this.limits.max_depth) throw binary_error.depth_limit
+            val count = this.prefix()
+            if (count > maximum as uint64 || count > (this.limits.max_elements - this.state.elements) as uint64) throw binary_error.element_limit
+            this.state.elements += count as usize
+            this.state.depth += 1
+            val items = T()
+            constexpr val item = typeof(vector_element(items))
+            for (var i: usize = 0; i < count as usize; i += 1) items.push_back(this.take<item>(order))
+            this.state.depth -= 1
+            return items
+        } else {
+            constexpr { assert(typeof(T).is_struct && !typeof(T).contains_reference) }
+            if (this.state.depth >= this.limits.max_depth) throw binary_error.depth_limit
+            this.state.depth += 1
+            var inherited = order
+            if constexpr (typeof(T).annotations.has<binary_field>()) {
+                constexpr val settings = typeof(T).annotations.get<binary_field>()
+                inherited = select_order(settings.endian, order)
+            }
+            val result = this.read_record<T>(inherited)
+            this.state.depth -= 1
+            return result
+        }
+    }
+}
+
+/** Field order is declaration order. Padding and record length are never implicit. */
+struct binary {
+    static consteval fun size_of<T>(): usize = fixed_size<T>()
+
+    static fun encode_into<T>(storage: span<uint8>, view value: T, endian: endian = endian.little): usize {
+        var writer = binary_writer(storage, false, 0)
+        writer.put(value, endian)
+        return writer.offset
+    }
+
+    static fun size_of<T>(view value: T): usize = binary.encoded_size(value)
+
+    static fun encoded_size<T>(view value: T): usize {
+        var counter = binary_writer(span<uint8>(null, 0), true, 0)
+        counter.put(value, endian.little)
+        return counter.offset
+    }
+
+    static fun encode<T>(view value: T, endian: endian = endian.little): byte_array {
+        val data = byte_array(binary.encoded_size(value))
+        discard binary.encode_into(data.writable, value, endian)
+        return data
+    }
+
+    static fun decode<T>(bytes: span<view uint8>, endian: endian = endian.little, limits: decode_limits = decode_limits()): T {
+        if (bytes.length > limits.max_bytes) throw binary_error.byte_limit
+        val state = decode_state()
+        val input = binary_reader<span<view uint8>>(bytes, limits, state)
+        val value = input.take<T>(endian)
+        if (state.offset != bytes.length) throw binary_error.trailing_data
+        return value
+    }
+
+    /** Fill exactly the supplied number of elements, without a count prefix.
+     * Elements preceding a failure remain written. */
+    static fun decode_into<T>(bytes: span<view uint8>, destination: span<T>, endian: endian = endian.little, limits: decode_limits = decode_limits()) {
+        if (bytes.length > limits.max_bytes) throw binary_error.byte_limit
+        if (destination.length > limits.max_elements) throw binary_error.element_limit
+        if (limits.max_depth < 1) throw binary_error.depth_limit
+        val state = decode_state()
+        state.elements = destination.length
+        state.depth = 1
+        val input = binary_reader<span<view uint8>>(bytes, limits, state)
+        for (var i: usize = 0; i < destination.length; i += 1) destination[i] = input.take<T>(endian)
+        if (state.offset != bytes.length) throw binary_error.trailing_data
+    }
+
+    /** Decode one record only. A failure may leave the input partway through it. */
+    static fun read<T, Input>(input: Input, endian: endian = endian.little, limits: decode_limits = decode_limits()): T {
+        val reader = binary_reader<Input>(input, limits, decode_state())
+        return reader.take<T>(endian)
+    }
+
+    static fun write<Output, T>(output: Output, view value: T, endian: endian = endian.little) {
+        val data = binary.encode(value, endian)
+        var offset: usize = 0
+        while (offset < data.length) {
+            val remaining = data.length - offset
+            val part = output.write_some(data.bytes.subspan(offset, remaining))
+            if (part.error != 0 || part.bytes == 0 || part.bytes > remaining) throw binary_error.write_failed
+            offset += part.bytes
+        }
+    }
+
+    static fun decode_varint<T>(bytes: span<view uint8>): T {
+        constexpr { assert(is_integer<T>() && sizeof(T) <= 8) }
+        val encoded = binary.decode<variable_integer>(bytes)
+        val bits = encoded.bits
+        if constexpr (sizeof(T) < 8) {
+            if ((bits >> (sizeof(T) * 8)) != 0) throw binary_error.invalid_value
+        }
+        if constexpr (is_unsigned<T>()) return bits as T
+        else {
+            val n = (bits >> 1) as int64
+            return ((bits & 1) == 0 ? n : ~n) as T
+        }
+    }
+}

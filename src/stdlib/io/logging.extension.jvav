@@ -1,0 +1,18 @@
+// jvav:target hosted
+namespace std.io
+
+import std.io.logging
+import std.system
+
+fun print<log_destination, T...>(dest: log_destination, items: view T...): bool {
+    if (!dest.enabled) return true
+    val channel = dest.sink.channel()
+    if (channel != null) return print(try! channel!!, dest.begin(), items...)
+    return dest.sink.write(format(dest.begin(), items...))
+}
+fun println<log_destination, T...>(dest: log_destination, items: view T...): bool {
+    if (!dest.enabled) return true
+    val channel = dest.sink.channel()
+    if (channel != null) return println(try! channel!!, dest.begin(), items...)
+    return dest.sink.write(format(dest.begin(), items..., '\n'))
+}

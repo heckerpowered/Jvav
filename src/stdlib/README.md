@@ -56,7 +56,12 @@ Import each namespace you use. For example, `std.collections` makes containers a
 | [Install kernel interrupt entries](intrinsic/README.md#standalone-interrupt-entries) | [`std.system.x86_64.interrupt`](system/x86_64/interrupt.jvav), [`std.system.aarch64.interrupt`](system/aarch64/interrupt.jvav) |
 | [Lay out a standalone ELF image](../../docs/kdj.md#custom-elf-layouts) or read a linker symbol address | [`std.build.link`](build/link.jvav), [`std.link`](link/symbols.jvav) |
 | Store values or traverse them lazily | [`std.collections`](collections/vector.jvav), [`std.collections.sequence`](collections/sequence.jvav) |
-| Measure intervals, set deadlines, read the system clock | [`std.time`](#time) |
+| Allocate and release objects in groups | [`std.memory.allocator`](#linear-allocation) |
+| Build text, log records or style terminal output | [`std.io`](#building-strings), [`std.io.logging`](#logging), [`std.io.terminal`](#terminal-output-and-input) |
+| Encode, inspect or decode JSON | [`std.serialization.json`](#json) |
+| Read host properties and environment variables | [`std.system`](#process-environment) |
+| Schedule continuations or dispatch work to a pool | [`std.concurrency.async` and `std.concurrency.thread`](#schedulers-and-thread-pools) |
+| Measure intervals, set deadlines, read the system clock or use calendar dates | [`std.time`](#time) |
 | Await a task, resume a coroutine or generator, order memory accesses | [`std.concurrency.async`](concurrency/async.jvav), [`std.concurrency.coroutine`](concurrency/coroutine.jvav), [`std.concurrency.atomic`](concurrency/atomic.jvav) |
 | Send HTTP requests, resolve names or use TCP directly | [`std.network`](network/README.md), [`std.network.dns`](network/dns.jvav), [`std.network.tcp`](network/tcp.jvav) |
 | Exchange datagrams or WebSocket messages | [`std.network.udp`](network/udp/socket.jvav), [`std.network.websocket`](network/websocket/client.jvav) |
@@ -157,10 +162,11 @@ noalloc fun is_source(path: string_view): bool = path.ends_with(".jvav")
 
 ## Template utilities
 
-[`std.meta`](meta/meta.jvav) provides compile-time queries. Pass types or constant values between angle brackets. The query itself takes no function arguments.
+[`std.meta`](meta/meta.jvav) operates on packs of types and compile-time values. Import [`std.type_traits`](type_traits/type_traits.jvav) for type predicates such as `is_same` and `is_one_of`. Both namespaces can be imported together.
 
 ```jvav
 import std.meta
+import std.type_traits
 
 fun is_empty<T>(value: T): bool {
     if constexpr (is_one_of<T, string, string_view>()) return value.empty()
@@ -171,14 +177,75 @@ constexpr val channel_count = value_product<2, 3, 4>()
 constexpr val green = type_index<bool, int, bool, double>()
 ```
 
-| Query | Result |
+| Namespace | Query | Result |
+| --- | --- | --- |
+| `std.type_traits` | `is_same<T, U>()` | True for identical types. The partial specialization `is_same<T, T>` handles a match. |
+| `std.type_traits` | `is_one_of<T, Types...>()` | Whether the types following `T` include `T`. |
+| `std.meta` | `pack_size<Types...>()` | Number of types, counting duplicates. `pack_size()` returns zero. |
+| `std.meta` | `type_count<T, Types...>()` | Number of exact matches after `T`. |
+| `std.meta` | `type_index<T, Types...>()` | Zero-based index of the first match after `T`, or −1 when absent. The example above gives 1. |
+| `std.meta` | `value_sum<Values...>()`, `value_product<Values...>()` | Wrapping `int` folds. With no arguments, `value_sum()` returns zero and `value_product()` returns one. |
+
+**Type traits**
+
+Type transformations in `std.type_traits` are aliases. Use the result wherever the corresponding type can appear. A `using` declaration can also name a type descriptor obtained directly from `typeof`. A call inside `typeof` selects an overload and uses its static result type without executing the function. The declaration may follow the alias. A return or initializer can supply the type even when its declaration uses the alias. For example, `using T = typeof(f())` and `fun f(): T = 42` give `T` the type `int`. A cycle of calls with no independent source of type information is ill-formed.
+
+```jvav
+import std.type_traits
+
+distinct page_id = uintptr
+using result = typeof(get_value())            // page_id
+fun get_value(): page_id = page_id(1)
+using word = typeof(page_id).underlying_type  // uintptr
+using first<T> = typeof(T).element_type
+using item = first<page_id[8]>                // page_id
+using bits = make_unsigned<bitint(13)>        // ubitint(13)
+using chosen = conditional<true, word, bool>   // uintptr
+```
+
+| Alias | Result |
 | --- | --- |
-| `is_same<T, U>()` | True for identical types. The partial specialization `is_same<T, T>` handles a match. |
-| `pack_size<Types...>()` | Number of types, counting duplicates. `pack_size()` returns zero. |
-| `is_one_of<T, Types...>()` | Whether the types following `T` include `T`. |
-| `type_count<T, Types...>()` | Number of exact matches after `T`. |
-| `type_index<T, Types...>()` | Zero-based index of the first match after `T`, or −1 when absent. The example above gives 1. |
-| `value_sum<Values...>()`, `value_product<Values...>()` | Wrapping `int` folds. With no arguments, `value_sum()` returns zero and `value_product()` returns one. |
+| `underlying_type<T>` | Representation of a distinct type, or `int` for an ordinary enum. |
+| `element_type<T>` | Element of an array, pointee of a pointer, or payload of an optional. Other inputs are ill-formed. |
+| `add_pointer<T>`, `add_optional<T>` | `T*` or `T?`, subject to the usual type restrictions. |
+| `remove_pointer<T>`, `remove_optional<T>` | Remove one matching layer. Other inputs pass through unchanged. |
+| `make_signed<T>`, `make_unsigned<T>` | Signed or unsigned integer with the same bit width as the input integer or character. For a distinct integer type, first apply `underlying_type`. |
+| `conditional<B, T, U>` | `T` when `B` is true, otherwise `U`. Both type arguments must be valid. |
+| `common_type<T, U>` | Identical inputs preserve their type. For different inputs, the conditional expression on two unevaluated dereferences must be well-formed. |
+
+Queries in `std.type_traits` are `consteval` functions. A type argument can be a type descriptor. For example, `is_same<field.type, int>()` works inside a `for constexpr` over fields, including fields of an imported record. Looking at a private field's type grants no access to its value.
+
+```jvav
+import std.type_traits
+
+distinct port<T> = uint16
+struct packet { var flag: uint8 var data: uint32 }
+
+fun inspect() {
+    constexpr val id = typeof(port<uint8>)
+    constexpr val word = is_same<id.underlying_type, uint16>() // true
+    constexpr val integer = is_integer<port<uint8>>()         // false
+    constexpr val simple = is_trivially_copyable<packet>()    // true
+    constexpr val gaps = has_padding<packet>()                // true
+}
+```
+
+| Query with argument `T` | Meaning |
+| --- | --- |
+| `is_void`, `is_character`, `is_integer`, `is_floating_point`, `is_signed`, `is_unsigned` | Category of the declared type after resolving aliases. Characters are unsigned. Floating-point types are signed. |
+| `is_pointer`, `is_function`, `is_array`, `is_fixed_array`, `is_optional` | A function signature is distinct from a data pointer. Both fixed and dynamic arrays satisfy `is_array`. |
+| `is_scalar`, `is_distinct`, `is_enum`, `is_union`, `is_struct`, `is_class` | Scalars include booleans, numbers, characters, ordinary enums, distinct values, pointers and function types. Both ordinary and data enums satisfy `is_enum`. |
+| `is_copy_constructible`, `is_move_constructible` | The operation exists and is not deleted, including through subobjects. The caller still needs access. |
+| `is_trivially_copy_constructible`, `is_trivially_move_constructible`, `is_trivially_destructible` | The corresponding operation needs no special lifetime handling. |
+| `is_trivially_copyable` | Copy construction and destruction are trivial and no stored field borrows a location. |
+| `is_standard_layout` | A scalar, a fixed array of standard-layout elements, or a complete struct or union with standard-layout fields, no base, no virtual dispatch and no reference fields. |
+| `has_padding` | At least one representation can leave bits unused, including gaps inside nested records and tail padding. |
+| `has_unique_object_representations` | Equal stored values are guaranteed to have identical bits. The check is conservative and ignores overloaded equality. Floating-point values can have different representations of zero. |
+| `is_trivially_relocatable` | Moving the representation to new storage and ending the old lifetime needs no user move or destruction. The old location must never be destroyed again. |
+| `is_zero_initializable` | All-zero storage represents a valid initial value. A default constructor may choose a different value. |
+| `is_bit_castable<From, To>` | Every valid `From` can be reinterpreted as `To` without a runtime check. The order is significant. |
+
+An affirmative copy or layout query alone gives no guarantee about atomic access, byte order, pointer validity in another process or compatibility with a foreign ABI.
 
 The variadic [`std.algorithm`](algorithm/algorithm.jvav) reductions are `constexpr` and preserve argument order.
 
@@ -275,7 +342,26 @@ Initialize each element before reading it. Dropping the allocator leaves the sto
 
 The default desktop heap can retain one idle mapping up to 2 MiB for another allocation of the same size. Import `std.memory.resource` and call `heap.trim()` to return it to the page provider. Serialize this call with other heap operations. Live allocations stay valid.
 
+### Linear allocation
+
+Import [`std.memory.allocator`](memory/linear.jvav). A `linear_allocator` adds blocks on demand without moving earlier allocations. A `fixed_linear_allocator(storage)` borrows a writable byte array or span. Keep the bytes alive and exclusively available until the allocator is destroyed. The limit includes alignment padding and cleanup records.
+
+```jvav
+var storage: uint8[4096] = {}
+var scratch = fixed_linear_allocator(storage)
+var checkpoint = scratch.checkpoint()
+val slots = scratch.allocate<int>(32)
+checkpoint.commit()
+```
+
+`allocate<T>(count)` returns uninitialized storage and throws on overflow or exhaustion. `try_allocate<T>` returns null on failure. A zero count returns null. Use `create<T>(args...)` to construct one object and register it for destruction. The compiler exposes `typeof(T).is_trivially_destructible` so values needing no cleanup cost no extra record. A throwing constructor rolls back its reservation.
+
+Close checkpoints in reverse order. Leaving scope without committing destroys the new objects in reverse construction order and invalidates their storage. An outer rollback also undoes inner commits. `reset()` destroys all objects and keeps the blocks. `release()` also returns owned blocks. Both reject active checkpoints. Destruction performs the same cleanup automatically.
+
 ## Vectors and iteration
+
+Use `for (ref x in items)` to borrow each vector or span element, or `for (mut ref x in items)` to update it in place. While the cursor holds vector storage, avoid structural changes. `for (move x in items)` consumes a vector one element at a time. Breaking or throwing leaves the unvisited suffix in the original vector. A queue, stack or priority queue consumes in pop order. A span can be partitioned with `split_at(index)` or traversed in nonoverlapping `chunks(count)`. Both borrow the original storage.
+
 
 `insert(index, value)` accepts positions through the current size. `remove_at(index)` preserves order and returns the removed element. `swap_remove(index)` fills the gap with the last element in constant time. Both removals require an existing index.
 
@@ -754,7 +840,19 @@ Import `std.cryptography.primitives` alongside the field module for the [`field_
 
 ## Atomic operations
 
-[`std.concurrency.atomic`](concurrency/cell.jvav) stores an `atomic<T>` in place. Use `var` to modify it. Initialize the object before sharing it and keep it alive until all users have finished. Copy and move construction are deleted. Pass an existing object by borrow. The native LLVM targets support naturally aligned 8-, 16-, 32- and 64-bit signed and unsigned integers, booleans and data pointers. Unsupported types fail the `atomic_value<T>` constraint.
+[`std.concurrency.atomic`](concurrency/cell.jvav) stores an `atomic<T>` in place. Use `var` to modify it. Initialize the object before sharing it and keep it alive until all users have finished. Copy and move construction are deleted. Pass an existing object by borrow. The native LLVM targets support values that fit in one 1-, 2-, 4- or 8-byte atomic word. The `atomic_value<T>` constraint uses [type traits](type_traits/type_traits.jvav) to require trivial move construction and a unique object representation, including trivial copyability and no padding. Fixed arrays and function types are excluded. This admits ordinary enums, integer-backed distinct types and suitable structs. It excludes floating-point values, borrowed fields and values that require lifetime management.
+
+```jvav
+import std.concurrency.atomic
+
+distinct page_id = uint64
+struct stamp(val page: uint32, val version: uint32)
+
+var current = atomic<page_id>(page_id(1))
+var published = atomic<stamp>(stamp(1, 0))
+```
+
+`published` stores both fields in one 8-byte word, aligned to 8 bytes even if `stamp` itself needs only 4. The value returned by `load` is a private snapshot. Only integer types support the arithmetic and bitwise `fetch_` operations. A distinct type keeps its nominal identity across every operation.
 
 ```jvav
 import std.concurrency.atomic
@@ -774,11 +872,11 @@ The first ticket is zero. Relaxed ordering provides an atomic counter without pu
 | `fetch_add`, `fetch_sub`, `fetch_and`, `fetch_or`, `fetch_xor` | Previous integer value | All five orders |
 | `compare_exchange(expected, desired)` | Observed value | Any order on success, a load order no stronger than success on failure |
 
-Compare-exchange is strong. It writes `desired` exactly when the result equals `expected`. With one order, failure uses that order with release semantics removed. For example, `acquire_release` becomes `acquire` and `release` becomes `relaxed`. Pass separate `success` and `failure` arguments for explicit control. Invalid constant orders are diagnosed and invalid dynamic orders trap before the atomic access.
+Compare-exchange is strong. It writes `desired` exactly when all bits of the observed value match `expected`. It never calls an overloaded equality operator. With one order, failure uses that order with release semantics removed. For example, `acquire_release` becomes `acquire` and `release` becomes `relaxed`. Pass separate `success` and `failure` arguments for explicit control. Invalid constant orders are diagnosed and invalid dynamic orders trap before the atomic access.
 
 `atomic_flag()` starts clear. Query support at compile time with `is_always_lock_free<T>()`. Every supported cell reports `is_lock_free()` as true. The [LLVM implementation](../../docs/llvm.md#freestanding-atomics) requires no allocation, thread service or atomic runtime.
 
-To borrow existing storage, call `atomic_ref.from_pointer(&word)` inside `unsafe`. A null or misaligned address stops execution. Keep the writable word alive and access it exclusively through atomic operations while any reference is in use. Copies of the reference address the same word. A pointer-valued atomic synchronizes the pointer itself. Its pointee has an independent lifetime and synchronization requirements.
+To borrow existing storage, call `atomic_ref.from_pointer(&word)` inside `unsafe`. The address must be a nonzero multiple of `sizeof(T)`, even when `alignof(T)` is smaller. A null or misaligned address stops execution. Keep the writable word alive and access it exclusively through atomic operations while any reference is in use. Copies of the reference address the same word. A pointer-valued atomic synchronizes the pointer itself. Its pointee has an independent lifetime and synchronization requirements.
 
 ## Shared views
 
@@ -895,6 +993,34 @@ If several inputs are already complete, the lowest index wins. Otherwise the fir
 - `source.cancel()` signals every copy of `source.token` on the same event loop. Repeated requests are harmless. Check `token.cancelled()`, call `token.throw_if_cancelled()` at a checkpoint or `await token.wait()` for notification.
 - `sleep(delay, token)` accepts an integer in milliseconds or a duration. If cancellation wins, it removes its timer and raises `async_error.cancelled`. A token cancelled before the call takes priority over a zero delay.
 
+### Schedulers and thread pools
+
+A [`scheduler`](concurrency/scheduler.jvav) owns a ready queue and timers on the event thread. `submit` invokes its receiver closure immediately. Async calls started there inherit the scheduler. A desktop [`thread_pool`](concurrency/thread_pool.jvav) dispatches synchronous closures to reusable workers. The returned `awaitable<T>` carries the result or exception and works with the usual async combinators.
+
+```jvav
+import std.concurrency.async
+import std.concurrency.thread
+
+async fun increment(input: awaitable<int>): awaitable<int> {
+    val n = await input
+    return n + 1
+}
+
+fun main(): int {
+    val sched = scheduler()
+    val pool = thread_pool(2)
+    val work = pool.submit { 41 }
+    val result = sched.submit { increment(work) }
+    return sched.run(result) - 42
+}
+```
+
+Use `run_one()` for a poll and `wait_one()` to allow blocking. `run(pending)` drives the selected scheduler. Keep other schedulers progressing if their work is needed. From synchronous code, `pending.join()` drives its owner. A blocking join from an active scheduler raises `scheduler_error.blocking_join`. An already completed result can be read repeatedly. Dropping the last scheduler handle transfers pending work to the default loop.
+
+Install `set_clock` and `set_wait` before submitting timers. Both use nanoseconds. An application wait callback replaces the platform wait. The default desktop reactor is shared by the schedulers on the event thread. Worker completions can be collected by any of them, and each waiter resumes on its own scheduler.
+
+Submit to the pool from the event thread. Use `thread_pool()` for the hardware concurrency count (at least one), or pass `workers`, `name` and `stack_size`. Workers take jobs in FIFO order and can finish out of order. Destruction drains the queue and joins the workers. Synchronize access to mutable data shared with a worker.
+
 ### Events and freestanding execution
 
 `async_event()` represents one notification. Every call to `event.wait()` returns a handle to the same completion. Call `event.set()` on the executor thread to queue all waiting continuations. Setting it again is harmless. Late waits complete immediately. Create a new event for a new operation.
@@ -914,7 +1040,32 @@ Install a monotonic nanosecond clock with `executor.set_clock(now)` before using
 
 Suspension uses the [configured heap](../../docs/llvm.md#native-allocation) for frames and task state. See the [freestanding example](../../test/stdlib/fixtures/executor.jvav) for a clock and wait provider.
 
+### Bounded work and task groups
+
+`available_parallelism()` estimates a positive worker count. For a CPU-bound vector transform, pass an existing pool to `values.as_parallel(pool).map { it * 2 }.take(4).to_vector()`. The argument in `as_parallel(4)` caps the number of outstanding jobs on the same lazily created process pool used by `as_parallel()`. Off the event thread, nested algorithms execute inline on the calling worker. This also allows a one-worker pool to make progress. Explicit joins on jobs submitted to the same pool can still deadlock. Ordered reduction combines adjacent pairs in a tree. Use `fold(initial)` for a strict left fold.
+
+For overlapping async calls use `await values.as_concurrent(4, prefetch: 2).map_async { fetch(it) }.to_vector()`. The active limit is four and the combined window is six. With no explicit limit, an explicitly supplied scheduler contributes its `default_concurrency`, otherwise the limit is 16. Drive that scheduler with `run`. Call `unordered()` before mapping to relax result order. Early termination drains outstanding work.
+
+`task_group()` creates a scope. `scope.fork { load(token) }` passes the scope's cancellation token to the child. Await `scope.join()` to seal the group and wait for child cleanup. The first failed child requests sibling cancellation. The receiver form `await task_group { fork { load(token) } }` awaits the task returned by the block and drains the whole group before returning its result.
+
 ### Asynchronous iteration
+
+An `async_generator<T>` starts on demand. Each traversal gets a fresh frame with copies of the original inputs. An iterator holds at most one yielded value. A repeated check shares the pending completion. Leaving a loop after a yield releases the suspended producer when the last cursor reference is dropped.
+
+```jvav
+async fun numbers(n: int): async_generator<int> {
+    for (i in 1..n) {
+        await yield_now()
+        yield i
+    }
+}
+
+val values = await numbers(10).as_async_sequence().filter { it > 3 }.map { it * 2 }.take(2).to_vector()
+```
+
+Use `with_timeout(duration)` to budget each request separately or `with_deadline(instant)` to use one deadline. `with_cancellation(token)` accepts an external signal. A failed wait ends the cursor. A queue releases its pending reservation on cancellation. Other sources can implement `has_next_with(token)` to cooperate. Waiting for cleanup of an uncooperative source can exceed the timeout.
+
+Queue receivers also support `as_async_sequence()`. Their traversals share the queue and consume its elements.
 
 Inside an async function, use `for await` to wait for each element. The loop evaluates the source once and calls `async_iterator()` once. Before each iteration it awaits `has_next_async(): awaitable<bool>`. A false result ends the loop. A true result allows one synchronous call to `next(): T`. Custom sources and cursors can implement `async_iterable<T>` and `async_iterator<T>` from `std.concurrency.async`.
 
@@ -1003,6 +1154,20 @@ On desktop systems [`stopwatch()`](time/stopwatch.jvav) creates a stopped watch.
 
 Freestanding targets support interval and timestamp arithmetic without a clock or heap. The default provider reports `time_error.clock_unavailable` for clock reads.
 
+### Dates and time zones
+
+[`calendar_date`](time/calendar.jvav) covers Gregorian years 1 through 9999. Combine it with a `clock_time` to form a local `date_time`. An `offset_date_time` pairs that reading with a fixed `utc_offset` in seconds. Use `to_timestamp()` and `offset_date_time.from_timestamp(point, offset)` to convert.
+
+```jvav
+val leap_day = calendar_date(2024, 1, 31) + 1.months
+val zone = time_zone("example", utc_offset(0))
+zone.transition(timestamp.from_unix_seconds(0), utc_offset(3600))
+```
+
+Supply transitions in chronological order. The zone name identifies this rule set and does not load a system database. `zone.resolve(local)` reports `calendar_error.skipped_time` for a gap and `calendar_error.repeated_time` for an overlap. A `zoned_date_time(point, zone)` identifies a unique instant.
+
+`1.weeks` advances exactly 604800 seconds. `1.calendar_weeks` keeps the local clock reading seven dates later. The same distinction applies to `days` and `calendar_days`. Month and year arithmetic clamps the day to the last valid day of the destination month.
+
 ## Child processes
 
 [`std.system.process`](system/process/process.jvav) starts a program on macOS, Linux and Windows. Pass each argument separately. Spaces, empty arguments and shell metacharacters stay in the argument. The library never adds a shell. Windows uses C runtime quoting and rejects batch files. Use an absolute executable path when the choice of program matters.
@@ -1070,6 +1235,29 @@ The LLVM backend supports the following modules without a C library or a heap.
 
 - [`std.memory`](memory/bytes.jvav) provides `copy_bytes`, `move_bytes`, `fill_bytes` and `compare_bytes`. Lengths are byte counts. Pointers may be null when the count is zero. Otherwise the caller must provide readable sources and writable destinations for the full count. The compiler allows ordinary calls to `copy_bytes`, `fill_bytes` and `compare_bytes` when it can prove the required permissions and bounds. For `copy_bytes` it must also prove the ranges do not overlap. Read-only ranges in `compare_bytes` may overlap. For overlapping copies, use `move_bytes` in an `unsafe` block.
 - [`std.runtime`](runtime/fastfail.jvav) provides `fastfail()`. It emits a target trap and has no normal successor. It performs no cleanup, logging or flushing.
+
+### Bit casts and unaligned storage
+
+[`bit_cast<To>(value)`](memory/representation.jvav) preserves the bits of a value, including floating-point signed zero and NaN payloads. It uses native byte order. A numeric `as` conversion has different semantics.
+
+```jvav
+import std.memory
+
+fun read_number(): double {
+    var bytes: uint8[9] = {}
+    val bits = bit_cast<uint64>(3.14)
+    unsafe {
+        write_unaligned(&bytes[1], bits)
+        return bit_cast<double>(read_unaligned<uint64>(&bytes[1]))
+    }
+}
+```
+
+Safe casts require equal nonzero sizes, standard layout, trivial copying and no padding. For different types, the source must expose its stored fields and the destination must accept every possible bit pattern. A struct destination needs a field-wise constructor without an `init` block. For example, `bit_cast<int>(state)` can expose an ordinary enum's ordinal. Going from an arbitrary `int` to that enum could create a nonexistent case. Use `is_bit_castable<From, To>()` from `std.type_traits` to check a generic conversion.
+
+`bit_cast_unchecked<To>(value)` still checks both layouts and the size at compile time. Inside `unsafe`, the caller must establish the validity of the destination representation, including pointer lifetimes and private invariants. An example is decoding a full word previously encoded from a valid `T` in `atomic<T>`.
+
+`read_unaligned<T>` and `write_unaligned` require a readable or writable byte range of at least `sizeof(T)` bytes. The first byte may be at any address. The caller must guarantee a valid stored representation before reading. Both operations access ordinary memory in native byte order. They provide no atomicity, synchronization, volatile device access or endian conversion.
 
 The [draft](../../docs/draft/J0001R1.pdf) covers fixed arrays in `[storage.array]`, borrowed parameters in `[access.param]` and the `__readable`, `__writable` and `__aligned` predicates in `[storage.assume]`.
 
@@ -1208,7 +1396,7 @@ fun main(): int {
 
 `scan(input, a, b, ...)` returns a Boolean. `scan_checked` takes the same arguments and returns an integer status. Supply distinct writable variables. Each successful conversion updates its variable immediately. The failed field and later variables retain their original values. A system stream stays locked throughout a scan. Serialize access to other devices yourself.
 
-- Integers accept optional `+` or `-` and decimal digits. Unsigned destinations reject `-`. Range checks cover signed and unsigned 8, 16, 32 and 64-bit types.
+- Integers accept optional `+` or `-` and default to decimal. Import `std.format.integer` to select a radix. For example, `scan(input, hex(ref address), length)` reads `2a 16` as 42 and 16. Use `bin`, `oct`, `dec` or `hex` with an explicit writable reference. Digits are case-insensitive and take no prefix. Unsigned destinations reject `-`. Range checks cover signed and unsigned 8, 16, 32 and 64-bit types.
 - Booleans accept `true`, `false`, `1` or `0`. A `char8` reads one non-whitespace byte.
 - Scanning skips leading ASCII whitespace. Integer and Boolean scans consume one complete token and its first terminating whitespace byte, including on malformed input or overflow. EOF also terminates a nonempty token. On a live TCP connection send a delimiter or end the write side so the reader can finish the token.
 - `scan_token(input, dst)` stores one token in a writable `span<uint8>`. `read_line(input, dst)` keeps spaces and empty lines, removes LF or CRLF and accepts a final line without a newline. Neither appends a zero byte. An oversized field fills the destination and consumes the rest of the field.
@@ -1269,6 +1457,10 @@ If `out.flush()` fails, retry it to send the remaining suffix. A failed `print` 
 
 ### Memory and file streams
 
+`input.tie(output)` flushes only before a device read. A buffered reader shares its existing cache with the adapter. `lines(input)` produces owning UTF-8 strings, strips LF and CRLF and preserves an unterminated last line. `chunks(input, size)` borrows the cursor's reusable byte storage until the next advance. Use `byte_array.copy_from(chunk)` to retain a block.
+
+`read`, `read_at_least`, `read_exactly` and `write` throw on failure. `write_cursor(bytes)` tracks accepted bytes across retries. Copies share progress. Retry only when the destination protocol permits it. For async operations import `std.concurrency.async` and `std.memory.buffer`. Pass a `byte_array` to `read_async` or `write_async` and keep its contents exclusively available until completion. A write from a borrowed span or cursor copies the requested bytes before returning. Await a cursor write before reusing the cursor.
+
 `memory_buffer(capacity)` allocates a fixed number of bytes. Writes append, reads advance a separate cursor, `rewind()` resets only the cursor and `clear()` resets both positions. Copies share state. Keep the buffer alive while using its `bytes` span. Only the prefix of length `size` holds published data. A failed formatted print leaves `size` unchanged.
 
 ```jvav
@@ -1290,7 +1482,7 @@ Each `reader(mapping)` has an independent position and retains its file. To save
 
 ### Transferring bytes
 
-The destination comes first, as in `fast_io`. `transmit(output, input)` copies until EOF. Passing a mapped file directly sends the whole mapping from byte zero without an intermediate copy. Use a reader for a persistent position. `transmit_all(output, input, count)` stops after exactly `count` bytes or reports early EOF. Use it for a length-prefixed message on a connection that stays open.
+The destination comes first, as in `fast_io`. `transmit(output, input)` copies the initial `input.remaining()` bytes. Use `transmit_to_end(output, input)` to copy until EOF. `transmit_at_most(output, input, n)` also stops at a byte limit. Passing a mapped file directly sends the whole mapping from byte zero without an intermediate copy. Use a reader for a persistent position. `transmit_exactly(output, input, count)` stops after exactly `count` bytes or reports early EOF. Use it for a length-prefixed message on a connection that stays open.
 
 ```jvav
 import std.io
@@ -1299,7 +1491,7 @@ import std.network.tcp
 
 fun save_message(client: tcp_socket, path: string_view, length: uint64): int {
     val out = try file.create(path)
-    val result = transmit_all(out, client, length)
+    val result = transmit_exactly(out, client, length)
     val closed = out.close()
     if (result.error != 0) return result.error
     return closed
@@ -1423,6 +1615,83 @@ When native `main` returns normally, the hosted implementation [flushes pending 
 - Other targets and builds configured with `MAMBA_USE_STREAM_PROVIDER=ON` use the [provider pointer alias](system/provider.jvav) and [device implementation](io/provider.jvav). A freestanding board can implement the three getters in [stream.h](system/stream.h). The provider owns stable stream objects, storage and synchronous callbacks.
 
 The hosted `stream` is an enum. The provider ABI uses a pointer-sized handle. Recompile callers and callees together when switching implementations. Dynamic strings, managed arrays and classes share the Jvav heap.
+
+## Building strings
+
+Use [`format(items...)`](io/strings.jvav) with the same values and literal text as `print`. For known byte counts, including strings and formatted integers, it allocates the result once. Custom printers can fall back to buffered output. Output must be valid UTF-8. A failed buffer write returns false. `format` fails fast on invalid output.
+
+```jvav
+val label = format("id=0x", hex(42))
+val report = build_string {
+    this.println(label)
+    this.print("done")
+}
+```
+
+A `string_buffer` supports `print`, `println`, `reserve(bytes)`, `clear()` and `take()`. Copies share the mutable buffer. Synchronize concurrent access externally. `view()` returns a stable owning string, sharing storage when the buffer is full. `to_string()` copies the text. `take()` resets the buffer and transfers the storage when possible.
+
+## Logging
+
+Import `std.io` and [`std.io.logging`](io/logging.jvav). Use `println(log.info, "ready")` for the default logger. A custom prefix runs once per enabled record. Its receiver provides the name, uppercase level and a timestamp read on first use. Filtering skips the prefix and output. Ordinary arguments are still evaluated before the call.
+
+```jvav
+val output = string_buffer()
+val network = logger(name: "network", output: output, level: log_level.info) {
+    this.print("[", level, "] [", name, "] ")
+}
+discard println(network.info, "port=", 8080)
+```
+
+## Terminal output and input
+
+Import `std.io` and [`std.io.terminal`](io/terminal.jvav) on desktop targets. Use `println("Error".red.bold)` or `println("Ready".rgb(32, 220, 80))`. Standard output and error are checked independently. Redirection and string construction preserve the plain text. Windows styling requires a console with virtual terminal processing enabled.
+
+`terminal.move_cursor(column, row)` uses one-based coordinates. Keep the guards from `terminal.alternate_screen()` and `terminal.hide_cursor()` alive for the scope. Call `close()` explicitly to observe a failed restore. `terminal.read_key(echo: false)` reads one Unicode scalar and restores the input mode on exit.
+
+## JSON
+
+Import [`std.serialization.json`](serialization/json.jvav). Build a tree once, inspect a subtree or pass the result to a printer.
+
+```jvav
+val root = json.object {
+    array("users") {
+        object { field("name", "Ada") }
+    }
+}
+val name = root.array("users").object(0).get<string>("name")
+```
+
+Import `std.serialization.binary` for `binary.encode(value)`, `binary.decode<T>(bytes)`, `binary.write(output, value)` and `binary.read<T>(input)`. Integer fields use their declared width and default to little-endian. Pass `endian: endian.big` for big-endian. Records have no padding or outer length. Floating-point values preserve their bit representation. Strings carry a ULEB128 byte count and vectors carry a ULEB128 element count. A fixed array has no prefix. Decode one with `binary.decode_into(bytes, span<uint16>(items))`. A failed decode leaves earlier elements written. Use `binary.encode(varint(n))` and `binary.decode_varint<int>(bytes)` for variable integers. Signed values use ZigZag. `binary.size_of<T>()` gives the compile-time size of fixed records. `binary.size_of(value)` or `binary.encoded_size(value)` counts a specific encoding. `binary.encode_into(storage, value)` writes directly to caller storage.
+
+Use `[binary_field(endian: endian.big)]` on a record to override inherited byte order, and `[binary_field(endian: endian.little)]` on a member to override it again. A nested record can supply its own order. `[binary_field(max_length: 64)]` checks a string's UTF-8 length or a vector's element count on input and output. `[json_field(name: "username", omit_empty: true)]` from `std.serialization` renames a JSON field and omits an empty string on output. Supply a trailing constructor default for omitted input. Each codec ignores the other codec's annotations.
+
+Both decoders accept `limits: decode_limits(...)` from `std.serialization`. Defaults are 16 MiB, 1,048,576 elements and nesting depth 64. Each root has a fresh budget. After a failed stream decode the cursor may be inside a field. End the protocol session.
+
+`json.parse(text)` retains numeric spellings, including fractions and exponents. `json.encode(value)` and `json.decode<T>(text)` support strings, booleans, standard integers up to 64 bits, nullable values and public records. [Record mapping](serialization/record.jvav) uses constructor parameter order and allows trailing defaults. An explicit null requires a nullable destination. Use dynamic nodes for arrays and fractional numbers.
+
+Duplicate keys, integer overflow and malformed documents raise errors. For diagnostics, keep a `json_reader(text)` and call its `parse()` or `decode<T>()`. Inspect `position` (a zero-based UTF-8 byte offset) and `path` after a failure.
+
+### Framed binary sessions
+
+Import [`std.serialization.frames`](serialization/frames.jvav) when a protocol uses a ULEB128 payload byte count. Bind the message type and byte order once. Writing ordinary records with `binary.write` leaves out this outer prefix.
+
+```jvav
+val reader = frame_reader<request>(input, frame_timeout: seconds(30))
+for await (request in reader.messages()) {
+    val reply = handle(request)
+    await output.write_async(length_prefixed(reply))
+}
+```
+
+Use `reader.read()` for a single value. The asynchronous result owns the decoded record, available as `(await reader.read_async()).value`. A single read raises `frame_error.end_of_stream` at a clean boundary. Both forms of message iteration stop normally there. An incomplete frame, invalid length, limit violation, decoder failure or expired frame deadline permanently fails the reader. It attempts to close inputs that expose `close()`. The session owner must also stop dispatch and release any other transport handles.
+
+`read_async(timeout: delay, token: token)` can be retried on the same reader. It accounts for a pending device read before reporting an interruption, which may outlast the requested timeout. A second simultaneous read raises `frame_error.busy`. The default 30-second monotonic deadline starts on the first request for each frame and includes time between attempts. It is checked at read boundaries and after decoding.
+
+## Process environment
+
+Import [`std.system`](system/environment.jvav) on desktop targets. `environment.get("MODE")` returns null for a missing variable and an empty string for a present empty value. Synchronize `set` and `remove` with other process-wide environment access. Use `command.env` for child-only changes.
+
+Directory properties and `executable_path` return filesystem paths. `environment.arguments`, `os`, `architecture`, `processor_count` and `process_id` describe the current program and host. `set_exit_code(code)` stores a value for `return environment.exit_code` in `main`. An explicit return value controls the actual exit status.
 
 ## Command-line arguments
 

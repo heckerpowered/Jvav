@@ -1,0 +1,105 @@
+namespace std.concurrency.async
+
+import std.collections
+
+/** Children run on the calling scheduler. A failure requests cancellation of siblings.
+ * Await join before releasing any storage used by the children. */
+class task_scope {
+    private val cancellation = cancellation_source()
+    private val pending = vector<group_child>()
+    private mut var sealed = false
+    private mut var failed = false
+    private mut var first_failure: usize = 0
+    val token: cancellation_token
+
+    task_scope() { this.token = this.cancellation.token }
+
+    fun cancel() { this.cancellation.cancel() }
+
+    fun fork<R>(start: task_scope.() -> R): R {
+        if (this.sealed) {
+            constexpr val result = typeof(this.start().result())
+            return closed_child<result>()
+        }
+        // Async functions start immediately and can reenter the group.
+        val index = this.pending.size()
+        val slot = group_child()
+        this.pending.push_back(slot)
+        val child = this.start()
+        slot.publish(observe_child(this, child, index))
+        return child
+    }
+
+    friend(observe_child) private fun fail(index: usize) {
+        if (this.failed) return
+        this.failed = true
+        this.first_failure = index
+        this.cancel()
+    }
+
+    /** Wait for all cleanup before propagating the first observed child failure. */
+    fun join(): awaitable<void> {
+        this.sealed = true
+        return finish_group(this, this.pending)
+    }
+
+    friend(finish_group) private fun check_failure() {
+        if (this.failed) this.pending[this.first_failure].observer!!.result()
+    }
+}
+
+class group_child {
+    val ready = async_event()
+    mut var observer: awaitable<void>? = null
+    fun publish(task: awaitable<void>) {
+        this.observer = task
+        this.ready.set()
+    }
+}
+
+private async fun observe_child<Task>(owner: task_scope, child: Task, index: usize) {
+    try {
+        if constexpr (typeof(Task) == typeof(awaitable<void>)) { await child }
+        else { discard await child }
+    } catch {
+        owner.fail(index)
+        if constexpr (typeof(Task) == typeof(awaitable<void>)) { child.result() }
+        else { discard child.result() }
+    }
+}
+
+private async fun finish_group(owner: task_scope, pending: vector<group_child>) {
+    for (child in pending) {
+        if (child.observer == null) await child.ready
+        try? await child.observer!!
+    }
+    owner.check_failure()
+}
+
+/** Manual form. Await join() when the caller has finished starting tasks. */
+fun task_group(): task_scope = task_scope()
+
+/** The body returns its root task. Drain all children before returning that
+ * task's result, including when the root requests cancellation or fails. */
+fun task_group<R>(body: task_scope.() -> R) {
+    val owner = task_scope()
+    val root = owner.body()
+    constexpr val result = typeof(root.result())
+    return join_scope<result>(owner, root)
+}
+
+private async fun join_scope<T>(owner: task_scope, root: awaitable<T>): awaitable<T> {
+    try {
+        if constexpr (typeof(T) == typeof(void)) { await root }
+        else { discard await root }
+    } catch {
+        owner.cancel()
+        try? await owner.join()
+        if constexpr (typeof(T) == typeof(void)) { root.result() }
+        else return root.result()
+    }
+    await owner.join()
+    if constexpr (typeof(T) != typeof(void)) return root.result()
+}
+
+private async fun closed_child<T>(): awaitable<T> { throw async_error.closed }

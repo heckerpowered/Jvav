@@ -1,0 +1,21 @@
+// jvav:target darwin
+namespace std.system.host
+
+import std.system
+import std.memory.buffer
+
+constexpr val cpu_query = 58
+fun host_os(): operating_system = operating_system.macos
+fun application_data_path(): string = home_path() + "/Library/Application Support"
+
+extern "C" import "libSystem.dylib!_NSGetExecutablePath" fun _NSGetExecutablePath(buffer: char*, length: uint32*): int
+fun program_path(): string {
+    var length: uint32 = 0
+    unsafe {
+        discard _NSGetExecutablePath(null, &length)
+        val data = byte_array(length as usize)
+        val p = data.writable.data as void* as char*
+        if (_NSGetExecutablePath(p, &length) != 0) throw environment_error.unavailable
+        return copy_native(p)
+    }
+}

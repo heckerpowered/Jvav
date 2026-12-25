@@ -1,0 +1,65 @@
+namespace std.concurrency.async
+
+using clock_callback = () -> uint64
+using wait_callback = (uint64) -> void
+
+extern "C" {
+    fun jvav_async_open(): uintptr
+    fun jvav_async_close(id: uintptr)
+    fun jvav_async_enter(id: uintptr): uintptr
+    fun jvav_async_step(block: int): int
+    fun jvav_async_clock(callback: clock_callback)
+    fun jvav_async_wait(callback: wait_callback)
+    fun jvav_async_join_one(task: view void*): int
+}
+
+enum scheduler_error { blocking_join, invalid_concurrency }
+
+struct scheduler_scope {
+    private val previous: uintptr
+    scheduler_scope(id: uintptr) { unsafe { this.previous = jvav_async_enter(id) } }
+    scheduler_scope(view other: scheduler_scope) = delete
+    ~scheduler_scope() { unsafe { discard jvav_async_enter(previous) } }
+}
+
+/** A ready queue and timers bound to the event thread. Nested async calls inherit this scheduler. */
+class scheduler {
+    private val id: uintptr
+    /** Maximum simultaneous operations for a concurrent stage without an explicit limit. */
+    val default_concurrency: int
+    scheduler(default_concurrency: int = 16) {
+        if (default_concurrency <= 0) throw scheduler_error.invalid_concurrency
+        this.default_concurrency = default_concurrency
+        unsafe { this.id = jvav_async_open() }
+    }
+    ~scheduler() { unsafe { jvav_async_close(id) } }
+
+    /** Start an operation immediately and return its original handle. */
+    fun submit<R>(action: scheduler.() -> R): R {
+        val scope = scheduler_scope(id)
+        return this.action()
+    }
+    fun run_one(): bool {
+        val scope = scheduler_scope(id)
+        unsafe { return jvav_async_step(0) != 0 }
+    }
+    fun wait_one(): bool {
+        val scope = scheduler_scope(id)
+        unsafe { return jvav_async_step(1) != 0 }
+    }
+    fun run<T>(pending: awaitable<T>): T {
+        val scope = scheduler_scope(id)
+        unsafe { while (!pending.done()) discard jvav_async_step(1) }
+        if constexpr (typeof(T) == typeof(void)) { pending.result() }
+        else return pending.result()
+    }
+    /** Install before submitting delays. Clock ticks and wait limits are nanoseconds. */
+    fun set_clock(callback: clock_callback) {
+        val scope = scheduler_scope(id)
+        unsafe { jvav_async_clock(callback) }
+    }
+    fun set_wait(callback: wait_callback) {
+        val scope = scheduler_scope(id)
+        unsafe { jvav_async_wait(callback) }
+    }
+}

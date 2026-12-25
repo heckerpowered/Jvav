@@ -140,7 +140,7 @@ private fun transfer<Output, Input>(output: Output, input: Input, buffer: span<u
         }
         if (part.error != 0) return transmit_result(done, part.error, 0, 0)
     }
-    if (!exact) return transmit_result(done, -4, 0, 0)
+    if (!exact && limit == uint64.max_value) return transmit_result(done, -4, 0, 0)
     return transmit_result(done, 0, 0, 0)
 }
 
@@ -159,7 +159,7 @@ nodiscard fun transmit_buffered<Output, Input>(output: Output, input: Input, buf
  *
  * Both devices remain open. Flush the output separately if needed.
  */
-nodiscard fun transmit<Output, Input>(output: Output, input: Input): transmit_result {
+nodiscard fun transmit_to_end<Output, Input>(output: Output, input: Input): transmit_result {
     var buffer: uint8[16384] = {}
     return transmit_buffered(output, input, span<uint8>(buffer))
 }
@@ -168,7 +168,20 @@ nodiscard fun transmit<Output, Input>(output: Output, input: Input): transmit_re
  * Copies exactly `count` bytes without reading past that limit. Returns error `-2` if the input
  * ends early.
  */
-nodiscard fun transmit_all<Output, Input>(output: Output, input: Input, count: uint64): transmit_result {
+nodiscard fun transmit_exactly<Output, Input>(output: Output, input: Input, count: uint64): transmit_result {
     var buffer: uint8[16384] = {}
     return transfer(output, input, span<uint8>(buffer), count, true)
 }
+
+/** Stop at count bytes or normal end of input, whichever comes first. */
+nodiscard fun transmit_at_most<Output, Input>(output: Output, input: Input, count: uint64): transmit_result {
+    var buffer: uint8[16384] = {}
+    return transfer(output, input, span<uint8>(buffer), count, false)
+}
+
+/** Snapshot the remaining byte count before the first read. */
+nodiscard fun transmit<Output, Input: sized_input_stream>(output: Output, input: Input): transmit_result =
+    transmit_exactly(output, input, input.remaining())
+
+nodiscard fun transmit_all<Output, Input>(output: Output, input: Input, count: uint64): transmit_result =
+    transmit_exactly(output, input, count)

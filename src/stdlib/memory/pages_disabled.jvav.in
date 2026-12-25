@@ -11,3 +11,5 @@ constexpr val bucket_count: usize = 0
 unsafe noexcept fun map_pages(bytes: usize): void* { fastfail() }
 /** Stops execution because this build has no page allocator. */
 unsafe noexcept fun unmap_pages(address: void*, bytes: usize) { fastfail() }
+
+unsafe noexcept fun try_map_pages(bytes: usize): void* = null

@@ -12,3 +12,13 @@ unsafe noexcept fun jvav_io_storage(capacity: usize, data: uint8**): object_head
         return owner
     }
 }
+
+// Publish the new handle into an empty string slot. Only the private string
+// builder may write its payload, and only before returning it to the caller.
+unsafe noexcept fun jvav_string_storage(capacity: usize, result: object_header**): uint8* {
+    unsafe {
+        val owner = allocate_elements(capacity, 1, 0)
+        *result = owner
+        return payload(owner)
+    }
+}

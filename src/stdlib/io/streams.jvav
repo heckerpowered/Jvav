@@ -1,0 +1,197 @@
+namespace std.io
+
+import std.memory
+import std.memory.buffer
+import std.system
+import std.text.utf8
+
+concept interface input_stream {
+    fun read_some(dst: span<uint8>): io_result
+}
+
+concept interface output_stream {
+    fun write_some(src: span<view uint8>): io_result
+}
+
+concept interface sized_input_stream {
+    fun read_some(dst: span<uint8>): io_result
+    fun remaining(): uint64
+}
+
+concept interface flushable_stream {
+    fun flush(): bool
+}
+
+enum stream_error { read_failed, write_failed, truncated, invalid_size, invalid_encoding }
+
+/** The cursor borrows the source. Position counts accepted bytes, even on a failed write. */
+struct write_cursor {
+    val source: span<view uint8>
+    friend(write_async) private val progress = write_progress()
+    val position: usize get() = this.progress.accepted
+    val remaining: usize get() = this.source.length - this.position
+
+    friend(write) private fun advance(bytes: usize) { this.progress.accepted += bytes }
+
+    write_cursor(source: span<view uint8>) { this.source = source }
+}
+
+class write_progress { mut var accepted: usize = 0 }
+
+/** Read up to the capacity of dst. Zero indicates EOF on a nonempty request. */
+fun read<Input>(input: Input, dst: span<uint8>): usize {
+    val part = read_some(input, dst)
+    if (part.error != 0 || part.bytes > dst.length) throw stream_error.read_failed
+    return part.bytes
+}
+
+fun read_at_least<Input>(input: Input, dst: span<uint8>, minimum: usize): usize {
+    if (minimum > dst.length) throw stream_error.invalid_size
+    var count: usize = 0
+    while (count < minimum) {
+        val n = read(input, dst.subspan(count, dst.length - count))
+        if (n == 0) throw stream_error.truncated
+        count += n
+    }
+    return count
+}
+
+fun read_exactly<Input>(input: Input, dst: span<uint8>) {
+    discard read_at_least(input, dst, dst.length)
+}
+
+fun write<Output, Source>(output: Output, src: Source) {
+    if (write_all(output, src).error != 0) throw stream_error.write_failed
+}
+
+fun write<Output, write_cursor>(output: Output, src: write_cursor) {
+    if (src.position > src.source.length) throw stream_error.invalid_size
+    val result = write_all(output, src.source.subspan(src.position, src.remaining))
+    src.advance(result.bytes)
+    if (result.error != 0) throw stream_error.write_failed
+}
+
+private fun flush_before_read<Output>(output: Output): bool {
+    if constexpr (typeof(Output) == typeof(stream)) return flush(output)
+    else return output.flush()
+}
+
+concept interface cached_input_stream {
+    fun needs_refill(): bool
+}
+
+private fun needs_refill<Input>(input: Input): bool {
+    if constexpr (Input is cached_input_stream) return input.needs_refill()
+    else return true
+}
+private fun tied_read<Input>(input: Input, dst: span<uint8>): io_result = read_some(input, dst)
+
+/** This adapter shares the original reader's cursor. A failed flush leaves input untouched. */
+struct tied_input<Input, Output>(val input: Input, val output: Output) {
+    fun read_some(dst: span<uint8>): io_result {
+        if (dst.length == 0) return io_result(0, 0)
+        if (needs_refill(this.input) && !flush_before_read(this.output)) return io_result(0, -1)
+        return tied_read(this.input, dst)
+    }
+}
+
+fun tie<Input, Output>(input: Input, output: Output): tied_input<Input, Output> = tied_input<Input, Output>(input, output)
+
+fun grow_bytes(data: byte_array): byte_array {
+    if (data.length > isize.max_value as usize / 2) throw stream_error.invalid_size
+    val next = byte_array(data.length * 2)
+    next.put(0, data.bytes)
+    return next
+}
+
+fun read_to_end<Input>(input: Input): byte_array {
+    var data = byte_array(4096)
+    var size: usize = 0
+    while (true) {
+        if (size == data.length) data = grow_bytes(data)
+        val count = read(input, data.writable.subspan(size, data.length - size))
+        if (count == 0) return byte_array.copy_from(data.bytes.subspan(0, size))
+        size += count
+    }
+}
+
+/** Shared LF and CRLF handling for synchronous and asynchronous readers. */
+class line_storage {
+    private mut var data = byte_array(128)
+    private mut var size: usize = 0
+    private mut var available = false
+    private mut var ended = false
+
+    fun finished(): bool = this.available || this.ended
+    fun ready(): bool = this.available
+    fun end() {
+        this.ended = true
+        this.available = this.size != 0
+    }
+    fun append(value: uint8) {
+        if (value == 10) {
+            if (this.size != 0 && this.data.bytes[this.size - 1] == 13) this.size -= 1
+            this.available = true
+            return
+        }
+        if (this.size == this.data.length) this.data = grow_bytes(this.data)
+        this.data.writable[this.size] = value
+        this.size += 1
+    }
+    fun take(): string {
+        if (!this.available) throw stream_error.truncated
+        val n = this.size
+        this.available = false
+        this.size = 0
+        if (!is_valid_utf8(this.data.bytes.subspan(0, n))) throw stream_error.invalid_encoding
+        unsafe { return string(string_view(this.data.bytes.data as view void* as view char8*, n)) }
+    }
+}
+
+class line_cursor<Input>(private val input: Input) {
+    private val line = line_storage()
+    fun has_next(): bool {
+        var single: uint8[1] = {}
+        while (!this.line.finished()) {
+            if (read(this.input, span<uint8>(single)) == 0) this.line.end()
+            else this.line.append(single[0])
+        }
+        return this.line.ready()
+    }
+    fun next(): string = this.line.take()
+}
+
+struct line_range<Input>(val input: Input) {
+    fun iterator(): line_cursor<Input> = line_cursor<Input>(this.input)
+}
+
+/** Each result owns its UTF-8 bytes and may outlive the iterator. */
+fun lines<Input>(input: Input): line_range<Input> = line_range<Input>(input)
+
+class stream_chunk_cursor<Input>(private val input: Input, private val data: byte_array) {
+    private mut var size: usize = 0
+    private mut var ended = false
+    fun has_next(): bool {
+        if (!this.ended && this.size == 0) {
+            this.size = read(this.input, this.data.writable)
+            this.ended = this.size == 0
+        }
+        return !this.ended
+    }
+    fun next(): span<view uint8> {
+        if (!this.has_next()) throw stream_error.truncated
+        val count = this.size
+        this.size = 0
+        return this.data.bytes.subspan(0, count)
+    }
+}
+
+struct chunk_range<Input>(val input: Input, val size: usize) {
+    fun iterator(): stream_chunk_cursor<Input> = stream_chunk_cursor<Input>(this.input, byte_array(this.size))
+}
+
+/** A short read yields a short chunk. Copy its bytes before advancing the iterator. */
+fun chunks<Input>(input: Input, size: usize): chunk_range<Input> {
+    if (size == 0) throw stream_error.invalid_size
+    return chunk_range<Input>(input, size)
+}

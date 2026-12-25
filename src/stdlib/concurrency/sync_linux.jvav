@@ -1,0 +1,49 @@
+// jvav:target linux
+namespace std.concurrency.sync.device
+
+import std.concurrency.sync
+import std.system.posix.pthread
+import std.system.posix.time
+import std.system.posix.types
+import std.runtime
+
+class native_mutex {
+    // Adequate size and alignment for glibc pthread_mutex_t on x86-64 and AArch64.
+    private mut var storage: uint64[8] = {}
+    private var initialized = false
+
+    native_mutex() {
+        unsafe { this.initialized = pthread_mutex_init(&this.storage[0] as void*, null) == 0 }
+    }
+
+    ~native_mutex() {
+        unsafe { if (this.initialized && pthread_mutex_destroy(&this.storage[0] as void*) != 0) fastfail() }
+    }
+
+    fun acquire() {
+        if (!this.initialized) throw sync_error.creation_failed
+        unsafe { if (pthread_mutex_lock(&this.storage[0] as void*) != 0) throw sync_error.wait_failed }
+    }
+
+    fun try_acquire(ns: int64): bool {
+        if (!this.initialized) throw sync_error.creation_failed
+        unsafe {
+            val handle = &this.storage[0] as void*
+            val status = pthread_mutex_trylock(handle)
+            if (status == 0) return true
+            if (status != 16) throw sync_error.wait_failed // EBUSY
+            if (ns <= 0) return false
+            var deadline = timespec(0, 0)
+            if (clock_gettime(CLOCK_MONOTONIC, &deadline) != 0) throw sync_error.wait_failed
+            deadline.tv_nsec += ns % 1000000000
+            deadline.tv_sec += ns / 1000000000 + deadline.tv_nsec / 1000000000
+            deadline.tv_nsec %= 1000000000
+            val result = pthread_mutex_clocklock(handle, CLOCK_MONOTONIC, &deadline)
+            if (result == 110) return false // ETIMEDOUT
+            if (result != 0) throw sync_error.wait_failed
+            return true
+        }
+    }
+
+    fun release() { unsafe { if (pthread_mutex_unlock(&this.storage[0] as void*) != 0) fastfail() } }
+}

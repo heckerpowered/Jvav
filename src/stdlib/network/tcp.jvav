@@ -9,13 +9,17 @@ import std.network.tcp.device
  * accepting, then call `close` when done.
  */
 class tcp_socket {
+    ~tcp_socket() { discard this.close() }
+
     /**
      * Stores the native socket handle shared by all references. Use `close()` to release it and
      * leave this field unchanged.
      */
-    var handle: uintptr
+    mut var handle: uintptr
     /** Gets the status of the operation that produced this result. Zero indicates success. */
     val error: int
+    mut var read_pending = false
+    mut var write_pending = false
 }
 
 /**
@@ -23,15 +27,18 @@ class tcp_socket {
  * close it when done.
  */
 class tcp_listener {
+    ~tcp_listener() { discard this.close() }
+
     /**
      * Stores the native socket handle shared by all references. Use `close()` to release it and
      * leave this field unchanged.
      */
-    var handle: uintptr
+    mut var handle: uintptr
     /** Gets the local port assigned by the system after a successful bind, in host byte order. */
     val port: int
     /** Gets the status of the operation that produced this result. Zero indicates success. */
     val error: int
+    mut var accept_pending = false
 }
 
 /** Reports how many bytes were sent or received and whether the transfer failed. */
@@ -82,6 +89,16 @@ nodiscard fun tcp_listen(address: string_view, port: int): tcp_listener {
     if (port < 0 || port > 65535) {
         return tcp_listener(~(0 as uintptr), 0, -1)
     }
+    var handle = ~(0 as uintptr)
+    var bound_port = 0
+    unsafe {
+        val status = jvav_tcp_listen(address, port, &handle, &bound_port)
+        return tcp_listener(handle, bound_port, status)
+    }
+}
+
+/** Bind a packed IPv4 or IPv6 address. Port zero lets the OS choose a port. */
+nodiscard fun tcp_listen(address: span<view uint8>, port: int): tcp_listener {
     var handle = ~(0 as uintptr)
     var bound_port = 0
     unsafe {
@@ -205,6 +222,7 @@ nodiscard fun tcp_socket.shutdown_write(): int {
  * Returns zero on success. Retry a failed close only if `is_open()` still returns `true`.
  */
 nodiscard fun tcp_socket.close(): int {
+    if (this.read_pending || this.write_pending) return -1
     var handle = this.handle
     unsafe {
         val status = jvav_tcp_close(&handle)
@@ -219,6 +237,7 @@ nodiscard fun tcp_socket.close(): int {
  * Returns zero on success. Retry a failed close only if `is_open()` still returns `true`.
  */
 nodiscard fun tcp_listener.close(): int {
+    if (this.accept_pending) return -1
     var handle = this.handle
     unsafe {
         val status = jvav_tcp_close(&handle)

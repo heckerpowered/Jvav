@@ -1,6 +1,9 @@
 // jvav:target desktop
 namespace std.network
 
+import std.io
+import std.concurrency.async
+import std.network.worker
 import std.text.ascii
 import std.format.integer
 import std.network.hostname
@@ -27,12 +30,10 @@ class https_url {
 }
 
 /** An absolute HTTP or HTTPS URL. The scheme determines the default port. */
-class http_url {
-    val secure: bool
-    val host: string
-    val port: int
-    val authority: string
-    val target: string
+class http_url(val secure: bool, val host: string, val port: int, val authority: string, val target: string) {
+    fun to_string(): string = (this.secure ? "https://" : "http://") + this.authority + this.target
+    operator /(base: http_url, part: string_view): http_url = append_segment(base, part)
+    operator /(base: http_url, part: int): http_url = append_segment(base, format(part))
 
     nodiscard static fun parse(url: string_view): http_url {
         if (url.size() <= 7 || url.size() > 8192) throw network_error.invalid_url
@@ -152,6 +153,13 @@ class http_request {
     nodiscard fun encode(url: http_url): crypto_bytes = try this.encode_target(url.authority, url.target)
 
     nodiscard fun encode_target(authority: string_view, target: string_view): crypto_bytes {
+        if (authority.empty() || target.empty() || target[0] != '/' || authority.size() > 8192 || target.size() > 8192) throw network_error.invalid_url
+        for (var i: usize = 0; i < authority.size(); i += 1) {
+            if (authority[i] <= 32 || authority[i] >= 127) throw network_error.invalid_url
+        }
+        for (var i: usize = 0; i < target.size(); i += 1) {
+            if (target[i] <= 32 || target[i] >= 127 || target[i] == 92 || target[i] == '#') throw network_error.invalid_url
+        }
         val method = this.method
         if (!valid_token(method) || http_equal(method, "CONNECT") || http_equal(method, "TRACE")) throw network_error.invalid_header
         val fields = this.headers
@@ -196,7 +204,13 @@ class http_client {
 
     /** Returns every final status, including errors and redirects. Never forwards credentials. */
     nodiscard fun send(request: http_request): http_response {
-        val url = try https_url.parse(request.url)
+        val target = http_url.parse(request.url)
+        if (!target.secure) throw network_error.invalid_url
+        return this.send_to(request, target)
+    }
+
+    friend(http_get_job) private fun send_to(request: http_request, url: http_url): http_response {
+        if (!url.secure) return http.send_to(request, url, this.max_response_bytes)
         val head = try request.encode(url)
         // ALPN carries a one-byte length followed by http/1.1.
         val protocols = try crypto_bytes.from_hex("08687474702f312e31")
@@ -216,6 +230,32 @@ class http_client {
         try stream.close()
         return try input.response()
     }
+
+    /** A typed target supplies its own scheme. No redirect or downgrade is implicit. */
+    nodiscard fun get(target: http_url): http_response = this.send_to(http_request.create("GET", target.to_string()), target)
+    nodiscard fun get(target: http_url, configure: request_headers.() -> void): http_response =
+        this.send_to(get_request(target, configure), target)
+
+    nodiscard fun get_async(target: http_url): awaitable<http_response> =
+        this.start_get(target, http_request.create("GET", target.to_string()))
+    nodiscard fun get_async(target: http_url, configure: request_headers.() -> void): awaitable<http_response> =
+        this.start_get(target, get_request(target, configure))
+
+    private fun start_get(target: http_url, request: http_request): awaitable<http_response> {
+        val policy = this.options
+        val copy = tls_options(policy.roots, policy.group, policy.suite, policy.require_ml_dsa)
+        val client = http_client(copy, this.max_response_bytes)
+        return run_network_job(http_get_job(client, target, request))
+    }
+
+    nodiscard fun get_string(target: http_url): string {
+        val response = this.get(target)
+        response.ensure_success()
+        return response.text()
+    }
+
+    nodiscard fun get_string_async(target: http_url): awaitable<string> = response_text(this.get_async(target))
+    nodiscard fun get_bytes_async(target: http_url): awaitable<crypto_bytes> = response_bytes(this.get_async(target))
 
     nodiscard fun get(url: string_view): http_response = try this.send(http_request.create("GET", url))
 
@@ -246,7 +286,12 @@ class http_client {
 }
 
 /** One-shot blocking HTTPS requests with the default TLS policy and platform CA bundle. */
-class https {
+class https : http_url {
+    https(host: string_view, port: int = 443) : super(true, url_host(host), port, url_authority(string(host), port, 443), "/") {}
+    https(host: string_view, port: int = 443, build: url_builder.() -> void) : super(true, url_host(host), port, url_authority(string(host), port, 443), make_target(build)) {}
+    https(address: ip_address, port: int = 443) : super(true, address.to_string(), port, address_authority(address, port, 443), "/") {}
+    https(address: ip_address, port: int = 443, build: url_builder.() -> void) : super(true, address.to_string(), port, address_authority(address, port, 443), make_target(build)) {}
+
     /** Downloads a 2xx response as UTF-8. Throws http_status on other final statuses. */
     nodiscard static fun get_string(url: string_view): string {
         val client = try http_client.create()
@@ -279,9 +324,17 @@ class https {
 }
 
 /** Plain HTTP only. Requires an explicit http:// URL and never falls back from HTTPS. */
-class http {
+class http : http_url {
+    http(host: string_view, port: int = 80) : super(false, url_host(host), port, url_authority(string(host), port, 80), "/") {}
+    http(host: string_view, port: int = 80, build: url_builder.() -> void) : super(false, url_host(host), port, url_authority(string(host), port, 80), make_target(build)) {}
+    http(address: ip_address, port: int = 80) : super(false, address.to_string(), port, address_authority(address, port, 80), "/") {}
+    http(address: ip_address, port: int = 80, build: url_builder.() -> void) : super(false, address.to_string(), port, address_authority(address, port, 80), make_target(build)) {}
+
     nodiscard static fun send(request: http_request, max_response_bytes: usize = 8388608): http_response {
-        val url = try http_url.parse(request.url)
+        return http.send_to(request, http_url.parse(request.url), max_response_bytes)
+    }
+
+    friend(http_client) private static fun send_to(request: http_request, url: http_url, max_response_bytes: usize): http_response {
         if (url.secure) throw network_error.invalid_url
         val head = try request.encode(url)
         val socket = try connect_tcp(url.host, url.port)
@@ -320,4 +373,41 @@ class http {
         try response.ensure_success()
         return try response.text()
     }
+}
+
+/** Receiver for one request. Invalid fields reject the request before a worker starts. */
+class request_headers(private val request: http_request) {
+    private mut var valid = true
+    fun header(name: string_view, value: string_view) {
+        try { this.request.add_header(name, value) }
+        catch { this.valid = false }
+    }
+    fun bearer_auth(token: string_view) { this.header("Authorization", "Bearer " + token) }
+    friend(get_request) private fun check() {
+        if (!this.valid) throw network_error.invalid_header
+    }
+}
+
+private fun get_request(target: http_url, configure: request_headers.() -> void): http_request {
+    val request = http_request.create("GET", target.to_string())
+    val builder = request_headers(request)
+    builder.configure()
+    builder.check()
+    return request
+}
+
+class http_get_job(val client: http_client, val target: http_url, val request: http_request) {
+    fun run(): http_response = this.client.send_to(this.request, this.target)
+}
+
+private async fun response_text(pending: awaitable<http_response>): awaitable<string> {
+    val response = await pending
+    response.ensure_success()
+    return response.text()
+}
+
+private async fun response_bytes(pending: awaitable<http_response>): awaitable<crypto_bytes> {
+    val response = await pending
+    response.ensure_success()
+    return response.body
 }

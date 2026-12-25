@@ -1,6 +1,6 @@
 namespace std.cryptography
 
-import std.meta
+import std.type_traits
 import std.text.ascii
 import std.cryptography.primitives
 import std.cryptography.storage

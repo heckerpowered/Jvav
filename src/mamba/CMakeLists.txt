@@ -135,19 +135,23 @@ foreach(module IN ITEMS
     intrinsic/x86_64/cpu_feature intrinsic/jvm/instructions intrinsic/msil/instructions
     memory/pages_posix memory/pages_mobile memory/pages_windows memory/pages_provider
     math/integer math/floating math/hosted math/conversion math/bit math/random math/distribution math/complex
-    memory/bytes memory/span memory/resource memory/allocator memory/indirect memory/buffer meta/meta
+    memory/bytes memory/representation memory/span memory/resource memory/allocator memory/linear memory/indirect memory/buffer detail/type_traits type_traits/type_traits meta/meta
     network/tcp network/device network/posix network/darwin network/linux network/windows
     network/wire network/hostname network/dns network/dns_hosted network/dns_posix network/dns_windows
-    network/host_darwin network/host_linux network/host_windows network/resolver network/certificates
+    network/host_darwin network/host_linux network/host_windows network/resolver network/worker network/address network/url network/certificates
     network/stream network/client network/server network/http network/response
     network/tls/record network/tls/handshake network/tls/hello network/tls/authentication
     network/tls/state network/tls/exchange network/tls/traffic
     network/udp/socket network/udp/posix network/udp/windows network/websocket/handshake network/websocket/client
+    concurrency/sync concurrency/sync_darwin concurrency/sync_linux concurrency/sync_windows concurrency/spin_mutex
+    concurrency/thread_pool concurrency/parallel concurrency/pool_posix concurrency/pool_darwin concurrency/pool_linux concurrency/pool_windows
     concurrency/completion concurrency/thread concurrency/thread_device concurrency/thread_posix concurrency/thread_linux concurrency/thread_darwin concurrency/thread_windows
-    concurrency/async concurrency/executor concurrency/coroutine concurrency/atomic concurrency/cell concurrency/shared testing/testing testing/runner vulkan/shader
-    time/duration time/instant time/timestamp time/stopwatch time/posix time/windows time/freestanding time/print.extension
-    runtime/fastfail io/io io/transfer io/scatter io/vector io/scan io/buffer io/decimal_arm64 io/file io/file_device
-    io/print_buffer io/buffer.extension io/file.extension io/tcp.extension
+    concurrency/async concurrency/group concurrency/async_sequence concurrency/concurrent concurrency/executor concurrency/scheduler concurrency/coroutine concurrency/atomic concurrency/atomic_word concurrency/cell concurrency/shared testing/testing testing/runner vulkan/shader
+    time/duration time/calendar time/instant time/timestamp time/stopwatch time/posix time/windows time/freestanding time/print.extension
+    runtime/fastfail io/io io/transfer io/streams io/async.extension io/async_buffer.extension io/async_tcp.extension io/scatter io/vector io/scan io/buffer io/decimal_arm64 io/file io/file_device
+    serialization/record serialization/binary serialization/frames serialization/json serialization/print.extension
+    io/print_buffer io/strings io/terminal io/terminal_posix io/terminal_darwin io/terminal_linux io/terminal_windows io/terminal.extension
+    io/logging io/logging.extension io/buffer.extension io/file.extension io/tcp.extension
     io/filesystem/path io/filesystem/path_posix io/filesystem/path_windows io/filesystem/path_freestanding
     io/filesystem/file io/filesystem/device io/filesystem/directory io/filesystem/print.extension
     io/filesystem/posix io/filesystem/darwin io/filesystem/linux io/filesystem/linux_x86_64 io/filesystem/linux_arm64
@@ -160,6 +164,7 @@ foreach(module IN ITEMS
     system/process/posix system/process/darwin system/process/linux system/process/windows
     io/device io/hosted io/posix io/mobile io/windows io/provider system/streams system/provider
     system/x86_64/interrupt system/aarch64/interrupt
+    system/environment system/environment_posix system/environment_darwin system/environment_linux system/environment_windows
     system/arguments_posix system/arguments_windows system/android/errno system/ios/errno
     ${windows_modules} ${system_modules} system/uefi/status
     system/posix/syscall system/posix/darwin_arm64 system/posix/darwin_x86_64 system/posix/linux_arm64 system/posix/linux_x86_64

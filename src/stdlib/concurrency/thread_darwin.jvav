@@ -12,3 +12,5 @@ unsafe fun create_worker(state: worker_state*, attrs: void*, entry: (void*) -> v
     unsafe { return pthread_create(&state.handle as void* as void**, attrs, entry, state as void*) == 0 }
 }
 unsafe fun join_worker(handle: uintptr): bool { unsafe { return pthread_join(handle as void*, null) == 0 } }
+
+fun permitted_processors(): uint32 = processor_count()

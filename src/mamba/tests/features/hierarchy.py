@@ -610,7 +610,7 @@ fun main(): int {
 }
 """, status=42)
     run("""
-import std.meta
+import std.type_traits
 interface Kind<T> {
     fun classify<U>(v: U): int where is_same<U, T>() = 40
     fun classify<U>(v: U): int = 2

@@ -23,6 +23,16 @@ private noexcept fun blocks(bytes: usize): usize {
  * stops execution.
  */
 unsafe noexcept fun map_pages(bytes: usize): void* {
+    unsafe {
+        val address = try_map_pages(bytes)
+        if (address == null) fastfail()
+        return address
+    }
+}
+
+/** Reserve pages without terminating the process on exhaustion. */
+unsafe noexcept fun try_map_pages(bytes: usize): void* {
+    if (bytes == 0 || bytes > occupied.length * page_bytes) return null
     val needed = blocks(bytes)
     var run: usize = 0
     for (var i: usize = 0; i < occupied.length; i += 1) {
@@ -38,7 +48,7 @@ unsafe noexcept fun map_pages(bytes: usize): void* {
             }
         }
     }
-    fastfail()
+    return null
 }
 
 /**

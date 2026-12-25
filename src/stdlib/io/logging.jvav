@@ -1,0 +1,89 @@
+// jvav:target hosted
+namespace std.io.logging
+
+import std.io
+import std.time
+import std.system
+
+enum log_level { trace, debug, info, warning, error, fatal, off }
+
+private fun priority(level: log_level): int {
+    if (level == log_level.trace) return 0
+    if (level == log_level.debug) return 1
+    if (level == log_level.info) return 2
+    if (level == log_level.warning) return 3
+    if (level == log_level.error) return 4
+    if (level == log_level.fatal) return 5
+    return 6
+}
+
+private fun level_text(level: log_level): string {
+    if (level == log_level.trace) return "TRACE"
+    if (level == log_level.debug) return "DEBUG"
+    if (level == log_level.info) return "INFO"
+    if (level == log_level.warning) return "WARNING"
+    if (level == log_level.error) return "ERROR"
+    return "FATAL"
+}
+
+private fun record_time(): timestamp = timestamp.now()
+
+/** Prefix context. Read the clock only on first use within a record. */
+class log_record(val name: string, val level: string) {
+    private mut var time: timestamp? = null
+    private val prefix: string_buffer = string_buffer()
+    val timestamp: timestamp get {
+        if (time == null) time = record_time()
+        return time!!
+    }
+    fun print<T...>(items: view T...): bool = prefix.append(false, items...)
+    fun finish(): string = prefix.take()
+}
+
+class log_sink {
+    virtual fun channel(): stream? = null
+    virtual fun write(text: string): bool = false
+}
+class output_sink<Output>(private val output: Output) : log_sink() {
+    override fun channel(): stream? {
+        if constexpr (typeof(Output) == typeof(stream)) return output
+        else return null
+    }
+    override fun write(text: string): bool = print(output, text)
+}
+
+struct log_destination(val sink: log_sink, val name: string, val level: log_level, val threshold: log_level, private val prefix: log_record.() -> void) {
+    val enabled: bool get() = priority(level) >= priority(threshold)
+    fun begin(): string {
+        val record = log_record(name, level_text(level))
+        val write = prefix
+        record.write()
+        return record.finish()
+    }
+}
+
+class named_logger(val name: string, private val sink: log_sink, val level: log_level, private val prefix: log_record.() -> void) {
+    val trace: log_destination = log_destination(sink, name, log_level.trace, level, prefix)
+    val debug: log_destination = log_destination(sink, name, log_level.debug, level, prefix)
+    val info: log_destination = log_destination(sink, name, log_level.info, level, prefix)
+    val warning: log_destination = log_destination(sink, name, log_level.warning, level, prefix)
+    val error: log_destination = log_destination(sink, name, log_level.error, level, prefix)
+    val fatal: log_destination = log_destination(sink, name, log_level.fatal, level, prefix)
+}
+
+private fun as_prefix(action: log_record.() -> void): log_record.() -> void = action
+private val standard_prefix = as_prefix { this.print("[", level, "] [", name, "] ") }
+
+fun logger<Output>(name: string, output: Output, level: log_level = log_level.info, prefix: log_record.() -> void = standard_prefix): named_logger =
+    named_logger(name, output_sink<Output>(output), level, prefix)
+
+private val standard_logger: named_logger = logger("default", stderr())
+
+enum default_log { instance }
+constexpr val log = default_log.instance
+val default_log.trace: log_destination = standard_logger.trace
+val default_log.debug: log_destination = standard_logger.debug
+val default_log.info: log_destination = standard_logger.info
+val default_log.warning: log_destination = standard_logger.warning
+val default_log.error: log_destination = standard_logger.error
+val default_log.fatal: log_destination = standard_logger.fatal

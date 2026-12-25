@@ -21,7 +21,9 @@ extern "C" unsafe fun jvav_io_storage(capacity: usize, data: uint8**): byte_stor
  * Only the first `size` bytes contain data. Reading advances the cursor without freeing space.
  * Use `clear()` to reuse the entire buffer.
  */
-class byte_buffer {
+class byte_buffer : sized_input_stream, output_stream {
+    fun remaining(): uint64 = this.cursor < this.size ? (this.size - this.cursor) as uint64 : 0
+
     /** Keeps the memory backing the buffer alive. */
     val storage: byte_storage
     /**
@@ -30,9 +32,9 @@ class byte_buffer {
      */
     val bytes: span<uint8>
     /** Gets the zero-based byte offset of the next read. */
-    var cursor: usize
+    mut var cursor: usize
     /** Gets the number of stored bytes, including those already read. */
-    var size: usize
+    mut var size: usize
 
     /** Moves the read position to the beginning without changing the stored bytes. */
     fun rewind() {
@@ -96,13 +98,15 @@ nodiscard fun memory_buffer(capacity: usize): byte_buffer {
  * Use one reader per input until all cached bytes are consumed. The caller remains responsible
  * for the input device.
  */
-class buffered_input<Input> {
+class buffered_input<Input> : input_stream, cached_input_stream {
+    fun needs_refill(): bool = this.buffer.cursor >= this.buffer.size && this.pending_error == 0
+
     /** Gets the device from which the reader fills its cache. */
     val source: Input
     /** Stores bytes read ahead from the input device. */
     val buffer: byte_buffer
     /** Stores an input error until all bytes received with it have been read. */
-    var pending_error: int
+    mut var pending_error: int
 
     /**
      * Reads from the cache first. Once the cache is empty, reports any deferred error before
@@ -145,7 +149,7 @@ nodiscard fun buffered<Input>(input: Input): buffered_input<Input> =
  *
  * Serialize writes and flush before changing writers or releasing the last reference.
  */
-class buffered_stream {
+class buffered_stream : output_stream, flushable_stream {
     /** Gets the system stream that receives buffered output. */
     val channel: stream
     /** Keeps the memory backing the buffer alive. */
@@ -156,7 +160,7 @@ class buffered_stream {
      */
     val bytes: span<uint8>
     /** Gets the number of bytes waiting to be written. */
-    var used: usize
+    mut var used: usize
 
     /**
      * Sends buffered bytes to the stream. Returns `true` on success. On failure only unsent bytes

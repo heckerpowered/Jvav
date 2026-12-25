@@ -1,15 +1,6 @@
 // jvav:target freestanding
 namespace std.concurrency.async
 
-using clock_callback = () -> uint64
-using wait_callback = (uint64) -> void
-
-extern "C" {
-    fun jvav_async_step(block: int): int
-    fun jvav_async_clock(callback: clock_callback)
-    fun jvav_async_wait(callback: wait_callback)
-}
-
 /** Single-threaded executor for firmware and kernels. Drive it from one thread outside interrupts. */
 struct executor {
     /** Poll events and run at most one continuation. Returns false if none ran. */

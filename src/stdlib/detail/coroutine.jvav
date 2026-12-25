@@ -83,10 +83,16 @@ unsafe noexcept fun coroutine_closing(owner: object_header*): int {
 
 unsafe noexcept fun coroutine_finish(frame: async_frame*) {
     unsafe {
-        val data = manual(frame.output)
+        val owner = frame.output
+        val data = manual(owner)
+        val pending = frame.pending
         data.frame = null
         data.phase = frame_completed
         heap.deallocate(frame as void*, frame.bytes, frame.alignment)
+        if (pending != null) {
+            finish_advance(pending, false, data.error)
+            release(owner)
+        }
     }
 }
 
@@ -105,6 +111,41 @@ private unsafe noexcept fun advance(data: coroutine_state*) {
         val resume = data.frame.resume
         resume(data.frame)
         if (data.phase == frame_executing) data.phase = frame_paused
+    }
+}
+
+// Pin the cursor through any intervening await, even when the caller
+// drops both the iterator and its completion. A repeated probe shares it.
+unsafe noexcept fun coroutine_has_next_async(owner: object_header*): object_header* {
+    unsafe {
+        val data = manual(owner)
+        if (data.phase == frame_executing) {
+            val pending = data.frame.pending
+            retain(pending)
+            return pending
+        }
+        val task = async_create(0)
+        if (data.phase != frame_ready) {
+            finish_advance(task, data.phase == frame_paused, data.error)
+            return task
+        }
+        retain(owner)
+        data.phase = frame_executing
+        data.frame.pending = task
+        val resume = data.frame.resume
+        resume(data.frame)
+        return task
+    }
+}
+
+unsafe noexcept fun coroutine_publish(frame: async_frame*) {
+    unsafe {
+        val owner = frame.output
+        val pending = frame.pending
+        frame.pending = null
+        manual(owner).phase = frame_paused
+        finish_advance(pending, true, 0)
+        release(owner)
     }
 }
 
@@ -132,6 +173,16 @@ unsafe noexcept fun coroutine_has_next(owner: object_header*, error: int*): int 
         *error = data.error
         if (data.phase == frame_paused) return 1
         return 0
+    }
+}
+
+// A direct next() must never advance an asynchronous producer synchronously.
+unsafe noexcept fun coroutine_take_async(owner: object_header*, error: int*) {
+    unsafe {
+        val data = manual(owner)
+        if (data.phase != frame_paused) fastfail()
+        *error = 0
+        data.phase = frame_ready
     }
 }
 

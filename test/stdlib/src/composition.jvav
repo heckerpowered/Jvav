@@ -1,0 +1,71 @@
+namespace stdlib_tests.composition
+
+import std.testing
+import std.concurrency.async
+import std.concurrency.thread
+import std.io
+import std.io.logging
+import std.io.terminal
+import std.format.integer
+import std.serialization.json
+import std.time
+import std.memory.allocator
+
+struct reading(val value: int, val source: string = "local")
+
+[test]
+fun structured_log_to_memory() {
+    val output = string_buffer()
+    val sink = logger("reader", output) { this.print(name, " ") }
+    val item = json.decode<reading>("{\"value\":42}")
+    val message = json.object {
+        field("source", item.source)
+        array("values") {
+            object { field("number", item.value) }
+        }
+    }
+    assert_true(println(sink.info, message, "=", hex(item.value).cyan))
+    val snapshot = output.take()
+    assert_true(snapshot == format("reader ", json.encode(message), "=2a", '\n'))
+    assert_true(message.array("values").object(0).get<int>("number") == 42)
+}
+
+private async fun delayed_sum(first: awaitable<int>, second: awaitable<int>): awaitable<int> {
+    val inputs = await when_all(first, second)
+    await sleep(1.milliseconds)
+    return inputs[0] + inputs[1]
+}
+
+[test]
+fun shared_pool_independent_schedulers() {
+    val pool = thread_pool(2)
+    val left = scheduler()
+    val right = scheduler()
+    val first = pool.submit { 19 }
+    val second = pool.submit { 23 }
+    val a = left.submit { delayed_sum(first, second) }
+    val b = right.submit { delayed_sum(first, second) }
+    assert_true(right.run(b) == 42)
+    assert_true(!a.done())
+    assert_true(left.run(a) == 42)
+}
+
+enum build_error { invalid }
+struct checked_record {
+    val id: int
+    checked_record(id: int) {
+        if (id < 0) throw build_error.invalid
+        this.id = id
+    }
+}
+
+[test]
+fun failed_constructor_restores_linear_storage() {
+    var storage: uint8[64] = {}
+    var region = fixed_linear_allocator(storage)
+    val first = region.create<checked_record>(3)
+    val used = region.used_bytes
+    try { discard region.create<checked_record>(-1); fail() } catch (build_error.invalid) {}
+    assert_true(region.used_bytes == used)
+    unsafe { assert_true(first.id == 3) }
+}

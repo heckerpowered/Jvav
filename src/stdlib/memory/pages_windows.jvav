@@ -23,8 +23,16 @@ constexpr fun idle_mapping_limit(): usize = 2097152
  */
 unsafe noexcept fun map_pages(bytes: usize): void* {
     unsafe {
-        val address = VirtualAlloc(null, bytes, 0x3000, 4)
+        val address = try_map_pages(bytes)
         if (address == null) fastfail()
+        return address
+    }
+}
+
+/** Reserve pages without terminating the process on exhaustion. */
+unsafe noexcept fun try_map_pages(bytes: usize): void* {
+    unsafe {
+        val address = VirtualAlloc(null, bytes, 0x3000, 4)
         return address
     }
 }

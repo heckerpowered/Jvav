@@ -1,0 +1,245 @@
+namespace std.type_traits
+import std.detail.type_traits
+
+/** Selects one of two types at compile time. Both arguments must denote valid types. */
+using conditional<Condition: bool, Yes, No> = No
+using conditional<true, Yes, No> = Yes
+
+/** The representation of a distinct type or the integer type of an enum. */
+using underlying_type<T> = typeof(T).underlying_type
+/** Removes one layer of an array, pointer or optional. */
+using element_type<T> = typeof(T).element_type
+
+/** Forms a pointer when the language permits a pointer to T. */
+using add_pointer<T> = T*
+/** Removes one pointer layer, leaving other types unchanged. */
+using remove_pointer<T> = unwrap_if<T, typeof(T).kind == "pointer">
+/** Forms an optional when T is a valid optional payload. */
+using add_optional<T> = T?
+/** Removes one optional layer, leaving other types unchanged. */
+using remove_optional<T> = unwrap_if<T, typeof(T).kind == "optional">
+
+/** Preserves the integer bit width, including nonstandard widths. */
+using make_signed<T> = bitint(typeof(T).bit_width)
+using make_unsigned<T> = ubitint(typeof(T).bit_width)
+
+/** Uses the conditional expression's result type. Neither operand is evaluated. */
+using common_type<T, U> = typeof(true ? *(null as T*) : *(null as U*))
+using common_type<T, T> = T
+
+/**
+ * Returns `true` at compile time if both arguments denote the same type. An implicit conversion
+ * alone does not count.
+ *
+ * **Example** `is_same<int, int32>()` returns `true`.
+ */
+consteval fun is_same<T, U>(): bool = false
+/**
+ * Returns `true` at compile time if both arguments denote the same type. An implicit conversion
+ * alone does not count.
+ *
+ * **Example** `is_same<int, int32>()` returns `true`.
+ */
+consteval fun is_same<T, T>(): bool = true
+
+/** Returns `true` if any type after `T` is identical to `T`. An empty list returns `false`. */
+consteval fun is_one_of<T, Types...>(): bool {
+    for (Item in Types) {
+        if (is_same<T, Item>()) return true
+    }
+    return false
+}
+
+/** Classification uses the declared type. An alias preserves its target's category. */
+consteval fun is_void<T>(): bool = typeof(T).kind == "void"
+consteval fun is_character<T>(): bool = typeof(T).kind == "character"
+consteval fun is_integer<T>(): bool = typeof(T).kind == "integer"
+consteval fun is_floating_point<T>(): bool = typeof(T).kind == "float"
+consteval fun is_signed<T>(): bool = is_floating_point<T>() || (is_integer<T>() && !typeof(T).is_unsigned)
+consteval fun is_unsigned<T>(): bool = typeof(T).is_unsigned
+consteval fun is_pointer<T>(): bool = typeof(T).kind == "pointer"
+consteval fun is_function<T>(): bool = typeof(T).kind == "function"
+consteval fun is_array<T>(): bool = typeof(T).kind == "array" || typeof(T).kind == "fixed_array"
+consteval fun is_fixed_array<T>(): bool = typeof(T).kind == "fixed_array"
+consteval fun is_optional<T>(): bool = typeof(T).kind == "optional"
+consteval fun is_enum<T>(): bool = typeof(T).kind == "enum" || typeof(T).kind == "data_enum"
+consteval fun is_union<T>(): bool = typeof(T).kind == "union"
+consteval fun is_struct<T>(): bool = typeof(T).is_struct
+consteval fun is_class<T>(): bool = typeof(T).kind == "class"
+consteval fun is_distinct<T>(): bool = typeof(T).is_distinct
+consteval fun is_scalar<T>(): bool = typeof(T).is_scalar
+
+/** These queries describe the operation on a complete value, independently of call-site access. */
+consteval fun is_copy_constructible<T>(): bool {
+    if constexpr (typeof(T).kind == "void" || !typeof(T).is_complete) return false
+    else return !typeof(T).copy_constructor.is_deleted
+}
+
+consteval fun is_move_constructible<T>(): bool {
+    if constexpr (typeof(T).kind == "void" || !typeof(T).is_complete) return false
+    else return !typeof(T).move_constructor.is_deleted
+}
+
+consteval fun is_trivially_copy_constructible<T>(): bool {
+    if constexpr (typeof(T).kind != "void" && typeof(T).is_complete) return typeof(T).copy_constructor.is_trivial
+    else return false
+}
+
+consteval fun is_trivially_move_constructible<T>(): bool {
+    if constexpr (typeof(T).kind != "void" && typeof(T).is_complete) return typeof(T).move_constructor.is_trivial
+    else return false
+}
+
+consteval fun is_trivially_destructible<T>(): bool = typeof(T).is_trivially_destructible
+
+/**
+ * An independent copy can be made from the representation without running user code,
+ * extending a borrow or duplicating a resource owner. Padding is permitted.
+ */
+consteval fun is_trivially_copyable<T>(): bool {
+    return is_trivially_copy_constructible<T>() && is_trivially_destructible<T>() && !typeof(T).contains_reference
+}
+
+/**
+ * True for scalars, fixed arrays of standard-layout elements and complete, nonvirtual
+ * records composed of such fields. Field visibility and user constructors do not affect layout.
+ */
+consteval fun is_standard_layout<T>(): bool {
+    constexpr val t = typeof(T)
+    if constexpr (t.is_scalar) return true
+    else if constexpr (t.kind == "fixed_array") return is_standard_layout<t.element_type>()
+    else if constexpr ((t.is_struct || t.kind == "union") && t.is_complete && !t.has_base && !t.is_polymorphic) {
+        for constexpr (field in t.all_fields) {
+            if constexpr (!field.is_static) {
+                if (field.is_reference || !is_standard_layout<field.type>()) return false
+            }
+        }
+        return true
+    } else return false
+}
+
+/**
+ * Checks for unused storage bits, including alignment gaps, tail padding and padding
+ * inside subobjects. A union can leave storage unused in any of its alternatives.
+ */
+consteval fun has_padding<T>(): bool {
+    constexpr val t = typeof(T)
+    if constexpr (!t.has_storage) return false
+    else if constexpr (t.is_distinct) return has_padding<t.underlying_type>()
+    else if constexpr (t.kind == "integer") return t.bit_width != t.size * 8
+    else if constexpr (t.kind == "fixed_array") return has_padding<t.element_type>()
+    else if constexpr (t.kind == "optional") {
+        return t.size > t.element_type.size + 1 || has_padding<t.element_type>()
+    } else if constexpr (t.kind == "data_enum") {
+        for constexpr (variant in t.variants) {
+            if (has_padding<variant>() || sizeof(int) + variant.size != t.size) return true
+        }
+        return false
+    } else if constexpr ((t.is_struct || t.kind == "union") && t.is_complete) {
+        var end: usize = 0
+        if constexpr (t.has_base) {
+            if (has_padding<t.base>()) return true
+            end = t.base.size
+        } else if constexpr (t.is_polymorphic) end = sizeof(uintptr)
+        for constexpr (field in t.all_fields) {
+            if constexpr (!field.is_static && field.declaring_type == t) {
+                if constexpr (field.is_reference) {
+                    if (end != field.offset) return true
+                    end += sizeof(uintptr)
+                } else {
+                    if (has_padding<field.type>()) return true
+                    if constexpr (t.kind == "union") {
+                        if (field.type.size != t.size) return true
+                        end = t.size
+                    } else {
+                        if (end != field.offset) return true
+                        end += field.type.size
+                    }
+                }
+            }
+        }
+        return end != t.size
+    } else return false
+}
+
+/**
+ * Whether equal stored values are guaranteed to have identical bits. This is a
+ * conservative guarantee about the representation, independent of overloaded equality.
+ */
+consteval fun has_unique_object_representations<T>(): bool {
+    constexpr val t = typeof(T)
+    if (!t.has_storage || !is_trivially_copyable<T>() || has_padding<T>()) return false
+    if constexpr (t.is_distinct) return has_unique_object_representations<t.underlying_type>()
+    else if constexpr (t.kind == "fixed_array") return has_unique_object_representations<t.element_type>()
+    else if constexpr (t.is_struct && t.is_complete) {
+        if (!is_standard_layout<T>()) return false
+        for constexpr (field in t.all_fields) {
+            if (!field.is_static && !has_unique_object_representations<field.type>()) return false
+        }
+        return true
+    } else return t.is_scalar && t.kind != "float"
+}
+
+/**
+ * A representation can be moved to fresh, equally aligned storage and the
+ * source lifetime ended without running a move constructor or destructor.
+ * The old location must not be used or destroyed again.
+ */
+consteval fun is_trivially_relocatable<T>(): bool {
+    return typeof(T).has_storage && is_same<T, typeof(T)>() && is_trivially_move_constructible<T>() && is_trivially_destructible<T>() && !typeof(T).contains_reference
+}
+
+/**
+ * Whether all-zero storage is a valid initial representation. This does not
+ * imply that a default constructor would produce that value.
+ */
+consteval fun is_zero_initializable<T>(): bool {
+    constexpr val t = typeof(T)
+    if constexpr (!t.has_storage) return false
+    else if constexpr (t.kind == "optional") return true
+    else if constexpr (t.kind == "fixed_array") return is_zero_initializable<t.element_type>()
+    else if constexpr (t.is_struct && t.has_fieldwise_constructor && !t.is_polymorphic) {
+        var valid = is_trivially_copyable<T>()
+        for constexpr (field in t.all_fields) {
+            if constexpr (!field.is_static && !field.is_reference) valid = valid && is_zero_initializable<field.type>()
+        }
+        return valid
+    } else return t.is_scalar && t.kind != "function" && is_same<T, t>()
+}
+
+// A source need only supply initialized bits. A destination must admit every
+// bit pattern. In particular, a valid enum can be read as an integer, but the
+// reverse operation would need to check that the enumerator exists.
+private consteval fun bit_cast_fields<T, Destination: bool>(): bool {
+    constexpr val t = typeof(T)
+    if constexpr (t.kind == "fixed_array") return bit_cast_fields<t.element_type, Destination>()
+    else if constexpr (t.is_struct && t.is_complete) {
+        var valid = !Destination || t.has_fieldwise_constructor
+        for constexpr (field in t.all_fields) {
+            if constexpr (!field.is_static && !field.is_reference) {
+                valid = valid && field.visibility == "public" && bit_cast_fields<field.type, Destination>()
+            }
+        }
+        return valid
+    } else if constexpr (t.is_distinct) return bit_cast_fields<t.underlying_type, Destination>()
+    else return t.kind == "integer" || t.kind == "character" || t.kind == "float" || (!Destination && (t.kind == "bool" || t.kind == "enum"))
+}
+
+// A range alias carries constraints beyond the reflected integer type. Only
+// accept ordinary stored types that can be reconstructed from their descriptor.
+private consteval fun has_copyable_bytes<T>(): bool {
+    constexpr val t = typeof(T)
+    return t.has_storage && t.kind != "fixed_array" && t.kind != "function" && is_same<T, t>() && is_trivially_copyable<T>() && is_standard_layout<T>() && !has_padding<T>()
+}
+
+/**
+ * Whether bit_cast<To>(value) preserves every bit of any From without a
+ * runtime check. Top-level fixed arrays cannot be passed or returned by value.
+ */
+consteval fun is_bit_castable<From, To>(): bool {
+    constexpr val src = typeof(From)
+    constexpr val dst = typeof(To)
+    if constexpr (!src.has_storage || !dst.has_storage) return false
+    else if constexpr (src == dst) return is_same<From, To>() && has_copyable_bytes<From>()
+    else return src.size == dst.size && has_copyable_bytes<From>() && has_copyable_bytes<To>() && bit_cast_fields<From, false>() && bit_cast_fields<To, true>()
+}

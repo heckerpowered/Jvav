@@ -46,3 +46,16 @@ fun sleep_current(ns: uint64) {
         Sleep(ms as uint32)
     }
 }
+
+extern "system" import "kernel32.dll!GetProcessAffinityMask" fun GetProcessAffinityMask(process: HANDLE, allowed: uintptr*, active: uintptr*): int
+fun permitted_processors(): uint32 {
+    var allowed: uintptr = 0
+    var active: uintptr = 0
+    unsafe { if (GetProcessAffinityMask(kernel32.GetCurrentProcess(), &allowed, &active) == 0) return 0 }
+    var count: uint32 = 0
+    while (allowed != 0) {
+        allowed = allowed & (allowed - 1)
+        count += 1
+    }
+    return count
+}

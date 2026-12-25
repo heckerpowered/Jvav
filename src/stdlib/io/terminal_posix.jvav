@@ -1,0 +1,64 @@
+// jvav:target desktop_posix
+namespace std.io.terminal.device
+
+import std.system
+import std.system.posix
+import std.system.posix.unistd
+import std.io.terminal
+import std.memory
+
+private fun descriptor(channel: stream): int = channel == stream.input ? 0 : (channel == stream.output ? 1 : 2)
+private fun request(fd: int, code: uint64, address: uintptr): bool {
+    unsafe {
+        var result = __syscall3(ioctl_number, fd as uint64, code, address)
+        while (result == -4) result = __syscall3(ioctl_number, fd as uint64, code, address)
+        return result == 0
+    }
+}
+fun connected(channel: stream): bool {
+    var settings: uint64[9] = {}
+    unsafe { return request(descriptor(channel), get_termios_request, &settings[0] as uintptr) }
+}
+fun supports_ansi(channel: stream): bool = channel != stream.input && connected(channel) && (try? (environment.get("TERM") ?: "") ?: "") != "dumb"
+fun dimensions(channel: stream): terminal_size {
+    var size: uint16[4] = {}
+    unsafe {
+        if (!request(descriptor(channel), get_size, &size[0] as uintptr)) throw terminal_error.unavailable
+    }
+    return terminal_size(size[1] as int, size[0] as int)
+}
+
+struct input_guard {
+    val saved: uintptr
+    ~input_guard() { discard request(0, set_settings, saved) }
+}
+private fun read_byte(): int {
+    var value: uint8 = 0
+    unsafe { if (read(0, &value as void*, 1) != 1) throw terminal_error.input_failed }
+    return value as int
+}
+fun key(echo: bool): char32 {
+    var saved: uint64[9] = {}
+    unsafe {
+        if (!request(0, get_termios_request, &saved[0] as uintptr)) throw terminal_error.unavailable
+        var mode: uint64[9] = {}
+        for (var i: usize = 0; i < mode.length; i += 1) mode[i] = saved[i]
+        immediate(span<uint64>(mode), echo)
+        if (!request(0, set_settings, &mode[0] as uintptr)) throw terminal_error.unavailable
+        val guard = input_guard(&saved[0] as uintptr)
+        val first = read_byte()
+        if (first < 128) return first as char32
+        if (first < 194 || first > 244) throw terminal_error.input_failed
+        var count = first < 224 ? 1 : (first < 240 ? 2 : 3)
+        val minimum = count == 1 ? 128 : (count == 2 ? 2048 : 65536)
+        var code = first & (63 >> count)
+        while (count > 0) {
+            val next = read_byte()
+            if ((next & 192) != 128) throw terminal_error.input_failed
+            code = code * 64 + (next & 63)
+            count -= 1
+        }
+        if (code < minimum || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) throw terminal_error.input_failed
+        return code as char32
+    }
+}

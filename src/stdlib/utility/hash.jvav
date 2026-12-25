@@ -1,6 +1,7 @@
 namespace std.utility
 
 import std.math
+import std.memory
 
 /**
  * A hash for use with equality-based containers. Equal keys must have equal
@@ -25,8 +26,7 @@ inline fun char32.hash_code(): usize = this as usize
 /** Hashes the binary representation, treating both signed zeros alike. */
 inline fun double.hash_code(): usize {
     if (this == 0.0) return 0
-    var value = this
-    unsafe { return *(&value as uint64*) as usize }
+    return bit_cast<uint64>(this) as usize
 }
 
 /** Hashes the exact value after widening to double. */

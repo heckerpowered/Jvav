@@ -1,7 +1,7 @@
 // jvav:target hosted
 namespace std.math
 
-import std.meta
+import std.type_traits
 
 extern "C" {
     /** Rounds toward negative infinity. */

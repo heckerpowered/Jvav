@@ -9,11 +9,13 @@ import std.memory
  * Reads sequentially from a mapped file and keeps the mapping alive. Copies share the read
  * position.
  */
-class file_input {
+class file_input : sized_input_stream {
     /** Gets the mapped file retained by this reader. */
     val file: mapped_file
     /** Gets or sets the byte offset of the next read, measured from the start of the file. */
-    var position: usize
+    mut var position: usize
+
+    fun remaining(): uint64 = this.position < this.file.bytes.length ? (this.file.bytes.length - this.position) as uint64 : 0
 
     /**
      * Copies up to `dst.length` bytes from the current position and advances by the number

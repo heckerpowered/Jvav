@@ -13,6 +13,13 @@ class awaitable<T> {
     fun done(): bool = false
     /** Read a completed result or rethrow its exception. Calling before completion traps. */
     fun result(): T = fastfail()
+
+    /** Join outside a running scheduler. Never block a continuation on incomplete work. */
+    fun join(): T {
+        unsafe { if (jvav_async_join_one(__addressof(this)) == 0) throw scheduler_error.blocking_join }
+        if constexpr (typeof(T) == typeof(void)) { this.result() }
+        else return this.result()
+    }
 }
 
 // The runtime owns the timer queue and joins already-started tasks.
@@ -121,6 +128,25 @@ nodiscard fun when_all<First, Rest...>(first: First, rest: Rest...) {
     } else return when_values(first, rest...)
 }
 
+/** Each traversal clones the initial arguments. The producer starts on the
+ * first request and suspends after each yield until the next request. */
+class async_generator<T> : async_iterable<T> {
+    private async_generator() {}
+    fun async_iterator(): async_generator_iterator<T> = fastfail()
+    fun filter<P: (T) -> bool>(predicate: P) = this.as_async_sequence().filter(predicate)
+    fun map<U, F: (T) -> U>(transform: F) = this.as_async_sequence().map(transform)
+    fun take(count: usize) = this.as_async_sequence().take(count)
+    fun with_timeout(timeout: duration) = this.as_async_sequence().with_timeout(timeout)
+    fun with_deadline(deadline: instant) = this.as_async_sequence().with_deadline(deadline)
+    fun with_cancellation(token: cancellation_token) = this.as_async_sequence().with_cancellation(token)
+}
+
+class async_generator_iterator<T> : async_iterator<T> {
+    private async_generator_iterator() {}
+    fun has_next_async(): awaitable<bool> = fastfail()
+    fun next(): T = fastfail()
+}
+
 /** Await has_next_async before each next. A false result ends the traversal. */
 concept interface async_iterator<T> {
     fun has_next_async(): awaitable<bool>
@@ -199,6 +225,13 @@ class async_receiver<T> : async_iterable<T> {
 
     /** Each traversal consumes from the same queue. Closing after the last value ends the loop. */
     fun async_iterator(): async_queue_iterator<T> = async_queue_iterator<T>(this)
+    fun async_move_iterator(): async_queue_iterator<T> = this.async_iterator()
+    fun filter<P: (T) -> bool>(predicate: P) = this.as_async_sequence().filter(predicate)
+    fun map<U, F: (T) -> U>(transform: F) = this.as_async_sequence().map(transform)
+    fun take(count: usize) = this.as_async_sequence().take(count)
+    fun with_timeout(timeout: duration) = this.as_async_sequence().with_timeout(timeout)
+    fun with_deadline(deadline: instant) = this.as_async_sequence().with_deadline(deadline)
+    fun with_cancellation(token: cancellation_token) = this.as_async_sequence().with_cancellation(token)
 }
 
 /** A single consumer. Wait for the previous check to finish before checking again. */
@@ -210,6 +243,7 @@ class async_queue_iterator<T> : async_iterator<T> {
     friend(async_receiver) private async_queue_iterator(source: async_receiver<T>) { this.source = source }
 
     nodiscard fun has_next_async(): awaitable<bool> = queue_pop<T, bool, true>(this.source.state, null, this.pending)
+    fun has_next_with(token: cancellation_token): awaitable<bool> = queue_pop<T, bool, true>(this.source.state, token, this.pending)
     fun next(): T = this.pending.pop()
 }
 

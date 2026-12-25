@@ -1,0 +1,47 @@
+namespace std.serialization
+
+/** Change a JSON field name or omit empty strings on output. Empty names keep the declared name. */
+annotation struct json_field(val name: string = "", val omit_empty: bool = false)
+
+/** Construct a public record in parameter order. Only omit a trailing run of defaults. */
+struct record_reader<T> {
+    fun read<Source, Args...>(source: Source, args: Args...): T {
+        if constexpr (Args.length == typeof(T).fields.length) return T(args...)
+        else {
+            for constexpr (ctor in typeof(T).constructors) {
+                if constexpr (ctor.parameters.length == typeof(T).fields.length) {
+                    for constexpr (field in ctor.parameters) {
+                        if constexpr (field.index == Args.length) {
+                            var key = string(field.name)
+                            if constexpr (field.annotations.has<json_field>()) {
+                                constexpr val options = field.annotations.get<json_field>()
+                                if (!options.name.empty()) key = options.name
+                            }
+                            if constexpr (field.has_default) {
+                                if (!source.contains(key)) {
+                                    for constexpr (later in ctor.parameters) {
+                                        if constexpr (later.index > field.index) {
+                                            var next_key = string(later.name)
+                                            if constexpr (later.annotations.has<json_field>()) {
+                                                constexpr val next_options = later.annotations.get<json_field>()
+                                                if (!next_options.name.empty()) next_key = next_options.name
+                                            }
+                                            if (source.contains(next_key)) throw mapping_error.non_trailing_default
+                                        }
+                                    }
+                                    return T(args...)
+                                }
+                            }
+                            return this.read(source, args..., source.get<field.type>(key))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+enum mapping_error { non_trailing_default }
+
+/** A fresh budget per decode. Byte counts include prefixes and framing inside the value. */
+struct decode_limits(val max_bytes: usize = 16777216, val max_elements: usize = 1048576, val max_depth: int = 64)

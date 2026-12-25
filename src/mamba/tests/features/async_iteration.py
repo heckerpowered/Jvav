@@ -195,7 +195,7 @@ class NotAsync {
 }
 async fun bad() { for await (item in NotAsync()) {} }
 """, "await requires")
-    reject(traversal + "fun bad() { for await (item in entries()) {} }", "inside an async function")
+    reject(traversal + "fun bad() { for await (item in entries()) {} }", "await requires an async function")
     reject(traversal + "async fun bad() { for (item in entries()) {} }", "iterator")
     reject("import std.concurrency.async\nasync fun bad() { for await (i in 0..<3) {} }", "for await requires")
     reject("import std.concurrency.async\nasync fun bad() { for await (var i = 0; i < 3; i += 1) {} }", "for await requires")

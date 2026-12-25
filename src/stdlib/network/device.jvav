@@ -111,16 +111,28 @@ fun jvav_ip_endpoint(text: string_view, port: int, out: span<uint8>): int {
     return endpoint_header(out, port, true)
 }
 
-/** Connects using the network-order bytes of a single A or AAAA answer. */
-unsafe noexcept fun jvav_tcp_connect(address: span<view uint8>, port: int, handle: uintptr*): int {
-    if ((address.length != 4 && address.length != 16) || port < 1 || port > 65535) return -1
-    var peer: uint8[28] = {}
-    val out = span<uint8>(peer)
+/** Populate a zeroed native endpoint directly from packed network-order octets. */
+fun jvav_ip_endpoint(address: span<view uint8>, port: int, out: span<uint8>): int {
+    if ((address.length != 4 && address.length != 16) || out.length < 28 || port < 0 || port > 65535) return -1
     val length = endpoint_header(out, port, address.length == 16)
     var offset: usize = 4
     if (address.length == 16) offset = 8
     for (var i: usize = 0; i < address.length; i += 1) out[offset + i] = address[i]
+    return length
+}
+
+unsafe noexcept fun jvav_tcp_connect(address: span<view uint8>, port: int, handle: uintptr*): int {
+    var peer: uint8[28] = {}
+    val length = jvav_ip_endpoint(address, port, span<uint8>(peer))
+    if (length < 0 || port == 0) return -1
     unsafe { return open_socket(&peer[0], length, handle, null) }
+}
+
+unsafe noexcept fun jvav_tcp_listen(address: span<view uint8>, port: int, handle: uintptr*, bound_port: int*): int {
+    var local: uint8[28] = {}
+    val length = jvav_ip_endpoint(address, port, span<uint8>(local))
+    if (length < 0) return -1
+    unsafe { return open_socket(&local[0], length, handle, bound_port) }
 }
 
 /**

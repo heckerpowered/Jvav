@@ -1,0 +1,181 @@
+namespace std.concurrency.async
+
+import std.collections
+import std.time
+
+/** A lazy traversal. Each loop asks the source for a new cursor. A queue
+ * still has a single shared read position, even across multiple traversals. */
+struct async_sequence<T, S>(private val source: S) {
+    fun async_iterator() = this.source.async_iterator()
+
+    fun with_timeout(timeout: duration) = timed_sequence<T, S>(this.source, timeout, null, null)
+    fun with_deadline(deadline: instant) = timed_sequence<T, S>(this.source, null, deadline, null)
+    fun with_cancellation(token: cancellation_token) = timed_sequence<T, S>(this.source, null, null, token)
+
+    fun map<U, F: (T) -> U>(transform: F) {
+        val range = async_map_range<T, U, S, F>(this.source, transform)
+        return async_sequence<U, typeof(range)>(range)
+    }
+
+    fun filter<P: (T) -> bool>(predicate: P) {
+        val range = async_filter_range<T, S, P>(this.source, predicate)
+        return async_sequence<T, typeof(range)>(range)
+    }
+
+    fun take(count: usize) {
+        val range = async_take_range<T, S>(this.source, count)
+        return async_sequence<T, typeof(range)>(range)
+    }
+
+    fun to_vector(): awaitable<vector<T>> = collect_async<T, S>(this.source)
+}
+
+fun async_generator<T>.as_async_sequence<T>(): async_sequence<T, async_generator<T>> =
+    async_sequence<T, async_generator<T>>(this)
+
+fun async_receiver<T>.as_async_sequence<T>(): async_sequence<T, async_receiver<T>> =
+    async_sequence<T, async_receiver<T>>(this)
+
+private async fun collect_async<T, S>(source: S): awaitable<vector<T>> {
+    val values = vector<T>()
+    for await (item in source) values.push_back(item)
+    return values
+}
+
+class async_map_range<T, U, S, F>(private val source: S, private val transform: F) {
+    fun async_iterator() {
+        val cursor = this.source.async_iterator()
+        return async_map_cursor<T, U, typeof(cursor), F>(cursor, this.transform)
+    }
+}
+
+class async_map_cursor<T, U, I, F>(private val cursor: I, private val transform: F) {
+    fun has_next_async(): awaitable<bool> = this.cursor.has_next_async()
+    fun has_next_with(token: cancellation_token): awaitable<bool> = begin_probe(this.cursor, token)
+    fun next(): U = (this.transform)(this.cursor.next())
+}
+
+class async_take_range<T, S>(private val source: S, private val count: usize) {
+    fun async_iterator() {
+        val cursor = this.source.async_iterator()
+        return async_take_cursor<T, typeof(cursor)>(cursor, this.count)
+    }
+}
+
+private async fun exhausted(): awaitable<bool> = false
+
+class async_take_cursor<T, I>(private val cursor: I, private var remaining: usize) {
+    fun has_next_async(): awaitable<bool> {
+        if (this.remaining == 0) return exhausted()
+        return this.cursor.has_next_async()
+    }
+    fun has_next_with(token: cancellation_token): awaitable<bool> {
+        if (this.remaining == 0) return exhausted()
+        return begin_probe(this.cursor, token)
+    }
+    fun next(): T {
+        if (this.remaining == 0) throw async_error.closed
+        this.remaining -= 1
+        return this.cursor.next()
+    }
+}
+
+class async_filter_range<T, S, P>(private val source: S, private val predicate: P) {
+    fun async_iterator() {
+        val cursor = this.source.async_iterator()
+        return async_filter_cursor<T, typeof(cursor), P>(cursor, this.predicate)
+    }
+}
+
+class async_filter_cursor<T, I, P>(private val cursor: I, private val predicate: P) {
+    private val pending = queue<T>()
+    friend(find_next) private fun accept(item: T): bool = (this.predicate)(item)
+    fun has_next_async(): awaitable<bool> = find_next<T, I, P>(this, this.cursor, this.pending, null)
+    fun has_next_with(token: cancellation_token): awaitable<bool> = find_next<T, I, P>(this, this.cursor, this.pending, token)
+    fun next(): T = this.pending.pop()
+}
+
+private async fun find_next<T, I, P>(owner: async_filter_cursor<T, I, P>, cursor: I, pending: queue<T>, token: cancellation_token?): awaitable<bool> {
+    if (!pending.empty()) return true
+    while (true) {
+        val next = token == null ? cursor.has_next_async() : begin_probe(cursor, token)
+        if (!await next) return false
+        val item = cursor.next()
+        if (owner.accept(item)) {
+            pending.push(item)
+            return true
+        }
+    }
+}
+
+private fun timed_sequence<T, S>(source: S, timeout: duration?, deadline: instant?, token: cancellation_token?) {
+    val range = timed_range<T, S>(source, timeout, deadline, token)
+    return async_sequence<T, typeof(range)>(range)
+}
+
+class timed_range<T, S>(private val source: S, private val timeout: duration?, private val deadline: instant?, private val token: cancellation_token?) {
+    fun async_iterator() {
+        val cursor = this.source.async_iterator()
+        return timed_cursor<T, typeof(cursor)>(cursor, this.timeout, this.deadline, this.token)
+    }
+}
+
+/** Each probe owns one budget until next consumes the element. An error ends
+ * this traversal. Wait for the source to quiesce before releasing its storage. */
+class timed_cursor<T, I>(private val input: I, private val timeout: duration?, private val deadline: instant?, private val token: cancellation_token?) {
+    private mut var pending: awaitable<bool>? = null
+    private mut var stopped = false
+
+    fun has_next_async(): awaitable<bool> = this.probe(null)
+    fun has_next_with(token: cancellation_token): awaitable<bool> = this.probe(token)
+    private fun probe(parent: cancellation_token?): awaitable<bool> {
+        if (this.stopped) return exhausted()
+        if (this.pending == null) this.pending = timed_next(this, this.input, this.token, parent)
+        return this.pending!!
+    }
+
+    fun next(): T {
+        if (this.pending == null || !this.pending!!.result()) throw async_error.closed
+        this.pending = null
+        return this.input.next()
+    }
+
+    friend(timed_next) private fun stop() { this.stopped = true }
+
+    friend(timed_next) private fun wait(task: awaitable<bool>): awaitable<bool> {
+        val timeout = this.timeout
+        val deadline = this.deadline
+        val cancel = this.token
+        if (deadline != null) {
+            val remaining = deadline.remaining()
+            if (timeout == null || remaining.nanoseconds <= timeout.nanoseconds) return wait_for(task, remaining, cancel)
+        }
+        if (timeout != null) return wait_for(task, timeout, cancel)
+        if (cancel != null) return wait_for(task, cancel)
+        return task
+    }
+}
+
+private async fun timed_next<T, I>(owner: timed_cursor<T, I>, input: I, token: cancellation_token?, parent: cancellation_token?): awaitable<bool> {
+    if ((token != null && token.cancelled()) || (parent != null && parent.cancelled())) {
+        owner.stop()
+        throw async_error.cancelled
+    }
+    val stop = cancellation_source()
+    val task = begin_probe(input, stop.token)
+    val local = owner.wait(task)
+    val selected = parent == null ? local : wait_for(local, parent)
+    try {
+        return await selected
+    } catch {
+        owner.stop()
+        stop.cancel()
+        discard try? await task
+        return selected.result()
+    }
+}
+
+private fun begin_probe<I>(input: I, token: cancellation_token): awaitable<bool> {
+    if constexpr (requires { input.has_next_with(token) }) return input.has_next_with(token)
+    else return input.has_next_async()
+}

@@ -1,6 +1,6 @@
 namespace std.math
 
-import std.meta
+import std.type_traits
 
 private constexpr fun signed_width<N: int>(value: bitint(N)): int = N
 private constexpr fun unsigned_width<N: int>(value: ubitint(N)): int = N

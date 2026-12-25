@@ -1,0 +1,59 @@
+// jvav:target windows
+namespace std.io.terminal.device
+
+import std.system
+import std.io
+import std.system.windows.kernel32
+import std.system.windows.consoleapi
+import std.system.windows.consoleapi2
+import std.memory.buffer
+import std.io.terminal
+
+private fun handle(channel: stream): uintptr {
+    val id = channel == stream.input ? -10 : (channel == stream.output ? -11 : -12)
+    unsafe { return GetStdHandle(id as uint32) }
+}
+fun connected(channel: stream): bool {
+    var mode: uint32 = 0
+    unsafe { return kernel32.GetConsoleMode(handle(channel), &mode) != 0 }
+}
+fun supports_ansi(channel: stream): bool {
+    var mode: uint32 = 0
+    unsafe { return channel != stream.input && kernel32.GetConsoleMode(handle(channel), &mode) != 0 && (mode & 4) != 0 }
+}
+fun dimensions(channel: stream): terminal_size {
+    val data = byte_array(sizeof(CONSOLE_SCREEN_BUFFER_INFO))
+    unsafe {
+        val info = data.writable.data as void* as CONSOLE_SCREEN_BUFFER_INFO*
+        if (GetConsoleScreenBufferInfo(handle(channel), info) == 0) throw terminal_error.unavailable
+        val rect = info.srWindow
+        return terminal_size(rect.Right as int - rect.Left + 1, rect.Bottom as int - rect.Top + 1)
+    }
+}
+struct input_guard {
+    val device: uintptr
+    val saved: uint32
+    ~input_guard() { unsafe { discard SetConsoleMode(device, saved) } }
+}
+private fun unit(device: uintptr): int {
+    var code: uint16 = 0
+    var count: uint32 = 0
+    unsafe { if (ReadConsoleW(device, &code as void*, 1, &count, null) == 0 || count != 1) throw terminal_error.input_failed }
+    return code as int
+}
+fun key(echo: bool): char32 {
+    val device = handle(stream.input)
+    var saved: uint32 = 0
+    unsafe {
+        if (kernel32.GetConsoleMode(device, &saved) == 0 || SetConsoleMode(device, saved & ~(6 as uint32)) == 0) throw terminal_error.unavailable
+    }
+    val guard = input_guard(device, saved)
+    var code = unit(device)
+    if (code >= 0xd800 && code <= 0xdbff) {
+        val low = unit(device)
+        if (low < 0xdc00 || low > 0xdfff) throw terminal_error.input_failed
+        code = 65536 + (code - 0xd800) * 1024 + low - 0xdc00
+    } else if (code >= 0xdc00 && code <= 0xdfff) throw terminal_error.input_failed
+    if (echo && !(print(code as char32) && flush(stdout()))) throw terminal_error.output_failed
+    return code as char32
+}

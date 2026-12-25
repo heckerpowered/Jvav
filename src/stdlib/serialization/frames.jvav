@@ -1,0 +1,245 @@
+namespace std.serialization.frames
+
+import std.serialization
+import std.serialization.binary
+import std.memory
+import std.memory.buffer
+import std.io
+import std.concurrency.async
+import std.time
+
+enum frame_error { end_of_stream, truncated_frame, invalid_length, failed, busy, deadline, read_failed }
+
+/** Encode a ULEB128 byte count followed by exactly one binary value. */
+fun length_prefixed<T>(view value: T, endian: endian = endian.little): byte_array {
+    val length = binary.size_of(value)
+    val prefix = varint(length)
+    val start = binary.size_of(prefix)
+    if (length > usize.max_value - start) throw binary_error.byte_limit
+    val data = byte_array(start + length)
+    discard binary.encode_into(data.writable, prefix)
+    discard binary.encode_into(data.writable.subspan(start, length), value, endian)
+    return data
+}
+
+enum frame_phase { prefix, payload, ended, failed }
+
+/** The reader owns the partial frame, including bytes received while cancelling.
+ * The total deadline starts with the first request and is never reset by a retry. */
+class frame_input<T, Input> {
+    val source: Input
+    val limits: decode_limits
+    val budget: duration
+    mut var phase = frame_phase.prefix
+    mut var busy = false
+    mut var deadline: instant? = null
+    private mut var message: framed_message<T>? = null
+    private val single = byte_array(1)
+    mut var data: byte_array
+    mut var offset: usize = 0
+    private mut var length: uint64 = 0
+    private mut var shift = 0
+
+    frame_input(source: Input, limits: decode_limits, budget: duration) {
+        this.source = source
+        this.limits = limits
+        this.budget = budget
+        this.data = this.single
+    }
+
+    fun begin() {
+        if (this.busy) throw frame_error.busy
+        if (this.phase == frame_phase.failed) throw frame_error.failed
+        if (this.phase == frame_phase.ended) throw frame_error.end_of_stream
+        if (this.deadline == null) this.deadline = instant.now() + this.budget
+        this.busy = true
+    }
+
+    fun check_time() {
+        if (this.deadline!!.expired()) throw frame_error.deadline
+    }
+
+    fun ready(): bool = this.phase == frame_phase.payload && this.offset == this.length as usize
+    fun remaining(): usize = this.data.length - this.offset
+
+    fun accept(count: usize, error: int) {
+        this.check_time()
+        if (error != 0 || count > this.remaining()) throw frame_error.read_failed
+        if (count == 0) {
+            if (this.phase != frame_phase.prefix || this.shift != 0) throw frame_error.truncated_frame
+            this.phase = frame_phase.ended
+            throw frame_error.end_of_stream
+        }
+        if (this.phase == frame_phase.payload) {
+            this.offset += count
+            if (!this.ready() && this.remaining() == 0) {
+                val n = this.length as usize
+                val more = byte_array(this.offset > n / 2 ? n : this.offset * 2)
+                more.put(0, this.data.bytes)
+                this.data = more
+            }
+            return
+        }
+        val b = this.single.bytes[0] as uint64
+        if (this.shift == 63 && b > 1) throw frame_error.invalid_length
+        this.length |= (b & 127) << this.shift
+        if (this.length > this.limits.max_bytes as uint64) throw binary_error.byte_limit
+        if (b >= 128) {
+            this.shift += 7
+            return
+        }
+        if (this.shift != 0 && b == 0) throw frame_error.invalid_length
+        val n = this.length as usize
+        this.data = byte_array(n < 1048576 ? n : 1048576)
+        this.phase = frame_phase.payload
+    }
+
+    // A complete but malformed frame must fail even if cancellation won
+    // the wait. Cache valid messages to avoid invoking a constructor twice.
+    fun validate(order: endian) {
+        if (this.ready() && this.message == null) {
+            this.message = framed_message<T>(binary.decode<T>(this.data.bytes, order, this.limits))
+            this.check_time()
+        }
+    }
+
+    fun finish(order: endian): framed_message<T> {
+        this.validate(order)
+        this.check_time()
+        val value = this.message!!
+        this.message = null
+        this.data = this.single
+        this.phase = frame_phase.prefix
+        this.length = 0
+        this.shift = 0
+        this.offset = 0
+        this.deadline = null
+        return value
+    }
+
+    fun fail() {
+        this.phase = frame_phase.failed
+        this.data = this.single
+        this.message = null
+        if constexpr (requires { this.source.close() }) {
+            if constexpr (typeof(this.source.close()) == typeof(void)) try? this.source.close()
+            else discard try? this.source.close()
+        }
+    }
+}
+
+// Any unhandled exit poisons the session. Only explicit interruption paths
+// retain the partial input for the next request.
+struct frame_attempt<T, Input> {
+    val input: frame_input<T, Input>
+    var failed = true
+    frame_attempt(input: frame_input<T, Input>) {
+        input.begin()
+        this.input = input
+    }
+    ~frame_attempt() {
+        if (this.failed && this.input.phase != frame_phase.ended) this.input.fail()
+        this.input.busy = false
+    }
+}
+
+/** Owns the decoded record across suspension. */
+class framed_message<T>(val value: T)
+
+/** Bind the message type and byte order for the entire session. */
+class message_reader<T, Input>(private val input: frame_input<T, Input>, private val order: endian) {
+    /** Read one complete payload. Clean EOF raises frame_error.end_of_stream. */
+    fun read(): T {
+        val state = this.input
+        var attempt = frame_attempt<T, Input>(state)
+        while (!state.ready()) {
+            state.check_time()
+            val part = state.source.read_some(state.data.writable.subspan(state.offset, state.remaining()))
+            state.accept(part.bytes, part.error)
+        }
+        val value = state.finish(this.order)
+        attempt.failed = false
+        return value.value
+    }
+    /** One overall timeout per attempt. Account for any in-flight read before
+     * reporting cancellation. Retry on the same reader to retain progress. */
+    fun read_async(timeout: duration? = null, token: cancellation_token? = null): awaitable<framed_message<T>> =
+        receive_message<T, Input>(this.input, this.order, timeout, token)
+    /** Both for and for await stop only at a clean boundary. */
+    fun messages(): message_range<T, Input> = message_range<T, Input>(this)
+}
+
+fun frame_reader<T, Input>(input: Input, endian: endian = endian.little, limits: decode_limits = decode_limits(), frame_timeout: duration = seconds(30)): message_reader<T, Input> =
+    message_reader<T, Input>(frame_input<T, Input>(input, limits, frame_timeout), endian)
+
+private async fun receive_message<T, Input>(state: frame_input<T, Input>, order: endian, timeout: duration?, token: cancellation_token?): awaitable<framed_message<T>> {
+    var attempt = frame_attempt<T, Input>(state)
+    val deadline = state.deadline!!
+    var until = deadline
+    if (timeout != null && timeout.nanoseconds < deadline.remaining().nanoseconds) {
+        until = instant.now()
+        if (timeout.nanoseconds > 0) until = until + timeout
+    }
+    while (!state.ready()) {
+        state.check_time()
+        if (token != null && token.cancelled()) {
+            attempt.failed = false
+            throw async_error.cancelled
+        }
+        if (until.expired()) {
+            attempt.failed = false
+            throw async_error.timeout
+        }
+        val op = state.source.read_some_async(state.data, state.offset, state.remaining())
+        val selected = wait_until(op, until, token)
+        discard try? await selected
+        val part = await op
+        state.accept(part.bytes, part.error)
+        state.validate(order)
+        try {
+            discard selected.result()
+        } catch (async_error.timeout) {
+            attempt.failed = false
+            throw async_error.timeout
+        } catch (async_error.cancelled) {
+            attempt.failed = false
+            throw async_error.cancelled
+        }
+    }
+    val value = state.finish(order)
+    attempt.failed = false
+    return value
+}
+
+struct message_range<T, Input>(private val reader: message_reader<T, Input>) {
+    fun iterator(): message_cursor<T, Input> = message_cursor<T, Input>(this.reader)
+    fun async_iterator(): message_cursor<T, Input> = message_cursor<T, Input>(this.reader)
+}
+
+class message_cursor<T, Input>(private val reader: message_reader<T, Input>) {
+    private mut var item: framed_message<T>? = null
+    fun has_next(): bool {
+        if (this.item != null) return true
+        try {
+            this.item = framed_message<T>(this.reader.read())
+            return true
+        } catch (frame_error.end_of_stream) { return false }
+    }
+    fun has_next_async(): awaitable<bool> = advance(this, this.reader)
+    friend(advance) private fun ready(): bool = this.item != null
+    friend(advance) private fun publish(item: framed_message<T>) { this.item = item }
+    fun next(): T {
+        if (this.item == null) throw frame_error.end_of_stream
+        val message = this.item!!
+        this.item = null
+        return message.value
+    }
+}
+
+private async fun advance<T, Input>(cursor: message_cursor<T, Input>, reader: message_reader<T, Input>): awaitable<bool> {
+    if (cursor.ready()) return true
+    try {
+        cursor.publish(await reader.read_async())
+        return true
+    } catch (frame_error.end_of_stream) { return false }
+}

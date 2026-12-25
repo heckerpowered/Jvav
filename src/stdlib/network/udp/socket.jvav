@@ -26,10 +26,20 @@ class udp_socket {
 
     fun is_open(): bool = this.handle != ~(0 as uintptr)
 
+    static fun bind(endpoint: ip_endpoint): udp_socket {
+        var peer: uint8[28] = {}
+        val length = jvav_ip_endpoint(endpoint.address.packed.bytes, endpoint.port, span<uint8>(peer))
+        return udp_socket.open(span<uint8>(peer), length)
+    }
+
     /** Binds a numeric IPv4 or IPv6 address. Pass port zero to let the system select it. */
     static fun bind(address: string_view, port: int): udp_socket {
         var peer: uint8[28] = {}
         val length = jvav_ip_endpoint(address, port, span<uint8>(peer))
+        return udp_socket.open(span<uint8>(peer), length)
+    }
+
+    private static fun open(peer: span<uint8>, length: int): udp_socket {
         if (length < 0) return udp_socket(~(0 as uintptr), 0, -1)
         var handle = ~(0 as uintptr)
         var assigned = 0
@@ -39,11 +49,22 @@ class udp_socket {
         }
     }
 
+    nodiscard fun send_to(endpoint: ip_endpoint, data: span<view uint8>): int {
+        if (!this.is_open() || endpoint.port == 0 || data.length > 65535) return -1
+        var peer: uint8[28] = {}
+        val length = jvav_ip_endpoint(endpoint.address.packed.bytes, endpoint.port, span<uint8>(peer))
+        return this.send(span<uint8>(peer), length, data)
+    }
+
     /** Sends one complete datagram. Returns zero on success or an error code. */
     nodiscard fun send_to(address: string_view, port: int, data: span<view uint8>): int {
         if (!this.is_open() || port == 0 || data.length > 65535) return -1
         var peer: uint8[28] = {}
         val length = jvav_ip_endpoint(address, port, span<uint8>(peer))
+        return this.send(span<uint8>(peer), length, data)
+    }
+
+    private fun send(peer: span<uint8>, length: int, data: span<view uint8>): int {
         if (length < 0) return -1
         var empty: uint8 = 0
         unsafe {

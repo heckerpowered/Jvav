@@ -1,0 +1,84 @@
+// jvav:target desktop
+namespace std.network
+
+import std.io
+import std.text.ascii
+import std.network.hostname
+
+using url = http_url
+
+private fun encode_component(text: string_view): string {
+    val digits = "0123456789ABCDEF"
+    val out = string_buffer()
+    for (var i: usize = 0; i < text.size(); i += 1) {
+        val b = text[i]
+        if (is_alnum(b as int) || b == '-' || b == '.' || b == '_' || b == '~') discard out.print(b)
+        else discard out.print('%', digits[(b >> 4) as usize], digits[(b & 15) as usize])
+    }
+    return out.take()
+}
+
+private fun segment(text: string_view): string {
+    if (text == ".") return "%2E"
+    if (text == "..") return "%2E%2E"
+    return encode_component(text)
+}
+
+/** Each path argument contributes one segment. Query entries preserve insertion order. */
+class url_builder {
+    private val segments = string_buffer()
+    private val parameters = string_buffer()
+    private mut var has_query = false
+    private mut var has_path = false
+
+    fun path<Parts...>(parts: Parts...) {
+        for (part in parts) {
+            discard this.segments.print("/", segment(format(part)))
+            this.has_path = true
+        }
+    }
+
+    fun query<T>(name: string_view, value: T) {
+        discard this.parameters.print(this.has_query ? "&" : "?", encode_component(name), "=", encode_component(format(value)))
+        this.has_query = true
+    }
+
+    friend(make_target) private fun finish(): string {
+        if (!this.has_path) discard this.segments.print("/")
+        return this.segments.take() + this.parameters.take()
+    }
+}
+
+fun make_target(build: url_builder.() -> void): string {
+    val builder = url_builder()
+    builder.build()
+    val target = builder.finish()
+    if (target.size() > 8192) throw network_error.invalid_url
+    return target
+}
+
+fun url_host(host: string_view): string {
+    if (!hostname_valid(host.as_bytes())) throw network_error.invalid_host
+    return string(host)
+}
+
+fun url_authority(host: string, port: int, default_port: int): string {
+    if (port < 1 || port > 65535) throw network_error.invalid_port
+    if (port == default_port) return host
+    return format(host, ":", port)
+}
+
+fun address_authority(address: ip_address, port: int, default_port: int): string {
+    val host = address.to_string()
+    return url_authority(address.is_ipv6() ? "[" + host + "]" : host, port, default_port)
+}
+
+fun append_segment(base: http_url, part: string_view): http_url {
+    val target = base.target
+    var i: usize = 0
+    while (i < target.size() && target[i] != '?') i += 1
+    val path = i == 1 ? "" : string(target.slice(0, i))
+    val next = path + "/" + segment(part) + target.slice(i, target.size())
+    if (next.size() > 8192) throw network_error.invalid_url
+    return http_url(base.secure, base.host, base.port, base.authority, next)
+}

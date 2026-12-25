@@ -14,11 +14,15 @@ struct async_state {
     var observers: any_observer*
     var deadline: uint64
     var next: object_header*
+    var owner: uintptr
+    var portable: bool
 }
 
 using async_resume = (async_frame*) -> void
 
 struct async_frame {
+    // A manual generator frame publishes each advance to its own completion.
+    var pending: object_header*
     var output: object_header*
     var resume: async_resume
     var next: async_frame*
@@ -36,9 +40,72 @@ struct any_observer {
     var next: any_observer*
 }
 
-var ready_head: async_frame* = null
-var ready_tail: async_frame* = null
-var timers: object_header* = null
+using clock_callback = () -> uint64
+using wait_callback = (uint64) -> void
+
+// All queues are driven by the same event thread. A generation, rather than
+// an address, lets late notifications outlive the original scheduler.
+struct scheduler_state {
+    var id: uintptr
+    var head: async_frame*
+    var tail: async_frame*
+    var timers: object_header*
+    var clock: clock_callback
+    var wait: wait_callback
+    var next: scheduler_state*
+}
+private var root_loop = scheduler_state(0, null, null, null, null, null, null)
+// A completion adapter can be polled by any scheduler on this thread.
+// Its user waiters are still enqueued on their own schedulers.
+private var adapters = scheduler_state(0, null, null, null, null, null, null)
+private var active: scheduler_state* = null
+private var sequence: uintptr = 0
+private var driving = false
+
+unsafe noexcept fun current_loop(): scheduler_state* {
+    unsafe {
+        if (active == null) return &root_loop
+        return active
+    }
+}
+private unsafe noexcept fun loop_for(id: uintptr): scheduler_state* {
+    unsafe {
+        if (id == 0) return &root_loop
+        var p = root_loop.next
+        while (p != null) {
+            if (p.id == id) return p
+            p = p.next
+        }
+        return &root_loop
+    }
+}
+
+unsafe noexcept fun select_loop(id: uintptr): uintptr {
+    unsafe {
+        val saved = current_loop().id
+        active = loop_for(id)
+        return saved
+    }
+}
+
+unsafe noexcept fun open_loop(): uintptr {
+    unsafe {
+        val loop = heap.allocate(sizeof(scheduler_state), alignof(scheduler_state)) as scheduler_state*
+        sequence += 1
+        if (sequence == 0) fastfail()
+        *loop = scheduler_state(sequence, null, null, null, null, null, root_loop.next)
+        root_loop.next = loop
+        return sequence
+    }
+}
+
+private unsafe noexcept fun now(loop: scheduler_state*): uint64 {
+    unsafe {
+        val read = loop.clock
+        if (read != null) return read()
+        return async_clock()
+    }
+}
 
 private unsafe noexcept fun state(task: object_header*): async_state* {
     unsafe { return payload(task) as void* as async_state* }
@@ -50,6 +117,8 @@ unsafe noexcept fun async_create(owned: int): object_header* {
         if (owned != 0) stride = sizeof(object_header*)
         val task = allocate_elements(1, sizeof(async_state), stride)
         val data = state(task)
+        data.owner = current_loop().id
+        data.portable = false
         data.value = 0
         data.error = 0
         data.done = false
@@ -84,6 +153,7 @@ unsafe noexcept fun async_start(task: object_header*, resume: async_resume, size
         val bytes = size + sizeof(async_frame) + alignment - 1
         val frame = heap.allocate(bytes, alignment) as async_frame*
         if (frame == null) fastfail()
+        frame.pending = null
         frame.output = task
         frame.resume = resume
         frame.next = null
@@ -117,9 +187,20 @@ unsafe noexcept fun async_wait(frame: async_frame*, task: object_header*): int {
 
 private unsafe noexcept fun enqueue(first: async_frame*, last: async_frame*) {
     unsafe {
-        if (ready_tail == null) ready_head = first
-        else ready_tail.next = first
-        ready_tail = last
+        // Waiters of the same producer can belong to different schedulers.
+        var frame = first
+        while (frame != null) {
+            val next = frame.next
+            val output = state(frame.pending != null ? frame.pending : frame.output)
+            var loop = loop_for(output.owner)
+            if (output.portable) loop = &adapters
+            frame.next = null
+            if (loop.tail == null) loop.head = frame
+            else loop.tail.next = frame
+            loop.tail = frame
+            if (frame == last) return
+            frame = next
+        }
     }
 }
 
@@ -151,6 +232,15 @@ private unsafe noexcept fun complete(task: object_header*) {
     unsafe {
         publish(task)
         release(task)
+    }
+}
+
+unsafe noexcept fun finish_advance(task: object_header*, available: bool, error: int) {
+    unsafe {
+        val data = state(task)
+        data.value = available ? 1 : 0
+        data.error = error
+        complete(task)
     }
 }
 
@@ -306,19 +396,67 @@ unsafe noexcept fun async_sleep(nanoseconds: int64): object_header* {
             return task
         }
         val data = state(task)
-        val now = async_clock()
+        val loop = current_loop()
+        val start = now(loop)
         val delay = nanoseconds as uint64
-        data.deadline = delay > uint64.max_value - now ? uint64.max_value : now + delay
+        data.deadline = delay > uint64.max_value - start ? uint64.max_value : start + delay
+        schedule_timer(loop, task)
+        return task
+    }
+}
+
+private unsafe noexcept fun schedule_timer(loop: scheduler_state*, task: object_header*) {
+    unsafe {
+        val data = state(task)
         var previous: object_header* = null
-        var current = timers
+        var current = loop.timers
         while (current != null && state(current).deadline <= data.deadline) {
             previous = current
             current = state(current).next
         }
         data.next = current
-        if (previous == null) timers = task
+        if (previous == null) loop.timers = task
         else state(previous).next = task
-        return task
+    }
+}
+
+// Rehome remaining work, preserving relative timer delays across clock domains.
+unsafe noexcept fun close_loop(id: uintptr) {
+    unsafe {
+        var previous = &root_loop
+        while (previous.next != null && previous.next.id != id) previous = previous.next
+        val loop = previous.next
+        if (loop == null || active == loop) fastfail()
+        previous.next = loop.next
+        if (loop.head != null) enqueue(loop.head, loop.tail)
+        while (loop.timers != null) {
+            val task = loop.timers
+            val data = state(task)
+            loop.timers = data.next
+            val from = now(loop)
+            val to = now(&root_loop)
+            val delay = data.deadline > from ? data.deadline - from : 0
+            data.deadline = delay > uint64.max_value - to ? uint64.max_value : to + delay
+            data.owner = 0
+            schedule_timer(&root_loop, task)
+        }
+        heap.deallocate(loop as void*, sizeof(scheduler_state), alignof(scheduler_state))
+    }
+}
+
+// Worker completion adapters have no user continuation of their own.
+unsafe noexcept fun mark_portable(task: object_header*) {
+    unsafe { state(task).portable = true }
+}
+
+unsafe noexcept fun join_one(task: object_header*): int {
+    unsafe {
+        if (state(task).done) return 1
+        if (driving || current_loop().id != 0) return 0
+        val saved = select_loop(state(task).owner)
+        async_run(task)
+        discard select_loop(saved)
+        return 1
     }
 }
 
@@ -326,14 +464,15 @@ unsafe noexcept fun async_sleep(nanoseconds: int64): object_header* {
 unsafe noexcept fun async_disarm_timer(task: object_header*) {
     unsafe {
         if (state(task).done) return
+        val loop = loop_for(state(task).owner)
         var previous: object_header* = null
-        var current = timers
+        var current = loop.timers
         while (current != task) {
             if (current == null) fastfail()
             previous = current
             current = state(current).next
         }
-        if (previous == null) timers = state(task).next
+        if (previous == null) loop.timers = state(task).next
         else state(previous).next = state(task).next
         complete(task)
     }
@@ -343,26 +482,34 @@ unsafe noexcept fun async_disarm_timer(task: object_header*) {
 // external completions. Never read the clock in a timer-free executor.
 unsafe noexcept fun async_step(block: bool): bool {
     unsafe {
+        val loop = current_loop()
         var delay = uint64.max_value
-        if (!block || ready_head != null) delay = 0
-        else if (timers != null) {
-            val now = async_clock()
-            val deadline = state(timers).deadline
-            delay = deadline > now ? deadline - now : 0
+        if (!block || loop.head != null || adapters.head != null) delay = 0
+        else if (loop.timers != null) {
+            val start = now(loop)
+            val deadline = state(loop.timers).deadline
+            delay = deadline > start ? deadline - start : 0
         }
-        async_events(delay)
-        while (timers != null && state(timers).deadline <= async_clock()) {
-            val task = timers
-            timers = state(task).next
+        val wait = loop.wait
+        if (wait == null) async_events(delay)
+        else wait(delay)
+        while (loop.timers != null && state(loop.timers).deadline <= now(loop)) {
+            val task = loop.timers
+            loop.timers = state(task).next
             complete(task)
         }
-        if (ready_head == null) return false
-        val frame = ready_head
-        ready_head = frame.next
-        if (ready_head == null) ready_tail = null
+        var queue = loop
+        if (adapters.head != null) queue = &adapters
+        if (queue.head == null) return false
+        val frame = queue.head
+        queue.head = frame.next
+        if (queue.head == null) queue.tail = null
         frame.next = null
         val resume = frame.resume
+        val outer = driving
+        driving = true
         resume(frame)
+        driving = outer
         return true
     }
 }

@@ -2,6 +2,7 @@
 namespace std.concurrency.thread.device
 
 import std.concurrency.async
+import std.concurrency.coroutine
 import std.concurrency.completion
 import std.concurrency.thread
 import std.memory.buffer
@@ -86,4 +87,13 @@ unsafe fun launch(job: view void*, name: string_view, stack_size: usize): native
         }
         return native_thread(state, text)
     }
+}
+
+// Take the closure by value before publishing the suspended frame. The worker
+// resumes exactly once and the joiner owns the completed frame.
+fun prepare_worker<T, F>(state: thread_action<F>): coroutine<T> {
+    val action = state.action
+    yield
+    if constexpr (typeof(T) == typeof(void)) { action() }
+    else return action()
 }

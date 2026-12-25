@@ -2,6 +2,8 @@
 namespace std.concurrency.thread.device
 
 import std.system.posix.pthread
+import std.system.posix.sched
+import std.math.bit
 
 constexpr val online_processors: int = 84
 extern "C" import "libc.so.6!__errno_location" fun thread_errno(): int*
@@ -12,3 +14,11 @@ unsafe fun create_worker(state: worker_state*, attrs: void*, entry: (void*) -> v
     unsafe { return pthread_create(&state.handle, attrs, entry, state as void*) == 0 }
 }
 unsafe fun join_worker(handle: uintptr): bool { unsafe { return pthread_join(handle, null) == 0 } }
+
+fun permitted_processors(): uint32 {
+    var mask: uint32[32] = {}
+    unsafe { if (sched_getaffinity(0, 128, &mask[0] as void*) != 0) return 0 }
+    var count: uint32 = 0
+    for (var i = 0; i < 32; i += 1) count += popcount(mask[i]) as uint32
+    return count
+}

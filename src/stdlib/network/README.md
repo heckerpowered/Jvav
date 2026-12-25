@@ -1,6 +1,44 @@
 # HTTP, HTTPS, TLS and DNS
 
-Use `import std.network` on hosted native targets. The examples below use blocking I/O. The HTTPS client resolves the host, connects, checks the certificate chain and service identity, transfers the request and closes the connection. Use a server that supports the [TLS profile](tls/README.md). This implementation is experimental.
+Use `import std.network` on hosted native targets. The HTTPS client resolves the host, connects, checks the certificate chain and service identity, transfers the request and closes the connection. Use a server that supports the [TLS profile](tls/README.md). This implementation is experimental.
+
+## Component URLs and asynchronous GET
+
+Use one argument per path segment. The builder encodes UTF-8 and reserved characters inside each component. A slash in a segment becomes `%2F`. Repeated query names keep their insertion order. A URL produced by `/` leaves the original value unchanged. For external text use `http_url.parse(input)`.
+
+```jvav
+import std.network
+import std.concurrency.async
+
+async fun search(client: http_client): awaitable<http_response> {
+    val target = https("api.example.com", port: 8443) {
+        path("api", "users")
+        query("name", "Alice Smith")
+        query("page", 1)
+    }
+    return await client.get_async(target) {
+        header("Accept", "application/json")
+    }
+}
+```
+
+A typed target selects either HTTP or HTTPS explicitly. The existing string overloads of `http_client` still require HTTPS. `get_async` returns the full response. `get_string_async` and `get_bytes_async` check the status first. A worker performs the blocking network operation and the calling scheduler receives completion. A timeout on the wait does not interrupt the worker. Limit parallel requests to bound thread use.
+
+## Typed endpoints and asynchronous TCP
+
+Import `std.network`, `std.network.tcp`, `std.io`, `std.memory.buffer` and `std.concurrency.async` for the following operations.
+
+```jvav
+val local = ipv4(127, 0, 0, 1)
+val listener = tcp.listen(local, 0)
+val accepting = listener.accept_async()
+val client = await tcp.connect_async(ip_endpoint(local, listener.port))
+val peer = await accepting
+```
+
+Use `ipv6` with eight numeric groups or `ip_address.parse(text)` for numeric input. `host_name(text)` opts into DNS. Packed addresses pass directly to TCP and UDP. An endpoint with port zero can be used for binding. Import `std.network.udp` for `udp_socket.bind(endpoint)` and `socket.send_to(endpoint, data)`.
+
+Use one event thread to start I/O and close handles. Each asynchronous device operation uses one blocking worker. A socket permits one pending read and one pending write. A listener permits one pending accept. Do not mix synchronous access to the same direction with a pending operation. Await outstanding I/O before calling `close()`. Closing while a worker still uses a handle reports failure. The last reference releases the handle. Closing the listener leaves established connections open.
 
 ## Get a string or send a body
 

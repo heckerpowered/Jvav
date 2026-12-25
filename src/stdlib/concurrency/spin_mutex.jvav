@@ -1,0 +1,43 @@
+namespace std.concurrency.sync
+
+import std.concurrency.atomic
+
+/** An allocation-free nonrecursive lock for short critical sections. A
+ * contending caller busy-waits. Ensure the holder can run to release it. */
+struct spin_mutex {
+    private var word: uint32 = 0
+
+    spin_mutex() {}
+    spin_mutex(view other: spin_mutex) = delete
+    spin_mutex(move other: spin_mutex) = delete
+
+    nodiscard mut fun lock(): spin_guard {
+        unsafe {
+            while (__atomic_exchange(&this.word, 1 as uint32, memory_order.acquire) != 0) {
+                while (__atomic_load(&this.word, memory_order.relaxed) != 0) {}
+            }
+        }
+        return spin_guard(ref this.word)
+    }
+
+    nodiscard mut fun try_lock(): spin_guard? {
+        unsafe {
+            if (__atomic_exchange(&this.word, 1 as uint32, memory_order.acquire) != 0) return null
+        }
+        return spin_guard(ref this.word)
+    }
+
+    mut fun with_lock<R, F: () -> R>(action: F): R {
+        val guard = this.lock()
+        if constexpr (typeof(R) == typeof(void)) { action() }
+        else return action()
+    }
+}
+
+/** Borrows the lock word and releases it when this scope ends. */
+struct spin_guard {
+    private mut ref word: uint32
+    friend(spin_mutex) private spin_guard(mut ref word: uint32) { this.word = ref word }
+    spin_guard(view other: spin_guard) = delete
+    ~spin_guard() { unsafe { __atomic_store(&this.word, 0 as uint32, memory_order.release) } }
+}

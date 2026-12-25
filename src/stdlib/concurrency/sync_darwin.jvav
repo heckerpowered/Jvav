@@ -1,0 +1,40 @@
+// jvav:target darwin
+namespace std.concurrency.sync.device
+
+import std.concurrency.sync
+import std.runtime
+
+extern "C" import "libSystem.dylib" {
+    fun dispatch_semaphore_create(count: int64): uintptr
+    fun dispatch_semaphore_wait(handle: uintptr, deadline: uint64): int64
+    fun dispatch_semaphore_signal(handle: uintptr): int64
+    fun dispatch_time(origin: uint64, delta: int64): uint64
+    fun dispatch_release(handle: uintptr)
+}
+
+// A single permit provides a nonrecursive gate with monotonic timed waits.
+class native_mutex {
+    private val handle: uintptr
+
+    native_mutex() {
+        unsafe { this.handle = dispatch_semaphore_create(1) }
+    }
+
+    ~native_mutex() { unsafe { if (this.handle != 0) dispatch_release(this.handle) } }
+
+    fun acquire() {
+        if (this.handle == 0) throw sync_error.creation_failed
+        unsafe { if (dispatch_semaphore_wait(this.handle, uint64.max_value) != 0) throw sync_error.wait_failed }
+    }
+
+    fun try_acquire(ns: int64): bool {
+        if (this.handle == 0) throw sync_error.creation_failed
+        unsafe {
+            var deadline: uint64 = 0
+            if (ns > 0) deadline = dispatch_time(0, ns)
+            return dispatch_semaphore_wait(this.handle, deadline) == 0
+        }
+    }
+
+    fun release() { unsafe { discard dispatch_semaphore_signal(this.handle) } }
+}

@@ -1,0 +1,109 @@
+// jvav:target desktop
+namespace std.network
+
+import std.concurrency.async
+import std.network.worker
+import std.cryptography
+import std.network.hostname
+import std.network.tcp
+
+private fun address_bytes<Parts...>(width: usize, components: Parts...): crypto_bytes {
+    val data = crypto_bytes.create(Parts.length * width)
+    var pos: usize = 0
+    for (part in components) {
+        if (part < 0 || part > (width == 1 ? 255 : 65535)) throw network_error.invalid_host
+        if (width == 2) {
+            data.writable[pos] = (part >> 8) as uint8
+            pos += 1
+        }
+        data.writable[pos] = part as uint8
+        pos += 1
+    }
+    return data
+}
+
+/** Octets in written order. Components are checked before narrowing. */
+class ipv4 : ip_address {
+    ipv4(a: int, b: int, c: int, d: int) : super(address_bytes(1, a, b, c, d)) {}
+}
+
+/** Eight 16-bit groups in network order. */
+class ipv6 : ip_address {
+    ipv6(a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int) : super(address_bytes(2, a, b, c, d, e, f, g, h)) {}
+}
+
+class ip_endpoint {
+    val address: ip_address
+    val port: int
+    ip_endpoint(address: ip_address, port: int) {
+        if (port < 0 || port > 65535) throw network_error.invalid_port
+        this.address = address
+        this.port = port
+    }
+}
+
+class host_name {
+    val name: string
+    host_name(text: string_view) {
+        if (!hostname_valid(text.as_bytes())) throw network_error.invalid_host
+        this.name = string(text)
+    }
+}
+
+/** Typed network entry points. Address values never trigger name resolution. */
+struct tcp {
+    static fun connect_async(endpoint: ip_endpoint): awaitable<tcp_socket> = run_network_job(connection_job(endpoint))
+    static fun connect_async(address: ip_address, port: int): awaitable<tcp_socket> = tcp.connect_async(ip_endpoint(address, port))
+    static fun connect_async(host: host_name, port: int): awaitable<tcp_socket> = run_network_job(host_job(host, port))
+
+    static fun connect(host: host_name, port: int): tcp_socket = connect_tcp(host.name, port)
+    static fun connect(endpoint: ip_endpoint): tcp_socket = tcp.connect(endpoint.address, endpoint.port)
+    static fun connect(address: ip_address, port: int): tcp_socket {
+        if (port < 1 || port > 65535) throw network_error.invalid_port
+        val socket = tcp_connect(address.packed.bytes, port)
+        if (socket.error != 0) throw network_error.connect_failed
+        return socket
+    }
+    static fun listen(endpoint: ip_endpoint): tcp_listener = tcp.listen(endpoint.address, endpoint.port)
+    static fun listen(address: ip_address, port: int): tcp_listener {
+        if (port < 0 || port > 65535) throw network_error.invalid_port
+        val listener = tcp_listen(address.packed.bytes, port)
+        if (listener.error != 0) throw network_error.listen_failed
+        return listener
+    }
+}
+
+fun tcp_listener.accept(): tcp_socket {
+    val socket = tcp_accept(this)
+    if (socket.error != 0) throw network_error.connect_failed
+    return socket
+}
+
+class connection_job(val endpoint: ip_endpoint) {
+    fun run(): tcp_socket = tcp.connect(this.endpoint)
+}
+
+class host_job(val name: host_name, val port: int) {
+    fun run(): tcp_socket = tcp.connect(this.name, this.port)
+}
+
+class accept_job(val listener: tcp_listener) {
+    fun run(): tcp_socket = this.listener.accept()
+}
+
+private async fun accept_one(listener: tcp_listener): awaitable<tcp_socket> {
+    if (!listener.is_open() || listener.accept_pending) throw network_error.listen_failed
+    val task = run_network_job(accept_job(listener))
+    listener.accept_pending = true
+    discard try? await task
+    listener.accept_pending = false
+    return task.result()
+}
+
+fun tcp_listener.accept_async(): awaitable<tcp_socket> = accept_one(this)
+
+private async fun connections(listener: tcp_listener): async_generator<tcp_socket> {
+    while (listener.is_open()) yield await listener.accept_async()
+}
+
+fun tcp_listener.async_iterator(): async_generator_iterator<tcp_socket> = connections(this).async_iterator()

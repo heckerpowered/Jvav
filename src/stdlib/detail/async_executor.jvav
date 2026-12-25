@@ -1,9 +1,27 @@
-// jvav:target freestanding
 import std.detail.native
 
 unsafe noexcept fun jvav_async_step(block: int): int {
     unsafe { return async_step(block != 0) ? 1 : 0 }
 }
 
-noexcept fun jvav_async_clock(callback: clock_callback) { install_clock(callback) }
-noexcept fun jvav_async_wait(callback: wait_callback) { install_wait(callback) }
+unsafe noexcept fun jvav_async_clock(callback: clock_callback) {
+    unsafe { current_loop().clock = callback }
+}
+unsafe noexcept fun jvav_async_wait(callback: wait_callback) {
+    unsafe { current_loop().wait = callback }
+}
+unsafe noexcept fun jvav_async_open(): uintptr {
+    unsafe { return open_loop() }
+}
+unsafe noexcept fun jvav_async_close(id: uintptr) {
+    unsafe { close_loop(id) }
+}
+unsafe noexcept fun jvav_async_enter(id: uintptr): uintptr {
+    unsafe { return select_loop(id) }
+}
+unsafe noexcept fun jvav_async_join_one(task: void*): int {
+    unsafe { return join_one(task as object_header*) }
+}
+unsafe noexcept fun jvav_async_portable(task: void*) {
+    unsafe { mark_portable(task as object_header*) }
+}

@@ -3,26 +3,8 @@ namespace std.detail.native
 
 import std.runtime
 
-using clock_callback = () -> uint64
-using wait_callback = (uint64) -> void
-
-private var read_clock: clock_callback = null
-private var wait_events: wait_callback = null
-
-noexcept fun install_clock(callback: clock_callback) { read_clock = callback }
-noexcept fun install_wait(callback: wait_callback) { wait_events = callback }
-
-unsafe noexcept fun async_clock(): uint64 {
-    val clock = read_clock
-    if (clock == null) fastfail()
-    unsafe { return clock() }
-}
-
+// Firmware supplies clocks and blocking waits on the scheduler itself.
+unsafe noexcept fun async_clock(): uint64 = fastfail()
 unsafe noexcept fun async_events(delay: uint64) {
-    val wait = wait_events
-    if (wait == null) {
-        if (delay != 0) fastfail()
-        return
-    }
-    unsafe { wait(delay) }
+    if (delay != 0) fastfail()
 }

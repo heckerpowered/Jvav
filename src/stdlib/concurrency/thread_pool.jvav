@@ -1,0 +1,97 @@
+// jvav:target desktop
+namespace std.concurrency.thread
+
+import std.collections
+import std.concurrency.sync
+import std.concurrency.async
+import std.concurrency.coroutine
+import std.concurrency.thread.device
+import std.concurrency.completion
+import std.runtime
+
+extern "C" fun jvav_async_portable(task: view void*)
+
+struct pool_item(val frame: uintptr, val notification: uintptr)
+struct pool_state(val jobs: queue<pool_item>)
+
+private fun next_item(shared: mutex<pool_state>): pool_item? {
+    var guard = shared.lock()
+    if (guard.value.jobs.empty()) return null
+    return guard.value.jobs.pop()
+}
+
+private fun work(shared: mutex<pool_state>, permits: uintptr) {
+    while (true) {
+        wait_permit(permits)
+        val item = next_item(shared)
+        if (item == null) return
+        unsafe { discard jvav_thread_execute(item!!.frame as void*) }
+        post_result(item!!.notification)
+    }
+}
+
+// The adapter owns the manual frame until the worker signals. Only the
+// event thread touches the shared awaitable and its list of continuations.
+private async fun collect<T>(job: coroutine<T>, watch: exit_watch, source: uintptr): awaitable<T> {
+    await watch.event.wait()
+    release_source(source)
+    if constexpr (typeof(T) == typeof(void)) { job.result() }
+    else return job.result()
+}
+
+private fun start_pool_worker(name: string, stack_size: usize, state: mutex<pool_state>, signal: uintptr): thread_handle<void> {
+    return thread(name: name, stack_size: stack_size) { try! work(state, signal) }
+}
+
+/** Fixed workers and FIFO dispatch. Submit on the event thread. Destroying the
+ * last handle stops admission, drains queued jobs and joins the workers. */
+class thread_pool {
+    private val shared: mutex<pool_state> = mutex(pool_state(queue<pool_item>()))
+    private val workers: vector<thread_handle<void>> = vector<thread_handle<void>>()
+    private val permits: uintptr
+    val worker_count: int
+
+    thread_pool(workers: int = available_parallelism(), name: string = "", stack_size: usize = 0) {
+        if (workers <= 0) throw thread_error.invalid_argument
+        this.worker_count = workers
+        this.permits = open_permits()
+        val state = this.shared
+        val signal = this.permits
+        for (var i = 0; i < workers; i += 1) {
+            val worker = try? start_pool_worker(name, stack_size, state, signal)
+            if (worker == null) {
+                this.shutdown()
+                throw thread_error.start_failed
+            }
+            this.workers.push_back(worker!!)
+        }
+    }
+
+    private fun shutdown() {
+        for (var i: usize = 0; i < workers.size(); i += 1) post_permit(permits)
+        for (worker in workers) try! worker.join()
+        close_permits(permits)
+    }
+    ~thread_pool() { this.shutdown() }
+
+    /** Execute synchronous work once. Errors become the shared completion's result. */
+    fun submit<T, F: () -> T>(action: F): awaitable<T> {
+        val job = prepare_worker<T, F>(thread_action<F>(action))
+        job.resume()
+        unsafe {
+            val frame = __addressof(job) as uintptr
+            val source = open_source(frame)
+            val watch = subscribe_exit(source, true)
+            if (watch.failed) {
+                release_source(source)
+                throw thread_error.wait_failed
+            }
+            val task = collect<T>(job, watch, source)
+            jvav_async_portable(__addressof(task))
+            var guard = try! shared.lock()
+            guard.value.jobs.push(pool_item(frame, notification(source, watch.registration)))
+            post_permit(permits)
+            return task
+        }
+    }
+}

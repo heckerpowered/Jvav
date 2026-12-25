@@ -1,9 +1,10 @@
 namespace std.io
 
-import std.meta
+import std.type_traits
 import std.system
 import std.memory
 import std.text.ascii
+import std.format.integer
 
 // The three public scanning operations hold the stream lock across the
 // entire request. Other devices control their own buffering and lifetime.
@@ -27,7 +28,7 @@ private fun first_byte<Input>(input: Input): int {
 
 // Keep reading after overflow so the next request begins at a token boundary.
 // Accumulate the magnitude so that INT64_MIN and UINT64_MAX both fit.
-private fun scan_one<Input, T>(input: Input, value: mut T): int {
+private fun scan_number<Input, T>(input: Input, value: mut T, base: int): int {
     constexpr val signed_type = is_one_of<T, int8, int16, int, int64>()
     constexpr {
         assert(signed_type || is_one_of<T, uint8, uint16, uint32, uint64>())
@@ -43,17 +44,20 @@ private fun scan_one<Input, T>(input: Input, value: mut T): int {
         limit >>= 1
         if (negative) limit += 1
     }
-    val cutoff = limit / 10
-    val last = limit % 10
+    if (base < 2 || base > 16) return -3
+    val radix = base as uint64
+    val cutoff = limit / radix
+    val last = limit % radix
     var magnitude: uint64 = 0
-    var invalid = !is_digit(code) || (negative && !signed_type)
+    var invalid = code < 0 || is_space(code) || (negative && !signed_type)
     var overflow = false
     while (code >= 0 && !is_space(code)) {
-        if (!is_digit(code)) invalid = true
+        val parsed = hex_value(code)
+        if (parsed < 0 || parsed >= base) invalid = true
         else if (!overflow) {
-            val digit = (code - '0') as uint64
+            val digit = parsed as uint64
             if (magnitude > cutoff || (magnitude == cutoff && digit > last)) overflow = true
-            else magnitude = magnitude * 10 + digit
+            else magnitude = magnitude * radix + digit
         }
         code = next_byte(input)
     }
@@ -64,6 +68,14 @@ private fun scan_one<Input, T>(input: Input, value: mut T): int {
     value = magnitude as T
     return 0
 }
+
+private fun scan_one<Input, T>(input: Input, value: mut T): int {
+    if constexpr (requires { scan_radix(input, value) }) return scan_radix(input, value)
+    else return scan_number(input, value, 10)
+}
+
+private fun scan_radix<Input, T>(input: Input, value: mut integer_input<T>): int =
+    scan_number(input, value.target, value.base)
 
 private fun scan_one<Input, char8>(input: Input, value: mut char8): int {
     val code = first_byte(input)
@@ -110,7 +122,7 @@ private noexcept fun scan_items<Input, T...>(input: Input, values: mut T...): in
 }
 
 /**
- * Reads decimal integers, Boolean values and non-whitespace `char8` characters into the
+ * Reads integers (decimal unless a radix is supplied), Boolean values and non-whitespace `char8` characters into the
  * supplied variables in order. Stops at the first failure and keeps earlier assignments.
  *
  * **Returns** `0` on success, `-1` for an I/O error, `-2` for end of input, `-3` for invalid
@@ -126,7 +138,7 @@ nodiscard fun scan_checked<Input, T...>(input: Input, values: mut T...): int {
 }
 
 /**
- * Reads decimal integers, Boolean values and non-whitespace `char8` characters into the
+ * Reads integers (decimal unless a radix is supplied), Boolean values and non-whitespace `char8` characters into the
  * supplied variables in order.
  *
  * **Returns** `true` if every value was read. On failure, returns `false` and keeps earlier

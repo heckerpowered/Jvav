@@ -444,6 +444,37 @@ class vector<T, A = allocator<T>>(private var pool: A) : iterable<T>, sized {
      * starts an independent traversal.
      */
     fun iterator(): vector_iterator<T, A> = vector_iterator<T, A>(this, 0, this.version())
+
+    /** Hold the storage stable until the last reference to the cursor is released. */
+    fun ref_iterator(): vector_ref_cursor<T, A> {
+        this.check_access()
+        val cursor = vector_ref_cursor<T, A>(this, this.data, this.length)
+        this.resizing = true
+        return cursor
+    }
+
+    /** Consume the prefix one slot at a time. On early exit compact the untouched suffix once. */
+    fun move_iterator(): vector_move_cursor<T, A> {
+        this.check_access()
+        val cursor = vector_move_cursor<T, A>(this, this.data, this.length)
+        this.resizing = true
+        return cursor
+    }
+
+    friend(vector_ref_cursor, vector_move_cursor) private fun finish_iteration(consumed: usize) {
+        if (consumed != 0) {
+            this.length -= consumed
+            this.revision += 1
+            unsafe {
+                val slots = allocator<T>()
+                for (var i: usize = 0; i < this.length; i += 1) {
+                    val old = &this.data[i + consumed]
+                    slots.construct_at(&this.data[i], move old[0])
+                }
+            }
+        }
+        this.resizing = false
+    }
 }
 
 /**
@@ -482,4 +513,55 @@ class vector_iterator<T, A> : iterator<T> {
         this.position += 1
         return value
     }
+}
+
+/** A scoped cursor. The source stays alive and cannot reallocate during iteration. */
+class vector_ref_cursor<T, A> {
+    private val owner: vector<T, A>
+    private val data: T*
+    private val length: usize
+    private var index: usize = 0
+    friend(vector) private vector_ref_cursor(owner: vector<T, A>, data: T*, length: usize) {
+        this.owner = owner
+        this.data = data
+        this.length = length
+    }
+    fun has_next(): bool = this.index < this.length
+    fun next_ref(): ref T {
+        if (!this.has_next()) fastfail()
+        val i = this.index
+        this.index += 1
+        unsafe { return ref this.data[i] }
+    }
+    fun next_mut(): mut ref T {
+        if (!this.has_next()) fastfail()
+        val i = this.index
+        this.index += 1
+        unsafe { return ref this.data[i] }
+    }
+    ~vector_ref_cursor() { this.owner.finish_iteration(0) }
+}
+
+/** The prefix before index contains no live elements. Copies share the same position. */
+class vector_move_cursor<T, A> {
+    private val owner: vector<T, A>
+    private val data: T*
+    private val length: usize
+    private var index: usize = 0
+    friend(vector) private vector_move_cursor(owner: vector<T, A>, data: T*, length: usize) {
+        this.owner = owner
+        this.data = data
+        this.length = length
+    }
+    fun has_next(): bool = this.index < this.length
+    fun next(): T {
+        if (!this.has_next()) fastfail()
+        val i = this.index
+        this.index += 1
+        unsafe {
+            val source = &this.data[i]
+            return move source[0]
+        }
+    }
+    ~vector_move_cursor() { this.owner.finish_iteration(this.index) }
 }

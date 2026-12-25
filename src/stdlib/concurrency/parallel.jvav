@@ -1,0 +1,155 @@
+// jvav:target desktop
+namespace std.concurrency.thread
+
+import std.collections
+import std.concurrency.async
+import std.runtime
+
+// The caller owns queue management. Only the element and transform cross
+// the worker boundary, never the cursor or the scheduler.
+private fun dispatch<T, U, F: (T) -> U>(pool: thread_pool, action: F, item: T): awaitable<U> =
+    pool.submit { action(item) }
+
+private fun dispatch_pair<T, F: (T, T) -> T>(pool: thread_pool, combine: F, left: T, right: T): awaitable<T> =
+    pool.submit { combine(left, right) }
+
+/** Pending results belong to one traversal. Always drain outstanding work
+ * before releasing captures, including on break or exception. */
+class parallel_window<T> {
+    private val pending: vector<awaitable<T>> = vector<awaitable<T>>()
+    fun push(task: awaitable<T>) { this.pending.push_back(task) }
+    fun size(): usize = this.pending.size()
+    fun pop(ordered: bool): awaitable<T> {
+        if (!ordered) {
+            for (var i: usize = 0; i < this.pending.size(); i += 1) {
+                if (this.pending[i].done()) return this.pending.swap_remove(i)
+            }
+        }
+        return this.pending.remove_at(0)
+    }
+    ~parallel_window() {
+        for (task in pending) try? task.join()
+    }
+}
+
+/** A traversal submits at most width elements ahead of the consumer. */
+class parallel_cursor<T, A, U, F> {
+    private val source: vector_iterator<T, A>
+    private val pool: thread_pool?
+    private val width: usize
+    private val ordered: bool
+    private val action: F
+    private var remaining: usize
+    private val window: parallel_window<U> = parallel_window<U>()
+
+    parallel_cursor(source: vector_iterator<T, A>, pool: thread_pool?, width: usize, ordered: bool, action: F, remaining: usize) {
+        this.source = source
+        this.pool = this_thread.id() == dispatch_thread ? pool : null
+        this.width = width
+        this.ordered = ordered
+        this.action = action
+        this.remaining = remaining
+    }
+    fun has_next(): bool {
+        if (this.pool == null) return this.remaining != 0 && this.source.has_next()
+        while (this.remaining != 0 && this.window.size() < this.width && this.source.has_next()) {
+            this.window.push(dispatch<T, U, F>(this.pool!!, this.action, this.source.next()))
+            this.remaining -= 1
+        }
+        return this.window.size() != 0
+    }
+    fun next(): U {
+        if (!this.has_next()) fastfail()
+        if (this.pool == null) {
+            this.remaining -= 1
+            return (this.action)(this.source.next())
+        }
+        return this.window.pop(this.ordered).join()
+    }
+}
+
+struct parallel_map<T, A, U, F>(private val source: vector<T, A>, private val pool: thread_pool?, private val width: usize, private val ordered: bool, private val action: F, private val limit: usize) {
+    fun iterator(): parallel_cursor<T, A, U, F> = parallel_cursor<T, A, U, F>(this.source.iterator(), this.pool, this.width, this.ordered, this.action, this.limit)
+    fun take(count: usize): parallel_map<T, A, U, F> = parallel_map<T, A, U, F>(this.source, this.pool, this.width, this.ordered, this.action, count < this.limit ? count : this.limit)
+    fun to_vector(): vector<U> {
+        val output = vector<U>()
+        for (item in this) output.push_back(item)
+        return output
+    }
+}
+
+struct parallel_sequence<T, A>(private val source: vector<T, A>, private val pool: thread_pool?, private val width: usize, private val ordered: bool) {
+    fun unordered(): parallel_sequence<T, A> = parallel_sequence<T, A>(this.source, this.pool, this.width, false)
+    fun map<U, F: (T) -> U>(action: F): parallel_map<T, A, U, F> =
+        parallel_map<T, A, U, F>(this.source, this.pool, this.width, this.ordered, action, usize.max_value)
+
+    fun for_each<F: (T) -> void>(action: F) {
+        if (this.pool == null || this_thread.id() != dispatch_thread) {
+            for (item in this.source) action(item)
+            return
+        }
+        val window = parallel_window<void>()
+        for (item in this.source) {
+            if (window.size() == this.width) window.pop(false).join()
+            window.push(dispatch<T, void, F>(this.pool!!, action, item))
+        }
+        while (window.size() != 0) window.pop(false).join()
+    }
+
+    /** Fold from the left. The accumulator is never shared with a worker. */
+    fun fold<U, F: (U, T) -> U>(initial: U, combine: F): U {
+        var acc = initial
+        for (value in this.source) acc = combine(acc, value)
+        return acc
+    }
+
+    /** Pair adjacent inputs in a fixed tree, carrying an odd tail to the next level. */
+    fun reduce<F: (T, T) -> T>(combine: F): T? {
+        if (this.source.empty()) return null
+        val local = this.pool == null || this_thread.id() != dispatch_thread
+        var values = vector<T>()
+        for (item in this.source) values.push_back(item)
+        while (values.size() > 1) {
+            val next = vector<T>()
+            val window = parallel_window<T>()
+            var i: usize = 0
+            while (i + 1 < values.size()) {
+                if (local) next.push_back(combine(values[i], values[i + 1]))
+                else {
+                    if (window.size() == this.width) next.push_back(window.pop(this.ordered).join())
+                    window.push(dispatch_pair<T, F>(this.pool!!, combine, values[i], values[i + 1]))
+                }
+                i += 2
+            }
+            while (window.size() != 0) next.push_back(window.pop(this.ordered).join())
+            if (i < values.size()) next.push_back(values[i])
+            values = next
+        }
+        return values[0]
+    }
+    fun sum(): T = this.reduce { left, right -> left + right } ?: (0 as T)
+}
+
+// Only the event thread may subscribe to worker completions. A nested
+// traversal on a worker runs inline so even a one-worker pool makes progress.
+private val dispatch_thread = this_thread.id()
+private var shared_workers: thread_pool? = null
+
+private fun default_workers(): thread_pool {
+    if (shared_workers == null) shared_workers = thread_pool()
+    return shared_workers!!
+}
+
+/** Limit the number of outstanding jobs or select an explicit worker pool. */
+struct parallel_options(val pool: thread_pool?, val width: int) {
+    operator(pool: thread_pool): parallel_options = parallel_options(pool, pool.worker_count)
+    operator(width: int): parallel_options = parallel_options(null, width)
+}
+
+fun as_parallel<T, A>(values: vector<T, A>, execution: parallel_options = parallel_options(null, int.max_value)): parallel_sequence<T, A> {
+    if (execution.width <= 0) throw thread_error.invalid_argument
+    if (this_thread.id() != dispatch_thread) return parallel_sequence<T, A>(values, null, 1, true)
+    val pool = execution.pool ?: default_workers()
+    val count = execution.width < pool.worker_count ? execution.width : pool.worker_count
+    return parallel_sequence<T, A>(values, pool, count as usize, true)
+}

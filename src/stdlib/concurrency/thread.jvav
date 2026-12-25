@@ -43,28 +43,27 @@ private async fun await_worker<T>(value: thread_handle<T>, completion: awaitable
     else return value.join()
 }
 
-// Take the closure by value before publishing the suspended frame. The worker
-// resumes exactly once and the joiner owns the completed frame.
-private fun prepare<T, F>(state: thread_action<F>): coroutine<T> {
-    val action = state.action
-    yield
-    if constexpr (typeof(T) == typeof(void)) { action() }
-    else return action()
-}
-
 /** Start a native thread immediately. Captures are copied. Synchronize access
  * to shared data and keep event-loop operations on the executor thread.
  * The OS may ignore the name. Stack size is in bytes, zero selects the
  * platform default. An embedded NUL raises invalid_argument. A rejected
  * stack size or launch failure raises start_failed. */
 fun thread<T, F: () -> T>(name: string_view = "", stack_size: usize = 0, action: F): thread<T> {
-    val job = prepare<T, F>(thread_action<F>(action))
+    val job = prepare_worker<T, F>(thread_action<F>(action))
     job.resume()
     unsafe { return thread_handle<T>(job, launch(__addressof(job), name, stack_size)) }
 }
 
 /** Number of online logical processors, or zero if unavailable. */
 fun hardware_concurrency(): uint32 = processor_count()
+
+/** Process CPU availability, falling back to the online count and then one. */
+fun available_parallelism(): int {
+    val available = permitted_processors()
+    val count = available == 0 ? hardware_concurrency() : available
+    if (count == 0) return 1
+    return count > 2147483647 ? 2147483647 : count as int
+}
 
 struct this_thread {
     static fun id(): uintptr = current_id()

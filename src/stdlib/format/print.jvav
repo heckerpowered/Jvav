@@ -38,6 +38,22 @@ fun dec(value: int64): integer_format = integer_format(value, 10)
  */
 fun hex(value: int64): integer_format = integer_format(value, 16)
 
+/** Select a radix for scanning into an existing integer. The borrow lasts
+ * through the scan. The base must be between 2 and 16 inclusive. */
+struct integer_input<T> {
+    mut ref target: T
+    val base: int
+    integer_input(mut ref value: T, base: int) {
+        this.target = ref value
+        this.base = base
+    }
+}
+
+fun bin<T>(mut ref value: T): integer_input<T> = integer_input<T>(ref value, 2)
+fun oct<T>(mut ref value: T): integer_input<T> = integer_input<T>(ref value, 8)
+fun dec<T>(mut ref value: T): integer_input<T> = integer_input<T>(ref value, 10)
+fun hex<T>(mut ref value: T): integer_input<T> = integer_input<T>(ref value, 16)
+
 private inline fun magnitude(value: int64): uint64 {
     // Negating the minimum signed value would overflow before the cast.
     if (value < 0) return (-(value + 1)) as uint64 + 1

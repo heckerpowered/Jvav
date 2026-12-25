@@ -184,6 +184,7 @@ class queue<T, A = allocator<T>> : iterable<T>, sized {
     fun back(): T = this.items.back()
     fun push(move value: T) { this.items.push_back(move value) }
     fun pop(): T = this.items.pop_front()
+    fun move_iterator(): pop_cursor<T, queue<T, A>> = pop_cursor<T, queue<T, A>>(this)
     fun iterator(): deque_iterator<T, A> = this.items.iterator()
 }
 
@@ -200,6 +201,7 @@ class stack<T, A = allocator<T>> : iterable<T>, sized {
     fun top(): T = this.items[this.size() - 1]
     fun push(move value: T) { this.items.push_back(move value) }
     fun pop(): T = this.items.pop_back()
+    fun move_iterator(): pop_cursor<T, stack<T, A>> = pop_cursor<T, stack<T, A>>(this)
     fun iterator(): stack_iterator<T, A> = stack_iterator<T, A>(this.items, this.size(), this.items.version())
 }
 
@@ -231,6 +233,7 @@ class priority_queue<T, A = allocator<T>> : iterable<T>, sized {
     fun clear() { this.heap.clear() }
     fun reserve(count: usize) { this.heap.reserve(count) }
     fun top(): T = this.heap[0]
+    fun move_iterator(): pop_cursor<T, priority_queue<T, A>> = pop_cursor<T, priority_queue<T, A>>(this)
     fun iterator(): entry_iterator<T, A> = entry_iterator<T, A>(this.heap.iterator())
 
     fun push(move value: T) {
@@ -260,4 +263,10 @@ class priority_queue<T, A = allocator<T>> : iterable<T>, sized {
         }
         return result
     }
+}
+
+/** Consume in the same order as repeated pop calls. Early exit leaves unread items in place. */
+struct pop_cursor<T, C>(val source: C) {
+    view fun has_next(): bool = !this.source.empty()
+    view fun next(): T = this.source.pop()
 }

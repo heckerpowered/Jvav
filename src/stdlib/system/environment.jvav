@@ -1,0 +1,52 @@
+// jvav:target desktop
+namespace std.system
+
+import std.system.host
+import std.system.command_line
+import std.collections
+import std.io.filesystem
+
+enum operating_system { windows, linux, macos }
+enum processor_architecture { x86_64, arm64 }
+enum environment_error { invalid_name, invalid_value, unavailable, invalid_encoding }
+enum process_environment { current }
+constexpr val environment = process_environment.current
+
+private fun validate_variable(name: string_view) {
+    if (name.empty()) throw environment_error.invalid_name
+    for (var i: usize = 0; i < name.size(); i += 1)
+        if (name[i] == 0 || name[i] == '=') throw environment_error.invalid_name
+}
+
+/** Copy a variable. Only a missing name yields null. Synchronize mutations process-wide. */
+fun process_environment.get(name: string_view): string? {
+    validate_variable(name)
+    return read_variable(name)
+}
+fun process_environment.set(name: string_view, value: string_view) {
+    validate_variable(name)
+    for (var i: usize = 0; i < value.size(); i += 1) if (value[i] == 0) throw environment_error.invalid_value
+    write_variable(name, value)
+}
+fun process_environment.remove(name: string_view) {
+    validate_variable(name)
+    erase_variable(name)
+}
+val process_environment.current_directory: path = path(working_directory_text())
+val process_environment.executable_path: path = path(program_path())
+val process_environment.temp_directory: path = path(temporary_path())
+val process_environment.home_directory: path = path(home_path())
+val process_environment.application_data_directory: path = path(application_data_path())
+val process_environment.os: operating_system = host_os()
+val process_environment.architecture: processor_architecture = host_arch()
+val process_environment.processor_count: uint32 = processors()
+val process_environment.process_id: uint32 = current_process_id()
+val process_environment.machine_name: string = machine()
+val process_environment.user_name: string = current_user()
+val process_environment.os_version: string = system_release()
+val process_environment.arguments: vector<string> = arguments()
+
+private var requested_exit_code = 0
+/** Status to return from main. An explicit main return always controls the exit status. */
+val process_environment.exit_code: int = requested_exit_code
+fun process_environment.set_exit_code(code: int) { requested_exit_code = code }

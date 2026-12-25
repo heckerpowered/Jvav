@@ -1,0 +1,83 @@
+namespace std.concurrency.async
+
+import std.collections
+
+/** Execute a bounded window of asynchronous transforms on the caller's scheduler. */
+struct concurrent_sequence<T, A>(private val source: vector<T, A>, private val width: usize, private val prefetch: usize, private val ordered: bool, private val executor: scheduler?) {
+    fun unordered(): concurrent_sequence<T, A> = concurrent_sequence<T, A>(this.source, this.width, this.prefetch, false, this.executor)
+    fun map_async<R, F: (T) -> R>(action: F) {
+        constexpr val output = typeof(action(this.source[0]).result())
+        return concurrent_map<T, A, output, F>(this.source, this.width, this.prefetch, this.ordered, action, usize.max_value, this.executor)
+    }
+}
+
+fun as_concurrent<T, A>(source: vector<T, A>, concurrency: int? = null, prefetch: int = 0, scheduler: scheduler? = null): concurrent_sequence<T, A> {
+    val width = concurrency ?: (scheduler == null ? 16 : scheduler.default_concurrency)
+    if (width <= 0 || prefetch < 0) throw scheduler_error.invalid_concurrency
+    return concurrent_sequence<T, A>(source, width as usize, prefetch as usize, true, scheduler)
+}
+
+class concurrent_map<T, A, U, F>(private val source: vector<T, A>, val width: usize, val prefetch: usize, val ordered: bool, private val action: F, val limit: usize, private val executor: scheduler?) {
+    fun take(n: usize): concurrent_map<T, A, U, F> = concurrent_map<T, A, U, F>(this.source, this.width, this.prefetch, this.ordered, this.action, n < this.limit ? n : this.limit, this.executor)
+
+    fun to_vector(): awaitable<vector<U>> {
+        val current = this.executor
+        if (current == null) return collect_concurrent<T, A, U, F>(this)
+        val stage = this
+        return current.submit { collect_concurrent<T, A, U, F>(stage) }
+    }
+    friend(collect_concurrent) private fun iterator(): vector_iterator<T, A> = this.source.iterator()
+    friend(collect_concurrent) private fun start(value: T): awaitable<U> = (this.action)(value)
+}
+
+// A completion wakes the consumer even when an earlier item is still running.
+// One notification per operation fits in the admission window, including on failure.
+class concurrent_item<T>(val value: awaitable<T>, val position: usize, val notification: awaitable<void>) {
+    var ready = false
+}
+
+private async fun signal_completion<T>(task: awaitable<T>, position: usize, ready: async_sender<usize>) {
+    discard try? await task
+    await ready.push_async(position)
+}
+
+private async fun collect_concurrent<T, A, U, F>(stage: concurrent_map<T, A, U, F>): awaitable<vector<U>> {
+    val tasks = vector<concurrent_item<U>>()
+    val results = vector<U>()
+    val source = stage.iterator()
+    val capacity = stage.width + stage.prefetch
+    val (sender, receiver) = async_queue<usize>(capacity)
+    var active: usize = 0
+    var started: usize = 0
+    while (true) {
+        while (active < stage.width && tasks.size() < capacity && (stage.ordered ? started < stage.limit : results.size() < stage.limit) && source.has_next()) {
+            val task = stage.start(source.next())
+            val notification = signal_completion(task, started, sender)
+            tasks.push_back(concurrent_item<U>(task, started, notification))
+            started += 1
+            active += 1
+        }
+        if (tasks.empty()) return results
+        if (results.size() == stage.limit) {
+            for (pending in tasks) await pending.notification
+            return results
+        }
+        var index: usize = 0
+        if (!tasks[0].ready) {
+            val position = await receiver.pop_async()
+            active -= 1
+            while (tasks[index].position != position) index += 1
+            val item = tasks[index]
+            item.ready = true
+            if (stage.ordered && index != 0) continue
+        }
+        val next = tasks.remove_at(index)
+        await next.notification
+        try {
+            results.push_back(next.value.result())
+        } catch {
+            for (pending in tasks) await pending.notification
+            discard next.value.result()
+        }
+    }
+}
