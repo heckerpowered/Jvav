@@ -11,7 +11,7 @@ fun main(): int {
     val nl = try (try crypto_bytes.from_hex("0d0a")).to_utf8()
     val ok = "HTTP/1.1 200 OK" + nl
     val missing = "HTTP/1.1 404 Not Found" + nl + "Content-Length: 3" + nl + nl + "bad"
-    for (var i = 0; i < 11; i += 1) {
+    for (var i = 0; i < 15; i += 1) {
         val stream = try listener.accept()
         val raw = try stream.read()
         val text = try raw.to_utf8()
@@ -48,6 +48,16 @@ fun main(): int {
             val json = try stream.read()
             if ((try json.to_utf8()) != "{}") return 7
             try stream.write(ok + nl + "done")
+        } else if (i == 10) {
+            if (!text.starts_with("GET /api ") || !text.contains("Accept: application/json" + nl)) return 8
+            try stream.write(ok + "Content-Length: 12" + nl + nl + "{\"value\":42}")
+        } else if (i == 11) {
+            if (!text.starts_with("POST /api ") || !text.contains("Content-Type: text/plain" + nl)) return 9
+            val body = try stream.read()
+            if ((try body.to_utf8()) != "data") return 10
+            try stream.write(ok + "Content-Length: 5" + nl + nl + "saved")
+        } else if (i == 12 || i == 13) {
+            try stream.write(missing)
         } else {
             if (text != "ping") return 6
             try stream.write("po")

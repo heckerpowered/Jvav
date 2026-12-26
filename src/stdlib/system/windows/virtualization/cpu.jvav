@@ -1,7 +1,10 @@
+// jvav:target windows
+namespace std.system.windows.virtualization.detail
+
 import std.intrinsic.x86_64
 
-// 1 = Intel VMX, 2 = AMD SVM with nested paging. Decline an existing
-// hypervisor. Never change firmware authorization or a feature lock.
+// 1 = Intel VMX, 2 = AMD SVM with nested paging. Only the AMD path
+// accepts nested virtualization. Never change firmware authorization or a feature lock.
 unsafe naked fun virtualization_vendor(): int {
     push(rbx)
     xor(eax, eax)
@@ -31,8 +34,25 @@ unsafe naked fun virtualization_vendor(): int {
     jne(unavailable)
     mov(eax, 1)
     cpuid()
-    test(ecx, ecx)
-    js(unavailable)
+    test(ecx, 0x80000000)
+    jz(check_svm)
+
+    // Hyper-V TLFS: require the Hv#1 interface and decline partitions
+    // with CreatePartitions privilege (bit 32 of the privilege mask).
+    mov(eax, 0x40000000)
+    cpuid()
+    cmp(eax, 0x40000003)
+    jb(unavailable)
+    mov(eax, 0x40000001)
+    cpuid()
+    cmp(eax, 0x31237648)
+    jne(unavailable)
+    mov(eax, 0x40000003)
+    cpuid()
+    test(ebx, 1)
+    jnz(unavailable)
+
+    label(check_svm)
     mov(eax, 0x80000000)
     cpuid()
     cmp(eax, 0x8000000a)

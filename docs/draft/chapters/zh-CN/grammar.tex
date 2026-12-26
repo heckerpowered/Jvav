@@ -205,8 +205,9 @@ method     = { specifier | "view" | "mut" | "static" | "virtual"
 \clausebreak
 \begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
 named      = "distinct" name [ patterns ] "=" scalar
-           | "using" name [ patterns ] "=" type
+           | "using" name [ patterns ] "=" ( type | reflected )
            | "using" name [ patterns ] "=" scalar "[" [ bound ] ".." [ bound ] "]"
+reflected  = "typeof" "(" ( type | expression ) ")" { "." name }
 scalar     = name | bitType
 bound      = [ "-" ] digits | typeLimit
 typeLimit  = name "." ( "min_value" | "max_value" )
@@ -250,7 +251,7 @@ contractValue = name | digits | typeLimit | contractCall
 
 \pnum 方法遵循 \clause{expr.method} 和 \clause{class.override}。无方法体的声明须为接口要求或抽象声明。构造函数和析构函数的名称须与所属类型一致（\clause{storage.construct}、\clause{access.dtor}）。使用 \code{friend} 须显式声明成员可见性（\clause{class.friend}）。
 
-\pnum 类型别名和具名标量见 \clause{types.named}。函数契约见 \clause{effect.limits}、\clause{effect.return}、\clause{effect.contract}、\clause{effect.inference} 和 \clause{effect.safety}。
+\pnum 类型别名和具名标量见 \clause{types.named}。在别名右侧，整数位宽和数组长度还可使用以 \code{typeof} 开头的表达式。函数契约见 \clause{effect.limits}、\clause{effect.return}、\clause{effect.contract}、\clause{effect.inference} 和 \clause{effect.safety}。
 
 \pnum \code{distinct} 和 \code{using} 在声明中按上下文识别。\code{where} 引入模板约束。表达式中的 \code{requires} 位于要求列表前（\clause{temp.constraints}）。声明头后的 \code{requires} 和 \code{ensures} 引入契约。结果来源关系遵循 \clause{access.source}。
 \end{draftclause}
@@ -318,12 +319,12 @@ exponent    = ( "e" | "E" ) [ "+" | "-" ] digits
 \begin{draftclause}{闭包表达式}{grammar.closure}
 
 \begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
-closure     = "{" [ formals ] "->" { statement | localBind | ";" } "}"
+closure     = "{" [ [ formals ] "->" ] { statement | localBind | ";" } "}"
 formals     = formal { "," formal }
 formal      = bindItem [ ":" type ]
 \end{lstlisting}
 
-\pnum \code{->} 的两个字符必须相邻。除尾随闭包外，无形参的闭包也必须写出箭头。在表达式位置，\code{\{ x, y \}} 是数组字面量（\clause{expr.array}），\code{\{ x, y -> x + y \}} 是闭包表达式（\clause{expr.closure}）。
+\pnum \code{->} 的两个字符必须相邻。尾随闭包可省略箭头。变量或函数返回值显式写出函数类型时，直接用作初始化式或返回值的闭包也可省略箭头（\clause{expr.closure}）。在其他表达式位置，\code{\{ x, y \}} 是数组字面量（\clause{expr.array}），\code{\{ x, y -> x + y \}} 是闭包表达式（\clause{expr.closure}）。
 \end{draftclause}
 
 \begin{draftclause}{分组}{expr}

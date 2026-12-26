@@ -2,6 +2,7 @@
 
 #include <code_analysis/binding/file_binding.h>
 #include <deque>
+#include <map>
 #include <memory>
 #include <set>
 #include <tuple>
@@ -130,27 +131,34 @@ namespace mamba::detail {
         bound_expression probe_call(file_semantics& caller, const call_expression& call, symbol_id primary, const substitutions* bindings, type_symbol desired = type_symbol::error);
         void collect_records(std::size_t index, file_binding& binding);
         void publish_records(pending_types& pending);
+        bool prepare_alias_call(const namespace_scope& scope, std::string_view name);
         bool pending_initializers() const { return !deferred_initializers.empty(); }
         void resolve_initializers();
         std::optional<std::vector<std::string>> variant_fields(const namespace_scope& scope, std::string_view path) const;
         type_symbol common_enum(std::span<const type_symbol> members);
+        bool awaitable_parameter(symbol_id function, std::size_t index) const;
         bool has_record(const namespace_scope& scope, std::string_view name, bool* ambiguous = nullptr) const;
         type_symbol record_type(const file_semantics& caller, std::string_view name, const substitutions* bindings, bool& ambiguous, type_argument* applied = nullptr);
         std::optional<std::size_t> scalar_type(const file_semantics& caller, std::string_view name, const substitutions* bindings);
-        type_symbol construct(file_semantics& caller, const call_expression& call, const substitutions* bindings, type_argument& applied);
+        type_symbol construct(file_semantics& caller, const call_expression& call, const substitutions* bindings, type_argument& applied, type_symbol desired = type_symbol::error);
         void collect(std::size_t index, file_binding& binding);
         void publish();
         type_symbol indexed_iterator(type_symbol receiver);
         std::optional<symbol_id> concrete_method(file_semantics& caller, source_span site, type_symbol receiver, symbol_id method);
         std::optional<std::vector<type_argument>> method_parameters(type_symbol receiver, symbol_id method);
         bool prepare_destructor(file_semantics& caller, source_span site, type_symbol type);
-        std::optional<function_signature> closure_signature(file_semantics& caller, const call_expression& call, symbol_id primary,
-            std::size_t argument, const substitutions* bindings, bool& concrete);
+        struct argument_context {
+            type_symbol type = type_symbol::error;
+            std::optional<function_signature> callback{};
+            bool concrete = false;
+        };
+        argument_context parameter_context(file_semantics& caller, const call_expression& call, symbol_id primary, std::size_t argument, const substitutions* bindings, type_symbol desired);
         std::optional<symbol_id> instantiate(file_semantics& caller, const call_expression& call, symbol_id primary, const substitutions* bindings, type_symbol desired = type_symbol::error, type_symbol reflected_owner = type_symbol::error);
         constant_value evaluate_constant(const compilation_unit_result& file, node_id expression);
         bound_expression reflect(file_semantics& caller, node_id site, const reflection_value& descriptor, std::string_view property, const std::function<bool(const reflection_value&)>& visible);
         // Called only between expressions. A needed specialization may
         // append its body to any syntax vector, including the caller's.
+        bound_expression infer_result(symbol_id id);
         bool resolve_result(symbol_id id, bool for_evaluation = false);
         void bind_bodies();
 
@@ -164,6 +172,7 @@ namespace mamba::detail {
             bool is_class = false;
             std::size_t receiver_arguments = 0;
             std::optional<scalar_kind> scalar{};
+            std::map<std::size_t, template_argument> fixed_receiver_types{};
         };
 
         struct pattern {
@@ -238,6 +247,21 @@ namespace mamba::detail {
         std::map<std::string, instance_list, std::less<>> default_instances;
         std::vector<std::pair<const interface_declaration*, type_symbol>> matching;
         std::map<std::size_t, file_binding*> owners;
+        // Index source declarations lazily, retaining entire overload sets.
+        struct result_inference;
+        struct indexed_declaration {
+            file_binding* file;
+            member_range member;
+        };
+        struct alias_lookup {
+            std::map<std::string, std::vector<indexed_declaration>, std::less<>> functions;
+            std::map<std::string, std::vector<indexed_declaration>, std::less<>> variables;
+            std::set<std::string> resolving;
+            std::set<std::string> declared;
+        };
+        alias_lookup& index_declarations();
+        std::optional<alias_lookup> alias_calls;
+        void collect_functions(std::size_t index, file_binding& binding, std::span<const member_range> members);
         bool published = false;
         bool can_bind_initializers = false;
         std::map<type_symbol, substitutions> deferred_initializers;
@@ -297,6 +321,7 @@ namespace mamba::detail {
         bool complete_record_arguments(const candidate& primary, arguments& actual);
         std::optional<symbol_id> instantiate_selected(file_semantics& caller, const call_expression& call, symbol_id primary, const substitutions* bindings, arguments actual, bool* rejected = nullptr, const substitutions* enclosing = nullptr);
         arguments receiver_arguments(type_symbol receiver) const;
+        static bool bind_receiver(arguments& result, const definition& origin, std::span<const template_argument> inputs);
         std::string applied_name(const std::string& name, const arguments& actual, std::size_t slot) const;
         type_argument apply_type(family& group, const std::string& name, arguments actual);
         type_symbol instantiate_record(family& group, const std::string& name, arguments actual);

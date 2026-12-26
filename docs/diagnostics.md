@@ -72,7 +72,7 @@ Inside a `constexpr` block, use `assert(N > 0, "N must be positive")` to report 
 Pass a function parameter as the third argument to mark the corresponding input, even if the value is only known at run time.
 
 ```jvav
-import std.meta
+import std.type_traits
 
 fun validate<T>(value: T) {
     constexpr {

@@ -108,6 +108,8 @@ namespace jvav {
         auto scope_file = field ? field->owner.file_index : index;
         if (binding) {
             const auto& local = files[binding->file_index].locals.at(binding->offset);
+            // These declarations can have specializations and uses outside the local scope.
+            if (local.kind == binding_kind::alias || local.kind == binding_kind::interface_name) return nullptr;
             if (local.label_target && replacement && find_register(*local.label_target, replacement->as_string())) return nullptr;
             scope = local.scope;
         }
@@ -236,7 +238,10 @@ namespace jvav {
         const auto& requested = params.at("range");
         const auto first = byte_offset(index, requested.at("start"));
         const auto last = byte_offset(index, requested.at("end"));
-        const auto* only = params.at("context").as_object().if_contains("only");
+        const auto& action_context = params.at("context").as_object();
+        const auto* only = action_context.if_contains("only");
+        const auto* trigger = action_context.if_contains("triggerKind");
+        const bool automatic = trigger && *trigger == 2;
         const auto& file = files[index];
         const auto& unit = context.files[index];
         const auto& tree = unit.syntax.tree;
@@ -274,7 +279,10 @@ namespace jvav {
                 edit("quickfix", std::string(title) + " (" + cast + ")", index, span, "(" + operand + " " + cast + ")");
             }
         }
-        if (editable(file.uri) && (allowed("refactor.rewrite") || allowed("quickfix"))) {
+        // Verifying a rewrite rebinds the entire project. Reserve that work
+        // for explicit Quick Fix and Refactor requests so lightbulb refreshes
+        // cannot hold up diagnostics for the next edit.
+        if (!automatic && editable(file.uri) && (allowed("refactor.rewrite") || allowed("quickfix"))) {
             for (auto member : std::get<compilation_unit>(tree[tree.root].value).members) {
                 const auto span = tree[member].span;
                 if (first < span.offset || last > span.offset + span.length || !std::holds_alternative<function_declaration>(tree[member].value)) continue;

@@ -1,0 +1,45 @@
+import std.collections
+import std.io
+import std.io.buffer
+import std.memory
+import std.memory.buffer
+import std.system
+import std.system.command_line
+import std.time
+
+constexpr val poses = 600
+constexpr val frames = 10 * poses
+
+fun main(): int {
+    val args = try arguments()
+    if (args.size() != 1) return 2
+    val mode = args[0]
+    val ramp = try font_ramp(default_font)
+    if (mode == "ramp") {
+        if (write_all(stdout(), ramp.bytes).error != 0 || !stdout().flush()) return 1
+        return 0
+    }
+    val dump = mode == "dump"
+    val output = mode == "terminal"
+    if (!dump && !output && mode != "pure") return 2
+
+    val frame = ascii_frame(160, 48, ramp)
+    val mesh = torus()
+    val out = buffered_output(stdout())
+    val count = dump ? poses : frames
+    var start = instant.now()
+    var checksum: int64 = 0
+    // Warm up one full cycle, including the output path when enabled.
+    for (var i = dump ? 0 : -poses; i < count; i += 1) {
+        if (i == 0) start = instant.now()
+        val pose = (i + poses) % poses
+        frame.clear()
+        mesh.draw(frame, pose as double / 60.0)
+        frame.outline()
+        if (i >= 0) checksum += frame.text.bytes[((i * 3571) as usize) % frame.text.length] as int64
+        if ((output || dump) && !present(out, frame, output && i != -poses)) return 1
+    }
+    val elapsed = start.elapsed().nanoseconds
+    if (!dump) println(stderr(), count, " ", elapsed, " ", checksum)
+    return 0
+}

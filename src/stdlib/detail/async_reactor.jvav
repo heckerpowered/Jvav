@@ -7,9 +7,9 @@ using deliver_event = (uintptr) -> void
 private var deliver: deliver_event = null
 private var registrations: usize = 0
 
-unsafe noexcept fun add_exit(source: uintptr, key: uintptr, registration: uintptr*, worker: bool, callback: deliver_event): int {
+unsafe noexcept fun add_watch(source: uintptr, key: uintptr, registration: uintptr*, kind: int, callback: deliver_event): int {
     unsafe {
-        if (!register_exit(source, key, registration, worker)) {
+        if (!register_watch(source, key, registration, kind)) {
             if (registrations == 0) close_reactor()
             return 0
         }
@@ -19,9 +19,9 @@ unsafe noexcept fun add_exit(source: uintptr, key: uintptr, registration: uintpt
     }
 }
 
-unsafe noexcept fun remove_exit(registration: uintptr, worker: bool, delivered: bool) {
+unsafe noexcept fun remove_watch(registration: uintptr, kind: int, delivered: bool) {
     unsafe {
-        unregister_exit(registration, worker, delivered)
+        unregister_watch(registration, kind, delivered)
         registrations -= 1
         if (registrations == 0) close_reactor()
     }

@@ -1,0 +1,78 @@
+import std.collections
+import std.math
+
+struct vec3(val x: double, val y: double, val z: double)
+struct mesh_vertex(val position: vec3, val normal: vec3)
+
+struct rotation(val cx: double, val sx: double, val cz: double, val sz: double) {
+    fun apply(p: vec3): vec3 {
+        val y = this.cx * p.y - this.sx * p.z
+        return vec3(this.cz * p.x - this.sz * y, this.sz * p.x + this.cz * y,
+                    this.sx * p.y + this.cx * p.z)
+    }
+}
+
+// The camera looks along +Z. A typical terminal cell is twice as tall as it is wide.
+private fun project(frame: ascii_frame, scale: double, p: vec3, normal: vec3): screen_vertex {
+    val inv_z = 1.0 / (4.0 + p.z)
+    val x = 0.5 * frame.width as double + 2.0 * scale * p.x * inv_z
+    val y = 0.5 * frame.height as double - scale * p.y * inv_z
+    val diffuse = -0.48 * normal.x + 0.64 * normal.y - 0.60 * normal.z
+    val light = 0.12 + 0.88 * max(0.0, diffuse)
+    return screen_vertex(x, y, inv_z, light * inv_z)
+}
+
+constexpr val rings: usize = 48
+constexpr val sides: usize = 24
+
+class torus {
+    private val model: vector<mesh_vertex>
+    private val vertices: vector<screen_vertex>
+
+    torus() {
+        this.model = vector<mesh_vertex>()
+        this.vertices = vector<screen_vertex>()
+        this.model.reserve(rings * sides)
+        this.vertices.reserve(rings * sides)
+        for (var i: usize = 0; i < rings; i += 1) {
+            val u = tau * i as double / rings as double
+            val cu = cos(u)
+            val su = sin(u)
+            for (var j: usize = 0; j < sides; j += 1) {
+                val v = tau * j as double / sides as double
+                val cv = cos(v)
+                val normal = vec3(cu * cv, su * cv, sin(v))
+                val p = vec3(cu + 0.42 * normal.x, su + 0.42 * normal.y, 0.42 * normal.z)
+                this.model.push_back(mesh_vertex(p, normal))
+            }
+        }
+    }
+
+    fun draw(frame: mut ascii_frame, elapsed_seconds: double) {
+        val tilt = 0.85 + 0.72 * sin(1.3 * elapsed_seconds)
+        val roll = -0.45 + 0.8 * elapsed_seconds
+        val turn = rotation(cos(tilt), sin(tilt), cos(roll), sin(roll))
+        val scale = 1.24 * min(0.5 * frame.width as double, frame.height as double)
+
+        this.vertices.clear()
+        for (var i: usize = 0; i < this.model.size(); i += 1) {
+            val vertex = this.model[i]
+            this.vertices.push_back(project(frame, scale, turn.apply(vertex.position), turn.apply(vertex.normal)))
+        }
+
+        // Wrap both seams so adjacent triangles share exactly the same vertices.
+        for (var i: usize = 0; i < rings; i += 1) {
+            val row = i * sides
+            val next_row = ((i + 1) % rings) * sides
+            for (var j: usize = 0; j < sides; j += 1) {
+                val next = (j + 1) % sides
+                val a = this.vertices[row + j]
+                val b = this.vertices[next_row + j]
+                val c = this.vertices[next_row + next]
+                val d = this.vertices[row + next]
+                frame.triangle(a, b, c)
+                frame.triangle(a, c, d)
+            }
+        }
+    }
+}

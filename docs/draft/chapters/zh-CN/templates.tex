@@ -38,7 +38,11 @@ fun max<T>(a: T, b: T): T {
 
 \example{对于 \code{fun test<N: int>(x: bitint(N)): bitint(N) = x}，类型为 \code{bitint(123)} 的实参选取 \code{test<123>}。显式指定位宽时，代入后允许通常的实参转换。}
 
-\pnum 对其余类型形参，将主模板的函数形参类型与对应实参在调用转换前的静态类型匹配。\code{T} 推导出整个类型，\code{T*} 先去掉一层无修饰指针再推导，依此类推。对函数类型，递归匹配各对应形参类型和返回类型。其他形式及调用的预期返回类型不参与推导。每个待推导形参必须得到唯一且一致的类型。
+\pnum 对其余类型形参，将主模板的函数形参类型与对应实参在调用转换前的静态类型匹配。\code{T} 推导出整个类型，\code{T*} 先去掉一层无修饰指针再推导，依此类推。对函数类型，递归匹配各对应形参类型和返回类型。同一模板的实例可按对应的模板实参匹配。每个待推导形参必须得到唯一且一致的类型。
+
+\pnum 若显式模板实参和已知的调用实参尚未确定某个类型形参，可将声明的返回类型与调用的预期类型匹配。带类型标注的初始化、简单赋值、已知返回类型的返回语句以及已确定类型的形参均可提供预期类型。已知的形参类型可以继续约束内层调用、闭包的形参和返回值。其他实参以及条件表达式的其他分支也可提供独立的类型信息。条件语句和循环的条件要求布尔类型。对两侧操作数类型相同的内建数值或布尔运算，已知的一侧可为另一侧提供预期类型。移位运算不适用此规则。传播类型信息不改变求值顺序，亦不能仅凭预期返回类型选定重载。
+
+\example{若 \code{zero<T>()} 返回 \code{T}，\code{pass<T>(x: T)} 返回 \code{T}，则在 \code{val n: int = pass(zero())} 中，两次调用均推导出 \code{T = int}。若没有其他约束，\code{val n = zero()} 非良构。}
 
 \example{\code{max(1, 2)} 推导出 \code{int}。\code{max(1, 2.0)} 的两次推导冲突。\code{max<double>(1, 2.0)} 已指定类型，选定定义后将 1 转换为 \code{double}。}
 \end{draftclause}
@@ -284,7 +288,7 @@ fun round_trip(): bool {
 
 \begin{draftclause}{编译期分支与类型判断}{temp.if}
 
-\pnum \code{if constexpr} 的条件须为编译期 \code{bool}，需要替换时按替换后的条件判断。导入 \code{std.meta} 后可以用 \code{is\_same<T, U>()} 测试类型身份（\clause{lib.meta}）。
+\pnum \code{if constexpr} 的条件须为编译期 \code{bool}，需要替换时按替换后的条件判断。导入 \code{std.type\_traits} 后可以用 \code{is\_same<T, U>()} 测试类型身份（\clause{lib.type.traits}）。
 
 \pnum 条件为真时选择第一分支，否则选择 \code{else} 分支。若所选分支不存在，该语句不执行任何操作。两个分支均须符合语法。未选分支不进行名字查找、类型检查或实例化，也不参与返回路径、副作用和常量求值的判定。普通 \code{if} 的两个分支均须通过语义检查。
 
@@ -302,6 +306,8 @@ consteval fun factorial<N: int>(): int {
 \begin{draftclause}{非类型模板实参}{temp.value}
 
 \pnum 值形参的类型可以是整数、字符、布尔、浮点、枚举、字符串、结构体或指针类型。\code{N: auto} 采用实参的静态类型。每个实参必须是常量表达式。指定类型时先按该类型转换，转换失败、整数越界或依赖运行时状态均使程序非良构。
+
+\pnum 在类型标注中，\code{sizeof(T)} 和 \code{alignof(T)} 可以用作值实参。在替换 \code{T} 后按目标平台的布局求值。被查询类型的存储大小须已知且非零。
 
 \pnum 实参的身份由转换后的类型和值共同决定。整数、字符、布尔和枚举按值比较。浮点数按目标类型的位表示比较，故正零和负零不同。字符串按编码和全部码元比较，包括内嵌零。结构体按类型及声明顺序逐字段递归比较，忽略填充字节。每个字段都必须满足本条的要求。不得调用用户定义的相等运算符。
 
@@ -327,7 +333,7 @@ fun label<S: string>(): string = S
 
 \example{在 \code{view span<int>} 中，区间描述符只读，元素可写。在 \code{span<view int>} 中，元素只读。后者与 \code{span<mut int>} 是不同类型。}
 
-\pnum 结构体名后的模板模式按 \clause{temp.decl} 引入主模板、全特化或偏特化。使用者显式给出完整实参列表。按 \clause{temp.order} 选定唯一定义后才代入字段类型。专用化可以改变字段的数量、名字、顺序和类型。
+\pnum 结构体名后的模板模式按 \clause{temp.decl} 引入主模板、全特化或偏特化。构造调用可省略模板实参列表。若预期类型为同一模板的实例，使用该实例的实参。否则，对逐字段构造，可按 \clause{temp.deduct} 将主模板的字段类型与对应实参匹配。显式模板实参不受预期类型影响。按 \clause{temp.order} 选定唯一定义后才代入字段类型。专用化可以改变字段的数量、名字、顺序和类型。
 
 \pnum 同一主模板与相同的有序实参确定同一类型。不同实例即使具有相同布局也属于不同类型。构造遵循 \clause{storage.construct}。字段类型必须满足普通结构体的存储规则，按值递归包含自身的实例非良构。
 
@@ -393,6 +399,26 @@ fun prefix_sum(n: int): int {
 \pnum \code{typeof(T)} 表示指定类型的编译期描述，保留模板实例的完整实参。\code{typeof(expr)} 检查表达式而不求值，描述其静态类型。两种形式均不查询值的运行时类型。\code{T.fields} 保留静态成员查找的通常含义。
 
 \pnum 类型描述提供 \code{name}、\code{size}、\code{alignment}、直接基类 \code{base}、实现的 \code{interfaces} 和 \code{template\_arguments}。\code{fields}、\code{methods}、\code{constructors} 包含查询点可见的声明，包括按 \clause{class.friend} 授权的声明。\code{all\_fields}、\code{all\_methods}、\code{all\_constructors} 取消可见性过滤。序列提供 \code{length}，并支持 \clause{temp.for}。
+
+\pnum 类型描述可作调用的显式类型模板实参，也可在 \code{using} 中指称类型（\clause{types.named}）。例如，在枚举字段的 \code{for constexpr} 中，\code{is\_same<field.type, int>()} 比较字段的声明类型与 \code{int}。其他种类的描述不能作类型实参。描述无需运行期存储。此规则不授予访问被描述对象的权限。
+
+\pnum 别名声明中的 \code{typeof} 查询操作数的静态类型，不对操作数求值。若操作数为调用，则按实参选择重载。变量或函数可在别名之后声明。若其类型依赖该别名，则先从初始化式或返回操作数推导候选类型（\clause{expr.call}），再用该类型检查声明和查询。查询结果须与候选类型一致。此规则不允许读取尚未初始化的值。
+
+\pnum 例如，给定 \code{using T = typeof(get\_value())}，定义 \code{fun get\_value(): T = 42} 确定 \code{T} 为 \code{int}。若仅有定义 \code{fun get\_value(): T = get\_value()}，则没有类型来源，程序非良构。
+
+\pnum 对 \code{typeof(T)} 可按 \code{T} 推导模板实参。仅从反射属性的结果不能反推其输入类型。例如，\code{element\_type<T>} 不能单独确定 \code{T}。若从其他实参推导出 \code{T}，则代入后检查所得类型。
+
+\pnum \code{kind} 给出解析别名后的类型类别字符串。可能的取值为\code{void}、\code{bool}、\code{character}、\code{integer}、\code{float}、\code{distinct}、\code{enum}、\code{pointer}、\code{function}、\code{fixed\_array}、\code{array}、\code{optional}、\code{string\_view}、\code{string}、\code{class}、\code{interface}、\code{data\_enum}、\code{union}、\code{struct}和\code{other}。
+
+\pnum \code{is\_scalar}、\code{is\_struct}、\code{is\_distinct}、\code{is\_unsigned}、\code{is\_polymorphic}、\code{has\_base}、\code{is\_complete} 和 \code{has\_storage} 分别查询标量、普通结构体、独立类型、无符号性、多态性、直接基类、定义完整性和已知的非零存储大小。\code{contains\_reference} 递归检查是否含有引用字段。整数及字符的 \code{bit\_width} 给出位宽。
+
+\pnum 谓词 \code{has\_fieldwise\_constructor} 标识具有下述构造方式的无基类普通结构体。每个存储字段均可由相应实参直接初始化，无须执行 \code{init} 块。此查询不授予字段访问权限。
+
+\pnum \code{underlying\_type} 给出独立类型的底层类型或普通枚举的 \code{int} 类型。\code{element\_type} 给出指针的目标类型、数组元素类型或可选类型的载荷类型。\code{extent} 给出固定数组的元素数。\code{variants} 按声明顺序列出数据枚举的各分支类型，对其他类型为空。独立类型模板的 \code{template\_arguments} 保留其类型实参和值实参。
+
+\pnum 对完整的非 \code{void} 值类型，\code{copy\_constructor}、\code{move\_constructor} 和 \code{destructor} 分别描述该值的复制构造、移动构造和析构操作。操作描述提供 \code{declaring\_type}、\code{is\_implicit}、\code{is\_defaulted}、\code{is\_explicit}、\code{is\_deleted} 和 \code{is\_trivial}。隐式声明的操作仍可能因子对象而删除或非平凡。显式要求默认实现与隐式声明有别。对类类型，查询针对所存引用的生存期。操作描述不能调用。
+
+\pnum 字段的 \code{is\_reference} 表示字段是否借用存储位置。结构体或联合体字段的 \code{offset} 是相对于声明该字段的类型起始位置的字节偏移。不适用于该描述的属性查询非良构。
 
 \pnum 字段包含继承字段和静态字段。先枚举基类，同一类型内按声明顺序枚举。方法包含继承的方法、方法模板和每个不同的重载。每个方法模板声明只列一次，与实例化次数无关。重写取代被重写的声明，同时重写多个声明也只列一次。基类描述保留原声明。构造函数仅限所查询类型自身。隐式字段构造函数的可见性要求所有必须显式传参的字段均可访问。
 

@@ -1,0 +1,123 @@
+import std.collections
+import std.math
+import std.memory
+import std.memory.buffer
+
+#if target.darwin
+constexpr val default_font = "Menlo"
+#elif target.windows
+constexpr val default_font = "Consolas"
+#else
+constexpr val default_font = "monospace"
+#endif
+
+// Only the startup calibration uses Cairo. The mesh is rasterized in Jvav.
+#if target.darwin
+extern "C" dynamic import "libcairo.2.dylib" {
+#elif target.windows
+extern "C" dynamic import "libcairo-2.dll" {
+#else
+extern "C" dynamic import "libcairo.so.2" {
+#endif
+    fun cairo_image_surface_create(pixel_format: int, width: int, height: int): void*
+    fun cairo_image_surface_get_data(surface: void*): uint8*
+    fun cairo_image_surface_get_stride(surface: void*): int
+    fun cairo_surface_flush(surface: void*)
+    fun cairo_surface_status(surface: void*): int
+    fun cairo_surface_destroy(surface: void*)
+    fun cairo_create(surface: void*): void*
+    fun cairo_destroy(context: void*)
+    fun cairo_status(context: void*): int
+    fun cairo_select_font_face(context: void*, family: view uint8*, slant: int, weight: int)
+    fun cairo_set_font_size(context: void*, size: double)
+    fun cairo_move_to(context: void*, x: double, y: double)
+    fun cairo_show_text(context: void*, text: view uint8*)
+}
+
+enum font_error { unavailable }
+
+struct glyph_density(val code: uint8, val ink: double)
+
+constexpr val glyph_count = 95
+constexpr val tile_width = 32
+constexpr val tile_height = 40
+
+// Every glyph has an equal area. Summing alpha counts fractional pixels, and
+// the common area cancels when scaling the densest glyph to full brightness.
+private unsafe fun measure_glyphs(surface: void*, context: void*, family: string_view,
+    glyphs: mut vector<glyph_density>) {
+    val name = byte_array(family.size() + 1)
+    name.put(0, family.as_bytes())
+    unsafe {
+        cairo_select_font_face(context, name.bytes.data, 0, 0)
+        cairo_set_font_size(context, 24.0)
+        var text: uint8[2] = {}
+        for (var i = 0; i < glyph_count; i += 1) {
+            text[0] = (32 + i) as uint8
+            cairo_move_to(context, (i * tile_width + 5) as double, 30.0)
+            cairo_show_text(context, &text[0])
+        }
+        cairo_surface_flush(surface)
+        if (cairo_status(context) != 0 || cairo_surface_status(surface) != 0) throw font_error.unavailable
+        val stride = cairo_image_surface_get_stride(surface)
+        val data = cairo_image_surface_get_data(surface)
+        if (stride < glyph_count * tile_width || data == null) throw font_error.unavailable
+        val pixels = span<uint8>(data, (stride * tile_height) as usize)
+        for (var i = 0; i < glyph_count; i += 1) {
+            var ink = 0
+            for (var y = 0; y < tile_height; y += 1) {
+                for (var x = 0; x < tile_width; x += 1) {
+                    ink += pixels[(y * stride + i * tile_width + x) as usize] as int
+                }
+            }
+            glyphs.push_back(glyph_density((32 + i) as uint8, ink as double))
+        }
+    }
+}
+
+private fun font_densities(family: string_view): vector<glyph_density> {
+    val glyphs = vector<glyph_density>()
+    unsafe {
+        // CAIRO_FORMAT_A8 stores one alpha byte per pixel.
+        val surface = cairo_image_surface_create(2, glyph_count * tile_width, tile_height)
+        var context: void* = null
+        try {
+            context = cairo_create(surface)
+            measure_glyphs(surface, context, family, glyphs)
+        } catch {
+            if (context != null) cairo_destroy(context)
+            cairo_surface_destroy(surface)
+            throw font_error.unavailable
+        }
+        cairo_destroy(context)
+        cairo_surface_destroy(surface)
+    }
+    return glyphs
+}
+
+fun font_ramp(family: string_view): byte_array {
+    val glyphs = try font_densities(family)
+    var peak = 0.0
+    for (glyph in glyphs) peak = max(peak, glyph.ink)
+    if (peak == 0.0) throw font_error.unavailable
+
+    // Nearest coverage preserves the gaps between glyph densities.
+    val ramp = byte_array(256)
+    for (var level: usize = 0; level < ramp.length; level += 1) {
+        val target_ink = peak * level as double / 255.0
+        var best = peak + 1.0
+        for (glyph in glyphs) {
+            val difference = abs(glyph.ink - target_ink)
+            if (difference < best) {
+                best = difference
+                ramp.writable[level] = glyph.code
+            }
+        }
+    }
+    return ramp
+}
+
+fun fallback_ramp(): byte_array {
+    val text: string_view = ".:;-=+*oxO0#%@"
+    return byte_array.copy_from(text.as_bytes())
+}

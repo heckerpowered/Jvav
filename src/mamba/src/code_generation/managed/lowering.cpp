@@ -746,8 +746,10 @@ namespace mamba::managed {
                         emit(opcode::duplicate, optional);
                         emit(opcode::array_length);
                         emit(opcode::if_false, integer, absent);
-                        emit(opcode::small_integer, integer, 0);
-                        emit(opcode::load_element, element_type(optional));
+                        if (file.expression_for(node)->type != optional) {
+                            emit(opcode::small_integer, integer, 0);
+                            emit(opcode::load_element, element_type(optional));
+                        }
                         emit(opcode::jump, void_type, join);
                         emit(opcode::label, void_type, absent);
                         emit(opcode::discard, optional);

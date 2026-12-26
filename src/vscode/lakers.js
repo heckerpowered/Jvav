@@ -14,9 +14,11 @@ function invocation(bundled, compiler, linker) {
     return { command, args: [], env };
 }
 
-async function metadata(root, bundled, compiler, { target, release } = {}) {
+async function metadata(root, bundled, compiler, { target, release, sourcesDiscovered } = {}) {
     if (compiler && !path.isAbsolute(compiler)) throw new Error('jvav.compiler.path 必须是绝对路径。');
     const { command, args, env } = invocation(bundled, compiler);
+    // Older custom Lakers binaries ignore this hint and return a full listing.
+    if (sourcesDiscovered) env.JVAV_EDITOR_HAS_SOURCES = '1';
     if (target) args.push(target === 'jvm' || target === 'msil' ? '--emit' : '--target', target);
     if (release) args.push('--release');
     // Indexing and saving dirty inputs must never run a package's build.jvav.

@@ -7,58 +7,74 @@ import std.cryptography.primitives
 private constant_time fun twice(x: uint8): uint8 =
     (x << 1) ^ ((0 as uint8 - (x >> 7)) & 0x1b)
 
-private constant_time fun product(a: uint8, b: uint8): uint8 {
+// Eight independent bytes per word. The high bit in each lane prevents
+// borrows between bytes when expanding a low bit to an all-ones mask.
+private constant_time fun byte_masks(bits: uint64): uint64 {
+    val high: uint64 = 0x8080808080808080
+    return (high - (bits & 0x0101010101010101)) ^ high
+}
+
+private constant_time fun product(a: uint64, b: uint64): uint64 {
     var x = a
     var y = b
-    var result: uint8 = 0
+    var result: uint64 = 0
     for (var i = 0; i < 8; i += 1) {
-        result ^= x & (0 as uint8 - (y & 1))
-        x = twice(x)
+        result ^= x & byte_masks(y)
+        x = ((x << 1) & 0xfefefefefefefefe) ^ (byte_masks(x >> 7) & 0x1b1b1b1b1b1b1b1b)
         y >>= 1
     }
     return result
 }
 
+// Squaring is linear. The high four monomials reduce to 1b, 6c, ab and 9a.
+private constant_time fun square(x: uint64): uint64 {
+    val low = (x & 0x0101010101010101) ^ ((x & 0x0202020202020202) << 1) ^
+              ((x & 0x0404040404040404) << 2) ^ ((x & 0x0808080808080808) << 3)
+    return low ^ (byte_masks(x >> 4) & 0x1b1b1b1b1b1b1b1b) ^ (byte_masks(x >> 5) & 0x6c6c6c6c6c6c6c6c) ^
+           (byte_masks(x >> 6) & 0xabababababababab) ^ (byte_masks(x >> 7) & 0x9a9a9a9a9a9a9a9a)
+}
+
 // x^254 computes the inverse and leaves zero at zero. No S-box loads.
-private constant_time fun inverse(x: uint8): uint8 {
-    val x2 = product(x, x)
+private constant_time fun inverse(x: uint64): uint64 {
+    val x2 = square(x)
     val x3 = product(x2, x)
-    val x6 = product(x3, x3)
-    val x12 = product(x6, x6)
+    val x12 = square(square(x3))
     val x15 = product(x12, x3)
-    val x30 = product(x15, x15)
-    val x60 = product(x30, x30)
-    val x120 = product(x60, x60)
-    val x240 = product(x120, x120)
+    val x240 = square(square(square(square(x15))))
     return product(product(x240, x12), x2)
 }
 
-private constant_time fun substitute(x: uint8): uint8 {
+private constant_time fun rotate_bytes(x: uint64): uint64 =
+    ((x << 1) & 0xfefefefefefefefe) | ((x >> 7) & 0x0101010101010101)
+
+private constant_time fun substitute(x: uint64): uint64 {
     val y = inverse(x)
-    return y ^ ((y << 1) | (y >> 7)) ^ ((y << 2) | (y >> 6)) ^
-        ((y << 3) | (y >> 5)) ^ ((y << 4) | (y >> 4)) ^ 0x63
+    val r1 = rotate_bytes(y)
+    val r2 = rotate_bytes(r1)
+    val r3 = rotate_bytes(r2)
+    return y ^ r1 ^ r2 ^ r3 ^ rotate_bytes(r3) ^ 0x6363636363636363
 }
 
-private constant_time fun undo_substitute(x: uint8): uint8 =
-    inverse(((x << 1) | (x >> 7)) ^ ((x << 3) | (x >> 5)) ^
-            ((x << 6) | (x >> 2)) ^ 0x05)
+private constant_time fun undo_substitute(x: uint64): uint64 {
+    val r1 = rotate_bytes(x)
+    val r3 = rotate_bytes(rotate_bytes(r1))
+    return inverse(r1 ^ r3 ^ rotate_bytes(rotate_bytes(rotate_bytes(r3))) ^ 0x0505050505050505)
+}
+
+private fun sub_word(word: uint32): uint32 = substitute(word as uint64) as uint32
 
 private fun expand(keys: span<uint8>, key: span<view uint8>) {
     val n = key.length
     for (var i: usize = 0; i < n; i += 1) keys[i] = key[i]
     var rc: uint8 = 1
     for (var i = n; i < keys.length; i += 4) {
-        for (var j: usize = 0; j < 4; j += 1) {
-            var v = keys[i - 4 + j]
-            if (i % n == 0) {
-                v = substitute(keys[i - 4 + ((j + 1) & 3)])
-                if (j == 0) v ^= rc
-            } else if (n == 32 && i % n == 16) {
-                v = substitute(v)
-            }
-            keys[i + j] = keys[i - n + j] ^ v
-        }
-        if (i % n == 0) rc = twice(rc)
+        var word: uint32 = 0
+        for (var j: usize = 0; j < 4; j += 1) word |= keys[i - 4 + j] as uint32 << (8 * j)
+        if (i % n == 0) {
+            word = sub_word((word >> 8) | (word << 24)) ^ rc as uint32
+            rc = twice(rc)
+        } else if (n == 32 && i % n == 16) word = sub_word(word)
+        for (var j: usize = 0; j < 4; j += 1) keys[i + j] = keys[i - n + j] ^ (word >> (8 * j)) as uint8
     }
 }
 
@@ -99,10 +115,17 @@ private fun transform(dst: span<uint8>, keys: span<view uint8>, src: span<view u
     for (var r: usize = 1; r <= rounds; r += 1) {
         var offset = 16 * r
         if (decrypt) offset = 16 * (rounds - r)
-        for (var i: usize = 0; i < 16; i += 1) {
-            val shift = (i & 3) * 4
-            if (decrypt) tmp[i] = undo_substitute(s[(i + 16 - shift) & 15])
-            else tmp[i] = substitute(s[(i + shift) & 15])
+        for (var base: usize = 0; base < 16; base += 8) {
+            var word: uint64 = 0
+            for (var j: usize = 0; j < 8; j += 1) {
+                val i = base + j
+                var shift = (i & 3) * 4
+                if (decrypt) shift = 16 - shift
+                word |= s[(i + shift) & 15] as uint64 << (8 * j)
+            }
+            if (decrypt) word = undo_substitute(word)
+            else word = substitute(word)
+            for (var j: usize = 0; j < 8; j += 1) tmp[base + j] = (word >> (8 * j)) as uint8
         }
         if (!decrypt && r != rounds) mix(tmp, false)
         for (var i: usize = 0; i < 16; i += 1) s[i] = tmp[i] ^ keys[offset + i]

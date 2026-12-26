@@ -141,7 +141,8 @@ fun build(context: build_context) {
 | `lakers build` | Produce a debug executable or library object in `.lakers/build/<host>/debug/`. |
 | `lakers build --release` | Optimize native code with `-O2` in a separate release directory. |
 | `lakers build --target aarch64_windows` | Build for Windows on ARM64 and write the result under `.lakers/build/aarch64_windows/debug/`. |
-| `lakers build --emit object` | Request a specific output. Other choices are `llvm`, `jvm` and `msil`. Mixed C++ roots support only checks and executables. |
+| `lakers build --emit object` | Request a specific output. Other choices are `driver`, `llvm`, `jvm` and `msil`. Mixed C++ roots support only checks and executables. |
+| `lakers build --target x86_64_windows --emit driver --test-sign` | Build a [test-signed kernel driver](windows-sysroot.md#test-sign-a-driver) and export its public certificate. |
 | `lakers run --release -- a b` | Launch the new host executable with two arguments. A failed build never launches an older binary. |
 | `lakers test` | [Run the root project’s tests](#run-tests) in separate host processes. |
 | `lakers clean` | Remove all build configurations and the workspace's compiled scripts and cached descriptions. Keep sources, locks and Git snapshots. |
@@ -191,7 +192,7 @@ Lakers returns 0 for a successful run, including an empty suite, and 1 for test 
 
 ## Build scripts
 
-Define `fun build(context: build_context)` in `build.jvav`. Call `context.executable` or `context.library` to declare each product. No return value is required. Mamba compiles this file separately for the host, runs it in the directory containing the script and then discovers sources under `src/`. The script can use ordinary Jvav functions, read files, generate sources and choose dependencies at run time.
+Define `fun build(context: build_context)` in `build.jvav`. Call `context.executable`, `context.library` or [`context.driver`](windows-sysroot.md#test-sign-a-driver) to declare each product. No return value is required. Mamba compiles this file separately for the host, runs it in the directory containing the script and then discovers sources under `src/`. The script can use ordinary Jvav functions, read files, generate sources and choose dependencies at run time.
 
 The configuration parameter has type `library.() -> void` or `project.() -> void`. The product is `this` inside the receiver closure. Its opening brace goes on the same line as the call. The block runs once, immediately after registration. Inside the block, assign fields such as `version` and call methods such as `package("vulkan")` directly on the product. You can still read `context` and refer to earlier declarations. Assign the expression to a local when another product needs the [configured library](#multiple-build-products). Calls without a block still accept an optional version argument.
 
@@ -465,7 +466,7 @@ fun build(context: build_context) {
 }
 ```
 
-Use `lakers build` or `lakers check` for all products and `heli install` to restore them. Use `--product demo` to select a single product, for example `lakers run --product demo` or `heli add --product demo ./vendor/geometry-0.1.0.jpkg`. The platform option `--target aarch64_windows` is independent of product selection. Single-output commands default to the first declared executable, then the first library. Use `heli pack --product NAME` when there are several libraries.
+Use `lakers build` or `lakers check` for all products and `heli install` to restore them. Use `--product demo` to select a single product, for example `lakers run --product demo` or `heli add --product demo ./vendor/geometry-0.1.0.jpkg`. The platform option `--target aarch64_windows` is independent of product selection. Single-output commands default to the first declared executable or driver, then the first library. Use `heli pack --product NAME` when there are several libraries.
 
 The `std.build.artifacts` import reserves `context.executable(name, target: ...)` for recipe inputs. With that import, use `context.application(name) { ... }` to declare an application.
 

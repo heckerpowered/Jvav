@@ -81,7 +81,7 @@ namespace jvav::helicopter {
 
     void install_runtimes(resolution& graph, bool offline) {
         const auto& target = graph.build.target;
-        if (target.empty() || !graph.build.emit.empty() || text(graph.root.description.at("kind")) == "library") return;
+        if (target.empty() || !graph.build.emit.empty() || text(graph.root.description.at("kind")) != "application") return;
         std::map<std::string, const json::value*> selected;
         std::set<std::string> filenames;
         for (const auto& [package, item] : graph.packages) {

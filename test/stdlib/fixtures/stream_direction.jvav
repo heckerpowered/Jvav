@@ -1,0 +1,15 @@
+import std.io
+import std.io.archive
+import std.io.buffer
+import std.io.compression
+import std.memory
+
+// These calls must fail during binding, including when UFCS finds std.io.
+fun main(): int {
+    val target = memory_buffer(1024)
+    discard gzip_input_stream(target).write_some("a".as_bytes())
+    discard gzip_output_stream(target).read_some(target.bytes)
+    discard zip_archive().entry(0).open_stream().write_some("a".as_bytes())
+    discard zip_output_stream(target).entry("a").read_some(target.bytes)
+    return 0
+}

@@ -51,6 +51,7 @@ namespace mamba::codegen {
         function_emitter(llvm::Function& function, const compilation_context& compilation, function_body file, const addresses& globals, const native_assembly& assembly, debug_info* debug = nullptr);
 
         void emit(const control_flow_graph& graph, std::span<const symbol_id> parameters = {}, const detail::field_relations* proofs = nullptr);
+        void emit_coroutine_method(const function_symbol& signature);
         void emit_global_cleanup(std::span<const symbol_id> references);
 
     private:
@@ -65,7 +66,10 @@ namespace mamba::codegen {
         const detail::field_relations* relations = nullptr;
         addresses locals;
         std::vector<symbol_id> local_references;
+        friend void emit_resumable(llvm::Function&, const compilation_context&, symbol_id, function_body, const control_flow_graph&, const addresses&, const native_assembly&, debug_info*);
+        llvm::Value* read_record_result(type_symbol type, llvm::Value* owner, llvm::Value* destination, value_transfer operation);
         llvm::Value* result_slot = nullptr;
+        llvm::Value* yield_slot = nullptr;
         llvm::Value* class_destination = nullptr;
         type_symbol constructing_type = type_symbol::error;
         llvm::Value* base_ready = nullptr;
@@ -157,6 +161,7 @@ namespace mamba::codegen {
             llvm::Value* value;
             std::size_t keep_owners;
             std::optional<std::size_t> array_prefix{};
+            bool manual_transfer = false;
         };
         std::vector<pending_operand> pending_references;
         void hold_operand(llvm::Value* value);
@@ -259,7 +264,7 @@ namespace mamba::codegen {
         llvm::Value* emit_runtime_cast(node_id argument, type_symbol target, cast_kind kind, llvm::Value* destination);
         llvm::Value* emit_checked_result(type_symbol target, llvm::Value* matches, const std::function<llvm::Value*()>& convert);
         llvm::Value* copy_reference_result(type_symbol type, llvm::Value* source, llvm::Value* destination);
-        llvm::Value* emit_fallback(const binary_expression& binary, llvm::Value* optional, llvm::Value* destination);
+        llvm::Value* emit_fallback(const binary_expression& binary, llvm::Value* left, llvm::Value* destination);
         llvm::Value* emit_short_circuit(const binary_expression& binary, llvm::Value* left);
         llvm::Value* emit_integer_division(bound_operator operation, llvm::Value* left, llvm::Value* right);
         llvm::Value* emit_shift(bound_operator operation, llvm::Value* left, llvm::Value* right);

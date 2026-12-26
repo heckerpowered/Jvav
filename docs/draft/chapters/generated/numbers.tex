@@ -3,7 +3,7 @@
 \phantomsection\label{libns:std.math}
 \begin{lstlisting}[style=synopsis]
 namespace std.math
-import std.meta
+import std.type_traits
 
 concept integer_number<T>(x: T) = requires { signed_width(x) } || requires {
     unsigned_width(x) }
@@ -67,7 +67,7 @@ constexpr fun double.is_infinite(): bool
 \begin{lstlisting}[style=synopsis]
 // jvav:target hosted
 namespace std.math
-import std.meta
+import std.type_traits
 
 extern "C" {
     fun floor(value: double): double

@@ -6,6 +6,7 @@
 #include <code_analysis/parser/syntax_children.h>
 #include <messages.h>
 
+#include "file_jobs.h"
 #include "incremental_analysis.h"
 
 #include <algorithm>
@@ -53,7 +54,7 @@ namespace mamba::detail {
         // Evaluate an expression in its consumer's context. Projections and
         // borrowed arguments read the original location. A value destination
         // takes ownership and may need a user-defined constructor.
-        enum class use { read, value, explicit_copy, result, initialize, reference, replace, bind_handle, invalidate, bind_argument, check_argument, finish, branch, merge, loop_exit };
+        enum class use { read, value, explicit_copy, result, initialize, reference, replace, begin_binding, bind_handle, invalidate, bind_argument, check_argument, finish, branch, merge, loop_exit };
         using handler = std::function<void(exception_value, const lifetime_state&)>;
 
         class lifetime_analysis {
@@ -261,7 +262,8 @@ namespace mamba::detail {
                 if (!function->body() || function->result_reference != borrow_kind::none || function->constructor != constructor_kind::none) return;
                 const auto symbol = file.symbol_for(declaration);
                 if (!symbol) return;
-                const auto result = std::get<function_symbol>(context[*symbol].value).return_type;
+                const auto declared = std::get<function_symbol>(context[*symbol].value).return_type;
+                const auto result = function->resumable() ? context.declarations.body_result(declared) : declared;
                 if (!is_struct_type(result) || !context.declarations.indirect_result(result)) return;
                 std::optional<symbol_id> selected;
                 for (const auto& block : graph.blocks) {
@@ -302,8 +304,15 @@ namespace mamba::detail {
                 const auto* call = std::get_if<call_expression>(&syntax);
                 const bool base_copy = call && call->base_copy;
                 const bool erase = value.conversion == implicit_conversion::interface_wrap;
-                const bool copy = base_copy || value.transfer == value_transfer::copy;
-                const bool move = value.transfer == value_transfer::move;
+                const auto* op = std::get_if<unary_expression>(&syntax);
+                const bool awaited = op && op->operation == token_kind::await_expression && is_struct_type(value.type);
+                std::string_view method;
+                if (call && is_struct_type(value.type)) {
+                    if (const auto id = file.symbol_for(node))
+                        if (const auto* fn = std::get_if<function_symbol>(&context[*id].value)) method = fn->coroutine_method;
+                }
+                const bool copy = base_copy || value.transfer == value_transfer::copy || awaited || method == "result";
+                const bool move = value.transfer == value_transfer::move || method == "next";
                 if (value.transfer == value_transfer::copy_payload) check_access(node, element_type(value.type), lifetime_operation::copy);
                 else if (copy || erase) check_access(node, value.type, lifetime_operation::copy);
                 else if (is_struct_type(value.type) && (value.conversion == implicit_conversion::borrow_erased ||
@@ -314,7 +323,6 @@ namespace mamba::detail {
                 if (move) check_access(node, value.type, lifetime_operation::move);
                 if (copy || move || (call && !call->delegation && !value.reference_result))
                     check_access(node, value.type, lifetime_operation::destroy);
-                const auto* op = std::get_if<unary_expression>(&syntax);
                 if (!op || (op->cast != cast_kind::checked && op->cast != cast_kind::convert) || !value.operation ||
                     value.operation->dynamic_target == type_symbol::error) return;
                 const auto from = value.operation->operand_type;
@@ -496,9 +504,8 @@ namespace mamba::detail {
             std::optional<bool> evaluates_right(const binary_expression& op) const {
                 const auto* input = file.expression_for(op.left);
                 if (!input) return {};
-                if (op.operation == token_kind::coalesce) {
-                    if (const auto* items = std::get_if<constant_array>(&input->constant)) return (*items)->elements.empty();
-                } else if (const auto* flag = std::get_if<bool>(&input->constant)) return *flag == (op.operation == token_kind::double_ampersand);
+                if (op.operation == token_kind::coalesce) return needs_fallback(input->constant);
+                if (const auto* flag = std::get_if<bool>(&input->constant)) return *flag == (op.operation == token_kind::double_ampersand);
                 return {};
             }
 
@@ -549,6 +556,10 @@ namespace mamba::detail {
                         replace_storage(node, moved);
                         continue;
                     }
+                    if (mode == use::begin_binding) {
+                        if (const auto id = file.symbol_for(node)) moved.lost.erase(id->index);
+                        continue;
+                    }
                     if (mode == use::bind_handle) {
                         bind_handle(node, moved);
                         continue;
@@ -571,7 +582,9 @@ namespace mamba::detail {
                     const auto& syntax = tree[node].value;
                     if (const auto* decl = std::get_if<variable_declaration>(&syntax)) {
                         if (decl->ignored_binding) continue;
-                        if (const auto id = file.symbol_for(node)) moved.lost.erase(id->index);
+                        // A mutating initializer can invalidate earlier loans, including
+                        // the previous iteration's binding. Its result is a fresh loan.
+                        pending.emplace_back(node, use::begin_binding);
                         if (!indirect_loans.empty() && !decl->explicit_alias) pending.emplace_back(node, use::bind_handle);
                         pending.emplace_back(decl->initializer, decl->explicit_alias ? use::reference : use::value);
                         continue;
@@ -668,6 +681,8 @@ namespace mamba::detail {
                         if (checking_paths()) pending.emplace_back(node, use::branch);
                         else pending.emplace_back(binary->right, binary->operation == token_kind::coalesce ? use::value : use::read);
                         pending.emplace_back(binary->left, use::read);
+                    } else if (const auto* op = std::get_if<unary_expression>(&syntax); op && op->operation == token_kind::yield_value) {
+                        pending.emplace_back(op->operand, use::value);
                     } else if (const auto* op = std::get_if<unary_expression>(&syntax); op && op->operation == token_kind::safe_chain) {
                         auto empty = lifetime_state::unreachable();
                         visit(op->operand, use::value, moved, unwind, &empty);
@@ -809,7 +824,7 @@ namespace mamba::detail {
 
     // Include unchanged files when rebinding. A borrow through a polymorphic
     // base needs the descriptor of whichever concrete record supplies the slot.
-    static void collect_erased_types(compilation_context& context) {
+    static void collect_erased_types(compilation_context& context, incremental_analysis* cache = nullptr, lifetime_scope scope = {}) {
         const auto& types = context.declarations;
         context.erased_types.clear();
         context.erased_borrows.clear();
@@ -821,12 +836,26 @@ namespace mamba::detail {
                 if (borrow || (types.can_copy(actual) && !types.contains_reference(actual))) candidates.insert(actual);
             }
         };
-        for (auto& file : context.files) {
+        // Re-expand against the current virtual tables, but rescan expressions
+        // only in files whose transfers were just rebound.
+        if (cache) cache->erased_inputs.resize(context.files.size());
+        for (std::size_t index = 0; index < context.files.size(); ++index) {
+            auto& file = context.files[index];
+            auto* inputs = cache ? &cache->erased_inputs[index] : nullptr;
+            if (inputs && !scope.includes(index)) {
+                for (const auto& [type, borrow] : *inputs) add(type, borrow);
+                continue;
+            }
+            if (inputs) inputs->clear();
+            const auto record = [&](type_symbol type, bool borrow) {
+                if (inputs) inputs->emplace_back(type, borrow);
+                add(type, borrow);
+            };
             for (std::size_t i = 0; i < file.expressions.size(); ++i) {
                 auto& value = file.expressions[i];
                 if (!value) continue;
                 if (value->conversion == implicit_conversion::interface_wrap || value->conversion == implicit_conversion::borrow_erased)
-                    add(value->type, value->conversion == implicit_conversion::borrow_erased);
+                    record(value->type, value->conversion == implicit_conversion::borrow_erased);
                 if (value->conversion == implicit_conversion::interface_wrap && types.polymorphic_base(value->type)) {
                     // The lifetime pass sees through parentheses, while the
                     // surrounding conversion lives on the outer expression.
@@ -838,7 +867,7 @@ namespace mamba::detail {
                     }
                 }
                 if (value->operation && types.erased(value->operation->dynamic_target))
-                    add(copied_payload(types, *value, file.syntax.tree[node_id{ i }].value), false);
+                    record(copied_payload(types, *value, file.syntax.tree[node_id{ i }].value), false);
             }
         }
     }
@@ -928,11 +957,20 @@ namespace mamba::detail {
         // requiring its generic copy operation to be well formed.
         collect_erased_types(context);
         auto types = context.erased_types;
+        for (const auto& [name, id] : context.functions) {
+            const auto& fn = std::get<function_symbol>(context[id].value);
+            if (fn.coroutine_method == "result" && is_struct_type(fn.return_type)) types.insert(fn.return_type);
+        }
         for (auto& file : context.files) {
             lifetime_analysis(context, file).collect_copies(types);
             for (std::size_t i = 0; i < file.expressions.size(); ++i) {
                 const auto& value = file.expressions[i];
-                if (!value || !value->operation || value->operation->dynamic_target == type_symbol::error) continue;
+                if (!value) continue;
+                if (is_struct_type(value->type)) {
+                    const auto* op = std::get_if<unary_expression>(&file.syntax.tree[node_id{ i }].value);
+                    if (op && op->operation == token_kind::await_expression) types.insert(value->type);
+                }
+                if (!value->operation || value->operation->dynamic_target == type_symbol::error) continue;
                 const auto payload = copied_payload(context.declarations, *value, file.syntax.tree[node_id{ i }].value);
                 if (payload != type_symbol::error) types.insert(payload);
             }
@@ -959,31 +997,45 @@ namespace mamba::detail {
         return types;
     }
 
-    static void bind_transfers(compilation_context& context, const source_lookup& source, restricted_copies& restrictions, std::optional<std::size_t> changed) {
-        for (auto& file : context.files) {
-            if (changed && file.scope.file_index != *changed) continue;
-            lifetime_analysis(context, file, source(file.scope.file_index)).bind_transfers(restrictions);
+    static void bind_transfers(compilation_context& context, const source_lookup& source, restricted_copies& restrictions, lifetime_scope scope, std::size_t worker_count) {
+        if (scope.consumer || worker_count == 1 || context.files.size() == 1) {
+            for (auto& file : context.files) {
+                if (!scope.includes(file.scope.file_index)) continue;
+                lifetime_analysis(context, file, source(file.scope.file_index)).bind_transfers(restrictions);
+            }
+            return;
         }
+        // Transfer flags and return slots belong to the defining file. Merge
+        // deferred access checks before connecting loans across files.
+        std::vector<restricted_copies> deferred(context.files.size());
+        for_each_file(context, worker_count, [&](std::size_t i) {
+            lifetime_analysis(context, context.files[i], source(i)).bind_transfers(deferred[i]);
+        });
+        for (auto& local : deferred) restrictions.merge(local);
     }
 
     void bind_lifetimes(compilation_context& context, const source_lookup& source, std::size_t worker_count) {
         check_references(context);
         restricted_copies restrictions;
-        bind_transfers(context, source, restrictions, {});
+        bind_transfers(context, source, restrictions, {}, worker_count);
         collect_erased_types(context);
         check_borrow_requirements(context, restrictions, worker_count);
     }
 
     void bind_lifetimes(compilation_context& context, const source_lookup& source, incremental_analysis& cache, std::optional<std::size_t>& changed) {
-        cache.references.update(context, changed, [&](auto local) { check_references(context, local); });
+        cache.update_lifetimes(cache.references, context, changed, [&](auto local) { check_references(context, local); });
         restricted_copies restrictions;
         // Access restrictions use expression addresses. Reconstruct them
         // instead of carrying pointers across a replaced syntax tree.
-        if (cache.has_restricted_copies) changed.reset();
-        cache.transfers.update(context, changed, [&](auto local) { bind_transfers(context, source, restrictions, local); });
+        if (cache.has_restricted_copies) {
+            changed.reset();
+            cache.extension.reset();
+        }
+        cache.update_lifetimes(cache.transfers, context, changed, [&](auto local) { bind_transfers(context, source, restrictions, local, 0); });
         cache.has_restricted_copies = !restrictions.empty();
-        collect_erased_types(context);
-        check_borrow_requirements(context, restrictions, cache.borrows, changed);
+        const auto scope = cache.lifetime_files(changed);
+        collect_erased_types(context, &cache, scope);
+        check_borrow_requirements(context, restrictions, cache.borrows, scope);
     }
 
     void check_lifetime_paths(compilation_context& context) {
@@ -991,9 +1043,13 @@ namespace mamba::detail {
     }
 
     void check_lifetime_paths(compilation_context& context, incremental_analysis& cache, std::optional<std::size_t>& changed) {
-        cache.paths.update(context, changed, [&](auto local) {
-            if (local) lifetime_analysis(context, context.files[*local]).check_paths();
-            else check_lifetime_paths(context);
+        cache.update_lifetimes(cache.paths, context, changed, [&](auto scope) {
+            if (!scope.consumer) {
+                for_each_file(context, 0, [&](std::size_t i) { lifetime_analysis(context, context.files[i]).check_paths(); });
+                return;
+            }
+            for (auto& file : context.files)
+                if (scope.includes(file.scope.file_index)) lifetime_analysis(context, file).check_paths();
         });
     }
 } // namespace mamba::detail

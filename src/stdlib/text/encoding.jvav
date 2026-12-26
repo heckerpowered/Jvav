@@ -93,7 +93,6 @@ private fun decode64(text: string_view, url: bool): byte_array {
     var count = 0
     var position: usize = 0
     for (var i: usize = 0; i < end; i += 1) {
-        if (i >= text.size()) throw encoding_error.invalid_base64
         bits = (bits << 6) | digit64(text[i] as int, url) as uint32
         count += 6
         if (count >= 8) {

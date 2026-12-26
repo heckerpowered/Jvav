@@ -78,59 +78,72 @@ constant_time noalloc fun sub(left: field_element, right: field_element): field_
                                 a.limb4 + high - b.limb4))
 }
 
-// Split each 51-bit limb at bit 26. An odd digit starts one bit higher
-// than half a limb, so an odd-by-odd product needs one extra left shift.
-private constant_time noalloc fun multiply_reduced(a: field_element, b: field_element): field_element {
-    val mask = (1 as uint64 << 26) - 1
-    val x: uint64[10] = {
-        a.limb0 & mask, a.limb0 >> 26, a.limb1 & mask, a.limb1 >> 26,
-        a.limb2 & mask, a.limb2 >> 26, a.limb3 & mask, a.limb3 >> 26,
-        a.limb4 & mask, a.limb4 >> 26
+// Add the low digit to its column and return the carry for the next.
+// Split only the multiplier. A 51-bit digit times a 13-bit piece
+// plus the previous carry is at most (2^51 - 1) * 2^13 - 1.
+// Emit the low 13 bits at each step, then split the last 63 bits
+// at bit 12 to recover two base-2^51 digits of the exact product.
+private constant_time noalloc fun accumulate<Shift: int>(lo: mut uint64, x: uint64, y: uint64): uint64 {
+    val mask: uint64 = 0x1fff
+    val a = x * (y & 0x1fff)
+    val b = x * ((y >> 13) & 0x1fff) + (a >> 13)
+    val c = x * ((y >> 26) & 0x1fff) + (b >> 13)
+    val d = x * ((y >> 39) & 0xfff) + (c >> 13)
+    val low = (a & mask) | ((b & mask) << 13) | ((c & mask) << 26) | ((d & 0xfff) << 39)
+    lo += low << Shift
+    return (d >> 12) << Shift
+}
+
+// The off-diagonal terms of a square occur twice. All offsets and
+// shifts come from the fixed row number and public loop counter.
+private constant_time noalloc fun square_row<I: int>(c: mut uint64[10], x: view uint64[5]) {
+    c[I + I + 1] += accumulate<0>(c[I + I], x[I], x[I])
+    for (var j: usize = (I + 1) as usize; j < 5; j += 1) {
+        c[I as usize + j + 1] += accumulate<1>(c[I as usize + j], x[I], x[j])
     }
-    val y: uint64[10] = {
-        b.limb0 & mask, b.limb0 >> 26, b.limb1 & mask, b.limb1 >> 26,
-        b.limb2 & mask, b.limb2 >> 26, b.limb3 & mask, b.limb3 >> 26,
-        b.limb4 & mask, b.limb4 >> 26
-    }
-    var c: uint64[19] = {}
-    for (var i: usize = 0; i < 10; i += 1) {
-        for (var j: usize = 0; j < 10; j += 1) {
-            c[i + j] += (x[i] * y[j]) << (i & j & 1)
+}
+
+private constant_time noalloc fun convolution<Square: bool>(a: field_element, b: field_element): field_element {
+    val x: uint64[5] = {a.limb0, a.limb1, a.limb2, a.limb3, a.limb4}
+    var c: uint64[10] = {}
+    if constexpr (Square) {
+        square_row<0>(c, x)
+        square_row<1>(c, x)
+        square_row<2>(c, x)
+        square_row<3>(c, x)
+        square_row<4>(c, x)
+    } else {
+        val y: uint64[5] = {b.limb0, b.limb1, b.limb2, b.limb3, b.limb4}
+        for (var i: usize = 0; i < 5; i += 1) {
+            for (var j: usize = 0; j < 5; j += 1) {
+                c[i + j + 1] += accumulate<0>(c[i + j], x[i], y[j])
+            }
         }
     }
-
-    // Columns 10..18 start 255 bits above columns 0..8. After folding,
-    // each column has at most ten terms below 19 * 2^52, leaving room
-    // in uint64 for the incoming carry.
-    for (var k = 0; k < 9; k += 1) {
-        c[k] += times_19(c[k + 10])
-        val carry = c[k] >> (26 - (k & 1))
-        c[k] -= carry << (26 - (k & 1))
-        c[k + 1] += carry
-    }
-    val top = c[9] >> 25
-    c[9] -= top << 25
-    return reduce(field_element(
-        (c[0] | (c[1] << 26)) + times_19(top),
-        c[2] | (c[3] << 26), c[4] | (c[5] << 26),
-        c[6] | (c[7] << 26), c[8] | (c[9] << 26)))
+    // Each column has at most nine 51-bit contributions. Folding the
+    // upper half by 19 still leaves every input to reduce below 2^59.
+    return reduce(field_element(c[0] + times_19(c[5]), c[1] + times_19(c[6]),
+                                c[2] + times_19(c[7]), c[3] + times_19(c[8]), c[4] + times_19(c[9])))
 }
+
+private constant_time noalloc fun multiply_reduced(a: field_element, b: field_element): field_element =
+    convolution<false>(a, b)
+
+private constant_time noalloc fun square_reduced(x: field_element): field_element =
+    convolution<true>(x, x)
 
 /** Returns the product of two elements modulo `2^255 - 19`. */
 constant_time noalloc fun mul(left: field_element, right: field_element): field_element =
     multiply_reduced(reduce(left), reduce(right))
 
 /** Returns the square of `value` modulo `2^255 - 19`. */
-constant_time noalloc fun square(value: field_element): field_element {
-    val x = reduce(value)
-    return multiply_reduced(x, x)
-}
+constant_time noalloc fun square(value: field_element): field_element = square_reduced(reduce(value))
 
 // The exponentiation chain supplies the repetition count at instantiation.
 private constant_time noalloc fun square_n<N: int>(x: field_element): field_element {
     var result = x
     for (var i = 0; i < N; i += 1) {
-        result = multiply_reduced(result, result)
+        result = square_reduced(result)
     }
     return result
 }
@@ -139,13 +152,14 @@ private constant_time noalloc fun square_n<N: int>(x: field_element): field_elem
  * Returns the multiplicative inverse of a nonzero element. For zero, returns zero as specified by
  * RFC 7748.
  */
-constant_time noalloc fun invert(value: field_element): field_element {
-    val x = reduce(value)
-    val x2 = multiply_reduced(x, x)
+constant_time noalloc fun invert(value: field_element): field_element = invert_reduced(reduce(value))
+
+private constant_time noalloc fun invert_reduced(x: field_element): field_element {
+    val x2 = square_reduced(x)
     val x9 = multiply_reduced(square_n<2>(x2), x)
     val x11 = multiply_reduced(x9, x2)
     // Each pN below is x^(2^N - 1).
-    val p5 = multiply_reduced(multiply_reduced(x11, x11), x9)
+    val p5 = multiply_reduced(square_reduced(x11), x9)
     val p10 = multiply_reduced(square_n<5>(p5), p5)
     val p20 = multiply_reduced(square_n<10>(p10), p10)
     val p40 = multiply_reduced(square_n<20>(p20), p20)

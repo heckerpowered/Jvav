@@ -2,37 +2,24 @@
 namespace std.io
 
 import std.network.tcp
-import std.network.worker
+import std.network.tcp.events
 import std.concurrency.async
 import std.memory.buffer
 
-class socket_job(val socket: tcp_socket, val data: byte_array, val offset: usize, val count: usize, val reading: bool) {
-    fun run(): async_io_result {
-        if (this.reading) {
-            val part = this.socket.read_some(this.data.writable.subspan(this.offset, this.count))
-            return async_io_result(part.bytes, part.error)
-        }
-        val part = this.socket.write_some(this.data.bytes.subspan(this.offset, this.count))
-        return async_io_result(part.bytes, part.error)
-    }
-}
-
-// The event thread owns admission and explicit close. Keep the byte array
-// and socket alive until the worker has handed back its last byte count.
-private async fun socket_transfer(job: socket_job): awaitable<async_io_result> {
-    if (!job.socket.is_open() || job.offset > job.data.length || job.count > job.data.length - job.offset) return async_io_result(0, -1)
-    if (job.reading ? job.socket.read_pending : job.socket.write_pending) return async_io_result(0, -1)
-    val task = run_network_job(job)
-    if (job.reading) job.socket.read_pending = true
-    else job.socket.write_pending = true
-    discard try? await task
-    if (job.reading) job.socket.read_pending = false
-    else job.socket.write_pending = false
-    return task.result()
+// Keep the socket and allocation alive until the operation has completed.
+async fun socket_transfer<Buffer>(socket: tcp_socket, data: Buffer, offset: usize, count: usize, reading: bool): awaitable<async_io_result> {
+    if (!socket.is_open() || offset > data.bytes.length || count > data.bytes.length - offset) return async_io_result(0, -1)
+    if (reading ? socket.read_pending : socket.write_pending) return async_io_result(0, -1)
+    if (reading) socket.read_pending = true
+    else socket.write_pending = true
+    val result = await transfer_socket(socket, data, offset, count, reading)
+    if (reading) socket.read_pending = false
+    else socket.write_pending = false
+    return result
 }
 
 fun tcp_socket.read_some_async(data: byte_array, offset: usize, count: usize): awaitable<async_io_result> =
-    socket_transfer(socket_job(this, data, offset, count, true))
+    socket_transfer(this, data, offset, count, true)
 
 fun tcp_socket.write_some_async(data: byte_array, offset: usize, count: usize): awaitable<async_io_result> =
-    socket_transfer(socket_job(this, data, offset, count, false))
+    socket_transfer(this, data, offset, count, false)

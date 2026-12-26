@@ -357,6 +357,9 @@ namespace mamba::codegen {
             // one basic block so neither a branch nor a backedge can separate it.
             llvm::SmallPtrSet<llvm::Value*, 8> guards;
             for (auto* call : counters) {
+                // Adaptive settlement may drop the last owner at the store.
+                // Never elide a read guard that spans that exchange.
+                if (call == acquire && !guards.empty()) return;
                 if (call == acquire || call == drop) continue;
                 auto* value = llvm::dyn_cast<llvm::LoadInst>(call->getArgOperand(0));
                 if (!value || value == incoming || !value->getMetadata(class_handle_load) || value->getParent() != call->getParent()) return;

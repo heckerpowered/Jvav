@@ -20,14 +20,23 @@ private fun posix_error(status: isize): file_error {
 
 fun native_open(base: uintptr, name: byte_array, access: fs_access): uintptr {
     var flags = fs_read_flags
-    if (access == fs_access.create) flags = fs_write_flags | fs_exclusive
+    if (access == fs_access.new_directory) {
+        unsafe {
+            val status = __syscall3(fs_mkdir, base, name.bytes.data as uintptr, 0x1c0)
+            if (status < 0) throw posix_error(status)
+        }
+        flags = fs_directory_flags | fs_link_flag
+    }
+    if (access == fs_access.child_file) flags = fs_read_flags | fs_link_flag
+    if (access == fs_access.create || access == fs_access.private_file) flags = fs_write_flags | fs_exclusive
     if (access == fs_access.overwrite) flags = fs_write_flags | fs_truncate
     if (access == fs_access.append) flags = fs_write_flags | fs_append
     if (access == fs_access.directory) flags = fs_directory_flags
     if (access == fs_access.child_directory) flags = fs_directory_flags | fs_link_flag
+    val mode: usize = access == fs_access.private_file ? 0x180 : 0x1b6
     unsafe {
-        var fd = __syscall6(fs_open, base, name.bytes.data as uintptr, flags, 0x1b6, 0, 0)
-        while (fd == -4) fd = __syscall6(fs_open, base, name.bytes.data as uintptr, flags, 0x1b6, 0, 0)
+        var fd = __syscall6(fs_open, base, name.bytes.data as uintptr, flags, mode, 0, 0)
+        while (fd == -4) fd = __syscall6(fs_open, base, name.bytes.data as uintptr, flags, mode, 0, 0)
         if (fd < 0) throw posix_error(fd)
         return fd as uintptr
     }

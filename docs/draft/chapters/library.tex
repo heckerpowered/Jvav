@@ -7,6 +7,8 @@
 
 \pnum The driver includes the sources for imported library namespaces and their dependencies before binding. Explicit input for a bundled namespace replaces the whole bundled namespace. Qualification alone does not request a module. The rules of \clause{basic.import} apply within the resulting compilation.
 
+\note{As a general rule, the Jvav standard library excludes interfaces that parse strings at run time to determine how to perform an operation. The standard library will not provide format string interfaces, whether the strings are parsed at compile time or at run time. The Jvav language permits programs and third-party libraries to define and use format strings.}
+
 \pnum The portable scalar operations require neither a heap nor a stream provider. Native layouts, raw memory, wide text, text views and device access require a supporting target. Target selectors in a synopsis follow \clause{lib.target}. Experimental descriptions, compatibility sources and compiler observations carry their own status.
 
 \end{draftclause}
@@ -16,9 +18,33 @@
 \note{For \code{std.concurrency.async} see \clause{lib.async}. For \code{std.concurrency.coroutine} see \clause{lib.coroutine} and \clause{lib.generator}.}
 \end{draftclause}
 
-\begin{draftclause}{Type queries and reductions}{lib.meta}
+\begin{draftclause}{Type traits}{lib.type.traits}
 
-\pnum The primary template \code{is\_same<T,U>} returns \code{false}. Its partial specialization \code{is\_same<T,T>} returns \code{true}. Aliases preserve type identity. An implicit conversion does not establish identity. \code{pack\_size} counts all types including repeats. For the types following \code{T}, \code{is\_one\_of} tests membership, \code{type\_count} counts matches and \code{type\_index} returns the first zero-based match or $-1$. Empty packs have size zero. \code{value\_sum} and \code{value\_product} use wrapping \code{int} arithmetic with identities zero and one.
+\pnum The transformations in \code{std.type\_traits} are alias templates. \code{conditional<B,T,U>} denotes \code{T} when \code{B} is true and \code{U} otherwise. Both type arguments must be valid. \code{common\_type<T,T>} denotes \code{T}. For different types, \code{common\_type<T,U>} denotes the static type of a conditional expression whose branches dereference a \code{T*} and a \code{U*}. Both pointer types and the expression must be well-formed. Neither branch is evaluated.
+
+\pnum \code{underlying\_type<T>} and \code{element\_type<T>} denote the types described by the corresponding properties in \clause{temp.reflect}. \code{add\_pointer<T>} and \code{add\_optional<T>} form \code{T*} and \code{T?} under the usual type restrictions. \code{remove\_pointer<T>} and \code{remove\_optional<T>} remove one outer pointer or optional layer respectively, preserving \code{T} if the layer does not match. \code{make\_signed<T>} and \code{make\_unsigned<T>} denote signed and unsigned integers of the bit width of the integer or character \code{T}.
+
+\pnum In \code{std.type\_traits}, the primary template \code{is\_same<T,U>} returns \code{false}. Its partial specialization \code{is\_same<T,T>} returns \code{true}. Aliases preserve type identity. An implicit conversion does not establish identity. \code{is\_one\_of<T, Types...>} returns true if at least one type in the pack is identical to \code{T}.
+
+\pnum The type queries in \code{std.type\_traits} are \code{consteval} predicates. Classification follows \clause{temp.reflect}. A distinct type is a scalar and retains its own category, including when its underlying type is an integer. Characters are unsigned. Floating-point types are signed. \code{is\_array} includes both fixed and dynamic arrays. \code{is\_enum} includes both ordinary and data enumerations.
+
+\pnum Copy and move constructibility require a complete non-void type and an operation that is not deleted. These queries grant no access. The corresponding trivial construction and destruction predicates require a trivial operation. \code{is\_trivially\_copyable} requires trivial copy construction and destruction and excludes stored references throughout the value. Padding is permitted.
+
+\pnum \code{is\_standard\_layout} holds for scalars, fixed arrays of standard-layout elements, and complete structs and unions with no base or virtual dispatch whose non-static fields all have standard layout and none of which are references. Field visibility does not affect this predicate.
+
+\pnum \code{has\_padding} tests for unused storage bits, including alignment gaps, tail padding, padding within subobjects and storage unused by a union or data enumeration alternative. It is false for types without storage. \code{has\_unique\_object\_representations} requires nonzero storage, trivial copyability and no padding. It accepts non-floating scalars, testing the underlying type for distinct values, fixed arrays of qualifying elements and standard-layout structs whose non-static fields all qualify. The guarantee concerns equality of stored values independently of overloaded operators. None of these properties guarantees atomic access.
+
+\pnum \code{is\_trivially\_relocatable} requires nonzero storage, trivial move construction and destruction, and no stored references. After transferring the representation to fresh, suitably aligned storage, the source lifetime ends without a second destruction. This property does not authorize duplication.
+
+\pnum \code{is\_zero\_initializable} tests whether all-zero storage represents a valid initial value. It accepts non-function scalars, absent optionals, fixed arrays of qualifying elements and trivially copyable, nonpolymorphic structs with a field-wise constructor whose stored fields qualify. An ordinary enum has ordinal zero for its first member. The property does not prescribe the result of a default constructor.
+
+\pnum \code{is\_bit\_castable<From, To>} requires identical nonzero sizes, standard layout, trivial copyability and no padding. It excludes function types and top-level fixed arrays. These three traits conservatively exclude interval-constrained scalars. For different types, the bit cast also requires public stored fields recursively. Both sides permit integers, characters, floating-point values, their distinct types, and structs and array fields composed of these types. The source additionally permits booleans and ordinary enums. Each destination struct must have a field-wise constructor (\clause{temp.reflect}).
+
+\end{draftclause}
+
+\begin{draftclause}{Parameter packs and reductions}{lib.meta}
+
+\pnum In \code{std.meta}, \code{pack\_size} counts all types including repeats. For the types following \code{T}, \code{type\_count} counts exact matches and \code{type\_index} returns the first zero-based match or $-1$. Type identity follows \clause{lib.type.traits}. Empty packs have size zero. \code{value\_sum} and \code{value\_product} use wrapping \code{int} arithmetic with identities zero and one.
 
 \pnum \code{min\_of} and \code{max\_of} retain the first extremum. Each subsequent element must support comparison and assignment to the accumulator. \code{sum} and \code{product} fold left. All four require a first argument and return its type. A pack of $n$ values takes $n-1$ comparisons or arithmetic operations. \code{all} and \code{any} combine evaluated arguments in order. Their empty results are true and false respectively.
 
@@ -54,7 +80,7 @@ struct point(val x: int, val y: int) {
 
 \pnum In \code{std.collections}, the associated cursor type of \code{iterable<T>} is the result of \code{iterator()}. A cursor must provide \code{has\_next(): bool} and \code{next(): T}. Array and span cursors traverse increasing indices. Borrowed storage must remain valid throughout traversal.
 
-\pnum For an iterable object, \code{for (x in source)} evaluates \code{source} once and calls \code{iterator()} once. Test \code{has\_next()} before each iteration and exit on false. Otherwise call \code{next()} once, bind its result to the read-only local x for that iteration and execute the body. A \code{continue} resumes at the test. A \code{break} ends the loop.
+\pnum For an iterable object, \code{for (x in source)} evaluates \code{source} once and calls \code{iterator()} once. The iteration operations use ordinary member-call lookup, including eligible free functions. Test \code{has\_next()} before each iteration and exit on false. Otherwise call \code{next()} once, bind its result to the read-only local x for that iteration and execute the body. A \code{continue} resumes at the test. A \code{break} ends the loop.
 
 \pnum An interface default may declare one \code{inline} unary callback. A trailing block contains one expression. Its argument is named \code{it} or the explicit name before the arrow. The callback borrows caller variables synchronously. It may only be invoked directly and cannot be stored or returned. A void callback discards the expression result.
 
@@ -292,6 +318,10 @@ fun main(): int {
 \begin{draftclause}{Byte operations and termination}{lib.bytes}
 
 \pnum For \code{count} bytes each source must be readable and each destination writable. Zero permits null pointers. \code{copy\_bytes} requires disjoint ranges. \code{move\_bytes} permits overlap and has the effect of saving all source bytes before writing. \code{fill\_bytes} repeats one byte. \code{compare\_bytes} compares unsigned bytes, returning $-1$ or 1 at the first difference and zero for equality. Each operation takes at most linear time and uses constant auxiliary storage.
+
+\pnum In \code{std.memory}, \code{byte\_value<T>} denotes \code{is\_bit\_castable<T,T>()} (\clause{lib.type.traits}). Given a value of type \code{From}, \code{bit\_cast<To>} requires \code{is\_bit\_castable<From,To>()}. It preserves all bits in native byte order. The unsafe \code{bit\_cast\_unchecked<To>} requires two byte values of equal size. The caller must ensure a valid destination representation, including any lifetime and access invariants.
+
+\pnum The unsafe functions \code{read\_unaligned<T>} and \code{write\_unaligned} transfer exactly \code{sizeof(T)} bytes for a byte value \code{T}. The caller supplies a readable or writable range starting at the given byte address, with no further alignment requirement. A read requires a valid representation of \code{T}. A write must preserve the destination object's invariants. Neither operation changes byte order or provides atomic or volatile access.
 
 \pnum \code{fastfail()} invokes \code{\_\_fastfail()} and traps immediately. It does not unwind, run cleanup or flush pending output.
 

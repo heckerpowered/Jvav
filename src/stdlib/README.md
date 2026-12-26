@@ -12,9 +12,19 @@ Import [`std.concurrency.async`](concurrency/async.jvav) for [asynchronous tasks
 
 Use `await task` to wait for completion. To inspect a task without suspending, check `task.done()` first. Once it returns true, `task.result()` returns the value or rethrows the stored exception. A successful `awaitable<void>` returns normally. Reading a pending result traps. Neither a read nor an await consumes the shared outcome.
 
+For a struct result, each `await` or `result()` on an `awaitable<T>` and each `result()` on a `coroutine<T>` returns a copy. A copy constructor can throw without changing the stored outcome. Both `generator<T>` and `async_generator<T>` support move-only structs. Each `next()` transfers one buffered value to its caller. These four forms require a struct without reference fields.
+
 Import [`std.concurrency.thread`](concurrency/thread.jvav) to [start a native thread](#native-threads) and join it synchronously or asynchronously.
 
 Import [`std.concurrency.coroutine`](concurrency/coroutine.jvav) for manual `coroutine<T>` handles and reusable `generator<T>` sources. See `[stmt.yield]`, `[lib.coroutine]` and `[lib.generator]` in the [draft](../../docs/draft/J0001R1.pdf) for suspension, iteration and cleanup.
+
+## Strings as data
+
+The Jvav standard library generally avoids interfaces that parse a string at run time to decide how an operation should work. It will not support format strings, even when they could be parsed at compile time. The language allows applications and third-party libraries to implement and use them.
+
+Pass text and typed values in order. For example, [`format("id={}", 42)`](#building-strings) returns `"id={}42"`. Use `format("id=", 42)` for `"id=42"` or `format("id=0x", hex(42))` for `"id=0x2a"`. The same rule applies to [`print` and `println`](#printing-a-sequence-of-values).
+
+The library still parses input data. For example, [`scan(input, hex(ref address))`](#scanning-fields-and-lines) reads hexadecimal digits from the input. The argument `hex(ref address)` selects the conversion. [`json.parse(text)`](#json) reads a JSON document.
 
 ## Use a library function
 
@@ -50,6 +60,7 @@ Import each namespace you use. For example, `std.collections` makes containers a
 | Task | Import |
 | --- | --- |
 | Search strings or views, classify ASCII characters, validate UTF-8 | [`std.text`](text/view.jvav), [`std.text.ascii`](text/ascii_operations.jvav), [`std.text.utf8`](text/utf8.jvav) |
+| Normalize text or iterate extended grapheme clusters | [`std.text.unicode`](text/unicode/unicode.jvav) |
 | Encode text or binary data, store bytes, parse and generate UUIDs | [`std.text.encoding`](text/encoding.jvav), [`std.memory.buffer`](memory/buffer.jvav), [`std.utility.uuid`](utility/uuid.jvav) |
 | Convert numbers, manipulate bits, generate simulation data | [`std.math`](math/conversion.jvav), [`std.math.bit`](math/bit.jvav), [`std.math.random`](math/random.jvav) |
 | Compute with complex numbers or sample ordered ranges | [`std.math.complex`](math/complex.jvav), [`std.algorithm`](algorithm/ordering.jvav) |
@@ -67,12 +78,17 @@ Import each namespace you use. For example, `std.collections` makes containers a
 | Exchange datagrams or WebSocket messages | [`std.network.udp`](network/udp/socket.jvav), [`std.network.websocket`](network/websocket/client.jvav) |
 | Compose paths, read and write files, traverse directories | [`std.io.filesystem`](#filesystem) |
 | Start a program, capture output or wait for exit | [`std.system.process`](#child-processes) |
-| Compress bytes or load a native library | [`std.io.compression`](io/compression/codec.jvav), [`std.system.dynamic_library`](system/dynamic_library/library.jvav) |
+| Compress streams or read and write ZIP entries | [`std.io.compression`](#compression), [`std.io.archive`](#zip-archives) |
+| Wait for process signals or load a native library | [`std.system.signal`](#system-signals), [`std.system.dynamic_library`](system/dynamic_library/library.jvav) |
 | Work with managed results or caller-provided buffers | [`std.cryptography`](cryptography/README.md), [`std.cryptography.primitives`](cryptography/primitives/README.md) and its algorithm modules |
 
 See [native sysroots](../../docs/native-sysroots.md) for the generated POSIX headers, Android NDK APIs, Apple Mach APIs and UEFI tables.
 
 The [WDK bindings](system/windows/wdk/) use `std.system.windows.wdk.<header>`. Import `wdm` for `DRIVER_OBJECT`, `ntddk` for contiguous memory routines and `ntstatus` for status constants. See the [driver project](../../examples/virtualization-driver/).
+
+For a bounded 16-bit guest in a Windows x64 driver, import [`std.system.windows.virtualization`](system/windows/virtualization/real_mode.jvav) and compile with `--cpu-features vmx,svm` in Lakers. Call `run_real_mode(value)` to verify a single AX round trip on Intel VMX or AMD SVM. On AMD with nested paging and NX, the [sequence overload](../../examples/virtualization-driver/vm_roundtrip/src/jvx.jvav) also accepts 1–16 `ax_instruction(opcode, result)` entries and an equally sized writable span of 16-bit words. The library emits a fixed guest program, checks its exits and copies back its stores only on success. Reusing an opcode with different results in one run is invalid.
+
+Both calls are unsafe, synchronous and return `NTSTATUS`. Serialize them on a dedicated test system at `PASSIVE_LEVEL`. The library pins the calling thread and temporarily masks interrupts during execution. The [hardware restrictions](../../examples/virtualization-driver/README.md#limits) apply even when the processor reports virtualization support.
 
 [`std.system.windows`](system/windows/types.jvav) defines Windows types for x64 and ARM64. Import a [header module](system/windows/headers/) such as `std.system.windows.fileapi` for `fileapi.h`. You can also use [`std.system.windows.kernel32`](system/windows/kernel32.jvav), [`std.system.windows.user32`](system/windows/user32.jvav) or [`std.system.windows.ntdll`](system/windows/ntdll.jvav) for the APIs you use. See the [Windows sysroot guide](../../docs/windows-sysroot.md).
 
@@ -656,6 +672,15 @@ fun encode_fields(line: string_view): string {
 
 Use `std.text.ascii` for `is_ascii(text)` and case comparison with `equals_ignore_case`. Non-ASCII bytes compare exactly. In `std.text.utf8`, `code_point_at(text, offset)` takes a byte offset and returns null at the end or inside a scalar. `code_points(text)` retains a snapshot for repeated traversal. `code_point_count` counts combining marks separately. `encode_scalar(dst, value)` returns zero and preserves the destination if the scalar is invalid or space is insufficient.
 
+Import [`std.text.unicode`](text/unicode/unicode.jvav) to normalize UTF-8 or traverse extended grapheme clusters. `normalize(text)` defaults to NFC. Pass `normalization_form.nfd`, `nfkc` or `nfkd` for other forms. Compatibility forms can change distinctions such as full-width versus ordinary letters. `graphemes(text)` takes a snapshot and yields an owned string for each cluster. A combining sequence or a joined emoji can form one cluster even when it contains several scalars. Cluster count does not determine terminal column width.
+
+```jvav
+val composed = normalize("é")
+for (cluster in graphemes("é👩🏽‍💻")) println(cluster)
+```
+
+The [Unicode 17.0 data](text/unicode/LICENSE) is included in the module. The application does not link ICU. To regenerate the tables, run `python3 tools/unicode/generate.py /path/to/libicuuc` with an ICU 78 shared library that exports versioned symbols.
+
 [`byte_array(length)`](memory/buffer.jvav) initializes all bytes to zero. Copies share the allocation. Keep the owner alive while using its read-only `bytes` or mutable `writable` span. Use `byte_array.copy_from(span)` for independent storage.
 
 [`std.text.encoding`](text/encoding.jvav) provides [RFC 4648](https://www.rfc-editor.org/rfc/rfc4648.html) encodings through `hex_encoding`, `base64` and `base64url`. Each has `encode` and `decode`. Standard Base64 requires canonical padding. The URL form omits padding. Both reject whitespace and nonzero unused bits. Use `decode_utf8(bytes)` for untrusted data. Invalid input raises `encoding_error.invalid_unicode`. UTF-16 and UTF-32 conversions default to little endian. Set `big_endian: true` for big endian. A byte order mark is ordinary content.
@@ -927,6 +952,140 @@ For streaming, keep one [`compressor`](io/compression/deflate.jvav) or `decompre
 - On `need_input`, supply more input. On `need_output`, supply more output space and resubmit the unconsumed input, even if empty. A short workspace reports `workspace_too_small` without advancing the stream.
 - On `finished`, a streaming decoder leaves any following bytes unconsumed. Start a fresh decoder for another gzip member. Discard partial output on error. The [zlib](https://www.rfc-editor.org/rfc/rfc1950.html) and [gzip](https://www.rfc-editor.org/rfc/rfc1952.html) checksums can only be verified at the end.
 
+### Stream adapters
+
+Import `std.io` and `std.io.compression`. Add `std.concurrency.async` for asynchronous devices. The [stream adapters](io/compression/streams.extension.jvav) keep bounded working storage and leave both devices open. Call `finish()` or `await finish_async()` to emit the last block and checksum. Dropping a writer discards any buffered output. Flushing or closing the destination is a separate operation.
+
+Use `gzip_output_stream`, `zlib_output_stream` or `raw_deflate_output_stream` to compress writes. The matching `*_input_stream` functions decompress reads. When the format is chosen at runtime, `compress_to(destination, format)` returns a `compression_output_stream<Output>` and `decompress_from(source, format)` returns a `decompression_input_stream<Input>`. Both default to zlib.
+
+```jvav
+val writer = gzip_output_stream(destination, level: 9)
+val result = writer.transmit(source)
+if (result.error != 0) throw stream_error.write_failed
+writer.finish()
+```
+
+`transmit` uses the remaining size of a sized input. Use `transmit_to_end` for an unknown length. The transfer count and write cursor track uncompressed bytes. If the destination accepts a prefix and reports an error, the writer retains the unwritten compressed suffix. Resume from the reported input position. Once finishing starts, retry only `finish`. Repeated successful finishes do not emit more bytes.
+
+```jvav
+val reader = gzip_input_stream(source, limit: 16777216)
+val decoded = await destination.transmit_to_end_async(reader)
+```
+
+One reader decodes one stream or gzip member. The default decoded limit is 8 MiB. Read through EOF to verify the checksum before trusting output. On failure discard partial output and inspect `reader.status` for the codec result. After EOF, `reader.take_remaining()` returns the already buffered bytes of the next message once. Consume them before reading further from the original device. Overlapping operations on one adapter fail. Async operations retain their storage through completion.
+
+## ZIP archives
+
+[`std.io.archive`](io/archive/zip.jvav) reads and writes single-disk [ZIP and ZIP64](https://pkware.cachefly.net/webdocs/casestudies/APPNOTE.TXT) with stored and raw DEFLATE entries. The writer automatically selects ZIP64 for large sizes, offsets or entry counts. Pass `zip64: true` to force it. Names are unique, relative, slash-separated paths. Unmarked names must be ASCII. Traditional ZipCrypto, split archives and other compression methods are unsupported.
+
+On macOS, Linux and Windows, compress a single file or the contents of a directory and extract to a directory as follows.
+
+```jvav
+import std.io.archive
+
+fun main(): int {
+    zip_archive.compress("src", "project.zip", level: 9, workers: 4)
+    zip_archive.extract("project.zip", "output")
+    return 0
+}
+```
+
+Use `add_directory` to keep the source directory name, or pass `prefix: ""` to omit it. Passing `recursive: false` skips subdirectories. File contents are mapped and compressed at save time. Keep mapped files unchanged while the archive or any entry references them. `open_file` also uses a mapping for random access to the central directory.
+
+```jvav
+val archive = zip_archive()
+archive.comment = "Source distribution"
+archive.add_file("README.md", "docs/README.md", comment: "Start here")
+archive.add_directory("src")
+archive.save("release.zip", level: 6, password: password)
+val loaded = zip_archive.open_file("release.zip", password: password)
+loaded.extract_to("release")
+```
+
+The destination archive must be new. Extraction creates missing directories under a trusted destination and refuses to follow child links or replace existing files. Each file is written to an exclusive temporary sibling and renamed after validation and close. On failure or cancellation, earlier completed files and directories remain. The default limit on the sum of decoded sizes is **64 MiB**. Increase `limit` explicitly in bytes for larger inputs, including ZIP64.
+
+File and directory modification times use whole Unix seconds. The writer stores a UTC DOS timestamp and an extended timestamp where representable. The reader interprets DOS-only dates as UTC. Unix permissions contain only the low nine rwx bits. Extraction applies directory metadata only to newly created directories. Comments are UTF-8, up to 65,535 bytes per entry or archive. Unrelated extra fields are discarded.
+
+### Memory and streams
+
+```jvav
+val archive = zip_archive()
+archive.add("docs/readme.txt", "Hello".as_bytes(), level: 9)
+archive.add("empty", "".as_bytes(), zip_method.stored)
+val encoded = archive.encode()
+val loaded = zip_archive.open(encoded.bytes)
+val content = loaded.find("docs/readme.txt")!!.read()
+```
+
+DEFLATE accepts levels 0 through 9. The default `-1` selects level 6. Omit the level for `zip_method.stored`. The level on `add` applies immediately. The level on `save` or `encode` applies to pending mapped files. Previously encoded entries keep their compression.
+
+`open` copies the input and checks the directory and local headers. Inspect `count` and `entry(index)` in directory order or use `find(name)`, which returns null for an absent entry.
+
+Use [`zip_output_stream(destination)`](io/archive/writer.jvav) for forward-only output. The destination stays open. Each entry accepts uncompressed bytes. Only one entry may be open at a time. A receiver block finishes the entry on return. Finish the archive once to write the central directory.
+
+```jvav
+val zip = zip_output_stream(destination)
+zip.entry("hello.txt") { println("Hello ", 42) }
+val data = zip.entry("data.bin", method: zip_method.stored)
+val copied = transmit(data, input)
+if (copied.error != 0) throw stream_error.read_failed
+data.finish()
+zip.finish()
+```
+
+The manual form returns a `zip_entry_output_stream<Output>`. Copies share its state. Repeating a successful entry `finish()` is harmless. Later writes fail. The optional `size` specifies the exact uncompressed byte count. Omitting it reserves ZIP64 fields. Use `zip.add_stream(name, input)` to consume an input to EOF in one call.
+
+For a scoped archive, `zip_to` finishes both levels. An exception in either receiver propagates immediately to the caller. Later entries are skipped and the central directory is left unwritten. Check the result of a manual transfer for source errors. Discard partial output after an error. Closing or dropping the destination does not finalize the archive.
+
+```jvav
+zip_to(destination) {
+    entry("hello.txt") { println("Hello World") }
+    entry("version.txt", method: zip_method.stored) { print(1) }
+}
+```
+
+Open a [`zip_entry_input_stream`](io/archive/zip.jvav) to decode incrementally. Each open starts at byte zero and retains the backing storage. Copies share a cursor. `remaining()` counts uncompressed bytes, so `transmit` can copy the unread suffix.
+
+```jvav
+val archive = zip_archive.open_file("project.zip")
+val input = archive.find("hello.txt")!!.open_stream()
+val result = transmit(output, input)
+if (result.error != 0) throw stream_error.read_failed
+```
+
+Encrypted entries are authenticated before `open_stream` returns. Size and applicable CRC checks complete on the last read, or at open for empty entries. An early stop leaves those checks incomplete. After a read error inspect `input.failure` and discard any provisional output. `entry.write_to(output)` also decodes in blocks. Use `extract_to` for per-file publication after validation.
+
+### Async operations and progress
+
+`compress_async`, `extract_async`, `save_async` and `extract_to_async` run the blocking operation on a worker thread. Keep the archive and its inputs stable until completion. Compression preserves entry order. The default `workers: 1` uses streaming compression. With 2–256 workers, batches of mapped DEFLATE files up to 8 MiB each can compress in parallel. Larger files stream sequentially.
+
+```jvav
+val progress = zip_progress()
+val task = zip_archive.compress_async("src", "project.zip", workers: 4, progress: progress, token: token)
+await task
+println(progress.entries, " entries, ", progress.bytes, " bytes")
+```
+
+Pass a fresh progress object per operation. Its atomic counters report uncompressed bytes and processed entries, including directories. They do not guarantee publication. Call `progress.cancel()` from any thread, or cancel the async token on its event loop. Cancellation is cooperative and waits for active workers to finish. Synchronous cancellation raises `zip_error.cancelled` and asynchronous cancellation raises `async_error.cancelled`. A cancellation arriving after commit cannot undo a completed operation.
+
+### Passwords
+
+Pass a nonempty string to `encode` to protect all unencrypted files, or supply a password to `add` for an individual file. Re-encoding copies existing encrypted entries unchanged, even when the default password changes.
+
+```jvav
+val archive = zip_archive()
+archive.add("notes.txt", notes.as_bytes())
+archive.add("private.txt", private_notes.as_bytes(), password: separate_password)
+val encoded = archive.encode(password: password)
+val loaded = zip_archive.open(encoded.bytes, password: password)
+val notes_bytes = loaded.find("notes.txt")!!.read()
+val private_bytes = loaded.find("private.txt")!!.read(password: separate_password)
+```
+
+New encryption uses [WinZip AES](https://www.winzip.com/en/support/aes-encryption/) AE-2 with AES-256 and a fresh salt per file. It requires system randomness and throws `zip_error.random_failed` if unavailable, including on freestanding targets. Passwords use UTF-8 bytes. File names, sizes and directory metadata remain visible and are outside the ciphertext authentication check.
+
+The reader accepts AE-1 and AE-2 with AES-128, AES-192 or AES-256. You can list entries and inspect `entry.encrypted` without a password. `read` uses its explicit password or the default from `open`. A missing password for an encrypted entry raises `zip_error.password_required`. A wrong password or failed authentication raises `zip_error.authentication_failed` before decompression. Retry with a different password on the same entry. Every read checks the decoded size before returning an independent byte array. Plain and AE-1 entries also check CRC-32.
+
 ## Native threads
 
 On macOS, Linux and Windows, `thread { ... }` starts a native thread immediately. The last expression of the inline lambda determines the result type. Use `thread<void>` for work with no result.
@@ -952,7 +1111,7 @@ async fun main(): awaitable<int> {
 
 ## Asynchronous tasks
 
-An `awaitable<T>` can be awaited directly. Other types can provide a member `operator await()` or a free `operator await(value: T)` returning an `awaitable`. The compiler evaluates the operand and calls the adapter once per use. An exception raised by the adapter occurs immediately. A task failure is observed when reading the result.
+An `awaitable<T>` can be awaited directly. Other types can provide a member `operator await()` or a free `operator await(value: T)` returning an `awaitable`. The compiler evaluates the operand and calls the adapter once per use. A by-value parameter declared as `awaitable<T>` accepts the same adaptation before template deduction. Passing the handle does not suspend the caller. An exception raised by the adapter occurs immediately. A task failure is observed when reading the result.
 
 ```jvav
 import std.concurrency.async
@@ -1108,7 +1267,7 @@ async fun main() {
 
 The example prints 10 and 20 on separate lines. Moving the sender into `produce` transfers the last sending handle. When the producer returns or throws, its handle is released. The loop drains the buffer and ends normally. A direct `pop_async()` on the drained queue raises `async_error.closed`. Await the producer separately to observe any failure.
 
-Each queue cursor competes with direct readers and other cursors in FIFO order. A successful check reserves one value for that cursor. Repeated checks keep the same reservation. Finish each check before starting another on the same cursor. For structure elements, use a binding such as `for await ((x, y) in points)`. The cursor returns the structure synchronously through `next()`, so the element does not need to be a supported `awaitable<T>` result. Direct `pop_async()` still has that restriction.
+Each queue cursor competes with direct readers and other cursors in FIFO order. A successful check reserves one value for that cursor. Repeated checks keep the same reservation. Finish each check before starting another on the same cursor. For structure elements, use a binding such as `for await ((x, y) in points)`. For a copyable struct without reference fields, you can also use `val point = await receiver.pop_async()`. Reading that same task again copies the reserved value without removing another item from the queue.
 
 - Each copy keeps its end alive. Pass an endpoint to an async function. The pair is a structure and cannot be an async parameter. Keeping the pair in a local retains both endpoints, even after destructuring that local.
 - Releasing the last sender rejects pending and future pushes. Buffered values remain readable while `receiver.closed()` is true. For early shutdown across all sender copies, call `sender.close()` once or repeatedly.
@@ -1167,6 +1326,21 @@ zone.transition(timestamp.from_unix_seconds(0), utc_offset(3600))
 Supply transitions in chronological order. The zone name identifies this rule set and does not load a system database. `zone.resolve(local)` reports `calendar_error.skipped_time` for a gap and `calendar_error.repeated_time` for an overlap. A `zoned_date_time(point, zone)` identifies a unique instant.
 
 `1.weeks` advances exactly 604800 seconds. `1.calendar_weeks` keeps the local clock reading seven dates later. The same distinction applies to `days` and `calendar_days`. Month and year arithmetic clamps the day to the last valid day of the destination month.
+
+## System signals
+
+Import [`std.system.signal`](system/signal/signal.jvav) and `std.concurrency.async`. Construct one `signal_listener` per process and keep it alive on the waiting scheduler. On macOS and Linux it intercepts SIGINT and SIGTERM as `system_signal.interrupt` and `system_signal.terminate`. On Windows consoles it handles Ctrl+C and Ctrl+Break as `interrupt` and `control_break`. Forced process termination cannot be awaited.
+
+```jvav
+val signals = signal_listener()
+val running = server.run_async { get("/") { text("ready") } }
+discard await signals.wait_async()
+signals.close()
+await server.stop_async()
+await running
+```
+
+The native callback only notifies the scheduler. Repeated notifications may coalesce. Use `try_receive()` to poll or `wait_async(token)` for a cancellable wait. A second simultaneous wait raises `signal_error.busy`. Cancellation leaves the subscription installed. Closing or releasing the last listener restores the previous handlers and wakes any outstanding waiter with `signal_error.closed`.
 
 ## Child processes
 
@@ -1712,16 +1886,16 @@ Call `arguments()` from `main` or later. [POSIX startup](system/arguments_posix.
 
 ## DNS and TLS
 
-Import [`std.network`](network/README.md) for blocking HTTP, HTTPS, TLS and name resolution on hosted native targets. The default TLS 1.3 profile requires X25519MLKEM768. See [trust configuration and compatibility](network/README.md#reuse-configuration) before choosing a server.
+Import [`std.network`](network/README.md) for synchronous and asynchronous HTTP and HTTPS requests, TLS and name resolution on hosted native targets. The default TLS 1.3 profile requires X25519MLKEM768. See [trust configuration and compatibility](network/README.md#reuse-configuration) before choosing a server.
 
 ```jvav
 import std.network
 
-fun download(url: string_view): string = try https.get_string(url)
+fun download(host: string_view): string = https(host).get_string()
 fun resolve_name(host: string_view): string = try dns.resolve(host)
 ```
 
-Use `http.get` for an explicit plain HTTP URL, `https.get` to inspect HTTPS status and headers, `http_client` for private roots and per-client limits, or `tls_client.connect` to run your own application protocol. [Examples and error handling](network/README.md) cover both client and server code.
+Use `await https(host).get_string_async()` for an asynchronous download or `await url.parse(input).get_async()` for a full response from an absolute URL. Use `http(host)` for plain HTTP, `http_client` for private roots and per-client limits, or `tls_client.connect` for your own application protocol. [Examples and error handling](network/README.md) cover both client and server code.
 
 [`std.network.dns`](network/dns.jvav) encodes an IN A or AAAA query and extracts packed addresses from a matching response. Hosted programs can generate a transaction ID with system entropy and exchange a message over [UDP or TCP](network/dns_hosted.jvav). [`std.network.hostname`](network/hostname.jvav) checks ASCII host names. [`std.network.wire`](network/wire.jvav) provides bounded, network-byte-order cursors and offsets into caller-owned input.
 

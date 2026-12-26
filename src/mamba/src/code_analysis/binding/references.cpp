@@ -71,6 +71,8 @@ namespace mamba::detail {
                         local = true;
                         continue;
                     }
+                    // An empty optional carries no embedded loan.
+                    if (!slot && std::holds_alternative<null_expression>(syntax)) continue;
                     if (projection(node, *bound)) continue;
                     const auto id = file.symbol_for(node);
                     if (const auto* group = std::get_if<parenthesized_expression>(&syntax)) {
@@ -571,7 +573,7 @@ namespace mamba::detail {
         check_borrow_requirements(context, restrictions, sites, {}, worker_count);
     }
 
-    void check_borrow_requirements(compilation_context& context, const restricted_copies& restrictions, std::vector<borrow_sites>& sites, std::optional<std::size_t> changed, std::size_t worker_count) {
+    void check_borrow_requirements(compilation_context& context, const restricted_copies& restrictions, std::vector<borrow_sites>& sites, lifetime_scope scope, std::size_t worker_count) {
         std::vector<reference_analysis> analyses;
         analyses.reserve(context.files.size());
         sites.resize(context.files.size());
@@ -583,8 +585,10 @@ namespace mamba::detail {
             sites[i] = {};
             analyses[i].collect_requirements(sites[i]);
         };
-        if (changed) collect(*changed);
-        else for_each_file(context, worker_count, collect);
+        if (scope.consumer) {
+            for (std::size_t i = 0; i < analyses.size(); ++i)
+                if (scope.includes(i)) collect(i);
+        } else for_each_file(context, worker_count, collect);
         reference_analysis::requirements work{ restrictions, {}, {}, {} };
         for (std::size_t i = 0; i < analyses.size(); ++i)
             analyses[i].connect_requirements(work, sites[i]);
@@ -599,11 +603,11 @@ namespace mamba::detail {
         check_references(context, {});
     }
 
-    void check_references(compilation_context& context, std::optional<std::size_t> changed_file) {
+    void check_references(compilation_context& context, lifetime_scope scope) {
         // A struct nested in a heap object must not extend a scoped loan.
         // Check after specialization, when inferred field types are available.
         for (const auto& record : context.declarations.native_types) {
-            if (changed_file && record.file_index != *changed_file) continue;
+            if (!scope.includes(record.file_index)) continue;
             if (record.fields.empty() || record.closure_environment || record.file_index >= context.files.size()) continue;
             auto& file = context.files[record.file_index];
             const auto& tree = file.syntax.tree;
@@ -617,7 +621,7 @@ namespace mamba::detail {
 
         std::vector<reference_analysis> analyses;
         for (std::size_t i = 0; i < context.files.size(); ++i)
-            if (!changed_file || i == *changed_file) analyses.emplace_back(context, context.files[i]).collect_results();
+            if (scope.includes(i)) analyses.emplace_back(context, context.files[i]).collect_results();
         bool changed;
         do {
             changed = false;

@@ -40,6 +40,7 @@ extern "system" {
     fun send(fd: uintptr, data: view uint8*, bytes: int, flags: int): int
     /** Disables sending, receiving or both according to `mode`. */
     fun shutdown(fd: uintptr, mode: int): int
+    fun CancelIoEx(handle: uintptr, operation: void*): int
     /** Releases a Winsock socket. Zero indicates success. */
     fun closesocket(fd: uintptr): int
 }
@@ -87,7 +88,7 @@ unsafe noexcept fun open_socket(peer: uint8*, length: int, handle: uintptr*, bou
     var family = 2
     if (length == 28) family = inet6_family
     unsafe {
-        val fd = WSASocketW(family, 1, 6, null, 0, 128)
+        val fd = WSASocketW(family, 1, 6, null, 0, 0x81)
         if (fd == ~(0 as uintptr)) return fail_socket(fd, WSAGetLastError())
         if (SetHandleInformation(fd, 1, 0) == 0) return fail_socket(fd, GetLastError() as int)
         if (bound == null) {
@@ -150,6 +151,14 @@ unsafe noexcept fun jvav_tcp_write(handle: uintptr, data: view uint8*, count: us
         if (n == 0 && count != 0) return 10054
         *sent = n as usize
         return 0
+    }
+}
+
+// Keep the socket and its OVERLAPPED storage alive until completion.
+noexcept fun jvav_tcp_interrupt(handle: uintptr) {
+    unsafe {
+        discard shutdown(handle, 2)
+        discard CancelIoEx(handle, null)
     }
 }
 

@@ -38,6 +38,13 @@ async function pack() {
     });
     const llvmLicense = fs.readFileSync('../stdlib/intrinsic/LLVM-LICENSE.txt', 'utf8');
     const licenses = [notices(Object.keys(bundle.metafile.inputs)), 'LLVM', llvmLicense];
+    const reference = 'stdlib/system/windows/reference';
+    const destination = path.join('dist', reference);
+    fs.mkdirSync(destination, { recursive: true });
+    for (const name of ['microsoft.jvd', 'Microsoft-NOTICE.txt']) {
+        fs.copyFileSync(path.join('..', reference, name), path.join(destination, name));
+    }
+    licenses.push(fs.readFileSync(path.join(destination, 'Microsoft-NOTICE.txt'), 'utf8'));
     // A checkout shared with WSL can contain tools from both hosts.
     for (const name of ['lsp', 'mamba', 'lakers', 'heli']) {
         fs.rmSync(path.join('dist', windows ? name : name + '.exe'), { force: true });

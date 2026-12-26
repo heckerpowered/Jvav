@@ -1,0 +1,24 @@
+#if !target.windows || !target.x86_64
+#error "Build vm_roundtrip for x86_64_windows"
+#endif
+
+import std.system.windows
+import std.system.windows.virtualization
+import std.system.windows.wdk.ntdef
+import std.system.windows.wdk.ntstatus
+import std.system.windows.wdk.wdm
+import std.system.windows.wdk.ntddk
+
+// The guest and all hardware state are gone before DriverEntry returns.
+fun unload(driver: DRIVER_OBJECT*) {}
+
+fun DriverEntry(driver: DRIVER_OBJECT*, registry_path: UNICODE_STRING*): NTSTATUS {
+    unsafe {
+        var suffix = UNICODE_STRING(0, 0, null)
+        RtlInitUnicodeString(&suffix, cu"\\Services\\JvavVmJvx")
+        val demo = RtlSuffixUnicodeString(&suffix, registry_path, 1) != 0
+        val status = demo ? boot() : run_real_mode(0x4a56)
+        if (status == STATUS_SUCCESS) driver.DriverUnload = unload
+        return status
+    }
+}

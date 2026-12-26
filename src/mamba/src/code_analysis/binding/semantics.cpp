@@ -5,6 +5,7 @@
 #include <code_analysis/binding/value_sources.h>
 #include <code_analysis/assembly.h>
 #include <messages.h>
+#include "type_constraints.h"
 
 #include <code_analysis/binding/operators.h>
 #include <code_analysis/flow/lowering.h>
@@ -315,6 +316,41 @@ namespace mamba::detail {
         // The positive magnitude in -2147483648 cannot itself fit in int.
         constexpr auto minimum_magnitude = std::uint64_t{ 1 } << 31;
 
+        bound_expression literal_value(std::span<const syntax_node> nodes, std::string_view source, node_id node, const literal_expression& literal) {
+            if (literal.c_string) {
+                const auto unit = literal.string_width == 8 ? char8 : literal.string_width == 16 ? char16 : char32;
+                return { pointer_to(unit, 1), prvalue, std::make_shared<const std::string>(std::get<std::string>(literal.value)) };
+            }
+            if (const auto* ch = std::get_if<character_value>(&literal.value)) {
+                const auto type = type_of(literal);
+                return { type, prvalue, sized_integer{ type, std::to_string(ch->unit) } };
+            }
+            if (const auto* value = std::get_if<float>(&literal.value)) return { single, prvalue, *value };
+            if (const auto* value = std::get_if<double>(&literal.value)) return { real, prvalue, *value };
+            if (const auto* reg = std::get_if<register_literal>(&literal.value)) return { register_value, prvalue, *reg };
+            if (const auto* magnitude = std::get_if<std::uint64_t>(&literal.value)) {
+                if (*magnitude < minimum_magnitude) {
+                    return { integer, prvalue, static_cast<std::int32_t>(*magnitude) };
+                }
+                if (*magnitude == minimum_magnitude && node.index + 1 < nodes.size()) {
+                    const auto* parent = std::get_if<unary_expression>(&nodes[node.index + 1].value);
+                    if (parent && parent->operation == token_kind::minus && parent->operand.index == node.index) {
+                        return { integer, prvalue }; // Fold the signed value at the unary node.
+                    }
+                }
+            }
+            if (std::holds_alternative<std::uint64_t>(literal.value) || std::holds_alternative<wide_integer_literal>(literal.value)) {
+                return bind_large_integer(nodes[node.index].span.text(source));
+            }
+            if (const auto* value = std::get_if<bool>(&literal.value)) {
+                return { boolean, prvalue, *value };
+            }
+            if (const auto* contents = std::get_if<source_span>(&literal.value)) {
+                return { string, lvalue, std::make_shared<const std::string>(contents->text(source)) };
+            }
+            return { type_of(literal), lvalue, std::make_shared<const std::string>(std::get<std::string>(literal.value)) };
+        }
+
         // A closed literal has no callable destinations, flow refinements or
         // dependencies. Only commit when ordinary binding would accept the
         // exact integer value without consulting an overload or diagnosing it.
@@ -400,12 +436,23 @@ namespace mamba::detail {
                 context(target.context), file(target.file), language(file.syntax.language), source(target.source), nodes(nodes),
                 remaining_concat_bytes(target.remaining_concat_bytes), instruction_candidates(target.instruction_candidates) {}
 
-            type_symbol bind_field_initializer(type_symbol type, substitutions& scope) {
-                const auto& record = context.declarations.native_definition(type);
-                const auto& tree = context.files[record.file_index].syntax.tree;
-                access_owner = std::get<native_type_declaration>(tree[node_id{ record.node_index }].value).name;
-                caller = context.find_function(method_key(record.name, constructor_name));
-                in_constructor = true;
+            bound_expression common_return_type() {
+                std::vector<return_site> sites;
+                for (std::size_t i = 0; i < file.expressions.size(); ++i) {
+                    const auto& value = *file.expressions[i];
+                    sites.push_back({ node_id{ i }, value.type, value.scalar });
+                }
+                return common_result(sites);
+            }
+
+            type_symbol bind_initializer(std::optional<type_symbol> owner, substitutions& scope) {
+                if (owner) {
+                    const auto& record = context.declarations.native_definition(*owner);
+                    const auto& tree = context.files[record.file_index].syntax.tree;
+                    access_owner = std::get<native_type_declaration>(tree[node_id{ record.node_index }].value).name;
+                    caller = context.find_function(method_key(record.name, constructor_name));
+                    in_constructor = true;
+                }
                 const node_id result{ nodes.size() - 1 };
                 bind_range(0, result, &scope);
                 const auto* value = file.expression_for(result);
@@ -414,6 +461,7 @@ namespace mamba::detail {
 
             void bind(member_range member, node_id through) {
                 const auto& root = nodes[member.root.index];
+                bool resumable = false;
                 if (std::holds_alternative<function_declaration>(root.value)) {
                     const auto id = file.symbol_for(member.root);
                     if (!id) return; // Missing function name during syntax recovery.
@@ -421,7 +469,8 @@ namespace mamba::detail {
                     return_scalar = context[*id].scalar;
                     return_type = std::get<function_symbol>(context[*id].value).return_type;
                     const auto& function = std::get<function_declaration>(root.value);
-                    if (function.resumable()) return_type = context.declarations.body_result(*return_type);
+                    resumable = function.resumable();
+                    if (resumable) return_type = context.declarations.body_result(*return_type);
                     expression_body = function.expression_body;
                     result_reference = function.result_reference;
                     if (!function.extension) access_owner = function.owner;
@@ -442,7 +491,42 @@ namespace mamba::detail {
                 }
 
                 bind_range(member.first, through);
+                if (resumable) check_guard_scopes(member.first, through);
                 if (deducing && member.root.index == through.index) finish_result(*deducing);
+            }
+
+            bool lock_guard_type(type_symbol type) const {
+                type = optional_base(type);
+                if (!is_struct_type(type)) return false;
+                const auto& record = context.declarations.native_definition(type);
+                return context.module(record.file_index) == "$std" && (record.name == "std.concurrency.sync.lock_guard" ||
+                    record.name == "std.concurrency.sync.spin_guard" || record.name.starts_with("std.concurrency.sync.value_guard<"));
+            }
+
+            // Nodes are in postorder. A guard lives from the end of its
+            // initializer to the end of its enclosing block, including inner blocks.
+            void check_guard_scopes(std::size_t begin, node_id through) {
+                std::optional<node_id> suspension;
+                for (auto i = begin; i <= through.index; ++i) {
+                    const auto& syntax = nodes[i].value;
+                    if (const auto* op = std::get_if<unary_expression>(&syntax)) {
+                        if (op->operation == token_kind::await_expression || op->operation == token_kind::yield_pause || op->operation == token_kind::yield_value)
+                            suspension = node_id{ i };
+                    }
+                    if (!suspension) continue;
+                    const auto* block = std::get_if<block_statement>(&syntax);
+                    if (!block) continue;
+                    for (auto statement : block->statements) {
+                        if (statement.index >= suspension->index) break;
+                        const auto* var = std::get_if<variable_declaration>(&nodes[statement.index].value);
+                        if (!var) continue;
+                        const auto* value = file.expression_for(var->initializer);
+                        if (value && lock_guard_type(value->type)) {
+                            report(*suspension, language(msg::lock_suspension));
+                            return;
+                        }
+                    }
+                }
             }
 
             // A trial initializer has no function or persistent local symbols.
@@ -489,9 +573,8 @@ namespace mamba::detail {
                         match_inputs.emplace(test->right.index, test->left);
                 }
                 std::map<std::size_t, initializer_local> locals;
-                auto destinations = collect_destinations(target, nodes, begin, through);
+                destinations = collect_destinations(target, nodes, begin, through);
                 auto& callables = destinations.callables;
-                expected_values = std::move(destinations.values);
                 std::map<std::size_t, std::vector<callable_range>> deferred;
                 // The parser appends a parent after all of its children. This
                 // order also puts each initializer before the variable it defines.
@@ -644,7 +727,7 @@ namespace mamba::detail {
             // a memory predicate, which has no runtime Boolean query.
             std::set<std::size_t> pending_predicates;
             std::set<std::size_t> pending_inline_arrays;
-            std::unordered_map<std::size_t, value_destination> expected_values;
+            expression_contexts destinations;
             std::set<std::size_t> namespace_prefixes;
             std::map<std::size_t, subscript_expression> overloaded_indices;
             struct property_target { node_id receiver; source_span name; };
@@ -778,17 +861,141 @@ namespace mamba::detail {
                 file.binding_diagnostics.push_back(std::move(issue));
             }
 
-            type_symbol expected_value(node_id node) const {
-                const auto found = expected_values.find(node.index);
-                if (found == expected_values.end()) return error;
-                const auto [parent, argument, depth] = found->second;
-                const auto& syntax = nodes[parent.index].value;
-                if (const auto* call = std::get_if<call_expression>(&syntax)) {
-                    const auto id = file.symbol_for(parent);
-                    if (needs_callable_context(*call, id, argument)) return error;
+            type_symbol parameter_context(node_id parent, const call_expression& call, std::size_t argument, type_symbol desired) {
+                auto id = file.symbol_for(parent);
+                auto constructor = error;
+                if (!id && !call.invoke_value && call.instruction == instruction_kind::none) {
+                    const auto path = path_name(call.name.text(source));
+                    if (call.method && argument) {
+                        const auto* receiver = file.expression_for(call.arguments.front());
+                        if (!receiver) return error;
+                        const auto type = is_struct_pointer(receiver->type) ? pointee(receiver->type) : receiver->type;
+                        if (is_native_type(type)) id = context.find_function(method_key(context.declarations.native_definition(type).name, path));
+                    } else if (!call.method && !call.assemble_fields && !call.delegation) {
+                        bool ambiguous = false;
+                        if (target.templates && target.templates->has_record(file.scope, path)) {
+                            if (call.template_arguments.empty() && desired == error) return error;
+                            // An explicit application takes precedence over the
+                            // destination. Use the same template lookup as the
+                            // final call, including aliases and namespaces.
+                            const auto prior = file.binding_diagnostics.size();
+                            type_argument applied{ error, {} };
+                            constructor = target.templates->construct(target, call, bindings, applied, desired);
+                            file.binding_diagnostics.erase(file.binding_diagnostics.begin() + prior, file.binding_diagnostics.end());
+                            nodes = file.syntax.tree.nodes;
+                        } else constructor = context.declarations.resolve(file.scope, path, ambiguous);
+                        if (ambiguous || !is_native_type(constructor)) return error;
+                        const auto& record = context.declarations.native_definition(constructor);
+                        id = context.find_function(method_key(record.name, constructor_name));
+                        if (!id) {
+                            std::vector<std::size_t> order;
+                            if (!map_arguments(target, call, record.fields.size(), {}, [&](std::size_t i) { return record.fields[i].first; }, order, false)) return error;
+                            return record.fields[order[argument]].second;
+                        }
+                    }
                 }
+                if (!id || !std::holds_alternative<function_symbol>(context[*id].value))
+                    return destination_type(target, nodes, parent, argument, return_type.value_or(error));
+
+                // Discard only alternatives contradicted by independent inputs.
+                // The unresolved argument receives the common remaining type.
+                auto common = error;
+                const auto group = context.function_overloads(*id);
+                for (const auto callee : group.empty() ? std::span<const symbol_id>(&*id, 1) : group) {
+                    const bool generic = !function_syntax_at(context, file, nodes, callee).patterns.empty();
+                    if (generic && !target.templates) return error;
+                    auto type = error;
+                    if (generic && constructor == error) {
+                        type = target.templates->parameter_context(target, call, callee, argument, bindings, desired).type;
+                        nodes = file.syntax.tree.nodes;
+                    } else {
+                        std::vector<std::size_t> order;
+                        if (!target.argument_order(call, callee, order, false)) continue;
+                        const auto position = order.empty() ? argument : order[argument];
+                        if (generic) {
+                            const auto parameters = target.templates->method_parameters(constructor, callee);
+                            nodes = file.syntax.tree.nodes;
+                            if (!parameters || position >= parameters->size()) return error;
+                            type = (*parameters)[position].type;
+                        } else {
+                            const auto& params = std::get<function_symbol>(context[callee].value).parameters;
+                            if (position >= params.size()) continue;
+                            if (!group.empty() && !compatible_inputs(call, argument, params, order)) continue;
+                            type = std::get<parameter_symbol>(context[params[position]].value).type;
+                        }
+                    }
+                    if (type == error || (common != error && type != common)) return error;
+                    common = type;
+                }
+                return common;
+            }
+
+            bool compatible_inputs(const call_expression& call, std::size_t missing, std::span<const symbol_id> params, const std::vector<std::size_t>& order) {
+                for (std::size_t i = call.method; i < call.arguments.size(); ++i) {
+                    const auto index = order.empty() ? i : order[i];
+                    if (i == missing || index >= params.size()) continue;
+                    const auto& param = std::get<parameter_symbol>(context[params[index]].value);
+                    const auto actual = known_input(target, nodes, call.arguments[i]);
+                    // Aggregate and borrowing conversions require full binding.
+                    auto primitive = [](type_symbol type) { return is_integer(type) || is_floating(type) || type == boolean; };
+                    if (!primitive(actual.type) || !primitive(param.type) || param.borrow != borrow_kind::none) continue;
+                    if (!argument_rank(call.arguments[i], param, false, false, actual)) return false;
+                }
+                return true;
+            }
+
+            type_symbol expected_value(node_id node) {
+                const auto* found = destinations.destination(node);
+                if (!found) return error;
+                // Follow the enclosing calls until a destination is known.
+                // Project that result down through the corresponding formal
+                // parameters, independently of the source evaluation order.
+                std::vector<value_destination> path;
+                auto cursor = found;
+                while (cursor) {
+                    const auto parent = cursor->parent;
+                    path.push_back(*cursor);
+                    if (parent.index <= node.index || (!std::holds_alternative<call_expression>(nodes[parent.index].value) &&
+                        !std::holds_alternative<match_statement>(nodes[parent.index].value))) break;
+                    node = parent;
+                    cursor = destinations.destination(node);
+                }
+                // Parent indices strictly increase. Each destination depends
+                // only on its enclosing type, so one outside-in pass suffices.
+                auto type = error;
+                for (const auto& destination : std::views::reverse(path)) type = project_destination(destination, type);
+                return type;
+            }
+
+            type_symbol project_destination(value_destination destination, type_symbol outer) {
+                const auto [parent, argument, depth] = destination;
+                const auto& syntax = nodes[parent.index].value;
                 if (const auto* assign = std::get_if<assignment_expression>(&syntax); assign && assign->operation != token_kind::equals) return error;
-                auto type = destination_type(target, nodes, parent, argument, return_type.value_or(error));
+                auto type = error;
+                if (const auto* call = std::get_if<call_expression>(&syntax)) {
+                    const auto request = *call;
+                    type = parameter_context(parent, request, argument, outer);
+                } else if (const auto* binary = std::get_if<binary_expression>(&syntax); binary && binary->operation != token_kind::coalesce) {
+                    // Shifts and pointer arithmetic have asymmetric operands.
+                    // Only propagate a built-in homogeneous operand type.
+                    if (is_shift(binary->operation)) return error;
+                    if (binary->operation == token_kind::double_ampersand || binary->operation == token_kind::double_pipe) return boolean;
+                    const auto peer = known_input(target, nodes, argument ? binary->left : binary->right).type;
+                    if ((is_integer(peer) || is_floating(peer) || peer == boolean) && bind_binary(binary->operation, peer, peer))
+                        type = peer;
+                } else if (const auto* choice = std::get_if<match_statement>(&syntax)) {
+                    type = outer;
+                    if (type == error) {
+                        std::vector<bound_expression> inputs;
+                        auto include = [&](node_id arm) {
+                            auto value = known_input(target, nodes, arm);
+                            if (value.type != error && value.type != null_pointer && !value.noreturn) inputs.push_back(std::move(value));
+                        };
+                        for (const auto& arm : choice->arms) include(arm.body);
+                        if (choice->fallback) include(*choice->fallback);
+                        if (!inputs.empty()) type = target.common_return_type(inputs).type;
+                    }
+                } else type = destination_type(target, nodes, parent, argument, return_type.value_or(error));
                 for (std::size_t i = 0; i < depth; ++i) {
                     type = optional_base(type);
                     if (is_array_type(type)) type = element_type(type);
@@ -1078,6 +1285,16 @@ namespace mamba::detail {
             bool needs_callable_context(const call_expression& call, std::optional<symbol_id> id, std::size_t argument) const {
                 if (id && std::holds_alternative<function_symbol>(context[*id].value))
                     return !context.function_syntax(*id).patterns.empty() || !context.function_overloads(*id).empty();
+                // Explicit constructors resolve like overloaded functions. Their
+                // callback parameter can differ from every stored field.
+                if (!call.method && !call.invoke_value && !call.assemble_fields && call.instruction == instruction_kind::none) {
+                    bool ambiguous = false;
+                    const auto type = context.declarations.resolve(file.scope, path_name(call.name.text(source)), ambiguous);
+                    if (!ambiguous && is_native_type(type)) {
+                        const auto& record = context.declarations.native_definition(type);
+                        return context.functions.contains(method_key(record.name, constructor_name));
+                    }
+                }
                 // Method lookup happens after the receiver is typed. A callable
                 // field already has a fixed signature and can be bound directly.
                 if (!call.method || !argument || call.invoke_value || call.instruction != instruction_kind::none) return false;
@@ -1092,15 +1309,27 @@ namespace mamba::detail {
                 return true;
             }
 
+            bool lock_block(symbol_id callee, const call_expression& call) const {
+                return call.method && call.name.text(source) == "with_lock" && context.module(callee.file_index) == "$std" &&
+                    context.files[callee.file_index].scope.name == "std.concurrency.sync";
+            }
+
             void bind_callable_arguments(node_id node, symbol_id callee, std::span<const callable_range> arguments) {
                 // A nested call can instantiate a template and move the syntax tree.
                 const auto call = std::get<call_expression>(syntax_at(node).value);
                 for (const auto& range : arguments) {
                     std::optional<function_signature> expected;
                     bool concrete = false;
-                    if (!context.function_syntax(callee).patterns.empty())
-                        expected = target.templates->closure_signature(target, call, callee, range.argument, bindings, concrete);
-                    const auto bound = bind_callable(range, std::move(expected), concrete);
+                    if (!context.function_syntax(callee).patterns.empty()) {
+                        auto hint = target.templates->parameter_context(target, call, callee, range.argument, bindings, expected_value(node));
+                        expected = std::move(hint.callback);
+                        concrete = hint.concrete;
+                        nodes = file.syntax.tree.nodes;
+                    }
+                    // Only a concrete, nonescaping critical section borrows
+                    // its argument. An erased callback still takes a value.
+                    const bool critical = concrete && lock_block(callee, call);
+                    const auto bound = bind_callable(range, std::move(expected), concrete, critical);
                     auto argument = call.arguments[range.argument];
                     while (argument.index != range.expression.index) {
                         file.expressions[argument.index] = bound;
@@ -1110,7 +1339,7 @@ namespace mamba::detail {
                 }
             }
 
-            bound_expression bind_callable(const callable_range& range, std::optional<function_signature> expected = {}, bool concrete = false) {
+            bound_expression bind_callable(const callable_range& range, std::optional<function_signature> expected = {}, bool concrete = false, bool critical = false) {
                 const auto node = range.expression;
                 if (!expected) {
                     auto type = error;
@@ -1128,9 +1357,13 @@ namespace mamba::detail {
                         else if (const auto* exit = std::get_if<return_statement>(&parent))
                             concrete = deducing && expression_body && exit->expression && direct(*exit->expression);
                         const auto* cast = std::get_if<unary_expression>(&nodes[range.destination->index].value);
-                        type = cast ? resolve_storage(path_name(cast->operator_span.text(source))) :
-                            destination_type(target, nodes, *range.destination, range.argument, return_type.value_or(error));
-                    } else if (expected_values.contains(node.index)) type = expected_value(node);
+                        if (cast) type = resolve_storage(path_name(cast->operator_span.text(source)));
+                        else if (std::holds_alternative<call_expression>(parent) && file.symbol_for(*range.destination)) {
+                            // Overload resolution has already selected a callback
+                            // signature. Do not reopen the other candidates.
+                            type = destination_type(target, nodes, *range.destination, range.argument, return_type.value_or(error));
+                        } else type = expected_value(node);
+                    } else if (destinations.destination(node)) type = expected_value(node);
                     else if (file.closures.contains(node.index)) type = return_type.value_or(error);
                     type = optional_base(type);
                     if (is_function_pointer(type)) expected = context.declarations.signature(type);
@@ -1139,13 +1372,36 @@ namespace mamba::detail {
                 const auto syntax = std::get<lambda_expression>(nodes[node.index].value);
                 const auto& closure = file.closures.at(node.index);
                 auto signature = bind_lambda_parameters(target, node, std::move(expected), concrete);
+                if (critical) {
+                    // A synchronous lock block cannot escape. Borrow writable
+                    // locals so assignments update the enclosing storage.
+                    for (const auto& capture : closure.captures) {
+                        auto* local = std::get_if<variable_symbol>(&file.symbols[capture.source.index].value);
+                        if (!local || local->read_only || local->alias() || local->restricted_view) continue;
+                        auto& input = std::get<parameter_symbol>(file.symbols[capture.parameter.index].value);
+                        if (pointer_to(input.type) == error) continue;
+                        input.borrow = borrow_kind::mut;
+                        input.reference = true;
+                        input.view_type = false;
+                        local->reassigned = true;
+                    }
+                }
+                if (critical && signature.parameters.size() == 1) {
+                    const auto& params = std::get<function_symbol>(context[closure.function].value).parameters;
+                    if (!params.empty()) {
+                        auto& input = std::get<parameter_symbol>(file.symbols[params.front().index].value);
+                        input.borrow = borrow_kind::mut;
+                        input.reference = true;
+                        input.implicit_borrow = false;
+                    }
+                }
                 if (machine_body || target.probing()) report(node, language(msg::lambda_static));
                 if (!closure.captures.empty() && signature.abi != external_abi::c)
                     report(node, language(msg::lambda_native));
                 semantic_binder nested(target, nodes, bindings);
                 nested.return_type = signature.result;
                 nested.discard_receiver_result = signature.receiver && signature.result == void_type;
-                nested.caller = caller;
+                nested.caller = critical ? std::nullopt : caller;
                 nested.access_owner = access_owner;
                 const auto& declaration = context.function_syntax(closure.function);
                 if (declaration.expression_body) {
@@ -1486,12 +1742,19 @@ namespace mamba::detail {
                     nodes = file.syntax.tree.nodes;
                     return true;
                 }
-                // A recursive reference can use an already deduced base
-                // case, provided no later return changes that signature.
-                if (callee->return_type == error)
-                    report(site, language(msg::return_type_recursive, id.file_index == file.scope.file_index ? name() : std::string_view(context[id].name)));
-                auto& symbol = target.context.files[id.file_index].symbols[id.index];
-                std::get<function_symbol>(symbol.value).result = result_state::recursive;
+                // Look at all independently typed returns before committing
+                // to a recursive signature, including those after this call.
+                if (callee->result == result_state::deducing) {
+                    const auto inferred = target.templates->infer_result(id);
+                    nodes = file.syntax.tree.nodes;
+                    auto& symbol = target.context.files[id.file_index].symbols[id.index];
+                    auto& signature = std::get<function_symbol>(symbol.value);
+                    signature.result = result_state::recursive;
+                    signature.return_type = inferred.type;
+                    symbol.scalar = inferred.scalar;
+                    if (inferred.type == error)
+                        report(site, language(msg::return_type_recursive, id.file_index == file.scope.file_index ? name() : std::string_view(context[id].name)));
+                }
                 return true;
             }
 
@@ -1562,12 +1825,6 @@ namespace mamba::detail {
                 }
                 if (deducing) {
                     auto& returns = target.pending_returns[deducing->index];
-                    if (returns.empty()) {
-                        auto& symbol = file.symbols[deducing->index];
-                        auto& signature = std::get<function_symbol>(symbol.value);
-                        signature.return_type = jump.expression ? expression(*jump.expression).type : void_type;
-                        if (jump.expression) symbol.scalar = expression(*jump.expression).scalar;
-                    }
                     if (jump.expression && !implicit && expression(*jump.expression).type == void_type)
                         report(node, language(msg::void_return));
                     returns.push_back(node);
@@ -2067,6 +2324,14 @@ namespace mamba::detail {
                     }
                     bound_expression result{ initial->converted_type(), prvalue, initial->converted_constant() };
                     result.scalar = context[id].scalar;
+                    if (const auto* path = std::get_if<qualified_name_expression>(&value); path && path->qualifier.text(source) == context[id].name) {
+                        const auto site = path->member;
+                        const auto input = append_bound(path->qualifier, name_expression{}, result);
+                        file.constant_references.erase(node.index);
+                        file.constant_references.emplace(input.index, id);
+                        replace_operator(node, unary_expression{ token_kind::dot, input, site });
+                        return bind_member(node, expression(input), site);
+                    }
                     return result;
                 }
                 if (const auto found = file.function_addresses.find(node.index); found != file.function_addresses.end())
@@ -2089,11 +2354,7 @@ namespace mamba::detail {
                     if (by_value && type == error) return bound_expression{};
                     if (!require_complete(node, type)) return bound_expression{};
                     if (layout->field.length) return bind_offset(node, type, layout->field);
-                    if (is_text(type)) {
-                        const auto bytes = layout->alignment ? alignof(void*) : sizeof(void*) * (is_string_view(type) ? 2 : 1);
-                        return bound_expression{ usize_type, prvalue, sized_integer{ usize_type, std::to_string(bytes) } };
-                    }
-                    const auto storage = context.declarations.layout_of(type);
+                    const auto storage = context.declarations.value_layout(type);
                     if (!storage.size) {
                         report(node, language(msg::storage_required));
                         return bound_expression{};
@@ -2319,40 +2580,9 @@ namespace mamba::detail {
             }
 
             bound_expression bind_literal(node_id node, const literal_expression& literal) {
-                if (literal.c_string) {
-                    const auto unit = literal.string_width == 8 ? char8 : literal.string_width == 16 ? char16 : char32;
-                    return { pointer_to(unit, 1), prvalue, std::make_shared<const std::string>(std::get<std::string>(literal.value)) };
-                }
-                if (const auto* ch = std::get_if<character_value>(&literal.value)) {
-                    const auto type = type_of(literal);
-                    return { type, prvalue, sized_integer{ type, std::to_string(ch->unit) } };
-                }
-                if (const auto* value = std::get_if<float>(&literal.value)) return { single, prvalue, *value };
-                if (const auto* value = std::get_if<double>(&literal.value)) return { real, prvalue, *value };
-                if (const auto* reg = std::get_if<register_literal>(&literal.value)) return { register_value, prvalue, *reg };
-                if (const auto* magnitude = std::get_if<std::uint64_t>(&literal.value)) {
-                    if (*magnitude < minimum_magnitude) {
-                        return { integer, prvalue, static_cast<std::int32_t>(*magnitude) };
-                    }
-                    if (*magnitude == minimum_magnitude && node.index + 1 < nodes.size()) {
-                        const auto* parent = std::get_if<unary_expression>(&nodes[node.index + 1].value);
-                        if (parent && parent->operation == token_kind::minus && parent->operand.index == node.index) {
-                            return { integer, prvalue }; // Fold the signed value at the unary node.
-                        }
-                    }
-                }
-                if (std::holds_alternative<std::uint64_t>(literal.value) || std::holds_alternative<wide_integer_literal>(literal.value)) {
-                    auto large = bind_large_integer(nodes[node.index].span.text(source));
-                    if (large.type == error) report(node, language(msg::integer_range));
-                    return large;
-                }
-                if (const auto* value = std::get_if<bool>(&literal.value)) {
-                    return { boolean, prvalue, *value };
-                }
-                if (const auto* contents = std::get_if<source_span>(&literal.value)) {
-                    return { string, lvalue, std::make_shared<const std::string>(contents->text(source)) };
-                }
-                return { type_of(literal), lvalue, std::make_shared<const std::string>(std::get<std::string>(literal.value)) };
+                auto value = literal_value(nodes, source, node, literal);
+                if (value.type == error) report(node, language(msg::integer_range));
+                return value;
             }
 
             bound_expression bind_array(node_id node, const array_expression& array) {
@@ -2551,6 +2781,34 @@ namespace mamba::detail {
                 return result;
             }
 
+            // The parser keeps a possible qualified type argument as one name.
+            // Resolve a descriptor path with the same rules as ordinary member access.
+            bound_expression reflected_argument(node_id node, reflection_value descriptor) {
+                const auto span = nodes[node.index].span;
+                const auto path = span.text(source);
+                auto dot = path.find('.');
+                if (dot == path.npos) target.record_reflection(node, std::move(descriptor));
+                while (dot != path.npos) {
+                    const auto start = path.find_first_not_of(" \t\r\n", dot + 1);
+                    if (start == path.npos || path[start] == '.') {
+                        report(node, language(msg::reflection_operation));
+                        return {};
+                    }
+                    dot = path.find('.', start);
+                    const auto end = path.find_last_not_of(" \t\r\n", dot == path.npos ? dot : dot - 1);
+                    const auto member = metadata_property(node, descriptor, { span.offset + start, end + 1 - start });
+                    if (member.type != reflection) {
+                        target.reflections.erase(node.index);
+                        file.reflection_kinds.erase(node.index);
+                        if (dot == path.npos) return member;
+                        report(node, language(msg::reflection_operation));
+                        return {};
+                    }
+                    if (dot != path.npos) descriptor = target.reflections.at(node.index);
+                }
+                return { reflection };
+            }
+
             bound_expression reflect_call(node_id node, call_expression call, const reflection_value& descriptor, std::span<const callable_range> pending) {
                 using kind = reflection_value::kind;
                 const auto operation = call.name.text(source);
@@ -2698,10 +2956,10 @@ namespace mamba::detail {
 
             // Stop at the first layer declaring the name, even if that
             // declaration is inaccessible or none of its overloads fit.
-            bool dereference_for_member(node_id receiver, source_span member) {
+            bool dereference_for_member(node_id receiver, source_span member, std::string_view protocol = {}) {
                 if (!context.declarations.overloaded_operators.contains(token_kind::star)) return true;
                 std::set<type_symbol> seen;
-                const auto name = member.text(source);
+                const auto name = protocol.empty() ? member.text(source) : protocol;
                 while (!has_member(expression(receiver).type, name)) {
                     const auto type = expression(receiver).type;
                     bool ambiguous = false;
@@ -3261,21 +3519,35 @@ namespace mamba::detail {
                 const auto& variable = std::get<variable_symbol>(declaration);
                 if (variable.type == reflection) {
                     if (const auto* metadata = reflected_binding(*id)) {
+                        if (const auto* ref = std::get_if<name_expression>(&nodes[node.index].value); ref && ref->template_argument)
+                            return reflected_argument(node, *metadata);
                         target.record_reflection(node, *metadata);
                         return { reflection };
                     }
                     report(node, language(msg::reflection_value));
                     return {};
                 }
-                bound_expression result{ variable.type.value(), lvalue };
+                if (const auto* ref = std::get_if<name_expression>(&nodes[node.index].value);
+                    ref && ref->template_argument && nodes[node.index].span.text(source).contains('.')) return {};
+                // A request from the initializer can re-enter through a
+                // function body. A known annotation does not supply a value.
+                if (!variable.type) {
+                    report(node, language(msg::initializer_cycle, context[*id].name));
+                    return {};
+                }
+                bound_expression result{ *variable.type, lvalue };
                 result.scalar = context[*id].scalar;
                 if (variable.read_only && !variable.borrowed_field && result.type != error) {
                     const auto& syntax = std::get<variable_declaration>(nodes[variable.declaration.index].value);
                     if (syntax.iteration_parameter) return result;
-                    const auto& initializer = expression(syntax.initializer);
-                    if (initializer.converted_type() == result.type &&
+                    const auto* initializer = file.expression_for(syntax.initializer);
+                    if (!initializer) {
+                        report(node, language(msg::initializer_cycle, context[*id].name));
+                        return {};
+                    }
+                    if (initializer->converted_type() == result.type &&
                         (syntax.requires_constant || !context.declarations.has_mutable_fields(result.type))) {
-                        result.constant = initializer.converted_constant();
+                        result.constant = initializer->converted_constant();
                     }
                 }
                 return result;
@@ -3721,15 +3993,27 @@ namespace mamba::detail {
                 if (actual.scalar || (cv && (*cv & 2))) return false;
                 const bool writable = parameter.borrow == borrow_kind::mut;
                 const bool object = !parameter.reference && is_class_type(actual.type);
-                if (writable && (object ? access_path(context, file, nodes, node) != path_access::writable : !cv || *cv)) return false;
+                if (writable && (object ? access_path(context, file, nodes, node) != path_access::writable : !cv || *cv)) {
+                    // A temporary carrying a mutable reference can forward writes
+                    // during the call. The temporary itself cannot bind to mut ref.
+                    if (cv || parameter.reference || actual.type != parameter.type || actual.category != value_category::prvalue ||
+                        !is_struct_type(actual.type) || !std::holds_alternative<call_expression>(syntax_at(node).value) ||
+                        !std::ranges::contains(context.declarations.native_definition(actual.type).access, field_access::mut_ref)) return false;
+                }
                 return can_borrow(actual.type, parameter.type, writable && parameter.reference);
             }
 
             std::optional<match_rank> argument_rank(node_id node, symbol_id param, bool operator_operand = false, bool allow_user = true, const type_argument* specialized = nullptr) {
-                const auto& actual = expression(node);
-                const auto& expected = context[param];
-                auto parameter = std::get<parameter_symbol>(expected.value);
+                auto parameter = std::get<parameter_symbol>(context[param].value);
                 if (specialized) parameter.type = specialized->type;
+                return argument_rank(node, parameter, operator_operand, allow_user);
+            }
+
+            std::optional<match_rank> argument_rank(node_id node, const parameter_symbol& parameter, bool operator_operand, bool allow_user) {
+                return argument_rank(node, parameter, operator_operand, allow_user, expression(node));
+            }
+
+            std::optional<match_rank> argument_rank(node_id node, const parameter_symbol& parameter, bool operator_operand, bool allow_user, const bound_expression& actual) {
                 if (parameter.type == error || (!operator_operand && parameter.reference != syntax_at(node).ref_prefix)) return {};
                 if (optional_view(actual, parameter) || (parameter.borrow == borrow_kind::view && !parameter.reference && context.declarations.accepts_variant(parameter.type, actual.type)))
                     return match_rank::implicit;
@@ -3754,15 +4038,15 @@ namespace mamba::detail {
                 return {};
             }
 
-            struct viable_overload {
-                symbol_id id;
+            template<class Id> struct ranked_overload {
+                Id id;
                 std::vector<match_rank> ranks;
                 std::size_t defaults;
                 bool deduced = false;
 
                 // A better conversion on one argument cannot pay for a worse
                 // conversion on another. Compare defaults only for equal ranks.
-                bool better_than(const viable_overload& other) const {
+                bool better_than(const ranked_overload& other) const {
                     bool better = false;
                     for (std::size_t i = 0; i < ranks.size(); ++i) {
                         if (ranks[i] > other.ranks[i]) return false;
@@ -3772,6 +4056,8 @@ namespace mamba::detail {
                     return !deduced && other.deduced;
                 }
             };
+
+            using viable_overload = ranked_overload<symbol_id>;
 
             void rank_overload(const call_expression& call, symbol_id id, std::span<const callable_range> pending, const std::vector<type_argument>* specialized, std::vector<viable_overload>& viable) {
                 std::vector<std::size_t> order;
@@ -3804,8 +4090,8 @@ namespace mamba::detail {
                 })) viable.push_back(std::move(candidate));
             }
 
-            static std::vector<symbol_id> best_overloads(std::span<const viable_overload> viable) {
-                std::vector<symbol_id> best;
+            template<class Id> static std::vector<Id> best_overloads(const std::vector<ranked_overload<Id>>& viable) {
+                std::vector<Id> best;
                 for (const auto& candidate : viable) {
                     if (std::ranges::none_of(viable, [&](const auto& other) { return other.better_than(candidate); }))
                         best.push_back(candidate.id);
@@ -3813,6 +4099,34 @@ namespace mamba::detail {
                 return best;
             }
 
+        public:
+            std::optional<std::size_t> select_input_signature(const call_expression& call, std::span<const signature_input> candidates) {
+                std::vector<ranked_overload<std::size_t>> viable;
+                for (std::size_t i = 0; i < candidates.size(); ++i) {
+                    const auto& candidate = candidates[i];
+                    const auto& parameters = candidate.parameters;
+                    if (parameters.size() != candidate.types.size()) continue;
+                    std::vector<std::size_t> order;
+                    if (!map_arguments(target, call, parameters.size(), parameters, [&](std::size_t j) { return parameters[j].name.text(candidate.source); }, order, false)) continue;
+                    ranked_overload<std::size_t> match{ i, {}, parameters.size() - call.arguments.size() };
+                    for (std::size_t j = 0; j < call.arguments.size(); ++j) {
+                        const auto index = order[j];
+                        const auto& input = parameters[index];
+                        parameter_symbol param{ {}, candidate.types[index] };
+                        param.reference = input.reference;
+                        param.borrow = input.borrow;
+                        const auto rank = argument_rank(call.arguments[j], param, false, false);
+                        if (!rank) break;
+                        match.ranks.push_back(*rank);
+                    }
+                    if (match.ranks.size() == call.arguments.size()) viable.push_back(std::move(match));
+                }
+                const auto best = best_overloads(viable);
+                if (best.size() != 1) return {};
+                return best.front();
+            }
+
+        private:
             std::optional<symbol_id> select_overload(node_id node, std::span<const symbol_id> group, std::span<const callable_range> pending = {}, type_symbol constructor_type = error, std::vector<symbol_id>* defer_unmatched = nullptr) {
                 for (const auto arg : std::get<call_expression>(syntax_at(node).value).arguments)
                     if (const auto* value = file.expression_for(arg); value && value->type == error) return {};
@@ -3825,7 +4139,7 @@ namespace mamba::detail {
                     const auto& fn = context.function_syntax(id);
                     if (!fn.patterns.empty() && !context.files[id.file_index].function_arguments.contains(id.index)) {
                         const auto& call = std::get<call_expression>(syntax_at(node).value);
-                        if (fn.method_template() && !fn.interface_default) {
+                        if ((fn.method_template() || fn.extension) && !fn.interface_default) {
                             method_templates.push_back(id);
                             continue;
                         }
@@ -3919,17 +4233,26 @@ namespace mamba::detail {
                 const auto& name = context[id].name;
                 const bool join = name == "std.concurrency.async.when_all" || name == "std.concurrency.async.when_any";
                 const bool limit = name == "std.concurrency.async.wait_for" || name == "std.concurrency.async.wait_until";
-                if ((join || limit) && context.module(id.file_index) == "$std") {
-                    auto adapted = call;
-                    bool changed = false;
+                const bool combinator = (join || limit) && context.module(id.file_index) == "$std";
+                const bool generic = !context.function_syntax(id).patterns.empty();
+                auto accepts_task = [&](std::size_t position) {
+                    // Heterogeneous combinators take unconstrained task packs.
+                    if (combinator) return join || position == 0;
+                    if (generic) return target.templates && target.templates->awaitable_parameter(id, position);
+                    if (position >= fn.parameters.size()) return false;
+                    const auto& param = std::get<parameter_symbol>(context[fn.parameters[position]].value);
+                    return !param.reference && param.borrow == borrow_kind::none && !param.requires_constant &&
+                        context.declarations.awaited_type(param.type) != error;
+                };
+                if (context.declarations.overloaded_operators.contains(token_kind::await_expression)) {
+                    std::optional<call_expression> adapted;
                     for (std::size_t i = 0; i < count; ++i) {
-                        if (limit && (order.empty() ? i : order[i]) != 0) continue;
-                        auto& argument = adapted.arguments[i];
-                        const auto task = await_input(argument, syntax_at(argument).span);
-                        changed |= task.index != argument.index;
-                        argument = task;
+                        if (!accepts_task(order.empty() ? i : order[i])) continue;
+                        if (!adapted) adapted = call;
+                        auto& argument = adapted->arguments[i];
+                        argument = await_input(argument, syntax_at(argument).span);
                     }
-                    if (changed) replace_operator(node, std::move(adapted));
+                    if (adapted) replace_operator(node, std::move(*adapted));
                 }
                 std::get<call_expression>(file.syntax.tree.mutable_node(node).value).order_arguments(std::move(order));
                 return true;
@@ -3974,7 +4297,7 @@ namespace mamba::detail {
 
             bound_expression bind_optional_invocation(node_id node, call_expression call, node_id receiver, std::span<const callable_range> pending) {
                 const auto type = expression(receiver).type;
-                const auto item = element_type(type);
+                const auto item = fallback_type(type);
                 const auto op = call.optional_import ? token_kind::safe_unwrap : token_kind::unwrap;
                 const auto unwrapped = append_bound(call.name, unary_expression{ op, receiver, call.name },
                     { item, expression(receiver).category, {}, bound_operator{ op, type, item } });
@@ -4112,6 +4435,16 @@ namespace mamba::detail {
                 target.receiver_candidates.erase(candidate);
             }
 
+            // Intrinsics have no function_symbol, but their labels and source
+            // evaluation order follow the same rules as ordinary methods.
+            bool order_intrinsic(node_id node, const call_expression& call, std::initializer_list<std::string_view> names) {
+                if (call.labels.empty() || !call.evaluation_order.empty()) return true;
+                std::vector<std::size_t> order;
+                if (!map_arguments(target, call, names.size() + 1, {}, [&](std::size_t i) { return names.begin()[i - 1]; }, order, true)) return false;
+                std::get<call_expression>(file.syntax.tree.mutable_node(node).value).order_arguments(std::move(order));
+                return true;
+            }
+
             bound_expression bind_call(node_id node, const call_expression& call, std::span<const callable_range> pending, bool reflective_constructor = false) {
                 if (call.method) resolve_receiver_function(node);
                 if (call.instruction == instruction_kind::constant_assertion) return bind_assertion(node, call);
@@ -4124,7 +4457,7 @@ namespace mamba::detail {
                     const auto& symbol = context[*target->second.binding];
                     const auto* param = std::get_if<parameter_symbol>(&symbol.value);
                     const auto type = param ? param->type : std::get<variable_symbol>(symbol.value).type.value_or(error);
-                    if ((call.optional_import || present.contains(node.index)) && is_optional(type)) {
+                    if ((call.optional_import && is_function_pointer(type)) || ((call.optional_import || present.contains(node.index)) && is_optional(type))) {
                         const auto receiver = append_bound(call.name, name_expression{}, { type, lvalue });
                         file.bindings.emplace(receiver.index, *target->second.binding);
                         return bind_optional_invocation(node, call, receiver, pending);
@@ -4141,17 +4474,16 @@ namespace mamba::detail {
                     }
                     return bind_indirect(node, call, { type, target->second.binding, {} });
                 }
-                if (!call.labels.empty() && (machine_body || (!call.method && !file.symbol_for(node) && call.instruction != instruction_kind::none) ||
-                    (call.method && text_instruction(call.instruction) && is_text(expression(call.arguments.front()).type)))) {
+                if (!call.labels.empty() && (machine_body || (!call.method && !file.symbol_for(node) && call.instruction != instruction_kind::none))) {
                     report(node, language(msg::named_arguments_unsupported));
                     return {};
                 }
                 bool resolved_group = false;
                 if (call.method) {
-                    if (call.protocol_member.empty() && !call.super_call && !call.implicit_receiver) {
+                    if ((call.protocol_member.empty() || call.iteration_call) && !call.super_call && !call.implicit_receiver) {
                         const auto input = call.arguments.front();
                         const auto original = expression(input).type;
-                        if (!dereference_for_member(input, call.name)) return {};
+                        if (!dereference_for_member(input, call.name, call.protocol_member)) return {};
                         if (expression(input).type != original)
                             return bind_call(node, std::get<call_expression>(syntax_at(node).value), pending);
                     }
@@ -4174,7 +4506,7 @@ namespace mamba::detail {
                         if (field != fields.end()) {
                             const auto access = bind_member(node, expression(call.arguments.front()), call.name);
                             if (!access.operation) return {};
-                            if (call.optional_import && is_optional(access.type)) {
+                            if (call.optional_import && (is_optional(access.type) || is_function_pointer(access.type))) {
                                 const auto field = append_bound(call.name, unary_expression{ token_kind::dot, call.arguments.front(), call.name }, access);
                                 return bind_optional_invocation(node, call, field, pending);
                             }
@@ -4196,10 +4528,7 @@ namespace mamba::detail {
                     if (is_struct_type(receiver) || is_class_type(receiver)) {
                         const auto& record = context.declarations.native_definition(receiver);
                         if (record.span_pointer != error && member == "subspan") {
-                            if (!call.labels.empty()) {
-                                report(node, language(msg::named_arguments_unsupported));
-                                return {};
-                            }
+                            if (!order_intrinsic(node, call, { "offset", "count" })) return {};
                             if (!call.template_arguments.empty()) {
                                 report(node, language(msg::not_template, member));
                                 return {};
@@ -4255,7 +4584,17 @@ namespace mamba::detail {
                             resolved_group = true;
                         }
                     } else if (is_text(receiver) && text_instruction(call.instruction)) {
-                        if (call.template_arguments.empty()) return bind_text(node, call);
+                        if (call.template_arguments.empty()) {
+                            if (call.instruction == instruction_kind::text_slice) {
+                                if (!order_intrinsic(node, call, { "first", "end" })) return {};
+                            } else if (call.instruction == instruction_kind::text_boundary) {
+                                if (!order_intrinsic(node, call, { "index" })) return {};
+                            } else if (!call.labels.empty()) {
+                                report(node, language(msg::named_arguments_unsupported));
+                                return {};
+                            }
+                            return bind_text(node, call);
+                        }
                         report(node, language(msg::not_template, member));
                         return {};
                     }
@@ -4296,11 +4635,10 @@ namespace mamba::detail {
                     // Constraint evaluation during lookup can relocate the syntax vector.
                     const auto& current = std::get<call_expression>(syntax_at(node).value);
                     if (!selected && !ambiguous) selected = context.lookup_extension(file.scope, receiver, expression(current.arguments.front()).scalar, member, ambiguous);
-                    // The parser already placed the receiver at argument zero.
-                    // Resolve only explicit dot calls, after higher-priority
-                    // names have been exhausted and before checking arguments.
+                    // Iterator protocol calls follow the same lookup as their
+                    // explicit expansion. Synthetic accessors are not free calls.
                     if (!selected && !ambiguous && !machine_body && receiver != error && receiver != void_type &&
-                        !current.implicit_receiver && current.protocol_member.empty()) {
+                        !current.implicit_receiver && (current.protocol_member.empty() || current.iteration_call)) {
                         const auto free = context.lookup_call(file.scope, member, ambiguous);
                         if (free != context.functions.end()) selected = free->second;
                     }
@@ -4518,7 +4856,7 @@ namespace mamba::detail {
                     const auto type = file.record_constructors.contains(node.index) ? file.record_constructors.at(node.index)
                                                       : call.base_init && is_native_type(return_type.value_or(error)) ? context.declarations.native_definition(*return_type).base
                                                       : call.assemble_fields || call.delegation ? return_type.value_or(error)
-                                                      : record_template ? target.templates->construct(target, call, bindings, applied)
+                                                      : record_template ? target.templates->construct(target, call, bindings, applied, expected_value(node))
                                                       : bindings && bindings->types.contains(path) ? bindings->types.at(path)
                                                       : context.declarations.resolve(file.scope, path, ambiguous);
                     if (!call.labels.empty() && !is_class_type(type) && !is_struct_type(type)) {
@@ -4723,6 +5061,11 @@ namespace mamba::detail {
                         file.bindings.insert_or_assign(node.index, *id);
                     }
                 }
+                if (lock_block(*id, call) && call.arguments.size() == 2 &&
+                    (pending.empty() || !file.closures.contains(call.arguments.back().index))) {
+                    report(call.arguments.back(), language(msg::lambda_static));
+                    return {};
+                }
                 if (!pending.empty()) bind_callable_arguments(node, *id, pending);
                 return bind_direct_call(node, std::get<call_expression>(syntax_at(node).value), *id);
             }
@@ -4793,6 +5136,8 @@ namespace mamba::detail {
                     return {};
                 }
                 if (!machine_body && !match_arguments(node, call, primary)) return {};
+                // An await adapter may have appended nodes and reordered labels.
+                const auto& matched = std::get<call_expression>(syntax_at(node).value);
                 // A failed deduction must not leave unfilled argument slots in
                 // the recovered tree. Later analyses still walk invalid calls.
                 auto failed_call = [&]() -> bound_expression {
@@ -4805,9 +5150,12 @@ namespace mamba::detail {
                 if (!specialized && target.templates && !context.function_syntax(*id).patterns.empty()) {
                     // Evaluating a constraint may append a predicate body in this
                     // very file. Do not retain a reference into the syntax vector.
-                    const auto request = call;
-                    if (target.probing()) {
-                        auto probe = target.templates->probe_call(target, request, *id, bindings);
+                    const auto request = matched;
+                    if (desired == error) desired = expected_value(node);
+                    // A declared result only needs substitution. An inferred
+                    // result requires the normal specialization and body.
+                    if (target.probing() || (target.mode == file_semantics::binding_mode::alias && !context.function_syntax(*id).deduce_result)) {
+                        auto probe = target.templates->probe_call(target, request, *id, bindings, desired);
                         nodes = file.syntax.tree.nodes;
                         return probe;
                     }
@@ -4818,8 +5166,8 @@ namespace mamba::detail {
                         return failed_call();
                     }
                     file.bindings.insert_or_assign(node.index, *id);
-                } else if (!specialized && !call.template_arguments.empty()) {
-                    report(node, language(msg::not_template, call.name.text(source)));
+                } else if (!specialized && !matched.template_arguments.empty()) {
+                    report(node, language(msg::not_template, matched.name.text(source)));
                     return failed_call();
                 }
                 return bind_selected_call(std::get<call_expression>(file.syntax.tree.mutable_node(node).value), primary, *id);
@@ -5146,6 +5494,12 @@ namespace mamba::detail {
                     if (result == error) report(node, language(msg::optional_value));
                     return { result };
                 }
+                if (nullable_pointer(operand.type) && (unary.operation == token_kind::safe_unwrap || unary.operation == token_kind::unwrap)) {
+                    bound_expression result{ operand.type, prvalue, {}, bound_operator{ unary.operation, operand.type, operand.type } };
+                    result.throws_empty = unary.operation == token_kind::unwrap && needs_fallback(operand.constant) != false;
+                    if (result.throws_empty) file.syntax.has_exception_syntax = true;
+                    return result;
+                }
                 if (unary.operation == token_kind::safe_unwrap && is_optional(operand.type))
                     return { element_type(operand.type), operand.category, {}, bound_operator{ unary.operation, operand.type, element_type(operand.type) } };
                 if (unary.operation == token_kind::unwrap && is_optional(operand.type)) return unwrap(operand, true);
@@ -5214,8 +5568,17 @@ namespace mamba::detail {
                     result.noreturn = left.noreturn || (condition && !short_circuit && right.noreturn);
                     return result;
                 }
-                if (binary.operation == token_kind::coalesce && is_optional(left.type)) {
-                    const auto type = element_type(left.type);
+                if (const auto type = fallback_type(left.type); binary.operation == token_kind::coalesce && type != error) {
+                    // Choosing between two optionals preserves the selected value's
+                    // tag. In particular a present null pointer stays present.
+                    if (is_optional(left.type) && (right.type == left.type ||
+                        (right.type == null_pointer && !conversion_to(null_pointer, type))) && !right.noreturn) {
+                        require_type(binary.right, left.type, msg::right_operand);
+                        constant_value value;
+                        if (const auto take = needs_fallback(left.constant))
+                            value = *take ? right.converted_constant() : left.constant;
+                        return { left.type, prvalue, value, bound_operator{ binary.operation, left.type, left.type } };
+                    }
                     require_type(binary.right, type, msg::right_operand);
                     return { type, prvalue, fold_binary(binary.operation, left.constant, right.converted_constant(), remaining_concat_bytes),
                              bound_operator{ binary.operation, left.type, type } };
@@ -5485,11 +5848,66 @@ namespace mamba::detail {
         };
     } // namespace
 
-    type_symbol file_semantics::bind_field_initializer(type_symbol owner, const substitutions& values) {
+    bound_expression known_input(const file_semantics& owner, std::span<const syntax_node> nodes, node_id id) {
+        const auto& file = owner.file;
+        if (const auto* value = file.expression_for(id)) return *value;
+        while (id.index < nodes.size()) {
+            const auto& syntax = nodes[id.index].value;
+            if (const auto* group = std::get_if<parenthesized_expression>(&syntax)) {
+                id = group->expression;
+                continue;
+            }
+            if (const auto* literal = std::get_if<literal_expression>(&syntax)) return literal_value(nodes, owner.source, id, *literal);
+            const auto symbol = file.symbol_for(id);
+            if (!symbol) return {};
+            const auto& binding = owner.context[*symbol];
+            bound_expression result;
+            if (std::holds_alternative<name_expression>(syntax)) {
+                if (const auto* param = std::get_if<parameter_symbol>(&binding.value)) result.type = param->type;
+                if (const auto* var = std::get_if<variable_symbol>(&binding.value)) result.type = var->type.value_or(type_symbol::error);
+            } else if (std::holds_alternative<call_expression>(syntax) && std::holds_alternative<function_symbol>(binding.value) &&
+                       owner.context.function_overloads(*symbol).empty() && function_syntax_at(owner.context, file, nodes, *symbol).patterns.empty()) {
+                result.type = std::get<function_symbol>(binding.value).return_type;
+            }
+            result.scalar = binding.scalar;
+            return result;
+        }
+        return {};
+    }
+
+    std::optional<std::size_t> select_input_signature(const file_semantics& owner, call_expression call, std::span<const bound_expression> inputs, std::span<const signature_input> candidates) {
+        compilation_unit_result scratch{};
+        scratch.scope = owner.file.scope;
+        scratch.syntax.language = owner.file.syntax.language;
+        for (auto& argument : call.arguments) {
+            const auto& input = owner.file.syntax.tree[argument];
+            scratch.syntax.tree.nodes.push_back({ input.span, name_expression{} });
+            scratch.syntax.tree.nodes.back().ref_prefix = input.ref_prefix;
+            argument = node_id{ scratch.expressions.size() };
+            scratch.expressions.emplace_back(inputs[argument.index]);
+        }
+        file_semantics trial{ owner.context, scratch, owner.source };
+        trial.mode = file_semantics::binding_mode::requirement;
+        return semantic_binder(trial, scratch.syntax.tree.nodes, nullptr).select_input_signature(call, candidates);
+    }
+
+    bound_expression file_semantics::common_return_type(std::span<const bound_expression> values) const {
+        // The join can convert literals and diagnose incompatible arms. Keep
+        // both effects local until the full body is checked.
+        compilation_unit_result scratch{};
+        scratch.syntax.language = file.syntax.language;
+        scratch.syntax.tree.nodes.resize(values.size());
+        for (const auto& value : values) scratch.expressions.emplace_back(value);
+        file_semantics trial{ context, scratch, source };
+        trial.templates = templates;
+        return semantic_binder(trial, scratch.syntax.tree.nodes, nullptr).common_return_type();
+    }
+
+    type_symbol file_semantics::bind_initializer(std::optional<type_symbol> owner, const substitutions& values) {
         auto& nodes = file.syntax.tree.nodes;
         file.expressions.resize(nodes.size());
         auto scope = values;
-        return semantic_binder(*this, nodes, &scope).bind_field_initializer(owner, scope);
+        return semantic_binder(*this, nodes, &scope).bind_initializer(owner, scope);
     }
 
     void file_semantics::bind_defaults(symbol_id function) {

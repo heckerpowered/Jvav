@@ -1,0 +1,109 @@
+import std.collections
+import std.math
+import std.memory
+import std.memory.buffer
+
+// Screen coordinates are in character cells, with the origin at the top left.
+struct screen_vertex(val x: double, val y: double, val inv_z: double, val light_over_z: double)
+
+private fun edge(a: screen_vertex, b: screen_vertex, x: double, y: double): double =
+    (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x)
+
+// The gradient points into the object. The stroke follows its perpendicular.
+private fun stroke(gx: int, gy: int): uint8 {
+    if (abs(gx) > 2 * abs(gy)) return '|' as uint8
+    if (abs(gy) > 2 * abs(gx)) return gy > 0 ? '-' as uint8 : '_' as uint8
+    return gx * gy > 0 ? '/' as uint8 : '\\' as uint8
+}
+
+class ascii_frame {
+    val width: int
+    val height: int
+    val text: byte_array
+    private val depth: vector<double>
+    private val ramp: byte_array
+
+    ascii_frame(width: int, height: int, ramp: byte_array) {
+        this.width = width
+        this.height = height
+        this.ramp = ramp
+        this.text = byte_array(((width + 1) * height) as usize)
+        this.depth = vector<double>()
+        this.depth.reserve((width * height) as usize)
+        for (var y = 0; y < height; y += 1) {
+            this.text.writable[(y * (width + 1) + width) as usize] = 10
+            for (var x = 0; x < width; x += 1) this.depth.push_back(0.0)
+        }
+    }
+
+    fun clear() {
+        for (var y = 0; y < this.height; y += 1) {
+            for (var x = 0; x < this.width; x += 1) {
+                this.depth[(y * this.width + x) as usize] = 0.0
+                this.text.writable[(y * (this.width + 1) + x) as usize] = 32
+            }
+        }
+    }
+
+    // All three vertices must be in front of the camera. Either winding is valid.
+    fun triangle(a: screen_vertex, b: screen_vertex, c: screen_vertex) {
+        val area = edge(a, b, c.x, c.y)
+        if (abs(area) < 1.0e-10) return
+
+        val left = max(0, ceil(min(a.x, min(b.x, c.x)) - 0.5) as int)
+        val right = min(this.width - 1, floor(max(a.x, max(b.x, c.x)) - 0.5) as int)
+        val top = max(0, ceil(min(a.y, min(b.y, c.y)) - 0.5) as int)
+        val bottom = min(this.height - 1, floor(max(a.y, max(b.y, c.y)) - 0.5) as int)
+
+        for (var y = top; y <= bottom; y += 1) {
+            for (var x = left; x <= right; x += 1) {
+                val px = x as double + 0.5
+                val py = y as double + 0.5
+                val wa = edge(b, c, px, py) / area
+                val wb = edge(c, a, px, py) / area
+                val wc = edge(a, b, px, py) / area
+                if (wa < 0.0 || wb < 0.0 || wc < 0.0) continue
+
+                // Reciprocal depth is linear on screen. Larger values are closer.
+                val inv_z = wa * a.inv_z + wb * b.inv_z + wc * c.inv_z
+                val index = (y * this.width + x) as usize
+                if (inv_z <= this.depth[index]) continue
+                this.depth[index] = inv_z
+
+                val light = (wa * a.light_over_z + wb * b.light_over_z + wc * c.light_over_z) / inv_z
+                val shade = clamp(light, 0.0, 1.0) * (this.ramp.length - 1) as double
+                val level = (shade + 0.5) as usize
+                this.text.writable[(y * (this.width + 1) + x) as usize] = this.ramp.bytes[level]
+            }
+        }
+    }
+
+    private fun covered(x: int, y: int): int {
+        if (x < 0 || x >= this.width || y < 0 || y >= this.height) return 0
+        return this.depth[(y * this.width + x) as usize] > 0.0 ? 1 : 0
+    }
+
+    // Only sample the final visibility mask so shared triangle edges stay hidden.
+    fun outline() {
+        for (var y = 0; y < this.height; y += 1) {
+            for (var x = 0; x < this.width; x += 1) {
+                if (this.covered(x, y) == 0) continue
+                val left = this.covered(x - 1, y)
+                val right = this.covered(x + 1, y)
+                val top = this.covered(x, y - 1)
+                val bottom = this.covered(x, y + 1)
+                if (left + right + top + bottom == 4) continue
+
+                // Sobel gradient in cell coordinates, with Y increasing downwards.
+                val tl = this.covered(x - 1, y - 1)
+                val tr = this.covered(x + 1, y - 1)
+                val bl = this.covered(x - 1, y + 1)
+                val br = this.covered(x + 1, y + 1)
+                val gx = tr + 2 * right + br - tl - 2 * left - bl
+                val gy = bl + 2 * bottom + br - tl - 2 * top - tr
+                if (gx == 0 && gy == 0) continue
+                this.text.writable[(y * (this.width + 1) + x) as usize] = stroke(gx, gy)
+            }
+        }
+    }
+}

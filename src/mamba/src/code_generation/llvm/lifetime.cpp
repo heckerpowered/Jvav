@@ -431,7 +431,7 @@ namespace mamba::codegen {
                 auto* value = builder.CreateAlignedLoad(llvm_type(builder.getContext(), type, compilation), optional, llvm::Align(1));
                 check_presence(type, value, input.operation->operation == token_kind::safe_unwrap, node);
             }
-            transfer(input.type, payload_address(type, optional), target, input.transfer);
+            transfer(input.type, type == input.type ? optional : payload_address(type, optional), target, input.transfer);
             // A destructive move ends the original payload's lifetime.
             if (input.transfer == value_transfer::move) builder.CreateAlignedStore(builder.getFalse(), optional, llvm::Align(1));
             if (join) {

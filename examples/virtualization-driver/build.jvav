@@ -1,5 +1,10 @@
 import std.build
 
-fun build(context: build_context): project {
-    return project("vm_roundtrip", "0.1.0")
+fun build(context: build_context) {
+    context.driver("vm_roundtrip") {
+        target = "x86_64_windows"
+    }
+    context.executable("vm_loader") {
+        target = "x86_64_windows"
+    }
 }

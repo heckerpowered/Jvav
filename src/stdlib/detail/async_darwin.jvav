@@ -20,7 +20,7 @@ unsafe noexcept fun async_pause(ns: uint64) {
 }
 
 // kevent64_s has the same layout on both supported Darwin architectures.
-struct process_event {
+struct queue_event {
     var ident: uint64
     var filter: int16
     var flags: uint16
@@ -35,7 +35,7 @@ struct event_timeout(var seconds: int64, var nanoseconds: int64)
 
 extern "C" {
     fun kqueue(): int
-    fun kevent64(queue: int, changes: process_event*, count: int, events: process_event*, capacity: int, flags: uint32, timeout: event_timeout*): int
+    fun kevent64(queue: int, changes: queue_event*, count: int, events: queue_event*, capacity: int, flags: uint32, timeout: event_timeout*): int
     fun fcntl(fd: int, command: int, ...): int
     fun close(fd: int): int
     fun __error(): int*
@@ -48,31 +48,32 @@ unsafe noexcept fun close_reactor() {
     queue = -1
 }
 
-private unsafe noexcept fun change_watch(source: uintptr, key: uintptr, flags: uint16, worker: bool): bool {
+private unsafe noexcept fun change_watch(source: uintptr, key: uintptr, flags: uint16, kind: int): bool {
     unsafe {
         // EVFILT_PROC, NOTE_EXIT
-        var change = process_event(source, -5, flags, 0x80000000, 0, key, 0, 0)
-        if (worker) change = process_event(source, -10, flags, 0, 0, key, 0, 0) // EVFILT_USER
+        var change = queue_event(source, -5, flags, 0x80000000, 0, key, 0, 0)
+        if (kind == 1) change = queue_event(source, -10, flags, 0, 0, key, 0, 0) // EVFILT_USER
+        if (kind == 2 || kind == 3) change = queue_event(source, kind == 2 ? -1 : -2, flags, 0, 0, key, 0, 0) // EVFILT_READ / EVFILT_WRITE
         var status = kevent64(queue, &change, 1, null, 0, 0, null)
         while (status < 0 && *__error() == 4) status = kevent64(queue, &change, 1, null, 0, 0, null)
         return status == 0
     }
 }
 
-unsafe noexcept fun register_exit(source: uintptr, key: uintptr, registration: uintptr*, worker: bool): bool {
+unsafe noexcept fun register_watch(source: uintptr, key: uintptr, registration: uintptr*, kind: int): bool {
     unsafe {
         if (queue < 0) {
             queue = kqueue()
             if (queue < 0 || fcntl(queue, 2, 1) < 0) return false
         }
-        *registration = worker ? key : source
-        return change_watch(*registration, key, 0x11, worker) // EV_ADD | EV_ONESHOT
+        *registration = kind == 1 ? key : source
+        return change_watch(*registration, key, 0x11, kind) // EV_ADD | EV_ONESHOT
     }
 }
 
-unsafe noexcept fun unregister_exit(registration: uintptr, worker: bool, delivered: bool) {
+unsafe noexcept fun unregister_watch(registration: uintptr, kind: int, delivered: bool) {
     // A delivered EV_ONESHOT is already gone. Only early removal needs EV_DELETE.
-    unsafe { if (!delivered) discard change_watch(registration, 0, 2, worker) }
+    unsafe { if (!delivered) discard change_watch(registration, 0, 2, kind) }
 }
 
 unsafe noexcept fun wait_event(delay: uint64): uintptr {
@@ -80,7 +81,7 @@ unsafe noexcept fun wait_event(delay: uint64): uintptr {
         var timeout = event_timeout((delay / 1000000000) as int64, (delay % 1000000000) as int64)
         var limit: event_timeout* = null
         if (delay != uint64.max_value) limit = &timeout
-        var event = process_event(0, 0, 0, 0, 0, 0, 0, 0)
+        var event = queue_event(0, 0, 0, 0, 0, 0, 0, 0)
         val count = kevent64(queue, null, 0, &event, 1, 0, limit)
         if (count < 0 && *__error() != 4) fastfail()
         if (count <= 0) return 0
@@ -91,7 +92,7 @@ unsafe noexcept fun wait_event(delay: uint64): uintptr {
 // The executor keeps the queue open until it consumes this note or joins the worker.
 unsafe noexcept fun post_worker(key: uintptr) {
     unsafe {
-        var change = process_event(key, -10, 0, 0x01000000, 0, key, 0, 0) // NOTE_TRIGGER
+        var change = queue_event(key, -10, 0, 0x01000000, 0, key, 0, 0) // NOTE_TRIGGER
         var status = kevent64(queue, &change, 1, null, 0, 0, null)
         while (status < 0 && *__error() == 4) status = kevent64(queue, &change, 1, null, 0, 0, null)
         if (status != 0) fastfail()

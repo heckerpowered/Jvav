@@ -17,15 +17,15 @@ SUPPLEMENT = {"text/ascii", "text/decimal", "numeric/integer",
 # Keep declarations in source order within each group. Grouping is editorial.
 GROUPS = {
     "build": "build/project build/link link/symbols",
-    "meta": "meta/meta algorithm/algorithm algorithm/ordering algorithm/ranges utility/utility utility/hash functional/functional",
+    "meta": "type_traits/type_traits meta/meta algorithm/algorithm algorithm/ordering algorithm/ranges utility/utility utility/hash functional/functional",
     "collections": "collections/vector collections/maps collections/tree collections/queues collections/list collections/bit_set collections/sequence",
     "numbers": "math/integer math/floating math/hosted math/conversion math/bit math/random",
     "text": "text/ascii_operations text/view",
     "format": "format/integer format/print",
     "primitives": "cryptography/primitives/primitives cryptography/primitives/field25519 "
                   "cryptography/primitives/field25519.extension cryptography/primitives/x25519",
-    "memory": "memory/span memory/bytes memory/indirect runtime/fastfail",
-    "fences": "concurrency/atomic intrinsic/intrinsic",
+    "memory": "memory/span memory/bytes memory/representation memory/indirect runtime/fastfail",
+    "fences": "concurrency/atomic concurrency/atomic_word concurrency/cell intrinsic/intrinsic",
     "streams": "system/streams system/provider",
     "io": "io/io",
     "network": "network/tcp network/device",
@@ -56,7 +56,8 @@ def modules():
     if "${system_modules}" in roster:
         roster.remove("${system_modules}")
     grouped = [name for group in GROUPS.values() for name in group.split()]
-    available = set(roster) | SUPPLEMENT
+    # Internal support modules supply no public declarations.
+    available = {name for name in roster if not name.startswith("detail/")} | SUPPLEMENT
     if set(grouped) - available or len(grouped) != len(set(grouped)):
         raise ValueError("Remove obsolete or duplicate entries from GROUPS: "
                          + str(set(grouped) - available))

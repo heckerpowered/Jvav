@@ -1,0 +1,5 @@
+import std.build
+
+fun build(context: build_context) {
+    context.executable("ascii-rasterizer")
+}

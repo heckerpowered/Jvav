@@ -1,0 +1,87 @@
+import std.collections
+import std.io
+import std.io.buffer
+import std.io.terminal
+import std.io.terminal.device
+import std.math
+import std.memory
+import std.memory.buffer
+import std.system
+import std.system.command_line
+import std.time
+
+private fun viewport(): terminal_size {
+    try {
+        val size = terminal.size()
+        // Leave room for the last newline and avoid wrapping at the right margin.
+        return terminal_size(min(160, size.columns - 1), min(48, size.rows - 1))
+    } catch {
+        return terminal_size(0, 0)
+    }
+}
+
+private fun draw_frame(out: mut buffered_stream, frame: mut ascii_frame, mesh: mut torus,
+    elapsed_seconds: double, redraw: bool, label: string_view): bool {
+    frame.clear()
+    mesh.draw(frame, elapsed_seconds)
+    frame.outline()
+    if (!label.empty() && label.size() <= frame.width as usize) frame.text.put(0, label.as_bytes())
+    return present(out, frame, redraw)
+}
+
+fun main(): int {
+    val args = try arguments()
+    var still = false
+    var show_fps = false
+    var family = ""
+    for (var i: usize = 0; i < args.size(); i += 1) {
+        if (args[i] == "--still") still = true
+        else if (args[i] == "--fps") show_fps = true
+        else if (args[i] == "--font" && i + 1 < args.size() && !args[i + 1].empty()) {
+            i += 1
+            family = args[i]
+        } else {
+            println(stderr(), "Usage: ascii-rasterizer [--still] [--fps] [--font FAMILY]")
+            return 2
+        }
+    }
+
+    var ramp = fallback_ramp()
+    try {
+        ramp = font_ramp(family.empty() ? default_font : family)
+    } catch {
+        if (!family.empty()) {
+            println(stderr(), "Cannot measure the requested font. Check the Cairo installation.")
+            return 1
+        }
+        println(stderr(), "Font measurement unavailable. Using the built-in ASCII ramp.")
+    }
+
+    val size = viewport()
+    val known_size = size.columns > 0 && size.rows > 0
+    var frame = ascii_frame(known_size ? size.columns : 96, known_size ? size.rows : 32, ramp)
+    val mesh = torus()
+    val out = buffered_output(stdout())
+    if (!draw_frame(out, frame, mesh, 0.0, false, "")) return 1
+    if (still || !known_size || !supports_ansi(stdout())) return 0
+
+    val start = instant.now()
+    var sample_start = start
+    var submitted = 0
+    var label = ""
+    while (true) {
+        val now = instant.now()
+        if (show_fps && now - sample_start >= seconds(1)) {
+            val fps = submitted as double / (now - sample_start).seconds_f64
+            label = format("FPS ", round(fps) as int)
+            submitted = 0
+            sample_start = now
+        }
+        val next = viewport()
+        if (next.columns <= 0 || next.rows <= 0) return 0
+        val redraw = next.columns == frame.width && next.rows == frame.height
+        if (!redraw) frame = ascii_frame(next.columns, next.rows, ramp)
+        if (!draw_frame(out, frame, mesh, (now - start).seconds_f64, redraw, label)) return 1
+        if (show_fps) submitted += 1
+    }
+}

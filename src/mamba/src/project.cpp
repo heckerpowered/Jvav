@@ -77,7 +77,7 @@ namespace mamba {
             build_edit edit{insertion, {}, {}};
             auto record_call = [&](const call_expression& call, source_span span, auto binding) {
                 const auto method = call.name.text(source);
-                if (method == "define" || method == "rerun_if_changed" || method == "rerun_if_env_changed" || method == "rerun_always") return true;
+                if (method == "define" || method == "rerun_if_changed" || method == "rerun_if_env_changed" || method == "rerun_always" || method == "test_sign") return true;
                 if ((method != "dependency" && method != "package") || call.arguments.size() < 2) return false;
                 for (std::size_t j = 1; j < call.supplied_count(); ++j) {
                     if (std::holds_alternative<literal_expression>(tree[call.arguments[j]].value)) continue;
@@ -112,7 +112,7 @@ namespace mamba {
                 const auto method = call->name.text(source);
                 const auto receiver = call->arguments.empty() ? std::optional<symbol_id>{} : script.symbol_for(call->arguments.front());
                 if (declarations && receiver == function.parameters.front()) {
-                    if (method != "library" && method != "executable" && method != "application") return {};
+                    if (method != "library" && method != "executable" && method != "application" && method != "driver") return {};
                     if (call->arguments.size() < 2) return {};
                     if (local) {
                         const auto handle = script.symbol_for(statements[i]);
@@ -266,7 +266,7 @@ namespace mamba {
             project.name = *std::get<constant_string>(fields.at(0));
             project.version = *std::get<constant_string>(fields.at(1));
             project.dependencies = std::move(result.dependencies);
-            project.library = is_library;
+            if (is_library) project.kind = "library";
             // The product-specific metadata precedes the common native fields.
             const std::size_t base = is_library ? 5 : 3;
             project.target = *std::get<constant_string>(fields.at(base));

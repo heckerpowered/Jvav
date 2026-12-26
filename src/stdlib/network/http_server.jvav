@@ -1,0 +1,280 @@
+// jvav:target desktop
+namespace std.network
+
+import std.collections
+import std.concurrency.async
+import std.cryptography
+import std.io
+import std.memory
+import std.network.tcp
+import std.network.tcp.device
+import std.network.tcp.events
+import std.text
+import std.text.ascii
+
+enum http_server_error { invalid_route, invalid_limit, already_started }
+
+class request_head {
+    var method = ""
+    var path = ""
+    var query = ""
+    var has_host = false
+    var close = false
+    var rejected = 400
+
+    fun start(line: span<view uint8>): bool {
+        var i: usize = 0
+        while (i < line.length && line[i] != 32) {
+            if (!http_token(line[i] as int)) return false
+            i += 1
+        }
+        if (i == 0 || i == line.length) return false
+        this.method = crypto_bytes.copy_from(line.subspan(0, i)).to_utf8()
+        i += 1
+        val begin = i
+        if (i >= line.length || line[i] != 47) return false
+        while (i < line.length && line[i] != 32) i += 1
+        if (line.length - i != 9 || crypto_bytes.copy_from(line.subspan(i, 9)).to_utf8() != " HTTP/1.1") return false
+        val target = crypto_bytes.copy_from(line.subspan(begin, i - begin)).to_utf8()
+        if (!valid_request_target(target)) return false
+        val split = target.index_of("?")
+        this.path = string(target.slice(0, split))
+        if (split < target.size()) this.query = string(target.slice(split + 1, target.size()))
+        return true
+    }
+
+    fun field(name: span<view uint8>, value: span<view uint8>, trailer: bool): bool {
+        if (http_field_matches(name, "host")) {
+            if (trailer || this.has_host || value.length == 0) return false
+            val host = crypto_bytes.copy_from(value).to_utf8()
+            val parsed = try? http_url.parse("http://" + host + "/")
+            if (parsed == null || parsed!!.authority != host) return false
+            this.has_host = true
+        } else if (http_field_matches(name, "connection")) {
+            if (trailer) return false
+            var i: usize = 0
+            while (i < value.length) {
+                if (value[i] == 44 || value[i] == 32 || value[i] == 9) {
+                    i += 1
+                    continue
+                }
+                val begin = i
+                while (i < value.length && http_token(value[i] as int)) i += 1
+                if (i == begin) return false
+                if (http_field_matches(value.subspan(begin, i - begin), "close")) this.close = true
+            }
+        } else if (http_field_matches(name, "expect")) {
+            this.rejected = 417
+            return false
+        }
+        return true
+    }
+}
+
+class http_peer(val socket: tcp_socket) {
+    mut var secure: tls_stream? = null
+    mut var waiting = true
+    mut var data: crypto_bytes = crypto_bytes.create(16384)
+    mut var cursor: usize = 0
+    mut var end: usize = 0
+
+    fun interrupt() {
+        if (this.socket.is_open()) jvav_tcp_interrupt(this.socket.handle)
+    }
+}
+
+class http_server_state {
+    val stopping = cancellation_source()
+    val drained = async_event()
+    val peers = vector<http_peer>()
+    mut var changed = async_event()
+
+    fun wake() {
+        val ready = this.changed
+        this.changed = async_event()
+        ready.set()
+    }
+
+    fun stop() {
+        if (this.stopping.token.cancelled()) return
+        this.stopping.cancel()
+        for (peer in this.peers) {
+            if (peer.waiting) peer.interrupt()
+        }
+        this.wake()
+    }
+
+    fun track(peer: http_peer) { this.peers.push_back(peer) }
+
+    fun release(peer: http_peer) {
+        for (var i: usize = 0; i < this.peers.size(); i += 1) {
+            if (this.peers[i] == peer) {
+                discard this.peers.swap_remove(i)
+                this.wake()
+                return
+            }
+        }
+    }
+}
+
+/** A bound HTTP/1.1 listener. Start once and stop on the same scheduler.
+ * Port zero at bind time selects an available port, reported by port. */
+class http_server(private val listener: tcp_listener, private val identity: tls_server?, private val capacity: usize) {
+    private val state = http_server_state()
+    private mut var started = false
+    val port: int get() = this.listener.port
+
+    fun run_async(configure: http_router.() -> void): awaitable<void> {
+        if (this.started) throw http_server_error.already_started
+        val router = http_router()
+        router.configure()
+        return this.run_async(router)
+    }
+
+    fun run_async(router: http_router): awaitable<void> {
+        if (this.started) throw http_server_error.already_started
+        if (this.capacity == 0) throw http_server_error.invalid_limit
+        router.seal()
+        this.started = true
+        return serve_http(this.state, this.listener, this.identity, this.capacity, router)
+    }
+
+    /** Stop accepting and interrupt idle reads. Await outside request handlers
+     * because completion includes the last response and all socket cleanup. */
+    fun stop_async(): awaitable<void> {
+        this.state.stop()
+        if (!this.started) {
+            this.started = true
+            discard this.listener.close()
+            this.state.drained.set()
+        }
+        return this.state.drained.wait()
+    }
+}
+
+private async fun receive_request(peer: http_peer, identity: tls_server?, head: request_head): awaitable<http_input> {
+    val input = http_input.create(8388608)
+    input.begin_request(head)
+    if (identity != null && peer.secure == null) peer.secure = await identity!!.authenticate_async(peer.socket)
+    input.data = peer.data
+    input.cursor = peer.cursor
+    input.end = peer.end
+    while (input.consume(false) && !input.complete()) {
+        if (peer.secure != null) {
+            input.data = await peer.secure!!.read_async()
+            input.end = input.data.size()
+        } else {
+            val part = await socket_transfer(peer.socket, input.data, 0, input.data.size(), true)
+            if (part.error != 0) throw network_error.read_failed
+            input.end = part.bytes
+        }
+        if (input.end == 0) throw network_error.unexpected_eof
+        input.cursor = 0
+    }
+    peer.data = input.data
+    peer.cursor = input.cursor
+    peer.end = input.end
+    return input
+}
+
+private async fun send_block(peer: http_peer, data: crypto_bytes) {
+    if (peer.secure != null) await peer.secure!!.write_async(data)
+    else if (!await socket_write(peer.socket, data, data.size())) throw network_error.write_failed
+}
+
+private async fun send_response(peer: http_peer, response: server_response, head: bool, close: bool) {
+    val encoded = try? response.encode(close)
+    if (encoded == null) {
+        val failure = server_response.failure(500)
+        await send_block(peer, failure.encode(true))
+        if (!head) await send_block(peer, failure.content())
+        throw network_error.invalid_response
+    }
+    val headers = encoded!!
+    await send_block(peer, headers)
+    val body = response.content()
+    if (!head && body.size() != 0) await send_block(peer, body)
+}
+
+// A timeout leaves the original operation live. Drain it before releasing
+// its socket, TLS state or buffers, including pending overlapped I/O.
+private async fun bounded_io<Task>(peer: http_peer, pending: Task): Task {
+    try {
+        if constexpr (typeof(Task) == typeof(awaitable<void>)) { await wait_for(pending, 30000) }
+        else return await wait_for(pending, 30000)
+    } catch (async_error.timeout) {
+        peer.interrupt()
+        discard try? await pending
+        throw async_error.timeout
+    }
+}
+
+private async fun dispatch_request(router: http_router, head: request_head, input: http_input): awaitable<server_response> {
+    val fields = input.fields
+    val headers = crypto_bytes.copy_from(fields.bytes.subspan(0, input.used))
+    val context = http_context(server_request(head.method, head.path, head.query, headers, input.buffer.bytes()))
+    await router.dispatch(context)
+    return context.response
+}
+
+private async fun serve_requests(state: http_server_state, peer: http_peer, identity: tls_server?, router: http_router) {
+    val stop = state.stopping.token
+    while (!stop.cancelled()) {
+        peer.waiting = true
+        val head = request_head()
+        val input = await bounded_io(peer, receive_request(peer, identity, head))
+        if (stop.cancelled()) return
+        peer.waiting = false
+        val omit = head.method == "HEAD"
+        if (!input.complete()) {
+            val code = input.rejection_status()
+            await bounded_io(peer, send_response(peer, server_response.failure(code), omit, true))
+            return
+        }
+        val result = try? await dispatch_request(router, head, input)
+        if (result == null) {
+            await bounded_io(peer, send_response(peer, server_response.failure(500), omit, true))
+            return
+        }
+        val close = head.close || stop.cancelled()
+        await bounded_io(peer, send_response(peer, result!!, omit, close))
+        if (close) return
+        await yield_now()
+    }
+}
+
+private async fun handle_peer(state: http_server_state, peer: http_peer, identity: tls_server?, router: http_router) {
+    try? await serve_requests(state, peer, identity, router)
+    if (peer.secure != null) try? await bounded_io(peer, peer.secure!!.close_async())
+    discard peer.socket.close()
+    state.release(peer)
+}
+
+private async fun serve_http(state: http_server_state, listener: tcp_listener, identity: tls_server?, capacity: usize, router: http_router) {
+    val stop = state.stopping.token
+    var failed = false
+    while (!stop.cancelled()) {
+        if (state.peers.size() >= capacity) {
+            await state.changed.wait()
+            continue
+        }
+        val socket = await accept_socket_async(listener, stop)
+        if (stop.cancelled()) {
+            discard socket.close()
+            break
+        }
+        if (socket.error != 0) {
+            failed = true
+            break
+        }
+        val peer = http_peer(socket)
+        state.track(peer)
+        discard handle_peer(state, peer, identity, router)
+        await yield_now()
+    }
+    discard listener.close()
+    state.stop()
+    while (!state.peers.empty()) await state.changed.wait()
+    state.drained.set()
+    if (failed) throw network_error.listen_failed
+}

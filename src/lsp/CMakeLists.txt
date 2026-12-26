@@ -16,10 +16,12 @@ add_custom_command(OUTPUT "${instruction_index}" "${documentation_index}"
 set(system_index "${CMAKE_CURRENT_BINARY_DIR}/system_documentation.inc")
 set(system_compiler "${CMAKE_CURRENT_SOURCE_DIR}/tools/compile_system_documentation.py")
 file(GLOB windows_modules CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../stdlib/system/windows/*.jvav")
+set(windows_reference "stdlib/system/windows/reference")
+set(reference_dir "${CMAKE_CURRENT_SOURCE_DIR}/../${windows_reference}")
 set(system_notes
     "${CMAKE_CURRENT_SOURCE_DIR}/data/posix.tsv"
-    "${CMAKE_CURRENT_SOURCE_DIR}/data/windows.tsv"
-    "${CMAKE_CURRENT_SOURCE_DIR}/data/wdk.tsv"
+    "${reference_dir}/windows.tsv"
+    "${reference_dir}/wdk.tsv"
     "${CMAKE_CURRENT_SOURCE_DIR}/data/uefi.tsv")
 add_custom_command(OUTPUT "${system_index}"
     COMMAND Python3::Interpreter "${system_compiler}" "${system_index}" "${translations}" ${system_notes}
@@ -30,6 +32,7 @@ add_custom_command(OUTPUT "${system_index}"
 add_library(lsp_analysis STATIC
     "${system_index}"
     src/system_documentation.cpp
+    src/microsoft.cpp
     "${instruction_index}"
     "${documentation_index}"
     src/instructions.cpp
@@ -54,7 +57,15 @@ add_library(lsp_analysis STATIC
 target_include_directories(lsp_analysis PUBLIC "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(lsp_analysis PUBLIC mamba_headers mamba mamba_messages Boost::json)
 
+target_link_libraries(lsp_analysis PRIVATE Boost::beast Boost::dll_std_fs Boost::crc)
 add_executable(lsp src/main.cpp)
+# KDJ installs the whole stdlib tree. Build-tree servers and the VSIX use
+# the same layout directly beside the executable.
+add_custom_target(lsp_microsoft_docs
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:lsp>/${windows_reference}"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${reference_dir}/microsoft.jvd" "${reference_dir}/Microsoft-NOTICE.txt" "$<TARGET_FILE_DIR:lsp>/${windows_reference}"
+    VERBATIM)
+add_dependencies(lsp lsp_microsoft_docs)
 target_link_libraries(lsp PRIVATE lsp_analysis)
 # The generator uses the same binder and signature formatter as completion.
 # Without a runnable generator, retain the normal source-based path.

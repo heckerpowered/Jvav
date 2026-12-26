@@ -27,14 +27,15 @@ namespace mamba::detail {
                     }
                 }
                 if (syntax.contracts.batch) batches.push_back(id);
-                if (file.flow_for(fn.declaration)) {
+                const bool has_flow = file.flow_for(fn.declaration) != nullptr;
+                if (has_flow) {
                     flows.push_back(id);
                 } else {
                     // A cached function can lose its body on a new revision.
                     fn.inferred_noreturn = false;
                     fn.inferred_pure = fn.inferred_isolated = fn.inferred_noalloc = false;
                 }
-                if (is_pointer(fn.return_type) || fn.return_type == type_symbol::void_type ||
+                if ((has_flow && (is_pointer(fn.return_type) || fn.return_type == type_symbol::void_type)) ||
                     fn.allocation == allocation_effect::allocate || fn.allocation == allocation_effect::deallocate)
                     allocations.push_back(id);
             }

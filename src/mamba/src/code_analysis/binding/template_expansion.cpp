@@ -203,13 +203,12 @@ namespace mamba::detail {
                 }
             } else {
                 for (auto i = original.first; i <= original.root.index; ++i) {
-                    auto copy = tree.nodes[i];
+                    auto& copy = tree.nodes.emplace_back(tree.nodes[i]);
                     auto move = [&](node_id& id) { id.index += first - original.first; };
                     visit_children(copy.value, move);
                     if (auto* fn = std::get_if<function_declaration>(&copy.value)) fn->patterns.clear();
                     if (auto* branch = std::get_if<if_statement>(&copy.value); branch && branch->constant_begin)
                         move(*branch->constant_begin);
-                    tree.nodes.push_back(std::move(copy));
                 }
             }
             const node_id root{ tree.nodes.size() - 1 };
@@ -307,7 +306,17 @@ namespace mamba::detail {
         auto& owner = *owners.at(id.file_index);
         ++result_depth;
         if (const auto it = owner.pending_results.find(id.index); it != owner.pending_results.end()) {
-            owner.analyze_member(owner.semantics.file.syntax.tree.nodes, it->second);
+            if (!published && !owner.pending_calls.empty()) {
+                // An early result query must not resolve unrelated calls from
+                // the streaming parser against a partial overload index.
+                auto calls = std::exchange(owner.pending_calls, {});
+                auto receivers = std::exchange(owner.qualified_receivers, {});
+                auto lambdas = std::exchange(owner.lambda_lookups, {});
+                owner.analyze_member(owner.semantics.file.syntax.tree.nodes, it->second);
+                owner.pending_calls = std::move(calls);
+                owner.qualified_receivers = std::move(receivers);
+                owner.lambda_lookups = std::move(lambdas);
+            } else owner.analyze_member(owner.semantics.file.syntax.tree.nodes, it->second);
         } else if (!pending.empty()) {
             // A predicate may call another template. Bind only its dependencies,
             // without charging ordinary consteval recursion to result deduction.
@@ -344,6 +353,24 @@ namespace mamba::detail {
     }
 
     void template_registry::bind_bodies() {
+        // Ordinary instances have an exact node count. Plan the initial
+        // queue per file before binding can append more specializations.
+        if (pending.size() > 1) {
+            std::vector<std::size_t> extra(context.files.size());
+            for (const auto& item : pending) {
+                if (!item.bindings.pack_name.empty()) continue;
+                const auto range = item.declaration.range;
+                extra[item.declaration.owner->semantics.file.scope.file_index] += range.root.index + 1 - range.first;
+            }
+            for (std::size_t i = 0; i < extra.size(); ++i) {
+                if (!extra[i]) continue;
+                auto& file = context.files[i];
+                auto& tree = file.syntax.tree;
+                const auto size = tree.nodes.size() + tree.pending_defaults.size() + extra[i];
+                tree.nodes.reserve(size);
+                file.expressions.reserve(size);
+            }
+        }
         bind_pending();
         while (!deferred_copies.empty()) {
             for (const auto type : required_copies(context)) {

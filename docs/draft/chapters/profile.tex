@@ -315,6 +315,8 @@ val estimate: double = area
 
 \pnum Without an interval, \code{using} gives an existing type another name. The right operand is a type as in a type annotation, including a pointer, a fixed array, a function type or a specialization. For example, \code{using Buffer = uint8[16]} names a sixteen-element array. Alias chains must be acyclic. An alias preserves the identity and value constraints of its target.
 
+\pnum A \code{using} declaration without an interval can also name the type described by a compile-time expression beginning with \code{typeof} (\clause{temp.reflect}). The result must be a type descriptor. For example, \code{using item<T> = typeof(T).element\_type} names the element type. Such expressions can also supply template arguments, integer widths and fixed array extents on the right-hand side, subject to the requirements of each position.
+
 \pnum With an interval, \code{using} declares a closed interval over a built-in integer of at most 64 bits. Each endpoint may be a decimal integer or a limit of a built-in integer type (\clause{types.integer}). An omitted endpoint denotes the corresponding extreme of the underlying type. At least one endpoint must appear. The interval must be nonempty and within the underlying domain.
 
 \pnum A range value can stand for its underlying integer. Initialization, assignment, argument passing and return into a range additionally require static proof of membership. Arithmetic produces ordinary integers. Ranges preserve the underlying representation and are restricted to by-value scalar bindings and function results.
@@ -394,7 +396,7 @@ fun width(b: box): int {
 
 \pnum Return operands must have a common type under \clause{types.general}. Preserve a common named scalar type, otherwise use the underlying types of ranges. Distinct types must match. For integers use the smallest width covering all operand types, signed if any operand is signed. If any operand is floating-point, require exact conversion of the rest to the widest floating-point format present. For object pointers combine qualifiers and use \code{void} for differing pointee types, subject to \clause{types.identity}. \code{null} follows its context. Apply \clause{dcl.enum} to cases and \clause{expr.control} to nonreturning branches. Absence of a common type is ill-formed.
 
-\pnum A recursive call that needs an unannotated result must follow a return that establishes its type. Later returns must preserve that type. Otherwise the definition must specify its result type.
+\pnum A recursive call may use a provisional result deduced from independently typed returns, regardless of their order. If a return depends on another declaration, its result type may in turn be deduced from that declaration. Recheck all returns with the provisional results in scope. Deduction fails if a dependency cycle has no independent source of type information or if the common result changes on rechecking.
 
 \pnum If control reaches the closing brace of the public global function \code{main} in the unnamed namespace with result type \code{int}, the effect is the same as executing \code{return 0} there. This rule applies to a non-template function with a run-time entry point. An explicit \code{return} still requires an operand.
 
@@ -567,7 +569,7 @@ val answer = Scale().f(n: 2, x: 21)
 
 \pnum A \code{return} exits only the current closure invocation. A final expression statement supplies an implicit result even with a trailing semicolon. If the expected result is \code{void}, a receiver closure evaluates and discards the final expression. In other closures an implicit result expression must then have type \code{void}. Every path that completes normally in a non-void closure must return a value.
 
-\pnum A closure for the last function-typed parameter may follow the argument list. Its opening brace must be on the same line as the closing parenthesis. If there are no other explicit arguments, the parentheses may be omitted. In a safe context, \code{apply(2) \{ x -> x + 1 \}} is equivalent to \code{apply(2, \{ x -> x + 1 \})}. A trailing closure may follow named arguments and still binds to the final parameter. Without an arrow, a body using the implicit parameter \code{it} takes one argument, otherwise none. Native callback restrictions still apply (\clause{platform.abi}).
+\pnum A closure for the last function-typed parameter may follow the argument list. Its opening brace must be on the same line as the closing parenthesis. If there are no other explicit arguments, the parentheses may be omitted. In a safe context, \code{apply(2) \{ x -> x + 1 \}} is equivalent to \code{apply(2, \{ x -> x + 1 \})}. A trailing closure may follow named arguments and still binds to the final parameter. A variable initializer or return operand whose declaration spells out the function type may also omit the arrow, as in \code{val inc: (int) -> int = \{ it + 1 \}}. Without an arrow, a body using the implicit parameter \code{it} takes one argument, otherwise none. Native callback restrictions still apply (\clause{platform.abi}).
 
 \pnum A closure whose expected type has a receiver is a receiver closure. At each invocation \code{this} designates the supplied receiver and cannot be rebound. The parameter list before the arrow specifies only the remaining parameters. The implicit parameter \code{it} also counts only these parameters.
 
@@ -582,7 +584,7 @@ val answer = Scale().f(n: 2, x: 21)
 
 \pnum Without such a context, specify all parameter types and deduce the result type from the body. Every signature must satisfy \clause{types.function}.
 
-\pnum Capture occurs at creation (\clause{expr.capture}). Each call evaluates the body once (\clause{expr.indirect}). No exception may escape the body (\clause{except.infer}).
+\pnum Capture occurs at creation (\clause{expr.capture}). Each call evaluates the body once (\clause{expr.indirect}). An indirect call through a Jvav closure contributes the union of the exception sets of its possible targets (\clause{except.infer}). A closure used as a native function pointer must not let an exception escape.
 
 \begin{lstlisting}[language=Jvav]
 class counter {
@@ -619,7 +621,7 @@ val answer = { -> 42 }
 
 \pnum The body accesses global bindings at execution time without capturing them.
 
-\pnum A closure can capture Boolean and numeric values under \clause{types.function}, enumerators without payloads, functions, and optional values whose payloads permit capture. A structure qualifies when every field permits capture and copying and destruction require no user code. A receiver closure can additionally capture a non-opaque class handle by value, including a handle in a qualifying structure. Copying the handle preserves object identity and keeps the object alive for the lifetime of the copy. A closure cannot capture a borrow, pointer, union, reference field, view, array or itself, even indirectly.
+\pnum A closure can capture Boolean and numeric values under \clause{types.function}, enumerators without payloads, functions, and optional values whose payloads permit capture. A structure qualifies when every field permits capture and copying and destruction require no user code. A closure with a function or receiver function type can also capture an owning string or a non-opaque class handle by value, including within a qualifying structure. Copying the handle preserves object identity and keeps the object alive for the lifetime of the copy. A closure cannot capture a borrow, pointer, union, reference field, view, array or itself, even indirectly.
 
 \pnum Copies, arguments and results retain captures beyond the original scope. A closure with captures is local to Jvav. It cannot supply a native callback (\clause{platform.abi}), be compared or have its address taken.
 
@@ -680,7 +682,7 @@ resize(height: 600, width: 800)
 
 \pnum The receiver is evaluated once before explicit arguments and passed as an ordinary value parameter. This copies a struct and preserves the identity of a class object. The parameter \code{this} cannot be rebound. Local names take precedence over unqualified receiver fields. An unqualified call may omit \code{this.} when no ordinary function or constructor is found.
 
-\pnum Template parameters follow the function name. In \code{fun T.f<T>()}, deduction uses the receiver for \code{T}. In \code{fun Box<T>.f<T>()}, the record arguments correspond in order to the leading function template parameters. Explicit arguments follow \clause{temp.deduct} and must agree with the receiver.
+\pnum Template parameters follow the function name. In \code{fun T.f<T>()}, deduction uses the receiver for \code{T}. A record template receiver may mix fixed types and template parameters. Each fixed type must match the corresponding receiver argument exactly. The remaining arguments correspond in order to the leading function template parameters. In \code{fun Pair<string, T>.item<T>()}, the first argument must be \code{string} and the second determines \code{T}. Explicit arguments follow \clause{temp.deduct} and must agree with the receiver.
 
 \begin{lstlisting}[language=Jvav]
 fun int.twice(): int = this + this
@@ -1119,6 +1121,8 @@ fun take(n: int): int = while (true) {
 \begin{draftclause}{Asynchronous functions}{stmt.async}
 
 \pnum A top-level \code{async fun} returns an \code{awaitable<T>} from \code{std.concurrency.async} (\clause{lib.async}). Omitting the result type specifies \code{awaitable<void>}. The body follows the return rules for \code{T}. Each call starts the body immediately and returns a handle to that invocation when the body first suspends or finishes.
+
+\pnum For a by-value parameter declared as \code{awaitable<T>}, apply the same single \code{operator await} adaptation in the caller before template deduction. Passing the resulting handle does not itself suspend the caller.
 
 \pnum The prefix expression \code{await h} requires an asynchronous function. It evaluates the operand once. An operand of type \code{awaitable<T>} supplies the handle directly. Otherwise unary operator overload resolution selects \code{operator await}. The selected function is called once and shall return an \code{awaitable<T>}. This conversion does not recurse. If the invocation is pending, the function suspends with its locals intact until the outcome is available. An already completed invocation requires no suspension.
 

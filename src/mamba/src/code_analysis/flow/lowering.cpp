@@ -5,6 +5,7 @@
 
 #include "../binding/analysis_functions.h"
 #include "../binding/file_jobs.h"
+#include "../binding/incremental_analysis.h"
 
 #include <utility>
 
@@ -591,12 +592,15 @@ namespace mamba::detail {
         file.control_flow.emplace(declaration.index, std::move(graph));
     }
 
-    void lower_main_return(compilation_unit_result& file, symbol_id main) {
+    void lower_main_return(compilation_context& context, symbol_id main) {
+        auto& file = context.files[main.file_index];
         const auto& symbol = file.symbols[main.index];
         const auto& function = std::get<function_symbol>(symbol.value);
-        if (function.return_type != type_symbol::integer || symbol.scalar) return;
         auto& tree = file.syntax.tree;
         const auto& declaration = std::get<function_declaration>(tree[function.declaration].value);
+        // The scheduler wraps the result only after the body returns.
+        const auto result_type = declaration.asynchronous ? context.declarations.awaited_type(function.return_type) : function.return_type;
+        if (result_type != type_symbol::integer || symbol.scalar || declaration.yielding) return;
         if (!declaration.body() || !declaration.patterns.empty() || declaration.has_constant_parameters() ||
             declaration.evaluation == evaluation_policy::immediate) return;
         auto& graph = file.control_flow.at(function.declaration.index);
@@ -779,11 +783,16 @@ namespace mamba::detail {
     }
 
     void finish_control_flow(compilation_context& context, const analysis_functions& functions, std::size_t worker_count) {
+        finish_control_flow(context, functions, worker_count, {});
+    }
+
+    void finish_control_flow(compilation_context& context, const analysis_functions& functions, std::size_t worker_count, std::optional<std::size_t> changed) {
         // Only an absence of normal exits proves noreturn. Propagate it
         // through call statements without assuming that recursion diverges.
         std::vector<symbol_id> pending;
         std::vector<std::unordered_map<std::size_t, std::vector<symbol_id>>> callers(context.files.size());
         for (const auto id : functions.flows) {
+            if (changed && id.file_index != *changed) continue;
             auto& file = context.files[id.file_index];
             auto& fn = std::get<function_symbol>(file.symbols[id.index].value);
             fn.inferred_noreturn = false;
@@ -794,7 +803,8 @@ namespace mamba::detail {
                 for (auto op : block.operations) {
                     while (const auto* group = std::get_if<parenthesized_expression>(&file.syntax.tree[op].value)) op = group->expression;
                     if (!std::holds_alternative<call_expression>(file.syntax.tree[op].value)) continue;
-                    if (const auto target = file.symbol_for(op)) callers[target->file_index][target->index].push_back(id);
+                    if (const auto target = file.symbol_for(op); target && (!changed || target->file_index == *changed))
+                        callers[target->file_index][target->index].push_back(id);
                 }
             }
         }
@@ -812,7 +822,7 @@ namespace mamba::detail {
         }
         // Noreturn inference has settled. Refinement only writes the
         // evaluated graphs and diagnostics of the file being visited.
-        for_each_file(context, worker_count, [&](std::size_t file_index) {
+        auto finish = [&](std::size_t file_index) {
             auto& file = context.files[file_index];
             // Keep instruction diagnostics after return diagnostics, including
             // in recovery where unresolved conditions rule out flow checks.
@@ -820,6 +830,8 @@ namespace mamba::detail {
             check_statements(context, file, instructions);
             if (!file.syntax.has_errors()) check_returns(context, file);
             for (const auto* node : instructions) check_instruction(file, *node, functions.unsafe_bodies);
-        });
+        };
+        if (changed) finish(*changed);
+        else for_each_file(context, worker_count, finish);
     }
 } // namespace mamba::detail

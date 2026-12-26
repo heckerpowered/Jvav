@@ -109,6 +109,8 @@ namespace {
         bool json = false;
         const output_format* format = nullptr;
         mamba::llvm_optimization optimization = mamba::llvm_optimization::unspecified;
+        bool tune_native = false;
+        std::optional<bool> contract_fp;
         bool debug = false;
         bool crash_dump = false;
         progress_mode progress = progress_mode::off;
@@ -159,6 +161,10 @@ namespace {
                 result.shader_f32 = true;
             } else if (const auto* level = std::ranges::find(optimizations, argument, &optimization_option::option); level != std::end(optimizations)) {
                 result.optimization = level->level;
+            } else if (argument == "-mtune=native") {
+                result.tune_native = true;
+            } else if (argument == "-ffp-contract=fast" || argument == "-ffp-contract=off") {
+                result.contract_fp = argument == "-ffp-contract=fast";
             } else if (argument == "-g") {
                 result.debug = true;
             } else if (argument == "--strict-asm") {
@@ -276,6 +282,8 @@ namespace {
 
     void check_format(const options& result, bool mixed, const mamba::language_pack& language) {
         const bool llvm = result.format && std::holds_alternative<mamba::llvm_output>(result.format->target);
+        if (!llvm && !mixed && (result.tune_native || result.contract_fp))
+            throw std::invalid_argument(language(msg::optimization_option));
         if (result.crash_dump && (mixed ? result.output.empty() : !llvm))
             throw std::invalid_argument(language(msg::crash_dump_option));
         if (mixed) {
@@ -458,7 +466,8 @@ namespace {
             if (!project->artifacts.empty()) result["artifacts"] = project->artifacts;
             if (!project->artifact_key.empty()) result["artifactKey"] = project->artifact_key;
             if (!project->defines.empty()) result["defines"] = json::value_from(project->defines);
-            result["kind"] = project->library ? "library" : "application";
+            result["kind"] = project->kind;
+            if (project->test_sign) result["testSign"] = true;
             result["packageVersion"] = project->version;
             if (!project->products.empty()) result["products"] = project->products;
             if (!project->description.empty()) result["description"] = project->description;
@@ -978,6 +987,8 @@ namespace {
                         throw mamba::source_error(id.file_index, compilation[id].name_span, language(msg::async_backend));
             }
             mamba::llvm_runtime_options runtime{arguments.crash_dump, arguments.script};
+            runtime.tune_native = arguments.tune_native;
+            runtime.contract_fp = arguments.contract_fp.value_or(false);
             runtime.libraries = runtime_libraries;
             runtime.native = arguments.native;
             mamba::test_suite suite;

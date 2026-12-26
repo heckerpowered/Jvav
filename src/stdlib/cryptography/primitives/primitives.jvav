@@ -47,6 +47,15 @@ noalloc fun constant_time_equal(left: span<view uint8>, right: span<view uint8>)
     return difference == 0
 }
 
+private noalloc fun clear_blocks(data: span<uint8>) {
+    for (var i: usize = 0; i < data.length; i += 1) {
+        unsafe {
+            val p = &data[i] as volatile uint8*
+            *p = 0
+        }
+    }
+}
+
 /**
  * Overwrites every byte in `data` with zero using volatile stores.
  *
@@ -54,7 +63,9 @@ noalloc fun constant_time_equal(left: span<view uint8>, right: span<view uint8>)
  * remain.
  */
 noalloc fun secure_zero(data: span<uint8>) {
-    for (var i: usize = 0; i < data.length; i += 1) {
+    val n = data.length - data.length % 16
+    if (n != 0) clear_blocks(data.subspan(0, n))
+    for (var i = n; i < data.length; i += 1) {
         unsafe {
             val p = &data[i] as volatile uint8*
             *p = 0

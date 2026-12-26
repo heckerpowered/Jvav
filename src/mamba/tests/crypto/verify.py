@@ -182,6 +182,14 @@ def check_mlkem(lib):
     print("ML-KEM-512, ML-KEM-768 and ML-KEM-1024 passed")
 
 
+def build_library(compiler, sources, obj):
+    dylib = sys.platform == "darwin"
+    lib = obj.with_suffix(".dylib" if dylib else ".so")
+    subprocess.run([*compiler, "-c", *sources, "-o", obj], check=True)
+    subprocess.run(["cc", "-dynamiclib" if dylib else "-shared", obj, "-o", lib], check=True)
+    return c.CDLL(str(lib))
+
+
 def run_checks(modules):
     if not __debug__:
         raise SystemExit("Run Python with assertions enabled")
@@ -193,11 +201,7 @@ def run_checks(modules):
                 names = (names,)
             sources = [HERE / (name + ".jvav") for name in names]
             obj = Path(tmp) / ("_".join(names) + ".o")
-            dylib = sys.platform == "darwin"
-            lib = obj.with_suffix(".dylib" if dylib else ".so")
-            subprocess.run([*sys.argv[1:], "-c", *sources, "-o", obj], check=True)
-            subprocess.run(["cc", "-dynamiclib" if dylib else "-shared", obj, "-o", lib], check=True)
-            check(c.CDLL(str(lib)))
+            check(build_library(sys.argv[1:], sources, obj))
 
 
 if __name__ == "__main__":

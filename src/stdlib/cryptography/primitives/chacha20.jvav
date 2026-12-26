@@ -19,7 +19,7 @@ private constant_time fun quarter(a: mut uint32, b: mut uint32, c: mut uint32, d
     b = (b << 7) | (b >> 25)
 }
 
-private constant_time fun block(dst: span<uint8>, key: span<view uint8>, nonce: span<view uint8>, counter: uint32) {
+private constant_time fun portable_block(dst: span<uint8>, key: span<view uint8>, nonce: span<view uint8>, counter: uint32) {
     var state: uint32[16] = {}
     state[0] = 0x61707865
     state[1] = 0x3320646e
@@ -47,6 +47,10 @@ private constant_time fun block(dst: span<uint8>, key: span<view uint8>, nonce: 
     }
 }
 
+private fun block(dst: span<uint8>, key: span<view uint8>, nonce: span<view uint8>, counter: uint32) {
+    portable_block(dst, key, nonce, counter)
+}
+
 /**
  * Generates a single 64-byte IETF ChaCha20 keystream block for `counter`.
  *
@@ -57,6 +61,52 @@ nodiscard fun chacha20_block(dst: span<uint8>, key: span<view uint8>, nonce: spa
     if (key.length != 32 || nonce.length != 12 || dst.length != 64) return false
     block(dst, key, nonce, counter)
     return true
+}
+
+private fun xor_bytes(dst: span<uint8>, key: span<view uint8>, nonce: span<view uint8>,
+                      counter: uint32, src: span<view uint8>) {
+    var stream: uint8[64] = {}
+    var offset: usize = 0
+    while (offset < src.length) {
+        block(span<uint8>(stream), key, nonce, counter + (offset >> 6) as uint32)
+        var n = src.length - offset
+        if (n > 64) n = 64
+        for (var i: usize = 0; i < n; i += 1) dst[offset + i] = src[offset + i] ^ stream[i]
+        offset += n
+    }
+    secure_zero(span<uint8>(stream))
+}
+
+// Only a backend that installs parallel XOR benefits from rounding
+// a partial group up to eight blocks in a private buffer.
+private fun has_parallel_xor(): bool = false
+
+// Eight independent blocks per group. The caller checks the entire counter range first.
+private fun xor_groups(dst: span<uint8>, key: span<view uint8>, nonce: span<view uint8>,
+                       counter: uint32, src: span<view uint8>) {
+    xor_bytes(dst, key, nonce, counter, src)
+}
+
+// Forty blocks are a multiple of both the eight-block vector group
+// and the ten-block mixed scalar/vector group used for long messages.
+private fun xor_bulk(dst: span<uint8>, key: span<view uint8>, nonce: span<view uint8>,
+                     counter: uint32, src: span<view uint8>) {
+    xor_groups(dst, key, nonce, counter, src)
+}
+
+// For a long tail, generate one group into a private zeroed buffer.
+// Do not issue unused counters when that group would cross the limit.
+private fun xor_tail(dst: span<uint8>, key: span<view uint8>, nonce: span<view uint8>,
+                     counter: uint32, src: span<view uint8>) {
+    if (src.length <= 128 || counter > 0xfffffff8) {
+        xor_bytes(dst, key, nonce, counter, src)
+        return
+    }
+    var stream: uint8[512] = {}
+    xor_groups(span<uint8>(stream), key, nonce, counter, span<view uint8>(stream))
+    val data = span<view uint8>(stream)
+    for (var i: usize = 0; i < src.length; i += 1) dst[i] = src[i] ^ data[i]
+    secure_zero(span<uint8>(stream))
 }
 
 /**
@@ -70,15 +120,18 @@ nodiscard fun chacha20_xor(dst: span<uint8>, key: span<view uint8>, nonce: span<
                            counter: uint32, src: span<view uint8>): bool {
     if (key.length != 32 || nonce.length != 12 || dst.length != src.length) return false
     if (src.length as uint64 > ((1 as uint64 << 32) - counter as uint64) * 64) return false
-    var stream: uint8[64] = {}
-    var offset: usize = 0
-    while (offset < src.length) {
-        block(span<uint8>(stream), key, nonce, counter + (offset >> 6) as uint32)
-        var n = src.length - offset
-        if (n > 64) n = 64
-        for (var i: usize = 0; i < n; i += 1) dst[offset + i] = src[offset + i] ^ stream[i]
-        offset += n
+    if (!has_parallel_xor()) {
+        xor_bytes(dst, key, nonce, counter, src)
+        return true
     }
-    secure_zero(span<uint8>(stream))
+    val n = src.length - src.length % 512
+    val bulk = n - n % 2560
+    if (bulk != 0) xor_bulk(dst.subspan(0, bulk), key, nonce, counter, src.subspan(0, bulk))
+    if (n > bulk) xor_groups(dst.subspan(bulk, n - bulk), key, nonce, counter + (bulk >> 6) as uint32,
+                             src.subspan(bulk, n - bulk))
+    if (n < src.length) {
+        val tail = src.length - n
+        xor_tail(dst.subspan(n, tail), key, nonce, counter + (n >> 6) as uint32, src.subspan(n, tail))
+    }
     return true
 }

@@ -20,6 +20,14 @@ build/lakers --project test/stdlib test stdlib_tests.io.
 build/lakers --project test/stdlib test closing_releases_captures
 ```
 
+## Stream, archive, Unicode and signal integration
+
+Run `python3 test/stdlib/codecs.py build/project` to exchange compressed data and ZIP archives with Python and compare the four normalization forms against its Unicode database. On macOS or Linux, `python3 test/stdlib/signals.py build/project` exercises cancellation, repeated subscriptions and signal delivery in a separate child process. Both drivers use temporary directories and compile at `-O0` and `-O2`.
+
+Run `python3 test/stdlib/zip_interop.py build/project` with an AES-capable `bsdtar` on PATH, or append one or more absolute paths to different `bsdtar` binaries. The driver checks that reversed stream operations fail at compile time. It exchanges stored and DEFLATE archives in both directions at `-O0` and `-O2`, including encrypted entry streams and receiver blocks. It also checks plain ZIP with Python and optionally runs `unzip` and a sibling `bsdunzip`. The fixture passes test-only passwords on the command line.
+
+On macOS or Linux run `python3 test/stdlib/zip_files.py build/project` with an AES-capable `bsdtar` to check filesystem metadata, partial writes, cancellation, parallel compression, encrypted ZIP64 and extraction boundaries. Optional trailing arguments select specific `bsdtar` binaries. Append `--large` on a filesystem supporting sparse files to also verify 65,536 entries, a local header beyond 4 GiB and a 4 GiB + 17 byte DEFLATE round trip.
+
 ## Child process integration
 
 On macOS or Linux with pidfd support, run `python3 test/stdlib/process.py build/project` with Python 3 and a native C linker. The driver builds a temporary async program at `-O0` and `-O2`. It exercises argument passing, environment overrides, simultaneous large stdout and stderr, shared waits, exit delivery during repeated yields and child reaping. A low descriptor limit exposes leaked pipes and registrations during repeated timeouts.

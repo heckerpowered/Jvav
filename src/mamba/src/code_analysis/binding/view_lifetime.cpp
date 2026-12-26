@@ -633,7 +633,7 @@ namespace mamba::detail {
         };
     }
 
-    static void analyze_views(compilation_context& context, summaries& results, std::optional<key> changed_file) {
+    static void analyze_views(compilation_context& context, summaries& results, lifetime_scope scope) {
         struct task {
             key file_index;
             node_id owner;
@@ -642,10 +642,10 @@ namespace mamba::detail {
         };
         std::vector<task> tasks;
         std::map<key, lifetimes> scopes;
-        if (changed_file) std::erase_if(results, [&](const auto& entry) { return entry.first.first == *changed_file; });
+        if (scope.consumer) std::erase_if(results, [&](const auto& entry) { return scope.includes(entry.first.first); });
         else results.clear();
         for (key i = 0; i < context.files.size(); ++i) {
-            if (changed_file && i != *changed_file) continue;
+            if (!scope.includes(i)) continue;
             auto& source = context.files[i];
             if (source.control_flow.empty() || source.syntax.has_errors() ||
                 std::ranges::any_of(source.binding_diagnostics, [](const auto& d) { return d.severity == diagnostic_severity::error; }))
@@ -706,6 +706,6 @@ namespace mamba::detail {
     }
 
     void check_view_lifetimes(compilation_context& context, incremental_analysis& cache, std::optional<std::size_t>& changed) {
-        cache.views.update(context, changed, [&](auto local) { analyze_views(context, cache.view_results, local); });
+        cache.update_lifetimes(cache.views, context, changed, [&](auto local) { analyze_views(context, cache.view_results, local); });
     }
 } // namespace mamba::detail

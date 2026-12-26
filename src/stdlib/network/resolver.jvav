@@ -10,7 +10,7 @@ import std.cryptography
 import std.memory
 import std.network.wire
 
-/** Failures from the blocking network APIs. A failed TLS connection is never reused. */
+/** Failures from the hosted network APIs. A failed TLS connection is never reused. */
 enum network_error {
     none,
     invalid_host,

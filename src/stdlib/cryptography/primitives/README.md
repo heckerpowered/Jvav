@@ -113,6 +113,10 @@ Use the original signed bytes with the named verification functions. For [TLS Ce
 - [`std.cryptography.primitives.ed25519`](ed25519.jvav) uses the original message with `ed25519_verify(signature, pk, message)`.
 - [`std.cryptography.primitives.mldsa`](mldsa.jvav) uses the original message and context with `mldsa_verify(signature, pk, message, context)`.
 
+ECDSA verification uses wide modular arithmetic for the signature, public point and message digest. The joint multiplication uses [homogeneous coordinates](https://www.hyperelliptic.org/EFD/g1p/auto-shortw-projective-3.html), a six-bit generator window and a five-bit signed window for the supplied public key. The latter depends only on the public signature components. The joint multiplication and inversion are verification-only operations outside the compiler's `constant_time` checks. ECDH and public-key derivation keep separate checked operations for private scalars. Run `python3 src/mamba/tools/nist_tables.py --check` from the repository root to recompute the generator tables.
+
+X25519 and Ed25519 share [field arithmetic](field25519.jvav) with five 51-bit limbs. Portable multiplication splits the multiplier into three 13-bit pieces and one 12-bit piece. The accelerated implementation uses 128-bit products. Both paths retain the `constant_time` checks. Ed25519 public-key decoding combines inversion and square-root extraction as described in [RFC 8032 §5.1.3](https://www.rfc-editor.org/rfc/rfc8032.html#section-5.1.3). Verification checks the canonical encoding, excludes the identity and checks membership in the prime-order subgroup.
+
 ## ML-DSA
 
 [`std.cryptography.primitives.mldsa`](mldsa.jvav) implements the pure [FIPS 204](https://csrc.nist.gov/pubs/fips/204/final) operations. Exact buffer lengths select a parameter set. All lengths in the table are bytes.
@@ -137,12 +141,37 @@ Use [`std.cryptography.primitives.x509`](x509/path.jvav) with an ordered, leaf-f
 
 [`x509_verify_signature`](x509/keys.jvav) checks a signature against a DER SubjectPublicKeyInfo. It cannot establish trust in the supplied key. During TLS use `tls_accept_certificate` followed by `tls_commit_certificate_verify` to bind the key, offered schemes and transcript.
 
+## Native acceleration
+
+Hosted LLVM builds with SIMD enabled select CPU-specific implementations of private operations in the bundled library. No application changes are required. The [LLVM backend](../../../mamba/src/code_generation/llvm/crypto.cpp) checks optional CPU features on first use and caches the result for each operation. Missing features or a failed platform query leave the portable operation in use.
+
+| Operation | AArch64 | x86-64 |
+| --- | --- | --- |
+| AES key schedule and blocks | AES | AES-NI |
+| GHASH | PMULL | PCLMULQDQ |
+| SHA-224 and SHA-256 | SHA256 | SHA extensions |
+| SHA-384 and SHA-512 variants | SHA512 on Apple and Linux targets | Portable |
+| Keccak-f for SHA-3, SHAKE, ML-KEM and ML-DSA | SHA3 on Apple and Linux targets | Portable |
+| ChaCha20 | Scalar rounds and NEON groups | SSE2 |
+| Poly1305 and combined ChaCha20-Poly1305 encryption | Integer multiplication and NEON with DIT | Portable |
+| X25519 and Ed25519 | Integer multiplication with DIT | Portable |
+| ECDSA verification on P-256, P-384 and P-521 | MUL, UMULH, ADDS, ADC | MUL, ADD, ADC |
+
+For AES-GCM, [the native path](../../../mamba/src/code_generation/llvm/crypto.cpp) uses separate checks for counter encryption and GHASH. AArch64 processes eight blocks per group and can interleave encryption and authentication when AES, PMULL and SHA3 are all available. The x86-64 kernels process four blocks at a time. AAD and ciphertext are padded independently. Both AES-GCM and ChaCha20-Poly1305 authenticate the entire ciphertext before writing plaintext.
+
+The [ECDSA verification kernels](../../../mamba/src/code_generation/llvm/big_integer.cpp) use 64-bit integer instructions. The public curve selects the field representation. P-256 and P-384 use Montgomery multiplication. P-521 uses ordinary residues and folds high bits at bit 521. Private scalar operations do not call these kernels.
+
+On little-endian AArch64 Apple and Linux targets, [25519](../../../mamba/src/code_generation/llvm/curve25519.cpp) and [integer MAC and scalar kernels](../../../mamba/src/code_generation/llvm/crypto_integer.cpp) require data-independent timing (DIT). When the OS reports support, the dispatcher saves the caller's DIT state, enables DIT with barriers and restores the saved state on return. See [Apple's DIT guidance](https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms#Enable-DIT-for-constant-time-cryptographic-operations). Fixed-base multiplication scans every candidate in each public row of the [generated table](../../../mamba/tools/curve25519_table.py). The compiler applies its IR and machine-instruction checks to these guarded kernels. Other native specializations, including AES and SHA, are separate from the functions marked `constant_time`.
+
+Use `--no-simd` to compile without these specializations. Freestanding builds also use the portable code. Public APIs perform length checks before entering the kernels.
+
 ## Native vector tests
 
 Run from the repository root with an LLVM-enabled Mamba build, a host C linker and Python 3 on macOS or Linux. The checked-in fixtures run offline. Use `-O0` as well to check the unoptimized build.
 
 ```sh
 python3 src/mamba/tests/crypto/verify.py build/project -O2
+python3 src/mamba/tests/crypto/verify_acceleration.py build/project -O2
 python3 src/mamba/tests/crypto/verify_https.py build/project -O2
 python3 src/mamba/tests/crypto/verify_cryptography.py build/project -O2
 python3 src/mamba/tests/tls/verify.py build/project -O2 --vectors-only

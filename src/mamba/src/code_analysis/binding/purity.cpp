@@ -4,6 +4,7 @@
 #include <messages.h>
 
 #include "file_jobs.h"
+#include "incremental_analysis.h"
 
 #include <algorithm>
 #include <deque>
@@ -296,7 +297,7 @@ namespace mamba::detail {
         public:
             explicit effect_checker(compilation_context& context) : context(context), summaries(context.files.size()) {}
 
-            void check(std::span<const file_effects> files, std::span<const effect_site> transfers, std::span<const symbol_id> bodies, property rule, std::vector<symbol_id> file_effects::* requests) {
+            void check(std::span<const file_effects> files, std::span<const effect_site> transfers, std::span<const symbol_id> bodies, property rule, std::vector<symbol_id> file_effects::* requests, effect_failures* failures, std::optional<std::size_t> changed) {
                 auto collect = [&](std::span<const effect_site> sites) {
                     for (const auto& site : sites) {
                         // An explicitly noalloc naked body owns the machine code.
@@ -309,7 +310,12 @@ namespace mamba::detail {
                             // In a consteval build the interpreter records this edge without executing the mutating method.
                             if (rule == property::purity && context.function_syntax(site.function).evaluation == evaluation_policy::immediate &&
                                 is_build_dependency(context[*site.target].name)) continue;
-                            summary(*site.target).callers.push_back(&site);
+                            if (changed && site.target->file_index != *changed) {
+                                const auto& prior = (*failures)[site.target->file_index];
+                                const auto found = prior.find(site.target->index);
+                                if (found != prior.end() && (site.kind != effect_kind::super_call || found->second == effect_failure::body))
+                                    mark_unproven(site);
+                            } else summary(*site.target).callers.push_back(&site);
                             // Managed calls that can throw need a status array.
                             if (rule == property::noalloc && !std::get<function_symbol>(context[*site.target].value).is_noexcept())
                                 mark_unproven(site);
@@ -330,6 +336,16 @@ namespace mamba::detail {
                         if ((call->kind == effect_kind::super_call) == direct) mark_unproven(*call);
                 }
 
+                if (failures) {
+                    failures->resize(summaries.size());
+                    for (std::size_t i = 0; i < summaries.size(); ++i) {
+                        if (changed && i != *changed) continue;
+                        auto& output = (*failures)[i];
+                        output.clear();
+                        for (const auto& [index, entry] : summaries[i])
+                            if (entry.cause) output.emplace(index, entry.body_cause ? effect_failure::body : effect_failure::dispatch_only);
+                    }
+                }
                 for (const auto id : bodies) {
                     auto& fn = std::get<function_symbol>(context.files[id.file_index].symbols[id.index].value);
                     const bool proven = !summary(id).cause;
@@ -407,11 +423,11 @@ namespace mamba::detail {
         };
     } // namespace
 
-    void check_purity(compilation_context& context, std::span<const file_effects> files, std::span<const symbol_id> flows, std::size_t worker_count) {
+    static void analyze_effects(compilation_context& context, std::span<const file_effects> files, std::span<const symbol_id> flows, std::size_t worker_count, incremental_analysis* cache, std::optional<std::size_t> changed) {
         // Cached file effects predate overload and lifetime resolution.
         // Re-evaluate implicit transfers against the current constructors.
         std::vector<effect_site> transfers;
-        if (context.heap) {
+        if (context.heap && (!changed || context.heap->allocate.file_index == *changed)) {
             const auto id = context.heap->allocate;
             transfers.push_back({ id, {}, context[id].name_span, effect_kind::allocation });
         }
@@ -419,9 +435,7 @@ namespace mamba::detail {
         // failing effect determines the diagnostic, so merge in symbol order.
         std::vector<std::vector<effect_site>> implicit(context.files.size());
         const auto weight = [&](std::size_t i) { return context.files[i].symbols.size(); };
-        std::size_t symbols = 0;
-        for (const auto& file : context.files) symbols += file.symbols.size();
-        for_each_file_group(context.files.size(), worker_count, symbols / 8192, weight, [&](std::size_t index) {
+        auto classify = [&](std::size_t index) {
             const auto& file = context.files[index];
             auto& sites = implicit[index];
             destructor_index destructors(context);
@@ -443,7 +457,15 @@ namespace mamba::detail {
                 for (auto id : destructors.lookup(param->type))
                     sites.push_back({ param->function, id, symbol.name_span, effect_kind::call });
             }
-        });
+        };
+        if (changed) {
+            classify(*changed);
+            files = files.subspan(*changed, 1);
+        } else {
+            std::size_t symbols = 0;
+            for (const auto& file : context.files) symbols += file.symbols.size();
+            for_each_file_group(context.files.size(), worker_count, symbols / 8192, weight, classify);
+        }
         for (const auto& sites : implicit) transfers.insert(transfers.end(), sites.begin(), sites.end());
 
         destructor_index destructors(context);
@@ -481,6 +503,7 @@ namespace mamba::detail {
         std::vector<symbol_id> bodies;
         bodies.reserve(flows.size());
         for (const auto id : flows) {
+            if (changed && id.file_index != *changed) continue;
             auto& fn = std::get<function_symbol>(context.files[id.file_index].symbols[id.index].value);
             if (!context.function_syntax(id).external())
                 bodies.push_back(id);
@@ -488,10 +511,25 @@ namespace mamba::detail {
                 fn.inferred_pure = fn.inferred_isolated = fn.inferred_noalloc = false;
         }
         auto check = [&](property rule, auto requests) {
-            effect_checker(context).check(files, transfers, bodies, rule, requests);
+            auto* failures = cache ? &cache->unproven[static_cast<std::size_t>(rule)] : nullptr;
+            effect_checker(context).check(files, transfers, bodies, rule, requests, failures, changed);
         };
         check(property::purity, &file_effects::contracts);
         check(property::noalloc, &file_effects::noalloc);
         check(property::isolated, &file_effects::isolated);
+    }
+
+    void check_purity(compilation_context& context, std::span<const file_effects> files, std::span<const symbol_id> flows, std::size_t worker_count) {
+        analyze_effects(context, files, flows, worker_count, nullptr, {});
+    }
+
+    void check_purity(compilation_context& context, std::span<const file_effects> files, std::span<const symbol_id> flows, incremental_analysis& cache, std::optional<std::size_t> changed) {
+        // Explicit contracts need the original first failing site and the
+        // complete diagnostic path, including effects in dependency files.
+        if (changed) {
+            const auto& file = files[*changed];
+            if (!file.contracts.empty() || !file.noalloc.empty() || !file.isolated.empty()) changed.reset();
+        }
+        cache.purity.update(context, changed, [&](auto local) { analyze_effects(context, files, flows, 0, &cache, local); });
     }
 } // namespace mamba::detail

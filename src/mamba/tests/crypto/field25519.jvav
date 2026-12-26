@@ -1,0 +1,20 @@
+import std.cryptography.primitives.field25519
+import std.memory
+
+unsafe fun run_field25519(dst: uint64*, left: view uint64*, right: view uint64*, squared: bool) {
+    unsafe {
+        val x = span<view uint64>(left, 5)
+        val y = span<view uint64>(right, 5)
+        val a = field_element(x[0], x[1], x[2], x[3], x[4])
+        val b = field_element(y[0], y[1], y[2], y[3], y[4])
+        var result = zero()
+        if (squared) result = square(a)
+        else result = mul(a, b)
+        val out = span<uint64>(dst, 5)
+        out[0] = result.limb0
+        out[1] = result.limb1
+        out[2] = result.limb2
+        out[3] = result.limb3
+        out[4] = result.limb4
+    }
+}

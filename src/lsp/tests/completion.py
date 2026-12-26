@@ -210,6 +210,46 @@ def member_labels(editor, marker, barrier="fun demo"):
     return {item["label"] for item in first}
 
 
+def check_reflected_alias():
+    editor = Editor()
+    try:
+        editor.edit(library, "namespace pricing\nfun get_value(): int = 42\n")
+        editor.edit(main, "namespace app\nimport pricing\nusing Result = typeof(get_value())\nfun test(): Result = 42\n")
+
+        def errors():
+            editor.query("hover", "fun test")
+            return [d["message"] for d in editor.diagnostics[main, editor.versions[main]] if d.get("severity") == 1]
+
+        assert not errors()
+        editor.edit(library, "namespace pricing\nfun get_value() = false\n")
+        assert any("expected bool" in message for message in errors())
+        editor.edit(library, "namespace pricing\nfun renamed(): int = 1\n")
+        assert any("undeclared function 'get_value'" in message for message in errors())
+        editor.edit(library, "namespace pricing\nfun get_value() = 7\n")
+        assert not errors()
+        editor.edit(main, "namespace app\nimport pricing\nusing Result = typeof(seed)\nfun test(): Result = 42\n")
+        editor.edit(library, "namespace pricing\nconstexpr val seed = 1\n")
+        assert not errors()
+        editor.edit(library, "namespace pricing\nconstexpr val seed = false\n")
+        assert any("expected bool" in message for message in errors())
+        editor.edit(main, "namespace app\nusing Result = typeof(test())\nfun test(): Result = 42\n")
+        assert not errors()
+        editor.edit(main, "namespace app\nusing Result = typeof(test())\nfun test(): Result = test()\n")
+        assert any("cycle" in message for message in errors())
+        factory = "namespace app\nfun zero<T>(): T = 0\n"
+        editor.edit(main, factory + "fun test(): int = zero()\n")
+        assert not errors()
+        editor.edit(main, factory + "fun test() = zero()\n")
+        assert any("cannot infer" in message for message in errors())
+        record = "namespace app\nstruct Box<T>(val item: T)\n"
+        editor.edit(main, record + "fun test(): Box<bool> = Box(42)\n")
+        assert any("expected bool" in message for message in errors())
+        editor.edit(main, record + "fun test(): Box<int> = Box(42)\n")
+        assert not errors()
+    finally:
+        editor.close()
+
+
 def check_namespaces():
     editor = Editor()
     try:
@@ -229,6 +269,20 @@ def check_namespaces():
         editor.edit(main, "import std.\nfun demo() {}\n")
         item, = editor.complete("std.", "std.io")
         assert item["textEdit"]["newText"] == "io", item
+        item, = editor.complete("std.", "std.type_traits")
+        assert item["textEdit"]["newText"] == "type_traits", item
+        for namespace, prefix, name in [("std.type_traits", "is_trivially_cop", "is_trivially_copyable"), ("std.meta", "pack_si", "pack_size")]:
+            editor.edit(main, f"fun demo() {{ {prefix} }}\n")
+            items = editor.complete(prefix, name)
+            assert items and all(item["additionalTextEdits"][0]["newText"].strip() == "import " + namespace for item in items), items
+            editor.edit(main, f"import {namespace}\nfun demo() {{ {prefix} }}\n")
+            visible(editor, prefix, name)
+        editor.edit(main, "using Word = make_uns\n")
+        item, = editor.complete("make_uns", "make_unsigned")
+        assert item["additionalTextEdits"][0]["newText"].strip() == "import std.type_traits", item
+        editor.edit(main, "import std.type_traits\nusing Word = make_uns\n")
+        item, = visible(editor, "make_uns", "make_unsigned")
+        assert item["detail"].startswith("using make_unsigned<T>"), item
         editor.edit(main, "struct Parcel { val name: int }\nfun demo(std: Parcel) { std. }\n")
         labels = member_labels(editor, "std.")
         assert "name" in labels and "math" not in labels
@@ -308,7 +362,7 @@ async fun run(tasks: async_receiver<awaitable<int>>): awaitable<int> {
 
 def check_member_templates():
     source = """namespace sample
-import std.meta
+import std.type_traits
 struct Parcel { val name: int }
 fun T.test_field<T>() = this.name
 fun T.test_square<T>() = this * this
@@ -403,7 +457,7 @@ fun main(): int {
 
 
 def check_literal_members():
-    source = """import std.meta
+    source = """import std.type_traits
 struct Parcel { val name: int }
 fun T.for_int<T>() where is_same<T, int>() = this
 fun T.for_long<T>() where is_same<T, int64>() = this
@@ -487,7 +541,7 @@ fun demo() {
 
 
 def check_dependent_receivers():
-    source = """import std.meta
+    source = """import std.type_traits
 fun use_ptr<T>(value: T*) = 1
 fun use_view<T>(value: view T*) = 1
 fun use_indirect<T>(value: T**) = 1
@@ -547,7 +601,7 @@ def check_receiver_changes():
         # An unrelated visible function must not turn the local preview
         # into a premature, incomplete answer after a change of type.
         source = """namespace sample
-import std.meta
+import std.type_traits
 fun T.only_int<T>() where is_same<T, int>() = this
 fun identity<T>(value: T) = value
 fun demo() {
@@ -561,7 +615,7 @@ fun demo() {
             labels = member_labels(editor, "x.")
             assert want in labels and avoid not in labels, (value, labels)
         source = """namespace sample
-import std.meta
+import std.type_traits
 struct Box<T> { val value: T }
 fun Box<T>.my_number<T>() where is_same<T, int>() = this.value * 2
 fun Box<T>.my_invalid<T>() = this.value.missing
@@ -582,7 +636,7 @@ def check_indexed_members():
     editor = Editor()
     try:
         editor.edit(library, """namespace pricing
-import std.meta
+import std.type_traits
 fun charge(n: int, count: int): int = n * count
 fun lookup(n: string): int = 1
 fun lookup(n: int): int = n
@@ -635,6 +689,7 @@ if __name__ == "__main__":
     check_import_prefix()
     check_invalidation()
     check_namespaces()
+    check_reflected_alias()
     check_completion_context()
     check_async_iteration()
     check_member_templates()

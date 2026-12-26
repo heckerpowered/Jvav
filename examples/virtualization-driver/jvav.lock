@@ -1,0 +1,21 @@
+{
+  "profiles": {
+    "x86_64_windows/release": {
+      "dependencies": {},
+      "description": "950ca5c89b1e0af560a5b8fde9a87021065509decc0eedf7096136cd389923ea",
+      "name": "vm_roundtrip",
+      "packageVersion": "0.1.0",
+      "packages": [],
+      "product": "vm_roundtrip"
+    },
+    "x86_64_windows/release/vm_loader": {
+      "dependencies": {},
+      "description": "6ea7c36d241aa3e1d625cf7eab024cfcff2cf1045b13249f0076fb92890e44fc",
+      "name": "vm_loader",
+      "packageVersion": "0.1.0",
+      "packages": [],
+      "product": "vm_loader"
+    }
+  },
+  "version": 3
+}

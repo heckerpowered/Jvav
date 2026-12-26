@@ -1,0 +1,31 @@
+import std.system.signal
+import std.io
+import std.system
+import std.concurrency.async
+
+private fun release_listener() {
+    val previous = signal_listener()
+    if (previous.try_receive() != null) throw signal_error.read_failed
+}
+
+async fun main(): awaitable<int> {
+    for (i in 0..96) release_listener()
+    val source = signal_listener()
+    try { discard signal_listener(); return 1 } catch (signal_error.already_listening) {}
+    val cancel = cancellation_source()
+    val cancelled = source.wait_async(cancel.token)
+    cancel.cancel()
+    try { discard await cancelled; return 2 } catch (async_error.cancelled) {}
+    val pending = source.wait_async()
+    try { discard await source.wait_async(); return 3 } catch (signal_error.busy) {}
+    if (!println("ready") || !stdout().flush()) return 4
+    if ((await pending) != system_signal.interrupt) return 5
+    if (!println("next") || !stdout().flush()) return 6
+    if ((await source.wait_async()) != system_signal.terminate) return 7
+    val last = source.wait_async()
+    source.close()
+    source.close()
+    try { discard await last; return 8 } catch (signal_error.closed) {}
+    release_listener()
+    return 0
+}

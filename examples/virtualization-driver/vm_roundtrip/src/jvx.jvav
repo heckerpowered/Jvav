@@ -1,0 +1,36 @@
+import std.memory
+import std.system.windows
+import std.system.windows.virtualization
+import std.system.windows.wdk.ntstatus
+import std.system.windows.wdk.wdm
+
+// JVX BIOS instructions. Each one supplies a POST word in AX.
+private fun post(): ax_instruction         = ax_instruction(1, 0x6b22)
+private fun enable_a20(): ax_instruction   = ax_instruction(2, 0x8fce)
+private fun lgdt(): ax_instruction         = ax_instruction(3, 0x9886)
+private fun lidt(): ax_instruction         = ax_instruction(4, 0x5bfc)
+private fun init_apic(): ax_instruction    = ax_instruction(5, 0x8385)
+private fun start_aps(): ax_instruction    = ax_instruction(6, 0x4e34)
+private fun mount_root(): ax_instruction   = ax_instruction(7, 0x89c6)
+private fun start_kernel(): ax_instruction = ax_instruction(8, 0x5bdf)
+
+unsafe fun boot(): NTSTATUS {
+    val rom: ax_instruction[8] = {
+        post(),
+        enable_a20(),
+        lgdt(),
+        lidt(),
+        init_apic(),
+        start_aps(),
+        mount_root(),
+        start_kernel()
+    }
+    var screen: uint16[8] = {0, 0, 0, 0, 0, 0, 0, 0}
+    unsafe {
+        val output = span<uint16>(screen)
+        val status = run_real_mode(span<view ax_instruction>(rom), output)
+        if (status != STATUS_SUCCESS) return status
+        val reg_binary: uint32 = 3
+        return RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, cu"JvavVmJvx", cu"BootScreen", reg_binary, output.data as void*, output.size_bytes() as uint32)
+    }
+}

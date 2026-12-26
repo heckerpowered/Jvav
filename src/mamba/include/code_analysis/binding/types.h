@@ -280,6 +280,14 @@ namespace mamba {
         return static_cast<type_symbol>(id % optional_unit + rank * array_dimension +
             (inner ? optional_tag + (inner - 1) * optional_unit : 0));
     }
+    constexpr bool nullable_pointer(type_symbol type) {
+        return is_pointer(type) || is_function_pointer(type);
+    }
+    // Fallback unwraps exactly one optional layer. A raw pointer keeps its type.
+    constexpr type_symbol fallback_type(type_symbol left) {
+        if (is_optional(left)) return element_type(left);
+        return nullable_pointer(left) ? left : type_symbol::error;
+    }
     // Native owning handles reserve a representation for absence. Other
     // payloads (including raw pointers) need an independent presence bit.
     constexpr type_symbol optional_base(type_symbol type) {

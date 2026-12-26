@@ -1,0 +1,241 @@
+namespace stdlib_tests.archive
+
+import std.io.archive
+import std.io.compression
+import std.io
+import std.io.buffer
+import std.memory
+import std.memory.buffer
+import std.testing
+
+[test]
+fun zip_names_limits_and_checksum() {
+    val archive = zip_archive()
+    archive.add("a", "text".as_bytes(), zip_method.stored)
+    try { archive.add("a", "other".as_bytes()); fail() } catch (zip_error.duplicate_name) {}
+    try { archive.add("../bad", "other".as_bytes()); fail() } catch (zip_error.invalid_name) {}
+    val bytes = archive.encode()
+    try { discard zip_archive.open(bytes.bytes, 3); fail() } catch (zip_error.limit_exceeded) {}
+    val before = zip_archive.open(bytes.bytes, 4)
+    bytes.writable[31] = 0
+    assert_true(before.entry(0).read().as_string() == "text")
+    assert_true(before.find("missing") == null)
+    val broken = zip_archive.open(bytes.bytes)
+    val cursor = broken.entry(0).open_stream()
+    val block = byte_array(4)
+    assert_true(cursor.read_some(block.writable).error != 0 && cursor.failure!! == zip_error.checksum_mismatch)
+    assert_true(cursor.read_some(block.writable).error != 0 && transmit(memory_buffer(4), cursor).error != 0)
+    try { discard broken.entry(0).read(); fail() } catch (zip_error.checksum_mismatch) {}
+    try { discard zip_archive.open(bytes.bytes.subspan(0, bytes.length - 1)); fail() } catch (zip_error.invalid_archive) {}
+}
+
+[test]
+fun zip_empty_and_nested_entries() {
+    val archive = zip_archive()
+    val empty = archive.encode()
+    assert_true(zip_archive.open(empty.bytes).count == 0)
+    archive.add("目录/", "".as_bytes())
+    archive.add("目录/file", "abc".as_bytes())
+    val bytes = archive.encode()
+    val restored = zip_archive.open(bytes.bytes)
+    assert_true(restored.entry(0).is_directory)
+    assert_true(restored.find("目录/file")!!.read().as_string() == "abc")
+}
+
+[test]
+fun encrypted_entries_support_default_passwords_and_overrides() {
+    val archive = zip_archive()
+    archive.add("folder/", "".as_bytes())
+    archive.add("folder/a", "alpha".as_bytes(), level: 9)
+    archive.add("b", "beta".as_bytes(), zip_method.stored, password: "separate")
+    val bytes = archive.encode(password: "main")
+    val listing = zip_archive.open(bytes.bytes)
+    assert_true(!listing.entry(0).encrypted && listing.entry(1).encrypted)
+    try { discard listing.entry(1).read(); fail() } catch (zip_error.password_required) {}
+    val loaded = zip_archive.open(bytes.bytes, password: "main")
+    assert_true(loaded.entry(1).read().as_string() == "alpha")
+    try { discard loaded.entry(2).read(); fail() } catch (zip_error.authentication_failed) {}
+    assert_true(loaded.entry(2).read(password: "separate").as_string() == "beta")
+    val saved = loaded.encode()
+    assert_true(zip_archive.open(saved.bytes).entry(2).read("separate").as_string() == "beta")
+    try { discard zip_archive.open(bytes.bytes, limit: 8); fail() } catch (zip_error.limit_exceeded) {}
+}
+
+[test]
+fun authentication_precedes_decoding_and_encryption_uses_fresh_salts() {
+    val archive = zip_archive()
+    archive.add("a", "test".as_bytes())
+    val first = archive.encode(password: "hello")
+    val second = archive.encode(password: "hello")
+    // 30-byte header, one byte for the name and eleven for the AES field.
+    var differs = false
+    for (var i: usize = 42; i < 58; i += 1) {
+        if (first.bytes[i] != second.bytes[i]) differs = true
+    }
+    assert_true(differs)
+    first.writable[60] ^= 1
+    val damaged = zip_archive.open(first.bytes, password: "hello")
+    try { discard damaged.entry(0).read(); fail() } catch (zip_error.authentication_failed) {}
+    second.writable[39] = 1
+    try { discard zip_archive.open(second.bytes); fail() } catch (zip_error.invalid_archive) {}
+    try { discard archive.encode(password: ""); fail() } catch (zip_error.password_required) {}
+}
+
+class short_stream(val storage: byte_buffer) {
+    fun read_some(dst: span<uint8>): io_result = this.storage.read_some(dst.subspan(0, dst.length > 3 ? 3 as usize : dst.length))
+    fun write_some(src: span<view uint8>): io_result = this.storage.write_some(src.subspan(0, src.length > 7 ? 7 as usize : src.length))
+}
+
+[test]
+fun zip64_streams_handle_short_io_and_preserve_comments() {
+    val input = memory_buffer(64)
+    input.write("short chunks".as_bytes())
+    val sink = short_stream(memory_buffer(1024))
+    val writer = zip_output_stream<short_stream>(sink, password: "test")
+    writer.add_stream("file", short_stream(input), comment: "hello", modified: 1694277295, permissions: 493)
+    writer.finish("notes")
+    try { writer.finish(); fail() } catch (zip_error.invalid_state) {}
+    val bytes = sink.storage.read_to_end()
+    val archive = zip_archive.open(bytes.bytes)
+    val entry = archive.entry(0)
+    assert_true(archive.comment == "notes" && entry.comment == "hello")
+    assert_true(entry.modified == 1694277295 && entry.permissions == 493)
+    val output = short_stream(memory_buffer(64))
+    try { entry.write_to(output, "wrong"); fail() } catch (zip_error.authentication_failed) {}
+    assert_true(output.storage.size == 0)
+    entry.write_to(output, "test")
+    assert_true(output.storage.read_to_end().as_string() == "short chunks")
+}
+
+[test]
+fun zip_stream_size_and_cancellation_fail_closed() {
+    val writer = zip_output_stream<byte_buffer>(memory_buffer(512))
+    try { writer.add_stream("a", memory_buffer(1), size: 1); fail() } catch (stream_error.invalid_size) {}
+    try { writer.finish(); fail() } catch (zip_error.invalid_state) {}
+    val progress = zip_progress()
+    progress.cancel()
+    val output = memory_buffer(512)
+    val stopped = zip_output_stream<byte_buffer>(output, progress: progress)
+    try { stopped.add_stream("a", memory_buffer(1)); fail() } catch (zip_error.cancelled) {}
+    assert_true(output.size == 0)
+}
+
+[test]
+fun entry_streams_have_independent_cursors_and_one_active_writer() {
+    val target = memory_buffer(4096)
+    val zip = zip_output_stream(target)
+    val entry = zip.entry("data", size: 6)
+    entry.write("ab".as_bytes())
+    try { discard zip.entry("other"); fail() } catch (zip_error.invalid_state) {}
+    try { zip.finish(); fail() } catch (zip_error.invalid_state) {}
+    entry.write("cdef".as_bytes())
+    entry.finish()
+    entry.finish()
+    assert_true(entry.write_some("late".as_bytes()).error != 0)
+    zip.entry("number") { println(123) }
+    zip.entry("empty") {}
+    zip.finish()
+    val bytes = target.read_to_end()
+    val archive = zip_archive.open(bytes.bytes)
+    val first = archive.entry(0).open_stream()
+    val other = archive.entry(0).open_stream()
+    val block = byte_array(2)
+    first.read_exactly(block.writable)
+    assert_true(block.as_string() == "ab" && first.remaining() == 4 && other.remaining() == 6)
+    val sink = memory_buffer(4)
+    val result = transmit(sink, first)
+    assert_true(result.error == 0 && result.bytes == 4 && sink.read_to_end().as_string() == "cdef")
+    assert_true(first.remaining() == 0 && first.read(block.writable) == 0)
+    assert_true(other.read_to_end().as_string() == "abcdef")
+    var number = 0
+    assert_true(archive.entry(1).open_stream().scan(number) && number == 123)
+    assert_true(archive.entry(2).open_stream().read(block.writable) == 0)
+}
+
+private fun answer(): int = 42
+
+[test]
+fun scoped_zip_routes_print_and_captured_input_to_encrypted_entries() {
+    val source = memory_buffer(32)
+    source.write("binary".as_bytes())
+    val target = memory_buffer(4096)
+    zip_to(target, password: "main", comment: "notes") {
+        entry("hello.txt") { print("hello "); println(answer()) }
+        entry("data", method: zip_method.stored, size: 6, password: "second") { discard transmit(this, source) }
+    }
+    assert_true(source.remaining() == 0)
+    val bytes = target.read_to_end()
+    val archive = zip_archive.open(bytes.bytes, password: "main")
+    assert_true(archive.count == 2 && archive.comment == "notes")
+    val text = archive.entry(0).open_stream()
+    val prefix = byte_array(8)
+    text.read_exactly(prefix.writable)
+    assert_true(prefix.as_string() == "hello 42")
+    val tail = text.read_to_end()
+    assert_true(tail.length == 1 && tail.bytes[0] == 10)
+    try { discard archive.entry(1).open_stream(); fail() } catch (zip_error.authentication_failed) {}
+    assert_true(archive.entry(1).open_stream("second").read_to_end().as_string() == "binary")
+}
+
+enum entry_failure { interrupted }
+
+[test]
+fun zip_receivers_propagate_user_exceptions() {
+    val zip = zip_output_stream(memory_buffer(1024))
+    try { zip.entry("item") { println(42); throw entry_failure.interrupted }; fail() }
+    catch (entry_failure.interrupted) {}
+    try { zip.finish(); fail() } catch (zip_error.invalid_state) {}
+    val progress = zip_progress()
+    try {
+        zip_to(memory_buffer(1024), progress: progress) {
+            entry("one") { throw entry_failure.interrupted }
+            entry("two") { fail() }
+            fail()
+        }
+        fail()
+    } catch (entry_failure.interrupted) {}
+    assert_true(progress.entries == 0)
+}
+
+[test]
+fun scoped_zip_reports_failures_and_never_commits_a_partial_entry() {
+    val sink = memory_buffer(1024)
+    val zip = zip_output_stream(sink)
+    try { zip.entry("item", size: 2) { print("abc") }; fail() } catch (stream_error.invalid_size) {}
+    try { zip.finish(); fail() } catch (zip_error.invalid_state) {}
+    try { zip_to(memory_buffer(54)) { entry("a", method: zip_method.stored) { print("abcdef") } }; fail() }
+    catch (stream_error.write_failed) {}
+    try { zip_to(memory_buffer(1024)) { entry("item", size: 4) { print("abc") } }; fail() }
+    catch (stream_error.invalid_size) {}
+    try { zip_to(memory_buffer(1024)) { entry("item") {}; entry("item") {} }; fail() }
+    catch (zip_error.duplicate_name) {}
+    val progress = zip_progress()
+    try { zip_to(memory_buffer(1024), progress: progress) { entry("a", level: 10) {}; entry("b") {} }; fail() }
+    catch (compression_error.invalid_level) {}
+    assert_true(progress.entries == 0)
+}
+
+[test]
+fun entry_streams_split_large_writes_and_report_cancellation() {
+    val data = byte_array(65537)
+    data.writable[65536] = 42
+    val target = memory_buffer(2048)
+    val zip = zip_output_stream(target)
+    val stream = zip.entry("large", size: data.length)
+    val part = stream.write_some(data.bytes)
+    assert_true(part.error == 0 && part.bytes > 0 && part.bytes < data.length)
+    stream.write(data.bytes.subspan(part.bytes, data.length - part.bytes))
+    stream.finish()
+    zip.finish()
+    val bytes = target.read_to_end()
+    val entry = zip_archive.open(bytes.bytes).entry(0)
+    val progress = zip_progress()
+    val input = entry.open_stream(progress: progress)
+    val block = byte_array(7)
+    input.read_exactly(block.writable)
+    progress.cancel()
+    assert_true(input.read_some(block.writable).error != 0 && input.failure!! == zip_error.cancelled)
+    assert_true(progress.bytes == 7 && progress.entries == 0)
+    val decoded = entry.open_stream().read_to_end()
+    assert_true(decoded.length == data.length && decoded.bytes[65536] == 42)
+}

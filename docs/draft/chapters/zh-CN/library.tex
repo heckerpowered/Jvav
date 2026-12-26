@@ -7,6 +7,8 @@
 
 \pnum 驱动程序在绑定前纳入所导入的库命名空间及其依赖。显式输入若声明内置库的某个命名空间，就替代该命名空间的全部内置文件。单用限定名不会请求载入模块。所得编译单元集合遵循 \clause{basic.import}。
 
+\note{Jvav 标准库原则上不支持在运行时解析字符串来指定操作规则的接口。标准库不会提供格式串接口，无论格式串在编译期还是运行期解析。Jvav 语言本身不禁止用户程序或第三方库定义和使用格式串。}
+
 \pnum 可移植标量操作不依赖堆或流提供方。原生布局、原始内存、宽文本、文本视图与设备访问需要目标平台支持。概要中的目标选择条件见 \clause{lib.target}。实验性描述、兼容源码与编译器观察结果另行标明性质。
 
 \end{draftclause}
@@ -16,9 +18,33 @@
 \note{异步结果见 \code{std.concurrency.async}（\clause{lib.async}），协程和生成器见 \code{std.concurrency.coroutine}（\clause{lib.coroutine}、\clause{lib.generator}）。}
 \end{draftclause}
 
-\begin{draftclause}{类型查询与归约}{lib.meta}
+\begin{draftclause}{类型特征}{lib.type.traits}
 
-\pnum 主模板 \code{is\_same<T,U>} 返回 \code{false}，偏专用化 \code{is\_same<T,T>} 返回 \code{true}。类型别名保留类型身份。仅存在隐式转换不能使两个类型相同。\code{pack\_size} 统计全部类型，包含重复项。对 \code{T} 之后的类型，\code{is\_one\_of} 判断是否存在匹配，\code{type\_count} 计数，\code{type\_index} 返回从零开始的首个匹配位置，未找到时返回 $-1$。空包大小为零。\code{value\_sum} 与 \code{value\_product} 采用回绕的 \code{int} 算术，单位元分别为零和一。
+\pnum \code{std.type\_traits} 以别名模板提供类型变换。\code{conditional<B,T,U>} 在 \code{B} 为真时指称 \code{T}，否则指称 \code{U}。两个实参均须为有效类型。\code{common\_type<T,T>} 指称 \code{T}。对不同类型，\code{common\_type<T,U>} 指称以 \code{T*} 和 \code{U*} 的解引用结果为两个分支的条件表达式的静态类型。指针类型和表达式均须合法，两个分支均不求值。
+
+\pnum \code{underlying\_type<T>} 和 \code{element\_type<T>} 指称同名反射属性所描述的类型（\clause{temp.reflect}）。\code{add\_pointer<T>} 和 \code{add\_optional<T>} 分别构造 \code{T*} 和 \code{T?}，遵循通常的类型限制。\code{remove\_pointer<T>} 和 \code{remove\_optional<T>} 分别移除最外层的一个指针或可选类型。外层不匹配时保留 \code{T}。\code{make\_signed<T>} 和 \code{make\_unsigned<T>} 分别指称与整数或字符 \code{T} 位宽相同的有符号或无符号整数类型。
+
+\pnum 在 \code{std.type\_traits} 中，主模板 \code{is\_same<T,U>} 返回 \code{false}，偏专用化 \code{is\_same<T,T>} 返回 \code{true}。类型别名保留类型身份。仅存在隐式转换不能使两个类型相同。\code{is\_one\_of<T, Types...>} 在参数包中至少有一个类型与 \code{T} 相同时返回真。
+
+\pnum \code{std.type\_traits} 中的类型查询是 \code{consteval} 谓词。分类遵循 \clause{temp.reflect}。独立类型属于标量，即使底层类型为整数也保留自身类别。字符属于无符号类型，浮点数属于有符号类型。\code{is\_array} 包括定长数组和动态数组，\code{is\_enum} 包括普通枚举和数据枚举。
+
+\pnum 可复制构造和可移动构造要求类型完整且非 \code{void}，对应操作未被删除。这些查询不授予访问权限。平凡构造和析构谓词要求对应操作平凡。\code{is\_trivially\_copyable} 要求复制构造和析构均平凡，且值及其子对象中均不含引用字段。允许存在填充。
+
+\pnum \code{is\_standard\_layout} 对标量、元素具有标准布局的定长数组，以及满足下列条件的完整结构体和联合体为真。类型无基类型、无虚派发，所有非静态字段均具有标准布局且均非引用。字段可见性不影响此谓词。
+
+\pnum \code{has\_padding} 检查未使用的存储位，包括对齐间隙、尾部填充、子对象内部的填充，以及联合体或数据枚举的某个分支未用到的存储。无存储的类型返回假。\code{has\_unique\_object\_representations} 要求存储大小非零、可平凡复制且无填充。满足这些前提的非浮点标量、元素均满足此谓词的定长数组及非静态字段均满足此谓词的标准布局结构体返回真。独立类型还须检查底层类型。该保证依据存储的值是否相等，与重载运算符无关。上述性质均不保证原子访问。
+
+\pnum \code{is\_trivially\_relocatable} 要求存储大小非零、移动构造和析构平凡且不含引用字段。将表示迁移到另一块满足对齐要求的新存储后，源对象的生存期结束，不再执行析构。该性质不允许据此复制出两个对象。
+
+\pnum \code{is\_zero\_initializable} 检查全零存储是否表示合法初值。满足条件的类型包括函数类型以外的标量、表示无值状态的可选类型、元素均满足条件的固定数组，以及具有逐字段构造方式且各存储字段均满足条件的可平凡复制非多态结构体。普通枚举的首个成员序号为零。此性质不规定默认构造的结果。
+
+\pnum \code{is\_bit\_castable<From, To>} 要求两类型大小相等且非零、具有标准布局、可平凡复制且无填充，并排除函数类型和顶层固定数组。以上三个特征均保守地排除受区间约束的标量。类型不同时，位转换还递归要求存储字段均为公开字段。两端均允许整数、字符、浮点数、以这些数值类型为底层类型的独立类型，以及由这些类型组成的结构体和数组字段。源类型另允许布尔值和普通枚举。目标端的各结构体均须具有逐字段构造方式（\clause{temp.reflect}）。
+
+\end{draftclause}
+
+\begin{draftclause}{参数包与归约}{lib.meta}
+
+\pnum 在 \code{std.meta} 中，\code{pack\_size} 统计全部类型，包含重复项。对 \code{T} 之后的类型，\code{type\_count} 统计完全匹配的个数，\code{type\_index} 返回从零开始的首个匹配位置，未找到时返回 $-1$。类型身份按 \clause{lib.type.traits} 判定。空包大小为零。\code{value\_sum} 与 \code{value\_product} 采用回绕的 \code{int} 算术，单位元分别为零和一。
 
 \pnum \code{min\_of} 和 \code{max\_of} 保留首次出现的极值，后续元素须可比较并可赋给累加变量。\code{sum} 与 \code{product} 从左归约。四者均要求首个实参，返回其类型。对 $n$ 个值执行 $n-1$ 次比较或算术运算。\code{all} 与 \code{any} 按顺序合并已求值的实参，空包结果分别为真和假。
 
@@ -54,7 +80,7 @@ struct point(val x: int, val y: int) {
 
 \pnum \code{std.collections} 中的 \code{iterable<T>} 以 \code{iterator()} 的返回类型作为关联类型。游标必须提供 \code{has\_next(): bool} 和 \code{next(): T}。数组和 \code{span} 提供按索引递增的游标。借用存储必须在整个遍历期间有效。
 
-\pnum 对可迭代对象，\code{for (x in source)} 只求值一次 \code{source} 并调用一次 \code{iterator()}。每次先调用 \code{has\_next()}，若为假则结束。否则调用一次 \code{next()}，将结果绑定为本轮只读变量 x，再执行循环体。\code{continue} 返回条件检查，\code{break} 结束循环。
+\pnum 对可迭代对象，\code{for (x in source)} 只求值一次 \code{source} 并调用一次 \code{iterator()}。迭代操作采用普通成员调用的查找规则，包括符合条件的自由函数。每次先调用 \code{has\_next()}，若为假则结束。否则调用一次 \code{next()}，将结果绑定为本轮只读变量 x，再执行循环体。\code{continue} 返回条件检查，\code{break} 结束循环。
 
 \pnum 接口默认方法可声明一个 \code{inline} 单参数回调。尾随块由一个表达式组成。用 \code{it} 或箭头前的显式名字引用实参。回调同步借用调用方变量，只能直接调用，不能保存或返回。返回类型为 \code{void} 时丢弃表达式结果。
 
@@ -292,6 +318,10 @@ fun main(): int {
 \begin{draftclause}{字节操作与终止}{lib.bytes}
 
 \pnum 在 \code{count} 个字节范围内，源须可读，目标须可写。长度为零时允许空指针。\code{copy\_bytes} 要求范围互不重叠。\code{move\_bytes} 允许重叠，效果如同先保存全部源字节再写入。\code{fill\_bytes} 重复写入一个字节。\code{compare\_bytes} 按无符号字节比较，在首个差异处返回 $-1$ 或 1，相等时返回零。各操作至多耗时线性，辅助空间为常数。
+
+\pnum 在 \code{std.memory} 中，\code{byte\_value<T>} 表示 \code{is\_bit\_castable<T,T>()}（\clause{lib.type.traits}）。对类型为 \code{From} 的值，\code{bit\_cast<To>} 要求 \code{is\_bit\_castable<From,To>()} 为真，按本机字节序保留所有位。不安全函数 \code{bit\_cast\_unchecked<To>} 要求两端类型大小相等且均满足 \code{byte\_value}。调用方须保证结果是目标类型的合法表示，并满足生存期与访问约束。
+
+\pnum 不安全函数 \code{read\_unaligned<T>} 和 \code{write\_unaligned} 对满足 \code{byte\_value} 的类型 \code{T} 恰好传送 \code{sizeof(T)} 个字节。调用方须提供从给定字节地址开始的可读或可写范围，无额外的对齐要求。读取时字节须为 \code{T} 的合法表示，写入时须保持目标对象的不变式。两种操作均不转换字节序，也不提供原子或易失访问语义。
 
 \pnum \code{fastfail()} 调用 \code{\_\_fastfail()} 立即触发陷阱，不展开栈、不执行清理，也不刷新待写输出。
 

@@ -1,0 +1,30 @@
+import std.collections
+
+class entry(val number: usize)
+
+fun rotate(row: vector<entry>, n: usize, mask: usize) {
+    for (var i: usize = 0; i < n; i += 1) row[i & mask] = row[(i + 24) & mask]
+}
+
+// Slots 0..15 borrow the only owners of 24..39. Draining the high
+// indices first would free some of them before the cache retained them.
+fun check_rotation(n: usize): int {
+    val row = vector<entry>()
+    for (var i: usize = 0; i < 64; i += 1) row.push_back(entry(i))
+    rotate(row, n, 63)
+    for (var i: usize = 0; i < 64; i += 1) {
+        var expected = i
+        if (i < n) expected = 24 + i % 40
+        if (i + 64 < n) expected = 24 + (i + 24) % 40
+        if (row[i].number != expected) return 1
+    }
+    row.clear()
+    return 0
+}
+
+fun main(): int {
+    for (var n: usize = 0; n <= 128; n += 1) {
+        if (check_rotation(n) != 0) return 1
+    }
+    return 0
+}

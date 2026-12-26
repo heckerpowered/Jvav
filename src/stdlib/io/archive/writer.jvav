@@ -1,0 +1,485 @@
+namespace std.io.archive
+
+import std.collections
+import std.io
+import std.io.compression
+import std.io.compression.detail
+import std.concurrency.atomic
+import std.memory
+import std.memory.buffer
+import std.time
+import std.text
+
+/** Cross-thread counters for one operation. Count uncompressed bytes and completed entries. */
+class zip_progress {
+    private mut var stopped = atomic<int>(0)
+    private mut var total = atomic<usize>(0)
+    private mut var done = atomic<usize>(0)
+    val bytes: usize get() = this.total.load()
+    val entries: usize get() = this.done.load()
+    val cancelled: bool get() = this.stopped.load() != 0
+    fun cancel() { this.stopped.store(1) }
+    fun check() { if (this.cancelled) throw zip_error.cancelled }
+    fun advance(count: usize) { discard this.total.fetch_add(count) }
+    fun complete() { discard this.done.fetch_add(1) }
+}
+
+class zip_buffer : output_stream {
+    private mut var data = byte_array(256)
+    private mut var used: usize = 0
+    fun write_some(src: span<view uint8>): io_result {
+        if (src.length > (isize.max_value as usize) - this.used) return io_result(0, -1)
+        val next = this.used + src.length
+        if (next > this.data.length) {
+            val capacity = this.data.length * 2
+            val larger = byte_array(capacity < next ? next : capacity)
+            larger.put(0, this.data.bytes.subspan(0, this.used))
+            this.data = larger
+        }
+        this.data.put(this.used, src)
+        this.used = next
+        return io_result(src.length, 0)
+    }
+    fun take(): byte_array = byte_array.copy_from(this.data.bytes.subspan(0, this.used))
+}
+
+private fun put16(data: byte_array, index: usize, value: usize) {
+    data.writable[index] = value as uint8
+    data.writable[index + 1] = (value >> 8) as uint8
+}
+
+private fun put32(data: byte_array, index: usize, value: usize) {
+    put16(data, index, value)
+    put16(data, index + 2, value >> 16)
+}
+
+private fun method_id(method: zip_method): usize = method == zip_method.stored ? 0 : 8
+
+// WinZip stores the actual compression method in both AES extra fields.
+private fun put_aes(data: byte_array, pos: usize, spec: zip_protection, method: zip_method) {
+    put16(data, pos, 0x9901)
+    put16(data, pos + 2, 7)
+    put16(data, pos + 4, spec.version)
+    put16(data, pos + 6, 0x4541)
+    data.writable[pos + 8] = spec.strength as uint8
+    put16(data, pos + 9, method_id(method))
+}
+
+private fun put64(data: byte_array, pos: usize, value: usize) {
+    put32(data, pos, value)
+    put32(data, pos + 4, value >> 32)
+}
+
+private fun dos_time(seconds: int64): usize {
+    if (seconds < 315532800) return 33 << 16
+    val t = seconds > 4354819199 ? 4354819199 : seconds
+    val date = calendar_date.from_unix_days(t / 86400)
+    val day = ((date.year - 1980) << 9) | (date.month << 5) | date.day
+    val rest = (t % 86400) as usize
+    return (day as usize << 16) | (rest / 3600 << 11) | (rest / 60 % 60 << 5) | (rest % 60 / 2)
+}
+
+class zip_record(val name: string, val method: zip_method, val spec: zip_protection?, val local: usize, val wide: bool, val descriptor: bool, val comment: string, val modified: int64, val permissions: int) {
+    mut var size: usize = 0
+    mut var packed: usize = 0
+    mut var crc: uint32 = 0
+
+    fun header(central: bool): byte_array {
+        val spec = this.spec
+        val base: usize = central ? 46 : 30
+        val offset = central && this.local >= 0xffffffff
+        val timestamped = this.modified >= 0 && this.modified <= 0xffffffff
+        var extra: usize = spec == null ? 0 : 11
+        if (timestamped) extra += 9
+        if (this.wide || offset) extra += 4
+        if (this.wide) extra += 16
+        if (offset) extra += 8
+        val notes: usize = central ? this.comment.size() : 0
+        val data = byte_array(base + this.name.size() + extra + notes)
+        val at: usize = central ? 6 : 4
+        val version: usize = this.wide || offset ? 45 : 20
+        put32(data, 0, central ? 0x02014b50 : 0x04034b50)
+        put16(data, at, version)
+        var flags: usize = 0x800
+        if (spec != null) flags |= 1
+        if (this.descriptor) flags |= 8
+        put16(data, at + 2, flags)
+        put16(data, at + 4, spec == null ? method_id(this.method) : 99 as usize)
+        put32(data, at + 6, dos_time(this.modified))
+        put32(data, at + 10, this.crc as usize)
+        put32(data, at + 14, this.wide ? 0xffffffff as usize : this.packed)
+        put32(data, at + 18, this.wide ? 0xffffffff as usize : this.size)
+        put16(data, at + 22, this.name.size())
+        put16(data, at + 24, extra)
+        if (central) {
+            put16(data, 4, this.permissions < 0 ? version : version | 0x300)
+            put16(data, 32, notes)
+            val folder = this.name.ends_with("/")
+            if (folder) put16(data, 38, 16)
+            if (this.permissions >= 0) put16(data, 40, (folder ? 0x4000 : 0x8000) as usize | this.permissions as usize)
+            put32(data, 42, offset ? 0xffffffff as usize : this.local)
+            data.put(base + this.name.size() + extra, this.comment.as_bytes())
+        }
+        data.put(base, this.name.as_bytes())
+        var pos = base + this.name.size()
+        if (this.wide || offset) {
+            put16(data, pos, 1)
+            val length: usize = this.wide ? 16 : 0
+            put16(data, pos + 2, offset ? length + 8 : length)
+            pos += 4
+            if (this.wide) {
+                put64(data, pos, this.size)
+                put64(data, pos + 8, this.packed)
+                pos += 16
+            }
+            if (offset) {
+                put64(data, pos, this.local)
+                pos += 8
+            }
+        }
+        if (spec != null) {
+            put_aes(data, pos, spec, this.method)
+            pos += 11
+        }
+        if (timestamped) {
+            put16(data, pos, 0x5455)
+            put16(data, pos + 2, 5)
+            data.writable[pos + 4] = 1
+            put32(data, pos + 5, this.modified as usize)
+        }
+        return data
+    }
+}
+
+private fun zip_end(start: usize, length: usize, count: usize, comment: string, force: bool): byte_array {
+    if (comment.size() > 65535) throw zip_error.limit_exceeded
+    val wide = force || count >= 65535 || start >= 0xffffffff || length >= 0xffffffff
+    val at: usize = wide ? 76 : 0
+    val data = byte_array(at + 22 + comment.size())
+    if (wide) {
+        put32(data, 0, 0x06064b50)
+        put64(data, 4, 44)
+        put16(data, 12, 45)
+        put16(data, 14, 45)
+        put64(data, 24, count)
+        put64(data, 32, count)
+        put64(data, 40, length)
+        put64(data, 48, start)
+        put32(data, 56, 0x07064b50)
+        put64(data, 64, start + length)
+        put32(data, 72, 1)
+    }
+    put32(data, at, 0x06054b50)
+    put16(data, at + 8, count >= 65535 ? 65535 as usize : count)
+    put16(data, at + 10, count >= 65535 ? 65535 as usize : count)
+    put32(data, at + 12, length >= 0xffffffff ? 0xffffffff as usize : length)
+    put32(data, at + 16, start >= 0xffffffff ? 0xffffffff as usize : start)
+    put16(data, at + 20, comment.size())
+    data.put(at + 22, comment.as_bytes())
+    return data
+}
+
+/** Forward-only ZIP output. Finish once to emit the directory. An output
+ * failure leaves a partial stream and the writer cannot be used again. */
+using zip_output_stream<Output> = basic_zip_output_stream<Output>
+
+class basic_zip_output_stream<Output> {
+    private val output: Output
+    private val password: zip_secret?
+    private val force: bool
+    private val progress: zip_progress
+    private val directory = vector<byte_array>()
+    private val names = hash_set<string>()
+    private mut var position: usize = 0
+    private mut var busy = false
+    private mut var wide = false
+
+    basic_zip_output_stream(output: Output, password: string? = null, zip64: bool = false, progress: zip_progress = zip_progress()) {
+        this.output = output
+        this.password = zip_password(password)
+        this.force = zip64
+        this.progress = progress
+    }
+
+    friend(zip_entry_output_stream) private fun send(data: span<view uint8>) {
+        this.progress.check()
+        if (data.length > (isize.max_value as usize) - this.position) throw zip_error.limit_exceeded
+        if (write_all(this.output, data).error != 0) throw stream_error.write_failed
+        this.position += data.length
+    }
+
+    friend(zip_entry_output_stream) private fun offset(): usize = this.position
+
+    private fun begin(name: string, comment: string) {
+        if (this.busy) throw zip_error.invalid_state
+        zip_check_name(name)
+        if (comment.size() > 65535) throw zip_error.limit_exceeded
+        if (this.names.contains(name)) throw zip_error.duplicate_name
+        discard this.names.insert(name)
+        this.busy = true
+    }
+
+    friend(zip_entry_output_stream) private fun commit(record: zip_record) {
+        this.directory.push_back(record.header(true))
+        if (record.wide) this.wide = true
+        this.progress.complete()
+        this.busy = false
+    }
+
+    private fun begin_encryption(secret: zip_secret): zip_cipher {
+        val salt = byte_array(16)
+        zip_salt(salt.writable)
+        val cipher = zip_cipher(secret, salt.bytes)
+        this.send(salt.bytes)
+        this.send(cipher.verifier.bytes)
+        return cipher
+    }
+
+    friend(zip_entry_output_stream) private fun payload(bytes: span<view uint8>, cipher: zip_cipher?, scratch: byte_array) {
+        if (cipher == null) {
+            this.send(bytes)
+            return
+        }
+        cipher.transform(scratch.writable, bytes)
+        val encrypted = scratch.bytes.subspan(0, bytes.length)
+        cipher.authenticate(encrypted)
+        this.send(encrypted)
+    }
+
+    /** Only one entry may be open. Finish it before opening the next one. */
+    fun entry(name: string, method: zip_method = zip_method.deflate, level: int = -1, comment: string = "", modified: int64 = -1, permissions: int = -1, size: usize? = null, password: string? = null): zip_entry_output_stream<Output> {
+        if (level < -1 || level > 9 || (method == zip_method.stored && level != -1)) throw compression_error.invalid_level
+        if (name.ends_with("/") || permissions < -1 || permissions > 511) throw zip_error.invalid_name
+        val override_key = zip_password(password)
+        this.begin(name, comment)
+        val wide = this.force || size == null || size!! >= 0xf0000000
+        val secret = override_key ?: this.password
+        var spec: zip_protection? = null
+        if (secret != null) spec = zip_protection(2, 3, secret)
+        val record = zip_record(name, method, spec, this.position, wide, true, comment, modified, permissions)
+        this.send(record.header(false).bytes)
+        val start = this.position
+        var cipher: zip_cipher? = null
+        if (secret != null) cipher = this.begin_encryption(secret)
+        return zip_entry_output_stream<Output>(this, record, level, size, start, cipher, this.progress)
+    }
+
+    /** The receiver shares the manual stream's state. Finish on normal return. */
+    fun entry(name: string, method: zip_method = zip_method.deflate, level: int = -1, comment: string = "", modified: int64 = -1, permissions: int = -1, size: usize? = null, password: string? = null, body: zip_entry_output_stream<Output>.() -> void) {
+        val stream = this.entry(name, method, level, comment, modified, permissions, size, password)
+        stream.body()
+        stream.finish()
+    }
+
+    /** Consume one input to EOF. Reserve ZIP64 sizes for unbounded input. */
+    fun add_stream<Input>(name: string, input: Input, method: zip_method = zip_method.deflate, level: int = -1, comment: string = "", modified: int64 = -1, permissions: int = -1, size: usize? = null, password: string? = null) {
+        val stream = this.entry(name, method, level, comment, modified, permissions, size, password)
+        val src = byte_array(65536)
+        while (true) {
+            this.progress.check()
+            val n = read(input, src.writable)
+            if (n == 0) break
+            stream.push(src.bytes.subspan(0, n))
+        }
+        stream.finish()
+    }
+
+    fun append(item: zip_entry, level: int = -1) {
+        if (item.pending) {
+            this.add_stream(item.name, zip_input(item), item.method, item.method == zip_method.stored ? -1 : level, item.comment, item.modified, item.permissions, item.size)
+            return
+        }
+        this.begin(item.name, item.comment)
+        val secret = this.password
+        var spec = item.encryption()
+        var packed = item.compressed_size
+        var crc = item.crc32
+        val encrypt = !item.encrypted && !item.is_directory
+        if (secret != null && encrypt) {
+            spec = zip_protection(2, 3, secret)
+            packed += 28
+            crc = 0
+        }
+        val wide = this.force || item.size >= 0xffffffff || packed >= 0xffffffff
+        val record = zip_record(item.name, item.method, spec, this.position, wide, false, item.comment, item.modified, item.permissions)
+        record.size = item.size
+        record.packed = packed
+        record.crc = crc
+        this.send(record.header(false).bytes)
+        var cipher: zip_cipher? = null
+        if (secret != null && encrypt) cipher = this.begin_encryption(secret)
+        val bytes = item.packed()
+        val scratch = byte_array(cipher == null ? 0 : 65536)
+        for (var pos: usize = 0; pos < bytes.length; pos += 65536) {
+            val left = bytes.length - pos
+            this.payload(bytes.subspan(pos, left < 65536 ? left : 65536 as usize), cipher, scratch)
+        }
+        if (cipher != null) this.send(cipher.tag().bytes)
+        this.progress.advance(item.size)
+        this.commit(record)
+    }
+
+    fun finish(comment: string = "") {
+        if (this.busy) throw zip_error.invalid_state
+        this.busy = true
+        val start = this.position
+        for (header in this.directory) this.send(header.bytes)
+        this.send(zip_end(start, this.position - start, this.directory.size(), comment, this.force || this.wide).bytes)
+    }
+}
+
+class zip_input(val entry: zip_entry) : input_stream {
+    private mut var position: usize = 0
+    fun read_some(dst: span<uint8>): io_result {
+        val bytes = this.entry.packed()
+        val left = bytes.length - this.position
+        val count = left < dst.length ? left : dst.length
+        if (count != 0) unsafe { copy_bytes(dst.data, &bytes.data[this.position], count) }
+        this.position += count
+        return io_result(count, 0)
+    }
+}
+
+fun zip_output_stream<Output>(output: Output, password: string? = null, zip64: bool = false, progress: zip_progress = zip_progress()): zip_output_stream<Output> =
+    basic_zip_output_stream<Output>(output, password, zip64, progress)
+
+/** Finish the central directory only on normal return. A callback error
+ * propagates immediately. Discard partial output. The destination stays open. */
+fun zip_to<Output>(output: Output, password: string? = null, zip64: bool = false, progress: zip_progress = zip_progress(), comment: string = "", body: zip_scope<Output>.() -> void) {
+    val writer = zip_output_stream(output, password, zip64, progress)
+    val scope = zip_scope<Output>(writer)
+    scope.body()
+    writer.finish(comment)
+}
+
+/** Exposes only scoped entries. An exception leaves the archive unfinished. */
+class zip_scope<Output>(private val writer: zip_output_stream<Output>) {
+    fun entry(name: string, method: zip_method = zip_method.deflate, level: int = -1, comment: string = "", modified: int64 = -1, permissions: int = -1, size: usize? = null, password: string? = null, body: zip_entry_output_stream<Output>.() -> void) {
+        this.writer.entry(name, method, level, comment, modified, permissions, size, password, body)
+    }
+}
+
+enum zip_entry_state { open, writing, failed, finished }
+
+/** Output for a single file. Copies share the encoder. Failed output cannot
+ * be retried because compressed or encrypted bytes may have reached the sink. */
+class zip_entry_output_stream<Output> : output_stream {
+    private val owner: basic_zip_output_stream<Output>
+    private val record: zip_record
+    private val size: usize?
+    private val start: usize
+    private val cipher: zip_cipher?
+    private val progress: zip_progress
+    private val scratch: byte_array
+    private val dst: byte_array
+    private val work: byte_array
+    private mut var codec: compressor
+    private mut var crc: uint32 = 0xffffffff
+    private mut var state = zip_entry_state.open
+    private mut var error: stream_error = stream_error.write_failed
+    private mut var codec_error: compression_error? = null
+    private mut var archive_error: zip_error? = null
+
+    friend(basic_zip_output_stream) private zip_entry_output_stream(owner: basic_zip_output_stream<Output>, record: zip_record, level: int, size: usize?, start: usize, cipher: zip_cipher?, progress: zip_progress) {
+        this.owner = owner
+        this.record = record
+        this.size = size
+        this.start = start
+        this.cipher = cipher
+        this.progress = progress
+        this.scratch = byte_array(cipher == null ? 0 : 65536)
+        val compressed = record.method == zip_method.deflate
+        this.dst = byte_array(compressed ? 65536 : 0)
+        this.work = byte_array(compressed ? compression_workspace_size : 0)
+        this.codec = compressor(compression_format.raw_deflate, level)
+    }
+
+    private fun encode(chunk: span<view uint8>, finalizing: bool) {
+        if (this.record.method == zip_method.stored) {
+            if (!chunk.empty()) this.owner.payload(chunk, this.cipher, this.scratch)
+            return
+        }
+        var used: usize = 0
+        while (true) {
+            val step = this.codec.process(this.dst.writable, chunk.subspan(used, chunk.length - used), this.work.writable, finalizing)
+            used += step.consumed
+            if (step.written != 0) this.owner.payload(this.dst.bytes.subspan(0, step.written), this.cipher, this.scratch)
+            if (step.status == compression_status.need_output) continue
+            if (used != chunk.length || step.status != (finalizing ? compression_status.finished : compression_status.need_input)) throw compression_error.codec_failure
+            return
+        }
+    }
+
+    friend(basic_zip_output_stream) private fun push(chunk: span<view uint8>) {
+        if (this.state != zip_entry_state.open) throw zip_error.invalid_state
+        this.state = zip_entry_state.writing
+        this.progress.check()
+        val record = this.record
+        if (chunk.length > (isize.max_value as usize) - record.size) throw zip_error.limit_exceeded
+        val size = this.size
+        if (size != null && record.size + chunk.length > size!!) throw stream_error.invalid_size
+        if (this.cipher == null) this.crc = update_crc(this.crc, chunk)
+        this.encode(chunk, false)
+        record.size += chunk.length
+        this.progress.advance(chunk.length)
+        this.state = zip_entry_state.open
+    }
+
+    fun write_some(src: span<view uint8>): io_result {
+        if (this.state != zip_entry_state.open) return io_result(0, -1)
+        val n = src.length < 65536 ? src.length : 65536 as usize
+        try {
+            this.push(src.subspan(0, n))
+            return io_result(n, 0)
+        } catch (reason: stream_error) { this.error = reason }
+        catch (reason: zip_error) { this.archive_error = reason }
+        catch (reason: compression_error) { this.codec_error = reason }
+        catch {}
+        this.state = zip_entry_state.failed
+        return io_result(0, -1)
+    }
+
+    private fun formatted(success: bool): bool {
+        if (!success && this.state == zip_entry_state.open) this.state = zip_entry_state.failed
+        return success
+    }
+
+    fun print<T...>(items: view T...): bool = this.formatted(print_to_stream(this, false, items...))
+    fun println<T...>(items: view T...): bool = this.formatted(print_to_stream(this, true, items...))
+
+    /** Idempotent on success. Report any earlier failed write to the caller. */
+    fun finish() {
+        if (this.state == zip_entry_state.finished) return
+        if (this.state == zip_entry_state.failed) {
+            if (this.archive_error != null) throw this.archive_error!!
+            if (this.codec_error != null) throw this.codec_error!!
+            throw this.error
+        }
+        if (this.state != zip_entry_state.open) throw zip_error.invalid_state
+        this.state = zip_entry_state.failed
+        this.progress.check()
+        val size = this.size
+        val record = this.record
+        if (size != null && record.size != size!!) throw stream_error.invalid_size
+        this.encode(this.dst.bytes.subspan(0, 0), true)
+        val cipher = this.cipher
+        if (cipher != null) this.owner.send(cipher.tag().bytes)
+        else record.crc = ~this.crc
+        record.packed = this.owner.offset() - this.start
+        val wide = record.wide
+        if (!wide && record.packed >= 0xffffffff) throw zip_error.limit_exceeded
+        val trailer = byte_array(wide ? 24 : 16)
+        put32(trailer, 0, 0x08074b50)
+        put32(trailer, 4, record.crc as usize)
+        if (wide) {
+            put64(trailer, 8, record.packed)
+            put64(trailer, 16, record.size)
+        } else {
+            put32(trailer, 8, record.packed)
+            put32(trailer, 12, record.size)
+        }
+        this.owner.send(trailer.bytes)
+        this.owner.commit(record)
+        this.state = zip_entry_state.finished
+    }
+}

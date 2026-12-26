@@ -1,0 +1,93 @@
+// jvav:target desktop_posix
+namespace std.network.tcp.events
+
+import std.network.tcp
+import std.network.tcp.device
+import std.concurrency.async
+import std.concurrency.completion
+import std.system.posix
+import std.memory
+import std.io
+
+extern "C" {
+    fun fcntl(fd: int, command: int, ...): int
+    fun getsockopt(fd: int, level: int, option: int, value: int*, length: uint32*): int
+}
+
+// Only the current call may change blocking behavior. Never suspend with modified flags.
+private fun attempt<Buffer>(socket: tcp_socket, data: Buffer, offset: usize, count: usize, reading: bool): async_io_result {
+    var n: usize = 0
+    var status = 0
+    unsafe {
+        if (reading) status = jvav_tcp_read(socket.handle, data.writable.subspan(offset, count).data, count, &n, dont_wait)
+        else status = send_nonblocking(socket.handle, data.bytes.subspan(offset, count).data, count, &n)
+    }
+    return async_io_result(n, status)
+}
+
+async fun transfer_socket<Buffer>(socket: tcp_socket, data: Buffer, offset: usize, count: usize, reading: bool): awaitable<async_io_result> {
+    if (count == 0) return async_io_result(0, 0)
+    while (true) {
+        val part = attempt(socket, data, offset, count, reading)
+        if (part.error != would_block) return part
+        if (!await wait_socket(socket.handle, !reading)) return async_io_result(0, -1)
+    }
+}
+
+private fun try_accept(listener: tcp_listener): tcp_socket {
+    unsafe {
+        val fd = listener.handle as int
+        val flags = fcntl(fd, 3)
+        if (flags < 0 || fcntl(fd, 4, flags | nonblocking) < 0) return tcp_socket(uintptr.max_value, -1)
+        val peer = tcp_accept(listener)
+        if (fcntl(fd, 4, flags) < 0) return tcp_socket(uintptr.max_value, -1)
+        // BSD inherits O_NONBLOCK from the listening socket.
+        if (peer.error == 0 && fcntl(peer.handle as int, 4, 0) < 0) return tcp_socket(uintptr.max_value, -1)
+        return peer
+    }
+}
+
+async fun accept_socket_async(listener: tcp_listener, stop: cancellation_token? = null): awaitable<tcp_socket> {
+    while (true) {
+        val peer = try_accept(listener)
+        if (peer.error != would_block) return peer
+        if (!await wait_socket(listener.handle, false, stop)) return tcp_socket(uintptr.max_value, -1)
+    }
+}
+
+private fun begin_connect(address: span<view uint8>, port: int): tcp_socket {
+    var peer: uint8[28] = {}
+    val length = jvav_ip_endpoint(address, port, span<uint8>(peer))
+    if (length < 0 || port == 0) return tcp_socket(uintptr.max_value, -1)
+    unsafe {
+        val family = length == 28 ? inet6_family : 2
+        val fd = __syscall3(socket_number, family as usize, stream_flags, 6)
+        if (fd < 0) return tcp_socket(uintptr.max_value, -fd as int)
+        val handle = fd as uintptr
+        if (prepare_socket(handle) != 0 || fcntl(fd as int, 4, nonblocking) < 0) return tcp_socket(handle, -1)
+        val status = __syscall3(connect_number, handle, &peer[0] as uintptr, length as usize)
+        return tcp_socket(handle, -status as int)
+    }
+}
+
+private fun connected(socket: tcp_socket): bool {
+    var error = 0
+    var size: uint32 = 4
+    unsafe {
+        val fd = socket.handle as int
+        if (getsockopt(fd, socket_level as int, socket_error_option, &error, &size) != 0 || size != 4 || error != 0) return false
+        return fcntl(fd, 4, 0) == 0
+    }
+}
+
+async fun connect_address<Address>(address: Address, port: int): awaitable<tcp_socket> {
+    val socket = begin_connect(address.packed.bytes, port)
+    // A writable connecting socket can indicate refusal. Always check SO_ERROR.
+    if (socket.error == in_progress || socket.error == 4) {
+        if (!await wait_socket(socket.handle, true)) return tcp_socket(uintptr.max_value, -1)
+    } else if (socket.error != 0) return tcp_socket(uintptr.max_value, socket.error)
+    if (!connected(socket)) return tcp_socket(uintptr.max_value, -1)
+    val result = tcp_socket(socket.handle, 0)
+    socket.handle = uintptr.max_value
+    return result
+}

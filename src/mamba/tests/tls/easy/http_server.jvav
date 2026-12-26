@@ -1,0 +1,91 @@
+import std.network
+import std.concurrency.async
+import std.io
+import std.system
+
+private val stopping = async_event()
+private val slow_started = async_event()
+private val resume_slow = async_event()
+
+struct payload(val value: int)
+
+async fun slow(ctx: http_context) {
+    slow_started.set()
+    await resume_slow.wait()
+    ctx.text("slow")
+}
+
+async fun fast(ctx: http_context) {
+    await slow_started.wait()
+    ctx.text("fast")
+    resume_slow.set()
+}
+
+async fun fail_request(ctx: http_context) {
+    ctx.text("not committed")
+    await yield_now()
+    throw network_error.read_failed
+}
+
+async fun last_request(ctx: http_context) {
+    stopping.set()
+    await sleep(20)
+    ctx.text("done")
+}
+
+async fun main(): awaitable<int> {
+    val unused = http.listen(port: 0)
+    try {
+        discard unused.run_async {
+            get("/") { no_content() }
+            get("/") { no_content() }
+        }
+        return 1
+    } catch (http_server_error.invalid_route) {}
+    await unused.stop_async()
+
+    val identity = tls_server.from_ed25519_files("leaf.pem", "seed.bin")
+    val secure = https.listen(port: 0, identity: identity)
+    val tls = secure.run_async {
+        get("/") { text("secure") }
+        get_async("/slow") { slow(this) }
+        get_async("/fast") { fast(this) }
+    }
+    val client = http_client.with_ca_file("root.pem")
+    val endpoint = https("127.0.0.1", port: secure.port)
+    if ((await client.get_string_async(endpoint)) != "secure") return 2
+    val first = client.get_string_async(endpoint / "slow")
+    val second = client.get_string_async(endpoint / "fast")
+    if ((await second) != "fast" || (await first) != "slow") return 3
+    await secure.stop_async()
+    await tls
+
+    val server = http.listen(port: 0, max_connections: 8)
+    val running = server.run_async {
+        get("/") { text("hello") }
+        get("/query") { text(this.request.query) }
+        post("/echo") {
+            this.response.header("X-Echo", this.request.header("x-test"))
+            bytes(this.request.body, 201)
+        }
+        post("/json") {
+            try { json(this.request.read_json<payload>()) }
+            catch { text("Bad Request", 400) }
+        }
+        put("/empty") { no_content() }
+        delete("/empty") { no_content() }
+        get("/invalid") {
+            this.response.header("Content-Length", "99")
+            text("uncommitted")
+        }
+        get("/record") { json(payload(42)) }
+        get_async("/error") { fail_request(this) }
+        post_async("/stop") { last_request(this) }
+    }
+    if (!println(server.port) || !stdout().flush()) return 4
+    await stopping.wait()
+    await server.stop_async()
+    await server.stop_async()
+    await running
+    return 0
+}

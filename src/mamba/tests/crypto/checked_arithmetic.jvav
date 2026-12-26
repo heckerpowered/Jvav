@@ -1,0 +1,14 @@
+private constant_time fun mix_word(a: uint64, b: uint64): uint64 = (a << 3) ^ b
+
+constant_time fun fold_words(seed: uint64, input: uint64): uint64 {
+    var x = seed
+    var y = input
+    for (var i: usize = 0; i < 17; i += 1) {
+        x = mix_word(x, y)
+        y += x >> 7
+    }
+    for (var j = 7; j >= 0; j -= 1) x ^= y << j
+    return x + y
+}
+
+constant_time fun masked_product(x: uint64, y: uint64): uint64 = x * (y & 0x3ffffff)

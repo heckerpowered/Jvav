@@ -1,11 +1,8 @@
-import C "sys/disk.h"
-import std.format.integer
-import std.intrinsic.x86_64
-import std.cryptography
-import std.intrinsic.aarch64
+import std.io
 import std.network
-import std.system.windows.kernel32
+import std.concurrency.async
 
-fun main(): int {
+async fun main(): awaitable<int> {
+    
     return 0
 }

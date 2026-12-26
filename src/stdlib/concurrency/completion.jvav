@@ -6,8 +6,8 @@ import std.concurrency.async
 import std.runtime
 
 extern "C" {
-    fun jvav_async_watch(source: uintptr, key: uintptr, registration: uintptr*, worker: int, callback: (uintptr) -> void): int
-    fun jvav_async_unwatch(registration: uintptr, worker: int, delivered: int)
+    fun jvav_async_watch(source: uintptr, key: uintptr, registration: uintptr*, kind: int, callback: (uintptr) -> void): int
+    fun jvav_async_unwatch(registration: uintptr, kind: int, delivered: int)
 }
 
 class exit_watch {
@@ -40,7 +40,49 @@ private noexcept fun detach_key(key: uintptr, delivered: bool) {
     }
 }
 
-private noexcept fun deliver_exit(key: uintptr) = detach_key(key, true)
+// Kinds 0 and 1 are process and worker notifications. Socket waits use
+// independent keys even if the same socket is waiting in both directions.
+class socket_watch(val kind: int, val key: uintptr) {
+    val event = async_event()
+    var registration: uintptr = 0
+}
+
+private val sockets = hash_map<uintptr, socket_watch>()
+
+private noexcept fun deliver(key: uintptr) {
+    if (!sockets.contains(key)) {
+        detach_key(key, true)
+        return
+    }
+    val watch = sockets[key]
+    discard sockets.remove(key)
+    unsafe { jvav_async_unwatch(watch.registration, watch.kind, 1) }
+    watch.event.set()
+}
+
+fun subscribe_socket(source: uintptr, writing: bool): socket_watch? {
+    generation += 1
+    if (generation == 0) fastfail()
+    val watch = socket_watch(writing ? 3 : 2, generation)
+    var registration: uintptr = 0
+    unsafe {
+        if (jvav_async_watch(source, generation, &registration, watch.kind, deliver) == 0) return null
+    }
+    watch.registration = registration
+    sockets[generation] = watch
+    return watch
+}
+
+fun withdraw_socket(watch: socket_watch) {
+    if (sockets.remove(watch.key)) unsafe { jvav_async_unwatch(watch.registration, watch.kind, 0) }
+}
+
+async fun wait_socket(source: uintptr, writing: bool): awaitable<bool> {
+    val watch = subscribe_socket(source, writing)
+    if (watch == null) return false
+    await watch!!.event.wait()
+    return true
+}
 
 // Synchronous observation can reap a child before the event is delivered.
 fun notify_exit(source: uintptr, worker: bool = false) {
@@ -50,6 +92,18 @@ fun notify_exit(source: uintptr, worker: bool = false) {
             return
         }
     }
+}
+
+// Accept waits have no in-flight buffer. Unregister the OS wait before
+// the listener can close, including when stop and readiness race.
+async fun wait_socket(source: uintptr, writing: bool, stop: cancellation_token?): awaitable<bool> {
+    if (stop == null) return await wait_socket(source, writing)
+    if (stop.cancelled()) return false
+    val watch = subscribe_socket(source, writing)
+    if (watch == null) return false
+    discard await when_any(watch!!.event.wait(), stop.wait())
+    withdraw_socket(watch!!)
+    return !stop.cancelled()
 }
 
 fun subscribe_exit(source: uintptr, worker: bool = false): exit_watch {
@@ -64,7 +118,7 @@ fun subscribe_exit(source: uintptr, worker: bool = false): exit_watch {
     val watch = exit_watch(source, generation, worker)
     var registration: uintptr = 0
     unsafe {
-        if (jvav_async_watch(source, generation, &registration, worker ? 1 : 0, deliver_exit) == 0) {
+        if (jvav_async_watch(source, generation, &registration, worker ? 1 : 0, deliver) == 0) {
             watch.failed = true
             watch.event.set()
             return watch

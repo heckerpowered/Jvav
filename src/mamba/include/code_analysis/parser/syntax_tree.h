@@ -186,6 +186,7 @@ namespace mamba {
 
         std::vector<mapped_field_declaration> mapped_fields{};
         std::vector<property_declaration> properties{};
+        bool fieldwise_constructor = false;
         bool is_annotation = false;
         bool repeatable = false;
 
@@ -269,6 +270,7 @@ namespace mamba {
         scalar_kind kind;
         std::optional<decimal_bound> lower, upper;
         std::vector<template_pattern> patterns{};
+        std::vector<node_id> reflected_operands{};
     };
 
     // Parameter positions refer to entry values, even after local reassignment.
@@ -733,6 +735,7 @@ namespace mamba {
         std::size_t defaults_used = 0;
         // Implicit calls in a range loop share the source position of 'for'.
         std::string_view protocol_member{};
+        bool iteration_call = false;
         bool contract = false;
         bool optional_import = false;
         bool forward_import = false;

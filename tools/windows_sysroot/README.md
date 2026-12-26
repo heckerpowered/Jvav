@@ -57,4 +57,11 @@ python3 tools/windows_sysroot/generate.py --wdk build/wdk-input/c --report build
 
 The generator parses both MSVC targets and matches real COFF import records in the corresponding architecture's libraries. It keeps imports with the same image name, signature and projected layout. Import images retain their `.exe`, `.sys` or `.dll` suffix. [wdk_parameters.txt](wdk_parameters.txt) supplies names missing from declarations. `DRIVER_OBJECT` retains its 28 dispatch slots as pointer-sized words. Inline WDF function tables require a separate framework binding.
 
-Only the projected declarations in [wdk](../../src/stdlib/system/windows/wdk/) are bundled. Keep the NuGet packages, original headers and libraries outside the source tree. The [editor catalog](../../src/lsp/data/wdk.tsv) supplies localized summaries, argument descriptions, return values and requirements, with a per-header fallback.
+Only the projected declarations in [wdk](../../src/stdlib/system/windows/wdk/) are bundled. Keep the NuGet packages, original headers and libraries outside the source tree. The [editor catalog](../../src/stdlib/system/windows/reference/wdk.tsv) supplies localized summaries, argument descriptions, return values and requirements, with a per-header fallback.
+
+
+## Offline reference
+
+The standard library includes the [Microsoft reference](../../src/stdlib/system/windows/reference/) and its attribution notice. The language server and VS Code extension use the same catalog. Building and using it requires no Microsoft Learn requests.
+
+To refresh the catalog, obtain the five GitHub ZIPs at the revisions in [index_microsoft.py](../../src/lsp/tools/index_microsoft.py). Run `python3 src/lsp/tools/index_microsoft.py sdk.zip wdk.zip console.zip win32.zip drivers.zip` from the repository root. Keep source archives outside the distribution. The generator maps original parameter names to their documentation and incorporates the local Chinese translations before packaging. Preserve the source revisions in the notice when updating the data.

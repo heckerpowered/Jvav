@@ -249,7 +249,9 @@ A [`syntax_tree`](../src/mamba/include/code_analysis/parser/syntax_tree.h) conne
 
 A three-part `for` header requires both semicolons in `for (initializer; condition; update)`. The form `for (item in source)` traverses an iterable or expands a parameter pack. An integer interval can appear directly after `in`. Both `for (i in a..<b)` and `for (i in a..b)` visit integers in ascending order. The first excludes `b` and the second includes it.
 
-Assignment, `?:` and `condition ? a : b` associate to the right. The optional fallback binds more tightly than the conditional. Conversion with `as` or `as?` binds more tightly than multiplication. `is` and `!is` have comparison precedence. Other binary operators associate to the left. A `return` or `break` operand must start on the same line as the keyword. The parser checks the original bytes between the keyword and the next token, including when a line break falls on a chunk boundary.
+Assignment, `?:` and `condition ? a : b` associate to the right. The fallback operator binds more tightly than the conditional. Conversion with `as` or `as?` binds more tightly than multiplication. `is` and `!is` have comparison precedence. Other binary operators associate to the left. A `return` or `break` operand must start on the same line as the keyword. The parser checks the original bytes between the keyword and the next token, including when a line break falls on a chunk boundary.
+
+In `val p = lookup() ?: return 1`, Mamba calls `lookup()` once and takes the return branch if the result compares equal to `null`. A raw pointer keeps its type and qualifiers. An optional unwraps one layer, so a present `T*?` containing a null pointer yields that pointer. To check both layers, write `val p = (lookup() ?: return 1) ?: return 2`.
 
 By default, chunks target 64 KiB, each file can have up to 8 chunks in flight and the global budget for estimated in-flight column storage is 256 MiB. A chunk exceeding the budget runs alone. With GCC or Clang, the SSE2 and little-endian AArch64 NEON paths process 16 bytes at a time. Other targets and tails shorter than a vector use the scalar path.
 
@@ -305,7 +307,7 @@ The [template registry](../src/mamba/src/code_analysis/binding/templates.cpp) co
 
 ### Compile-time values
 
-Value arguments, Boolean constraints and `if constexpr` conditions need a value during template selection or binding. The [constant evaluator](../src/mamba/src/code_analysis/binding/evaluation.cpp) runs ordinary `constexpr` and `consteval` calls. For example, after `import std.meta`, `is_same<T, U>()` selects the [library template](../src/stdlib/meta/meta.jvav) or its repeated-parameter specialization. A `requires { expr }` query checks expression validity without evaluating the call.
+Value arguments, Boolean constraints and `if constexpr` conditions need a value during template selection or binding. The [constant evaluator](../src/mamba/src/code_analysis/binding/evaluation.cpp) runs ordinary `constexpr` and `consteval` calls. For example, after `import std.type_traits`, `is_same<T, U>()` selects the [library template](../src/stdlib/type_traits/type_traits.jvav) or its repeated-parameter specialization. A `requires { expr }` query checks expression validity without evaluating the call.
 
 Use `N: auto` to retain the argument's static type or specify a type to convert the constant before matching. Integer, character, Boolean and enum arguments compare by value. Floating-point arguments compare by bit pattern, strings by encoded contents and constant structs by field values in declaration order. Pointer arguments can be `null` or the address of a named object with static storage. A class instance cannot be a value argument.
 

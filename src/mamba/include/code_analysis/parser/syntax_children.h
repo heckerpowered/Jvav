@@ -16,6 +16,8 @@ namespace mamba::detail {
                     for (auto* term : { &condition.left, &condition.right })
                         if (auto* call = std::get_if<contract_call>(term)) move(call->expression);
                 move(std::get<node_id>(node.implementation));
+            } else if constexpr (std::is_same_v<T, scalar_declaration>) {
+                for (auto& id : node.reflected_operands) move(id);
             } else if constexpr (std::is_same_v<T, lambda_expression>) {
                 move(node.declaration);
                 move(node.body);

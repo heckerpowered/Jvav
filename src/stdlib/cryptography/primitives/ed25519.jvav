@@ -43,7 +43,9 @@ private constant_time fun plus_point(p: edwards_point, q: edwards_point): edward
     return edwards_point(mul(e, f), mul(g, h), mul(f, g), mul(e, h))
 }
 
-private constant_time fun scale_point(p: edwards_point, scalar: span<view uint8>): edwards_point {
+// The decoded key and the fixed base are affine (Z = 1). All
+// scalars supplied here have bit 255 clear, including the order L.
+private constant_time fun scale_point(scalar: span<view uint8>, p: edwards_point): edwards_point {
     var q = neutral()
     for (var i = 255; i >= 0; i -= 1) {
         val bit = ((scalar[(i >> 3) as usize] >> (i & 7)) & 1) != 0
@@ -58,11 +60,18 @@ private constant_time fun scale_point(p: edwards_point, scalar: span<view uint8>
     return q
 }
 
+// Callers supply a clamped expanded key or a canonical scalar below L.
+private constant_time fun scale_base(scalar: span<view uint8>): edwards_point =
+    scale_point(scalar, base_point())
+
+private constant_time fun encode_affine(dst: span<uint8>, x: field_element, y: field_element) {
+    to_bytes(dst, y)
+    dst[31] |= ((x.limb0 & 1) << 7) as uint8
+}
+
 private constant_time fun encode_point(dst: span<uint8>, p: edwards_point) {
     val inv = invert(p.z)
-    val x = mul(p.x, inv)
-    to_bytes(dst, mul(p.y, inv))
-    dst[31] |= ((x.limb0 & 1) << 7) as uint8
+    encode_affine(dst, mul(p.x, inv), mul(p.y, inv))
 }
 
 private fun is_zero(x: field_element): bool =
@@ -70,27 +79,36 @@ private fun is_zero(x: field_element): bool =
 
 private fun is_neutral(p: edwards_point): bool = is_zero(p.x) && is_zero(sub(p.y, p.z))
 
+// x^((p-5)/8) = x^(2^252 - 3). Build x^(2^250 - 1) first.
+private constant_time fun root_power(x: field_element): field_element {
+    var y = x
+    for (var i = 1; i < 250; i += 1) y = mul(square(y), x)
+    return mul(square(square(y)), x)
+}
+
 // Decode a public key. The identity is also the failure sentinel, since
 // verification requires a nonidentity point in the prime-order subgroup.
 private fun decode_key(pk: span<view uint8>): edwards_point {
     val y = from_bytes(pk)
     val yy = square(y)
-    val x2 = mul(sub(yy, one()), invert(add(one(), mul(curve_d(), yy))))
-    // (p + 3)/8 = 2^252 - 2
-    var x = one()
-    for (var i = 0; i < 251; i += 1) x = mul(square(x), x2)
-    x = square(x)
-    if (!is_zero(sub(square(x), x2))) {
+    // RFC 8032 §5.1.3 combines the inversion and candidate square root.
+    // Require v*x^2 = u after applying the optional correction.
+    val u = sub(yy, one())
+    val v = add(one(), mul(curve_d(), yy))
+    val vv = square(v)
+    val uv3 = mul(u, mul(vv, v))
+    val uv7 = mul(uv3, square(vv))
+    var x = mul(uv3, root_power(uv7))
+    if (!is_zero(sub(mul(v, square(x)), u))) {
         val sqrt_minus_one = field_element(1718705420411056, 234908883556509, 2233514472574048, 2117202627021982, 765476049583133)
         x = mul(x, sqrt_minus_one)
+        if (!is_zero(sub(mul(v, square(x)), u))) return neutral()
     }
-    if (!is_zero(sub(square(x), x2))) return neutral()
     if ((x.limb0 & 1) != (pk[31] >> 7) as uint64) x = sub(zero(), x)
-    val q = edwards_point(x, y, one(), mul(x, y))
     var encoded: uint8[32] = {}
-    encode_point(span<uint8>(encoded), q)
+    encode_affine(span<uint8>(encoded), x, y)
     if (!constant_time_equal(span<view uint8>(encoded), pk)) return neutral()
-    return q
+    return edwards_point(x, y, one(), mul(x, y))
 }
 
 // At each bit the previous residue is below L. Doubling and inserting
@@ -147,7 +165,7 @@ nodiscard fun ed25519_public_key(dst: span<uint8>, seed: span<view uint8>): bool
     if (dst.length < 32 || seed.length != 32) return false
     var expanded: uint8[64] = {}
     expand_seed(span<uint8>(expanded), seed)
-    encode_point(dst, scale_point(base_point(), span<view uint8>(expanded)))
+    encode_point(dst, scale_base(span<view uint8>(expanded)))
     secure_zero(span<uint8>(expanded))
     return true
 }
@@ -178,8 +196,8 @@ nodiscard fun ed25519_sign(signature: span<uint8>, seed: span<view uint8>, messa
     expand_seed(span<uint8>(expanded), seed)
     sha512_prefixed(span<uint8>(digest), span<view uint8>(expanded).subspan(32, 32), message)
     reduce_scalar(span<uint8>(nonce), span<view uint8>(digest), span<view uint8>(order))
-    encode_point(span<uint8>(prefix), scale_point(base_point(), span<view uint8>(nonce)))
-    encode_point(span<uint8>(prefix).subspan(32, 32), scale_point(base_point(), span<view uint8>(expanded)))
+    encode_point(span<uint8>(prefix), scale_base(span<view uint8>(nonce)))
+    encode_point(span<uint8>(prefix).subspan(32, 32), scale_base(span<view uint8>(expanded)))
     sha512_prefixed(span<uint8>(digest), span<view uint8>(prefix), message)
     reduce_scalar(span<uint8>(challenge), span<view uint8>(digest), span<view uint8>(order))
     multiply_add(span<uint8>(digest), span<view uint8>(challenge), span<view uint8>(expanded), span<view uint8>(nonce))
@@ -212,7 +230,7 @@ nodiscard fun ed25519_verify(signature: span<view uint8>, pk: span<view uint8>, 
     val s = signature.subspan(32, 32)
     if (!canonical_scalar(s, span<view uint8>(order))) return false
     val a = decode_key(pk)
-    if (is_neutral(a) || !is_neutral(scale_point(a, span<view uint8>(order)))) return false
+    if (is_neutral(a) || !is_neutral(scale_point(span<view uint8>(order), a))) return false
 
     var digest: uint8[64] = {}
     var prefix: uint8[64] = {}
@@ -224,9 +242,9 @@ nodiscard fun ed25519_verify(signature: span<view uint8>, pk: span<view uint8>, 
     }
     sha512_prefixed(span<uint8>(digest), span<view uint8>(prefix), message)
     reduce_scalar(span<uint8>(challenge), span<view uint8>(digest), span<view uint8>(order))
-    val ka = scale_point(a, span<view uint8>(challenge))
+    val ka = scale_point(span<view uint8>(challenge), a)
     val negative = edwards_point(sub(zero(), ka.x), ka.y, ka.z, sub(zero(), ka.t))
-    val expected = plus_point(scale_point(base_point(), s), negative)
+    val expected = plus_point(scale_base(s), negative)
     encode_point(span<uint8>(encoded), expected)
     return constant_time_equal(span<view uint8>(encoded), signature.subspan(0, 32))
 }

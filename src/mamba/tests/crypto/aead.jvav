@@ -1,4 +1,5 @@
 import std.memory
+import std.cryptography.primitives
 import std.cryptography.primitives.aes_gcm
 import std.cryptography.primitives.aes_ccm
 import std.cryptography.primitives.chacha20
@@ -24,6 +25,14 @@ unsafe fun run_aead(dst: uint8*, size: usize, key: view uint8*, nk: usize, nonce
         if (op == 8) return aes_ccm_open(out, k, iv, header, input) as int
         if (op == 9) return aes_ccm_8_seal(out, k, iv, header, input) as int
         if (op == 10) return aes_ccm_8_open(out, k, iv, header, input) as int
+        if (op == 11) return chacha20_xor(out, k, iv, 0xfffffff8, input) as int
+        if (op == 12) return chacha20_xor(out, k, iv, 0xfffffff7, input) as int
+        if (op == 13) return chacha20_xor(out, k, iv, 0xffffffd8, input) as int
+        if (op == 14) return chacha20_xor(out, k, iv, 0xffffffcf, input) as int
         return 0
     }
+}
+
+unsafe fun run_clear(dst: uint8*, size: usize) {
+    unsafe { secure_zero(span<uint8>(dst, size)) }
 }

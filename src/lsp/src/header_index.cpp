@@ -3,6 +3,7 @@
 #include <cpp_adapter.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <fstream>
 #include <map>
@@ -201,6 +202,21 @@ namespace jvav {
     bool header_index::pending() {
         std::lock_guard lock(access);
         return initial_scan.valid() && initial_scan.wait_for(std::chrono::seconds(0)) == std::future_status::timeout;
+    }
+
+    std::size_t header_index::standard_prefix_count(char initial) {
+        static constexpr auto counts = [] {
+            std::array<std::size_t, 256> result{};
+            for (const auto& header : standard_headers) {
+                bool first = true;
+                for (unsigned char c : header.symbols) {
+                    if (first && c != ' ') ++result[c];
+                    first = c == ' ';
+                }
+            }
+            return result;
+        }();
+        return counts[static_cast<unsigned char>(initial)];
     }
 
     bool header_index::standard_cpp_import(std::string_view literal) const {

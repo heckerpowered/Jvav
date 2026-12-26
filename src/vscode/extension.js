@@ -1,5 +1,7 @@
 const lakers = require('./lakers');
+const { contains } = require('./build');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const vscode = require('vscode');
 const { LanguageClient, State } = require('vscode-languageclient/node');
@@ -8,6 +10,120 @@ const { registerDebugging } = require('./debug');
 const { mixedTarget, indexMixedProject } = require('./cpp');
 
 let shutdown;
+
+function completionMiddleware(getClient) {
+    let pending, preview;
+
+    function expandImports(result) {
+        const items = Array.isArray(result) ? result : result?.items;
+        if (!items?.length) return result;
+        const pattern = items[0].jvavImportEdit;
+        if (pattern) delete items[0].jvavImportEdit;
+        for (const item of items) {
+            const space = item.jvavImport;
+            if (space === undefined) continue;
+            if (typeof space === 'string') {
+                item.sortText ??= '~' + item.label;
+                item.labelDetails ??= {};
+                item.labelDetails.description = space;
+                item.additionalTextEdits = [{ range: pattern.range, newText: pattern.prefix + space + pattern.suffix }];
+            } else {
+                // Older servers reference a previous item in the same module.
+                const origin = items[space];
+                item.additionalTextEdits = origin.additionalTextEdits;
+                item.labelDetails = origin.labelDetails;
+            }
+            delete item.jvavImport;
+        }
+        return result;
+    }
+
+    function discardPreview() {
+        if (!preview) return;
+        clearTimeout(preview.expiry);
+        preview.source.cancel();
+        preview.source.dispose();
+        preview = undefined;
+    }
+
+    // Overlap the first identifier lookup with VS Code's quick-suggestion
+    // scheduling. Leave triggering, filtering and visibility to the editor.
+    async function didChange(event, next) {
+        discardPreview();
+        const { document, contentChanges, reason } = event;
+        const version = document.version;
+        await next(event);
+        if (reason || contentChanges.length !== 1 || document.version !== version || document.languageId !== 'jvav') return;
+        const change = contentChanges[0];
+        if (change.rangeLength || !/^[a-zA-Z]$/.test(change.text)) return;
+        const editor = vscode.window.activeTextEditor;
+        if (editor?.document !== document || editor.selections.length !== 1) return;
+        const start = change.range.start;
+        const before = document.lineAt(start.line).text.slice(0, start.character);
+        if (/[\w.]$/.test(before) || before.includes('//')) return;
+        const config = vscode.workspace.getConfiguration('editor', document);
+        const quick = config.get('quickSuggestions');
+        if (quick !== true && quick?.other !== true && quick?.other !== 'on') return;
+        if (config.get('quickSuggestionsDelay', 0) > 50) return;
+        const client = getClient();
+        if (!client?.isRunning() || (pending?.document === document && pending.version === version)) return;
+        const position = start.translate(0, 1);
+        const source = new vscode.CancellationTokenSource();
+        const context = { triggerKind: vscode.CompletionTriggerKind.Invoke };
+        const params = client.code2ProtocolConverter.asCompletionParams(document, position, context);
+        params.jvavSharedImports = 'pattern';
+        const result = client.sendRequest('textDocument/completion', params, source.token)
+            .then(items => source.token.isCancellationRequested ? undefined : client.protocol2CodeConverter.asCompletionResult(expandImports(items), undefined, source.token))
+            .catch(() => undefined);
+        // A busy editor can ask for the list several frames late. Retain at
+        // most one exact match until the next edit, consumption or timeout.
+        preview = { document, version, position, source, result, expiry: setTimeout(discardPreview, 500) };
+    }
+
+    // VS Code can cancel and reissue the same request while a project opens.
+    async function provideCompletionItem(document, position, context, token, next) {
+        if (token.isCancellationRequested) return;
+        const version = document.version;
+        const { triggerKind, triggerCharacter } = context;
+        if (!pending || pending.document !== document || pending.version !== version || !pending.position.isEqual(position) ||
+            pending.triggerKind !== triggerKind || pending.triggerCharacter !== triggerCharacter) {
+            const ready = triggerKind === vscode.CompletionTriggerKind.Invoke && !triggerCharacter &&
+                preview?.document === document && preview.version === version && preview.position.isEqual(position) ? preview : undefined;
+            if (ready) {
+                clearTimeout(ready.expiry);
+                preview = undefined;
+            }
+            const source = ready?.source ?? new vscode.CancellationTokenSource();
+            const request = { document, version, position, triggerKind, triggerCharacter, source, readers: 0 };
+            pending = request;
+            request.result = Promise.resolve(ready?.result).then(items => {
+                if (items || source.token.isCancellationRequested || document.version !== version) return items;
+                return next(document, position, context, source.token);
+            }).finally(() => {
+                if (pending === request) pending = undefined;
+                clearTimeout(request.cancel);
+                source.dispose();
+            });
+        }
+        const request = pending;
+        clearTimeout(request.cancel);
+        request.readers++;
+        const listener = token.onCancellationRequested(() => {
+            if (--request.readers) return;
+            request.cancel = setTimeout(() => {
+                if (pending === request) pending = undefined;
+                request.source.cancel();
+            }, 0);
+        });
+        try {
+            const result = await request.result;
+            if (!token.isCancellationRequested && document.version === version) return result;
+        } finally {
+            listener.dispose();
+        }
+    }
+    return { didChange, provideCompletionItem };
+}
 
 // Watch the path across linker renames, even outside the workspace or in an
 // excluded build directory. Ignore reads and keep the running server on deletion.
@@ -24,6 +140,50 @@ function watchExecutable(command, restart) {
         clearTimeout(timer);
         fs.unwatchFile(command, changed);
     });
+}
+
+// VS Code delays automatic signature help. Trigger its native widget as soon
+// as the cursor reaches the typed delimiter, while the LSP can still preview
+// the call from the previous snapshot.
+function registerParameterHints(context, getClient) {
+    let pending;
+    context.subscriptions.push(
+        vscode.workspace.onDidChangeTextDocument(({ document, contentChanges, reason }) => {
+            if (!contentChanges.length || document.languageId !== 'jvav') return;
+            pending = undefined;
+            const editor = vscode.window.activeTextEditor;
+            if (reason || editor?.document !== document || contentChanges.length !== 1 || editor.selections.length !== 1) return;
+            const change = contentChanges[0];
+            if (change.rangeLength || !['(', '()', ',', '[', '[]', '<', ':'].includes(change.text)) return;
+            pending = { editor, position: change.range.start.translate(0, 1) };
+        }),
+        vscode.window.onDidChangeTextEditorSelection(({ textEditor, selections, kind }) => {
+            if (pending?.editor !== textEditor) return;
+            const { position } = pending;
+            pending = undefined;
+            if (kind !== vscode.TextEditorSelectionChangeKind.Keyboard || selections.length !== 1 ||
+                !selections[0].isEmpty || !selections[0].active.isEqual(position) || textEditor !== vscode.window.activeTextEditor) return;
+            if (!getClient()?.isRunning() || !vscode.workspace.getConfiguration('editor', textEditor.document).get('parameterHints.enabled')) return;
+            void vscode.commands.executeCommand('editor.action.triggerParameterHints');
+        })
+    );
+}
+
+// VS Code schedules full-document requests several hundred milliseconds
+// after a change. Ask the existing provider for a delta as soon as the
+// language client has forwarded the edit. Coalesce rapid changes per frame.
+function registerSemanticRefresh(context, getClient) {
+    let timer;
+    context.subscriptions.push(vscode.workspace.onDidChangeTextDocument(({ document, contentChanges }) => {
+        if (!contentChanges.length || document.languageId !== 'jvav' || document !== vscode.window.activeTextEditor?.document) return;
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+            const client = getClient();
+            if (!client?.isRunning() || document.isClosed || document !== vscode.window.activeTextEditor?.document) return;
+            const feature = client.getFeature('textDocument/semanticTokens');
+            feature?.getProvider(document)?.onDidChangeSemanticTokensEmitter.fire();
+        }, 12);
+    }), { dispose: () => clearTimeout(timer) });
 }
 
 function registerTemplates(context, getClient) {
@@ -200,6 +360,8 @@ async function activate(context) {
     const executable = process.platform === 'win32' ? 'lsp.exe' : 'lsp';
     const bundled = context.asAbsolutePath('dist/' + executable);
     let client;
+    registerParameterHints(context, () => client);
+    registerSemanticRefresh(context, () => client);
     registerTemplates(context, () => client);
     registerProofs(context, () => client, readFile);
     let stateListener;
@@ -214,11 +376,55 @@ async function activate(context) {
     const cachedPackage = uri => uri.path.includes('/.lakers/git/');
     let folders = [];
     let dependencyPatterns = [];
+    const indexExclusions = new Map();
     let watchers = [];
     let packageWatchers = [];
     let mixed = [];
     const decoder = new TextDecoder('utf-8');
     let pending = Promise.resolve();
+    let scanQueued = false;
+
+    function rememberEditor(editor) {
+        const doc = editor?.document;
+        if (doc?.languageId === 'jvav' && doc.uri.scheme === 'file' && vscode.workspace.getWorkspaceFolder(doc.uri))
+            void context.workspaceState.update('lastSource', doc.uri.toString());
+    }
+    context.subscriptions.push(vscode.window.onDidChangeActiveTextEditor(rememberEditor));
+    rememberEditor(vscode.window.activeTextEditor);
+
+    function preloadSource(paths) {
+        if (!vscode.workspace.isTrusted) return;
+        const recent = context.workspaceState.get('lastSource');
+        if (recent && paths.has(recent) && !recent.endsWith('/build.jvav')) return recent;
+        // Prefer one unambiguous entry point close to the workspace root.
+        // A monorepo should never start a compiler session per example.
+        let candidate;
+        let depth = Infinity;
+        for (const [key, uri] of paths) {
+            if (!uri.path.endsWith('/main.jvav')) continue;
+            const folder = vscode.workspace.getWorkspaceFolder(uri);
+            if (!folder) continue;
+            const level = path.relative(folder.uri.fsPath, uri.fsPath).split(path.sep).length;
+            if (level > depth) continue;
+            candidate = level === depth ? undefined : key;
+            depth = level;
+        }
+        return candidate;
+    }
+
+    // Preserve discovery order while bounding outstanding reads and child processes.
+    async function mapLimited(items, limit, operation) {
+        const results = new Array(items.length);
+        let next = 0;
+        async function worker() {
+            while (next < items.length) {
+                const index = next++;
+                results[index] = await operation(items[index]);
+            }
+        }
+        await Promise.all(Array.from({ length: Math.min(items.length, limit) }, worker));
+        return results;
+    }
 
     async function readFile(uri) {
         try {
@@ -234,7 +440,10 @@ async function activate(context) {
 
     // Serialize reads so an earlier, slower scan cannot undo a newer save.
     function update(uri) {
+        if (!uri && scanQueued) return;
+        if (!uri) scanQueued = true;
         pending = pending.then(async () => {
+            if (!uri) scanQueued = false;
             if (!client?.isRunning()) return;
             const roots = folders;
             const paths = uri ? new Map() : await scanSources();
@@ -256,24 +465,56 @@ async function activate(context) {
                 }
             }
             if (uri && !paths.size) return;
-            const files = [];
-            for (const path of paths.values()) {
-                if (path.scheme !== 'file') continue;
-                const file = await readFile(path);
+            const files = await mapLimited([...paths.values()].filter(path => path.scheme === 'file'), 16, readFile);
+            for (const file of files) {
                 if (definitions.has(file.uri)) file.defines = definitions.get(file.uri);
-                files.push(file);
             }
             if (client.isRunning()) {
-                await client.sendNotification('jvav/workspaceFiles', { reset: !uri, files, folders: uri ? undefined : roots });
+                const preload = uri ? undefined : preloadSource(paths);
+                await client.sendNotification('jvav/workspaceFiles', { reset: !uri, files, folders: uri ? undefined : roots, preload });
             }
         }).catch(error => client?.error('索引 Jvav 工作区失败', error));
     }
 
+    function excludedFromIndex(uri) {
+        if (!indexExclusions.size) return false;
+        const owner = folders.length === 1 ? folders[0].uri : vscode.workspace.getWorkspaceFolder(uri)?.uri.toString();
+        const excluded = indexExclusions.get(owner);
+        if (!excluded?.some(directory => contains(directory, uri.fsPath))) return false;
+        return !dependencyPatterns.some(glob => contains(glob.baseUri.fsPath, uri.fsPath));
+    }
+
+    // Prune large output trees in VS Code's search provider, before returning
+    // thousands of URIs. An explicit exclude replaces files.exclude, so keep
+    // the default search for conditional patterns or multi-root workspaces.
+    function discoveryExclude() {
+        const roots = vscode.workspace.workspaceFolders;
+        if (roots?.length !== 1) return;
+        const folder = roots[0].uri;
+        const excluded = indexExclusions.get(folder.toString());
+        if (!excluded) return;
+        const patterns = [];
+        for (const directory of excluded) {
+            const relative = path.relative(folder.fsPath, directory).split(path.sep).join('/');
+            if (!relative || /[*,?{}[\]]/.test(relative)) return;
+            patterns.push(relative + '/**');
+        }
+        const defaults = vscode.workspace.getConfiguration('files', folder).get('exclude', {});
+        for (const [glob, enabled] of Object.entries(defaults)) {
+            if (!enabled) continue;
+            if (enabled !== true || /[{},]/.test(glob)) return;
+            patterns.push(glob);
+        }
+        return patterns.length === 1 ? patterns[0] : '{' + patterns.join(',') + '}';
+    }
+
     async function scanSources() {
         const sources = new Map();
-        for (const glob of [pattern, ...dependencyPatterns]) {
-            for (const uri of await vscode.workspace.findFiles(glob)) {
-                if (!cachedPackage(uri)) sources.set(uri.toString(), uri);
+        const exclude = discoveryExclude();
+        const matches = await mapLimited([pattern, ...dependencyPatterns], 2, glob => vscode.workspace.findFiles(glob, glob === pattern ? exclude : undefined));
+        for (const files of matches) {
+            for (const uri of files) {
+                if (!cachedPackage(uri) && !excludedFromIndex(uri)) sources.set(uri.toString(), uri);
             }
         }
         return sources;
@@ -281,7 +522,7 @@ async function activate(context) {
 
     function updateSource(uri) {
         // A build script can change the set of files even when no file moved.
-        if (cachedPackage(uri)) return;
+        if (cachedPackage(uri) || excludedFromIndex(uri)) return;
         const file = path.basename(uri.fsPath);
         update(file === 'build.jvav' || file === 'jvav.lock' ? undefined : uri);
     }
@@ -294,14 +535,26 @@ async function activate(context) {
         const binary = context.asAbsolutePath(process.platform === 'win32' ? 'dist/mamba.exe' : 'dist/mamba');
         const builds = [...paths.values()].filter(uri => uri.scheme === 'file' && path.basename(uri.fsPath) === 'build.jvav');
         testing.updateProjects(builds);
-        for (const build of builds) {
+        // Each metadata job can spawn both Lakers and the compiler. Leave
+        // cores for the editor and cap the number of simultaneous processes.
+        const jobs = Math.min(4, Math.max(1, Math.floor(os.availableParallelism() / 2)));
+        const plans = await mapLimited(builds, jobs, async build => {
             const root = path.dirname(build.fsPath);
             const folder = vscode.workspace.getWorkspaceFolder(build);
             const owner = roots.find(item => item.uri === folder?.uri.toString());
-            if (!owner) continue;
+            if (!owner) return;
             try {
                 const compiler = vscode.workspace.getConfiguration('jvav', build).get('compiler.path');
-                const plan = await lakers.metadata(root, binary, compiler, configuration.options);
+                const plan = await lakers.metadata(root, binary, compiler, { ...configuration.options, sourcesDiscovered: true });
+                return { root, owner, plan };
+            } catch (error) {
+                client?.warn('无法读取 Lakers 项目 ' + root + '。' + (error.stderr || error.message));
+            }
+        });
+        for (const entry of plans) {
+            if (!entry) continue;
+            const { root, owner, plan } = entry;
+            try {
                 for (const item of [plan, ...plan.packages]) {
                     if (!item.defines) continue;
                     for (const file of item.sources) definitions.set(vscode.Uri.file(file).toString(), item.defines);
@@ -338,6 +591,7 @@ async function activate(context) {
     function configureDependencies() {
         for (const watcher of watchers) watcher.dispose();
         const directories = new Set();
+        indexExclusions.clear();
         folders = [];
         mixed = [];
         for (const folder of vscode.workspace.workspaceFolders ?? []) {
@@ -347,6 +601,8 @@ async function activate(context) {
                 .filter(item => typeof item === 'string' && item)
                 .map(item => path.resolve(folder.uri.fsPath, item));
             const dependencies = vscode.workspace.isTrusted ? paths('dependencyPaths') : [];
+            const excluded = paths('indexExclude').filter(directory => contains(folder.uri.fsPath, directory));
+            if (excluded.length) indexExclusions.set(folder.uri.toString(), excluded);
             if (vscode.workspace.isTrusted) {
                 try {
                     const target = mixedTarget(folder.uri.fsPath, config.get('cpp.sources'), config.get('cpp.driver'));
@@ -373,6 +629,7 @@ async function activate(context) {
         watchers = patterns.map(glob => {
             const watcher = vscode.workspace.createFileSystemWatcher(glob);
             const membership = uri => {
+                if (excludedFromIndex(uri)) return;
                 if (cachedPackage(uri)) {
                     // A cold locked install publishes a whole directory without
                     // changing jvav.lock. Ignore temporary checkout activity.
@@ -412,8 +669,9 @@ async function activate(context) {
         }
         client = new LanguageClient('jvav', 'Jvav', { command }, {
             initializationOptions: options,
+            middleware: completionMiddleware(() => client),
             synchronize: { fileEvents: headerWatchers },
-            documentSelector: [{ language: 'jvav', scheme: 'file' }, { language: 'jvav', scheme: 'untitled' }]
+            documentSelector: [{ language: 'jvav', scheme: 'file' }, { language: 'jvav', scheme: 'untitled' }, { language: 'jvav', scheme: 'jvav-stdlib' }]
         });
         client.onNotification('jvav/testCases', testing.updateDocument);
         client.onNotification('jvav/inactiveRegions', snapshot => {
@@ -527,6 +785,7 @@ async function activate(context) {
         }),
         vscode.workspace.onDidChangeConfiguration(event => {
             if (event.affectsConfiguration('jvav.dependencyPaths') || event.affectsConfiguration('jvav.projectRoots') ||
+                event.affectsConfiguration('jvav.indexExclude') ||
                 event.affectsConfiguration('jvav.cpp') || event.affectsConfiguration('jvav.compiler.path')) configureDependencies();
             if (event.affectsConfiguration('jvav.server')) configureServer();
         })

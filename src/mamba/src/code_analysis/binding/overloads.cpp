@@ -82,12 +82,16 @@ namespace mamba {
             const auto& declaration = context[id];
             // An incremental compilation can remove the last sibling of a
             // cached function. Restore its original external name in that case.
-            if (!std::get<function_symbol>(declaration.value).overload_linkage.empty()) set_linkage(context, id, {});
+            if (!std::get<function_symbol>(declaration.value).overload_linkage.empty()) {
+                // An alias may already have requested this overload set.
+                if (std::ranges::contains(context.function_overloads(id), id)) continue;
+                set_linkage(context, id, {});
+            }
             const auto count = context.functions.size();
             const auto it = context.functions.emplace_hint(hint, declaration.name, id);
             hint = std::next(it);
             std::optional<symbol_id> duplicate;
-            if (context.functions.size() == count) duplicate = add_overload(context, it->second, id);
+            if (context.functions.size() == count && it->second != id) duplicate = add_overload(context, it->second, id);
             if (diagnose_duplicates && (duplicate || context.declarations.types.contains(declaration.name))) {
                 auto& file = context.files[id.file_index];
                 const auto name = declaration.name.contains('$') ? declaration.name_span.text(source) : std::string_view(declaration.name);

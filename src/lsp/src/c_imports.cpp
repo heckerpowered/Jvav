@@ -271,7 +271,7 @@ namespace jvav {
                 if ((preview || (receiver && match.cpp)) && existing.insert(match.name).second) visible.push_back(std::move(item));
                 continue;
             }
-            imports.push_back({(match.cpp ? "cpp " : "C ") + match.literal, std::move(item)});
+            imports.push_back({(match.cpp ? "cpp " : "C ") + match.literal, std::make_shared<const json::object>(std::move(item))});
         }
     }
 
@@ -413,7 +413,7 @@ namespace jvav {
         update(inputs, edited_uri);
     }
 
-    void analysis::update_with_headers(documents& inputs, const mamba::language_pack& language, std::span<const std::string> flags, const token_consumer& on_tokens) {
+    void analysis::update_with_headers(documents& inputs, const mamba::language_pack& language, std::span<const std::string> flags, const token_consumer& on_tokens, const std::function<void()>& check_current, const project_observer& observe) {
         const header_sources sources(inputs);
         const auto& paths = sources.paths;
         const auto& texts = sources.texts;
@@ -459,7 +459,7 @@ namespace jvav {
         };
         include(headers, false);
         include(cpp_headers, true);
-        if (!bindings.plan || !cpp_environment) return update(inputs, {}, on_tokens);
+        if (!bindings.plan || !cpp_environment) return update(inputs, {}, on_tokens, check_current, observe);
         update(inputs);
 
         // Reuse the same Clang environment for every incremental revision.

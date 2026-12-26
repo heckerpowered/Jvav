@@ -7,8 +7,22 @@ import std.cryptography.primitives.sha3
 // FIPS 203. Keep coefficients in [0,3329) and use ordinary residues,
 // including for the roots in the NTT. The largest intermediate below
 // is a sum of two products of residues and one reduced accumulator.
-private constant_time fun reduce_q(value: uint32): uint32 = value % 3329
-private constant_time fun divide_q(value: uint32): uint32 = value / 3329
+// Barrett reduction with floor(2^32 / 3329). For any uint32 input the
+// estimate is exact or one low. The unsigned residual is below 2q.
+private constant_time fun estimate(value: uint32): uint32 =
+    ((value as uint64 * 1290167) >> 32) as uint32
+
+private constant_time fun reduce_once(value: uint32): uint32 {
+    val t = value - 3329
+    return t + ((0 as uint32 - (t >> 31)) & 3329)
+}
+
+private constant_time fun reduce_q(value: uint32): uint32 = reduce_once(value - estimate(value) * 3329)
+
+private constant_time fun divide_q(value: uint32): uint32 {
+    val q = estimate(value)
+    return q + (1 - ((value - q * 3329 - 3329) >> 31))
+}
 
 private fun roots(dst: span<uint32>) {
     // Entry i is 17^BitRev7(i) mod 3329.
@@ -33,8 +47,8 @@ private fun ntt(a: span<uint32>, z: span<uint32>) {
             i += 1
             for (var j = start; j < start + step; j += 1) {
                 val t = reduce_q(root * a[j + step])
-                a[j + step] = reduce_q(a[j] + 3329 - t)
-                a[j] = reduce_q(a[j] + t)
+                a[j + step] = reduce_once(a[j] + 3329 - t)
+                a[j] = reduce_once(a[j] + t)
             }
         }
     }
@@ -48,7 +62,7 @@ private fun inverse_ntt(a: span<uint32>, z: span<uint32>) {
             i -= 1
             for (var j = start; j < start + step; j += 1) {
                 val t = a[j]
-                a[j] = reduce_q(t + a[j + step])
+                a[j] = reduce_once(t + a[j + step])
                 a[j + step] = reduce_q(root * (3329 + a[j + step] - t))
             }
         }
@@ -116,7 +130,7 @@ private fun sample_noise(a: span<uint32>, seed: span<view uint8>, nonce: usize, 
             diff += ((bytes[x >> 3] >> (x & 7)) & 1) as uint32
             diff -= ((bytes[y >> 3] >> (y & 7)) & 1) as uint32
         }
-        a[i] = reduce_q(diff)
+        a[i] = reduce_once(diff)
     }
     secure_zero(span<uint8>(input))
     secure_zero(span<uint8>(buffer))
@@ -262,7 +276,7 @@ nodiscard fun mlkem_keygen(ek: span<uint8>, dk: span<uint8>, seed: span<view uin
 }
 
 private fun add_poly(a: span<uint32>, b: span<uint32>) {
-    for (var i: usize = 0; i < 256; i += 1) a[i] = reduce_q(a[i] + b[i])
+    for (var i: usize = 0; i < 256; i += 1) a[i] = reduce_once(a[i] + b[i])
 }
 
 private fun encrypt(ct: span<uint8>, ek: span<view uint8>, m: span<view uint8>,
@@ -321,7 +335,7 @@ private fun decrypt(m: span<uint8>, dk: span<view uint8>, ct: span<view uint8>, 
     }
     inverse_ntt(acc, z)
     unpack_poly(u, ct.subspan(32 * du * k, 32 * dv), dv)
-    for (var i: usize = 0; i < 256; i += 1) acc[i] = reduce_q(u[i] + 3329 - acc[i])
+    for (var i: usize = 0; i < 256; i += 1) acc[i] = reduce_once(u[i] + 3329 - acc[i])
     pack_poly(m, acc, 1)
 }
 

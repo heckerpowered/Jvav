@@ -64,8 +64,7 @@ private var driving = false
 
 unsafe noexcept fun current_loop(): scheduler_state* {
     unsafe {
-        if (active == null) return &root_loop
-        return active
+        return active ?: &root_loop
     }
 }
 private unsafe noexcept fun loop_for(id: uintptr): scheduler_state* {
@@ -111,15 +110,47 @@ private unsafe noexcept fun state(task: object_header*): async_state* {
     unsafe { return payload(task) as void* as async_state* }
 }
 
-unsafe noexcept fun async_create(owned: int): object_header* {
+// Both kinds of completion start with a value word. For records it points
+// inside the same allocation, past the state and its element destructor.
+// The storage remains stable even after the producer frame has been freed.
+unsafe noexcept fun allocate_record(state_size: usize, size: usize, alignment: usize, destroy: destructor, finalize: destructor): object_header* {
+    val prefix = destroy == null ? state_size : state_size + sizeof(array_finalizer)
+    val mask = alignment - 1
+    if (mask > usize.max_value - prefix || size > usize.max_value - prefix - mask) fastfail()
     unsafe {
-        var stride: usize = 0
-        if (owned != 0) stride = sizeof(object_header*)
-        val task = allocate_elements(1, sizeof(async_state), stride)
+        val bytes = prefix + mask + size
+        val task = finalize == null ? allocate_elements(1, bytes, 0) : new_finalizable_array(1, bytes as uint64, finalize)
+        val base = payload(task) as uintptr
+        if (destroy != null) {
+            val callback = (base + state_size) as array_finalizer*
+            callback.destroy = destroy
+        }
+        val slot = base as uint64*
+        *slot = ((base + prefix + mask) & ~mask) as uint64
+        return task
+    }
+}
+
+unsafe noexcept fun destroy_record(data: void*, state_size: usize) {
+    unsafe {
+        val callback = (data as uintptr + state_size) as array_finalizer*
+        val destroy = callback.destroy
+        destroy(*(data as uint64*) as uintptr as void*, 1)
+    }
+}
+
+private noexcept fun destroy_async_record(data: void*, length: usize) {
+    unsafe {
+        val task = data as async_state*
+        if (task.done && task.error == 0) destroy_record(data, sizeof(async_state))
+    }
+}
+
+private unsafe noexcept fun initialize_task(task: object_header*): object_header* {
+    unsafe {
         val data = state(task)
         data.owner = current_loop().id
         data.portable = false
-        data.value = 0
         data.error = 0
         data.done = false
         data.first = null
@@ -129,6 +160,23 @@ unsafe noexcept fun async_create(owned: int): object_header* {
         // The producer holds one reference until completion, even after discard.
         retain(task)
         return task
+    }
+}
+
+unsafe noexcept fun async_create(owned: int): object_header* {
+    unsafe {
+        var stride: usize = 0
+        if (owned != 0) stride = sizeof(object_header*)
+        val task = allocate_elements(1, sizeof(async_state), stride)
+        state(task).value = 0
+        return initialize_task(task)
+    }
+}
+
+unsafe noexcept fun async_create_record(size: usize, alignment: usize, destroy: destructor): object_header* {
+    unsafe {
+        if (destroy == null) return initialize_task(allocate_record(sizeof(async_state), size, alignment, null, null))
+        return initialize_task(allocate_record(sizeof(async_state), size, alignment, destroy, destroy_async_record))
     }
 }
 

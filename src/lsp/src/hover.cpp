@@ -230,9 +230,14 @@ namespace jvav {
         return result;
     }
 
-    void analysis::attach_signature_documentation(json::object& item, template_source source) const {
+    void analysis::attach_signature_documentation(json::object& item, template_source source, bool needs_import) const {
         auto docs = system_documentation(source, std::ref(item.at("parameters").as_array()));
         if (docs.empty()) docs = documentation(source.file_index, definition(source).span);
+        if (needs_import) {
+            std::string hint = instructions.chinese ? "需要导入" : "Requires";
+            hint += " `import " + context.files[source.file_index].scope.name + "`";
+            docs = docs.empty() ? std::move(hint) : hint + "\n\n" + docs;
+        }
         set_documentation(item, std::move(docs));
     }
 
@@ -244,7 +249,14 @@ namespace jvav {
 
     void analysis::attach_function_documentation(json::object& item, symbol_id id) const {
         const auto& fn = std::get<function_symbol>(context[id].value);
-        auto docs = system_documentation(template_source{ id.file_index, fn.declaration.index }, documentation_view::completion);
+        auto docs = system_documentation(template_source{ id.file_index, fn.declaration.index }, std::ref(item));
+        if (auto* data = item.if_contains("data")) {
+            // A DLL/export pair can belong to a user library. Preserve its
+            // own comment if resolution finds no matching system article.
+            if (data->try_at_pointer("/microsoft/dll"))
+                attach_completion_documentation(item, id.file_index, context.files[id.file_index].syntax.tree[fn.declaration].span);
+            return;
+        }
         if (!docs.empty()) set_documentation(item, std::move(docs));
         else attach_completion_documentation(item, id.file_index, context.files[id.file_index].syntax.tree[fn.declaration].span);
     }
@@ -357,6 +369,12 @@ namespace jvav {
             origin += source_label(files[file].uri, line);
         };
 
+        auto use_reference = [&](std::string docs) {
+            if (docs.empty()) return;
+            if (description.starts_with("```c\n") || description.starts_with("```cpp\n")) description += "\n\n" + docs;
+            else description = std::move(docs);
+        };
+
         if (!name.selections.empty()) {
             for (const auto& selection : name.selections) {
                 auto entry = hover(index, { name.span, selection, false });
@@ -409,13 +427,21 @@ namespace jvav {
             const auto& tree = context.files[id->file_index].syntax.tree;
             auto declaration = item.name_span;
             std::optional<proof::report> facts;
+            const library_signature* summary = nullptr;
             if (const auto* fun = std::get_if<function_symbol>(&item.value)) {
                 declaration = tree[fun->declaration].span;
                 const auto& syntax = context.function_syntax(*id);
                 if (!cpp && syntax.patterns.empty() && !syntax.external() && syntax.body() && context.files[id->file_index].flow_for(fun->declaration))
                     facts = proof::analyze(context, *id, proof::detail_level::hover);
+                else if (!cpp && !restricted && !syntax.external() && syntax.body()) {
+                    // In targetless mode all eligible variants must agree.
+                    const auto* entry = indexed_signature(*id);
+                    const auto targets = files[id->file_index].signatures.target;
+                    if (entry && !entry->hover.empty() && (entry->targets & targets) == targets) summary = entry;
+                }
             }
-            code = restricted ? restricted->label : signature(*id, signature_format::hover, facts ? &*facts : nullptr);
+            if (summary) code = summary->hover;
+            else code = restricted ? restricted->label : signature(*id, signature_format::hover, facts ? &*facts : nullptr);
             if (abbreviated && !instantiated) {
                 // The declaration has no single parameter or result type.
                 // Show only the concrete signatures used by this workspace.
@@ -440,10 +466,13 @@ namespace jvav {
                 describe(id->file_index, declaration, item.name_span);
                 if (const auto* fn = std::get_if<function_symbol>(&item.value)) {
                     auto docs = system_documentation(template_source{ id->file_index, fn->declaration.index }, documentation_view::hover);
-                    if (!docs.empty()) description = std::move(docs);
+                    use_reference(std::move(docs));
+                } else if (const auto* var = std::get_if<variable_symbol>(&item.value)) {
+                    auto docs = system_documentation(template_source{ id->file_index, var->declaration.index }, documentation_view::hover);
+                    use_reference(std::move(docs));
                 } else if (const auto* param = std::get_if<parameter_symbol>(&item.value)) {
                     auto docs = system_documentation(context.function_source(param->function), item.name_span.text(*files[id->file_index].text));
-                    if (!docs.empty()) description = std::move(docs);
+                    use_reference(std::move(docs));
                 }
             }
             const auto& values = context.files[index].integer_values;
@@ -463,6 +492,10 @@ namespace jvav {
                 if (facts && facts->complexity) {
                     const auto bounds = proof::format_complexity(*facts->complexity, proof::detail_level::hover);
                     if (!bounds.empty()) add_detail("```text\n" + bounds + "\n```");
+                }
+                if (summary) {
+                    for (auto detail : {summary->mathematics, summary->complexity})
+                        if (!detail.empty()) add_detail("```text\n" + std::string(detail) + "\n```");
                 }
             } else if (const auto* param = std::get_if<parameter_symbol>(&item.value); param && param->function.file_index == index) {
                 const auto& owner = std::get<function_symbol>(context[param->function].value);
@@ -503,6 +536,8 @@ namespace jvav {
                 case binding_kind::value: description = instructions.localized(binding.pack ? "Compile-time value pack" : "Compile-time value parameter"); break;
                 case binding_kind::pack_item: description = instructions.localized("Each iteration preserves the static type of the current pack element."); break;
                 case binding_kind::concept_name: description = instructions.localized("Concept · compile-time constraint"); break;
+                case binding_kind::interface_name:
+                case binding_kind::alias: break;
                 case binding_kind::closure_parameter: description = instructions.localized("Closure parameter"); break;
                 case binding_kind::local: break;
             }
@@ -653,6 +688,8 @@ namespace jvav {
                     const auto& record = std::get<native_type_declaration>(node.value);
                     const std::string_view text = *files[entry.file_index].text;
                     describe(entry.file_index, node.span, record.name);
+                    auto docs = system_documentation(template_source{ entry.file_index, entry.node_index }, documentation_view::hover);
+                    use_reference(std::move(docs));
                     const auto& instances = context.files[entry.file_index].record_arguments;
                     if (const auto it = instances.find(*type); it != instances.end()) {
                         code = record.implicit_copy ? "copy struct " : record.is_interface ? "interface " : !record.variants.empty() ? "enum " : record.is_class ? "class " : record.is_union ? "union " : "struct ";
@@ -675,7 +712,9 @@ namespace jvav {
                 const auto& node = context.files[entry.file_index].syntax.tree.nodes.at(entry.node_index);
                 describe(entry.file_index, node.span, std::get<enum_declaration>(node.value).name);
                 code = "enum " + std::string(short_name(entry.name));
-                keep_summary(description);
+                auto docs = system_documentation(template_source{ entry.file_index, entry.node_index }, documentation_view::hover);
+                if (docs.empty()) keep_summary(description);
+                else use_reference(std::move(docs));
             } else {
                 code = declarations.spelling(*type);
                 if (name.span.text(*files[index].text) == "int32") code = "int32";
@@ -726,7 +765,7 @@ namespace jvav {
         }
 
         std::optional<std::size_t> parameter;
-        if (const auto* local = std::get_if<binding_name>(&name.target)) parameter = local->offset;
+        if (const auto* local = std::get_if<binding_name>(&name.target); local && local->file_index == index) parameter = local->offset;
         if (const auto* id = std::get_if<symbol_id>(&name.target); id && id->file_index == index &&
             std::holds_alternative<parameter_symbol>(context[*id].value)) parameter = context[*id].name_span.offset;
         if (parameter && files[index].parameter_types.contains(*parameter)) {

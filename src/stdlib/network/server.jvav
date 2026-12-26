@@ -2,6 +2,7 @@
 namespace std.network
 
 import std.io.file
+import std.concurrency.async
 import std.network.tcp
 import std.network.tls
 import std.cryptography
@@ -52,6 +53,9 @@ class tls_server {
         return tls_listener(this, listener, listener.port)
     }
 
+    nodiscard fun accept_async(listener: tcp_listener): awaitable<tls_stream> = accept_tls(this, listener)
+    nodiscard fun authenticate_async(socket: tcp_socket): awaitable<tls_stream> = authenticate_server(this, socket)
+
     /** Accepts one client. The listener remains with the caller. */
     nodiscard fun accept(listener: tcp_listener): tls_stream {
         val socket = tcp_accept(listener)
@@ -77,9 +81,24 @@ class tls_listener {
 
     nodiscard fun accept(): tls_stream = try this.server.accept(this.socket)
 
+    nodiscard fun accept_async(): awaitable<tls_stream> = this.server.accept_async(this.socket)
+
     fun close() {
         if (this.socket.is_open() && this.socket.close() != 0) throw network_error.close_failed
     }
+}
+
+class server_identity(val message: crypto_bytes, val size: usize, val key: crypto_bytes)
+
+private fun prepare_identity(server: tls_server, io: tls_transport, state: mut tls_state): server_identity? {
+    val chain = server.chain.der
+    if (chain.size() > 262144 - 88) { discard io.fail(network_error.limit_exceeded); return null }
+    val message = crypto_bytes.create(chain.size() + 88)
+    val n = tls_write_certificate(message.writable, chain.bytes)
+    val scratch = crypto_bytes.create(chain.size())
+    val id = tls_commit_local_certificate(state, message.bytes.subspan(0, n), scratch.writable)
+    if (id.status != x509_status.success) { discard io.fail(network_error.invalid_certificate); return null }
+    return server_identity(message, n, crypto_bytes.copy_from(scratch.bytes.subspan(id.spki.start, id.spki.length)))
 }
 
 private fun server_handshake(server: tls_server, io: mut tls_transport, state: mut tls_state): bool {
@@ -92,19 +111,49 @@ private fun server_handshake(server: tls_server, io: mut tls_transport, state: m
     val ext = tls_write_extensions(out.writable, false, crypto_bytes.create(0).bytes)
     if (!tls_commit_extensions(state, client.bytes, out.bytes.subspan(0, ext)).valid) return false
     if (!io.send_message(state, out, ext, false)) return false
-    val chain = server.chain.der
-    if (chain.size() > 262144 - 88) return io.fail(network_error.limit_exceeded)
-    val message = crypto_bytes.create(chain.size() + 88)
-    val n = tls_write_certificate(message.writable, chain.bytes)
-    val scratch = crypto_bytes.create(chain.size())
-    val id = tls_commit_local_certificate(state, message.bytes.subspan(0, n), scratch.writable)
-    if (id.status != x509_status.success) return io.fail(network_error.invalid_certificate)
-    if (!io.send_message(state, message, n, false)) return false
-    val key = scratch.bytes.subspan(id.spki.start, id.spki.length)
-    val signed_size = tls_sign_server(state, out.writable, key, server.scheme, server.key.bytes)
+    val identity = prepare_identity(server, io, state)
+    if (identity == null) return false
+    val cert = identity!!
+    if (!io.send_message(state, cert.message, cert.size, false)) return false
+    val signed_size = tls_sign_server(state, out.writable, cert.key.bytes, server.scheme, server.key.bytes)
     if (signed_size == 0) return io.fail(network_error.invalid_key)
     if (!io.send_message(state, out, signed_size, false)) return false
     if (!io.send(tls_send_finished(state, io.record.writable))) return false
     val finished = io.next(state)
     return tls_accept_finished(state, finished.bytes)
+}
+
+private async fun accept_tls(server: tls_server, listener: tcp_listener): awaitable<tls_stream> {
+    val socket = await listener.accept_async()
+    return await authenticate_server(server, socket)
+}
+
+private async fun authenticate_server(server: tls_server, socket: tcp_socket): awaitable<tls_stream> {
+    if (!socket.is_open()) throw network_error.connect_failed
+    val stream = tls_stream(tls_transport.create(socket), tls_init())
+    val ok = await server_handshake_async(server, stream)
+    return await finish_tls_async(stream, ok)
+}
+
+private async fun server_handshake_async(server: tls_server, stream: tls_stream): awaitable<bool> {
+    val io = stream.transport
+    val client = await next_tls_fragment(stream)
+    if (client.size() == 0) return false
+    val hello = crypto_bytes.create(4096)
+    val size = tls_reply_server_hello(stream.state, hello.writable, client.bytes, server.suite, server.group)
+    if (!await send_tls_message(stream, hello, size, true)) return false
+    val out = crypto_bytes.create(5120)
+    val ext = tls_write_extensions(out.writable, false, crypto_bytes.create(0).bytes)
+    if (!tls_commit_extensions(stream.state, client.bytes, out.bytes.subspan(0, ext)).valid) return false
+    if (!await send_tls_message(stream, out, ext, false)) return false
+    val identity = prepare_identity(server, io, stream.state)
+    if (identity == null) return false
+    val cert = identity!!
+    if (!await send_tls_message(stream, cert.message, cert.size, false)) return false
+    val signed_size = tls_sign_server(stream.state, out.writable, cert.key.bytes, server.scheme, server.key.bytes)
+    if (signed_size == 0) return io.fail(network_error.invalid_key)
+    if (!await send_tls_message(stream, out, signed_size, false)) return false
+    if (!await send_tls_record(io, tls_send_finished(stream.state, io.record.writable))) return false
+    val finished = await next_tls_fragment(stream)
+    return tls_accept_finished(stream.state, finished.bytes)
 }

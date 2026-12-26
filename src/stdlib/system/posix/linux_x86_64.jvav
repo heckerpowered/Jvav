@@ -53,3 +53,7 @@ constexpr val openat_number: syscall_number = 257
 constexpr val stat_mode_offset: usize = 24
 /** Gets the byte offset of the file length in the target's native file status record. */
 constexpr val stat_size_offset: usize = 48
+/** Byte offset of the modification time in seconds within stat. */
+constexpr val stat_mtime_offset: usize = 88
+constexpr val fchmod_number: syscall_number = 91
+constexpr val utimensat_number: syscall_number = 280

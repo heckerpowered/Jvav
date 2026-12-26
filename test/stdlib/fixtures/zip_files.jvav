@@ -1,0 +1,74 @@
+import std.concurrency.async
+import std.io
+import std.io.archive
+import std.io.filesystem
+import std.memory
+
+class counting_output : output_stream {
+    mut var size: usize = 0
+    fun write_some(data: span<view uint8>): io_result {
+        this.size += data.length
+        return io_result(data.length, 0)
+    }
+}
+
+private fun large_file(): int {
+    val size: usize = 4294967313
+    val late = zip_archive.open_file("offset.zip")
+    if (late.entry(0).read().as_string() != "last") return 40
+    val many = zip_archive.open_file("many.zip")
+    if (many.count != 65536 || many.entry(65535).name != "65535") return 44
+    many.save("copy.zip")
+    zip_archive.compress("large", "large.zip", level: 1)
+    try { discard zip_archive.open_file("large.zip"); return 41 } catch (zip_error.limit_exceeded) {}
+    val archive = zip_archive.open_file("large.zip", limit: size)
+    if (archive.entry(0).size != size) return 42
+    val sink = counting_output()
+    archive.entry(0).write_to(sink)
+    return sink.size == size ? 0 : 43
+}
+
+async fun main(): awaitable<int> {
+    if (file.exists("large")) return large_file()
+    val archive = zip_archive()
+    archive.comment = "Archive 文档"
+    archive.add_directory("tree", recursive: true)
+    archive.add_file("first", "renamed", comment: "file note")
+    archive.add_file("second", "another")
+    archive.add_file("zero", "empty", zip_method.stored)
+    val progress = zip_progress()
+    await archive.save_async("files.zip", level: 9, workers: 2, progress: progress)
+    if (progress.entries != archive.count || progress.bytes != 3 * file.info("first").size) return 1
+    val restored = zip_archive.open_file("files.zip")
+    if (restored.comment != archive.comment || restored.find("renamed")!!.comment != "file note") return 2
+    await restored.extract_to_async("plain")
+    restored.save("repacked.zip", password: "test")
+    try { archive.save("files.zip"); return 3 } catch (file_error.already_exists) {}
+    try { restored.extract_to("plain"); return 4 } catch (file_error.already_exists) {}
+
+    val other = zip_archive()
+    other.add_directory("tree", recursive: false, prefix: "")
+    if (other.count != 1) return 5
+    val wide = other.encode(zip64: true)
+    val wide_copy = zip_archive.open(wide.bytes)
+    if (wide_copy.entry(0).read().length != file.info("first").size) return 6
+
+    await zip_archive.compress_async("tree", "encrypted.zip", password: "test", zip64: true)
+    await zip_archive.extract_async("encrypted.zip", "secure", password: "test")
+    try { zip_archive.extract("encrypted.zip", "wrong", password: "wrong"); return 7 } catch (zip_error.authentication_failed) {}
+    zip_archive.extract("external.zip", "external")
+    try { zip_archive.extract("traversal.zip", "bad"); return 8 } catch (zip_error.invalid_name) {}
+    try { zip_archive.extract("symlink.zip", "bad"); return 9 } catch (zip_error.unsupported) {}
+    try { zip_archive.extract("link.zip", "protected"); return 10 } catch (error: file_error) {}
+    try { zip_archive.extract("corrupt.zip", "corrupt"); return 11 } catch (zip_error.checksum_mismatch) {}
+    try { discard zip_archive.open_file("broken64.zip"); return 12 } catch (zip_error.invalid_archive) {}
+    val cancel = cancellation_source()
+    val active = zip_progress()
+    val pending = zip_archive.compress_async("cancel-input", "cancel.zip", progress: active, token: cancel.token)
+    while (active.bytes == 0 && !pending.done()) await yield_now()
+    cancel.cancel()
+    try { await pending; return 13 } catch (async_error.cancelled) {}
+    if (!active.cancelled || active.bytes == 0) return 15
+    try { await archive.save_async("never.zip", token: cancel.token); return 14 } catch (async_error.cancelled) {}
+    return 0
+}

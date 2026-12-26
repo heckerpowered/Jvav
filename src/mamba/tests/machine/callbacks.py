@@ -199,7 +199,7 @@ def check_diagnostics(root):
         ("fun f(n: int): bool { val saved = { -> n }; return saved != null }", "cannot be compared"),
         ("struct table { val apply: () -> int }\nfun f(n: int) { val t = table({ -> n }) }", "native function pointer"),
         ("fun f(n: int) { var op = { -> n }; val saved = op; op = { -> saved() } }", "its own environment"),
-        ("enum fault { e }\nfun fail(): int { throw fault.e }\nfun f(): () -> int = { -> fail() }", "escape from this closure"),
+        ("enum fault { e }\nfun fail(): int { throw fault.e }\nextern \"\" fun use(op: () -> int): int\nfun f(): int = use { -> fail() }", "escape from this closure"),
         ("enum fault { error }\nfun bad(): int { throw fault.error }\nval ref = bad", "function value"),
     ]
     for modifier in ("consteval", "unsafe", "forceinline"):

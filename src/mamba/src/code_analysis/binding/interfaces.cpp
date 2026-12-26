@@ -146,9 +146,7 @@ namespace mamba::detail {
             decltype(matching)& stack;
             ~guard() { stack.pop_back(); }
         } pop{ matching };
-        types.types.emplace("Self", type);
         explicit_match = false;
-        const bool indexed = is_array_type(type) || is_fixed_array(type) || context.declarations.span_pointer(type) != error;
         if (!is_native_type(type) && (!decl.structural || type == void_type || type == null_pointer || type == reflection)) return false;
         // Resolving a dependent return type may append a new native record.
         const auto* record = is_native_type(type) ? &context.declarations.native_definition(type) : nullptr;
@@ -156,6 +154,9 @@ namespace mamba::detail {
         auto& owner = record ? owners.at(record->file_index)->semantics : entry.owner->semantics;
         const native_type_declaration empty{};
         const auto& syntax = record ? std::get<native_type_declaration>(owner.file.syntax.tree[{ record->node_index }].value) : empty;
+        if (!decl.structural && record && !record->is_interface && record->base == error &&
+            record->implemented_interfaces.empty() && syntax.interfaces.empty()) return false;
+        types.types.emplace("Self", type);
         const auto actual = record_types(owner, syntax, type);
         for (const auto bound : syntax.interfaces) {
             const auto text = path_name(bound.text(owner.source));
@@ -210,7 +211,8 @@ namespace mamba::detail {
             const auto name = required.name.text(spec.source);
             const auto result = required.return_type ? path_name(required.return_type->text(spec.source)) : "void";
             if (!record && !required.patterns.empty()) return false;
-            if (indexed && name == "iterator" && required.parameters.empty()) {
+            if (name == "iterator" && required.parameters.empty() &&
+                (is_array_type(type) || is_fixed_array(type) || context.declarations.span_pointer(type) != error)) {
                 if (!match(result, indexed_iterator(type))) return false;
                 continue;
             }
@@ -259,8 +261,9 @@ namespace mamba::detail {
             };
             std::vector<witness> candidates;
             std::set<type_symbol> visited;
-            for (auto base = type; is_native_type(base) && visited.insert(base).second;) {
+            for (auto base = type; is_native_type(base);) {
                 const auto& info = context.declarations.native_definition(base);
+                if (is_native_type(info.base) && !visited.insert(base).second) break;
                 if (info.object || !owners.contains(info.file_index)) break;
                 const auto method = method_key(info.name, name);
                 const auto& tree = owners.at(info.file_index)->semantics.file.syntax.tree;
@@ -287,6 +290,7 @@ namespace mamba::detail {
                 }
                 base = info.base;
             }
+            if (candidates.empty()) return false;
             auto satisfies = [&](witness candidate) {
                 const auto& info = context.declarations.native_definition(candidate.receiver);
                 auto& provider = owners.at(info.file_index)->semantics;
@@ -378,6 +382,7 @@ namespace mamba::detail {
         selection single;
         std::map<std::string_view, selection> by_name;
         for (const auto& [path, entry] : interfaces) {
+            if (entry.declaration->defaults.empty()) continue;
             // For the editor index, match the receiver once per interface
             // and share the substitutions across all its default methods.
             const auto key = method_key(path, member.value_or(""));

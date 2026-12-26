@@ -1,0 +1,172 @@
+// jvav:target desktop
+namespace std.network
+
+import std.collections
+import std.concurrency.async
+import std.cryptography
+import std.io
+import std.serialization.json
+import std.text
+
+/** A complete request. Path and query retain their original percent encoding.
+ * The query excludes the question mark. Headers and body belong to this request. */
+class server_request(val method: string, val path: string, val query: string, private val fields: crypto_bytes, val body: crypto_bytes) {
+    /** The first matching field, ignoring ASCII case. Absent fields yield an empty string. */
+    fun header(name: string_view): string {
+        // The request decoder accepts ASCII fields only.
+        try { return http_field(this.fields, name) }
+        catch { return "" }
+    }
+
+    fun text(): string = this.body.to_utf8()
+    fun read_json<T>(): T = json.decode<T>(this.text())
+    fun read_json(): json_value = json.parse(this.text())
+}
+
+private fun encode_reply<T>(value: T): string = json.encode(value)
+
+/** One invocation owns one response. Select a body once. The server commits
+ * it after the handler finishes, including any returned asynchronous work. */
+class http_context(val request: server_request) {
+    val response = server_response()
+    fun text(value: string_view, status: int = 200) { this.response.send(status, "text/plain; charset=utf-8", crypto_bytes.from_utf8(value)) }
+    fun html(value: string_view, status: int = 200) { this.response.send(status, "text/html; charset=utf-8", crypto_bytes.from_utf8(value)) }
+    fun bytes(value: crypto_bytes, status: int = 200) { this.response.send(status, "application/octet-stream", value) }
+    fun json<T>(value: T, status: int = 200) {
+        try { this.response.send(status, "application/json", crypto_bytes.from_utf8(encode_reply(value))) }
+        catch { this.response.invalid = true }
+    }
+    fun no_content() { this.response.send(204, "", crypto_bytes.create(0)) }
+    fun not_found() { this.text("Not Found", 404) }
+}
+
+class server_response {
+    private mut var fields = ""
+    private mut var media = ""
+    private mut var selected = false
+    friend(http_context) private mut var invalid = false
+    private mut var code = 204
+    private mut var data: crypto_bytes = crypto_bytes.create(0)
+
+    /** Framing, connection and content type headers are owned by the server. */
+    fun header(name: string_view, value: string_view) {
+        if (!valid_http_field(name, value) || http_equal(name, "content-type") || name.size() > 8192 || value.size() > 8192 || this.fields.size() + name.size() + value.size() + 4 > 65536) {
+            this.invalid = true
+            return
+        }
+        try { this.fields = this.fields + name + ": " + value + http_crlf() }
+        catch { this.invalid = true }
+    }
+
+    friend(http_context) private fun send(code: int, media: string, data: crypto_bytes) {
+        if (this.selected || code < 200 || code > 599 || ((code == 204 || code == 205 || code == 304) && data.size() != 0)) this.invalid = true
+        this.selected = true
+        this.code = code
+        this.media = media
+        this.data = data
+    }
+
+    friend(serve_requests, send_response) private static fun failure(code: int): server_response {
+        val result = server_response()
+        result.send(code, "text/plain; charset=utf-8", crypto_bytes.from_utf8(http_reason(code)))
+        return result
+    }
+
+    friend(send_response) private fun encode(close: bool): crypto_bytes {
+        if (this.invalid) throw network_error.invalid_response
+        val nl = http_crlf()
+        val head = string_buffer()
+        discard head.print("HTTP/1.1 ", this.code, " ", http_reason(this.code), nl, this.fields)
+        if (close) discard head.print("Connection: close", nl)
+        if (!this.media.empty()) discard head.print("Content-Type: ", this.media, nl)
+        if (this.code != 204 && this.code != 304) discard head.print("Content-Length: ", this.data.size(), nl)
+        discard head.print(nl)
+        return crypto_bytes.from_utf8(head.take())
+    }
+
+    friend(send_response) private fun content(): crypto_bytes = this.data
+}
+
+private fun http_reason(code: int): string {
+    if (code == 200) return "OK"
+    if (code == 201) return "Created"
+    if (code == 202) return "Accepted"
+    if (code == 204) return "No Content"
+    if (code == 400) return "Bad Request"
+    if (code == 404) return "Not Found"
+    if (code == 405) return "Method Not Allowed"
+    if (code == 413) return "Content Too Large"
+    if (code == 414) return "URI Too Long"
+    if (code == 431) return "Request Header Fields Too Large"
+    if (code == 417) return "Expectation Failed"
+    if (code == 500) return "Internal Server Error"
+    return ""
+}
+
+class http_route(val method: string, val path: string, private val action: http_context.() -> void, private val start: http_context.() -> awaitable<void>) {
+    fun invoke(context: http_context): awaitable<void> {
+        val begin = this.start
+        if (begin != null) return context.begin()
+        val handle = this.action
+        context.handle()
+        return sleep(0)
+    }
+}
+
+/** Registration runs once. Paths are literal and case sensitive. Duplicate
+ * method/path pairs fail before the first connection is accepted. */
+class http_router {
+    private val routes = vector<http_route>()
+    private mut var invalid = false
+    private mut var sealed = false
+
+    private fun add(route: http_route) {
+        if (this.sealed || !route.path.starts_with("/") || route.path.contains("?") || !valid_request_target(route.path)) {
+            this.invalid = true
+            return
+        }
+        for (entry in this.routes) {
+            if (entry.method == route.method && entry.path == route.path) {
+                this.invalid = true
+                return
+            }
+        }
+        this.routes.push_back(route)
+    }
+
+    fun get(path: string, action: http_context.() -> void) { this.add(http_route("GET", path, action, null)) }
+    fun post(path: string, action: http_context.() -> void) { this.add(http_route("POST", path, action, null)) }
+    fun put(path: string, action: http_context.() -> void) { this.add(http_route("PUT", path, action, null)) }
+    fun patch(path: string, action: http_context.() -> void) { this.add(http_route("PATCH", path, action, null)) }
+    fun delete(path: string, action: http_context.() -> void) { this.add(http_route("DELETE", path, action, null)) }
+
+    fun get_async(path: string, action: http_context.() -> awaitable<void>) { this.add(http_route("GET", path, null, action)) }
+    fun post_async(path: string, action: http_context.() -> awaitable<void>) { this.add(http_route("POST", path, null, action)) }
+    fun put_async(path: string, action: http_context.() -> awaitable<void>) { this.add(http_route("PUT", path, null, action)) }
+    fun patch_async(path: string, action: http_context.() -> awaitable<void>) { this.add(http_route("PATCH", path, null, action)) }
+    fun delete_async(path: string, action: http_context.() -> awaitable<void>) { this.add(http_route("DELETE", path, null, action)) }
+
+    friend(http_server) private fun seal() {
+        if (this.invalid) throw http_server_error.invalid_route
+        this.sealed = true
+    }
+
+    friend(dispatch_request) private fun dispatch(context: http_context): awaitable<void> {
+        val request = context.request
+        val method = request.method == "HEAD" ? "GET" : request.method
+        var allow = ""
+        for (entry in this.routes) {
+            if (entry.path != request.path) continue
+            if (entry.method == method) return entry.invoke(context)
+            if (!allow.empty()) allow = allow + ", "
+            allow = allow + entry.method
+            if (entry.method == "GET") allow = allow + ", HEAD"
+        }
+        if (allow.empty()) context.not_found()
+        else {
+            context.response.header("Allow", allow)
+            context.text("Method Not Allowed", 405)
+        }
+        return sleep(0)
+    }
+}

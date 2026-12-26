@@ -1,0 +1,85 @@
+namespace stdlib_tests.compression_streams
+
+import std.io
+import std.io.buffer
+import std.io.compression
+import std.memory
+import std.memory.buffer
+import std.testing
+
+class short_device(val storage: byte_buffer) {
+    mut var fail_next = false
+    fun write_some(src: span<view uint8>): io_result {
+        val n = src.length < 3 ? src.length : 3
+        val part = this.storage.write_some(src.subspan(0, n))
+        if (!this.fail_next) return part
+        this.fail_next = false
+        return io_result(part.bytes, -7)
+    }
+    fun read_some(dst: span<uint8>): io_result = this.storage.read_some(dst.subspan(0, (dst.length == 0 ? 0 : 1) as usize))
+}
+
+[test, timeout(5000)]
+fun retries_a_partial_trailer_and_rejects_later_writes() {
+    val target = short_device(memory_buffer(256))
+    val writer = compress_to(target, compression_format.gzip)
+    writer.write("message".as_bytes())
+    target.fail_next = true
+    try { writer.finish(); fail() } catch (stream_error.write_failed) {}
+    assert_true(writer.write_some("bad".as_bytes()).error != 0)
+    writer.finish()
+    writer.finish()
+    val reader = decompress_from(target, compression_format.gzip)
+    assert_true(reader.read_to_end().as_string() == "message")
+    assert_true(reader.status == compression_status.finished)
+}
+
+[test]
+fun one_member_preserves_read_ahead() {
+    val target = memory_buffer(128)
+    val writer = compress_to(target)
+    writer.finish()
+    target.write("tail".as_bytes())
+    val reader = decompress_from(target)
+    assert_true(reader.read_to_end().length == 0)
+    assert_true(reader.take_remaining().as_string() == "tail")
+    assert_true(reader.take_remaining().length == 0)
+}
+
+[test]
+fun invalid_and_oversized_streams_fail_closed() {
+    val data = compress("payload".as_bytes())
+    val source = memory_buffer(128)
+    source.write(data.bytes)
+    val limited = decompress_from(source, limit: 6)
+    try { discard limited.read_to_end(); fail() } catch (stream_error.read_failed) {}
+    assert_true(limited.status == compression_status.limit_exceeded)
+    source.rewind()
+    source.size -= 1
+    val truncated = decompress_from(source)
+    try { discard truncated.read_to_end(); fail() } catch (stream_error.read_failed) {}
+    assert_true(truncated.status == compression_status.invalid_input)
+    try { discard truncated.read_to_end(); fail() } catch (stream_error.read_failed) {}
+    try { discard compress_to(source, level: 10); fail() } catch (compression_error.invalid_level) {}
+}
+
+[test]
+fun directional_stream_factories_round_trip_all_formats() {
+    val target = memory_buffer(512)
+    val gzip: compression_output_stream<byte_buffer> = gzip_output_stream(target, level: 9)
+    assert_true(gzip.println(123))
+    gzip.finish()
+    val input: decompression_input_stream<byte_buffer> = gzip_input_stream(target)
+    var number = 0
+    assert_true(input.scan(number) && number == 123)
+    target.clear()
+    val zlib = zlib_output_stream(target)
+    zlib.write("abc".as_bytes())
+    zlib.finish()
+    assert_true(zlib_input_stream(target, limit: 3).read_to_end().as_string() == "abc")
+    target.clear()
+    val raw = raw_deflate_output_stream(target)
+    raw.write("def".as_bytes())
+    raw.finish()
+    assert_true(raw_deflate_input_stream(target).read_to_end().as_string() == "def")
+}

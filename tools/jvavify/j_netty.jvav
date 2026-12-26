@@ -1,0 +1,248 @@
+namespace j_netty
+
+import std.collections
+
+enum buffer_error { bounds, reference_count }
+
+private fun check_range(index: int, length: int, limit: int) {
+    if (index < 0 || length < 0 || index > limit || length > limit - index) throw buffer_error.bounds
+}
+
+private fun array_size(data: vector<int8>): int {
+    if (data.size() > (int.max_value as usize)) throw buffer_error.bounds
+    return data.size() as int
+}
+
+private class backing(val bytes: vector<int8>, val maximum: int) {
+    mut var references: int = 1
+
+    fun check() {
+        if (references == 0) throw buffer_error.reference_count
+    }
+    fun grow(length: int) {
+        this.check()
+        if (length < 0 || length > maximum) throw buffer_error.bounds
+        if (bytes.size() >= (length as usize)) return
+        bytes.reserve(length as usize)
+        while (bytes.size() < (length as usize)) bytes.push_back(0)
+    }
+}
+
+interface buffer_handle {}
+
+/** Heap storage shared by slices and duplicates. Each handle owns its cursor and marks. */
+class byte_buf : buffer_handle {
+    private val data: backing
+    private val origin: int
+    private val extent: int
+    private var reader: int
+    private var writer: int
+    private var read_mark: int = 0
+    private var write_mark: int = 0
+
+    private byte_buf(data: backing, origin: int, extent: int, reader: int, writer: int) {
+        this.data = data
+        this.origin = origin
+        this.extent = extent
+        this.reader = reader
+        this.writer = writer
+    }
+    byte_buf(initial: int = 256, maximum: int = int.max_value) : this(backing(vector<int8>(), maximum), 0, -1, 0, 0) {
+        this.data.grow(initial)
+    }
+    byte_buf(bytes: vector<int8>) : this(backing(bytes, array_size(bytes)), 0, array_size(bytes), 0, array_size(bytes))
+
+    fun refCnt(): int = data.references
+    fun retain(count: int = 1): byte_buf {
+        data.check()
+        if (count < 1 || count > int.max_value - data.references) throw buffer_error.reference_count
+        data.references += count
+        return this
+    }
+    fun release(count: int = 1): bool {
+        if (count < 1 || count > data.references) throw buffer_error.reference_count
+        data.references -= count
+        return data.references == 0
+    }
+    fun capacity(): int {
+        data.check()
+        return extent < 0 ? array_size(data.bytes) : extent
+    }
+    fun maxCapacity(): int = extent < 0 ? data.maximum : extent
+    fun readerIndex(): int = reader
+    fun writerIndex(): int = writer
+    fun readableBytes(): int = writer - reader
+    fun writableBytes(): int = this.capacity() - writer
+    fun maxWritableBytes(): int = this.maxCapacity() - writer
+    fun isReadable(count: int = 1): bool = this.readableBytes() >= count
+    fun isWritable(count: int = 1): bool = this.writableBytes() >= count
+    fun setIndex(start: int, end: int): byte_buf {
+        if (start < 0 || end < start || end > this.capacity()) throw buffer_error.bounds
+        reader = start
+        writer = end
+        return this
+    }
+    fun readerIndex(index: int): byte_buf = this.setIndex(index, writer)
+    fun writerIndex(index: int): byte_buf = this.setIndex(reader, index)
+    fun clear(): byte_buf = this.setIndex(0, 0)
+    fun markReaderIndex(): byte_buf { read_mark = reader; return this }
+    fun markWriterIndex(): byte_buf { write_mark = writer; return this }
+    fun resetReaderIndex(): byte_buf = this.readerIndex(read_mark)
+    fun resetWriterIndex(): byte_buf = this.writerIndex(write_mark)
+    fun skipBytes(length: int): byte_buf {
+        check_range(reader, length, writer)
+        return this.readerIndex(reader + length)
+    }
+    fun ensureWritable(length: int): byte_buf {
+        check_range(writer, length, this.maxCapacity())
+        if (length > this.writableBytes()) {
+            val required = writer + length
+            var next = this.capacity()
+            if (next == 0) next = 1
+            while (next < required) next = next > data.maximum / 2 ? data.maximum : next * 2
+            data.grow(next)
+        }
+        return this
+    }
+
+    fun get_bits(index: int, width: int, little: bool): uint64 {
+        if (width < 1 || width > 8) throw buffer_error.bounds
+        check_range(index, width, this.capacity())
+        var bits: uint64 = 0
+        for (var i = 0; i < width; i += 1) {
+            val shift = (little ? i : width - i - 1) * 8
+            bits |= (data.bytes[(origin + index + i) as usize] as uint8 as uint64) << shift
+        }
+        return bits
+    }
+    fun set_bits(index: int, width: int, little: bool, bits: uint64): byte_buf {
+        if (width < 1 || width > 8) throw buffer_error.bounds
+        check_range(index, width, this.capacity())
+        for (var i = 0; i < width; i += 1) {
+            val shift = (little ? i : width - i - 1) * 8
+            data.bytes[(origin + index + i) as usize] = (bits >> shift) as int8
+        }
+        return this
+    }
+    fun read_bits(width: int, little: bool): uint64 {
+        check_range(reader, width, writer)
+        val bits = this.get_bits(reader, width, little)
+        reader += width
+        return bits
+    }
+    fun write_bits(width: int, little: bool, bits: uint64): byte_buf {
+        if (width < 1 || width > 8) throw buffer_error.bounds
+        discard this.ensureWritable(width)
+        discard this.set_bits(writer, width, little, bits)
+        writer += width
+        return this
+    }
+    fun writeZero(length: int): byte_buf {
+        discard this.ensureWritable(length)
+        for (var i = 0; i < length; i += 1) data.bytes[(origin + writer + i) as usize] = 0
+        writer += length
+        return this
+    }
+
+    fun slice(index: int, length: int): byte_buf {
+        check_range(index, length, this.capacity())
+        return byte_buf(data, origin + index, length, 0, length)
+    }
+    fun slice(): byte_buf = this.slice(reader, this.readableBytes())
+    fun retainedSlice(): byte_buf = this.slice().retain()
+    fun retainedSlice(index: int, length: int): byte_buf = this.slice(index, length).retain()
+    fun duplicate(): byte_buf {
+        data.check()
+        return byte_buf(data, origin, extent, reader, writer).markReaderIndex().markWriterIndex()
+    }
+    fun retainedDuplicate(): byte_buf = this.duplicate().retain()
+    fun readSlice(length: int): byte_buf {
+        check_range(reader, length, writer)
+        val result = this.slice(reader, length)
+        reader += length
+        return result
+    }
+    fun readRetainedSlice(length: int): byte_buf {
+        check_range(reader, length, writer)
+        val result = this.retainedSlice(reader, length)
+        reader += length
+        return result
+    }
+
+    fun getBytes(index: int, target: vector<int8>, offset: int, length: int): byte_buf {
+        check_range(index, length, this.capacity())
+        check_range(offset, length, array_size(target))
+        transfer(data.bytes, origin + index, target, offset, length)
+        return this
+    }
+    fun getBytes(index: int, target: vector<int8>): byte_buf = this.getBytes(index, target, 0, array_size(target))
+    fun setBytes(index: int, source: vector<int8>, offset: int, length: int): byte_buf {
+        check_range(index, length, this.capacity())
+        check_range(offset, length, array_size(source))
+        transfer(source, offset, data.bytes, origin + index, length)
+        return this
+    }
+    fun setBytes(index: int, source: vector<int8>): byte_buf = this.setBytes(index, source, 0, array_size(source))
+    fun readBytes(target: vector<int8>, offset: int, length: int): byte_buf {
+        check_range(reader, length, writer)
+        discard this.getBytes(reader, target, offset, length)
+        reader += length
+        return this
+    }
+    fun readBytes(target: vector<int8>): byte_buf = this.readBytes(target, 0, array_size(target))
+    fun writeBytes(source: vector<int8>, offset: int, length: int): byte_buf {
+        check_range(offset, length, array_size(source))
+        discard this.ensureWritable(length)
+        discard this.setBytes(writer, source, offset, length)
+        writer += length
+        return this
+    }
+    fun writeBytes(source: vector<int8>): byte_buf = this.writeBytes(source, 0, array_size(source))
+    fun writeBytes(source: byte_buf, index: int, length: int): byte_buf {
+        check_range(index, length, source.capacity())
+        return this.writeBytes(source.data.bytes, source.origin + index, length)
+    }
+    fun writeBytes(source: byte_buf, length: int): byte_buf {
+        check_range(source.reader, length, source.writer)
+        discard this.writeBytes(source, source.reader, length)
+        source.reader += length
+        return this
+    }
+    fun writeBytes(source: byte_buf): byte_buf = this.writeBytes(source, source.readableBytes())
+    fun readBytes(target: byte_buf, length: int): byte_buf {
+        check_range(target.writer, length, target.capacity())
+        discard target.writeBytes(this, length)
+        return this
+    }
+    fun readBytes(target: byte_buf): byte_buf = this.readBytes(target, target.writableBytes())
+    fun readBytes(target: byte_buf, index: int, length: int): byte_buf {
+        check_range(reader, length, writer)
+        check_range(index, length, target.capacity())
+        return this.readBytes(target.data.bytes, target.origin + index, length)
+    }
+    fun copy(index: int, length: int): byte_buf {
+        check_range(index, length, this.capacity())
+        return byte_buf(length, this.maxCapacity()).writeBytes(this, index, length)
+    }
+    fun copy(): byte_buf = this.copy(reader, this.readableBytes())
+    fun readBytes(length: int): byte_buf {
+        check_range(reader, length, writer)
+        val result = this.copy(reader, length)
+        reader += length
+        return result
+    }
+}
+
+private fun transfer(source: vector<int8>, start: int, target: vector<int8>, offset: int, length: int) {
+    if (source == target && offset > start) {
+        var i = length
+        while (i > 0) {
+            i -= 1
+            target[(offset + i) as usize] = source[(start + i) as usize]
+        }
+    } else {
+        for (var i = 0; i < length; i += 1) target[(offset + i) as usize] = source[(start + i) as usize]
+    }
+}
+
+fun medium(bits: uint64): int = ((bits as int) << 8) >> 8

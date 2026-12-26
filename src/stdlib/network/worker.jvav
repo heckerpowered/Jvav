@@ -7,8 +7,7 @@ import std.concurrency.sync
 
 private async fun wait_job<T>(worker: thread<T>): awaitable<T> = await worker
 
-/** Run one blocking operation outside the event loop. A separate worker
- * lets a blocked accept or read coexist with a matching connect or write. */
+/** Isolate blocking platform services such as getaddrinfo from the event loop. */
 fun run_network_job<Job>(job: Job) {
     val transfer = mutex(job)
     return wait_job(thread {

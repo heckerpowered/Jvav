@@ -29,3 +29,12 @@ unsafe noexcept fun prepare_socket(fd: uintptr): int = 0
 unsafe noexcept fun accept_socket(fd: uintptr): isize {
     unsafe { return __syscall6(accept_number, fd, 0, 0, 0x80000, 0, 0) }
 }
+
+constexpr val dont_wait: usize = 64
+constexpr val nonblocking: int = 2048
+constexpr val in_progress: int = 115
+constexpr val socket_error_option: int = 4
+
+unsafe noexcept fun send_nonblocking(handle: uintptr, data: view uint8*, count: usize, sent: usize*): int {
+    unsafe { return jvav_tcp_write(handle, data, count, sent, dont_wait) }
+}

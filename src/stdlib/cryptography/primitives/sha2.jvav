@@ -8,30 +8,68 @@ import std.runtime
 // first 64 constants for SHA-512.
 private fun rotr<T>(x: T, n: int): T = (x >> n) | (x << -n)
 
+private val round_constants: uint64[80] = {
+    0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc,
+    0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118,
+    0xd807aa98a3030242, 0x12835b0145706fbe, 0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2,
+    0x72be5d74f27b896f, 0x80deb1fe3b1696b1, 0x9bdc06a725c71235, 0xc19bf174cf692694,
+    0xe49b69c19ef14ad2, 0xefbe4786384f25e3, 0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65,
+    0x2de92c6f592b0275, 0x4a7484aa6ea6e483, 0x5cb0a9dcbd41fbd4, 0x76f988da831153b5,
+    0x983e5152ee66dfab, 0xa831c66d2db43210, 0xb00327c898fb213f, 0xbf597fc7beef0ee4,
+    0xc6e00bf33da88fc2, 0xd5a79147930aa725, 0x06ca6351e003826f, 0x142929670a0e6e70,
+    0x27b70a8546d22ffc, 0x2e1b21385c26c926, 0x4d2c6dfc5ac42aed, 0x53380d139d95b3df,
+    0x650a73548baf63de, 0x766a0abb3c77b2a8, 0x81c2c92e47edaee6, 0x92722c851482353b,
+    0xa2bfe8a14cf10364, 0xa81a664bbc423001, 0xc24b8b70d0f89791, 0xc76c51a30654be30,
+    0xd192e819d6ef5218, 0xd69906245565a910, 0xf40e35855771202a, 0x106aa07032bbd1b8,
+    0x19a4c116b8d2d0c8, 0x1e376c085141ab53, 0x2748774cdf8eeb99, 0x34b0bcb5e19b48a8,
+    0x391c0cb3c5c95a63, 0x4ed8aa4ae3418acb, 0x5b9cca4f7763e373, 0x682e6ff3d6b2b8a3,
+    0x748f82ee5defb2fc, 0x78a5636f43172f60, 0x84c87814a1f0ab72, 0x8cc702081a6439ec,
+    0x90befffa23631e28, 0xa4506cebde82bde9, 0xbef9a3f7b2c67915, 0xc67178f2e372532b,
+    0xca273eceea26619c, 0xd186b8c721c0c207, 0xeada7dd6cde0eb1e, 0xf57d4f7fee6ed178,
+    0x06f067aa72176fba, 0x0a637dc5a2c898a6, 0x113f9804bef90dae, 0x1b710b35131c471b,
+    0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c,
+    0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817
+}
+
 private fun compress<T>(s: span<T>, block: span<T>) {
-    val constants: uint64[80] = {
-        0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc,
-        0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118,
-        0xd807aa98a3030242, 0x12835b0145706fbe, 0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2,
-        0x72be5d74f27b896f, 0x80deb1fe3b1696b1, 0x9bdc06a725c71235, 0xc19bf174cf692694,
-        0xe49b69c19ef14ad2, 0xefbe4786384f25e3, 0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65,
-        0x2de92c6f592b0275, 0x4a7484aa6ea6e483, 0x5cb0a9dcbd41fbd4, 0x76f988da831153b5,
-        0x983e5152ee66dfab, 0xa831c66d2db43210, 0xb00327c898fb213f, 0xbf597fc7beef0ee4,
-        0xc6e00bf33da88fc2, 0xd5a79147930aa725, 0x06ca6351e003826f, 0x142929670a0e6e70,
-        0x27b70a8546d22ffc, 0x2e1b21385c26c926, 0x4d2c6dfc5ac42aed, 0x53380d139d95b3df,
-        0x650a73548baf63de, 0x766a0abb3c77b2a8, 0x81c2c92e47edaee6, 0x92722c851482353b,
-        0xa2bfe8a14cf10364, 0xa81a664bbc423001, 0xc24b8b70d0f89791, 0xc76c51a30654be30,
-        0xd192e819d6ef5218, 0xd69906245565a910, 0xf40e35855771202a, 0x106aa07032bbd1b8,
-        0x19a4c116b8d2d0c8, 0x1e376c085141ab53, 0x2748774cdf8eeb99, 0x34b0bcb5e19b48a8,
-        0x391c0cb3c5c95a63, 0x4ed8aa4ae3418acb, 0x5b9cca4f7763e373, 0x682e6ff3d6b2b8a3,
-        0x748f82ee5defb2fc, 0x78a5636f43172f60, 0x84c87814a1f0ab72, 0x8cc702081a6439ec,
-        0x90befffa23631e28, 0xa4506cebde82bde9, 0xbef9a3f7b2c67915, 0xc67178f2e372532b,
-        0xca273eceea26619c, 0xd186b8c721c0c207, 0xeada7dd6cde0eb1e, 0xf57d4f7fee6ed178,
-        0x06f067aa72176fba, 0x0a637dc5a2c898a6, 0x113f9804bef90dae, 0x1b710b35131c471b,
-        0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c,
-        0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817
+    val k = span<view uint64>(round_constants)
+    if constexpr (is_same<T, uint32>()) compress256(s, block, k)
+    else compress512(s, block, k)
+}
+
+// Native backends can specialize these two word layouts independently.
+// The IV, padding and truncation stay shared with the portable code.
+private fun compress256(s: span<uint32>, block: span<uint32>, k: span<view uint64>) {
+    compress_words<uint32>(s, block, k)
+}
+
+private fun compress512(s: span<uint64>, block: span<uint64>, k: span<view uint64>) {
+    compress_words<uint64>(s, block, k)
+}
+
+// The input is a nonempty sequence of complete big-endian blocks.
+// Keep the last block in the public state just as a bytewise update does.
+private fun blocks256(s: span<uint32>, data: span<view uint8>, k: span<view uint64>, block: span<uint32>) {
+    blocks<uint32>(s, data, k, block)
+}
+
+private fun blocks512(s: span<uint64>, data: span<view uint8>, k: span<view uint64>, block: span<uint64>) {
+    blocks<uint64>(s, data, k, block)
+}
+
+private fun blocks<T>(s: span<T>, data: span<view uint8>, k: span<view uint64>, block: span<T>) {
+    val size = sizeof(T) as usize
+    for (var i: usize = 0; i < data.length; i += 16 * size) {
+        for (var j: usize = 0; j < 16; j += 1) {
+            var word: T = 0 as T
+            for (var t: usize = 0; t < size; t += 1) word = (word << 8) | data[i + j * size + t] as T
+            block[j] = word
+        }
+        compress_words<T>(s, block, k)
     }
-    val k = span<view uint64>(constants)
+}
+
+private fun compress_words<T>(s: span<T>, block: span<T>, k: span<view uint64>) {
     var schedule: T[80] = {}
     val w = span<T>(schedule)
     val size = sizeof(T) as usize
@@ -127,11 +165,31 @@ struct sha2_state<T> {
         val words = span<T>(this.block)
         val state = span<T>(this.h)
         var pos = this.length as usize % rate
-        for (var i: usize = 0; i < data.length; i += 1) {
+        var i: usize = 0
+        while (i < data.length) {
+            if (pos == 0 && data.length - i >= rate) {
+                val n = (data.length - i) / rate * rate
+                val input = data.subspan(i, n)
+                val k = span<view uint64>(round_constants)
+                if constexpr (is_same<T, uint32>()) blocks256(state, input, k, words)
+                else blocks512(state, input, k, words)
+                i += n
+                continue
+            }
+            // Consume an aligned whole word when possible. Leave a partial
+            // word in exactly the same state as successive byte updates.
             val j = pos / size
-            // Each complete block shifts out all bytes of the previous block.
-            words[j] = (words[j] << 8) | data[i] as T
-            pos += 1
+            if (pos % size == 0 && data.length - i >= size) {
+                var word: T = 0 as T
+                for (var k: usize = 0; k < size; k += 1) word = (word << 8) | data[i + k] as T
+                words[j] = word
+                pos += size
+                i += size
+            } else {
+                words[j] = (words[j] << 8) | data[i] as T
+                pos += 1
+                i += 1
+            }
             if (pos == rate) {
                 compress<T>(state, words)
                 pos = 0
@@ -173,31 +231,56 @@ struct sha2_state<T> {
     }
 }
 
-private fun finish<T>(ctx: mut sha2_state<T>, dst: span<uint8>) {
+private fun pad<T>(ctx: mut sha2_state<T>) {
     val size = sizeof(T) as usize
     val rate = 16 * size
     val words = span<T>(ctx.block)
     val state = span<T>(ctx.h)
-    var pos = ctx.length as usize % rate
-    var next: T = 128 as T
-    // Pad up to the two final words reserved for the big-endian bit count.
-    while (true) {
-        words[pos / size] = (words[pos / size] << 8) | next
-        next = 0 as T
-        pos += 1
-        if (pos == rate) {
-            compress<T>(state, words)
-            pos = 0
-        }
-        if (pos == 14 * size) break
+    val pos = ctx.length as usize % rate
+    val index = pos / size
+    // The bytes of a partial word occupy its low end. Append the padding
+    // bit, shift out stale bytes and clear whole words up to the bit count.
+    words[index] = ((words[index] << 8) | (128 as T)) << (8 * (size - 1 - pos % size))
+    var next = index + 1
+    if (index >= 14) {
+        if (index == 14) words[15] = 0 as T
+        compress<T>(state, words)
+        next = 0
+    }
+    while (next < 14) {
+        words[next] = 0 as T
+        next += 1
     }
     if constexpr (is_same<T, uint64>()) words[14] = (ctx.high << 3) | (ctx.length >> 61)
     else words[14] = (ctx.length >> 29) as T
     words[15] = (ctx.length << 3) as T
     compress<T>(state, words)
-    for (var i: usize = 0; i < dst.length; i += 1) {
-        dst[i] = (state[i / size] >> (8 * (size - 1 - i % size))) as uint8
+}
+
+// One-shot hashes know their output length before the first update.
+// Keep the fixed-size word stores visible to the optimizer.
+private inline fun finish<T>(ctx: mut sha2_state<T>, dst: span<uint8>) {
+    pad<T>(ctx)
+    val size = sizeof(T) as usize
+    val state = span<T>(ctx.h)
+    var i: usize = 0
+    while (dst.length - i >= size) {
+        val word = state[i / size]
+        for (var j: usize = 0; j < size; j += 1) dst[i + j] = (word >> (8 * (size - 1 - j))) as uint8
+        i += size
     }
+    // SHA-512/224 also emits the top four bytes of the next word.
+    while (i < dst.length) {
+        dst[i] = (state[i / size] >> (8 * (size - 1 - i % size))) as uint8
+        i += 1
+    }
+}
+
+private inline fun hash<T>(ctx: mut sha2_state<T>, dst: span<uint8>, data: span<view uint8>) {
+    val size = ctx.digest_size
+    ctx.update(data)
+    finish<T>(ctx, dst.subspan(0, size))
+    ctx.clear()
 }
 
 private fun initial<T>(a: T, b: T, c: T, d: T, e: T, f: T, g: T, h: T, n: usize): sha2_state<T> {
@@ -266,9 +349,7 @@ fun sha512_256_init(): sha2_state<uint64> =
  */
 fun sha224(dst: span<uint8>, data: span<view uint8>) {
     var ctx = sha224_init()
-    ctx.update(data)
-    ctx.digest(dst)
-    ctx.clear()
+    hash<uint32>(ctx, dst, data)
 }
 
 /**
@@ -278,9 +359,7 @@ fun sha224(dst: span<uint8>, data: span<view uint8>) {
  */
 fun sha256(dst: span<uint8>, data: span<view uint8>) {
     var ctx = sha256_init()
-    ctx.update(data)
-    ctx.digest(dst)
-    ctx.clear()
+    hash<uint32>(ctx, dst, data)
 }
 
 /**
@@ -290,9 +369,7 @@ fun sha256(dst: span<uint8>, data: span<view uint8>) {
  */
 fun sha384(dst: span<uint8>, data: span<view uint8>) {
     var ctx = sha384_init()
-    ctx.update(data)
-    ctx.digest(dst)
-    ctx.clear()
+    hash<uint64>(ctx, dst, data)
 }
 
 /**
@@ -302,9 +379,7 @@ fun sha384(dst: span<uint8>, data: span<view uint8>) {
  */
 fun sha512(dst: span<uint8>, data: span<view uint8>) {
     var ctx = sha512_init()
-    ctx.update(data)
-    ctx.digest(dst)
-    ctx.clear()
+    hash<uint64>(ctx, dst, data)
 }
 
 /**
@@ -314,9 +389,7 @@ fun sha512(dst: span<uint8>, data: span<view uint8>) {
  */
 fun sha512_224(dst: span<uint8>, data: span<view uint8>) {
     var ctx = sha512_224_init()
-    ctx.update(data)
-    ctx.digest(dst)
-    ctx.clear()
+    hash<uint64>(ctx, dst, data)
 }
 
 /**
@@ -326,9 +399,7 @@ fun sha512_224(dst: span<uint8>, data: span<view uint8>) {
  */
 fun sha512_256(dst: span<uint8>, data: span<view uint8>) {
     var ctx = sha512_256_init()
-    ctx.update(data)
-    ctx.digest(dst)
-    ctx.clear()
+    hash<uint64>(ctx, dst, data)
 }
 
 /**
@@ -337,8 +408,9 @@ fun sha512_256(dst: span<uint8>, data: span<view uint8>) {
  */
 fun sha512_prefixed(dst: span<uint8>, prefix: span<view uint8>, data: span<view uint8>) {
     var ctx = sha512_init()
+    val size = ctx.digest_size
     ctx.update(prefix)
     ctx.update(data)
-    ctx.digest(dst)
+    finish<uint64>(ctx, dst.subspan(0, size))
     ctx.clear()
 }

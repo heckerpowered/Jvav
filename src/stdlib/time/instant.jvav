@@ -22,7 +22,6 @@ struct instant {
     operator -(a: instant, b: duration): instant = instant(checked_duration(a.ticks as bitint(128) - b.nanoseconds).nanoseconds)
     operator -(a: instant, b: instant): duration = checked_duration(a.ticks as bitint(128) - b.ticks)
     operator ==(a: instant, b: instant): bool = a.ticks == b.ticks
-    operator !=(a: instant, b: instant): bool = !(a == b)
     operator <(a: instant, b: instant): bool = a.ticks < b.ticks
     operator >(a: instant, b: instant): bool = b < a
     operator <=(a: instant, b: instant): bool = !(b < a)

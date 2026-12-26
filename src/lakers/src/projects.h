@@ -9,6 +9,8 @@ namespace jvav::lakers {
     int test(const helicopter::resolution& graph, const arguments& args);
     int run_tests(const fs::path& program, const fs::path& root, const json::array& manifest, const arguments& args);
     fs::path build(const helicopter::resolution& graph, const arguments& args);
+    void test_sign_driver(const fs::path& root, const fs::path& driver);
+    void publish_driver(const fs::path& output, const fs::path& program, bool signed_image);
     void report(const fs::path& file, const std::string& status, json::object details = {});
     enum class exit_kind { exited, interrupted, crashed, terminated };
     struct process_exit {

@@ -348,12 +348,23 @@ def check_ecdsa(lib, case, i):
     digest = (hashlib.sha256, hashlib.sha384, hashlib.sha512)[i](b"sample").digest()
     assert verify(sig, len(sig), key, len(key), b"sample", 6, i)
     assert verify(sig, len(sig), key, len(key), digest, len(digest), 3)
+    # The prehashed API also accepts longer SHA-2 digests. Only the
+    # leftmost order-width bits enter ECDSA on P-256 and P-384.
+    for length in (48, 64):
+        if length > len(digest):
+            extended = digest.ljust(length, b"\xff")
+            assert verify(sig, len(sig), key, len(key), extended, length, 3)
+    for wrong in (bytes(len(digest)), b"\xff" * len(digest)):
+        assert not verify(sig, len(sig), key, len(key), wrong, len(wrong), 3)
+    for bad_key in (b"\x04" + bytes(len(key) - 1), key[:-1] + bytes([key[-1] ^ 1])):
+        assert not verify(sig, len(sig), bad_key, len(bad_key), digest, len(digest), 3)
     assert not verify(sig, len(sig), key, len(key), b"sample!", 7, i)
     assert not verify(sig, len(sig), key, len(key), digest, len(digest) - 1, 3)
     for bad in (sig[:-1], sig + b"\0", sig[:1], sig[:1] + b"\x80" + sig[2:],
                 sequence(integer(r) + integer(b"\0")), sequence(integer(r) + b"\x02\x01\xff"),
                 sequence(b"\x02\x02\x00\x01" + integer(s)),
-                sequence(integer(bytes.fromhex(case["order"])) + integer(s))):
+                sequence(integer(bytes.fromhex(case["order"])) + integer(s)),
+                sequence(integer(r) + integer(bytes.fromhex(case["order"])))):
         assert not verify(bad, len(bad), key, len(key), b"sample", 6, i)
 
 

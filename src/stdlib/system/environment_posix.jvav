@@ -27,8 +27,7 @@ unsafe fun copy_native(p: view char*): string {
 fun read_variable(name: string_view): string? {
     val key = terminated(name)
     unsafe {
-        val value = getenv(key.bytes.data as view void* as view char*)
-        if (value == null) return null
+        val value = getenv(key.bytes.data as view void* as view char*) ?: return null
         return copy_native(value)
     }
 }
@@ -46,8 +45,7 @@ fun erase_variable(name: string_view) {
 fun working_directory_text(): string {
     val data = byte_array(65536)
     unsafe {
-        val p = getcwd(data.writable.data as void* as char*, data.length)
-        if (p == null) throw environment_error.unavailable
+        val p = getcwd(data.writable.data as void* as char*, data.length) ?: throw environment_error.unavailable
         return copy_native(p)
     }
 }

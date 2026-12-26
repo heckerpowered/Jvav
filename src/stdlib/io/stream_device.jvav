@@ -1,0 +1,8 @@
+namespace std.io.device
+
+import std.memory
+
+// Keep the probes outside std.io so UFCS cannot resolve a missing member
+// to the read_some or write_some fallback that is being constrained.
+concept readable_device<T>(device: T, dst: span<uint8>) = requires { device.read_some(dst) }
+concept writable_device<T>(device: T, src: span<view uint8>) = requires { device.write_some(src) }

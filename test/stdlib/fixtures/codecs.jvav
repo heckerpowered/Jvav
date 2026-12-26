@@ -1,0 +1,106 @@
+import std.concurrency.async
+import std.io
+import std.io.buffer
+import std.io.compression
+import std.io.archive
+import std.io.filesystem
+import std.memory
+import std.text.unicode
+
+class gated_device {
+    val output = memory_buffer(256)
+    val writable = async_event()
+    val readable = async_event()
+
+    fun write_some_async(data: byte_array, offset: usize, count: usize): awaitable<async_io_result> =
+        delayed_write(this.output, this.writable, data, offset, count)
+    fun read_some_async(data: byte_array, offset: usize, count: usize): awaitable<async_io_result> =
+        delayed_read(this.output, this.readable, data, offset, count)
+}
+
+private async fun delayed_write(output: byte_buffer, gate: async_event, data: byte_array, offset: usize, count: usize): awaitable<async_io_result> {
+    await gate.wait()
+    return await output.write_some_async(data, offset, count > 2 ? 2 as usize : count)
+}
+
+private async fun delayed_read(input: byte_buffer, gate: async_event, data: byte_array, offset: usize, count: usize): awaitable<async_io_result> {
+    await gate.wait()
+    return await input.read_some_async(data, offset, count > 1 ? 1 as usize : count)
+}
+
+private async fun suspended_io(): awaitable<int> {
+    val device = gated_device()
+    val writer = compress_to(device)
+    val pending = writer.write_async("suspended")
+    if (pending.done()) return 3
+    try { await writer.finish_async(); return 4 } catch (stream_error.write_failed) {}
+    device.writable.set()
+    await pending
+    await writer.finish_async()
+    val reader = decompress_from(device)
+    val decoding = reader.read_to_end_async()
+    if (decoding.done()) return 5
+    try { discard await reader.read_to_end_async(); return 6 } catch (stream_error.read_failed) {}
+    device.readable.set()
+    if ((await decoding).as_string() != "suspended") return 7
+    return 0
+}
+
+private async fun exchange(name: string, format: compression_format) {
+    val source = file.read_bytes("sample")
+    val original = memory_buffer(source.length)
+    original.write(source.bytes)
+    val compressed = memory_buffer(source.length * 2)
+    val writer = compress_to(compressed, format)
+    val transfer = writer.transmit(original)
+    if (transfer.error != 0 || transfer.bytes != source.length as uint64) throw stream_error.write_failed
+    writer.finish()
+    writer.finish()
+    val encoded_data = compressed.read_to_end()
+    file.write_bytes(name + ".encoded", encoded_data.bytes)
+    compressed.rewind()
+    val packed = file.read_bytes(name + ".reference")
+    compressed.clear()
+    compressed.write(packed.bytes)
+    val reader = decompress_from(compressed, format, source.length)
+    val restored = memory_buffer(source.length)
+    if (await restored.transmit_to_end_async(reader) != source.length as uint64) throw stream_error.read_failed
+    val decoded_data = restored.read_to_end()
+    file.write_bytes(name + ".decoded", decoded_data.bytes)
+    restored.rewind()
+    compressed.clear()
+    val async_writer = compress_to(compressed, format, 0)
+    if (await async_writer.transmit_async(restored) != source.length as uint64) throw stream_error.write_failed
+    await async_writer.finish_async()
+    await async_writer.finish_async()
+    val async_data = compressed.read_to_end()
+    file.write_bytes(name + ".async", async_data.bytes)
+    compressed.rewind()
+    val plain = decompress_from(compressed, format, source.length).read_to_end()
+    file.write_bytes(name + ".sync", plain.bytes)
+}
+
+async fun main(): awaitable<int> {
+    val check = await suspended_io()
+    if (check != 0) return check
+    await exchange("zlib", compression_format.zlib)
+    await exchange("gzip", compression_format.gzip)
+    await exchange("raw", compression_format.raw_deflate)
+    val source = file.read_bytes("reference.zip")
+    val archive = zip_archive.open(source.bytes)
+    if (archive.count != 2) return 1
+    val item = archive.find("目录/file.bin")!!.read()
+    file.write_bytes("unpacked", item.bytes)
+    if (archive.entry(1).read().as_string() != "test") return 2
+    val result = zip_archive()
+    result.add("目录/out.bin", item.bytes)
+    result.add("empty", "".as_bytes(), zip_method.stored)
+    val packed = result.encode()
+    file.write_bytes("created.zip", packed.bytes)
+    val text = file.read_text("input.txt")
+    file.write_text("NFC", normalize(text))
+    file.write_text("NFD", normalize(text, normalization_form.nfd))
+    file.write_text("NFKC", normalize(text, normalization_form.nfkc))
+    file.write_text("NFKD", normalize(text, normalization_form.nfkd))
+    return 0
+}

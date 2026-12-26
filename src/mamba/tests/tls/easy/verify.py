@@ -3,6 +3,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import http.client
 import select
 import socket
 import struct
@@ -83,6 +84,29 @@ def dns_peer(args, work):
     print('ML-DSA, DNS A, AAAA over TCP after truncation and negative answers passed')
 
 
+def run_http_peer(args, work, name, serve):
+    with socket.socket() as tcp, ThreadPoolExecutor(max_workers=1) as pool:
+        tcp.bind(('127.0.0.1', 0))
+        tcp.listen()
+        tcp.settimeout(10)
+        exe = build(args, work, name, tcp.getsockname()[1])
+        task = pool.submit(serve, tcp)
+        result = subprocess.run([exe], cwd=work, timeout=30)
+        if task.done():
+            task.result()
+        result.check_returncode()
+        task.result()
+
+
+def read_head(conn):
+    conn.settimeout(5)
+    data = bytearray()
+    while not data.endswith(b'\r\n\r\n'):
+        data += read_exact(conn, 1)
+        assert len(data) < 8192
+    return data
+
+
 def plain_http(args, work):
     def serve(listener):
         replies = [
@@ -96,11 +120,7 @@ def plain_http(args, work):
         ]
         for i, reply in enumerate(replies):
             with listener.accept()[0] as conn:
-                conn.settimeout(5)
-                data = bytearray()
-                while not data.endswith(b'\r\n\r\n'):
-                    data += read_exact(conn, 1)
-                    assert len(data) < 8192
+                data = read_head(conn)
                 assert f'Host: 127.0.0.1:{listener.getsockname()[1]}\r\n'.encode() in data
                 if i == 2:
                     assert data.startswith(b'POST / HTTP/1.1\r\n') and b'Content-Length: 6\r\n' in data
@@ -109,15 +129,140 @@ def plain_http(args, work):
                     assert data.startswith(b'HEAD / HTTP/1.1\r\n')
                 conn.sendall(reply)
 
-    with socket.socket() as tcp, ThreadPoolExecutor(max_workers=1) as pool:
-        tcp.bind(('127.0.0.1', 0))
-        tcp.listen()
-        tcp.settimeout(5)
-        exe = build(args, work, 'http', tcp.getsockname()[1])
-        task = pool.submit(serve, tcp)
-        subprocess.run([exe], cwd=work, check=True, timeout=20)
-        task.result()
+    run_http_peer(args, work, 'http', serve)
     print('Plain HTTP, original status lines, framing, limits and scheme separation passed')
+
+
+def shortcuts(args, work):
+    def serve(listener):
+        item = b'{"value":42}'
+        replies = [
+            (b'GET /items/42', 200, item),
+            (b'GET /items/42', 200, item),
+            (b'GET /items/42', 200, item),
+            (b'POST /', 201, b'created'),
+            (b'PUT /items/42', 200, b'saved'),
+            (b'GET /', 200, b'\0\xff'),
+            (b'GET /', 200, '你好'.encode()),
+            (b'GET /', 404, b'missing'),
+            (b'GET /', 404, b'missing'),
+            (b'GET /', 200, b'{'),
+            (b'GET /items/42', 200, item),
+            (b'POST /echo', 200, b'hello'),
+            (b'GET /', 200, b'page'),
+            (b'PUT /items/42', 200, b'large'),
+        ]
+        uploads = {
+            3: (item, b'application/json'),
+            4: (b'original', b'application/octet-stream'),
+            11: (b'hello', b'text/plain'),
+            13: (b'changed', b'text/plain'),
+        }
+        for i, (line, status, body) in enumerate(replies):
+            with listener.accept()[0] as conn:
+                head = read_head(conn)
+                assert head.startswith(line + b' HTTP/1.1\r\n'), head
+                if i == 1:
+                    assert b'Accept: application/json\r\n' in head
+                    assert b'Authorization: Bearer test\r\n' in head
+                if i == 3:
+                    assert b'X-Request: json\r\n' in head
+                if i in uploads:
+                    payload, mime = uploads[i]
+                    assert b'Content-Type: ' + mime + b'\r\n' in head
+                    assert f'Content-Length: {len(payload)}\r\n'.encode() in head
+                    assert read_exact(conn, len(payload)) == payload
+                conn.sendall(f'HTTP/1.1 {status} Test\r\nContent-Length: {len(body)}\r\n\r\n'.encode() + body)
+
+    run_http_peer(args, work, 'shortcuts', serve)
+    print('URL shortcuts, asynchronous requests, JSON, snapshots and failures passed')
+
+
+def duplex(args, work):
+    exe = build(args, work, 'duplex')
+    subprocess.run([exe], cwd=work, check=True, timeout=45)
+    print('Two HTTPS exchanges on one scheduler, fragmented records and out-of-order completion passed')
+
+
+def reactor(args, work):
+    exe = build(args, work, 'reactor')
+    subprocess.run([exe], cwd=work, check=True, timeout=30)
+    print('Concurrent TCP, timeout, duplex, EOF, close and refused connection passed')
+
+
+def http_server(args, work):
+    exe = build(args, work, 'http_server')
+    with subprocess.Popen([exe], cwd=work, stdout=subprocess.PIPE) as server:
+        try:
+            assert select.select([server.stdout], [], [], 45)[0], 'HTTPS loopback or startup timed out'
+            line = server.stdout.readline()
+            assert line, f'HTTPS loopback failed with exit {server.wait(timeout=5)}'
+            address = ('127.0.0.1', int(line))
+
+            def request(client, method, path, status, body=None, headers=None):
+                client.request(method, path, body, headers or {})
+                response = client.getresponse()
+                data = response.read()
+                assert response.status == status, (method, path, response.status, data)
+                return response.headers, data
+
+            client = http.client.HTTPConnection(*address, timeout=10)
+            assert request(client, 'GET', '/', 200)[1] == b'hello'
+            original = client.sock
+            assert original is not None
+            headers, data = request(client, 'HEAD', '/', 200)
+            assert not data and headers['Content-Length'] == '5'
+            assert request(client, 'GET', '/query?q=a%2Fb', 200)[1] == b'q=a%2Fb'
+            binary = bytes(range(256)) * 129
+            headers, data = request(client, 'POST', '/echo', 201, binary, {'X-Test': 'ok'})
+            assert headers['X-Echo'] == 'ok' and data == binary
+            headers, data = request(client, 'POST', '/json', 200, b'{"value":42}')
+            assert headers['Content-Type'] == 'application/json' and data == b'{"value":42}'
+            assert request(client, 'POST', '/json', 400, b'{')[1] == b'Bad Request'
+            assert request(client, 'GET', '/record', 200)[1] == b'{"value":42}'
+            assert not request(client, 'PUT', '/empty', 204)[1]
+            assert request(client, 'GET', '/empty', 405)[0]['Allow'] == 'PUT, DELETE'
+            assert request(client, 'GET', '/missing', 404)[1] == b'Not Found'
+            assert client.sock is original
+            assert request(client, 'GET', '/error', 500)[1] == b'Internal Server Error'
+            assert request(client, 'GET', '/invalid', 500)[1] == b'Internal Server Error'
+            client.close()
+
+            def exchange(raw):
+                with socket.create_connection(address, timeout=10) as conn:
+                    conn.sendall(raw)
+                    with conn.makefile('rb') as source:
+                        return source.read()
+
+            host = b'Host: localhost\r\n'
+            post = b'POST /echo HTTP/1.1\r\n' + host
+            pipeline = post + b'Transfer-Encoding: chunked\r\n\r\n2\r\nab\r\n1\r\nc\r\n0\r\n\r\n'
+            pipeline += b'GET / HTTP/1.1\r\n' + host + b'Connection: close\r\n\r\n'
+            wire = exchange(pipeline)
+            assert wire.startswith(b'HTTP/1.1 201 ') and b'\r\n\r\nabcHTTP/1.1 200 ' in wire and wire.endswith(b'hello')
+            for raw, status in [(b'GET / HTTP/1.1\r\n\r\n', 400), (post + host + b'\r\n', 400),
+                                (post + b'Content-Length: 8388609\r\n\r\n', 413),
+                                (post + b'X-Test: ' + b'a' * 8192 + b'\r\n\r\n', 431),
+                                (b'GET /' + b'a' * 8192 + b' HTTP/1.1\r\n' + host + b'\r\n', 414),
+                                (post + b'Expect: 100-continue\r\n\r\n', 417)]:
+                assert exchange(raw).startswith(f'HTTP/1.1 {status} '.encode())
+
+            def one(i):
+                wire = exchange(b'GET / HTTP/1.1\r\n' + host + b'Connection: close\r\n\r\n')
+                assert wire.endswith(b'hello'), i
+
+            with ThreadPoolExecutor(max_workers=12) as workers:
+                list(workers.map(one, range(32)))
+            with socket.create_connection(address, timeout=10) as idle:
+                idle.sendall(b'GET / HTTP/1.1\r\n')
+                assert request(client, 'POST', '/stop', 200)[1] == b'done'
+                assert idle.recv(1) == b''
+                assert server.wait(timeout=10) == 0
+            client.close()
+        finally:
+            if server.poll() is None:
+                server.terminate()
+    print('HTTP and HTTPS servers, routing, framing, concurrency, errors and graceful stop passed')
 
 
 def main():
@@ -130,7 +275,9 @@ def main():
         parser.error('assertions required')
     with tempfile.TemporaryDirectory(prefix='jvav-net-') as directory:
         work = Path(directory)
+        reactor(args, work)
         plain_http(args, work)
+        shortcuts(args, work)
         pki = PKI(args.openssl, work)
         root = pki.issue('Root', ca=True)
         leaf = pki.issue('localhost', root)
@@ -148,6 +295,8 @@ def main():
         else:
             print('Skipping ML-DSA TLS signatures, unavailable in local OpenSSL')
         dns_peer(args, work)
+        http_server(args, work)
+        duplex(args, work)
         jvav_peer(args, work)
 
 

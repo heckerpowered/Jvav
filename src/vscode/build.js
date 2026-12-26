@@ -205,4 +205,4 @@ async function build(target, directory, tools, debug, output, signal, onOptimiza
     return program;
 }
 
-module.exports = { selectTarget, build };
+module.exports = { selectTarget, build, contains };

@@ -15,6 +15,92 @@ enum memory_order {
 forceinline fun atomic_thread_fence(order: memory_order)
 \end{lstlisting}
 \Needspace{6\baselineskip}
+\phantomsection\label{libns:std.concurrency.atomic.representation}
+\begin{lstlisting}[style=synopsis]
+namespace std.concurrency.atomic.representation
+
+using unsigned_word<Bytes: usize> = void
+using unsigned_word<1> = uint8
+using unsigned_word<2> = uint16
+using unsigned_word<4> = uint32
+using unsigned_word<8> = uint64
+using atomic_bits<T> = unsigned_word<sizeof(T)>
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+namespace std.concurrency.atomic
+import std.concurrency.atomic.representation
+import std.memory
+import std.type_traits
+import std.runtime
+
+consteval fun is_always_lock_free<T>(): bool
+concept atomic_value<T> = is_always_lock_free<T>()
+
+struct atomic_ref<T: atomic_value<T>> {
+    static unsafe inline fun from_pointer(address: T*): atomic_ref<T>
+    view fun is_lock_free(): bool
+    forceinline view fun load(order: memory_order =
+        memory_order.sequentially_consistent): T
+    forceinline view fun store(value: T,
+        order: memory_order = memory_order.sequentially_consistent)
+    forceinline view fun exchange(value: T,
+        order: memory_order = memory_order.sequentially_consistent): T
+    forceinline view fun compare_exchange(expected: T, desired: T,
+        order: memory_order = memory_order.sequentially_consistent): T
+    forceinline view fun compare_exchange(expected: T, desired: T, success: memory_order,
+        failure: memory_order): T
+    forceinline view fun fetch_add(operand: T,
+        order: memory_order = memory_order.sequentially_consistent): T
+    forceinline view fun fetch_sub(operand: T,
+        order: memory_order = memory_order.sequentially_consistent): T
+    forceinline view fun fetch_and(operand: T,
+        order: memory_order = memory_order.sequentially_consistent): T
+    forceinline view fun fetch_or(operand: T,
+        order: memory_order = memory_order.sequentially_consistent): T
+    forceinline view fun fetch_xor(operand: T,
+        order: memory_order = memory_order.sequentially_consistent): T
+}
+
+struct atomic<T: atomic_value<T>> {
+    atomic(value: T)
+    atomic(view source: atomic<T>)
+    atomic(move source: atomic<T>)
+    view fun is_lock_free(): bool
+    forceinline view fun load(order: memory_order =
+        memory_order.sequentially_consistent): T
+    forceinline mut fun store(value: T,
+        order: memory_order = memory_order.sequentially_consistent)
+    forceinline mut fun exchange(value: T,
+        order: memory_order = memory_order.sequentially_consistent): T
+    forceinline mut fun compare_exchange(expected: T, desired: T,
+        order: memory_order = memory_order.sequentially_consistent): T
+    forceinline mut fun compare_exchange(expected: T, desired: T, success: memory_order,
+        failure: memory_order): T
+    forceinline mut fun fetch_add(operand: T,
+        order: memory_order = memory_order.sequentially_consistent): T
+    forceinline mut fun fetch_sub(operand: T,
+        order: memory_order = memory_order.sequentially_consistent): T
+    forceinline mut fun fetch_and(operand: T,
+        order: memory_order = memory_order.sequentially_consistent): T
+    forceinline mut fun fetch_or(operand: T,
+        order: memory_order = memory_order.sequentially_consistent): T
+    forceinline mut fun fetch_xor(operand: T,
+        order: memory_order = memory_order.sequentially_consistent): T
+}
+
+struct atomic_flag {
+    atomic_flag()
+    atomic_flag(view source: atomic_flag)
+    atomic_flag(move source: atomic_flag)
+    forceinline view fun test(order: memory_order =
+        memory_order.sequentially_consistent): bool
+    forceinline mut fun test_and_set(order: memory_order =
+        memory_order.sequentially_consistent): bool
+    forceinline mut fun clear(order: memory_order = memory_order.sequentially_consistent)
+}
+\end{lstlisting}
+\Needspace{6\baselineskip}
 \phantomsection\label{libns:std.intrinsic}
 \begin{lstlisting}[style=synopsis]
 namespace std.intrinsic

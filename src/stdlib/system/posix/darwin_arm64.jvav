@@ -55,3 +55,7 @@ constexpr val fcntl_number: syscall_number = 92
 constexpr val stat_mode_offset: usize = 4
 /** Gets the byte offset of the file length in the target's native file status record. */
 constexpr val stat_size_offset: usize = 96
+/** Byte offset of the modification time in seconds within stat. */
+constexpr val stat_mtime_offset: usize = 48
+constexpr val fchmod_number: syscall_number = 124
+constexpr val futimes_number: syscall_number = 139

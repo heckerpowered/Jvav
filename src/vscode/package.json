@@ -17,10 +17,11 @@
     "keywords": ["Jvav", "Mamba", "language server", "debugging"],
     "engines": { "vscode": "^1.85.0" },
     "categories": ["Programming Languages", "Debuggers"],
-    "activationEvents": ["onDebugResolve:jvav", "workspaceContains:**/build.jvav", "workspaceContains:.jvav/cpp/compile_commands.json"],
+    "activationEvents": ["onDebugResolve:jvav", "workspaceContains:**/*.jvav", "workspaceContains:.jvav/cpp/compile_commands.json"],
     "main": "./dist/extension.js",
     "files": [
         "dist/extension.js",
+        "dist/stdlib/system/windows/reference/**",
         "dist/{lsp,lsp.exe,mamba,mamba.exe,lakers,lakers.exe,heli,heli.exe}",
         "dist/terminateProcess.sh",
         "dist/LICENSE.txt",
@@ -170,6 +171,13 @@
                     "default": [],
                     "scope": "resource",
                     "description": "Independent source directories or individual Jvav files within this workspace folder. Other paths use build.jvav and global main functions for automatic detection."
+                },
+                "jvav.indexExclude": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "default": [],
+                    "scope": "resource",
+                    "description": "Directories to skip during automatic Jvav source discovery, relative to this workspace folder. Explicit dependencies and open documents remain available."
                 },
                 "jvav.dependencyPaths": {
                     "type": "array",

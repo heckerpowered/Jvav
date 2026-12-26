@@ -46,7 +46,6 @@ constexpr operator /(a: duration, divisor: int64): duration {
 }
 
 noalloc constexpr operator ==(a: duration, b: duration): bool = a.nanoseconds == b.nanoseconds
-noalloc constexpr operator !=(a: duration, b: duration): bool = !(a == b)
 noalloc constexpr operator <(a: duration, b: duration): bool = a.nanoseconds < b.nanoseconds
 noalloc constexpr operator >(a: duration, b: duration): bool = b < a
 noalloc constexpr operator <=(a: duration, b: duration): bool = !(b < a)

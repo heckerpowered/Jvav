@@ -34,14 +34,49 @@ namespace jvav {
                     }
                 }
             }
-            std::size_t depth = 0;
-            for (std::size_t i = 0; i + 1 < tokens.kinds.size(); ++i) {
+            // Index a superset of importable names in the existing lexer
+            // pass. Parameters, comments, strings and ordinary block bodies
+            // never contribute names. Extern blocks can export nested
+            // declarations, so keep their providers.
+            if (!result->scope.name.empty()) result->preview_names.emplace();
+            std::size_t depth = 0, parentheses = 0, directive_end = 0;
+            for (std::size_t i = 0; i < tokens.kinds.size(); ++i) {
                 const auto kind = tokens.kinds[i];
+                if (kind == identifier && i + 1 < tokens.kinds.size() && tokens.kinds[i + 1] == dot &&
+                    (!i || (tokens.kinds[i - 1] != dot && tokens.kinds[i - 1] != namespace_keyword && tokens.kinds[i - 1] != import_keyword))) {
+                    std::string path(spelling(i));
+                    for (auto j = i + 1; j + 1 < tokens.kinds.size() && tokens.kinds[j] == dot && tokens.kinds[j + 1] == identifier; j += 2) {
+                        result->preview_qualifiers.insert(path);
+                        path += '.';
+                        path += spelling(j + 1);
+                    }
+                }
                 if (kind == open_brace) ++depth;
                 if (kind == close_brace && depth) --depth;
                 if (depth) continue;
+                if (kind == open_parenthesis) ++parentheses;
+                if (kind == close_parenthesis && parentheses) --parentheses;
+                // Namespace components and the return type after a parameter
+                // list aren't exported names. Counting e.g. "int" here can
+                // pull every provider into a single-letter completion.
+                if (kind == namespace_keyword || kind == import_keyword) {
+                    directive_end = i + 1;
+                    while (directive_end < tokens.kinds.size() && tokens.kinds[directive_end] == identifier) {
+                        ++directive_end;
+                        if (directive_end == tokens.kinds.size() || tokens.kinds[directive_end] != dot) break;
+                        ++directive_end;
+                    }
+                }
+                if (kind == identifier && i >= directive_end && !parentheses && result->preview_names) {
+                    const bool return_type = i >= 2 && tokens.kinds[i - 1] == colon && tokens.kinds[i - 2] == close_parenthesis;
+                    if (!return_type) result->preview_names->push_back({tokens.starts[i], tokens.lengths[i]});
+                }
+                if (i + 1 == tokens.kinds.size()) break;
                 // An extern block groups free functions inside braces.
-                if (kind == extern_keyword && !result->scope.name.empty()) result->open_receiver = true;
+                if (kind == extern_keyword && !result->scope.name.empty()) {
+                    result->open_receiver = true;
+                    result->preview_names.reset();
+                }
                 if (kind == struct_keyword || kind == enum_keyword || kind == consteval_keyword ||
                     (kind == identifier && (spelling(i) == "class" || spelling(i) == "using" || spelling(i) == "distinct" ||
                                             spelling(i) == "concept" || spelling(i) == "interface"))) result->declares_types = true;
@@ -72,8 +107,8 @@ namespace jvav {
                     }
                     break;
                 }
-                if (result->open_receiver && result->declares_types && (!entry || result->entry_point)) break;
             }
+            if (depth || parentheses) result->preview_names.reset();
         }, mamba::lex({ 0, text }));
         return result;
     }

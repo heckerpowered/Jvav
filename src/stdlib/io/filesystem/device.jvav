@@ -16,7 +16,7 @@ struct file_info(val kind: file_kind, val size: uint64) {
     fun is_symlink(): bool = this.kind == file_kind.symlink
 }
 
-enum fs_access { read, create, overwrite, append, directory, child_directory, metadata, remove_file, remove_directory, rename, mkdir }
+enum fs_access { read, create, overwrite, append, directory, child_directory, metadata, remove_file, remove_directory, rename, mkdir, child_file, private_file, new_directory }
 
 fun checked_path(base: uintptr, name: string_view): byte_array {
     if (name.empty() || name.size() >= 4096) throw file_error.invalid_path

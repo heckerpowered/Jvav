@@ -205,8 +205,9 @@ method     = { specifier | "view" | "mut" | "static" | "virtual"
 \clausebreak
 \begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
 named      = "distinct" name [ patterns ] "=" scalar
-           | "using" name [ patterns ] "=" type
+           | "using" name [ patterns ] "=" ( type | reflected )
            | "using" name [ patterns ] "=" scalar "[" [ bound ] ".." [ bound ] "]"
+reflected  = "typeof" "(" ( type | expression ) ")" { "." name }
 scalar     = name | bitType
 bound      = [ "-" ] digits | typeLimit
 typeLimit  = name "." ( "min_value" | "max_value" )
@@ -250,7 +251,7 @@ contractValue = name | digits | typeLimit | contractCall
 
 \pnum Methods follow \clause{expr.method} and \clause{class.override}. A declaration without a body must be a requirement or an abstract declaration. A constructor or destructor name must match its enclosing type (\clause{storage.construct}, \clause{access.dtor}). \code{friend} requires explicit member visibility (\clause{class.friend}).
 
-\pnum Type aliases and named scalars follow \clause{types.named}. See \clause{effect.limits}, \clause{effect.return}, \clause{effect.contract}, \clause{effect.inference} and \clause{effect.safety} for function contracts.
+\pnum Type aliases and named scalars follow \clause{types.named}. Within an alias target, a width or extent may also be an expression beginning with \code{typeof}. See \clause{effect.limits}, \clause{effect.return}, \clause{effect.contract}, \clause{effect.inference} and \clause{effect.safety} for function contracts.
 
 \pnum \code{distinct} and \code{using} are contextual at a declaration. \code{where} introduces a template constraint. In expression position \code{requires} precedes a requirement list (\clause{temp.constraints}). After a header \code{requires} and \code{ensures} introduce contracts. A result source relation follows \clause{access.source}.
 \end{draftclause}
@@ -318,12 +319,12 @@ exponent    = ( "e" | "E" ) [ "+" | "-" ] digits
 \begin{draftclause}{Closure expressions}{grammar.closure}
 
 \begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
-closure     = "{" [ formals ] "->" { statement | localBind | ";" } "}"
+closure     = "{" [ [ formals ] "->" ] { statement | localBind | ";" } "}"
 formals     = formal { "," formal }
 formal      = bindItem [ ":" type ]
 \end{lstlisting}
 
-\pnum The characters of \code{->} must be adjacent. Outside a trailing block, a closure with no parameters still requires the arrow. In expression position, \code{\{ x, y \}} is an array literal (\clause{expr.array}) and \code{\{ x, y -> x + y \}} is a closure expression (\clause{expr.closure}).
+\pnum The characters of \code{->} must be adjacent. The arrow may be omitted in a trailing closure or when the braces directly initialize a variable or supply a return value with an explicitly written function type (\clause{expr.closure}). Elsewhere, \code{\{ x, y \}} is an array literal (\clause{expr.array}) and \code{\{ x, y -> x + y \}} is a closure expression (\clause{expr.closure}).
 \end{draftclause}
 
 \begin{draftclause}{Grouping}{expr}

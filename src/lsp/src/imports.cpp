@@ -41,7 +41,17 @@ namespace jvav {
         return { range(index, { end, 0 }), newline, after };
     }
 
-    void analysis::import_insertion::attach(json::object& item, std::string_view space) const {
+    void analysis::import_insertion::attach(json::object& item, std::string_view space, std::optional<std::size_t> origin) const {
+        if (format == encoding::pattern) {
+            item["jvavImport"] = space;
+            return;
+        }
+        // Break equal prefix scores in favor of names already in scope.
+        if (!item.contains("sortText")) item["sortText"] = "~" + std::string(item.at("label").as_string());
+        if (origin) {
+            item["jvavImport"] = *origin;
+            return;
+        }
         if (!item.contains("labelDetails")) item["labelDetails"] = json::object{};
         item.at("labelDetails").as_object()["description"] = space;
         item["additionalTextEdits"] = json::array{ json::object{
@@ -78,7 +88,7 @@ namespace jvav {
 
         // The completion lookup already knows which declarations are visible
         // at this position and which target can accept an instruction.
-        const auto choices = completions(index, end, {});
+        const auto choices = completions(index, end, {}, nullptr, nullptr, false, word);
         const auto& items = choices.is_array() ? choices.as_array() : choices.at("items").as_array();
         std::set<std::string> titles;
         for (const auto& value : items) {

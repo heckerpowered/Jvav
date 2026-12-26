@@ -27,8 +27,11 @@ private constant_time fun decode(lo: uint64, hi: uint64, top: uint64): poly1305_
 
 private constant_time fun times_five(x: uint64): uint64 = x + (x << 2)
 
+// The first multiplier is a 26-bit limb. Each remaining multiplier
+// may be scaled by five, so it needs at most 29 bits.
 private constant_time fun dot(x: poly1305_number, y: poly1305_number): uint64 =
-    x.a * y.a + x.b * y.b + x.c * y.c + x.d * y.d + x.e * y.e
+    x.a * (y.a & 0x3ffffff) + x.b * (y.b & 0x1fffffff) + x.c * (y.c & 0x1fffffff) +
+    x.d * (y.d & 0x1fffffff) + x.e * (y.e & 0x1fffffff)
 
 private constant_time fun step(h: poly1305_number, m: poly1305_number, r: poly1305_number): poly1305_number {
     val x = poly1305_number(h.a + m.a, h.b + m.b, h.c + m.c, h.d + m.d, h.e + m.e)
@@ -87,7 +90,7 @@ private constant_time fun clamped(key: span<view uint8>): poly1305_number {
     return decode(lo & 0x0ffffffc0fffffff, hi & 0x0ffffffc0ffffffc, 0)
 }
 
-private fun absorb(start: poly1305_number, r: poly1305_number, src: span<view uint8>, padded: bool): poly1305_number {
+private fun absorb_bytes(start: poly1305_number, r: poly1305_number, src: span<view uint8>, padded: bool): poly1305_number {
     var h = start
     var offset: usize = 0
     while (offset < src.length) {
@@ -113,6 +116,19 @@ private fun absorb(start: poly1305_number, r: poly1305_number, src: span<view ui
     return h
 }
 
+// A complete block always includes the extra bit at position 128.
+// The last partial block depends on the protocol and stays in absorb_bytes.
+private fun full_blocks(start: poly1305_number, r: poly1305_number, src: span<view uint8>): poly1305_number =
+    absorb_bytes(start, r, src, true)
+
+private fun absorb(start: poly1305_number, r: poly1305_number, src: span<view uint8>, padded: bool): poly1305_number {
+    val n = src.length / 16 * 16
+    if (n == 0) return absorb_bytes(start, r, src, padded)
+    val h = full_blocks(start, r, src.subspan(0, n))
+    if (n == src.length) return h
+    return absorb_bytes(h, r, src.subspan(n, src.length - n), padded)
+}
+
 /**
  * Computes the 16-byte Poly1305 tag for a message. Supply a fresh 32-byte one-time key for each
  * message.
@@ -126,6 +142,16 @@ nodiscard fun poly1305(tag: span<uint8>, key: span<view uint8>, message: span<vi
     return true
 }
 
+// The caller has checked the key and tag sizes. Keep both padded
+// inputs and the final length block in a single accumulator.
+private fun aead_blocks(tag: span<uint8>, key: span<view uint8>, aad: span<view uint8>, ciphertext: span<view uint8>) {
+    val r = clamped(key)
+    val a = absorb(poly1305_number(0, 0, 0, 0, 0), r, aad, true)
+    val h = absorb(a, r, ciphertext, true)
+    val lengths = decode(aad.length as uint64, ciphertext.length as uint64, 1)
+    finish(tag, step(h, lengths, r), key)
+}
+
 /**
  * Computes a 16-byte Poly1305 tag over the associated data and ciphertext encoded as specified in
  * RFC 8439 §2.8. Supply a 32-byte one-time key.
@@ -133,10 +159,6 @@ nodiscard fun poly1305(tag: span<uint8>, key: span<view uint8>, message: span<vi
 nodiscard fun poly1305_aead_tag(tag: span<uint8>, key: span<view uint8>,
                                 aad: span<view uint8>, ciphertext: span<view uint8>): bool {
     if (key.length != 32 || tag.length != 16) return false
-    val r = clamped(key)
-    val a = absorb(poly1305_number(0, 0, 0, 0, 0), r, aad, true)
-    val h = absorb(a, r, ciphertext, true)
-    val lengths = decode(aad.length as uint64, ciphertext.length as uint64, 1)
-    finish(tag, step(h, lengths, r), key)
+    aead_blocks(tag, key, aad, ciphertext)
     return true
 }

@@ -1,7 +1,11 @@
 import std.network
 import std.cryptography
+import std.concurrency.async
+import std.time
 
-fun main(): int {
+class message(val value: int)
+
+async fun main(): awaitable<int> {
     val client = try http_client.with_ca_file("root.pem")
     val base = "https://localhost:TEST_PORT"
     if ((try client.get_string(base + "?q=1#hidden")) != "你好") return 1
@@ -33,6 +37,14 @@ fun main(): int {
         return 9
     } catch (network_error.unexpected_eof) {}
     if ((try client.post_string(base, "{}")) != "done") return 12
+    val api = https("127.0.0.1", port: TEST_PORT) / "api"
+    val timed = http_client(client.options, timeout: 10.seconds)
+    val result = await timed.get_json_async<message>(api) { header("Accept", "application/json") }
+    if (result.value != 42) return 13
+    if ((await client.post_string_async(api, "data", "text/plain")) != "saved") return 14
+    val failed = await client.get_async(base)
+    if (failed.status_code != 404) return 15
+    try { discard await client.get_string_async(api); return 16 } catch (network_error.http_status) {}
     val connection = try tls_client.connect("127.0.0.1", TEST_PORT, client.options)
     try connection.write("ping")
     if ((try connection.read_text()) != "pong") return 10

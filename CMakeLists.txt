@@ -9,7 +9,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 include(FetchContent)
 
 set(BOOST_PROCESS_USE_STD_FS ON)
-set(BOOST_INCLUDE_LIBRARIES charconv crc hash2 json multiprecision nowide process uuid)
+set(BOOST_INCLUDE_LIBRARIES beast dll charconv crc hash2 json multiprecision nowide process uuid)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 FetchContent_Declare(

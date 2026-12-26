@@ -1,0 +1,2795 @@
+{
+  "phrases": {
+    "TBD": "原文尚未提供说明。",
+    "NTSTATUS": "`NTSTATUS` 状态码。",
+    "This material is not yet available. This placeholder topic is provided as an example of documentation that may be included in a later release.": "此条目为占位页，原文尚未提供接口说明。",
+    "Reserved.": "保留。",
+    "Reserved for system use.": "保留供系统使用。",
+    "Reserved for future use.": "保留供将来使用。",
+    "Reserved. Must be zero.": "保留，必须为零。",
+    "Reserved. Must be NULL.": "保留，必须为 `NULL`。",
+    "Must be zero.": "必须为零。",
+    "Must be NULL.": "必须为 `NULL`。",
+    "Must be 0.": "必须为 0。",
+    "Not used.": "未使用。",
+    "This parameter is reserved.": "此参数为保留参数。",
+    "This parameter is not used.": "此参数未使用。",
+    "This parameter must be zero.": "此参数必须为零。",
+    "This parameter must be NULL.": "此参数必须为 `NULL`。",
+    "This parameter is reserved and must be NULL.": "此参数为保留参数，必须为 `NULL`。",
+    "This parameter is reserved and must be zero.": "此参数为保留参数，必须为零。",
+    "This parameter is optional.": "此参数可省略。",
+    "This topic supports the Windows driver infrastructure and is not intended to be used directly from your code.": "此接口供 Windows 驱动程序基础设施使用，应用代码不应直接调用。",
+    "A handle to the display device (graphics context).": "显示设备（图形上下文）的句柄。",
+    "A handle to the device context.": "设备上下文的句柄。",
+    "A handle to the window.": "窗口句柄。",
+    "A handle to a window.": "窗口句柄。",
+    "A handle to the parent window.": "父窗口句柄。",
+    "A handle to the process.": "进程句柄。",
+    "A handle to the thread.": "线程句柄。",
+    "A handle to the file.": "文件句柄。",
+    "A handle to a file.": "文件句柄。",
+    "A pointer to the interface.": "指向该接口的指针。",
+    "The value to convert.": "要转换的值。",
+    "The resulting value.": "转换后的值。",
+    "The input value.": "输入值。",
+    "The output value.": "输出值。",
+    "None.": "无。",
+    "None": "无",
+    "This function does not return a value.": "此函数没有返回值。",
+    "This method does not return a value.": "此方法没有返回值。",
+    "This routine does not return a value.": "此例程没有返回值。",
+    "This macro does not return a value.": "此宏没有返回值。",
+    "This function does not return a value": "此函数没有返回值。",
+    "This method does not return a value": "此方法没有返回值。",
+    "If this method succeeds, it returns S_OK. Otherwise, it returns an HRESULT error code.": "方法成功时返回 `S_OK`，否则返回 `HRESULT` 错误码。",
+    "If this function succeeds, it returns S_OK. Otherwise, it returns an HRESULT error code.": "函数成功时返回 `S_OK`，否则返回 `HRESULT` 错误码。",
+    "If the method succeeds, it returns S_OK. If it fails, it returns an error code.": "方法成功时返回 `S_OK`，失败时返回错误码。",
+    "If the function succeeds, it returns S_OK. If it fails, it returns an error code.": "函数成功时返回 `S_OK`，失败时返回错误码。",
+    "Returns an HRESULT value.": "返回一个 `HRESULT` 值。",
+    "This method returns HRESULT that indicates success or failure.": "此方法返回的 `HRESULT` 表示操作成功或失败。",
+    "This method returns HRESULT which indicates success or failure.": "此方法返回的 `HRESULT` 表示操作成功或失败。",
+    "This method returns an HRESULT value.": "此方法返回一个 `HRESULT` 值。",
+    "If the function succeeds, the return value is nonzero. If the function fails, the return value is zero. To get extended error information, call GetLastError.": "成功时返回非零值。失败时返回零，调用 `GetLastError` 可获取详细错误信息。",
+    "If the function succeeds, the return value is nonzero. If the function fails, the return value is zero.": "成功时返回非零值，失败时返回零。",
+    "If the function succeeds, the return value is nonzero.": "成功时返回非零值。",
+    "If the function fails, the return value is zero. To get extended error information, call GetLastError.": "失败时返回零，调用 `GetLastError` 可获取详细错误信息。",
+    "If the function fails, the return value is NULL. To get extended error information, call GetLastError.": "失败时返回 `NULL`，调用 `GetLastError` 可获取详细错误信息。",
+    "The method returns an HRESULT. Possible values include, but are not limited to, those in the following table. Return code Description S_OK The method succeeded.": "此方法返回 `HRESULT`。`S_OK` 表示调用成功，也可能返回其他状态码。",
+    "This method may also return error values. See Return Values for more details. Return code Description S_OK The method was successful.": "`S_OK` 表示调用成功。此方法也可能返回错误值，详见返回值说明。"
+  },
+  "articles": {
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-vslcreatesecuresection": {
+      "returns": "原文尚未提供返回值说明。"
+    },
+    "win32/api/memoryapi/nf-memoryapi-virtualalloc": {
+      "description": "在调用进程的虚拟地址空间中保留或提交一段内存，也可更改这段内存的页面状态。新分配的内存会自动清零。\n\n要在其他进程中分配内存，请使用 `VirtualAllocEx`。",
+      "fields": {
+        "lpAddress": "请求的起始地址。传入 `NULL` 时由系统选择地址。保留内存时，系统将地址向下对齐到分配粒度的整数倍。提交已保留的内存时，系统将地址向下对齐到页边界。可用 `GetSystemInfo` 查询页大小和分配粒度。\n\n若地址位于尚未初始化的 enclave 内，对应页必须尚未提交。系统会分配一个全零页，该页不参与 SGX 的 EEXTEND 度量。对于已初始化的 enclave，SGX1 会返回 `ERROR_INVALID_ADDRESS`，SGX2 则要求 enclave 接受新分配的页。",
+        "dwSize": "区域大小，单位为字节。若 `lpAddress` 为 `NULL`，系统将大小向上取整到页大小的整数倍。若指定了起始地址，则分配范围覆盖与请求区间相交的所有页。例如，两个字节分处页边界两侧时，会分配两页。",
+        "flAllocationType": "内存分配类型。\n\n- `MEM_COMMIT`（0x1000）提交已保留的页，首次访问新提交的页时其内容为零。指定地址的区域必须已保留，也可以同时指定 `MEM_RESERVE`。再次提交已提交的页不会导致调用失败。\n- `MEM_RESERVE`（0x2000）保留进程虚拟地址范围，暂不分配物理内存或分页文件空间。\n- `MEM_RESET`（0x80000）表示不再需要原数据。不能与其他标志组合，也不保证内存清零。\n- `MEM_RESET_UNDO`（0x1000000）尝试撤销之前成功执行的 `MEM_RESET`。成功表示原内容完整，失败表示至少部分内容已清零。\n\n其他标志包括 `MEM_LARGE_PAGES`、`MEM_PHYSICAL`、`MEM_TOP_DOWN` 和 `MEM_WRITE_WATCH`。使用大页时必须同时指定保留和提交，大小和对齐需满足大页要求。",
+        "flProtect": "页面保护属性。提交页面时指定相应的内存保护常量，例如 `PAGE_READWRITE`。为 enclave 动态分配内存时须使用 `PAGE_READWRITE` 或 `PAGE_EXECUTE_READWRITE`。"
+      },
+      "returns": "成功时返回所分配页面区域的基址。失败时返回 `NULL`，可调用 `GetLastError` 获取详细错误信息。",
+      "remarks": "页面可以处于空闲、已保留或已提交状态。可以先保留整个区域，再按需提交其中的页。指定地址时，整个范围的页面状态都必须与请求的操作兼容，否则调用失败且不分配任何页面。\n\n可用 `VirtualFree` 撤销提交或释放保留区域。动态生成代码时，用 `VirtualProtect` 设置执行权限，并在代码写入后调用 `FlushInstructionCache` 保证指令缓存一致性。"
+    },
+    "win32/api/memoryapi/nf-memoryapi-virtualfree": {
+      "description": "在调用进程的虚拟地址空间中撤销对页面的提交、释放保留区域，或同时执行两项操作。",
+      "fields": {
+        "lpAddress": "要处理的区域起始地址。使用 `MEM_RELEASE` 时，必须传入最初保留区域时 `VirtualAlloc` 返回的基址。",
+        "dwSize": "区域大小，单位为字节。使用 `MEM_RELEASE` 时必须为 0，这会释放整个保留区域。撤销提交时，操作覆盖与指定字节范围相交的全部页面。",
+        "dwFreeType": "`MEM_DECOMMIT` 撤销提交并保留虚拟地址范围。`MEM_RELEASE` 释放整个保留区域，系统会先撤销仍已提交的页面。"
+      },
+      "returns": "成功时返回非零值。失败时返回零，调用 `GetLastError` 可获取详细错误信息。"
+    },
+    "win32/api/errhandlingapi/nf-errhandlingapi-getlasterror": {
+      "description": "读取调用线程最近一次错误的代码。每个线程独立维护自己的错误状态。",
+      "returns": "调用线程的上一个错误代码。具体含义取决于先前调用的函数。",
+      "remarks": "当某个函数的返回值表明需要查询错误时，请立即调用 `GetLastError`。后续调用即使成功也可能覆盖该值。"
+    },
+    "win32/api/errhandlingapi/nf-errhandlingapi-setlasterror": {
+      "description": "设置调用线程的上一个错误代码。",
+      "fields": {
+        "dwErrCode": "要保存在线程中的错误代码。"
+      }
+    },
+    "win32/api/synchapi/nf-synchapi-sleep": {
+      "description": "让当前线程在指定的时间内暂停执行。",
+      "fields": {
+        "dwMilliseconds": "暂停时间，单位为毫秒。传入 0 会让出剩余时间片，如果没有其他就绪线程，则立即继续运行。传入 `INFINITE` 会无限期暂停。"
+      },
+      "remarks": "实际等待时间受系统时钟分辨率和调度影响。等待结束时线程转为就绪状态，未必会立即获得处理器。"
+    },
+    "windows-hardware/drivers/ddi/ntddk/nf-ntddk-kegetcurrentprocessornumberex": {
+      "description": "获取调用线程当前所在逻辑处理器的系统范围索引，并可同时取得其处理器组和组内编号。",
+      "fields": {
+        "ProcNumber": "可选输出参数，指向接收处理器组和组内编号的 `PROCESSOR_NUMBER`。不需要这些信息时传入 `NULL`。"
+      },
+      "returns": "当前逻辑处理器在整个系统中的从零开始的索引。"
+    },
+    "windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmsecurevirtualmemory": {
+      "description": "保护一段用户虚拟地址范围，防止它被释放或被改为比指定模式更严格的页保护。",
+      "fields": {
+        "Address": "要保护的用户虚拟地址范围的起始地址。",
+        "Size": "要保护的范围大小，单位为字节。",
+        "ProbeMode": "保护期间必须保留的访问权限。指定 `PAGE_READWRITE` 时，该范围必须始终可读写，不能改为 `PAGE_NOACCESS` 或 `PAGE_READONLY`。指定 `PAGE_READONLY` 时，该范围必须始终可读，不能改为 `PAGE_NOACCESS`，但可以增加写权限。"
+      },
+      "returns": "成功时返回一个不透明的句柄，仅可传给 `MmUnsecureVirtualMemory`。失败时返回 `NULL`。",
+      "remarks": "进程退出时，系统会自动解除保护。若要提前解除，必须在原进程退出前，在该进程的上下文中调用 `MmUnsecureVirtualMemory`。驱动程序可以保留进程引用，稍后通过 `KeStackAttachProcess` 切换上下文。可通过进程通知回调或取消挂起的 IRP 得知进程正在退出。\n\n该例程只能防止因页面访问权限不足而引发的异常，无法防止分页文件读取失败等其他异常。访问用户内存时仍须用 `try/except` 捕获异常。Microsoft 建议驱动程序避免使用此例程。"
+    },
+    "windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmsecurevirtualmemoryex": {
+      "description": "探测并保护指定的虚拟地址范围，防止它被删除或被施加更严格的页保护。",
+      "fields": {
+        "Address": "要保护的用户虚拟地址范围的起始地址。",
+        "Size": "要保护的范围大小，单位为字节。",
+        "ProbeMode": "保护期间必须保留的访问权限。指定 `PAGE_READWRITE` 时，该范围必须始终可读写，不能改为 `PAGE_NOACCESS` 或 `PAGE_READONLY`。指定 `PAGE_READONLY` 时，该范围必须始终可读，不能改为 `PAGE_NOACCESS`，但可以增加写权限。",
+        "Flags": "可组合使用以下标志。\n\n- `MM_SECURE_EXCLUSIVE` 仅当整个虚拟地址描述符（VAD）上没有其他此类保护时才成功。\n- `MM_SECURE_NO_CHANGE` 禁止更改区域的页保护。进程退出时仍可删除该区域。\n- `MM_SECURE_USER_MODE_ONLY` 仅限制后续来自用户模式的页保护更改，内核模式调用不受此限制。\n- `MM_SECURE_NO_INHERIT` 克隆进程时，子进程的 VAD 不继承该保护。"
+      },
+      "returns": "成功时返回仅用于解除保护的句柄。如果页保护不允许、内存尚未提交或参数无效，则返回 `NULL`。",
+      "remarks": "若要完全禁止更改视图的页保护，请使用此例程并指定 `MM_SECURE_NO_CHANGE`。将返回的句柄传给 `MmUnsecureVirtualMemory` 可解除保护。"
+    },
+    "windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmunsecurevirtualmemory": {
+      "description": "解除对指定虚拟地址范围的保护。",
+      "fields": {
+        "SecureHandle": "保护该地址范围时由 `MmSecureVirtualMemory` 或 `MmSecureVirtualMemoryEx` 返回的句柄。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmallocatecontiguousmemory": {
+      "description": "在指定物理地址上限以内分配物理连续的非分页内存。",
+      "fields": {
+        "NumberOfBytes": "要分配的字节数。",
+        "HighestAcceptableAddress": "分配范围允许使用的最高物理地址，包含该地址。"
+      },
+      "returns": "成功时返回分配区域的基虚拟地址，无法满足请求时返回 `NULL`。",
+      "remarks": "该区域按页对齐，映射到连续的系统虚拟地址。只能访问请求的字节数，向用户模式公开前须初始化内存。物理连续内存的分配成本较高，应避免频繁分配。用完后调用 `MmFreeContiguousMemory` 释放。"
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-mmallocatecontiguousmemory": {
+      "description": "在指定物理地址上限以内分配物理连续的非分页内存。",
+      "fields": {
+        "NumberOfBytes": "要分配的字节数。",
+        "HighestAcceptableAddress": "分配范围允许使用的最高物理地址，包含该地址。"
+      },
+      "returns": "成功时返回分配区域的基虚拟地址，无法满足请求时返回 `NULL`。",
+      "remarks": "该区域按页对齐，映射到连续的系统虚拟地址。只能访问请求的字节数，向用户模式公开前须初始化内存。物理连续内存的分配成本较高，应避免频繁分配。用完后调用 `MmFreeContiguousMemory` 释放。"
+    },
+    "windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmallocatecontiguousmemoryspecifycache": {
+      "description": "在指定地址范围内分配物理连续的非分页内存，并指定缓存方式。",
+      "fields": {
+        "NumberOfBytes": "要分配的字节数。",
+        "LowestAcceptableAddress": "分配范围允许使用的最低物理地址，包含该地址。",
+        "HighestAcceptableAddress": "分配范围允许使用的最高物理地址，包含该地址。",
+        "BoundaryAddressMultiple": "缓冲区不得跨越该值的整数倍所对应的物理地址边界。该值必须是 2 的幂，传入 0 表示没有此限制。",
+        "CacheType": "指定映射缓存方式的 `MEMORY_CACHING_TYPE` 值。"
+      },
+      "returns": "成功时返回分配区域的基虚拟地址，无法满足请求时返回 `NULL`。",
+      "remarks": "该区域按页对齐，映射到连续的系统虚拟地址。只能访问请求的字节数，向用户模式公开前须初始化内存。物理连续内存的分配成本较高，应避免频繁分配。用完后调用 `MmFreeContiguousMemory` 释放。"
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-mmallocatecontiguousmemoryspecifycache": {
+      "description": "在指定地址范围内分配物理连续的非分页内存，并指定缓存方式。",
+      "fields": {
+        "NumberOfBytes": "要分配的字节数。",
+        "LowestAcceptableAddress": "分配范围允许使用的最低物理地址，包含该地址。",
+        "HighestAcceptableAddress": "分配范围允许使用的最高物理地址，包含该地址。",
+        "BoundaryAddressMultiple": "缓冲区不得跨越该值的整数倍所对应的物理地址边界。该值必须是 2 的幂，传入 0 表示没有此限制。",
+        "CacheType": "指定映射缓存方式的 `MEMORY_CACHING_TYPE` 值。"
+      },
+      "returns": "成功时返回分配区域的基虚拟地址，无法满足请求时返回 `NULL`。",
+      "remarks": "该区域按页对齐，映射到连续的系统虚拟地址。只能访问请求的字节数，向用户模式公开前须初始化内存。物理连续内存的分配成本较高，应避免频繁分配。用完后调用 `MmFreeContiguousMemory` 释放。"
+    },
+    "windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmallocatecontiguousmemoryspecifycachenode": {
+      "description": "分配物理连续的非分页内存，并指定缓存方式和首选 NUMA 节点。",
+      "fields": {
+        "NumberOfBytes": "要分配的字节数。",
+        "LowestAcceptableAddress": "分配范围允许使用的最低物理地址，包含该地址。",
+        "HighestAcceptableAddress": "分配范围允许使用的最高物理地址，包含该地址。",
+        "BoundaryAddressMultiple": "缓冲区不得跨越该值的整数倍所对应的物理地址边界。该值必须是 2 的幂，传入 0 表示没有此限制。",
+        "CacheType": "指定映射缓存方式的 `MEMORY_CACHING_TYPE` 值。",
+        "PreferredNode": "从 0 开始的 NUMA 节点编号。传入 `MM_ANY_NODE_OK` 由系统选择节点，否则指定节点无法满足分配要求时调用失败。"
+      },
+      "returns": "成功时返回分配区域的基虚拟地址，无法满足请求时返回 `NULL`。",
+      "remarks": "该区域按页对齐，映射到连续的系统虚拟地址。只能访问请求的字节数，向用户模式公开前须初始化内存。物理连续内存的分配成本较高，应避免频繁分配。用完后调用 `MmFreeContiguousMemory` 释放。"
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-mmallocatecontiguousmemoryspecifycachenode": {
+      "description": "分配物理连续的非分页内存，并指定缓存方式和首选 NUMA 节点。",
+      "fields": {
+        "NumberOfBytes": "要分配的字节数。",
+        "LowestAcceptableAddress": "分配范围允许使用的最低物理地址，包含该地址。",
+        "HighestAcceptableAddress": "分配范围允许使用的最高物理地址，包含该地址。",
+        "BoundaryAddressMultiple": "缓冲区不得跨越该值的整数倍所对应的物理地址边界。该值必须是 2 的幂，传入 0 表示没有此限制。",
+        "CacheType": "指定映射缓存方式的 `MEMORY_CACHING_TYPE` 值。",
+        "PreferredNode": "从 0 开始的 NUMA 节点编号。传入 `MM_ANY_NODE_OK` 由系统选择节点，否则指定节点无法满足分配要求时调用失败。"
+      },
+      "returns": "成功时返回分配区域的基虚拟地址，无法满足请求时返回 `NULL`。",
+      "remarks": "该区域按页对齐，映射到连续的系统虚拟地址。只能访问请求的字节数，向用户模式公开前须初始化内存。物理连续内存的分配成本较高，应避免频繁分配。用完后调用 `MmFreeContiguousMemory` 释放。"
+    },
+    "windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmallocatecontiguousnodememory": {
+      "description": "分配物理连续的非分页内存，并指定页保护和首选 NUMA 节点。",
+      "fields": {
+        "NumberOfBytes": "要分配的字节数。",
+        "LowestAcceptableAddress": "分配范围允许使用的最低物理地址，包含该地址。",
+        "HighestAcceptableAddress": "分配范围允许使用的最高物理地址，包含该地址。",
+        "BoundaryAddressMultiple": "缓冲区不得跨越该值的整数倍所对应的物理地址边界。该值必须是 2 的幂，传入 0 表示没有此限制。",
+        "Protect": "通常使用 `PAGE_READWRITE` 分配不可执行的可读写内存。只有确实需要执行权限时才改用 `PAGE_EXECUTE_READWRITE`。默认完全缓存，也可附加 `PAGE_NOCACHE` 或 `PAGE_WRITECOMBINE`，两者不能同时指定。",
+        "PreferredNode": "从 0 开始的 NUMA 节点编号。传入 `MM_ANY_NODE_OK` 由系统选择节点，否则指定节点无法满足分配要求时调用失败。"
+      },
+      "returns": "成功时返回分配区域的基虚拟地址，无法满足请求时返回 `NULL`。",
+      "remarks": "该区域按页对齐，映射到连续的系统虚拟地址。只能访问请求的字节数，向用户模式公开前须初始化内存。物理连续内存的分配成本较高，应避免频繁分配。用完后调用 `MmFreeContiguousMemory` 释放。"
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-mmallocatecontiguousnodememory": {
+      "description": "分配物理连续的非分页内存，并指定页保护和首选 NUMA 节点。",
+      "fields": {
+        "NumberOfBytes": "要分配的字节数。",
+        "LowestAcceptableAddress": "分配范围允许使用的最低物理地址，包含该地址。",
+        "HighestAcceptableAddress": "分配范围允许使用的最高物理地址，包含该地址。",
+        "BoundaryAddressMultiple": "缓冲区不得跨越该值的整数倍所对应的物理地址边界。该值必须是 2 的幂，传入 0 表示没有此限制。",
+        "Protect": "通常使用 `PAGE_READWRITE` 分配不可执行的可读写内存。只有确实需要执行权限时才改用 `PAGE_EXECUTE_READWRITE`。默认完全缓存，也可附加 `PAGE_NOCACHE` 或 `PAGE_WRITECOMBINE`，两者不能同时指定。",
+        "PreferredNode": "从 0 开始的 NUMA 节点编号。传入 `MM_ANY_NODE_OK` 由系统选择节点，否则指定节点无法满足分配要求时调用失败。"
+      },
+      "returns": "成功时返回分配区域的基虚拟地址，无法满足请求时返回 `NULL`。",
+      "remarks": "该区域按页对齐，映射到连续的系统虚拟地址。只能访问请求的字节数，向用户模式公开前须初始化内存。物理连续内存的分配成本较高，应避免频繁分配。用完后调用 `MmFreeContiguousMemory` 释放。"
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-mmallocatecontiguousmemoryex": {
+      "description": "分配物理连续的非分页内存，通过输出参数返回虚拟地址。",
+      "fields": {
+        "NumberOfBytes": "指向所请求分配大小的指针，单位为字节。",
+        "LowestAcceptableAddress": "分配范围允许使用的最低物理地址，包含该地址。",
+        "HighestAcceptableAddress": "分配范围允许使用的最高物理地址，包含该地址。",
+        "BoundaryAddressMultiple": "缓冲区不得跨越该值的整数倍所对应的物理地址边界。该值必须是 2 的幂，传入 0 表示没有此限制。",
+        "PreferredNode": "首选 NUMA 节点。",
+        "Protect": "映射的页保护属性，包括缓存方式。",
+        "PartitionObject": "可选的分区对象。省略时从系统分区分配物理内存。",
+        "Tag": "本次分配使用的标记。",
+        "Flags": "指定 `MM_ALLOCATE_CONTIGUOUS_MEMORY_FAST_ONLY` 时，仅尝试快速分配。若需长时间搜索或置换物理内存，则返回失败。",
+        "BaseAddress": "成功时接收分配区域的基虚拟地址。"
+      },
+      "returns": "返回表示分配结果的 `NTSTATUS` 状态码。",
+      "remarks": "必须用 `MmFreeContiguousMemory` 释放该内存。"
+    },
+    "windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmfreecontiguousmemory": {
+      "description": "释放先前分配的物理连续非分页内存。",
+      "fields": {
+        "BaseAddress": "分配时返回的基虚拟地址。"
+      },
+      "remarks": "驱动程序必须在卸载前释放所分配的连续内存。"
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-mmfreecontiguousmemory": {
+      "description": "释放先前分配的物理连续非分页内存。",
+      "fields": {
+        "BaseAddress": "分配时返回的基虚拟地址。"
+      },
+      "remarks": "驱动程序必须在卸载前释放所分配的连续内存。"
+    },
+    "windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmfreecontiguousmemoryspecifycache": {
+      "description": "释放通过 `MmAllocateContiguousMemorySpecifyCache` 分配的连续内存。",
+      "fields": {
+        "BaseAddress": "分配时返回的基虚拟地址。",
+        "NumberOfBytes": "最初请求分配的字节数。",
+        "CacheType": "分配时指定的缓存方式。"
+      },
+      "remarks": "基址、大小和缓存方式必须与原分配匹配。"
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-mmfreecontiguousmemoryspecifycache": {
+      "description": "释放通过 `MmAllocateContiguousMemorySpecifyCache` 分配的连续内存。",
+      "fields": {
+        "BaseAddress": "分配时返回的基虚拟地址。",
+        "NumberOfBytes": "最初请求分配的字节数。",
+        "CacheType": "分配时指定的缓存方式。"
+      },
+      "remarks": "基址、大小和缓存方式必须与原分配匹配。"
+    },
+    "windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmallocatenoncachedmemory": {
+      "description": "分配一段不使用缓存的非分页内存。",
+      "fields": {
+        "NumberOfBytes": "要分配的字节数。"
+      },
+      "returns": "成功时返回分配区域的基虚拟地址，无法满足请求时返回 `NULL`。",
+      "remarks": "系统虚拟地址连续且按页对齐，物理页不一定连续。只访问请求的字节范围，向用户模式公开前须初始化。用完后调用 `MmFreeNonCachedMemory` 释放。"
+    },
+    "windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmfreenoncachedmemory": {
+      "description": "释放由 `MmAllocateNonCachedMemory` 分配的非缓存内存。",
+      "fields": {
+        "BaseAddress": "分配时返回的基虚拟地址。",
+        "NumberOfBytes": "最初请求分配的字节数。"
+      },
+      "remarks": "卸载驱动程序之前须释放这些内存。"
+    },
+    "windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmgetphysicaladdress": {
+      "description": "查询有效的非分页虚拟地址对应的物理地址。",
+      "fields": {
+        "BaseAddress": "要转换的有效非分页虚拟地址。"
+      },
+      "returns": "返回该虚拟地址对应的物理地址。",
+      "remarks": "只要地址有效，就可在任何 IRQL 调用。不要用此例程获取 DMA 操作所需的地址。"
+    },
+    "windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmgetphysicalmemoryrangesex2": {
+      "description": "获取包含系统物理内存范围的非分页池内存块。",
+      "fields": {
+        "PartitionObject": "可选参数，指向要查询的分区对象。",
+        "Flags": "指定是否关注仅用于文件的范围，以及是否包含所有分区。"
+      },
+      "returns": "成功时返回内存块的虚拟地址，失败时返回 `NULL`。",
+      "remarks": "每项包含物理地址和页数，最后一项的两个值均为零。返回的是快照，实际内存配置随时可能因热插拔而改变。调用方负责释放内存块。"
+    },
+    "windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmisaddressvalid": {
+      "description": "检查读写指定的虚拟地址是否会引发缺页异常。",
+      "fields": {
+        "VirtualAddress": "要检查的非分页虚拟地址。调用方须保证该地址不会被换出或删除。"
+      },
+      "returns": "当前访问不会引发缺页异常时返回 `TRUE`，否则返回 `FALSE`。",
+      "remarks": "Microsoft 不建议使用此例程。即使返回 `TRUE`，除非内存已锁定或位于有效的非分页池内，否则后续访问仍可能发生异常。"
+    },
+    "windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmisthisanntassystem": {
+      "description": "判断系统是否运行服务器版本的 Windows。",
+      "returns": "服务器版本返回 `TRUE`，否则返回 `FALSE`。",
+      "remarks": "自 Windows XP 起此例程已过时。请使用 `RtlGetVersion` 或 `RtlVerifyVersionInfo`。"
+    },
+    "windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmlockpagablesectionbyhandle": {
+      "description": "用已有句柄将可分页的驱动程序映像节锁定在物理内存中。",
+      "fields": {
+        "ImageSectionHandle": "由 `MmLockPagableCodeSection` 或 `MmLockPagableDataSection` 返回的节句柄。"
+      },
+      "remarks": "锁定操作会增加引用计数。每次锁定都须对应一次 `MmUnlockPagableImageSection`。"
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-mmunlockpagableimagesection": {
+      "description": "解除对可分页映像节的一次锁定。",
+      "fields": {
+        "ImageSectionHandle": "锁定该代码节或数据节时取得的句柄。"
+      },
+      "remarks": "锁定计数减至零后，系统才可再次将该节换出。"
+    },
+    "windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmmapviewinsystemspace": {
+      "description": "将指定节的视图映射到系统地址空间。",
+      "fields": {
+        "Section": "指向要映射的节对象的指针。",
+        "MappedBase": "接收视图映射后的基址。",
+        "ViewSize": "输入要映射的大小，传入 0 表示映射整个节。返回时接收实际映射的大小。"
+      },
+      "returns": "返回表示映射结果的 `NTSTATUS` 状态码。"
+    },
+    "windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmunmapviewinsystemspace": {
+      "description": "从系统地址空间取消指定视图的映射。",
+      "fields": {
+        "MappedBase": "要取消映射的视图基址。"
+      },
+      "returns": "返回表示取消映射结果的 `NTSTATUS` 状态码。"
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-mmprobeandlockpages": {
+      "description": "探测缓冲区的访问权限，使相应页面驻留并锁定在内存中。",
+      "fields": {
+        "MemoryDescriptorList": "指向描述虚拟内存缓冲区的内存描述符列表（MDL）。锁定成功后，MDL 会更新为描述相应的物理页。",
+        "AccessMode": "探测参数时的访问模式，可为 `KernelMode` 或 `UserMode`。",
+        "Operation": "`IoReadAccess` 表示只读。`IoWriteAccess` 和 `IoModifyAccess` 等效，均表示可读写。"
+      },
+      "remarks": "必须在 `try/except` 中调用。若页面不允许请求的操作，可能引发 `STATUS_ACCESS_VIOLATION` 等异常。锁定保证物理页驻留，原虚拟地址的映射仍可能变化。每次成功锁定后都须调用一次 `MmUnlockPages`。 在解除锁定前不可用同一 MDL 再次锁定。不要对描述非分页池或已锁定页面的部分 MDL 再次执行此操作。"
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-mmprobeandlockselectedpages": {
+      "description": "探测选定的虚拟内存页，使其驻留并锁定在内存中。",
+      "fields": {
+        "MemoryDescriptorList": "指向描述虚拟内存缓冲区的内存描述符列表（MDL）。锁定成功后，MDL 会更新为描述相应的物理页。",
+        "AccessMode": "探测参数时的访问模式，可为 `KernelMode` 或 `UserMode`。",
+        "Operation": "`IoReadAccess` 表示只读。`IoWriteAccess` 和 `IoModifyAccess` 等效，均表示可读写。",
+        "SegmentArray": "指向包含待锁定虚拟内存页的缓冲区段数组。"
+      },
+      "remarks": "必须在 `try/except` 中调用。若页面不允许请求的操作，可能引发 `STATUS_ACCESS_VIOLATION` 等异常。锁定保证物理页驻留，原虚拟地址的映射仍可能变化。每次成功锁定后都须调用一次 `MmUnlockPages`。"
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-mmunlockpages": {
+      "description": "解除对 MDL 所描述的物理页的锁定。",
+      "fields": {
+        "MemoryDescriptorList": "描述先前锁定的页面的 MDL。"
+      },
+      "remarks": "若 MDL 还映射到系统地址空间，例程会先释放该映射，再解除锁定。"
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-mmprotectmdlsystemaddress": {
+      "description": "更改已映射的 MDL 所描述的内存范围的页保护。",
+      "fields": {
+        "MemoryDescriptorList": "描述目标内存范围的 MDL。",
+        "NewProtect": "指定 `PAGE_NOACCESS`（不可访问）、`PAGE_READONLY`（只读）、`PAGE_READWRITE`（读写）、`PAGE_EXECUTE`（仅执行）、`PAGE_EXECUTE_READ`（执行和读取）或 `PAGE_EXECUTE_READWRITE`（执行和读写）。"
+      },
+      "returns": "成功时返回 `STATUS_SUCCESS`。保护值无效时返回 `STATUS_INVALID_PAGE_PROTECTION`，MDL 尚未映射时返回 `STATUS_NOT_MAPPED_VIEW`。",
+      "remarks": "仅适用于已经建立映射的 MDL。"
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-probeforread": {
+      "description": "检查缓冲区是否位于用户地址空间内且起始地址满足对齐要求。",
+      "fields": {
+        "Address": "要检查的用户缓冲区起始地址。",
+        "Length": "缓冲区长度，单位为字节。为 0 时不检查地址或对齐方式。",
+        "Alignment": "起始地址须满足的对齐要求，单位为字节。"
+      },
+      "remarks": "必须在 `try/except` 中调用。范围超出用户地址空间时会引发 `STATUS_ACCESS_VIOLATION`，起始地址未对齐时会引发 `STATUS_DATATYPE_MISALIGNMENT`。其他线程随时可能改变映射或页保护，后续访问也须捕获异常。不要传入内核地址。"
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-probeforwrite": {
+      "description": "检查用户缓冲区的地址范围、起始地址对齐方式和写访问权限。",
+      "fields": {
+        "Address": "要检查的用户缓冲区起始地址。",
+        "Length": "缓冲区长度，单位为字节。为 0 时不检查地址或对齐方式。",
+        "Alignment": "起始地址须满足的对齐要求，单位为字节。"
+      },
+      "remarks": "新代码建议使用 `ProbeForRead`。此例程会写入每一页，开销较高，也不能保证稍后仍可写入。必须在 `try/except` 中调用。范围超出用户地址空间时会引发 `STATUS_ACCESS_VIOLATION`，起始地址未对齐时会引发 `STATUS_DATATYPE_MISALIGNMENT`。其他线程随时可能改变映射或页保护，后续访问也须捕获异常。不要传入内核地址。"
+    },
+    "win32/api/bcrypt/nf-bcrypt-bcryptaddcontextfunction": {
+      "description": "向已有 CNG 上下文支持的函数列表添加一个加密函数。后续 Windows 版本可能更改或不再提供此接口。"
+    },
+    "win32/api/bcrypt/nf-bcrypt-bcryptderivekeypbkdf2": {
+      "description": "使用 RFC 2898 定义的 PBKDF2 算法从哈希值派生密钥。"
+    },
+    "win32/api/bcrypt/nf-bcrypt-bcryptkeyderivation": {
+      "description": "使用显式提供的参数调用密钥派生函数（KDF）以派生密钥。"
+    },
+    "win32/api/ncrypt/nf-ncrypt-ncryptkeyderivation": {
+      "description": "使用显式提供的参数调用密钥派生函数（KDF）以派生密钥。",
+      "remarks": "调用此函数前，可在 `NCryptCreatePersistedKey` 中使用以下算法标识符。\n\n - BCRYPT_CAPI_KDF_ALGORITHM\n - BCRYPT_SP800108_CTR_HMAC_ALGORITHM\n - BCRYPT_SP80056A_CONCAT_ALGORITHM\n - BCRYPT_PBKDF2_ALGORITHM\n - BCRYPT_TLS1_1_KDF_ALGORITHM\n - BCRYPT_TLS1_2_KDF_ALGORITHM"
+    },
+    "win32/api/bcrypt/nf-bcrypt-bcryptregisterconfigchangenotify": {
+      "description": "创建用户模式下的 CNG 配置更改事件处理程序。自 Windows 10 起已弃用。"
+    },
+    "win32/api/bcrypt/nf-bcrypt-bcryptremovecontextfunction": {
+      "description": "从已有 CNG 上下文支持的函数列表移除一个加密函数。后续 Windows 版本可能更改或不再提供此接口。"
+    },
+    "win32/api/combaseapi/nf-combaseapi-cogettreatasclass": {
+      "description": "返回可模拟指定对象的对象类标识符（CLSID）。"
+    },
+    "win32/api/commdlg/nf-commdlg-getopenfilenamea": {
+      "description": "显示“打开”对话框，供用户选择要打开的文件。自 Windows Vista 起建议改用通用项对话框。"
+    },
+    "win32/api/commdlg/nf-commdlg-getopenfilenamew": {
+      "description": "显示“打开”对话框，供用户选择要打开的文件。自 Windows Vista 起建议改用通用项对话框。"
+    },
+    "win32/api/commdlg/nf-commdlg-getsavefilenamea": {
+      "description": "显示“另存为”对话框，供用户指定保存位置和文件名。自 Windows Vista 起建议改用通用项对话框。"
+    },
+    "win32/api/commdlg/nf-commdlg-getsavefilenamew": {
+      "description": "显示“另存为”对话框，供用户指定保存位置和文件名。自 Windows Vista 起建议改用通用项对话框。"
+    },
+    "win32/api/d3d12/ne-d3d12-d3d12_cull_mode": {
+      "description": "指定要剔除的三角形朝向。被剔除的三角形不会绘制。"
+    },
+    "win32/api/d3d12/ne-d3d12-d3d12_resource_states": {
+      "description": "定义描述资源当前用途的资源状态常量。",
+      "fields": {
+        "D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE": "等价于 `D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE`。"
+      }
+    },
+    "win32/api/dpa_dsa/nf-dpa_dsa-dpa_deleteallptrs": {
+      "description": "移除动态指针数组（DPA）的所有元素并相应缩小数组。后续 Windows 版本可能更改或不再提供此接口。"
+    },
+    "win32/api/dpa_dsa/nf-dpa_dsa-dpa_destroycallback": {
+      "description": "对动态指针数组（DPA）的每个元素调用 `pfnCB`，然后释放该数组。后续 Windows 版本可能更改或不再提供此接口。"
+    },
+    "win32/api/dwmapi/nf-dwmapi-dwmregisterthumbnail": {
+      "description": "在目标窗口与源窗口之间建立桌面窗口管理器（DWM）缩略图关联。"
+    },
+    "win32/api/dxgi/nf-dxgi-createdxgifactory": {
+      "description": "创建一个 DXGI 1.0 工厂，用于创建其他 DXGI 对象。"
+    },
+    "win32/api/fileapi/ne-fileapi-stream_info_levels": {
+      "description": "定义 `FindFirstStreamW` 返回数据的信息级别。"
+    },
+    "win32/api/fileapi/nf-fileapi-findclose": {
+      "description": "关闭由 `FindFirstFile`、`FindFirstFileEx`、`FindFirstFileNameW`、`FindFirstFileNameTransactedW`、`FindFirstFileTransacted`、`FindFirstStreamTransactedW` 或 `FindFirstStreamW` 打开的文件搜索句柄。"
+    },
+    "win32/api/fileapi/nf-fileapi-findnextvolumew": {
+      "description": "继续由 `FindFirstVolume` 启动的卷搜索，每次调用查找一个卷。"
+    },
+    "win32/api/winbase/nf-winbase-findnextvolumea": {
+      "description": "继续由 `FindFirstVolume` 启动的卷搜索，每次调用查找一个卷。"
+    },
+    "win32/api/fileapi/nf-fileapi-getdiskfreespacea": {
+      "description": "获取指定磁盘的信息，包括磁盘上的可用空间。"
+    },
+    "win32/api/fileapi/nf-fileapi-getdiskfreespacew": {
+      "description": "获取指定磁盘的信息，包括磁盘上的可用空间。"
+    },
+    "win32/api/fileapi/nf-fileapi-findnextstreamw": {
+      "description": "继续由 `FindFirstStreamW` 启动的数据流搜索。",
+      "fields": {
+        "lpFindStreamData": "指向接收数据流信息的 `WIN32_FIND_STREAM_DATA` 结构。"
+      }
+    },
+    "win32/api/fileapi/ns-fileapi-by_handle_file_information": {
+      "description": "保存通过 `GetFileInformationByHandle` 获取的文件信息。"
+    },
+    "win32/api/memoryapi/nf-memoryapi-getwritewatch": {
+      "description": "获取虚拟内存区域中被写入过的页面地址。由于页大小不同，基于 Itanium 的 64 位 Windows 不支持 32 位应用程序调用此函数。"
+    },
+    "win32/api/minwinbase/ns-minwinbase-overlapped_entry": {
+      "description": "保存 `GetQueuedCompletionStatusEx` 返回的完成信息。"
+    },
+    "win32/api/minwinbase/ne-minwinbase-findex_info_levels": {
+      "description": "定义 `FindFirstFileEx` 返回数据的信息级别。"
+    },
+    "win32/api/minwinbase/ne-minwinbase-findex_search_ops": {
+      "description": "指定 `FindFirstFileEx` 要执行的筛选类型。"
+    },
+    "win32/api/minwinbase/ne-minwinbase-get_fileex_info_levels": {
+      "description": "指定 `GetFileAttributesEx` 和 `GetFileAttributesTransacted` 返回数据的信息级别。"
+    },
+    "win32/api/mmeapi/nf-mmeapi-midioutshortmsg": {
+      "description": "向指定的 MIDI 输出设备发送一条短 MIDI 消息。"
+    },
+    "win32/api/mmiscapi/nf-mmiscapi-mmioflush": {
+      "description": "如果文件的 I/O 缓冲区已被修改，则将其内容写入磁盘。"
+    },
+    "win32/api/objbase/nf-objbase-stgopenasyncdocfileonifilllockbytes": {
+      "description": "在调用方提供的字节数组包装对象上打开已有的异步根存储对象。此函数已过时，仅用于兼容 Windows 2000 之前的版本。"
+    },
+    "win32/api/ole2/nf-ole2-olecreatemenudescriptor": {
+      "description": "创建并返回 OLE 菜单描述符，供 OLE 分派菜单消息时使用。"
+    },
+    "win32/api/oleauto/nf-oleauto-safearraygetrecordinfo": {
+      "description": "获取指定安全数组所含用户定义类型的 `IRecordInfo` 接口。"
+    },
+    "win32/api/oleauto/nf-oleauto-sysreallocstringlen": {
+      "description": "从原 `BSTR` 复制指定数量的字符来创建新的 `BSTR`，并释放原字符串。"
+    },
+    "win32/api/oleidl/ne-oleidl-olegetmoniker": {
+      "description": "控制 `IOleObject::GetMoniker` 和 `IOleClientSite::GetMoniker` 的行为。"
+    },
+    "win32/api/profileapi/nf-profileapi-queryperformancecounter": {
+      "description": "读取性能计数器的当前值，提供分辨率小于 1 微秒的高精度时间戳，可用于测量时间间隔。"
+    },
+    "win32/api/psapi/nf-psapi-getperformanceinfo": {
+      "description": "获取 `PERFORMANCE_INFORMATION` 结构所描述的系统性能数据。",
+      "fields": {
+        "cb": "`PERFORMANCE_INFORMATION` 结构的大小，单位为字节。"
+      }
+    },
+    "win32/api/rpcdce/nf-rpcdce-uuidisnil": {
+      "description": "检查指定 UUID 是否为全零 UUID。"
+    },
+    "win32/api/securitybaseapi/nf-securitybaseapi-getace": {
+      "description": "获取指向访问控制列表（ACL）中某个访问控制项（ACE）的指针。"
+    },
+    "win32/api/shellapi/nf-shellapi-extractassociatedicona": {
+      "description": "获取文件中作为资源存储的图标句柄，或与该文件关联的可执行文件中的图标句柄。"
+    },
+    "win32/api/shellapi/nf-shellapi-extractassociatediconw": {
+      "description": "获取文件中作为资源存储的图标句柄，或与该文件关联的可执行文件中的图标句柄。"
+    },
+    "win32/api/shellapi/nf-shellapi-extractassociatediconexa": {
+      "description": "获取文件或其关联的可执行文件中的图标句柄。从可执行文件提取图标时，还会返回图标 ID。后续 Windows 版本可能更改或不再提供此接口。"
+    },
+    "win32/api/shellapi/nf-shellapi-extractassociatediconexw": {
+      "description": "获取文件或其关联的可执行文件中的图标句柄。从可执行文件提取图标时，还会返回图标 ID。后续 Windows 版本可能更改或不再提供此接口。"
+    },
+    "win32/api/shlobj/nf-shlobj-getfilenamefrombrowse": {
+      "description": "显示“打开”对话框，供用户指定要打开的文件所在的驱动器、目录和文件名。后续 Windows 版本可能更改或不再提供此接口。"
+    },
+    "win32/api/shlobj/nf-shlobj-shopenpropsheetw": {
+      "description": "根据包含各属性页 CLSID 的注册表项列表创建并打开属性表。后续 Windows 版本可能更改或不再提供此接口。"
+    },
+    "win32/api/shlobj_core/nf-shlobj_core-pickicondlg": {
+      "description": "显示对话框，供用户从可执行文件或 DLL 等文件的嵌入资源中选择图标。后续 Windows 版本可能更改或不再提供此接口。"
+    },
+    "win32/api/shlobj_core/nf-shlobj_core-pifmgr_openproperties": {
+      "description": "打开与 MS-DOS 应用程序关联的 .pif 文件，返回该应用程序的属性句柄。后续 Windows 版本可能更改或不再提供此接口。"
+    },
+    "win32/api/shlobj_core/nf-shlobj_core-shfind_initmenupopup": {
+      "description": "获取经典样式“开始”菜单中“搜索”子菜单的 `IContextMenu` 实例。后续 Windows 版本可能更改或不再提供此接口。"
+    },
+    "win32/api/shlobj_core/nf-shlobj_core-shgetrealidl": {
+      "description": "将简单的项标识符列表指针（PIDL）转换为完整 PIDL。后续 Windows 版本可能更改或不再提供此接口。"
+    },
+    "win32/api/shlobj_core/nf-shlobj_core-shpropstgreadmultiple": {
+      "description": "封装 `IPropertyStorage::ReadMultiple`，以便对已弃用的属性集正确处理 ANSI 与 Unicode 之间的转换。后续 Windows 版本可能更改或不再提供此接口。"
+    },
+    "win32/api/shlobj_core/nf-shlobj_core-shpropstgwritemultiple": {
+      "description": "封装 `IPropertyStorage::WriteMultiple`，以便对已弃用的属性集正确处理 ANSI 与 Unicode 之间的转换。后续 Windows 版本可能更改或不再提供此接口。"
+    },
+    "win32/api/uxtheme/nf-uxtheme-bufferedpaintclear": {
+      "description": "清除缓冲区内的指定矩形，将区域内像素的 ARGB 分量全部设为零。"
+    },
+    "win32/api/winbase/ne-winbase-copyfile2_message_type": {
+      "description": "指定通过 `COPYFILE2_MESSAGE` 结构传给 `CopyFile2ProgressRoutine` 回调的消息类型。"
+    },
+    "win32/api/winbase/nf-winbase-getprocessdeppolicy": {
+      "description": "获取指定 32 位进程的数据执行保护（DEP）和 DEP-ATL thunk 模拟设置。Windows XP SP3 仅获取当前进程的设置。"
+    },
+    "win32/api/wincrypt/nf-wincrypt-certisvalidcrlforcertificate": {
+      "description": "检查指定证书如果被吊销，是否应列在给定的证书吊销列表（CRL）中。"
+    },
+    "win32/api/wincrypt/ns-wincrypt-crypt_timestamp_accuracy": {
+      "description": "供 `CRYPT_TIMESTAMP_INFO` 表示时间戳的时间偏差精度。"
+    },
+    "win32/api/wingdi/nf-wingdi-colorcorrectpalette": {
+      "description": "使用指定设备上下文中的 WCS 1.0 参数校正调色板条目。"
+    },
+    "win32/api/wingdi/nf-wingdi-getdibits": {
+      "description": "获取指定兼容位图的像素数据，按指定格式作为设备无关位图（DIB）复制到缓冲区。"
+    },
+    "win32/api/winhttp/ns-winhttp-winhttp_autoproxy_options": {
+      "description": "指示 `WinHttpGetProxyForUrl` 使用指定的代理自动配置脚本 URL，或自动检测该 URL。"
+    },
+    "win32/api/winnls/nf-winnls-getnlsversion": {
+      "description": "获取由区域设置标识符指定的 NLS 功能版本。仅面向 Windows Vista 及更高版本的应用程序应使用 `GetNLSVersionEx` 或传入 `NLSVERSIONINFOEX` 获取更多排序版本信息。"
+    },
+    "win32/api/winuser/nf-winuser-getmenuitemid": {
+      "description": "获取菜单位于指定位置的菜单项标识符。"
+    },
+    "win32/api/winuser/nf-winuser-getpointerdevicecursors": {
+      "description": "获取与指针设备的各个光标相对应的光标 ID。"
+    },
+    "win32/api/winuser/ns-winuser-trackmouseevent": {
+      "description": "供 `TrackMouseEvent` 跟踪鼠标指针离开窗口或在窗口上方停留达指定时长的事件。"
+    },
+    "win32/api/wtsapi32/ne-wtsapi32-wts_info_class": {
+      "description": "指定调用 `WTSQuerySessionInformation` 时要获取的会话信息类型。"
+    },
+    "windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltenumerateinstances": {
+      "description": "枚举给定微型筛选器驱动程序或卷上的微型筛选器实例。"
+    },
+    "windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltpropagateactivityidtothread": {
+      "description": "将微型筛选器回调数据中 IRP 的活动 ID 与当前线程关联。"
+    },
+    "windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltpurgefilenameinformationcache": {
+      "description": "从筛选器管理器的名称缓存中清除根据指定微型筛选器实例提供的名称生成的所有文件名信息结构。"
+    },
+    "windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltunloadfilter": {
+      "description": "卸载由微型筛选器驱动程序先前调用 `FltLoadFilter` 加载的辅助微型筛选器驱动程序。"
+    },
+    "windows-hardware/drivers/ddi/ntddk/nf-ntddk-halsetbusdatabyoffset": {
+      "description": "为具有公开标准接口的可动态配置 I/O 总线上的设备设置总线配置数据。仅在无法使用推荐的设备配置空间访问方式时使用此兼容接口。",
+      "fields": {
+        "BusNumber": "系统分配的总线编号，从 0 开始。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntifs/ne-ntifs-fs_bpio_inflags": {
+      "description": "定义控制码 `FSCTL_MANAGE_BYPASS_IO` 使用的 BypassIO 输入标志。"
+    },
+    "windows-hardware/drivers/ddi/ntifs/ne-ntifs-fs_bpio_outflags": {
+      "description": "定义控制码 `FSCTL_MANAGE_BYPASS_IO` 使用的 BypassIO 输出标志。"
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-obopenobjectbypointer": {
+      "description": "打开由指针引用的对象，并返回该对象的句柄。"
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlcapturestackbacktrace": {
+      "description": "遍历调用栈并记录各栈帧的信息，以捕获堆栈回溯。"
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-exacquirespinlockexclusiveatdpclevel": {
+      "description": "当调用方已在 DPC 级别或更高 IRQL 运行时，以独占方式获取自旋锁。"
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-exacquirespinlocksharedatdpclevel": {
+      "description": "当调用方已在 DPC 级别或更高 IRQL 运行时，以共享方式获取自旋锁。"
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-iofreeirp": {
+      "description": "在调用方的 `IoCompletion` 例程中释放由调用方分配的 IRP。"
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-ioregisterdriverproxyendpoints": {
+      "description": "向 DriverProxy 扩展注册端点函数，仅用于驱动程序热替换 V1。新驱动程序应使用自动注册端点的 V2。",
+      "fields": {
+        "Count": "`EndpointInfo` 数组中的元素个数。",
+        "PhasedCallback": "可选参数，指向用于分阶段注册的回调函数。",
+        "Context": "传给 `PhasedCallback` 的可选上下文指针。"
+      }
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-keacquireinstackqueuedspinlockatdpclevel": {
+      "description": "当调用方已在 `DISPATCH_LEVEL` 或更高 IRQL 运行时，获取排队自旋锁。"
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-keareallapcsdisabled": {
+      "description": "检查调用线程是否位于受保护区域中，或运行在 `APC_LEVEL` 或更高的 IRQL，此时所有 APC 均被禁用。",
+      "returns": "调用线程位于受保护区域内或运行在 `APC_LEVEL` 或更高 IRQL 时返回 `TRUE`，否则返回 `FALSE`。"
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-kesrcuallocate": {
+      "description": "分配并初始化用于同步的可睡眠读复制更新（SRCU）分区。",
+      "returns": "成功时返回指向所分配的 SRCU 实例的指针，分配失败时返回 `NULL`。"
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-kesrcureadunlock": {
+      "description": "退出指定可睡眠读复制更新（SRCU）分区的读侧临界区。"
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-mmisdriversuspectforverifier": {
+      "description": "检查指定驱动程序对象所代表的驱动程序是否在驱动程序验证程序选定的验证列表中。"
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-pofxactivatecomponent": {
+      "description": "增加指定组件的激活引用计数。"
+    },
+    "windows-hardware/drivers/ddi/wdm/ns-wdm-driver_proxy_endpoint_information": {
+      "description": "包含驱动程序热替换 V1 注册的 DriverProxy 端点函数信息。新驱动程序应使用自动注册端点的 V2。"
+    },
+    "console/generateconsolectrlevent": {
+      "description": "向与调用进程共享同一控制台的控制台进程组发送指定的信号。"
+    },
+    "console/getlargestconsolewindowsize": {
+      "description": "根据当前字体和屏幕大小获取控制台窗口的最大尺寸。"
+    },
+    "console/readconsoleoutput": {
+      "description": "从控制台屏幕缓冲区的矩形区域读取字符及其颜色属性。"
+    },
+    "console/small-rect-str": {
+      "description": "定义矩形左上角和右下角的坐标。"
+    },
+    "win32/api/bcrypt/nf-bcrypt-bcryptderivekey": {
+      "fields": {
+        "pwszKDF": "指向以空字符结尾的 Unicode 字符串，标识要使用的密钥派生函数（KDF）。"
+      }
+    },
+    "win32/api/d3d11/nf-d3d11-d3d11createdevice": {
+      "fields": {
+        "pFeatureLevels": "指向 `D3D_FEATURE_LEVEL` 数组，按首选顺序列出要尝试的功能级别。"
+      }
+    },
+    "win32/api/d3d11/nf-d3d11-d3d11createdeviceandswapchain": {
+      "fields": {
+        "pFeatureLevels": "指向 `D3D_FEATURE_LEVEL` 数组，按首选顺序列出要尝试的功能级别。"
+      }
+    },
+    "win32/api/dwmapi/nf-dwmapi-dwmenablemmcss": {
+      "fields": {
+        "fEnableMMCSS": "传入 `TRUE` 让 DWM 参与 MMCSS 调度，传入 `FALSE` 则不参与或退出调度。"
+      }
+    },
+    "win32/api/dwmapi/nf-dwmapi-dwmmodifypreviousdxframeduration": {
+      "fields": {
+        "fRelative": "传入 `TRUE` 时，`cRefreshes` 是相对于当前值的增量。传入 `FALSE` 时使用绝对值。"
+      },
+      "returns": "始终返回 `S_OK`，即使 DWM 未运行也是如此。"
+    },
+    "win32/api/fileapi/nf-fileapi-comparefiletime": {
+      "fields": {
+        "lpFileTime1": "指向第一个文件时间的 `FILETIME` 结构。",
+        "lpFileTime2": "指向第二个文件时间的 `FILETIME` 结构。"
+      }
+    },
+    "win32/api/fileapi/nf-fileapi-findnextfilenamew": {
+      "fields": {
+        "hFindStream": "成功调用 `FindFirstFileNameW` 后返回的枚举句柄。"
+      }
+    },
+    "win32/api/fileapi/nf-fileapi-getfiletime": {
+      "fields": {
+        "lpCreationTime": "指向接收文件或目录创建日期和时间的 `FILETIME` 结构。不需要此信息时可传入 `NULL`。"
+      }
+    },
+    "win32/api/fileapi/nf-fileapi-localfiletimetofiletime": {
+      "fields": {
+        "lpLocalFileTime": "指向包含待转换的本地文件时间的 `FILETIME` 结构。"
+      }
+    },
+    "win32/api/fileapi/nf-fileapi-lockfile": {
+      "fields": {
+        "dwFileOffsetLow": "文件中锁定区域起始字节偏移量的低 32 位。"
+      }
+    },
+    "win32/api/imm/nf-imm-immsetopenstatus": {
+      "fields": {
+        "BOOL": "输入法打开时为 `TRUE`，关闭时为 `FALSE`。"
+      }
+    },
+    "win32/api/jobapi/nf-jobapi-isprocessinjob": {
+      "fields": {
+        "Result": "接收检查结果。进程在作业中运行时为 `TRUE`，否则为 `FALSE`。"
+      }
+    },
+    "win32/api/lmaccess/nf-lmaccess-netvalidatepasswordpolicy": {
+      "fields": {
+        "ValidationType": "要执行的密码验证类型，可选身份验证、密码更改或密码重置。"
+      }
+    },
+    "win32/api/lmjoin/nf-lmjoin-netgetjoininformation": {
+      "fields": {
+        "BufferType": "接收指定计算机的加入状态，包括未知、未加入、加入工作组或加入域。"
+      }
+    },
+    "win32/api/mmiscapi/nf-mmiscapi-mmiorenamea": {
+      "fields": {
+        "pszFileName": "指向包含待重命名文件名称的字符串。"
+      }
+    },
+    "win32/api/mmiscapi/nf-mmiscapi-mmiorenamew": {
+      "fields": {
+        "pszFileName": "指向包含待重命名文件名称的字符串。"
+      }
+    },
+    "win32/api/namedpipeapi/nf-namedpipeapi-callnamedpipew": {
+      "fields": {
+        "lpNamedPipeName": "管道名称。"
+      }
+    },
+    "win32/api/winbase/nf-winbase-callnamedpipea": {
+      "fields": {
+        "lpNamedPipeName": "管道名称。"
+      }
+    },
+    "win32/api/ncrypt/nf-ncrypt-ncryptderivekey": {
+      "fields": {
+        "pwszKDF": "指向以空字符结尾的 Unicode 字符串，标识要使用的密钥派生函数（KDF）。"
+      }
+    },
+    "win32/api/netioapi/nf-netioapi-convertinterfaceluidtonamea": {
+      "fields": {
+        "InterfaceName": "接收接口名称的缓冲区，名称为以空字符结尾的 ANSI 字符串。"
+      }
+    },
+    "win32/api/oleauto/nf-oleauto-safearraygetubound": {
+      "fields": {
+        "plUbound": "上界。"
+      }
+    },
+    "win32/api/processthreadsapi/nf-processthreadsapi-setthreadidealprocessorex": {
+      "fields": {
+        "lpIdealProcessor": "指向指定理想处理器编号的 `PROCESSOR_NUMBER` 结构。"
+      }
+    },
+    "win32/api/processtopologyapi/nf-processtopologyapi-setthreadgroupaffinity": {
+      "fields": {
+        "GroupAffinity": "指定线程的处理器组关联性的 `GROUP_AFFINITY` 结构。"
+      }
+    },
+    "win32/api/rpcdce/nf-rpcdce-rpcobjectinqtype": {
+      "fields": {
+        "ObjUuid": "指向要查询其关联类型 UUID 的对象 UUID。"
+      }
+    },
+    "win32/api/securitybaseapi/nf-securitybaseapi-allocatelocallyuniqueid": {
+      "fields": {
+        "Luid": "指向接收已分配 LUID 的 `LUID` 结构。"
+      }
+    },
+    "win32/api/securitybaseapi/nf-securitybaseapi-getcachedsigninglevel": {
+      "fields": {
+        "Thumbprint": "指向指纹数据的指针。"
+      }
+    },
+    "win32/api/setupapi/nf-setupapi-setupdiinstallclassa": {
+      "fields": {
+        "InfFileName": "指向包含 INF 文件名的以空字符结尾的字符串。"
+      }
+    },
+    "win32/api/setupapi/nf-setupapi-setupdiinstallclassw": {
+      "fields": {
+        "InfFileName": "指向包含 INF 文件名的以空字符结尾的字符串。"
+      }
+    },
+    "win32/api/setupapi/nf-setupapi-setupdiinstalldevice": {
+      "fields": {
+        "DeviceInfoSet": "本机设备信息集的句柄，其中包含代表待安装设备的设备信息元素。"
+      }
+    },
+    "win32/api/setupapi/nf-setupapi-setupdiregisterdeviceinfo": {
+      "fields": {
+        "CompareProc": "用于检测重复设备的比较回调函数指针。"
+      }
+    },
+    "win32/api/setupapi/nf-setupapi-setupdiremovedevice": {
+      "fields": {
+        "DeviceInfoSet": "本机设备信息集的句柄，其中包含代表待移除设备的设备信息元素。"
+      }
+    },
+    "win32/api/setupapi/nf-setupapi-setupqueryinforiginalfileinformationa": {
+      "fields": {
+        "OriginalFileInfo": "指向接收原始 INF 文件名和目录文件名的 `SP_ORIGINAL_FILE_INFO` 结构。"
+      }
+    },
+    "win32/api/setupapi/nf-setupapi-setupqueryinforiginalfileinformationw": {
+      "fields": {
+        "OriginalFileInfo": "指向接收原始 INF 文件名和目录文件名的 `SP_ORIGINAL_FILE_INFO` 结构。"
+      }
+    },
+    "win32/api/setupapi/nf-setupapi-setupqueuecopya": {
+      "fields": {
+        "SourceFilename": "指向以空字符结尾的字符串，指定源文件的文件名部分。"
+      }
+    },
+    "win32/api/setupapi/nf-setupapi-setupqueuecopyw": {
+      "fields": {
+        "SourceFilename": "指向以空字符结尾的字符串，指定源文件的文件名部分。"
+      }
+    },
+    "win32/api/setupapi/nf-setupapi-setupqueuedefaultcopya": {
+      "fields": {
+        "SourceFilename": "指向以空字符结尾的字符串，指定要复制的源文件名。"
+      }
+    },
+    "win32/api/setupapi/nf-setupapi-setupqueuedefaultcopyw": {
+      "fields": {
+        "SourceFilename": "指向以空字符结尾的字符串，指定要复制的源文件名。"
+      }
+    },
+    "win32/api/shellapi/nf-shellapi-doenvironmentsubsta": {
+      "fields": {
+        "pszSrc": "指向以空字符结尾的源字符串，其中可包含对环境变量的引用。"
+      }
+    },
+    "win32/api/shellapi/nf-shellapi-doenvironmentsubstw": {
+      "fields": {
+        "pszSrc": "指向以空字符结尾的源字符串，其中可包含对环境变量的引用。"
+      }
+    },
+    "win32/api/sysinfoapi/nf-sysinfoapi-getsystemwindowsdirectorya": {
+      "fields": {
+        "uSize": "`lpBuffer` 指定的缓冲区最大容量，单位为 `TCHAR`。"
+      }
+    },
+    "win32/api/sysinfoapi/nf-sysinfoapi-getsystemwindowsdirectoryw": {
+      "fields": {
+        "uSize": "`lpBuffer` 指定的缓冲区最大容量，单位为 `TCHAR`。"
+      }
+    },
+    "win32/api/sysinfoapi/nf-sysinfoapi-setcomputernameexw": {
+      "fields": {
+        "lpBuffer": "新名称，不能包含控制字符，也不能以空格开头或结尾。"
+      }
+    },
+    "win32/api/sysinfoapi/nf-sysinfoapi-setcomputernameexa": {
+      "fields": {
+        "lpBuffer": "新名称，不能包含控制字符，也不能以空格开头或结尾。"
+      }
+    },
+    "win32/api/timezoneapi/nf-timezoneapi-filetimetosystemtime": {
+      "fields": {
+        "lpSystemTime": "指向接收转换后文件时间的 `SYSTEMTIME` 结构。"
+      }
+    },
+    "win32/api/winbase/nf-winbase-checknamelegaldos8dot3a": {
+      "fields": {
+        "pbNameLegal": "调用成功时指示文件名是否为有效的 8.3 格式 FAT 文件名。"
+      }
+    },
+    "win32/api/winbase/nf-winbase-checknamelegaldos8dot3w": {
+      "fields": {
+        "pbNameLegal": "调用成功时指示文件名是否为有效的 8.3 格式 FAT 文件名。"
+      }
+    },
+    "win32/api/winbase/nf-winbase-muldiv": {
+      "fields": {
+        "nNumber": "被乘数。",
+        "nNumerator": "乘数。",
+        "nDenominator": "用于除以乘积的除数。"
+      }
+    },
+    "win32/api/wincrypt/nf-wincrypt-certcreatectlentryfromcertificatecontextproperties": {
+      "fields": {
+        "rgOptAttr": "指向要添加到 CTL 的 `CRYPT_ATTRIBUTE` 属性数组。"
+      }
+    },
+    "win32/api/wincrypt/nf-wincrypt-certremoveenhancedkeyusageidentifier": {
+      "fields": {
+        "pCertContext": "指向要移除用途标识符 OID 的证书的 `CERT_CONTEXT` 结构。"
+      }
+    },
+    "win32/api/wincrypt/nf-wincrypt-certverifyrevocation": {
+      "fields": {
+        "dwEncodingType": "使用的编码类型。支持 `X509_ASN_ENCODING` 和 `PKCS_7_ASN_ENCODING`，两者可按位或组合。"
+      }
+    },
+    "win32/api/wincrypt/nf-wincrypt-cryptgetoidfunctionvalue": {
+      "fields": {
+        "dwEncodingType": "要匹配的编码类型。支持 `X509_ASN_ENCODING` 和 `PKCS_7_ASN_ENCODING`，两者可按位或组合。"
+      }
+    },
+    "win32/api/wincrypt/nf-wincrypt-cryptinstalloidfunctionaddress": {
+      "fields": {
+        "cFuncEntry": "`rgFuncEntry` 数组的元素个数。"
+      }
+    },
+    "win32/api/wincrypt/nf-wincrypt-cryptmemfree": {
+      "fields": {
+        "pv": "指向要释放的缓冲区。"
+      }
+    },
+    "win32/api/wincrypt/nf-wincrypt-pfximportcertstore": {
+      "fields": {
+        "pPFX": "指向包含 PFX 数据包的 `CRYPT_DATA_BLOB` 结构。"
+      }
+    },
+    "win32/api/winefs/nf-winefs-encryptiondisable": {
+      "fields": {
+        "DirPath": "要启用或禁用加密的目录名。"
+      }
+    },
+    "win32/api/wingdi/nf-wingdi-createbitmap": {
+      "fields": {
+        "lpBits": "指向设置矩形像素区域颜色的颜色数据数组。各扫描行须按字对齐。"
+      }
+    },
+    "win32/api/wingdi/nf-wingdi-createfonta": {
+      "fields": {
+        "cHeight": "字体字符单元格或字符本身的高度，单位为逻辑单位。正值匹配单元格高度，负值的绝对值匹配字符高度，零由系统选择。"
+      }
+    },
+    "win32/api/wingdi/nf-wingdi-createfontw": {
+      "fields": {
+        "cHeight": "字体字符单元格或字符本身的高度，单位为逻辑单位。正值匹配单元格高度，负值的绝对值匹配字符高度，零由系统选择。"
+      }
+    },
+    "win32/api/winsock2/nf-winsock2-connect": {
+      "fields": {
+        "name": "指向包含目标连接地址的 `sockaddr` 结构。"
+      }
+    },
+    "win32/api/winsock2/nf-winsock2-setsockopt": {
+      "fields": {
+        "optval": "指向包含所请求选项值的缓冲区。"
+      }
+    },
+    "win32/api/winternl/nf-winternl-ntqueryinformationprocess": {
+      "fields": {
+        "ProcessInformation": "调用方提供的缓冲区，用于接收进程信息。"
+      }
+    },
+    "win32/api/winternl/nf-winternl-ntquerymultiplevaluekey": {
+      "fields": {
+        "ValueEntries": "指向包含待查询值名称的 `KEY_VALUE_ENTRY` 结构数组。"
+      }
+    },
+    "win32/api/winternl/nf-winternl-ntquerysysteminformation": {
+      "fields": {
+        "SystemInformationClass": "指定要查询的系统信息类别的 `SYSTEM_INFORMATION_CLASS` 枚举值。",
+        "SystemInformation": "接收系统信息的缓冲区，所需大小和布局取决于请求的信息类别。"
+      }
+    },
+    "win32/api/winuser/nf-winuser-releasedc": {
+      "fields": {
+        "hDC": "要释放的设备上下文句柄。"
+      }
+    },
+    "win32/api/ws2tcpip/nf-ws2tcpip-getaddrinfoexa": {
+      "fields": {
+        "lpCompletionRoutine": "可选回调函数指针，异步操作成功完成时调用。"
+      }
+    },
+    "win32/api/ws2tcpip/nf-ws2tcpip-getaddrinfoexw": {
+      "fields": {
+        "lpCompletionRoutine": "可选回调函数指针，异步操作成功完成时调用。"
+      }
+    },
+    "win32/api/wtsapi32/nf-wtsapi32-wtsvirtualchannelquery": {
+      "fields": {
+        "hChannelHandle": "由 `WTSVirtualChannelOpen` 打开的虚拟通道句柄。"
+      }
+    },
+    "win32/api/wtsapi32/nf-wtsapi32-wtsvirtualchannelread": {
+      "fields": {
+        "hChannelHandle": "由 `WTSVirtualChannelOpen` 打开的虚拟通道句柄。"
+      }
+    },
+    "win32/api/wtsapi32/nf-wtsapi32-wtsvirtualchannelwrite": {
+      "fields": {
+        "hChannelHandle": "由 `WTSVirtualChannelOpen` 打开的虚拟通道句柄。"
+      }
+    },
+    "windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltallocatecontext": {
+      "fields": {
+        "ContextType": "指示要分配哪种上下文的 `FLT_CONTEXT_TYPE` 值。"
+      }
+    },
+    "windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltcancellablewaitformultipleobjects": {
+      "fields": {
+        "WaitBlockArray": "当 `Count` 不超过 `THREAD_WAIT_OBJECTS` 时可传入 `NULL`，否则须提供包含至少 `Count` 个等待块的数组。"
+      }
+    },
+    "windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltcbdqinitialize": {
+      "fields": {
+        "CbdqInsertIo": "向可取消队列中插入 I/O 请求的回调例程。",
+        "CbdqRemoveIo": "从可取消队列中移除 I/O 请求的回调例程。",
+        "CbdqPeekNextIo": "查找队列中下一个匹配的 I/O 请求的回调例程。",
+        "CbdqAcquire": "获取队列锁的回调例程。",
+        "CbdqRelease": "释放队列锁的回调例程。",
+        "CbdqCompleteCanceledIo": "完成已取消的 I/O 请求的回调例程。"
+      }
+    },
+    "windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltcheckoplock": {
+      "fields": {
+        "WaitCompletionRoutine": "调用方提供的回调例程。若正在中断机会锁，则在中断完成时调用。",
+        "PrePostCallbackDataRoutine": "将 I/O 操作提交到工作队列时调用的回调例程。"
+      }
+    },
+    "windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltcheckoplockex": {
+      "fields": {
+        "WaitCompletionRoutine": "调用方提供的回调例程。若正在中断机会锁，则在中断完成时调用。",
+        "PrePostCallbackDataRoutine": "将 I/O 操作提交到工作队列时调用的回调例程。"
+      }
+    },
+    "windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltoplockbreakh": {
+      "fields": {
+        "WaitCompletionRoutine": "调用方提供的回调例程。若正在中断机会锁，则在中断完成时调用。",
+        "PrePostCallbackDataRoutine": "将 I/O 操作提交到工作队列时调用的回调例程。"
+      }
+    },
+    "windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltoplockbreaktonone": {
+      "fields": {
+        "WaitCompletionRoutine": "调用方提供的回调例程。若正在中断机会锁，则在中断完成时调用。",
+        "PrePostCallbackDataRoutine": "将 I/O 操作提交到工作队列时调用的回调例程。"
+      }
+    },
+    "windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltoplockbreaktononeex": {
+      "fields": {
+        "WaitCompletionRoutine": "调用方提供的回调例程。若正在中断机会锁，则在中断完成时调用。",
+        "PrePostCallbackDataRoutine": "将 I/O 操作提交到工作队列时调用的回调例程。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-_fsrtl_advanced_fcb_header-fsrtlcheckoplock": {
+      "fields": {
+        "CompletionRoutine": "调用方提供的回调例程。若正在中断机会锁，则在中断完成时调用。",
+        "PostIrpRoutine": "将 I/O 操作提交到工作队列时调用的回调例程。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-_fsrtl_advanced_fcb_header-fsrtlcheckoplockex": {
+      "fields": {
+        "CompletionRoutine": "调用方提供的回调例程。若正在中断机会锁，则在中断完成时调用。",
+        "PostIrpRoutine": "将 I/O 操作提交到工作队列时调用的回调例程。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-_fsrtl_advanced_fcb_header-fsrtlcheckoplockex2": {
+      "fields": {
+        "CompletionRoutine": "调用方提供的回调例程。若正在中断机会锁，则在中断完成时调用。",
+        "PostIrpRoutine": "将 I/O 操作提交到工作队列时调用的回调例程。",
+        "NotifyRoutine": "接收机会锁状态通知的可选回调例程。可传入 `NULL`。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-_fsrtl_advanced_fcb_header-fsrtlcheckupperoplock": {
+      "fields": {
+        "CompletionRoutine": "调用方提供的回调例程。若正在中断机会锁，则在中断完成时调用。",
+        "PrePendRoutine": "`FsRtlCheckUpperOplock` 即将返回 `STATUS_PENDING` 时调用的可选回调例程。可传入 `NULL`。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-_fsrtl_advanced_fcb_header-fsrtloplockbreakh": {
+      "fields": {
+        "CompletionRoutine": "调用方提供的回调例程。若正在中断机会锁，则在中断完成时调用。",
+        "PostIrpRoutine": "将 I/O 操作提交到工作队列时调用的回调例程。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-_fsrtl_advanced_fcb_header-fsrtloplockbreaktononeex": {
+      "fields": {
+        "CompletionRoutine": "调用方提供的回调例程。若正在中断机会锁，则在中断完成时调用。",
+        "PostIrpRoutine": "将 I/O 操作提交到工作队列时调用的回调例程。"
+      }
+    },
+    "windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltcompareinstancealtitudes": {
+      "fields": {
+        "Instance1": "指向第一个实例的指针。",
+        "Instance2": "指向第二个实例的指针。"
+      }
+    },
+    "windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltcreatecommunicationport": {
+      "fields": {
+        "ObjectAttributes": "指向指定对象属性的 `OBJECT_ATTRIBUTES` 结构。"
+      }
+    },
+    "windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltcreatemailslotfile": {
+      "fields": {
+        "ObjectAttributes": "指向已经初始化的 `OBJECT_ATTRIBUTES` 结构。",
+        "ReadTimeout": "读取操作等待邮件槽中出现消息的超时时间。相对超时用负整数表示，单位为 100 纳秒。"
+      }
+    },
+    "windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltdecodeparameters": {
+      "fields": {
+        "DesiredAccess": "接收此类 I/O 操作所需的访问类型，例如 `IoReadAccess`、`IoWriteAccess` 或 `IoModifyAccess`。"
+      }
+    },
+    "windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltflushbuffers2": {
+      "fields": {
+        "FlushType": "指定文件系统对文件执行的刷新类型。"
+      }
+    },
+    "windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltnotifyfilterchangedirectory": {
+      "fields": {
+        "TraverseCallback": "可选回调例程，在受监视的子目录发生更改时检查遍历权限。",
+        "FilterCallback": "可选回调例程，用于筛选要报告的目录更改。"
+      }
+    },
+    "windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltqueryeafile": {
+      "fields": {
+        "ReturnSingleEntry": "传入 `TRUE` 时仅返回一个扩展属性项。"
+      }
+    },
+    "windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltqueryinformationbyname": {
+      "fields": {
+        "ObjectAttributes": "指向指定对象属性的 `OBJECT_ATTRIBUTES` 结构。"
+      }
+    },
+    "windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltqueryquotainformationfile": {
+      "fields": {
+        "ReturnSingleEntry": "传入 `TRUE` 时仅返回一个配额信息项。"
+      }
+    },
+    "windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltqueuedeferredioworkitem": {
+      "fields": {
+        "WorkerRoutine": "调用方提供的工作项回调例程。"
+      }
+    },
+    "windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltqueuegenericworkitem": {
+      "fields": {
+        "WorkerRoutine": "调用方提供的工作例程。"
+      }
+    },
+    "windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltsetcancelcompletion": {
+      "fields": {
+        "CanceledCallback": "调用方提供的取消回调例程。"
+      }
+    },
+    "windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-flttagfileex": {
+      "fields": {
+        "DataBufferLength": "`DataBuffer` 所指缓冲区的大小，单位为字节。"
+      }
+    },
+    "windows-hardware/drivers/ddi/mdlapi/nf-mdlapi-ndisfreemdl": {
+      "fields": {
+        "Mdl": "指向要由 NDIS 释放的 MDL。"
+      }
+    },
+    "windows-hardware/drivers/ddi/nblapi/nf-nblapi-ndisallocateclonenetbufferlist": {
+      "fields": {
+        "NetBufferPoolHandle": "先前分配的 `NET_BUFFER` 结构池的句柄。"
+      }
+    },
+    "windows-hardware/drivers/ddi/nblapi/nf-nblapi-ndisallocatefragmentnetbufferlist": {
+      "fields": {
+        "NetBufferPool": "先前分配的 `NET_BUFFER` 结构池的句柄。"
+      }
+    },
+    "windows-hardware/drivers/ddi/nblapi/nf-nblapi-ndisallocatenetbuffer": {
+      "fields": {
+        "PoolHandle": "先前分配的 `NET_BUFFER` 结构池的句柄。"
+      }
+    },
+    "windows-hardware/drivers/ddi/nblapi/nf-nblapi-ndisallocatenetbufferlist": {
+      "fields": {
+        "PoolHandle": "先前分配的 `NET_BUFFER_LIST` 结构池的句柄。"
+      }
+    },
+    "windows-hardware/drivers/ddi/nblapi/nf-nblapi-ndisallocatenetbuffermdlanddata": {
+      "fields": {
+        "PoolHandle": "先前分配的 `NET_BUFFER` 结构池的句柄。"
+      },
+      "returns": "成功时返回指向 NDIS 所分配的 `NET_BUFFER` 结构的指针，失败时返回 `NULL`。"
+    },
+    "windows-hardware/drivers/ddi/nblapi/nf-nblapi-ndisallocatenetbufferpool": {
+      "fields": {
+        "Parameters": "指向指定缓冲区池参数的 `NET_BUFFER_POOL_PARAMETERS` 结构。"
+      }
+    },
+    "windows-hardware/drivers/ddi/nblapi/nf-nblapi-ndisallocatereassemblednetbufferlist": {
+      "fields": {
+        "DataOffsetDelta": "在重组后的 `NET_BUFFER` 中增加的已用数据空间大小，单位为字节。"
+      }
+    },
+    "windows-hardware/drivers/ddi/nblapi/nf-nblapi-ndisfreereassemblednetbufferlist": {
+      "fields": {
+        "ReassembledNetBufferList": "指向重组后的 `NET_BUFFER_LIST` 结构。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndisallocatecloneoidrequest": {
+      "fields": {
+        "OidRequest": "指向已有的 `NDIS_OID_REQUEST` 结构。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndiscanceloidrequest": {
+      "fields": {
+        "NdisBindingHandle": "由 `NdisOpenAdapterEx` 返回的绑定句柄。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndisoidrequest": {
+      "fields": {
+        "NdisBindingHandle": "由 `NdisOpenAdapterEx` 返回的绑定句柄。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndiscancelsendnetbufferlists": {
+      "fields": {
+        "NdisBindingHandle": "由 `NdisOpenAdapterEx` 返回的绑定句柄。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndisclopenaddressfamilyex": {
+      "fields": {
+        "NdisBindingHandle": "由 `NdisOpenAdapterEx` 返回的绑定句柄。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndisimgetbindingcontext": {
+      "fields": {
+        "NdisBindingHandle": "由 `NdisOpenAdapterEx` 返回的绑定句柄。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndiscmclosecallcomplete": {
+      "fields": {
+        "NdisPartyHandle": "指定多点虚拟连接中的参与方句柄。对于点对点连接，传入 `NULL`。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndiscmdispatchincomingcall": {
+      "fields": {
+        "NdisVcHandle": "标识虚拟连接（VC）的句柄。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndiscmdispatchincomingdropparty": {
+      "fields": {
+        "DropStatus": "指示移除此参与方的原因。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndiscmmodifycallqoscomplete": {
+      "fields": {
+        "NdisVcHandle": "虚拟连接（VC）句柄。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndisderegisterdeviceex": {
+      "fields": {
+        "NdisDeviceHandle": "由 `NdisRegisterDeviceEx` 返回的设备句柄。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndisderegisterprotocoldriver": {
+      "fields": {
+        "NdisProtocolHandle": "由 `NdisRegisterProtocolDriver` 返回的协议驱动程序句柄。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndisopenadapterex": {
+      "fields": {
+        "NdisProtocolHandle": "由 `NdisRegisterProtocolDriver` 返回的协议驱动程序句柄。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndisfdirectoidrequestcomplete": {
+      "fields": {
+        "NdisFilterHandle": "标识此筛选器模块的 NDIS 句柄。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndisfregisterfilterdriver": {
+      "fields": {
+        "DriverObject": "指向筛选器驱动程序的驱动程序对象。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndisfreecloneoidrequest": {
+      "fields": {
+        "Request": "指向要处理的 `NDIS_OID_REQUEST` 结构。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndisfreegenericobject": {
+      "fields": {
+        "NdisObject": "指向 `NDIS_GENERIC_OBJECT` 结构。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndisfreescattergatherlist": {
+      "fields": {
+        "WriteToDevice": "若分散/聚集列表用于向设备写入数据，则为 `TRUE`，否则为 `FALSE`。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndismallocateport": {
+      "fields": {
+        "NdisMiniportHandle": "NDIS 传给微型端口驱动程序的适配器句柄。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndismfreeport": {
+      "fields": {
+        "NdisMiniportHandle": "NDIS 传给微型端口驱动程序的适配器句柄。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndismgetbusdata": {
+      "fields": {
+        "NdisMiniportHandle": "NDIS 传给微型端口驱动程序的适配器句柄。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndismrestartcomplete": {
+      "fields": {
+        "MiniportAdapterHandle": "NDIS 传给微型端口驱动程序的适配器句柄。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndismsetbusdata": {
+      "fields": {
+        "NdisMiniportHandle": "NDIS 传给微型端口驱动程序的适配器句柄。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndismcooidrequestcomplete": {
+      "fields": {
+        "MiniportAdapterHandle": "NDIS 传给微型端口驱动程序的适配器句柄。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndismdirectoidrequestcomplete": {
+      "fields": {
+        "MiniportAdapterHandle": "NDIS 传给微型端口驱动程序的适配器句柄。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndismoidrequestcomplete": {
+      "fields": {
+        "MiniportAdapterHandle": "NDIS 传给微型端口驱动程序的适配器句柄。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndismconfigmsixtableentry": {
+      "fields": {
+        "NdisMiniportHandle": "NDIS 传给微型端口驱动程序的适配器句柄。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndismpausecomplete": {
+      "fields": {
+        "MiniportAdapterHandle": "NDIS 传给微型端口驱动程序的适配器句柄。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndismsetminiportattributes": {
+      "fields": {
+        "NdisMiniportHandle": "NDIS 传给微型端口驱动程序的适配器句柄。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndismregisterinterruptex": {
+      "fields": {
+        "MiniportAdapterHandle": "NDIS 传给微型端口驱动程序的适配器句柄。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndismresetcomplete": {
+      "fields": {
+        "_M": "NDIS 传给微型端口驱动程序的适配器句柄。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndismresetminiport": {
+      "fields": {
+        "MiniportAdapterHandle": "NDIS 传给微型端口驱动程序的适配器句柄。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndisifgetnetluidfrominterfaceindex": {
+      "fields": {
+        "ifIndex": "NDIS 为网络接口分配的接口索引。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndismfreenetbuffersglist": {
+      "fields": {
+        "NetBuffer": "指向与此操作关联的 `NET_BUFFER` 结构。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndismregisterdmachannel": {
+      "fields": {
+        "DmaDescription": "指向描述 DMA 配置的 `NDIS_DMA_DESCRIPTION` 结构。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndismregisterminiportdriver": {
+      "fields": {
+        "DriverObject": "指向微型端口驱动程序的驱动程序对象。",
+        "RegistryPath": "指向微型端口驱动程序收到的注册表路径。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndismregisterscattergatherdma": {
+      "fields": {
+        "DmaDescription": "指向描述分散/聚集 DMA 配置的 `NDIS_SG_DMA_DESCRIPTION` 结构。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndismsynchronizewithinterruptex": {
+      "fields": {
+        "SynchronizeContext": "指向由微型端口驱动程序定义的同步上下文。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndisreadconfiguration": {
+      "fields": {
+        "ConfigurationHandle": "先前打开的注册表项句柄。",
+        "ParameterType": "要读取的配置值的类型。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndiswriteconfiguration": {
+      "fields": {
+        "ConfigurationHandle": "先前打开的注册表项句柄。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndisreadnetworkaddress": {
+      "fields": {
+        "ConfigurationHandle": "打开配置时返回的句柄。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntddk/nf-ntddk-halgetbusdatabyoffset": {
+      "fields": {
+        "BusNumber": "系统分配的总线编号，从 0 开始。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntddk/nf-ntddk-ioreportdetecteddevice": {
+      "fields": {
+        "DriverObject": "指向检测到该设备的驱动程序的驱动程序对象。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntddk/nf-ntddk-ioreportrootdevice": {
+      "fields": {
+        "DriverObject": "指向检测到该设备的驱动程序的驱动程序对象。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntddk/nf-ntddk-iosetpartitioninformation": {
+      "fields": {
+        "DeviceObject": "指向代表该设备的设备对象。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntddk/nf-ntddk-iosetpartitioninformationex": {
+      "fields": {
+        "DeviceObject": "指向代表该设备的设备对象。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntddk/nf-ntddk-pssetloadimagenotifyroutine": {
+      "fields": {
+        "NotifyRoutine": "驱动程序实现的映像加载通知回调例程。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntddk/nf-ntddk-pssetloadimagenotifyroutineex": {
+      "fields": {
+        "NotifyRoutine": "驱动程序实现的映像加载通知回调例程。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlenumerategenerictable": {
+      "fields": {
+        "Restart": "传入 `TRUE` 从头开始枚举，传入 `FALSE` 继续上一次枚举。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlenumerategenerictableavl": {
+      "fields": {
+        "Restart": "传入 `TRUE` 从头开始枚举，传入 `FALSE` 继续上一次枚举。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-_fsrtl_advanced_fcb_header-fsrtlgetnextfilelock": {
+      "fields": {
+        "Restart": "传入 `TRUE` 从头开始枚举，传入 `FALSE` 继续上一次枚举。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlnextunicodeprefix": {
+      "fields": {
+        "Restart": "传入 `TRUE` 从头开始枚举，传入 `FALSE` 继续上一次枚举。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlenumerategenerictablelikeadirectory": {
+      "fields": {
+        "RestartKey": "决定枚举从何处开始或继续的值。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlenumerategenerictablewithoutsplaying": {
+      "fields": {
+        "RestartKey": "上一次枚举返回的元素地址。首次枚举时从头开始。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlenumerategenerictablewithoutsplayingavl": {
+      "fields": {
+        "RestartKey": "上一次枚举返回的元素地址。首次枚举时从头开始。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlinitializegenerictable": {
+      "fields": {
+        "CompareRoutine": "用于比较表中元素的回调例程入口。",
+        "AllocateRoutine": "用于分配表项内存的回调例程入口。",
+        "FreeRoutine": "用于释放表项内存的回调例程入口。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlinitializegenerictableavl": {
+      "fields": {
+        "CompareRoutine": "用于比较表中元素的回调例程入口。",
+        "AllocateRoutine": "用于分配表项内存的回调例程入口。",
+        "FreeRoutine": "用于释放表项内存的回调例程入口。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntddk/nf-ntddk-wheaadderrorsourcedevicedriver": {
+      "fields": {
+        "Configuration": "指向包含硬件错误源配置的结构。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-_fsrtl_advanced_fcb_header-fsrtlnotifyfilterchangedirectory": {
+      "fields": {
+        "TraverseCallback": "可选回调例程，在受监视的子目录发生更改时检查遍历权限。",
+        "FilterCallback": "可选回调例程，用于筛选要报告的目录更改。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-_fsrtl_advanced_fcb_header-fsrtlnotifyfullchangedirectory": {
+      "fields": {
+        "TraverseCallback": "可选回调例程，在受监视的子目录发生更改时检查遍历权限。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccdeferwrite": {
+      "fields": {
+        "PostRoutine": "缓存管理器调用此例程写入缓存文件。该例程可能在本次调用返回前立即执行。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccgetdirtypages": {
+      "fields": {
+        "DirtyPageRoutine": "处理脏页信息的回调例程。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccinitializecachemap": {
+      "fields": {
+        "FileSizes": "指向包含分配大小、文件大小和有效数据长度的 `CC_FILE_SIZES` 结构。",
+        "Callbacks": "指向从非分页池分配且包含缓存管理器回调入口的结构。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccregisterexternalcacheex": {
+      "fields": {
+        "FileObject": "指向要操作的文件对象。",
+        "ExternalCacheContext": "接收标识外部缓存的上下文。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccschedulereadahead": {
+      "fields": {
+        "FileObject": "指向要进行预读的文件的文件对象。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccschedulereadaheadex": {
+      "fields": {
+        "FileObject": "指向要进行预读的文件的文件对象。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccsetfilesizesex": {
+      "fields": {
+        "FileObject": "指向已缓存文件的文件对象。",
+        "FileSizes": "指向包含文件大小信息的 `CC_FILE_SIZES` 结构。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccsetloghandleforfile": {
+      "fields": {
+        "FlushToLsnRoutine": "刷新日志文件至指定日志序列号的回调例程。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlcancellablewaitformultipleobjects": {
+      "fields": {
+        "WaitBlockArray": "当 `Count` 不超过 `THREAD_WAIT_OBJECTS` 时可传入 `NULL`，否则须提供包含至少 `Count` 个等待块的数组。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlchangebackingfileobject": {
+      "fields": {
+        "NewFileObject": "操作系统将在内部引用并保存的新文件对象。",
+        "ChangeBackingType": "指定后备存储更改类型的 `FSRTL_CHANGE_BACKING_TYPE` 枚举值。",
+        "Flags": "保留供将来使用。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlcheckoplockforfsfiltercallback": {
+      "fields": {
+        "Flags": "要使用的 `OPLOCK_FLAG_*` 标志。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlissuedeviceiocontrol": {
+      "fields": {
+        "Flags": "为 IOCTL 请求设置的 IRP 标志。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlquerykerneleafile": {
+      "fields": {
+        "EaListLength": "若提供了扩展属性列表，指定 `EaList` 的字节长度。",
+        "LengthReturned": "接收实际返回的有效数据量。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-ioqueryfiledosdevicename": {
+      "fields": {
+        "ObjectNameInformation": "接收指向新分配的对象名称信息结构的指针。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-ioverifyvolume": {
+      "fields": {
+        "DeviceObject": "指向标识目标设备的 `DEVICE_OBJECT` 结构。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-keinitializequeue": {
+      "fields": {
+        "Queue": "指向由调用方提供存储空间的 `KQUEUE` 结构。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-keinsertheadqueue": {
+      "fields": {
+        "Queue": "指向已初始化的队列对象。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntqueryinformationbyname": {
+      "fields": {
+        "FileInformationClass": "指定文件信息类别的 `FILE_INFORMATION_CLASS` 值。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-obquerynamestring": {
+      "fields": {
+        "ObjectNameInfo": "指向调用方分配的对象名称信息缓冲区。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-poregistersystemstate": {
+      "fields": {
+        "StateHandle": "指向调用方提供的用于保存注册状态的缓冲区。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlgetacesbuffersize": {
+      "fields": {
+        "AcesBufferSize": "接收存储访问控制项（ACE）的缓冲区大小。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-seaccesscheckfromstate": {
+      "fields": {
+        "SecurityDescriptor": "指向待检查的 `SECURITY_DESCRIPTOR` 结构。",
+        "ClientTokenInformation": "可选参数，指向客户端令牌的访问信息。",
+        "DesiredAccess": "指定所请求权限的 `ACCESS_MASK` 值。",
+        "PreviouslyGrantedAccess": "表示先前已授予权限的 `ACCESS_MASK` 值。",
+        "Privileges": "指向接收所用特权的 `PRIVILEGE_SET` 结构。",
+        "GrantedAccess": "接收表示已授予权限的 `ACCESS_MASK` 值。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-seaccesscheckfromstateex": {
+      "fields": {
+        "SecurityDescriptor": "指向待检查的 `SECURITY_DESCRIPTOR` 结构。",
+        "DesiredAccess": "指定所请求权限的 `ACCESS_MASK` 值。",
+        "PreviouslyGrantedAccess": "表示先前已授予权限的 `ACCESS_MASK` 值。",
+        "Privileges": "指向接收所用特权的 `PRIVILEGE_SET` 结构。",
+        "GrantedAccess": "接收表示已授予权限的 `ACCESS_MASK` 值。",
+        "ClientToken": "可选参数，指向客户端访问令牌。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-selocateprocessimagename": {
+      "fields": {
+        "Process": "指向要获取名称的进程值。"
+      }
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-cmunregistercallback": {
+      "fields": {
+        "Cookie": "标识已注册回调例程的 `LARGE_INTEGER` 值。"
+      }
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-exdeletepagedlookasidelist": {
+      "fields": {
+        "Lookaside": "指向分页后备列表的 `PAGED_LOOKASIDE_LIST` 结构。"
+      }
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-exfreetopagedlookasidelist": {
+      "fields": {
+        "Lookaside": "指向分页后备列表的 `PAGED_LOOKASIDE_LIST` 结构。"
+      }
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-exinitializenpagedlookasidelist": {
+      "fields": {
+        "Allocate": "列表为空时用于分配新条目的回调函数指针。传入 `NULL` 使用默认分配例程。",
+        "Free": "列表已满时用于释放条目的回调函数指针。传入 `NULL` 使用默认释放例程。"
+      }
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-exinitializepagedlookasidelist": {
+      "fields": {
+        "Allocate": "列表为空时用于分配新条目的回调函数指针。传入 `NULL` 使用默认分配例程。",
+        "Free": "列表已满时用于释放条目的回调函数指针。传入 `NULL` 使用默认释放例程。"
+      }
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-exinitializeresourcelite": {
+      "fields": {
+        "Resource": "指向调用方提供的存储区，大小至少为 `sizeof(ERESOURCE)`。"
+      }
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-exnotifycallback": {
+      "fields": {
+        "Argument2": "传给回调例程的第二个参数 `Argument2`。"
+      }
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-exregistercallback": {
+      "fields": {
+        "CallbackFunction": "指向驱动程序实现的不可分页回调例程。"
+      }
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-exreleasefastmutex": {
+      "fields": {
+        "FastMutex": "指向要释放的快速互斥体。"
+      }
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-exreleasefastmutexunsafe": {
+      "fields": {
+        "FastMutex": "指向要释放的快速互斥体。"
+      }
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-exreleaseresourceandleavecriticalregion": {
+      "fields": {
+        "Resource": "指向要释放的资源，须与获取时使用的资源对象一致。"
+      }
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-iodriverproxycreatehotswappableworkerthread": {
+      "fields": {
+        "WorkerStartContext": "指向驱动程序代理热替换工作例程的启动上下文结构。"
+      }
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-iogetiommuinterfaceex": {
+      "fields": {
+        "Version": "指定要返回的 IOMMU 例程集的接口版本。",
+        "InterfaceOut": "指向接收 IOMMU 例程指针的 `DMA_IOMMU_INTERFACE_EX` 结构。"
+      }
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-ioqueueworkitem": {
+      "fields": {
+        "IoWorkItem": "指向由 `IoAllocateWorkItem` 分配或由 `IoInitializeWorkItem` 初始化的 `IO_WORKITEM`。"
+      }
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-ioqueueworkitemex": {
+      "fields": {
+        "IoWorkItem": "指向由 `IoAllocateWorkItem` 分配或由 `IoInitializeWorkItem` 初始化的 `IO_WORKITEM`。"
+      }
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-ioregisterplugplaynotification": {
+      "fields": {
+        "CallbackRoutine": "发生指定即插即用事件时调用的通知回调例程。"
+      }
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-ioreporttargetdevicechangeasynchronous": {
+      "fields": {
+        "Callback": "即插即用管理器完成处理后调用的可选回调例程。"
+      },
+      "returns": "此例程只接受自定义事件。若传入系统即插即用事件，则返回 `STATUS_INVALID_DEVICE_REQUEST`。"
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-iowmisetnotificationcallback": {
+      "fields": {
+        "Callback": "指向接收 WMI 通知的回调函数。"
+      }
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-keaddtriagedumpdatablock": {
+      "fields": {
+        "Address": "以 `ULONG_PTR` 表示的数据块起始地址。"
+      }
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-keregisternmicallback": {
+      "fields": {
+        "CallbackRoutine": "指向处理不可屏蔽中断（NMI）的回调函数。"
+      }
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-keregisterprocessorchangecallback": {
+      "fields": {
+        "CallbackFunction": "处理处理器更改通知的驱动程序回调函数。"
+      }
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-pcwunregister": {
+      "fields": {
+        "Registration": "指向要关闭的注册项。"
+      }
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-rtlnumberofsetbitsulongptr": {
+      "fields": {
+        "Target": "`ULONG_PTR` 类型的整数值。"
+      }
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-rtlqueryregistryvalues": {
+      "fields": {
+        "QueryTable": "指向包含一个或多个待查询的值名称和子项名称的表。"
+      }
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-rtlstringfromguid": {
+      "fields": {
+        "GuidString": "指向调用方提供的变量，接收指向转换后的 GUID 字符串的指针。"
+      }
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-rtlverifyversioninfo": {
+      "fields": {
+        "ConditionMask": "指定如何比较 `VersionInfo` 各成员的条件掩码。"
+      }
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-seaccesscheck": {
+      "fields": {
+        "AccessMode": "检查时使用的访问模式，取值为 `UserMode` 或 `KernelMode`。"
+      }
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-seassignsecurityex": {
+      "fields": {
+        "ExplicitDescriptor": "指向应用于新对象的显式安全描述符。"
+      }
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-zwloaddriver": {
+      "fields": {
+        "DriverServiceName": "指向包含驱动程序注册表项路径的计数 Unicode 字符串。"
+      }
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-zwqueryinformationbyname": {
+      "fields": {
+        "FileInformationClass": "指定要返回的文件信息类型的 `FILE_INFORMATION_CLASS` 值。"
+      }
+    },
+    "win32/api/heapapi/nf-heapapi-heaprealloc": {
+      "returns": "成功时返回重新分配的内存块指针。失败时，若未指定 `HEAP_GENERATE_EXCEPTIONS` 则返回 `NULL`，否则可能引发 `STATUS_NO_MEMORY` 或 `STATUS_ACCESS_VIOLATION` 异常。失败时原内存块仍然有效。"
+    },
+    "win32/api/imm/nf-imm-immgetcandidatelistcounta": {
+      "returns": "成功时返回所有候选列表所需的总字节数，失败时返回 0。"
+    },
+    "win32/api/imm/nf-imm-immgetcandidatelistcountw": {
+      "returns": "成功时返回所有候选列表所需的总字节数，失败时返回 0。"
+    },
+    "win32/api/sysinfoapi/nf-sysinfoapi-isusercetavailableinenvironment": {
+      "returns": "指定环境支持用户模式硬件强制堆栈保护时返回 `TRUE`，否则返回 `FALSE`。"
+    },
+    "win32/api/wincrypt/nf-wincrypt-certfindcertificateincrl": {
+      "returns": "已搜索列表时返回 `TRUE`，否则返回 `FALSE`。"
+    },
+    "win32/api/wincrypt/nf-wincrypt-cryptexportpublickeyinfofrombcryptkeyhandle": {
+      "returns": "成功时返回 `TRUE`，失败时返回 `FALSE`。"
+    },
+    "win32/api/wincrypt/nf-wincrypt-pfxverifypassword": {
+      "returns": "密码看起来正确时返回 `TRUE`，否则返回 `FALSE`。"
+    },
+    "win32/api/wingdi/nf-wingdi-getdevicegammaramp": {
+      "returns": "成功时返回 `TRUE`，失败时返回 `FALSE`。"
+    },
+    "win32/api/winternl/nf-winternl-rtluniform": {
+      "returns": "返回在 0 至 `MAXLONG` 范围内均匀分布的随机数，包含两个端点。"
+    },
+    "win32/api/winuser/nf-winuser-getdisplayautorotationpreferences": {
+      "returns": "成功时返回 `TRUE`，失败时返回 `FALSE`。"
+    },
+    "win32/api/winuser/nf-winuser-getmessagea": {
+      "returns": "取得 `WM_QUIT` 时返回 0，取得其他消息时返回非零值，出错时返回 -1。应单独检查 -1，并调用 `GetLastError` 获取详细错误信息。"
+    },
+    "win32/api/winuser/nf-winuser-getmessagew": {
+      "returns": "取得 `WM_QUIT` 时返回 0，取得其他消息时返回非零值，出错时返回 -1。应单独检查 -1，并调用 `GetLastError` 获取详细错误信息。"
+    },
+    "windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltgetrequestorsessionid": {
+      "returns": "成功时返回 `STATUS_SUCCESS`，失败时返回 `STATUS_UNSUCCESSFUL`。"
+    },
+    "windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltisioredirectionallowed": {
+      "returns": "成功时返回 `STATUS_SUCCESS`，不支持重定向时返回 `STATUS_NOT_SUPPORTED`。"
+    },
+    "windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltretrievefileinfooncreatecompletionex": {
+      "returns": "成功时返回 `STATUS_SUCCESS`。未找到所请求的信息或无法识别信息类别时可返回 `STATUS_NOT_FOUND`。其他失败状态包括 `STATUS_NOT_SUPPORTED` 和 `STATUS_UNSUCCESSFUL`。"
+    },
+    "windows-hardware/drivers/ddi/nblapi/nf-nblapi-ndisgetpoolfromnetbuffer": {
+      "returns": "返回指定 `NET_BUFFER` 所关联的结构池句柄。",
+      "remarks": "操作 `NET_BUFFER` 结构池的 NDIS 函数需要使用此例程返回的池句柄。"
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndisallocateioworkitem": {
+      "returns": "成功时返回工作项句柄，失败时返回 `NULL`。"
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndiscanceltimerobject": {
+      "returns": "指定的计时器对象在系统计时器队列中时返回 `TRUE`，否则返回 `FALSE`。"
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndismqueryadapterinstancename": {
+      "returns": "成功为适配器实例名称字符串分配内存时返回 `NDIS_STATUS_SUCCESS`，否则返回 `NDIS_STATUS_RESOURCES`。"
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndisqueryadapterinstancename": {
+      "returns": "成功为适配器实例名称字符串分配内存时返回 `NDIS_STATUS_SUCCESS`，否则返回 `NDIS_STATUS_RESOURCES`。"
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndisquerybindinstancename": {
+      "returns": "成功为绑定实例名称字符串分配内存时返回 `NDIS_STATUS_SUCCESS`，否则返回 `NDIS_STATUS_RESOURCES`。"
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndissettimerobject": {
+      "returns": "计时器对象此前已在系统计时器队列中时返回 `TRUE`，否则返回 `FALSE`。"
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndiswaitevent": {
+      "returns": "等待结束时事件处于有信号状态则返回 `TRUE`。"
+    },
+    "windows-hardware/drivers/ddi/ntddk/nf-ntddk-dbgprompt": {
+      "returns": "返回 `Response` 缓冲区收到的字符数，包括末尾的换行符。未收到字符时返回 0。"
+    },
+    "windows-hardware/drivers/ddi/ntddk/nf-ntddk-psgetcurrentprocessid": {
+      "returns": "返回创建当前线程的进程 ID。"
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-_fsrtl_advanced_fcb_header-fsrtlinitializebasemcbex": {
+      "returns": "成功初始化 MCB 结构时返回 `TRUE`。"
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-cccopywritewontflush": {
+      "returns": "若 `CcCopyWrite` 要复制的数据量足够小，无需立即刷新到磁盘，则返回 `TRUE`，否则返回 `FALSE`。"
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-ioissystemthread": {
+      "returns": "指定线程为系统线程时返回 `TRUE`，否则返回 `FALSE`。"
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlappendstringtostring": {
+      "returns": "追加成功时返回 `STATUS_SUCCESS`。目标缓冲区空间不足时返回 `STATUS_BUFFER_TOO_SMALL`。"
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlisnamelegaldos8dot3": {
+      "returns": "`Name` 是合法的 8.3 格式短文件名时返回 `TRUE`，否则返回 `FALSE`。"
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlrandom": {
+      "returns": "返回 0 到 `MAXLONG - 1` 之间的随机数，包含两个端点。"
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlrandomex": {
+      "returns": "返回 0 到 `MAXLONG - 1` 之间的随机数，包含两个端点。"
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-secreateclientsecurity": {
+      "returns": "成功初始化客户端安全上下文时返回 `STATUS_SUCCESS`。客户端模拟级别不满足要求时返回 `STATUS_BAD_IMPERSONATION_LEVEL`。"
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-sefiltertoken": {
+      "returns": "参数无效时返回 `STATUS_INVALID_PARAMETER`，成功时返回 `STATUS_SUCCESS`。"
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-sesetsecuritydescriptorinfo": {
+      "returns": "成功修改安全描述符时返回 `STATUS_SUCCESS`。描述符不是自相对格式时返回 `STATUS_BAD_DESCRIPTOR_FORMAT`，对象没有安全描述符时返回 `STATUS_NO_SECURITY_ON_OBJECT`。"
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-sesetsecuritydescriptorinfoex": {
+      "returns": "成功修改安全描述符时返回 `STATUS_SUCCESS`。描述符不是自相对格式时返回 `STATUS_BAD_DESCRIPTOR_FORMAT`，对象没有安全描述符时返回 `STATUS_NO_SECURITY_ON_OBJECT`。"
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-iocsqinitialize": {
+      "returns": "成功时返回 `STATUS_SUCCESS`，失败时返回相应的 `NTSTATUS` 错误码。"
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-mmmaplockedpages": {
+      "returns": "返回映射区域的起始地址。Windows NT 4.0 SP4 之前的系统返回映射的第一个页面的起始地址。"
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-obgetobjectsecurity": {
+      "returns": "成功时返回 `STATUS_SUCCESS`，失败时返回 `STATUS_INSUFFICIENT_RESOURCES` 等错误状态码。"
+    },
+    "win32/api/bcrypt/ne-bcrypt-dsafipsversion_enum": {
+      "fields": {
+        "DSA_FIPS186_2": "美国联邦信息处理标准 FIPS 186-2。",
+        "DSA_FIPS186_3": "美国联邦信息处理标准 FIPS 186-3。"
+      }
+    },
+    "win32/api/d2d1/ne-d2d1-d2d1_feature_level": {
+      "fields": {
+        "D2D1_FEATURE_LEVEL_9": "显卡必须支持 DirectX 9。",
+        "D2D1_FEATURE_LEVEL_10": "显卡必须支持 DirectX 10。"
+      }
+    },
+    "win32/api/d3d11/ne-d3d11-d3d11_bind_flag": {
+      "fields": {
+        "D3D11_BIND_CONSTANT_BUFFER": "将缓冲区作为常量缓冲区绑定到着色器阶段。不能与其他绑定标志组合。"
+      }
+    },
+    "win32/api/d3d11/ne-d3d11-d3d11_texture_address_mode": {
+      "fields": {
+        "D3D11_TEXTURE_ADDRESS_CLAMP": "将超出 [0.0, 1.0] 的纹理坐标限制到最近的端点，并使用该端点的纹理颜色。",
+        "D3D11_TEXTURE_ADDRESS_BORDER": "纹理坐标超出 [0.0, 1.0] 时，使用 `D3D11_SAMPLER_DESC` 或 HLSL 代码指定的边框颜色。"
+      }
+    },
+    "win32/api/d3d12/ne-d3d12-d3d12_texture_address_mode": {
+      "fields": {
+        "D3D12_TEXTURE_ADDRESS_MODE_CLAMP": "将超出 [0.0, 1.0] 的纹理坐标限制到最近的端点，并使用该端点的纹理颜色。",
+        "D3D12_TEXTURE_ADDRESS_MODE_BORDER": "纹理坐标超出 [0.0, 1.0] 时使用指定的边框颜色。"
+      }
+    },
+    "win32/api/d3d11/ne-d3d11-d3d11_video_processor_itelecine_caps": {
+      "fields": {
+        "D3D11_VIDEO_PROCESSOR_ITELECINE_CAPS_222222222223": "视频处理器支持反向处理 2:2:2:2:2:2:2:2:2:2:2:3 下拉转换。"
+      }
+    },
+    "win32/api/d3d11/ne-d3d11-d3d11_video_processor_nominal_range": {
+      "fields": {
+        "D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_UNDEFINED": "使用驱动程序默认设置，通常为演播室亮度范围 [16, 235]。",
+        "D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235": "演播室亮度范围 [16, 235]。",
+        "D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255": "完整亮度范围 [0, 255]。"
+      }
+    },
+    "win32/api/d3d12/ne-d3d12-d3d12_logic_op": {
+      "fields": {
+        "D3D12_LOGIC_OP_OR": "对渲染目标执行按位或运算 `s | d`。",
+        "D3D12_LOGIC_OP_NOR": "对渲染目标执行按位或非运算 `~(s | d)`。",
+        "D3D12_LOGIC_OP_OR_REVERSE": "将源值与取反的目标值按位或，结果为 `s | ~d`。",
+        "D3D12_LOGIC_OP_OR_INVERTED": "将取反的源值与目标值按位或，结果为 `~s | d`。"
+      }
+    },
+    "win32/api/d3d12/ne-d3d12-d3d12_render_pass_flags": {
+      "fields": {
+        "D3D12_RENDER_PASS_FLAG_RESUMING_PASS": "指示此渲染通道正在恢复先前暂停的通道。"
+      }
+    },
+    "win32/api/d3d12/ne-d3d12-d3d12_root_signature_flags": {
+      "fields": {
+        "D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED": "允许着色器通过内置变量 `ResourceDescriptorHeap` 直接索引 CBV/SRV/UAV 描述符堆。"
+      }
+    },
+    "win32/api/d3d12/ne-d3d12-d3d12_shading_rate_combiner": {
+      "fields": {
+        "D3D12_SHADING_RATE_COMBINER_PASSTHROUGH": "按公式 `C.xy = A.xy` 合并着色率输入 A 和 B，结果为 C。",
+        "D3D12_SHADING_RATE_COMBINER_OVERRIDE": "按公式 `C.xy = B.xy` 合并着色率输入 A 和 B，结果为 C。",
+        "D3D12_SHADING_RATE_COMBINER_MIN": "按公式 `C.xy = max(A.xy, B.xy)` 合并着色率输入 A 和 B，结果为 C。",
+        "D3D12_SHADING_RATE_COMBINER_MAX": "按公式 `C.xy = min(A.xy, B.xy)` 合并着色率输入 A 和 B，结果为 C。",
+        "D3D12_SHADING_RATE_COMBINER_SUM": "按公式 `C.xy = min(maxRate, A.xy + B.xy)` 合并着色率输入 A 和 B，结果为 C。"
+      }
+    },
+    "win32/api/d3d12/ns-d3d12-d3d12_static_sampler_desc": {
+      "fields": {
+        "ShaderRegister": "着色器寄存器编号，与 `RegisterSpace` 一起对应 HLSL 资源绑定语法。"
+      }
+    },
+    "win32/api/dwmapi/ne-dwmapi-dwm_showcontact": {
+      "fields": {
+        "DWMSC_UP": "向上。",
+        "DWMSC_DRAG": "拖动。"
+      }
+    },
+    "win32/api/dwmapi/ne-dwmapi-gesture_type": {
+      "fields": {
+        "GT_PEN_PRESSANDHOLD": "使用笔长按。"
+      }
+    },
+    "win32/api/dwrite/ne-dwrite-dwrite_break_condition": {
+      "fields": {
+        "DWRITE_BREAK_CONDITION_CAN_BREAK": "允许在此处换行。"
+      }
+    },
+    "win32/api/dwrite/ne-dwrite-dwrite_informational_string_id": {
+      "fields": {
+        "DWRITE_INFORMATIONAL_STRING_DESIGNER_URL": "字符串包含字体设计者的网址。"
+      }
+    },
+    "win32/api/evntprov/ns-evntprov-event_descriptor": {
+      "fields": {
+        "Keyword": "64 位掩码，标识事件所属的事件类别。"
+      }
+    },
+    "win32/api/guiddef/ns-guiddef-guid": {
+      "fields": {
+        "Data2": "第一组四位十六进制数。",
+        "Data3": "第二组四位十六进制数。"
+      }
+    },
+    "win32/api/ktmtypes/ns-ktmtypes-transaction_notification": {
+      "fields": {
+        "ArgumentLength": "紧随此结构的 `TRANSACTION_NOTIFICATION_RECOVERY_ARGUMENT` 结构大小，单位为字节。"
+      }
+    },
+    "win32/api/oaidl/ne-oaidl-funckind": {
+      "fields": {
+        "FUNC_PUREVIRTUAL": "经虚函数表访问的纯虚函数。",
+        "FUNC_NONVIRTUAL": "通过静态地址访问且接收实例指针的非虚函数。",
+        "FUNC_STATIC": "通过静态地址访问且不接收实例指针的静态函数。"
+      }
+    },
+    "win32/api/oaidl/ne-oaidl-invokekind": {
+      "fields": {
+        "INVOKE_PROPERTYGET": "以常规属性读取语法调用函数。",
+        "INVOKE_PROPERTYPUTREF": "通过引用为属性赋值。"
+      }
+    },
+    "win32/api/objidl/ne-objidl-pendingmsg": {
+      "fields": {
+        "PENDINGMSG_WAITNOPROCESS": "等待调用返回，不分派消息。"
+      }
+    },
+    "win32/api/objidlbase/ne-objidlbase-apttype": {
+      "fields": {
+        "APTTYPE_STA": "单线程单元（STA）。",
+        "APTTYPE_MAINSTA": "主单线程单元（STA）。"
+      }
+    },
+    "win32/api/ocidl/ne-ocidl-uasflags": {
+      "fields": {
+        "UAS_MASK": "检查常规状态时使用此掩码，忽略 `IOleParentUndoUnit::GetParentState` 返回状态中未使用的位。"
+      }
+    },
+    "win32/api/shlobj_core/ne-shlobj_core-restrictions": {
+      "fields": {
+        "REST_NOPUBLISHWIZARD": "禁用 Windows 发布向导。Windows Vista 及更高版本不使用此设置。",
+        "REST_NOONLINEPRINTSWIZARD": "禁用联机打印向导。Windows Vista 及更高版本不使用此设置。",
+        "REST_NOWEBSERVICES": "禁用联机打印向导和 Windows 发布向导使用的 Web 服务。",
+        "REST_NOREMOTECHANGENOTIFY": "不发送远程更改通知。",
+        "REST_NOENUMENTIRENETWORK": "不枚举整个网络。",
+        "REST_DONTRETRYBADNETNAME": "在“网上邻居”中，如果提供程序返回 `ERROR_BAD_NET_NAME`，则不重试。",
+        "REST_ALLOWFILECLSIDJUNCTIONS": "在文件系统文件夹中重新启用对旧式 `file.{guid}` 联接点的支持。",
+        "REST_NOUPNPINSTALL": "禁用“网上邻居”中的“安装通用即插即用（UPnP）”任务。"
+      }
+    },
+    "win32/api/shobjidl_core/ne-shobjidl_core-associationtype": {
+      "fields": {
+        "AT_URLPROTOCOL": "指示协议，例如 `http` 或 `mailto`。"
+      }
+    },
+    "win32/api/wbemcli/ne-wbemcli-wbem_connect_options": {
+      "fields": {
+        "WBEM_FLAG_CONNECT_USE_MAX_WAIT": "无论调用是否成功，均在两分钟内返回。"
+      }
+    },
+    "win32/api/wbemcli/ne-wbemcli-wmi_obj_text": {
+      "fields": {
+        "WMI_OBJ_TEXT_CIM_DTD_2_0": "符合 DMTF CIM 文档类型定义（DTD）2.0 的 XML 格式。"
+      }
+    },
+    "win32/api/winbase/ns-winbase-system_power_status": {
+      "fields": {
+        "BatteryFullLifeTime": "电池充满时的预计使用时长，单位为秒。未知时为 -1。"
+      }
+    },
+    "win32/api/wincrypt/ns-wincrypt-cert_revocation_para": {
+      "fields": {
+        "pIssuerCert": "`CertVerifyRevocation` 的 `rgpvContext` 数组中证书的索引。"
+      }
+    },
+    "win32/api/wincrypt/ns-wincrypt-cmsg_stream_info": {
+      "fields": {
+        "pfnStreamOutput": "处理大型消息时用于读写磁盘数据的回调函数地址。"
+      }
+    },
+    "win32/api/wingdi/ns-wingdi-gcp_resultsa": {
+      "fields": {
+        "lpDx": "指向接收相邻字符单元间距的数组。不需要间距时可为 `NULL`。",
+        "lpCaretPos": "指向接收插入符位置的数组。不需要插入符位置时可为 `NULL`。"
+      }
+    },
+    "win32/api/wingdi/ns-wingdi-gcp_resultsw": {
+      "fields": {
+        "lpDx": "指向接收相邻字符单元间距的数组。不需要间距时可为 `NULL`。",
+        "lpCaretPos": "指向接收插入符位置的数组。不需要插入符位置时可为 `NULL`。"
+      }
+    },
+    "win32/api/wingdi/ns-wingdi-logfonta": {
+      "fields": {
+        "lfHeight": "字体字符单元格或字符本身的逻辑高度。字符高度为单元格高度减去内部行距。"
+      }
+    },
+    "win32/api/wingdi/ns-wingdi-logfontw": {
+      "fields": {
+        "lfHeight": "字体字符单元格或字符本身的逻辑高度。字符高度为单元格高度减去内部行距。"
+      }
+    },
+    "win32/api/wingdi/ns-wingdi-rgbquad": {
+      "fields": {
+        "rgbBlue": "颜色中的蓝色分量强度。",
+        "rgbRed": "颜色中的红色分量强度。"
+      }
+    },
+    "win32/api/wininet/ne-wininet-internet_scheme": {
+      "fields": {
+        "INTERNET_SCHEME_HTTP": "HTTP 网址方案（`http:`）。",
+        "INTERNET_SCHEME_HTTPS": "HTTPS 网址方案（`https:`）。"
+      }
+    },
+    "win32/api/winnt/ne-winnt-user_activity_presence": {
+      "fields": {
+        "PowerUserMaximum": "`PowerUserMaximum` 与 `PowerUserInvalid` 的值相同。"
+      }
+    },
+    "win32/api/winnt/ne-winnt-logical_processor_relationship": {
+      "fields": {
+        "RelationModule": "指定的逻辑处理器共享同一处理器模块。自 Windows 11 21H2（内部版本 22000）起可用。"
+      }
+    },
+    "win32/api/winuser/ne-winuser-pointer_feedback_mode": {
+      "fields": {
+        "POINTER_FEEDBACK_DEFAULT": "用户的笔和触摸设置可能会禁用视觉反馈。"
+      }
+    },
+    "win32/api/wlanapi/ns-wlanapi-dot11_network": {
+      "fields": {
+        "dot11Ssid": "包含可见无线网络 SSID 的 `DOT11_SSID` 结构。"
+      }
+    },
+    "win32/api/ws2def/ns-ws2def-socket_address_list": {
+      "fields": {
+        "Address": "长度可变的 `SOCKET_ADDRESS` 结构数组。"
+      }
+    },
+    "win32/api/wtypes/ne-wtypes-tyspec": {
+      "fields": {
+        "TYSPEC_CLSID": "类标识符（CLSID）。",
+        "TYSPEC_PROGID": "编程标识符（ProgID）。"
+      }
+    },
+    "windows-hardware/drivers/ddi/fltkernel/ns-fltkernel-_flt_related_contexts": {
+      "fields": {
+        "StreamHandleContext": "指向微型筛选器流句柄上下文的不透明指针，对应 `FLT_RELATED_OBJECTS.FileObject` 指向的流句柄。"
+      }
+    },
+    "windows-hardware/drivers/ddi/fltkernel/ns-fltkernel-_flt_related_contexts_ex": {
+      "fields": {
+        "StreamHandleContext": "指向微型筛选器流句柄上下文的不透明指针，对应 `FLT_RELATED_OBJECTS.FileObject` 指向的流句柄。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/ns-ndis-_ndis_if_provider_characteristics": {
+      "fields": {
+        "QueryObjectHandler": "`ProviderQueryObject` 回调函数的入口地址。",
+        "SetObjectHandler": "`ProviderSetObject` 回调函数的入口地址。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/ns-ndis-_ndis_miniport_driver_characteristics": {
+      "fields": {
+        "InitializeHandlerEx": "必填。`MiniportInitializeEx` 回调函数的入口地址。",
+        "HaltHandlerEx": "必填。`MiniportHaltEx` 回调函数的入口地址。",
+        "UnloadHandler": "必填。`MiniportDriverUnload` 回调函数的入口地址。",
+        "PauseHandler": "必填。`MiniportPause` 回调函数的入口地址。",
+        "RestartHandler": "必填。`MiniportRestart` 回调函数的入口地址。",
+        "SendNetBufferListsHandler": "必填。`MiniportSendNetBufferLists` 回调函数的入口地址。",
+        "ReturnNetBufferListsHandler": "必填。`MiniportReturnNetBufferLists` 回调函数的入口地址。",
+        "CancelSendHandler": "必填。`MiniportCancelSend` 回调函数的入口地址。",
+        "DevicePnPEventNotifyHandler": "必填。`MiniportDevicePnPEventNotify` 回调函数的入口地址。",
+        "ShutdownHandlerEx": "必填。`MiniportShutdownEx` 回调函数的入口地址。",
+        "CancelOidRequestHandler": "必填。`MiniportCancelOidRequest` 回调函数的入口地址。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/ns-ndis-_ndis_miniport_interrupt_characteristics": {
+      "fields": {
+        "InterruptHandler": "`MiniportInterrupt` 回调函数的入口地址。",
+        "InterruptDpcHandler": "`MiniportInterruptDPC` 回调函数的入口地址。",
+        "DisableInterruptHandler": "`MiniportDisableInterruptEx` 回调函数的入口地址。",
+        "EnableInterruptHandler": "`MiniportEnableInterruptEx` 回调函数的入口地址。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/ns-ndis-_ndis_protocol_driver_characteristics": {
+      "fields": {
+        "SetOptionsHandler": "`ProtocolSetOptions` 回调函数的入口地址。",
+        "BindAdapterHandlerEx": "`ProtocolBindAdapterEx` 回调函数的入口地址。",
+        "UnbindAdapterHandlerEx": "`ProtocolUnbindAdapterEx` 回调函数的入口地址。",
+        "OpenAdapterCompleteHandlerEx": "`ProtocolOpenAdapterCompleteEx` 回调函数的入口地址。",
+        "CloseAdapterCompleteHandlerEx": "`ProtocolCloseAdapterCompleteEx` 回调函数的入口地址。",
+        "ReceiveNetBufferListsHandler": "`ProtocolReceiveNetBufferLists` 回调函数的入口地址。",
+        "SendNetBufferListsCompleteHandler": "`ProtocolSendNetBufferListsComplete` 回调函数的入口地址。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/ns-ndis-_ndis_open_parameters": {
+      "fields": {
+        "MediumArraySize": "`MediumArray` 中的元素个数。",
+        "FrameTypeArray": "指向 `NET_FRAME_TYPE` 数组的指针，指定帧类型。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/ns-ndis-_ndis_scatter_gather_list_parameters": {
+      "fields": {
+        "SharedMemoryUsage": "指示共享内存用途的 `NDIS_SHARED_MEMORY_USAGE` 枚举值。",
+        "ScatterGatherListBufferSizeNeeded": "NDIS 在此写入构造分散/聚集列表所需的总字节数。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/ns-ndis-_ndis_shared_memory_parameters": {
+      "fields": {
+        "Usage": "指示共享内存用途的 `NDIS_SHARED_MEMORY_USAGE` 枚举值。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ndis/ns-ndis-_net_pnp_event_notification": {
+      "fields": {
+        "NetPnPEvent": "描述事件的 `NET_PNP_EVENT` 结构。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntddk/ns-ntddk-configuration_information": {
+      "fields": {
+        "Version": "结构版本，设置为 `sizeof(CONFIGURATION_INFORMATION)`。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntddndis/ns-ntddndis-_ndis_hypervisor_info": {
+      "fields": {
+        "PartitionType": "指示虚拟机监控程序分区类型的 `NDIS_HYPERVISOR_PARTITION_TYPE` 枚举值。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntddndis/ns-ntddndis-_ndis_port_characteristics": {
+      "fields": {
+        "Direction": "指示网络接口传输方向的 `NET_IF_DIRECTION_TYPE` 值。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntifs/ne-ntifs-_token_information_class": {
+      "fields": {
+        "TokenOwner": "缓冲区接收包含令牌所有者信息的 `TOKEN_OWNER` 结构。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntifs/ns-ntifs-fs_filter_callbacks": {
+      "fields": {
+        "SizeOfFsFilterCallbacks": "此结构的字节大小，设置为 `sizeof(FS_FILTER_CALLBACKS)`。"
+      }
+    },
+    "windows-hardware/drivers/ddi/ntifs/ns-ntifs-io_create_stream_file_options": {
+      "fields": {
+        "Size": "流选项结构的字节大小，设置为 `sizeof(IO_CREATE_STREAM_FILE_OPTIONS)`。"
+      }
+    },
+    "windows-hardware/drivers/ddi/wdm/ne-wdm-_clfs_context_mode": {
+      "fields": {
+        "ClfsContextNone": "该 `CLFS_CONTEXT_MODE` 变量尚未被赋予有意义的值。"
+      }
+    },
+    "windows-hardware/drivers/ddi/wdm/ne-wdm-_device_removal_policy": {
+      "fields": {
+        "RemovalPolicyExpectOrderlyRemoval": "设备通常会按正常移除流程移除。"
+      }
+    },
+    "windows-hardware/drivers/ddi/wdm/ne-wdm-power_information_level": {
+      "fields": {
+        "PowerShutdownNotification": "电源关闭通知。"
+      }
+    },
+    "windows-hardware/drivers/ddi/wdm/ne-wdm-dma_completion_status": {
+      "fields": {
+        "DmaCancelled": "DMA 传输已取消，未成功完成。"
+      }
+    },
+    "windows-hardware/drivers/ddi/wdm/ns-wdm-_driver_object": {
+      "fields": {
+        "MajorFunction": "由各类 I/O 请求的分派例程入口地址组成的分派表。"
+      }
+    },
+    "windows-hardware/drivers/ddi/wdm/ns-wdm-_fast_io_dispatch": {
+      "fields": {
+        "ReleaseForModWrite": "释放先前为修改页写入操作获取的文件系统资源。"
+      }
+    },
+    "windows-hardware/drivers/ddi/wdm/ns-wdm-_work_queue_item": {
+      "fields": {
+        "WorkerRoutine": "指向处理此工作项的回调例程。"
+      }
+    },
+    "windows-hardware/drivers/install/devpropkey": {
+      "fields": {
+        "fmtid": "指定属性类别的 `DEVPROPGUID` 值。",
+        "pid": "在属性类别内唯一标识该属性的 `DEVPROPID` 值。"
+      }
+    },
+    "win32/api/memoryapi/nf-memoryapi-virtualallocex": {
+      "description": "在指定进程的虚拟地址空间中保留或提交一段内存，也可更改这段内存的页面状态。新分配的内存会自动清零。\n\n要在其他进程中分配内存，请使用 `VirtualAllocEx`。",
+      "fields": {
+        "hProcess": "目标进程的句柄，须具有 `PROCESS_VM_OPERATION` 访问权限。",
+        "lpAddress": "请求的起始地址。传入 `NULL` 时由系统选择地址。保留内存时，系统将地址向下对齐到分配粒度的整数倍。提交已保留的内存时，系统将地址向下对齐到页边界。可用 `GetSystemInfo` 查询页大小和分配粒度。\n\n若地址位于尚未初始化的 enclave 内，对应页必须尚未提交。系统会分配一个全零页，该页不参与 SGX 的 EEXTEND 度量。对于已初始化的 enclave，SGX1 会返回 `ERROR_INVALID_ADDRESS`，SGX2 则要求 enclave 接受新分配的页。",
+        "dwSize": "区域大小，单位为字节。若 `lpAddress` 为 `NULL`，系统将大小向上取整到页大小的整数倍。若指定了起始地址，则分配范围覆盖与请求区间相交的所有页。例如，两个字节分处页边界两侧时，会分配两页。",
+        "flAllocationType": "内存分配类型。\n\n- `MEM_COMMIT`（0x1000）提交已保留的页，首次访问新提交的页时其内容为零。指定地址的区域必须已保留，也可以同时指定 `MEM_RESERVE`。再次提交已提交的页不会导致调用失败。\n- `MEM_RESERVE`（0x2000）保留进程虚拟地址范围，暂不分配物理内存或分页文件空间。\n- `MEM_RESET`（0x80000）表示不再需要原数据。不能与其他标志组合，也不保证内存清零。\n- `MEM_RESET_UNDO`（0x1000000）尝试撤销之前成功执行的 `MEM_RESET`。成功表示原内容完整，失败表示至少部分内容已清零。\n\n其他标志包括 `MEM_LARGE_PAGES`、`MEM_PHYSICAL`、`MEM_TOP_DOWN` 和 `MEM_WRITE_WATCH`。使用大页时必须同时指定保留和提交，大小和对齐需满足大页要求。",
+        "flProtect": "页面保护属性。提交页面时指定相应的内存保护常量，例如 `PAGE_READWRITE`。为 enclave 动态分配内存时须使用 `PAGE_READWRITE` 或 `PAGE_EXECUTE_READWRITE`。"
+      },
+      "returns": "成功时返回所分配页面区域的基址。失败时返回 `NULL`，可调用 `GetLastError` 获取详细错误信息。",
+      "remarks": "页面可以处于空闲、已保留或已提交状态。可以先保留整个区域，再按需提交其中的页。指定地址时，整个范围的页面状态都必须与请求的操作兼容，否则调用失败且不分配任何页面。\n\n可用 `VirtualFreeEx` 撤销提交或释放保留区域。动态生成代码时，用 `VirtualProtectEx` 设置执行权限，并在代码写入后调用 `FlushInstructionCache` 保证指令缓存一致性。"
+    },
+    "win32/api/memoryapi/nf-memoryapi-virtualfreeex": {
+      "description": "在指定进程的虚拟地址空间中撤销对页面的提交、释放保留区域，或同时执行两项操作。",
+      "fields": {
+        "hProcess": "目标进程的句柄，须具有 `PROCESS_VM_OPERATION` 访问权限。",
+        "lpAddress": "要处理的区域起始地址。使用 `MEM_RELEASE` 时，必须传入最初保留区域时 `VirtualAllocEx` 返回的基址。",
+        "dwSize": "区域大小，单位为字节。使用 `MEM_RELEASE` 时必须为 0，这会释放整个保留区域。撤销提交时，操作覆盖与指定字节范围相交的全部页面。",
+        "dwFreeType": "`MEM_DECOMMIT` 撤销提交并保留虚拟地址范围。`MEM_RELEASE` 释放整个保留区域，系统会先撤销仍已提交的页面。"
+      },
+      "returns": "成功时返回非零值。失败时返回零，调用 `GetLastError` 可获取详细错误信息。",
+      "remarks": "使用 `MEM_RELEASE` 时须传入最初的分配基址，并将大小设为零。"
+    },
+    "win32/api/memoryapi/nf-memoryapi-virtualprotect": {
+      "description": "更改调用进程虚拟地址空间中已提交页面的保护属性。",
+      "fields": {
+        "lpAddress": "要更改保护属性的内存区域起始地址。所有页面必须位于同一次保留操作创建的区域中。",
+        "dwSize": "区域大小，单位为字节。只要页面与指定范围相交，就会更改整页的保护属性。",
+        "flNewProtect": "新的页面保护属性。对于映射视图，新属性必须与建立映射时指定的访问权限兼容。",
+        "lpflOldProtect": "接收区域第一页先前的保护属性。必须指向有效的可写变量，不能为 `NULL`。"
+      },
+      "returns": "成功时返回非零值。失败时返回零，调用 `GetLastError` 可获取详细错误信息。",
+      "remarks": "如果区域中存在未提交的页面，调用将失败，所有页面的保护属性均保持不变。应避免更改堆分配内存的页保护，因为多个内存块可能共享一个页面。"
+    },
+    "win32/api/memoryapi/nf-memoryapi-virtualquery": {
+      "description": "查询调用进程中从指定地址开始、属性相同的一段连续虚拟内存页的信息。",
+      "fields": {
+        "lpAddress": "待查询的虚拟地址。系统向下取整到所在页的起始地址。",
+        "lpBuffer": "接收查询结果的 `MEMORY_BASIC_INFORMATION` 结构。",
+        "dwLength": "结果缓冲区的大小，单位为字节。"
+      },
+      "returns": "返回实际写入缓冲区的字节数。失败时返回零，可调用 `GetLastError` 获取详细错误信息。",
+      "remarks": "从指定页面开始向高地址扫描，直到遇到状态、初始分配或访问保护属性不同的页面为止。返回的范围不包含起始页面之前的页。"
+    },
+    "win32/api/memoryapi/nf-memoryapi-virtualprotectex": {
+      "description": "更改指定进程虚拟地址空间中已提交页面的保护属性。",
+      "fields": {
+        "hProcess": "目标进程的句柄，须具有 `PROCESS_VM_OPERATION` 访问权限。",
+        "lpAddress": "要更改保护属性的内存区域起始地址。所有页面必须位于同一次保留操作创建的区域中。",
+        "dwSize": "区域大小，单位为字节。只要页面与指定范围相交，就会更改整页的保护属性。",
+        "flNewProtect": "新的页面保护属性。对于映射视图，新属性必须与建立映射时指定的访问权限兼容。",
+        "lpflOldProtect": "接收区域第一页先前的保护属性。必须指向有效的可写变量，不能为 `NULL`。"
+      },
+      "returns": "成功时返回非零值。失败时返回零，调用 `GetLastError` 可获取详细错误信息。",
+      "remarks": "如果区域中存在未提交的页面，调用将失败，所有页面的保护属性均保持不变。应避免更改堆分配内存的页保护，因为多个内存块可能共享一个页面。"
+    },
+    "win32/api/memoryapi/nf-memoryapi-virtualqueryex": {
+      "description": "查询指定进程中从指定地址开始、属性相同的一段连续虚拟内存页的信息。",
+      "fields": {
+        "hProcess": "要查询的进程句柄，须具有 `PROCESS_QUERY_INFORMATION` 访问权限。",
+        "lpAddress": "待查询的虚拟地址。系统向下取整到所在页的起始地址。",
+        "lpBuffer": "接收查询结果的 `MEMORY_BASIC_INFORMATION` 结构。",
+        "dwLength": "结果缓冲区的大小，单位为字节。"
+      },
+      "returns": "返回实际写入缓冲区的字节数。失败时返回零，可调用 `GetLastError` 获取详细错误信息。",
+      "remarks": "从指定页面开始向高地址扫描，直到遇到状态、初始分配或访问保护属性不同的页面为止。返回的范围不包含起始页面之前的页。"
+    },
+    "win32/api/fileapi/nf-fileapi-createfilea": {
+      "description": "创建或打开文件或 I/O 设备，返回可用于访问它的句柄。",
+      "fields": {
+        "lpFileName": "以空字符结尾的 ANSI 文件或设备名。",
+        "dwDesiredAccess": "请求的访问权限，如 `GENERIC_READ`、`GENERIC_WRITE` 或两者的组合。传入 0 可查询部分元数据。",
+        "dwShareMode": "允许其他打开操作请求的共享方式，可组合 `FILE_SHARE_READ`、`FILE_SHARE_WRITE` 和 `FILE_SHARE_DELETE`。传入 0 请求独占访问。",
+        "lpSecurityAttributes": "可选的 `SECURITY_ATTRIBUTES` 结构，指定句柄能否继承以及新建对象的安全描述符。传入 `NULL` 时句柄不可继承。",
+        "dwCreationDisposition": "`CREATE_NEW` 仅新建，`CREATE_ALWAYS` 新建或覆盖，`OPEN_EXISTING` 仅打开已有对象，`OPEN_ALWAYS` 打开或新建，`TRUNCATE_EXISTING` 打开已有文件并清空内容。",
+        "dwFlagsAndAttributes": "文件属性和打开标志。例如 `FILE_FLAG_OVERLAPPED` 启用重叠 I/O。",
+        "hTemplateFile": "可选的模板文件句柄。新建文件时从模板复制属性和扩展属性，打开已有文件时忽略该参数。"
+      },
+      "returns": "成功时返回打开的文件或设备句柄。失败时返回 `INVALID_HANDLE_VALUE`，可调用 `GetLastError` 获取错误信息。",
+      "remarks": "共享方式必须与已有句柄的访问权限兼容，否则可能返回 `ERROR_SHARING_VIOLATION`。使用完毕后调用 `CloseHandle` 关闭句柄。"
+    },
+    "win32/api/libloaderapi/nf-libloaderapi-loadlibrarya": {
+      "description": "将指定模块加载到调用进程的地址空间。",
+      "fields": {
+        "lpLibFileName": "以空字符结尾的 ANSI 模块路径或文件名。指定完整路径时只从该路径加载目标模块。"
+      },
+      "returns": "成功时返回模块句柄，失败时返回 `NULL`，可调用 `GetLastError` 获取详细错误信息。",
+      "remarks": "成功加载会增加进程中该模块的引用计数。用完后调用 `FreeLibrary` 释放引用。不要在 `DllMain` 中调用此函数。"
+    },
+    "win32/api/fileapi/nf-fileapi-createfilew": {
+      "description": "创建或打开文件或 I/O 设备，返回可用于访问它的句柄。",
+      "fields": {
+        "lpFileName": "以空字符结尾的 UTF-16 文件或设备名。",
+        "dwDesiredAccess": "请求的访问权限，如 `GENERIC_READ`、`GENERIC_WRITE` 或两者的组合。传入 0 可查询部分元数据。",
+        "dwShareMode": "允许其他打开操作请求的共享方式，可组合 `FILE_SHARE_READ`、`FILE_SHARE_WRITE` 和 `FILE_SHARE_DELETE`。传入 0 请求独占访问。",
+        "lpSecurityAttributes": "可选的 `SECURITY_ATTRIBUTES` 结构，指定句柄能否继承以及新建对象的安全描述符。传入 `NULL` 时句柄不可继承。",
+        "dwCreationDisposition": "`CREATE_NEW` 仅新建，`CREATE_ALWAYS` 新建或覆盖，`OPEN_EXISTING` 仅打开已有对象，`OPEN_ALWAYS` 打开或新建，`TRUNCATE_EXISTING` 打开已有文件并清空内容。",
+        "dwFlagsAndAttributes": "文件属性和打开标志。例如 `FILE_FLAG_OVERLAPPED` 启用重叠 I/O。",
+        "hTemplateFile": "可选的模板文件句柄。新建文件时从模板复制属性和扩展属性，打开已有文件时忽略该参数。"
+      },
+      "returns": "成功时返回打开的文件或设备句柄。失败时返回 `INVALID_HANDLE_VALUE`，可调用 `GetLastError` 获取错误信息。",
+      "remarks": "共享方式必须与已有句柄的访问权限兼容，否则可能返回 `ERROR_SHARING_VIOLATION`。使用完毕后调用 `CloseHandle` 关闭句柄。"
+    },
+    "win32/api/libloaderapi/nf-libloaderapi-loadlibraryw": {
+      "description": "将指定模块加载到调用进程的地址空间。",
+      "fields": {
+        "lpLibFileName": "以空字符结尾的 UTF-16 模块路径或文件名。指定完整路径时只从该路径加载目标模块。"
+      },
+      "returns": "成功时返回模块句柄，失败时返回 `NULL`，可调用 `GetLastError` 获取详细错误信息。",
+      "remarks": "成功加载会增加进程中该模块的引用计数。用完后调用 `FreeLibrary` 释放引用。不要在 `DllMain` 中调用此函数。"
+    },
+    "win32/api/fileapi/nf-fileapi-readfile": {
+      "description": "从指定文件或 I/O 设备读取数据。",
+      "fields": {
+        "hFile": "用于读取的文件或设备句柄，必须具有相应的访问权限。",
+        "lpBuffer": "指向接收数据的缓冲区。操作完成前不得访问或释放缓冲区。",
+        "nNumberOfBytesToRead": "本次要读取的最大字节数。",
+        "lpNumberOfBytesRead": "同步操作时接收实际读取的字节数。只有在 `lpOverlapped` 非空时才可传入 `NULL`，Windows 7 要求此参数非空。",
+        "lpOverlapped": "指向 `OVERLAPPED` 结构。以 `FILE_FLAG_OVERLAPPED` 打开句柄时，每个未完成的操作都必须使用独立且有效的结构。"
+      },
+      "returns": "成功完成时返回非零值。返回零时调用 `GetLastError`。若结果为 `ERROR_IO_PENDING`，表示异步操作仍在进行。",
+      "remarks": "异步请求完成后，可用 `GetOverlappedResult` 获取实际读取的字节数。在收到完成通知前，缓冲区和重叠结构必须保持有效。"
+    },
+    "win32/api/fileapi/nf-fileapi-writefile": {
+      "description": "向指定文件或 I/O 设备写入数据。",
+      "fields": {
+        "hFile": "用于写入的文件或设备句柄，必须具有相应的访问权限。",
+        "lpBuffer": "指向包含待写入数据的缓冲区。操作完成前不得修改或释放缓冲区。",
+        "nNumberOfBytesToWrite": "本次要写入的字节数。",
+        "lpNumberOfBytesWritten": "同步操作时接收实际写入的字节数。只有在 `lpOverlapped` 非空时才可传入 `NULL`，Windows 7 要求此参数非空。",
+        "lpOverlapped": "指向 `OVERLAPPED` 结构。以 `FILE_FLAG_OVERLAPPED` 打开句柄时，每个未完成的操作都必须使用独立且有效的结构。"
+      },
+      "returns": "成功完成时返回非零值。返回零时调用 `GetLastError`。若结果为 `ERROR_IO_PENDING`，表示异步操作仍在进行。",
+      "remarks": "异步请求完成后，可用 `GetOverlappedResult` 获取实际写入的字节数。在收到完成通知前，缓冲区和重叠结构必须保持有效。"
+    },
+    "win32/api/handleapi/nf-handleapi-closehandle": {
+      "description": "关闭已打开的对象句柄。",
+      "fields": {
+        "hObject": "要关闭的有效对象句柄。"
+      },
+      "returns": "成功时返回非零值。失败时返回零，调用 `GetLastError` 可获取详细错误信息。",
+      "remarks": "关闭后不可再次使用该句柄。套接字使用 `closesocket`，注册表项使用 `RegCloseKey`，文件搜索句柄使用 `FindClose`。"
+    },
+    "win32/api/libloaderapi/nf-libloaderapi-getprocaddress": {
+      "description": "获取指定动态链接库导出的函数或变量的地址。",
+      "fields": {
+        "hModule": "包含该函数或变量的已加载模块句柄。",
+        "lpProcName": "以空字符结尾的导出名，拼写和大小写必须完全匹配。也可将导出序号放在低位字中，高位字须为零。"
+      },
+      "returns": "成功时返回导出地址，失败时返回 `NULL`，可调用 `GetLastError` 获取详细错误信息。",
+      "remarks": "按序号查询时，若序号不连续，可能得到无效的非空地址。对于可能不存在的导出，建议按名称查询。使用返回地址期间应保持模块已加载。"
+    },
+    "win32/api/libloaderapi/nf-libloaderapi-getmodulehandlew": {
+      "description": "获取已在调用进程中加载的模块句柄。",
+      "fields": {
+        "lpModuleName": "以空字符结尾的 UTF-16 模块名。传入 `NULL` 时获取创建当前进程的可执行文件的模块句柄。"
+      },
+      "returns": "成功时返回模块句柄，失败时返回 `NULL`，可调用 `GetLastError` 获取详细错误信息。",
+      "remarks": "此函数不会增加模块引用计数。不要将返回的句柄传给 `FreeLibrary`。若其他线程可能卸载模块，建议改用 `GetModuleHandleEx`。"
+    },
+    "win32/api/libloaderapi/nf-libloaderapi-freelibrary": {
+      "description": "减少调用进程中已加载模块的引用计数。计数减至零时卸载该模块。",
+      "fields": {
+        "hLibModule": "要释放引用的模块句柄，例如由 `LoadLibrary` 返回的句柄。"
+      },
+      "returns": "成功时返回非零值。失败时返回零，调用 `GetLastError` 可获取详细错误信息。",
+      "remarks": "不要释放仅由 `GetModuleHandle` 获取的句柄，因为该函数不会增加引用计数。不要在 `DllMain` 中调用此函数。"
+    },
+    "win32/api/processthreadsapi/nf-processthreadsapi-getcurrentprocess": {
+      "description": "获取调用进程的伪句柄。",
+      "returns": "返回表示当前进程的伪句柄。",
+      "remarks": "伪句柄始终指代使用它的进程，无需关闭。若要得到可供其他进程使用的实际句柄，可调用 `DuplicateHandle`。"
+    },
+    "win32/api/processthreadsapi/nf-processthreadsapi-getcurrentprocessid": {
+      "description": "获取调用进程的标识符。",
+      "returns": "返回当前进程的进程 ID。",
+      "remarks": "该 ID 在进程生存期间唯一标识该进程。"
+    },
+    "win32/api/combaseapi/nf-combaseapi-cogetpsclsid": {
+      "remarks": "此函数检查注册表中与 `riid` 对应的 `ProxyStubClsid32` 项，确定创建该接口的代理和存根时所需的 CLSID。也可返回当前进程内由 `CoRegisterPSClsid` 注册的 CLSID。"
+    },
+    "win32/api/coml2api/nf-coml2api-readclassstg": {
+      "remarks": "此辅助函数调用 `IStorage::Stat`，获取先前写入存储对象的 CLSID。"
+    },
+    "win32/api/d2d1/ne-d2d1-d2d1_dc_initialize_mode": {
+      "remarks": "将此枚举传给 `ID2D1GdiInteropRenderTarget::GetDC`，指定如何初始化设备上下文。"
+    },
+    "win32/api/dwrite/ne-dwrite-dwrite_rendering_mode": {
+      "remarks": "Windows 8 之前使用较早版本的 `DWRITE_RENDERING_MODE` 枚举。不同系统版本支持的渲染模式有所不同。"
+    },
+    "win32/api/mmeapi/nf-mmeapi-midistreamrestart": {
+      "remarks": "若输出未暂停，调用不产生任何效果，并返回 `MMSYSERR_NOERROR`。"
+    },
+    "win32/api/mmeapi/nf-mmeapi-waveoutrestart": {
+      "remarks": "若输出未暂停，调用不产生任何效果，并返回零。"
+    },
+    "win32/api/objbase/nf-objbase-coregistermessagefilter": {
+      "remarks": "要撤销已注册的消息筛选器，请通过 `lpMessageFilter` 传入先前的筛选器，该值可以为 `NULL`。"
+    },
+    "win32/api/oleauto/nf-oleauto-varpow": {
+      "remarks": "以 `pvarLeft` 为底、`pvarRight` 为指数，返回幂运算结果。"
+    },
+    "win32/api/processthreadsapi/ne-processthreadsapi-queue_user_apc_flags": {
+      "remarks": "请求回调数据时，`PAPCFUNC` 回调函数的 `Parameter` 参数指向 `APC_CALLBACK_DATA` 结构。"
+    },
+    "win32/api/shlobj/nf-shlobj-drivetype": {
+      "remarks": "此函数等价于 `RealDriveType`。建议直接调用 `RealDriveType`。"
+    },
+    "win32/api/shlobj_core/nf-shlobj_core-shbindtofolderidlistparent": {
+      "remarks": "等价于调用 `SHBindToFolderIDListParentEx` 并将绑定上下文设为 `NULL`。"
+    },
+    "win32/api/shobjidl_core/ne-shobjidl_core-libraryfolderfilter": {
+      "remarks": "此枚举由 `IShellLibrary::GetFolders` 使用。"
+    },
+    "win32/api/shobjidl_core/ne-shobjidl_core-libraryoptionflags": {
+      "remarks": "这些标志用于 `IShellLibrary::GetOptions` 和 `IShellLibrary::SetOptions`。"
+    },
+    "win32/api/uxtheme/nf-uxtheme-beginpanningfeedback": {
+      "remarks": "必须先调用此函数，才能调用 `UpdatePanningFeedback` 或 `EndPanningFeedback`。"
+    },
+    "win32/api/uxtheme/nf-uxtheme-endpanningfeedback": {
+      "remarks": "只能在调用 `BeginPanningFeedback` 后使用此函数。"
+    },
+    "win32/api/uxtheme/nf-uxtheme-getthemebitmap": {
+      "remarks": "若 `dwFlags` 为 `GBF_COPY`，用完后须调用 `DeleteObject` 释放 `phBitmap` 中的位图。"
+    },
+    "win32/api/wincrypt/nf-wincrypt-certfreecertificatechainlist": {
+      "remarks": "调用前，必须先对列表中的每个证书链调用 `CertFreeCertificateChain`。"
+    },
+    "win32/api/wincrypt/nf-wincrypt-cryptregisteroidinfo": {
+      "remarks": "使用完 OID 信息后，调用 `CryptUnregisterOIDInfo` 注销它。"
+    },
+    "win32/api/winreg/nf-winreg-regqueryinfokeya": {
+      "remarks": "早期版本的 Windows 还通过 `kernel32.dll` 提供此接口。"
+    },
+    "windows-hardware/drivers/ddi/nblapi/nf-nblapi-ndisfreeclonenetbufferlist": {
+      "remarks": "必须使用与 `NdisAllocateCloneNetBufferList` 的 `AllocateCloneFlags` 参数相同的标志。"
+    },
+    "windows-hardware/drivers/ddi/nblapi/nf-nblapi-ndisgetpoolfromnetbufferlist": {
+      "remarks": "操作 `NET_BUFFER_LIST` 结构池的 NDIS 函数需要使用此例程返回的池句柄。"
+    },
+    "windows-hardware/drivers/ddi/ndis/nf-ndis-ndiscloseconfiguration": {
+      "remarks": "释放其他 NDIS 函数使用此配置句柄时分配的临时存储空间。"
+    },
+    "windows-hardware/drivers/ddi/ntddk/nf-ntddk-iounregisterbootdrivercallback": {
+      "remarks": "调用过 `IoRegisterBootDriverCallback` 的驱动程序必须在卸载前注销回调。"
+    },
+    "windows-hardware/drivers/ddi/ntifs/nf-ntifs-iounregisterfsregistrationchange": {
+      "remarks": "此调用会注销文件系统筛选器驱动程序的通知例程，使它不再接收文件系统注册状态更改通知。"
+    },
+    "windows-hardware/drivers/ddi/usbdlib/nf-usbdlib-usbd_getusbdiversion": {
+      "remarks": "若 `VersionInformation` 位于非分页池，调用时 IRQL 可低于或等于 `DISPATCH_LEVEL`，否则必须低于 `DISPATCH_LEVEL`。"
+    },
+    "windows-hardware/drivers/ddi/wdm/ne-wdm-_key_set_information_class": {
+      "remarks": "注册表回调例程可接收指向此类型的指针作为输入参数。"
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-exsizeofrundownprotectioncacheaware": {
+      "remarks": "获取大小并分配相应的存储空间后，调用 `ExInitializeRundownProtectionCacheAware` 初始化对象。"
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-mmunmapiospace": {
+      "remarks": "若驱动程序在设备启动时调用了 `MmMapIoSpace`，在收到停止或移除设备的即插即用请求时必须解除对应的映射。"
+    },
+    "windows-hardware/drivers/ddi/wdm/nf-wdm-rtlfreeutf8string": {
+      "remarks": "仅释放传入的 UTF-8 字符串缓冲区，不释放转换时使用的原 Unicode 字符串缓冲区。"
+    },
+    "console/getconsolecursorinfo": {
+      "remarks": "此控制台操作没有直接等价的虚拟终端序列。"
+    },
+    "console/setconsolescreenbuffersize": {
+      "remarks": "此控制台操作没有直接等价的虚拟终端序列。"
+    },
+    "console/setconsoledisplaymode": {
+      "remarks": "此控制台操作没有直接等价的虚拟终端序列。"
+    },
+    "win32/api/winuser/nf-winuser-systemparametersinfoa": {
+      "description": "查询或设置系统范围的参数。设置时还可更新用户配置文件。",
+      "fields": {
+        "uiAction": "指定要查询或设置的系统参数。通常以 `SPI_GET` 开头的值用于查询，以 `SPI_SET` 开头的值用于设置。可操作的类别包括辅助功能、桌面、图标、输入、菜单、电源、屏幕保护程序、超时、界面效果和窗口。该值决定 `uiParam` 和 `pvParam` 的具体含义。",
+        "uiParam": "与操作相关的整数值，例如数值设置或缓冲区的大小。不使用时通常传入零。",
+        "pvParam": "依操作传入参数值，或指向提供设置或接收查询结果的缓冲区。实际类型和大小取决于 `uiAction`。",
+        "fWinIni": "更新用户配置文件时，可用 `SPIF_UPDATEINIFILE` 保存更改，并用 `SPIF_SENDCHANGE` 在更新后广播 `WM_SETTINGCHANGE`。传入零时不更新配置文件。"
+      },
+      "returns": "成功时返回非零值，失败时返回零。调用 `GetLastError` 获取详细错误信息。"
+    },
+    "win32/api/winuser/nf-winuser-systemparametersinfow": {
+      "description": "查询或设置系统范围的参数。设置时还可更新用户配置文件。",
+      "fields": {
+        "uiAction": "指定要查询或设置的系统参数。通常以 `SPI_GET` 开头的值用于查询，以 `SPI_SET` 开头的值用于设置。可操作的类别包括辅助功能、桌面、图标、输入、菜单、电源、屏幕保护程序、超时、界面效果和窗口。该值决定 `uiParam` 和 `pvParam` 的具体含义。",
+        "uiParam": "与操作相关的整数值，例如数值设置或缓冲区的大小。不使用时通常传入零。",
+        "pvParam": "依操作传入参数值，或指向提供设置或接收查询结果的缓冲区。实际类型和大小取决于 `uiAction`。",
+        "fWinIni": "更新用户配置文件时，可用 `SPIF_UPDATEINIFILE` 保存更改，并用 `SPIF_SENDCHANGE` 在更新后广播 `WM_SETTINGCHANGE`。传入零时不更新配置文件。"
+      },
+      "returns": "成功时返回非零值，失败时返回零。调用 `GetLastError` 获取详细错误信息。"
+    },
+    "win32/api/d3d12/ne-d3d12-d3d12_barrier_access": {
+      "description": "指定屏障前后的资源访问方式。",
+      "fields": {
+        "D3D12_BARRIER_ACCESS_COMMON": "通用访问。",
+        "D3D12_BARRIER_ACCESS_VERTEX_BUFFER": "顶点缓冲区读取。",
+        "D3D12_BARRIER_ACCESS_CONSTANT_BUFFER": "常量缓冲区读取。",
+        "D3D12_BARRIER_ACCESS_INDEX_BUFFER": "索引缓冲区读取。",
+        "D3D12_BARRIER_ACCESS_RENDER_TARGET": "渲染目标访问。",
+        "D3D12_BARRIER_ACCESS_UNORDERED_ACCESS": "无序访问。",
+        "D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE": "深度和模板写入。",
+        "D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ": "深度和模板读取。",
+        "D3D12_BARRIER_ACCESS_SHADER_RESOURCE": "着色器资源读取。",
+        "D3D12_BARRIER_ACCESS_STREAM_OUTPUT": "流输出写入。",
+        "D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT": "间接命令参数读取。",
+        "D3D12_BARRIER_ACCESS_PREDICATION": "条件执行数据读取。",
+        "D3D12_BARRIER_ACCESS_COPY_DEST": "复制目标写入。",
+        "D3D12_BARRIER_ACCESS_COPY_SOURCE": "复制源读取。",
+        "D3D12_BARRIER_ACCESS_RESOLVE_DEST": "解析目标写入。",
+        "D3D12_BARRIER_ACCESS_RESOLVE_SOURCE": "解析源读取。",
+        "D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ": "光线追踪加速结构读取。",
+        "D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE": "光线追踪加速结构写入。",
+        "D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE": "着色率源读取。",
+        "D3D12_BARRIER_ACCESS_VIDEO_DECODE_READ": "视频解码读取。",
+        "D3D12_BARRIER_ACCESS_VIDEO_DECODE_WRITE": "视频解码写入。",
+        "D3D12_BARRIER_ACCESS_VIDEO_PROCESS_READ": "视频处理读取。",
+        "D3D12_BARRIER_ACCESS_VIDEO_PROCESS_WRITE": "视频处理写入。",
+        "D3D12_BARRIER_ACCESS_VIDEO_ENCODE_READ": "视频编码读取。",
+        "D3D12_BARRIER_ACCESS_VIDEO_ENCODE_WRITE": "视频编码写入。",
+        "D3D12_BARRIER_ACCESS_NO_ACCESS": "不访问资源。"
+      }
+    },
+    "win32/api/d3d12/ne-d3d12-d3d12_barrier_layout": {
+      "description": "指定纹理在屏障前后的布局。",
+      "fields": {
+        "D3D12_BARRIER_LAYOUT_UNDEFINED": "未定义布局。",
+        "D3D12_BARRIER_LAYOUT_COMMON": "通用布局。",
+        "D3D12_BARRIER_LAYOUT_PRESENT": "呈现布局。",
+        "D3D12_BARRIER_LAYOUT_GENERIC_READ": "通用读取布局。",
+        "D3D12_BARRIER_LAYOUT_RENDER_TARGET": "渲染目标布局。",
+        "D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS": "无序访问布局。",
+        "D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE": "深度和模板写入布局。",
+        "D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ": "深度和模板读取布局。",
+        "D3D12_BARRIER_LAYOUT_SHADER_RESOURCE": "着色器资源布局。",
+        "D3D12_BARRIER_LAYOUT_COPY_SOURCE": "复制源布局。",
+        "D3D12_BARRIER_LAYOUT_COPY_DEST": "复制目标布局。",
+        "D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE": "解析源布局。",
+        "D3D12_BARRIER_LAYOUT_RESOLVE_DEST": "解析目标布局。",
+        "D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE": "着色率源布局。",
+        "D3D12_BARRIER_LAYOUT_VIDEO_DECODE_READ": "视频解码读取布局。",
+        "D3D12_BARRIER_LAYOUT_VIDEO_DECODE_WRITE": "视频解码写入布局。",
+        "D3D12_BARRIER_LAYOUT_VIDEO_PROCESS_READ": "视频处理读取布局。",
+        "D3D12_BARRIER_LAYOUT_VIDEO_PROCESS_WRITE": "视频处理写入布局。",
+        "D3D12_BARRIER_LAYOUT_VIDEO_ENCODE_READ": "视频编码读取布局。",
+        "D3D12_BARRIER_LAYOUT_VIDEO_ENCODE_WRITE": "视频编码写入布局。",
+        "D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON": "直接队列的通用布局。",
+        "D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ": "直接队列的通用读取布局。",
+        "D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS": "直接队列的无序访问布局。",
+        "D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE": "直接队列的着色器资源布局。",
+        "D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_SOURCE": "直接队列的复制源布局。",
+        "D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_DEST": "直接队列的复制目标布局。",
+        "D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON": "计算队列的通用布局。",
+        "D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ": "计算队列的通用读取布局。",
+        "D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS": "计算队列的无序访问布局。",
+        "D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE": "计算队列的着色器资源布局。",
+        "D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_SOURCE": "计算队列的复制源布局。",
+        "D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST": "计算队列的复制目标布局。",
+        "D3D12_BARRIER_LAYOUT_VIDEO_QUEUE_COMMON": "视频队列的通用布局。"
+      }
+    },
+    "win32/api/d3d12/ne-d3d12-d3d12_barrier_sync": {
+      "description": "指定屏障两侧需要同步的 GPU 操作范围。",
+      "fields": {
+        "D3D12_BARRIER_SYNC_NONE": "无同步。",
+        "D3D12_BARRIER_SYNC_ALL": "所有操作同步。",
+        "D3D12_BARRIER_SYNC_DRAW": "绘制同步。",
+        "D3D12_BARRIER_SYNC_INPUT_ASSEMBLER": "输入装配同步。",
+        "D3D12_BARRIER_SYNC_VERTEX_SHADING": "顶点着色同步。",
+        "D3D12_BARRIER_SYNC_PIXEL_SHADING": "像素着色同步。",
+        "D3D12_BARRIER_SYNC_DEPTH_STENCIL": "深度和模板处理同步。",
+        "D3D12_BARRIER_SYNC_RENDER_TARGET": "渲染目标同步。",
+        "D3D12_BARRIER_SYNC_COMPUTE_SHADING": "计算着色同步。",
+        "D3D12_BARRIER_SYNC_RAYTRACING": "光线追踪同步。",
+        "D3D12_BARRIER_SYNC_COPY": "复制同步。",
+        "D3D12_BARRIER_SYNC_RESOLVE": "多重采样解析同步。",
+        "D3D12_BARRIER_SYNC_EXECUTE_INDIRECT": "间接执行同步。",
+        "D3D12_BARRIER_SYNC_PREDICATION": "条件执行同步。",
+        "D3D12_BARRIER_SYNC_ALL_SHADING": "所有着色阶段同步。",
+        "D3D12_BARRIER_SYNC_NON_PIXEL_SHADING": "非像素着色阶段同步。",
+        "D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO": "输出光线追踪加速结构的构建后信息同步。",
+        "D3D12_BARRIER_SYNC_VIDEO_DECODE": "视频解码同步。",
+        "D3D12_BARRIER_SYNC_VIDEO_PROCESS": "视频处理同步。",
+        "D3D12_BARRIER_SYNC_VIDEO_ENCODE": "视频编码同步。",
+        "D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE": "构建光线追踪加速结构同步。",
+        "D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE": "复制光线追踪加速结构同步。",
+        "D3D12_BARRIER_SYNC_SPLIT": "拆分屏障的同步点。"
+      }
+    },
+    "win32/api/d3d12/ne-d3d12-d3d12_barrier_type": {
+      "description": "指定屏障作用于全局、纹理还是缓冲区。",
+      "fields": {
+        "D3D12_BARRIER_TYPE_GLOBAL": "全局屏障。",
+        "D3D12_BARRIER_TYPE_TEXTURE": "纹理屏障。",
+        "D3D12_BARRIER_TYPE_BUFFER": "缓冲区屏障。"
+      }
+    },
+    "win32/api/d3d12/ne-d3d12-d3d12_command_pool_flags": {
+      "description": "命令池选项。",
+      "fields": {
+        "D3D12_COMMAND_POOL_FLAG_NONE": "无。"
+      }
+    },
+    "win32/api/d3d12/ne-d3d12-d3d12_command_recorder_flags": {
+      "description": "命令记录器选项。",
+      "fields": {
+        "D3D12_COMMAND_RECORDER_FLAG_NONE": "无。"
+      }
+    },
+    "win32/api/d3d12/ne-d3d12-d3d12_dred_device_state": {
+      "description": "设备移除扩展数据（DRED）记录的设备状态。",
+      "fields": {
+        "D3D12_DRED_DEVICE_STATE_UNKNOWN": "未知。",
+        "D3D12_DRED_DEVICE_STATE_HUNG": "设备挂起。",
+        "D3D12_DRED_DEVICE_STATE_FAULT": "设备故障。",
+        "D3D12_DRED_DEVICE_STATE_PAGEFAULT": "页面错误。"
+      }
+    },
+    "win32/api/d3d12/ne-d3d12-d3d12_dred_page_fault_flags": {
+      "description": "设备移除扩展数据（DRED）中的页面错误标志。",
+      "fields": {
+        "D3D12_DRED_PAGE_FAULT_FLAGS_NONE": "未指定额外的页面错误标志。"
+      }
+    },
+    "win32/api/d3d12/ne-d3d12-d3d12_hit_kind": {
+      "description": "光线与三角形相交时的命中面类型。",
+      "fields": {
+        "D3D12_HIT_KIND_TRIANGLE_FRONT_FACE": "命中三角形正面。",
+        "D3D12_HIT_KIND_TRIANGLE_BACK_FACE": "命中三角形背面。"
+      }
+    },
+    "win32/api/d3d12/ne-d3d12-d3d12_texture_barrier_flags": {
+      "description": "纹理屏障的附加选项。",
+      "fields": {
+        "D3D12_TEXTURE_BARRIER_FLAG_NONE": "无。",
+        "D3D12_TEXTURE_BARRIER_FLAG_DISCARD": "允许丢弃纹理原有内容。"
+      }
+    }
+  }
+}

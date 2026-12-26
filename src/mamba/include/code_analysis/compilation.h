@@ -183,7 +183,7 @@ namespace mamba {
         std::optional<symbol_id> receiver{};
     };
 
-    enum class reflection_kind { type, field, method, constructor, parameter, sequence, annotations, function };
+    enum class reflection_kind { type, field, method, constructor, parameter, sequence, annotations, function, lifetime };
 
     struct bound_annotation {
         type_symbol type;
@@ -292,6 +292,8 @@ namespace mamba {
         std::unordered_map<std::size_t, return_choice> constant_time_choices;
         std::set<std::size_t> constant_time_loops;
         bool crypto_primitives = false;
+        // Only direct calls to the bundled math declarations have libm semantics.
+        bool hosted_math = false;
         // Only the embedded library can supply segmented string consumers.
         std::string_view text_library_source{};
 

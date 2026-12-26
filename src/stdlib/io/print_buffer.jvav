@@ -8,7 +8,8 @@ import std.format.integer
 /** Reports an output error without writing when a fixed buffer has no device to receive overflow. */
 unsafe fun write_print_chunk<Buffer>(output: Buffer, src: span<view uint8>): io_result
     unsafe requires __exclusive(output) {
-    return io_result(0, -5)
+    if constexpr (requires { output.device }) unsafe { return write_some(output.device, src) }
+    else return io_result(0, -5)
 }
 
 /**
@@ -128,4 +129,21 @@ unsafe noexcept inline fun print_buffered<Buffer, T...>(output: Buffer, newline:
     }
     if (newline) return print_value_nolock(output, '\n')
     return true
+}
+
+// Keep formatted writes bounded even for a value larger than the local buffer.
+struct device_print_buffer<Output> {
+    val device: Output
+    val data: uint8*
+    val capacity: usize
+    var used: usize
+}
+
+noexcept fun print_to_stream<Output, T...>(target: Output, newline: bool, items: view T...): bool {
+    var bytes: uint8[4096] = {}
+    var buffer = device_print_buffer<Output>(target, &bytes[0], bytes.length, 0)
+    unsafe {
+        if (!print_buffered(&buffer, newline, items...)) return false
+        return drain_print_buffer(&buffer)
+    }
 }

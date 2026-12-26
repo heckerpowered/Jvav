@@ -17,6 +17,35 @@ namespace mamba::detail {
             return text(visibility_spelling(permission));
         }
 
+        std::string_view type_kind(const declaration_index& types, type_symbol type) {
+            if (type == void_type) return "void";
+            if (type == boolean) return "bool";
+            if (is_character(type)) return "character";
+            if (is_integer(type)) return "integer";
+            if (is_floating(type)) return "float";
+            if (is_distinct_type(type)) return "distinct";
+            if (is_enum_type(type)) return "enum";
+            if (is_pointer(type)) return "pointer";
+            if (is_function_pointer(type)) return "function";
+            if (is_fixed_array(type)) return "fixed_array";
+            if (is_array_type(type)) return "array";
+            if (is_optional(type)) return "optional";
+            if (is_string_view(type)) return "string_view";
+            if (is_text(type)) return "string";
+            if (is_class_type(type)) return "class";
+            if (types.erased(type)) return "interface";
+            if (types.is_data_enum(type)) return "data_enum";
+            if (is_struct_type(type)) return types.native_definition(type).is_union ? "union" : "struct";
+            return "other";
+        }
+
+        special_member declaration_of(const native_type* record, lifetime_operation operation) {
+            if (!record) return special_member::implicit;
+            if (operation == lifetime_operation::copy) return record->copy;
+            if (operation == lifetime_operation::move) return record->move;
+            return record->has_destructor ? special_member::custom : special_member::implicit;
+        }
+
         const function_symbol& signature(const compilation_context& context, symbol_id id) {
             return std::get<function_symbol>(context[id].value);
         }
@@ -40,6 +69,22 @@ namespace mamba::detail {
         const auto& types = context.declarations;
         if (descriptor.category == kind::sequence || descriptor.category == kind::annotations) {
             if (property == "length") return number(descriptor.items.size());
+            return invalid();
+        }
+        if (descriptor.category == kind::lifetime) {
+            const auto operation = descriptor.operation;
+            const auto* record = is_struct_type(owner) ? &types.native_definition(owner) : nullptr;
+            const auto member = declaration_of(record, operation);
+            if (property == "declaring_type") return type(owner);
+            if (property == "is_implicit") return flag(member == special_member::implicit);
+            if (property == "is_defaulted") return flag(member == special_member::defaulted);
+            if (property == "is_explicit") return flag(operation == lifetime_operation::copy && record && record->explicit_copy);
+            if (property == "is_deleted") {
+                if (operation == lifetime_operation::copy) return flag(!types.can_copy(owner, true));
+                if (operation == lifetime_operation::move) return flag(!types.can_move(owner));
+                return flag(false);
+            }
+            if (property == "is_trivial") return flag(types.trivial_operation(owner, operation));
             return invalid();
         }
         if (property == "annotations") {
@@ -77,9 +122,47 @@ namespace mamba::detail {
         }
         if (descriptor.category == kind::type) {
             if (property == "name") return text(types.spelling(owner));
+            const auto* native = is_native_type(owner) ? &types.native_definition(owner) : nullptr;
+            if (property == "kind") return text(type_kind(types, owner));
+            if (property == "is_scalar") return flag(owner == boolean || is_integer(owner) || is_floating(owner) || is_pointer(owner) ||
+                is_function_pointer(owner) || is_enum_type(owner) || is_distinct_type(owner));
+            if (property == "is_struct") return flag(type_kind(types, owner) == "struct");
+            if (property == "has_fieldwise_constructor") {
+                if (!native || type_kind(types, owner) != "struct" || native->base != error || native->incomplete || native->cpp_object()) return flag(false);
+                const auto& syntax = context.files[native->file_index].syntax.tree[node_id{ native->node_index }];
+                const auto* decl = std::get_if<native_type_declaration>(&syntax.value);
+                return flag(decl && decl->fieldwise_constructor);
+            }
+            if (property == "is_distinct") return flag(is_distinct_type(owner));
+            if (property == "is_unsigned") return flag(is_unsigned_integer(owner));
+            if (property == "bit_width" && is_integer(owner)) return number(integer_width(owner));
+            if (property == "is_polymorphic") return flag(native && native->polymorphic);
+            if (property == "has_base") return flag(native && native->base != error);
+            if (property == "is_trivially_destructible") return flag(owner != void_type && !types.incomplete(owner) && (!native || (!native->recursive && !native->invalid_layout)) && types.trivial_operation(owner, lifetime_operation::destroy));
+            if (property == "contains_reference") return flag(types.contains_reference(owner));
+            if (property == "has_storage") return flag(types.value_layout(owner).size != 0);
+            if (property == "is_complete") return flag(!types.incomplete(owner) && (!native || (!native->recursive && !native->invalid_layout)));
+            if (property == "underlying_type") {
+                if (is_distinct_type(owner)) return type(types.representation(owner));
+                if (is_enum_type(owner)) return type(integer);
+                return invalid();
+            }
+            if (property == "element_type") {
+                if (is_pointer(owner)) return type(pointee(owner));
+                if (is_fixed_array(owner)) return type(fixed_element(owner));
+                if (is_optional(owner) || is_array_type(owner)) return type(element_type(owner));
+                return invalid();
+            }
+            if (property == "extent" && is_fixed_array(owner)) return number(fixed_length(owner));
+            if (property == "copy_constructor" || property == "move_constructor" || property == "destructor") {
+                if (owner == void_type || types.incomplete(owner) || (native && (native->recursive || native->invalid_layout))) return invalid();
+                reflection_value item{ kind::lifetime, owner };
+                if (property == "move_constructor") item.operation = lifetime_operation::move;
+                if (property == "destructor") item.operation = lifetime_operation::destroy;
+                return describe(std::move(item));
+            }
             if (property == "size" || property == "alignment") {
-                const auto layout = types.layout_of(owner);
-                if (is_text(owner)) return number(property == "size" && is_string_view(owner) ? 2 * sizeof(void*) : sizeof(void*));
+                const auto layout = types.value_layout(owner);
                 if (!layout.size) return invalid();
                 return number(property == "size" ? layout.size : layout.alignment);
             }
@@ -87,8 +170,24 @@ namespace mamba::detail {
             const bool all = property.starts_with("all_");
             if (all) property.remove_prefix(4);
             const bool functions = property == "methods" || property == "constructors";
+            if (property == "variants") {
+                if (types.is_data_enum(owner))
+                    for (const auto& field : native->fields) items.emplace_back(kind::type, field.second);
+                return sequence(std::move(items));
+            }
+            if (property == "template_arguments") {
+                const auto append = [&](const auto& arguments) {
+                    for (const auto& input : arguments) {
+                        auto& item = items.emplace_back(kind::type, input.type);
+                        item.constant = input.value;
+                    }
+                };
+                if (native) append(native->type_arguments);
+                else if (is_distinct_type(owner)) append(types.distinct_definition(owner).type_arguments);
+                return sequence(std::move(items));
+            }
             if (!is_native_type(owner)) {
-                if (property == "fields" || functions || property == "interfaces" || property == "template_arguments") return sequence({});
+                if (property == "fields" || functions || property == "interfaces") return sequence({});
                 return invalid();
             }
             // Resolving a template method can append records to the index.
@@ -96,16 +195,6 @@ namespace mamba::detail {
             if (property == "base" && record.base != error) return type(record.base);
             if (property == "interfaces") {
                 for (const auto interface : record.implemented_interfaces) items.push_back({ kind::type, interface });
-                return sequence(std::move(items));
-            }
-            if (property == "template_arguments") {
-                const auto& arguments = context.files[record.file_index].record_arguments;
-                if (const auto found = arguments.find(owner); found != arguments.end()) {
-                    for (const auto& input : found->second) {
-                        auto& item = items.emplace_back(kind::type, input.type);
-                        item.constant = input.value;
-                    }
-                }
                 return sequence(std::move(items));
             }
             auto add = [&](reflection_value item) {
@@ -215,10 +304,17 @@ namespace mamba::detail {
             const auto& record = types.native_definition(owner);
             const auto index = descriptor.index;
             const auto& [name, field] = record.fields.at(index);
+            if (property == "index") return number(index);
             if (property == "name") return text(name);
             if (property == "type") return type(field);
             if (property == "declaring_type") return type(owner);
             if (property == "is_static") return flag(false);
+            if (descriptor.category == kind::field && property == "is_reference") return flag(record.reference(index));
+            if (descriptor.category == kind::field && property == "offset" && is_struct_type(owner)) {
+                const auto layout = types.layout_of(owner);
+                if (index >= layout.offsets.size()) return invalid();
+                return number(layout.offsets[index]);
+            }
             if (property == "has_default") {
                 const auto& syntax = context.files[record.file_index].syntax.tree[node_id{ record.node_index }];
                 const auto& fields = std::get<native_type_declaration>(syntax.value).fields;
@@ -271,6 +367,7 @@ namespace mamba::detail {
         };
         if (descriptor.category == kind::parameter) {
             const auto& symbol = context[fn.parameters.at(descriptor.index)];
+            if (property == "index") return number(descriptor.index);
             if (property == "name") return text(symbol.name);
             if (property == "type") return signature_type(std::get<parameter_symbol>(symbol.value).type, syntax.parameters.at(descriptor.index).type);
             if (property == "has_default") return flag(syntax.parameters.at(descriptor.index).default_value.has_value() || fn.inherited_defaults.contains(descriptor.index));

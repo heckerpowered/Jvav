@@ -24,6 +24,18 @@ unsafe fun compare_bytes(a: view uint8*, b: view uint8*, count: usize): int
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
 namespace std.memory
+import std.type_traits
+
+concept byte_value<T> = is_bit_castable<T, T>()
+unsafe inline fun bit_cast_unchecked<To, From>(value: From): To where byte_value<From>
+    && byte_value<To> && sizeof(From) == sizeof(To)
+inline fun bit_cast<To, From>(value: From): To where is_bit_castable<From, To>()
+unsafe inline fun read_unaligned<T: byte_value<T>>(address: view uint8*): T
+unsafe inline fun write_unaligned<T: byte_value<T>>(address: uint8*, value: T)
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+namespace std.memory
 import std.memory.allocator
 
 struct indirect_slot<T>(var value: T)

@@ -28,6 +28,9 @@ async fun main(): awaitable<int> {
     try { discard await listener.accept_async(); return 1 } catch (network_error.listen_failed) {}
     try { discard await tcp.connect_async(ipv4(127, 0, 0, 1), 0); return 2 } catch (network_error.invalid_port) {}
     val closed = tcp_socket(~(0 as uintptr), -1)
+    val pending = closed.read_some_async(byte_array(1), 0, 1)
+    val failure = await pending
+    if (failure.bytes != 0 || failure.error == 0 || pending.result().error != failure.error) return 4
     try { discard await closed.read_async(byte_array(1)); return 3 } catch (stream_error.read_failed) {}
     return 0
 }

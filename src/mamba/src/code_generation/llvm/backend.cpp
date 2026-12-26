@@ -1,4 +1,6 @@
 #include "class_storage.h"
+#include "crypto.h"
+#include "exception_abi.h"
 #include <code_generation/llvm.h>
 #include <code_analysis/flow/closures.h>
 #include <code_analysis/standard_library.h>
@@ -25,6 +27,7 @@
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/SmallString.h>
 #include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/ADT/StringSwitch.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/Config/llvm-config.h>
 #include <llvm/IR/DiagnosticInfo.h>
@@ -51,6 +54,58 @@
 
 namespace mamba::codegen {
     namespace {
+        // Match direct calls after linking. An application definition, an
+        // indirect call or an unrelated extern with the same name must survive.
+        void lower_hosted_math(llvm::Module& module) {
+            for (auto& function : llvm::make_early_inc_range(module)) {
+                if (!function.isDeclaration() || !function.getReturnType()->isDoubleTy()) continue;
+                auto intrinsic = llvm::StringSwitch<llvm::Intrinsic::ID>(function.getName())
+                    .Case("ceil", llvm::Intrinsic::ceil)
+                    .Case("floor", llvm::Intrinsic::floor)
+                    .Case("trunc", llvm::Intrinsic::trunc)
+                    .Case("round", llvm::Intrinsic::round)
+                    .Case("copysign", llvm::Intrinsic::copysign)
+                    .Case("fma", llvm::Intrinsic::fma)
+                    .Default(llvm::Intrinsic::not_intrinsic);
+                if (intrinsic == llvm::Intrinsic::not_intrinsic) continue;
+                for (auto* user : llvm::make_early_inc_range(function.users())) {
+                    auto* call = llvm::dyn_cast<llvm::CallInst>(user);
+                    if (!call || call->getCalledFunction() != &function || !call->getMetadata("jvav.hosted_math") ||
+                        call->getFunction()->hasFnAttribute(llvm::Attribute::OptimizeNone)) continue;
+                    llvm::IRBuilder<> builder(call);
+                    llvm::SmallVector<llvm::Value*, 3> args(call->args());
+                    auto* result = builder.CreateIntrinsic(intrinsic, {call->getType()}, args);
+                    call->replaceAllUsesWith(result);
+                    call->eraseFromParent();
+                }
+            }
+        }
+
+        void configure_arithmetic(llvm::Module& module, const llvm_runtime_options& runtime,
+                                  const llvm::Triple& triple, const language_pack& language) {
+            if (!runtime.tune_native && !runtime.contract_fp) return;
+            llvm::StringRef tune;
+            if (runtime.tune_native) {
+                const llvm::Triple host(llvm::sys::getProcessTriple());
+                // LLVM can spell the host OS "darwin" and the target "macosx".
+                if (host.getArch() != triple.getArch() ||
+                    (host.getOS() != triple.getOS() && !(host.isMacOSX() && triple.isMacOSX())))
+                    throw std::invalid_argument(language(msg::native_setting, "-mtune=native"));
+                tune = llvm::sys::getHostCPUName();
+            }
+            for (auto& fn : module) {
+                if (fn.isDeclaration() || fn.hasFnAttribute(llvm::Attribute::OptimizeNone)) continue;
+                if (!tune.empty()) fn.addFnAttr("tune-cpu", tune);
+                if (!runtime.contract_fp) continue;
+                // Contraction alone permits a single rounding. Do not relax
+                // division, reassociate sums, or assume finite operands.
+                for (auto& op : llvm::instructions(fn)) {
+                    if (op.getOpcode() == llvm::Instruction::FMul || op.getOpcode() == llvm::Instruction::FAdd ||
+                        op.getOpcode() == llvm::Instruction::FSub) op.setHasAllowContract(true);
+                }
+            }
+        }
+
         // Only the remaining shared allocations need bookkeeping. Do not
         // specialize unknown sizes or layouts with dynamic field cleanup.
         void select_class_pages(llvm::Module& module, bool finalizable) {
@@ -236,12 +291,14 @@ namespace mamba::codegen {
                                  const language_pack& language, bool standalone_bytes, bool concurrent) {
             const auto async_entry = [](llvm::StringRef name) {
                 return name == "jvav_async_step" || name == "jvav_async_clock" || name == "jvav_async_wait" ||
+                       name == "jvav_async_enter" || name == "jvav_async_open" || name == "jvav_async_close" ||
+                       name == "jvav_async_join_one" || name == "jvav_async_portable" ||
                        name == "jvav_async_watch" || name == "jvav_async_unwatch" || name == "jvav_async_post";
             };
             const auto needed = [&](const llvm::Function& fn) {
                 const auto name = fn.getName();
                 return fn.isDeclaration() && !fn.use_empty() &&
-                    (name.starts_with("std.detail.native.") || async_entry(name) || name == "jvav_thread_execute" || name == "jvav_io_storage" || name == "jvav_crypto_storage" ||
+                    (name.starts_with("std.detail.native.") || async_entry(name) || name == "jvav_thread_execute" || name == "jvav_io_storage" || name == "jvav_string_storage" || name == "jvav_crypto_storage" ||
                      name == "jvav_cpp_region" || name == "jvav_open_file_mapping" || name == "jvav_create_file" ||
                      name == "jvav_adopt_output" || name == "jvav_map_descriptor" ||
                      name == "jvav_close_output_file" || name == "jvav_write_file");
@@ -294,7 +351,7 @@ namespace mamba::codegen {
                 auto name = fn.getName();
                 if (fn.isDeclaration() || !name.consume_front("std.detail.native.")) continue;
                 name = name.split('$').first;
-                if (name == "record_exchange" || name == "record_indexed" || name == "find_change" ||
+                if (name == "record_exchange" || name == "record_indexed" || name == "record_uncached" || name == "find_change" ||
                     name == "new_pooled_class" || name == "side_counter" || name == "drop_reference" ||
                     name == "change_shared" || name == "change_count" || name == "retain" || name == "release" || name == "destroy_object") fn.addFnAttr(llvm::Attribute::AlwaysInline);
                 if (name == "destroy_pooled_class" || name == "destroy_other_object" || name == "open_class_page") fn.addFnAttr(llvm::Attribute::NoInline);
@@ -619,6 +676,8 @@ namespace mamba::codegen {
                 auto pipeline = builder.buildPerModuleDefaultPipeline(level);
                 pipeline.run(module, modules);
                 if (simd && optimization == llvm_optimization::O3) vectorize_record_blocks(module, functions);
+                if (optimization == llvm_optimization::O3 && !target.getTargetTriple().isOSUnknown())
+                    optimize_checked_fills(module, functions);
             }
 
             if (executable) {
@@ -704,7 +763,8 @@ namespace mamba {
 
     static void emit(const compilation_context& source, llvm_output format, std::string_view output,
         std::string_view target_name, std::string_view host_triple, std::span<const std::string_view> cpu_features, llvm_optimization optimization,
-        std::span<const std::string> debug_sources, llvm_debug_report* report, llvm_runtime_options runtime) {
+        std::span<const std::string> debug_sources, llvm_debug_report* report, llvm_runtime_options runtime,
+        bool optimize_checked = true) {
         if (report) report->files.clear();
         const auto lowered = detail::lower_closures(source);
         const auto& compilation = lowered ? *lowered : source;
@@ -757,6 +817,7 @@ namespace mamba {
         if (driver) module.addModuleFlag(llvm::Module::Error, "jvav.driver", 1);
         const bool specialize_loops = optimization == llvm_optimization::O3;
         codegen::emit_module(module, compilation, assembly, { specialize_loops, settings.ir != llvm::OptimizationLevel::O0, debug_sources, report, runtime.crash_dump, runtime.script, runtime.tests, runtime.libraries, runtime.native.custom_layout() });
+        if (!freestanding && runtime.native.simd) codegen::specialize_crypto(module, compilation, triple);
         const bool group_arrays = optimization == llvm_optimization::unspecified || optimization == llvm_optimization::O2 || optimization == llvm_optimization::O3;
         codegen::promote_local_classes(module, group_arrays);
         if (group_arrays) codegen::infer_container_borrows(module);
@@ -768,6 +829,9 @@ namespace mamba {
         const bool concurrent = !driver && !shared && (triple.isMacOSX() || triple.isOSLinux() || triple.isOSWindows()) && codegen::concurrent_entries(compilation, module);
         if (concurrent && detail::uses_default_heap(compilation)) codegen::serialize_heap(module);
         codegen::link_native_library(module, *target, cpu_features, driver ? source_target::provider : platform, language, executable && !shared && !triple.isMacOSX(), concurrent);
+        if (settings.ir != llvm::OptimizationLevel::O0) codegen::lower_hosted_math(module);
+        codegen::configure_arithmetic(module, runtime, triple, language);
+        codegen::lower_exception_abi(module);
         codegen::finalize_native_assembly(module);
         if (!runtime.native.code_model.empty()) module.setCodeModel(target->getCodeModel());
         codegen::apply_register_policy(module, *target, runtime.native);
@@ -789,7 +853,19 @@ namespace mamba {
         codegen::verify_module(module, language);
 
         llvm::SmallVector<char, 0> bytes;
-        if (format != llvm_output::ir) codegen::emit_object(module, *target, bytes, assembly, language);
+        const bool unroll = optimization == llvm_optimization::O2 || optimization == llvm_optimization::O3;
+        const bool changed = optimize_checked && settings.ir != llvm::OptimizationLevel::O0 &&
+                             codegen::optimize_constant_time(module, unroll);
+        try {
+            if (changed) codegen::verify_module(module, language);
+            if (format != llvm_output::ir) codegen::emit_object(module, *target, bytes, assembly, language);
+        } catch (const codegen::constant_time_rejection&) {
+            // Instruction selection can change after promotion. Discard the
+            // entire candidate and check a fresh, unmodified lowering once.
+            if (!changed) throw;
+            return emit(source, format, output, target_name, host_triple, cpu_features, optimization,
+                        debug_sources, report, runtime, false);
+        }
         if (executable) {
             codegen::link_executable(*target, bytes, output, compilation.native_libraries, language, driver, runtime.native);
             return;

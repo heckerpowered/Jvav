@@ -113,8 +113,10 @@ namespace mamba::detail {
                     const auto receiver = call.arguments.front();
                     auto text = expression(file, receiver, locals, depth);
                     constant_value indices[2];
-                    for (std::size_t i = 1; i < call.arguments.size(); ++i)
+                    for (std::size_t step = 1; step < call.arguments.size(); ++step) {
+                        const auto i = call.parameter_at(step);
                         indices[i - 1] = expression(file, call.arguments[i], locals, depth);
+                    }
                     auto result = fold_text(call.instruction, file.expression_for(receiver)->type, text, indices[0], indices[1]);
                     if (!known(result)) throw failure::operation;
                     return result;
@@ -427,12 +429,14 @@ namespace mamba::detail {
                     }
                     auto operand = expression(file, op->operand, locals, depth + 1);
                     if (op->operation == token_kind::safe_unwrap || op->operation == token_kind::unwrap) {
-                        auto items = std::get<constant_array>(operand);
-                        if (items->elements.empty()) {
+                        const auto absent = needs_fallback(operand);
+                        if (!absent) throw failure::dynamic;
+                        if (*absent) {
                             if (op->operation == token_kind::safe_unwrap) throw skipped_chain{};
                             throw empty_optional;
                         }
-                        return items->elements.front();
+                        if (const auto* items = std::get_if<constant_array>(&operand)) return (*items)->elements.front();
+                        return operand;
                     }
                     if (!bound.operation) throw failure::dynamic;
                     auto result = unary(*bound.operation, operand);
@@ -448,9 +452,11 @@ namespace mamba::detail {
                     }
                     const auto left = expression(file, op->left, locals, depth + 1);
                     if (op->operation == token_kind::coalesce) {
-                        const auto& items = std::get<constant_array>(left)->elements;
-                        if (!items.empty()) return items.front();
-                        return expression(file, op->right, locals, depth + 1);
+                        const auto take = needs_fallback(left);
+                        if (!take) throw failure::dynamic;
+                        if (*take) return expression(file, op->right, locals, depth + 1);
+                        if (bound.operation && bound.operation->operand_type == bound.type) return left;
+                        return binary(op->operation, left, {});
                     }
                     if (op->operation == token_kind::double_ampersand && !std::get<bool>(left)) return false;
                     if (op->operation == token_kind::double_pipe && std::get<bool>(left)) return true;
@@ -511,7 +517,10 @@ namespace mamba::detail {
 
             constant_value execute(const function_body& file, node_id owner, frame& locals, unsigned depth) {
                 const auto& alternate = file.source.compile_time_flows;
-                const auto& graph = alternate.contains(owner.index) ? alternate.at(owner.index) : *file.source.flow_for(owner);
+                const auto found = alternate.find(owner.index);
+                const auto* flow = found == alternate.end() ? file.source.flow_for(owner) : &found->second;
+                if (!flow) throw failure::dynamic;
+                const auto& graph = *flow;
                 auto current = graph.entry;
                 const auto* control = std::get_if<control_expression>(&file.syntax.tree[owner].value);
                 const bool optional = control && file.expression_for(owner)->optional_exit;
@@ -531,7 +540,10 @@ namespace mamba::detail {
                     try {
                         for (const auto node : block.operations) {
                             if (const auto* var = std::get_if<variable_declaration>(&file.syntax.tree[node].value)) {
-                                if (std::get<variable_symbol>(context[*file.symbol_for(node)].value).borrowed_field) throw failure::dynamic;
+                                const auto& local = std::get<variable_symbol>(context[*file.symbol_for(node)].value);
+                                // Descriptor uses were resolved during binding. There is no value to put in the interpreter frame.
+                                if (local.type == type_symbol::reflection) continue;
+                                if (local.borrowed_field) throw failure::dynamic;
                                 if (std::holds_alternative<caught_value>(file.syntax.tree[var->initializer].value)) {
                                     locals[file.symbol_for(node)->index] = caught.value().ordinal;
                                 } else {
@@ -979,6 +991,13 @@ namespace mamba::detail {
                 std::size_t first = 0;
                 for (const auto root : std::get<compilation_unit>(tree[tree.root].value).members) {
                     const auto* function = std::get_if<function_declaration>(&tree[root].value);
+                    // A signature-only provider retains the entire syntax tree,
+                    // but its local constexpr blocks have not been lowered.
+                    // Discover them when the body is actually bound.
+                    if (function && function->body() && !file.flow_for(root)) {
+                        first = root.index + 1;
+                        continue;
+                    }
                     if (!function || (function->patterns.empty() && function->evaluation != immediate && !function->has_constant_parameters())) {
                         const auto instance = function && function->template_origin ? file.symbol_for(root) : std::nullopt;
                         collect_member(file, first, root, instance, requests);
@@ -1149,19 +1168,31 @@ namespace mamba::detail {
                     if (i == *local) continue;
                     auto& file = context.files[i];
                     auto& previous = cache.saved[i];
-                    previous.evaluated.flows = std::move(file.evaluated.flows);
+                    // An independent consumer cannot change its callees' exits.
+                    // Restore their final graphs, including specialized bodies.
                     file.evaluated = std::move(previous.evaluated);
                     file.evaluation_steps = std::move(previous.steps);
                     file.instances = std::move(previous.instances);
-                    for (auto& [owner, instances] : file.instances)
-                        for (auto& instance : instances) instance.evaluated.flows.clear();
                 }
             }
             evaluate(context, local);
+            // Replay evaluation and return diagnostics in their original order.
+            finish_control_flow(context, functions, local ? 1 : 0, local);
         });
-        cache.saved.clear();
-        finish_evaluation(context, functions, changed ? 1 : 0);
+        infer_allocations(context, functions.allocations);
         check_memory(context, cache, changed);
+        // Constant evaluation can change the set of flows checked for a
+        // view even when the function declaration itself was not rebound.
+        if (cache.extension) {
+            const auto scope = cache.lifetime_files(changed);
+            for (std::size_t i = 0; i < context.files.size(); ++i) {
+                if (scope.includes(i)) continue;
+                if (cache.saved[i].instances.empty() && context.files[i].instances.empty()) continue;
+                cache.extension.reset();
+                break;
+            }
+        }
+        cache.saved.clear();
         check_view_lifetimes(context, cache, changed);
     }
 }

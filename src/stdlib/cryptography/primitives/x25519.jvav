@@ -4,10 +4,26 @@ import std.cryptography.primitives
 import std.cryptography.primitives.field25519
 import std.memory
 
+// The ladder supplies reduced limbs. Splitting at bit 34 keeps the
+// product of the low part and the 17-bit constant below 2^51.
+private constant_time noalloc fun scale_a24(x: field_element): field_element {
+    val mask: uint64 = 0x3ffffffff
+    val a = (x.limb0 >> 34) * 121665
+    val b = (x.limb1 >> 34) * 121665
+    val c = (x.limb2 >> 34) * 121665
+    val d = (x.limb3 >> 34) * 121665
+    val e = (x.limb4 >> 34) * 121665
+    return reduce(field_element(
+        (x.limb0 & mask) * 121665 + ((a & 0x1ffff) << 34) + (e >> 17) * 19,
+        (x.limb1 & mask) * 121665 + ((b & 0x1ffff) << 34) + (a >> 17),
+        (x.limb2 & mask) * 121665 + ((c & 0x1ffff) << 34) + (b >> 17),
+        (x.limb3 & mask) * 121665 + ((d & 0x1ffff) << 34) + (c >> 17),
+        (x.limb4 & mask) * 121665 + ((e & 0x1ffff) << 34) + (d >> 17)))
+}
+
 // RFC 7748 §5. The two projective points differ by the input point.
 // A change in the scalar bit exchanges their roles for the next step.
 private constant_time noalloc fun ladder(scalar: span<view uint8>, u: field_element): field_element {
-    val a24 = field_element(121665, 0, 0, 0, 0)
     var x2 = one()
     var z2 = zero()
     var x3 = u
@@ -35,13 +51,16 @@ private constant_time noalloc fun ladder(scalar: span<view uint8>, u: field_elem
         x3 = square(add(da, cb))
         z3 = mul(u, square(sub(da, cb)))
         x2 = mul(aa, bb)
-        z2 = mul(e, add(aa, mul(a24, e)))
+        z2 = mul(e, add(aa, scale_a24(e)))
     }
 
     constant_time_swap(previous, x2, x3)
     constant_time_swap(previous, z2, z3)
     return mul(x2, invert(z2))
 }
+
+private constant_time noalloc fun base_ladder(scalar: span<view uint8>): field_element =
+    ladder(scalar, field_element(9, 0, 0, 0, 0))
 
 /**
  * Writes the raw 32-byte X25519 result, including an all-zero result. Use `x25519_shared_secret`
@@ -60,8 +79,7 @@ constant_time noalloc fun x25519(dst: span<uint8>, scalar: span<view uint8>, u: 
  * `u = 9`. Both spans must hold at least 32 bytes or the call traps.
  */
 constant_time noalloc fun x25519_public_key(dst: span<uint8>, private_key: span<view uint8>) {
-    val base = field_element(9, 0, 0, 0, 0)
-    to_bytes(dst, ladder(private_key, base))
+    to_bytes(dst, base_ladder(private_key))
 }
 
 /**

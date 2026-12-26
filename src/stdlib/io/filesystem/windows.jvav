@@ -71,10 +71,14 @@ fun native_open(base: uintptr, name: byte_array, access: fs_access): uintptr {
     var rights: uint32 = 0x100080
     var disposition: uint32 = 1
     var options: uint32 = 0x20
-    if (access == fs_access.directory || access == fs_access.child_directory || access == fs_access.mkdir) {
+    if (access == fs_access.directory || access == fs_access.child_directory || access == fs_access.mkdir || access == fs_access.new_directory) {
         rights |= 1
         options |= 1
         if (access == fs_access.mkdir) disposition = 3
+        if (access == fs_access.new_directory) {
+            rights |= 0x100
+            disposition = 2
+        }
         if (access != fs_access.directory) options |= 0x200000
     } else if (access == fs_access.metadata) options |= 0x200000
     else if (access == fs_access.remove_file || access == fs_access.remove_directory || access == fs_access.rename) {
@@ -83,13 +87,15 @@ fun native_open(base: uintptr, name: byte_array, access: fs_access): uintptr {
         if (access == fs_access.remove_directory) options |= 1
     } else {
         options |= 0x40
-        if (access == fs_access.read) rights |= 1
+        if (access == fs_access.child_file) options |= 0x200000
+        if (access == fs_access.read || access == fs_access.child_file) rights |= 1
         else if (access == fs_access.append) {
             rights |= 4
             disposition = 3
         } else {
             rights |= 2
-            disposition = access == fs_access.create ? 2 : 5
+            if (access == fs_access.private_file) rights |= 0x100
+            disposition = access == fs_access.create || access == fs_access.private_file ? 2 : 5
         }
     }
     unsafe {
@@ -98,7 +104,7 @@ fun native_open(base: uintptr, name: byte_array, access: fs_access): uintptr {
         val status = NtCreateFile(&handle, rights, &attributes, &io[0] as void*, null, 0, 7, disposition, options, null, 0)
         if (base == 0) RtlFreeUnicodeString(&path)
         check_nt(status)
-        if (access == fs_access.child_directory || access == fs_access.mkdir) {
+        if (access == fs_access.child_directory || access == fs_access.mkdir || access == fs_access.new_directory) {
             var info: uint64[5] = {}
             val query = NtQueryInformationFile(handle, &io[0] as void*, &info[0] as void*, 40, 4)
             if (query < 0 || (info[4] & 0x400) != 0) {

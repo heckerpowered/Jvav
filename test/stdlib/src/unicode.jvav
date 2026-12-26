@@ -1,0 +1,34 @@
+namespace stdlib_tests.unicode
+
+import std.testing
+import std.text.unicode
+
+[test]
+fun normalization_orders_marks_and_composes_hangul() {
+    assert_true(normalize("é") == "é")
+    assert_true(normalize("é", normalization_form.nfd) == "é")
+    assert_true(normalize("à̕", normalization_form.nfd) == "à̕")
+    assert_true(normalize("한") == "한")
+    assert_true(normalize("Ａﬃ", normalization_form.nfkc) == "Affi")
+    assert_true(normalize("Ａﬃ", normalization_form.nfkd) == "Affi")
+    assert_true(normalize("Ａﬃ") == "Ａﬃ")
+    assert_true(normalize("") == "")
+}
+
+[test]
+fun extended_graphemes_are_not_code_points() {
+    val clusters = graphemes("é👩🏽‍💻🇨🇳🇯🇵क्ष한")
+    for (pass in 1..2) {
+        var count = 0
+        for (part in clusters) {
+            if (count == 0) assert_true(part == "é")
+            if (count == 1) assert_true(part == "👩🏽‍💻")
+            if (count == 2) assert_true(part == "🇨🇳")
+            if (count == 3) assert_true(part == "🇯🇵")
+            if (count == 4) assert_true(part == "क्ष")
+            if (count == 5) assert_true(part == "한")
+            count += 1
+        }
+        assert_equals(6, count)
+    }
+}

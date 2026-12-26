@@ -351,7 +351,11 @@ namespace mamba {
         const native_type& native_definition(type_symbol type) const;
         type_symbol awaited_type(type_symbol type) const { return handle_argument(type, "std.concurrency.async.awaitable<"); }
         type_symbol coroutine_result(type_symbol type) const { return handle_argument(type, "std.concurrency.coroutine.coroutine<"); }
-        type_symbol generator_element(type_symbol type) const { return handle_argument(type, "std.concurrency.coroutine.generator<"); }
+        type_symbol async_generator_element(type_symbol type) const { return handle_argument(type, "std.concurrency.async.async_generator<"); }
+        type_symbol generator_element(type_symbol type) const {
+            if (auto value = async_generator_element(type); value != type_symbol::error) return value;
+            return handle_argument(type, "std.concurrency.coroutine.generator<");
+        }
 
         type_symbol body_result(type_symbol type) const {
             if (const auto result = awaited_type(type); result != type_symbol::error) return result;
@@ -400,6 +404,7 @@ namespace mamba {
         type_symbol variant_owner(const namespace_scope& scope, std::string_view path) const;
         bool contains_reference(type_symbol type) const;
         bool needs_drop(type_symbol type) const;
+        bool trivial_operation(type_symbol type, lifetime_operation operation) const;
 
         struct field_order {
             // Stored fields with a nontrivial lifetime, in construction order.
@@ -435,6 +440,12 @@ namespace mamba {
             return is_struct_type(type) ? native_definition(type).span_pointer : type_symbol::error;
         }
         storage_layout layout_of(type_symbol type) const;
+        // Public layout queries also describe text values which may not be
+        // addressable through the ordinary storage operations.
+        storage_layout value_layout(type_symbol type) const {
+            if (is_text(type)) return { sizeof(void*) * (is_string_view(type) ? 2 : 1), alignof(void*) };
+            return layout_of(type);
+        }
         std::size_t storage_offset(std::span<const storage_step> path) const;
         void resolve_record_layouts();
         std::string spelling(type_symbol type) const;

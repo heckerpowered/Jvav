@@ -21,6 +21,9 @@ namespace mamba {
         // Dynamic imports installed beside the executable by the project manager.
         std::span<const std::string> libraries{};
         native_options native{};
+        // Host scheduling does not raise the required instruction set.
+        bool tune_native = false;
+        bool contract_fp = false;
     };
 
     // Use the same ABI for external header parsing and object emission.

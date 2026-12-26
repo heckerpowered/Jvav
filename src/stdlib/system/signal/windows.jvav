@@ -1,0 +1,56 @@
+// jvav:target windows
+namespace std.system.signal
+
+import std.concurrency.atomic
+import std.system.windows.kernel32
+import std.system.windows.consoleapi
+
+private var destination = atomic<uintptr>(0)
+private var callbacks = atomic<int>(0)
+private var pending = atomic<int>(0)
+
+private noexcept fun notify_console(kind: uint32): int {
+    if (kind > 1) return 0
+    discard callbacks.fetch_add(1)
+    val handle = destination.load()
+    if (handle != 0) {
+        discard pending.fetch_or(kind == 0 ? 1 : 2)
+        unsafe { discard SetEvent(handle) }
+    }
+    discard callbacks.fetch_sub(1)
+    return handle == 0 ? 0 : 1
+}
+
+class signal_device {
+    val source: uintptr get() = destination.load()
+
+    fun install(): bool {
+        unsafe {
+            val event = CreateEventW(null, 1, 0, null)
+            if (event == 0) return false
+            pending.store(0)
+            destination.store(event)
+            if (SetConsoleCtrlHandler(notify_console, 1) != 0) return true
+            destination.store(0)
+            discard CloseHandle(event)
+            return false
+        }
+    }
+
+    fun restore() {
+        unsafe {
+            discard SetConsoleCtrlHandler(notify_console, 0)
+            val event = destination.exchange(0)
+            while (callbacks.load() != 0) {}
+            discard CloseHandle(event)
+        }
+    }
+
+    fun receive(): system_signal? {
+        // Reset before checking pending so an arriving callback cannot lose a wakeup.
+        unsafe { if (ResetEvent(this.source) == 0) throw signal_error.read_failed }
+        if ((pending.fetch_and(~1) & 1) != 0) return system_signal.interrupt
+        if ((pending.fetch_and(~2) & 2) != 0) return system_signal.control_break
+        return null
+    }
+}

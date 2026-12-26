@@ -151,10 +151,10 @@ private constant_time fun encode(x: ec_integer, m: view ec_modulus): ec_integer 
 private constant_time fun decode(x: ec_integer, m: view ec_modulus): ec_integer = product(x, small(1), m)
 
 // Fermat inversion for the prime field and the prime group order.
-private constant_time fun reciprocal(x: ec_integer, m: view ec_modulus): ec_integer {
+private constant_time fun reciprocal_words<N: int>(x: ec_integer, m: view ec_modulus): ec_integer {
     val exponent = subtract(m.n, small(2), m.n)
     var result = m.one
-    for (var i: usize = 0; i < 17; i += 1) {
+    for (var i: usize = (17 - N) as usize; i < 17; i += 1) {
         val word = exponent.words[16 - i]
         for (var j: usize = 0; j < 32; j += 1) {
             val squared = product(result, result, m)
@@ -165,72 +165,90 @@ private constant_time fun reciprocal(x: ec_integer, m: view ec_modulus): ec_inte
     return result
 }
 
-// RFC 5903 §3 constants in big-endian word order. The shorter curves
-// are zero-extended to the common internal representation.
-private fun integer(a: uint32, b: uint32, c: uint32, d: uint32, e: uint32, f: uint32,
-                    g: uint32, h: uint32, i: uint32, j: uint32, k: uint32, l: uint32,
-                    m: uint32, n: uint32, o: uint32, p: uint32, q: uint32): ec_integer =
-    ec_integer({q, p, o, n, m, l, k, j, i, h, g, f, e, d, c, b, a})
-
-private fun curve(p: ec_integer, b: ec_integer, order: ec_integer, x: ec_integer, y: ec_integer): ec_curve {
-    val field = modulus(p)
-    val base = ec_point(encode(x, field), encode(y, field), field.one)
-    return ec_curve(field, modulus(order), encode(b, field), base)
+// Only the public curve size selects a loop bound. Never trim a scalar
+// or a field element according to its leading zeroes.
+private fun reciprocal(x: ec_integer, m: view ec_modulus, size: usize): ec_integer {
+    if (size == 32) return reciprocal_words<8>(x, m)
+    if (size == 48) return reciprocal_words<12>(x, m)
+    return reciprocal_words<17>(x, m)
 }
 
-private fun p256(): ec_curve =
-    curve(
-        integer(0, 0, 0, 0, 0, 0,
-                0, 0, 0, 0xffffffff, 0x00000001, 0,
-                0, 0, 0xffffffff, 0xffffffff, 0xffffffff),
-        integer(0, 0, 0, 0, 0, 0,
-                0, 0, 0, 0x5ac635d8, 0xaa3a93e7, 0xb3ebbd55,
-                0x769886bc, 0x651d06b0, 0xcc53b0f6, 0x3bce3c3e, 0x27d2604b),
-        integer(0, 0, 0, 0, 0, 0,
-                0, 0, 0, 0xffffffff, 0, 0xffffffff,
-                0xffffffff, 0xbce6faad, 0xa7179e84, 0xf3b9cac2, 0xfc632551),
-        integer(0, 0, 0, 0, 0, 0,
-                0, 0, 0, 0x6b17d1f2, 0xe12c4247, 0xf8bce6e5,
-                0x63a440f2, 0x77037d81, 0x2deb33a0, 0xf4a13945, 0xd898c296),
-        integer(0, 0, 0, 0, 0, 0,
-                0, 0, 0, 0x4fe342e2, 0xfe1a7f9b, 0x8ee7eb4a,
-                0x7c0f9e16, 0x2bce3357, 0x6b315ece, 0xcbb64068, 0x37bf51f5))
+// NIST SP 800-186, section 3.2.1. Use the same parameters for the
+// checked ECDH implementation and the verification-only operations.
+// N is the storage width in bits, rounded up to a 64-bit word.
+private inline fun prime<N: int>(): ubitint(N) {
+    if constexpr (N == 256) return 0xffffffff00000001000000000000000000000000ffffffffffffffffffffffff
+    else if constexpr (N == 384) return 0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff
+    else return 0x1ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+}
 
-private fun p384(): ec_curve =
-    curve(
-        integer(0, 0, 0, 0, 0, 0xffffffff,
-                0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,
-                0xfffffffe, 0xffffffff, 0, 0, 0xffffffff),
-        integer(0, 0, 0, 0, 0, 0xb3312fa7,
-                0xe23ee7e4, 0x988e056b, 0xe3f82d19, 0x181d9c6e, 0xfe814112, 0x0314088f,
-                0x5013875a, 0xc656398d, 0x8a2ed19d, 0x2a85c8ed, 0xd3ec2aef),
-        integer(0, 0, 0, 0, 0, 0xffffffff,
-                0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xc7634d81,
-                0xf4372ddf, 0x581a0db2, 0x48b0a77a, 0xecec196a, 0xccc52973),
-        integer(0, 0, 0, 0, 0, 0xaa87ca22,
-                0xbe8b0537, 0x8eb1c71e, 0xf320ad74, 0x6e1d3b62, 0x8ba79b98, 0x59f741e0,
-                0x82542a38, 0x5502f25d, 0xbf55296c, 0x3a545e38, 0x72760ab7),
-        integer(0, 0, 0, 0, 0, 0x3617de4a,
-                0x96262c6f, 0x5d9e98bf, 0x9292dc29, 0xf8f41dbd, 0x289a147c, 0xe9da3113,
-                0xb5f0b8c0, 0x0a60b1ce, 0x1d7e819d, 0x7a431d7c, 0x90ea0e5f))
+private inline fun curve_b<N: int>(): ubitint(N) {
+    if constexpr (N == 256) return 0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b
+    else if constexpr (N == 384) return 0xb3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef
+    else return 0x51953eb9618e1c9a1f929a21a0b68540eea2da725b99b315f3b8b489918ef109e156193951ec7e937b1652c0bd3bb1bf073573df883d2c34f1ef451fd46b503f00
+}
 
-private fun p521(): ec_curve =
-    curve(
-        integer(0x000001ff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,
-                0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,
-                0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff),
-        integer(0x00000051, 0x953eb961, 0x8e1c9a1f, 0x929a21a0, 0xb68540ee, 0xa2da725b,
-                0x99b315f3, 0xb8b48991, 0x8ef109e1, 0x56193951, 0xec7e937b, 0x1652c0bd,
-                0x3bb1bf07, 0x3573df88, 0x3d2c34f1, 0xef451fd4, 0x6b503f00),
-        integer(0x000001ff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,
-                0xffffffff, 0xffffffff, 0xfffffffa, 0x51868783, 0xbf2f966b, 0x7fcc0148,
-                0xf709a5d0, 0x3bb5c9b8, 0x899c47ae, 0xbb6fb71e, 0x91386409),
-        integer(0x000000c6, 0x858e06b7, 0x0404e9cd, 0x9e3ecb66, 0x2395b442, 0x9c648139,
-                0x053fb521, 0xf828af60, 0x6b4d3dba, 0xa14b5e77, 0xefe75928, 0xfe1dc127,
-                0xa2ffa8de, 0x3348b3c1, 0x856a429b, 0xf97e7e31, 0xc2e5bd66),
-        integer(0x00000118, 0x39296a78, 0x9a3bc004, 0x5c8a5fb4, 0x2c7d1bd9, 0x98f54449,
-                0x579b4468, 0x17afbd17, 0x273e662c, 0x97ee7299, 0x5ef42640, 0xc550b901,
-                0x3fad0761, 0x353c7086, 0xa272c240, 0x88be9476, 0x9fd16650))
+private inline fun group_order<N: int>(): ubitint(N) {
+    if constexpr (N == 256) return 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551
+    else if constexpr (N == 384) return 0xffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973
+    else return 0x1fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409
+}
+
+private inline fun base_x<N: int>(): ubitint(N) {
+    if constexpr (N == 256) return 0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296
+    else if constexpr (N == 384) return 0xaa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7
+    else return 0xc6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66
+}
+
+private inline fun base_y<N: int>(): ubitint(N) {
+    if constexpr (N == 256) return 0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5
+    else if constexpr (N == 384) return 0x3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f
+    else return 0x11839296a789a3bc0045c8a5fb42c7d1bd998f54449579b446817afbd17273e662c97ee72995ef42640c550b9013fad0761353c7086a272c24088be94769fd16650
+}
+
+// The field uses Montgomery form (R = 2^N) on P-256 and P-384,
+// and ordinary residues (R = 1) on P-521. The group order always
+// uses Montgomery form. Store R mod p, R^2 mod p, 2^(2N) mod n
+// and -1/n mod 2^64 to avoid per-verification setup loops.
+private inline fun verify_one<N: int>(): ubitint(N) {
+    if constexpr (N == 256) return 0xfffffffeffffffffffffffffffffffff000000000000000000000001
+    else if constexpr (N == 384) return 0x100000000ffffffffffffffff00000001
+    else return 0x1
+}
+
+private inline fun verify_r2<N: int>(): ubitint(N) {
+    if constexpr (N == 256) return 0x4fffffffdfffffffffffffffefffffffbffffffff0000000000000003
+    else if constexpr (N == 384) return 0x10000000200000000fffffffe000000000000000200000000fffffffe00000001
+    else return 0x1
+}
+
+private inline fun verify_order_r2<N: int>(): ubitint(N) {
+    if constexpr (N == 256) return 0x66e12d94f3d956202845b2392b6bec594699799c49bd6fa683244c95be79eea2
+    else if constexpr (N == 384) return 0xc84ee012b39bf213fb05b7a28266895d40d49174aab1cc5bc3e483afcb82947ff3d81e5df1aa4192d319b2419b409a9
+    else return 0x3d2d8e03d1492d0d455bcc6d61a8e567bccff3d142b7756e3edd6e23d82e49c7dbd3721ef557f75e0612a78d38794573fff707badce5547ea3137cd04dcf15dd04
+}
+
+private inline fun verify_order_factor<N: int>(): uint64 {
+    if constexpr (N == 256) return 0xccd1c8aaee00bc4f
+    else if constexpr (N == 384) return 0x6ed46089e88fdc45
+    else return 0x1d2f5ccd79a995c7
+}
+
+private fun integer<N: int>(value: ubitint(N)): ec_integer {
+    var x = small(0)
+    var v = value
+    for (var i: usize = 0; i < 17; i += 1) {
+        x.words[i] = v as uint32
+        v >>= 32
+    }
+    return x
+}
+
+private fun curve<N: int>(): ec_curve {
+    val field = modulus(integer<N>(prime<N>()))
+    val base = ec_point(encode(integer<N>(base_x<N>()), field), encode(integer<N>(base_y<N>()), field), field.one)
+    return ec_curve(field, modulus(integer<N>(group_order<N>())), encode(integer<N>(curve_b<N>()), field), base)
+}
 
 // (u + v)(s + t) - us - vt = ut + vs in the field.
 private constant_time fun cross(u: view ec_integer, v: view ec_integer, s: view ec_integer, t: view ec_integer,
@@ -268,16 +286,355 @@ private constant_time fun plus(a: view ec_point, b: view ec_point, m: view ec_mo
     return coordinates(xy, yz, sum, diff, d, e, m)
 }
 
-private constant_time fun scale(p: view ec_point, scalar: ec_integer, curve: view ec_curve): ec_point {
+private constant_time fun choose_point(bit: bool, p: view ec_point, q: view ec_point): ec_point =
+    ec_point(choose(bit, p.x, q.x), choose(bit, p.y, q.y), choose(bit, p.z, q.z))
+
+private constant_time fun scale_words<N: int>(p: view ec_point, scalar: ec_integer, curve: view ec_curve): ec_point {
     var result = ec_point(small(0), curve.field.one, small(0))
-    for (var i: usize = 0; i < 17; i += 1) {
+    for (var i: usize = (17 - N) as usize; i < 17; i += 1) {
         val word = scalar.words[16 - i]
         for (var j: usize = 0; j < 32; j += 1) {
             val bit = ((word >> (31 - j)) & 1) != 0
             val doubled = plus(result, result, curve.field, curve.b)
             val added = plus(doubled, p, curve.field, curve.b)
-            result = ec_point(choose(bit, added.x, doubled.x), choose(bit, added.y, doubled.y),
-                              choose(bit, added.z, doubled.z))
+            result = choose_point(bit, added, doubled)
+        }
+    }
+    return result
+}
+
+private fun scale(p: view ec_point, scalar: ec_integer, curve: view ec_curve, size: usize): ec_point {
+    if (size == 32) return scale_words<8>(p, scalar, curve)
+    if (size == 48) return scale_words<12>(p, scalar, curve)
+    return scale_words<17>(p, scalar, curve)
+}
+
+// Verification takes a public point, signature and digest. Field
+// arithmetic in this section is never used for private scalars.
+private fun verify_wide(x: view ec_integer): ubitint(576) {
+    var value: ubitint(576) = 0
+    for (var i: usize = 0; i < 17; i += 1) value = (value << 32) | x.words[16 - i] as ubitint(576)
+    return value
+}
+
+private inline fun verify_correct<N: int>(v: ubitint(N + 64), modulus: ubitint(N)): ubitint(N) =
+    v as ubitint(N) + (-(v >> (N + 63)) as ubitint(N) & modulus)
+
+private inline fun verify_add<N: int>(a: ubitint(N), b: ubitint(N)): ubitint(N) =
+    verify_correct<N>(a as ubitint(N + 64) + b as ubitint(N + 64) - prime<N>() as ubitint(N + 64), prime<N>())
+
+private inline fun verify_subtract<N: int>(a: ubitint(N), b: ubitint(N)): ubitint(N) =
+    verify_correct<N>(a as ubitint(N + 64) - b as ubitint(N + 64), prime<N>())
+
+private inline fun verify_double<N: int>(a: ubitint(N)): ubitint(N) = verify_add<N>(a, a)
+private inline fun verify_triple<N: int>(a: ubitint(N)): ubitint(N) = verify_add<N>(verify_double<N>(a), a)
+
+// Montgomery multiplication. Before the shift t is below (a + m) * 2^64.
+// One extra word holds the sum and another holds the carry.
+private fun verify_accumulate<N: int>(a: ubitint(N), b: ubitint(N), m: ubitint(N), factor: uint64): ubitint(N) {
+    var t: ubitint(N + 128) = 0
+    var v = b
+    for (var i = 0; i < N / 64; i += 1) {
+        t += a as ubitint(N + 128) * (v as uint64) as ubitint(N + 128)
+        val q = t as uint64 * factor
+        t = (t + m as ubitint(N + 128) * q as ubitint(N + 128)) >> 64
+        v >>= 64
+    }
+    return verify_correct<N>(t as ubitint(N + 64) - m as ubitint(N + 64), m)
+}
+
+private fun verify_product<N: int>(a: ubitint(N), b: ubitint(N)): ubitint(N) {
+    if constexpr (N == 576) {
+        val t = a as ubitint(1152) * b as ubitint(1152)
+        val sum = ((t as ubitint(576)) & prime<576>()) + (t >> 521) as ubitint(576)
+        val diff = sum - prime<576>()
+        return diff + (-(diff >> 575) & prime<576>())
+    } else if constexpr (N == 384) return verify_accumulate<N>(a, b, prime<N>(), 0x100000001)
+    else return verify_accumulate<N>(a, b, prime<N>(), 1)
+}
+
+private fun verify_square<N: int>(x: ubitint(N)): ubitint(N) = verify_product<N>(x, x)
+
+private inline fun verify_encode<N: int>(x: ubitint(N)): ubitint(N) = verify_product<N>(x, verify_r2<N>())
+
+// Halve a residue modulo the odd group order. Widen before adding n.
+private inline fun verify_half<N: int>(x: ubitint(N)): ubitint(N) {
+    val extra = group_order<N>() & -(x & 1)
+    return ((x as ubitint(N + 64) + extra as ubitint(N + 64)) >> 1) as ubitint(N)
+}
+
+// Binary extended GCD for a strictly positive public signature component
+// s < n. Invariant a = x*s and b = y*s modulo n. Since n is prime the
+// gcd is one. Branches here depend only on s and the named curve.
+private fun verify_inverse<N: int>(s: ubitint(N)): ubitint(N) {
+    var a = s
+    var b = group_order<N>()
+    var x: ubitint(N) = 1
+    var y: ubitint(N) = 0
+    while (a != 1 && b != 1) {
+        if ((a & 1) == 0) {
+            a >>= 1
+            x = verify_half<N>(x)
+        } else if ((b & 1) == 0) {
+            b >>= 1
+            y = verify_half<N>(y)
+        } else if (a > b) {
+            a = (a - b) >> 1
+            x = verify_half<N>(verify_correct<N>(x as ubitint(N + 64) - y as ubitint(N + 64), group_order<N>()))
+        } else {
+            b = (b - a) >> 1
+            y = verify_half<N>(verify_correct<N>(y as ubitint(N + 64) - x as ubitint(N + 64), group_order<N>()))
+        }
+    }
+    if (a == 1) return x
+    return y
+}
+
+/**
+ * Stores an internal ECDSA verification point in homogeneous coordinates.
+ *
+ * The field uses 256, 384 or 576 bits of storage. A zero Z denotes infinity.
+ * Use the named verification functions with uncompressed public keys.
+ */
+struct ec_verification_point<N: int>(val x: ubitint(N), val y: ubitint(N), val z: ubitint(N))
+
+private inline fun verify_infinity<N: int>(): ec_verification_point<N> =
+    ec_verification_point<N>(0, verify_one<N>(), 0)
+
+// Homogeneous doubling for a = -3. With s = 2YZ and w = 3(X^2-Z^2),
+// w/s is the affine tangent slope. An infinite input needs its nonzero
+// Y coordinate restored because the finite formula yields (0,0,0).
+private fun verify_twice<N: int>(p: view ec_verification_point<N>): ec_verification_point<N> {
+    val w = verify_triple<N>(verify_product<N>(verify_add<N>(p.x, p.z), verify_subtract<N>(p.x, p.z)))
+    val s = verify_double<N>(verify_product<N>(p.y, p.z))
+    val r = verify_product<N>(p.y, s)
+    val b = verify_double<N>(verify_product<N>(p.x, r))
+    val h = verify_subtract<N>(verify_square<N>(w), verify_double<N>(b))
+    val x = verify_product<N>(h, s)
+    val y = verify_subtract<N>(verify_product<N>(w, verify_subtract<N>(b, h)), verify_double<N>(verify_square<N>(r)))
+    val z = verify_product<N>(verify_square<N>(s), s)
+    val infinity = -((p.z == 0) as ubitint(N)) & verify_one<N>()
+    return ec_verification_point<N>(x, y | infinity, z)
+}
+
+private inline fun verify_z<N: int, Affine: bool>(a: ubitint(N), b: ubitint(N)): ubitint(N) {
+    if constexpr (Affine) return a
+    else return verify_product<N>(a, b)
+}
+
+private inline fun verify_cross<N: int, Affine: bool>(ax: ubitint(N), az: ubitint(N), bx: ubitint(N), bz: ubitint(N),
+                                                      xx: ubitint(N), zz: ubitint(N)): ubitint(N) {
+    if constexpr (Affine) return verify_add<N>(ax, verify_product<N>(az, bx))
+    else return verify_subtract<N>(verify_subtract<N>(
+        verify_product<N>(verify_add<N>(ax, az), verify_add<N>(bx, bz)), xx), zz)
+}
+
+// Complete addition for a = -3, including equal, opposite and infinite
+// points. The coefficient uses the same field encoding as the points.
+private fun verify_sum<N: int, Affine: bool>(a: view ec_verification_point<N>, b: view ec_verification_point<N>,
+                                             coefficient: ubitint(N)): ec_verification_point<N> {
+    val xx = verify_product<N>(a.x, b.x)
+    val yy = verify_product<N>(a.y, b.y)
+    val zz = verify_z<N, Affine>(a.z, b.z)
+    val xy = verify_subtract<N>(verify_subtract<N>(
+        verify_product<N>(verify_add<N>(a.x, a.y), verify_add<N>(b.x, b.y)), xx), yy)
+    val yz = verify_cross<N, Affine>(a.y, a.z, b.y, b.z, yy, zz)
+    val xz = verify_cross<N, Affine>(a.x, a.z, b.x, b.z, xx, zz)
+    val c = verify_triple<N>(verify_subtract<N>(xz, verify_product<N>(coefficient, zz)))
+    val sum = verify_add<N>(yy, c)
+    val diff = verify_subtract<N>(yy, c)
+    val d = verify_triple<N>(verify_subtract<N>(verify_subtract<N>(verify_product<N>(coefficient, xz), verify_triple<N>(zz)), xx))
+    val e = verify_triple<N>(verify_subtract<N>(xx, zz))
+    val x = verify_subtract<N>(verify_product<N>(xy, sum), verify_product<N>(yz, d))
+    val y = verify_add<N>(verify_product<N>(sum, diff), verify_product<N>(d, e))
+    val z = verify_add<N>(verify_product<N>(yz, diff), verify_product<N>(xy, e))
+    return ec_verification_point<N>(x, y, z)
+}
+
+// Affine (x, y) pairs for G, 3G, ..., 63G in the verification field
+// representation. P-256 and P-384 use Montgomery form. The P-521
+// coordinates occupy nine words each and use ordinary residues.
+// Recompute from the curve parameters with src/mamba/tools/nist_tables.py.
+private val generator256: ubitint(256)[64] = {
+    0x18905f76a53755c679fb732b7762251075ba95fc5fedb60179e730d418a9143c, 0x8571ff1825885d85d2e88688dd21f3258b4ab8e4ba19e45cddf25357ce95560a,
+    0x26936a3fb6ff747e66ad77dd87cbbc98b027f84a087d81fbffac3f904eebc127, 0xd5f06a29e587cc07788208311a2ee98e583e47ad0861fe1ab04c5c1fc983a7eb,
+    0xc9079605890523c8941cb5aad076c20c90ec649a94b9537dbe1b8aaec45c61f5, 0x73a076bb2dd1e9163540a9877e7a1f6873c568efe5eb882beb309b4ae7ba4f10,
+    0x13ba5119c3123e03f43eaab50c23bb082bd20213d23c00f70746354ea0173b4f, 0xeaedd9156e240867ef933bdc77c941956742f2f25da67bdd2847d0303f5b9d4d,
+    0xe05b3080f0c4e16b2cc09c0444c8eb00abe6bfed59a7a84175c96e8f264e20e8, 0x86659cdfd835f9b2b6e019a88b12f1a56af7bedce5d45e31eb7777aa45f3314,
+    0x3e7090f1649c90731ff3a4158dac1ab59de407956e7fdfe0ea7d260a6245e404, 0x68930023e125b88e0c0daa891ead643d250f939ee57f61c81a7685612b944e88,
+    0x738477ac5395b759bcbcd43f559e98110e356769856fd30dccc425634b2ed709, 0xfbc08769c9e7b7977cd06422bd1f5bc168748390742ed2e335752b90c00ee17f,
+    0xe2aa0e430ad3da09ee337424e481937003cc23ee56e27e4b72bcd8b7bc60055b, 0x2042170a7079adf464efa6de778a4797d766355442a41b2540b8524f6383c45d,
+    0xc1a35c0a6c7a574eb0f139752cfe2dfff17624b6ac0a177b97091dcbd53c5c9d, 0xebd512263274c3d02f4e247f0d1883bb0575bf30e89cb80e227d314693e79987,
+    0xfe545c282897c3fcb8842277752c41ac68363aba25e1a16efea912baa5659ae8, 0xf720ee256d12597b85665e9be39508c15806244afba977c52d36e9e7dc4c696b,
+    0xecead9f4c16762fc6d2a506c5a3f3b3074e1b2654783f47d562e4cecc135b208, 0xc086d5f1c9477fa37a75023e7fac29a41b0fadc083bb3c61f29dd4b2e286e5b9,
+    0xaf2cea7c1727bf42d0825fa2a358406937c7a7e89e2e1f6ef4f876532de45068, 0x83d0687b9077666f48068e1371ac2f71e5fda49c27299f4a0360a4fb9e4785a9,
+    0x966742eb65432a2ee395993332f1f3af6fc1b49eed6b67b0a4a319acd837879f, 0x7b948dc356f7996812068859c9b731ee96cc631243f439504b8dc9feb4966228,
+    0x9f8aa54b2ef7c76a49d2c9eb084ffdd7d36a42d7aebf7313042c2af497e2feb4, 0x2d431068d84bde312d97d10878eb4cbb3bd0c66fddb7fb589200b7ba09895e70,
+    0xe266f95948603d48944a70270317b9e2f1be963a0d9258805e5db46acb66e132, 0x3798142a2a3be21b8a966939777c619f90472447a2fb18a398db66735c208899,
+    0x948dc4f8b1fc87b48ef5689d3cf7600ddd3cf7e7473017e6e2f73c696755ff89, 0xf38ae8914d7b4745faecedfd0c9803fc2d921ca298eb6028d9e9fe814ea53299,
+    0x33ec6868f044b10cac09c4ae65578ab985ceae7c4b68f103871514560f664534, 0xb16c4303c32f63c4f909604f763f15745509d1285847d5ef6ac4832b3a8ec1f1,
+    0xca640b8642a3e5210b8e4134efc2b4c8742ee464233e76b7fd16847fdec67ef5, 0x2ba901628bb47af824e4ab126b237af7313c300c547852d5653a01908ceb6aa9,
+    0x2763a387dfa394ebc5748baea677d806b636458c7f178d5500467bc58cce08b5, 0x58b36143620088a8f63ebce51558462ce7adda3e6f20d850a12b448a7d3cebb6,
+    0x5853e4c4363186ac068f237d16fb36646f5ae714ff0b9346a9d89488a059c142, 0xc0bc0e56919240847b864fae14e7b1c2ec4a76681828876e2d87d2363c52f98,
+    0x98100a4fdb01614feeca111539ce22716fdfe0b56f072822624d60492ed22e91, 0xf70bfeec03884a7bc67732591d57d9ceb6f94d2ec87e9a47b6b0daa2a35c628f,
+    0x179c85db3db01994b7d9ad900574598180c5bfb4878873fa4ff23ffd248a7d06, 0x47795f4f95b2dda09e91cd3ba5e6a3184d82d052eadce5a8ba41b06261a6966c,
+    0xe94f7d346d8232781b1e8ae057477f580032940b946c6e181ee426ccd5cd79bf, 0xd73acbfe2cd9e6b5772ef6dec7f80c81c5254469f72b33a5c747cb96782ba21a,
+    0x4b969974eba78bfd6b20afec715af2c70a624fa936c83906283c7513caa76097, 0x9bbff86e6dddfd2704819d515ded93d49b944e107baeca13220755ccd921d60e,
+    0xabdbe6084fb7db2bff4cd0b228766127ffe7048453dc690921950b421ff6acd3, 0xd394077ef247fa364d78f592f7818ed826147d27f4645b5a837c92285e1109e8,
+    0xd20ebe0d5c3fa443da1deb852f4318d4e20bc0ba1e5edf3f508cec1c3b3f64c9, 0xd731e383a2f54c2d99a5e23d82681c6261f1511c5e1a5f65370b4ea773241ea3,
+    0xec3a318d306634b0912e8beda8c8acd95f9c3fc492f2467997359638546c4d8d, 0xfba1da5943465283b155bcd2dcafe1973db82f6f522113f280167f41c31cb264,
+    0x5cee8449a7b730dd0deb0e4a46c814c131eea5bf07ef5be6258bbbf9e7305683, 0x25e8013ff14cf3f4c2cf6a6880e518caee759f879e27a6b4eab495c5a0182bde,
+    0xc13298306acf8ccc068212e3fd1eaf381bfeea57c7385b293ec832e77acaca28, 0xda44c6c600017626c5ab2632c79b7a015748060db661782ab909f2db2aac9e59,
+    0x4c2bab1b8add53b7cb9727eaa2d17c362100d5d3a8d063d169d44ed65c46aa8e, 0xa062499846fb7a8b6651f7017ce477f8778afcd3a837ebeaa084e90c15426704,
+    0x994a44a69b8335fa71cdf6537eceb50a59556621a9404f843667eb1a7f4c04cc, 0xd1bc780872bdbf3b6658466da44bba2473c5680eed4350dd7faf819dbeb9b69,
+    0x763a43482fc568d95c376329182cb26039c4800f0518eedb8d3d9319ff91fe5, 0x90876a0140959b7092bf7c8f91230de0ac98b930824e8197707c04d5383e76ba
+}
+
+private val generator384: ubitint(384)[64] = {
+    0x4d3aadc2299e1513812ff723614ede2b6454868459a30eff879c3afc541b4d6e20e378e2a0d6ce383dd0756649c0b528, 0x2b78abc25a15c5e9dd8002263969a840c6c3521968f4ffd98bade7562e83b050a1bfa8bf7bb4a9ac23043dad4b03a4fe,
+    0xd283fe68e7c1c3ace36f7e2d263aa4703a48d732d51c6c3e6b2034e9a170ccf0c54ea9fff04f779c05e4dbe6c1dc4073, 0x465465fc983292aff6db68b15102b33968012d5ad2e1d0b4132663c04ef6744692d789a77ae0e36d7e284821c04ee157,
+    0xe1bb26b11d178ffbc676b987e2e8e4c660db2cf5aacc05e67f1eb1b5293c703bc185c0cbcc873466bb595eba68f1f0df, 0x4db1c9d6e209e4a3e6c5944024de236d4b237faf982c041180b61b3101c35b9922c16e2e72f345662b694ba07073fa21,
+    0x932c9f811c89025bf893db589db2df555f4215d1659753ed731edcf8211faa954ce6415f874774b1df13b9d17d69222b, 0xd90a16b6af6c9b3ef57f238e693b07060ff37c0401fff78065aad76f50130844135349d5a8641c790996b2207706a61e,
+    0x5cab1d1d53636c6a26d464c6dad54d6adc351dc13cbfff3f26094833a96d745de35d87293fd7e4f92f5d200e2353b92f, 0xe770633431e8f5c67d9429f4ee69a754a6ecaccc68ead0d827f061c7033ca7c23777e270d742aa2ff2813072b18ec0b0,
+    0x9c19e9fc7ba9c437f8d89885f0561d7901b8bf56147b66020dcc67706cdad64f4532077c44377abac7708b19b68b8c7d, 0x9aa62f9f3533f91841821d0c3a53287a2e070f36fe9e682e3ce813298a77e780604fe46bac144b83764eb146bdc4ba25,
+    0xb51c56e18cf23c94d2657265ed22df97db5203a8d9c1bd568a7a8e4633b7d4aeb25e28c5f6749a959b7aeb7e75ccbdfb, 0x4617adb7cc6979e181fdbd1c3b490ec3b7feac2dfec38d60789a2a48cf4d0fe3d8e88f1a87cae0c2f4d394596c3d812d,
+    0xfb62d26f4903026b0fc01fd4eb08599359500917789b307583ccf19550e07b342b7210e2ec3dabd8446ad8884709f4a9, 0x5a68c6fed0bc27168733fc41400c5797dddc2866d898f4704b23d3a0de06610c61609cbd144bd5862309cc9d6fe989bb,
+    0x524f166ee475ce709f6928555330455e7be3737d524ffefce6fc3f2af655a10d3ea4ea4c8ff1f43e8903e1304b4a3cd0, 0xac37986f55b164c925eb5df1b3c2677af87d6d854a54504a49ce6993336bf1834e23b6ffd5b9c0da3fcc69cd6c12f055,
+    0xfa0f1f450390d706b3b6639c539802ae23891298fc38538eca109c3b154aad5e22c4cc5f41a8c91282a2ed4abaa84c08, 0xa1d47b23e957776415d1dc778264b6723f5a799bb67f30c39170b3786ff2f643a8c72d3cc3da2eac46b78e5db0dc21d0,
+    0xab16c626dac012b51b1a0f6c5df0e5372e59ab62bd9ebe6930128aa06177f75d88e0d496dd2f9e2108265e510422ce2f, 0x21824f411353ccba266ad15aacea5817b454111e8527cd59262ebb498a149098aa740a9e38f17bea8014214b008c5de7,
+    0x80826a69eea8f22461e4ca2b905432f01c75b8ab2a351783b9d3dd25429c0a18990ed20b569b8ef6d1b4e74d12e3683b, 0x9dfccb0de2212559282d2437566718c1f0138950eaf22c7e7ad8a132a527cebe0bcca3f0a65e48137fc33a6bec52abad,
+    0xc29c6e2ca5bb73313809ab50de2480249bd51b99208abe1e57d0f3d2e2be174abb280dfa3cb3fb361e93722758ce3b83, 0x1fe6fb42e97809dcda3e1a3d4cebc96ed6a2f51dea8e434401628f059424a3cc83ccbc4e9009e3919944fd2e61124f05,
+    0xe8ca780e373e5aec2f7e8d509c6a58fe7228e2d5d18f14d08e0d4168482396f9cf1912934d78291da04482d2467d66e4, 0x17820a0bc5134ed767e67195d44d3cdf7d26540638c85a85d779adfe31da1bea58a6d7f569e2f8f442aad1d61b68e9f8,
+    0xc8b00ae8187cea1f2065b7cba7df26e43dc22d490e3feb0fce3c15ed55c9764725846b66780443d6019d6ac5d3021470, 0x1d2a1c015977f16cf6f57e7190c820338e6db10b404505fbab178d26cce851b3293c164920c83de21a5284a0865dded3,
+    0x6c07c4040a3305d11afb51a3e3ba8285d42f7dc953c149652ecf8340f0df4fe6b6e7ecdd9e821ee6a39c89317c8906a4, 0x475a3e756398a19d5b3d0d6d36beecc4d7dd464f045a7a1c402a9bab42eb20ddbc0a699b374c4b08dab83288127fc1da,
+    0xcc9e97a46c833e9d68af622641d5c400da631fc160f09efbbbc7c7ee955ef3afdf330d9d5b943c8661333a382fb3ba63, 0xa7fd2b619057dad76fcc93a1b8c310728a416eb9bb6f0aba08467cea48b90b9113bf6124c209e55e7fd73e8e3a625e76,
+    0xd6149f75e9417bc6832bd8e34fc7852365f16273a02583fd4a508620dde6bd0abb3800d52d7c2fb458a5b5433720ec9b, 0xb13a8ad830e23f26ac8a877f52ccd35c22f19fab28f35eee50018998988092a20ce18088a55e0956feb026e93deeb52a,
+    0x1eba28f3defc58b59261ede87ef27114acb60a7597482b86a129e2dff5b54a5d4027704bb5630ef20202d57de44f61a3, 0xfa0e07b7fe85bf85284fcbb5638ca337b50649a894047d1f2ea912435d2ca0342f1643d514594bee6c91c0c98be5589e,
+    0x587df4d6b89b1fc2c9985040b76c066536a1cd6dde9b62306d7edf642b7f006fd984244a8e3d2c467d894f80506e0e42, 0x2d7bc128074968fb1a95355f1cd60340b646e453436d9fe2345c553ab53153b87b2b0ab3e82947474c0638476a71ae7a,
+    0x8764cd2cda92245de3bc778895fd71ae89746c8d852ca03573a82933a80d68f341dfd24d456a201ead148e87bca6d14c, 0x82ea702eeb18f1c5679952c7d193272ebdc9d6c34f9f589a57860ce121646f315ac762e00f3c9d6ea2fe2c4782eb23e2,
+    0x35178bad22dab3935cf095a901fefb567314f5f0416dbd86dad9f5b239c4943d09112fc50578bc8c37fa935500846d44, 0x8f3f1f63c9632b78a974b09415cbf948aaf8e0f6bd0628dfbce78aa9ede314bb1b7ee42d749e5498cf79fc1b36baf1a7,
+    0x9c94c858b2ac340599e1c0c61f2bb599b0040c0e8d6fcf13ffe8e0bb39eb8f59d4af65c673ad9112d4c411564fddda5b, 0x42eb2979db83a48517477722bd2af19e16f96676b7234e93eb3b44a9e5b5691862b2f54351fcca3f8f8878d76eeed85d,
+    0xea5b37c5da233371504f21b1570cf950780abff7d878acd0bfb185125f5b07a065c788785f0dc66c6f888f7df0c668ca, 0xac9dfec7dfa72a8beef006912e20fc23dfeea1a265e0fc91f86562a898fb34ff9c701758249cf9b7487ae8bd22437ed1,
+    0xb470bb250e4ea9e1197832bcea03f5647c56c115b6e3386a669156542e365a48ea5af63a5ea6fb8fa5c3aef697136c6, 0x2d1cc518e28b2bdb771e64415b57be2f2487edd57f82bdd3fc4486ee49c9ebe88d6c174ed2497d483113c74313b25712,
+    0x16634a504f35cb3c3dba16e9daaabc27464ae8d241a84de7a5e0fb598c5a78d91947c0caec4a22b82c4ccac72070ac8d, 0x518b047dcbaa0d97c69489e2373f1a0d0b2240003c887d36daeac0c3570543f0324d067e7359dd35adc18bf9b16ec84f,
+    0xa8ba8f10e0f383ea642ec4e615c3aae2cf485c74a7c54b160b0110610f0422a2daed7c268a0915cc3b1bddc6fbde49ef, 0xedf2e3eb7ecc9485adc93d9a481765e2d2c71ad1390699635786a19a4e2fa83eebec6442089efa8b2a2054b495618501,
+    0xb3fcd5d1690cd408fa5cbfda60f4554f6078d8bf085faeb3a4fb7867e3a142d6fd6622bc1718ec3cbcab5f60069f3367, 0x7460257314ceeed46a91e73997d0fa0617c6b5cbbe2334f88de3107c3d079f6182af23aa180a63a74ebdee7d281f7884,
+    0x814d7fa07a78c189c052f3eb1c99ceef1e9dd1509bf446e0a14967dfac4bbf6273bae4c1694b8b0db14ba61cf97f865c, 0xa823b9a4b26df63d2e130552952c1fc8f427bc473c81d5b0d60bab7e809a13c7788c258a1737b65a101a483ab74b05d,
+    0x9ba039679267b6463703435b0de64db996a917cf1ed0e31564473b595c322738dfca6897f929974caf467ce227bf64c9, 0xff336f12504655c196d9ba0bd9e3ca196fb34b3028463cceaccf2edd7b05970341bdb741b335eff0df0c2aae3a522fbe,
+    0xc93ea049ef6ba0062366467300fe51fd5ff77ff2332982d06035e34f772ae08054fb5a34222241e848da1fd3fc60a6e0, 0xc4cc11451fc69829b0a6c77201466d230dda19ffe5275767e6a7885370d303eb394d32cd6ae9f4ac6640f1177d381266,
+    0x1c9bf0b0f1e52d1ef6159e519a049f7acd7e35f76e2b71aa7a50f7458c949f8f6ce8ead6149a1896c5c0e6d7aaed89c0, 0x52bb3712a0a689e8f5af7b8e3735df22dc89bd4997d4048d3bb034e888d17f198d3a5f621ecd7b1a3bb6c1f518202c80
+}
+
+private val generator576: ubitint(576)[64] = {
+    0xc6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66, 0x11839296a789a3bc0045c8a5fb42c7d1bd998f54449579b446817afbd17273e662c97ee72995ef42640c550b9013fad0761353c7086a272c24088be94769fd16650,
+    0x1a73d352443de29195dd91d6a64b5959479b52a6e5b123d9ab9e5ad7a112d7a8dd1ad3f164a3a4832051da6bd16b59fe21baeb490862c32ea05a5919d2ede37ad7d, 0x13e9b03b97dfa62ddd9979f86c6cab814f2f1557fa82a9d0317d2f8ab1fa355ceec2e2dd4cf8dc575b02d5aced1dec3c70cf105c9bc93a590425f588ca1ee86c0e5,
+    0x652bf3c52927a432c73dbc3391c04eb0bf7a596efdb53f0d24cf03dab8f177ace4383c0c6d5e3014237112feaf137e79a329d7e1e6d8931738d5ab5096ec8f3078, 0x15be6ef1bdd6601d6ec8a2b73114a8112911cd8fe8e872e0051edd817c9a0347087bb6897c9072cf374311540211cf5ff79d1f007257354f7f8173cc3e8deb090cb,
+    0x56d5d1d99d5b7f6346eeb65fda0b073a0c5f22e0e8f5483228f018d2c2f7114c5d8c308d0abfc698d8c9a6df30dce3bbc46f953f50fdc2619a01cead882816ecd4, 0x3d2d1b7d9baaa2a110d1d8317a39d68478b5c582d02824f0dd71dbd98a26cbde556bd0f293cdec9e2b9523a34591ce1a5f9e76712a5ddefc7b5c6b8bc90525251b,
+    0x1585389e359e1e21826a2f5bf157156d488ed34541b988746992c4ab145b8c6b6657429e1396134da35f3c556df725a318f4f50babd85cd28661f45627967cbe207, 0x2a2e618c9a8aedf39f0b55557a27ae938e3088a654ee1cebb6c825ba263ddb446e0d69e5756057ac840ff56ecf4abfd87d736c2ae928880f343aa0ea86b9ad2a4e,
+    0x8a75841259fdedff546f1a39573b4315cfed5dc7ed7c17849543ef2c54f2991652f3dbc5332663da1bd19b1aebe3191085015c024fa4c9a902ecc0e02dda0cdb9a, 0x96fb303fcbba2129849d0ca877054fb2293add566210bd0493ed2e95d4e0b9b82b1bc8a90e8b42a4ab3892331914a95336dcac80e3f4819b5d58874f92ce48c808,
+    0x7e3e98f984c396ad9cd7865d2b4924861a93f736cde1b4c2384eedd2beaf5b866132c45908e03c996a3550a5e79ab88ee94bec3b00ab38eff81887848d32fbcda7, 0x108ee58eb6d781feda91a1926daa3ed5a08ced50a386d5421c69c7a67ae5c1e212ac1bd5d5838bc763f26dfdd351cbfbbc36199eaaf9117e9f7291a01fb022a71c9,
+    0x6b6ad89abcb92465f041558fc546d4300fb8fbcc30b40a0852d697b532df128e11b91cce27dbd00ffe7875bd1c8fc0331d9b8d96981e3f92bde9afe337bcb8db55, 0x1b468da271571391d6a7ce64d2333edbf63df0496a9bad20cba4b62106997485ed57e9062c899470a802148e2232c96c99246fd90cc446abdd956343480a1475465,
+    0x1b00ddb707f130eda13a0b874645923906a99ee9e269fa2b3b4d66524f269250858760a69e674fe0287df4e799b5681380ff8c3042af0d1a41076f817a853110ae0, 0x85683f1d7db16576dbc111d4e4aeddd106b799534cf69910a98d68ac2b22a1323df9da564ef6dd0bf0d2f6757f16adf420e6905594c2b755f535b9cb7c70e64647,
+    0x998dcce486419c3487c0f948c2d5a1a07245b77e0755df547efff0acdb3790e7f1fa3b3096362669679232557d7a45970dfecf431e725bbde478ff0b2418d6a19b, 0x137d5da0626a021ed5cc3942497535b245d67d28aee2b7bcf4acc50eee36545772773ad963ff2eb8cf9b0ec39991631c377f5a4d89ea9fbfe44a9091a695bfd0575,
+    0x1a1cbb2c11a742bd2fb3cc8550859ed3b10268bb98c2ed15e9819523e759c467fa946257eae4d62a309d9497eaed827d75b37ac920393a46d2d42ef399693c8c9ed, 0x11a209d7d4f8eeb3d482c12da7c5e40ce62e83c0059c5193e6c180a296f6bafa7f7df741a53da483295beb43a372c63eec57c9b0f17649ccb61e60bc43c9cba4df5,
+    0x1ae0b275d7290159376db1cacec5f547b8eee7a39ba785fb282490d234d0cdd45101f6f83fc9af5b0afe9e3f8e9a5ec53e207e1f1ac26ae5806a1c6a5ece2af535c, 0xf2c97a825e5385380668a2858fc068471c7d759ff890d05832b431647844c2dc0e10843361ee97fcf43c27b27bb07dd0c2213b4450a8d23856d815c3536fa0d000,
+    0x154e84c6d5c5a9a1834a35874a6f5dff9d20073102651b107b11c772c8c5499994aa91856917c36ee4d56e87e2aa648ff27e41e0eb1c25d3fb13f8c2460bf70ace0, 0xcd0fdce9171910473ae22a28f80bb60d3f15a923eb0022a0c7f66c2888151666a6dee3543572fbc1a0d1e2370a6a5972f5eede2a54672e6b6d4325bce404c78230,
+    0x160373edf8218f9b6a762a4d4eb889e646f8739535d0e4f862c33f35187e135854d80b2123da719d48351353aeda0d3163cb215604492ec4568357643017002d68b, 0xf1597050014dcfe1c5e5828401ac06a3fa9fd193c5cf52c3bb4a56f78e1a1b22011efa491ed92ebc5413b874f4a8bb572e463ffe709d45acb3f3e6aeca5d90b740,
+    0x174c644d6c94b68287db3c1fbfcb65a085ff9f45131e86265ec28bef38f7664a1305ca9bc06876d72914003ab8e847ffb9ef33d8595d51f6d962c3927618eda25dc, 0x11af3a7c2f87f419e6805acc95b41b7b7820233ef8fcb6441fcb5cf5eb795ad34b7be0e21952ce0d90b50c2732d706d303f0679927c26ebbfbd187bbbc4821a0c30,
+    0xd8e9920cf30f0c6615006a58cdb7307b7db574589657c2a6617260a83ca5e7726cd65543a904c9d429fc14c1ac09cd6b220dcfb5e488e248122257d0e0c16a8803, 0x127b023b5454a663987df09c13a214a30ec8b5406328f10c8060aefb72cbed1aa30f76b8c3244d14790139a868cae4cc263aa1bd97c7b54318aca4677c739792d19,
+    0x284195f0978fb969e68c76eb4e3c76f58e52086d482be92613f381421a74236df0abdbea7e2b77ef1ae9a519a57aa53ac2a5ec59186b2ed12d5ea2e1fc649f308d, 0x7e43eb08c656dc636b7b7a3bc869056d3a24d513abe063c6639e016769614ac5f2e7656ecbf3d138bf00bd7216c16deb3a88effd5c228b58f36be95a3dd3e11c4d,
+    0xddc300757549630a78398b62069e0ba392a267a642b593e0bfc4a780b56f97392bb4806c84fda74023ee4a618608f6b2cea92ff614b5dcc8d8dc1039c9ccd7d718, 0xc1bd2d07f6ac7fc5cc1b83431f0c30dbbfa510936cb5d85bcf462796591a31db509ab1178bd2c701425c212522ee69e797deba4db422640a4d3eb1d3ef241e07f4,
+    0x944f64a6c21832b67139e798352ded5867c35c5d56c1d59e4229ed0ae6af9d5749bd445763a28856040e58e26ee0980df28c64e76ae4780273f1ac4d59b557a36f, 0x150b7ee1b02028ab7410c4b9624f26cb192fe4e6ff21865f85926317da6b7991305dcbdbc2471c83f81b85c564995a057c331a4be4056988296312bf98394fb2a03,
+    0x124a0b8f411fbad60755264126356a499029e9661a49b5b907238d9fd62359c6ea7256b0cc58626a1e2ac0bf434e5fa31795b4fa1d48083af670b704119ee33b77c, 0x1029616edc7335dce3602a9a406bbd399c68937baa8796154cdc0b1240c690db4818dc59feb96825aaa3caf2415944e762f212e74b698e40abd8dcdc61228b61a6,
+    0x175a140ed79e85e24a763ebfd9d2883082552a523e4b28998a685b85f23864a60c816b931eaf495ccce4c08c3ddc8297bfaddfda1a522cc2af68e00ce952624381e, 0x1b09696d71855e2d4ed36f21343ca399be7ab59e580e9ee563223de821b22c82111b39e0e11ecf327da052a6e551fa28ebdf75dd758e7f3a3ecebeb760ec1028ecf,
+    0x18c0148a165ec58e4fed55022d90544d8a070678aa2ec1419af8ef0f94438fea396fc66ad7aed7d37dda3a74e7a9b3d85ca51f0b62fdee07d20713e3083224f497e, 0x10abbaa1f099e78869aebf7a83c7aa3bf242677e91db1d144cd7a3037819f1a0bec67fd6098879b1cf1932d602b547ce17a94edb92f76b688d2895829067683adbf,
+    0x4969d186aca09e53b879596b8fff2bc0207a58f7f28c147cc07b2df5e3f197286779189b7df8a1f2d9dc8ea1ace5703f0fc2954607b66b70c4a32dec600fc95c1a, 0x1e81ec9b50cd8d3847d4d6ac21f3149fc7b15862a423270884135584a1bbcdb40a9b8d5b2802eadae85e6ed9e879be328e13463f5d90b37564f9498a7cd000903a9,
+    0xafe31f8907048afd5f9cf5083ecc35882ce4e4fe2714033ff897233106c71dd0b2381864a0b9e922ac9cee75a3a9c4dd660a56a130d1ecbb672fda63c9abd59d11, 0x12f95dc8657275fe9db4290cbbb54ff69a605f079349209f88ecea7f3276f064979276080b904982a6ebb760f478d825e711ca41599f10673bd3065d2f1d90e1d6,
+    0xa5cb98fa3c0b8c1d57cba40a63bbaba0d39d45c347ae499839f581b8b111dea9eb6bc2a2df52f6284291d8c84e2e345fa87258dab1ac4c04ca0c8cb45049efc0ad, 0x15dc95654090d77b971409b01bf72e151b749ee467877e5b7eb072c39d9da8bf835dd9775543d575c20c10f2ceebb72bb44b963fbfb0b88b1d0b9bf46a2c8884b4,
+    0x168395ba51e278415a2025d93b68145f3ccfdf9f5bde34fe9ba3ba316cbf9beea26c2edfe6af07390df1321ae1b1054cbc0fba689ef1d7be2dda8d916fffbcc9504, 0x71cc10f3ca041a245639d9531942d3f57952dd878f21c480ce24e5b174adeb9b3c97bc2b68badb600c849c36096e3aeba50600aabed3a89e188eb9c45edd5c087b,
+    0x143f6e249195ee693f77b3d0ffd310306dff8688be916895fb727e82f6f948100c44e210e637209a78ed3af581fba4fe12b08153da9c98808166285684cccb69906, 0x1053e8fcc9618eb2a74c5611a02575109877dc73fdde42c216935437e8053d10cb14fdf64f503cf3bb30f6a7a9de3b4cf8c040a3dfbc4abee6afd6ddaddd40c7861,
+    0x4b52fc4b6d310ce7c4b551e4155c6daca97cb03e9fd9d0a79d6472d4028e8da1a18cca93917cad27e6be17486b1e0b549a7fe9ab4bda96ac4e84ad7ccebd470f5e, 0x3585e54fe81461ae21385ea7907a1a7b2e619f44311a16a0b600fb114a7dbae15510aa85895c5a084cd69609e345b53586fa03a23006a096ea7a196cd230a36ef2,
+    0xdc53c3e7fcf3c902e04463da75efb25ffa5a8defe72e6dbf85ef3c6d77a521b9f84af300bbde9118b2f66fd5bc64b8a5208372c8fff95c84503475330a4e9a13e2, 0x74e88fccd4fdbd992b68073ee6c4d4f8f7b13d0dd2caf9d989b62e7eb390dff3ea3482530d0d3bd86a4a3f82056a929f73a9493190c62a553233ad7f7fd9c4248f,
+    0x35aeb454ad31876773063c60342df29eadc7223c5d98901999aae5c2934c222920055693c9b1344c691a90342d64373a8acba8524ec347208863be8a26eb16686b, 0x187ecbec147e7e43b4db0b0ca0aff1ba7f15a48db3660903f4e22f2ef3cb6efd45b8cf8c44bc83d0b8c9fd5fddd64ffec3fd82c38cfaffe51acf4aa03c5381fa2e,
+    0x115544c4a011407425c92ca7c732a1c7d8f8b6cd17d5b660d1a4cd724b1be8b17177193c11a77dc0b39a5e7fce59a7b32d7952bad1671543c41cb53d8cfcfc376a1, 0x1153df9c6c0ac6485b307996d2a399c872c79af485fef422cbfec097a3aed58c6a003f78d54b7f553a8a834ff603afa032b56f22ee9c3fe5e24b8eff8cd4a17604b,
+    0x1c132753b64640c457fe82f799acb0a6e8e1ca21b5affa0ddc1e7f54fe4d51b08453ae99661308e125ec63996847586265e75af7d025770ac8d0f5beb6fce8888e5, 0x15347e184197a0538176d81ac89b205d7961a9e093286414006595e8c353aa2238005d3dbdcec1896bc13f78f82f0071283af657b5bf664a2ace9d15ad2a03dba15
+}
+
+// Odd multiples p, 3p, ... for a signed window of the requested width.
+private fun verify_multiples<N: int>(dst: span<ec_verification_point<N>>, p: view ec_verification_point<N>,
+                                     coefficient: ubitint(N)) {
+    val twice = verify_twice<N>(p)
+    dst[0] = p
+    for (var i: usize = 1; i < dst.length; i += 1) {
+        val previous = dst[i - 1]
+        dst[i] = verify_sum<N, false>(previous, twice, coefficient)
+    }
+}
+
+private fun verify_select<N: int>(table: span<view ubitint(N)>, digit: int): ec_verification_point<N> {
+    val sign = -((digit < 0) as int)
+    val choice = ((digit ^ sign) - sign) >> 1
+    var x: ubitint(N) = 0
+    var y: ubitint(N) = 0
+    for (var i: usize = 0; i < table.length / 2; i += 1) {
+        val mask = -((i == choice as usize) as ubitint(N))
+        x |= table[2 * i] & mask
+        y |= table[2 * i + 1] & mask
+    }
+    y ^= (y ^ verify_subtract<N>(0, y)) & -((digit < 0) as ubitint(N))
+    return ec_verification_point<N>(x, y, verify_one<N>())
+}
+
+private inline fun generator<N: int>(digit: int): ec_verification_point<N> {
+    if constexpr (N == 256) return verify_select<256>(span<view ubitint(256)>(generator256), digit)
+    else if constexpr (N == 384) return verify_select<384>(span<view ubitint(384)>(generator384), digit)
+    else return verify_select<576>(span<view ubitint(576)>(generator576), digit)
+}
+
+// Interleaved multiplication for ECDSA verification only. The positions
+// and values of nonzero digits of v depend solely on public r and s.
+private fun joint<N: int>(u: ubitint(N), v: ubitint(N), q: view ec_verification_point<N>,
+                          coefficient: ubitint(N)): ec_verification_point<N> {
+    var multiples: ec_verification_point<N>[8] = {}
+    verify_multiples<N>(span<ec_verification_point<N>>(multiples), q, coefficient)
+
+    // Width-five non-adjacent form for v. Allow one extra carry bit.
+    var storage: int8[522] = {}
+    val digits = span<int8>(storage)
+    var k = v as ubitint(N + 64)
+    var i: usize = 0
+    while (k != 0) {
+        if ((k & 1) != 0) {
+            val digit = (k as int & 31) - (k as int & 16) * 2
+            digits[i] = digit as int8
+            k -= digit as ubitint(N + 64)
+        }
+        k >>= 1
+        i += 1
+    }
+
+    // Add the odd order to even u. For each odd k, the digit
+    // (k mod 128) - 64 leaves the odd quotient (k >> 6) | 1.
+    // A sentinel bit makes the leading digit positive.
+    var bits = N
+    if constexpr (N == 576) bits = 521
+    val extra = group_order<N>() & ((u & 1) - 1)
+    val wide = (u as ubitint(N + 64) + extra as ubitint(N + 64)) | ((1 as ubitint(N + 64)) << (bits / 6 * 6 + 6))
+    var result = verify_infinity<N>()
+    for (var bit = bits; bit >= 0; bit -= 1) {
+        result = verify_twice<N>(result)
+        if (bit % 6 == 0) {
+            val digit = (((wide >> bit) as int & 127) | 1) - 64
+            val addend = generator<N>(digit)
+            result = verify_sum<N, true>(result, addend, coefficient)
+        }
+        val digit = digits[bit as usize] as int
+        if (digit != 0) {
+            val sign = -((digit < 0) as int)
+            val point = span<view ec_verification_point<N>>(multiples)[(((digit ^ sign) - sign) >> 1) as usize]
+            val y = digit < 0 ? verify_subtract<N>(0, point.y) : point.y
+            val addend = ec_verification_point<N>(point.x, y, point.z)
+            result = verify_sum<N, false>(result, addend, coefficient)
         }
     }
     return result
@@ -323,9 +680,9 @@ private fun public_key(dst: span<uint8>, private_key: span<view uint8>, curve: e
     if (private_key.length != size || dst.length != 1 + 2 * size) return false
     val d = read_integer(private_key)
     if (!valid_scalar(d, curve)) return false
-    val p = scale(curve.generator, d, curve)
+    val p = scale(curve.generator, d, curve, size)
     val m = curve.field
-    val inv = reciprocal(p.z, m)
+    val inv = reciprocal(p.z, m, size)
     dst[0] = 4
     write_integer(dst.subspan(1, size), decode(product(p.x, inv, m), m))
     write_integer(dst.subspan(1 + size, size), decode(product(p.y, inv, m), m))
@@ -339,9 +696,9 @@ private fun shared_secret(dst: span<uint8>, private_key: span<view uint8>, peer:
     if (!valid_scalar(d, curve)) return false
     val point = read_point(peer, curve, size)
     if (is_zero(point.z)) return false
-    val p = scale(point, d, curve)
+    val p = scale(point, d, curve, size)
     val m = curve.field
-    write_integer(dst, decode(product(p.x, reciprocal(p.z, m), m), m))
+    write_integer(dst, decode(product(p.x, reciprocal(p.z, m, size), m), m))
     return true
 }
 
@@ -352,7 +709,7 @@ private fun shared_secret(dst: span<uint8>, private_key: span<view uint8>, peer:
  * without writing.
  */
 nodiscard fun p256_public_key(dst: span<uint8>, private_key: span<view uint8>): bool =
-    public_key(dst, private_key, p256(), 32)
+    public_key(dst, private_key, curve<256>(), 32)
 
 /**
  * Derives a 97-byte uncompressed P-384 public key from a 48-byte big-endian private scalar.
@@ -361,7 +718,7 @@ nodiscard fun p256_public_key(dst: span<uint8>, private_key: span<view uint8>): 
  * without writing.
  */
 nodiscard fun p384_public_key(dst: span<uint8>, private_key: span<view uint8>): bool =
-    public_key(dst, private_key, p384(), 48)
+    public_key(dst, private_key, curve<384>(), 48)
 
 /**
  * Derives a 133-byte uncompressed P-521 public key from a 66-byte big-endian private scalar.
@@ -370,7 +727,7 @@ nodiscard fun p384_public_key(dst: span<uint8>, private_key: span<view uint8>): 
  * without writing.
  */
 nodiscard fun p521_public_key(dst: span<uint8>, private_key: span<view uint8>): bool =
-    public_key(dst, private_key, p521(), 66)
+    public_key(dst, private_key, curve<576>(), 66)
 
 /**
  * Computes a P-256 ECDH secret from a 32-byte private key and a 65-byte uncompressed peer point.
@@ -379,7 +736,7 @@ nodiscard fun p521_public_key(dst: span<uint8>, private_key: span<view uint8>): 
  * `false`, `dst` is unchanged and the handshake must stop.
  */
 nodiscard fun p256_shared_secret(dst: span<uint8>, private_key: span<view uint8>, peer: span<view uint8>): bool =
-    shared_secret(dst, private_key, peer, p256(), 32)
+    shared_secret(dst, private_key, peer, curve<256>(), 32)
 
 /**
  * Computes a P-384 ECDH secret from a 48-byte private key and a 97-byte uncompressed peer point.
@@ -388,7 +745,7 @@ nodiscard fun p256_shared_secret(dst: span<uint8>, private_key: span<view uint8>
  * `false`, `dst` is unchanged and the handshake must stop.
  */
 nodiscard fun p384_shared_secret(dst: span<uint8>, private_key: span<view uint8>, peer: span<view uint8>): bool =
-    shared_secret(dst, private_key, peer, p384(), 48)
+    shared_secret(dst, private_key, peer, curve<384>(), 48)
 
 /**
  * Computes a P-521 ECDH secret from a 66-byte private key and a 133-byte uncompressed peer point.
@@ -397,7 +754,7 @@ nodiscard fun p384_shared_secret(dst: span<uint8>, private_key: span<view uint8>
  * `false`, `dst` is unchanged and the handshake must stop.
  */
 nodiscard fun p521_shared_secret(dst: span<uint8>, private_key: span<view uint8>, peer: span<view uint8>): bool =
-    shared_secret(dst, private_key, peer, p521(), 66)
+    shared_secret(dst, private_key, peer, curve<576>(), 66)
 
 // A signature consists of two minimally encoded positive DER INTEGERs.
 // Zero is a failure sentinel, since neither r nor s may be zero.
@@ -418,39 +775,48 @@ private fun signature_integer(der: span<view uint8>, offset: mut usize, size: us
     return x
 }
 
-private fun verify(signature: span<view uint8>, pk: span<view uint8>, digest: span<view uint8>,
-                   curve: ec_curve, size: usize): bool {
+private fun verify<N: int>(signature: span<view uint8>, pk: span<view uint8>, digest: span<view uint8>, size: usize): bool {
     if (signature.length < 8 || signature.length > 139 || signature[0] != 0x30) return false
     var offset: usize = 2
     if (signature[1] == 0x81) {
         if (signature[2] < 128 || signature[2] as usize != signature.length - 3) return false
         offset = 3
     } else if (signature[1] >= 128 || signature[1] as usize != signature.length - 2) return false
-    val r = signature_integer(signature, offset, size)
-    if (!valid_scalar(r, curve)) return false
-    val s = signature_integer(signature, offset, size)
-    if (!valid_scalar(s, curve) || offset != signature.length) return false
-    val q = read_point(pk, curve, size)
-    if (is_zero(q.z)) return false
+    val r = verify_wide(signature_integer(signature, offset, size)) as ubitint(N)
+    val s = verify_wide(signature_integer(signature, offset, size)) as ubitint(N)
+    val n = group_order<N>()
+    if (offset != signature.length || r == 0 || r >= n || s == 0 || s >= n) return false
 
-    // FIPS 186-5 §6.4.2. SHA-2 outputs longer than the group order's
-    // bit length are truncated on the right. P-521 takes all SHA-512 bits.
+    // All three groups have cofactor one. Accept only canonical finite
+    // uncompressed points satisfying y^2 = x^3 - 3x + b.
+    if (pk.length != 1 + size * 2 || pk[0] != 4) return false
+    val x = verify_wide(read_integer(pk.subspan(1, size))) as ubitint(N)
+    val y = verify_wide(read_integer(pk.subspan(1 + size, size))) as ubitint(N)
+    if (x >= prime<N>() || y >= prime<N>()) return false
+    val q = ec_verification_point<N>(verify_encode<N>(x), verify_encode<N>(y), verify_one<N>())
+    val coefficient = verify_encode<N>(curve_b<N>())
+    val cube = verify_product<N>(verify_square<N>(q.x), q.x)
+    val rhs = verify_add<N>(verify_subtract<N>(cube, verify_triple<N>(q.x)), coefficient)
+    if (verify_square<N>(q.y) != rhs) return false
+
+    // FIPS 186-5 section 6.4.2. Truncate excess SHA-2 digest bits on the
+    // right. P-521 takes all SHA-512 bits.
     var length = digest.length
     if (length > size) length = size
-    val order = curve.order
-    val z = reduce_once(read_integer(digest.subspan(0, length)), order.n)
-    val w = reciprocal(encode(s, order), order)
-    // One ordinary operand cancels the Montgomery factor in w.
-    val u = product(z, w, order)
-    val v = product(r, w, order)
-    val left = scale(curve.generator, u, curve)
-    val right = scale(q, v, curve)
-    val point = plus(left, right, curve.field, curve.b)
-    if (is_zero(point.z)) return false
-    val field = curve.field
-    val x = product(point.x, reciprocal(point.z, field), field)
-    val reduced = reduce_once(decode(x, field), order.n)
-    return is_zero(subtract(reduced, r, order.n))
+    val hash = verify_wide(read_integer(digest.subspan(0, length))) as ubitint(N)
+    val z = verify_correct<N>(hash as ubitint(N + 64) - n as ubitint(N + 64), n)
+    val factor = verify_order_factor<N>()
+    val w = verify_accumulate<N>(verify_inverse<N>(s), verify_order_r2<N>(), n, factor)
+    val u = verify_accumulate<N>(z, w, n, factor)
+    val v = verify_accumulate<N>(r, w, n, factor)
+    val point = joint<N>(u, v, q, coefficient)
+    if (point.z == 0) return false
+
+    // p < 2n. Compare the two possible affine residues in homogeneous
+    // coordinates, avoiding an inversion. Check the bound before adding n.
+    val match = point.x == verify_product<N>(verify_encode<N>(r), point.z)
+    if (r >= prime<N>() - n) return match
+    return match | (point.x == verify_product<N>(verify_encode<N>(r + n), point.z))
 }
 
 /**
@@ -462,9 +828,9 @@ private fun verify(signature: span<view uint8>, pk: span<view uint8>, digest: sp
 nodiscard fun ecdsa_verify_digest(signature: span<view uint8>, pk: span<view uint8>,
                                   digest: span<view uint8>): bool {
     if (digest.length != 32 && digest.length != 48 && digest.length != 64) return false
-    if (pk.length == 65) return verify(signature, pk, digest, p256(), 32)
-    if (pk.length == 97) return verify(signature, pk, digest, p384(), 48)
-    if (pk.length == 133) return verify(signature, pk, digest, p521(), 66)
+    if (pk.length == 65) return verify<256>(signature, pk, digest, 32)
+    if (pk.length == 97) return verify<384>(signature, pk, digest, 48)
+    if (pk.length == 133) return verify<576>(signature, pk, digest, 66)
     return false
 }
 

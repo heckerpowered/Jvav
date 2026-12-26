@@ -6,5 +6,6 @@
         "src/mamba/tests/machine/hello.jvav",
         "src/mamba/tests/machine/io.jvav"
     ],
-    "jvav.dependencyPaths": ["src/stdlib"]
+    "jvav.dependencyPaths": ["src/stdlib"],
+    "jvav.indexExclude": ["build"]
 }

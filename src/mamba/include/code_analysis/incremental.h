@@ -19,13 +19,20 @@ namespace mamba {
         std::string_view module{};
         // A provider indexed only for auto-imports contributes no linker symbols.
         bool index_only = false;
+        // An immutable editor buffer can be retained instead of copied.
+        std::shared_ptr<const std::string> storage{};
+        // Supplied only for matching library sources certified to contain
+        // exclusively static imports, data declarations and constants.
+        bool static_imports_only = false;
     };
 
     class incremental_compilation {
     public:
         // Completion sessions stop after binding. Their results are only for
         // name lookup, never for diagnostics, proofs or code generation.
-        enum class purpose { full, completion };
+        // Editor sessions may keep a checked alternative at a template call.
+        // Only full sessions provide the exact graph for code generation.
+        enum class purpose { full, completion, editor };
         explicit incremental_compilation(language_pack language = {}, bool trace_evaluation = false, purpose target = purpose::full);
         ~incremental_compilation();
 
@@ -37,13 +44,19 @@ namespace mamba {
         // Supply the complete input order. Text is borrowed until return.
         // Returns the indices whose symbol occurrences need to be reindexed.
         // Discard the session if an update throws.
-        [[nodiscard]] std::vector<std::size_t> update(std::span<const source_revision> sources, const c_header_calls& c_calls = {}, const binding_observer& on_bound = {});
+        // On a project rebuild, before_checks runs once after specialization,
+        // before transitive checks. Throwing here also discards the session.
+        // An editor can defer checks for a superseded rebuild. While checks
+        // are pending, only the bindings are available. Update again with
+        // the current sources before publishing diagnostics.
+        [[nodiscard]] std::vector<std::size_t> update(std::span<const source_revision> sources, const c_header_calls& c_calls = {}, const binding_observer& on_bound = {}, const std::function<void()>& before_checks = {}, const std::function<bool()>& defer_checks = {});
+        [[nodiscard]] bool checks_pending() const;
 
         // Contents and symbol identities are valid until the next update.
         [[nodiscard]] const compilation_context& result() const noexcept { return context; }
 
     private:
-        std::vector<std::size_t> bind(std::span<const source_revision> sources, const c_header_calls& c_calls, std::set<std::string, std::less<>> namespaces);
+        std::vector<std::size_t> bind(std::span<const source_revision> sources, const c_header_calls& c_calls, std::set<std::string, std::less<>> namespaces, const std::function<void()>& before_checks = {}, const std::function<bool()>& defer_checks = {});
         struct cache;
         std::unique_ptr<cache> previous;
         compilation_context context;

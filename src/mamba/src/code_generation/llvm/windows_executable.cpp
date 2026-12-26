@@ -41,7 +41,8 @@ namespace mamba::codegen {
         command.insert(command.end(), {arm ? "/machine:arm64" : "/machine:x64", "/nodefaultlib", "/opt:ref", "/opt:icf"});
         std::set<std::string, std::less<>> requested;
         if (driver) {
-            command.insert(command.end(), {"/driver", "/subsystem:native", "/entry:DriverEntry", "/fixed:no", "/dynamicbase", "/nxcompat", "/release"});
+            // LLD defaults to /tsaware even for drivers. Windows can reject such images with ERROR_INVALID_ADDRESS.
+            command.insert(command.end(), {"/driver", "/subsystem:native", "/entry:DriverEntry", "/tsaware:no", "/fixed:no", "/dynamicbase", "/nxcompat", "/release"});
         } else {
             command.insert(command.end(), {"/subsystem:console", "/entry:.jvav.entry"});
             requested = {"KERNEL32.DLL", "KERNELBASE.DLL", "USER32.DLL", "NTDLL.DLL", "WS2_32.DLL", "BCRYPT.DLL", "SHELL32.DLL"};

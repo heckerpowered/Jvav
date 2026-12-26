@@ -26,24 +26,25 @@ class http_response {
     nodiscard fun text(): string = try this.body.to_utf8()
 
     /** Returns the first matching field, ignoring ASCII case. Missing fields yield an empty string. */
-    nodiscard fun header(name: string_view): string {
-        val owner = this.headers
-        val data = owner.bytes
-        var start: usize = 0
-        while (start < data.length) {
-            var end = start
-            while (end < data.length && data[end] != 13) end += 1
-            val line = data.subspan(start, end - start)
-            val split = field_split(line)
-            if (split == 0) break
-            if (field_matches(line.subspan(0, split), name)) {
-                val value = field_value(line, split)
-                return try crypto_bytes.copy_from(line.subspan(value.start, value.length)).to_utf8()
-            }
-            start = end + 2
+    nodiscard fun header(name: string_view): string = http_field(this.headers, name)
+}
+
+fun http_field(owner: crypto_bytes, name: string_view): string {
+    val data = owner.bytes
+    var start: usize = 0
+    while (start < data.length) {
+        var end = start
+        while (end < data.length && data[end] != 13) end += 1
+        val line = data.subspan(start, end - start)
+        val split = field_split(line)
+        if (split == 0) break
+        if (http_field_matches(line.subspan(0, split), name)) {
+            val value = field_value(line, split)
+            return try crypto_bytes.copy_from(line.subspan(value.start, value.length)).to_utf8()
         }
-        return ""
+        start = end + 2
     }
+    return ""
 }
 
 private fun field_split(line: span<view uint8>): usize {
@@ -54,7 +55,7 @@ private fun field_split(line: span<view uint8>): usize {
     return 0
 }
 
-private fun field_matches(bytes: span<view uint8>, text: string_view): bool {
+fun http_field_matches(bytes: span<view uint8>, text: string_view): bool {
     if (bytes.length != text.size()) return false
     for (var i: usize = 0; i < text.size(); i += 1) {
         if (to_lower(bytes[i] as int) != to_lower(text[i] as int)) return false
@@ -71,7 +72,7 @@ private fun field_value(line: span<view uint8>, split: usize): wire_range {
 }
 
 private fun status_code(line: span<view uint8>): int {
-    if (line.length < 13 || !field_matches(line.subspan(0, 7), "HTTP/1.") || (line[7] != 48 && line[7] != 49) || line[8] != 32 || line[12] != 32) return 0
+    if (line.length < 13 || !http_field_matches(line.subspan(0, 7), "HTTP/1.") || (line[7] != 48 && line[7] != 49) || line[8] != 32 || line[12] != 32) return 0
     var code = 0
     for (var i: usize = 9; i < 12; i += 1) {
         if (!is_digit(line[i] as int)) return 0
@@ -81,6 +82,8 @@ private fun status_code(line: span<view uint8>): int {
 }
 
 // The two sources have different EOF semantics. Both feed the same bounded HTTP parser.
+enum http_phase { request_line, status_line, headers, fixed_body, until_close, chunk_size, chunk_body, chunk_end, trailers, complete }
+
 class http_input {
     var error: network_error
     var status_line: crypto_bytes
@@ -95,6 +98,22 @@ class http_input {
     var length: usize
     var chunked: bool
     val buffer: network_buffer
+
+    private var phase = http_phase.status_line
+    private var incoming: request_head? = null
+
+    // Request and response framing share the incremental decoder. Only
+    // responses may use EOF as the end of a message.
+    fun begin_request(head: request_head) {
+        this.incoming = head
+        this.phase = http_phase.request_line
+    }
+
+    private var line_size: usize = 0
+    private var cr = false
+    private var legacy = false
+    private var responses = 0
+    private var outstanding: usize = 0
 
     static fun create(limit: usize): http_input {
         val empty = crypto_bytes.create(0)
@@ -127,137 +146,167 @@ class http_input {
         return this.end != 0
     }
 
-    fun next_line<Source>(source: mut Source): usize {
-        val line = this.line
-        var n: usize = 0
-        var cr = false
-        while (this.available(source)) {
-            val owner = this.data
-            val src = owner.bytes
-            while (this.cursor < this.end) {
-                val c = src[this.cursor]
-                this.cursor += 1
-                if (cr) {
-                    if (c == 10) return n
-                    discard this.fail(network_error.invalid_response)
-                    return 0
-                }
-                cr = c == 13
-                if (!cr) {
-                    if (n == line.size()) {
-                        discard this.fail(network_error.limit_exceeded)
-                        return 0
-                    }
-                    if ((c < 32 && c != 9) || c >= 127) {
-                        discard this.fail(network_error.invalid_response)
-                        return 0
-                    }
-                    line.writable[n] = c
-                    n += 1
-                }
-            }
-        }
-        discard this.fail(network_error.unexpected_eof)
-        return 0
-    }
-
-    fun read_fields<Source>(source: mut Source, trailer: bool): bool {
+    private fun field(n: usize, trailer: bool): bool {
         val scratch = this.line
         val storage = this.fields
-        while (true) {
-            val n = this.next_line(source)
-            if (this.error != network_error.none) return false
-            if (n == 0) return true
-            if (n + 2 > this.remaining) return this.fail(network_error.limit_exceeded)
-            this.remaining -= n + 2
-            val line = scratch.bytes.subspan(0, n)
-            val split = field_split(line)
-            if (split == 0) return false
-            val name = line.subspan(0, split)
-            val range = field_value(line, split)
-            val value = line.subspan(range.start, range.length)
-            if (field_matches(name, "content-length")) {
-                if (trailer || this.chunked || this.length != ~(0 as usize) || value.length == 0) return false
-                this.length = 0
-                for (var i: usize = 0; i < value.length; i += 1) {
-                    if (!is_digit(value[i] as int) || this.length > (~(0 as usize) - 10) / 10) return false
-                    this.length = this.length * 10 + (value[i] as usize - 48)
-                }
-            } else if (field_matches(name, "transfer-encoding")) {
-                if (trailer || this.length != ~(0 as usize) || this.chunked || !field_matches(value, "chunked")) return false
-                this.chunked = true
+        if (n + 2 > this.remaining) return this.fail(network_error.limit_exceeded)
+        this.remaining -= n + 2
+        val line = scratch.bytes.subspan(0, n)
+        val split = field_split(line)
+        if (split == 0) return false
+        val name = line.subspan(0, split)
+        val range = field_value(line, split)
+        val value = line.subspan(range.start, range.length)
+        if (this.incoming != null && !this.incoming!!.field(name, value, trailer)) return false
+        if (http_field_matches(name, "content-length")) {
+            if (trailer || this.chunked || this.length != ~(0 as usize) || value.length == 0) return false
+            this.length = 0
+            for (var i: usize = 0; i < value.length; i += 1) {
+                if (!is_digit(value[i] as int) || this.length > (~(0 as usize) - 10) / 10) return false
+                this.length = this.length * 10 + (value[i] as usize - 48)
             }
-            if (!trailer) {
-                var w = wire_writer(storage.writable, this.used, true)
-                w.bytes(line)
-                w.u16(0x0d0a)
-                if (!w.ok) return false
-                this.used = w.pos
-            }
+        } else if (http_field_matches(name, "transfer-encoding")) {
+            if (trailer || this.length != ~(0 as usize) || this.chunked || !http_field_matches(value, "chunked")) return false
+            this.chunked = true
         }
-    }
-
-    fun append<Source>(source: mut Source, count: usize): bool {
-        val body = this.buffer
-        if (count > body.limit - body.size) return this.fail(network_error.limit_exceeded)
-        val total = body.size + count
-        while (body.size < total) {
-            if (!this.available(source)) return this.fail(network_error.unexpected_eof)
-            val owner = this.data
-            var n = this.end - this.cursor
-            if (n > total - body.size) n = total - body.size
-            if (!body.append(owner.bytes.subspan(this.cursor, n))) return this.fail(network_error.limit_exceeded)
-            this.cursor += n
+        if (!trailer) {
+            var w = wire_writer(storage.writable, this.used, true)
+            w.bytes(line)
+            w.u16(0x0d0a)
+            if (!w.ok) return false
+            this.used = w.pos
         }
         return true
     }
 
-    fun chunks<Source>(source: mut Source): bool {
-        val scratch = this.line
-        while (true) {
-            val n = this.next_line(source)
-            if (n == 0) return false
-            val line = scratch.bytes.subspan(0, n)
-            var count: usize = 0
-            var i: usize = 0
-            while (i < n && line[i] != 59) {
-                val digit = hex_value(line[i] as int)
-                if (digit < 0 || count > ~(0 as usize) / 16) return false
-                count = count * 16 + digit as usize
-                i += 1
-            }
-            if (i == 0 || i + 1 == n) return false
-            if (count == 0) return this.read_fields(source, true)
-            if (!this.append(source, count)) return false
-            if (this.next_line(source) != 0 || this.error != network_error.none) return false
-        }
+    private fun begin_body(count: usize, chunk: bool): bool {
+        this.phase = chunk ? http_phase.chunk_body : http_phase.fixed_body
+        if (count > this.buffer.limit - this.buffer.size) return this.fail(network_error.limit_exceeded)
+        this.outstanding = count
+        if (count == 0) this.phase = chunk ? http_phase.trailers : http_phase.complete
+        return true
     }
 
-    fun receive<Source>(source: mut Source, head: bool): bool {
+    private fun chunk(n: usize): bool {
         val scratch = this.line
-        for (var i = 0; i < 16; i += 1) {
-            val n = this.next_line(source)
+        val line = scratch.bytes.subspan(0, n)
+        var count: usize = 0
+        var i: usize = 0
+        while (i < n && line[i] != 59) {
+            val digit = hex_value(line[i] as int)
+            if (digit < 0 || count > ~(0 as usize) / 16) return false
+            count = count * 16 + digit as usize
+            i += 1
+        }
+        if (i == 0 || i + 1 == n) return false
+        return this.begin_body(count, true)
+    }
+
+    private fun finish_line(n: usize, head: bool): bool {
+        if (this.phase == http_phase.request_line) {
+            this.phase = http_phase.headers
+            val scratch = this.line
+            return this.incoming!!.start(scratch.bytes.subspan(0, n))
+        }
+        if (this.phase == http_phase.status_line) {
+            this.responses += 1
+            if (this.responses > 16) return false
+            val scratch = this.line
             val line = scratch.bytes.subspan(0, n)
             this.status = status_code(line)
             if (this.status < 100 || this.status == 101 || this.status > 599) return false
-            val legacy = line[7] == 48
+            this.legacy = line[7] == 48
             if (this.status >= 200) this.status_line = crypto_bytes.copy_from(line)
             this.used = 0
             this.length = ~(0 as usize)
             this.chunked = false
-            if (!this.read_fields(source, false)) return false
-            if (this.chunked && legacy) return false
-            if ((this.status < 200 || this.status == 204) && (this.chunked || this.length != ~(0 as usize))) return false
-            if (this.status >= 200) break
+            this.phase = http_phase.headers
+            return true
         }
-        if (this.status < 200) return false
-        if (head || this.status == 204 || this.status == 304) return true
-        if (this.chunked) return this.chunks(source)
-        if (this.length != ~(0 as usize)) return this.append(source, this.length)
-        while (this.available(source)) {
-            if (!this.append(source, this.end - this.cursor)) return false
+        if (this.phase == http_phase.chunk_size) return this.chunk(n)
+        if (this.phase == http_phase.chunk_end) {
+            this.phase = http_phase.chunk_size
+            return n == 0
         }
-        return this.error == network_error.none
+        if (n != 0) return this.field(n, this.phase == http_phase.trailers)
+        if (this.phase == http_phase.trailers) {
+            this.phase = http_phase.complete
+            return true
+        }
+        if (this.incoming != null) {
+            if (!this.incoming!!.has_host) return false
+            if (this.chunked) {
+                this.phase = http_phase.chunk_size
+                return true
+            }
+            return this.begin_body(this.length == usize.max_value ? 0 : this.length, false)
+        }
+        if (this.chunked && this.legacy) return false
+        if ((this.status < 200 || this.status == 204) && (this.chunked || this.length != ~(0 as usize))) return false
+        if (this.status < 200) this.phase = http_phase.status_line
+        else if (head || this.status == 204 || this.status == 304) this.phase = http_phase.complete
+        else if (this.chunked) this.phase = http_phase.chunk_size
+        else if (this.length != ~(0 as usize)) return this.begin_body(this.length, false)
+        else this.phase = http_phase.until_close
+        return true
+    }
+
+    fun complete(): bool = this.phase == http_phase.complete
+
+    fun rejection_status(): int {
+        if (this.incoming == null) return 400
+        if (this.error != network_error.limit_exceeded) return this.incoming!!.rejected
+        if (this.phase == http_phase.request_line) return 414
+        if (this.phase == http_phase.headers || this.phase == http_phase.trailers) return 431
+        return 413
+    }
+
+    // A transport supplies one block at a time. Preserve partial lines and
+    // chunk lengths across arbitrary TCP reads and authenticated TLS records.
+    fun consume(head: bool): bool {
+        val owner = this.data
+        val src = owner.bytes
+        while (this.cursor < this.end && !this.complete()) {
+            if (this.phase == http_phase.until_close || this.outstanding != 0) {
+                var n = this.end - this.cursor
+                if (this.outstanding != 0 && n > this.outstanding) n = this.outstanding
+                if (!this.buffer.append(src.subspan(this.cursor, n))) return this.fail(network_error.limit_exceeded)
+                this.cursor += n
+                if (this.phase == http_phase.until_close) continue
+                this.outstanding -= n
+                if (this.outstanding == 0) this.phase = this.phase == http_phase.chunk_body ? http_phase.chunk_end : http_phase.complete
+                continue
+            }
+            val c = src[this.cursor]
+            this.cursor += 1
+            if (this.cr) {
+                this.cr = false
+                if (c != 10 || !this.finish_line(this.line_size, head)) return this.fail(network_error.invalid_response)
+                this.line_size = 0
+            } else if (c == 13) this.cr = true
+            else {
+                if (this.line_size == this.line.size()) return this.fail(network_error.limit_exceeded)
+                if ((c < 32 && c != 9) || c >= 127) return this.fail(network_error.invalid_response)
+                this.line.writable[this.line_size] = c
+                this.line_size += 1
+            }
+        }
+        return true
+    }
+
+    fun finish_input(): bool {
+        if (this.error != network_error.none) return false
+        if (this.phase != http_phase.until_close) return this.fail(network_error.unexpected_eof)
+        this.phase = http_phase.complete
+        return true
+    }
+
+    fun receive<Source>(source: mut Source, head: bool): bool {
+        while (!this.complete()) {
+            if (!this.available(source)) return this.finish_input()
+            if (!this.consume(head)) return false
+        }
+        return true
     }
 
     fun response(): http_response {

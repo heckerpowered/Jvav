@@ -248,6 +248,7 @@ namespace jvav::helicopter {
             {"kind", root.description.at("kind")}, {"dependencies", json::value_from(root.dependencies)},
             {"packages", std::move(packages_json)}, {"missing", missing}};
         if (const auto* native = root.description.if_contains("native")) plan["native"] = *native;
+        if (const auto* signing = root.description.if_contains("testSign")) plan["testSign"] = *signing;
         if (const auto* defines = root.description.if_contains("defines")) plan["defines"] = *defines;
         if (const auto* products = root.description.if_contains("products")) plan["products"] = *products;
         if (root.source_root() != root.root) plan["sourceRoot"] = utf8(root.source_root());

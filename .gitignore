@@ -3,4 +3,7 @@
 /.cache/
 /.pnpm-store/
 /compile_commands.json
+__pycache__/
+*.pyc
+*.rej
 .DS_Store

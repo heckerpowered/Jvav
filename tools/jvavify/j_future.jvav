@@ -1,0 +1,222 @@
+// jvav:target desktop
+namespace j_future
+
+import std.collections
+import std.concurrency.async
+import std.concurrency.thread
+
+enum unit_value { empty }
+enum future_error { failed, cancelled }
+enum phase { pending, succeeded, failed, cancelled }
+
+/** A shared, event-thread completion. Workers only return values through awaitables. */
+interface completion {
+    fun isDone(): bool
+    fun isCancelled(): bool
+    fun isCompletedExceptionally(): bool
+    fun cancel(interrupt: bool): bool
+    fun on_finish(action: (bool) -> void)
+    fun race(target: future<object>)
+}
+
+private class listener<T> {
+    private val target: object
+    listener(action: (phase, T?) -> void) { this.target = action }
+    fun send(status: phase, value: T?) {
+        val callback = target as (phase, T?) -> void
+        callback(status, value)
+    }
+}
+
+class future<T> : completion {
+    private mut var state = phase.pending
+    private mut var item: T? = null
+    private val ready = async_event()
+    private val waiting = queue<listener<T>>()
+    private mut var worker: awaitable<void>? = null
+
+    override fun isDone(): bool = state != phase.pending
+    override fun isCancelled(): bool = state == phase.cancelled
+    override fun isCompletedExceptionally(): bool = state == phase.failed || state == phase.cancelled
+
+    private fun publish(status: phase, value: T?): bool {
+        if (this.isDone()) return false
+        item = value
+        state = status
+        ready.set()
+        while (!waiting.empty()) waiting.pop().send(status, value)
+        return true
+    }
+    fun complete(value: T?): bool = this.publish(phase.succeeded, value)
+    fun fail(): bool = this.publish(phase.failed, null)
+    override fun cancel(interrupt: bool): bool = this.publish(phase.cancelled, null) || this.isCancelled()
+
+    fun join(): T? {
+        if (!this.isDone()) ready.wait().join()
+        if (state == phase.cancelled) throw future_error.cancelled
+        if (state == phase.failed) throw future_error.failed
+        return item
+    }
+    fun getNow(fallback: T?): T? {
+        if (!this.isDone()) return fallback
+        return this.join()
+    }
+    private fun observe(callback: (phase, T?) -> void) {
+        if (this.isDone()) callback(state, item)
+        else waiting.push(listener<T>(callback))
+    }
+    override fun on_finish(action: (bool) -> void) {
+        this.observe { status, value -> action(status == phase.succeeded) }
+    }
+    override fun race(target: future<object>) {
+        this.observe { status, value ->
+            if (status != phase.succeeded) discard target.fail()
+            else if (value == null) discard target.complete(null)
+            else discard target.complete(value!! as object)
+        }
+    }
+    fun forward(target: future<T>) {
+        this.observe { status, value ->
+            if (status == phase.succeeded) discard target.complete(value)
+            else discard target.fail()
+        }
+    }
+    fun thenApply<U>(transform: (T) -> U): future<U> {
+        val next = future<U>()
+        this.observe { status, value ->
+            if (!next.isDone()) {
+                if (status != phase.succeeded) discard next.fail()
+                else {
+                    try { discard next.complete(transform(value!!)) }
+                    catch { discard next.fail() }
+                }
+            }
+        }
+        return next
+    }
+    fun thenCompose<U>(transform: (T) -> future<U>): future<U> {
+        val next = future<U>()
+        this.observe { status, value ->
+            if (!next.isDone()) {
+                if (status != phase.succeeded) discard next.fail()
+                else {
+                    try { transform(value!!).forward(next) }
+                    catch { discard next.fail() }
+                }
+            }
+        }
+        return next
+    }
+    fun thenApplyAsync<U>(transform: (T) -> U, executor: thread_pool? = null): future<U> {
+        return this.thenCompose<U> { value -> supply<U>({ -> transform(value) }, executor) }
+    }
+    fun thenAcceptAsync(action: (T) -> void, executor: thread_pool? = null): future<unit_value> {
+        return this.thenApplyAsync<unit_value>({ value -> action(value); unit_value.empty }, executor)
+    }
+    fun thenRunAsync(action: () -> void, executor: thread_pool? = null): future<unit_value> {
+        val next = future<unit_value>()
+        this.on_finish { ok ->
+            if (!next.isDone()) {
+                if (!ok) discard next.fail()
+                else {
+                    try { run(action, executor).forward(next) }
+                    catch { discard next.fail() }
+                }
+            }
+        }
+        return next
+    }
+    fun thenCombine<U, V>(other: future<U>, combine: (T, U) -> V): future<V> {
+        val inputs = vector<completion>()
+        inputs.push_back(this)
+        inputs.push_back(other)
+        val first = this
+        return all_of(inputs).thenApply<V> { ignored -> combine(first.join()!!, other.join()!!) }
+    }
+    fun thenAccept(action: (T) -> void): future<unit_value> {
+        return this.thenApply<unit_value> { value -> action(value); unit_value.empty }
+    }
+    fun thenRun(action: () -> void): future<unit_value> {
+        val next = future<unit_value>()
+        this.on_finish { ok ->
+            if (!next.isDone()) {
+                if (!ok) discard next.fail()
+                else {
+                    try { action(); discard next.complete(unit_value.empty) }
+                    catch { discard next.fail() }
+                }
+            }
+        }
+        return next
+    }
+
+    // Keep a worker observation alive until delivery even if its caller drops
+    // the returned handle. Completion and cancellation race only on this loop.
+    fun attach(task: awaitable<T>) {
+        val pending = deliver(this, task)
+        if (!pending.done()) worker = pending
+    }
+    friend(deliver) private fun delivered() { worker = null }
+}
+
+private async fun deliver<T>(target: future<T>, task: awaitable<T>) {
+    try { discard target.complete(await task) }
+    catch { discard target.fail() }
+    target.delivered()
+}
+
+fun completed<T>(value: T?): future<T> {
+    val result = future<T>()
+    discard result.complete(value)
+    return result
+}
+
+private var workers: thread_pool? = null
+private fun pool(): thread_pool {
+    if (workers == null) workers = thread_pool()
+    return workers!!
+}
+
+fun failed<T>(): future<T> {
+    val result = future<T>()
+    discard result.fail()
+    return result
+}
+
+fun supply<T>(action: () -> T, executor: thread_pool? = null): future<T> {
+    val result = future<T>()
+    val selected = executor ?: pool()
+    val job: awaitable<T> = selected.submit { action() }
+    result.attach(job)
+    return result
+}
+fun run(action: () -> void, executor: thread_pool? = null): future<unit_value> = supply<unit_value>({ -> action(); unit_value.empty }, executor)
+
+private class barrier(private var remaining: usize) {
+    val result = future<unit_value>()
+    private mut var failed = false
+    fun arrive(ok: bool) {
+        if (!ok) failed = true
+        remaining -= 1
+        if (remaining == 0) {
+            if (failed) discard result.fail()
+            else discard result.complete(unit_value.empty)
+        }
+    }
+}
+
+fun all_of<C>(tasks: vector<C>): future<unit_value> {
+    if (tasks.empty()) return completed<unit_value>(unit_value.empty)
+    val pending = barrier(tasks.size())
+    for (task in tasks) task.on_finish { ok -> pending.arrive(ok) }
+    return pending.result
+}
+
+fun any_of<C>(tasks: vector<C>): future<object> {
+    val result = future<object>()
+    for (task in tasks) {
+        if (result.isDone()) break
+        task.race(result)
+    }
+    return result
+}

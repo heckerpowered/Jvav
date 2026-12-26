@@ -164,7 +164,7 @@ namespace std.cryptography
 import std.cryptography.primitives.aes_ccm
 import std.cryptography.primitives.aes_gcm
 import std.cryptography.primitives.chacha20_poly1305
-import std.meta
+import std.type_traits
 
 class aes_gcm {
     val key: crypto_bytes
@@ -198,7 +198,7 @@ class chacha20_poly1305 {
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
 namespace std.cryptography
-import std.meta
+import std.type_traits
 import std.text.ascii
 import std.cryptography.primitives
 import std.cryptography.storage
@@ -811,7 +811,7 @@ nodiscard fun rsa_pkcs1_sha512_verify(signature: span<view uint8>,
 \phantomsection\label{libns:std.cryptography.primitives.sha2}
 \begin{lstlisting}[style=synopsis]
 namespace std.cryptography.primitives.sha2
-import std.meta
+import std.type_traits
 import std.memory
 import std.runtime
 
@@ -1350,7 +1350,7 @@ unsafe noexcept inline fun print_buffered<Buffer, T...>(output: Buffer, newline:
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
 namespace std.io
-import std.meta
+import std.type_traits
 import std.system
 import std.memory
 import std.text.ascii

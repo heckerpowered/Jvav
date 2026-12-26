@@ -1,0 +1,20 @@
+Microsoft API reference excerpts
+Copyright (c) Microsoft Corporation and contributors.
+Licensed under the Creative Commons Attribution 4.0 International License
+https://creativecommons.org/licenses/by/4.0/
+The original notices and warranty disclaimer are in the linked licenses.
+
+https://github.com/MicrosoftDocs/sdk-api/tree/656e9656bfaef34dd29cd7ee9e1146aec17e924c
+https://github.com/MicrosoftDocs/windows-driver-docs-ddi/tree/7515063cea4c9e98db6a92986c5b4ddb0463fd16
+https://github.com/MicrosoftDocs/Console-Docs/tree/5c46b8d1579738ee9a6a442eb0b120f318470569
+https://github.com/MicrosoftDocs/win32/tree/bc82a65f74ef2c4f2f44a3d7db5f7cfebfdc3583
+https://github.com/MicrosoftDocs/windows-driver-docs/tree/c779498a4d68206f49527dabb499ebb5b8e429f2
+
+The documentation is excerpted, indexed, mapped to Jvav declarations and
+reformatted for Markdown tooltips. Links, tables and markup may differ.
+The bundled Chinese translations and summaries are Jvav adaptations of
+the English documentation. They are not Microsoft translations.
+Some passages were translated offline using Helsinki-NLP/opus-mt-en-zh.
+These entries are marked in Chinese tooltips and may contain errors.
+The original English remains available in the English locale.
+Microsoft does not endorse Jvav.

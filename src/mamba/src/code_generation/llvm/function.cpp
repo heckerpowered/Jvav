@@ -199,7 +199,10 @@ namespace mamba::codegen {
             const auto& parameter = std::get<parameter_symbol>(compilation[runtime_parameters[i]].value);
             return parameter.by_address() || indirect_parameter(compilation, parameter) ? pointer_to(type_symbol::void_type) : parameter.type;
         });
-        // A Jvav exception returns a status through the native ABI.
+        // Keep the logical exception parameter through closure and coroutine lowering.
+        // Virtual calls and foreign boundaries require their original function type.
+        if (!external && !signature.is_noexcept() && !syntax.resumable() && !signature.virtual_slot && !syntax.modifiers.dispatch())
+            function->addFnAttr("jvav.exception_out");
         if (!syntax.resumable() && (signature.noreturn || signature.inferred_noreturn) && signature.is_noexcept()) function->addFnAttr(llvm::Attribute::NoReturn);
         return *function;
     }
@@ -246,6 +249,7 @@ namespace mamba::codegen {
                 class_destination->setName("this.storage");
                 continue;
             }
+            if (&argument == yield_slot) continue;
             if (argument.getArgNo() == parameters.size() && function.hasFnAttribute("jvav.indirect_result")) {
                 result_slot = &argument;
                 result_slot->setName("result.out");
@@ -444,6 +448,8 @@ namespace mamba::codegen {
         while (live > keep) {
             const auto& operand = pending_references[--live];
             while (owners > operand.keep_owners && owners > keep_owners) release_owner(temporary_owners[--owners]);
+            if (operand.manual_transfer)
+                builder.CreateCall(module.getOrInsertFunction("std.detail.native.coroutine_end_transfer", builder.getVoidTy(), builder.getPtrTy()), {operand.value});
             if (operand.array_prefix) {
                 auto rollback = module.getOrInsertFunction("std.detail.native.discard_array", builder.getVoidTy(), builder.getPtrTy(), builder.getInt32Ty());
                 builder.CreateCall(rollback, { operand.value, builder.getInt32(*operand.array_prefix) });

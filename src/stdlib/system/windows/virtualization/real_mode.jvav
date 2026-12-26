@@ -1,0 +1,121 @@
+// jvav:target windows
+namespace std.system.windows.virtualization
+
+import std.memory
+import std.system.windows
+import std.system.windows.virtualization.detail
+import std.system.windows.wdk.ntdef
+import std.system.windows.wdk.ntstatus
+import std.system.windows.wdk.wdm
+import std.system.windows.wdk.ntddk
+
+/** A virtual opcode and the AX value it supplies on an invalid-opcode exit. */
+struct ax_instruction(val opcode: uint8, val result: uint16)
+
+/** Maximum number of guest stores in one synchronous run with interrupts masked. */
+constexpr val max_ax_instructions: usize = 16
+
+/**
+ * Runs MOV AX, value and HLT on an x64 Windows kernel thread at PASSIVE_LEVEL.
+ * Returns STATUS_SUCCESS only for the matching exit, IP and register value.
+ * The CPU must support Intel VMX or AMD SVM and have no other owner of that facility.
+ * The caller must serialize use. A CPU fault during entry or exit is not recoverable here.
+ */
+unsafe fun run_real_mode(value: uint16): NTSTATUS {
+    unsafe { return run_pinned(value, span<view ax_instruction>(null, 0), span<uint16>(null, 0)) }
+}
+
+/**
+ * Runs one to max_ax_instructions virtual instructions in an isolated AMD SVM guest.
+ * Each opcode has one result for the entire run. The guest stores AX after every
+ * instruction. Output must have exactly one word per instruction and changes only
+ * after all guest stores and the final HLT have been verified.
+ *
+ * The same caller requirements as the single-value overload apply. Keep both spans
+ * valid and disjoint until return. Requires nested paging and NX. No callback or
+ * caller-provided native code executes during the hardware transition.
+ */
+unsafe fun run_real_mode(instructions: span<view ax_instruction>, output: span<uint16>): NTSTATUS {
+    if (instructions.empty() || instructions.length > max_ax_instructions || instructions.length != output.length)
+        return STATUS_INVALID_PARAMETER
+    unsafe { return run_pinned(0, instructions, output) }
+}
+
+private unsafe fun run_pinned(value: uint16, instructions: span<view ax_instruction>, output: span<uint16>): NTSTATUS {
+    unsafe {
+        var cpu = PROCESSOR_NUMBER(0, 0, 0)
+        discard KeGetCurrentProcessorNumberEx(&cpu)
+        var selected = GROUP_AFFINITY((1 as uint64) << cpu.Number, cpu.Group, {0, 0, 0})
+        var previous = GROUP_AFFINITY(0, 0, {0, 0, 0})
+        KeSetSystemGroupAffinityThread(&selected, &previous)
+        var current = PROCESSOR_NUMBER(0, 0, 0)
+        discard KeGetCurrentProcessorNumberEx(&current)
+        var status: NTSTATUS = STATUS_NOT_SUPPORTED
+        if (current.Group == cpu.Group && current.Number == cpu.Number) status = run_on_processor(value, instructions, output)
+        KeRevertToUserGroupAffinityThread(&previous)
+        return status
+    }
+}
+
+// Two private CPU pages, four table pages, a read-only code page and, for
+// sequences only, a writable NX page at guest physical address 0x1000.
+private unsafe fun run_on_processor(value: uint16, instructions: span<view ax_instruction>, output: span<uint16>): NTSTATUS {
+    unsafe {
+        val vendor = virtualization_vendor()
+        val sequence = !instructions.empty()
+        if (vendor == 0 || (sequence && vendor != 2)) return STATUS_NOT_SUPPORTED
+        val size: usize = sequence ? 0x8000 : 0x7000
+        val region = MmAllocateContiguousMemory(size, 0x7fffffffffffffff)
+        if (region == null) return STATUS_INSUFFICIENT_RESOURCES
+        val physical = MmGetPhysicalAddress(region) as uint64
+        val words = span<uint64>(region as uint64*, size / 8)
+        for (var i: usize = 0; i < words.length; i += 1) words[i] = 0
+        words[1024] = (physical + 0x3000) | 7
+        words[1536] = (physical + 0x4000) | 7
+        words[2048] = (physical + 0x5000) | 7
+        words[2560] = (physical + 0x6000) | ((vendor == 1 ? 0x35 : 5) as uint64)
+        if (sequence) words[2561] = (physical + 0x7000) | 0x8000000000000007
+
+        val code = words.subspan(3072, 512)
+        var status: NTSTATUS = STATUS_INVALID_PARAMETER
+        if (!sequence) code[0] = 0xf4000000 | ((value as uint64) << 8) | 0xb8
+        if (!sequence || assemble_sequence(code, instructions, &words[3584] as uint16*)) {
+            val flags = mask_interrupts()
+            status = vendor == 1 ? intel_roundtrip(words.subspan(0, 1024), physical, value) : amd_roundtrip(words.subspan(0, 512), physical, code, instructions.length, value)
+            restore_flags(flags)
+            if (status == STATUS_SUCCESS && sequence)
+                status = collect_stores(&words[3584] as volatile uint16*, instructions, output)
+        }
+        MmFreeContiguousMemory(region)
+        return status
+    }
+}
+
+private unsafe fun assemble_sequence(code: span<uint64>, instructions: span<view ax_instruction>, stores: uint16*): bool {
+    unsafe {
+        for (var i: usize = 0; i < instructions.length; i += 1) {
+            val opcode = instructions[i].opcode as uint64
+            val result = instructions[i].result as uint64
+            // Bit 16 distinguishes an assigned zero from an unused opcode.
+            val entry = code[ax_table + opcode]
+            if (entry != 0 && entry != (0x10000 | result)) return false
+            code[ax_table + opcode] = 0x10000 | result
+            // UD2, 'J', 'X', opcode followed by a 16-bit MOV [addr], AX.
+            val destination = 0x1000 + 2 * i
+            code[i] = (destination << 48) | 0x0000a300584a0b0f | (opcode << 32)
+            stores[i] = (result ^ 0xffff) as uint16
+        }
+        code[instructions.length] = 0xf4
+        return true
+    }
+}
+
+private unsafe fun collect_stores(stores: volatile uint16*, instructions: span<view ax_instruction>, output: span<uint16>): NTSTATUS {
+    unsafe {
+        for (var i: usize = 0; i < instructions.length; i += 1) {
+            if (stores[i] != instructions[i].result) return STATUS_UNSUCCESSFUL
+        }
+        for (var i: usize = 0; i < output.length; i += 1) output[i] = stores[i]
+        return STATUS_SUCCESS
+    }
+}

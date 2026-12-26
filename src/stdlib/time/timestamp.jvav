@@ -58,7 +58,6 @@ operator -(a: timestamp, b: duration): timestamp = shift(a, b, true)
 operator -(a: timestamp, b: timestamp): duration = checked_duration((a.unix_seconds as bitint(128) - b.unix_seconds) * 1000000000 + (a.nanosecond - b.nanosecond))
 
 operator ==(a: timestamp, b: timestamp): bool = a.unix_seconds == b.unix_seconds && a.nanosecond == b.nanosecond
-operator !=(a: timestamp, b: timestamp): bool = !(a == b)
 operator <(a: timestamp, b: timestamp): bool = a.unix_seconds < b.unix_seconds || (a.unix_seconds == b.unix_seconds && a.nanosecond < b.nanosecond)
 operator >(a: timestamp, b: timestamp): bool = b < a
 operator <=(a: timestamp, b: timestamp): bool = !(b < a)

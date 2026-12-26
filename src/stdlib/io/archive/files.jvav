@@ -1,0 +1,304 @@
+// jvav:target desktop
+namespace std.io.archive
+
+import std.collections
+import std.io
+import std.io.compression
+import std.io.compression.detail
+import std.concurrency.thread
+import std.concurrency.async
+import std.concurrency.sync
+import std.text
+import std.text.encoding
+import std.io.filesystem
+import std.io.file.device
+import std.io.filesystem.device
+import std.memory
+
+fun zip_bytes(data: byte_array): zip_storage = zip_storage(data)
+
+class zip_storage {
+    private val owner: file_mapping?
+    private val memory: byte_array?
+    val length: usize get() = this.bytes.length
+    val bytes: span<view uint8>
+
+    zip_storage(data: byte_array) {
+        this.memory = data
+        this.owner = null
+        this.bytes = data.bytes
+    }
+
+    zip_storage(input: fs_descriptor) {
+        this.memory = null
+        var data: uint8* = null
+        var length: usize = 0
+        var status = 0
+        unsafe {
+            this.owner = jvav_map_descriptor(input.borrow(), &data, &length, &status)
+            if (status != 0) throw file_error.mapping_failed
+            this.bytes = span<view uint8>(data, length)
+        }
+    }
+}
+
+struct zip_attributes(val modified: int64, val permissions: int)
+
+private fun stage_file(archive: zip_archive, base: uintptr, source: string, name: string, method: zip_method, comment: string) {
+    zip_check_name(name)
+    if (name.ends_with("/")) throw zip_error.invalid_name
+    if (comment.size() > 65535) throw zip_error.limit_exceeded
+    val input = fs_descriptor(base, source, fs_access.child_file)
+    if (!descriptor_info(input.borrow()).is_file()) throw file_error.not_regular
+    val attributes = zip_metadata(input.borrow())
+    val data = zip_storage(input)
+    archive.insert(zip_entry(name, method, data.length, data.length, 0, data, 0, null, comment, attributes.modified, attributes.permissions, true))
+}
+
+/** Keep a read-only mapping until the entry is released. The caller keeps
+ * the original file stable through save or encode. */
+fun zip_archive.add_file(source: string, name: string = "", method: zip_method = zip_method.deflate, comment: string = "") {
+    stage_file(this, working_directory, source, name.empty() ? path(source).name : name, method, comment)
+}
+
+private fun stage_tree(archive: zip_archive, root: fs_descriptor, prefix: string, recursive: bool, progress: zip_progress, depth: int) {
+    if (depth > 256) throw zip_error.limit_exceeded
+    val base = root.borrow()
+    if (!prefix.empty()) {
+        val attrs = zip_metadata(base)
+        archive.add(prefix, "".as_bytes(), zip_method.stored, modified: attrs.modified, permissions: attrs.permissions)
+    }
+    val buffer = byte_array(16384)
+    while (true) {
+        val n = native_entries(base, buffer)
+        if (n == 0) return
+        var at: usize = 0
+        while (at < n) {
+            progress.check()
+            var consumed: usize = 0
+            val name = unsafe entry_name(buffer.bytes.subspan(at, n - at), &consumed)
+            at += consumed
+            if (name == "." || name == "..") continue
+            val info = native_info(base, checked_path(base, name))
+            if (info.is_directory()) {
+                if (recursive) stage_tree(archive, fs_descriptor(base, name, fs_access.child_directory), prefix + name + "/", true, progress, depth + 1)
+            } else if (info.is_file()) stage_file(archive, base, name, prefix + name, zip_method.deflate, "")
+            else throw file_error.not_regular
+        }
+    }
+}
+
+/** The default prefix is the directory's own name. An empty prefix places
+ * its contents at the archive root. Symbolic links are rejected. */
+fun zip_archive.add_directory(source: string, recursive: bool = true, prefix: string? = null, progress: zip_progress = zip_progress()) {
+    val name = prefix ?: path(source).name
+    val base = name.empty() || name == "." ? "" : name + "/"
+    stage_tree(this, fs_descriptor(working_directory, source, fs_access.child_directory), base, recursive, progress, 0)
+}
+
+// A sibling temporary file is published only after validation and close.
+// Both the rename and failure cleanup stay relative to the same directory.
+class zip_destination {
+    private val parent: fs_descriptor
+    private val temporary: string
+    private val name: string
+    private mut var published = false
+    val output: output_file
+
+    zip_destination(parent: fs_descriptor, name: string) {
+        val suffix = byte_array(16)
+        zip_salt(suffix.writable)
+        this.parent = parent
+        this.temporary = ".jvav-" + hex_encoding.encode(suffix.bytes)
+        this.name = name
+        this.output = output_at(parent.borrow(), this.temporary, fs_access.private_file)
+    }
+
+    ~zip_destination() {
+        if (!this.published) {
+            discard this.output.close()
+            try? discard_temporary(this.parent, this.temporary)
+        }
+    }
+
+    fun publish(progress: zip_progress, modified: int64 = -1, permissions: int = -1) {
+        unsafe { zip_restore(*this.output.slot, modified, permissions) }
+        if (this.output.close() != 0) throw file_error.close_failed
+        progress.check()
+        move_at(this.parent.borrow(), this.temporary, this.name, false)
+        this.published = true
+    }
+}
+
+private fun discard_temporary(parent: fs_descriptor, name: string) {
+    discard remove_at(parent.borrow(), name, false, true)
+}
+
+// Observe all worker results even when a sibling or a destination fails.
+class zip_batch {
+    val jobs = vector<thread_handle<zip_entry>>()
+    ~zip_batch() {
+        for (job in this.jobs) discard try? job.join()
+    }
+}
+
+private fun prepare_file(item: zip_entry, level: int): zip_entry {
+    if (!item.pending || item.method == zip_method.stored) return item
+    val data = item.packed()
+    val packed = zip_deflate(data, level)
+    return zip_entry(item.name, item.method, item.size, packed.length, ~update_crc(0xffffffff, data), zip_bytes(packed), 0, null, item.comment, item.modified, item.permissions)
+}
+
+private fun worker_file(job: mutex<zip_entry>, level: int): zip_entry {
+    val guard = job.lock()
+    return prepare_file(guard.value, level)
+}
+
+private fun launch_file(item: zip_entry, level: int): thread_handle<zip_entry> {
+    val job = mutex(item)
+    val worker = thread { worker_file(job, level) }
+    return worker
+}
+
+/** Emit entries in archive order. At most workers files up to 8 MiB each
+ * are compressed ahead. Large files always use the bounded streaming path. */
+fun zip_archive.save(destination: string, level: int = -1, password: string? = null, workers: int = 1, progress: zip_progress = zip_progress(), zip64: bool = false) {
+    progress.check()
+    if (workers < 1 || workers > 256) throw thread_error.invalid_argument
+    if (level < -1 || level > 9) throw compression_error.invalid_level
+    val target = path(destination)
+    val file = zip_destination(fs_descriptor(working_directory, target.parent, fs_access.directory), target.name)
+    val writer = zip_output_stream<output_file>(file.output, password, zip64, progress)
+    var at: usize = 0
+    while (at < this.count) {
+        progress.check()
+        val item = this.entry(at)
+        if (workers == 1 || !item.pending || item.method == zip_method.stored || item.size > 8388608) {
+            writer.append(item, level)
+            at += 1
+            continue
+        }
+        val batch = zip_batch()
+        val jobs = batch.jobs
+        while (at < this.count && jobs.size() < workers as usize) {
+            val next = this.entry(at)
+            if (!next.pending || next.method == zip_method.stored || next.size > 8388608) break
+            jobs.push_back(launch_file(next, level))
+            at += 1
+        }
+        for (job in jobs) writer.append(job.join())
+    }
+    writer.finish(this.comment)
+    file.publish(progress)
+}
+
+fun zip_compress(source: string, destination: string, level: int, password: string?, workers: int, progress: zip_progress, zip64: bool) {
+    progress.check()
+    val archive = zip_archive()
+    if (file.info(source).is_directory()) archive.add_directory(source, prefix: "", progress: progress)
+    else archive.add_file(source)
+    archive.save(destination, level, password, workers, progress, zip64)
+}
+
+class zip_folder(val handle: fs_descriptor) {
+    mut var entry: zip_entry? = null
+}
+
+/** Resolve one component at a time under a pinned directory. Never follow
+ * links or replace files. Only restore attributes on directories we created. */
+fun zip_archive.extract_to(destination: string, password: string? = null, progress: zip_progress = zip_progress()) {
+    progress.check()
+    directory.create(destination)
+    val root = fs_descriptor(working_directory, destination, fs_access.child_directory)
+    val created = hash_map<string, zip_folder>()
+    val order = vector<zip_folder>()
+    for (var i: usize = 0; i < this.count; i += 1) {
+        progress.check()
+        val item = this.entry(i)
+        val name = item.name
+        zip_check_name(name)
+        var parent = root
+        var start: usize = 0
+        for (var pos: usize = 0; pos < name.size(); pos += 1) {
+            if (name[pos] != 47) continue
+            val part = string(name.slice(start, pos))
+            val key = string(name.slice(0, pos + 1))
+            var folder = created.get(key)
+            if (folder == null) {
+                try {
+                    val child = zip_folder(fs_descriptor(parent.borrow(), part, fs_access.new_directory))
+                    created[key] = child
+                    order.push_back(child)
+                    folder = child
+                } catch (file_error.already_exists) {
+                    parent = fs_descriptor(parent.borrow(), part, fs_access.child_directory)
+                }
+            }
+            if (folder != null) {
+                parent = folder.handle
+                if (pos + 1 == name.size()) folder.entry = item
+            }
+            start = pos + 1
+        }
+        if (item.is_directory) {
+            discard item.read(password)
+            progress.complete()
+            continue
+        }
+        val target = zip_destination(parent, string(name.slice(start, name.size())))
+        item.write_to(target.output, password, progress)
+        target.publish(progress, item.modified, item.permissions)
+    }
+    var count = order.size()
+    while (count > 0) {
+        count -= 1
+        val folder = order[count]
+        val entry = folder.entry
+        if (entry != null) zip_restore(folder.handle.borrow(), entry.modified, entry.permissions)
+    }
+}
+
+fun zip_map(source: string): zip_storage {
+    val input = fs_descriptor(working_directory, source, fs_access.child_file)
+    if (!descriptor_info(input.borrow()).is_file()) throw file_error.not_regular
+    return zip_storage(input)
+}
+
+fun zip_extract(source: string, destination: string, password: string?, limit: usize, progress: zip_progress) {
+    progress.check()
+    val archive = zip_archive.open_file(source, limit, password)
+    archive.extract_to(destination, progress: progress)
+}
+
+private fun execute_zip(shared: mutex<zip_operation>) {
+    val guard = shared.lock()
+    val op = guard.value
+    val archive = op.archive
+    if (op.extracting) {
+        if (archive == null) zip_extract(op.source, op.destination, op.password, op.limit, op.progress)
+        else archive.extract_to(op.destination, op.password, op.progress)
+    } else {
+        if (archive == null) zip_compress(op.source, op.destination, op.level, op.password, op.workers, op.progress, op.zip64)
+        else archive.save(op.destination, op.level, op.password, op.workers, op.progress, op.zip64)
+    }
+}
+
+// The token belongs to the caller's event loop. Only atomic progress and
+// cancellation cross threads. Always join before reporting cancellation.
+async fun zip_run(op: zip_operation, token: cancellation_token?) {
+    if (token != null) token.throw_if_cancelled()
+    val shared = mutex(op)
+    val worker = thread { execute_zip(shared) }
+    if (token != null) {
+        if (await when_any(worker, token.wait()) == 1) op.progress.cancel()
+    }
+    try { await worker }
+    catch (zip_error.cancelled) { throw async_error.cancelled }
+}
+
+/** Keep the archive and its mapped files unchanged until the task completes. */
+fun zip_archive.save_async(destination: string, level: int = -1, password: string? = null, workers: int = 1, progress: zip_progress = zip_progress(), zip64: bool = false, token: cancellation_token? = null): awaitable<void> =
+    zip_run(zip_operation(this, "", destination, level, password, workers, progress, zip64, false, 0), token)
+
+fun zip_archive.extract_to_async(destination: string, password: string? = null, progress: zip_progress = zip_progress(), token: cancellation_token? = null): awaitable<void> =
+    zip_run(zip_operation(this, "", destination, -1, password, 1, progress, false, true, 0), token)

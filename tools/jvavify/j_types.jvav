@@ -1,0 +1,51 @@
+namespace j_types
+
+import std.collections
+import std.utility
+import std.io
+import std.text.encoding
+
+class identity {}
+enum type_failure { bad_cast, invalid_capacity, unsupported_erasure }
+
+/** Java class identity within a single loader. Supertypes use binary names. */
+struct class_token(val binary_name: string, val simple_name: string, val canonical_name: string, val primitive: bool, val interface_type: bool, val enumeration: bool, val parents: vector<string>, private val test: object) {
+    fun getName(): string = this.binary_name
+    fun getSimpleName(): string = this.simple_name
+    fun getCanonicalName(): string = this.canonical_name
+    fun isPrimitive(): bool = this.primitive
+    fun isInterface(): bool = this.interface_type
+    fun isEnum(): bool = this.enumeration
+    fun isAssignableFrom(other: class_token): bool = this.binary_name == other.binary_name || other.parents.contains(this.binary_name)
+    fun equals(other: class_token?): bool = other.has_value && this.binary_name == other!!.binary_name
+    fun hash_code(): usize = this.binary_name.hash_code()
+    fun isInstance(value: object?): bool {
+        if (value == null || this.primitive) return false
+        val check = this.test as (object) -> bool
+        return check(value!!)
+    }
+    fun checked<T>(value: object): T {
+        if (!this.isInstance(value)) throw type_failure.bad_cast
+        return value as T
+    }
+}
+
+operator ==(a: class_token, b: class_token): bool = a.binary_name == b.binary_name
+fun erased(value: object): bool { throw type_failure.unsupported_erasure }
+
+class text_builder {
+    private val output = string_buffer()
+    text_builder() {}
+    text_builder(capacity: int) {
+        if (capacity < 0) throw type_failure.invalid_capacity
+        output.reserve(capacity as usize)
+    }
+    text_builder(initial: string) { discard output.print(initial) }
+    fun append<T>(item: T): text_builder {
+        discard output.print(item)
+        return this
+    }
+    fun toString(): string = output.to_string()
+    fun length(): int = (encode_utf16(this.toString()).length / 2) as int
+    fun isEmpty(): bool = output.size == 0
+}

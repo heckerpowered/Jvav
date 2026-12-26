@@ -24,7 +24,7 @@ private inline fun encode<T>(value: T): atomic_bits<T> {
 }
 
 private forceinline fun decode<T>(bits: atomic_bits<T>): T {
-    unsafe { return bit_cast_unchecked<T>(bits) }
+    unsafe return bit_cast_unchecked<T>(bits)
 }
 
 private forceinline fun failure_order(order: memory_order): memory_order {

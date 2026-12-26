@@ -1,0 +1,32 @@
+import std.network
+import std.concurrency.async
+import std.cryptography
+import std.time
+
+// Both ends share one scheduler. A blocking handshake or record read would deadlock.
+async fun main(): awaitable<int> {
+    val server = tls_server.from_ed25519_files("leaf.pem", "seed.bin")
+    val listener = server.listen("127.0.0.1", 0)
+    val client = http_client.with_ca_file("root.pem")
+    val endpoint = https("127.0.0.1", port: listener.port)
+    val accepting = listener.accept_async()
+    val first = client.get_string_async(endpoint / "first")
+    val peer = await accepting
+    discard await peer.read_async()
+    try { discard await wait_for(first, 5.milliseconds); return 1 } catch (async_error.timeout) {}
+    val next = listener.accept_async()
+    val second = client.get_string_async(endpoint / "second")
+    val other = await next
+    discard await other.read_async()
+    val nl = crypto_bytes.from_hex("0d0a").to_utf8()
+    val ok = "HTTP/1.1 200 OK" + nl
+    await other.write_async(ok + "Content-Length: 3" + nl + nl + "two")
+    await other.close_async()
+    if ((await second) != "two" || first.done()) return 2
+    await peer.write_async(ok + "Transfer-Encoding: chunked" + nl + nl + "3" + nl + "o")
+    await peer.write_async("ne" + nl + "0" + nl + nl)
+    await peer.close_async()
+    if ((await first) != "one") return 3
+    listener.close()
+    return 0
+}

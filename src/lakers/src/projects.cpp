@@ -115,14 +115,20 @@ fun main(): int {
             const auto& project = graph.root;
             const auto& options = graph.build;
             const auto& root = project.root;
-            const bool library = text(project.description.at("kind")) == "library";
+            const auto product = text(project.description.at("kind"));
+            const bool library = product == "library";
             const bool mixed = project.description.at("mixed").as_bool();
             const bool editor = args.has("--launch");
             if ((editor || args.command == "run") && !options.target.empty() && options.target != mamba::host_project_target.name())
                 throw error(message(msg::lakers_target_launch));
             if (library && (editor || args.command == "run"))
                 throw error(message(msg::lakers_library));
-            const auto kind = !options.emit.empty() ? options.emit : library ? "object" : "executable";
+            const auto default_kind = library ? "object" : product == "driver" ? "driver" : "executable";
+            const auto kind = options.emit.empty() ? default_kind : options.emit;
+            const auto* signing = project.description.if_contains("testSign");
+            const bool configured = signing && signing->as_bool();
+            if (configured && product != "driver" && kind != "driver") throw error(message(msg::lakers_sign_driver));
+            const bool sign = kind == "driver" && (args.has("--test-sign") || configured);
             if (mixed && kind != "executable") throw error(message(msg::lakers_mixed));
             const auto os = mamba::native_project_target(options.target).os;
             if (kind == "driver" && (os != "windows" || editor)) throw error(message(msg::driver_options));
@@ -150,6 +156,7 @@ fun main(): int {
                 invoke(compiler(), command, root);
             }
 
+            if (sign) test_sign_driver(root, output);
             graph.stage_runtimes(stage.path());
             auto pdb = output;
             pdb.replace_extension(".pdb");
@@ -173,7 +180,8 @@ fun main(): int {
             }
             for (const auto& [library, file] : graph.runtimes)
                 fs::rename(stage.path() / library, directory / library);
-            fs::rename(output, program);
+            if (kind == "driver") publish_driver(output, program, sign);
+            else fs::rename(output, program);
             if (editor) {
                 const auto* files = result.if_contains("jvavDebugOptimizations");
                 json::object response{{"program", utf8(program)}, {"optimizations", files ? *files : json::value(json::object{})}};
@@ -439,8 +447,11 @@ fun main(): int {
             }
             return {};
         }
-        if (artifacts && graph.build.target.empty() && graph.build.emit.empty())
+        if (artifacts && graph.build.target.empty() && graph.build.emit.empty()) {
+            if (graph.root.description.contains("testSign") || graph.root.description.at("kind") == "driver")
+                throw usage_error(message(msg::lakers_sign_driver));
             return build_artifacts(graph, args);
+        }
         // Helicopter already ran the root script while resolving this graph.
         std::optional<temporary_directory> temporary;
         auto command = source_command(root, plan, temporary);

@@ -13,11 +13,18 @@ struct owner_change {
     var next: owner_change*
 }
 
+// A nonzero revisit token means the log and cache have been drained.
+// The token is a prediction only. A collision merely resumes logging.
 struct ownership_log {
     var capacity: usize
     var used: usize
+    var samples: usize
+    var revisit: usize
     var entries: owner_change*
 }
+
+constexpr val owner_sample_size: usize = 12
+constexpr val initial_log_capacity: usize = 32
 
 noexcept fun owner_hash(owner: object_header*): usize {
     val p = (owner as uintptr) >> 2
@@ -33,6 +40,8 @@ private unsafe noexcept fun make_log(capacity: usize): ownership_log* {
         if (log == null) fastfail()
         log.capacity = capacity
         log.used = 0
+        log.samples = 0
+        log.revisit = 0
         log.entries = (log as uintptr + sizeof(ownership_log)) as owner_change*
         fill_bytes(log.entries as void* as uint8*, 0, capacity * sizeof(owner_change))
         return log
@@ -76,7 +85,7 @@ unsafe noexcept fun accumulate_owner(table: ownership_log*, owner: object_header
     if (owner == null || amount == 0) return table
     unsafe {
         var log = table
-        if (log == null) log = make_log(32)
+        if (log == null) log = make_log(initial_log_capacity)
         var entry = find_change(log, owner)
         if (entry.owner == null) {
             if (log.used >= log.capacity - log.capacity / 4) {
@@ -93,7 +102,7 @@ unsafe noexcept fun accumulate_owner(table: ownership_log*, owner: object_header
     }
 }
 
-unsafe noexcept fun record_exchange(log: ownership_log*, previous: object_header*, current: object_header*): ownership_log* {
+private unsafe noexcept fun append_exchange(log: ownership_log*, previous: object_header*, current: object_header*): ownership_log* {
     if (previous == current) return log
     unsafe {
         val removed = accumulate_owner(log, previous, -1)
@@ -126,28 +135,98 @@ unsafe noexcept fun apply_owners(log: ownership_log*, adding: bool) {
     }
 }
 
+// A serial loop has no reason to allocate a hash table. This address is
+// only a marker for a drained cache and is never dereferenced or freed.
+private var serial_direct: ownership_log[1] = {}
+
 unsafe noexcept fun settle_owners(log: ownership_log*) {
-    if (log == null) return
     unsafe {
         if constexpr (requires { merge_owners(log) }) {
-            if (log.used >= 64) {
-                merge_owners(log)
-                free_log(log)
-                return
+            if (log == null) return
+            if (log.revisit == 0) {
+                if (log.used >= 64) merge_owners(log)
+                else {
+                    apply_owners(log, true)
+                    apply_owners(log, false)
+                }
             }
+            free_log(log)
         }
-        apply_owners(log, true)
-        apply_owners(log, false)
-        free_log(log)
     }
+}
+
+// A non-null original owner proves the slot is still in the caching
+// phase. Reset both arrays before direct updates can invalidate that proof.
+private unsafe noexcept fun drain_cache(cache: object_header**, width: usize) {
+    if (cache == null) return
+    unsafe {
+        settle_slots(cache, &cache[width], width)
+        fill_bytes(cache as void* as uint8*, 0, width * 2 * sizeof(object_header*))
+    }
+}
+
+// Low and high indices can exchange their only references to one another.
+// Install both sets of positive balances before dropping either set.
+private unsafe noexcept fun start_direct(log: ownership_log*, cache: object_header**, width: usize, revisit: usize) {
+    unsafe {
+        apply_owners(log, true)
+        drain_cache(cache, width)
+        apply_owners(log, false)
+        fill_bytes(log.entries as void* as uint8*, 0, log.capacity * sizeof(owner_change))
+        log.used = 0
+        log.revisit = revisit
+    }
+}
+
+// Twelve exchanges fit in the initial table even when all 24 endpoints
+// differ. Stop hashing a low-reuse stream before the first resize. A later
+// change to the sampled slot signals another pass. For computed subscripts
+// use the incoming identity as a hint, without keeping a reference to it.
+private unsafe noexcept fun record_uncached(log: ownership_log*, previous: object_header*, current: object_header*, cache: object_header**, width: usize, key: usize): ownership_log* {
+    if (previous == current) return log
+    unsafe {
+        if constexpr (requires { merge_owners(log) }) {
+            if (log != null && log.revisit != 0) {
+                val observed = cache == null ? previous as uintptr : key
+                if (observed != log.revisit) {
+                    retain(current)
+                    release(previous)
+                    return log
+                }
+                log.revisit = 0
+            }
+            val next = append_exchange(log, previous, current)
+            if (next.capacity != initial_log_capacity || next.samples == owner_sample_size) return next
+            next.samples += 1
+            if (next.samples == owner_sample_size && next.used >= owner_sample_size * 3 / 2) {
+                val revisit = cache == null ? current as uintptr : key
+                if (revisit != 0) start_direct(next, cache, width, revisit)
+            }
+            return next
+        } else {
+            if (log == null) drain_cache(cache, width)
+            retain(current)
+            release(previous)
+            return &serial_direct[0]
+        }
+    }
+}
+
+unsafe noexcept fun record_exchange(log: ownership_log*, previous: object_header*, current: object_header*): ownership_log* {
+    return unsafe record_uncached(log, previous, current, null, 0, 0)
 }
 
 // The compiler supplies two zeroed arrays in one stack allocation. Reuse
 // their endpoints for low indices even when the upper bound is dynamic.
 unsafe noexcept fun record_indexed(log: ownership_log*, previous: object_header*, current: object_header*, cache: object_header**, width: usize, key: usize): ownership_log* {
-    if (key >= width) return unsafe record_exchange(log, previous, current)
     unsafe {
-        if (cache[key] == null && cache[width + key] == null) cache[key] = previous
+        if (key >= width) return record_uncached(log, previous, current, cache, width, key)
+        if (cache[key] == null) {
+            if constexpr (requires { merge_owners(log) }) {
+                if (log != null && log.revisit != 0) return record_uncached(log, previous, current, cache, width, key)
+            } else if (log != null) return record_uncached(log, previous, current, cache, width, key)
+            if (cache[width + key] == null) cache[key] = previous
+        }
         cache[width + key] = current
     }
     return log
@@ -159,10 +238,14 @@ unsafe noexcept fun settle_indexed(log: ownership_log*, cache: object_header**, 
             settle_slots(cache, &cache[width], width)
             return
         }
-        // A cached owner may originate in the sparse part and vice versa.
-        // Include both in the same balance before performing any release.
-        var combined = log
-        for (var i: usize = 0; i < width; i += 1) combined = record_exchange(combined, cache[i], cache[width + i])
-        settle_owners(combined)
+        if constexpr (requires { merge_owners(log) }) {
+            // A cached owner may originate in the sparse part and vice versa.
+            // Include both in the same balance before performing any release.
+            var combined = log
+            if (log.revisit == 0) {
+                for (var i: usize = 0; i < width; i += 1) combined = append_exchange(combined, cache[i], cache[width + i])
+            }
+            settle_owners(combined)
+        }
     }
 }

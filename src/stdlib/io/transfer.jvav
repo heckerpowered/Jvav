@@ -2,6 +2,7 @@ namespace std.io
 
 import std.system
 import std.memory
+import std.io.device
 
 /** Reports the number of bytes accepted by a read or write, including any progress before an error. */
 struct io_result {
@@ -17,7 +18,7 @@ struct io_result {
  * **Returns** For a nonempty destination, zero bytes with no error means end of input. A device
  * can provide `read_some(dst)` or specialize this function.
  */
-nodiscard fun read_some<Input>(input: Input, dst: span<uint8>): io_result =
+nodiscard fun read_some<Input>(input: Input, dst: span<uint8>): io_result where readable_device<Input> =
     input.read_some(dst)
 
 /**
@@ -41,7 +42,7 @@ nodiscard fun read_some<stream>(input: stream, dst: span<uint8>): io_result {
  * Check `bytes` before retrying. It includes data accepted into a device buffer even if flushing
  * later failed. A device can implement `write_some(src)` or specialize this function.
  */
-nodiscard fun write_some<Output>(output: Output, src: span<view uint8>): io_result =
+nodiscard fun write_some<Output>(output: Output, src: span<view uint8>): io_result where writable_device<Output> =
     output.write_some(src)
 
 /**

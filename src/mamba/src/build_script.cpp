@@ -64,18 +64,19 @@ fun main(): int {{
             while (!remaining.empty()) {
                 const char kind = remaining.front();
                 remaining.remove_prefix(1);
-                if (kind != 'P' && kind != 'L') throw invalid();
+                if (kind != 'P' && kind != 'L' && kind != 'W') throw invalid();
+                const auto product_kind = kind == 'L' ? "library" : kind == 'W' ? "driver" : "application";
                 auto name = field();
                 auto version = field();
                 auto data = field();
                 auto description = kind == 'L' ? field() : std::string{};
                 auto license = kind == 'L' ? field() : std::string{};
                 if (name.empty() || name == "." || name == ".." || name.find_first_of("/\\:") != name.npos ||
-                    !result.products.emplace(name, kind == 'L' ? "library" : "application").second) throw invalid();
+                    !result.products.emplace(name, product_kind).second) throw invalid();
                 if (product.empty() ? !result.name.empty() : name != product) continue;
                 result.name = std::move(name);
                 result.version = std::move(version);
-                result.library = kind == 'L';
+                result.kind = product_kind;
                 result.description = std::move(description);
                 result.license = std::move(license);
                 records = std::move(data);
@@ -92,6 +93,10 @@ fun main(): int {{
             remaining.remove_prefix(1);
             if (kind == 'A') {
                 always = true;
+                continue;
+            }
+            if (kind == 'K') {
+                result.test_sign = true;
                 continue;
             }
             if (kind == 'D' || kind == 'R' || kind == 'V') {
@@ -198,7 +203,7 @@ fun main(): int {{
             if (!project->valid_name()) throw std::invalid_argument(language(msg::project_name));
             if (!always || !project->defines.empty()) record_result(project->defines);
         }
-        if (project->products.empty()) project->library = info.library;
+        if (project->products.empty() && info.library) project->kind = "library";
         if (!project->artifacts.empty() && !always && guard)
             project->artifact_key = jvav::script_digest(key + inputs());
         if (info.edit && info.edit->dependencies.size() == project->dependencies.size()) project->edit = info.edit;

@@ -4,6 +4,16 @@
 def verify(run, reject):
     run("""
 import std.time
+fun main(): int {
+    if (1.seconds != 1000.milliseconds) return 1
+    val now = instant.now()
+    if (now != now) return 2
+    if (timestamp.from_unix_seconds(1) != timestamp.from_unix_seconds(1)) return 3
+    return 0
+}
+""")
+    run("""
+import std.time
 import std.io
 import std.concurrency.async
 

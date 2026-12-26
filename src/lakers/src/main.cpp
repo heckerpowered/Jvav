@@ -1,5 +1,6 @@
 #include "projects.h"
 
+#include <algorithm>
 #include <boost/nowide/args.hpp>
 #include <boost/nowide/iostream.hpp>
 
@@ -35,7 +36,9 @@ namespace {
         } else if (command == "check") {
             args.require_options({"--locked", "--offline", "--target", "--release", "--product"});
         } else if (command == "build") {
-            args.require_options({"--locked", "--offline", "--release", "--emit", "--target", "--launch", "--output-dir", "--no-debug", "--cpu-features", "--product"});
+            args.require_options({"--locked", "--offline", "--release", "--emit", "--target", "--launch", "--output-dir", "--no-debug", "--cpu-features", "--product", "--test-sign"});
+            if (args.has("--test-sign") && (args.has("--launch") || (args.has("--emit") && args.get("--emit") != "driver")))
+                throw usage_error(message(msg::lakers_sign_driver));
             if (args.has("--launch") && args.has("--target")) throw usage_error(message(msg::lakers_target_launch));
         } else if (command == "test") {
             args.require_options({"--locked", "--offline", "--release", "--list", "--product"}, 1);
@@ -58,17 +61,30 @@ namespace {
             options.read_only = options.allow_missing = command == "metadata";
             options.build = helicopter::build_options::from(args);
             if (args.has("--sources-only")) {
-                lakers::list_sources(root, helicopter::locked_sources(root, options.build));
+                auto plan = helicopter::locked_sources(root, options.build);
+                // The workspace scan already found the project files. Only
+                // ask Mamba for membership when it affects the editor index.
+                if (environment("JVAV_EDITOR_HAS_SOURCES") == "1" && !plan.contains("defines") &&
+                    plan.at("packages").as_array().empty() && plan.at("missing").as_array().empty()) {
+                    plan["sources"] = json::array{};
+                    boost::nowide::cout << json::serialize(plan) << '\n';
+                } else lakers::list_sources(root, std::move(plan));
                 return 0;
             }
             auto graph = helicopter::restore(root, options);
+            if ((command == "run" || command == "test" || args.has("--launch")) && graph.root.description.at("kind") == "driver")
+                throw usage_error(message(msg::lakers_driver_launch));
             if (command == "test") return lakers::test(graph, args);
             const auto* products = graph.root.description.if_contains("products");
             const bool all = (command == "build" || command == "check") && !args.has("--product") &&
                 !args.has("--launch") && !args.has("--output-dir") && !args.has("--emit");
+            if (args.has("--test-sign") && !args.has("--emit") && graph.root.description.at("kind") != "driver") {
+                const bool includes_driver = all && products && std::ranges::any_of(products->as_object(), [](const auto& entry) { return entry.value() == "driver"; });
+                if (!includes_driver) throw usage_error(message(msg::lakers_sign_driver));
+            }
             if (all && products && products->as_object().size() > 1) {
-                // Build libraries first. Each executable resolves its own transitive source graph.
-                for (const auto kind : {"library", "application"}) {
+                // Build libraries first. Each final product resolves its own transitive source graph.
+                for (const auto kind : {"library", "application", "driver"}) {
                     for (const auto& [name, type] : products->as_object()) {
                         if (text(type) != kind) continue;
                         if (name == graph.root.name) lakers::build(graph, args);

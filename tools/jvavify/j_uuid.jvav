@@ -1,0 +1,38 @@
+namespace j_uuid
+
+import std.utility.uuid
+
+/** Keep the signed ordering of Java's two long fields. */
+struct uuid_value(val value: uuid) {
+    fun getMostSignificantBits(): int64 = this.value.high as int64
+    fun getLeastSignificantBits(): int64 = this.value.low as int64
+    fun version(): int = this.value.version()
+    fun variant(): int {
+        val high = this.value.low >> 61
+        if (high < 4) return 0
+        if (high < 6) return 2
+        return high as int
+    }
+    fun toString(): string = this.value.to_string()
+    fun equals(other: uuid_value?): bool = other.has_value && this.value == other!!.value
+    fun compareTo(other: uuid_value): int {
+        val a = this.getMostSignificantBits()
+        val b = other.getMostSignificantBits()
+        if (a != b) return a < b ? -1 : 1
+        val x = this.getLeastSignificantBits()
+        val y = other.getLeastSignificantBits()
+        if (x == y) return 0
+        return x < y ? -1 : 1
+    }
+    fun hashCode(): int {
+        val bits = this.value.high ^ this.value.low
+        return (bits ^ (bits >> 32)) as int
+    }
+    fun hash_code(): usize = this.hashCode() as usize
+}
+
+operator ==(a: uuid_value, b: uuid_value): bool = a.value == b.value
+operator <(a: uuid_value, b: uuid_value): bool = a.compareTo(b) < 0
+fun from_bits(high: int64, low: int64): uuid_value = uuid_value(uuid(high as uint64, low as uint64))
+fun parse_uuid(text: string): uuid_value = uuid_value(uuid.parse(text))
+fun random_uuid(): uuid_value = uuid_value(uuid_v4())

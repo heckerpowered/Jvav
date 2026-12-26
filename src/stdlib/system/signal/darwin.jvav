@@ -1,0 +1,11 @@
+// jvav:target darwin
+namespace std.system.signal
+
+extern "C" import "libSystem.dylib!__error" fun signal_errno(): int*
+extern "C" import "libSystem.dylib!sigaction" fun sigaction(number: int, action: view void*, previous: void*): int
+constexpr val signal_again = 35
+
+struct signal_action(val handler: extern "C" (int) -> void) {
+    val mask: uint32 = 0
+    val flags: int = 2
+}

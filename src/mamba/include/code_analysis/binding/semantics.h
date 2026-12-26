@@ -37,6 +37,7 @@ namespace mamba::detail {
         std::vector<reflection_value> items{};
         bool implicit_constructor = false;
         constant_value constant{};
+        lifetime_operation operation = lifetime_operation::copy;
     };
 
     inline const native_type_declaration* annotation_definition(const compilation_context& context, type_symbol type) {
@@ -60,7 +61,7 @@ namespace mamba::detail {
         std::unordered_map<std::size_t, std::span<const machine::instruction_form>> instruction_candidates;
 
         template_registry* templates = nullptr;
-        enum class binding_mode { normal, requirement, constraint };
+        enum class binding_mode { normal, requirement, constraint, alias };
         binding_mode mode = binding_mode::normal;
         bool probing() const { return mode == binding_mode::requirement; }
         // A constexpr branch can bind a prefix of a function before the
@@ -79,7 +80,8 @@ namespace mamba::detail {
             reflections.insert_or_assign(id.index, std::move(value));
         }
 
-        type_symbol bind_field_initializer(type_symbol owner, const substitutions& values);
+        bound_expression common_return_type(std::span<const bound_expression> values) const;
+        type_symbol bind_initializer(std::optional<type_symbol> owner, const substitutions& values);
         void bind_defaults(symbol_id function);
         bool argument_order(const call_expression& call, symbol_id id, std::vector<std::size_t>& order, bool diagnose);
         bool try_bind_integer_constant(std::span<const syntax_node> nodes, member_range member);

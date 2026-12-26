@@ -7,7 +7,7 @@ import std.text.utf8
 
 /** Async devices receive an owning allocation and a range inside it. Keep the
  * range exclusively available until completion. Zero bytes without error is EOF. */
-class async_io_result(val bytes: usize, val error: int)
+struct async_io_result(val bytes: usize, val error: int)
 
 concept interface async_input_stream {
     fun read_some_async(data: byte_array, offset: usize, count: usize): awaitable<async_io_result>
@@ -59,7 +59,10 @@ fun write_async<Output, Source>(output: Output, source: Source): awaitable<void>
         val copy = byte_array.copy_from(source.source.subspan(source.position, source.remaining))
         return write_range(output, copy, copy.length, source.progress)
     } else if constexpr (typeof(Source) == typeof(byte_array)) return write_range(output, source, source.length, null)
-    else {
+    else if constexpr (typeof(Source) == typeof(string) || typeof(Source) == typeof(string_view)) {
+        val copy = byte_array.copy_from(source.as_bytes())
+        return write_range(output, copy, copy.length, null)
+    } else {
         val copy = byte_array.copy_from(source)
         return write_range(output, copy, copy.length, null)
     }

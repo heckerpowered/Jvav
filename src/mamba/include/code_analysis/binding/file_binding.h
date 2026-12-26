@@ -16,6 +16,15 @@ namespace mamba::detail {
         std::vector<symbol_id> functions;
         std::vector<symbol_id> constants;
         std::map<std::string, std::vector<node_id>, std::less<>> pending_calls;
+        // A dotted call may start with a constant from a later import.
+        struct qualified_receiver {
+            node_id root;
+            node_id receiver;
+            source_span prefix;
+            source_span member;
+            instruction_kind instruction;
+        };
+        std::unordered_map<std::size_t, qualified_receiver> qualified_receivers;
         std::unordered_map<std::size_t, node_id> lambda_lookups;
         std::size_t next_member_start = 0;
         std::vector<member_range> deferred_members;
@@ -36,7 +45,8 @@ namespace mamba::detail {
         // with inferred results or compile-time evaluation are still needed.
         bool signatures_only = false;
         void bind_parsed_member(std::size_t index, node_id member, std::span<const syntax_node> nodes);
-        void bind_remaining(std::size_t index);
+        void declare_for_alias(member_range member);
+        void bind_remaining(std::size_t index, const std::function<bool(member_range)>& reuse_body = {});
         void finish();
         void bind_machine_members() {
             for (const auto member : machine_members) analyze_member(semantics.file.syntax.tree.nodes, member);
@@ -74,7 +84,7 @@ namespace mamba::detail {
     void bind_loop_specializations(compilation_context& context, const std::function<std::string_view(std::size_t)>& source, std::span<const symbol_id> batches);
     // Null slots are reused incremental files. Publish each completed batch before the next barrier.
     void bind_files(std::span<file_binding*> files, std::size_t worker_count, const std::function<void(std::span<file_binding*>)>& publish = {});
-    void finish_bindings(std::span<file_binding*> files, template_registry& templates);
+    void finish_bindings(std::span<file_binding*> files, template_registry& templates, std::size_t worker_count = 0);
     void append_overload_type(std::string& name, const declaration_index& declarations, type_symbol type);
     void publish_symbols(compilation_context& context, std::span<file_binding*> files, std::size_t worker_count);
     void publish_constants(compilation_context& context, std::span<const symbol_id> constants, bool diagnose_duplicates = true);

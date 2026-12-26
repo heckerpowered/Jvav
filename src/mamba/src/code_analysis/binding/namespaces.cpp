@@ -578,6 +578,24 @@ namespace mamba {
         return any_field(*this, type, [&](auto field) { return needs_drop(field); });
     }
 
+    bool declaration_index::trivial_operation(type_symbol type, lifetime_operation operation) const {
+        if (type == type_symbol::void_type || type == type_symbol::error) return false;
+        if (operation == lifetime_operation::destroy) return !needs_drop(type);
+        // A direct copy may select an explicit constructor. Copies of subobjects cannot.
+        const bool copy = operation == lifetime_operation::copy;
+        if (copy ? !can_copy(type, true) : !can_move(type)) return false;
+        auto nontrivial = [&](auto&& self, type_symbol value) -> bool {
+            if (owns_handle(value) || erased(value)) return true;
+            if (is_struct_type(value)) {
+                const auto& record = native_definition(value);
+                if (record.incomplete || record.invalid_layout || record.recursive || record.polymorphic) return true;
+                if ((copy ? record.copy : record.move) == special_member::custom) return true;
+            }
+            return any_field(*this, value, [&](auto field) { return self(self, field); });
+        };
+        return !nontrivial(nontrivial, type);
+    }
+
     declaration_index::field_order declaration_index::initialization_order(type_symbol type) const {
         const auto& record = native_definition(type);
         field_order order;

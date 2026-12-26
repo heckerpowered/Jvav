@@ -162,13 +162,20 @@ namespace mamba::detail {
                 context(target.context), file(target.file), source(target.source), nodes(nodes), first(first), type_tests(type_tests) {}
 
             std::set<std::size_t> run(node_id through) {
+                bool can_narrow = !type_tests.empty();
                 auto expose = [&](node_id argument) {
                     if (const auto id = origin(argument)) exposed.insert(id->index);
                 };
                 for (auto i = first; i <= through.index; ++i) {
                     const auto& value = nodes[i].value;
                     if (nodes[i].ref_prefix) expose({ i });
-                    if (const auto* op = std::get_if<unary_expression>(&value); op && op->operation == ampersand) expose(op->operand);
+                    if (const auto* op = std::get_if<unary_expression>(&value)) {
+                        if (op->operation == ampersand) expose(op->operand);
+                        if (op->operation == unwrap) can_narrow = true;
+                    }
+                    if (const auto* op = std::get_if<binary_expression>(&value); op && (op->operation == double_ampersand || op->operation == double_pipe))
+                        can_narrow = true;
+                    if (std::holds_alternative<if_statement>(value) || std::holds_alternative<match_statement>(value)) can_narrow = true;
                     if (const auto* decl = std::get_if<variable_declaration>(&value); decl && decl->explicit_alias) expose(decl->initializer);
                     if (std::holds_alternative<while_statement>(value) || std::holds_alternative<do_while_statement>(value) ||
                         std::holds_alternative<for_statement>(value)) {
@@ -177,6 +184,9 @@ namespace mamba::detail {
                         loops.push_back({ start, { i } });
                     }
                 }
+                // Straight-line bodies without an unwrap never introduce a
+                // presence assumption. They need no invalidation pass.
+                if (!can_narrow && loops.empty()) return {};
                 for (std::size_t i = first; i <= through.index; ++i) {
                     const auto& value = nodes[i].value;
                     // 'ref x' passes the slot itself. Its type is fixed even

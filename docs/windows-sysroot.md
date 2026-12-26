@@ -8,7 +8,41 @@ Import [WDK modules](../src/stdlib/system/windows/wdk/) by header name. `std.sys
 
 Use `mamba --driver --target x86_64_windows` or `lakers build --emit driver --target aarch64_windows` for a native subsystem image. Supply a global `fun DriverEntry(driver: DRIVER_OBJECT*, registry_path: UNICODE_STRING*): NTSTATUS`. The [virtualization project](../examples/virtualization-driver/) shows the x64 build, CPU features and offline inspection.
 
-Coverage is limited to shared, representable declarations and direct imports. Framework dispatch through KMDF and UMDF, INF generation and signing are outside this projection. Review target OS availability and the [WDK source selection](../tools/windows_sysroot/README.md) before using a routine.
+Coverage is limited to shared, representable declarations and direct imports. Framework dispatch through KMDF and UMDF, INF generation and catalog signing are outside this projection. Review target OS availability and the [WDK source selection](../tools/windows_sysroot/README.md) before using a routine.
+
+### Test-sign a driver
+
+Lakers can embed a test signature in a Windows x64 or ARM64 `.sys` on Linux, macOS and Windows. Put [OpenSSL](https://docs.openssl.org/3.0/man1/openssl-req/) and [osslsigncode](https://github.com/mtrojnar/osslsigncode) on the build host's `PATH`. Use a version of osslsigncode that supports `verify -require-leaf-hash`. These tools are separate from KDJ and only needed for signing. No Windows SDK or existing certificate is required.
+
+Declare the driver in `build.jvav` and run `lakers build`.
+
+```jvav
+import std.build
+
+fun build(context: build_context) {
+    context.driver("example") {
+        test_sign()
+    }
+}
+```
+
+The default architecture matches the host. Use `--target x86_64_windows` or `--target aarch64_windows` to select it explicitly. Omit `test_sign()` to build unsigned by default. For a single invocation, `lakers build --test-sign` signs all selected driver products. For an existing application project with a `DriverEntry`, select the driver format explicitly.
+
+```sh
+lakers build --emit driver --target x86_64_windows --test-sign
+```
+
+On the first signed build, Lakers generates an RSA-2048 key and a self-signed X.509 code-signing certificate valid for 365 days. It signs with SHA-256 and verifies the embedded Authenticode signature against that certificate before publishing `example.sys` and its public DER certificate `example.cer` together. A signing or verification failure stops the build. An unsigned rebuild removes the old companion certificate. Checks, metadata queries, intermediate outputs and direct Mamba invocations do not sign files.
+
+The project directory and product name identify the key across architectures and build profiles. Moving a checkout or renaming the product selects a different identity. The private key is an unencrypted PEM file protected by local filesystem permissions. Keep the following user data directory private and outside source control.
+
+| Host | Identity storage |
+| --- | --- |
+| Linux | `$XDG_DATA_HOME/jvav-test-signing` or `~/.local/share/jvav-test-signing` |
+| macOS | `~/Library/Application Support/jvav-test-signing` |
+| Windows | `%LOCALAPPDATA%\jvav-test-signing` |
+
+`lakers clean` keeps the keys. If a certificate expires, move its identity directory (shown in the signing error) to a private backup location and rebuild to issue a new one. Share only the public `.cer` with the test machine. Lakers does not install certificates or change Windows boot settings. [Windows test signing](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/how-to-test-sign-a-driver-package) is for development only. Windows still applies its [driver loading policy](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/the-testsigning-boot-configuration-option).
 
 ## Build a dialog
 

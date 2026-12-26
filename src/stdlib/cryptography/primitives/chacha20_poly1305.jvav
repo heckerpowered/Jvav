@@ -15,6 +15,18 @@ private fun authenticate(tag: span<uint8>, key: span<view uint8>, nonce: span<vi
     return ok
 }
 
+// The first group and any partial tail have already been encrypted.
+// The native path authenticates each completed group while generating
+// the next. Both implementations cover the same AAD, ciphertext and lengths.
+private fun seal_groups(dst: span<uint8>, key: span<view uint8>, nonce: span<view uint8>,
+                        aad: span<view uint8>, groups: span<view uint8>, mac_key: span<view uint8>): bool {
+    if (!chacha20_xor(dst.subspan(512, groups.length), key, nonce, 9, groups)) return false
+    val n = dst.length - 16
+    unsafe {
+        return poly1305_aead_tag(dst.subspan(n, 16), mac_key, aad, span<view uint8>(dst.data, n))
+    }
+}
+
 /**
  * Encrypts `plaintext` with ChaCha20-Poly1305 and authenticates `aad`. Writes the ciphertext
  * followed by a 16-byte tag.
@@ -26,11 +38,22 @@ nodiscard fun chacha20_poly1305_seal(dst: span<uint8>, key: span<view uint8>, no
                                      aad: span<view uint8>, plaintext: span<view uint8>): bool {
     if (dst.length < 16 || dst.length - 16 != plaintext.length) return false
     val n = plaintext.length
-    if (!chacha20_xor(dst.subspan(0, n), key, nonce, 1, plaintext)) return false
-    unsafe {
-        val ciphertext = span<view uint8>(dst.data, n)
-        return authenticate(dst.subspan(n, 16), key, nonce, aad, ciphertext)
+    if (n as uint64 > 0xffffffff as uint64 * 64) return false
+    if (n < 1024) {
+        if (!chacha20_xor(dst.subspan(0, n), key, nonce, 1, plaintext)) return false
+        unsafe {
+            return authenticate(dst.subspan(n, 16), key, nonce, aad, span<view uint8>(dst.data, n))
+        }
     }
+    val end = n - n % 512
+    if (!chacha20_xor(dst.subspan(0, 512), key, nonce, 1, plaintext.subspan(0, 512))) return false
+    if (end < n && !chacha20_xor(dst.subspan(end, n - end), key, nonce, 1 + (end >> 6) as uint32,
+                                 plaintext.subspan(end, n - end))) return false
+    var first: uint8[64] = {}
+    if (!chacha20_block(span<uint8>(first), key, nonce, 0)) return false
+    val ok = seal_groups(dst, key, nonce, aad, plaintext.subspan(512, end - 512), span<view uint8>(first).subspan(0, 32))
+    secure_zero(span<uint8>(first))
+    return ok
 }
 
 /**

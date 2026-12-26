@@ -21,6 +21,8 @@ fun next_job(): job {
     evaluations += 1
     return job(evaluations)
 }
+fun take<T>(task: awaitable<T>): awaitable<T> = task
+fun explicit_task(n: int, task: awaitable<int>): awaitable<int> = task
 async fun main(): awaitable<int> {
     if (await next_job() != 1) return 1
     val values = await when_all(next_job(), delayed(10), next_job())
@@ -31,6 +33,9 @@ async fun main(): awaitable<int> {
     await event
     await milliseconds(1)
     if (evaluations != 4 || conversions != 4) return 4
+    if (await take(next_job()) != 5) return 5
+    if (await explicit_task(task: next_job(), n: 0) != 6) return 6
+    if (evaluations != 6 || conversions != 6) return 7
     return 0
 }
 """)

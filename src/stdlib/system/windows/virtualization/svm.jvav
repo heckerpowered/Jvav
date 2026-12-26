@@ -1,0 +1,90 @@
+// jvav:target windows
+namespace std.system.windows.virtualization.detail
+
+import std.intrinsic.x86_64
+import std.memory
+import std.system.windows
+import std.system.windows.wdk.ntstatus
+
+// VMRUN reads the VMCB physical address from RAX. The fixed guest
+// touches only AX, which SVM saves in the VMCB and restores for the host.
+private unsafe naked fun enter_svm(vmcb: uint64) {
+    mov(rax, rcx)
+    clgi()
+    vmrun()
+    stgi()
+    ret()
+}
+
+private fun prepare_vmcb(vmcb: span<uint64>, physical: uint64) {
+    // AMD APM volume 2, appendix B. Intercept exceptions, HLT, VMRUN.
+    vmcb[0x08 / 8] = 0x01000000ffffffff
+    vmcb[0x10 / 8] = 1
+    vmcb[0x58 / 8] = 0x100000001  // ASID 1, flush TLB on entry
+    vmcb[0x90 / 8] = 1
+    vmcb[0xb0 / 8] = physical + 0x2000
+    // Six real-mode segments. The zeroed page supplies RIP and bases.
+    for (var i: usize = 0; i < 6; i += 1) vmcb[128 + i * 2] = 0xffff00930000
+    vmcb[0x410 / 8] = 0xffff009b0000
+    vmcb[0x4d0 / 8] = 0x1000  // EFER.SVME
+    vmcb[0x558 / 8] = 0x10    // CR0.ET
+    vmcb[0x560 / 8] = 0x400   // DR7
+    vmcb[0x568 / 8] = 0xffff0ff0
+    vmcb[0x570 / 8] = 2       // RFLAGS
+    vmcb[0x668 / 8] = 0x0007040600070406 // guest PAT
+}
+
+unsafe fun amd_roundtrip(vmcb: span<uint64>, physical: uint64, code: span<uint64>, count: usize, expected_ax: uint16): NTSTATUS {
+    unsafe {
+        val efer = read_msr(0xc0000080)
+        // Sequences need an NX output page.
+        if (count != 0 && (efer & 0x800) == 0) return STATUS_NOT_SUPPORTED
+        if ((efer & 0x1000) != 0 || (read_msr(0xc0010114) & 0x10) != 0) return STATUS_NOT_SUPPORTED
+        val saved = read_msr(0xc0010117)
+        prepare_vmcb(vmcb, physical)
+
+        write_msr(0xc0000080, efer | 0x1000)
+        write_msr(0xc0010117, physical + 0x1000)
+        val state = vmcb.data as volatile uint64*
+        var ok = false
+        if (count != 0) ok = run_sequence(state, code, physical, count)
+        else {
+            enter_svm(physical)
+            ok = state[0x70 / 8] == 0x78 && state[0x578 / 8] == 3 && state[0x5f8 / 8] == expected_ax
+        }
+        write_msr(0xc0010117, saved)
+        write_msr(0xc0000080, efer)
+        if (!ok) return STATUS_UNSUCCESSFUL
+        return STATUS_SUCCESS
+    }
+}
+
+// Upper half of the read-only code page holds one AX value per opcode.
+constexpr val ax_table: usize = 256
+constexpr val exit_invalid_opcode: uint64 = 0x46
+constexpr val exit_hlt: uint64 = 0x78
+
+private unsafe fun run_sequence(state: volatile uint64*, code: span<uint64>, physical: uint64, count: usize): bool {
+    unsafe {
+        // Extension off. Leave RIP unchanged at the first unhandled UD2.
+        enter_svm(physical)
+        if (state[0x70 / 8] != exit_invalid_opcode || state[0x578 / 8] != 0) return false
+
+        // Retry with the decoder enabled. Only the generated slots are valid.
+        for (var slot: usize = 0; slot < count; slot += 1) {
+            enter_svm(physical)
+            val ip = state[0x578 / 8]
+            if (state[0x70 / 8] != exit_invalid_opcode || ip != slot * 8) return false
+            val instruction = code[slot]
+            if ((instruction & 0xffffffff) != 0x584a0b0f) return false
+            val opcode = (instruction >> 32) & 0xff
+            val entry = code[ax_table + opcode]
+            if (entry == 0) return false
+            state[0x5f8 / 8] = entry & 0xffff
+            state[0x578 / 8] = ip + 5
+        }
+
+        enter_svm(physical)
+        return state[0x70 / 8] == exit_hlt && state[0x578 / 8] == count * 8
+    }
+}

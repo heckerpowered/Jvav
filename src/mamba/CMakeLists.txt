@@ -113,7 +113,7 @@ foreach(module IN ITEMS
     build/artifacts build/images build/link link/symbols image/buffer image/fat image/iso
     cryptography/primitives/primitives cryptography/primitives/field25519 cryptography/primitives/field25519.extension
     cryptography/primitives/x25519
-    cryptography/primitives/aes cryptography/primitives/sha2 cryptography/primitives/sha3
+    cryptography/primitives/aes cryptography/primitives/legacy cryptography/primitives/sha2 cryptography/primitives/sha3
     cryptography/primitives/ed25519 cryptography/primitives/mlkem cryptography/primitives/mldsa
     cryptography/primitives/hmac cryptography/primitives/hkdf cryptography/primitives/tls13
     cryptography/primitives/aes_gcm cryptography/primitives/aes_ccm
@@ -136,10 +136,10 @@ foreach(module IN ITEMS
     memory/pages_posix memory/pages_mobile memory/pages_windows memory/pages_provider
     math/integer math/floating math/hosted math/conversion math/bit math/random math/distribution math/complex
     memory/bytes memory/representation memory/span memory/resource memory/allocator memory/linear memory/indirect memory/buffer detail/type_traits type_traits/type_traits meta/meta
-    network/tcp network/device network/posix network/darwin network/linux network/windows
+    network/tcp network/async_posix network/async_windows network/device network/posix network/darwin network/linux network/windows
     network/wire network/hostname network/dns network/dns_hosted network/dns_posix network/dns_windows
     network/host_darwin network/host_linux network/host_windows network/resolver network/worker network/address network/url network/certificates
-    network/stream network/client network/server network/http network/response
+    network/stream network/client network/server network/http network/response network/http_server network/router
     network/tls/record network/tls/handshake network/tls/hello network/tls/authentication
     network/tls/state network/tls/exchange network/tls/traffic
     network/udp/socket network/udp/posix network/udp/windows network/websocket/handshake network/websocket/client
@@ -148,7 +148,7 @@ foreach(module IN ITEMS
     concurrency/completion concurrency/thread concurrency/thread_device concurrency/thread_posix concurrency/thread_linux concurrency/thread_darwin concurrency/thread_windows
     concurrency/async concurrency/group concurrency/async_sequence concurrency/concurrent concurrency/executor concurrency/scheduler concurrency/coroutine concurrency/atomic concurrency/atomic_word concurrency/cell concurrency/shared testing/testing testing/runner vulkan/shader
     time/duration time/calendar time/instant time/timestamp time/stopwatch time/posix time/windows time/freestanding time/print.extension
-    runtime/fastfail io/io io/transfer io/streams io/async.extension io/async_buffer.extension io/async_tcp.extension io/scatter io/vector io/scan io/buffer io/decimal_arm64 io/file io/file_device
+    runtime/fastfail io/io io/stream_device io/transfer io/streams io/async.extension io/async_buffer.extension io/async_tcp.extension io/scatter io/vector io/scan io/buffer io/decimal_arm64 io/file io/file_device
     serialization/record serialization/binary serialization/frames serialization/json serialization/print.extension
     io/print_buffer io/strings io/terminal io/terminal_posix io/terminal_darwin io/terminal_linux io/terminal_windows io/terminal.extension
     io/logging io/logging.extension io/buffer.extension io/file.extension io/tcp.extension
@@ -156,9 +156,12 @@ foreach(module IN ITEMS
     io/filesystem/file io/filesystem/device io/filesystem/directory io/filesystem/print.extension
     io/filesystem/posix io/filesystem/darwin io/filesystem/linux io/filesystem/linux_x86_64 io/filesystem/linux_arm64
     io/filesystem/windows io/filesystem/windows_entries
-    io/compression/codec io/compression/detail io/compression/deflate io/compression/inflate io/compression/owned
-    text/ascii_operations text/view text/utf8 text/operations text/encoding utility/utility utility/hash
+    io/compression/codec io/compression/detail io/compression/deflate io/compression/inflate io/compression/owned io/compression/streams.extension io/compression/async.extension
+    io/archive/zip io/archive/writer io/archive/aes io/archive/entropy io/archive/freestanding io/archive/mobile
+    io/archive/files io/archive/posix io/archive/darwin io/archive/linux io/archive/windows
+    text/ascii_operations text/view text/utf8 text/unicode/data text/unicode/unicode text/operations text/encoding utility/utility utility/hash
     utility/uuid utility/uuid_random
+    system/signal/signal system/signal/posix system/signal/linux system/signal/darwin system/signal/windows
     system/dynamic_library/library system/dynamic_library/posix system/dynamic_library/windows
     system/process/process system/process/streams system/process/print.extension
     system/process/posix system/process/darwin system/process/linux system/process/windows
@@ -167,6 +170,8 @@ foreach(module IN ITEMS
     system/environment system/environment_posix system/environment_darwin system/environment_linux system/environment_windows
     system/arguments_posix system/arguments_windows system/android/errno system/ios/errno
     ${windows_modules} ${system_modules} system/uefi/status
+    system/windows/virtualization/real_mode system/windows/virtualization/cpu
+    system/windows/virtualization/svm system/windows/virtualization/vmx
     system/posix/syscall system/posix/darwin_arm64 system/posix/darwin_x86_64 system/posix/linux_arm64 system/posix/linux_x86_64
 )
     set(source "${CMAKE_CURRENT_SOURCE_DIR}/../stdlib/${module}.jvav")
@@ -247,6 +252,7 @@ if(MAMBA_ENABLE_LLVM)
             src/code_generation/llvm/executable.cpp
             src/code_generation/llvm/lock_retention.cpp
             src/code_generation/llvm/record_abi.cpp
+            src/code_generation/llvm/exception_abi.cpp
             src/code_generation/llvm/reference_elision.cpp
             src/code_generation/llvm/container_borrows.cpp
             src/code_generation/llvm/temporary_storage.cpp
@@ -256,9 +262,14 @@ if(MAMBA_ENABLE_LLVM)
             src/code_generation/llvm/spirv.cpp
             src/code_generation/llvm/posix_executable.cpp
             src/code_generation/llvm/loop_specialization.cpp
+            src/code_generation/llvm/checked_fills.cpp
             src/code_generation/llvm/array_layout.cpp
             src/code_generation/llvm/array_layout_cost.cpp
             src/code_generation/llvm/constant_time.cpp
+            src/code_generation/llvm/big_integer.cpp
+            src/code_generation/llvm/crypto.cpp
+            src/code_generation/llvm/crypto_integer.cpp
+            src/code_generation/llvm/curve25519.cpp
             src/code_generation/llvm/module.cpp
             src/code_generation/llvm/function.cpp
             src/code_generation/llvm/expressions.cpp
@@ -283,7 +294,13 @@ if(MAMBA_ENABLE_LLVM)
             COMMAND Python3::Interpreter "${system_compiler}" "${system_index}" "${system_root}"
             DEPENDS "${system_compiler}" "${CMAKE_CURRENT_BINARY_DIR}/stdlib.inc" ${system_sources}
             VERBATIM)
-        target_sources(mamba_llvm PRIVATE "${windows_index}" "${system_index}")
+        set(curve_table "${CMAKE_CURRENT_BINARY_DIR}/curve25519_table.inc")
+        set(curve_generator "${CMAKE_CURRENT_SOURCE_DIR}/tools/curve25519_table.py")
+        add_custom_command(OUTPUT "${curve_table}"
+            COMMAND Python3::Interpreter "${curve_generator}" "${curve_table}"
+            DEPENDS "${curve_generator}"
+            VERBATIM)
+        target_sources(mamba_llvm PRIVATE "${windows_index}" "${system_index}" "${curve_table}")
         # Native helpers are ordinary Jvav translation units. Keep their raw
         # ownership interfaces out of the application's namespace.
         set(native_sources "")

@@ -1,0 +1,179 @@
+#if !target.windows || !target.x86_64
+#error "Build vm_loader for x86_64_windows"
+#endif
+
+import std.collections
+import std.io
+import std.io.filesystem
+import std.memory
+import std.system
+import std.system.command_line
+import std.system.windows
+import std.system.windows.consoleapi
+import std.system.windows.kernel32
+import std.system.windows.winerror
+import std.system.windows.winnt
+import std.system.windows.winreg
+import std.system.windows.winsvc
+import std.text
+import std.text.encoding
+
+private fun report_failure(operation: string_view, code: DWORD): int {
+    println(stderr(), operation, " failed (Win32 ", code, ").")
+    if (code == ERROR_ACCESS_DENIED) println(stderr(), "Administrator permissions are required.")
+    if (code == ERROR_SERVICE_EXISTS || code == ERROR_SERVICE_MARKED_FOR_DELETE)
+        println(stderr(), "The service already exists or is pending deletion. It was left untouched.")
+    if (code == ERROR_INVALID_IMAGE_HASH) println(stderr(), "Windows rejected the driver image. Check its signature and the machine's code integrity policy.")
+    if (code == ERROR_NOT_SUPPORTED) println(stderr(), "The driver declined this CPU or virtualization environment.")
+    return 1
+}
+
+private unsafe fun stop_driver(service: void*): DWORD {
+    var status = SERVICE_STATUS(0, 0, 0, 0, 0, 0, 0)
+    unsafe {
+        if (ControlService(service, SERVICE_CONTROL_STOP, &status) == 0) {
+            val code = GetLastError()
+            if (code == ERROR_SERVICE_NOT_ACTIVE) return 0
+            return code
+        }
+        // Request the stop once. Bound the wait for a pending unload to five seconds.
+        for (var i = 0; i < 100 && status.dwCurrentState != SERVICE_STOPPED; i += 1) {
+            Sleep(50)
+            if (QueryServiceStatus(service, &status) == 0) return GetLastError()
+        }
+        if (status.dwCurrentState != SERVICE_STOPPED) return ERROR_TIMEOUT
+        return 0
+    }
+}
+
+private unsafe fun close_handle(handle: void*): DWORD {
+    unsafe {
+        if (CloseServiceHandle(handle) == 0) return GetLastError()
+        return 0
+    }
+}
+
+private unsafe fun read_boot_screen(screen: span<uint8>): DWORD {
+    // HKEY_LOCAL_MACHINE is a sign-extended 32-bit pseudo-handle on x64.
+    val local_machine: uintptr = 0xffffffff80000002
+    var size = screen.length as DWORD
+    unsafe {
+        val status = RegGetValueW(local_machine, cu"SYSTEM\\CurrentControlSet\\Services\\JvavVmJvx", cu"BootScreen", RRF_RT_REG_BINARY, null, screen.data as void*, &size)
+        if (status != 0) return status as DWORD
+    }
+    if (size != screen.length) return ERROR_INVALID_DATA
+    return 0
+}
+
+private fun print_boot_screen(screen: span<view uint8>): int {
+    println("JVX BIOS v1.0     AMD SVM     16-bit real mode")
+    println("JVX off    #UD at 0000:0000")
+    println("JVX on     POST  ENABLE_A20  LGDT  LIDT  INIT_APIC")
+    println("           START_APS  MOUNT_ROOT  START_KERNEL")
+    println("HLT        0000:0040")
+    println()
+
+    // Windows consoles can use a legacy code page. Send the guest's UTF-16
+    // directly to a console, but keep redirected stdout in UTF-8.
+    unsafe {
+        val output = GetStdHandle(STD_OUTPUT_HANDLE)
+        var mode: DWORD = 0
+        if (kernel32.GetConsoleMode(output, &mode) != 0) {
+            if (!flush(stdout())) return 1
+            var written: DWORD = 0
+            val length = (screen.length / 2) as DWORD
+            if (WriteConsoleW(output, screen.data as view void*, length, &written, null) == 0)
+                return report_failure("WriteConsoleW", GetLastError())
+            if (written != length) return 1
+            println()
+            return 0
+        }
+    }
+    try {
+        if (println(decode_utf16(screen)) && flush(stdout())) return 0
+    } catch {
+        println(stderr(), "Invalid JVX boot screen.")
+    }
+    return 1
+}
+
+private fun run_driver(name: string, demo: bool): int {
+    val path = name.contains(" ") ? "\"" + name + "\"" : name
+    val encoded = encode_utf16(path)
+    // CreateServiceW expects a terminating UTF-16 zero unit.
+    val image = byte_array(encoded.length + 2)
+    image.put(0, encoded.bytes)
+    val screen = byte_array(16)
+    unsafe {
+        val wide = image.bytes.data as view void* as view char16*
+        val manager = OpenSCManagerW(null, null, SC_MANAGER_CREATE_SERVICE)
+        if (manager == null) {
+            val code = GetLastError()
+            return report_failure("OpenSCManagerW", code)
+        }
+
+        val access = (SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE) as DWORD
+        val service_name = demo ? cu"JvavVmJvx" : cu"JvavVmRoundtrip"
+        val service = CreateServiceW(manager, service_name, null, access, SERVICE_KERNEL_DRIVER, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, wide, null, null, null, null, null)
+        var create_error: DWORD = 0
+        if (service == null) create_error = GetLastError()
+        val manager_error = close_handle(manager)
+        if (service == null) {
+            if (manager_error != 0) discard report_failure("CloseServiceHandle(manager)", manager_error)
+            return report_failure("CreateServiceW", create_error)
+        }
+
+        // DriverEntry completes before StartServiceW succeeds. Only this invocation's
+        // newly created service reaches the stop and deletion paths.
+        var start_error: DWORD = 0
+        var screen_error: DWORD = 0
+        var stop_error: DWORD = 0
+        var delete_error: DWORD = 0
+        if (StartServiceW(service, 0, null) == 0) start_error = GetLastError()
+        else {
+            if (demo) screen_error = read_boot_screen(screen.writable)
+            stop_error = stop_driver(service)
+        }
+        if (DeleteService(service) == 0) delete_error = GetLastError()
+        val close_error = close_handle(service)
+
+        if (manager_error != 0) discard report_failure("CloseServiceHandle(manager)", manager_error)
+        if (start_error != 0) discard report_failure("StartServiceW", start_error)
+        if (screen_error != 0) discard report_failure("Read JVX boot screen", screen_error)
+        if (stop_error != 0) {
+            discard report_failure("Driver unload", stop_error)
+            println(stderr(), "The driver may still be loaded.")
+        }
+        if (delete_error != 0) discard report_failure("DeleteService", delete_error)
+        if (close_error != 0) discard report_failure("CloseServiceHandle(service)", close_error)
+        if (manager_error != 0 || start_error != 0 || screen_error != 0 || stop_error != 0 || delete_error != 0 || close_error != 0) return 1
+    }
+    if (demo) return print_boot_screen(screen.bytes)
+    println("DriverEntry succeeded. Driver stopped and service marked for deletion.")
+    return 0
+}
+
+fun main(): int {
+    try {
+        val args = arguments()
+        if (args.size() != 1 || (args[0] != "--run" && args[0] != "--demo")) {
+            println("Usage: vm_loader.exe --run | --demo")
+            println("Loads and unloads the adjacent vm_roundtrip.sys on a dedicated Windows test machine.")
+            println("  --run   Run the Intel VMX or AMD SVM round trip.")
+            println("  --demo  Boot the JVX demonstration ROM (AMD SVM only).")
+            if (args.size() == 1 && args[0] == "--help") return 0
+            return 2
+        }
+
+        val driver = environment.executable_path.with_name("vm_roundtrip.sys")
+        if (!driver.is_absolute() || driver.text.size() < 3 || driver.text[1] != ':' || !driver.is_file()) {
+            println(stderr(), "Expected a regular vm_roundtrip.sys beside vm_loader.exe on a local drive.")
+            return 1
+        }
+        println("Loading ", driver.text)
+        return run_driver(driver.text, args[0] == "--demo")
+    } catch {
+        println(stderr(), "Cannot read the command line or resolve the adjacent driver file.")
+        return 1
+    }
+}

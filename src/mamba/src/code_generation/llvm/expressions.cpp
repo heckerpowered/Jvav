@@ -379,11 +379,15 @@ namespace mamba::codegen {
     // A tied input and output keep the same register without emitting an
     // instruction. Hide the 0/1 range from optimizations that could recognize
     // a mask as a select and later branch on its condition.
-    static llvm::Value* opaque_boolean_word(llvm::IRBuilder<>& builder, llvm::Value* bit) {
-        auto* word = builder.getInt32Ty();
+    static llvm::Value* opaque_word(llvm::IRBuilder<>& builder, llvm::Value* value) {
+        auto* word = value->getType();
         auto* signature = llvm::FunctionType::get(word, { word }, false);
         auto* barrier = llvm::InlineAsm::get(signature, "", "=r,0", true);
-        return builder.CreateCall(signature, barrier, { builder.CreateZExt(bit, word) });
+        return builder.CreateCall(signature, barrier, { value });
+    }
+
+    static llvm::Value* opaque_boolean_word(llvm::IRBuilder<>& builder, llvm::Value* bit) {
+        return opaque_word(builder, builder.CreateZExt(bit, builder.getInt32Ty()));
     }
 
     void function_emitter::emit_return_choice(llvm::Value* condition, compilation_unit_result::return_choice choice) {
@@ -399,10 +403,31 @@ namespace mamba::codegen {
     static llvm::Value* fixed_product(llvm::IRBuilder<>& builder, llvm::Value* a, llvm::Value* b) {
         auto* type = a->getType();
         llvm::Value* result = llvm::ConstantInt::get(type, 0);
-        for (unsigned i = 0; i < type->getIntegerBitWidth(); ++i) {
+        // Only skip bits known at compile time. In particular a widened
+        // 32-bit limb needs just 32 terms even for a 64-bit product.
+        auto bits = [](llvm::Value* value) {
+            if (auto* literal = llvm::dyn_cast<llvm::ConstantInt>(value)) return literal->getValue().getActiveBits();
+            if (auto* ext = llvm::dyn_cast<llvm::ZExtInst>(value)) return ext->getSrcTy()->getIntegerBitWidth();
+            if (auto* op = llvm::dyn_cast<llvm::BinaryOperator>(value); op && op->getOpcode() == llvm::Instruction::And) {
+                for (auto& operand : op->operands()) {
+                    if (auto* mask = llvm::dyn_cast<llvm::ConstantInt>(operand.get())) return mask->getValue().getActiveBits();
+                }
+            }
+            return value->getType()->getIntegerBitWidth();
+        };
+        if (llvm::isa<llvm::ConstantInt>(a) || (!llvm::isa<llvm::ConstantInt>(b) && bits(a) < bits(b))) std::swap(a, b);
+        const auto count = bits(b);
+        for (unsigned i = 0; i < count; ++i) {
+            if (auto* literal = llvm::dyn_cast<llvm::ConstantInt>(b)) {
+                if (literal->getValue()[i]) result = builder.CreateAdd(result, builder.CreateShl(a, i));
+                continue;
+            }
             auto* bit = builder.CreateTrunc(builder.CreateLShr(b, i), builder.getInt1Ty());
-            auto* word = builder.CreateZExtOrTrunc(opaque_boolean_word(builder, bit), type);
-            auto* term = builder.CreateAnd(builder.CreateShl(a, i), builder.CreateNeg(word));
+            // Hide the full mask, so a signed bit-field extract can produce
+            // it directly. Mask first to allow a shifted add on AArch64.
+            auto* word = type->isIntegerTy(64) ? builder.getInt64Ty() : builder.getInt32Ty();
+            auto* mask = opaque_word(builder, builder.CreateSExt(bit, word));
+            auto* term = builder.CreateShl(builder.CreateAnd(a, builder.CreateSExtOrTrunc(mask, type)), i);
             result = builder.CreateAdd(result, term);
         }
         return result;
@@ -421,7 +446,9 @@ namespace mamba::codegen {
             return builder.CreateZExtOrTrunc(builder.CreateLShr(bits, bound.operation->bit_offset), llvm_type(module.getContext(), bound.type, compilation));
         }
         if (bound.reference_result) {
-            auto* value = load_owned_slot(emit_reference(node), bound.type);
+            // Load the original slot before wrapping the value. emit_reference
+            // would materialize the converted optional by evaluating this node again.
+            auto* value = load_owned_slot(borrow_reference(node), bound.type);
             if (current_index && current_index->getter.index == node.index) current_index->previous = value;
             return value;
         }
@@ -541,8 +568,9 @@ namespace mamba::codegen {
                 }
                 if (call->instruction == instruction_kind::span_subspan) {
                     auto* source = emit_expression(call->arguments[0]);
-                    auto* offset = emit_expression(call->arguments[1]);
-                    auto* count = emit_expression(call->arguments[2]);
+                    auto* offset = emit_expression(call->arguments[call->parameter_at(1)]);
+                    auto* count = emit_expression(call->arguments[call->parameter_at(2)]);
+                    if (call->parameter_at(1) == 2) std::swap(offset, count);
                     auto* length = builder.CreateExtractValue(source, 1);
                     check_span_bounds(builder.CreateAnd(builder.CreateICmpULE(offset, length),
                         builder.CreateICmpULE(count, builder.CreateSub(length, offset))));
@@ -584,7 +612,11 @@ namespace mamba::codegen {
         if (const auto* assignment = std::get_if<assignment_expression>(&syntax)) return emit_assignment(*assignment, bound);
         if (const auto* unary = std::get_if<unary_expression>(&syntax)) {
             if (unary->operation == yield_pause || unary->operation == yield_value) {
-                auto* value = unary->operation == yield_value ? emit_expression(unary->operand) : nullptr;
+                auto* value = unary->operation == yield_value ? emit_expression(unary->operand, yield_slot) : nullptr;
+                if (yield_slot && value) {
+                    builder.CreateStore(value, yield_slot);
+                    value = nullptr;
+                }
                 auto* signature = value ? llvm::FunctionType::get(builder.getInt1Ty(), {value->getType()}, false) : llvm::FunctionType::get(builder.getInt1Ty(), false);
                 auto* marker = llvm::Function::Create(signature, llvm::GlobalValue::ExternalLinkage, ".jvav.yield", module);
                 auto* closing = value ? builder.CreateCall(marker, {value}) : builder.CreateCall(marker);
@@ -618,7 +650,11 @@ namespace mamba::codegen {
                 propagate(code);
                 builder.SetInsertPoint(ok);
                 llvm::Value* result = nullptr;
-                if (bound.type != type_symbol::void_type) {
+                if (is_struct_type(bound.type)) {
+                    hold_operand(task);
+                    result = read_record_result(bound.type, task, destination, value_transfer::copy);
+                    pending_references.pop_back();
+                } else if (bound.type != type_symbol::void_type) {
                     auto* value = builder.CreateCall(module.getOrInsertFunction("std.detail.native.payload", ptr, ptr), {task});
                     result = builder.CreateLoad(llvm_type(builder.getContext(), bound.type, compilation), value);
                     if (owns_handle(bound.type)) retain(result);
@@ -648,7 +684,7 @@ namespace mamba::codegen {
             if (unary->operation == unwrap || unary->operation == safe_unwrap) {
                 const auto type = bound.operation->operand_type;
                 if (bound.throws_empty || unary->operation == safe_unwrap) check_presence(type, value, unary->operation == safe_unwrap, node);
-                return optional_payload(type, value);
+                return nullable_pointer(type) ? value : optional_payload(type, value);
             }
             if (unary->operation == star) return load_owned_slot(value, bound.type, volatile_access(node));
             switch (unary->operation) {
@@ -680,7 +716,10 @@ namespace mamba::codegen {
     }
 
     void function_emitter::check_presence(type_symbol type, llvm::Value* value, bool safe, node_id node) {
-        auto* present = optional_present(type, value);
+        // A closed dispatcher record always has a target. Only the optional
+        // wrapper around it can be absent.
+        if (is_struct_type(type) && compilation.declarations.native_definition(type).closure_environment) return;
+        auto* present = nullable_pointer(type) ? builder.CreateIsNotNull(value) : optional_present(type, value);
         if (!safe) return require_value(present, empty_optional, node);
         auto* next = llvm::BasicBlock::Create(builder.getContext(), "chain.next", &function);
         builder.CreateCondBr(present, next, skipped_chains.back());
@@ -1874,6 +1913,8 @@ namespace mamba::codegen {
         auto* instruction = resolved ? builder.CreateCall(signature, resolved, arguments) : builder.CreateCall(&target, arguments);
         instruction->setCallingConv(target.getCallingConv());
         instruction->setAttributes(target.getAttributes());
+        if (!resolved && declaration.external() && compilation.files[id->file_index].hosted_math)
+            instruction->setMetadata("jvav.hosted_math", llvm::MDNode::get(builder.getContext(), {}));
         if (!resolved && relations) {
             const auto guard = relations->false_at_call.find(node.index);
             if (guard != relations->false_at_call.end())
@@ -2011,14 +2052,15 @@ namespace mamba::codegen {
         return assignment.postfix ? previous : value;
     }
 
-    llvm::Value* function_emitter::emit_fallback(const binary_expression& binary, llvm::Value* optional, llvm::Value* destination) {
+    llvm::Value* function_emitter::emit_fallback(const binary_expression& binary, llvm::Value* left, llvm::Value* destination) {
         auto* present = llvm::BasicBlock::Create(builder.getContext(), "some", &function);
         auto* absent = llvm::BasicBlock::Create(builder.getContext(), "none", &function);
         auto* join = llvm::BasicBlock::Create(builder.getContext(), "optional.end", &function);
         const auto type = file.expression_for(binary.left)->converted_type();
-        builder.CreateCondBr(optional_present(type, optional), present, absent);
+        const bool pointer = nullable_pointer(type);
+        builder.CreateCondBr(pointer ? builder.CreateIsNotNull(left) : optional_present(type, left), present, absent);
         builder.SetInsertPoint(present);
-        auto* value = optional_payload(type, optional);
+        auto* value = pointer || type == file.expression_for(binary.right)->converted_type() ? left : optional_payload(type, left);
         auto* storage = value->getType();
         builder.CreateBr(join);
         builder.SetInsertPoint(absent);

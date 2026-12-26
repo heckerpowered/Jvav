@@ -119,6 +119,11 @@ namespace jvav {
             type = has_array_storage(type) ? element_type(type) : is_fixed_array(type) ? fixed_element(type) : pointee(type);
         const auto& types = context.declarations;
         if (method == "textDocument/typeDefinition") {
+            if (const auto* local = std::get_if<binding_name>(&name.target)) {
+                const auto& binding = files[local->file_index].locals.at(local->offset);
+                if (binding.kind == binding_kind::interface_name || binding.kind == binding_kind::alias)
+                    return location(local->file_index, binding.name);
+            }
             if (is_native_type(type) && !types.native_definition(type).object) return selected_location(type);
             if (is_enum_type(type)) {
                 const auto& entry = types.definition(type);

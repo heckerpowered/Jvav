@@ -73,6 +73,14 @@ namespace mamba {
         std::vector<constant_value> elements;
     };
 
+    // Only the outer optional tag participates, even for a null pointer payload.
+    inline std::optional<bool> needs_fallback(const constant_value& left) {
+        if (const auto* items = std::get_if<constant_array>(&left)) return (*items)->elements.empty();
+        if (const auto* address = std::get_if<static_address>(&left)) return !address->file;
+        if (std::holds_alternative<constant_string>(left)) return false; // C string literal
+        return {};
+    }
+
     struct template_argument {
         type_symbol type;
         std::optional<std::size_t> scalar;

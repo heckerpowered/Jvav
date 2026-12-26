@@ -3,6 +3,7 @@ namespace std.network
 
 import std.concurrency.async
 import std.network.worker
+import std.network.tcp.events
 import std.cryptography
 import std.network.hostname
 import std.network.tcp
@@ -52,9 +53,9 @@ class host_name {
 
 /** Typed network entry points. Address values never trigger name resolution. */
 struct tcp {
-    static fun connect_async(endpoint: ip_endpoint): awaitable<tcp_socket> = run_network_job(connection_job(endpoint))
-    static fun connect_async(address: ip_address, port: int): awaitable<tcp_socket> = tcp.connect_async(ip_endpoint(address, port))
-    static fun connect_async(host: host_name, port: int): awaitable<tcp_socket> = run_network_job(host_job(host, port))
+    static fun connect_async(endpoint: ip_endpoint): awaitable<tcp_socket> = tcp.connect_async(endpoint.address, endpoint.port)
+    static fun connect_async(address: ip_address, port: int): awaitable<tcp_socket> = connect_numeric(address, port)
+    static fun connect_async(host: host_name, port: int): awaitable<tcp_socket> = connect_tcp_async(host.name, port)
 
     static fun connect(host: host_name, port: int): tcp_socket = connect_tcp(host.name, port)
     static fun connect(endpoint: ip_endpoint): tcp_socket = tcp.connect(endpoint.address, endpoint.port)
@@ -79,25 +80,38 @@ fun tcp_listener.accept(): tcp_socket {
     return socket
 }
 
-class connection_job(val endpoint: ip_endpoint) {
-    fun run(): tcp_socket = tcp.connect(this.endpoint)
+private async fun connect_numeric(address: ip_address, port: int): awaitable<tcp_socket> {
+    if (port < 1 || port > 65535) throw network_error.invalid_port
+    val socket = await connect_address(address, port)
+    if (socket.error != 0) throw network_error.connect_failed
+    return socket
 }
 
-class host_job(val name: host_name, val port: int) {
-    fun run(): tcp_socket = tcp.connect(this.name, this.port)
+class resolve_job(val name: string) {
+    fun run(): ip_addresses = dns.get_host_addresses(this.name)
 }
 
-class accept_job(val listener: tcp_listener) {
-    fun run(): tcp_socket = this.listener.accept()
+// Only the operating system resolver needs a blocking worker.
+async fun connect_tcp_async(host: string, port: int): awaitable<tcp_socket> {
+    if (port < 1 || port > 65535) throw network_error.invalid_port
+    val literal = numeric_address(host)
+    if (literal.size() != 0) return await tcp.connect_async(ip_address(literal), port)
+    val addresses = await run_network_job(resolve_job(host))
+    for (var i: usize = 0; i < addresses.count; i += 1) {
+        val address = addresses.at(i)
+        val socket = await connect_address(address, port)
+        if (socket.error == 0) return socket
+    }
+    throw network_error.connect_failed
 }
 
 private async fun accept_one(listener: tcp_listener): awaitable<tcp_socket> {
     if (!listener.is_open() || listener.accept_pending) throw network_error.listen_failed
-    val task = run_network_job(accept_job(listener))
     listener.accept_pending = true
-    discard try? await task
+    val peer = await accept_socket_async(listener)
     listener.accept_pending = false
-    return task.result()
+    if (peer.error != 0) throw network_error.connect_failed
+    return peer
 }
 
 fun tcp_listener.accept_async(): awaitable<tcp_socket> = accept_one(this)

@@ -33,7 +33,8 @@ namespace mamba {
 
     struct project_description {
         std::string name;
-        bool library = false;
+        std::string kind = "application";
+        bool test_sign = false;
         std::string version;
         std::vector<detail::build_dependency> dependencies;
         std::optional<build_edit> edit;

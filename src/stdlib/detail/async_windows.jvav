@@ -42,7 +42,7 @@ unsafe noexcept fun close_reactor() {
     port = 0
 }
 
-unsafe noexcept fun register_exit(source: uintptr, key: uintptr, registration: uintptr*, worker: bool): bool {
+unsafe noexcept fun register_watch(source: uintptr, key: uintptr, registration: uintptr*, kind: int): bool {
     unsafe {
         if (port == 0) port = CreateIoCompletionPort(uintptr.max_value, 0, 0, 1)
         if (port == 0) return false
@@ -51,7 +51,7 @@ unsafe noexcept fun register_exit(source: uintptr, key: uintptr, registration: u
     }
 }
 
-unsafe noexcept fun unregister_exit(registration: uintptr, worker: bool, delivered: bool) {
+unsafe noexcept fun unregister_watch(registration: uintptr, kind: int, delivered: bool) {
     unsafe { if (UnregisterWaitEx(registration, uintptr.max_value) == 0) fastfail() }
 }
 

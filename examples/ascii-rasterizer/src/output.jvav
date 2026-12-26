@@ -1,0 +1,13 @@
+import std.io
+import std.io.buffer
+import std.memory
+import std.memory.buffer
+import std.system
+
+fun present(out: mut buffered_stream, frame: ascii_frame, redraw: bool): bool {
+    // Move up from the trailing newline without clearing the shell's scrollback.
+    if (redraw && !print('\x1b', "[", frame.height, "F")) return false
+    // Even the largest frame (161 × 48 bytes) fits in the 128 KiB output buffer.
+    val result = out.write_some(frame.text.bytes)
+    return result.error == 0 && result.bytes == frame.text.length && out.flush()
+}

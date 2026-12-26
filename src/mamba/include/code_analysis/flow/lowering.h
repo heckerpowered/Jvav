@@ -12,7 +12,7 @@ namespace mamba::detail {
 
     // Once parsing is complete, the file owns its syntax storage and can
     // append the implicit return without invalidating a parser callback.
-    void lower_main_return(compilation_unit_result& file, symbol_id main);
+    void lower_main_return(compilation_context& context, symbol_id main);
 
     struct analysis_functions;
 

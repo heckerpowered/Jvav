@@ -1,0 +1,241 @@
+namespace j_ranges
+
+import std.collections
+import std.collections.sequence
+import std.utility
+
+enum range_error { invalid_index, duplicate_key, modified }
+
+interface cursor<T> {
+    fun has_next(): bool
+    fun next(): T
+}
+
+private class position<T, I>(private mut var current: I) : cursor<T> {
+    override fun has_next(): bool = current.has_next()
+    override fun next(): T = current.next()
+}
+
+/** Erase the iterator type at a field or return boundary without enumerating the input. */
+class traversal<T> : iterable<T>, sized {
+    private val factory: object
+    traversal(open_cursor: () -> cursor<T>) { this.factory = open_cursor }
+    static fun from<S>(source: S): traversal<T> {
+        return traversal<T>({ -> position<T, typeof(source.iterator())>(source.iterator()) })
+    }
+    fun iterator(): cursor<T> {
+        val open_cursor = factory as () -> cursor<T>
+        return open_cursor()
+    }
+    fun size(): usize {
+        var n: usize = 0
+        for (item in this) n += 1
+        return n
+    }
+    fun empty(): bool = !this.iterator().has_next()
+    fun as_sequence(): pipeline<T> = pipeline<T>(source_cursor<T, traversal<T>, cursor<T>>(this, null))
+}
+
+using pipeline<T> = sequence<T, source_cursor<T, traversal<T>, cursor<T>>>
+
+/** The map stays shared. Each traversal obtains a new iterator from its current contents. */
+class map_view<T, M, F>(private val source: M, private val select_item: F) : iterable<T>, sized {
+    fun size(): usize = source.size()
+    fun iterator() = this.as_sequence().iterator()
+    fun as_sequence() = source.as_sequence().map(select_item)
+    fun clear() { source.clear() }
+    fun remove(value: T): bool {
+        for (entry in source) {
+            if (select_item(entry) == value) return source.remove(entry.first)
+        }
+        return false
+    }
+}
+
+class slice<T>(private val items: vector<T>, private val start: usize, private mut var end: usize, private mut var revision: usize) : iterable<T>, sized {
+    fun size(): usize {
+        if (items.version() != revision) throw range_error.modified
+        return end - start
+    }
+    fun as_sequence() = items.as_sequence().drop(start).take(this.size())
+    fun iterator() = this.as_sequence().iterator()
+    private fun offset(index: usize): usize {
+        if (index >= this.size()) throw range_error.invalid_index
+        return start + index
+    }
+    fun read(index: usize): T = items[this.offset(index)]
+    fun replace(index: usize, value: T): T {
+        val pos = this.offset(index)
+        val old = items[pos]
+        items[pos] = value
+        revision = items.version()
+        return old
+    }
+    fun insert(index: usize, value: T) {
+        if (index > this.size()) throw range_error.invalid_index
+        items.insert(start + index, value)
+        end += 1
+        revision = items.version()
+    }
+    fun push_back(value: T) { this.insert(this.size(), value) }
+    fun remove_at(index: usize): T {
+        val item = items.remove_at(this.offset(index))
+        end -= 1
+        revision = items.version()
+        return item
+    }
+    fun clear() {
+        while (this.size() != 0) discard this.remove_at(this.size() - 1)
+    }
+}
+
+fun sublist<T>(items: vector<T>, first: int, end: int): slice<T> {
+    if (first < 0 || end < first || (end as usize) > items.size()) throw range_error.invalid_index
+    return slice<T>(items, first as usize, end as usize, items.version())
+}
+
+fun index_of<S, T>(items: S, value: T): int {
+    var index = 0
+    for (item in items) {
+        if (item == value) return index
+        index += 1
+    }
+    return -1
+}
+
+fun add_all<D, S>(items: D, extra: S): bool {
+    val before = items.size()
+    val copy = extra.as_sequence().to_vector()
+    for (item in copy) {
+        if constexpr (requires { items.push_back(item) }) items.push_back(item)
+        else discard items.insert(item)
+    }
+    return before != items.size()
+}
+
+fun remove_item<S, T>(items: S, value: T): bool {
+    val index = index_of(items, value)
+    if (index < 0) return false
+    discard items.remove_at(index as usize)
+    return true
+}
+
+struct interval_cursor<T>(private var current: T, private val last: T, private var more: bool) {
+    mut fun has_next(): bool = this.more
+    mut fun next(): T {
+        val value = this.current
+        // Avoid incrementing a closed interval's maximum representable endpoint.
+        if (value == this.last) this.more = false
+        else this.current += 1
+        return value
+    }
+}
+
+fun interval<T>(first: T, end: T, closed: bool): sequence<T, interval_cursor<T>> {
+    val more = first < end || (closed && first == end)
+    val last = !closed && more ? end - 1 : end
+    return sequence<T, interval_cursor<T>>(interval_cursor<T>(first, last, more))
+}
+
+struct producer<T>(private val factory: object) {
+    mut fun has_next(): bool = true
+    mut fun next(): T {
+        val generate = this.factory as () -> T
+        return generate()
+    }
+}
+
+fun generate<T>(factory: () -> T): sequence<T, producer<T>> =
+    sequence<T, producer<T>>(producer<T>(factory as object))
+
+struct progression<T>(private var value: T, private val step: unary_function<T, T>, private val accept: unary_function<T, bool>, private var advance: bool, private var ready: bool, private var done: bool) {
+    mut fun has_next(): bool {
+        if (this.done) return false
+        if (this.ready) return true
+        if (this.advance) this.value = this.step(this.value)
+        this.ready = this.accept(this.value)
+        this.done = !this.ready
+        return this.ready
+    }
+    mut fun next(): T {
+        if (!this.has_next()) throw range_error.invalid_index
+        this.advance = true
+        this.ready = false
+        return this.value
+    }
+}
+
+fun iterate<T>(seed: T, accept: (T) -> bool, step: (T) -> T): sequence<T, progression<T>> =
+    sequence<T, progression<T>>(progression<T>(seed, unary_function<T, T>(step), unary_function<T, bool>(accept), false, false, false))
+
+fun peek<T, I>(items: sequence<T, I>, action: (T) -> void) {
+    val visit = unary_function<T, void>(action)
+    return items.map { item -> visit(item); item }
+}
+
+fun extremum<T, I>(items: sequence<T, I>, compare: (T, T) -> int, maximum: bool): T? {
+    var it = items.iterator()
+    if (!it.has_next()) return null
+    var result = it.next()
+    while (it.has_next()) {
+        val item = it.next()
+        val order = compare(item, result)
+        if (maximum ? order > 0 : order < 0) result = item
+    }
+    return result
+}
+
+struct comparator_order<T>(private val compare: binary_function<T, T, int>) {
+    fun apply(items: mut vector<T>) {
+        // Merge adjacent sorted runs. Keep the left item on comparator ties.
+        val scratch = vector<T>()
+        scratch.reserve(items.size())
+        var width: usize = 1
+        while (width < items.size()) {
+            scratch.clear()
+            var start: usize = 0
+            while (start < items.size()) {
+                val middle = start + (width < items.size() - start ? width : items.size() - start)
+                val end = middle + (width < items.size() - middle ? width : items.size() - middle)
+                var left = start
+                var right = middle
+                while (left < middle || right < end) {
+                    if (right == end || (left < middle && this.compare(items[left], items[right]) <= 0)) {
+                        scratch.push_back(items[left])
+                        left += 1
+                    } else {
+                        scratch.push_back(items[right])
+                        right += 1
+                    }
+                }
+                start = end
+            }
+            for (var i: usize = 0; i < items.size(); i += 1) items[i] = scratch[i]
+            if (width >= items.size() - width) break
+            width *= 2
+        }
+    }
+}
+
+fun ordered<T, I>(items: sequence<T, I>, compare: (T, T) -> int) {
+    val order = comparator_order<T>(binary_function<T, T, int>(compare))
+    return sequence<T, order_cursor<T, I, comparator_order<T>>>(order_cursor<T, I, comparator_order<T>>(items.iterator(), order, null, 0))
+}
+
+fun joining<T, I>(items: sequence<T, I>, delimiter: string, prefix: string, suffix: string): string =
+    prefix + items.join_to_string(delimiter) + suffix
+
+fun collect_map<T, I, K, V>(items: sequence<T, I>, key: (T) -> K, value: (T) -> V, merge: (V, V) -> V): hash_map<K, V> {
+    val result = hash_map<K, V>()
+    for (item in items) {
+        val k = key(item)
+        val v = value(item)
+        val old = result.get(k)
+        discard result.put(k, old.has_value ? merge(old!!, v) : v)
+    }
+    return result
+}
+
+fun sort_list<T>(items: vector<T>, compare: (T, T) -> int) {
+    comparator_order<T>(binary_function<T, T, int>(compare)).apply(items)
+}

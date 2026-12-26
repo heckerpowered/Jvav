@@ -1,8 +1,10 @@
 #include <code_analysis/binding/exceptions.h>
 #include <code_analysis/binding/construction.h>
+#include <code_analysis/flow/closures.h>
 #include <messages.h>
 
 #include "file_jobs.h"
+#include "incremental_analysis.h"
 
 #include <algorithm>
 #include <deque>
@@ -36,22 +38,52 @@ namespace mamba {
 
 namespace mamba::detail {
     namespace {
+        // The producer set is stable for one propagation pass. Exception sets
+        // keep growing, so cache only IDs and always read their live effects.
+        class coroutine_producers {
+            const compilation_context& context;
+            std::optional<std::vector<symbol_id>> ids;
+
+        public:
+            explicit coroutine_producers(const compilation_context& context) : context(context) {}
+
+            std::span<const symbol_id> all() {
+                if (!ids) {
+                    ids.emplace();
+                    for (const auto& [name, id] : context.functions)
+                        if (context.function_syntax(id).resumable()) ids->push_back(id);
+                }
+                return *ids;
+            }
+        };
+
+        struct exception_dependencies {
+            std::vector<symbol_id> callees;
+            bool filtered = false;
+        };
+
         // A call and its argument evaluations share a surrounding handler list.
         // Each catch body starts outside the try it handles.
         class exception_analysis {
             const compilation_context& context;
             const compilation_unit_result& file;
-            std::vector<symbol_id>* dependencies;
+            coroutine_producers& producers;
+            exception_dependencies* dependencies;
 
             void include_call(symbol_id id, exception_set& result) const {
-                if (dependencies) dependencies->push_back(id);
+                if (dependencies) dependencies->callees.push_back(id);
                 const auto& callee = std::get<function_symbol>(context[id].value);
                 result.insert(callee.exceptions.begin(), callee.exceptions.end());
             }
 
         public:
-            exception_analysis(const compilation_context& context, const compilation_unit_result& file, std::vector<symbol_id>* dependencies = nullptr)
-                : context(context), file(file), dependencies(dependencies) {}
+            exception_analysis(const compilation_context& context, const compilation_unit_result& file, coroutine_producers& producers, exception_dependencies* dependencies = nullptr)
+                : context(context), file(file), producers(producers), dependencies(dependencies) {}
+
+            void include_result_copy(type_symbol type, exception_set& result) const {
+                const bound_expression copy{ .type = type, .transfer = value_transfer::copy };
+                for (const auto id : transfer_operations(context, copy, name_expression{}).calls) include_call(id, result);
+            }
 
             void thrown(node_id node, exception_set& result) const {
                 const auto* exception = file.expression_for(node);
@@ -67,6 +99,7 @@ namespace mamba::detail {
                     bound->operation->dynamic_target != type_symbol::error)))
                     for (const auto id : transfer_operations(context, *bound, value).calls) include_call(id, result);
                 if (const auto* op = std::get_if<unary_expression>(&value); op && op->operation == token_kind::await_expression) {
+                    if (bound && is_struct_type(bound->type)) include_result_copy(bound->type, result);
                     // Direct calls and immutable locals preserve the producer's
                     // inferred effect. An erased handle can carry any producer.
                     auto origin = op->operand;
@@ -82,9 +115,12 @@ namespace mamba::detail {
                     if (producer && std::holds_alternative<function_symbol>(context[*producer].value) && context.function_syntax(*producer).asynchronous)
                         include_call(*producer, result);
                     else if (const auto* input = file.expression_for(op->operand)) {
-                        for (const auto& [name, candidate] : context.functions) {
-                            if (context.function_syntax(candidate).asynchronous &&
-                                std::get<function_symbol>(context[candidate].value).return_type == input->type)
+                        for (const auto candidate : producers.all()) {
+                            const auto& syntax = context.function_syntax(candidate);
+                            if (!syntax.asynchronous) continue;
+                            const auto produced = std::get<function_symbol>(context[candidate].value).return_type;
+                            // Advancing an async generator publishes its exceptions on a boolean completion.
+                            if (produced == input->type || (syntax.yielding && context.declarations.awaited_type(input->type) == type_symbol::boolean))
                                 include_call(candidate, result);
                         }
                     }
@@ -92,9 +128,16 @@ namespace mamba::detail {
                 if (bound && bound->throws_empty) result.insert(empty_optional);
                 if (bound && bound->throws_bad_cast) result.insert(bad_cast);
                 if (call && !call->checked_conversion) {
-                    // A concrete closure has exactly one target, even before
-                    // closure lowering synthesizes the invocation dispatcher.
-                    if (const auto indirect = file.indirect_calls.find(node.index); indirect != file.indirect_calls.end() && is_struct_type(indirect->second.type)) {
+                    // Use the same possible targets as the generated dispatcher,
+                    // including callbacks forwarded through parameters and returns.
+                    if (const auto& plan = context.closure_layouts; plan && !file.indirect_calls.empty()) {
+                        const auto& calls = plan->units[file.scope.file_index].calls;
+                        if (const auto it = calls.find(node.index); it != calls.end()) {
+                            const auto& family = plan->families[it->second];
+                            if (!family.native_use)
+                                for (const auto& source : family.producers) include_call(source.function, result);
+                        }
+                    } else if (const auto indirect = file.indirect_calls.find(node.index); indirect != file.indirect_calls.end() && is_struct_type(indirect->second.type)) {
                         const auto& record = context.declarations.native_definition(indirect->second.type);
                         if (record.closure_signature != type_symbol::error)
                             include_call(context.files[record.file_index].closures.at(record.node_index).function, result);
@@ -131,6 +174,7 @@ namespace mamba::detail {
                         selection->for_each_child([&](node_id child) { pending.push_back(child); });
                     } else if (const auto* attempt = std::get_if<try_expression>(&value)) {
                         if (attempt->kind == try_kind::forced || attempt->kind == try_kind::optional) continue;
+                        if (dependencies) dependencies->filtered = true;
                         exception_set nested;
                         collect(attempt->body, nested);
                         for (const auto& handler : attempt->handlers) {
@@ -194,6 +238,7 @@ namespace mamba::detail {
                         thrown(node, raised);
                     }
                     if (refined) refined->blocks[id.index].handlers.clear();
+                    if (dependencies && !block.handlers.empty()) dependencies->filtered = true;
                     for (const auto& handler : block.handlers) {
                         const auto range = exception_pattern(context, file, handler.pattern);
                         if (!std::erase_if(raised, [&](auto e) { return range.contains(exception_code(context, e)); })) continue;
@@ -217,30 +262,30 @@ namespace mamba::detail {
     }
 
     exception_set operation_exceptions(const compilation_context& context, const compilation_unit_result& file, node_id node, bool explicit_throw) {
-        exception_analysis analysis(context, file);
+        coroutine_producers producers(context);
+        exception_analysis analysis(context, file, producers);
         exception_set raised;
         if (explicit_throw) analysis.thrown(node, raised);
         else analysis.operation(node, file.syntax.tree[node].value, file.expression_for(node), raised);
         return raised;
     }
 
-    void infer_exceptions(compilation_context& context, std::size_t worker_count) {
-        // Rebuild even for unchanged callers. A callee can gain or lose a
-        // throw without changing its name, parameters or normal result.
+    static void propagate_exceptions(compilation_context& context, std::size_t worker_count, std::vector<exception_work>& work, std::optional<std::size_t> consumer, std::span<const unsigned char> static_imports = {}, const incremental_analysis* cache = nullptr) {
         const bool active = std::ranges::any_of(context.files, [](const auto& file) { return file.syntax.has_exception_syntax; });
+        // An independent, non-resumable consumer has no external callers,
+        // including those through erased coroutine handles. Its callees
+        // retain their fixed point. Rebuild its own cycles from empty sets.
+        // A changed producer can reach a callback in an otherwise unchanged file.
+        if (!active || work.size() != context.files.size() || context.closure_layouts) consumer.reset();
+        work.resize(context.files.size());
         struct dependencies {
             std::vector<symbol_id> callers;
             bool queued = false;
+            bool forwards_all = false;
         };
         // Most symbols are variables, parameters or signatures without a
         // body. Only functions reached by inference need reverse edges.
         std::vector<std::unordered_map<std::size_t, dependencies>> functions(context.files.size());
-        struct file_work {
-            std::vector<std::size_t> bodies;
-            std::vector<std::size_t> contracts;
-            std::vector<node_id> queries;
-        };
-        std::vector<file_work> work(context.files.size());
         std::deque<symbol_id> pending;
         auto enqueue = [&](symbol_id id) {
             auto& entry = functions[id.file_index][id.index];
@@ -250,10 +295,16 @@ namespace mamba::detail {
         };
         // Seed each file independently, then enqueue bodies in declaration
         // order once every callee has its initial exception set.
-        for_each_file(context, worker_count, [&](std::size_t i) {
+        auto seed = [&](std::size_t i, const incremental_analysis::saved_evaluation* prior = nullptr) {
             auto& file = context.files[i];
             auto& local = work[i];
-            for (std::size_t j = 0; j < file.symbols.size(); ++j) {
+            if (!prior) {
+                local.bodies.clear();
+                local.contracts.clear();
+                local.queries.clear();
+            }
+            if (!static_imports.empty() && static_imports[i] && file.control_flow.empty() && !file.syntax.has_exception_syntax) return;
+            for (std::size_t j = prior ? prior->symbols : 0; j < file.symbols.size(); ++j) {
                 auto* fn = std::get_if<function_symbol>(&file.symbols[j].value);
                 if (!fn) continue;
                 fn->exceptions.clear();
@@ -271,27 +322,39 @@ namespace mamba::detail {
             }
             if (!active) return;
             const auto& nodes = file.syntax.tree.nodes;
-            for (std::size_t j = 0; j < nodes.size(); ++j)
+            for (std::size_t j = prior ? prior->nodes : 0; j < nodes.size(); ++j)
                 if (std::holds_alternative<noexcept_expression>(nodes[j].value)) local.queries.push_back({ j });
-        });
-        if (!active) return;
-        for (std::size_t i = 0; i < work.size(); ++i)
+        };
+        if (consumer) {
+            if (cache && cache->extension) {
+                for (const auto& [i, declarations] : cache->extension->declarations) {
+                    const auto first = work[i].bodies.size();
+                    seed(i, &cache->saved[i]);
+                    for (auto j = first; j < work[i].bodies.size(); ++j) enqueue({i, work[i].bodies[j]});
+                }
+            }
+            seed(*consumer);
+        } else for_each_file(context, worker_count, seed);
+        if (!active) {
+            work.clear();
+            return;
+        }
+        const auto first = consumer.value_or(0);
+        const auto end = consumer ? first + 1 : work.size();
+        for (auto i = first; i < end; ++i)
             for (const auto j : work[i].bodies) enqueue({ i, j });
         // Traverse the same graph for dependencies and exceptions. Implicit
         // copies, supplied defaults and synthesized operators may have no
         // call node in the original source range.
-        std::vector<symbol_id> callees;
-        while (!pending.empty()) {
-            const auto id = pending.front();
-            pending.pop_front();
-            auto& entry = functions[id.file_index][id.index];
-            entry.queued = false;
+        coroutine_producers producers(context);
+        exception_dependencies edges;
+        auto analyze = [&](symbol_id id, dependencies& entry, function_symbol& fn) {
             auto& file = context.files[id.file_index];
-            auto& fn = std::get<function_symbol>(file.symbols[id.index].value);
             const auto before = fn.exceptions.size();
-            callees.clear();
+            edges.callees.clear();
+            edges.filtered = false;
             for (const auto& [type, witness] : fn.dispatch_targets) {
-                callees.push_back(witness);
+                edges.callees.push_back(witness);
                 const auto& exceptions = std::get<function_symbol>(context[witness].value).exceptions;
                 fn.exceptions.insert(exceptions.begin(), exceptions.end());
             }
@@ -302,50 +365,73 @@ namespace mamba::detail {
                 const auto receiver = std::get<parameter_symbol>(context[fn.parameters.front()].value).type;
                 const bool async = context.declarations.awaited_type(receiver) != type_symbol::error;
                 const auto element = context.declarations.handle_argument(receiver, "std.concurrency.coroutine.generator_iterator<");
-                for (const auto& [name, candidate] : context.functions) {
+                for (const auto candidate : producers.all()) {
                     const auto& syntax = context.function_syntax(candidate);
-                    if (async ? !syntax.asynchronous : !syntax.yielding) continue;
+                    if (async ? !syntax.asynchronous : !syntax.yielding || syntax.asynchronous) continue;
+                    if (iterator && element == type_symbol::error) continue;
                     const auto& producer = std::get<function_symbol>(context[candidate].value);
                     if (iterator ? context.declarations.generator_element(producer.return_type) != element : producer.return_type != receiver) continue;
-                    callees.push_back(candidate);
+                    edges.callees.push_back(candidate);
                     fn.exceptions.insert(producer.exceptions.begin(), producer.exceptions.end());
                 }
             }
-            exception_analysis(context, file, &callees).collect(*file.flow_for(fn.declaration), fn.exceptions);
-            for (const auto callee : callees) {
+            exception_analysis analysis(context, file, producers, &edges);
+            if (fn.coroutine_method == "result" && is_struct_type(fn.return_type)) analysis.include_result_copy(fn.return_type, fn.exceptions);
+            analysis.collect(*file.flow_for(fn.declaration), fn.exceptions);
+            entry.forwards_all = !edges.filtered;
+            for (const auto callee : edges.callees) {
+                // All bodies in this revision were enqueued before propagation.
+                // Dependencies outside that set already reached a fixed point.
+                if (consumer && !functions[callee.file_index].contains(callee.index)) continue;
                 auto& callers = functions[callee.file_index][callee.index].callers;
                 if (!std::ranges::contains(callers, id)) callers.push_back(id);
             }
-            if (before == fn.exceptions.size()) continue;
-            for (const auto caller : entry.callers) enqueue(caller);
+            return before != fn.exceptions.size();
+        };
+        while (!pending.empty()) {
+            const auto id = pending.front();
+            pending.pop_front();
+            auto& entry = functions[id.file_index][id.index];
+            entry.queued = false;
+            auto& fn = std::get<function_symbol>(context.files[id.file_index].symbols[id.index].value);
+            if (!entry.forwards_all && !analyze(id, entry, fn)) continue;
+            // Without handlers, a body's dependencies are fixed after one
+            // traversal. Only newly reachable catches need another CFG walk.
+            for (const auto caller : entry.callers) {
+                if (caller == id && entry.forwards_all) continue;
+                if (functions[caller.file_index].at(caller.index).forwards_all) {
+                    auto& effects = std::get<function_symbol>(context.files[caller.file_index].symbols[caller.index].value).exceptions;
+                    const auto before = effects.size();
+                    effects.insert(fn.exceptions.begin(), fn.exceptions.end());
+                    if (effects.size() == before) continue;
+                }
+                enqueue(caller);
+            }
         }
 
+        // Only Jvav dispatchers can carry exception status. A callback that
+        // also crosses a native ABI boundary must still be nonthrowing.
+        std::vector<std::set<std::size_t>> dispatched(context.files.size());
+        if (const auto& plan = context.closure_layouts) {
+            auto record = [&](std::size_t slot) {
+                for (const auto& producer : plan->families[slot].producers)
+                    dispatched[producer.function.file_index].insert(producer.function.index);
+            };
+            for (const auto slot : plan->order) record(slot);
+            for (const auto slot : plan->captureless) record(slot);
+        }
+        // Binding clears diagnostics, refined flows and noexcept values on
+        // every revision, even in files whose exception sets were retained.
         for (std::size_t i = 0; i < context.files.size(); ++i) {
             auto& file = context.files[i];
             const auto& tree = file.syntax.tree;
             const auto& language = file.syntax.language;
-            exception_analysis analysis(context, file);
+            exception_analysis analysis(context, file, producers);
             // A throwing function has an extra status parameter. Check this
             // only after exception inference across all translation units.
             for (const auto& [node, target] : file.function_addresses) {
                 if (!std::get<function_symbol>(context[target].value).is_noexcept())
                     file.binding_diagnostics.push_back({ tree.nodes[node].span, language(msg::function_address_throwing, context[target].name) });
-            }
-            // Only an inline worker body can transfer its exception to the
-            // joining thread. Erased callbacks still have a nonthrowing ABI.
-            std::set<std::size_t> workers;
-            if (!file.closures.empty()) {
-                for (const auto& [site, callee] : file.bindings) {
-                    if (!context[callee].name.starts_with("std.concurrency.thread.thread$") || context.module(callee.file_index) != "$std") continue;
-                    const auto* call = std::get_if<call_expression>(&tree.nodes[site].value);
-                    if (!call || call->arguments.empty()) continue;
-                    const auto action = call->arguments.back();
-                    const auto closure = file.closures.find(action.index);
-                    if (closure == file.closures.end()) continue;
-                    const auto* bound = file.expression_for(action);
-                    if (bound && is_struct_type(bound->type) && context.declarations.native_definition(bound->type).closure_signature != type_symbol::error)
-                        workers.insert(closure->second.function.index);
-                }
             }
             for (const auto index : work[i].contracts) {
                 const auto& symbol = file.symbols[index];
@@ -366,7 +452,9 @@ namespace mamba::detail {
                 }
                 if (fn->is_noexcept()) continue;
                 if (declaration.is_lambda) {
-                    if (workers.contains(index)) continue;
+                    // Binding errors in any unit prevent closure analysis. Avoid
+                    // diagnosing every unrelated callback as a native boundary.
+                    if (!context.closure_layouts || dispatched[i].contains(index)) continue;
                     file.binding_diagnostics.push_back({ symbol.name_span, language(msg::lambda_throw) });
                 } else if (declaration.declared_noexcept || !declaration.machine_target.empty()) {
                     file.binding_diagnostics.push_back({ symbol.name_span, language(msg::noexcept_violation, symbol.name, exception_name(context, *fn->exceptions.begin())) });
@@ -396,5 +484,15 @@ namespace mamba::detail {
             }
         }
         check_construction(context, true);
+    }
+
+    void infer_exceptions(compilation_context& context, std::size_t worker_count) {
+        std::vector<exception_work> work;
+        propagate_exceptions(context, worker_count, work, {});
+    }
+
+    void infer_exceptions(compilation_context& context, incremental_analysis& cache, std::optional<std::size_t> changed) {
+        if (cache.extension) changed = cache.extension->consumer;
+        propagate_exceptions(context, changed ? 1 : 0, cache.exceptions, changed, cache.static_imports, &cache);
     }
 }

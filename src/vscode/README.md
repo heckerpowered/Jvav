@@ -32,6 +32,12 @@ In Jvav code, VS Code requests the completion list as you type without waiting f
 
 The first list can be partial while the server refreshes diagnostics, navigation and inferred contracts in the background. If a member depends on a C++ specialization, completion can wait for Clang to resolve its type.
 
+## Microsoft API reference
+
+The standard library ships an offline reference for Microsoft SDK, WDK, Console and Windows desktop APIs. VS Code bundles the same catalog. Hover and signature help read it locally. Completion loads the summary for the selected Windows function after listing candidates. Chinese help uses bundled Jvav translations and retains English for untranslated passages. The marker `含机译` identifies entries containing machine translation. A shorter Jvav parameter name may be followed by its original SDK name.
+
+The extension never contacts Microsoft Learn for documentation. The footer identifies Microsoft Learn in plain text. See `dist/ThirdPartyNotices.txt` for attribution and changes.
+
 ## Import C headers
 
 In a trusted workspace, use `import C "stdio.h"` or `import C "./local.h"`. The server runs external Clang using the same C declaration importer as Mamba. Set `MAMBA_CLANG` in the editor environment to select another Clang executable. Set `jvav.server.cIncludePaths` to a list of include directories for the editor and use matching `-I` options for builds.
@@ -366,6 +372,10 @@ The extension indexes `.jvav` files in the workspace, including unopened files. 
 }
 ```
 
+The extension starts indexing when the workspace contains a Jvav source file. In a trusted workspace with no open Jvav editor, it prepares at most one project in the background. It uses the last active workspace source when available, then looks for a unique `main.jvav` at the shallowest directory level. Opening a different project releases the unused analysis.
+
+Use `"jvav.indexExclude": ["build"]` to skip generated copies of sources during automatic discovery. Entries are directory paths relative to the workspace folder. The default list is empty. Open files and explicitly configured dependencies remain available. This setting does not change build inputs or hide files in Explorer.
+
 Type `import ` to list indexed namespaces. After a dot, completion replaces only the unfinished segment. Hover over an enum to see its members or press F12 to open its declaration.
 
 Choose `memory_order` or `atomic_thread_fence` from completion to insert `import std.concurrency.atomic` after the file's namespace and existing imports. Typing `memory_order.` lists the enum members. Changes to saved dependencies update the index. Mamba automatically selects imported standard library modules. Pass other dependencies explicitly on the command line.
@@ -384,6 +394,12 @@ To iterate on the server without reinstalling the extension, open **Preferences 
 Use `lsp.exe` on Windows. Both settings are machine-specific. Only trusted workspaces use the custom executable. Changing the path switches servers immediately. Clear the path to restore the bundled server.
 
 Automatic restart defaults to off. When enabled, the extension watches the custom executable, including builds outside the workspace. Rebuild it with `cmake --build build/managed --target lsp` if you use the directory above. After the executable changes, the extension restarts the server, indexes saved files again and synchronizes unsaved documents. If the executable disappears during linking, the current server stays active until a replacement is available.
+
+On macOS, the first launch of a new executable can delay a restart. To keep the existing server running during that delay, build in a separate directory and run the following from the repository root with a trusted local build. The script starts and shuts down the new server before replacing the watched executable atomically. It leaves the previous executable in place if startup fails.
+
+```sh
+node src/vscode/stage-server.js build/vsix/lsp build/managed/lsp
+```
 
 ## Build the extension
 

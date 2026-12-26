@@ -547,13 +547,13 @@ namespace mamba::detail {
         };
         // With one operand still unknown, an ordinary binary operator can
         // use two operands of the known type whenever any pairing works.
-        // Pointer offsets and optional fallback are the asymmetric cases.
+        // Pointer offsets and fallback are the asymmetric cases.
         const auto possible_operand = [&](token_kind op, bool left) {
             // The unknown operand may select an asymmetric operator overload.
             if (!context.lookup_operators(owner.file.scope, op, 2, std::span(&receiver.type, 1)).empty()) return true;
             if (is_distinct_type(receiver.type))
                 return op == token_kind::double_equals || op == token_kind::bang_equals;
-            if (op == token_kind::coalesce) return !left || is_optional(receiver.type);
+            if (op == token_kind::coalesce) return !left || fallback_type(receiver.type) != error;
             if (bind_binary(op, receiver.type, receiver.type)) return true;
             if (!is_pointer(receiver.type)) return false;
             return left ? bind_binary(op, receiver.type, integer).has_value() : bind_binary(op, integer, receiver.type).has_value();
@@ -658,14 +658,9 @@ namespace mamba::detail {
             const auto& record = context.declarations.native_definition(type);
             const auto& instances = context.files[record.file_index].record_arguments;
             const auto args = instances.find(type);
-            if (args == instances.end() || args->second.size() != primary.patterns.size()) return false;
-            for (const auto& arg : args->second) {
-                auto& value = actual.emplace_back();
-                value.type = arg.type;
-                value.scalar = arg.scalar;
-                value.value = arg.value;
-                value.read_only = arg.read_only;
-            }
+            if (args == instances.end() || args->second.size() != primary.patterns.size() + origin.fixed_receiver_types.size()) return false;
+            actual.resize(primary.patterns.size());
+            if (!bind_receiver(actual, origin, args->second)) return true;
         } else if (pointer_spelling(name) || function_type_spelling(name)) {
             const type_deduction deduction{context, owner.file.syntax.tree, owner.source};
             substitutions known;
@@ -856,8 +851,15 @@ namespace mamba::detail {
     bound_expression template_registry::probe_call(file_semantics& caller, const call_expression& call, symbol_id primary, const substitutions* bindings, type_symbol desired) {
         const auto signature = probe_signature(caller, call, primary, bindings, desired);
         if (!signature || call.arguments.size() < signature->parameters.size()) return {};
+        const auto& declaration = context.function_syntax(primary);
         for (std::size_t i = 0; i < signature->parameters.size(); ++i) {
             if (call.uses_default(i)) continue;
+            // A requires expression must distinguish f(value) from f(ref value)
+            // just as overload resolution does for an evaluated call.
+            if (declaration.overloaded_operator == token_kind::bad_token && !declaration.parameters.empty()) {
+                const auto& parameter = declaration.parameters[std::min(i, declaration.parameters.size() - 1)];
+                if (parameter.reference != caller.file.syntax.tree[call.arguments[i]].ref_prefix) return {};
+            }
             const auto* value = caller.file.expression_for(call.arguments[i]);
             if (!value || !conversion_to(value->type, signature->parameters[i].type)) return {};
         }

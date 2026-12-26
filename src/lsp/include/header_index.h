@@ -40,6 +40,9 @@ namespace jvav {
         header_index(std::span<const std::string> includes, std::string project, std::set<std::filesystem::path> directories, std::set<std::filesystem::path> nested);
         void invalidate(const std::filesystem::path& path);
         bool pending();
+        // Scheduling hint independent of workspace discovery. Only find()
+        // determines which headers are actually available to the caller.
+        static std::size_t standard_prefix_count(char initial);
         bool standard_cpp_import(std::string_view literal) const;
         std::vector<match> find(const std::filesystem::path& directory, std::string_view qualifier, std::string_view prefix, bool types_only, const accepts_receiver& accepts = {});
 

@@ -107,5 +107,5 @@ async fun main(): awaitable<int> {
     reject("""
 enum failure { bad }
 fun invoke(action: () -> void) { action() }
-fun main() { invoke { throw failure.bad } }
-""", "exception can escape from this closure")
+noexcept fun checked() { invoke { throw failure.bad } }
+""", "noexcept")

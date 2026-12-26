@@ -1,0 +1,477 @@
+namespace j_dfu
+
+import std.collections
+import std.type_traits
+import std.text.encoding
+
+enum codec_error { wrong_kind, out_of_range, missing_field, duplicate_field, invalid_value, unsupported_schema }
+enum node_kind { missing, boolean, integer, real, text, list, record }
+
+private class payload<T>(val value: T) {}
+
+/** A successful optional can itself be empty. Keep success separate from the payload. */
+class data_result<T> {
+    private val item: payload<T>?
+    private val message: () -> string
+
+    data_result(value: T) {
+        this.item = payload<T>(value)
+        this.message = { -> "" }
+    }
+    data_result(message: () -> string, failed: bool) {
+        this.item = null
+        this.message = message
+    }
+    fun isSuccess(): bool = item.has_value
+    fun isError(): bool = !item.has_value
+    fun result(): T? {
+        if (item == null) return null
+        return item!!.value
+    }
+    fun getOrThrow(): T {
+        if (item == null) throw codec_error.invalid_value
+        return item!!.value
+    }
+    fun error_message(): string {
+        val describe = this.message
+        return describe()
+    }
+    fun map<U>(transform: (T) -> U): data_result<U> {
+        if (item == null) return failure<U>(message)
+        return success<U>(transform(item!!.value))
+    }
+    fun flatMap<U>(transform: (T) -> data_result<U>): data_result<U> {
+        if (item == null) return failure<U>(message)
+        return transform(item!!.value)
+    }
+}
+
+fun success<T>(value: T): data_result<T> = data_result<T>(value)
+fun failure<T>(message: () -> string): data_result<T> = data_result<T>(message, true)
+
+/** Tree backend for translated codecs. Updates copy the field table and share unchanged children. */
+class dynamic_value(val kind: node_kind, private val text: string = "", private val integer: int64 = 0, private val real: double = 0.0, private val members: hash_map<string, dynamic_value>? = null, private val items: vector<dynamic_value>? = null) {
+    fun get(key: string): dynamic_value {
+        if (members == null) return dynamic_value(node_kind.missing)
+        return members!!.get(key) ?: dynamic_value(node_kind.missing)
+    }
+    fun entries(): hash_map<string, dynamic_value> {
+        if (members == null) throw codec_error.wrong_kind
+        return members!!
+    }
+    fun result(): dynamic_value? {
+        if (kind == node_kind.missing) return null
+        return this
+    }
+    fun require_record(): dynamic_value {
+        if (kind != node_kind.record) throw codec_error.wrong_kind
+        return this
+    }
+    fun elements(): vector<dynamic_value> {
+        if (items == null) throw codec_error.wrong_kind
+        return items!!
+    }
+    private fun except(key: string): hash_map<string, dynamic_value> {
+        val copy = hash_map<string, dynamic_value>()
+        if (members == null) throw codec_error.wrong_kind
+        for (entry in members!!) if (entry.first != key) discard copy.put(entry.first, entry.second)
+        return copy
+    }
+    fun set(key: string, value: dynamic_value): dynamic_value {
+        val copy = this.except(key)
+        discard copy.put(key, value)
+        return record_node(copy)
+    }
+    fun remove(key: string): dynamic_value = record_node(this.except(key))
+    fun update(key: string, transform: (dynamic_value) -> dynamic_value): dynamic_value {
+        val current = this.get(key)
+        if (current.kind == node_kind.missing) return this
+        return this.set(key, transform(current))
+    }
+    fun renameField(from: string, to: string): dynamic_value {
+        val current = this.get(from)
+        if (current.kind == node_kind.missing || from == to) return this
+        return this.remove(from).set(to, current)
+    }
+    fun emptyMap(): dynamic_value = record_node(hash_map<string, dynamic_value>())
+    fun emptyList(): dynamic_value = list_node(vector<dynamic_value>())
+    fun createString(value: string): dynamic_value = scalar_node(value)
+    fun createBoolean(value: bool): dynamic_value = scalar_node(value)
+    fun createInt(value: int): dynamic_value = scalar_node(value)
+    fun createLong(value: int64): dynamic_value = scalar_node(value)
+    fun createByte(value: int8): dynamic_value = scalar_node(value)
+    fun createShort(value: int16): dynamic_value = scalar_node(value)
+    fun createFloat(value: float): dynamic_value = scalar_node(value)
+    fun createDouble(value: double): dynamic_value = scalar_node(value)
+
+    fun scalar<T>(): T {
+        if constexpr (typeof(T) == typeof(string)) {
+            if (kind != node_kind.text) throw codec_error.wrong_kind
+            return text
+        } else if constexpr (typeof(T) == typeof(bool)) {
+            if (kind != node_kind.boolean) throw codec_error.wrong_kind
+            return integer != 0
+        } else if constexpr (is_integer<T>()) {
+            if (kind != node_kind.integer) throw codec_error.wrong_kind
+            if (integer < T.min_value || integer > T.max_value) throw codec_error.out_of_range
+            return integer as T
+        } else {
+            if (kind == node_kind.integer) return integer as T
+            if (kind != node_kind.real) throw codec_error.wrong_kind
+            return real as T
+        }
+    }
+    fun asString(fallback: string): string = (try? this.scalar<string>()) ?: fallback
+    fun asBoolean(fallback: bool): bool = (try? this.scalar<bool>()) ?: fallback
+    fun asInt(fallback: int): int = (try? this.scalar<int>()) ?: fallback
+    fun asLong(fallback: int64): int64 = (try? this.scalar<int64>()) ?: fallback
+    fun asByte(fallback: int8): int8 = (try? this.scalar<int8>()) ?: fallback
+    fun asShort(fallback: int16): int16 = (try? this.scalar<int16>()) ?: fallback
+    fun asFloat(fallback: float): float = (try? this.scalar<float>()) ?: fallback
+    fun asDouble(fallback: double): double = (try? this.scalar<double>()) ?: fallback
+    fun asString(): data_result<string> = this.read(primitive<string>())
+    fun asBoolean(): data_result<bool> = this.read(primitive<bool>())
+    fun read<T>(format: codec<T>): data_result<T> = format.parse(this)
+}
+
+fun record_node(fields: hash_map<string, dynamic_value>): dynamic_value = dynamic_value(node_kind.record, members: fields)
+fun list_node(items: vector<dynamic_value>): dynamic_value = dynamic_value(node_kind.list, items: items)
+fun scalar_node<T>(value: T): dynamic_value {
+    if constexpr (typeof(T) == typeof(string)) return dynamic_value(node_kind.text, text: value)
+    else if constexpr (typeof(T) == typeof(bool)) return dynamic_value(node_kind.boolean, integer: value ? 1 : 0)
+    else if constexpr (is_integer<T>()) return dynamic_value(node_kind.integer, integer: value as int64)
+    else return dynamic_value(node_kind.real, real: value as double)
+}
+
+class record_output {
+    private val fields = hash_map<string, dynamic_value>()
+    fun put(key: string, value: dynamic_value) {
+        if (fields.contains(key)) throw codec_error.duplicate_field
+        discard fields.put(key, value)
+    }
+    fun finish(): dynamic_value = record_node(fields)
+}
+
+interface any_codec {}
+interface any_map_codec {}
+interface decoder<out T> : any_codec { fun decode(node: dynamic_value): T }
+interface map_decoder<out T> : any_map_codec {
+    fun decode(node: dynamic_value): T
+    fun write_selected(out: record_output, value: object)
+}
+
+class codec<T>(private val read_value: (dynamic_value) -> T, private val write_value: (T) -> dynamic_value) : decoder<T> {
+    override fun decode(node: dynamic_value): T {
+        val read = this.read_value
+        return read(node)
+    }
+    fun encode(value: T): dynamic_value {
+        val write = this.write_value
+        return write(value)
+    }
+    fun parse(node: dynamic_value): data_result<T> {
+        try { return success<T>(this.decode(node)) }
+        catch (error: codec_error) { return failure<T>({ -> "Codec rejected the input" }) }
+    }
+    fun field(key: string): map_codec<T> {
+        val source = this
+        return map_codec<T>({ node ->
+            val child = node.get(key)
+            if (child.kind == node_kind.missing) throw codec_error.missing_field
+            source.decode(child)
+        }, { out, value -> out.put(key, source.encode(value)) })
+    }
+    fun optional_field(key: string, lenient: bool = false): map_codec<T?> {
+        val source = this
+        return map_codec<T?>({ node ->
+            val child = node.get(key)
+            if (child.kind == node_kind.missing) return null
+            try { return source.decode(child) }
+            catch (error: codec_error) {
+                if (lenient) return null
+                throw error
+            }
+        }, { out, value -> if (value.has_value) out.put(key, source.encode(value!!)) })
+    }
+    fun default_field(key: string, fallback: T, lenient: bool = false): map_codec<T> {
+        val source = this
+        return map_codec<T>({ node ->
+            val child = node.get(key)
+            if (child.kind == node_kind.missing) return fallback
+            try { return source.decode(child) }
+            catch (error: codec_error) {
+                if (lenient) return fallback
+                throw error
+            }
+        }, { out, value -> if (value != fallback) out.put(key, source.encode(value)) })
+    }
+    fun list_of(minimum: int = 0, maximum: int = 2147483647): codec<vector<T>> {
+        val source = this
+        return codec<vector<T>>({ node ->
+            val items = node.elements()
+            check_size(items.size(), minimum, maximum)
+            val values = vector<T>()
+            for (item in items) values.push_back(source.decode(item))
+            values
+        }, { values ->
+            check_size(values.size(), minimum, maximum)
+            val items = vector<dynamic_value>()
+            for (value in values) items.push_back(source.encode(value))
+            list_node(items)
+        })
+    }
+    fun xmap<U>(forward: (T) -> U, backward: (U) -> T): codec<U> {
+        val source = this
+        return codec<U>({ node -> forward(source.decode(node)) }, { value -> source.encode(backward(value)) })
+    }
+    fun dispatch_map<U>(tag: string, identify: (U) -> T, select: (T) -> map_decoder<U>): map_codec<U> {
+        val key = this
+        return map_codec<U>({ node ->
+            val id = key.decode(node.get(tag))
+            select(id).decode(node)
+        }, { out, value ->
+            val id = identify(value)
+            out.put(tag, key.encode(id))
+            select(id).write_selected(out, value)
+        })
+    }
+    fun with_alternative(other: decoder<T>): codec<T> {
+        val primary = this
+        return codec<T>({ node ->
+            try { return primary.decode(node) }
+            catch (error: codec_error) { return other.decode(node) }
+        }, { value -> primary.encode(value) })
+    }
+    fun validate(check: (T) -> data_result<T>): codec<T> {
+        val checked: (T) -> T = { value -> check(value).getOrThrow() }
+        return this.xmap<T>(checked, checked)
+    }
+}
+
+private fun check_size(count: usize, minimum: int, maximum: int) {
+    if (maximum < 0 || count > (maximum as usize) || (minimum > 0 && count < (minimum as usize))) throw codec_error.out_of_range
+}
+
+fun string_codec(minimum: int, maximum: int): codec<string> {
+    val check: (string) -> string = { value ->
+        check_size(encode_utf16(value).length / 2, minimum, maximum)
+        value
+    }
+    return primitive<string>().xmap<string>(check, check)
+}
+
+fun primitive<T>(): codec<T> = codec<T>({ node -> node.scalar<T>() }, { value -> scalar_node(value) })
+fun passthrough(): codec<dynamic_value> = codec<dynamic_value>({ node -> node }, { value -> value })
+fun range_codec<T>(minimum: T, maximum: T): codec<T> {
+    val check: (T) -> T = { value ->
+        if (!(value >= minimum && value <= maximum)) throw codec_error.out_of_range
+        value
+    }
+    return primitive<T>().xmap<T>(check, check)
+}
+
+class map_codec<T>(private val read_record: (dynamic_value) -> T, private val write_record: (record_output, T) -> void) : map_decoder<T> {
+    override fun decode(node: dynamic_value): T {
+        val read = this.read_record
+        return read(node.require_record())
+    }
+    fun write(out: record_output, value: T) {
+        val emit = this.write_record
+        emit(out, value)
+    }
+    // A dispatch table selects a subtype. Check the value against that
+    // concrete codec before its getter is allowed to see the payload.
+    override fun write_selected(out: record_output, value: object) {
+        this.write(out, value as T)
+    }
+    fun codec_value(): codec<T> {
+        val source = this
+        return codec<T>({ node -> source.decode(node) }, { value ->
+            val out = record_output()
+            source.write(out, value)
+            out.finish()
+        })
+    }
+    fun xmap<U>(forward: (T) -> U, backward: (U) -> T): map_codec<U> {
+        val source = this
+        return map_codec<U>({ node -> forward(source.decode(node)) }, { out, value -> source.write(out, backward(value)) })
+    }
+    fun validate(check: (T) -> data_result<T>): map_codec<T> {
+        val checked: (T) -> T = { value -> check(value).getOrThrow() }
+        return this.xmap<T>(checked, checked)
+    }
+}
+
+fun unit_supplier<T>(create: () -> T): map_codec<T> = map_codec<T>({ node -> create() }, { out, value -> })
+fun unit_value<T>(value: T): map_codec<T> = unit_supplier<T>({ -> value })
+fun lazy_codec<T>(create: () -> codec<T>): codec<T> {
+    val cache = lazy_source<T>(create)
+    return codec<T>({ node -> cache.get().decode(node) }, { value -> cache.get().encode(value) })
+}
+private class lazy_source<T>(private val create: () -> codec<T>) {
+    private mut var cached: codec<T>? = null
+    fun get(): codec<T> {
+        if (cached == null) {
+            val build = this.create
+            cached = build()
+        }
+        return cached!!
+    }
+}
+
+/** The migration backend handles named roots whose entire payload is a dynamic remainder. */
+interface type_reference { fun typeName(): string }
+class named_type(private val name: () -> string) : type_reference {
+    override fun typeName(): string {
+        val read = this.name
+        return read()
+    }
+}
+class type_template(val operation: string, val name: string = "", val parts: vector<type_template> = vector<type_template>()) {
+    fun append(child: type_template): type_template {
+        parts.push_back(child)
+        return this
+    }
+}
+
+class schema(private val key: int, private val parent: schema?) {
+    private val registrations = hash_map<string, () -> type_template>()
+    private val recursive = hash_set<string>()
+    virtual fun registerEntities(context: schema): hash_map<string, () -> type_template> {
+        if (parent == null) return hash_map<string, () -> type_template>()
+        return parent!!.registerEntities(context)
+    }
+    virtual fun registerBlockEntities(context: schema): hash_map<string, () -> type_template> {
+        if (parent == null) return hash_map<string, () -> type_template>()
+        return parent!!.registerBlockEntities(context)
+    }
+    virtual fun registerTypes(context: schema, entities: hash_map<string, () -> type_template>, blocks: hash_map<string, () -> type_template>) {
+        if (parent != null) parent!!.registerTypes(context, entities, blocks)
+    }
+    fun registerSimple(table: hash_map<string, () -> type_template>, name: string) {
+        this.register(table, name, { -> type_template("remainder") })
+    }
+    fun register(table: hash_map<string, () -> type_template>, name: string, create: () -> type_template) {
+        discard table.put(name, create)
+    }
+    fun register_named(table: hash_map<string, () -> type_template>, name: string, create: (string) -> type_template) {
+        this.register(table, name, { -> create(name) })
+    }
+    fun registerType(recurs: bool, reference: type_reference, create: () -> type_template) {
+        val name = reference.typeName()
+        if (recurs) discard recursive.insert(name)
+        discard registrations.put(name, create)
+    }
+    fun resolveTemplate(name: string): type_template {
+        val entry = registrations.get(name)
+        if (entry == null) throw codec_error.unsupported_schema
+        val build = entry!!
+        return build()
+    }
+    fun id(name: string): type_template {
+        if (recursive.contains(name)) return type_template("reference", name)
+        return this.resolveTemplate(name)
+    }
+    fun initialize() {
+        this.registerTypes(this, this.registerEntities(this), this.registerBlockEntities(this))
+    }
+    fun getVersionKey(): int = key
+    fun getParent(): schema {
+        if (parent == null) throw codec_error.unsupported_schema
+        return parent!!
+    }
+    fun getType(reference: type_reference): type_template = type_template("root", reference.typeName())
+    fun getChoiceType(reference: type_reference, name: string): type_template = type_template("choice", name).append(this.getType(reference))
+}
+
+class rewrite_rule(private val transform: (string, dynamic_value) -> dynamic_value) {
+    fun apply(root: string, value: dynamic_value): dynamic_value {
+        val run = this.transform
+        return run(root, value)
+    }
+    fun then(next: rewrite_rule): rewrite_rule {
+        val first = this
+        return rewrite_rule({ root, value -> next.apply(root, first.apply(root, value)) })
+    }
+}
+
+fun identity_rule(): rewrite_rule = rewrite_rule({ root, value -> value })
+fun sequence_rules(steps: vector<rewrite_rule>): rewrite_rule {
+    var rule = identity_rule()
+    for (step in steps) rule = rule.then(step)
+    return rule
+}
+
+abstract class data_fix(private val output: schema, private val changes_type: bool) {
+    fun getVersionKey(): int = output.getVersionKey()
+    protected fun getInputSchema(): schema = changes_type ? output.getParent() : output
+    protected fun getOutputSchema(): schema = output
+    protected abstract fun makeRule(): rewrite_rule
+    private mut var rule: rewrite_rule? = null
+    fun getRule(): rewrite_rule {
+        if (rule == null) rule = this.makeRule()
+        return rule!!
+    }
+    protected fun writeFixAndRead(label: string, input: type_template, target: type_template, change: (dynamic_value) -> dynamic_value): rewrite_rule {
+        if (input.operation != "root" || target.operation != "root" || input.name != target.name) throw codec_error.unsupported_schema
+        return rewrite_rule({ root, value -> root == input.name ? change(value) : value })
+    }
+    protected fun fixTypeEverywhereTyped(label: string, input: type_template, change: (dynamic_value) -> dynamic_value): rewrite_rule =
+        this.writeFixAndRead(label, input, input, change)
+    protected fun fixTypeEverywhereTyped(label: string, input: type_template, target: type_template, change: (dynamic_value) -> dynamic_value): rewrite_rule =
+        this.writeFixAndRead(label, input, target, change)
+}
+
+/** Fixes must be registered in schema-key order. Version arguments are major versions. */
+class data_fixer(private val schemas: vector<schema>, private val fixes: vector<data_fix>) {
+    fun getSchema(key: int): schema {
+        var found: schema? = null
+        for (entry in schemas) {
+            if (entry.getVersionKey() > key) break
+            found = entry
+        }
+        if (found == null) throw codec_error.unsupported_schema
+        return found!!
+    }
+    fun update(reference: type_reference, input: dynamic_value, from: int, to: int): dynamic_value {
+        if (from >= to) return input
+        val root = reference.typeName()
+        var value = input
+        var previous = -1
+        for (fix in fixes) {
+            val key = fix.getVersionKey()
+            if (key < previous) throw codec_error.unsupported_schema
+            previous = key
+            if (key > from * 10 && key <= to * 10) value = fix.getRule().apply(root, value)
+        }
+        return value
+    }
+}
+
+fun update_remainder(value: dynamic_value, change: (dynamic_value) -> dynamic_value): dynamic_value = change(value)
+
+class record_field<O, F>(private val format: map_codec<F>, private val getter: (O) -> F) {
+    fun read(node: dynamic_value): F = format.decode(node)
+    fun write(out: record_output, value: O) {
+        val extract = this.getter
+        format.write(out, extract(value))
+    }
+}
+
+fun unbounded_map<K, V>(keys: codec<K>, values: codec<V>): codec<hash_map<K, V>> {
+    return codec<hash_map<K, V>>({ node ->
+        val result = hash_map<K, V>()
+        for (entry in node.entries()) {
+            val key = keys.decode(scalar_node(entry.first))
+            if (result.contains(key)) throw codec_error.duplicate_field
+            discard result.put(key, values.decode(entry.second))
+        }
+        result
+    }, { input ->
+        val out = record_output()
+        for (entry in input) out.put(keys.encode(entry.first).scalar<string>(), values.encode(entry.second))
+        out.finish()
+    })
+}
+
+fun resolve_reference(reference: type_reference, context: schema): type_template = context.id(reference.typeName())

@@ -177,15 +177,21 @@ private fun matrix_row(out: span<uint32>, rho: span<view uint8>, row: usize, v: 
         x.absorb_byte(row as uint8)
         x.finish()
         val a = v.subspan(256 * column, 256)
+        // Each 168-byte SHAKE128 block contains 56 complete samples.
+        // Rejection and the number of blocks depend only on the public matrix.
+        val lanes = span<uint64>(x.lanes)
         var j: usize = 0
         while (j < 256) {
-            val lo = x.next_byte() as uint32
-            val mid = x.next_byte() as uint32
-            val hi = x.next_byte() as uint32 & 127
-            val r = lo | (mid << 8) | (hi << 16)
-            if (r < mldsa_q) {
-                out[j] = add(out[j], mul(a[j], r))
-                j += 1
+            keccak_f1600(lanes)
+            for (var i: usize = 0; i < 168 && j < 256; i += 3) {
+                val shift = 8 * (i & 7)
+                var r = lanes[i >> 3] >> shift
+                if (shift > 40) r |= lanes[(i >> 3) + 1] << (64 - shift)
+                val sample = r as uint32 & 0x7fffff
+                if (sample < mldsa_q) {
+                    out[j] = add(out[j], mul(a[j], sample))
+                    j += 1
+                }
             }
         }
     }

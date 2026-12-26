@@ -1,0 +1,61 @@
+namespace std.io
+
+import std.io.compression
+import std.memory.buffer
+import std.concurrency.async
+
+private async fun drain_encoded_async<Output>(output: Output, buffer: encoding_buffer): awaitable<int> {
+    while (buffer.pending() != 0) {
+        val part = await output.write_some_async(buffer.data, buffer.offset, buffer.pending())
+        val error = buffer.advance(part.bytes, part.error)
+        if (error != 0) return error
+    }
+    return 0
+}
+
+private async fun encode_async<Output>(output: Output, buffer: encoding_buffer, data: byte_array, offset: usize, count: usize): awaitable<async_io_result> {
+    if (!buffer.available(false) || offset > data.length || count > data.length - offset) return async_io_result(0, -1)
+    val operation = compression_operation(buffer.gate)
+    while (count != 0) {
+        val error = await drain_encoded_async(output, buffer)
+        if (error != 0) return async_io_result(0, error)
+        val part = buffer.encode(data.bytes.subspan(offset, count), false)
+        if (part.error != 0) return async_io_result(part.bytes, part.error)
+        if (part.bytes != 0) return async_io_result(part.bytes, await drain_encoded_async(output, buffer))
+    }
+    return async_io_result(0, 0)
+}
+
+private async fun finish_encoded_async<Output>(output: Output, buffer: encoding_buffer) {
+    if (!buffer.available(true)) throw stream_error.write_failed
+    buffer.begin_finish()
+    val operation = compression_operation(buffer.gate)
+    while (true) {
+        if ((await drain_encoded_async(output, buffer)) != 0) throw stream_error.write_failed
+        if (buffer.complete()) return
+        val part = buffer.encode(buffer.data.bytes.subspan(0, 0), true)
+        if (part.error != 0) throw compression_error.codec_failure
+    }
+}
+
+private async fun decode_async<Input>(input: Input, buffer: decoding_buffer, data: byte_array, offset: usize, count: usize): awaitable<async_io_result> {
+    if (buffer.gate.busy || offset > data.length || count > data.length - offset) return async_io_result(0, -1)
+    if (count == 0) return async_io_result(0, 0)
+    val operation = compression_operation(buffer.gate)
+    while (true) {
+        if (buffer.refill()) {
+            val received = await input.read_some_async(buffer.data, 0, buffer.data.length)
+            buffer.accept(received.bytes, received.error)
+        }
+        val part = buffer.decode(data.writable.subspan(offset, count))
+        if (part.bytes != 0 || part.error != 0 || buffer.status == compression_status.finished) return async_io_result(part.bytes, part.error)
+    }
+}
+
+fun compression_output_stream<Output>.write_some_async<Output>(data: byte_array, offset: usize, count: usize): awaitable<async_io_result> =
+    encode_async(this.output, this.buffer, data, offset, count)
+
+fun compression_output_stream<Output>.finish_async<Output>(): awaitable<void> = finish_encoded_async(this.output, this.buffer)
+
+fun decompression_input_stream<Input>.read_some_async<Input>(data: byte_array, offset: usize, count: usize): awaitable<async_io_result> =
+    decode_async(this.input, this.buffer, data, offset, count)

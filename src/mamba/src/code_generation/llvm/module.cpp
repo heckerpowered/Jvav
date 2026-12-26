@@ -223,7 +223,7 @@ namespace mamba::codegen {
                     const auto parameters = compilation.runtime_parameters(id);
                     const auto& signature = std::get<function_symbol>(compilation[id].value);
                     if (!signature.coroutine_method.empty()) {
-                        emit_coroutine_method(function, compilation, signature);
+                        function_emitter(function, compilation, body, globals, assembly).emit_coroutine_method(signature);
                         continue;
                     }
                     if (declaration->resumable()) {

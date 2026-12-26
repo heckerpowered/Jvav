@@ -180,6 +180,10 @@ namespace mamba {
             }
         }
         if (pending.empty()) return {};
+        // A transitive stream dependency must not inject argument capture
+        // into unrelated programs or the native exception reporter.
+        const bool environment = !provided.contains("std.detail.native") &&
+            (std::ranges::find(pending, "std.system") != pending.end() || std::ranges::find(pending, "std.io.terminal") != pending.end());
 
         std::multimap<std::string, library_source> modules;
         for (const auto& file : all_library_sources()) {
@@ -194,6 +198,7 @@ namespace mamba {
             const auto [begin, end] = modules.equal_range(*name);
             for (auto it = begin; it != end; ++it) {
                 const auto& file = it->second;
+                if (!environment && std::string_view(file.path) == "stdlib/system/environment.jvav") continue;
                 // A specialization shared by two modules must not pull in
                 // the other module's native dependencies on its own.
                 if (std::string_view(file.path).ends_with(".extension.jvav")) {

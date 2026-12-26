@@ -1,0 +1,151 @@
+namespace j_path
+
+import std.collections
+import std.io.filesystem
+import std.io.filesystem.syntax
+import std.system
+
+enum path_failure { invalid_path, invalid_range, incompatible_roots }
+
+private fun root_length(text: string_view): usize {
+    if (text.empty()) return 0
+    if (drive(text)) return text.size() > 2 && separator(text[2]) ? 3 : 2
+    return separator(text[0]) ? unc_root(text) : 0
+}
+
+/** Collapse repeated separators without interpreting dot components. */
+fun from_text(text: string): path {
+    for (var i: usize = 0; i < text.size(); i += 1)
+        if (text[i] == 0) throw path_failure.invalid_path
+    val limit = root_length(text)
+    if (limit > text.size()) throw path_failure.invalid_path
+    var result = path(text.slice(0, limit))
+    var index = limit
+    while (index < text.size()) {
+        if (separator(text[index])) {
+            index += 1
+            continue
+        }
+        val start = index
+        while (index < text.size() && !separator(text[index])) index += 1
+        result = result / text.slice(start, index)
+    }
+    return result
+}
+
+fun of_parts(first: string, more: vector<string>): path {
+    var text = first
+    for (part in more) {
+        if (part.empty()) continue
+        if (!text.empty()) text = text + slash()
+        text = text + part
+    }
+    return from_text(text)
+}
+
+fun names(input: path): vector<path> {
+    val parts = vector<path>()
+    val text = input.text
+    if (text.empty()) parts.push_back(input)
+    var index = root_length(text)
+    while (index < text.size()) {
+        if (separator(text[index])) {
+            index += 1
+            continue
+        }
+        val start = index
+        while (index < text.size() && !separator(text[index])) index += 1
+        parts.push_back(path(text.slice(start, index)))
+    }
+    return parts
+}
+
+fun root(input: path): path? {
+    val count = root_length(input.text)
+    if (count == 0) return null
+    return path(input.text.slice(0, count))
+}
+fun file_name(input: path): path? {
+    if (input.text.empty()) return input
+    if (input.name.empty()) return null
+    return path(input.name)
+}
+fun parent(input: path): path? {
+    if (input.name.empty() || input.name == input.text) return null
+    return path(input.parent)
+}
+fun name_at(input: path, index: int): path {
+    val parts = names(input)
+    if (index < 0 || (index as usize) >= parts.size()) throw path_failure.invalid_range
+    return parts[index as usize]
+}
+fun subpath(input: path, start: int, end: int): path {
+    val parts = names(input)
+    if (start < 0 || end <= start || (end as usize) > parts.size()) throw path_failure.invalid_range
+    var result = path("")
+    for (var i = start; i < end; i += 1) result = result / parts[i as usize]
+    return result
+}
+
+fun normalize(input: path): path {
+    val result = input.normalize()
+    if (result.text == ".") return path("")
+    return result
+}
+fun absolute(input: path): path {
+    if (input.is_absolute()) return input
+    if (root_length(input.text) != 0) throw path_failure.incompatible_roots
+    return environment.current_directory / input
+}
+fun resolve(input: path, child: path): path {
+    if (child.is_absolute()) return child
+    if (root_length(child.text) != 0) throw path_failure.incompatible_roots
+    return input / child
+}
+fun sibling(input: path, child: path): path {
+    val base = parent(input)
+    if (base == null) return child
+    return resolve(base!!, child)
+}
+fun relative(input: path, target: path): path {
+    val a = root(input)
+    val b = root(target)
+    if (a.has_value != b.has_value || (a.has_value && a!!.text != b!!.text)) throw path_failure.incompatible_roots
+    if (input.text.empty()) return target
+    val left = names(normalize(input))
+    val right = names(normalize(target))
+    var common: usize = 0
+    while (common < left.size() && common < right.size() && left[common].text == right[common].text) common += 1
+    var result = path("")
+    for (var i = common; i < left.size(); i += 1) {
+        if (left[i].text == "..") throw path_failure.incompatible_roots
+        if (!left[i].text.empty()) result = result / ".."
+    }
+    for (var i = common; i < right.size(); i += 1) result = result / right[i]
+    return result
+}
+
+fun matches(input: path, part: path, suffix: bool): bool {
+    val a = root(input)
+    val b = root(part)
+    if (b.has_value && (!a.has_value || a!!.text != b!!.text)) return false
+    if (!suffix && a.has_value != b.has_value) return false
+    val full = names(input)
+    val wanted = names(part)
+    if (full.size() < wanted.size()) return false
+    val offset = suffix ? full.size() - wanted.size() : 0
+    if (b.has_value && offset != 0) return false
+    for (var i: usize = 0; i < wanted.size(); i += 1)
+        if (full[offset + i].text != wanted[i].text) return false
+    return true
+}
+
+fun equal(a: path, b: path?): bool = b.has_value && a.text == b!!.text
+fun create_directories(input: path): path {
+    directory.create(input.text)
+    return input
+}
+fun write_string(input: path, text: string): path {
+    input.write_text(text)
+    return input
+}

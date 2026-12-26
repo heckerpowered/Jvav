@@ -39,3 +39,23 @@ unsafe noexcept fun prepare_socket(fd: uintptr): int {
 unsafe noexcept fun accept_socket(fd: uintptr): isize {
     unsafe { return __syscall3(accept_number, fd, 0, 0) }
 }
+
+constexpr val dont_wait: usize = 128
+constexpr val nonblocking: int = 4
+constexpr val in_progress: int = 36
+constexpr val socket_error_option: int = 4103
+
+// A large Darwin send can still wait for buffer space with MSG_DONTWAIT
+// alone. Set O_NONBLOCK for this syscall and restore the caller's flags.
+unsafe noexcept fun send_nonblocking(handle: uintptr, data: view uint8*, count: usize, sent: usize*): int {
+    unsafe {
+        val flags = __syscall3(fcntl_number, handle, 3, 0)
+        if (flags < 0) return -flags as int
+        val set = __syscall3(fcntl_number, handle, 4, flags as uintptr | nonblocking as uintptr)
+        if (set < 0) return -set as int
+        val status = jvav_tcp_write(handle, data, count, sent, dont_wait)
+        val restored = __syscall3(fcntl_number, handle, 4, flags as uintptr)
+        if (restored < 0) return -restored as int
+        return status
+    }
+}

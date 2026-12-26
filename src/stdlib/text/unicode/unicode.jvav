@@ -1,0 +1,215 @@
+namespace std.text.unicode
+
+import std.text.unicode.data
+import std.text.utf8
+import std.memory
+import std.memory.buffer
+import std.collections
+import std.runtime
+
+enum normalization_form { nfc, nfd, nfkc, nfkd }
+
+// The generated tables use fixed-width hexadecimal records so lookup does
+// not allocate and does not depend on the target's byte order.
+private fun number(table: string_view, start: usize, width: usize): int {
+    var result = 0
+    for (var i = start; i < start + width && i < table.size(); i += 1) {
+        val digit = table[i] as int
+        result = result * 16 + (digit < 97 ? digit - 48 : digit - 87)
+    }
+    return result
+}
+
+private fun locate(table: string_view, width: usize, key: int): usize {
+    var first: usize = 0
+    var end = table.size() / width
+    while (first < end) {
+        val mid = (first + end) / 2
+        if (number(table, mid * width, 6) <= key) first = mid + 1
+        else end = mid
+    }
+    return first == 0 ? 0 : (first - 1) * width
+}
+
+private fun attributes(cp: int): int {
+    if (cp >= 32 && cp < 127) return 0
+    val table = properties()
+    return number(table, locate(table, 10, cp) + 6, 4)
+}
+
+private fun combine(left: int, right: int): int {
+    // Hangul L + V and LV + T have algorithmic mappings.
+    if (left >= 0x1100 && left < 0x1113 && right >= 0x1161 && right < 0x1176) return 0xac00 + ((left - 0x1100) * 21 + right - 0x1161) * 28
+    if (left >= 0xac00 && left < 0xd7a4 && (left - 0xac00) % 28 == 0 && right > 0x11a7 && right < 0x11c3) return left + right - 0x11a7
+    if (right < 128) return -1
+    val table = compositions()
+    var first: usize = 0
+    var end = table.size() / 18
+    while (first < end) {
+        val mid = (first + end) / 2
+        val a = number(table, mid * 18, 6)
+        val b = number(table, mid * 18 + 6, 6)
+        if (a == left && b == right) return number(table, mid * 18 + 12, 6)
+        if (a < left || (a == left && b < right)) first = mid + 1
+        else end = mid
+    }
+    return -1
+}
+
+class normalization_buffer(val compatibility: bool) {
+    private val points = vector<int>()
+    private val classes = vector<int>()
+
+    private fun append(cp: int) {
+        this.points.push_back(cp)
+        this.classes.push_back(attributes(cp) >> 8)
+    }
+
+    fun expand(cp: int) {
+        if (cp < 128) {
+            this.append(cp)
+            return
+        }
+        if (cp >= 0xac00 && cp < 0xd7a4) {
+            val syllable = cp - 0xac00
+            this.append(0x1100 + syllable / 588)
+            this.append(0x1161 + (syllable % 588) / 28)
+            if (syllable % 28 != 0) this.append(0x11a7 + syllable % 28)
+            return
+        }
+        val table = decompositions()
+        val at = locate(table, 14, cp)
+        val flags = number(table, at + 12, 2)
+        if (number(table, at, 6) != cp || (flags >= 128 && !this.compatibility)) {
+            this.append(cp)
+            return
+        }
+        val start = number(table, at + 6, 6) as usize
+        for (var i: usize = 0; i < (flags & 127) as usize; i += 1) this.expand(number(scalars(), (start + i) * 6, 6))
+    }
+
+    // Stable counting sort only for out-of-order runs of combining marks.
+    private fun order(first: usize, end: usize) {
+        var storage: usize[256] = {}
+        val offsets = span<usize>(storage)
+        for (var i = first; i < end; i += 1) offsets[this.classes[i] as usize] += 1
+        var index: usize = 0
+        for (var i: usize = 0; i < 256; i += 1) {
+            val count = offsets[i]
+            offsets[i] = index
+            index += count
+        }
+        val sorted = vector<int>()
+        sorted.reserve(end - first)
+        for (var i = first; i < end; i += 1) sorted.push_back(0)
+        for (var i = first; i < end; i += 1) {
+            val cls = this.classes[i] as usize
+            sorted[offsets[cls]] = this.points[i]
+            offsets[cls] += 1
+        }
+        for (var i = first; i < end; i += 1) {
+            this.points[i] = sorted[i - first]
+            this.classes[i] = attributes(this.points[i]) >> 8
+        }
+    }
+
+    fun finish(compose: bool): string {
+        var i: usize = 0
+        while (i < this.points.size()) {
+            if (this.classes[i] == 0) i += 1
+            val first = i
+            var previous = 0
+            var ordered = true
+            while (i < this.points.size() && this.classes[i] != 0) {
+                if (this.classes[i] < previous) ordered = false
+                previous = this.classes[i]
+                i += 1
+            }
+            if (!ordered) this.order(first, i)
+        }
+        var used: usize = 0
+        var starter: usize = usize.max_value
+        var last = 0
+        for (var j: usize = 0; j < this.points.size(); j += 1) {
+            val cp = this.points[j]
+            val cls = this.classes[j]
+            if (compose && starter != usize.max_value && (last == 0 || last < cls)) {
+                val merged = combine(this.points[starter], cp)
+                if (merged >= 0) {
+                    this.points[starter] = merged
+                    continue
+                }
+            }
+            if (cls == 0) starter = used
+            last = cls
+            this.points[used] = cp
+            used += 1
+        }
+        val bytes = byte_array(used * 4)
+        var size: usize = 0
+        for (var j: usize = 0; j < used; j += 1) size += encode_scalar(bytes.writable.subspan(size, 4), this.points[j] as uint32)
+        return byte_array.copy_from(bytes.bytes.subspan(0, size)).as_string()
+    }
+}
+
+/** Normalize UTF-8 using Unicode 17.0. NFC is the default. Compatibility
+ * forms also fold distinctions such as full-width and ligature forms. */
+fun normalize(text: string_view, form: normalization_form = normalization_form.nfc): string {
+    val buffer = normalization_buffer(form == normalization_form.nfkc || form == normalization_form.nfkd)
+    for (point in code_points(text)) buffer.expand(point as int)
+    return buffer.finish(form == normalization_form.nfc || form == normalization_form.nfkc)
+}
+
+private fun control(kind: int): bool = kind == 1 || kind == 2 || kind == 5
+
+// Extended grapheme cluster boundaries, UAX #29. Property values follow
+// ICU's Grapheme_Cluster_Break and Indic_Conjunct_Break enumerations.
+private fun joined(left: int, next: int, regional: int, pictographic_join: bool, conjunct: int): bool {
+    val right = next & 31
+    if (left == 2 && right == 5) return true
+    if (control(left) || control(right)) return false
+    if (left == 4 && (right == 4 || right == 9 || right == 6 || right == 7)) return true
+    if ((left == 6 || left == 9) && (right == 9 || right == 8)) return true
+    if ((left == 7 || left == 8) && right == 8) return true
+    if (right == 3 || right == 17 || right == 10 || left == 11) return true
+    if (conjunct == 2 && ((next >> 5) & 3) == 1) return true
+    if (pictographic_join && (next & 128) != 0) return true
+    return right == 12 && regional % 2 == 1
+}
+
+struct grapheme_iterator(private val text: string) {
+    private var offset: usize = 0
+    view fun has_next(): bool = this.offset < this.text.size()
+
+    mut fun next(): string {
+        val start = this.offset
+        var left = 0
+        var regional = 0
+        var conjunct = 0
+        var pictographic = false
+        var join = false
+        while (this.offset < this.text.size()) {
+            val cp = code_point_at(this.text, this.offset) ?: fastfail()
+            val info = attributes(cp as int)
+            if (this.offset != start && !joined(left, info, regional, join, conjunct)) break
+            left = info & 31
+            regional = left == 12 ? regional + 1 : 0
+            join = left == 17 && pictographic
+            if (left != 3) pictographic = (info & 128) != 0
+            val indic = (info >> 5) & 3
+            if (indic == 0) conjunct = 0
+            else if (indic == 1) conjunct = 1
+            else if (indic == 3 && conjunct != 0) conjunct = 2
+            this.offset += 1
+            while (this.offset < this.text.size() && !this.text.is_boundary(this.offset)) this.offset += 1
+        }
+        return string(this.text.slice(start, this.offset))
+    }
+}
+
+struct grapheme_range(private val text: string) {
+    fun iterator(): grapheme_iterator = grapheme_iterator(this.text)
+}
+
+/** Traverse extended grapheme clusters of a snapshot. Each result owns its UTF-8 bytes. */
+fun graphemes(text: string_view): grapheme_range = grapheme_range(string(text))

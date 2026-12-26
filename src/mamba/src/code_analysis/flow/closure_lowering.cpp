@@ -116,6 +116,7 @@ namespace mamba::detail {
             // operations retain and release captured handles together.
             void unpack(node_id value, type_symbol type, std::vector<node_id>& fields, unsigned& next, const alternative& body) {
                 if (!is_struct_type(type) || context.declarations.indirect_result(type)) {
+                    if (context.declarations.indirect_result(type)) file.expressions[value.index]->transfer = value_transfer::copy;
                     fields[body.fields.at(next++)] = value;
                     return;
                 }
@@ -126,9 +127,11 @@ namespace mamba::detail {
             node_id pack(symbol_id record, type_symbol storage, type_symbol type, unsigned& next, const alternative& body) {
                 if (!is_struct_type(type) || context.declarations.indirect_result(type)) {
                     const auto value = name(record, storage);
-                    if (body.producer.source_record == error) return field(value, storage, body.fields.at(next++));
-                    const auto snapshot = field(value, storage, body.fields.front());
-                    return field(snapshot, body.producer.source_record, next++);
+                    const auto input = body.producer.source_record == error
+                        ? field(value, storage, body.fields.at(next++))
+                        : field(field(value, storage, body.fields.front()), body.producer.source_record, next++);
+                    if (context.declarations.indirect_result(type)) file.expressions[input.index]->transfer = value_transfer::copy;
+                    return input;
                 }
                 std::vector<node_id> args;
                 for (const auto& [field, part] : context.declarations.native_definition(type).fields)
@@ -249,7 +252,14 @@ namespace mamba::detail {
                 for (auto [i, slot] : slots.values) {
                     if (layouts[slot].type == error) continue;
                     auto& value = *file.expressions[i];
+                    const auto original = value.type;
                     value.type = lowered_type(slot, value.type);
+                    // Lifetime binding saw a function pointer. After specialization
+                    // a by-value read must copy the owning environment. Borrowed
+                    // invocations still use the original address.
+                    if (original != value.type && value.transfer == value_transfer::none && context.declarations.indirect_result(value.type) &&
+                        std::holds_alternative<name_expression>(file.syntax.tree.nodes[i].value))
+                        value.transfer = value_transfer::copy;
                     value.narrowed_from = lowered_type(slot, value.narrowed_from);
                     value.conversion_target = lowered_type(slot, value.conversion_target);
                     if (value.conversion == implicit_conversion::interface_wrap) context.erased_types.insert(value.type);
@@ -284,7 +294,12 @@ namespace mamba::detail {
                     unsigned next = 0;
                     for (const auto& input : captures(body)) {
                         const auto type = capture_type(input);
-                        build.unpack(build.capture(input.source, type), type, args, next, body);
+                        const auto value = build.capture(input.source, type);
+                        if (std::get<parameter_symbol>(context[input.parameter].value).reference) {
+                            const auto pointer = pointer_to(type);
+                            const auto address = build.append(unary_expression{ token_kind::ampersand, value }, bound_expression{ pointer, value_category::prvalue, {}, bound_operator{ token_kind::ampersand, type, pointer } });
+                            build.unpack(address, pointer, args, next, body);
+                        } else build.unpack(value, type, args, next, body);
                     }
                 }
                 for (unsigned i = 0; i < args.size(); ++i)
@@ -315,8 +330,25 @@ namespace mamba::detail {
                     syntax.push_back({ site, {} });
                 };
                 parameter("environment", storage.type);
+                // Invocation reads the capture record. Consuming a shallow
+                // copy would release handles still owned by the closure.
+                if (context.declarations.indirect_result(storage.type))
+                    std::get<parameter_symbol>(file.symbols[parameters.front().index].value).borrow = borrow_kind::view;
                 for (key i = 0; i < type.parameters.size(); ++i)
                     parameter("arg" + std::to_string(i), component(slot, i + 1, type.parameters[i]));
+
+                // A concrete closure can borrow an argument for this call.
+                // Preserve the reference ABI through the synthesized thunk.
+                if (storage.cases.size() == 1) {
+                    const auto& fn = std::get<function_symbol>(context[storage.cases.front().producer.function].value);
+                    for (key i = 0; i < type.parameters.size() && i < fn.parameters.size(); ++i) {
+                        const auto& input = std::get<parameter_symbol>(context[fn.parameters[i]].value);
+                        if (!input.reference) continue;
+                        auto& forwarded = std::get<parameter_symbol>(file.symbols[parameters[i + 1].index].value);
+                        forwarded.reference = true;
+                        forwarded.borrow = input.borrow;
+                    }
+                }
 
                 // Evaluate the callable once, before the user arguments, then
                 // select the body. A single possible body needs no selector.
@@ -332,8 +364,14 @@ namespace mamba::detail {
                     for (auto param : std::span(parameters).subspan(1))
                         args.push_back(build.name(param, std::get<parameter_symbol>(context[param].value).type));
                     unsigned next = 0;
-                    for (const auto& input : captures(body))
-                        args.push_back(build.pack(record, storage.type, capture_type(input), next, body));
+                    for (const auto& input : captures(body)) {
+                        const auto type = capture_type(input);
+                        if (std::get<parameter_symbol>(context[input.parameter].value).reference) {
+                            const auto pointer = pointer_to(type);
+                            const auto address = build.pack(record, storage.type, pointer, next, body);
+                            args.push_back(build.append(unary_expression{ token_kind::star, address }, bound_expression{ type, value_category::lvalue, {}, bound_operator{ token_kind::star, pointer, type } }));
+                        } else args.push_back(build.pack(record, storage.type, type, next, body));
+                    }
                     const auto exit = build.invoke(body.producer.function, std::move(args), result);
                     statements.push_back(test ? build.append(if_statement{ *test, exit, {} }) : exit);
                 }
@@ -382,7 +420,14 @@ namespace mamba::detail {
                 // The managed hosts do not accept raw code addresses. Give
                 // ordinary functions a selector before packing larger values.
                 std::vector<key> order;
-                if (target == closure_target::managed) order = plan.captureless;
+                for (auto slot : plan.captureless) {
+                    const auto& family = plan.families[slot];
+                    // Preserve raw addresses for ordinary nonthrowing functions.
+                    // Throwing lambdas need the dispatcher even without captures.
+                    if (target == closure_target::managed || std::ranges::any_of(family.producers, [&](const auto& producer) {
+                        return !std::get<function_symbol>(context[producer.function].value).is_noexcept();
+                    })) order.push_back(slot);
+                }
                 order.insert(order.end(), plan.order.begin(), plan.order.end());
                 for (const auto slot : order) layout(slot);
                 for (key f = 0; f < context.files.size(); ++f) specialize(f);

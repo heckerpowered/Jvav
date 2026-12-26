@@ -337,18 +337,25 @@ namespace jvav {
             const auto symbol = unit.symbol_for(node);
             if (const auto* block = std::get_if<block_statement>(&v)) {
                 // Reconstruct an iterable loop from its cursor and while body.
-                if (block->statements.size() == 2) {
-                    const auto* local = std::get_if<variable_declaration>(&tree[block->statements.front()].value);
+                if (block->statements.size() == 2 || block->statements.size() == 3) {
+                    const auto* local = std::get_if<variable_declaration>(&tree[block->statements[block->statements.size() - 2]].value);
                     const auto* cursor = local && local->name.text(text) == "for" ? std::get_if<call_expression>(&tree[local->initializer].value) : nullptr;
-                    if (cursor && (cursor->protocol_member == "async_iterator" || cursor->protocol_member == "iterator")) {
+                    if (cursor && (cursor->protocol_member == "async_iterator" || cursor->protocol_member == "iterator" ||
+                                   cursor->protocol_member == "ref_iterator" || cursor->protocol_member == "move_iterator" ||
+                                   cursor->protocol_member == "async_move_iterator")) {
                         const auto& loop = std::get<while_statement>(tree[block->statements.back()].value);
                         const auto& visit = std::get<block_statement>(tree[loop.body].value).statements;
                         const auto& item = std::get<variable_declaration>(tree[visit.front()].value);
                         const auto binding = item.name.text(text);
-                        out += cursor->protocol_member == "async_iterator" ? "for await (" : "for (";
+                        out += cursor->protocol_member.starts_with("async_") ? "for await (" : "for (";
+                        if (item.explicit_alias) out += item.keyword == token_kind::var_keyword ? "mut ref " : "ref ";
+                        else if (cursor->protocol_member.ends_with("move_iterator")) out += "move ";
                         out += binding;
                         out += " in ";
-                        print(cursor->arguments.front());
+                        if (block->statements.size() == 3) {
+                            out += "move ";
+                            print(std::get<variable_declaration>(tree[block->statements.front()].value).initializer);
+                        } else print(cursor->arguments.front());
                         out += ") ";
                         if (binding.starts_with('(') || binding.starts_with('[')) print(std::get<block_statement>(tree[visit.back()].value).statements.back());
                         else print(visit.back());

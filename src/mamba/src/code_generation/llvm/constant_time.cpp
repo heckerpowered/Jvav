@@ -1,21 +1,36 @@
+#include "crypto.h"
 #include <code_generation/llvm/constant_time.h>
 #include <messages.h>
 
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/SmallVector.h>
+#include <llvm/Analysis/AssumptionCache.h>
+#include <llvm/Analysis/LoopInfo.h>
+#include <llvm/Analysis/ScalarEvolution.h>
+#include <llvm/Analysis/TargetLibraryInfo.h>
+#include <llvm/Analysis/TargetTransformInfo.h>
 #include <llvm/CodeGen/MachineFunctionPass.h>
 #include <llvm/CodeGen/TargetInstrInfo.h>
 #include <llvm/CodeGen/TargetSubtargetInfo.h>
 #include <llvm/Config/llvm-config.h>
 #include <llvm/IR/Constants.h>
+#include <llvm/IR/Dominators.h>
 #include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Intrinsics.h>
+#include <llvm/IR/IntrinsicsAArch64.h>
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/Module.h>
+#include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/CodeGen.h>
 #include <llvm/Target/TargetMachine.h>
+#include <llvm/Transforms/Scalar/SROA.h>
+#include <llvm/Transforms/Utils/Cloning.h>
+#include <llvm/Transforms/Utils/Local.h>
+#include <llvm/Transforms/Utils/LoopUtils.h>
+#include <llvm/Transforms/Utils/PromoteMemToReg.h>
+#include <llvm/Transforms/Utils/UnrollLoop.h>
 
 #include <algorithm>
 #include <set>
@@ -25,6 +40,35 @@ namespace mamba::codegen {
     namespace {
         bool checked(const llvm::Function& fn) {
             return !fn.isDeclaration() && fn.hasFnAttribute("jvav.constant_time");
+        }
+
+        // Integer multiply is never enabled for ordinary checked functions.
+        // Only compiler-generated AArch64 kernels can use it. Require direct
+        // calls with no instruction separating the call from its DIT guards.
+        bool guarded_kernel(const llvm::Function& fn) {
+            if (!fn.hasLocalLinkage() || !fn.doesNotThrow() || !fn.hasFnAttribute(llvm::Attribute::NoInline) ||
+                !fn.hasFnAttribute(llvm::Attribute::OptimizeNone) ||
+                !llvm::Triple(fn.getParent()->getTargetTriple()).isAArch64()) return false;
+            auto matches = [](const llvm::CallInst* call, llvm::StringRef body, llvm::StringRef constraints) {
+                if (!call) return false;
+                const auto* code = llvm::dyn_cast<llvm::InlineAsm>(call->getCalledOperand());
+                return code && code->hasSideEffects() && code->getAsmString() == body &&
+                       code->getConstraintString() == constraints;
+            };
+            for (const auto* user : fn.users()) {
+                const auto* call = llvm::dyn_cast<llvm::CallInst>(user);
+                if (!call || call->getCalledFunction() != &fn) return false;
+                const auto* gate = call->getFunction();
+                if (!gate->hasLocalLinkage() || !gate->hasFnAttribute("jvav.dit.dispatch") ||
+                    !gate->hasFnAttribute(llvm::Attribute::NoInline) ||
+                    !gate->hasFnAttribute(llvm::Attribute::OptimizeNone)) return false;
+                auto* enter = llvm::dyn_cast_or_null<llvm::CallInst>(call->getPrevNode());
+                auto* leave = llvm::dyn_cast_or_null<llvm::CallInst>(call->getNextNode());
+                if (!matches(enter, enter_dit, "=r,~{memory}") || !enter->arg_empty() ||
+                    !matches(leave, leave_dit, "r,~{memory}") || leave->arg_size() != 1 ||
+                    leave->getArgOperand(0) != enter) return false;
+            }
+            return true;
         }
 
         bool permitted_callee(const llvm::Function* fn) {
@@ -37,6 +81,14 @@ namespace mamba::codegen {
             const auto* fn = call.getCalledFunction();
             if (!fn) return false;
             switch (fn->getIntrinsicID()) {
+                case llvm::Intrinsic::aarch64_neon_umull:
+                case llvm::Intrinsic::aarch64_neon_ld4:
+                    return call.getFunction()->hasFnAttribute("jvav.poly1305.batch") &&
+                           call.getFunction()->hasFnAttribute("jvav.dit");
+                case llvm::Intrinsic::aarch64_neon_vsri:
+                    return call.getFunction()->hasFnAttribute("jvav.chacha_poly") &&
+                           call.getFunction()->hasFnAttribute("jvav.dit") &&
+                           llvm::isa<llvm::ConstantInt>(call.getArgOperand(2));
                 case llvm::Intrinsic::trap:
                 case llvm::Intrinsic::memset_inline:
                 case llvm::Intrinsic::lifetime_start:
@@ -94,6 +146,11 @@ namespace mamba::codegen {
 
             bool dependencies(const llvm::Value* value) {
                 if (llvm::isa<llvm::ConstantInt, llvm::AllocaInst>(value)) return true;
+                // Only the address of the compiler's read-only base table
+                // is public. GEP indices still require independent proof.
+                if (const auto* table = llvm::dyn_cast<llvm::GlobalVariable>(value))
+                    return table->hasLocalLinkage() && table->isConstant() &&
+                           table->getMetadata("jvav.fixed_base");
                 if (const auto* arg = llvm::dyn_cast<llvm::Argument>(value))
                     return arg->getType()->isPointerTy() || span_argument(*arg);
                 if (const auto* load = llvm::dyn_cast<llvm::LoadInst>(value)) return load_dependencies(*load);
@@ -128,7 +185,10 @@ namespace mamba::codegen {
                 } else if (llvm::isa<llvm::GetElementPtrInst>(op)) {
                     require(&op);
                 } else if (op.isShift()) {
-                    require(op.getOperand(1));
+                    const auto* count = op.getOperand(1);
+                    if ((!op.getFunction()->hasFnAttribute("jvav.chacha_poly") &&
+                         !op.getFunction()->hasFnAttribute("jvav.poly1305.batch")) ||
+                        !llvm::isa<llvm::ConstantDataVector>(count)) require(count);
                 } else if (const auto* call = llvm::dyn_cast<llvm::CallBase>(&op)) {
                     const auto* callee = call->getCalledFunction();
                     for (unsigned i = 0; i < call->arg_size(); ++i) {
@@ -205,6 +265,55 @@ namespace mamba::codegen {
             return false;
         }
 
+        // Only expand a complete public counted loop. No runtime trip test,
+        // remainder loop, nested loop or conditional inside the body.
+        bool unroll_fixed_loops(llvm::Function& fn) {
+            llvm::DominatorTree tree(fn);
+            llvm::LoopInfo loops(tree);
+            llvm::SmallVector<llvm::Loop*> candidates;
+            for (auto* loop : loops) {
+                if (loop->isInnermost() && loop->isLoopSimplifyForm() &&
+                    loop->getExitingBlock() == loop->getHeader() && public_test(loop->getHeader()))
+                    candidates.push_back(loop);
+            }
+            if (candidates.empty()) return false;
+            llvm::AssumptionCache assumptions(fn);
+            llvm::TargetLibraryInfoImpl libraries(llvm::Triple(fn.getParent()->getTargetTriple()));
+            libraries.disableAllFunctions();
+            llvm::TargetLibraryInfo library(libraries);
+            llvm::ScalarEvolution evolution(fn, library, assumptions, tree, loops);
+            llvm::TargetTransformInfo target(fn.getParent()->getDataLayout());
+            unsigned budget = 1024;
+            bool changed = false;
+            for (auto* loop : candidates) {
+                const unsigned count = evolution.getSmallConstantTripCount(loop);
+                if (count < 2 || count > 33) continue;
+                unsigned size = 0;
+                if (!llvm::all_of(loop->blocks(), [&](const llvm::BasicBlock* block) {
+                    if (block != loop->getHeader() && !block->getSingleSuccessor()) return false;
+                    size += block->size();
+                    return llvm::none_of(*block, [](const llvm::Instruction& op) {
+                        const auto* call = llvm::dyn_cast<llvm::CallBase>(&op);
+                        return call && !call->isInlineAsm();
+                    });
+                }) || size > budget / count) continue;
+                // The unroller rewrites exit phis. Without LCSSA an
+                // accumulator used after the loop can retain its initial value.
+                changed |= llvm::formLCSSA(*loop, tree, &loops, &evolution);
+                llvm::UnrollLoopOptions options{};
+                options.Count = count;
+                options.Force = true;
+                auto result = llvm::UnrollLoop(loop, options, &loops, &evolution, &tree, &assumptions,
+                                               &target, nullptr, true);
+                if (result != llvm::LoopUnrollResult::Unmodified) {
+                    budget -= size * count;
+                    changed = true;
+                }
+            }
+            if (changed) llvm::removeUnreachableBlocks(fn);
+            return changed;
+        }
+
         struct audit_result {
             std::set<std::string> pending;
             std::string error;
@@ -245,6 +354,22 @@ namespace mamba::codegen {
                             if (public_test(origin) && used.insert(origin).second) continue;
                         } else if (!op.isBranch() && integer_instruction(name, x86)) {
                             continue;
+                        } else if (!x86 && fn.hasFnAttribute("jvav.dit") && fn.hasFnAttribute("jvav.poly1305.batch") &&
+                                   (name == "INSvi32gpr" || name == "LD4Fourv4s" || name == "DUPi64" ||
+                                    name == "DUPv2i32gpr" || name == "UMOVvi32" || name == "UZP1v4i32" ||
+                                    name == "UMULLv2i32_v2i64" || name == "UMLALv2i32_v2i64" ||
+                                    name == "SHLv4i32_shift" || name == "USHRv4i32_shift" ||
+                                    name == "USRAv4i32_shift" || name == "USRAv2i64_shift" ||
+                                    name == "SHRNv2i32_shift" || name == "SHRNv4i32_shift")) {
+                            continue;
+                        } else if (!x86 && fn.hasFnAttribute("jvav.dit") && fn.hasFnAttribute("jvav.chacha_poly") &&
+                                   (name == "INSvi64lane" || name == "DUPv4i32gpr" || name == "SRIv4i32_shift" || name == "SHLv4i32_shift" ||
+                                    name == "TBLv16i8One" || name == "ZIP1v4i32" || name == "ZIP2v4i32" ||
+                                    name == "ZIP1v2i64" || name == "ZIP2v2i64")) {
+                            continue;
+                        } else if (!x86 && fn.hasFnAttribute("jvav.dit") &&
+                                   (name == "MADDXrrr" || name == "UMULHrr" || name == "UMADDLrrr")) {
+                            continue;
                         }
                         result.error = fn.getName().str() + " (" + name.str() + ")";
                         return false;
@@ -279,24 +404,90 @@ namespace mamba::codegen {
         };
     }
 
+    // Run after the general pipeline. Keep optnone and noinline on every
+    // definition so ordinary callers cannot absorb a checked operation.
+    bool optimize_constant_time(llvm::Module& module, bool unroll) {
+        if (llvm::none_of(module, checked)) return false;
+        bool changed = false;
+        llvm::SmallPtrSet<llvm::Function*, 16> leaves;
+        for (auto& fn : module) {
+            if (!checked(fn) || fn.hasFnAttribute("jvav.dit")) continue;
+            llvm::SmallVector<llvm::AllocaInst*> slots;
+            for (auto& op : fn.getEntryBlock()) {
+                auto* slot = llvm::dyn_cast<llvm::AllocaInst>(&op);
+                if (slot && slot->isStaticAlloca() && llvm::isAllocaPromotable(slot)) slots.push_back(slot);
+            }
+            if (!slots.empty()) {
+                llvm::DominatorTree tree(fn);
+                llvm::PromoteMemToReg(slots, tree);
+                changed = true;
+            }
+            // Only scalar leaves without memory accesses or conditional
+            // control flow. The empty register barrier must survive inlining.
+            if (fn.isInterposable() || !fn.getReturnType()->isIntegerTy() || fn.getInstructionCount() > 24 ||
+                !llvm::all_of(fn.args(), [](const auto& arg) { return arg.getType()->isIntegerTy(); })) continue;
+            if (llvm::all_of(llvm::instructions(fn), [](const auto& op) {
+                if (const auto* call = llvm::dyn_cast<llvm::CallInst>(&op))
+                    return call->isInlineAsm() && permitted_call(*call);
+                if (op.isTerminator()) return llvm::isa<llvm::ReturnInst>(op) || op.getNumSuccessors() == 1;
+                return llvm::isa<llvm::BinaryOperator, llvm::CastInst, llvm::ICmpInst>(op);
+            })) leaves.insert(&fn);
+        }
+        llvm::FunctionAnalysisManager analyses;
+        if (unroll) llvm::PassBuilder().registerFunctionAnalyses(analyses);
+        for (auto& fn : module) {
+            if (!checked(fn) || fn.hasFnAttribute("jvav.dit") || leaves.contains(&fn)) continue;
+            llvm::SmallVector<llvm::CallInst*> sites;
+            unsigned budget = 128;
+            for (auto& op : llvm::instructions(fn)) {
+                auto* call = llvm::dyn_cast<llvm::CallInst>(&op);
+                if (!call || call->isMustTailCall() || call->hasOperandBundles()) continue;
+                auto* leaf = call->getCalledFunction();
+                if (!leaf || !leaves.contains(leaf) || leaf->getInstructionCount() > budget) continue;
+                budget -= leaf->getInstructionCount();
+                sites.push_back(call);
+            }
+            for (auto* call : sites) {
+                llvm::InlineFunctionInfo info;
+                changed |= llvm::InlineFunction(*call, info).isSuccess();
+            }
+            if (unroll) changed |= unroll_fixed_loops(fn);
+            // Unrolling exposes constant offsets in local arrays. Keep the
+            // control flow intact and recheck the resulting IR as usual.
+            if (unroll && llvm::any_of(fn.getEntryBlock(), [](const auto& op) {
+                return llvm::isa<llvm::AllocaInst>(op);
+            })) {
+                llvm::SROAPass split(llvm::SROAOptions::PreserveCFG);
+                changed |= !split.run(fn, analyses).areAllPreserved();
+            }
+        }
+        return changed;
+    }
+
     void check_constant_time_ir(const llvm::Module& module, const language_pack& language) {
         for (const auto& fn : module) {
             if (!checked(fn)) continue;
+            const bool dit = fn.hasFnAttribute("jvav.dit");
+            if (dit && !guarded_kernel(fn))
+                throw constant_time_rejection(language(msg::constant_time_ir_flow, fn.getName().str()));
             public_dependencies flow;
             for (const auto& block : fn) {
                 for (const auto& op : block) {
                     if (const auto* call = llvm::dyn_cast<llvm::CallBase>(&op); call && !permitted_call(*call))
-                        throw std::invalid_argument(language(msg::constant_time_call));
+                        throw constant_time_rejection(language(msg::constant_time_call));
                     switch (op.getOpcode()) {
-                        case llvm::Instruction::Mul: case llvm::Instruction::SDiv: case llvm::Instruction::UDiv:
+                        case llvm::Instruction::Mul:
+                            if (dit && (op.getType()->isIntegerTy(64) || op.getType()->isIntegerTy(128))) break;
+                            [[fallthrough]];
+                        case llvm::Instruction::SDiv: case llvm::Instruction::UDiv:
                         case llvm::Instruction::SRem: case llvm::Instruction::URem:
-                            throw std::invalid_argument(language(msg::constant_time_operator));
+                            throw constant_time_rejection(language(msg::constant_time_operator));
                         case llvm::Instruction::Select:
-                            throw std::invalid_argument(language(msg::constant_time_control));
+                            throw constant_time_rejection(language(msg::constant_time_control));
                         default: break;
                     }
                     if (!flow.collect(op))
-                        throw std::invalid_argument(language(msg::constant_time_ir_flow, fn.getName().str()));
+                        throw constant_time_rejection(language(msg::constant_time_ir_flow, fn.getName().str()));
                 }
                 const auto* end = block.getTerminator();
                 if (llvm::isa<llvm::ReturnInst>(end) || llvm::isa<llvm::UnreachableInst>(end)) continue;
@@ -306,9 +497,9 @@ namespace mamba::codegen {
 #else
                 if (!llvm::isa<llvm::BranchInst>(end) || (end->getNumSuccessors() == 2 && !public_test(&block)))
 #endif
-                    throw std::invalid_argument(language(msg::constant_time_control));
+                    throw constant_time_rejection(language(msg::constant_time_control));
             }
-            if (!flow.verify()) throw std::invalid_argument(language(msg::constant_time_ir_flow, fn.getName().str()));
+            if (!flow.verify()) throw constant_time_rejection(language(msg::constant_time_ir_flow, fn.getName().str()));
         }
     }
 
@@ -320,7 +511,12 @@ namespace mamba::codegen {
         }
         // GlobalISel recursively selects AArch64 carry chains at -O0. Keep
         // integers wider than a register pair on the SelectionDAG path.
-        const bool use_dag = target.getTargetTriple().isAArch64() && target.Options.EnableGlobalISel && uses_wide_integers(module);
+        // Checked functions retain optnone. SelectionDAG folds their
+        // shift/mask pairs into UBFX and avoids MADD for scaled stack
+        // addresses even when SIMD is disabled. Keep this independent of
+        // whether another routine in the module happens to use i608.
+        const bool use_dag = target.getTargetTriple().isAArch64() &&
+            (!result.pending.empty() || (target.Options.EnableGlobalISel && uses_wide_integers(module)));
         if (use_dag) target.setGlobalISel(false);
         object_pipeline passes(result);
         if (target.addPassesToEmitFile(passes, output, nullptr, llvm::CodeGenFileType::ObjectFile))
@@ -334,7 +530,7 @@ namespace mamba::codegen {
         }
         passes.run(module);
         // A changed or missing printer hook must never silently skip a body.
-        if (!result.error.empty()) throw std::invalid_argument(language(msg::constant_time_machine, result.error));
-        if (!result.pending.empty()) throw std::invalid_argument(language(msg::constant_time_machine, *result.pending.begin()));
+        if (!result.error.empty()) throw constant_time_rejection(language(msg::constant_time_machine, result.error));
+        if (!result.pending.empty()) throw constant_time_rejection(language(msg::constant_time_machine, *result.pending.begin()));
     }
 } // namespace mamba::codegen

@@ -2,9 +2,32 @@
 
 Use `import std.network` on hosted native targets. The HTTPS client resolves the host, connects, checks the certificate chain and service identity, transfers the request and closes the connection. Use a server that supports the [TLS profile](tls/README.md). This implementation is experimental.
 
-## Component URLs and asynchronous GET
+## One-shot requests
 
-Use one argument per path segment. The builder encodes UTF-8 and reserved characters inside each component. A slash in a segment becomes `%2F`. Repeated query names keep their insertion order. A URL produced by `/` leaves the original value unchanged. For external text use `http_url.parse(input)`.
+```jvav
+import std.network
+import std.concurrency.async
+
+fun page(): string = https("example.com").get_string()
+async fun page_async(): awaitable<string> = await https("example.com").get_string_async()
+```
+
+Use `http("localhost", port: 8080)` for plain HTTP. Pass a host to the constructor and use `url.parse(input)` for a complete URL. The same methods work on a constructed URL, a parsed URL or the result of appending path segments.
+
+| Synchronous | Asynchronous | Result |
+| --- | --- | --- |
+| `get()` | `get_async()` | Full response, including redirects and HTTP errors |
+| `get_string()` | `get_string_async()` | UTF-8 string |
+| `get_bytes()` | `get_bytes_async()` | Body bytes |
+| `get_json()`, `get_json<T>()` | `get_json_async()`, `get_json_async<T>()` | JSON tree or decoded value |
+| `post(body)` | `post_async(body)` | Full response |
+| `post_string(body)` | `post_string_async(body)` | UTF-8 string |
+
+The body-only operations throw `network_error.http_status` outside 200–299 before decoding the body. Call `get` or `post` to inspect a failed response.
+
+## Component URLs and request headers
+
+Use one argument per path segment. The builder encodes UTF-8 and reserved characters inside each component. A slash in a segment becomes `%2F`. Repeated query names keep their insertion order. A URL produced by `/` leaves the original value unchanged.
 
 ```jvav
 import std.network
@@ -22,7 +45,40 @@ async fun search(client: http_client): awaitable<http_response> {
 }
 ```
 
-A typed target selects either HTTP or HTTPS explicitly. The existing string overloads of `http_client` still require HTTPS. `get_async` returns the full response. `get_string_async` and `get_bytes_async` check the status first. A worker performs the blocking network operation and the calling scheduler receives completion. A timeout on the wait does not interrupt the worker. Limit parallel requests to bound thread use.
+Pass a typed URL to `http_client` to apply a reusable policy to either scheme. The header receiver runs on the caller. The asynchronous methods suspend on the same socket events as TCP and TLS. `http_client(timeout: 10.seconds)` limits the asynchronous wait only. The operation can still send the request after that wait expires. Avoid blindly retrying a request with side effects.
+
+## Serving HTTP and HTTPS
+
+```jvav
+import std.network
+import std.concurrency.async
+
+async fun delayed(ctx: http_context) {
+    await sleep(25)
+    ctx.text("ready")
+}
+
+async fun main(): awaitable<int> {
+    val server = http.listen(port: 8080)
+    await server.run_async {
+        get("/") { text("Hello") }
+        get("/query") { text(this.request.query) }
+        post("/echo") { bytes(this.request.body, 201) }
+        get_async("/delayed") { delayed(this) }
+    }
+    return 0
+}
+```
+
+Both listeners bind IPv4 loopback by default. Pass a numeric `address` to select an interface. Port zero selects an available port, exposed as `server.port`. For HTTPS load an identity with `tls_server.from_ed25519_files("leaf.pem", "seed.bin")` and substitute `https.listen(port: 8443, identity: identity)`. The listener uses the same [TLS profile](tls/README.md) as the other server APIs.
+
+Register `get`, `post`, `put`, `patch` and `delete` once. An `_async` handler returns an `awaitable<void>`. The server waits for it before sending the response. Alternatively, build an `http_router` separately and pass it to `run_async(router)`. Invalid or duplicate method/path pairs raise `http_server_error.invalid_route` at startup. Paths match literally and case sensitively. The query is separate and both components retain percent encoding. HEAD uses GET and omits the body. Missing paths return 404 and unsupported methods on a known path return 405 with Allow.
+
+Read `this.request.header("X-Name")`, `body`, `text()` or `read_json<T>()`. Catch decoding errors in the handler to choose a client error response. Use `this.response.header(name, value)` for application headers. Select one body with `text`, `html`, `json` or `bytes`, optionally passing a status code. The default empty response is 204. The server supplies framing and content type. An invalid response or a failed handler task produces 500 and closes that connection.
+
+HTTP/1.1 accepts origin-form targets, one Host field, and fixed-length or chunked request bodies. Each request is buffered before dispatch. Limits are 8 KiB per line, 64 KiB of fields including trailers and 8 MiB of decoded body. Expect requests receive 417. Connections run concurrently on the calling scheduler, with up to `max_connections` active peers (default 128). Keep-alive requests on one connection run in order. Each request read, including an initial TLS handshake, and each response write has a 30 second deadline. Handler execution has no implicit deadline.
+
+To coordinate shutdown, save the task returned by `run_async`, then call `await server.stop_async()` and await the saved task on the same scheduler. Stopping wakes the accept loop and interrupts idle reads. It waits for active handlers, writes and connection cleanup. A handler can signal a supervisor to stop the server. Awaiting shutdown inside that same handler would wait for itself.
 
 ## Typed endpoints and asynchronous TCP
 
@@ -38,40 +94,53 @@ val peer = await accepting
 
 Use `ipv6` with eight numeric groups or `ip_address.parse(text)` for numeric input. `host_name(text)` opts into DNS. Packed addresses pass directly to TCP and UDP. An endpoint with port zero can be used for binding. Import `std.network.udp` for `udp_socket.bind(endpoint)` and `socket.send_to(endpoint, data)`.
 
-Use one event thread to start I/O and close handles. Each asynchronous device operation uses one blocking worker. A socket permits one pending read and one pending write. A listener permits one pending accept. Do not mix synchronous access to the same direction with a pending operation. Await outstanding I/O before calling `close()`. Closing while a worker still uses a handle reports failure. The last reference releases the handle. Closing the listener leaves established connections open.
+The scheduler waits for socket readiness with kqueue on macOS and epoll on Linux. On Windows, Winsock events and overlapped transfers report completion through registered waits into the scheduler's IOCP. A numeric address avoids name resolution. For a hostname, only the system resolver runs on a blocking worker. Certificate file loading and protocol processing still run on the calling thread.
 
-## Get a string or send a body
+Use one event thread to start I/O and close handles. Each socket allows one pending read and one pending write. A listener allows one pending accept. Keep the corresponding buffer range exclusively available until completion. Do not mix synchronous access to the same direction with a pending operation. Await outstanding I/O before calling `close()`. A close while an operation is pending reports failure. The last reference releases the handle. Closing a listener leaves established connections open.
 
 ```jvav
-import std.network
-
-fun download(url: string_view): string = try https.get_string(url)
-
-fun submit(url: string_view, json: string_view): string = try https.post_string(url, json)
+val buffer = byte_array(4096)
+val pending = peer.read_async(buffer)
+await client.write_async("hello")
+val count = await pending
 ```
 
-Use `try https.get_bytes(url)` for binary data. Both string shortcuts decode UTF-8 after receiving the whole body. POST accepts text or bytes and defaults to `application/json`. Pass the media type as a third argument to send other formats. The caller supplies the serialized data.
+A nonempty read can finish with fewer bytes than requested. A zero result on that read indicates EOF. For a fixed-size message use `await peer.read_exactly_async(buffer)`. If a `wait_for` deadline expires, the original task still owns the pending read and can be awaited again.
 
-The shortcuts throw `network_error.http_status` outside 200–299. Use `get` or `post` when you want the status, headers or error body.
+## JSON and request bodies
 
 ```jvav
 import std.network
+import std.concurrency.async
+import std.serialization.json
 
-fun lookup(url: string_view): string {
-    val response = try https.get(url)
-    if (response.status_code == 404) return ""
-    try response.ensure_success()
-    return try response.text()
+struct user(val name: string)
+
+async fun create_user(): awaitable<http_response> {
+    val users = https("api.example.com") / "users"
+    val data = json.object { field("name", "Alice") }
+    return await users.post_async(data) {
+        header("Accept", "application/json")
+    }
+}
+
+async fun fetch_user(id: int): awaitable<user> {
+    val target = https("api.example.com") / "users" / id
+    return await target.get_json_async<user>()
 }
 ```
+
+Omit `<user>` to get a `json_value`. Both forms support decoding a copyable struct without reference fields. For a move-only result, decode after awaiting the body with `json.decode<T>(await target.get_string_async())`.
+
+POST serializes a `json_value`, encodes text as UTF-8 or sends bytes unchanged. The default content type is `application/json`. For plain text use `target.post_string("hello", "text/plain")`. Asynchronous requests copy mutable body bytes before returning. You can reuse a request or edit its original buffer immediately.
 
 `response.status_line` preserves the final HTTP version, status code, spaces and reason phrase without the terminating CRLF. `response.headers` holds the raw field lines including their CRLFs. `response.body` contains the bytes. `try response.header("Location")` returns the first matching field or an empty string. Redirects are returned to the caller. No automatic decompression, retries, cookies or credentials are applied.
 
 ## Plain HTTP
 
-Use `try http.get_string("http://localhost:8080/")` for an intentionally unencrypted request. The `http` and `https` shortcuts have matching `get`, `get_string`, `get_bytes`, `post` and `post_string` operations. Use `try http.send(request, max_response_bytes: 1048576)` to control the plain HTTP response limit. Plain requests use TCP directly and require no CA file.
+Plain requests use TCP directly and require no CA file. The string shortcuts `http.get_string("http://localhost:8080/")` and `https.get_string("https://example.com/")` still enforce their respective schemes, including the `_async` variants. String overloads and `send(request)` on `http_client` continue to require HTTPS. Use `http.send(request, max_response_bytes: 1048576)` to control a plain response limit.
 
-`http` accepts only `http://`. The existing `https` and `http_client` APIs require `https://`. A failed TLS connection never triggers a cleartext retry. Both transports use the same HTTP parser. A connection-delimited body ends at TCP EOF for HTTP or authenticated close_notify for HTTPS. Premature EOF within a declared length or a chunk fails on either transport.
+A failed TLS connection never triggers a cleartext retry. Both transports use the same HTTP parser. A connection-delimited body ends at TCP EOF for HTTP or authenticated close_notify for HTTPS. Premature EOF within a declared length or a chunk fails on either transport.
 
 ## Reuse configuration
 
@@ -115,9 +184,11 @@ fun update(client: http_client, url: string_view, text: string_view): http_respo
 }
 ```
 
+For a one-shot request use `request.send()` or `await request.send_async()`. Both select the transport from the URL. Use `await client.send_async(request)` for a custom HTTPS policy.
+
 Use absolute URLs with an ASCII hostname, IPv4 address or bracketed IPv6 literal. Percent-encode non-ASCII path and query bytes. Fragments are omitted. Credentials in URLs, header line breaks, CONNECT, TRACE and caller-specified framing or routing headers are rejected. Use `set_body` to set both data and media type. Never add Content-Length yourself.
 
-The client sends HTTP/1.1 and accepts HTTP/1.0 and HTTP/1.1 responses with ASCII fields. It handles [body lengths](https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3), chunked transfers, informational responses and bodies terminated by TLS close_notify. It rejects conflicting framing and ignores trailers after parsing them. The default body limit is 8 MiB after dechunking. Lines are limited to 8192 bytes and field sections share a 64 KiB budget. The client has no connection pool, HTTP/2, HTTP/3 or application deadline.
+The client sends HTTP/1.1 and accepts HTTP/1.0 and HTTP/1.1 responses with ASCII fields. It handles [body lengths](https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3), chunked transfers, informational responses and bodies terminated by TLS close_notify. It rejects conflicting framing and ignores trailers after parsing them. The default body limit is 8 MiB after dechunking. Lines are limited to 8192 bytes and field sections share a 64 KiB budget. The client has no connection pool, HTTP/2, HTTP/3 or transport deadline.
 
 ## Exchange data over TLS
 
@@ -132,6 +203,8 @@ fun query(host: string_view, port: int): string {
     return try reply.to_utf8()
 }
 ```
+
+For an asynchronous connection use `await tls_client.connect_async(host, port, options)` or `await listener.accept_async()`. Both sides can share one scheduler. Use `await stream.write_async(data)`, `await stream.read_async()` and `await stream.close_async()`. A TLS stream shares one record buffer and requires serialized operations. Retain shared payload bytes unchanged until the write completes. An empty block indicates authenticated shutdown.
 
 For a custom policy, pass options as a third argument. `tls_client.authenticate(socket, host, options)` takes ownership of an already connected TCP socket, including on failure. Supply the intended service name even when connecting by address.
 

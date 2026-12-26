@@ -79,11 +79,11 @@ unsafe noexcept fun jvav_tcp_accept(listener: uintptr, handle: uintptr*): int {
  * Receives up to `count` bytes. On success, returns zero and stores the byte count in `received`.
  * A nonempty read of zero bytes indicates end of stream.
  */
-unsafe noexcept fun jvav_tcp_read(handle: uintptr, data: uint8*, count: usize, received: usize*): int {
+unsafe noexcept fun jvav_tcp_read(handle: uintptr, data: uint8*, count: usize, received: usize*, flags: usize = 0): int {
     val count = count > 0x7fffffff ? 0x7fffffff as usize : count
     unsafe {
-        var n = __syscall6(recvfrom_number, handle, data as uintptr, count, 0, 0, 0)
-        while (n == -4) n = __syscall6(recvfrom_number, handle, data as uintptr, count, 0, 0, 0)
+        var n = __syscall6(recvfrom_number, handle, data as uintptr, count, flags, 0, 0)
+        while (n == -4) n = __syscall6(recvfrom_number, handle, data as uintptr, count, flags, 0, 0)
         if (n < 0) return -n as int
         *received = n as usize
         return 0
@@ -94,16 +94,21 @@ unsafe noexcept fun jvav_tcp_read(handle: uintptr, data: uint8*, count: usize, r
  * Sends up to `count` bytes. On success, returns zero and stores the accepted prefix length in
  * `sent`. Continue with the remaining bytes.
  */
-unsafe noexcept fun jvav_tcp_write(handle: uintptr, data: view uint8*, count: usize, sent: usize*): int {
+unsafe noexcept fun jvav_tcp_write(handle: uintptr, data: view uint8*, count: usize, sent: usize*, flags: usize = 0): int {
     val count = count > 0x7fffffff ? 0x7fffffff as usize : count
     unsafe {
-        var n = __syscall6(sendto_number, handle, data as uintptr, count, send_flags, 0, 0)
-        while (n == -4) n = __syscall6(sendto_number, handle, data as uintptr, count, send_flags, 0, 0)
+        var n = __syscall6(sendto_number, handle, data as uintptr, count, send_flags | flags, 0, 0)
+        while (n == -4) n = __syscall6(sendto_number, handle, data as uintptr, count, send_flags | flags, 0, 0)
         if (n < 0) return -n as int
         if (n == 0 && count != 0) return 32
         *sent = n as usize
         return 0
     }
+}
+
+// Interrupt a pending server read without releasing the descriptor.
+noexcept fun jvav_tcp_interrupt(handle: uintptr) {
+    unsafe { discard __syscall3(shutdown_number, handle, 2, 0) }
 }
 
 /** Ends local sending while leaving the receive direction open. Zero indicates success. */

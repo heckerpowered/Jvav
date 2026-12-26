@@ -38,7 +38,11 @@ fun max<T>(a: T, b: T): T {
 
 \example{Given \code{fun test<N: int>(x: bitint(N)): bitint(N) = x}, an argument of type \code{bitint(123)} selects \code{test<123>}. An explicit width allows the usual argument conversions after substitution.}
 
-\pnum Deduce remaining types by matching the primary's parameter types against static argument types before call conversions. \code{T} takes the whole type. Each \code{*} in \code{T*} or a longer chain removes one unqualified pointer level. For a function type, match the corresponding parameter types and the result type recursively. Other forms and the expected result of the call do not contribute. Each missing parameter must receive one consistent type.
+\pnum Deduce remaining types by matching the primary's parameter types against static argument types before call conversions. \code{T} takes the whole type. Each \code{*} in \code{T*} or a longer chain removes one unqualified pointer level. For a function type, match the corresponding parameter types and the result type recursively. For instances of the same template, match corresponding template arguments. Each missing parameter must receive one consistent type.
+
+\pnum If explicit template arguments and known call arguments leave a type parameter undetermined, match the declared result against the expected type of the call. A typed initializer, simple assignment, return with a known result type or argument with a known parameter type can supply that expectation. A parameter type can in turn constrain a nested call or the parameters and result of a closure. Other arguments and other arms of a conditional expression may supply independent type information. Conditions of selection and iteration statements expect a Boolean. For a built-in numeric or Boolean operation accepting two operands of the same type, a known operand may supply that type to the other. This rule excludes shifts. Propagation preserves evaluation order. The expected result alone cannot select an overload.
+
+\example{Given \code{zero<T>()} returning \code{T} and \code{pass<T>(x: T)} returning \code{T}, both calls in \code{val n: int = pass(zero())} deduce \code{T = int}. Without further constraints, \code{val n = zero()} is ill-formed.}
 
 \example{\code{max(1, 2)} deduces \code{int}. Deductions conflict in \code{max(1, 2.0)}. In \code{max<double>(1, 2.0)}, 1 converts to \code{double} after selection.}
 \end{draftclause}
@@ -284,7 +288,7 @@ fun round_trip(): bool {
 
 \begin{draftclause}{Compile-time branches and type identity}{temp.if}
 
-\pnum The condition of \code{if constexpr} must yield a compile-time \code{bool}, after substitution when applicable. Importing \code{std.meta} permits a test of type identity with \code{is\_same<T, U>()} (\clause{lib.meta}).
+\pnum The condition of \code{if constexpr} must yield a compile-time \code{bool}, after substitution when applicable. Importing \code{std.type\_traits} permits a test of type identity with \code{is\_same<T, U>()} (\clause{lib.type.traits}).
 
 \pnum A true condition selects the first branch. Otherwise it selects the \code{else} branch, if any. An absent selected branch has no effect. Both branches must satisfy the syntax. The discarded branch undergoes no lookup, type checking or instantiation and contributes no return paths, effects or constant evaluation. Both arms of an ordinary \code{if} undergo semantic checking.
 
@@ -302,6 +306,8 @@ consteval fun factorial<N: int>(): int {
 \begin{draftclause}{Non-type template arguments}{temp.value}
 
 \pnum A value parameter may have integer, character, Boolean, floating-point, enumeration, string, structure or pointer type. A parameter such as \code{N: auto} takes the static type of its argument. Each argument must be a constant expression. Convert it to the specified type, if any. Failed conversion, an out-of-range integer or dependence on runtime state makes the program ill-formed.
+
+\pnum In a type annotation, \code{sizeof(T)} and \code{alignof(T)} may supply a value argument. Determine the target layout after substituting \code{T}. The queried type must have a known nonzero storage size.
 
 \pnum Both the converted type and the value determine identity. Compare integers, characters, Booleans and enumerators by value. Compare floating-point values by their target representation, distinguishing positive and negative zero. Compare strings by encoding and all code units, including embedded zeros. Compare structures by type and recursively by field in declaration order, ignoring padding. Each field must satisfy these rules. Comparison invokes no user-defined equality operator.
 
@@ -327,7 +333,7 @@ fun label<S: string>(): string = S
 
 \example{In \code{view span<int>} the descriptor is read-only and the elements are writable. In \code{span<view int>} the elements are read-only. The latter type remains distinct from \code{span<mut int>}.}
 
-\pnum A pattern after a structure name declares a primary, full specialization or partial specialization under \clause{temp.decl}. Specify all arguments explicitly. Select a unique definition under \clause{temp.order} before substituting field types. A specialization may change the number, names, order and types of the fields.
+\pnum A pattern after a structure name declares a primary, full specialization or partial specialization under \clause{temp.decl}. A constructor call may omit the template argument list. If the expected type is an instance of the same template, use its arguments. Otherwise, for fieldwise construction, match the primary's field types against the corresponding arguments under \clause{temp.deduct}. The expected type does not change explicit template arguments. Select a unique definition under \clause{temp.order} before substituting field types. A specialization may change the number, names, order and types of the fields.
 
 \pnum The same primary and ordered arguments identify the same type. Different instances are distinct even with identical layouts. Construction follows \clause{storage.construct}. Ordinary field storage rules apply. Recursive containment by value is ill-formed.
 
@@ -393,6 +399,26 @@ fun prefix_sum(n: int): int {
 \pnum \code{typeof(T)} denotes a compile-time descriptor of the specified type, retaining the complete arguments of a template instance. \code{typeof(expr)} checks the expression without evaluating it and describes its static type. Neither form queries the runtime type of a value. \code{T.fields} retains its ordinary meaning in static member lookup.
 
 \pnum A type descriptor supplies \code{name}, \code{size}, \code{alignment}, the direct base \code{base}, implemented \code{interfaces} and \code{template\_arguments}. Its \code{fields}, \code{methods} and \code{constructors} contain the declarations visible at the query site, including grants under \clause{class.friend}. \code{all\_fields}, \code{all\_methods} and \code{all\_constructors} omit the visibility filter. A sequence supplies \code{length} and supports \clause{temp.for}.
+
+\pnum A type descriptor may supply an explicit type template argument in a call or name a type in \code{using} (\clause{types.named}). For example, in a \code{for constexpr} over fields, \code{is\_same<field.type, int>()} compares the declared field type with \code{int}. Other descriptor kinds cannot supply type arguments. Descriptors require no runtime storage. This rule grants no access to the described object.
+
+\pnum A \code{typeof} query in an alias declaration uses the static type of its operand without evaluating it. For a call, the arguments select the overload. A variable or function may be declared after the alias. If its type depends on the alias, deduce a provisional type from the initializer or return operands (\clause{expr.call}), then check the declaration and the query with that type. The resulting type must agree with the provisional type. This rule confers no permission to read an uninitialized value.
+
+\pnum For example, given \code{using T = typeof(get\_value())}, the definition \code{fun get\_value(): T = 42} determines \code{T} as \code{int}. The definition \code{fun get\_value(): T = get\_value()} alone supplies no type and is ill-formed.
+
+\pnum Deduction through \code{typeof(T)} follows the pattern \code{T}. A reflected property does not deduce its input type from its result. For example, \code{element\_type<T>} alone cannot determine \code{T}. If another argument determines \code{T}, the resulting type is checked after substitution.
+
+\pnum The string \code{kind} identifies the type category after alias resolution. Its possible values are \code{void}, \code{bool}, \code{character}, \code{integer}, \code{float}, \code{distinct}, \code{enum}, \code{pointer}, \code{function}, \code{fixed\_array}, \code{array}, \code{optional}, \code{string\_view}, \code{string}, \code{class}, \code{interface}, \code{data\_enum}, \code{union}, \code{struct} and \code{other}.
+
+\pnum The predicates \code{is\_scalar}, \code{is\_struct}, \code{is\_distinct}, \code{is\_unsigned}, \code{is\_polymorphic}, \code{has\_base}, \code{is\_complete} and \code{has\_storage} test for a scalar, an ordinary struct, a distinct type, unsignedness, virtual dispatch, a direct base, a complete definition and a known nonzero storage size, respectively. The predicate \code{contains\_reference} checks recursively for reference fields. Integers and characters supply their \code{bit\_width}.
+
+\pnum The predicate \code{has\_fieldwise\_constructor} identifies an ordinary struct without a base that can initialize each stored field directly from a corresponding argument, without executing an \code{init} block. This query confers no access to those fields.
+
+\pnum The \code{underlying\_type} of a distinct type denotes its representation type. For an ordinary enum it denotes \code{int}. The \code{element\_type} denotes the pointee, array element or optional payload. The \code{extent} of a fixed array counts its elements. The sequence \code{variants} lists the case types of a data enum in declaration order and is empty for other types. The \code{template\_arguments} of a distinct specialization preserve its type and value arguments.
+
+\pnum For a complete value type other than \code{void}, \code{copy\_constructor}, \code{move\_constructor} and \code{destructor} describe the corresponding operations on the stored value. An operation descriptor supplies \code{declaring\_type}, \code{is\_implicit}, \code{is\_defaulted}, \code{is\_explicit}, \code{is\_deleted} and \code{is\_trivial}. An implicit operation can be deleted or nontrivial because of a subobject. An explicitly defaulted operation differs from an implicit declaration. For a class type these queries concern the lifetime of the stored reference. Operation descriptors cannot be invoked.
+
+\pnum A field's \code{is\_reference} indicates whether the field borrows a location. For a struct or union field, \code{offset} counts bytes from the start of the declaring type. A property query inapplicable to its descriptor is ill-formed.
 
 \pnum Fields include inherited and static fields. Enumerate bases first and each type's fields in declaration order. Methods include inherited methods, method templates and each distinct overload. Enumerate each template declaration once, independently of its instantiations. An override replaces its overridden declarations and occurs once even when it overrides several. A base descriptor retains the original declarations. Constructors belong to the queried type alone. An implicit field constructor is visible if each field requiring an explicit argument is accessible.
 

@@ -16,6 +16,25 @@ namespace jvav {
         static constexpr builtin_member metadata{"annotations", "annotations", "Compile-time annotations on this declaration."};
         static constexpr builtin_member types[] = {
             name, metadata, {"size", "usize", "Storage size in bytes."}, {"alignment", "usize", "Required alignment in bytes."},
+            {"kind", "string", "Category of the declared type after resolving aliases."},
+            {"is_scalar", "bool", "Whether the type is a scalar, including distinct values."},
+            {"is_struct", "bool", "Whether the type is an ordinary struct."},
+            {"has_fieldwise_constructor", "bool", "Whether a struct has a constructor that directly initializes every field without an init block. Access is checked separately."},
+            {"is_distinct", "bool", "Whether the type has a distinct nominal identity."},
+            {"is_unsigned", "bool", "Whether the integer or character type is unsigned."},
+            {"bit_width", "usize", "Number of bits in the integer or character value."},
+            {"is_polymorphic", "bool", "Whether the declaration uses virtual dispatch."},
+            {"has_storage", "bool", "Whether the value has a known nonzero storage size."},
+            {"variants", "sequence", "Payload types in declaration order for a data enum."},
+            {"is_complete", "bool", "Whether the type definition is complete."},
+            {"contains_reference", "bool", "Whether a stored field recursively contains a borrow."},
+            {"has_base", "bool", "Whether the declaration has a direct base."},
+            {"underlying_type", "type", "Representation type of a distinct value or ordinary enum."},
+            {"element_type", "type", "Pointee, array element or optional payload type."},
+            {"extent", "usize", "Element count of a fixed array."},
+            {"copy_constructor", "lifetime", "Copy operation on the stored value."},
+            {"move_constructor", "lifetime", "Move operation on the stored value."},
+            {"destructor", "lifetime", "Destruction of the stored value."},
             {"fields", "sequence", "Accessible fields in declaration order, starting with the base type."},
             {"all_fields", "sequence", "All fields, including inaccessible fields."},
             {"methods", "sequence", "Accessible methods, including inherited implementations."},
@@ -25,8 +44,17 @@ namespace jvav {
             {"base", "type", "The direct base type."}, {"interfaces", "sequence", "Implemented interfaces."},
             {"template_arguments", "sequence", "The arguments of this template instance."}
         };
+        static constexpr builtin_member lifetime[] = {
+            parent, {"is_implicit", "bool", "Whether the operation was declared implicitly."},
+            {"is_defaulted", "bool", "Whether the declaration explicitly requested the default implementation."},
+            {"is_explicit", "bool", "Whether copying requires an explicit constructor call."},
+            {"is_deleted", "bool", "Whether the operation is unavailable, including through a subobject."},
+            {"is_trivial", "bool", "Whether the operation requires no special lifetime handling."}
+        };
         static constexpr builtin_member fields[] = {
             name, metadata, type, parent, visibility, is_static, {"is_mutable", "bool", "Whether the field permits writes."},
+            {"is_reference", "bool", "Whether the field borrows a location."},
+            {"offset", "usize", "Byte offset from the start of the declaring struct."},
             {"get", "T", "Reads the selected field through the supplied receiver.", "(obj)"},
             {"set", "void", "Writes the selected field through a writable receiver.", "(obj, value)"}
         };
@@ -50,6 +78,7 @@ namespace jvav {
         static constexpr builtin_member sequence[] = {{"length", "usize", "The number of elements known at compile time."}};
         switch (kind) {
             case reflection_kind::type: return types;
+            case reflection_kind::lifetime: return lifetime;
             case reflection_kind::field: return fields;
             case reflection_kind::method: return methods;
             case reflection_kind::constructor: return constructors;
@@ -90,7 +119,7 @@ namespace jvav {
             if (member == "methods" || member == "all_methods") return reflection_kind::method;
             if (member == "constructors" || member == "all_constructors") return reflection_kind::constructor;
             if (member == "parameters") return reflection_kind::parameter;
-            if (member == "interfaces") return reflection_kind::type;
+            if (member == "interfaces" || member == "variants" || member == "template_arguments") return reflection_kind::type;
             return {};
         };
         std::map<std::size_t, source_span> accesses;
@@ -122,6 +151,7 @@ namespace jvav {
             if (found == members.end()) continue;
             file.names.push_back({member, member_access{type_symbol::reflection, &*found}, false});
             if (found->type == "type") file.descriptors.emplace(offset + member.length, reflection_kind::type);
+            if (found->type == "lifetime") file.descriptors.emplace(offset + member.length, reflection_kind::lifetime);
             if (found->type == "annotations") file.descriptors.emplace(offset + member.length, reflection_kind::annotations);
             if (found->type == "sequence") file.descriptors.emplace(offset + member.length, reflection_kind::sequence);
         }

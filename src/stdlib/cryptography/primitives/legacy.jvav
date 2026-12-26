@@ -1,0 +1,83 @@
+namespace std.cryptography.primitives.legacy
+
+import std.memory
+import std.math.bit
+import std.cryptography.primitives
+
+// SHA-1 is required by the WebSocket opening handshake and WinZip AES.
+// Keep it separate from the general-purpose public hash choices.
+struct legacy_sha1 {
+    private var state: uint32[5] = {0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0}
+    private var length: uint64 = 0
+
+    mut fun block(data: span<view uint8>) {
+        val hash = span<uint32>(this.state)
+        var words: uint32[80] = {}
+        val w = span<uint32>(words)
+        for (var i: usize = 0; i < 16; i += 1) {
+            for (var j: usize = 0; j < 4; j += 1) w[i] = (w[i] << 8) | data[i * 4 + j] as uint32
+        }
+        for (var i: usize = 16; i < 80; i += 1) w[i] = rotate_left(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1)
+        var a = hash[0]
+        var b = hash[1]
+        var c = hash[2]
+        var d = hash[3]
+        var e = hash[4]
+        for (var i: usize = 0; i < 80; i += 1) {
+            var f = b ^ c ^ d
+            var k: uint32 = 0xca62c1d6
+            if (i < 20) {
+                f = (b & c) | (~b & d)
+                k = 0x5a827999
+            } else if (i < 40) k = 0x6ed9eba1
+            else if (i < 60) {
+                f = (b & c) | (b & d) | (c & d)
+                k = 0x8f1bbcdc
+            }
+            val next = rotate_left(a, 5) + f + e + k + w[i]
+            e = d
+            d = c
+            c = rotate_left(b, 30)
+            b = a
+            a = next
+        }
+        hash[0] += a
+        hash[1] += b
+        hash[2] += c
+        hash[3] += d
+        hash[4] += e
+        this.length += 64
+        unsafe { secure_zero(span<uint8>(w.data as void* as uint8*, 320)) }
+    }
+
+    /** Finalize after any complete prefix blocks and clear this state. */
+    mut fun finish(dst: span<uint8>, data: span<view uint8>) {
+        val bits = (this.length + data.length as uint64) * 8
+        var pos: usize = 0
+        while (data.length - pos >= 64) {
+            this.block(data.subspan(pos, 64))
+            pos += 64
+        }
+        var tail: uint8[64] = {}
+        val bytes = span<uint8>(tail)
+        val n = data.length - pos
+        for (var i: usize = 0; i < n; i += 1) bytes[i] = data[pos + i]
+        bytes[n] = 128
+        if (n >= 56) {
+            this.block(span<view uint8>(tail))
+            secure_zero(bytes)
+        }
+        for (var i: usize = 0; i < 8; i += 1) bytes[63 - i] = (bits >> (8 * i)) as uint8
+        this.block(span<view uint8>(tail))
+        val values = span<view uint32>(this.state)
+        for (var i: usize = 0; i < 20; i += 1) dst[i] = (values[i / 4] >> (24 - 8 * (i % 4) as int)) as uint8
+        secure_zero(bytes)
+        this.clear()
+    }
+
+    mut fun clear() {
+        val words = span<uint32>(this.state)
+        unsafe { secure_zero(span<uint8>(words.data as void* as uint8*, 20)) }
+        this.length = 0
+    }
+}

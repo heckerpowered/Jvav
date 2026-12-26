@@ -7,11 +7,14 @@ import std.runtime
 // frame stays at entry and supplies the arguments for each traversal.
 using frame_copy = (async_frame*) -> object_header*
 
+enum result_cleanup { none, handle, record }
+
 struct coroutine_state {
     var value: uint64
     var error: int
     var phase: int
-    var owned: bool
+    var cleanup: result_cleanup
+    var transfers: uint32
     var frame: async_frame*
     var copy_frame: frame_copy
 }
@@ -30,6 +33,9 @@ private unsafe noexcept fun manual(owner: object_header*): coroutine_state* {
 private unsafe noexcept fun close_frame(data: coroutine_state*) {
     unsafe {
         if (data.phase == frame_executing || data.phase == frame_closing) fastfail()
+        // A buffered yield belongs to the cursor until next() consumes it.
+        // A coroutine result remains available for every result() call.
+        val live = data.copy_frame != null ? data.phase == frame_paused : data.phase == frame_completed && data.error == 0
         if (data.frame != null) {
             // Enter the cleanup edge for the current program counter.
             data.phase = frame_closing
@@ -38,7 +44,8 @@ private unsafe noexcept fun close_frame(data: coroutine_state*) {
         }
         data.phase = frame_closed
         data.error = 0
-        if (data.owned && data.value != 0) {
+        if (data.cleanup == result_cleanup.record && live && data.transfers == 0) destroy_record(data as void*, sizeof(coroutine_state))
+        if (data.cleanup == result_cleanup.handle && data.value != 0) {
             val value = data.value as uintptr as object_header*
             data.value = 0
             release(value)
@@ -46,21 +53,55 @@ private unsafe noexcept fun close_frame(data: coroutine_state*) {
     }
 }
 
+// A user constructor may close the same handle through an alias. Closing
+// is visible immediately, but a result borrowed by a copy must stay live.
+// A cursor already transferred ownership and must not refill its slot yet.
+unsafe noexcept fun coroutine_begin_transfer(owner: object_header*) {
+    unsafe {
+        val data = manual(owner)
+        if (data.transfers == uint32.max_value) fastfail()
+        data.transfers += 1
+    }
+}
+
+unsafe noexcept fun coroutine_end_transfer(owner: object_header*) {
+    unsafe {
+        val data = manual(owner)
+        data.transfers -= 1
+        if (data.transfers == 0 && data.phase == frame_closed && data.copy_frame == null && data.cleanup == result_cleanup.record)
+            destroy_record(data as void*, sizeof(coroutine_state))
+    }
+}
+
 private noexcept fun destroy_frame(data: void*, length: usize) {
     unsafe { close_frame(data as coroutine_state*) }
+}
+
+private unsafe noexcept fun initialize_coroutine(owner: object_header*, cleanup: result_cleanup, copy_frame: frame_copy): object_header* {
+    unsafe {
+        val data = manual(owner)
+        data.cleanup = cleanup
+        data.transfers = 0
+        data.error = 0
+        data.phase = frame_ready
+        data.frame = null
+        data.copy_frame = copy_frame
+        return owner
+    }
 }
 
 unsafe noexcept fun coroutine_create(owned: int, copy_frame: frame_copy): object_header* {
     unsafe {
         val owner = new_finalizable_array(1, sizeof(coroutine_state) as uint64, destroy_frame)
-        val data = manual(owner)
-        data.value = 0
-        data.error = 0
-        data.phase = frame_ready
-        data.owned = owned != 0
-        data.frame = null
-        data.copy_frame = copy_frame
-        return owner
+        manual(owner).value = 0
+        return initialize_coroutine(owner, owned != 0 ? result_cleanup.handle : result_cleanup.none, copy_frame)
+    }
+}
+
+unsafe noexcept fun coroutine_create_record(size: usize, alignment: usize, destroy: destructor, copy_frame: frame_copy): object_header* {
+    unsafe {
+        val owner = allocate_record(sizeof(coroutine_state), size, alignment, destroy, destroy_frame)
+        return initialize_coroutine(owner, destroy != null ? result_cleanup.record : result_cleanup.none, copy_frame)
     }
 }
 
@@ -106,7 +147,7 @@ unsafe noexcept fun coroutine_iterator(owner: object_header*): object_header* {
 
 private unsafe noexcept fun advance(data: coroutine_state*) {
     unsafe {
-        if (data.phase != frame_ready && data.phase != frame_paused) fastfail()
+        if (data.transfers != 0 || (data.phase != frame_ready && data.phase != frame_paused)) fastfail()
         data.phase = frame_executing
         val resume = data.frame.resume
         resume(data.frame)
@@ -119,6 +160,7 @@ private unsafe noexcept fun advance(data: coroutine_state*) {
 unsafe noexcept fun coroutine_has_next_async(owner: object_header*): object_header* {
     unsafe {
         val data = manual(owner)
+        if (data.transfers != 0) fastfail()
         if (data.phase == frame_executing) {
             val pending = data.frame.pending
             retain(pending)

@@ -43,10 +43,17 @@ namespace mamba::detail {
     };
 
     // Parents occur later in the syntax tree. Record only destinations that
-    // can supply context to a closure, branch result or array literal.
+    // can supply context to a call, closure, branch result or array literal.
     struct expression_contexts {
         std::vector<callable_range> callables;
-        std::unordered_map<std::size_t, value_destination> values;
+        std::size_t first = 0;
+        std::vector<std::optional<value_destination>> values;
+
+        const value_destination* destination(node_id node) const {
+            if (node.index < first || node.index - first >= values.size()) return nullptr;
+            const auto& slot = values[node.index - first];
+            return slot ? &*slot : nullptr;
+        }
     };
     void diagnose_unresolved_names(file_semantics& owner, const closure_info& closure);
     expression_contexts collect_destinations(const file_semantics& owner, std::span<const syntax_node> nodes, std::size_t first, node_id last);

@@ -47,6 +47,20 @@ struct build_context(private val flags: uint16) {
         return result
     }
 
+    /** Registers a Windows kernel driver. An explicit --target overrides the default architecture. */
+    fun driver(name: string, version: string = "0.1.0"): project {
+        val result = this.targets.add_application(name, version, "W")
+        if (this.aarch64) result.target = "aarch64_windows"
+        else result.target = "x86_64_windows"
+        return result
+    }
+
+    fun driver(name: string, configure: project.() -> void): project {
+        val result = this.driver(name)
+        result.configure()
+        return result
+    }
+
     /** Encodes the completed declarations for the host build driver. */
     fun declarations(): string = this.targets.encode()
 
@@ -116,6 +130,11 @@ class project {
         val data = this.dependency_data + native_settings(this.target, this.environment, this.red_zone, this.simd, this.code_model)
         if (this.linker_script == "") return data
         return data + "R" + build_field(this.linker_script)
+    }
+
+    /** Ask Lakers to sign the driver with a local test certificate. Only driver builds use the key. */
+    fun test_sign() {
+        this.dependency_data = this.dependency_data + "K"
     }
 
     /** Compiles a library declared in the same build before the application. */
@@ -254,14 +273,16 @@ class library {
     }
 }
 
+struct application_target(val tag: string, val item: project)
+
 // Keep handles until build returns so later calls through aliases are included.
 class build_targets {
-    private val applications: vector<project> = vector<project>()
+    private val applications: vector<application_target> = vector<application_target>()
     private val libraries: vector<library> = vector<library>()
 
-    fun add_application(name: string, version: string): project {
+    fun add_application(name: string, version: string, tag: string = "P"): project {
         val item = project(name, version)
-        this.applications.push_back(item)
+        this.applications.push_back(application_target(tag, item))
         return item
     }
 
@@ -273,8 +294,9 @@ class build_targets {
 
     fun encode(): string {
         var result = "!"
-        for (app in this.applications) {
-            result = result + "P" + build_field(app.name) + build_field(app.version) + build_field(app.build_data())
+        for (entry in this.applications) {
+            val app = entry.item
+            result = result + entry.tag + build_field(app.name) + build_field(app.version) + build_field(app.build_data())
         }
         for (lib in this.libraries) {
             result = result + "L" + build_field(lib.name) + build_field(lib.version) + build_field(lib.build_data()) + build_field(lib.description) + build_field(lib.license)

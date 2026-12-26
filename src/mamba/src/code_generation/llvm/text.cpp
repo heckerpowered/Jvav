@@ -101,9 +101,10 @@ namespace mamba::codegen {
             // Slice receivers are converted to views during binding.
             const bool owns_receiver = op == text_boundary && input->getType()->isPointerTy();
             if (owns_receiver) hold_operand(input);
-            auto* first = emit_expression(call.arguments[1]);
+            auto* first = emit_expression(call.arguments[call.parameter_at(1)]);
             if (op == text_slice) {
-                auto* end = emit_expression(call.arguments[2]);
+                auto* end = emit_expression(call.arguments[call.parameter_at(2)]);
+                if (call.parameter_at(1) == 2) std::swap(first, end);
                 auto slice = module.getOrInsertFunction("std.detail.native.slice", ptr, ptr, word, word, word, word);
                 auto* start = builder.CreateCall(slice, { data, bytes, first, end, width });
                 auto* length = builder.CreateMul(builder.CreateSub(end, first), width);

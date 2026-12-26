@@ -39,9 +39,22 @@ namespace mamba::codegen {
         };
     }
 
-    void emit_coroutine_method(llvm::Function& entry, const compilation_context& compilation, const function_symbol& signature) {
-        auto& module = *entry.getParent();
-        llvm::IRBuilder<> ir(llvm::BasicBlock::Create(module.getContext(), "entry", &entry));
+    llvm::Value* function_emitter::read_record_result(type_symbol type, llvm::Value* owner, llvm::Value* destination, value_transfer operation) {
+        auto* ptr = builder.getPtrTy();
+        auto* payload = builder.CreateCall(module.getOrInsertFunction("std.detail.native.payload", ptr, ptr), {owner});
+        auto* source = builder.CreateLoad(ptr, payload);
+        auto* value_type = llvm_type(builder.getContext(), type, compilation);
+        if (!compilation.declarations.indirect_result(type)) return builder.CreateLoad(value_type, source);
+
+        auto* target = destination ? destination : storage(type);
+        transfer(type, source, target, operation);
+        return builder.CreateAlignedLoad(value_type, target, llvm::Align(1));
+    }
+
+    void function_emitter::emit_coroutine_method(const function_symbol& signature) {
+        auto& entry = function;
+        auto& ir = builder;
+        ir.SetInsertPoint(llvm::BasicBlock::Create(module.getContext(), "entry", &entry));
         auto* ptr = ir.getPtrTy();
         auto* i32 = ir.getInt32Ty();
         const auto method = signature.coroutine_method;
@@ -62,28 +75,58 @@ namespace mamba::codegen {
         const auto& self = std::get<parameter_symbol>(compilation[signature.parameters.front()].value);
         if (self.by_address()) owner = ir.CreateLoad(ptr, owner);
         const bool async = compilation.declarations.awaited_type(self.type) != type_symbol::error;
-        const auto name = (async ? "std.detail.native.async_" : "std.detail.native.coroutine_") + std::string(method);
+        const bool iterator = method == "iterator" || method == "async_iterator";
+        const bool take_async = method == "next" && compilation.declarations.handle_argument(self.type, "std.concurrency.async.async_generator_iterator<") != type_symbol::error;
+        const auto name = (async ? "std.detail.native.async_" : "std.detail.native.coroutine_") + std::string(iterator ? "iterator" : take_async ? "take_async" : method);
         const bool reads_value = method == "result" || method == "next";
         const bool may_resume = method == "next" || method == "resume" || method == "has_next";
         const bool borrowed = self.by_address() || self.borrowed_handle();
-        // A callback or destructor can replace the caller's last handle.
-        const bool pin = borrowed && (may_resume || method == "close");
+        const bool record = reads_value && is_struct_type(signature.return_type);
+        const bool indirect = entry.hasFnAttribute("jvav.indirect_result");
+        // A callback, copy constructor or destructor can replace the caller's last handle.
+        const bool pin = borrowed && (may_resume || method == "close" || (record && indirect));
         if (pin) ir.CreateCall(module.getOrInsertFunction("std.detail.native.retain", ir.getVoidTy(), ptr), {owner});
         const bool predicate = method == "has_next" || method == "running" || method == "suspended" || method == "done";
         llvm::Type* type = ir.getVoidTy();
-        if (method == "iterator") type = ptr;
+        if (iterator || method == "has_next_async") type = ptr;
         else if (predicate) type = i32;
         llvm::SmallVector<llvm::Value*> arguments{owner};
         llvm::SmallVector<llvm::Type*> types{ptr};
         if (may_resume || method == "result") {
-            arguments.push_back(signature.is_noexcept() ? static_cast<llvm::Value*>(ir.CreateAlloca(i32)) : entry.getArg(1));
+            if (!signature.is_noexcept()) exception_output = entry.getArg(indirect ? 2 : 1);
+            arguments.push_back(exception_output ? exception_output : ir.CreateAlloca(i32));
             types.push_back(ptr);
         }
         auto* call = ir.CreateCall(module.getOrInsertFunction(name, llvm::FunctionType::get(type, types, false)), arguments);
         llvm::Value* result = nullptr;
         if (predicate) result = ir.CreateIsNotNull(call);
-        else if (method == "iterator") result = call;
-        else if (reads_value && !entry.getReturnType()->isVoidTy()) {
+        else if (iterator || method == "has_next_async") result = call;
+        else if (record) {
+            if (exception_output) {
+                auto* ready = llvm::BasicBlock::Create(ir.getContext(), "ready", &entry);
+                auto* failed = llvm::BasicBlock::Create(ir.getContext(), "failed", &entry);
+                ir.CreateCondBr(ir.CreateIsNull(ir.CreateLoad(i32, exception_output)), ready, failed);
+                ir.SetInsertPoint(failed);
+                if (!borrowed || pin) release(owner);
+                if (indirect) ir.CreateRetVoid();
+                else ir.CreateRet(llvm::Constant::getNullValue(entry.getReturnType()));
+                ir.SetInsertPoint(ready);
+            }
+            const auto operation = method == "next" ? value_transfer::move : value_transfer::copy;
+            if (indirect) {
+                // Run the same cleanup on success and on a throwing copy.
+                hold_operand(owner);
+                if (!async) {
+                    ir.CreateCall(module.getOrInsertFunction("std.detail.native.coroutine_begin_transfer", ir.getVoidTy(), ptr), {owner});
+                    pending_references.back().manual_transfer = true;
+                }
+                read_record_result(signature.return_type, owner, entry.getArg(1), operation);
+                abandon_operands();
+                ir.CreateRetVoid();
+                return;
+            }
+            result = read_record_result(signature.return_type, owner, nullptr, operation);
+        } else if (reads_value && !entry.getReturnType()->isVoidTy()) {
             auto* slot = ir.CreateCall(module.getOrInsertFunction("std.detail.native.payload", ptr, ptr), {owner});
             result = ir.CreateLoad(entry.getReturnType(), slot);
             if (method == "next") ir.CreateStore(ir.getInt64(0), slot);
@@ -99,6 +142,7 @@ namespace mamba::codegen {
         auto& context = module.getContext();
         const auto& signature = std::get<function_symbol>(compilation[id].value);
         const bool manual = compilation.function_syntax(id).yielding;
+        const bool asynchronous = compilation.function_syntax(id).asynchronous;
         const auto element = compilation.declarations.generator_element(signature.return_type);
         const bool generator = element != type_symbol::error;
         const auto result = compilation.declarations.body_result(signature.return_type);
@@ -125,12 +169,18 @@ namespace mamba::codegen {
         // Keep the public return type a shared handle. Lower the body with
         // the original result type so returns and exception cleanup retain
         // exactly the same ownership rules as their synchronous equivalents.
-        auto* storage_type = llvm_type(context, result, compilation);
-        auto* payload_type = generator ? llvm_type(context, element, compilation) : storage_type;
-        if (!payload_type->isVoidTy() && module.getDataLayout().getTypeAllocSize(payload_type) > sizeof(std::uint64_t))
+        const auto value_type = generator ? element : result;
+        const bool record = is_struct_type(value_type);
+        auto* storage_type = record ? unit : llvm_type(context, result, compilation);
+        auto* payload_type = llvm_type(context, value_type, compilation);
+        if (!record && !payload_type->isVoidTy() && module.getDataLayout().getTypeAllocSize(payload_type) > sizeof(std::uint64_t))
             throw source_error(id.file_index, compilation[id].name_span, language(manual ? msg::yield_signature : msg::async_signature));
-        auto* type = llvm::FunctionType::get(storage_type, entry.getFunctionType()->params(), false);
+        auto arguments = entry.getFunctionType()->params();
+        llvm::SmallVector<llvm::Type*> body_parameters(arguments.begin(), arguments.end());
+        if (record) body_parameters.insert(body_parameters.begin() + parameters.size(), ptr);
+        auto* type = llvm::FunctionType::get(storage_type, body_parameters, false);
         auto* code = llvm::Function::Create(type, llvm::GlobalValue::InternalLinkage, ".async.body", module);
+        if (record && !generator) code->addFnAttr("jvav.indirect_result");
         auto* resume_type = llvm::FunctionType::get(unit, {ptr}, false);
         auto* resume = llvm::Function::Create(resume_type, llvm::GlobalValue::InternalLinkage, entry.getName() + ".resume", module);
         if (debug) {
@@ -138,7 +188,11 @@ namespace mamba::codegen {
             // The emitter uses its current function's scope for synthetic branches.
             code->setSubprogram(resume->getSubprogram());
         }
-        function_emitter(*code, compilation, body, globals, assembly, debug).emit(graph, parameters);
+        function_emitter emitter(*code, compilation, body, globals, assembly, debug);
+        if (record && generator) emitter.yield_slot = code->getArg(parameters.size());
+        emitter.emit(graph, parameters);
+        llvm::Value* destroy = llvm::ConstantPointerNull::get(ptr);
+        if (record && compilation.declarations.needs_drop(value_type)) destroy = emitter.element_operation(value_type, false);
         spill_values(*code);
 
         auto* frame = resume->getArg(0);
@@ -149,7 +203,12 @@ namespace mamba::codegen {
         frame_layout layout{module.getDataLayout()};
         llvm::SmallVector<std::uint64_t> inputs;
         for (auto& arg : code->args()) {
-            if (arg.getArgNo() == parameters.size()) {
+            if (record && arg.getArgNo() == parameters.size()) {
+                auto* payload = dispatch.CreateCall(module.getOrInsertFunction("std.detail.native.payload", ptr, ptr), {output});
+                arg.replaceAllUsesWith(dispatch.CreateLoad(ptr, payload));
+                continue;
+            }
+            if (arg.getArgNo() >= parameters.size()) {
                 arg.replaceAllUsesWith(dispatch.CreateCall(module.getOrInsertFunction(manual ? "std.detail.native.coroutine_error" : "std.detail.native.async_error", ptr, ptr), {output}));
                 continue;
             }
@@ -165,7 +224,8 @@ namespace mamba::codegen {
             if (auto* slot = llvm::dyn_cast<llvm::AllocaInst>(&op)) slots.push_back(slot);
             if (auto* exit = llvm::dyn_cast<llvm::ReturnInst>(&op)) exits.push_back(exit);
             if (auto* call = llvm::dyn_cast<llvm::CallInst>(&op); call && call->getCalledFunction() &&
-                (manual ? call->getCalledFunction()->getName().starts_with(".jvav.yield") : call->getCalledFunction()->getName() == ".jvav.await")) suspensions.push_back(call);
+                ((manual && call->getCalledFunction()->getName().starts_with(".jvav.yield")) ||
+                 (asynchronous && call->getCalledFunction()->getName() == ".jvav.await"))) suspensions.push_back(call);
         }
         for (auto* slot : slots) {
             if (slot->isArrayAllocation()) throw source_error(id.file_index, compilation[id].name_span, language(msg::async_frame));
@@ -206,8 +266,8 @@ namespace mamba::codegen {
             llvm::IRBuilder<> ir(marker);
             auto* index = ir.getInt32(states->getNumCases());
             ir.CreateStore(index, base);
-            if (manual) {
-                if (generator) {
+            if (marker->getCalledFunction()->getName().starts_with(".jvav.yield")) {
+                if (generator && !record) {
                     auto* slot = ir.CreateCall(module.getOrInsertFunction("std.detail.native.payload", ptr, ptr), {output});
                     ir.CreateStore(marker->getArgOperand(0), slot);
                 }
@@ -216,6 +276,7 @@ namespace mamba::codegen {
                 auto* route = llvm::BasicBlock::Create(context, "continue", resume);
                 states->addCase(index, route);
                 llvm::IRBuilder<>(route).CreateCondBr(closing, next, branch->getSuccessor(1));
+                if (asynchronous) ir.CreateCall(module.getOrInsertFunction("std.detail.native.coroutine_publish", unit, ptr), {frame});
                 ir.CreateBr(paused);
                 auto* placeholder = marker->getCalledFunction();
                 branch->eraseFromParent();
@@ -260,9 +321,18 @@ namespace mamba::codegen {
             clone.CreateRet(clone.CreateCall(&entry, args));
             copy = factory;
         }
-        auto* owned = start.getInt32(owns_handle(generator ? element : result));
-        auto* task = manual ? start.CreateCall(module.getOrInsertFunction("std.detail.native.coroutine_create", ptr, i32, ptr), {owned, copy}) :
-            start.CreateCall(module.getOrInsertFunction("std.detail.native.async_create", ptr, i32), {owned});
+        llvm::Value* task;
+        if (record) {
+            const auto shape = compilation.declarations.layout_of(value_type);
+            auto* bytes = llvm::ConstantInt::get(word, std::max<std::uint64_t>(shape.size, layout.layout.getTypeAllocSize(payload_type).getFixedValue()));
+            auto* alignment = llvm::ConstantInt::get(word, std::max<std::uint64_t>(shape.alignment, layout.layout.getABITypeAlign(payload_type).value()));
+            task = manual ? start.CreateCall(module.getOrInsertFunction("std.detail.native.coroutine_create_record", ptr, word, word, ptr, ptr), {bytes, alignment, destroy, copy}) :
+                start.CreateCall(module.getOrInsertFunction("std.detail.native.async_create_record", ptr, word, word, ptr), {bytes, alignment, destroy});
+        } else {
+            auto* owned = start.getInt32(owns_handle(value_type));
+            task = manual ? start.CreateCall(module.getOrInsertFunction("std.detail.native.coroutine_create", ptr, i32, ptr), {owned, copy}) :
+                start.CreateCall(module.getOrInsertFunction("std.detail.native.async_create", ptr, i32), {owned});
+        }
         auto allocate = module.getOrInsertFunction(manual ? "std.detail.native.coroutine_start" : "std.detail.native.async_start", ptr, ptr, ptr, word, word);
         auto* allocation = start.CreateCall(allocate, {task, resume, llvm::ConstantInt::get(word, layout.bytes), llvm::ConstantInt::get(word, layout.alignment.value())});
         auto* data = start.CreateCall(storage, {allocation});

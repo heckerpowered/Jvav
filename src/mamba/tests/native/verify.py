@@ -225,6 +225,10 @@ fun main(): int {
     workers = HERE / "shared_workers.jvav"
     deferred = HERE / "deferred_slots.jvav"
     merge = HERE / "owner_merge.jvav"
+    transition = HERE / "ownership_transition.jvav"
+    run([transition])
+    shared_transition = source("shared_transition", "import std.concurrency.shared\n" + transition.read_text())
+    run([shared_transition])
     for threaded in (workers, HERE / "shared_callback.jvav", deferred, merge):
         obj = emit([threaded], "-c", output="workers.o")
         exe = directory / "workers"
@@ -249,6 +253,11 @@ fun main(): int {
         for name in ("large", "scatter"):
             assert "@std.detail.native.settle_indexed" in body(ir, name), name
         assert "call void @std.detail.native.merge_owners" in ir
+        for case in (transition, shared_transition):
+            subprocess.run([compiler, "--emit-llvm", case, "-o", path], check=True)
+            ir = path.read_text()
+            assert "@std.detail.native.settle_indexed" in body(ir, "rotate")
+            assert ("@std.detail.native.merge_owners" in ir) == (case == shared_transition)
     if "-O3" in flags:
         for threaded in (workers, HERE / "shared_callback.jvav"):
             worker_ir = emit([threaded], "--emit-llvm", output="workers.ll").read_text()

@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 
-def compile_catalog(output, translations, sources):
+def read_catalog(translations, sources):
     entries = {}
     for source in sources:
         for line, row in enumerate(source.read_text(encoding="utf-8").splitlines(), 1):
@@ -28,6 +28,11 @@ def compile_catalog(output, translations, sources):
             if english in localized:
                 entries.setdefault("windows/" + name, (english, localized[english]))
 
+    return entries
+
+
+def compile_catalog(output, translations, sources):
+    entries = read_catalog(translations, sources)
     with output.open("w", encoding="utf-8") as stream:
         for key, pair in sorted(entries.items()):
             fields = ", ".join(json.dumps(text, ensure_ascii=False) + "sv" for text in (key, *pair))

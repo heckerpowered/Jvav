@@ -212,9 +212,11 @@ namespace mamba::detail {
     constant_value fold_binary(token_kind operation, const constant_value& left, const constant_value& right,
                                std::size_t& remaining_concat_bytes) {
         if (operation == coalesce) {
-            const auto* array = std::get_if<constant_array>(&left);
-            if (!array) return {};
-            return (*array)->elements.empty() ? right : (*array)->elements.front();
+            const auto take = needs_fallback(left);
+            if (!take) return {};
+            if (*take) return right;
+            if (const auto* array = std::get_if<constant_array>(&left)) return (*array)->elements.front();
+            return left;
         }
         // Only a known left operand can skip an effectful right operand.
         // In particular, f() && false must still call f().
