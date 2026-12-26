@@ -1,0 +1,293 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#ffffff">
+  <title>让内核接管屏幕 — Jvav 编程教程</title>
+  <meta name="description" content="上次，efi_main 返回后，控制权就回到了固件手里。这次让内核接手。我们要在深蓝色背景上画一个绿色方块，让它一直留在屏幕中央。">
+  <meta property="og:title" content="让内核接管屏幕 — Jvav 编程教程">
+  <meta property="og:description" content="上次，efi_main 返回后，控制权就回到了固件手里。这次让内核接手。我们要在深蓝色背景上画一个绿色方块，让它一直留在屏幕中央。">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://jvav.heckerpowered.net/zh/tutorial/mini-os-kernel/">
+  <link rel="canonical" href="https://jvav.heckerpowered.net/zh/tutorial/mini-os-kernel/">
+  <link rel="alternate" hreflang="en" href="https://jvav.heckerpowered.net/tutorial/mini-os-kernel/">
+  <link rel="alternate" hreflang="zh-Hans" href="https://jvav.heckerpowered.net/zh/tutorial/mini-os-kernel/">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath d='M16 0H48c7 0 10 0 13 3s3 6 3 13V48c0 7 0 10-3 13s-6 3-13 3H16c-7 0-10 0-13-3S0 55 0 48V16C0 9 0 6 3 3S9 0 16 0Z' fill='%2317191e'/%3E%3Cpath d='M39 15v26c0 8-5 12-13 12-5 0-9-2-12-5l6-6c2 2 3 3 6 3 4 0 5-2 5-5V15z' fill='white'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="../../../styles.css">
+  <link rel="stylesheet" href="../../../site-header.css">
+  <link rel="stylesheet" href="../../../mobile.css">
+  <link rel="stylesheet" href="../../../tutorial/tutorial.css">
+  <script defer src="../../../tutorial/tutorial.js"></script>
+  <link rel="stylesheet" href="../../../corners.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">跳至正文</a>
+  <header class="site-header">
+    <nav class="navigation container" aria-label="主导航">
+      <a class="wordmark" href="../../index.html" aria-label="Jvav 首页">Jvav</a>
+      <button class="menu-toggle" type="button" aria-expanded="false" aria-controls="navigation-links" aria-label="打开导航"><span></span><span></span></button>
+      <div class="navigation-links" id="navigation-links">
+        <a href="../../index.html">首页</a>
+        <a href="../../tutorial/index.html" aria-current="page">语言教程</a>
+        <a href="../../tutorial/imports/index.html">标准库教程</a>
+        <a href="../../reference/index.html">参考手册</a>
+        <a href="../../download/index.html">下载</a>
+      </div>
+      <a class="navigation-external" href="https://github.com/heckerpowered/Jvav" target="_blank" rel="noopener noreferrer">GitHub <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg><span class="sr-only">（在新标签页打开）</span></a>
+    </nav>
+  </header>
+
+  <main class="guide" id="main">
+    <details class="contents" open>
+      <summary>教程目录<svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></summary>
+      <nav aria-label="教程目录">
+        <strong>开发环境</strong>
+        <a data-lesson="kdj" href="../index.html">安装与配置 KDJ</a>
+        <a data-lesson="project" href="../project/index.html">创建并运行项目</a>
+        <strong>基本语法</strong>
+        <a data-lesson="hello" href="../hello/index.html">第一个 Jvav 程序</a>
+        <a data-lesson="bindings" href="../bindings/index.html">变量与类型</a>
+        <a data-lesson="functions" href="../functions/index.html">函数与参数</a>
+        <a data-lesson="conditions" href="../conditions/index.html">条件与分支</a>
+        <a data-lesson="loops" href="../loops/index.html">数组、区间与循环</a>
+        <a data-lesson="overloads" href="../overloads/index.html">函数重载</a>
+        <a data-lesson="namespaces" href="../namespaces/index.html">源文件与命名空间</a>
+        <strong>类型与错误处理</strong>
+        <a data-lesson="ranges" href="../ranges/index.html">把范围写进类型</a>
+        <a data-lesson="width" href="../width/index.html">位宽与计算结果</a>
+        <a data-lesson="distinct" href="../distinct/index.html">类型别名与独立类型</a>
+        <a data-lesson="match" href="../match/index.html">枚举与模式匹配</a>
+        <a data-lesson="effects" href="../effects/index.html">纯函数与异常推导</a>
+        <a data-lesson="contracts" href="../contracts/index.html">前置条件与后置条件</a>
+        <a data-lesson="optional" href="../optional/index.html">可选值与默认值</a>
+        <strong>数据与对象</strong>
+        <a data-lesson="access" href="../access/index.html">结构体与借用</a>
+        <a data-lesson="constructors" href="../constructors/index.html">主构造函数</a>
+        <a data-lesson="patterns" href="../patterns/index.html">解构与嵌套模式</a>
+        <a data-lesson="methods" href="../methods/index.html">成员函数的访问权限</a>
+        <a data-lesson="generics" href="../generics/index.html">类与泛型</a>
+        <a data-lesson="shared" href="../shared/index.html">共享对象与旧值</a>
+        <a data-lesson="interfaces" href="../interfaces/index.html">接口与动态分派</a>
+        <a data-lesson="casts" href="../casts/index.html">类型判断与安全转换</a>
+        <strong>存储与生命周期</strong>
+        <a data-lesson="escape" href="../escape/index.html">对象的生命周期</a>
+        <a data-lesson="lifetime" href="../lifetime/index.html">移动与析构</a>
+        <a data-lesson="layout" href="../layout/index.html">数组的数据布局</a>
+        <strong>函数与编译期编程</strong>
+        <a data-lesson="closures" href="../closures/index.html">函数类型与闭包</a>
+        <a data-lesson="composition" href="../composition/index.html">组合函数</a>
+        <a data-lesson="concepts" href="../concepts/index.html">概念与泛型约束</a>
+        <a data-lesson="compile" href="../compile/index.html">编译期选择</a>
+        <a data-lesson="evaluation" href="../evaluation/index.html">编译期求值</a>
+        <a data-lesson="packs" href="../packs/index.html">参数包与折叠表达式</a>
+        <a data-lesson="reflection" href="../reflection/index.html">编译期反射</a>
+        <strong>视图与属性</strong>
+        <a data-lesson="properties" href="../properties/index.html">扩展属性</a>
+        <a data-lesson="views" href="../views/index.html">文本与切片</a>
+        <a data-lesson="span" href="../span/index.html">连续存储与 span</a>
+        <strong>异步函数</strong>
+        <a data-lesson="async" href="../async/index.html">异步函数与等待</a>
+        <strong>项目与编译目标</strong>
+        <a data-lesson="editor" href="../editor/index.html">在 VS Code 中调试</a>
+        <a data-lesson="packages" href="../packages/index.html">用 Helicopter 引入本地库</a>
+        <a data-lesson="native" href="../native/index.html">在函数中使用原生指令</a>
+        <a data-lesson="cinterop" href="../cinterop/index.html">导入 C 头文件</a>
+        <a data-lesson="cppinterop" href="../cppinterop/index.html">调用 C++ 函数模板</a>
+        <a data-lesson="managed" href="../managed/index.html">生成 JVM 和 .NET 类库</a>
+        <strong>动手写 mini-OS</strong>
+        <a data-lesson="mini-os" href="../mini-os/index.html">从零启动 mini-OS</a>
+        <a data-lesson="mini-os-kernel" href="../mini-os-kernel/index.html" aria-current="page">让内核接管屏幕</a>
+        <a data-lesson="mini-os-text" href="../mini-os-text/index.html">用像素写出 Hello Jvav</a>
+        <strong>项目案例</strong>
+        <a data-lesson="vm-exit" href="../vm-exit/index.html">虚拟化驱动与 VM Exit</a>
+        <strong>设计提案</strong>
+        <a data-lesson="proposals" href="../proposals/index.html">状态转移与延迟求值</a>
+      </nav>
+    </details>
+    <article id="mini-os-kernel">
+      <header>
+        <div class="course">Jvav 编程教程 <span aria-hidden="true">/</span> 动手写 mini-OS</div>
+        <h1>让内核接管屏幕</h1>
+      </header>
+        <p>上次，<code>efi_main</code> 返回后，控制权就回到了固件手里。这次让内核接手。我们要在深蓝色背景上画一个绿色方块，让它一直留在屏幕中央。</p>
+        <p>保留上一节的 <code>build.jvav</code>，清空 <code>src/main.jvav</code>，按顺序写入下面五段代码。前四段定义屏幕、内核和交接函数，最后一段把它们接到 UEFI 入口上。</p>
+        <h2>为启动过程留出空间</h2>
+        <p>用条件编译选择处理器的<a href="../native/index.html">原生指令</a>模块。<code>graphics_guid</code> 是 UEFI 图形输出协议（GOP）的标识符。<code>memory_map</code> 用来接收固件的内存映射表，提前分配好这块空间，重试时就能重复使用。</p>
+        <div class="sample">
+          <div class="code-toolbar"><span>src/main.jvav</span><button class="copy-button" type="button" hidden data-copy="os-4" aria-label="复制代码"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">复制</span></button></div>
+          <pre tabindex="0" aria-label="src/main.jvav"><code id="os-4"><span class="kw">#if</span> !target.uefi
+<span class="kw">#error</span> <span class="str">"Build mini-os with --target x86_64_uefi or --target aarch64_uefi"</span>
+<span class="kw">#endif</span>
+<span class="kw">import</span> std.system.uefi
+<span class="kw">#if</span> target.x86_64
+<span class="kw">import</span> std.intrinsic.x86_64
+<span class="kw">#elif</span> target.aarch64
+<span class="kw">import</span> std.intrinsic.aarch64
+<span class="kw">#else</span>
+<span class="kw">#error</span> <span class="str">"mini-os supports x86-64 and AArch64"</span>
+<span class="kw">#endif</span>
+
+<span class="comment">// 按小端字节序存放 UEFI 图形输出协议的 GUID。</span>
+<span class="kw">var</span> graphics_guid: <span class="type">uint32</span>[<span class="num">4</span>] = { <span class="num">0x9042a9de</span>, <span class="num">0x4a3823dc</span>, <span class="num">0xde7afb96</span>, <span class="num">0x6a5180d0</span> }
+<span class="comment">// 提前留出缓冲区，取完内存映射表后再分配内存会使键失效。</span>
+<span class="kw">var</span> memory_map: <span class="type">EFI_MEMORY_DESCRIPTOR</span>[<span class="num">4096</span>] = {}</code></pre>
+        </div>
+        <h2>把坐标换成内存地址</h2>
+        <p>定义 <code>Screen</code>，保存帧缓冲区的起始地址、宽高、行跨度和颜色顺序。先写一个最基本的绘图操作 <code>fill</code>，把矩形范围内的像素涂成同一种颜色。</p>
+        <div class="sample">
+          <div class="code-toolbar"><span>src/main.jvav</span><button class="copy-button" type="button" hidden data-copy="os-7" aria-label="复制代码"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">复制</span></button></div>
+          <pre tabindex="0" aria-label="src/main.jvav"><code id="os-7"><span class="kw">struct</span> <span class="type">Screen</span>(<span class="kw">val</span> base: <span class="type">uintptr</span>, <span class="kw">val</span> width: <span class="type">usize</span>, <span class="kw">val</span> height: <span class="type">usize</span>, <span class="kw">val</span> pitch: <span class="type">usize</span>, <span class="kw">val</span> rgb: <span class="type">bool</span>) {
+    <span class="kw">fun</span> <span class="fn">color</span>(value: <span class="type">uint32</span>): <span class="type">uint32</span> {
+        <span class="comment">// 在小端机器上，0xRRGGBB 的蓝色分量位于最低地址。</span>
+        <span class="kw">if</span> (!rgb) <span class="kw">return</span> value
+        <span class="kw">return</span> ((value &amp; <span class="num">0xff</span>) &lt;&lt; <span class="num">16</span>) | (value &amp; <span class="num">0xff00</span>) | (value &gt;&gt; <span class="num">16</span>)
+    }
+
+    <span class="kw">fun</span> <span class="fn">fill</span>(x: <span class="type">usize</span>, y: <span class="type">usize</span>, w: <span class="type">usize</span>, h: <span class="type">usize</span>, pixel: <span class="type">uint32</span>) {
+        <span class="comment">// 先检查起点，再用剩余宽高判断矩形能否放下，避免无符号数回绕。</span>
+        <span class="kw">if</span> (x &gt; width || y &gt; height || w &gt; width - x || h &gt; height - y) <span class="kw">return</span>
+        <span class="kw">for</span> (<span class="kw">var</span> row: <span class="type">usize</span> = y; row &lt; y + h; row += <span class="num">1</span>) {
+            <span class="comment">// pitch 包含行尾填充，单位是像素。每个像素占 4 字节。</span>
+            <span class="kw">val</span> start = (base + (row * pitch + x) * <span class="num">4</span>) <span class="kw">as</span> <span class="kw">volatile</span> <span class="type">uint32</span>*
+            <span class="kw">for</span> (<span class="kw">var</span> i: <span class="type">usize</span> = <span class="num">0</span>; i &lt; w; i += <span class="num">1</span>) {
+                <span class="kw">unsafe</span> { start[i] = pixel }
+            }
+        }
+    }
+}</code></pre>
+        </div>
+        <p>假设屏幕宽 800 像素，固件为每行留出 832 个像素的位置。那么坐标 <code>(2, 1)</code> 距离起点 <code>(832 + 2) × 4 = 3336</code> 字节。这里乘以 4，是因为每个像素占四个字节。跨行时要用 <code>pitch</code>，否则画出的方块会歪。</p>
+        <p>把 <code>unsafe</code> 留给写像素的那一行。<code>start</code> 只是这一行第一个像素的地址，算出它还没有碰到显存。执行 <code>start[i] = pixel</code> 时才会通过 <code>volatile</code> 指针写入设备。矩形检查让每次写入都落在屏幕内，稍后还要在入口处确认帧缓冲区装得下整张画面。</p>
+        <h2>画完以后，内核去哪里？</h2>
+        <p>接着写 <code>halt</code> 和 <code>kernel_main</code>。内核先屏蔽中断，再画背景和方块。画完后，x86-64 执行 <code>hlt</code>，Arm64 执行 <code>wfi</code>。处理器被唤醒时，循环会让它再次等待。</p>
+        <div class="sample">
+          <div class="code-toolbar"><span>src/main.jvav</span><button class="copy-button" type="button" hidden data-copy="os-12" aria-label="复制代码"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">复制</span></button></div>
+          <pre tabindex="0" aria-label="src/main.jvav"><code id="os-12"><span class="kw">private</span> <span class="kw">noreturn</span> <span class="kw">fun</span> <span class="fn">halt</span>() {
+    <span class="comment">// 处理器可能被唤醒，醒来后继续等待。</span>
+    <span class="kw">while</span> (<span class="num">true</span>) {
+<span class="kw">#if</span> target.x86_64
+        <span class="kw">unsafe</span> { <span class="fn">hlt</span>() }
+<span class="kw">#else</span>
+        <span class="kw">unsafe</span> { <span class="fn">wfi</span>() }
+<span class="kw">#endif</span>
+    }
+}
+
+<span class="comment">// 内核还没有安装中断处理程序，先屏蔽中断。</span>
+<span class="kw">private</span> <span class="kw">noreturn</span> <span class="kw">fun</span> <span class="fn">kernel_main</span>(screen: <span class="type">Screen</span>) {
+<span class="kw">#if</span> target.x86_64
+    <span class="kw">unsafe</span> { <span class="fn">cli</span>() }
+<span class="kw">#else</span>
+    <span class="kw">unsafe</span> { <span class="fn">msr</span>(daifset, <span class="num">15</span>) }
+<span class="kw">#endif</span>
+    screen.<span class="fn">fill</span>(<span class="num">0</span>, <span class="num">0</span>, screen.width, screen.height, screen.<span class="fn">color</span>(<span class="num">0x101827</span>))
+    <span class="kw">var</span> side = screen.height / <span class="num">4</span>
+    <span class="kw">if</span> (side &gt; screen.width) side = screen.width
+    <span class="kw">if</span> (side == <span class="num">0</span>) side = <span class="num">1</span>
+    <span class="comment">// 把剩余宽度和高度平分到方块两侧。</span>
+    <span class="kw">val</span> left = (screen.width - side) / <span class="num">2</span>
+    <span class="kw">val</span> top = (screen.height - side) / <span class="num">2</span>
+    screen.<span class="fn">fill</span>(left, top, side, side, screen.<span class="fn">color</span>(<span class="num">0x5de4c7</span>))
+    <span class="fn">halt</span>()
+}</code></pre>
+        </div>
+        <p><code>noreturn</code> 表示函数不会返回调用处。下一步退出启动服务后，内核就沿着这条路径一直运行，沿用启动时的栈和页表。</p>
+        <h2>退出 UEFI 启动服务</h2>
+        <p>添加 <code>handoff</code>。固件在返回内存映射表时一并给出 <code>key</code>。把这个键传给 <code>ExitBootServices</code>，固件就能判断你拿到的表是否仍然有效。</p>
+        <div class="sample">
+          <div class="code-toolbar"><span>src/main.jvav</span><button class="copy-button" type="button" hidden data-copy="os-16" aria-label="复制代码"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">复制</span></button></div>
+          <pre tabindex="0" aria-label="src/main.jvav"><code id="os-16"><span class="kw">private</span> <span class="kw">unsafe</span> <span class="kw">fun</span> <span class="fn">handoff</span>(image: <span class="type">EFI_HANDLE</span>, services: <span class="type">EFI_BOOT_SERVICES</span>*, screen: <span class="type">Screen</span>): <span class="type">EFI_STATUS</span> {
+    <span class="kw">val</span> get_map = <span class="kw">unsafe</span> services.GetMemoryMap
+    <span class="kw">val</span> exit_boot = <span class="kw">unsafe</span> services.ExitBootServices
+    <span class="kw">var</span> key: <span class="type">usize</span> = <span class="num">0</span>
+    <span class="kw">var</span> stride: <span class="type">usize</span> = <span class="num">0</span>
+    <span class="kw">var</span> version: <span class="type">uint32</span> = <span class="num">0</span>
+
+    <span class="comment">// 每次重试都用原来的缓冲区取一份新表和新键。</span>
+    <span class="kw">for</span> (<span class="kw">var</span> attempt = <span class="num">0</span>; attempt &lt; <span class="num">3</span>; attempt += <span class="num">1</span>) {
+        <span class="kw">var</span> bytes: <span class="type">usize</span> = <span class="fn">sizeof</span>(memory_map)
+        <span class="kw">val</span> status = <span class="kw">unsafe</span> <span class="fn">get_map</span>(&amp;bytes, &amp;memory_map[<span class="num">0</span>], &amp;key, &amp;stride, &amp;version)
+        <span class="kw">if</span> (status != EFI_SUCCESS) {
+            <span class="comment">// 尝试退出后，部分启动服务可能已经关闭，不能再返回固件。</span>
+            <span class="kw">if</span> (attempt == <span class="num">0</span>) <span class="kw">return</span> status
+            <span class="fn">halt</span>()
+        }
+        <span class="comment">// 在取表和退出之间调用其他服务，可能使这个键失效。</span>
+        <span class="kw">val</span> exit_status = <span class="kw">unsafe</span> <span class="fn">exit_boot</span>(image, key)
+        <span class="kw">if</span> (exit_status == EFI_SUCCESS) <span class="fn">kernel_main</span>(screen)
+        <span class="kw">if</span> (exit_status != EFI_INVALID_PARAMETER) <span class="fn">halt</span>()
+    }
+    <span class="fn">halt</span>()
+}</code></pre>
+        </div>
+        <p>为什么把 <code>handoff</code> 声明成 <code>unsafe fun</code>？调用者必须保证 <code>services</code> 仍指向有效的启动服务表。函数体里，只有读表和调用固件时才用到 <code>unsafe</code>。重试循环和错误处理都用普通代码。</p>
+        <p>如果映射表变了，旧键就会失效。收到 <code>EFI_INVALID_PARAMETER</code> 后，重新取表和键再试，最多尝试三次。退出成功后，直接进入 <code>kernel_main</code>。此时启动服务已经结束，上一节的 <code>OutputString</code> 和 <code>Stall</code> 也不能再调用。</p>
+        <h2>从 UEFI 取得屏幕信息</h2>
+        <p>最后写入口函数。通过 <code>LocateProtocol</code> 找到 GOP，趁启动服务还在，把绘图需要的值复制到 <code>Screen</code> 里。内核拿到的是这些值，退出后就不必再访问固件的协议对象。</p>
+        <div class="sample">
+          <div class="code-toolbar"><span>src/main.jvav</span><button class="copy-button" type="button" hidden data-copy="os-21" aria-label="复制代码"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">复制</span></button></div>
+          <pre tabindex="0" aria-label="src/main.jvav"><code id="os-21"><span class="kw">fun</span> <span class="fn">efi_main</span>(image: <span class="type">EFI_HANDLE</span>, table: <span class="type">EFI_SYSTEM_TABLE</span>*): <span class="type">EFI_STATUS</span> {
+    <span class="kw">if</span> (table == <span class="num">null</span>) <span class="kw">return</span> EFI_INVALID_PARAMETER
+    <span class="comment">// 启动服务表为空时立即返回，否则保留原指针。</span>
+    <span class="kw">val</span> services = <span class="kw">unsafe</span> table.BootServices ?: <span class="kw">return</span> EFI_INVALID_PARAMETER
+
+    <span class="kw">val</span> locate = <span class="kw">unsafe</span> services.LocateProtocol
+    <span class="kw">val</span> guid = &amp;graphics_guid[<span class="num">0</span>] <span class="kw">as</span> <span class="type">EFI_GUID</span>*
+    <span class="kw">var</span> protocol: <span class="type">void</span>* = <span class="num">null</span>
+    <span class="comment">// 调用成功后，固件把协议地址写入 protocol。</span>
+    <span class="kw">val</span> result = <span class="kw">unsafe</span> <span class="fn">locate</span>(guid, <span class="num">null</span>, &amp;protocol)
+    <span class="kw">if</span> (result != EFI_SUCCESS) <span class="kw">return</span> result
+
+    <span class="kw">val</span> gop = protocol <span class="kw">as</span> <span class="type">EFI_GRAPHICS_OUTPUT_PROTOCOL</span>* ?: <span class="kw">return</span> EFI_NOT_READY
+    <span class="kw">val</span> mode_ptr = <span class="kw">unsafe</span> gop.Mode ?: <span class="kw">return</span> EFI_NOT_READY
+    <span class="comment">// 复制显示模式后，Info 仍指向固件内存，还要单独复制它指向的内容。</span>
+    <span class="kw">val</span> mode = <span class="kw">unsafe</span> *mode_ptr
+    <span class="kw">val</span> info_ptr = mode.Info ?: <span class="kw">return</span> EFI_NOT_READY
+    <span class="kw">val</span> info = <span class="kw">unsafe</span> *info_ptr
+
+    <span class="kw">val</span> width = info.HorizontalResolution <span class="kw">as</span> <span class="type">usize</span>
+    <span class="kw">val</span> height = info.VerticalResolution <span class="kw">as</span> <span class="type">usize</span>
+    <span class="kw">val</span> pitch = info.PixelsPerScanLine <span class="kw">as</span> <span class="type">usize</span>
+    <span class="comment">// 只处理每像素 4 字节的 RGBX 和 BGRX 两种排列。</span>
+    <span class="kw">if</span> (info.PixelFormat != <span class="num">0</span> &amp;&amp; info.PixelFormat != <span class="num">1</span>) <span class="kw">return</span> EFI_UNSUPPORTED
+    <span class="comment">// Hello Jvav 共十个字符，每个宽五格，另有九格间距。</span>
+    <span class="kw">if</span> (width &lt; <span class="num">59</span> || height &lt; <span class="num">7</span> || pitch &lt; width) <span class="kw">return</span> EFI_UNSUPPORTED
+    <span class="kw">if</span> (mode.FrameBufferBase == <span class="num">0</span> || mode.FrameBufferBase % <span class="num">4</span> != <span class="num">0</span>) <span class="kw">return</span> EFI_UNSUPPORTED
+    <span class="kw">if</span> (pitch * height &gt; mode.FrameBufferSize / <span class="num">4</span>) <span class="kw">return</span> EFI_UNSUPPORTED
+
+    <span class="kw">val</span> screen = <span class="type">Screen</span>(mode.FrameBufferBase <span class="kw">as</span> <span class="type">uintptr</span>, width, height, pitch, info.PixelFormat == <span class="num">0</span>)
+    <span class="kw">return</span> <span class="kw">unsafe</span> <span class="fn">handoff</span>(image, services, screen)
+}</code></pre>
+        </div>
+        <p>注意 <code>mode_ptr</code> 和 <code>mode</code> 的区别。前者指向固件的内存，<code>unsafe *mode_ptr</code> 把结构体复制到局部变量。副本里的 <code>Info</code> 仍是指针，所以要单独判空，再把它指向的结构体也复制出来。接下来就能直接读取 <code>info.HorizontalResolution</code> 等字段。</p>
+        <p><code>PixelFormat</code> 的值为 0 或 1 时，四个字节分别按 RGBX 或 BGRX 排列。<code>color</code> 会按实际顺序放好红蓝分量。最小宽高检查为下一节的文字预留了 59 × 7 个像素。</p>
+        <h2>第二次启动</h2>
+        <div class="sample">
+          <div class="code-toolbar"><span>终端</span><button class="copy-button" type="button" hidden data-copy="os-25" aria-label="复制代码"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">复制</span></button></div>
+          <pre tabindex="0" aria-label="终端"><code id="os-25">lakers build --release</code></pre>
+        </div>
+        <p>关闭虚拟机，重新挂载刚生成的 ISO 并启动。屏幕中央应当出现一个绿色方块。把第二次 <code>screen.fill</code> 的第一个参数从 <code>left</code> 改为 <code>0</code>，重新构建并启动。方块会贴到左边缘，高度保持不变。</p>
+        <p>如果固件又回到启动菜单，检查虚拟机的图形设备是否提供线性的 32 位 RGBX 或 BGRX 帧缓冲区。可以对照 UEFI 规范中的<a href="https://uefi.org/specs/UEFI/2.10/12_Protocols_Console_Support.html#graphics-output-protocol">图形输出协议</a>和<a href="https://uefi.org/specs/UEFI/2.10/07_Services_Boot_Services.html#efi-boot-services-exitbootservices">启动服务交接流程</a>。</p>
+        <p><a href="../mini-os/framebuffer.zip" download>下载本节完整项目 ↓</a> <span class="edition">ZIP · <code>build.jvav</code> + <code>src/main.jvav</code></span></p>
+      <nav class="lesson-pager" aria-label="章节导航">
+          <a rel="prev" href="../mini-os/index.html">
+            <span><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg>上一节</span>
+            从零启动 mini-OS
+          </a>
+          <a rel="next" href="../mini-os-text/index.html">
+            <span><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg>下一节</span>
+            用像素写出 Hello Jvav
+          </a>
+      </nav>
+    </article>
+  </main>
+  <footer class="site-footer container">
+    <span class="copyright">© 2026 Heckerpowered</span>
+    <details class="language-picker">
+      <summary aria-label="网站语言：简体中文"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg><span>简体中文</span><svg class="icon language-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 14 5-5 5 5"/></svg></summary>
+      <nav class="language-options" aria-label="选择语言"><a href="../../../tutorial/mini-os-kernel/index.html" hreflang="en" lang="en">English</a><a href="index.html" hreflang="zh-Hans" lang="zh-Hans" aria-current="page">简体中文<span aria-hidden="true">✓</span></a></nav>
+    </details>
+  </footer>
+</body>
+</html>

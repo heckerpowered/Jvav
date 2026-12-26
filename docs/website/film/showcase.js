@@ -14,7 +14,7 @@
   let outgoing
 
   // End each visit at a punchline in the 60 fps Spring cut.
-  const breaks = [8.04, 19.16, 26.95, 35.62, 40.92, 50.8, 63.53]
+  const breaks = [8.04, 19.16, 26.95, 35.62, 40.92, 50.8, 57.117]
   let nextBreak = breaks[0]
 
   function advance() {

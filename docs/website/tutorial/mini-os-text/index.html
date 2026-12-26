@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#ffffff">
+  <title>Draw Hello Jvav in pixels — Programming in Jvav</title>
+  <meta name="description" content="Shrink the square from the last lesson and arrange copies in five columns and seven rows. That’s enough to draw a letter. In src/main.jvav, add two functions above halt and replace kernel_main. Keep the display and boot code intact.">
+  <meta property="og:title" content="Draw Hello Jvav in pixels — Programming in Jvav">
+  <meta property="og:description" content="Shrink the square from the last lesson and arrange copies in five columns and seven rows. That’s enough to draw a letter. In src/main.jvav, add two functions above halt and replace kernel_main. Keep the display and boot code intact.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://jvav.heckerpowered.net/tutorial/mini-os-text/">
+  <link rel="canonical" href="https://jvav.heckerpowered.net/tutorial/mini-os-text/">
+  <link rel="alternate" hreflang="en" href="https://jvav.heckerpowered.net/tutorial/mini-os-text/">
+  <link rel="alternate" hreflang="zh-Hans" href="https://jvav.heckerpowered.net/zh/tutorial/mini-os-text/">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath d='M16 0H48c7 0 10 0 13 3s3 6 3 13V48c0 7 0 10-3 13s-6 3-13 3H16c-7 0-10 0-13-3S0 55 0 48V16C0 9 0 6 3 3S9 0 16 0Z' fill='%2317191e'/%3E%3Cpath d='M39 15v26c0 8-5 12-13 12-5 0-9-2-12-5l6-6c2 2 3 3 6 3 4 0 5-2 5-5V15z' fill='white'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="../../styles.css">
+  <link rel="stylesheet" href="../../site-header.css">
+  <link rel="stylesheet" href="../../mobile.css">
+  <link rel="stylesheet" href="../../tutorial/tutorial.css">
+  <script defer src="../../tutorial/tutorial.js"></script>
+  <link rel="stylesheet" href="../../tutorial/mini-os-text/glyph.css">
+  <script defer src="../../tutorial/mini-os-text/glyph.js"></script>
+  <link rel="stylesheet" href="../../corners.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <nav class="navigation container" aria-label="Main navigation">
+      <a class="wordmark" href="../../index.html" aria-label="Jvav home">Jvav</a>
+      <button class="menu-toggle" type="button" aria-expanded="false" aria-controls="navigation-links" aria-label="Open navigation"><span></span><span></span></button>
+      <div class="navigation-links" id="navigation-links">
+        <a href="../../index.html">Home</a>
+        <a href="../../tutorial/index.html" aria-current="page">Language tutorial</a>
+        <a href="../../tutorial/imports/index.html">Standard library</a>
+        <a href="../../reference/index.html">Reference</a>
+        <a href="../../download/index.html">Download</a>
+      </div>
+      <a class="navigation-external" href="https://github.com/heckerpowered/Jvav" target="_blank" rel="noopener noreferrer">GitHub <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg><span class="sr-only"> (opens in a new tab)</span></a>
+    </nav>
+  </header>
+
+  <main class="guide" id="main">
+    <details class="contents" open>
+      <summary>Contents<svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></summary>
+      <nav aria-label="Contents">
+        <strong>Getting set up</strong>
+        <a data-lesson="kdj" href="../index.html">Install and configure KDJ</a>
+        <a data-lesson="project" href="../project/index.html">Create and run a project</a>
+        <strong>Language basics</strong>
+        <a data-lesson="hello" href="../hello/index.html">Your first Jvav program</a>
+        <a data-lesson="bindings" href="../bindings/index.html">Variables and types</a>
+        <a data-lesson="functions" href="../functions/index.html">Functions and arguments</a>
+        <a data-lesson="conditions" href="../conditions/index.html">Conditions and branches</a>
+        <a data-lesson="loops" href="../loops/index.html">Arrays, ranges and loops</a>
+        <a data-lesson="overloads" href="../overloads/index.html">Overloading functions</a>
+        <a data-lesson="namespaces" href="../namespaces/index.html">Files and namespaces</a>
+        <strong>Types and errors</strong>
+        <a data-lesson="ranges" href="../ranges/index.html">Ranges as types</a>
+        <a data-lesson="width" href="../width/index.html">Integer widths</a>
+        <a data-lesson="distinct" href="../distinct/index.html">Aliases and distinct types</a>
+        <a data-lesson="match" href="../match/index.html">Enums and match</a>
+        <a data-lesson="effects" href="../effects/index.html">Purity and exceptions</a>
+        <a data-lesson="contracts" href="../contracts/index.html">Preconditions and postconditions</a>
+        <a data-lesson="optional" href="../optional/index.html">Optional values and defaults</a>
+        <strong>Data and objects</strong>
+        <a data-lesson="access" href="../access/index.html">Structs and borrowing</a>
+        <a data-lesson="constructors" href="../constructors/index.html">Primary constructors</a>
+        <a data-lesson="patterns" href="../patterns/index.html">Destructuring records</a>
+        <a data-lesson="methods" href="../methods/index.html">Receiver access in methods</a>
+        <a data-lesson="generics" href="../generics/index.html">Classes and generics</a>
+        <a data-lesson="shared" href="../shared/index.html">Shared state</a>
+        <a data-lesson="interfaces" href="../interfaces/index.html">Interfaces and dispatch</a>
+        <a data-lesson="casts" href="../casts/index.html">Type checks and safe casts</a>
+        <strong>Storage and lifetime</strong>
+        <a data-lesson="escape" href="../escape/index.html">How long an object lives</a>
+        <a data-lesson="lifetime" href="../lifetime/index.html">Moves and destruction</a>
+        <a data-lesson="layout" href="../layout/index.html">How arrays are laid out</a>
+        <strong>Functions and metaprogramming</strong>
+        <a data-lesson="closures" href="../closures/index.html">Function types and closures</a>
+        <a data-lesson="composition" href="../composition/index.html">Composing functions</a>
+        <a data-lesson="concepts" href="../concepts/index.html">Concepts and constraints</a>
+        <a data-lesson="compile" href="../compile/index.html">Compile-time selection</a>
+        <a data-lesson="evaluation" href="../evaluation/index.html">Constant evaluation</a>
+        <a data-lesson="packs" href="../packs/index.html">Parameter packs and folds</a>
+        <a data-lesson="reflection" href="../reflection/index.html">Compile-time reflection</a>
+        <strong>Views and properties</strong>
+        <a data-lesson="properties" href="../properties/index.html">Extension properties</a>
+        <a data-lesson="views" href="../views/index.html">Strings and views</a>
+        <a data-lesson="span" href="../span/index.html">Borrowing a span</a>
+        <strong>Async functions</strong>
+        <a data-lesson="async" href="../async/index.html">Async functions and await</a>
+        <strong>Projects and targets</strong>
+        <a data-lesson="editor" href="../editor/index.html">Debugging in VS Code</a>
+        <a data-lesson="packages" href="../packages/index.html">Local libraries with Helicopter</a>
+        <a data-lesson="native" href="../native/index.html">Native instructions in a function</a>
+        <a data-lesson="cinterop" href="../cinterop/index.html">Importing C headers</a>
+        <a data-lesson="cppinterop" href="../cppinterop/index.html">Calling C++ function templates</a>
+        <a data-lesson="managed" href="../managed/index.html">JVM and .NET libraries</a>
+        <strong>Build a mini-OS</strong>
+        <a data-lesson="mini-os" href="../mini-os/index.html">Boot your first mini-OS</a>
+        <a data-lesson="mini-os-kernel" href="../mini-os-kernel/index.html">Take over the display</a>
+        <a data-lesson="mini-os-text" href="../mini-os-text/index.html" aria-current="page">Draw Hello Jvav in pixels</a>
+        <strong>Case studies</strong>
+        <a data-lesson="vm-exit" href="../vm-exit/index.html">A VM exit in the driver</a>
+        <strong>Design proposals</strong>
+        <a data-lesson="proposals" href="../proposals/index.html">Transitions and deferred evaluation</a>
+      </nav>
+    </details>
+    <article id="mini-os-text">
+      <header>
+        <div class="course">Programming in Jvav <span aria-hidden="true">/</span> Build a mini-OS</div>
+        <h1>Draw Hello Jvav in pixels</h1>
+      </header>
+        <p>Shrink the square from the last lesson and arrange copies in five columns and seven rows. That’s enough to draw a letter. In <code>src/main.jvav</code>, add two functions above <code>halt</code> and replace <code>kernel_main</code>. Keep the display and boot code intact.</p>
+        <h2>Sketch an H</h2>
+        <p>The five pixels in a row have weights of <code>16, 8, 4, 2, 1</code> from left to right. Light the two ends and you get <code>16 + 1 = 17</code>, or <code>0x11</code>. Light the whole middle row and you get <code>0x1f</code>. Store one byte per row, starting at the top.</p>
+        <div class="sample glyph-editor" id="glyph-grid" data-glyph hidden>
+          <div class="code-toolbar"><span>Edit the bitmap for H</span><button class="copy-button" type="button" data-reset>Reset H</button></div>
+          <div class="glyph-rows" role="group" aria-label="Edit the bitmap for H"></div>
+          <div class="result"><code aria-live="polite" id="os-bitmap">0x1111111f111111</code><button class="copy-button" type="button" hidden data-copy="os-bitmap" aria-label="Copy bitmap"><span>Copy</span></button></div>
+        </div>
+        <p>Turn on the center pixel of the top row. Its byte changes from <code>0x11</code> to <code>0x15</code>. Reset the H and insert this function above <code>halt</code>. A space falls through to <code>return 0</code>, leaving all seven rows blank.</p>
+        <div class="sample">
+          <div class="code-toolbar"><span>src/main.jvav</span><button class="copy-button" type="button" hidden data-copy="os-5" aria-label="Copy code"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">Copy</span></button></div>
+          <pre tabindex="0" aria-label="src/main.jvav"><code id="os-5"><span class="comment">// Pack rows from top to bottom, one byte per row. Bits 4 to 0 run left to right.</span>
+<span class="kw">private</span> <span class="kw">fun</span> <span class="fn">glyph</span>(c: <span class="type">char8</span>): <span class="type">uint64</span> {
+    <span class="kw">if</span> (c == <span class="str">'H'</span>) <span class="kw">return</span> <span class="num">0x1111111f111111</span>
+    <span class="kw">if</span> (c == <span class="str">'e'</span>) <span class="kw">return</span> <span class="num">0x00000e111f100e</span>
+    <span class="kw">if</span> (c == <span class="str">'l'</span>) <span class="kw">return</span> <span class="num">0x0c04040404040e</span>
+    <span class="kw">if</span> (c == <span class="str">'o'</span>) <span class="kw">return</span> <span class="num">0x00000e1111110e</span>
+    <span class="kw">if</span> (c == <span class="str">'J'</span>) <span class="kw">return</span> <span class="num">0x0f02020202120c</span>
+    <span class="kw">if</span> (c == <span class="str">'v'</span>) <span class="kw">return</span> <span class="num">0x00001111110a04</span>
+    <span class="kw">if</span> (c == <span class="str">'a'</span>) <span class="kw">return</span> <span class="num">0x00000e010f110f</span>
+    <span class="kw">return</span> <span class="num">0</span>
+}</code></pre>
+        </div>
+        <h2>Read the rows back</h2>
+        <p>Add <code>draw</code> after <code>glyph</code>. It paints the background and reads seven rows for each character. Shift the first row right by 48 bits and the last by zero. The mask <code>&amp; 0x1f</code> keeps the five pixels in that row.</p>
+        <div class="sample">
+          <div class="code-toolbar"><span>src/main.jvav</span><button class="copy-button" type="button" hidden data-copy="os-8" aria-label="Copy code"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">Copy</span></button></div>
+          <pre tabindex="0" aria-label="src/main.jvav"><code id="os-8"><span class="kw">private</span> <span class="kw">fun</span> <span class="fn">draw</span>(screen: <span class="type">Screen</span>, text: <span class="type">string_view</span>) {
+    screen.<span class="fn">fill</span>(<span class="num">0</span>, <span class="num">0</span>, screen.width, screen.height, screen.<span class="fn">color</span>(<span class="num">0x101827</span>))
+    <span class="kw">var</span> scale = screen.width / <span class="num">96</span>
+    <span class="kw">if</span> (scale &gt; screen.height / <span class="num">14</span>) scale = screen.height / <span class="num">14</span>
+    <span class="kw">if</span> (scale == <span class="num">0</span>) scale = <span class="num">1</span>
+    <span class="kw">val</span> top = (screen.height - <span class="num">7</span> * scale) / <span class="num">2</span>
+    <span class="comment">// Each cell spans six columns. Drop the trailing gap before centering.</span>
+    <span class="kw">var</span> left = (screen.width - (text.<span class="fn">size</span>() * <span class="num">6</span> - <span class="num">1</span>) * scale) / <span class="num">2</span>
+    <span class="kw">var</span> ink = screen.<span class="fn">color</span>(<span class="num">0xf4f7fc</span>)
+    <span class="kw">for</span> (<span class="kw">var</span> i: <span class="type">usize</span> = <span class="num">0</span>; i &lt; text.<span class="fn">size</span>(); i += <span class="num">1</span>) {
+        <span class="kw">val</span> c = text[i]
+        <span class="kw">if</span> (c == <span class="str">' '</span>) ink = screen.<span class="fn">color</span>(<span class="num">0x5de4c7</span>)
+        <span class="kw">val</span> bits = <span class="fn">glyph</span>(c)
+        <span class="kw">for</span> (<span class="kw">var</span> y: <span class="type">usize</span> = <span class="num">0</span>; y &lt; <span class="num">7</span>; y += <span class="num">1</span>) {
+            <span class="comment">// Shift the top row down by 48 bits, then eight fewer bits per row.</span>
+            <span class="kw">val</span> row = (bits &gt;&gt; ((<span class="num">6</span> - y) * <span class="num">8</span>)) &amp; <span class="num">0x1f</span>
+            <span class="kw">for</span> (<span class="kw">var</span> x: <span class="type">usize</span> = <span class="num">0</span>; x &lt; <span class="num">5</span>; x += <span class="num">1</span>) {
+                <span class="comment">// Start at bit 4. Each set bit paints one scaled pixel.</span>
+                <span class="kw">if</span> (((row &gt;&gt; (<span class="num">4</span> - x)) &amp; <span class="num">1</span>) != <span class="num">0</span>) {
+                    screen.<span class="fn">fill</span>(left + x * scale, top + y * scale, scale, scale, ink)
+                }
+            }
+        }
+        left += <span class="num">6</span> * scale
+    }
+}</code></pre>
+        </div>
+        <p>Counting the space, <code>Hello Jvav</code> has ten ASCII characters. Each takes five columns plus a gap, except after the last letter. That makes <code>10 × 6 − 1 = 59</code> columns. Each cell is <code>scale</code> pixels wide. The space changes <code>ink</code> to green for the four letters that follow.</p>
+        <h2>Call the renderer from the kernel</h2>
+        <p>Replace the entire <code>kernel_main</code> from the last lesson with this one. Keep <code>halt</code> in place. Now <code>draw</code> handles both the background and the lettering.</p>
+        <div class="sample">
+          <div class="code-toolbar"><span>src/main.jvav</span><button class="copy-button" type="button" hidden data-copy="os-12" aria-label="Copy code"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">Copy</span></button></div>
+          <pre tabindex="0" aria-label="src/main.jvav"><code id="os-12"><span class="comment">// Mask interrupts on entry until the kernel has its own handlers.</span>
+<span class="kw">private</span> <span class="kw">noreturn</span> <span class="kw">fun</span> <span class="fn">kernel_main</span>(screen: <span class="type">Screen</span>) {
+<span class="kw">#if</span> target.x86_64
+    <span class="kw">unsafe</span> { <span class="fn">cli</span>() }
+<span class="kw">#else</span>
+    <span class="kw">unsafe</span> { <span class="fn">msr</span>(daifset, <span class="num">15</span>) }
+<span class="kw">#endif</span>
+    <span class="fn">draw</span>(screen, <span class="str">"Hello Jvav"</span>)
+    <span class="fn">halt</span>()
+}</code></pre>
+        </div>
+        <div class="sample">
+          <div class="code-toolbar"><span>Terminal</span><button class="copy-button" type="button" hidden data-copy="os-13" aria-label="Copy code"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">Copy</span></button></div>
+          <pre tabindex="0" aria-label="Terminal"><code id="os-13">lakers build --release</code></pre>
+        </div>
+        <p>Boot the VM from the rebuilt ISO. Look for a white <code>Hello</code> and a green <code>Jvav</code> centered on dark blue. The firmware has already handed over control. Your loop painted every cell on the screen.</p>
+        <h2>Add a letter of your own</h2>
+        <p>Draw a capital A in the <a href="#glyph-grid">grid</a> and copy its value. Add this line just before <code>return 0</code> in <code>glyph</code>, substituting your own number for the one shown.</p>
+        <div class="sample">
+          <div class="code-toolbar"><span>src/main.jvav</span><button class="copy-button" type="button" hidden data-copy="os-17" aria-label="Copy code"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">Copy</span></button></div>
+          <pre tabindex="0" aria-label="src/main.jvav"><code id="os-17">    <span class="comment">// Insert this line before the final return 0 in glyph.</span>
+    <span class="kw">if</span> (c == <span class="str">'A'</span>) <span class="kw">return</span> <span class="num">0x0e11111f111111</span></code></pre>
+        </div>
+        <p>Change the second argument of <code>draw</code> to <code>"Hello A"</code>, rebuild and boot. Your A should appear in green. If you see only <code>Hello</code>, check the case of the letter and the position of the new branch.</p>
+        <p><a href="../../tutorial/mini-os/hello.zip" download>Download this project ↓</a> <span class="edition">ZIP · <code>build.jvav</code> + <code>src/main.jvav</code></span></p>
+        <p>Explore <a href="../build-images/index.html">how the boot image is assembled</a> or browse the <a href="../../reference/index.html?module=std.system.uefi">UEFI declarations</a>.</p>
+      <nav class="lesson-pager" aria-label="Lesson navigation">
+          <a rel="prev" href="../mini-os-kernel/index.html">
+            <span><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg>Previous</span>
+            Take over the display
+          </a>
+          <a rel="next" href="../vm-exit/index.html">
+            <span><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg>Next</span>
+            A VM exit in the driver
+          </a>
+      </nav>
+    </article>
+  </main>
+  <footer class="site-footer container">
+    <span class="copyright">© 2026 Heckerpowered</span>
+    <details class="language-picker">
+      <summary aria-label="Site language: English"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg><span>English</span><svg class="icon language-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 14 5-5 5 5"/></svg></summary>
+      <nav class="language-options" aria-label="Choose a language"><a href="index.html" hreflang="en" lang="en" aria-current="page">English<span aria-hidden="true">✓</span></a><a href="../../zh/tutorial/mini-os-text/index.html" hreflang="zh-Hans" lang="zh-Hans">简体中文</a></nav>
+    </details>
+  </footer>
+</body>
+</html>

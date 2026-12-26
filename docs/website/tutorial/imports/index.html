@@ -1,0 +1,829 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#ffffff">
+  <title>Standard library guide — Jvav</title>
+  <meta name="description" content="To split a row of text into columns, search for split or jump to Splitting and joining fields. You can also search by module or task.">
+  <meta property="og:title" content="Standard library guide — Jvav">
+  <meta property="og:description" content="To split a row of text into columns, search for split or jump to Splitting and joining fields. You can also search by module or task.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://jvav.heckerpowered.net/tutorial/imports/">
+  <link rel="canonical" href="https://jvav.heckerpowered.net/tutorial/imports/">
+  <link rel="alternate" hreflang="en" href="https://jvav.heckerpowered.net/tutorial/imports/">
+  <link rel="alternate" hreflang="zh-Hans" href="https://jvav.heckerpowered.net/zh/tutorial/imports/">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath d='M16 0H48c7 0 10 0 13 3s3 6 3 13V48c0 7 0 10-3 13s-6 3-13 3H16c-7 0-10 0-13-3S0 55 0 48V16C0 9 0 6 3 3S9 0 16 0Z' fill='%2317191e'/%3E%3Cpath d='M39 15v26c0 8-5 12-13 12-5 0-9-2-12-5l6-6c2 2 3 3 6 3 4 0 5-2 5-5V15z' fill='white'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="../../styles.css">
+  <link rel="stylesheet" href="../../site-header.css">
+  <link rel="stylesheet" href="../../mobile.css">
+  <link rel="stylesheet" href="../../tutorial/tutorial.css">
+  <script defer src="../../tutorial/tutorial.js"></script>
+  <link rel="stylesheet" href="../../corners.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <nav class="navigation container" aria-label="Main navigation">
+      <a class="wordmark" href="../../index.html" aria-label="Jvav home">Jvav</a>
+      <button class="menu-toggle" type="button" aria-expanded="false" aria-controls="navigation-links" aria-label="Open navigation"><span></span><span></span></button>
+      <div class="navigation-links" id="navigation-links">
+        <a href="../../index.html">Home</a>
+        <a href="../../tutorial/index.html">Language tutorial</a>
+        <a href="../../tutorial/imports/index.html" aria-current="page">Standard library</a>
+        <a href="../../reference/index.html">Reference</a>
+        <a href="../../download/index.html">Download</a>
+      </div>
+      <a class="navigation-external" href="https://github.com/heckerpowered/Jvav" target="_blank" rel="noopener noreferrer">GitHub <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg><span class="sr-only"> (opens in a new tab)</span></a>
+    </nav>
+  </header>
+
+  <main class="guide" id="main">
+    <details class="contents" open>
+      <summary>Contents<svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></summary>
+      <nav aria-label="Contents">
+        <strong>Getting started</strong>
+        <a data-lesson="imports" href="../imports/index.html" aria-current="page">Standard library guide</a>
+        <strong>Text and formatting</strong>
+        <a data-lesson="strings" href="../strings/index.html">Building strings</a>
+        <a data-lesson="format" href="../format/index.html">Extensions and output</a>
+        <a data-lesson="search-text" href="../search-text/index.html">Finding and slicing text</a>
+        <a data-lesson="fields" href="../fields/index.html">Splitting and joining fields</a>
+        <a data-lesson="ascii" href="../ascii/index.html">Classifying ASCII fields</a>
+        <a data-lesson="unicode" href="../unicode/index.html">Comparing and iterating over Unicode text</a>
+        <a data-lesson="utf8" href="../utf8/index.html">Checking UTF-8 bytes</a>
+        <a data-lesson="encoding" href="../encoding/index.html">Hex and Base64 encoding</a>
+        <a data-lesson="wide" href="../wide/index.html">Converting UTF-16 and UTF-32</a>
+        <a data-lesson="uuid" href="../uuid/index.html">Parsing and generating UUIDs</a>
+        <strong>Input and output</strong>
+        <a data-lesson="scan" href="../scan/index.html">Partial reads</a>
+        <a data-lesson="report" href="../report/index.html">Putting it together</a>
+        <a data-lesson="buffers" href="../buffers/index.html">Handling partial reads and writes</a>
+        <a data-lesson="stream-lines" href="../stream-lines/index.html">Reading lines and chunks</a>
+        <a data-lesson="flush" href="../flush/index.html">Buffering and flushing output</a>
+        <a data-lesson="scatter" href="../scatter/index.html">Writing multiple byte ranges</a>
+        <a data-lesson="logging" href="../logging/index.html">Filtering logs by level</a>
+        <a data-lesson="terminal" href="../terminal/index.html">Styling terminal output</a>
+        <strong>Files and archives</strong>
+        <a data-lesson="paths" href="../paths/index.html">Building paths and changing extensions</a>
+        <a data-lesson="files" href="../files/index.html">Creating and reading text files</a>
+        <a data-lesson="directories" href="../directories/index.html">Finding source files in a directory</a>
+        <a data-lesson="mapped" href="../mapped/index.html">Mapping a file and reading its first byte</a>
+        <a data-lesson="compression" href="../compression/index.html">Compressing data and bounding decompression</a>
+        <a data-lesson="stream-gzip" href="../stream-gzip/index.html">Finishing a compression stream</a>
+        <a data-lesson="zip" href="../zip/index.html">Building a ZIP archive in memory</a>
+        <a data-lesson="transfer" href="../transfer/index.html">Transferring an exact byte count</a>
+        <strong>Collections</strong>
+        <a data-lesson="collections" href="../collections/index.html">Vectors and traversal</a>
+        <a data-lesson="maps" href="../maps/index.html">Looking up values by key</a>
+        <a data-lesson="ordered" href="../ordered/index.html">Finding a key by rank</a>
+        <a data-lesson="sets" href="../sets/index.html">Deduplication and membership</a>
+        <a data-lesson="lists" href="../lists/index.html">Inserting and removing list items</a>
+        <a data-lesson="deque" href="../deque/index.html">Scheduling work with a deque</a>
+        <a data-lesson="priority" href="../priority/index.html">Processing jobs by priority</a>
+        <a data-lesson="bitset" href="../bitset/index.html">Tracking flags with a bit set</a>
+        <strong>Sequences and algorithms</strong>
+        <a data-lesson="sequence" href="../sequence/index.html">Lazy sequences</a>
+        <a data-lesson="windows" href="../windows/index.html">Chunks and sliding windows</a>
+        <a data-lesson="grouping" href="../grouping/index.html">Grouping, indexing, and totals</a>
+        <a data-lesson="collect" href="../collect/index.html">Collecting a sequence into different containers</a>
+        <a data-lesson="fold" href="../fold/index.html">Folding values and handling empty input</a>
+        <a data-lesson="bounds" href="../bounds/index.html">Sorting and binary search</a>
+        <a data-lesson="remove" href="../remove/index.html">Cleaning a vector in place</a>
+        <a data-lesson="prefix" href="../prefix/index.html">Sorting only the smallest items</a>
+        <a data-lesson="merging" href="../merging/index.html">Combining sorted ranges</a>
+        <strong>Math and numbers</strong>
+        <a data-lesson="numbers" href="../numbers/index.html">Rounding up and saturating arithmetic</a>
+        <a data-lesson="division" href="../division/index.html">Dividing a grid with negative coordinates</a>
+        <a data-lesson="bits" href="../bits/index.html">Counting and rotating bits</a>
+        <a data-lesson="random" href="../random/index.html">Reproducing a random sample</a>
+        <a data-lesson="complex" href="../complex/index.html">Magnitude and phase of complex numbers</a>
+        <strong>Functions and types</strong>
+        <a data-lesson="pairs" href="../pairs/index.html">Returning a pair of results</a>
+        <a data-lesson="curry" href="../curry/index.html">Supplying arguments in two stages</a>
+        <a data-lesson="traits" href="../traits/index.html">Inspecting types and their representations</a>
+        <strong>Memory</strong>
+        <a data-lesson="bytes" href="../bytes/index.html">Sharing and copying byte storage</a>
+        <a data-lesson="allocation" href="../allocation/index.html">Allocating and releasing typed storage</a>
+        <a data-lesson="arena" href="../arena/index.html">Rolling back scratch allocations</a>
+        <a data-lesson="representation" href="../representation/index.html">Reading unaligned data</a>
+        <a data-lesson="pages" href="../pages/index.html">Requesting page storage</a>
+        <strong>Serialization</strong>
+        <a data-lesson="json" href="../json/index.html">Reading and writing JSON</a>
+        <a data-lesson="json-tree" href="../json-tree/index.html">Building and reading a JSON tree</a>
+        <a data-lesson="binary" href="../binary/index.html">Encoding and decoding binary records</a>
+        <a data-lesson="frames" href="../frames/index.html">Framing binary messages</a>
+        <strong>Time</strong>
+        <a data-lesson="time" href="../time/index.html">Working with durations and timestamps</a>
+        <a data-lesson="stopwatch" href="../stopwatch/index.html">Measuring elapsed time</a>
+        <a data-lesson="dates" href="../dates/index.html">Calculating calendar dates</a>
+        <a data-lesson="zones" href="../zones/index.html">Converting between instants and local time</a>
+        <strong>Asynchronous tasks</strong>
+        <a data-lesson="generators" href="../generators/index.html">Producing values on demand</a>
+        <a data-lesson="queue" href="../queue/index.html">Passing values through an async queue</a>
+        <a data-lesson="timeouts" href="../timeouts/index.html">Timeouts and cancellation</a>
+        <a data-lesson="racing" href="../racing/index.html">Waiting for the first completion</a>
+        <a data-lesson="task-group" href="../task-group/index.html">Waiting for a group of child tasks</a>
+        <a data-lesson="async-sequence" href="../async-sequence/index.html">Consuming an asynchronous sequence</a>
+        <strong>Threads and synchronization</strong>
+        <a data-lesson="threads" href="../threads/index.html">Starting and joining a native thread</a>
+        <a data-lesson="pool" href="../pool/index.html">Passing results from a pool to a scheduler</a>
+        <a data-lesson="parallel" href="../parallel/index.html">Mapping a vector in parallel</a>
+        <a data-lesson="locks" href="../locks/index.html">Guarding shared state</a>
+        <a data-lesson="atomic" href="../atomic/index.html">Issuing tickets with an atomic counter</a>
+        <a data-lesson="shared-views" href="../shared-views/index.html">Publishing shared views</a>
+        <strong>Processes and libraries</strong>
+        <a data-lesson="arguments" href="../arguments/index.html">Reading arguments and environment variables</a>
+        <a data-lesson="process" href="../process/index.html">Running a child process and capturing output</a>
+        <a data-lesson="waiting" href="../waiting/index.html">Bounding a child process wait</a>
+        <a data-lesson="signals" href="../signals/index.html">Listening for shutdown requests</a>
+        <a data-lesson="libraries" href="../libraries/index.html">Lifetime of libraries and symbols</a>
+        <strong>Networking</strong>
+        <a data-lesson="urls" href="../urls/index.html">Building URLs and query parameters</a>
+        <a data-lesson="http-server" href="../http-server/index.html">Serving HTTP on loopback</a>
+        <a data-lesson="http-client" href="../http-client/index.html">Inspecting HTTP status and response bodies</a>
+        <a data-lesson="network-json" href="../network-json/index.html">Sending and receiving JSON asynchronously</a>
+        <a data-lesson="addresses" href="../addresses/index.html">Parsing addresses and resolving names</a>
+        <a data-lesson="dns-packet" href="../dns-packet/index.html">Encoding a DNS question in a buffer</a>
+        <a data-lesson="tcp" href="../tcp/index.html">Writing a line to a local TCP service</a>
+        <a data-lesson="udp" href="../udp/index.html">Exchanging loopback datagrams</a>
+        <a data-lesson="websocket" href="../websocket/index.html">Receiving WebSocket messages</a>
+        <strong>Cryptography</strong>
+        <a data-lesson="digests" href="../digests/index.html">Hashing a payload in chunks</a>
+        <a data-lesson="auth" href="../auth/index.html">Handling authenticated messages</a>
+        <a data-lesson="signatures" href="../signatures/index.html">Signing and verifying a message</a>
+        <a data-lesson="selection" href="../selection/index.html">Selecting between integer values</a>
+        <strong>Testing and builds</strong>
+        <a data-lesson="testing" href="../testing/index.html">Declaring project tests</a>
+        <a data-lesson="build-images" href="../build-images/index.html">Assembling a boot image at build time</a>
+        <a data-lesson="images" href="../images/index.html">Creating FAT16 and ISO images in memory</a>
+        <a data-lesson="linking" href="../linking/index.html">Linker layouts and symbol addresses</a>
+        <strong>Platforms and instructions</strong>
+        <a data-lesson="platform" href="../platform/index.html">Selecting platform header bindings</a>
+        <a data-lesson="system-status" href="../system-status/index.html">Distinguishing firmware and driver status codes</a>
+        <a data-lesson="interrupts" href="../interrupts/index.html">Understanding kernel interrupt entries</a>
+        <a data-lesson="stack-code" href="../stack-code/index.html">Using instructions on managed targets</a>
+        <a data-lesson="shaders" href="../shaders/index.html">Passing vertex colors to a fragment shader</a>
+      </nav>
+    </details>
+    <article id="imports">
+      <header>
+        <h1>Standard library guide</h1>
+      </header>
+        <p>To split a row of text into columns, search for <code>split</code> or jump to <a href="../fields/index.html">Splitting and joining fields</a>. You can also search by module or task.</p>
+        <p>After <a href="../project/index.html">creating a project</a>, save an example with a <code>main</code> function as <code>src/main.jvav</code> and run <code>lakers run</code> in the project directory. For a standalone function, call it from your own <code>main</code>.</p>
+        <p>To check parameters, overloads or return types, use the <a href="../../reference/index.html?view=library">standard library reference</a>.</p>
+        <label class="api-search" hidden>Find an example
+          <input id="api-filter" type="search" placeholder="Function, module, or task, e.g. read_text or timeout" aria-controls="api-topics" spellcheck="false" autocapitalize="none">
+        </label>
+        <p id="api-status" role="status"></p>
+        <div id="api-topics">
+          <section class="api-group">
+            <h2>Text and formatting</h2>
+            <ul>
+              <li data-keywords="">
+                <a href="../strings/index.html">Building strings →</a>
+                <code>std.io</code>
+                <code class="api-names">format · build_string · string_buffer · view · take</code>
+              </li>
+              <li data-keywords="">
+                <a href="../format/index.html">Extensions and output →</a>
+                <code>std.format · std.format.integer · std.math</code>
+                <code class="api-names">clamp · hex · hexadecimal</code>
+              </li>
+              <li data-keywords="">
+                <a href="../search-text/index.html">Finding and slicing text →</a>
+                <code>std.text</code>
+                <code class="api-names">find · starts_with · ends_with · slice · replace</code>
+              </li>
+              <li data-keywords="分隔 切分 字符串 空白 delimiter whitespace string">
+                <a href="../fields/index.html">Splitting and joining fields →</a>
+                <code>std.text</code>
+                <code class="api-names">trim · trim_view · split · join · text_error.empty_separator</code>
+              </li>
+              <li data-keywords="">
+                <a href="../ascii/index.html">Classifying ASCII fields →</a>
+                <code>std.text.ascii</code>
+                <code class="api-names">is_digit · is_space · is_blank · is_alnum</code>
+              </li>
+              <li data-keywords="字素 规范化 字符串 emoji normalization character">
+                <a href="../unicode/index.html">Comparing and iterating over Unicode text →</a>
+                <code>std.text.unicode</code>
+                <code class="api-names">normalize · normalization_form.nfkc · graphemes</code>
+              </li>
+              <li data-keywords="编码 校验 验证 utf8 validate encoding">
+                <a href="../utf8/index.html">Checking UTF-8 bytes →</a>
+                <code>std.text.utf8 · std.memory</code>
+                <code class="api-names">is_valid_utf8 · span · subspan</code>
+              </li>
+              <li data-keywords="">
+                <a href="../encoding/index.html">Hex and Base64 encoding →</a>
+                <code>std.text.encoding · std.memory.buffer</code>
+                <code class="api-names">hex_encoding · base64 · base64url · encode · decode · decode_utf8</code>
+              </li>
+              <li data-keywords="">
+                <a href="../wide/index.html">Converting UTF-16 and UTF-32 →</a>
+                <code>std.text.encoding</code>
+                <code class="api-names">encode_utf16 · decode_utf16 · encode_utf32 · decode_utf32</code>
+              </li>
+              <li data-keywords="">
+                <a href="../uuid/index.html">Parsing and generating UUIDs →</a>
+                <code>std.utility.uuid</code>
+                <code class="api-names">uuid.parse · uuid.version · uuid.is_nil · uuid_v4 · to_string</code>
+              </li>
+            </ul>
+          </section>
+          <section class="api-group">
+            <h2>Input and output</h2>
+            <ul>
+              <li data-keywords="">
+                <a href="../scan/index.html">Partial reads →</a>
+                <code>std.io</code>
+                <code class="api-names">println · scan_checked</code>
+              </li>
+              <li data-keywords="">
+                <a href="../report/index.html">Putting it together →</a>
+                <code>std.io.buffer</code>
+                <code class="api-names">memory_buffer · println · scan_checked</code>
+              </li>
+              <li data-keywords="缓存 缓冲区 读写 字节 byte buffer">
+                <a href="../buffers/index.html">Handling partial reads and writes →</a>
+                <code>std.io.buffer · std.memory</code>
+                <code class="api-names">memory_buffer · write_some · read_some · io_result · rewind · clear · cursor</code>
+              </li>
+              <li data-keywords="">
+                <a href="../stream-lines/index.html">Reading lines and chunks →</a>
+                <code>std.io · std.io.buffer</code>
+                <code class="api-names">lines · chunks · rewind · read</code>
+              </li>
+              <li data-keywords="">
+                <a href="../flush/index.html">Buffering and flushing output →</a>
+                <code>std.io.buffer · std.system · std.io</code>
+                <code class="api-names">buffered_output · stdout · flush · println</code>
+              </li>
+              <li data-keywords="">
+                <a href="../scatter/index.html">Writing multiple byte ranges →</a>
+                <code>std.io · std.system · std.memory</code>
+                <code class="api-names">io_scatter · scatter_write_all · io_scatter_status</code>
+              </li>
+              <li data-keywords="调试 输出 过滤 debug log">
+                <a href="../logging/index.html">Filtering logs by level →</a>
+                <code>std.io.logging · std.io</code>
+                <code class="api-names">logger · log_level · println · enabled · string_buffer</code>
+              </li>
+              <li data-keywords="">
+                <a href="../terminal/index.html">Styling terminal output →</a>
+                <code>std.io.terminal · std.io</code>
+                <code class="api-names">rgb · red · bold · terminal.is_terminal · move_cursor</code>
+              </li>
+            </ul>
+          </section>
+          <section class="api-group">
+            <h2>Files and archives</h2>
+            <ul>
+              <li data-keywords="">
+                <a href="../paths/index.html">Building paths and changing extensions →</a>
+                <code>std.io.filesystem</code>
+                <code class="api-names">path · stem · extension · name · with_extension · normalize · relative_to</code>
+              </li>
+              <li data-keywords="读文件 写文件 文本文件 追加 写入 覆盖 读取 read write append overwrite">
+                <a href="../files/index.html">Creating and reading text files →</a>
+                <code>std.io.filesystem</code>
+                <code class="api-names">file.create · file.read_text · file.write_text · file.append_text · close · file_error.already_exists</code>
+              </li>
+              <li data-keywords="文件夹 递归 遍历 子目录 文件列表 folder list recursive">
+                <a href="../directories/index.html">Finding source files in a directory →</a>
+                <code>std.io.filesystem</code>
+                <code class="api-names">directory.open · enumerate_files · recursive · extension · close</code>
+              </li>
+              <li data-keywords="">
+                <a href="../mapped/index.html">Mapping a file and reading its first byte →</a>
+                <code>std.io.file</code>
+                <code class="api-names">file.open · mapped_file · file_loading · bytes · file_error</code>
+              </li>
+              <li data-keywords="压缩 解压 zlib gzip">
+                <a href="../compression/index.html">Compressing data and bounding decompression →</a>
+                <code>std.io.compression</code>
+                <code class="api-names">compress · decompress · compression_format.gzip · limit · compression_error</code>
+              </li>
+              <li data-keywords="">
+                <a href="../stream-gzip/index.html">Finishing a compression stream →</a>
+                <code>std.io · std.io.compression</code>
+                <code class="api-names">gzip_output_stream · gzip_input_stream · finish · transmit</code>
+              </li>
+              <li data-keywords="">
+                <a href="../zip/index.html">Building a ZIP archive in memory →</a>
+                <code>std.io.archive</code>
+                <code class="api-names">zip_archive · add · encode · open · find · entry · read</code>
+              </li>
+              <li data-keywords="">
+                <a href="../transfer/index.html">Transferring an exact byte count →</a>
+                <code>std.io · std.io.file · std.network.tcp</code>
+                <code class="api-names">transmit_exactly · close · file.create</code>
+              </li>
+            </ul>
+          </section>
+          <section class="api-group">
+            <h2>Collections</h2>
+            <ul>
+              <li data-keywords="数组 向量 列表 列表过滤 array list">
+                <a href="../collections/index.html">Vectors and traversal →</a>
+                <code>std.collections</code>
+                <code class="api-names">vector · push_back · filter · map</code>
+              </li>
+              <li data-keywords="字典 哈希表 映射 dictionary lookup">
+                <a href="../maps/index.html">Looking up values by key →</a>
+                <code>std.collections</code>
+                <code class="api-names">hash_map · put · get · contains · remove</code>
+              </li>
+              <li data-keywords="">
+                <a href="../ordered/index.html">Finding a key by rank →</a>
+                <code>std.collections</code>
+                <code class="api-names">map · lower_bound · entry_at · put · get</code>
+              </li>
+              <li data-keywords="">
+                <a href="../sets/index.html">Deduplication and membership →</a>
+                <code>std.collections</code>
+                <code class="api-names">hash_set · insert · contains · remove · flat_set · set</code>
+              </li>
+              <li data-keywords="">
+                <a href="../lists/index.html">Inserting and removing list items →</a>
+                <code>std.collections</code>
+                <code class="api-names">list · insert · remove_at · push_back</code>
+              </li>
+              <li data-keywords="队列 双端队列 栈 fifo stack">
+                <a href="../deque/index.html">Scheduling work with a deque →</a>
+                <code>std.collections</code>
+                <code class="api-names">deque · push_front · push_back · pop_front · pop_back · empty</code>
+              </li>
+              <li data-keywords="">
+                <a href="../priority/index.html">Processing jobs by priority →</a>
+                <code>std.collections</code>
+                <code class="api-names">priority_queue · push · top · pop · queue · stack</code>
+              </li>
+              <li data-keywords="">
+                <a href="../bitset/index.html">Tracking flags with a bit set →</a>
+                <code>std.collections</code>
+                <code class="api-names">bit_set · set · reset · flip · count · none · test</code>
+              </li>
+            </ul>
+          </section>
+          <section class="api-group">
+            <h2>Sequences and algorithms</h2>
+            <ul>
+              <li data-keywords="">
+                <a href="../sequence/index.html">Lazy sequences →</a>
+                <code>std.collections.sequence</code>
+                <code class="api-names">range · filter · take</code>
+              </li>
+              <li data-keywords="">
+                <a href="../windows/index.html">Chunks and sliding windows →</a>
+                <code>std.collections.sequence</code>
+                <code class="api-names">chunked · windowed · to_vector</code>
+              </li>
+              <li data-keywords="求和 平均值 计数 聚合 分组 mean totals">
+                <a href="../grouping/index.html">Grouping, indexing, and totals →</a>
+                <code>std.collections · std.collections.sequence</code>
+                <code class="api-names">group_by · associate_by · count · sum · average · range</code>
+              </li>
+              <li data-keywords="">
+                <a href="../collect/index.html">Collecting a sequence into different containers →</a>
+                <code>std.collections.sequence · std.collections</code>
+                <code class="api-names">to · to_vector · hash_set · map · distinct</code>
+              </li>
+              <li data-keywords="">
+                <a href="../fold/index.html">Folding values and handling empty input →</a>
+                <code>std.collections.sequence</code>
+                <code class="api-names">fold · reduce · range · zip_with_next</code>
+              </li>
+              <li data-keywords="">
+                <a href="../bounds/index.html">Sorting and binary search →</a>
+                <code>std.algorithm</code>
+                <code class="api-names">sort · lower_bound · upper_bound</code>
+              </li>
+              <li data-keywords="">
+                <a href="../remove/index.html">Cleaning a vector in place →</a>
+                <code>std.algorithm</code>
+                <code class="api-names">remove_if · unique · find_if · count_if</code>
+              </li>
+              <li data-keywords="">
+                <a href="../prefix/index.html">Sorting only the smallest items →</a>
+                <code>std.algorithm</code>
+                <code class="api-names">partial_sort · rotate · reverse · next_permutation</code>
+              </li>
+              <li data-keywords="">
+                <a href="../merging/index.html">Combining sorted ranges →</a>
+                <code>std.algorithm</code>
+                <code class="api-names">merge · set_intersection · set_union · set_difference</code>
+              </li>
+            </ul>
+          </section>
+          <section class="api-group">
+            <h2>Math and numbers</h2>
+            <ul>
+              <li data-keywords="">
+                <a href="../width/index.html">Integer widths →</a>
+                <code>std.math</code>
+                <code class="api-names">abs · bitint · ubitint</code>
+              </li>
+              <li data-keywords="">
+                <a href="../numbers/index.html">Rounding up and saturating arithmetic →</a>
+                <code>std.math</code>
+                <code class="api-names">ceil_div · clamp · saturating_add · fits_int</code>
+              </li>
+              <li data-keywords="">
+                <a href="../division/index.html">Dividing a grid with negative coordinates →</a>
+                <code>std.math</code>
+                <code class="api-names">floor_div · floor_mod · midpoint</code>
+              </li>
+              <li data-keywords="位运算 旋转 掩码 mask shift">
+                <a href="../bits/index.html">Counting and rotating bits →</a>
+                <code>std.math.bit</code>
+                <code class="api-names">popcount · rotate_left · rotate_right · count_leading_zeros · is_power_of_two</code>
+              </li>
+              <li data-keywords="">
+                <a href="../random/index.html">Reproducing a random sample →</a>
+                <code>std.math.random</code>
+                <code class="api-names">random_engine · next_int · below · next_double · normal</code>
+              </li>
+              <li data-keywords="">
+                <a href="../complex/index.html">Magnitude and phase of complex numbers →</a>
+                <code>std.math.complex</code>
+                <code class="api-names">complex · norm · abs · conjugate · arg · polar</code>
+              </li>
+            </ul>
+          </section>
+          <section class="api-group">
+            <h2>Functions and types</h2>
+            <ul>
+              <li data-keywords="">
+                <a href="../pairs/index.html">Returning a pair of results →</a>
+                <code>std.utility · std.algorithm</code>
+                <code class="api-names">make_pair · pair · min_of · max_of · product</code>
+              </li>
+              <li data-keywords="">
+                <a href="../shared/index.html">Shared state →</a>
+                <code>std.utility</code>
+                <code class="api-names">make_cell · exchange</code>
+              </li>
+              <li data-keywords="">
+                <a href="../curry/index.html">Supplying arguments in two stages →</a>
+                <code>std.functional</code>
+                <code class="api-names">curry</code>
+              </li>
+              <li data-keywords="">
+                <a href="../compile/index.html">Compile-time selection →</a>
+                <code>std.meta · std.type_traits</code>
+                <code class="api-names">is_one_of · value_product</code>
+              </li>
+              <li data-keywords="">
+                <a href="../traits/index.html">Inspecting types and their representations →</a>
+                <code>std.type_traits</code>
+                <code class="api-names">is_same · is_integer · make_unsigned · conditional · underlying_type</code>
+              </li>
+            </ul>
+          </section>
+          <section class="api-group">
+            <h2>Memory</h2>
+            <ul>
+              <li data-keywords="">
+                <a href="../span/index.html">Borrowing a span →</a>
+                <code>std.memory</code>
+                <code class="api-names">span · subspan</code>
+              </li>
+              <li data-keywords="">
+                <a href="../bytes/index.html">Sharing and copying byte storage →</a>
+                <code>std.memory.buffer · std.memory</code>
+                <code class="api-names">byte_array · copy_from · writable · bytes · put</code>
+              </li>
+              <li data-keywords="">
+                <a href="../allocation/index.html">Allocating and releasing typed storage →</a>
+                <code>std.memory.allocator · std.memory.resource</code>
+                <code class="api-names">allocator · allocate · deallocate · construct_at · destroy_at · heap.trim</code>
+              </li>
+              <li data-keywords="">
+                <a href="../arena/index.html">Rolling back scratch allocations →</a>
+                <code>std.memory.allocator</code>
+                <code class="api-names">fixed_linear_allocator · checkpoint · commit · used_bytes · reset</code>
+              </li>
+              <li data-keywords="">
+                <a href="../representation/index.html">Reading unaligned data →</a>
+                <code>std.memory</code>
+                <code class="api-names">bit_cast · read_unaligned · write_unaligned</code>
+              </li>
+              <li data-keywords="">
+                <a href="../pages/index.html">Requesting page storage →</a>
+                <code>std.memory.pages · std.memory.resource</code>
+                <code class="api-names">page_bytes · try_map_pages · unmap_pages · heap.trim</code>
+              </li>
+            </ul>
+          </section>
+          <section class="api-group">
+            <h2>Serialization</h2>
+            <ul>
+              <li data-keywords="序列化 反序列化 解析 parse serialization">
+                <a href="../json/index.html">Reading and writing JSON →</a>
+                <code>std.serialization.json</code>
+                <code class="api-names">json.decode · json.encode · json_reader</code>
+              </li>
+              <li data-keywords="">
+                <a href="../json-tree/index.html">Building and reading a JSON tree →</a>
+                <code>std.serialization.json</code>
+                <code class="api-names">json.object · array · field · get · json.encode</code>
+              </li>
+              <li data-keywords="序列化 反序列化 编码 解码 字节序 大端 小端 byte order">
+                <a href="../binary/index.html">Encoding and decoding binary records →</a>
+                <code>std.serialization.binary</code>
+                <code class="api-names">binary.encode · binary.decode · binary.read · binary.size_of · endian</code>
+              </li>
+              <li data-keywords="">
+                <a href="../frames/index.html">Framing binary messages →</a>
+                <code>std.serialization.frames · std.serialization.binary</code>
+                <code class="api-names">length_prefixed · frame_reader · read · messages · frame_error</code>
+              </li>
+            </ul>
+          </section>
+          <section class="api-group">
+            <h2>Time</h2>
+            <ul>
+              <li data-keywords="时间戳 时长 秒 毫秒 时钟 日期 clock date">
+                <a href="../time/index.html">Working with durations and timestamps →</a>
+                <code>std.time</code>
+                <code class="api-names">duration · seconds · milliseconds · nanoseconds · timestamp · from_unix_seconds · unix_milliseconds</code>
+              </li>
+              <li data-keywords="秒表 计时 耗时 性能 timer timing">
+                <a href="../stopwatch/index.html">Measuring elapsed time →</a>
+                <code>std.time</code>
+                <code class="api-names">stopwatch · start · stop · restart · reset · elapsed · instant.now</code>
+              </li>
+              <li data-keywords="">
+                <a href="../dates/index.html">Calculating calendar dates →</a>
+                <code>std.time</code>
+                <code class="api-names">calendar_date · months · calendar_days · years</code>
+              </li>
+              <li data-keywords="">
+                <a href="../zones/index.html">Converting between instants and local time →</a>
+                <code>std.time</code>
+                <code class="api-names">utc_offset · offset_date_time · time_zone · transition · resolve</code>
+              </li>
+            </ul>
+          </section>
+          <section class="api-group">
+            <h2>Asynchronous tasks</h2>
+            <ul>
+              <li data-keywords="">
+                <a href="../generators/index.html">Producing values on demand →</a>
+                <code>std.concurrency.coroutine · std.collections.sequence</code>
+                <code class="api-names">generator · yield · as_sequence · take · iterator · has_next</code>
+              </li>
+              <li data-keywords="">
+                <a href="../async/index.html">Async functions and await →</a>
+                <code>std.concurrency.async</code>
+                <code class="api-names">when_all · sleep</code>
+              </li>
+              <li data-keywords="队列 异步 发送 接收 背压 backpressure fifo">
+                <a href="../queue/index.html">Passing values through an async queue →</a>
+                <code>std.concurrency.async</code>
+                <code class="api-names">async_queue · push_async · pop_async · close · async_error.closed</code>
+              </li>
+              <li data-keywords="超时 等待 取消 截止时间 timeout cancel deadline">
+                <a href="../timeouts/index.html">Timeouts and cancellation →</a>
+                <code>std.concurrency.async · std.time</code>
+                <code class="api-names">wait_for · wait_until · async_event · sleep · cancellation_source · async_error.timeout</code>
+              </li>
+              <li data-keywords="">
+                <a href="../racing/index.html">Waiting for the first completion →</a>
+                <code>std.concurrency.async</code>
+                <code class="api-names">when_any · sleep · cancellation_source · cancel</code>
+              </li>
+              <li data-keywords="">
+                <a href="../task-group/index.html">Waiting for a group of child tasks →</a>
+                <code>std.concurrency.async</code>
+                <code class="api-names">task_group · fork · join · token · cancel</code>
+              </li>
+              <li data-keywords="">
+                <a href="../async-sequence/index.html">Consuming an asynchronous sequence →</a>
+                <code>std.concurrency.async</code>
+                <code class="api-names">async_generator · as_async_sequence · filter · take · to_vector</code>
+              </li>
+            </ul>
+          </section>
+          <section class="api-group">
+            <h2>Threads and synchronization</h2>
+            <ul>
+              <li data-keywords="">
+                <a href="../threads/index.html">Starting and joining a native thread →</a>
+                <code>std.concurrency.thread</code>
+                <code class="api-names">thread · join · hardware_concurrency</code>
+              </li>
+              <li data-keywords="">
+                <a href="../pool/index.html">Passing results from a pool to a scheduler →</a>
+                <code>std.concurrency.thread · std.concurrency.async</code>
+                <code class="api-names">thread_pool · scheduler · submit · run</code>
+              </li>
+              <li data-keywords="">
+                <a href="../parallel/index.html">Mapping a vector in parallel →</a>
+                <code>std.concurrency.thread · std.collections</code>
+                <code class="api-names">as_parallel · map · take · to_vector · unordered · fold · reduce</code>
+              </li>
+              <li data-keywords="">
+                <a href="../locks/index.html">Guarding shared state →</a>
+                <code>std.concurrency.sync</code>
+                <code class="api-names">protected_value · lock · value_guard · try_lock · with_lock</code>
+              </li>
+              <li data-keywords="">
+                <a href="../atomic/index.html">Issuing tickets with an atomic counter →</a>
+                <code>std.concurrency.atomic</code>
+                <code class="api-names">atomic · fetch_add · memory_order · load</code>
+              </li>
+              <li data-keywords="">
+                <a href="../shared-views/index.html">Publishing shared views →</a>
+                <code>std.concurrency.shared</code>
+                <code class="api-names">shared_views · set · publish · get · count</code>
+              </li>
+            </ul>
+          </section>
+          <section class="api-group">
+            <h2>Processes and libraries</h2>
+            <ul>
+              <li data-keywords="命令行 参数 环境变量 环境 variable command line">
+                <a href="../arguments/index.html">Reading arguments and environment variables →</a>
+                <code>std.system.command_line · std.system</code>
+                <code class="api-names">arguments · environment.get · argument_error.invalid_utf8</code>
+              </li>
+              <li data-keywords="">
+                <a href="../process/index.html">Running a child process and capturing output →</a>
+                <code>std.system.process</code>
+                <code class="api-names">process.output · stdout · stderr · exit_code · success</code>
+              </li>
+              <li data-keywords="">
+                <a href="../waiting/index.html">Bounding a child process wait →</a>
+                <code>std.system.process · std.concurrency.async</code>
+                <code class="api-names">process.start · wait_async · kill · exit_code</code>
+              </li>
+              <li data-keywords="">
+                <a href="../signals/index.html">Listening for shutdown requests →</a>
+                <code>std.system.signal</code>
+                <code class="api-names">signal_listener · wait_async · system_signal · close</code>
+              </li>
+              <li data-keywords="">
+                <a href="../libraries/index.html">Lifetime of libraries and symbols →</a>
+                <code>std.system.dynamic_library</code>
+                <code class="api-names">dynamic_library.open · symbol · is_open · close · library_error</code>
+              </li>
+            </ul>
+          </section>
+          <section class="api-group">
+            <h2>Networking</h2>
+            <ul>
+              <li data-keywords="">
+                <a href="../urls/index.html">Building URLs and query parameters →</a>
+                <code>std.network</code>
+                <code class="api-names">http · https · url.parse · url_builder · path · query · to_string</code>
+              </li>
+              <li data-keywords="">
+                <a href="../http-server/index.html">Serving HTTP on loopback →</a>
+                <code>std.network · std.concurrency.async</code>
+                <code class="api-names">http.listen · run_async · get · post · get_async · stop_async</code>
+              </li>
+              <li data-keywords="">
+                <a href="../http-client/index.html">Inspecting HTTP status and response bodies →</a>
+                <code>std.network</code>
+                <code class="api-names">http_url.get · http_response · status_code · get_string · header · text</code>
+              </li>
+              <li data-keywords="">
+                <a href="../network-json/index.html">Sending and receiving JSON asynchronously →</a>
+                <code>std.network · std.serialization.json</code>
+                <code class="api-names">post_async · get_json_async · http_client · header</code>
+              </li>
+              <li data-keywords="">
+                <a href="../addresses/index.html">Parsing addresses and resolving names →</a>
+                <code>std.network · std.network.dns</code>
+                <code class="api-names">ip_address.parse · dns.resolve · dns.lookup · dns_record.aaaa</code>
+              </li>
+              <li data-keywords="">
+                <a href="../dns-packet/index.html">Encoding a DNS question in a buffer →</a>
+                <code>std.network.dns</code>
+                <code class="api-names">dns_query · dns_a · dns_aaaa · dns_result</code>
+              </li>
+              <li data-keywords="">
+                <a href="../tcp/index.html">Writing a line to a local TCP service →</a>
+                <code>std.network.tcp · std.io</code>
+                <code class="api-names">tcp_connect · tcp_socket · println · close</code>
+              </li>
+              <li data-keywords="">
+                <a href="../udp/index.html">Exchanging loopback datagrams →</a>
+                <code>std.network.udp</code>
+                <code class="api-names">udp_socket.bind · send_to · receive_from · truncated · close</code>
+              </li>
+              <li data-keywords="">
+                <a href="../websocket/index.html">Receiving WebSocket messages →</a>
+                <code>std.network.websocket</code>
+                <code class="api-names">websocket.connect · send_text · receive · websocket_kind · close</code>
+              </li>
+            </ul>
+          </section>
+          <section class="api-group">
+            <h2>Cryptography</h2>
+            <ul>
+              <li data-keywords="">
+                <a href="../digests/index.html">Hashing a payload in chunks →</a>
+                <code>std.cryptography</code>
+                <code class="api-names">sha256 · hash_data · append_data · get_current_hash · get_hash_and_reset</code>
+              </li>
+              <li data-keywords="">
+                <a href="../auth/index.html">Handling authenticated messages →</a>
+                <code>std.cryptography</code>
+                <code class="api-names">aes_gcm · create · encrypt · decrypt · crypto_bytes · from_utf8</code>
+              </li>
+              <li data-keywords="">
+                <a href="../signatures/index.html">Signing and verifying a message →</a>
+                <code>std.cryptography</code>
+                <code class="api-names">ed25519 · create · public_key · sign_data · verify_data</code>
+              </li>
+              <li data-keywords="">
+                <a href="../selection/index.html">Selecting between integer values →</a>
+                <code>std.cryptography.primitives</code>
+                <code class="api-names">constant_time_select · constant_time_swap</code>
+              </li>
+            </ul>
+          </section>
+          <section class="api-group">
+            <h2>Testing and builds</h2>
+            <ul>
+              <li data-keywords="">
+                <a href="../testing/index.html">Declaring project tests →</a>
+                <code>std.testing</code>
+                <code class="api-names">test · assert_equals · assert_true · timeout · ignore · lakers · test</code>
+              </li>
+              <li data-keywords="">
+                <a href="../build-images/index.html">Assembling a boot image at build time →</a>
+                <code>std.build · std.build.artifacts · std.build.images</code>
+                <code class="api-names">build_context · fat16_image · executable · iso9660 · install</code>
+              </li>
+              <li data-keywords="">
+                <a href="../images/index.html">Creating FAT16 and ISO images in memory →</a>
+                <code>std.image · std.image.fat · std.image.iso</code>
+                <code class="api-names">fat16 · add · uefi_iso9660 · image_buffer</code>
+              </li>
+              <li data-keywords="">
+                <a href="../linking/index.html">Linker layouts and symbol addresses →</a>
+                <code>std.build.link · std.link</code>
+                <code class="api-names">layout · segment · section · symbol · reserve · symbol_address</code>
+              </li>
+            </ul>
+          </section>
+          <section class="api-group">
+            <h2>Platforms and instructions</h2>
+            <ul>
+              <li data-keywords="">
+                <a href="../platform/index.html">Selecting platform header bindings →</a>
+                <code>std.system.posix.unistd · std.system.windows.processthreadsapi</code>
+                <code class="api-names">GetCurrentProcessId · getpid</code>
+              </li>
+              <li data-keywords="">
+                <a href="../system-status/index.html">Distinguishing firmware and driver status codes →</a>
+                <code>std.system.uefi · std.system.windows.wdk.ntstatus</code>
+                <code class="api-names">EFI_STATUS · EFI_SUCCESS · NTSTATUS · STATUS_SUCCESS</code>
+              </li>
+              <li data-keywords="">
+                <a href="../interrupts/index.html">Understanding kernel interrupt entries →</a>
+                <code>std.system.x86_64.interrupt · std.system.aarch64.interrupt</code>
+                <code class="api-names">interrupt_frame · interrupt_table · install_vectors · vector_address</code>
+              </li>
+              <li data-keywords="汇编 寄存器 assembly register">
+                <a href="../native/index.html">Native instructions in a function →</a>
+                <code>std.intrinsic.aarch64 · std.intrinsic.x86_64</code>
+                <code class="api-names">add · register_of</code>
+              </li>
+              <li data-keywords="">
+                <a href="../stack-code/index.html">Using instructions on managed targets →</a>
+                <code>std.intrinsic.jvm · std.intrinsic.msil</code>
+                <code class="api-names">iload · iadd · ireturn · ldarg_0 · add · ret</code>
+              </li>
+              <li data-keywords="">
+                <a href="../shaders/index.html">Passing vertex colors to a fragment shader →</a>
+                <code>std.vulkan</code>
+                <code class="api-names">vertex_position · shader_input · shader_output · glslc</code>
+              </li>
+            </ul>
+          </section>
+        </div>
+        <p>For existing native libraries, see <a href="../cinterop/index.html">importing C headers</a> and <a href="../cppinterop/index.html">calling C++ function templates</a>.</p>
+      <nav class="lesson-pager" aria-label="Lesson navigation">
+          <a rel="next" href="../strings/index.html">
+            <span><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg>Next</span>
+            Building strings
+          </a>
+      </nav>
+    </article>
+  </main>
+  <footer class="site-footer container">
+    <span class="copyright">© 2026 Heckerpowered</span>
+    <details class="language-picker">
+      <summary aria-label="Site language: English"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg><span>English</span><svg class="icon language-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 14 5-5 5 5"/></svg></summary>
+      <nav class="language-options" aria-label="Choose a language"><a href="index.html" hreflang="en" lang="en" aria-current="page">English<span aria-hidden="true">✓</span></a><a href="../../zh/tutorial/imports/index.html" hreflang="zh-Hans" lang="zh-Hans">简体中文</a></nav>
+    </details>
+  </footer>
+</body>
+</html>

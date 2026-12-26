@@ -1,0 +1,29 @@
+.glyph-rows {
+  width: min(100%, 17rem);
+  margin: 1.25rem auto 1.8rem;
+  display: grid;
+  gap: 3px;
+}
+.glyph-rows > div {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr)) 3.8rem;
+  gap: 3px;
+  align-items: center;
+}
+.glyph-rows button {
+  aspect-ratio: 1;
+  padding: 0;
+  border: 0;
+  background: #e1e5ec;
+  touch-action: manipulation;
+}
+.glyph-rows button[aria-pressed="true"] { background: #263c5e; }
+.glyph-rows button:focus-visible { outline-offset: -2px; outline-color: #1685fa; }
+@media (hover: hover) {
+  .glyph-rows button:hover { background: #5789de; }
+}
+.glyph-rows code { justify-self: end; font-size: .9rem; color: #525967; }
+.glyph-editor .result { justify-content: space-between; }
+.glyph-editor .result code { font-size: .92rem; color: var(--ink); }
+.glyph-editor button.copy-button { color: var(--accent); }
+

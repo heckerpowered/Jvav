@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#ffffff">
+  <title>源文件与命名空间 — Jvav 编程教程</title>
+  <meta name="description" content="把校准函数移出 main.jvav 后，主程序只需知道怎样校准读数。至于偏移量从哪儿来，可以留在实现校准的文件里。">
+  <meta property="og:title" content="源文件与命名空间 — Jvav 编程教程">
+  <meta property="og:description" content="把校准函数移出 main.jvav 后，主程序只需知道怎样校准读数。至于偏移量从哪儿来，可以留在实现校准的文件里。">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://jvav.heckerpowered.net/zh/tutorial/namespaces/">
+  <link rel="canonical" href="https://jvav.heckerpowered.net/zh/tutorial/namespaces/">
+  <link rel="alternate" hreflang="en" href="https://jvav.heckerpowered.net/tutorial/namespaces/">
+  <link rel="alternate" hreflang="zh-Hans" href="https://jvav.heckerpowered.net/zh/tutorial/namespaces/">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath d='M16 0H48c7 0 10 0 13 3s3 6 3 13V48c0 7 0 10-3 13s-6 3-13 3H16c-7 0-10 0-13-3S0 55 0 48V16C0 9 0 6 3 3S9 0 16 0Z' fill='%2317191e'/%3E%3Cpath d='M39 15v26c0 8-5 12-13 12-5 0-9-2-12-5l6-6c2 2 3 3 6 3 4 0 5-2 5-5V15z' fill='white'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="../../../styles.css">
+  <link rel="stylesheet" href="../../../site-header.css">
+  <link rel="stylesheet" href="../../../mobile.css">
+  <link rel="stylesheet" href="../../../tutorial/tutorial.css">
+  <script defer src="../../../tutorial/tutorial.js"></script>
+  <link rel="stylesheet" href="../../../corners.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">跳至正文</a>
+  <header class="site-header">
+    <nav class="navigation container" aria-label="主导航">
+      <a class="wordmark" href="../../index.html" aria-label="Jvav 首页">Jvav</a>
+      <button class="menu-toggle" type="button" aria-expanded="false" aria-controls="navigation-links" aria-label="打开导航"><span></span><span></span></button>
+      <div class="navigation-links" id="navigation-links">
+        <a href="../../index.html">首页</a>
+        <a href="../../tutorial/index.html" aria-current="page">语言教程</a>
+        <a href="../../tutorial/imports/index.html">标准库教程</a>
+        <a href="../../reference/index.html">参考手册</a>
+        <a href="../../download/index.html">下载</a>
+      </div>
+      <a class="navigation-external" href="https://github.com/heckerpowered/Jvav" target="_blank" rel="noopener noreferrer">GitHub <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg><span class="sr-only">（在新标签页打开）</span></a>
+    </nav>
+  </header>
+
+  <main class="guide" id="main">
+    <details class="contents" open>
+      <summary>教程目录<svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></summary>
+      <nav aria-label="教程目录">
+        <strong>开发环境</strong>
+        <a data-lesson="kdj" href="../index.html">安装与配置 KDJ</a>
+        <a data-lesson="project" href="../project/index.html">创建并运行项目</a>
+        <strong>基本语法</strong>
+        <a data-lesson="hello" href="../hello/index.html">第一个 Jvav 程序</a>
+        <a data-lesson="bindings" href="../bindings/index.html">变量与类型</a>
+        <a data-lesson="functions" href="../functions/index.html">函数与参数</a>
+        <a data-lesson="conditions" href="../conditions/index.html">条件与分支</a>
+        <a data-lesson="loops" href="../loops/index.html">数组、区间与循环</a>
+        <a data-lesson="overloads" href="../overloads/index.html">函数重载</a>
+        <a data-lesson="namespaces" href="../namespaces/index.html" aria-current="page">源文件与命名空间</a>
+        <strong>类型与错误处理</strong>
+        <a data-lesson="ranges" href="../ranges/index.html">把范围写进类型</a>
+        <a data-lesson="width" href="../width/index.html">位宽与计算结果</a>
+        <a data-lesson="distinct" href="../distinct/index.html">类型别名与独立类型</a>
+        <a data-lesson="match" href="../match/index.html">枚举与模式匹配</a>
+        <a data-lesson="effects" href="../effects/index.html">纯函数与异常推导</a>
+        <a data-lesson="contracts" href="../contracts/index.html">前置条件与后置条件</a>
+        <a data-lesson="optional" href="../optional/index.html">可选值与默认值</a>
+        <strong>数据与对象</strong>
+        <a data-lesson="access" href="../access/index.html">结构体与借用</a>
+        <a data-lesson="constructors" href="../constructors/index.html">主构造函数</a>
+        <a data-lesson="patterns" href="../patterns/index.html">解构与嵌套模式</a>
+        <a data-lesson="methods" href="../methods/index.html">成员函数的访问权限</a>
+        <a data-lesson="generics" href="../generics/index.html">类与泛型</a>
+        <a data-lesson="shared" href="../shared/index.html">共享对象与旧值</a>
+        <a data-lesson="interfaces" href="../interfaces/index.html">接口与动态分派</a>
+        <a data-lesson="casts" href="../casts/index.html">类型判断与安全转换</a>
+        <strong>存储与生命周期</strong>
+        <a data-lesson="escape" href="../escape/index.html">对象的生命周期</a>
+        <a data-lesson="lifetime" href="../lifetime/index.html">移动与析构</a>
+        <a data-lesson="layout" href="../layout/index.html">数组的数据布局</a>
+        <strong>函数与编译期编程</strong>
+        <a data-lesson="closures" href="../closures/index.html">函数类型与闭包</a>
+        <a data-lesson="composition" href="../composition/index.html">组合函数</a>
+        <a data-lesson="concepts" href="../concepts/index.html">概念与泛型约束</a>
+        <a data-lesson="compile" href="../compile/index.html">编译期选择</a>
+        <a data-lesson="evaluation" href="../evaluation/index.html">编译期求值</a>
+        <a data-lesson="packs" href="../packs/index.html">参数包与折叠表达式</a>
+        <a data-lesson="reflection" href="../reflection/index.html">编译期反射</a>
+        <strong>视图与属性</strong>
+        <a data-lesson="properties" href="../properties/index.html">扩展属性</a>
+        <a data-lesson="views" href="../views/index.html">文本与切片</a>
+        <a data-lesson="span" href="../span/index.html">连续存储与 span</a>
+        <strong>异步函数</strong>
+        <a data-lesson="async" href="../async/index.html">异步函数与等待</a>
+        <strong>项目与编译目标</strong>
+        <a data-lesson="editor" href="../editor/index.html">在 VS Code 中调试</a>
+        <a data-lesson="packages" href="../packages/index.html">用 Helicopter 引入本地库</a>
+        <a data-lesson="native" href="../native/index.html">在函数中使用原生指令</a>
+        <a data-lesson="cinterop" href="../cinterop/index.html">导入 C 头文件</a>
+        <a data-lesson="cppinterop" href="../cppinterop/index.html">调用 C++ 函数模板</a>
+        <a data-lesson="managed" href="../managed/index.html">生成 JVM 和 .NET 类库</a>
+        <strong>动手写 mini-OS</strong>
+        <a data-lesson="mini-os" href="../mini-os/index.html">从零启动 mini-OS</a>
+        <a data-lesson="mini-os-kernel" href="../mini-os-kernel/index.html">让内核接管屏幕</a>
+        <a data-lesson="mini-os-text" href="../mini-os-text/index.html">用像素写出 Hello Jvav</a>
+        <strong>项目案例</strong>
+        <a data-lesson="vm-exit" href="../vm-exit/index.html">虚拟化驱动与 VM Exit</a>
+        <strong>设计提案</strong>
+        <a data-lesson="proposals" href="../proposals/index.html">状态转移与延迟求值</a>
+      </nav>
+    </details>
+    <article id="namespaces">
+      <header>
+        <div class="course">Jvav 编程教程 <span aria-hidden="true">/</span> 基本语法</div>
+        <h1>源文件与命名空间</h1>
+      </header>
+        <p>把校准函数移出 <code>main.jvav</code> 后，主程序只需知道怎样校准读数。至于偏移量从哪儿来，可以留在实现校准的文件里。</p>
+        <h2>在同一个项目中增加文件</h2>
+        <p>在 <code>readings</code> 项目的 <code>src</code> 下新建 <code>scale.jvav</code>。文件开头的 <code>namespace</code> 把这份文件里的声明放入 <code>sensor</code> 命名空间。</p>
+        <div class="sample">
+          <div class="code-toolbar"><span>src/scale.jvav</span><button class="copy-button" type="button" hidden data-copy="src-namespaces-3" aria-label="复制代码"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">复制</span></button></div>
+          <pre tabindex="0" aria-label="src/scale.jvav"><code id="src-namespaces-3"><span class="kw">namespace</span> sensor
+
+<span class="kw">private</span> <span class="kw">fun</span> <span class="fn">offset</span>(): <span class="type">int</span> = <span class="num">2</span>
+<span class="kw">fun</span> <span class="fn">adjust</span>(raw: <span class="type">int</span>): <span class="type">int</span> = raw + <span class="fn">offset</span>()</code></pre>
+        </div>
+        <p>顶层函数默认公开。<code>private</code> 将 <code>offset</code> 的可见范围限制在当前文件。即使另一个文件也声明了 <code>namespace sensor</code>，它仍不能直接调用这个私有函数。</p>
+        <h2>导入公开的名字</h2>
+        <div class="sample">
+          <div class="code-toolbar"><span>src/main.jvav</span><button class="copy-button" type="button" hidden data-copy="src-namespaces-6" aria-label="复制代码"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">复制</span></button></div>
+          <pre tabindex="0" aria-label="src/main.jvav"><code id="src-namespaces-6"><span class="kw">import</span> sensor
+<span class="kw">import</span> std.io
+
+<span class="kw">fun</span> <span class="fn">main</span>(): <span class="type">int</span> {
+    <span class="fn">println</span>(<span class="fn">adjust</span>(<span class="num">40</span>))
+    <span class="kw">return</span> <span class="num">0</span>
+}</code></pre>
+          <div class="result"><span>预期输出</span><samp>42</samp></div>
+        </div>
+        <p>在项目根目录运行 <code>lakers run</code>。Lakers 会把 <code>src</code> 下的两份源文件一起交给编译器。<code>import sensor</code> 使用的是命名空间的名字，所以把 <code>scale.jvav</code> 改名为 <code>calibration.jvav</code> 后，导入语句依旧有效。</p>
+        <p>每个文件分别声明导入，写在可选的 <code>namespace</code> 之后、第一条声明之前。即使在 <code>scale.jvav</code> 里也导入 <code>std.io</code>，<code>main.jvav</code> 仍需要自己的导入才能使用 <code>println</code>。</p>
+      <nav class="lesson-pager" aria-label="章节导航">
+          <a rel="prev" href="../overloads/index.html">
+            <span><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg>上一节</span>
+            函数重载
+          </a>
+          <a rel="next" href="../ranges/index.html">
+            <span><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg>下一节</span>
+            把范围写进类型
+          </a>
+      </nav>
+    </article>
+  </main>
+  <footer class="site-footer container">
+    <span class="copyright">© 2026 Heckerpowered</span>
+    <details class="language-picker">
+      <summary aria-label="网站语言：简体中文"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg><span>简体中文</span><svg class="icon language-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 14 5-5 5 5"/></svg></summary>
+      <nav class="language-options" aria-label="选择语言"><a href="../../../tutorial/namespaces/index.html" hreflang="en" lang="en">English</a><a href="index.html" hreflang="zh-Hans" lang="zh-Hans" aria-current="page">简体中文<span aria-hidden="true">✓</span></a></nav>
+    </details>
+  </footer>
+</body>
+</html>

@@ -16,8 +16,8 @@ function imprintScene(prefix) {
       <clipPath id="${prefix}-patch"><rect x="665" y="171" width="168" height="130"/></clipPath>
     </defs>
     <g transform="rotate(-4 600 255)">
-      <rect x="251" y="58" width="698" height="387" rx="2" fill="#fffdf7" filter="url(#${prefix}-shadow)"/>
-      <rect x="251" y="58" width="698" height="387" rx="2" fill="url(#${prefix}-paper)"/>
+      <path d="M254 58H946c1.2 0 1.9 0 2.45.55s.55 1.25.55 2.45V442c0 1.2 0 1.9-.55 2.45s-1.25.55-2.45.55H254c-1.2 0-1.9 0-2.45-.55s-.55-1.25-.55-2.45V61c0-1.2 0-1.9.55-2.45s1.25-.55 2.45-.55Z" fill="#fffdf7" filter="url(#${prefix}-shadow)"/>
+      <path d="M254 58H946c1.2 0 1.9 0 2.45.55s.55 1.25.55 2.45V442c0 1.2 0 1.9-.55 2.45s-1.25.55-2.45.55H254c-1.2 0-1.9 0-2.45-.55s-.55-1.25-.55-2.45V61c0-1.2 0-1.9.55-2.45s1.25-.55 2.45-.55Z" fill="url(#${prefix}-paper)"/>
       <g fill="none" stroke="#ada797" stroke-width=".8"><path d="M281 93h20m-10-10v20M899 410h20m-10-10v20"/></g>
       <g class="visual-current" clip-path="url(#${prefix}-print)" fill="none" stroke="#1d4542" stroke-width="3.1">
         <g mask="url(#${prefix}-old)">${lines}</g>
@@ -96,7 +96,7 @@ function pixelsScene() {
         if (filled !== '1') continue;
         const left = 232 + (letterIndex * 6 + column) * 32;
         const top = 163 + row * 32;
-        const cell = `<rect x="${left}" y="${top}" width="26" height="26" rx=".8"/>`;
+        const cell = `<path transform="translate(${left} ${top})" d="M1 0h24c.42 0 .64 0 .82.18s.18.4.18.82v24c0 .42 0 .64-.18.82s-.4.18-.82.18H1c-.42 0-.64 0-.82-.18S0 25.42 0 25V1C0 .58 0 .36.18.18S.58 0 1 0Z"/>`;
         if (row === 0 && letterIndex !== 1) {
           moving.push(cell);
           proposal.push(cell);
