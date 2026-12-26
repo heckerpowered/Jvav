@@ -1,0 +1,49 @@
+/* With exponent 2^1.5 the curve has zero curvature where it meets a straight edge. */
+*, *::before, *::after { corner-shape: superellipse(1.5); }
+.showcase-controls button::before, .jvav-toggle svg { corner-shape: round; }
+
+/* Fall back to four corner cutouts. Each half of a turn is a cubic with
+   collinear controls at the straight edge and a reflected join at 45°. */
+@supports not (corner-shape: superellipse(1.5)) {
+  :root {
+    --cut-tl: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Cpath d='M0 0H100C58 0 36 0 18 18S0 58 0 100Z'/%3E%3C/svg%3E");
+    --cut-tr: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Cpath d='M100 0V100C100 58 100 36 82 18S42 0 0 0Z'/%3E%3C/svg%3E");
+    --cut-br: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Cpath d='M100 100H0C42 100 64 100 82 82S100 42 100 0Z'/%3E%3C/svg%3E");
+    --cut-bl: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Cpath d='M0 100V0C0 42 0 64 18 82S58 100 100 100Z'/%3E%3C/svg%3E");
+  }
+
+  /* Leave keyboard focus outlines visible. */
+  @supports (mask-composite: exclude) {
+    :is(.button, .skip-link, .feature-example, .transition-lab, .sample, .code-pane.snippet,
+        .language-options, .language-options a, .capability-tabs, .capability-tab, .compilation-map,
+        .draft-download, .bit-example, .bit-row button, .layout-example, .layout-switch,
+        .layout-switch span, .layout-grid span, .feature-demo, .demo-code, .demo-code mark,
+        .lifetime-track > span, .showcase-controls button, .showcase-asm .story-code b, .showcase-cpp .story-code,
+        .jvav-outro a):not(:focus-visible, :where(.transition-lab .code-pane)), .layout-key span::before, .lifetime-track::before {
+      border-radius: 0;
+      mask-image: linear-gradient(black, black), var(--cut-tl), var(--cut-tr), var(--cut-br), var(--cut-bl);
+      --cut-size: var(--corner, .85rem);
+      mask-size: 100% 100%, var(--cut-size), var(--cut-size), var(--cut-size), var(--cut-size);
+      mask-position: center, top left, top right, bottom right, bottom left;
+      mask-repeat: no-repeat;
+      mask-composite: exclude;
+    }
+    /* Keep the dashed scope marker outside the masked track. */
+    .lifetime-track { isolation: isolate; background: none; }
+    .lifetime-track::before { content: ""; position: absolute; inset: 0; z-index: -1; background: #dae2f1; }
+    .demo-code { --corner: .9rem; }
+    .showcase-controls button { --corner: 12px; }
+    .button { --corner: 1.45rem; }
+    .hero[data-visual="imprint"] .button-primary, .hero[data-visual="pixels"] .button-primary,
+    .demo-code mark, .layout-key span::before { --corner: .2rem; }
+    .sample, .transition-lab, .bit-example, .layout-example, .feature-demo { --corner: 1.25rem; }
+    .layout-switch { --corner: 1.2rem; }
+    .layout-switch span, .draft-download, .showcase-cpp .story-code { --corner: 1rem; }
+    .layout-grid span { --corner: clamp(3px, .45vw, 7px); }
+    .bit-row button { --corner: clamp(.45rem, .95vw, .85rem); }
+    .capability-tabs { --corner: .65rem; }
+    .language-options a, .capability-tab, .jvav-outro a, .skip-link, .lifetime-track { --corner: .5rem; }
+    .showcase-asm .story-code b { --corner: .18em; }
+    .layout-switch input:focus-visible + span { mask-image: none; }
+  }
+}

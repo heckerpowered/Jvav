@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#ffffff">
+  <title>Purity and exceptions — Programming in Jvav</title>
+  <meta name="description" content="Purity and exception handling answer separate questions. A pure function can reject an input by throwing. A function that lets no exceptions escape can still write a log.">
+  <meta property="og:title" content="Purity and exceptions — Programming in Jvav">
+  <meta property="og:description" content="Purity and exception handling answer separate questions. A pure function can reject an input by throwing. A function that lets no exceptions escape can still write a log.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://jvav.heckerpowered.net/tutorial/effects/">
+  <link rel="canonical" href="https://jvav.heckerpowered.net/tutorial/effects/">
+  <link rel="alternate" hreflang="en" href="https://jvav.heckerpowered.net/tutorial/effects/">
+  <link rel="alternate" hreflang="zh-Hans" href="https://jvav.heckerpowered.net/zh/tutorial/effects/">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath d='M16 0H48c7 0 10 0 13 3s3 6 3 13V48c0 7 0 10-3 13s-6 3-13 3H16c-7 0-10 0-13-3S0 55 0 48V16C0 9 0 6 3 3S9 0 16 0Z' fill='%2317191e'/%3E%3Cpath d='M39 15v26c0 8-5 12-13 12-5 0-9-2-12-5l6-6c2 2 3 3 6 3 4 0 5-2 5-5V15z' fill='white'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="../../styles.css">
+  <link rel="stylesheet" href="../../site-header.css">
+  <link rel="stylesheet" href="../../mobile.css">
+  <link rel="stylesheet" href="../../tutorial/tutorial.css">
+  <script defer src="../../tutorial/tutorial.js"></script>
+  <link rel="stylesheet" href="../../corners.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <nav class="navigation container" aria-label="Main navigation">
+      <a class="wordmark" href="../../index.html" aria-label="Jvav home">Jvav</a>
+      <button class="menu-toggle" type="button" aria-expanded="false" aria-controls="navigation-links" aria-label="Open navigation"><span></span><span></span></button>
+      <div class="navigation-links" id="navigation-links">
+        <a href="../../index.html">Home</a>
+        <a href="../../tutorial/index.html" aria-current="page">Language tutorial</a>
+        <a href="../../tutorial/imports/index.html">Standard library</a>
+        <a href="../../reference/index.html">Reference</a>
+        <a href="../../download/index.html">Download</a>
+      </div>
+      <a class="navigation-external" href="https://github.com/heckerpowered/Jvav" target="_blank" rel="noopener noreferrer">GitHub <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg><span class="sr-only"> (opens in a new tab)</span></a>
+    </nav>
+  </header>
+
+  <main class="guide" id="main">
+    <details class="contents" open>
+      <summary>Contents<svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></summary>
+      <nav aria-label="Contents">
+        <strong>Getting set up</strong>
+        <a data-lesson="kdj" href="../index.html">Install and configure KDJ</a>
+        <a data-lesson="project" href="../project/index.html">Create and run a project</a>
+        <strong>Language basics</strong>
+        <a data-lesson="hello" href="../hello/index.html">Your first Jvav program</a>
+        <a data-lesson="bindings" href="../bindings/index.html">Variables and types</a>
+        <a data-lesson="functions" href="../functions/index.html">Functions and arguments</a>
+        <a data-lesson="conditions" href="../conditions/index.html">Conditions and branches</a>
+        <a data-lesson="loops" href="../loops/index.html">Arrays, ranges and loops</a>
+        <a data-lesson="overloads" href="../overloads/index.html">Overloading functions</a>
+        <a data-lesson="namespaces" href="../namespaces/index.html">Files and namespaces</a>
+        <strong>Types and errors</strong>
+        <a data-lesson="ranges" href="../ranges/index.html">Ranges as types</a>
+        <a data-lesson="width" href="../width/index.html">Integer widths</a>
+        <a data-lesson="distinct" href="../distinct/index.html">Aliases and distinct types</a>
+        <a data-lesson="match" href="../match/index.html">Enums and match</a>
+        <a data-lesson="effects" href="../effects/index.html" aria-current="page">Purity and exceptions</a>
+        <a data-lesson="contracts" href="../contracts/index.html">Preconditions and postconditions</a>
+        <a data-lesson="optional" href="../optional/index.html">Optional values and defaults</a>
+        <strong>Data and objects</strong>
+        <a data-lesson="access" href="../access/index.html">Structs and borrowing</a>
+        <a data-lesson="constructors" href="../constructors/index.html">Primary constructors</a>
+        <a data-lesson="patterns" href="../patterns/index.html">Destructuring records</a>
+        <a data-lesson="methods" href="../methods/index.html">Receiver access in methods</a>
+        <a data-lesson="generics" href="../generics/index.html">Classes and generics</a>
+        <a data-lesson="shared" href="../shared/index.html">Shared state</a>
+        <a data-lesson="interfaces" href="../interfaces/index.html">Interfaces and dispatch</a>
+        <a data-lesson="casts" href="../casts/index.html">Type checks and safe casts</a>
+        <strong>Storage and lifetime</strong>
+        <a data-lesson="escape" href="../escape/index.html">How long an object lives</a>
+        <a data-lesson="lifetime" href="../lifetime/index.html">Moves and destruction</a>
+        <a data-lesson="layout" href="../layout/index.html">How arrays are laid out</a>
+        <strong>Functions and metaprogramming</strong>
+        <a data-lesson="closures" href="../closures/index.html">Function types and closures</a>
+        <a data-lesson="composition" href="../composition/index.html">Composing functions</a>
+        <a data-lesson="concepts" href="../concepts/index.html">Concepts and constraints</a>
+        <a data-lesson="compile" href="../compile/index.html">Compile-time selection</a>
+        <a data-lesson="evaluation" href="../evaluation/index.html">Constant evaluation</a>
+        <a data-lesson="packs" href="../packs/index.html">Parameter packs and folds</a>
+        <a data-lesson="reflection" href="../reflection/index.html">Compile-time reflection</a>
+        <strong>Views and properties</strong>
+        <a data-lesson="properties" href="../properties/index.html">Extension properties</a>
+        <a data-lesson="views" href="../views/index.html">Strings and views</a>
+        <a data-lesson="span" href="../span/index.html">Borrowing a span</a>
+        <strong>Async functions</strong>
+        <a data-lesson="async" href="../async/index.html">Async functions and await</a>
+        <strong>Projects and targets</strong>
+        <a data-lesson="editor" href="../editor/index.html">Debugging in VS Code</a>
+        <a data-lesson="packages" href="../packages/index.html">Local libraries with Helicopter</a>
+        <a data-lesson="native" href="../native/index.html">Native instructions in a function</a>
+        <a data-lesson="cinterop" href="../cinterop/index.html">Importing C headers</a>
+        <a data-lesson="cppinterop" href="../cppinterop/index.html">Calling C++ function templates</a>
+        <a data-lesson="managed" href="../managed/index.html">JVM and .NET libraries</a>
+        <strong>Build a mini-OS</strong>
+        <a data-lesson="mini-os" href="../mini-os/index.html">Boot your first mini-OS</a>
+        <a data-lesson="mini-os-kernel" href="../mini-os-kernel/index.html">Take over the display</a>
+        <a data-lesson="mini-os-text" href="../mini-os-text/index.html">Draw Hello Jvav in pixels</a>
+        <strong>Case studies</strong>
+        <a data-lesson="vm-exit" href="../vm-exit/index.html">A VM exit in the driver</a>
+        <strong>Design proposals</strong>
+        <a data-lesson="proposals" href="../proposals/index.html">Transitions and deferred evaluation</a>
+      </nav>
+    </details>
+    <article id="effects">
+      <header>
+        <div class="course">Programming in Jvav <span aria-hidden="true">/</span> Types and errors</div>
+        <h1>Purity and exceptions</h1>
+      </header>
+        <p>Purity and exception handling answer separate questions. A pure function can reject an input by throwing. A function that lets no exceptions escape can still write a log.</p>
+        <p>Here <code>check</code> identifies what went wrong and <code>display</code> decides what to show on the gauge.</p>
+        <div class="sample">
+          <div class="code-toolbar"><span>src/main.jvav</span><button class="copy-button" type="button" hidden data-copy="src-effects" aria-label="Copy code"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">Copy</span></button></div>
+          <pre tabindex="0" aria-label="src/main.jvav"><code id="src-effects"><span class="kw">import</span> std.io
+
+<span class="kw">enum</span> input_error { negative, too_large }
+
+<span class="kw">pure</span> <span class="kw">fun</span> <span class="fn">check</span>(n: <span class="type">int</span>): <span class="type">int</span> {
+    <span class="kw">if</span> (n &lt; <span class="num">0</span>) <span class="kw">throw</span> input_error.negative
+    <span class="kw">if</span> (n &gt; <span class="num">100</span>) <span class="kw">throw</span> input_error.too_large
+    <span class="kw">return</span> n
+}
+
+<span class="kw">noexcept</span> <span class="kw">fun</span> <span class="fn">display</span>(n: <span class="type">int</span>): <span class="type">int</span> {
+    <span class="kw">return</span> <span class="kw">try</span> { <span class="fn">check</span>(n) }
+        <span class="kw">catch</span> (input_error.negative) { <span class="num">0</span> }
+        <span class="kw">catch</span> (input_error.too_large) { <span class="num">100</span> }
+}
+
+<span class="kw">fun</span> <span class="fn">main</span>(): <span class="type">int</span> {
+    <span class="fn">println</span>(<span class="fn">display</span>(-<span class="num">4</span>), <span class="str">" "</span>, <span class="fn">display</span>(<span class="num">42</span>), <span class="str">" "</span>, <span class="fn">display</span>(<span class="num">105</span>))
+    <span class="kw">return</span> <span class="num">0</span>
+}</code></pre>
+          <div class="result"><span>Expected output</span><samp>0 42 100</samp></div>
+        </div>
+        <h2>What purity guarantees</h2>
+        <p>A <code>pure</code> function depends only on arguments and constants and has no externally observable side effects. The call <code>check(42)</code> returns 42. The call <code>check(-4)</code> throws <code>input_error.negative</code>. The same input determines the same outcome.</p>
+        <h2>Recovering with a try expression</h2>
+        <p>When <code>check(n)</code> succeeds, its return value becomes the value of the <code>try</code> expression. If it throws, the matching <code>catch</code> supplies a replacement. A negative input becomes 0 and an excessive reading becomes 100.</p>
+        <h2>How exceptions travel through calls</h2>
+        <p>Mamba infers which exceptions can reach a caller by examining the body and the functions it calls. Two can escape <code>check</code>. Since <code>display</code> handles both, it can promise <code>noexcept</code>.</p>
+        <p>Remove the last <code>catch</code> and run <code>lakers check</code>. Now <code>input_error.too_large</code> can escape <code>display</code>, breaking its promise. If callers should decide what to do with a high reading, remove <code>noexcept</code> and let them handle it.</p>
+        <a class="source" href="../../tour/index.html#exceptions">Trace exceptions across calls →</a>
+        <p>If you insert an ordinary forwarding function between <code>display</code> and <code>check</code>, Mamba follows the call chain to infer which exceptions can escape. The intermediate function needs no written exception list.</p>
+      <nav class="lesson-pager" aria-label="Lesson navigation">
+          <a rel="prev" href="../match/index.html">
+            <span><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg>Previous</span>
+            Enums and match
+          </a>
+          <a rel="next" href="../contracts/index.html">
+            <span><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg>Next</span>
+            Preconditions and postconditions
+          </a>
+      </nav>
+    </article>
+  </main>
+  <footer class="site-footer container">
+    <span class="copyright">© 2026 Heckerpowered</span>
+    <details class="language-picker">
+      <summary aria-label="Site language: English"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg><span>English</span><svg class="icon language-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 14 5-5 5 5"/></svg></summary>
+      <nav class="language-options" aria-label="Choose a language"><a href="index.html" hreflang="en" lang="en" aria-current="page">English<span aria-hidden="true">✓</span></a><a href="../../zh/tutorial/effects/index.html" hreflang="zh-Hans" lang="zh-Hans">简体中文</a></nav>
+    </details>
+  </footer>
+</body>
+</html>

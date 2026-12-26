@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#ffffff">
+  <title>Receiving WebSocket messages — Jvav Standard Library</title>
+  <meta name="description" content="Pass the absolute ws:// URL of an existing local echo service to this function. It sends one text message and waits for the first application message.">
+  <meta property="og:title" content="Receiving WebSocket messages — Jvav Standard Library">
+  <meta property="og:description" content="Pass the absolute ws:// URL of an existing local echo service to this function. It sends one text message and waits for the first application message.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://jvav.heckerpowered.net/tutorial/websocket/">
+  <link rel="canonical" href="https://jvav.heckerpowered.net/tutorial/websocket/">
+  <link rel="alternate" hreflang="en" href="https://jvav.heckerpowered.net/tutorial/websocket/">
+  <link rel="alternate" hreflang="zh-Hans" href="https://jvav.heckerpowered.net/zh/tutorial/websocket/">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath d='M16 0H48c7 0 10 0 13 3s3 6 3 13V48c0 7 0 10-3 13s-6 3-13 3H16c-7 0-10 0-13-3S0 55 0 48V16C0 9 0 6 3 3S9 0 16 0Z' fill='%2317191e'/%3E%3Cpath d='M39 15v26c0 8-5 12-13 12-5 0-9-2-12-5l6-6c2 2 3 3 6 3 4 0 5-2 5-5V15z' fill='white'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="../../styles.css">
+  <link rel="stylesheet" href="../../site-header.css">
+  <link rel="stylesheet" href="../../mobile.css">
+  <link rel="stylesheet" href="../../tutorial/tutorial.css">
+  <script defer src="../../tutorial/tutorial.js"></script>
+  <link rel="stylesheet" href="../../corners.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <nav class="navigation container" aria-label="Main navigation">
+      <a class="wordmark" href="../../index.html" aria-label="Jvav home">Jvav</a>
+      <button class="menu-toggle" type="button" aria-expanded="false" aria-controls="navigation-links" aria-label="Open navigation"><span></span><span></span></button>
+      <div class="navigation-links" id="navigation-links">
+        <a href="../../index.html">Home</a>
+        <a href="../../tutorial/index.html">Language tutorial</a>
+        <a href="../../tutorial/imports/index.html" aria-current="page">Standard library</a>
+        <a href="../../reference/index.html">Reference</a>
+        <a href="../../download/index.html">Download</a>
+      </div>
+      <a class="navigation-external" href="https://github.com/heckerpowered/Jvav" target="_blank" rel="noopener noreferrer">GitHub <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg><span class="sr-only"> (opens in a new tab)</span></a>
+    </nav>
+  </header>
+
+  <main class="guide" id="main">
+    <details class="contents" open>
+      <summary>Contents<svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></summary>
+      <nav aria-label="Contents">
+        <strong>Getting started</strong>
+        <a data-lesson="imports" href="../imports/index.html">Standard library guide</a>
+        <strong>Text and formatting</strong>
+        <a data-lesson="strings" href="../strings/index.html">Building strings</a>
+        <a data-lesson="format" href="../format/index.html">Extensions and output</a>
+        <a data-lesson="search-text" href="../search-text/index.html">Finding and slicing text</a>
+        <a data-lesson="fields" href="../fields/index.html">Splitting and joining fields</a>
+        <a data-lesson="ascii" href="../ascii/index.html">Classifying ASCII fields</a>
+        <a data-lesson="unicode" href="../unicode/index.html">Comparing and iterating over Unicode text</a>
+        <a data-lesson="utf8" href="../utf8/index.html">Checking UTF-8 bytes</a>
+        <a data-lesson="encoding" href="../encoding/index.html">Hex and Base64 encoding</a>
+        <a data-lesson="wide" href="../wide/index.html">Converting UTF-16 and UTF-32</a>
+        <a data-lesson="uuid" href="../uuid/index.html">Parsing and generating UUIDs</a>
+        <strong>Input and output</strong>
+        <a data-lesson="scan" href="../scan/index.html">Partial reads</a>
+        <a data-lesson="report" href="../report/index.html">Putting it together</a>
+        <a data-lesson="buffers" href="../buffers/index.html">Handling partial reads and writes</a>
+        <a data-lesson="stream-lines" href="../stream-lines/index.html">Reading lines and chunks</a>
+        <a data-lesson="flush" href="../flush/index.html">Buffering and flushing output</a>
+        <a data-lesson="scatter" href="../scatter/index.html">Writing multiple byte ranges</a>
+        <a data-lesson="logging" href="../logging/index.html">Filtering logs by level</a>
+        <a data-lesson="terminal" href="../terminal/index.html">Styling terminal output</a>
+        <strong>Files and archives</strong>
+        <a data-lesson="paths" href="../paths/index.html">Building paths and changing extensions</a>
+        <a data-lesson="files" href="../files/index.html">Creating and reading text files</a>
+        <a data-lesson="directories" href="../directories/index.html">Finding source files in a directory</a>
+        <a data-lesson="mapped" href="../mapped/index.html">Mapping a file and reading its first byte</a>
+        <a data-lesson="compression" href="../compression/index.html">Compressing data and bounding decompression</a>
+        <a data-lesson="stream-gzip" href="../stream-gzip/index.html">Finishing a compression stream</a>
+        <a data-lesson="zip" href="../zip/index.html">Building a ZIP archive in memory</a>
+        <a data-lesson="transfer" href="../transfer/index.html">Transferring an exact byte count</a>
+        <strong>Collections</strong>
+        <a data-lesson="collections" href="../collections/index.html">Vectors and traversal</a>
+        <a data-lesson="maps" href="../maps/index.html">Looking up values by key</a>
+        <a data-lesson="ordered" href="../ordered/index.html">Finding a key by rank</a>
+        <a data-lesson="sets" href="../sets/index.html">Deduplication and membership</a>
+        <a data-lesson="lists" href="../lists/index.html">Inserting and removing list items</a>
+        <a data-lesson="deque" href="../deque/index.html">Scheduling work with a deque</a>
+        <a data-lesson="priority" href="../priority/index.html">Processing jobs by priority</a>
+        <a data-lesson="bitset" href="../bitset/index.html">Tracking flags with a bit set</a>
+        <strong>Sequences and algorithms</strong>
+        <a data-lesson="sequence" href="../sequence/index.html">Lazy sequences</a>
+        <a data-lesson="windows" href="../windows/index.html">Chunks and sliding windows</a>
+        <a data-lesson="grouping" href="../grouping/index.html">Grouping, indexing, and totals</a>
+        <a data-lesson="collect" href="../collect/index.html">Collecting a sequence into different containers</a>
+        <a data-lesson="fold" href="../fold/index.html">Folding values and handling empty input</a>
+        <a data-lesson="bounds" href="../bounds/index.html">Sorting and binary search</a>
+        <a data-lesson="remove" href="../remove/index.html">Cleaning a vector in place</a>
+        <a data-lesson="prefix" href="../prefix/index.html">Sorting only the smallest items</a>
+        <a data-lesson="merging" href="../merging/index.html">Combining sorted ranges</a>
+        <strong>Math and numbers</strong>
+        <a data-lesson="numbers" href="../numbers/index.html">Rounding up and saturating arithmetic</a>
+        <a data-lesson="division" href="../division/index.html">Dividing a grid with negative coordinates</a>
+        <a data-lesson="bits" href="../bits/index.html">Counting and rotating bits</a>
+        <a data-lesson="random" href="../random/index.html">Reproducing a random sample</a>
+        <a data-lesson="complex" href="../complex/index.html">Magnitude and phase of complex numbers</a>
+        <strong>Functions and types</strong>
+        <a data-lesson="pairs" href="../pairs/index.html">Returning a pair of results</a>
+        <a data-lesson="curry" href="../curry/index.html">Supplying arguments in two stages</a>
+        <a data-lesson="traits" href="../traits/index.html">Inspecting types and their representations</a>
+        <strong>Memory</strong>
+        <a data-lesson="bytes" href="../bytes/index.html">Sharing and copying byte storage</a>
+        <a data-lesson="allocation" href="../allocation/index.html">Allocating and releasing typed storage</a>
+        <a data-lesson="arena" href="../arena/index.html">Rolling back scratch allocations</a>
+        <a data-lesson="representation" href="../representation/index.html">Reading unaligned data</a>
+        <a data-lesson="pages" href="../pages/index.html">Requesting page storage</a>
+        <strong>Serialization</strong>
+        <a data-lesson="json" href="../json/index.html">Reading and writing JSON</a>
+        <a data-lesson="json-tree" href="../json-tree/index.html">Building and reading a JSON tree</a>
+        <a data-lesson="binary" href="../binary/index.html">Encoding and decoding binary records</a>
+        <a data-lesson="frames" href="../frames/index.html">Framing binary messages</a>
+        <strong>Time</strong>
+        <a data-lesson="time" href="../time/index.html">Working with durations and timestamps</a>
+        <a data-lesson="stopwatch" href="../stopwatch/index.html">Measuring elapsed time</a>
+        <a data-lesson="dates" href="../dates/index.html">Calculating calendar dates</a>
+        <a data-lesson="zones" href="../zones/index.html">Converting between instants and local time</a>
+        <strong>Asynchronous tasks</strong>
+        <a data-lesson="generators" href="../generators/index.html">Producing values on demand</a>
+        <a data-lesson="queue" href="../queue/index.html">Passing values through an async queue</a>
+        <a data-lesson="timeouts" href="../timeouts/index.html">Timeouts and cancellation</a>
+        <a data-lesson="racing" href="../racing/index.html">Waiting for the first completion</a>
+        <a data-lesson="task-group" href="../task-group/index.html">Waiting for a group of child tasks</a>
+        <a data-lesson="async-sequence" href="../async-sequence/index.html">Consuming an asynchronous sequence</a>
+        <strong>Threads and synchronization</strong>
+        <a data-lesson="threads" href="../threads/index.html">Starting and joining a native thread</a>
+        <a data-lesson="pool" href="../pool/index.html">Passing results from a pool to a scheduler</a>
+        <a data-lesson="parallel" href="../parallel/index.html">Mapping a vector in parallel</a>
+        <a data-lesson="locks" href="../locks/index.html">Guarding shared state</a>
+        <a data-lesson="atomic" href="../atomic/index.html">Issuing tickets with an atomic counter</a>
+        <a data-lesson="shared-views" href="../shared-views/index.html">Publishing shared views</a>
+        <strong>Processes and libraries</strong>
+        <a data-lesson="arguments" href="../arguments/index.html">Reading arguments and environment variables</a>
+        <a data-lesson="process" href="../process/index.html">Running a child process and capturing output</a>
+        <a data-lesson="waiting" href="../waiting/index.html">Bounding a child process wait</a>
+        <a data-lesson="signals" href="../signals/index.html">Listening for shutdown requests</a>
+        <a data-lesson="libraries" href="../libraries/index.html">Lifetime of libraries and symbols</a>
+        <strong>Networking</strong>
+        <a data-lesson="urls" href="../urls/index.html">Building URLs and query parameters</a>
+        <a data-lesson="http-server" href="../http-server/index.html">Serving HTTP on loopback</a>
+        <a data-lesson="http-client" href="../http-client/index.html">Inspecting HTTP status and response bodies</a>
+        <a data-lesson="network-json" href="../network-json/index.html">Sending and receiving JSON asynchronously</a>
+        <a data-lesson="addresses" href="../addresses/index.html">Parsing addresses and resolving names</a>
+        <a data-lesson="dns-packet" href="../dns-packet/index.html">Encoding a DNS question in a buffer</a>
+        <a data-lesson="tcp" href="../tcp/index.html">Writing a line to a local TCP service</a>
+        <a data-lesson="udp" href="../udp/index.html">Exchanging loopback datagrams</a>
+        <a data-lesson="websocket" href="../websocket/index.html" aria-current="page">Receiving WebSocket messages</a>
+        <strong>Cryptography</strong>
+        <a data-lesson="digests" href="../digests/index.html">Hashing a payload in chunks</a>
+        <a data-lesson="auth" href="../auth/index.html">Handling authenticated messages</a>
+        <a data-lesson="signatures" href="../signatures/index.html">Signing and verifying a message</a>
+        <a data-lesson="selection" href="../selection/index.html">Selecting between integer values</a>
+        <strong>Testing and builds</strong>
+        <a data-lesson="testing" href="../testing/index.html">Declaring project tests</a>
+        <a data-lesson="build-images" href="../build-images/index.html">Assembling a boot image at build time</a>
+        <a data-lesson="images" href="../images/index.html">Creating FAT16 and ISO images in memory</a>
+        <a data-lesson="linking" href="../linking/index.html">Linker layouts and symbol addresses</a>
+        <strong>Platforms and instructions</strong>
+        <a data-lesson="platform" href="../platform/index.html">Selecting platform header bindings</a>
+        <a data-lesson="system-status" href="../system-status/index.html">Distinguishing firmware and driver status codes</a>
+        <a data-lesson="interrupts" href="../interrupts/index.html">Understanding kernel interrupt entries</a>
+        <a data-lesson="stack-code" href="../stack-code/index.html">Using instructions on managed targets</a>
+        <a data-lesson="shaders" href="../shaders/index.html">Passing vertex colors to a fragment shader</a>
+      </nav>
+    </details>
+    <article id="websocket">
+      <header>
+        <div class="course"><a href="../imports/index.html">Standard library guide</a> <span aria-hidden="true">/</span> Networking</div>
+        <h1>Receiving WebSocket messages</h1>
+      </header>
+        <p>Pass the absolute <code>ws://</code> URL of an existing local echo service to this function. It sends one text message and waits for the first application message.</p>
+        <div class="sample">
+          <div class="code-toolbar"><span>Echo client</span><button class="copy-button" type="button" hidden data-copy="src-websocket-1" aria-label="Copy code"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">Copy</span></button></div>
+          <pre tabindex="0" aria-label="Echo client"><code id="src-websocket-1"><span class="kw">import</span> std.io
+<span class="kw">import</span> std.network.websocket
+
+<span class="kw">fun</span> <span class="fn">echo</span>(address: <span class="type">string</span>) {
+    <span class="kw">val</span> peer = websocket.<span class="fn">connect</span>(address, limit: <span class="num">4096</span>)
+    peer.<span class="fn">send_text</span>(<span class="str">"Hello"</span>)
+    <span class="kw">val</span> message = peer.<span class="fn">receive</span>()
+    peer.<span class="fn">close</span>()
+    <span class="kw">if</span> (message.kind == websocket_kind.text) <span class="fn">println</span>(message.<span class="fn">text</span>())
+}</code></pre>
+        </div>
+        <p>Decode only text messages as strings. Use <code>message.data</code> for binary messages and end the session on a close event. Calls on this blocking client must be serialized.</p>
+        <h2>API quick reference</h2>
+        <dl class="terms">
+          <div><dt><code>limit</code></dt><dd>Limits bytes per reassembled message. Extensions and subprotocols are not negotiated.</dd></div>
+        </dl>
+        <p class="edition">Browse declarations &nbsp; <a href="../../reference/index.html?module=std.network.websocket"><code>std.network.websocket</code></a></p>
+      <nav class="lesson-pager" aria-label="Lesson navigation">
+          <a rel="prev" href="../udp/index.html">
+            <span><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg>Previous</span>
+            Exchanging loopback datagrams
+          </a>
+          <a rel="next" href="../digests/index.html">
+            <span><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg>Next</span>
+            Hashing a payload in chunks
+          </a>
+      </nav>
+    </article>
+  </main>
+  <footer class="site-footer container">
+    <span class="copyright">© 2026 Heckerpowered</span>
+    <details class="language-picker">
+      <summary aria-label="Site language: English"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg><span>English</span><svg class="icon language-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 14 5-5 5 5"/></svg></summary>
+      <nav class="language-options" aria-label="Choose a language"><a href="index.html" hreflang="en" lang="en" aria-current="page">English<span aria-hidden="true">✓</span></a><a href="../../zh/tutorial/websocket/index.html" hreflang="zh-Hans" lang="zh-Hans">简体中文</a></nav>
+    </details>
+  </footer>
+</body>
+</html>

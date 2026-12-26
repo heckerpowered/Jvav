@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#ffffff">
+  <title>用像素写出 Hello Jvav — Jvav 编程教程</title>
+  <meta name="description" content="把上一节的方块缩小，排成五列七行，就能画出一个字母。这一节只改 src/main.jvav。保留屏幕、启动入口和交接代码，在 halt 前面加两个函数，再替换 kernel_main。">
+  <meta property="og:title" content="用像素写出 Hello Jvav — Jvav 编程教程">
+  <meta property="og:description" content="把上一节的方块缩小，排成五列七行，就能画出一个字母。这一节只改 src/main.jvav。保留屏幕、启动入口和交接代码，在 halt 前面加两个函数，再替换 kernel_main。">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://jvav.heckerpowered.net/zh/tutorial/mini-os-text/">
+  <link rel="canonical" href="https://jvav.heckerpowered.net/zh/tutorial/mini-os-text/">
+  <link rel="alternate" hreflang="en" href="https://jvav.heckerpowered.net/tutorial/mini-os-text/">
+  <link rel="alternate" hreflang="zh-Hans" href="https://jvav.heckerpowered.net/zh/tutorial/mini-os-text/">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath d='M16 0H48c7 0 10 0 13 3s3 6 3 13V48c0 7 0 10-3 13s-6 3-13 3H16c-7 0-10 0-13-3S0 55 0 48V16C0 9 0 6 3 3S9 0 16 0Z' fill='%2317191e'/%3E%3Cpath d='M39 15v26c0 8-5 12-13 12-5 0-9-2-12-5l6-6c2 2 3 3 6 3 4 0 5-2 5-5V15z' fill='white'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="../../../styles.css">
+  <link rel="stylesheet" href="../../../site-header.css">
+  <link rel="stylesheet" href="../../../mobile.css">
+  <link rel="stylesheet" href="../../../tutorial/tutorial.css">
+  <script defer src="../../../tutorial/tutorial.js"></script>
+  <link rel="stylesheet" href="../../../tutorial/mini-os-text/glyph.css">
+  <script defer src="../../../tutorial/mini-os-text/glyph.js"></script>
+  <link rel="stylesheet" href="../../../corners.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">跳至正文</a>
+  <header class="site-header">
+    <nav class="navigation container" aria-label="主导航">
+      <a class="wordmark" href="../../index.html" aria-label="Jvav 首页">Jvav</a>
+      <button class="menu-toggle" type="button" aria-expanded="false" aria-controls="navigation-links" aria-label="打开导航"><span></span><span></span></button>
+      <div class="navigation-links" id="navigation-links">
+        <a href="../../index.html">首页</a>
+        <a href="../../tutorial/index.html" aria-current="page">语言教程</a>
+        <a href="../../tutorial/imports/index.html">标准库教程</a>
+        <a href="../../reference/index.html">参考手册</a>
+        <a href="../../download/index.html">下载</a>
+      </div>
+      <a class="navigation-external" href="https://github.com/heckerpowered/Jvav" target="_blank" rel="noopener noreferrer">GitHub <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg><span class="sr-only">（在新标签页打开）</span></a>
+    </nav>
+  </header>
+
+  <main class="guide" id="main">
+    <details class="contents" open>
+      <summary>教程目录<svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></summary>
+      <nav aria-label="教程目录">
+        <strong>开发环境</strong>
+        <a data-lesson="kdj" href="../index.html">安装与配置 KDJ</a>
+        <a data-lesson="project" href="../project/index.html">创建并运行项目</a>
+        <strong>基本语法</strong>
+        <a data-lesson="hello" href="../hello/index.html">第一个 Jvav 程序</a>
+        <a data-lesson="bindings" href="../bindings/index.html">变量与类型</a>
+        <a data-lesson="functions" href="../functions/index.html">函数与参数</a>
+        <a data-lesson="conditions" href="../conditions/index.html">条件与分支</a>
+        <a data-lesson="loops" href="../loops/index.html">数组、区间与循环</a>
+        <a data-lesson="overloads" href="../overloads/index.html">函数重载</a>
+        <a data-lesson="namespaces" href="../namespaces/index.html">源文件与命名空间</a>
+        <strong>类型与错误处理</strong>
+        <a data-lesson="ranges" href="../ranges/index.html">把范围写进类型</a>
+        <a data-lesson="width" href="../width/index.html">位宽与计算结果</a>
+        <a data-lesson="distinct" href="../distinct/index.html">类型别名与独立类型</a>
+        <a data-lesson="match" href="../match/index.html">枚举与模式匹配</a>
+        <a data-lesson="effects" href="../effects/index.html">纯函数与异常推导</a>
+        <a data-lesson="contracts" href="../contracts/index.html">前置条件与后置条件</a>
+        <a data-lesson="optional" href="../optional/index.html">可选值与默认值</a>
+        <strong>数据与对象</strong>
+        <a data-lesson="access" href="../access/index.html">结构体与借用</a>
+        <a data-lesson="constructors" href="../constructors/index.html">主构造函数</a>
+        <a data-lesson="patterns" href="../patterns/index.html">解构与嵌套模式</a>
+        <a data-lesson="methods" href="../methods/index.html">成员函数的访问权限</a>
+        <a data-lesson="generics" href="../generics/index.html">类与泛型</a>
+        <a data-lesson="shared" href="../shared/index.html">共享对象与旧值</a>
+        <a data-lesson="interfaces" href="../interfaces/index.html">接口与动态分派</a>
+        <a data-lesson="casts" href="../casts/index.html">类型判断与安全转换</a>
+        <strong>存储与生命周期</strong>
+        <a data-lesson="escape" href="../escape/index.html">对象的生命周期</a>
+        <a data-lesson="lifetime" href="../lifetime/index.html">移动与析构</a>
+        <a data-lesson="layout" href="../layout/index.html">数组的数据布局</a>
+        <strong>函数与编译期编程</strong>
+        <a data-lesson="closures" href="../closures/index.html">函数类型与闭包</a>
+        <a data-lesson="composition" href="../composition/index.html">组合函数</a>
+        <a data-lesson="concepts" href="../concepts/index.html">概念与泛型约束</a>
+        <a data-lesson="compile" href="../compile/index.html">编译期选择</a>
+        <a data-lesson="evaluation" href="../evaluation/index.html">编译期求值</a>
+        <a data-lesson="packs" href="../packs/index.html">参数包与折叠表达式</a>
+        <a data-lesson="reflection" href="../reflection/index.html">编译期反射</a>
+        <strong>视图与属性</strong>
+        <a data-lesson="properties" href="../properties/index.html">扩展属性</a>
+        <a data-lesson="views" href="../views/index.html">文本与切片</a>
+        <a data-lesson="span" href="../span/index.html">连续存储与 span</a>
+        <strong>异步函数</strong>
+        <a data-lesson="async" href="../async/index.html">异步函数与等待</a>
+        <strong>项目与编译目标</strong>
+        <a data-lesson="editor" href="../editor/index.html">在 VS Code 中调试</a>
+        <a data-lesson="packages" href="../packages/index.html">用 Helicopter 引入本地库</a>
+        <a data-lesson="native" href="../native/index.html">在函数中使用原生指令</a>
+        <a data-lesson="cinterop" href="../cinterop/index.html">导入 C 头文件</a>
+        <a data-lesson="cppinterop" href="../cppinterop/index.html">调用 C++ 函数模板</a>
+        <a data-lesson="managed" href="../managed/index.html">生成 JVM 和 .NET 类库</a>
+        <strong>动手写 mini-OS</strong>
+        <a data-lesson="mini-os" href="../mini-os/index.html">从零启动 mini-OS</a>
+        <a data-lesson="mini-os-kernel" href="../mini-os-kernel/index.html">让内核接管屏幕</a>
+        <a data-lesson="mini-os-text" href="../mini-os-text/index.html" aria-current="page">用像素写出 Hello Jvav</a>
+        <strong>项目案例</strong>
+        <a data-lesson="vm-exit" href="../vm-exit/index.html">虚拟化驱动与 VM Exit</a>
+        <strong>设计提案</strong>
+        <a data-lesson="proposals" href="../proposals/index.html">状态转移与延迟求值</a>
+      </nav>
+    </details>
+    <article id="mini-os-text">
+      <header>
+        <div class="course">Jvav 编程教程 <span aria-hidden="true">/</span> 动手写 mini-OS</div>
+        <h1>用像素写出 Hello Jvav</h1>
+      </header>
+        <p>把上一节的方块缩小，排成五列七行，就能画出一个字母。这一节只改 <code>src/main.jvav</code>。保留屏幕、启动入口和交接代码，在 <code>halt</code> 前面加两个函数，再替换 <code>kernel_main</code>。</p>
+        <h2>画出第一个字母 H</h2>
+        <p>从左到右，五个像素的权重依次是 <code>16、8、4、2、1</code>。只点亮两端，得到 <code>16 + 1 = 17</code>，写成十六进制就是 <code>0x11</code>。中间一行全部点亮，得到 <code>0x1f</code>。从上往下，每行占一个字节。</p>
+        <div class="sample glyph-editor" id="glyph-grid" data-glyph hidden>
+          <div class="code-toolbar"><span>编辑字母 H 的点阵</span><button class="copy-button" type="button" data-reset>恢复 H</button></div>
+          <div class="glyph-rows" role="group" aria-label="编辑字母 H 的点阵"></div>
+          <div class="result"><code aria-live="polite" id="os-bitmap">0x1111111f111111</code><button class="copy-button" type="button" hidden data-copy="os-bitmap" aria-label="复制字模"><span>复制</span></button></div>
+        </div>
+        <p>试着点亮第一行的中间一格。第一行就从 <code>0x11</code> 变成了 <code>0x15</code>。先恢复原来的 H，把下面的函数加到 <code>halt</code> 前面。空格会走到最后的 <code>return 0</code>，七行都不画。</p>
+        <div class="sample">
+          <div class="code-toolbar"><span>src/main.jvav</span><button class="copy-button" type="button" hidden data-copy="os-5" aria-label="复制代码"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">复制</span></button></div>
+          <pre tabindex="0" aria-label="src/main.jvav"><code id="os-5"><span class="comment">// 从上到下每行占一个字节，低五位对应从左到右的五个点。</span>
+<span class="kw">private</span> <span class="kw">fun</span> <span class="fn">glyph</span>(c: <span class="type">char8</span>): <span class="type">uint64</span> {
+    <span class="kw">if</span> (c == <span class="str">'H'</span>) <span class="kw">return</span> <span class="num">0x1111111f111111</span>
+    <span class="kw">if</span> (c == <span class="str">'e'</span>) <span class="kw">return</span> <span class="num">0x00000e111f100e</span>
+    <span class="kw">if</span> (c == <span class="str">'l'</span>) <span class="kw">return</span> <span class="num">0x0c04040404040e</span>
+    <span class="kw">if</span> (c == <span class="str">'o'</span>) <span class="kw">return</span> <span class="num">0x00000e1111110e</span>
+    <span class="kw">if</span> (c == <span class="str">'J'</span>) <span class="kw">return</span> <span class="num">0x0f02020202120c</span>
+    <span class="kw">if</span> (c == <span class="str">'v'</span>) <span class="kw">return</span> <span class="num">0x00001111110a04</span>
+    <span class="kw">if</span> (c == <span class="str">'a'</span>) <span class="kw">return</span> <span class="num">0x00000e010f110f</span>
+    <span class="kw">return</span> <span class="num">0</span>
+}</code></pre>
+        </div>
+        <h2>从字模里取出每一行</h2>
+        <p>在 <code>glyph</code> 后面加上 <code>draw</code>。它先涂满背景，再依次读出每个字符的七行。取第一行时右移 48 位，最后一行不用移位。<code>&amp; 0x1f</code> 留下这一行的五个像素。</p>
+        <div class="sample">
+          <div class="code-toolbar"><span>src/main.jvav</span><button class="copy-button" type="button" hidden data-copy="os-8" aria-label="复制代码"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">复制</span></button></div>
+          <pre tabindex="0" aria-label="src/main.jvav"><code id="os-8"><span class="kw">private</span> <span class="kw">fun</span> <span class="fn">draw</span>(screen: <span class="type">Screen</span>, text: <span class="type">string_view</span>) {
+    screen.<span class="fn">fill</span>(<span class="num">0</span>, <span class="num">0</span>, screen.width, screen.height, screen.<span class="fn">color</span>(<span class="num">0x101827</span>))
+    <span class="kw">var</span> scale = screen.width / <span class="num">96</span>
+    <span class="kw">if</span> (scale &gt; screen.height / <span class="num">14</span>) scale = screen.height / <span class="num">14</span>
+    <span class="kw">if</span> (scale == <span class="num">0</span>) scale = <span class="num">1</span>
+    <span class="kw">val</span> top = (screen.height - <span class="num">7</span> * scale) / <span class="num">2</span>
+    <span class="comment">// 每个字符占六列，居中时扣掉最后一列空隙。</span>
+    <span class="kw">var</span> left = (screen.width - (text.<span class="fn">size</span>() * <span class="num">6</span> - <span class="num">1</span>) * scale) / <span class="num">2</span>
+    <span class="kw">var</span> ink = screen.<span class="fn">color</span>(<span class="num">0xf4f7fc</span>)
+    <span class="kw">for</span> (<span class="kw">var</span> i: <span class="type">usize</span> = <span class="num">0</span>; i &lt; text.<span class="fn">size</span>(); i += <span class="num">1</span>) {
+        <span class="kw">val</span> c = text[i]
+        <span class="kw">if</span> (c == <span class="str">' '</span>) ink = screen.<span class="fn">color</span>(<span class="num">0x5de4c7</span>)
+        <span class="kw">val</span> bits = <span class="fn">glyph</span>(c)
+        <span class="kw">for</span> (<span class="kw">var</span> y: <span class="type">usize</span> = <span class="num">0</span>; y &lt; <span class="num">7</span>; y += <span class="num">1</span>) {
+            <span class="comment">// 取首行时右移 48 位，之后每往下一行就少移 8 位。</span>
+            <span class="kw">val</span> row = (bits &gt;&gt; ((<span class="num">6</span> - y) * <span class="num">8</span>)) &amp; <span class="num">0x1f</span>
+            <span class="kw">for</span> (<span class="kw">var</span> x: <span class="type">usize</span> = <span class="num">0</span>; x &lt; <span class="num">5</span>; x += <span class="num">1</span>) {
+                <span class="comment">// 从第 4 位开始，遇到 1 就画一个放大的像素。</span>
+                <span class="kw">if</span> (((row &gt;&gt; (<span class="num">4</span> - x)) &amp; <span class="num">1</span>) != <span class="num">0</span>) {
+                    screen.<span class="fn">fill</span>(left + x * scale, top + y * scale, scale, scale, ink)
+                }
+            }
+        }
+        left += <span class="num">6</span> * scale
+    }
+}</code></pre>
+        </div>
+        <p><code>Hello Jvav</code> 连空格共十个 ASCII 字符。每个字符宽五格，相邻字符间空一格，整行宽 <code>10 × 6 − 1 = 59</code> 格。<code>scale</code> 决定一格占多少像素。遇到空格时，<code>ink</code> 换成绿色，后面的四个字母就会变色。</p>
+        <h2>从内核调用绘图函数</h2>
+        <p>用下面的函数替换上一节的整个 <code>kernel_main</code>，保留 <code>halt</code>。这次内核把绘制背景和文字的工作都交给 <code>draw</code>。</p>
+        <div class="sample">
+          <div class="code-toolbar"><span>src/main.jvav</span><button class="copy-button" type="button" hidden data-copy="os-12" aria-label="复制代码"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">复制</span></button></div>
+          <pre tabindex="0" aria-label="src/main.jvav"><code id="os-12"><span class="comment">// 内核还没有安装中断处理程序，先屏蔽中断。</span>
+<span class="kw">private</span> <span class="kw">noreturn</span> <span class="kw">fun</span> <span class="fn">kernel_main</span>(screen: <span class="type">Screen</span>) {
+<span class="kw">#if</span> target.x86_64
+    <span class="kw">unsafe</span> { <span class="fn">cli</span>() }
+<span class="kw">#else</span>
+    <span class="kw">unsafe</span> { <span class="fn">msr</span>(daifset, <span class="num">15</span>) }
+<span class="kw">#endif</span>
+    <span class="fn">draw</span>(screen, <span class="str">"Hello Jvav"</span>)
+    <span class="fn">halt</span>()
+}</code></pre>
+        </div>
+        <div class="sample">
+          <div class="code-toolbar"><span>终端</span><button class="copy-button" type="button" hidden data-copy="os-13" aria-label="复制代码"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">复制</span></button></div>
+          <pre tabindex="0" aria-label="终端"><code id="os-13">lakers build --release</code></pre>
+        </div>
+        <p>把新 ISO 挂回虚拟机并启动。深蓝色屏幕中央会出现白色的 <code>Hello</code> 和绿色的 <code>Jvav</code>。这一次，退出启动服务后，是你写的循环把每一格涂到了屏幕上。</p>
+        <h2>换上自己的字母</h2>
+        <p>在<a href="#glyph-grid">点阵</a>里画一个大写 A，复制生成的数值。在 <code>glyph</code> 的 <code>return 0</code> 前加上这一行，用你自己的数值替换示例中的常量。</p>
+        <div class="sample">
+          <div class="code-toolbar"><span>src/main.jvav</span><button class="copy-button" type="button" hidden data-copy="os-17" aria-label="复制代码"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">复制</span></button></div>
+          <pre tabindex="0" aria-label="src/main.jvav"><code id="os-17">    <span class="comment">// 把这行放在 glyph 最后的 return 0 之前。</span>
+    <span class="kw">if</span> (c == <span class="str">'A'</span>) <span class="kw">return</span> <span class="num">0x0e11111f111111</span></code></pre>
+        </div>
+        <p>把 <code>draw</code> 的第二个参数改成 <code>"Hello A"</code>，重新构建并启动。你画的 A 会出现在绿色的那一侧。要是只看到 <code>Hello</code>，检查字母大小写和新加的分支位置。</p>
+        <p><a href="../mini-os/hello.zip" download>下载本节完整项目 ↓</a> <span class="edition">ZIP · <code>build.jvav</code> + <code>src/main.jvav</code></span></p>
+        <p>继续阅读<a href="../build-images/index.html">启动镜像的构建过程</a>，或查看<a href="../../reference/index.html?module=std.system.uefi">UEFI 结构和函数声明</a>。</p>
+      <nav class="lesson-pager" aria-label="章节导航">
+          <a rel="prev" href="../mini-os-kernel/index.html">
+            <span><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg>上一节</span>
+            让内核接管屏幕
+          </a>
+          <a rel="next" href="../vm-exit/index.html">
+            <span><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg>下一节</span>
+            虚拟化驱动与 VM Exit
+          </a>
+      </nav>
+    </article>
+  </main>
+  <footer class="site-footer container">
+    <span class="copyright">© 2026 Heckerpowered</span>
+    <details class="language-picker">
+      <summary aria-label="网站语言：简体中文"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg><span>简体中文</span><svg class="icon language-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 14 5-5 5 5"/></svg></summary>
+      <nav class="language-options" aria-label="选择语言"><a href="../../../tutorial/mini-os-text/index.html" hreflang="en" lang="en">English</a><a href="index.html" hreflang="zh-Hans" lang="zh-Hans" aria-current="page">简体中文<span aria-hidden="true">✓</span></a></nav>
+    </details>
+  </footer>
+</body>
+</html>

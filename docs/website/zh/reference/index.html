@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#ffffff">
+  <title>Jvav 参考手册</title>
+  <meta name="description" content="按主题查阅 Jvav 语言规则、标准库模块和声明。搜索关键字、运算符、条文编号或符号，阅读中英文草案。">
+  <meta property="og:title" content="Jvav 参考手册">
+  <meta property="og:description" content="按主题查阅 Jvav 语言规则、标准库模块和声明。搜索关键字、运算符、条文编号或符号，阅读中英文草案。">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://jvav.heckerpowered.net/zh/reference/">
+  <link rel="canonical" href="https://jvav.heckerpowered.net/zh/reference/">
+  <link rel="alternate" hreflang="en" href="https://jvav.heckerpowered.net/reference/">
+  <link rel="alternate" hreflang="zh-Hans" href="https://jvav.heckerpowered.net/zh/reference/">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath d='M16 0H48c7 0 10 0 13 3s3 6 3 13V48c0 7 0 10-3 13s-6 3-13 3H16c-7 0-10 0-13-3S0 55 0 48V16C0 9 0 6 3 3S9 0 16 0Z' fill='%2317191e'/%3E%3Cpath d='M39 15v26c0 8-5 12-13 12-5 0-9-2-12-5l6-6c2 2 3 3 6 3 4 0 5-2 5-5V15z' fill='white'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="../../styles.css">
+  <link rel="stylesheet" href="../../site-header.css">
+  <link rel="stylesheet" href="../../mobile.css">
+  <link rel="stylesheet" href="../../tutorial/tutorial.css">
+  <script defer src="../../tutorial/tutorial.js"></script>
+  <link rel="stylesheet" href="../../api/reference.css">
+  <link rel="stylesheet" href="../../corners.css">
+  <script defer src="rules.js"></script>
+  <script defer src="../../api/reference.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">跳至正文</a>
+  <header class="site-header">
+    <nav class="navigation container" aria-label="主导航">
+      <a class="wordmark" href="../index.html" aria-label="Jvav 首页">Jvav</a>
+      <button class="menu-toggle" type="button" aria-expanded="false" aria-controls="navigation-links" aria-label="打开导航"><span></span><span></span></button>
+      <div class="navigation-links" id="navigation-links">
+        <a href="../index.html">首页</a>
+        <a href="../tutorial/index.html">语言教程</a>
+        <a href="../tutorial/imports/index.html">标准库教程</a>
+        <a href="../reference/index.html" aria-current="page">参考手册</a>
+        <a href="../download/index.html">下载</a>
+      </div>
+      <a class="navigation-external" href="https://github.com/heckerpowered/Jvav" target="_blank" rel="noopener noreferrer">GitHub <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg><span class="sr-only">（在新标签页打开）</span></a>
+    </nav>
+  </header>
+
+  <main class="reference is-home" id="main">
+    <details class="ref-index" open>
+      <summary>目录<svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></summary>
+      <nav id="outline" aria-label="参考目录"></nav>
+    </details>
+    <div class="ref-body">
+      <div class="lookup" role="search">
+        <div class="query-bar">
+          <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+          <input id="query" type="search" spellcheck="false" autocomplete="off" autocapitalize="none" aria-label="搜索参考手册" placeholder="搜索规则、模块和符号" aria-controls="results">
+          <kbd>/</kbd>
+          <button type="button" id="filter-toggle" aria-expanded="false" aria-controls="filters"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7h5m4 0h9M3 17h9m4 0h5"/><circle cx="10" cy="7" r="2"/><circle cx="14" cy="17" r="2"/></svg>筛选</button>
+        </div>
+        <div class="filters" id="filters" hidden>
+          <label>模块
+            <select id="namespace"><option value="">全部模块</option></select>
+          </label>
+          <label>目标标记
+            <select id="target"><option value="">全部</option><option value="-">未标记</option></select>
+          </label>
+          <button id="reset-search" type="button">重置</button>
+        </div>
+      </div>
+      <nav class="ref-tabs" aria-label="查阅方式"></nav>
+      <noscript><p><a href="../../documents/J0001R1-zh-CN.pdf">阅读语言规范草案 (PDF)</a></p></noscript>
+      <p id="matches" role="status"></p>
+      <article id="results"></article>
+      <details class="source-note">
+        <summary>关于本参考手册</summary>
+      <p class="edition">可用条文编号（如 5.1）、标签（如 stmt.decl）或关键字搜索规范。选择模块或目标后，搜索范围限定在标准库中。每条声明都标有它在 <code>src/stdlib</code> 中的文件名和行号。按目标筛选时，选择“未标记”可查看源文件没有指定目标的声明。中文说明优先使用语言服务器的译文。没有译文时，列表显示声明签名，可在详情中展开英文原文。</p>
+      </details>
+    </div>
+  </main>
+  <footer class="site-footer container">
+    <span class="copyright">© 2026 Heckerpowered</span>
+    <details class="language-picker">
+      <summary aria-label="网站语言：简体中文"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg><span>简体中文</span><svg class="icon language-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 14 5-5 5 5"/></svg></summary>
+      <nav class="language-options" aria-label="选择语言"><a href="../../reference/index.html" hreflang="en" lang="en">English</a><a href="index.html" hreflang="zh-Hans" lang="zh-Hans" aria-current="page">简体中文<span aria-hidden="true">✓</span></a></nav>
+    </details>
+  </footer>
+</body>
+</html>

@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#ffffff">
+  <title>Parameter packs and folds — Programming in Jvav</title>
+  <meta name="description" content="You can call println with a different number of arguments each time. A parameter pack lets you offer the same calling convention. We’ll use one to add up any number of integers.">
+  <meta property="og:title" content="Parameter packs and folds — Programming in Jvav">
+  <meta property="og:description" content="You can call println with a different number of arguments each time. A parameter pack lets you offer the same calling convention. We’ll use one to add up any number of integers.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://jvav.heckerpowered.net/tutorial/packs/">
+  <link rel="canonical" href="https://jvav.heckerpowered.net/tutorial/packs/">
+  <link rel="alternate" hreflang="en" href="https://jvav.heckerpowered.net/tutorial/packs/">
+  <link rel="alternate" hreflang="zh-Hans" href="https://jvav.heckerpowered.net/zh/tutorial/packs/">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath d='M16 0H48c7 0 10 0 13 3s3 6 3 13V48c0 7 0 10-3 13s-6 3-13 3H16c-7 0-10 0-13-3S0 55 0 48V16C0 9 0 6 3 3S9 0 16 0Z' fill='%2317191e'/%3E%3Cpath d='M39 15v26c0 8-5 12-13 12-5 0-9-2-12-5l6-6c2 2 3 3 6 3 4 0 5-2 5-5V15z' fill='white'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="../../styles.css">
+  <link rel="stylesheet" href="../../site-header.css">
+  <link rel="stylesheet" href="../../mobile.css">
+  <link rel="stylesheet" href="../../tutorial/tutorial.css">
+  <script defer src="../../tutorial/tutorial.js"></script>
+  <link rel="stylesheet" href="../../corners.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <nav class="navigation container" aria-label="Main navigation">
+      <a class="wordmark" href="../../index.html" aria-label="Jvav home">Jvav</a>
+      <button class="menu-toggle" type="button" aria-expanded="false" aria-controls="navigation-links" aria-label="Open navigation"><span></span><span></span></button>
+      <div class="navigation-links" id="navigation-links">
+        <a href="../../index.html">Home</a>
+        <a href="../../tutorial/index.html" aria-current="page">Language tutorial</a>
+        <a href="../../tutorial/imports/index.html">Standard library</a>
+        <a href="../../reference/index.html">Reference</a>
+        <a href="../../download/index.html">Download</a>
+      </div>
+      <a class="navigation-external" href="https://github.com/heckerpowered/Jvav" target="_blank" rel="noopener noreferrer">GitHub <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg><span class="sr-only"> (opens in a new tab)</span></a>
+    </nav>
+  </header>
+
+  <main class="guide" id="main">
+    <details class="contents" open>
+      <summary>Contents<svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></summary>
+      <nav aria-label="Contents">
+        <strong>Getting set up</strong>
+        <a data-lesson="kdj" href="../index.html">Install and configure KDJ</a>
+        <a data-lesson="project" href="../project/index.html">Create and run a project</a>
+        <strong>Language basics</strong>
+        <a data-lesson="hello" href="../hello/index.html">Your first Jvav program</a>
+        <a data-lesson="bindings" href="../bindings/index.html">Variables and types</a>
+        <a data-lesson="functions" href="../functions/index.html">Functions and arguments</a>
+        <a data-lesson="conditions" href="../conditions/index.html">Conditions and branches</a>
+        <a data-lesson="loops" href="../loops/index.html">Arrays, ranges and loops</a>
+        <a data-lesson="overloads" href="../overloads/index.html">Overloading functions</a>
+        <a data-lesson="namespaces" href="../namespaces/index.html">Files and namespaces</a>
+        <strong>Types and errors</strong>
+        <a data-lesson="ranges" href="../ranges/index.html">Ranges as types</a>
+        <a data-lesson="width" href="../width/index.html">Integer widths</a>
+        <a data-lesson="distinct" href="../distinct/index.html">Aliases and distinct types</a>
+        <a data-lesson="match" href="../match/index.html">Enums and match</a>
+        <a data-lesson="effects" href="../effects/index.html">Purity and exceptions</a>
+        <a data-lesson="contracts" href="../contracts/index.html">Preconditions and postconditions</a>
+        <a data-lesson="optional" href="../optional/index.html">Optional values and defaults</a>
+        <strong>Data and objects</strong>
+        <a data-lesson="access" href="../access/index.html">Structs and borrowing</a>
+        <a data-lesson="constructors" href="../constructors/index.html">Primary constructors</a>
+        <a data-lesson="patterns" href="../patterns/index.html">Destructuring records</a>
+        <a data-lesson="methods" href="../methods/index.html">Receiver access in methods</a>
+        <a data-lesson="generics" href="../generics/index.html">Classes and generics</a>
+        <a data-lesson="shared" href="../shared/index.html">Shared state</a>
+        <a data-lesson="interfaces" href="../interfaces/index.html">Interfaces and dispatch</a>
+        <a data-lesson="casts" href="../casts/index.html">Type checks and safe casts</a>
+        <strong>Storage and lifetime</strong>
+        <a data-lesson="escape" href="../escape/index.html">How long an object lives</a>
+        <a data-lesson="lifetime" href="../lifetime/index.html">Moves and destruction</a>
+        <a data-lesson="layout" href="../layout/index.html">How arrays are laid out</a>
+        <strong>Functions and metaprogramming</strong>
+        <a data-lesson="closures" href="../closures/index.html">Function types and closures</a>
+        <a data-lesson="composition" href="../composition/index.html">Composing functions</a>
+        <a data-lesson="concepts" href="../concepts/index.html">Concepts and constraints</a>
+        <a data-lesson="compile" href="../compile/index.html">Compile-time selection</a>
+        <a data-lesson="evaluation" href="../evaluation/index.html">Constant evaluation</a>
+        <a data-lesson="packs" href="../packs/index.html" aria-current="page">Parameter packs and folds</a>
+        <a data-lesson="reflection" href="../reflection/index.html">Compile-time reflection</a>
+        <strong>Views and properties</strong>
+        <a data-lesson="properties" href="../properties/index.html">Extension properties</a>
+        <a data-lesson="views" href="../views/index.html">Strings and views</a>
+        <a data-lesson="span" href="../span/index.html">Borrowing a span</a>
+        <strong>Async functions</strong>
+        <a data-lesson="async" href="../async/index.html">Async functions and await</a>
+        <strong>Projects and targets</strong>
+        <a data-lesson="editor" href="../editor/index.html">Debugging in VS Code</a>
+        <a data-lesson="packages" href="../packages/index.html">Local libraries with Helicopter</a>
+        <a data-lesson="native" href="../native/index.html">Native instructions in a function</a>
+        <a data-lesson="cinterop" href="../cinterop/index.html">Importing C headers</a>
+        <a data-lesson="cppinterop" href="../cppinterop/index.html">Calling C++ function templates</a>
+        <a data-lesson="managed" href="../managed/index.html">JVM and .NET libraries</a>
+        <strong>Build a mini-OS</strong>
+        <a data-lesson="mini-os" href="../mini-os/index.html">Boot your first mini-OS</a>
+        <a data-lesson="mini-os-kernel" href="../mini-os-kernel/index.html">Take over the display</a>
+        <a data-lesson="mini-os-text" href="../mini-os-text/index.html">Draw Hello Jvav in pixels</a>
+        <strong>Case studies</strong>
+        <a data-lesson="vm-exit" href="../vm-exit/index.html">A VM exit in the driver</a>
+        <strong>Design proposals</strong>
+        <a data-lesson="proposals" href="../proposals/index.html">Transitions and deferred evaluation</a>
+      </nav>
+    </details>
+    <article id="packs">
+      <header>
+        <div class="course">Programming in Jvav <span aria-hidden="true">/</span> Functions and metaprogramming</div>
+        <h1>Parameter packs and folds</h1>
+      </header>
+        <p>You can call <code>println</code> with a different number of arguments each time. A parameter pack lets you offer the same calling convention. We’ll use one to add up any number of integers.</p>
+        <div class="sample">
+          <div class="code-toolbar"><span>src/main.jvav</span><button class="copy-button" type="button" hidden data-copy="src-packs-1" aria-label="Copy code"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">Copy</span></button></div>
+          <pre tabindex="0" aria-label="src/main.jvav"><code id="src-packs-1"><span class="kw">import</span> std.io
+
+<span class="kw">fun</span> sum&lt;T...<span class="fn">&gt;</span>(args: T...): <span class="type">int</span> = (<span class="num">0</span> + ... + args)
+<span class="kw">consteval</span> <span class="kw">fun</span> product&lt;N: <span class="type">int</span>...<span class="fn">&gt;</span>(): <span class="type">int</span> = (<span class="num">1</span> * ... * N)
+
+<span class="kw">fun</span> <span class="fn">main</span>(): <span class="type">int</span> {
+    <span class="fn">println</span>(<span class="fn">sum</span>(), <span class="str">" "</span>, <span class="fn">sum</span>(<span class="num">10</span>, <span class="num">12</span>, <span class="num">20</span>))
+    <span class="fn">println</span>(product&lt;<span class="num">2</span>, <span class="num">3</span>, <span class="num">4</span><span class="fn">&gt;</span>())
+    <span class="kw">return</span> <span class="num">0</span>
+}</code></pre>
+          <div class="result"><span>Expected output</span><samp>0 42
+24</samp></div>
+        </div>
+        <h2>Expanding a call</h2>
+        <p>The pack <code>T...</code> holds a list of types. The declaration <code>args: T...</code> introduces one parameter for each type. For <code>sum(10, 12, 20)</code>, the compiler deduces three <code>int</code> types. The parenthesized fold combines their values from the left.</p>
+        <div class="sample">
+          <div class="code-toolbar"><span>Snippet</span><button class="copy-button" type="button" hidden data-copy="src-packs-4" aria-label="Copy code"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">Copy</span></button></div>
+          <pre tabindex="0" aria-label="Snippet"><code id="src-packs-4">((<span class="num">0</span> + <span class="num">10</span>) + <span class="num">12</span>) + <span class="num">20</span></code></pre>
+        </div>
+        <p>The leading zero gives <code>sum()</code> a result even when there are no arguments. For any given call, each addition must be valid and the final result must be returnable as an <code>int</code>.</p>
+        <h2>Passing values in angle brackets</h2>
+        <p>In <code>product</code>, <code>N</code> is a pack of compile-time integers. The values <code>2, 3, 4</code> go between angle brackets, leaving the ordinary argument list empty. Starting with 1 makes the product of an empty pack 1 as well.</p>
+      <nav class="lesson-pager" aria-label="Lesson navigation">
+          <a rel="prev" href="../evaluation/index.html">
+            <span><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg>Previous</span>
+            Constant evaluation
+          </a>
+          <a rel="next" href="../reflection/index.html">
+            <span><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg>Next</span>
+            Compile-time reflection
+          </a>
+      </nav>
+    </article>
+  </main>
+  <footer class="site-footer container">
+    <span class="copyright">© 2026 Heckerpowered</span>
+    <details class="language-picker">
+      <summary aria-label="Site language: English"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg><span>English</span><svg class="icon language-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 14 5-5 5 5"/></svg></summary>
+      <nav class="language-options" aria-label="Choose a language"><a href="index.html" hreflang="en" lang="en" aria-current="page">English<span aria-hidden="true">✓</span></a><a href="../../zh/tutorial/packs/index.html" hreflang="zh-Hans" lang="zh-Hans">简体中文</a></nav>
+    </details>
+  </footer>
+</body>
+</html>
