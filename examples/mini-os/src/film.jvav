@@ -1,0 +1,233 @@
+import std.system.uefi
+import std.io.compression
+import std.memory
+#if target.x86_64
+import std.intrinsic.x86_64
+#else
+import std.intrinsic.aarch64
+#endif
+
+// Only the prefixes used here of EFI_LOADED_IMAGE_PROTOCOL,
+// EFI_SIMPLE_FILE_SYSTEM_PROTOCOL and EFI_FILE_PROTOCOL.
+struct loaded_image {
+    var revision: uint32
+    var parent: EFI_HANDLE
+    var system: EFI_SYSTEM_TABLE*
+    var device: EFI_HANDLE
+}
+
+struct filesystem {
+    var revision: uint64
+    var open_volume: extern "system" (self: filesystem*, root: boot_file**) -> EFI_STATUS
+}
+
+struct boot_file {
+    var revision: uint64
+    var open: extern "system" (self: boot_file*, result: boot_file**, name: char16*, mode: uint64, attributes: uint64) -> EFI_STATUS
+    var close: extern "system" (self: boot_file*) -> EFI_STATUS
+    var delete_file: void*
+    var read: extern "system" (self: boot_file*, size: usize*, buffer: void*) -> EFI_STATUS
+}
+
+private var loaded_guid: uint32[4] = { 0x5b1b31a1, 0x11d29562, 0xa0003f8e, 0x3b7269c9 }
+private var filesystem_guid: uint32[4] = { 0x964e5b22, 0x11d26459, 0xa000398e, 0x3b7269c9 }
+private var filename: char16[9] = { 'B', 'O', 'O', 'T', '.', 'J', 'V', 'F', 0 }
+constexpr val film_capacity: usize = 8000000
+constexpr val decoded_capacity: usize = 32 * 1024 * 1024
+struct movie(val data: uint8*, val bytes: usize, val hz: uint64, val runtime: EFI_RUNTIME_SERVICES*)
+
+// Resolve the volume that actually supplied this EFI application.
+unsafe fun load_film(image: EFI_HANDLE, services: EFI_BOOT_SERVICES*, data: void**): usize {
+    unsafe {
+        val handle = services.HandleProtocol
+        var loaded: void* = null
+        if (handle(image, &loaded_guid[0] as EFI_GUID*, &loaded) != EFI_SUCCESS || loaded == null) return 0
+        val device = (loaded as loaded_image*).device
+        var volume: void* = null
+        if (handle(device, &filesystem_guid[0] as EFI_GUID*, &volume) != EFI_SUCCESS || volume == null) return 0
+        val fs = volume as filesystem*
+        val open_volume = fs.open_volume
+        var root: boot_file* = null
+        if (open_volume(fs, &root) != EFI_SUCCESS || root == null) return 0
+        val open = root.open
+        val close_root = root.close
+        var file: boot_file* = null
+        val status = open(root, &file, &filename[0], 1, 0)
+        discard close_root(root)
+        if (status != EFI_SUCCESS || file == null) return 0
+        val read = file.read
+        val close = file.close
+        // EfiLoaderData stays valid across ExitBootServices. Reserve the complete
+        // decode buffer now so the kernel needs no allocator.
+        val allocate = services.AllocatePool
+        if (allocate(2, film_capacity + decoded_capacity + 3 * plane_bytes, data) != EFI_SUCCESS) {
+            discard close(file)
+            return 0
+        }
+        var bytes: usize = film_capacity
+        val result = read(file, &bytes, *data)
+        discard close(file)
+        if (result != EFI_SUCCESS || bytes > film_capacity) return 0
+        return bytes
+    }
+}
+
+#if target.x86_64
+private unsafe naked fun ticks(): uint64 {
+    rdtsc()
+    shl(rdx, 32)
+    or(rax, rdx)
+    ret()
+}
+
+unsafe fun clock_hz(services: EFI_BOOT_SERVICES*): uint64 {
+    unsafe {
+        // Calibrate the TSC while firmware timing services are still available.
+        val stall = services.Stall
+        val start = ticks()
+        if (stall(50000) != EFI_SUCCESS) return 0
+        return (ticks() - start) * 20
+    }
+}
+#else
+private unsafe naked fun ticks(): uint64 {
+    isb()
+    mrs(x0, cntvct_el0)
+    ret()
+}
+
+unsafe naked fun clock_hz(services: EFI_BOOT_SERVICES*): uint64 {
+    mrs(x0, cntfrq_el0)
+    ret()
+}
+#endif
+
+private fun shade(index: usize): uint32 {
+    val level = (index & 15) as uint32
+    if (index < 16) return 0xf8f8f7 - level * 0x0f0f0f
+    return 0xf8f8f7 - level * 0x0f0b00
+}
+
+fun film_width(width: usize, height: usize): usize = width < height * 16 / 9 ? width : height * 16 / 9
+
+private fun paint(screen: Screen, first: usize, count: usize, pixel: uint32) {
+    // Project both ends of each run so even a non-integer scale tiles exactly.
+    val w = film_width(screen.width, screen.height)
+    val h = w * 9 / 16
+    val left = (screen.width - w) / 2
+    val top = (screen.height - h) / 2
+    var pos = first
+    val end = first + count
+    while (pos < end) {
+        val row = pos / 1920
+        val column = pos % 1920
+        val length = end - pos < 1920 - column ? end - pos : 1920 - column
+        val x = column * w / 1920
+        val y = row * h / 1080
+        screen.fill(left + x, top + y, (column + length) * w / 1920 - x, (row + 1) * h / 1080 - y, pixel)
+        pos += length
+    }
+}
+
+private unsafe fun wait_frame(start: uint64, hz: uint64, frame: int) {
+    unsafe {
+        val deadline = ((frame + 1) as uint64) * hz / 30
+        while (ticks() - start < deadline) {
+#if target.x86_64
+            pause()
+#else
+            nop()
+#endif
+        }
+    }
+}
+
+unsafe fun play_film(screen: Screen, film: movie, memory: usize): bool {
+    unsafe {
+        if (film.data == null || film.bytes == 0 || film.bytes > film_capacity || film.hz < 30) return false
+        val boot = ticks()
+        val data = span<uint8>(film.data, film_capacity + decoded_capacity)
+        val dst = data.subspan(film_capacity, decoded_capacity)
+        val src = span<view uint8>(film.data, film.bytes)
+        var decoder = decompressor(compression_format.zlib, dst.length)
+        val result = decoder.decode_all(dst, src)
+        if (result.status != compression_status.finished || result.written < 12 || result.written % 2 != 0) return false
+        // Each stream starts with four magic bytes, width, height, fps and frame count.
+        val size = result.written / 2
+        val words = span<uint16>(dst.data as uint16*, size)
+        if (words[0] != 0x564a || words[2] != 1920 || words[3] != 1080 || words[4] != 30) return false
+        val live = words[1] == 0x3246
+        if (!live && words[1] != 0x3146) return false
+        val frames = words[5] as int
+        if (frames == 0 || (live && frames != 1645)) return false
+        var cursor: usize = 6
+
+        // The decoder owns one full-resolution video plane. Window composition
+        // and the cached wallpaper use separate planes carved from the same pool.
+        val base = (film.data as uintptr) + film_capacity + decoded_capacity
+        val video = Screen(base, 1920, 1080, 1920, screen.rgb)
+        val width = film_width(screen.width, screen.height)
+        val w: usize = width < 1920 ? width / 16 * 16 : 1920
+        val h = w / 16 * 9
+        val background = Screen(base + plane_bytes, w, h, w, screen.rgb)
+        val canvas = Screen(base + 2 * plane_bytes, w, h, w, screen.rgb)
+        val ui = surface(canvas, dst.data as uintptr)
+        if (live) {
+            cursor = read_font(words)
+            if (cursor == 0 || w == 0) return false
+            identify_cpu()
+            wallpaper(surface(background, dst.data as uintptr))
+            video.fill(0, 0, 1920, 1080, screen.color(0xf8f8f7))
+        }
+        screen.fill(0, 0, screen.width, screen.height, screen.color(0xf8f8f7))
+        val start = ticks()
+        for (var frame = 0; frame < frames; frame += 1) {
+            var pos: usize = 0
+            while (cursor < size && words[cursor] != 0) {
+                val code = words[cursor] as usize
+                cursor += 1
+                // A set high bit selects a five-bit color and ten-bit run.
+                // Otherwise keep the previous frame's pixels unchanged.
+                val count = code < 0x8000 ? code : code & 1023
+                if (count == 0 || count > 1920 * 1080 - pos) return false
+                if (code >= 0x8000) {
+                    val pixel = screen.color(shade((code >> 10) & 31))
+                    if (live) paint(video, pos, count, pixel)
+                    if (!live || frame <= 983) paint(screen, pos, count, pixel)
+                }
+                pos += count
+            }
+            if (pos != 1920 * 1080 || cursor >= size) return false
+            cursor += 1
+            if (!live || frame < 983) {
+                wait_frame(start, film.hz, frame)
+                continue
+            }
+            // Hold “有啊。” for half a second. Shrink that same decoded frame
+            // without advancing the delta stream, then resume inside the player.
+            if (frame == 983) {
+                wait_frame(start, film.hz, frame + 14)
+                ui.margins(screen, ink)
+                for (var k = 15; k < 39; k += 1) {
+                    if (ticks() - start < ((frame + k + 1) as uint64) * film.hz / 30)
+                        desktop(ui, background, screen, video, frame, k - 14, ((ticks() - boot) / film.hz) as usize, memory)
+                    wait_frame(start, film.hz, frame + k)
+                }
+            }
+            if (ticks() - start < ((frame + 40) as uint64) * film.hz / 30)
+                desktop(ui, background, screen, video, frame, 24, ((ticks() - boot) / film.hz) as usize, memory)
+            wait_frame(start, film.hz, frame + 39)
+        }
+        if (cursor != size) return false
+        if (live) {
+            // No remaining video commands. The scope, dialog and credits are
+            // kernel-drawn all the way to the firmware power-off request.
+            for (var t = frames; t < 2280; t += 1) {
+                if (ticks() - start < ((t + 40) as uint64) * film.hz / 30)
+                    desktop(ui, background, screen, video, t, 24, ((ticks() - boot) / film.hz) as usize, memory)
+                wait_frame(start, film.hz, t + 39)
+            }
+        }
+        return true
+    }
+}

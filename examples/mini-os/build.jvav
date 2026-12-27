@@ -1,14 +1,40 @@
 import std.build
 import std.build.artifacts
-import std.build.images
+import std.collections
+import std.image.fat
+import std.image.iso
+import std.io.filesystem
+import std.memory
+
+struct boot_disc(val x64: artifact, val arm64: artifact) {
+    fun inputs(): vector<artifact> {
+        val targets = vector<artifact>()
+        targets.push_back(this.x64)
+        targets.push_back(this.arm64)
+        return targets
+    }
+
+    fun write(directory: string, path: string) {
+        val volume = fat16()
+        for (target in this.inputs()) {
+            val input = try file.open(directory + "/" + target.name)
+            try volume.add("EFI/BOOT/" + target.name, input.bytes)
+        }
+        if (try file.exists("BOOT.JVF")) {
+            val film = try file.open("BOOT.JVF")
+            try volume.add("BOOT.JVF", film.bytes)
+        }
+        val disc = try uefi_iso9660(volume.image.bytes)
+        unsafe { try file.write_bytes(path, span<view uint8>(disc.bytes.data, disc.length)) }
+    }
+}
 
 fun build(context: build_context): project {
     val app = project("mini_os")
     if (context.uefi) return app
-
-    val esp = fat16_image()
-    esp.add("EFI/BOOT/BOOTX64.EFI", context.executable("BOOTX64.EFI", target: "x86_64_uefi"))
-    esp.add("EFI/BOOT/BOOTAA64.EFI", context.executable("BOOTAA64.EFI", target: "aarch64_uefi"))
-    try app.install(iso9660(esp), "Hello-Jvav.iso")
+    app.rerun_if_changed("BOOT.JVF")
+    val x64 = context.executable("BOOTX64.EFI", target: "x86_64_uefi")
+    val arm64 = context.executable("BOOTAA64.EFI", target: "aarch64_uefi")
+    try app.install(boot_disc(x64, arm64), "Hello-Jvav.iso")
     return app
 }

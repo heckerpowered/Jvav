@@ -78,14 +78,53 @@ private noreturn fun halt() {
     }
 }
 
-private noreturn fun kernel_main(screen: Screen) {
+private noreturn fun kernel_main(screen: Screen, film: movie, memory: usize) {
 #if target.x86_64
     unsafe { cli() }
 #else
     unsafe { msr(daifset, 15) }
 #endif
+    unsafe {
+        if (film.runtime != null && play_film(screen, film, memory)) {
+            val reset = film.runtime.ResetSystem
+            reset(2, EFI_SUCCESS, 0, null) // EfiResetShutdown
+            halt()
+        }
+    }
     draw(screen, "Hello Jvav")
     halt()
+}
+
+private unsafe fun select_film_mode(gop: EFI_GRAPHICS_OUTPUT_PROTOCOL*, services: EFI_BOOT_SERVICES*) {
+    unsafe {
+        val query = gop.QueryMode
+        val set_mode = gop.SetMode
+        val free = services.FreePool
+        var best = gop.Mode.Mode
+        var best_width: usize = 0
+        for (var i: uint32 = 0; i < gop.Mode.MaxMode; i += 1) {
+            var info: EFI_GRAPHICS_OUTPUT_MODE_INFORMATION* = null
+            var size: usize = 0
+            if (query(gop, i, &size, &info) != EFI_SUCCESS || info == null) continue
+            val width = info.HorizontalResolution as usize
+            val height = info.VerticalResolution as usize
+            val linear = info.PixelFormat == 0 || info.PixelFormat == 1
+            discard free(info as void*)
+            if (!linear) continue
+            if (width == 1920 && height == 1080) {
+                best = i
+                break
+            }
+            // Maximize the visible 16:9 picture on firmware with fewer modes.
+            val visible = film_width(width, height)
+            if (visible > best_width) {
+                best = i
+                best_width = visible
+            }
+        }
+        // A failed mode switch leaves the original GOP mode in use.
+        if (best != gop.Mode.Mode) discard set_mode(gop, best)
+    }
 }
 
 fun efi_main(image: EFI_HANDLE, table: EFI_SYSTEM_TABLE*): EFI_STATUS {
@@ -98,6 +137,25 @@ fun efi_main(image: EFI_HANDLE, table: EFI_SYSTEM_TABLE*): EFI_STATUS {
         val gop = protocol as EFI_GRAPHICS_OUTPUT_PROTOCOL*
         if (gop == null || gop.Mode == null || gop.Mode.Info == null) return EFI_NOT_READY
 
+        var data: void* = null
+        val bytes = load_film(image, table.BootServices, &data)
+        var hz: uint64 = 0
+        if (bytes != 0) {
+            select_film_mode(gop, table.BootServices)
+            hz = clock_hz(table.BootServices)
+        }
+        val status = start_kernel(image, table.BootServices, gop, movie(data as uint8*, bytes, hz, table.RuntimeServices))
+        // No return path remains after the first ExitBootServices call.
+        if (data != null) {
+            val free = table.BootServices.FreePool
+            discard free(data)
+        }
+        return status
+    }
+}
+
+private unsafe fun start_kernel(image: EFI_HANDLE, services: EFI_BOOT_SERVICES*, gop: EFI_GRAPHICS_OUTPUT_PROTOCOL*, film: movie): EFI_STATUS {
+    unsafe {
         // Copy the mode before the firmware relinquishes its protocol objects.
         val mode = gop.Mode
         val info = mode.Info
@@ -110,11 +168,25 @@ fun efi_main(image: EFI_HANDLE, table: EFI_SYSTEM_TABLE*): EFI_STATUS {
         if (mode.FrameBufferBase == 0 || mode.FrameBufferBase % 4 != 0) return EFI_UNSUPPORTED
         if (pitch * height > mode.FrameBufferSize / 4) return EFI_UNSUPPORTED
         val screen = Screen(mode.FrameBufferBase as uintptr, width, height, pitch, info.PixelFormat == 0)
-        return handoff(image, table.BootServices, screen)
+        return handoff(image, services, screen, film)
     }
 }
 
-private unsafe fun handoff(image: EFI_HANDLE, services: EFI_BOOT_SERVICES*, screen: Screen): EFI_STATUS {
+// Report conventional memory from the final map, excluding firmware and
+// loader allocations. This is free memory at handoff, not installed RAM.
+private unsafe fun free_mib(bytes: usize, stride: usize): usize {
+    if (stride < sizeof(EFI_MEMORY_DESCRIPTOR) || stride % 8 != 0 || bytes > sizeof(memory_map)) return 0
+    unsafe {
+        var pages: uint64 = 0
+        for (var i: usize = 0; i < bytes / stride; i += 1) {
+            val entry = ((&memory_map[0] as uintptr) + i * stride) as EFI_MEMORY_DESCRIPTOR*
+            if (entry.Type == 7) pages += entry.NumberOfPages
+        }
+        return (pages / 256) as usize
+    }
+}
+
+private unsafe fun handoff(image: EFI_HANDLE, services: EFI_BOOT_SERVICES*, screen: Screen, film: movie): EFI_STATUS {
     unsafe {
         val get_map = services.GetMemoryMap
         val exit_boot = services.ExitBootServices
@@ -131,7 +203,7 @@ private unsafe fun handoff(image: EFI_HANDLE, services: EFI_BOOT_SERVICES*, scre
                 halt()
             }
             val exit_status = exit_boot(image, key)
-            if (exit_status == EFI_SUCCESS) kernel_main(screen)
+            if (exit_status == EFI_SUCCESS) kernel_main(screen, film, free_mib(bytes, stride))
             if (exit_status != EFI_INVALID_PARAMETER) halt()
         }
         halt()

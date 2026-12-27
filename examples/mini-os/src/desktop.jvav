@@ -1,0 +1,279 @@
+// Fixed-point ease-in/out between two keyframes. Times are 30 Hz film ticks.
+fun tween(t: int, start: int, end: int, a: int, b: int): int {
+    if (t <= start) return a
+    if (t >= end) return b
+    val k = (t - start) * 256 / (end - start)
+    val u = k * k * (768 - 2 * k) / 65536
+    return a + (b - a) * u / 256
+}
+
+private fun skyline(ui: surface, seed: int, color: uint32, distance: int) {
+    var x = 0
+    var rnd = seed
+    while (x < 1280) {
+        rnd = (rnd * 151 + 31) % 65521
+        val width = 14 + rnd % 40
+        val top = 480 - (rnd % 139 + 30) * distance / 100
+        ui.rect(x, top, width, 482 - top, color)
+        ui.rect(x + 4, top - 7, width / 2, 8, color)
+        if (rnd % 3 == 0) {
+            ui.rect(x + 8, top - 39, 2, 34, color)
+            ui.rect(x + 7, top - 40, 4, 4, 0xffada3)
+        }
+        for (var y = top + 9; y < 478; y += 10) {
+            for (var p = 5; p < width - 4; p += 8) {
+                rnd = (rnd * 151 + 31) % 65521
+                if (rnd % 8 < 3) ui.rect(x + p, y, 4, 3, rnd % 11 == 0 ? 0xffaf82 : 0x766ee6)
+            }
+        }
+        x += width + 1
+    }
+}
+
+// Draw the skyline once. Every later frame starts from this clean background.
+fun wallpaper(ui: surface) {
+    for (var y = 0; y < 720; y += 1) {
+        val level = ((y % 240) * 256 / 240) as uint32
+        val color = y < 240 ? blend(0x141947, 0x5955cc, level) : y < 480 ? blend(0x5955cc, 0xff8e98, level) : blend(0x514dbb, 0x0d1236, level)
+        ui.rect(0, y, 1280, 1, color)
+    }
+    var rnd = 193
+    for (var n = 0; n < 180; n += 1) {
+        rnd = (rnd * 151 + 31) % 65521
+        val x = rnd % 1280
+        val y = rnd % 323
+        val r = n % 11 == 0 ? 4 : 0
+        ui.rect(x - r, y, 2 + r * 2, 2, 0xebecff)
+        ui.rect(x, y - r, 2, 2 + r * 2, 0xebecff)
+    }
+    var edge = 0
+    for (var dy = -134; dy <= 134; dy += 1) {
+        while (edge * edge + dy * dy < 134 * 134) edge += 1
+        while (edge * edge + dy * dy > 134 * 134) edge -= 1
+        val color = blend(0xffecad, 0xff6388, ((dy + 134) * 256 / 268) as uint32)
+        if (dy < 0 || dy % 16 >= dy / 14) ui.rect(1030 - edge, 244 + dy, 2 * edge, 1, color)
+    }
+    skyline(ui, 1113, 0x5342a8, 124)
+    skyline(ui, 314, 0x2a296d, 96)
+    skyline(ui, 975, 0x191945, 59)
+    ui.rect(0, 482, 1280, 3, 0xb58de8)
+    for (var i = 0; i < 600; i += 1) {
+        rnd = (rnd * 151 + 31) % 65521
+        val y = rnd % 212
+        val x = rnd % 1280
+        val width = 3 + (rnd % 23) * (y + 100) / 120
+        val sunset = x > 930 + y / 3 && x < 1120 - y / 3
+        ui.rect(x, 489 + y, width, 1 + i % 2, sunset ? 0xff918d : 0x665acd)
+    }
+}
+
+private fun play_icon(ui: surface, x: int, y: int, size: int, color: uint32) {
+    for (var i = 0; i < size; i += 1) ui.rect(x + i, y - size + i, 1, (size - i) * 2, color)
+}
+
+private fun desktop_icons(ui: surface, t: int) {
+    if (t < 1902) {
+        if (t >= 1220 && t < 1235) ui.rect(17, 29, 98, 98, blue)
+        ui.rect(39, 43, 54, 39, ink)
+        ui.rect(41, 45, 50, 35, paper)
+        ui.rect(45, 49, 42, 24, blue)
+        ui.rect(58, 53, 17, 3, mint)
+        ui.rect(58, 57, 3, 9, mint)
+        ui.rect(61, 65, 14, 3, mint)
+        ui.rect(72, 61, 3, 5, mint)
+        ui.rect(62, 82, 8, 6, paper)
+        ui.rect(52, 88, 28, 3, paper)
+        ui.centered(3, 67, 109, ink)
+        ui.centered(3, 66, 107, paper)
+    }
+    if (t < 1908) {
+        ui.rect(41, 151, 24, 12, ink)
+        ui.rect(39, 158, 54, 35, ink)
+        ui.rect(43, 153, 20, 9, 0xffb34f)
+        ui.rect(41, 160, 50, 31, 0xffb34f)
+        ui.rect(41, 166, 50, 25, 0xffdf8e)
+        ui.centered(4, 67, 213, ink)
+        ui.centered(4, 66, 211, paper)
+    }
+    if (t < 1914) {
+        ui.rect(50, 258, 32, 39, ink)
+        ui.rect(52, 260, 28, 35, paper)
+        for (var i = 0; i < 3; i += 1) ui.rect(56 + i * 8, 268, 4, 23, 0x8ea1d0)
+        ui.rect(46, 256, 40, 6, ink)
+        ui.rect(46, 256, 40, 4, paper)
+        ui.rect(61, 252, 10, 4, paper)
+        ui.centered(5, 67, 317, ink)
+        ui.centered(5, 66, 315, paper)
+    }
+}
+
+private fun taskbar(ui: surface, t: int, uptime: usize) {
+    val y = tween(t, 1914, 1926, 666, 720)
+    if (y == 720) return
+    ui.rect(0, y, 1280, 54, ink)
+    ui.rect(0, y + 2, 1280, 52, 0xe6edff)
+    ui.rect(9, y + 8, 102, 38, blue)
+    ui.centered(6, 60, y + 27, paper)
+    if (t < 1785) {
+        ui.rect(121, y + 8, 180, 38, 0xc5d6ff)
+        play_icon(ui, 137, y + 27, 9, blue)
+        ui.centered(23, 218, y + 27, ink)
+        ui.rect(121, y + 44, 180, 3, blue)
+    }
+    if (t >= 1227 && t < 1515) ui.centered(24, 354, y + 27, ink)
+    discard ui.label("UP", 1160, y + 16, blue)
+    ui.time(uptime, 1195, y + 16, ink)
+}
+
+private fun titlebar(ui: surface, x: int, y: int, w: int, title: int, hover: bool) {
+    ui.rect(x, y, w, 40, ink)
+    ui.rect(x + 2, y + 2, w - 4, 36, 0xe6edff)
+    if (title == 1) play_icon(ui, x + 18, y + 20, 9, blue)
+    else ui.rect(x + 15, y + 12, 16, 16, blue)
+    discard ui.stamp(title, x + 40, y + 13, ink)
+    if (hover) ui.rect(x + w - 38, y + 2, 36, 36, 0xff707a)
+    for (var i = 0; i < 13; i += 1) {
+        ui.rect(x + w - 27 + i, y + 13 + i, 3, 3, ink)
+        ui.rect(x + w - 27 + i, y + 25 - i, 3, 3, ink)
+    }
+}
+
+private fun about(ui: surface, t: int, uptime: usize, screen: Screen, memory: usize) {
+    val x = tween(t, 1227, 1242, 1290, 825) + tween(t, 1500, 1515, 0, 480)
+    val y = 124
+    ui.panel(x, y, 422, 402, paper)
+    titlebar(ui, x, y, 422, 2, false)
+    discard ui.stamp(0, x + 23, y + 67, ink)
+    ui.rect(x + 25, y + 115, 372, 2, 0xcdd4ef)
+    val left = x + 25
+    val right = x + 207
+    discard ui.label("PROCESSOR", left, y + 134, blue)
+    processor(ui, left, y + 160)
+    discard ui.label("Architecture", left, y + 204, 0x525e84)
+#if target.x86_64
+    discard ui.label("x86-64", right, y + 204, ink)
+#else
+    discard ui.label("AArch64", right, y + 204, ink)
+#endif
+    discard ui.label("Free at boot", left, y + 241, 0x525e84)
+    val unit = ui.number(memory, right, y + 241, ink)
+    discard ui.label(" MiB", unit, y + 241, ink)
+    discard ui.label("Display", left, y + 278, 0x525e84)
+    val next = ui.number(screen.width, right, y + 278, ink)
+    val end = ui.label(" x ", next, y + 278, ink)
+    discard ui.number(screen.height, end, y + 278, ink)
+    ui.rect(x + 2, y + 332, 418, 68, 0xdce8ff)
+    ui.rect(left, y + 362, 10, 10, blue)
+    discard ui.label("Kernel uptime", left + 20, y + 356, ink)
+    ui.time(uptime, right, y + 356, blue)
+}
+
+// A scripted pointer takes the blue arrow's place as it leaves the footage.
+private fun pointer(ui: surface, t: int, x: int, y: int) {
+    val color = (t >= 1220 && t < 1226) || (t >= 1780 && t < 1785) ? mint : blue
+    for (var i = 0; i < 2; i += 1) {
+        val pad = i == 0 ? 2 : 0
+        val c = i == 0 ? paper : color
+        for (var j = 0; j < 31; j += 1) {
+            val w = j < 21 ? j + 1 : 31 - j
+            ui.rect(x - pad, y + j - pad, w + 2 * pad, 1 + 2 * pad, c)
+        }
+        for (var j = 0; j < 15; j += 1) ui.rect(x + 8 + j / 2 - pad, y + 18 + j - pad, 6 + pad * 2, 1 + pad * 2, c)
+    }
+}
+
+private fun player(ui: surface, video: Screen, t: int, reveal: int) {
+    // First pull the film back into a window, then drag it left to make room.
+    val shrink = tween(reveal, 0, 24, 0, 100)
+    val shift = tween(t, 1050, 1080, 0, 100) - tween(t, 1515, 1536, 0, 100)
+    val w = 1280 - 464 * shrink / 100 - 144 * shift / 100
+    val h = w * 9 / 16
+    val x = (1280 - w) / 2 - 170 * shift / 100
+    val y = (720 - h) / 2 - 22 * shrink / 100
+    ui.panel(x - 2, y - 40, w + 4, h + 90, paper)
+    titlebar(ui, x - 2, y - 40, w + 4, 1, t >= 1777)
+    if (t < 1645) ui.picture(video, x, y, w, h)
+    else {
+        val id = t < 1656 ? 7 : t < 1670 ? 8 : t < 1681 ? 9 : t < 1714 ? 10 : 11
+        ui.centered(id, 640, y + h / 2, t < 1714 ? ink : blue)
+    }
+    val control = y + h
+    ui.rect(x, control, w, 2, ink)
+    if (reveal < 24) play_icon(ui, x + 19, control + 25, 10, blue)
+    else {
+        ui.rect(x + 18, control + 17, 5, 16, blue)
+        ui.rect(x + 27, control + 17, 5, 16, blue)
+    }
+    val progress = (w - 151) * t / 1785
+    ui.rect(x + 53, control + 23, w - 151, 5, 0xc9d4ee)
+    ui.rect(x + 53, control + 23, progress, 5, blue)
+    ui.rect(x + 48 + progress, control + 19, 12, 13, blue)
+    ui.time((t / 30) as usize, x + w - 75, control + 14, ink)
+    if (t >= 1645 && t < 1760) {
+        val gap = tween(t, 1645, 1665, 173, 565) + tween(t, 1665, 1671, 0, 34) - tween(t, 1671, 1679, 0, 34)
+        val size = tween(t, 1645, 1665, 39, 103) - tween(t, 1733, 1760, 0, 103)
+        val color = t < 1656 ? ink : mint
+        ui.centered(21, 640 - gap, 338, ink, size + 4)
+        ui.centered(22, 640 + gap, 338, ink, size + 4)
+        ui.centered(21, 640 - gap, 332, color, size)
+        ui.centered(22, 640 + gap, 332, color, size)
+    }
+    if (reveal < 12 || (t >= 1390 && t < 1645)) return
+    var cx = x + 290
+    var cy = y - 22
+    if (t < 1050) {
+        cx = tween(t, 986, 1030, 721, cx)
+        cy = tween(t, 986, 1030, 391, cy)
+    } else if (t >= 1080 && t < 1390) {
+        cx = tween(t, 1180, 1220, cx, 63) + tween(t, 1234, 1265, 0, 998)
+        cy = tween(t, 1180, 1220, cy, 64) + tween(t, 1234, 1265, 0, 252)
+        cx = tween(t, 1360, 1390, cx, 663)
+        cy = tween(t, 1360, 1390, cy, 369)
+    } else if (t >= 1645) {
+        cx = tween(t, 1645, 1671, 787, 1133) - tween(t, 1671, 1681, 0, 158)
+        cx += tween(t, 1681, 1692, 0, 123) - tween(t, 1692, 1701, 0, 157)
+        cx += tween(t, 1739, 1778, 0, 89)
+        cy = tween(t, 1645, 1671, 410, 330) + tween(t, 1671, 1700, 0, 55)
+        cy = tween(t, 1739, 1778, cy, y - 20)
+    }
+    pointer(ui, t, cx, cy)
+}
+
+private fun ending(ui: surface, t: int) {
+    // Tear down the desktop in strips. The display now belongs to the kernel.
+    if (t >= 1906 && t < 1939) {
+        for (var y = 0; y < 720; y += 12) {
+            val delay = (y / 12 * 13) % 14
+            ui.rect(0, y, tween(t, 1906 + delay, 1925 + delay, 0, 1280), 12, ink)
+        }
+    }
+    if (t < 1921) pointer(ui, t, 1030 - tween(t, 1785, 1814, 0, 102), 89 + tween(t, 1785, 1814, 0, 95))
+    if (t < 1792) return
+    if (t < 1932) {
+        val id = t < 1815 ? 12 : t < 1843 ? 13 : t < 1906 ? 14 : 15
+        val col = id == 14 ? mint : paper
+        ui.centered(id, 642, 338, ink)
+        ui.centered(id, 640, 334, col)
+    } else if (t < 1986) ui.centered(16, 640, 360, mint)
+    else if (t < 2056) ui.centered(17, 640, 360, paper)
+    else if (t >= 2070 && t < 2148) ui.centered(18, 640, 360, paper, tween(t, 2070, 2080, 85, 100))
+    else if (t >= 2148) {
+        if (t >= 2166) ui.centered(19, 640, 319, paper)
+        if (t >= 2189) ui.centered(20, 640, 400, mint)
+    }
+}
+
+fun desktop(ui: surface, background: Screen, screen: Screen, video: Screen, t: int, reveal: int, uptime: usize, memory: usize) {
+    if (t < 1939) {
+        ui.restore(background)
+        desktop_icons(ui, t)
+        taskbar(ui, t, uptime)
+        if (t >= 1227 && t < 1515) about(ui, t, uptime, screen, memory)
+    } else {
+        ui.rect(0, 0, 1280, 720, t < 2148 ? ink : 0)
+        if (t >= 2148) ui.margins(screen, 0)
+    }
+    if (t < 1785) player(ui, video, t, reveal)
+    else ending(ui, t)
+    ui.present(screen)
+}

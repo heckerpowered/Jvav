@@ -2,6 +2,7 @@
 #error "Build vm_loader for x86_64_windows"
 #endif
 
+import std.memory.buffer
 import std.collections
 import std.io
 import std.io.filesystem
@@ -101,9 +102,9 @@ private fun run_driver(name: string, demo: bool): int {
     val path = name.contains(" ") ? "\"" + name + "\"" : name
     val encoded = encode_utf16(path)
     // CreateServiceW expects a terminating UTF-16 zero unit.
-    val image = byte_array(encoded.length + 2)
+    val image = byte[](encoded.length + 2)
     image.put(0, encoded.bytes)
-    val screen = byte_array(16)
+    val screen = byte[](16)
     unsafe {
         val wide = image.bytes.data as view void* as view char16*
         val manager = OpenSCManagerW(null, null, SC_MANAGER_CREATE_SERVICE)

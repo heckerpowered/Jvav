@@ -46,7 +46,7 @@ constexpr val tile_height = 40
 // the common area cancels when scaling the densest glyph to full brightness.
 private unsafe fun measure_glyphs(surface: void*, context: void*, family: string_view,
     glyphs: mut vector<glyph_density>) {
-    val name = byte_array(family.size() + 1)
+    val name = byte[](family.size() + 1)
     name.put(0, family.as_bytes())
     unsafe {
         cairo_select_font_face(context, name.bytes.data, 0, 0)
@@ -95,29 +95,30 @@ private fun font_densities(family: string_view): vector<glyph_density> {
     return glyphs
 }
 
-fun font_ramp(family: string_view): byte_array {
+fun font_ramp(family: string_view): byte[] {
     val glyphs = try font_densities(family)
     var peak = 0.0
     for (glyph in glyphs) peak = max(peak, glyph.ink)
     if (peak == 0.0) throw font_error.unavailable
 
     // Nearest coverage preserves the gaps between glyph densities.
-    val ramp = byte_array(256)
-    for (var level: usize = 0; level < ramp.length; level += 1) {
+    val ramp = byte[](256)
+    val pixels = ramp.writable
+    for (var level: usize = 0; level < pixels.length; level += 1) {
         val target_ink = peak * level as double / 255.0
         var best = peak + 1.0
         for (glyph in glyphs) {
             val difference = abs(glyph.ink - target_ink)
             if (difference < best) {
                 best = difference
-                ramp.writable[level] = glyph.code
+                pixels[level] = glyph.code
             }
         }
     }
     return ramp
 }
 
-fun fallback_ramp(): byte_array {
+fun fallback_ramp(): byte[] {
     val text: string_view = ".:;-=+*oxO0#%@"
-    return byte_array.copy_from(text.as_bytes())
+    return copy_of(text.as_bytes())
 }

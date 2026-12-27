@@ -1,4 +1,5 @@
 import std.network
+import std.memory.buffer
 import std.io
 import std.system
 import std.system.command_line
@@ -32,7 +33,8 @@ fun transfer(config: options): int {
     var url = config.url
     var method = config.method
     var send_body = !config.body_option.empty()
-    if (config.remote_name) config.output = try filename(original.target)
+    var output = config.output
+    if (config.remote_name) output = try filename(original.target)
     for (var hops = 0; hops <= 50; hops += 1) {
         val target = try http_url.parse(url)
         if (target.secure) require_tls = true
@@ -63,7 +65,7 @@ fun transfer(config: options): int {
         if (config.fail && status >= 400) {
             if (!config.silent || config.show_error) println(stderr(), "curl: (22) The requested URL returned error: ", status)
             result = 22
-        } else result = try save(config, response, history)
+        } else result = try save(config, output, response, history)
         if (!config.write_out.empty()) {
             try format_result(config.write_out, url, status, response.body.size(), true)
             if (!stdout().flush()) return 23

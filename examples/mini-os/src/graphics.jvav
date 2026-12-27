@@ -1,0 +1,159 @@
+import std.memory
+
+// The desktop uses a 1280 x 720 layout. Its offscreen pixels match the GOP
+// byte order and resolution, up to the native size of the film.
+constexpr val plane_bytes: usize = 1920 * 1080 * 4
+constexpr val ink: uint32 = 0x111635
+constexpr val paper: uint32 = 0xf8f8f7
+constexpr val blue: uint32 = 0x1d59f6
+constexpr val mint: uint32 = 0x7fffd5
+
+// JVF2 stores caption masks first, then printable ASCII for live values.
+// Offsets are relative to the start of the validated, decompressed stream.
+private var masks: uintptr[127] = {}
+private var widths: int[127] = {}
+private var heights: int[127] = {}
+
+fun read_font(words: span<uint16>): usize {
+    var cursor: usize = 6
+    for (var i: usize = 0; i < 127; i += 1) {
+        if (words.length - cursor < 2) return 0
+        val w = words[cursor] as int
+        val h = words[cursor + 1] as int
+        cursor += 2
+        if (w > 1920 || h > 1080) return 0
+        val count = ((w * h + 1) / 2) as usize
+        if (count > words.length - cursor) return 0
+        span<int>(widths)[i] = w
+        span<int>(heights)[i] = h
+        span<uintptr>(masks)[i] = cursor * 2
+        cursor += count
+    }
+    return cursor
+}
+
+fun blend(a: uint32, b: uint32, level: uint32): uint32 {
+    val inv = 256 - level
+    val rb = (((a & 0xff00ff) * inv + (b & 0xff00ff) * level) >> 8) & 0xff00ff
+    val g = (((a & 0xff00) * inv + (b & 0xff00) * level) >> 8) & 0xff00
+    return rb | g
+}
+
+struct surface(val target: Screen, val font: uintptr) {
+    fun px(n: int): int = n * (target.width as int) / 1280
+
+    fun rect(x: int, y: int, w: int, h: int, color: uint32) {
+        val left = x < 0 ? 0 : this.px(x)
+        val top = y < 0 ? 0 : this.px(y)
+        val right = x + w > 1280 ? target.width as int : this.px(x + w)
+        val bottom = y + h > 720 ? target.height as int : this.px(y + h)
+        if (right <= left || bottom <= top) return
+        target.fill(left as usize, top as usize, (right - left) as usize, (bottom - top) as usize, target.color(color))
+    }
+
+    fun panel(x: int, y: int, w: int, h: int, color: uint32) {
+        this.rect(x + 6, y + 7, w, h, ink)
+        this.rect(x, y, w, h, ink)
+        this.rect(x + 2, y + 2, w - 4, h - 4, color)
+    }
+
+    // Blend a mask into ordinary RAM before copying the frame to video memory.
+    fun stamp(id: int, x: int, y: int, color: uint32, scale: int = 100): int {
+        if (id < 0 || id >= 127 || scale <= 0) return 0
+        val w = widths[id]
+        val h = heights[id]
+        val advance = (w * scale + 75) / 150
+        val dw = w * scale * (target.width as int) / 192000
+        val dh = h * scale * (target.width as int) / 192000
+        if (dw == 0 || dh == 0) return advance
+        val left = this.px(x)
+        val top = this.px(y)
+        val pixel = target.color(color)
+        unsafe {
+            val src = (font + masks[id]) as uint8*
+            for (var j = 0; j < dh; j += 1) {
+                if (top + j < 0 || top + j >= target.height as int) continue
+                val row = (target.base + ((top + j) as usize) * target.pitch * 4) as uint32*
+                val offset = (j * h / dh) * w
+                for (var i = 0; i < dw; i += 1) {
+                    if (left + i < 0 || left + i >= target.width as int) continue
+                    val a = src[offset + i * w / dw] as uint32
+                    if (a == 0) continue
+                    row[left + i] = a == 255 ? pixel : blend(row[left + i], pixel, a)
+                }
+            }
+        }
+        return advance
+    }
+
+    fun centered(id: int, x: int, y: int, color: uint32, scale: int = 100) {
+        if (id < 0 || id >= 127) return
+        discard this.stamp(id, x - widths[id] * scale / 300, y - heights[id] * scale / 300, color, scale)
+    }
+
+    fun label(text: string_view, x: int, y: int, color: uint32): int {
+        var end = x
+        for (var i: usize = 0; i < text.size(); i += 1) end += this.stamp(text[i] as int, end, y, color)
+        return end
+    }
+
+    fun number(value: usize, x: int, y: int, color: uint32, digits: int = 1): int {
+        var start = x
+        if (value >= 10 || digits > 1) start = this.number(value / 10, x, y, color, digits - 1)
+        return start + this.stamp(48 + (value % 10) as int, start, y, color)
+    }
+
+    fun time(seconds: usize, x: int, y: int, color: uint32) {
+        val end = this.number(seconds / 60, x, y, color, 2)
+        val next = this.stamp(58, end, y, color)
+        discard this.number(seconds % 60, end + next, y, color, 2)
+    }
+
+    fun picture(video: Screen, x: int, y: int, w: int, h: int) {
+        val left = this.px(x)
+        val top = this.px(y)
+        val dw = this.px(x + w) - left
+        val dh = this.px(y + h) - top
+        if (left < 0 || top < 0 || left + dw > target.width as int || top + dh > target.height as int) return
+        unsafe {
+            for (var j = 0; j < dh; j += 1) {
+                val src = (video.base + (j * 1080 / dh * 1920 * 4) as uintptr) as uint32*
+                val dst = (target.base + (((j + top) as usize) * target.pitch + left as usize) * 4) as uint32*
+                for (var i = 0; i < dw; i += 1) dst[i] = src[i * 1920 / dw]
+            }
+        }
+    }
+
+    fun restore(background: Screen) {
+        unsafe {
+            val count = target.width * target.height / 2
+            val dst = target.base as uint64*
+            val src = background.base as uint64*
+            for (var i: usize = 0; i < count; i += 1) dst[i] = src[i]
+        }
+    }
+
+    fun margins(screen: Screen, color: uint32) {
+        val x = (screen.width - target.width) / 2
+        val y = (screen.height - target.height) / 2
+        val right = x + target.width
+        val bottom = y + target.height
+        val pixel = screen.color(color)
+        screen.fill(0, 0, screen.width, y, pixel)
+        screen.fill(0, bottom, screen.width, screen.height - bottom, pixel)
+        if (x > 0) screen.fill(0, y, x, target.height, pixel)
+        if (right < screen.width) screen.fill(right, y, screen.width - right, target.height, pixel)
+    }
+
+    fun present(screen: Screen) {
+        val x = (screen.width - target.width) / 2
+        val y = (screen.height - target.height) / 2
+        unsafe {
+            for (var j: usize = 0; j < target.height; j += 1) {
+                val src = (target.base + j * target.pitch * 4) as uint32*
+                val dst = (screen.base + ((j + y) * screen.pitch + x) * 4) as volatile uint32*
+                for (var i: usize = 0; i < target.width; i += 1) dst[i] = src[i]
+            }
+        }
+    }
+}

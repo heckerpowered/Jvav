@@ -1,4 +1,5 @@
 import std.io
+import std.memory.buffer
 import std.collections
 import std.network
 import std.io.file
@@ -57,14 +58,14 @@ fun write_response<Output>(dest: Output, response: http_response, headers: bool,
     return true
 }
 
-fun save(config: options, response: http_response, history: vector<string>): int {
+fun save(config: options, output: string_view, response: http_response, history: vector<string>): int {
     val headers = config.include_headers || config.head
-    if (config.output == "/dev/null") return 0
-    if (config.output == "-") {
+    if (output == "/dev/null") return 0
+    if (output == "-") {
         if (write_response(stdout(), response, headers, !config.head, history) && stdout().flush()) return 0
     } else {
         try {
-            val dest = file.create(config.output)
+            val dest = file.create(output)
             val ok = write_response(dest, response, headers, !config.head, history)
             val status = dest.close()
             if (ok && status == 0) return 0

@@ -19,15 +19,15 @@ private fun stroke(gx: int, gy: int): uint8 {
 class ascii_frame {
     val width: int
     val height: int
-    val text: byte_array
+    val text: byte[]
     private val depth: vector<double>
-    private val ramp: byte_array
+    private val ramp: byte[]
 
-    ascii_frame(width: int, height: int, ramp: byte_array) {
+    ascii_frame(width: int, height: int, ramp: byte[]) {
         this.width = width
         this.height = height
         this.ramp = ramp
-        this.text = byte_array(((width + 1) * height) as usize)
+        this.text = byte[](((width + 1) * height) as usize)
         this.depth = vector<double>()
         this.depth.reserve((width * height) as usize)
         for (var y = 0; y < height; y += 1) {

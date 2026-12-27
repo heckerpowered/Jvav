@@ -1,0 +1,85 @@
+import std.system.uefi
+#if target.x86_64
+import std.intrinsic.x86_64
+#else
+import std.intrinsic.aarch64
+#endif
+
+private var brand: uint8[49] = {}
+
+#if target.x86_64
+// UEFI x64 passes the destination in RCX. The three extended CPUID
+// leaves supply exactly 48 bytes when the brand string is available.
+private unsafe naked fun read_brand(buffer: uint8*) {
+    push(rbx)
+    mov(r8, rcx)
+    mov(eax, 0x80000000)
+    cpuid()
+    cmp(eax, 0x80000004)
+    jb(done)
+    mov(r9d, 0x80000002)
+    label(part)
+    mov(eax, r9d)
+    cpuid()
+    mov(dword([r8]), eax)
+    mov(dword([r8 + 4]), ebx)
+    mov(dword([r8 + 8]), ecx)
+    mov(dword([r8 + 12]), edx)
+    add(r8, 16)
+    inc(r9d)
+    cmp(r9d, 0x80000004)
+    jbe(part)
+    label(done)
+    pop(rbx)
+    ret()
+}
+#else
+private var cortex_a72 = false
+private unsafe naked fun read_midr(): uint64 {
+    mrs(x0, midr_el1)
+    ret()
+}
+#endif
+
+unsafe fun identify_cpu() {
+#if target.x86_64
+    unsafe { read_brand(&brand[0]) }
+#else
+    unsafe {
+        val midr = read_midr()
+        cortex_a72 = ((midr >> 24) & 255) == 0x41 && ((midr >> 4) & 0xfff) == 0xd08
+        for (var i: usize = 0; i < 8; i += 1) {
+            val digit = (midr >> ((7 - i) * 4)) & 15
+            brand[i] = (digit < 10 ? digit + 48 : digit + 55) as uint8
+        }
+    }
+#endif
+}
+
+fun processor(ui: surface, x: int, y: int) {
+    var next = x
+#if target.aarch64
+    if (cortex_a72) {
+        discard ui.label("Arm Cortex-A72", x, y, ink)
+        return
+    }
+    next = ui.label("MIDR 0x", x, y, ink)
+#else
+    if (brand[0] == 0) {
+        discard ui.label("x86-64", x, y, ink)
+        return
+    }
+#endif
+    var space = true
+    for (var i: usize = 0; i < 48; i += 1) {
+        val c = brand[i] as int
+        if (c == 0) break
+        if (c < 32 || c > 126 || (c == 32 && space)) continue
+        if (next > x + 345) {
+            discard ui.label("...", next, y, ink)
+            break
+        }
+        next += ui.stamp(c, next, y, ink)
+        space = c == 32
+    }
+}

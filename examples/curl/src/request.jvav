@@ -1,10 +1,12 @@
+import std.memory.buffer
+import std.text.encoding
 import std.network
 import std.cryptography
 import std.io.file
 import std.text
 import std.collections
 
-fun read_file(path: string_view): crypto_bytes {
+fun read_file(path: string_view): byte[] {
     try {
         val input = file.open(path)
         return as_bytes(input.bytes)
@@ -21,7 +23,7 @@ fun form_file(path: string_view): string {
         data.writable[used] = src[i]
         used += 1
     }
-    return try crypto_bytes.copy_from(src.subspan(0, used)).to_utf8()
+    return try copy_of(src.subspan(0, used)).to_utf8()
 }
 
 fun filename(target: string_view): string {
@@ -36,14 +38,14 @@ fun filename(target: string_view): string {
     return string(name)
 }
 
-fun payload(config: options): crypto_bytes {
+fun payload(config: options): byte[] {
     val value = config.data
     if (config.body_option == "--upload-file") return try read_file(value)
     if (value.starts_with("@") && config.body_option != "--data") return try read_file(value.slice(1, value.size()))
-    return crypto_bytes.from_utf8(value)
+    return encode_utf8(value)
 }
 
-fun make_request(config: options, url: string_view, method: string_view, body: crypto_bytes, send_body: bool, original_host: bool): http_request {
+fun make_request(config: options, url: string_view, method: string_view, body: byte[], send_body: bool, original_host: bool): http_request {
     val request = http_request.create(method, url)
     var accept = false
     var agent = false
@@ -62,7 +64,8 @@ fun make_request(config: options, url: string_view, method: string_view, body: c
         if (http_equal(name, "Content-Type")) content_type = true
         if (!value.empty()) try request.add_header(name, value)
     }
-    if (!agent && !config.agent.empty()) try request.add_header("User-Agent", config.agent)
+    val user_agent = config.agent
+    if (!agent && !user_agent.empty()) try request.add_header("User-Agent", user_agent)
     if (!accept) {
         if (config.body_option == "--json") try request.add_header("Accept", "application/json")
         else try request.add_header("Accept", "*/*")
