@@ -870,7 +870,7 @@ namespace mamba::codegen {
             polynomial_pair sum{zero, zero};
             for (unsigned i = 0; i < 4; ++i) {
                 auto* block = load(b, start->getType(), base, 16 * i);
-                auto* x = b.CreateUnaryIntrinsic(bitreverse, b.CreateUnaryIntrinsic(bswap, block));
+                Value* x = b.CreateUnaryIntrinsic(bitreverse, b.CreateUnaryIntrinsic(bswap, block));
                 if (!i) x = b.CreateXor(x, state);
                 auto term = polynomial_product(b, arm, x, powers[3 - i]);
                 sum = {b.CreateXor(sum.low, term.low), b.CreateXor(sum.high, term.high)};
