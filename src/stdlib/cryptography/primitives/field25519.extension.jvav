@@ -1,3 +1,4 @@
+[primitive]
 namespace std.cryptography.primitives
 
 import std.cryptography.primitives.field25519

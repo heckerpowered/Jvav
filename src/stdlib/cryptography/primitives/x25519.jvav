@@ -1,3 +1,4 @@
+[primitive]
 namespace std.cryptography.primitives.x25519
 
 import std.cryptography.primitives
@@ -23,7 +24,7 @@ private constant_time noalloc fun scale_a24(x: field_element): field_element {
 
 // RFC 7748 §5. The two projective points differ by the input point.
 // A change in the scalar bit exchanges their roles for the next step.
-private constant_time noalloc fun ladder(scalar: span<view uint8>, u: field_element): field_element {
+private constant_time noalloc fun ladder(scalar: span<view byte>, u: field_element): field_element {
     var x2 = one()
     var z2 = zero()
     var x3 = u
@@ -59,7 +60,7 @@ private constant_time noalloc fun ladder(scalar: span<view uint8>, u: field_elem
     return mul(x2, invert(z2))
 }
 
-private constant_time noalloc fun base_ladder(scalar: span<view uint8>): field_element =
+private constant_time noalloc fun base_ladder(scalar: span<view byte>): field_element =
     ladder(scalar, field_element(9, 0, 0, 0, 0))
 
 /**
@@ -69,7 +70,7 @@ private constant_time noalloc fun base_ladder(scalar: span<view uint8>): field_e
  * Uses the first 32 bytes of each span, clamps the scalar and reads `u` in little-endian order. A
  * short span traps and may leave partial output.
  */
-constant_time noalloc fun x25519(dst: span<uint8>, scalar: span<view uint8>, u: span<view uint8>) {
+constant_time noalloc fun x25519(dst: span<byte>, scalar: span<view byte>, u: span<view byte>) {
     val result = ladder(scalar, from_bytes(u))
     to_bytes(dst, result)
 }
@@ -78,7 +79,7 @@ constant_time noalloc fun x25519(dst: span<uint8>, scalar: span<view uint8>, u: 
  * Derives the X25519 public key from 32 cryptographically random private bytes using base point
  * `u = 9`. Both spans must hold at least 32 bytes or the call traps.
  */
-constant_time noalloc fun x25519_public_key(dst: span<uint8>, private_key: span<view uint8>) {
+constant_time noalloc fun x25519_public_key(dst: span<byte>, private_key: span<view byte>) {
     to_bytes(dst, base_ladder(private_key))
 }
 
@@ -88,9 +89,9 @@ constant_time noalloc fun x25519_public_key(dst: span<uint8>, private_key: span<
  * **Returns** `false` for an all-zero result. Abort the exchange in that case. A span shorter
  * than 32 bytes traps.
  */
-constant_time noalloc nodiscard fun x25519_shared_secret(dst: span<uint8>, private_key: span<view uint8>, peer_public_key: span<view uint8>): bool {
+constant_time noalloc nodiscard fun x25519_shared_secret(dst: span<byte>, private_key: span<view byte>, peer_public_key: span<view byte>): bool {
     x25519(dst, private_key, peer_public_key)
-    var combined: uint8 = 0
+    var combined: byte = 0
     for (var i: usize = 0; i < 32; i += 1) {
         combined |= dst[i]
     }

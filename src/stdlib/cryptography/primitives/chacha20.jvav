@@ -1,3 +1,4 @@
+[primitive]
 namespace std.cryptography.primitives.chacha20
 
 import std.cryptography.primitives
@@ -19,7 +20,7 @@ private constant_time fun quarter(a: mut uint32, b: mut uint32, c: mut uint32, d
     b = (b << 7) | (b >> 25)
 }
 
-private constant_time fun portable_block(dst: span<uint8>, key: span<view uint8>, nonce: span<view uint8>, counter: uint32) {
+private constant_time fun portable_block(dst: span<byte>, key: span<view byte>, nonce: span<view byte>, counter: uint32) {
     var state: uint32[16] = {}
     state[0] = 0x61707865
     state[1] = 0x3320646e
@@ -43,11 +44,11 @@ private constant_time fun portable_block(dst: span<uint8>, key: span<view uint8>
     }
     for (var i: usize = 0; i < 16; i += 1) {
         val word = x[i] + state[i]
-        for (var j: usize = 0; j < 4; j += 1) dst[4 * i + j] = (word >> (8 * j)) as uint8
+        for (var j: usize = 0; j < 4; j += 1) dst[4 * i + j] = (word >> (8 * j)) as byte
     }
 }
 
-private fun block(dst: span<uint8>, key: span<view uint8>, nonce: span<view uint8>, counter: uint32) {
+private fun block(dst: span<byte>, key: span<view byte>, nonce: span<view byte>, counter: uint32) {
     portable_block(dst, key, nonce, counter)
 }
 
@@ -57,24 +58,24 @@ private fun block(dst: span<uint8>, key: span<view uint8>, nonce: span<view uint
  * Supply a 32-byte key, a 12-byte nonce and exactly 64 output bytes. Invalid lengths return
  * `false`.
  */
-nodiscard fun chacha20_block(dst: span<uint8>, key: span<view uint8>, nonce: span<view uint8>, counter: uint32): bool {
+nodiscard fun chacha20_block(dst: span<byte>, key: span<view byte>, nonce: span<view byte>, counter: uint32): bool {
     if (key.length != 32 || nonce.length != 12 || dst.length != 64) return false
     block(dst, key, nonce, counter)
     return true
 }
 
-private fun xor_bytes(dst: span<uint8>, key: span<view uint8>, nonce: span<view uint8>,
-                      counter: uint32, src: span<view uint8>) {
-    var stream: uint8[64] = {}
+private fun xor_bytes(dst: span<byte>, key: span<view byte>, nonce: span<view byte>,
+                      counter: uint32, src: span<view byte>) {
+    var stream: byte[64] = {}
     var offset: usize = 0
     while (offset < src.length) {
-        block(span<uint8>(stream), key, nonce, counter + (offset >> 6) as uint32)
+        block(span<byte>(stream), key, nonce, counter + (offset >> 6) as uint32)
         var n = src.length - offset
         if (n > 64) n = 64
         for (var i: usize = 0; i < n; i += 1) dst[offset + i] = src[offset + i] ^ stream[i]
         offset += n
     }
-    secure_zero(span<uint8>(stream))
+    secure_zero(span<byte>(stream))
 }
 
 // Only a backend that installs parallel XOR benefits from rounding
@@ -82,31 +83,31 @@ private fun xor_bytes(dst: span<uint8>, key: span<view uint8>, nonce: span<view 
 private fun has_parallel_xor(): bool = false
 
 // Eight independent blocks per group. The caller checks the entire counter range first.
-private fun xor_groups(dst: span<uint8>, key: span<view uint8>, nonce: span<view uint8>,
-                       counter: uint32, src: span<view uint8>) {
+private fun xor_groups(dst: span<byte>, key: span<view byte>, nonce: span<view byte>,
+                       counter: uint32, src: span<view byte>) {
     xor_bytes(dst, key, nonce, counter, src)
 }
 
 // Forty blocks are a multiple of both the eight-block vector group
 // and the ten-block mixed scalar/vector group used for long messages.
-private fun xor_bulk(dst: span<uint8>, key: span<view uint8>, nonce: span<view uint8>,
-                     counter: uint32, src: span<view uint8>) {
+private fun xor_bulk(dst: span<byte>, key: span<view byte>, nonce: span<view byte>,
+                     counter: uint32, src: span<view byte>) {
     xor_groups(dst, key, nonce, counter, src)
 }
 
 // For a long tail, generate one group into a private zeroed buffer.
 // Do not issue unused counters when that group would cross the limit.
-private fun xor_tail(dst: span<uint8>, key: span<view uint8>, nonce: span<view uint8>,
-                     counter: uint32, src: span<view uint8>) {
+private fun xor_tail(dst: span<byte>, key: span<view byte>, nonce: span<view byte>,
+                     counter: uint32, src: span<view byte>) {
     if (src.length <= 128 || counter > 0xfffffff8) {
         xor_bytes(dst, key, nonce, counter, src)
         return
     }
-    var stream: uint8[512] = {}
-    xor_groups(span<uint8>(stream), key, nonce, counter, span<view uint8>(stream))
-    val data = span<view uint8>(stream)
+    var stream: byte[512] = {}
+    xor_groups(span<byte>(stream), key, nonce, counter, span<view byte>(stream))
+    val data = span<view byte>(stream)
     for (var i: usize = 0; i < src.length; i += 1) dst[i] = src[i] ^ data[i]
-    secure_zero(span<uint8>(stream))
+    secure_zero(span<byte>(stream))
 }
 
 /**
@@ -116,8 +117,8 @@ private fun xor_tail(dst: span<uint8>, key: span<view uint8>, nonce: span<view u
  * Supply a 32-byte key, a 12-byte nonce and equally sized input and output. Never reuse a counter
  * range with the same key and nonce. Invalid sizes or counter wrap return `false` before writing.
  */
-nodiscard fun chacha20_xor(dst: span<uint8>, key: span<view uint8>, nonce: span<view uint8>,
-                           counter: uint32, src: span<view uint8>): bool {
+nodiscard fun chacha20_xor(dst: span<byte>, key: span<view byte>, nonce: span<view byte>,
+                           counter: uint32, src: span<view byte>): bool {
     if (key.length != 32 || nonce.length != 12 || dst.length != src.length) return false
     if (src.length as uint64 > ((1 as uint64 << 32) - counter as uint64) * 64) return false
     if (!has_parallel_xor()) {

@@ -1,3 +1,4 @@
+[primitive]
 namespace std.cryptography.primitives.sha2
 
 import std.type_traits
@@ -49,15 +50,15 @@ private fun compress512(s: span<uint64>, block: span<uint64>, k: span<view uint6
 
 // The input is a nonempty sequence of complete big-endian blocks.
 // Keep the last block in the public state just as a bytewise update does.
-private fun blocks256(s: span<uint32>, data: span<view uint8>, k: span<view uint64>, block: span<uint32>) {
+private fun blocks256(s: span<uint32>, data: span<view byte>, k: span<view uint64>, block: span<uint32>) {
     blocks<uint32>(s, data, k, block)
 }
 
-private fun blocks512(s: span<uint64>, data: span<view uint8>, k: span<view uint64>, block: span<uint64>) {
+private fun blocks512(s: span<uint64>, data: span<view byte>, k: span<view uint64>, block: span<uint64>) {
     blocks<uint64>(s, data, k, block)
 }
 
-private fun blocks<T>(s: span<T>, data: span<view uint8>, k: span<view uint64>, block: span<T>) {
+private fun blocks<T>(s: span<T>, data: span<view byte>, k: span<view uint64>, block: span<T>) {
     val size = sizeof(T) as usize
     for (var i: usize = 0; i < data.length; i += 16 * size) {
         for (var j: usize = 0; j < 16; j += 1) {
@@ -152,7 +153,7 @@ struct sha2_state<T> {
      * SHA-224 and SHA-256 require fewer than 2^61 message bytes. The SHA-512 family requires
      * fewer than 2^125 bytes. An oversized update traps before consuming the new input.
      */
-    mut fun update(data: span<view uint8>) {
+    mut fun update(data: span<view byte>) {
         val size = sizeof(T) as usize
         val rate = 16 * size
         val total = this.length + data.length as uint64
@@ -203,7 +204,7 @@ struct sha2_state<T> {
      * Writes the current hash to the first `digest_size` bytes of `dst` and leaves the state
      * ready for more input. A shorter destination traps.
      */
-    view fun digest(dst: span<uint8>) {
+    view fun digest(dst: span<byte>) {
         var copy = this
         finish<T>(copy, dst.subspan(0, this.digest_size))
         copy.clear()
@@ -259,24 +260,24 @@ private fun pad<T>(ctx: mut sha2_state<T>) {
 
 // One-shot hashes know their output length before the first update.
 // Keep the fixed-size word stores visible to the optimizer.
-private inline fun finish<T>(ctx: mut sha2_state<T>, dst: span<uint8>) {
+private inline fun finish<T>(ctx: mut sha2_state<T>, dst: span<byte>) {
     pad<T>(ctx)
     val size = sizeof(T) as usize
     val state = span<T>(ctx.h)
     var i: usize = 0
     while (dst.length - i >= size) {
         val word = state[i / size]
-        for (var j: usize = 0; j < size; j += 1) dst[i + j] = (word >> (8 * (size - 1 - j))) as uint8
+        for (var j: usize = 0; j < size; j += 1) dst[i + j] = (word >> (8 * (size - 1 - j))) as byte
         i += size
     }
     // SHA-512/224 also emits the top four bytes of the next word.
     while (i < dst.length) {
-        dst[i] = (state[i / size] >> (8 * (size - 1 - i % size))) as uint8
+        dst[i] = (state[i / size] >> (8 * (size - 1 - i % size))) as byte
         i += 1
     }
 }
 
-private inline fun hash<T>(ctx: mut sha2_state<T>, dst: span<uint8>, data: span<view uint8>) {
+private inline fun hash<T>(ctx: mut sha2_state<T>, dst: span<byte>, data: span<view byte>) {
     val size = ctx.digest_size
     ctx.update(data)
     finish<T>(ctx, dst.subspan(0, size))
@@ -347,7 +348,7 @@ fun sha512_256_init(): sha2_state<uint64> =
  *
  * A shorter destination traps. Bytes beyond the digest are unchanged.
  */
-fun sha224(dst: span<uint8>, data: span<view uint8>) {
+fun sha224(dst: span<byte>, data: span<view byte>) {
     var ctx = sha224_init()
     hash<uint32>(ctx, dst, data)
 }
@@ -357,7 +358,7 @@ fun sha224(dst: span<uint8>, data: span<view uint8>) {
  *
  * A shorter destination traps. Bytes beyond the digest are unchanged.
  */
-fun sha256(dst: span<uint8>, data: span<view uint8>) {
+fun sha256(dst: span<byte>, data: span<view byte>) {
     var ctx = sha256_init()
     hash<uint32>(ctx, dst, data)
 }
@@ -367,7 +368,7 @@ fun sha256(dst: span<uint8>, data: span<view uint8>) {
  *
  * A shorter destination traps. Bytes beyond the digest are unchanged.
  */
-fun sha384(dst: span<uint8>, data: span<view uint8>) {
+fun sha384(dst: span<byte>, data: span<view byte>) {
     var ctx = sha384_init()
     hash<uint64>(ctx, dst, data)
 }
@@ -377,7 +378,7 @@ fun sha384(dst: span<uint8>, data: span<view uint8>) {
  *
  * A shorter destination traps. Bytes beyond the digest are unchanged.
  */
-fun sha512(dst: span<uint8>, data: span<view uint8>) {
+fun sha512(dst: span<byte>, data: span<view byte>) {
     var ctx = sha512_init()
     hash<uint64>(ctx, dst, data)
 }
@@ -387,7 +388,7 @@ fun sha512(dst: span<uint8>, data: span<view uint8>) {
  *
  * A shorter destination traps. Bytes beyond the digest are unchanged.
  */
-fun sha512_224(dst: span<uint8>, data: span<view uint8>) {
+fun sha512_224(dst: span<byte>, data: span<view byte>) {
     var ctx = sha512_224_init()
     hash<uint64>(ctx, dst, data)
 }
@@ -397,7 +398,7 @@ fun sha512_224(dst: span<uint8>, data: span<view uint8>) {
  *
  * A shorter destination traps. Bytes beyond the digest are unchanged.
  */
-fun sha512_256(dst: span<uint8>, data: span<view uint8>) {
+fun sha512_256(dst: span<byte>, data: span<view byte>) {
     var ctx = sha512_256_init()
     hash<uint64>(ctx, dst, data)
 }
@@ -406,7 +407,7 @@ fun sha512_256(dst: span<uint8>, data: span<view uint8>) {
  * Writes the 64-byte SHA-512 digest of `prefix` followed by `data` without allocating a combined
  * buffer.
  */
-fun sha512_prefixed(dst: span<uint8>, prefix: span<view uint8>, data: span<view uint8>) {
+fun sha512_prefixed(dst: span<byte>, prefix: span<view byte>, data: span<view byte>) {
     var ctx = sha512_init()
     val size = ctx.digest_size
     ctx.update(prefix)

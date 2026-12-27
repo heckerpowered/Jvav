@@ -1,3 +1,4 @@
+[primitive]
 namespace std.cryptography.primitives.hkdf
 
 import std.memory
@@ -9,7 +10,7 @@ import std.cryptography.primitives.hmac
  *
  * Reserve at least 32 bytes in `prk`. An empty salt is equivalent to 32 zero bytes.
  */
-fun hkdf_extract_sha256(prk: span<uint8>, salt: span<view uint8>, ikm: span<view uint8>) {
+fun hkdf_extract_sha256(prk: span<byte>, salt: span<view byte>, ikm: span<view byte>) {
     hmac_sha256(prk, salt, ikm)
 }
 
@@ -18,29 +19,29 @@ fun hkdf_extract_sha256(prk: span<uint8>, salt: span<view uint8>, ikm: span<view
  *
  * Reserve at least 48 bytes in `prk`. An empty salt is equivalent to 48 zero bytes.
  */
-fun hkdf_extract_sha384(prk: span<uint8>, salt: span<view uint8>, ikm: span<view uint8>) {
+fun hkdf_extract_sha384(prk: span<byte>, salt: span<view byte>, ikm: span<view byte>) {
     hmac_sha384(prk, salt, ikm)
 }
 
-private fun expand<T>(dst: span<uint8>, keyed: mut hmac_state<T>, info: span<view uint8>) {
+private fun expand<T>(dst: span<byte>, keyed: mut hmac_state<T>, info: span<view byte>) {
     val size = keyed.inner.digest_size
-    var tag: uint8[48] = {}
-    var counter: uint8[1] = {1}
+    var tag: byte[48] = {}
+    var counter: byte[1] = {1}
     var offset: usize = 0
     while (offset < dst.length) {
         var mac = keyed
-        if (offset != 0) mac.update(span<view uint8>(tag).subspan(0, size))
+        if (offset != 0) mac.update(span<view byte>(tag).subspan(0, size))
         mac.update(info)
-        mac.update(span<view uint8>(counter))
-        mac.digest(span<uint8>(tag))
+        mac.update(span<view byte>(counter))
+        mac.digest(span<byte>(tag))
         mac.clear()
         var n = dst.length - offset
         if (n > size) n = size
-        for (var i: usize = 0; i < n; i += 1) dst[offset + i] = span<view uint8>(tag)[i]
+        for (var i: usize = 0; i < n; i += 1) dst[offset + i] = span<view byte>(tag)[i]
         offset += n
         counter[0] += 1
     }
-    secure_zero(span<uint8>(tag))
+    secure_zero(span<byte>(tag))
     keyed.clear()
 }
 
@@ -50,7 +51,7 @@ private fun expand<T>(dst: span<uint8>, keyed: mut hmac_state<T>, info: span<vie
  * **Returns** `false` without writing if `prk` is shorter than 32 bytes or the requested output
  * exceeds 8160 bytes. Otherwise returns `true`.
  */
-nodiscard fun hkdf_expand_sha256(dst: span<uint8>, prk: span<view uint8>, info: span<view uint8>): bool {
+nodiscard fun hkdf_expand_sha256(dst: span<byte>, prk: span<view byte>, info: span<view byte>): bool {
     if (prk.length < 32 || dst.length > 255 * 32) return false
     var keyed = hmac_sha256_init(prk)
     expand<uint32>(dst, keyed, info)
@@ -63,7 +64,7 @@ nodiscard fun hkdf_expand_sha256(dst: span<uint8>, prk: span<view uint8>, info: 
  * **Returns** `false` without writing if `prk` is shorter than 48 bytes or the requested output
  * exceeds 12240 bytes. Otherwise returns `true`.
  */
-nodiscard fun hkdf_expand_sha384(dst: span<uint8>, prk: span<view uint8>, info: span<view uint8>): bool {
+nodiscard fun hkdf_expand_sha384(dst: span<byte>, prk: span<view byte>, info: span<view byte>): bool {
     if (prk.length < 48 || dst.length > 255 * 48) return false
     var keyed = hmac_sha384_init(prk)
     expand<uint64>(dst, keyed, info)

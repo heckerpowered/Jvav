@@ -1,6 +1,6 @@
 # Application cryptography
 
-Use `import std.cryptography` on hosted native LLVM targets. These APIs manage output buffers. For example, `sha256.hash_data(text)` returns a `crypto_bytes` object.
+Use `import std.cryptography` on hosted native LLVM targets. These APIs manage output buffers. For example, `sha256.hash_data(text)` returns a `byte[]` digest.
 
 If you already have input and output buffers, import the corresponding [primitive module](primitives/README.md). For example, `std.cryptography.primitives.sha2` provides `sha256(dst, data)`. The application types and the primitive functions have separate imports so callers can choose which names are in scope.
 
@@ -38,7 +38,7 @@ import std.cryptography
 fun digest(): string = sha256.hash_data("abc").to_hex()
 
 fun check_message(): bool {
-    val key = try random_number_generator.get_bytes(32)
+    val key = try random_number_generator.get_secret_bytes(32)
     val tag = hmac_sha256.hash_data(key, "hello")
     return hmac_sha256.verify_data(key, "hello", tag)
 }
@@ -50,10 +50,11 @@ fun check_message(): bool {
 
 ```jvav
 import std.cryptography
+import std.memory.buffer
 
 fun encrypted_message(): string {
     val cipher = try aes_gcm.create()
-    val header = crypto_bytes.from_utf8("message-v1")
+    val header = "message-v1".to_utf8()
     val packet = try cipher.encrypt("你好", header)
     val plaintext = try cipher.decrypt(packet, header)
     return try plaintext.to_utf8()
@@ -76,20 +77,24 @@ Each cipher's `create()` generates a key of the largest supported size. All leng
 
 ## Inputs, results and lifetime
 
-Message arguments accept `string`, `string_view`, `crypto_bytes`, `span<view uint8>` and `span<uint8>`. Text is encoded as UTF-8 without a terminator. Embedded zeros are preserved. Use `crypto_bytes.from_array(array)` for a fixed byte array. Keys, digests, signatures, nonces and associated data use `crypto_bytes`.
+Pass `byte[]`, `secret_bytes`, UTF-8 text, or a byte span directly to synchronous message operations. They borrow the input for the duration of the call. Use `sha256.hash_data(span<view byte>(raw))` for a fixed array. Existing `uint8` arrays and spans are also accepted. Text preserves embedded zeros and excludes a terminator.
+
+Use `byte[]` for digests, tags, signatures, public keys, nonces, ciphertext, associated data and public HKDF parameters. Use `secret_bytes` for private keys, seeds, HMAC keys, HKDF input key material and results, and shared secrets. Authenticated decryption returns `secret_bytes`.
 
 | Operation | Result |
 | --- | --- |
-| `crypto_bytes.from_utf8(text)`, `crypto_bytes.from_hex(text)` | Owned bytes. Hex accepts pairs of upper- or lowercase digits without separators. |
-| `crypto_bytes.create(n)`, `crypto_bytes.copy_from(input.bytes)` | A zero-filled buffer or an independent copy of a read-only span. |
-| `as_bytes(message)` | Reuses a `crypto_bytes` reference or copies text or a byte span. |
+| `byte[](n)`, `copy_of(input.bytes)` | A zero-filled array or an independent copy. Import `std.memory.buffer` for the copy and the array extensions. |
+| `as_bytes(message)` | Shares a `byte[]` or copies text, a legacy array or a byte span. |
+| `secret_bytes.create(n)`, `secret_bytes.copy_from(input.bytes)`, `secret_bytes.from_array(raw)` | Zero-filled or independently copied secret storage. |
+| `secret_bytes.from_utf8(text)`, `secret_bytes.from_hex(text)` | Secret bytes from text. Hex accepts pairs of upper- or lowercase digits without separators. |
 | `value.size()`, `value.to_hex()`, `value.to_utf8()` | Byte count, lowercase hexadecimal string or strictly decoded UTF-8 text. |
 | `value.fixed_time_equals(other)` | Compares all bytes when lengths match. Lengths are public. |
-| `random_number_generator.get_bytes(n)`, `random_number_generator.fill(value.writable)` | Fresh system randomness in a new or existing buffer. |
+| `random_number_generator.get_bytes(n)`, `random_number_generator.get_secret_bytes(n)` | Fresh system randomness in a `byte[]` or a `secret_bytes` allocation. |
+| `random_number_generator.fill(destination)` | Fills a `byte[]`, `secret_bytes` or writable span. If the system request fails, the entire destination is wiped before `random_failed` is thrown. |
 
-Create byte objects through the factories. Assigning a `crypto_bytes` value shares its allocation. Key objects also retain their inputs. Keep keys secret and unchanged throughout use. For low-level calls, `value.bytes` and `value.writable` borrow the same allocation. Keep a named owner alive while using either span. Native reference counts assume single-threaded use.
+Assigning either type shares its allocation. Key objects retain their inputs. Keep keys unchanged throughout use. For low-level calls, `value.bytes` and `value.writable` borrow the same storage. Keep a named owner alive while using either span.
 
-The last owner wipes the byte allocation before freeing it. `value.clear()` wipes the shared bytes immediately, including through aliases. Discard all aliases and any key object using them after clearing. Strings created by conversions, independent copies, stack slots and registers have separate lifetimes. Avoid converting secrets to strings for logging.
+The last owner of a `secret_bytes` allocation wipes it before freeing it. `secret.clear()` wipes shared contents immediately, including through aliases. Discard all aliases and any key object using them after clearing. Ordinary arrays, strings created by conversions, independent copies, stack slots and registers have separate lifetimes. Avoid converting secrets to strings for logging.
 
 ## Hashing and key derivation
 
@@ -184,7 +189,7 @@ Authenticate peer keys and feed raw shared secrets to the protocol's key derivat
 ```jvav
 import std.cryptography
 
-fun authentic(cipher: aes_gcm, packet: crypto_bytes): bool {
+fun authentic(cipher: aes_gcm, packet: byte[]): bool {
     try {
         val plaintext = cipher.decrypt(packet)
         return true
@@ -208,4 +213,4 @@ MAC and signature verification return `false` on mismatch. Authenticated decrypt
 
 The native allocator stops execution on allocation failure. Bound untrusted sizes before allocating. The [native vector tests](primitives/README.md#native-vector-tests) exercise these APIs, including simulated randomness failures. The implementations are experimental. Only the underlying functions marked `constant_time` pass through that checker.
 
-On Linux and macOS, link against a system library providing `getentropy`. On Windows, link `Bcrypt.lib` for `BCryptGenRandom`.
+On Linux, link against a libc providing `getentropy`. On macOS, `libSystem` provides CommonCrypto’s `CCRandomGenerateBytes`. On Windows, link `Bcrypt.lib` for `BCryptGenRandom`.

@@ -1,3 +1,4 @@
+[primitive]
 namespace std.cryptography.primitives.field25519
 
 import std.memory
@@ -175,7 +176,7 @@ private constant_time noalloc fun invert_reduced(x: field_element): field_elemen
  *
  * Ignores bit 255 and reduces the value modulo `2^255 - 19`. A shorter input traps.
  */
-constant_time noalloc fun from_bytes(src: span<view uint8>): field_element {
+constant_time noalloc fun from_bytes(src: span<view byte>): field_element {
     var w0: uint64 = 0
     var w1: uint64 = 0
     var w2: uint64 = 0
@@ -197,16 +198,16 @@ constant_time noalloc fun from_bytes(src: span<view uint8>): field_element {
  *
  * A shorter destination traps and may already contain part of the result.
  */
-constant_time noalloc fun to_bytes(dst: span<uint8>, value: field_element) {
+constant_time noalloc fun to_bytes(dst: span<byte>, value: field_element) {
     val x = reduce(value)
     val w0 = x.limb0 | (x.limb1 << 51)
     val w1 = (x.limb1 >> 13) | (x.limb2 << 38)
     val w2 = (x.limb2 >> 26) | (x.limb3 << 25)
     val w3 = (x.limb3 >> 39) | (x.limb4 << 12)
     for (var i: usize = 0; i < 8; i += 1) {
-        dst[i] = (w0 >> (i << 3)) as uint8
-        dst[i + 8] = (w1 >> (i << 3)) as uint8
-        dst[i + 16] = (w2 >> (i << 3)) as uint8
-        dst[i + 24] = (w3 >> (i << 3)) as uint8
+        dst[i] = (w0 >> (i << 3)) as byte
+        dst[i + 8] = (w1 >> (i << 3)) as byte
+        dst[i + 16] = (w2 >> (i << 3)) as byte
+        dst[i + 24] = (w3 >> (i << 3)) as byte
     }
 }

@@ -1,3 +1,4 @@
+[primitive]
 namespace std.cryptography.primitives.der
 
 import std.memory
@@ -87,7 +88,7 @@ fun der_oid(reader: mut wire_reader): wire_range {
 }
 
 /** Compares two public ranges within one message. */
-fun der_equal(data: span<view uint8>, a: wire_range, b: wire_range): bool {
+fun der_equal(data: span<view byte>, a: wire_range, b: wire_range): bool {
     if (!a.fits(data.length) || !b.fits(data.length)) return false
     return wire_equal(data.subspan(a.start, a.length), data.subspan(b.start, b.length))
 }

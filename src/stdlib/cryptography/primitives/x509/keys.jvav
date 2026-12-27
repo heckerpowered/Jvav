@@ -1,3 +1,4 @@
+[primitive]
 namespace std.cryptography.primitives.x509
 
 import std.memory
@@ -11,21 +12,21 @@ import std.cryptography.primitives.sha2
 
 // Algorithm identifiers are compared as complete DER OID values. The
 // returned identifiers for signatures use the TLS SignatureScheme numbers.
-private fun rsa_oid(oid: span<view uint8>): usize {
-    val prefix: uint8[8] = {42, 134, 72, 134, 247, 13, 1, 1}
-    if (oid.length != 9 || !wire_equal(oid.subspan(0, 8), span<view uint8>(prefix))) return 0
+private fun rsa_oid(oid: span<view byte>): usize {
+    val prefix: byte[8] = {42, 134, 72, 134, 247, 13, 1, 1}
+    if (oid.length != 9 || !wire_equal(oid.subspan(0, 8), span<view byte>(prefix))) return 0
     return oid[8] as usize
 }
 
-private fun nist_oid(oid: span<view uint8>, family: uint8): usize {
-    val prefix: uint8[7] = {96, 134, 72, 1, 101, 3, 4}
-    if (oid.length != 9 || oid[7] != family || !wire_equal(oid.subspan(0, 7), span<view uint8>(prefix))) return 0
+private fun nist_oid(oid: span<view byte>, family: byte): usize {
+    val prefix: byte[7] = {96, 134, 72, 1, 101, 3, 4}
+    if (oid.length != 9 || oid[7] != family || !wire_equal(oid.subspan(0, 7), span<view byte>(prefix))) return 0
     return oid[8] as usize
 }
 
-private fun pure_scheme(oid: span<view uint8>): uint16 {
-    val ed: uint8[3] = {43, 101, 112}
-    if (wire_equal(oid, span<view uint8>(ed))) return 0x0807
+private fun pure_scheme(oid: span<view byte>): uint16 {
+    val ed: byte[3] = {43, 101, 112}
+    if (wire_equal(oid, span<view byte>(ed))) return 0x0807
     val id = nist_oid(oid, 3)
     if (id >= 17 && id <= 19) return (0x0904 + id - 17) as uint16
     return 0
@@ -66,7 +67,7 @@ private fun pss_scheme(input: mut wire_reader): uint16 {
 }
 
 /** Reads an X.509 signature AlgorithmIdentifier including its parameters. Zero denotes an unsupported scheme. */
-fun x509_signature_scheme(encoded: span<view uint8>): uint16 {
+fun x509_signature_scheme(encoded: span<view byte>): uint16 {
     var r = wire_reader(encoded, 0, encoded.length, true)
     val seq = der_expect(r, 48)
     if (!r.done()) return 0
@@ -85,23 +86,23 @@ fun x509_signature_scheme(encoded: span<view uint8>): uint16 {
         return (0x0401 + ((rsa - 11) << 8)) as uint16
     }
     if (!alg.done()) return 0
-    val ecdsa: uint8[7] = {42, 134, 72, 206, 61, 4, 3}
-    if (oid.length == 8 && wire_equal(oid.subspan(0, 7), span<view uint8>(ecdsa)) && oid[7] >= 2 && oid[7] <= 4)
+    val ecdsa: byte[7] = {42, 134, 72, 206, 61, 4, 3}
+    if (oid.length == 8 && wire_equal(oid.subspan(0, 7), span<view byte>(ecdsa)) && oid[7] >= 2 && oid[7] <= 4)
         return (0x0403 + ((oid[7] as usize - 2) << 8)) as uint16
     return pure_scheme(oid)
 }
 
-private fun curve_id(oid: span<view uint8>): uint16 {
-    val p256: uint8[8] = {42, 134, 72, 206, 61, 3, 1, 7}
-    val p384: uint8[5] = {43, 129, 4, 0, 34}
-    val p521: uint8[5] = {43, 129, 4, 0, 35}
-    if (wire_equal(oid, span<view uint8>(p256))) return 0x0403
-    if (wire_equal(oid, span<view uint8>(p384))) return 0x0503
-    if (wire_equal(oid, span<view uint8>(p521))) return 0x0603
+private fun curve_id(oid: span<view byte>): uint16 {
+    val p256: byte[8] = {42, 134, 72, 206, 61, 3, 1, 7}
+    val p384: byte[5] = {43, 129, 4, 0, 34}
+    val p521: byte[5] = {43, 129, 4, 0, 35}
+    if (wire_equal(oid, span<view byte>(p256))) return 0x0403
+    if (wire_equal(oid, span<view byte>(p384))) return 0x0503
+    if (wire_equal(oid, span<view byte>(p521))) return 0x0603
     return 0
 }
 
-private fun check_rsa(pk: span<view uint8>, signature: span<view uint8>, message: span<view uint8>, scheme: uint16): bool {
+private fun check_rsa(pk: span<view byte>, signature: span<view byte>, message: span<view byte>, scheme: uint16): bool {
     var r = wire_reader(pk, 0, pk.length, true)
     val seq = der_expect(r, 48)
     if (!r.done()) return false
@@ -122,22 +123,22 @@ private fun check_rsa(pk: span<view uint8>, signature: span<view uint8>, message
     return false
 }
 
-private fun check_ec(pk: span<view uint8>, curve: uint16, signature: span<view uint8>, message: span<view uint8>, scheme: uint16, tls: bool): bool {
+private fun check_ec(pk: span<view byte>, curve: uint16, signature: span<view byte>, message: span<view byte>, scheme: uint16, tls: bool): bool {
     if (curve == 0 || (tls && scheme != curve)) return false
     if ((curve == 0x0403 && pk.length != 65) || (curve == 0x0503 && pk.length != 97) || (curve == 0x0603 && pk.length != 133)) return false
-    var digest: uint8[64] = {}
+    var digest: byte[64] = {}
     var size: usize = 0
     if (scheme == 0x0403) {
         size = 32
-        sha256(span<uint8>(digest), message)
+        sha256(span<byte>(digest), message)
     } else if (scheme == 0x0503) {
         size = 48
-        sha384(span<uint8>(digest), message)
+        sha384(span<byte>(digest), message)
     } else if (scheme == 0x0603) {
         size = 64
-        sha512(span<uint8>(digest), message)
+        sha512(span<byte>(digest), message)
     } else return false
-    return ecdsa_verify_digest(signature, pk, span<view uint8>(digest).subspan(0, size))
+    return ecdsa_verify_digest(signature, pk, span<view byte>(digest).subspan(0, size))
 }
 
 /**
@@ -145,7 +146,7 @@ private fun check_ec(pk: span<view uint8>, curve: uint16, signature: span<view u
  * scheme. Set tls to true for TLS 1.3 CertificateVerify, which excludes PKCS#1 v1.5 and binds
  * ECDSA to its named curve. This checks the signature only, not trust in the supplied key.
  */
-nodiscard fun x509_verify_signature(spki: span<view uint8>, scheme: uint16, signature: span<view uint8>, message: span<view uint8>, tls: bool): bool {
+nodiscard fun x509_verify_signature(spki: span<view byte>, scheme: uint16, signature: span<view byte>, message: span<view byte>, tls: bool): bool {
     var r = wire_reader(spki, 0, spki.length, true)
     val seq = der_expect(r, 48)
     if (!r.done() || scheme == 0) return false
@@ -173,8 +174,8 @@ nodiscard fun x509_verify_signature(spki: span<view uint8>, scheme: uint16, sign
         if (params.remaining() != 0 && pss_scheme(params) != actual) return false
         return params.done() && check_rsa(pk, signature, message, actual)
     }
-    val ec: uint8[7] = {42, 134, 72, 206, 61, 2, 1}
-    if (wire_equal(oid, span<view uint8>(ec))) {
+    val ec: byte[7] = {42, 134, 72, 206, 61, 2, 1}
+    if (wire_equal(oid, span<view byte>(ec))) {
         val curve = der_oid(params)
         return params.done() && check_ec(pk, curve_id(spki.subspan(curve.start, curve.length)), signature, message, scheme, tls)
     }

@@ -1,4 +1,5 @@
 // jvav:target hosted
+[primitive]
 namespace std.cryptography.primitives.random
 
 import std.memory
@@ -11,19 +12,23 @@ import std.cryptography.primitives.random.device
  * **Returns** `true` when every byte is available. On failure the entire destination is wiped and
  * the function returns `false`. Discard that output.
  */
-nodiscard fun secure_random(dst: span<uint8>): bool {
-    var offset: usize = 0
-    while (offset < dst.length) {
-        // getentropy accepts at most 256 bytes per call.
-        var n = dst.length - offset
-        if (n > 256) n = 256
-        unsafe {
-            if (!random_chunk(&dst[offset], n)) {
-                secure_zero(dst)
-                return false
+nodiscard fun secure_random(dst: span<byte>): bool {
+    if (dst.length == 0) return true
+    unsafe {
+        if constexpr (requires { random_range(dst.data, dst.length) }) {
+            if (random_range(dst.data, dst.length)) return true
+        } else {
+            // getentropy and custom chunk providers accept up to 256 bytes.
+            var offset: usize = 0
+            while (offset < dst.length) {
+                val remaining = dst.length - offset
+                val n: usize = remaining < 256 ? remaining : 256
+                if (!random_chunk(dst.data + offset, n)) break
+                offset += n
             }
+            if (offset == dst.length) return true
         }
-        offset += n
     }
-    return true
+    secure_zero(dst)
+    return false
 }

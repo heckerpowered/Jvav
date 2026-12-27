@@ -1,3 +1,4 @@
+[primitive]
 namespace std.cryptography.primitives.aes_gcm
 
 import std.memory
@@ -37,7 +38,7 @@ private constant_time fun multiply_portable(x: ghash_block, h: ghash_block): gha
 
 private fun multiply(x: ghash_block, h: ghash_block): ghash_block = multiply_portable(x, h)
 
-private fun load_block(data: span<view uint8>): ghash_block {
+private fun load_block(data: span<view byte>): ghash_block {
     var hi: uint64 = 0
     var lo: uint64 = 0
     for (var i: usize = 0; i < data.length; i += 1) {
@@ -47,7 +48,7 @@ private fun load_block(data: span<view uint8>): ghash_block {
     return ghash_block(hi, lo)
 }
 
-private fun absorb_blocks(start: ghash_block, h: ghash_block, data: span<view uint8>): ghash_block {
+private fun absorb_blocks(start: ghash_block, h: ghash_block, data: span<view byte>): ghash_block {
     var y = start
     var offset: usize = 0
     while (offset < data.length) {
@@ -62,83 +63,83 @@ private fun absorb_blocks(start: ghash_block, h: ghash_block, data: span<view ui
 
 // The native path processes groups of eight complete blocks. Keep
 // padding local to the tail of each independent AAD or ciphertext span.
-private fun absorb_groups(start: ghash_block, h: ghash_block, data: span<view uint8>): ghash_block =
+private fun absorb_groups(start: ghash_block, h: ghash_block, data: span<view byte>): ghash_block =
     absorb_blocks(start, h, data)
 
-private fun absorb(start: ghash_block, h: ghash_block, data: span<view uint8>): ghash_block {
+private fun absorb(start: ghash_block, h: ghash_block, data: span<view byte>): ghash_block {
     val bytes = data.length / 128 * 128
     if (bytes == 0) return absorb_blocks(start, h, data)
     val y = absorb_groups(start, h, data.subspan(0, bytes))
     return absorb_blocks(y, h, data.subspan(bytes, data.length - bytes))
 }
 
-private fun set_counter(block: span<uint8>, nonce: span<view uint8>, counter: uint32) {
+private fun set_counter(block: span<byte>, nonce: span<view byte>, counter: uint32) {
     for (var i: usize = 0; i < 12; i += 1) block[i] = nonce[i]
-    for (var i: usize = 0; i < 4; i += 1) block[12 + i] = (counter >> (24 - 8 * i)) as uint8
+    for (var i: usize = 0; i < 4; i += 1) block[12 + i] = (counter >> (24 - 8 * i)) as byte
 }
 
 // Only the 96-bit nonce construction is used in TLS. J0 ends in 1,
 // the payload starts at counter 2 and never wraps.
-private fun hash_key(keys: span<view uint8>): ghash_block {
-    var block: uint8[16] = {}
-    var mask: uint8[16] = {}
-    if (!aes_encrypt_expanded(span<uint8>(mask), keys, span<view uint8>(block))) fastfail()
-    val h = load_block(span<view uint8>(mask))
-    secure_zero(span<uint8>(mask))
+private fun hash_key(keys: span<view byte>): ghash_block {
+    var block: byte[16] = {}
+    var mask: byte[16] = {}
+    if (!aes_encrypt_expanded(span<byte>(mask), keys, span<view byte>(block))) fastfail()
+    val h = load_block(span<view byte>(mask))
+    secure_zero(span<byte>(mask))
     return h
 }
 
-private fun finish_tag(tag: span<uint8>, keys: span<view uint8>, nonce: span<view uint8>,
+private fun finish_tag(tag: span<byte>, keys: span<view byte>, nonce: span<view byte>,
                        h: ghash_block, c: ghash_block, aad_length: usize, length: usize) {
     val y = multiply(ghash_block(c.hi ^ (aad_length as uint64 << 3), c.lo ^ (length as uint64 << 3)), h)
-    var block: uint8[16] = {}
-    var mask: uint8[16] = {}
-    set_counter(span<uint8>(block), nonce, 1)
-    if (!aes_encrypt_expanded(span<uint8>(mask), keys, span<view uint8>(block))) fastfail()
+    var block: byte[16] = {}
+    var mask: byte[16] = {}
+    set_counter(span<byte>(block), nonce, 1)
+    if (!aes_encrypt_expanded(span<byte>(mask), keys, span<view byte>(block))) fastfail()
     for (var i: usize = 0; i < 8; i += 1) {
-        tag[i] = mask[i] ^ (y.hi >> (56 - 8 * i)) as uint8
-        tag[8 + i] = mask[8 + i] ^ (y.lo >> (56 - 8 * i)) as uint8
+        tag[i] = mask[i] ^ (y.hi >> (56 - 8 * i)) as byte
+        tag[8 + i] = mask[8 + i] ^ (y.lo >> (56 - 8 * i)) as byte
     }
-    secure_zero(span<uint8>(mask))
+    secure_zero(span<byte>(mask))
 }
 
-private fun crypt_blocks(dst: span<uint8>, keys: span<view uint8>, nonce: span<view uint8>,
-                         src: span<view uint8>, first: uint32) {
-    var block: uint8[16] = {}
-    var stream: uint8[16] = {}
+private fun crypt_blocks(dst: span<byte>, keys: span<view byte>, nonce: span<view byte>,
+                         src: span<view byte>, first: uint32) {
+    var block: byte[16] = {}
+    var stream: byte[16] = {}
     var offset: usize = 0
     while (offset < src.length) {
-        set_counter(span<uint8>(block), nonce, first + (offset / 16) as uint32)
-        if (!aes_encrypt_expanded(span<uint8>(stream), keys, span<view uint8>(block))) fastfail()
+        set_counter(span<byte>(block), nonce, first + (offset / 16) as uint32)
+        if (!aes_encrypt_expanded(span<byte>(stream), keys, span<view byte>(block))) fastfail()
         var n = src.length - offset
         if (n > 16) n = 16
         for (var i: usize = 0; i < n; i += 1) dst[offset + i] = src[offset + i] ^ stream[i]
         offset += n
     }
-    secure_zero(span<uint8>(stream))
+    secure_zero(span<byte>(stream))
 }
 
-private fun crypt_groups(dst: span<uint8>, keys: span<view uint8>, nonce: span<view uint8>,
-                         src: span<view uint8>) = crypt_blocks(dst, keys, nonce, src, 2)
+private fun crypt_groups(dst: span<byte>, keys: span<view byte>, nonce: span<view byte>,
+                         src: span<view byte>) = crypt_blocks(dst, keys, nonce, src, 2)
 
 // The combined path is only used for sealing. Opening authenticates the
 // entire ciphertext before decrypting even the first block.
-private fun seal_groups(dst: span<uint8>, keys: span<view uint8>, nonce: span<view uint8>,
-                        src: span<view uint8>, start: ghash_block, h: ghash_block): ghash_block {
+private fun seal_groups(dst: span<byte>, keys: span<view byte>, nonce: span<view byte>,
+                        src: span<view byte>, start: ghash_block, h: ghash_block): ghash_block {
     crypt_groups(dst, keys, nonce, src)
     unsafe {
-        return absorb_groups(start, h, span<view uint8>(dst.data, src.length))
+        return absorb_groups(start, h, span<view byte>(dst.data, src.length))
     }
 }
 
-private fun crypt_tail(dst: span<uint8>, keys: span<view uint8>, nonce: span<view uint8>,
-                       src: span<view uint8>, offset: usize) {
+private fun crypt_tail(dst: span<byte>, keys: span<view byte>, nonce: span<view byte>,
+                       src: span<view byte>, offset: usize) {
     val tail = src.length - offset
     if (tail != 0) crypt_blocks(dst.subspan(offset, tail), keys, nonce, src.subspan(offset, tail), (offset / 16) as uint32 + 2)
 }
 
-private fun process(dst: span<uint8>, key: span<view uint8>, nonce: span<view uint8>,
-                    aad: span<view uint8>, src: span<view uint8>, opening: bool): bool {
+private fun process(dst: span<byte>, key: span<view byte>, nonce: span<view byte>,
+                    aad: span<view byte>, src: span<view byte>, opening: bool): bool {
     if (key.length != 16 && key.length != 32) return false
     if (nonce.length != 12 || aad.length as uint64 >= (1 as uint64 << 61)) return false
     var length = src.length
@@ -150,21 +151,21 @@ private fun process(dst: span<uint8>, key: span<view uint8>, nonce: span<view ui
         if (dst.length < 16 || dst.length - 16 != length) return false
     }
 
-    var expanded: uint8[240] = {}
+    var expanded: byte[240] = {}
     val size = 16 * (key.length / 4 + 7)
-    val schedule = span<uint8>(expanded).subspan(0, size)
+    val schedule = span<byte>(expanded).subspan(0, size)
     if (!aes_expand_key(schedule, key)) return false
-    val keys = span<view uint8>(expanded).subspan(0, size)
+    val keys = span<view byte>(expanded).subspan(0, size)
     val h = hash_key(keys)
     val a = absorb(ghash_block(0, 0), h, aad)
     val offset = length / 128 * 128
     var ok = true
     if (opening) {
-        var tag: uint8[16] = {}
+        var tag: byte[16] = {}
         val ciphertext = src.subspan(0, length)
         val c = absorb(a, h, ciphertext)
-        finish_tag(span<uint8>(tag), keys, nonce, h, c, aad.length, length)
-        ok = constant_time_equal(span<view uint8>(tag), src.subspan(length, 16))
+        finish_tag(span<byte>(tag), keys, nonce, h, c, aad.length, length)
+        ok = constant_time_equal(span<view byte>(tag), src.subspan(length, 16))
         if (ok) {
             if (offset != 0) crypt_groups(dst.subspan(0, offset), keys, nonce, ciphertext.subspan(0, offset))
             crypt_tail(dst, keys, nonce, ciphertext, offset)
@@ -175,7 +176,7 @@ private fun process(dst: span<uint8>, key: span<view uint8>, nonce: span<view ui
         if (offset != length) {
             crypt_tail(dst, keys, nonce, src, offset)
             unsafe {
-                val ciphertext = span<view uint8>(dst.data, length)
+                val ciphertext = span<view byte>(dst.data, length)
                 c = absorb_blocks(c, h, ciphertext.subspan(offset, length - offset))
             }
         }
@@ -192,8 +193,8 @@ private fun process(dst: span<uint8>, key: span<view uint8>, nonce: span<view ui
  * Use separate buffers, a 16- or 32-byte key and a 12-byte nonce unique to this key. Reserve
  * exactly `plaintext.length + 16` bytes in `dst`. Invalid sizes return `false` without writing.
  */
-nodiscard fun aes_gcm_seal(dst: span<uint8>, key: span<view uint8>, nonce: span<view uint8>,
-                           aad: span<view uint8>, plaintext: span<view uint8>): bool =
+nodiscard fun aes_gcm_seal(dst: span<byte>, key: span<view byte>, nonce: span<view byte>,
+                           aad: span<view byte>, plaintext: span<view byte>): bool =
     process(dst, key, nonce, aad, plaintext, false)
 
 /**
@@ -205,6 +206,6 @@ nodiscard fun aes_gcm_seal(dst: span<uint8>, key: span<view uint8>, nonce: span<
  * **Returns** `false` on an invalid length or authentication failure, leaving `dst` unchanged.
  * Only use the output on `true`.
  */
-nodiscard fun aes_gcm_open(dst: span<uint8>, key: span<view uint8>, nonce: span<view uint8>,
-                           aad: span<view uint8>, sealed: span<view uint8>): bool =
+nodiscard fun aes_gcm_open(dst: span<byte>, key: span<view byte>, nonce: span<view byte>,
+                           aad: span<view byte>, sealed: span<view byte>): bool =
     process(dst, key, nonce, aad, sealed, true)

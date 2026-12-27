@@ -1,11 +1,12 @@
+[primitive]
 namespace std.cryptography.primitives.aes
 
 import std.memory
 import std.cryptography.primitives
 
 // FIPS 197. Multiplication modulo x^8 + x^4 + x^3 + x + 1.
-private constant_time fun twice(x: uint8): uint8 =
-    (x << 1) ^ ((0 as uint8 - (x >> 7)) & 0x1b)
+private constant_time fun twice(x: byte): byte =
+    (x << 1) ^ ((0 as byte - (x >> 7)) & 0x1b)
 
 // Eight independent bytes per word. The high bit in each lane prevents
 // borrows between bytes when expanding a low bit to an all-ones mask.
@@ -63,10 +64,10 @@ private constant_time fun undo_substitute(x: uint64): uint64 {
 
 private fun sub_word(word: uint32): uint32 = substitute(word as uint64) as uint32
 
-private fun expand(keys: span<uint8>, key: span<view uint8>) {
+private fun expand(keys: span<byte>, key: span<view byte>) {
     val n = key.length
     for (var i: usize = 0; i < n; i += 1) keys[i] = key[i]
-    var rc: uint8 = 1
+    var rc: byte = 1
     for (var i = n; i < keys.length; i += 4) {
         var word: uint32 = 0
         for (var j: usize = 0; j < 4; j += 1) word |= keys[i - 4 + j] as uint32 << (8 * j)
@@ -74,11 +75,11 @@ private fun expand(keys: span<uint8>, key: span<view uint8>) {
             word = sub_word((word >> 8) | (word << 24)) ^ rc as uint32
             rc = twice(rc)
         } else if (n == 32 && i % n == 16) word = sub_word(word)
-        for (var j: usize = 0; j < 4; j += 1) keys[i + j] = keys[i - n + j] ^ (word >> (8 * j)) as uint8
+        for (var j: usize = 0; j < 4; j += 1) keys[i + j] = keys[i - n + j] ^ (word >> (8 * j)) as byte
     }
 }
 
-private fun mix(s: span<uint8>, decrypt: bool) {
+private fun mix(s: span<byte>, decrypt: bool) {
     for (var i: usize = 0; i < 16; i += 4) {
         var a = s[i]
         var b = s[i + 1]
@@ -103,12 +104,12 @@ private fun mix(s: span<uint8>, decrypt: bool) {
 
 // The schedule is shared across all blocks of a record. Keep the raw
 // block operation private so both entry points check sizes before writing.
-private fun transform(dst: span<uint8>, keys: span<view uint8>, src: span<view uint8>, decrypt: bool) {
+private fun transform(dst: span<byte>, keys: span<view byte>, src: span<view byte>, decrypt: bool) {
     val rounds = keys.length / 16 - 1
-    var state: uint8[16] = {}
-    var shifted: uint8[16] = {}
-    val s = span<uint8>(state)
-    val tmp = span<uint8>(shifted)
+    var state: byte[16] = {}
+    var shifted: byte[16] = {}
+    val s = span<byte>(state)
+    val tmp = span<byte>(shifted)
     var start: usize = 0
     if (decrypt) start = 16 * rounds
     for (var i: usize = 0; i < 16; i += 1) s[i] = src[i] ^ keys[start + i]
@@ -125,7 +126,7 @@ private fun transform(dst: span<uint8>, keys: span<view uint8>, src: span<view u
             }
             if (decrypt) word = undo_substitute(word)
             else word = substitute(word)
-            for (var j: usize = 0; j < 8; j += 1) tmp[base + j] = (word >> (8 * j)) as uint8
+            for (var j: usize = 0; j < 8; j += 1) tmp[base + j] = (word >> (8 * j)) as byte
         }
         if (!decrypt && r != rounds) mix(tmp, false)
         for (var i: usize = 0; i < 16; i += 1) s[i] = tmp[i] ^ keys[offset + i]
@@ -136,14 +137,14 @@ private fun transform(dst: span<uint8>, keys: span<view uint8>, src: span<view u
     secure_zero(s)
 }
 
-private fun block(dst: span<uint8>, key: span<view uint8>, src: span<view uint8>, decrypt: bool): bool {
+private fun block(dst: span<byte>, key: span<view byte>, src: span<view byte>, decrypt: bool): bool {
     if (key.length != 16 && key.length != 24 && key.length != 32) return false
     if (dst.length < 16 || src.length != 16) return false
-    var expanded: uint8[240] = {}
+    var expanded: byte[240] = {}
     val size = 16 * (key.length / 4 + 7)
-    val keys = span<uint8>(expanded).subspan(0, size)
+    val keys = span<byte>(expanded).subspan(0, size)
     expand(keys, key)
-    transform(dst, span<view uint8>(expanded).subspan(0, size), src, decrypt)
+    transform(dst, span<view byte>(expanded).subspan(0, size), src, decrypt)
     secure_zero(keys)
     return true
 }
@@ -154,7 +155,7 @@ private fun block(dst: span<uint8>, key: span<view uint8>, src: span<view uint8>
  * A 16-, 24- or 32-byte key requires exactly 176, 208 or 240 bytes in `schedule`, respectively.
  * Invalid lengths return `false`. Wipe the schedule when finished.
  */
-nodiscard fun aes_expand_key(schedule: span<uint8>, key: span<view uint8>): bool {
+nodiscard fun aes_expand_key(schedule: span<byte>, key: span<view byte>): bool {
     if (key.length != 16 && key.length != 24 && key.length != 32) return false
     if (schedule.length != 16 * (key.length / 4 + 7)) return false
     expand(schedule, key)
@@ -167,7 +168,7 @@ nodiscard fun aes_expand_key(schedule: span<uint8>, key: span<view uint8>): bool
  * Input and output may share a 16-byte buffer. Store the schedule separately. Invalid lengths
  * return `false` without writing.
  */
-nodiscard fun aes_encrypt_expanded(dst: span<uint8>, schedule: span<view uint8>, src: span<view uint8>): bool {
+nodiscard fun aes_encrypt_expanded(dst: span<byte>, schedule: span<view byte>, src: span<view byte>): bool {
     if (schedule.length != 176 && schedule.length != 208 && schedule.length != 240) return false
     if (dst.length < 16 || src.length != 16) return false
     transform(dst, schedule, src, false)
@@ -180,7 +181,7 @@ nodiscard fun aes_encrypt_expanded(dst: span<uint8>, schedule: span<view uint8>,
  * **Returns** `true` after writing 16 bytes. A short destination or an invalid input or key
  * length returns `false` without writing.
  */
-nodiscard fun aes_encrypt_block(dst: span<uint8>, key: span<view uint8>, src: span<view uint8>): bool =
+nodiscard fun aes_encrypt_block(dst: span<byte>, key: span<view byte>, src: span<view byte>): bool =
     block(dst, key, src, false)
 
 /**
@@ -189,5 +190,5 @@ nodiscard fun aes_encrypt_block(dst: span<uint8>, key: span<view uint8>, src: sp
  * **Returns** `true` after writing 16 bytes. A short destination or an invalid input or key
  * length returns `false` without writing.
  */
-nodiscard fun aes_decrypt_block(dst: span<uint8>, key: span<view uint8>, src: span<view uint8>): bool =
+nodiscard fun aes_decrypt_block(dst: span<byte>, key: span<view byte>, src: span<view byte>): bool =
     block(dst, key, src, true)

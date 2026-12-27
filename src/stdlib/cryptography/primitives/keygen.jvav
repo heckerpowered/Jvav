@@ -1,4 +1,5 @@
 // jvav:target hosted
+[primitive]
 namespace std.cryptography.primitives.keygen
 
 import std.memory
@@ -13,26 +14,26 @@ import std.cryptography.primitives.x25519
  *
  * X25519 operations clamp the private bytes when reading them.
  */
-nodiscard fun x25519_keygen(pk: span<uint8>, private_key: span<uint8>): bool {
+nodiscard fun x25519_keygen(pk: span<byte>, private_key: span<byte>): bool {
     if (pk.length != 32 || private_key.length != 32) return false
-    var raw: uint8[32] = {}
-    if (!secure_random(span<uint8>(raw))) return false
-    x25519_public_key(pk, span<view uint8>(raw))
+    var raw: byte[32] = {}
+    if (!secure_random(span<byte>(raw))) return false
+    x25519_public_key(pk, span<view byte>(raw))
     for (var i: usize = 0; i < 32; i += 1) private_key[i] = raw[i]
-    secure_zero(span<uint8>(raw))
+    secure_zero(span<byte>(raw))
     return true
 }
 
-private fun generate(pk: span<uint8>, private_key: span<uint8>, size: usize): bool {
+private fun generate(pk: span<byte>, private_key: span<byte>, size: usize): bool {
     if (pk.length != 1 + 2 * size || private_key.length != size) return false
-    var raw: uint8[66] = {}
-    val bytes = span<uint8>(raw).subspan(0, size)
+    var raw: byte[66] = {}
+    val bytes = span<byte>(raw).subspan(0, size)
     // The public key operations check 1 <= scalar < order before writing.
     // Bound retries in case a faulty provider keeps returning invalid keys.
     for (var attempt = 0; attempt < 16; attempt += 1) {
         if (!secure_random(bytes)) return false
         if (size == 66) bytes[0] &= 1
-        val scalar = span<view uint8>(raw).subspan(0, size)
+        val scalar = span<view byte>(raw).subspan(0, size)
         var ok = false
         if (size == 32) ok = p256_public_key(pk, scalar)
         else if (size == 48) ok = p384_public_key(pk, scalar)
@@ -54,7 +55,7 @@ private fun generate(pk: span<uint8>, private_key: span<uint8>, size: usize): bo
  * Invalid lengths, system errors or 16 rejected samples return `false` without changing either
  * buffer.
  */
-nodiscard fun p256_keygen(pk: span<uint8>, private_key: span<uint8>): bool = generate(pk, private_key, 32)
+nodiscard fun p256_keygen(pk: span<byte>, private_key: span<byte>): bool = generate(pk, private_key, 32)
 /**
  * Generates an ephemeral P-384 key pair. Provide separate buffers of 97 bytes for the public key
  * and 48 bytes for the private key.
@@ -62,7 +63,7 @@ nodiscard fun p256_keygen(pk: span<uint8>, private_key: span<uint8>): bool = gen
  * Invalid lengths, system errors or 16 rejected samples return `false` without changing either
  * buffer.
  */
-nodiscard fun p384_keygen(pk: span<uint8>, private_key: span<uint8>): bool = generate(pk, private_key, 48)
+nodiscard fun p384_keygen(pk: span<byte>, private_key: span<byte>): bool = generate(pk, private_key, 48)
 /**
  * Generates an ephemeral P-521 key pair. Provide separate buffers of 133 bytes for the public key
  * and 66 bytes for the private key.
@@ -70,4 +71,4 @@ nodiscard fun p384_keygen(pk: span<uint8>, private_key: span<uint8>): bool = gen
  * Invalid lengths, system errors or 16 rejected samples return `false` without changing either
  * buffer.
  */
-nodiscard fun p521_keygen(pk: span<uint8>, private_key: span<uint8>): bool = generate(pk, private_key, 66)
+nodiscard fun p521_keygen(pk: span<byte>, private_key: span<byte>): bool = generate(pk, private_key, 66)

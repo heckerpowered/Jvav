@@ -1,12 +1,13 @@
 // jvav:target hosted
 namespace std.cryptography
 
+import std.memory.buffer
 import std.cryptography.primitives.x25519
 
 /** Returns the 32-byte public key. Throws invalid_key for a malformed private key. */
-nodiscard fun x25519.public_key(): crypto_bytes {
+nodiscard fun x25519.public_key(): byte[] {
     if (this.private_key.size() != 32) throw crypto_error.invalid_key
-    val result = crypto_bytes.create(32)
+    val result = byte[](32)
     x25519_public_key(result.writable, this.private_key.bytes)
     return result
 }
@@ -15,9 +16,9 @@ nodiscard fun x25519.public_key(): crypto_bytes {
  * Returns 32 bytes for the protocol's key derivation function.
  * Throws invalid_key for a wrong key size or an all-zero shared secret.
  */
-nodiscard fun x25519.derive_raw_secret(peer_public_key: crypto_bytes): crypto_bytes {
+nodiscard fun x25519.derive_raw_secret(peer_public_key: view byte[]): secret_bytes {
     if (this.private_key.size() != 32 || peer_public_key.size() != 32) throw crypto_error.invalid_key
-    val result = crypto_bytes.create(32)
+    val result = secret_bytes.create(32)
     if (!x25519_shared_secret(result.writable, this.private_key.bytes, peer_public_key.bytes)) throw crypto_error.invalid_key
     return result
 }

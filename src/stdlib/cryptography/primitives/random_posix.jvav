@@ -1,13 +1,14 @@
 // jvav:target desktop_posix
+[primitive]
 namespace std.cryptography.primitives.random.device
 
 /** Fills a writable buffer with up to 256 bytes of system entropy. Zero indicates success. */
-extern "C" unsafe fun getentropy(buffer: uint8*, length: usize): int
+extern "C" unsafe fun getentropy(buffer: byte*, length: usize): int
 
 /**
  * Requests one chunk of random bytes from the system and returns `true` on success. Supply
  * writable space for `length` bytes, at most 256 per call.
  */
-unsafe fun random_chunk(dst: uint8*, length: usize): bool {
+unsafe fun random_chunk(dst: byte*, length: usize): bool {
     unsafe { return getentropy(dst, length) == 0 }
 }

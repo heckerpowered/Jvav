@@ -1,3 +1,4 @@
+[primitive]
 namespace std.cryptography.primitives.x509
 
 import std.memory
@@ -23,7 +24,7 @@ enum x509_status {
  * Checks a parsed subjectAltName against an ASCII reference DNS name, or a 4- or 16-byte
  * network-order IP address when ip is true. There is no Common Name fallback.
  */
-nodiscard fun x509_matches(data: span<view uint8>, cert: view x509_certificate, reference: span<view uint8>, ip: bool): bool {
+nodiscard fun x509_matches(data: span<view byte>, cert: view x509_certificate, reference: span<view byte>, ip: bool): bool {
     if (!cert.valid || !cert.names.fits(data.length)) return false
     if (ip && reference.length != 4 && reference.length != 16) return false
     var names = wire_reader(data, cert.names.start, cert.names.end(), true)
@@ -43,7 +44,7 @@ private fun check_authority(cert: view x509_certificate, now: int64, below: usiz
     return x509_status.success
 }
 
-private fun signed_by(chain: span<view uint8>, child: view x509_certificate, issuer: span<view uint8>, parent: view x509_certificate): bool {
+private fun signed_by(chain: span<view byte>, child: view x509_certificate, issuer: span<view byte>, parent: view x509_certificate): bool {
     val key = issuer.subspan(parent.spki.start, parent.spki.length)
     val message = chain.subspan(child.tbs.start, child.tbs.length)
     val signature = chain.subspan(child.signature.start, child.signature.length)
@@ -53,7 +54,7 @@ private fun signed_by(chain: span<view uint8>, child: view x509_certificate, iss
 // A cross-signed copy of a local CA can end the chain. The child signature has
 // already been checked with this exact SPKI. Apply the local anchor's constraints
 // to the path below it, without counting the extra copy as an intermediate.
-private fun check_anchor(chain: span<view uint8>, last: view x509_certificate, roots: span<view uint8>, now: int64, below: usize, below_last: usize): x509_status {
+private fun check_anchor(chain: span<view byte>, last: view x509_certificate, roots: span<view byte>, now: int64, below: usize, below_last: usize): x509_status {
     var anchors = wire_reader(roots, 0, roots.length, true)
     var failure = x509_status.unknown_ca
     while (anchors.remaining() != 0) {
@@ -91,7 +92,7 @@ private fun check_anchor(chain: span<view uint8>, last: view x509_certificate, r
  * 16 peer certificates, checks CA path lengths and key purposes, and does no network fetching,
  * path discovery or revocation checking. Inputs must stay unchanged throughout validation.
  */
-nodiscard fun x509_verify_chain(chain: span<view uint8>, roots: span<view uint8>, reference: span<view uint8>, ip: bool, now: int64): x509_status {
+nodiscard fun x509_verify_chain(chain: span<view byte>, roots: span<view byte>, reference: span<view byte>, ip: bool, now: int64): x509_status {
     var current = x509_read(chain, 0)
     if (!current.valid) return x509_status.malformed
     if (now < current.not_before || now > current.not_after) return x509_status.invalid_time

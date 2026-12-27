@@ -1,3 +1,4 @@
+[primitive]
 namespace std.cryptography.primitives.hmac
 
 import std.cryptography.primitives
@@ -15,7 +16,7 @@ struct hmac_state<T> {
     var outer: sha2_state<T>
 
     /** Adds `data` to the message covered by the authentication tag. */
-    mut fun update(data: span<view uint8>) {
+    mut fun update(data: span<view byte>) {
         this.inner.update(data)
     }
 
@@ -23,14 +24,14 @@ struct hmac_state<T> {
      * Writes a full authentication tag to `dst` without consuming the state. Reserve at least
      * `inner.digest_size` bytes.
      */
-    view fun digest(dst: span<uint8>) {
-        var tag: uint8[64] = {}
-        this.inner.digest(span<uint8>(tag))
+    view fun digest(dst: span<byte>) {
+        var tag: byte[64] = {}
+        this.inner.digest(span<byte>(tag))
         var result = this.outer
-        result.update(span<view uint8>(tag).subspan(0, this.inner.digest_size))
+        result.update(span<view byte>(tag).subspan(0, this.inner.digest_size))
         result.digest(dst)
         result.clear()
-        secure_zero(span<uint8>(tag))
+        secure_zero(span<byte>(tag))
     }
 
     /** Wipes the inner and outer keyed hashes. Discard the state after clearing it. */
@@ -40,10 +41,10 @@ struct hmac_state<T> {
     }
 }
 
-private fun keyed<T>(initial: sha2_state<T>, key: span<view uint8>): hmac_state<T> {
+private fun keyed<T>(initial: sha2_state<T>, key: span<view byte>): hmac_state<T> {
     val rate = 16 * sizeof(T) as usize
-    var pad: uint8[128] = {}
-    val block = span<uint8>(pad).subspan(0, rate)
+    var pad: byte[128] = {}
+    val block = span<byte>(pad).subspan(0, rate)
     if (key.length > rate) {
         var long_key = initial
         long_key.update(key)
@@ -55,9 +56,9 @@ private fun keyed<T>(initial: sha2_state<T>, key: span<view uint8>): hmac_state<
     var inner = initial
     var outer = initial
     for (var i: usize = 0; i < rate; i += 1) block[i] ^= 0x36
-    inner.update(span<view uint8>(pad).subspan(0, rate))
+    inner.update(span<view byte>(pad).subspan(0, rate))
     for (var i: usize = 0; i < rate; i += 1) block[i] ^= 0x36 ^ 0x5c
-    outer.update(span<view uint8>(pad).subspan(0, rate))
+    outer.update(span<view byte>(pad).subspan(0, rate))
     secure_zero(block)
     return hmac_state<T>(inner, outer)
 }
@@ -66,23 +67,23 @@ private fun keyed<T>(initial: sha2_state<T>, key: span<view uint8>): hmac_state<
  * Creates an HMAC-SHA-256 state for `key`. Use `update` to supply message parts and `digest` to
  * write a 32-byte tag.
  */
-fun hmac_sha256_init(key: span<view uint8>): hmac_state<uint32> = keyed<uint32>(sha256_init(), key)
+fun hmac_sha256_init(key: span<view byte>): hmac_state<uint32> = keyed<uint32>(sha256_init(), key)
 /**
  * Creates an HMAC-SHA-384 state for `key`. Use `update` to supply message parts and `digest` to
  * write a 48-byte tag.
  */
-fun hmac_sha384_init(key: span<view uint8>): hmac_state<uint64> = keyed<uint64>(sha384_init(), key)
+fun hmac_sha384_init(key: span<view byte>): hmac_state<uint64> = keyed<uint64>(sha384_init(), key)
 /**
  * Creates an HMAC-SHA-512 state for `key`. Use `update` to supply message parts and `digest` to
  * write a 64-byte tag.
  */
-fun hmac_sha512_init(key: span<view uint8>): hmac_state<uint64> = keyed<uint64>(sha512_init(), key)
+fun hmac_sha512_init(key: span<view byte>): hmac_state<uint64> = keyed<uint64>(sha512_init(), key)
 
 /**
  * Computes the 32-byte HMAC-SHA-256 tag for `data` with `key`. Provide at least 32 writable bytes
  * in `dst`.
  */
-fun hmac_sha256(dst: span<uint8>, key: span<view uint8>, data: span<view uint8>) {
+fun hmac_sha256(dst: span<byte>, key: span<view byte>, data: span<view byte>) {
     var ctx = hmac_sha256_init(key)
     ctx.update(data)
     ctx.digest(dst)
@@ -93,7 +94,7 @@ fun hmac_sha256(dst: span<uint8>, key: span<view uint8>, data: span<view uint8>)
  * Computes the 48-byte HMAC-SHA-384 tag for `data` with `key`. Provide at least 48 writable bytes
  * in `dst`.
  */
-fun hmac_sha384(dst: span<uint8>, key: span<view uint8>, data: span<view uint8>) {
+fun hmac_sha384(dst: span<byte>, key: span<view byte>, data: span<view byte>) {
     var ctx = hmac_sha384_init(key)
     ctx.update(data)
     ctx.digest(dst)
@@ -104,7 +105,7 @@ fun hmac_sha384(dst: span<uint8>, key: span<view uint8>, data: span<view uint8>)
  * Computes the 64-byte HMAC-SHA-512 tag for `data` with `key`. Provide at least 64 writable bytes
  * in `dst`.
  */
-fun hmac_sha512(dst: span<uint8>, key: span<view uint8>, data: span<view uint8>) {
+fun hmac_sha512(dst: span<byte>, key: span<view byte>, data: span<view byte>) {
     var ctx = hmac_sha512_init(key)
     ctx.update(data)
     ctx.digest(dst)

@@ -4,7 +4,7 @@ For application code, [`std.cryptography`](../README.md) accepts text and binary
 
 These native Jvav modules implement the building blocks for HTTPS over [TLS 1.3](https://www.rfc-editor.org/rfc/rfc9846.html). For handshake messages, record state and certificate processing see [`std.network.tls`](../../network/tls/README.md). The implementations are experimental. They have functional tests and selected `constant_time` checks. They have no end-to-end timing proof, independent security audit or certification.
 
-Import `std.memory` to construct spans. All sizes below are in bytes. Use `span<uint8>` for destinations and `span<view uint8>` for inputs. Supply separate, live buffers. Check every boolean or status before consuming an output. Use `std.cryptography.primitives.secure_zero` on sensitive buffers once their contents are no longer needed. Copies in registers or other storage can survive.
+Import `std.memory` to construct spans. All sizes below are in bytes. Use `span<byte>` for destinations and `span<view byte>` for inputs. Supply separate, live buffers. Check every boolean or status before consuming an output. Use `std.cryptography.primitives.secure_zero` on sensitive buffers once their contents are no longer needed. Copies in registers or other storage can survive.
 
 ## Record protection
 
@@ -28,11 +28,10 @@ import std.memory
 import std.cryptography.primitives.tls13
 import std.cryptography.primitives.aes_gcm
 
-nodiscard fun seal_record(dst: span<uint8>, key: span<view uint8>, iv: span<view uint8>,
-                          sequence: uint64, header: span<view uint8>, inner: span<view uint8>): bool {
-    var nonce: uint8[12] = {}
-    if (header.length != 5 || !tls13_record_nonce(span<uint8>(nonce), iv, sequence)) return false
-    return aes_gcm_seal(dst, key, span<view uint8>(nonce), header, inner)
+nodiscard fun seal_record(dst: span<byte>, key: span<view byte>, iv: span<view byte>, sequence: uint64, header: span<view byte>, inner: span<view byte>): bool {
+    var nonce: byte[12] = {}
+    if (header.length != 5 || !tls13_record_nonce(span<byte>(nonce), iv, sequence)) return false
+    return aes_gcm_seal(dst, key, span<view byte>(nonce), header, inner)
 }
 ```
 
@@ -46,7 +45,7 @@ For a running transcript, feed the encoded handshake messages in protocol order,
 import std.memory
 import std.cryptography.primitives.sha2
 
-fun hello_hash(dst: span<uint8>, client: span<view uint8>, server: span<view uint8>) {
+fun hello_hash(dst: span<byte>, client: span<view byte>, server: span<view byte>) {
     var transcript = sha256_init()
     transcript.update(client)
     transcript.update(server)
@@ -76,7 +75,7 @@ Use [`std.cryptography.primitives.tls13`](tls13.jvav) for the [TLS key schedule]
 
 ## Randomness and key exchange
 
-[`std.cryptography.primitives.random`](random.jvav) provides `secure_random(dst)` on hosted targets. It uses [getentropy](https://man7.org/linux/man-pages/man3/getentropy.3.html) on macOS and Linux with a compatible libc, and [BCryptGenRandom](https://learn.microsoft.com/en-us/windows/win32/api/bcrypt/nf-bcrypt-bcryptgenrandom) on Windows. Link `Bcrypt.lib` on Windows. A source failure clears the destination and returns `false`. Do not continue with the zeroed bytes or fall back to `std.math.random`.
+[`std.cryptography.primitives.random`](random.jvav) provides `secure_random(dst)` on hosted targets. It uses [getentropy](https://man7.org/linux/man-pages/man3/getentropy.3.html) on Linux with a compatible libc, `CCRandomGenerateBytes` from CommonCrypto on macOS, `arc4random_buf` on iOS and Android, and [BCryptGenRandom](https://learn.microsoft.com/en-us/windows/win32/api/bcrypt/nf-bcrypt-bcryptgenrandom) on Windows. Link `Bcrypt.lib` on Windows. A source failure clears the destination and returns `false`. Do not continue with the zeroed bytes or fall back to `std.math.random`.
 
 Use [`std.cryptography.primitives.keygen`](keygen.jvav) for fresh ephemeral key pairs on hosted targets. Keep the private output secret and never reuse it across handshakes. Generation returns `false` without writing either output on a size or source failure, including 16 consecutive invalid NIST scalars.
 
@@ -155,13 +154,16 @@ Hosted LLVM builds with SIMD enabled select CPU-specific implementations of priv
 | ChaCha20 | Scalar rounds and NEON groups | SSE2 |
 | Poly1305 and combined ChaCha20-Poly1305 encryption | Integer multiplication and NEON with DIT | Portable |
 | X25519 and Ed25519 | Integer multiplication with DIT | Portable |
+| ECDH on P-256, P-384 and P-521 | Integer multiplication with DIT | Portable |
 | ECDSA verification on P-256, P-384 and P-521 | MUL, UMULH, ADDS, ADC | MUL, ADD, ADC |
 
 For AES-GCM, [the native path](../../../mamba/src/code_generation/llvm/crypto.cpp) uses separate checks for counter encryption and GHASH. AArch64 processes eight blocks per group and can interleave encryption and authentication when AES, PMULL and SHA3 are all available. The x86-64 kernels process four blocks at a time. AAD and ciphertext are padded independently. Both AES-GCM and ChaCha20-Poly1305 authenticate the entire ciphertext before writing plaintext.
 
 The [ECDSA verification kernels](../../../mamba/src/code_generation/llvm/big_integer.cpp) use 64-bit integer instructions. The public curve selects the field representation. P-256 and P-384 use Montgomery multiplication. P-521 uses ordinary residues and folds high bits at bit 521. Private scalar operations do not call these kernels.
 
-On little-endian AArch64 Apple and Linux targets, [25519](../../../mamba/src/code_generation/llvm/curve25519.cpp) and [integer MAC and scalar kernels](../../../mamba/src/code_generation/llvm/crypto_integer.cpp) require data-independent timing (DIT). When the OS reports support, the dispatcher saves the caller's DIT state, enables DIT with barriers and restores the saved state on return. See [Apple's DIT guidance](https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms#Enable-DIT-for-constant-time-cryptographic-operations). Fixed-base multiplication scans every candidate in each public row of the [generated table](../../../mamba/tools/curve25519_table.py). The compiler applies its IR and machine-instruction checks to these guarded kernels. Other native specializations, including AES and SHA, are separate from the functions marked `constant_time`.
+For ECDH on P-256, P-384 and P-521, the [field product](../../../mamba/src/code_generation/llvm/big_integer.cpp) uses the same fixed radix as the [Jvav implementation](nist.jvav). Scalar validation, peer point validation, reduction and point operations stay in Jvav. The ECDSA verification kernels operate on public inputs only.
+
+On little-endian AArch64 Apple and Linux targets, the ECDH field product, [25519](../../../mamba/src/code_generation/llvm/curve25519.cpp) and [integer MAC and scalar kernels](../../../mamba/src/code_generation/llvm/crypto_integer.cpp) require data-independent timing (DIT). When the OS reports support, the dispatcher saves the caller's DIT state, enables DIT with barriers and restores the saved state on return. See [Apple's DIT guidance](https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms#Enable-DIT-for-constant-time-cryptographic-operations). Fixed-base multiplication scans every candidate in each public row of the [generated table](../../../mamba/tools/curve25519_table.py). The compiler applies its IR and machine-instruction checks to these guarded kernels. Other native specializations, including AES and SHA, are separate from the functions marked `constant_time`.
 
 Use `--no-simd` to compile without these specializations. Freestanding builds also use the portable code. Public APIs perform length checks before entering the kernels.
 

@@ -1,3 +1,4 @@
+[primitive]
 namespace std.cryptography.primitives.chacha20_poly1305
 
 import std.memory
@@ -6,24 +7,24 @@ import std.cryptography.primitives.chacha20
 import std.cryptography.primitives.poly1305
 
 // Counter zero is reserved for the one-time Poly1305 key.
-private fun authenticate(tag: span<uint8>, key: span<view uint8>, nonce: span<view uint8>,
-                         aad: span<view uint8>, ciphertext: span<view uint8>): bool {
-    var first: uint8[64] = {}
-    if (!chacha20_block(span<uint8>(first), key, nonce, 0)) return false
-    val ok = poly1305_aead_tag(tag, span<view uint8>(first).subspan(0, 32), aad, ciphertext)
-    secure_zero(span<uint8>(first))
+private fun authenticate(tag: span<byte>, key: span<view byte>, nonce: span<view byte>,
+                         aad: span<view byte>, ciphertext: span<view byte>): bool {
+    var first: byte[64] = {}
+    if (!chacha20_block(span<byte>(first), key, nonce, 0)) return false
+    val ok = poly1305_aead_tag(tag, span<view byte>(first).subspan(0, 32), aad, ciphertext)
+    secure_zero(span<byte>(first))
     return ok
 }
 
 // The first group and any partial tail have already been encrypted.
 // The native path authenticates each completed group while generating
 // the next. Both implementations cover the same AAD, ciphertext and lengths.
-private fun seal_groups(dst: span<uint8>, key: span<view uint8>, nonce: span<view uint8>,
-                        aad: span<view uint8>, groups: span<view uint8>, mac_key: span<view uint8>): bool {
+private fun seal_groups(dst: span<byte>, key: span<view byte>, nonce: span<view byte>,
+                        aad: span<view byte>, groups: span<view byte>, mac_key: span<view byte>): bool {
     if (!chacha20_xor(dst.subspan(512, groups.length), key, nonce, 9, groups)) return false
     val n = dst.length - 16
     unsafe {
-        return poly1305_aead_tag(dst.subspan(n, 16), mac_key, aad, span<view uint8>(dst.data, n))
+        return poly1305_aead_tag(dst.subspan(n, 16), mac_key, aad, span<view byte>(dst.data, n))
     }
 }
 
@@ -34,25 +35,25 @@ private fun seal_groups(dst: span<uint8>, key: span<view uint8>, nonce: span<vie
  * Use separate buffers, a 32-byte key and a 12-byte nonce unique to this key. Reserve exactly
  * `plaintext.length + 16` bytes in `dst`. Invalid sizes return `false` without writing.
  */
-nodiscard fun chacha20_poly1305_seal(dst: span<uint8>, key: span<view uint8>, nonce: span<view uint8>,
-                                     aad: span<view uint8>, plaintext: span<view uint8>): bool {
+nodiscard fun chacha20_poly1305_seal(dst: span<byte>, key: span<view byte>, nonce: span<view byte>,
+                                     aad: span<view byte>, plaintext: span<view byte>): bool {
     if (dst.length < 16 || dst.length - 16 != plaintext.length) return false
     val n = plaintext.length
     if (n as uint64 > 0xffffffff as uint64 * 64) return false
     if (n < 1024) {
         if (!chacha20_xor(dst.subspan(0, n), key, nonce, 1, plaintext)) return false
         unsafe {
-            return authenticate(dst.subspan(n, 16), key, nonce, aad, span<view uint8>(dst.data, n))
+            return authenticate(dst.subspan(n, 16), key, nonce, aad, span<view byte>(dst.data, n))
         }
     }
     val end = n - n % 512
     if (!chacha20_xor(dst.subspan(0, 512), key, nonce, 1, plaintext.subspan(0, 512))) return false
     if (end < n && !chacha20_xor(dst.subspan(end, n - end), key, nonce, 1 + (end >> 6) as uint32,
                                  plaintext.subspan(end, n - end))) return false
-    var first: uint8[64] = {}
-    if (!chacha20_block(span<uint8>(first), key, nonce, 0)) return false
-    val ok = seal_groups(dst, key, nonce, aad, plaintext.subspan(512, end - 512), span<view uint8>(first).subspan(0, 32))
-    secure_zero(span<uint8>(first))
+    var first: byte[64] = {}
+    if (!chacha20_block(span<byte>(first), key, nonce, 0)) return false
+    val ok = seal_groups(dst, key, nonce, aad, plaintext.subspan(512, end - 512), span<view byte>(first).subspan(0, 32))
+    secure_zero(span<byte>(first))
     return ok
 }
 
@@ -65,13 +66,13 @@ nodiscard fun chacha20_poly1305_seal(dst: span<uint8>, key: span<view uint8>, no
  * **Returns** `false` on an invalid length or authentication failure, leaving `dst` unchanged.
  * Only use the output on `true`.
  */
-nodiscard fun chacha20_poly1305_open(dst: span<uint8>, key: span<view uint8>, nonce: span<view uint8>,
-                                     aad: span<view uint8>, sealed: span<view uint8>): bool {
+nodiscard fun chacha20_poly1305_open(dst: span<byte>, key: span<view byte>, nonce: span<view byte>,
+                                     aad: span<view byte>, sealed: span<view byte>): bool {
     if (sealed.length < 16 || sealed.length - 16 != dst.length) return false
     if (dst.length as uint64 > 0xffffffff as uint64 * 64) return false
     val ciphertext = sealed.subspan(0, dst.length)
-    var tag: uint8[16] = {}
-    if (!authenticate(span<uint8>(tag), key, nonce, aad, ciphertext)) return false
-    if (!constant_time_equal(span<view uint8>(tag), sealed.subspan(dst.length, 16))) return false
+    var tag: byte[16] = {}
+    if (!authenticate(span<byte>(tag), key, nonce, aad, ciphertext)) return false
+    if (!constant_time_equal(span<view byte>(tag), sealed.subspan(dst.length, 16))) return false
     return chacha20_xor(dst, key, nonce, 1, ciphertext)
 }

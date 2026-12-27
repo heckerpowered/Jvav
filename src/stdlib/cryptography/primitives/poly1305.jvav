@@ -1,3 +1,4 @@
+[primitive]
 namespace std.cryptography.primitives.poly1305
 
 import std.memory
@@ -61,7 +62,7 @@ private constant_time fun normalize(h: poly1305_number, add: uint64): poly1305_n
     return poly1305_number(a & mask, b & mask, c & mask, d & mask, e)
 }
 
-private constant_time fun finish(tag: span<uint8>, h: poly1305_number, key: span<view uint8>) {
+private constant_time fun finish(tag: span<byte>, h: poly1305_number, key: span<view byte>) {
     // If h + 5 crosses 2^130, adding 5 and dropping that bit subtracts p.
     val trial = normalize(h, 5)
     val v = normalize(h, times_five(trial.e >> 26))
@@ -69,18 +70,18 @@ private constant_time fun finish(tag: span<uint8>, h: poly1305_number, key: span
     val hi = (v.c >> 12) | (v.d << 14) | (v.e << 40)
     var carry: uint32 = 0
     for (var i: usize = 0; i < 8; i += 1) {
-        carry += (lo >> (8 * i)) as uint8 as uint32 + key[16 + i] as uint32
-        tag[i] = carry as uint8
+        carry += (lo >> (8 * i)) as byte as uint32 + key[16 + i] as uint32
+        tag[i] = carry as byte
         carry >>= 8
     }
     for (var i: usize = 0; i < 8; i += 1) {
-        carry += (hi >> (8 * i)) as uint8 as uint32 + key[24 + i] as uint32
-        tag[8 + i] = carry as uint8
+        carry += (hi >> (8 * i)) as byte as uint32 + key[24 + i] as uint32
+        tag[8 + i] = carry as byte
         carry >>= 8
     }
 }
 
-private constant_time fun clamped(key: span<view uint8>): poly1305_number {
+private constant_time fun clamped(key: span<view byte>): poly1305_number {
     var lo: uint64 = 0
     var hi: uint64 = 0
     for (var i: usize = 0; i < 8; i += 1) {
@@ -90,7 +91,7 @@ private constant_time fun clamped(key: span<view uint8>): poly1305_number {
     return decode(lo & 0x0ffffffc0fffffff, hi & 0x0ffffffc0ffffffc, 0)
 }
 
-private fun absorb_bytes(start: poly1305_number, r: poly1305_number, src: span<view uint8>, padded: bool): poly1305_number {
+private fun absorb_bytes(start: poly1305_number, r: poly1305_number, src: span<view byte>, padded: bool): poly1305_number {
     var h = start
     var offset: usize = 0
     while (offset < src.length) {
@@ -118,10 +119,10 @@ private fun absorb_bytes(start: poly1305_number, r: poly1305_number, src: span<v
 
 // A complete block always includes the extra bit at position 128.
 // The last partial block depends on the protocol and stays in absorb_bytes.
-private fun full_blocks(start: poly1305_number, r: poly1305_number, src: span<view uint8>): poly1305_number =
+private fun full_blocks(start: poly1305_number, r: poly1305_number, src: span<view byte>): poly1305_number =
     absorb_bytes(start, r, src, true)
 
-private fun absorb(start: poly1305_number, r: poly1305_number, src: span<view uint8>, padded: bool): poly1305_number {
+private fun absorb(start: poly1305_number, r: poly1305_number, src: span<view byte>, padded: bool): poly1305_number {
     val n = src.length / 16 * 16
     if (n == 0) return absorb_bytes(start, r, src, padded)
     val h = full_blocks(start, r, src.subspan(0, n))
@@ -135,7 +136,7 @@ private fun absorb(start: poly1305_number, r: poly1305_number, src: span<view ui
  *
  * Invalid key or tag sizes return `false`. Never reuse a Poly1305 key.
  */
-nodiscard fun poly1305(tag: span<uint8>, key: span<view uint8>, message: span<view uint8>): bool {
+nodiscard fun poly1305(tag: span<byte>, key: span<view byte>, message: span<view byte>): bool {
     if (key.length != 32 || tag.length != 16) return false
     val h = absorb(poly1305_number(0, 0, 0, 0, 0), clamped(key), message, false)
     finish(tag, h, key)
@@ -144,7 +145,7 @@ nodiscard fun poly1305(tag: span<uint8>, key: span<view uint8>, message: span<vi
 
 // The caller has checked the key and tag sizes. Keep both padded
 // inputs and the final length block in a single accumulator.
-private fun aead_blocks(tag: span<uint8>, key: span<view uint8>, aad: span<view uint8>, ciphertext: span<view uint8>) {
+private fun aead_blocks(tag: span<byte>, key: span<view byte>, aad: span<view byte>, ciphertext: span<view byte>) {
     val r = clamped(key)
     val a = absorb(poly1305_number(0, 0, 0, 0, 0), r, aad, true)
     val h = absorb(a, r, ciphertext, true)
@@ -156,8 +157,8 @@ private fun aead_blocks(tag: span<uint8>, key: span<view uint8>, aad: span<view 
  * Computes a 16-byte Poly1305 tag over the associated data and ciphertext encoded as specified in
  * RFC 8439 §2.8. Supply a 32-byte one-time key.
  */
-nodiscard fun poly1305_aead_tag(tag: span<uint8>, key: span<view uint8>,
-                                aad: span<view uint8>, ciphertext: span<view uint8>): bool {
+nodiscard fun poly1305_aead_tag(tag: span<byte>, key: span<view byte>,
+                                aad: span<view byte>, ciphertext: span<view byte>): bool {
     if (key.length != 32 || tag.length != 16) return false
     aead_blocks(tag, key, aad, ciphertext)
     return true

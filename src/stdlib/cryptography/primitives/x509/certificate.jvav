@@ -1,3 +1,4 @@
+[primitive]
 namespace std.cryptography.primitives.x509
 
 import std.memory
@@ -142,14 +143,14 @@ private fun key_usage(cert: mut x509_certificate, value: mut wire_reader): bool 
 private fun extended_usage(cert: mut x509_certificate, value: mut wire_reader): bool {
     val seq = der_expect(value, 48)
     if (seq.length == 0) return false
-    val server: uint8[8] = {43, 6, 1, 5, 5, 7, 3, 1}
-    val any_usage: uint8[4] = {85, 29, 37, 0}
+    val server: byte[8] = {43, 6, 1, 5, 5, 7, 3, 1}
+    val any_usage: byte[4] = {85, 29, 37, 0}
     var body = wire_reader(value.data, seq.start, seq.end(), true)
     cert.server_auth = false
     while (body.remaining() != 0) {
         val oid = der_oid(body)
         val id = value.data.subspan(oid.start, oid.length)
-        if (wire_equal(id, span<view uint8>(server)) || wire_equal(id, span<view uint8>(any_usage))) cert.server_auth = true
+        if (wire_equal(id, span<view byte>(server)) || wire_equal(id, span<view byte>(any_usage))) cert.server_auth = true
     }
     return body.done()
 }
@@ -223,7 +224,7 @@ private fun read_extensions(cert: mut x509_certificate, r: mut wire_reader): boo
 }
 
 /** Reads one v3 DER certificate at offset. Check valid and use encoded.end() for the next offset in a DER bundle. */
-nodiscard fun x509_read(data: span<view uint8>, offset: usize): x509_certificate {
+nodiscard fun x509_read(data: span<view byte>, offset: usize): x509_certificate {
     val empty = wire_range(0, 0)
     var cert = x509_certificate(false, empty, empty, empty, empty, empty, empty, 0, 0, 0, empty, false, empty, empty, false, 0xffffffff, false, true, true, true)
     var input = wire_reader(data, offset, data.length, true)

@@ -1,3 +1,4 @@
+[primitive]
 namespace std.cryptography.primitives.sha3
 
 import std.memory
@@ -21,14 +22,14 @@ private val round_constants: uint64[24] = {
 fun keccak_f1600(a: span<uint64>) {
     // The portable path retains span bounds checks for a short input.
     val constants = span<view uint64>(round_constants)
-    val empty = span<view uint8>(null, 0)
+    val empty = span<view byte>(null, 0)
     if (a.length >= 25) permute(a, constants, empty, 0)
     else portable_permutation(a, constants)
 }
 
 // With no input, perform one permutation. Otherwise the caller supplies
 // a nonempty sequence of complete blocks at one of the five FIPS 202 rates.
-private fun permute(a: span<uint64>, rc: span<view uint64>, data: span<view uint8>, rate: usize) {
+private fun permute(a: span<uint64>, rc: span<view uint64>, data: span<view byte>, rate: usize) {
     if (data.empty()) {
         portable_permutation(a, rc)
         return
@@ -49,7 +50,7 @@ private fun permute(a: span<uint64>, rc: span<view uint64>, data: span<view uint
 }
 
 private fun portable_permutation(a: span<uint64>, rc: span<view uint64>) {
-    val rotation: uint8[25] = {
+    val rotation: byte[25] = {
          0,  1, 62, 28, 27, 36, 44,  6, 55, 20,  3, 10, 43,
         25, 39, 41, 45, 15, 21,  8, 18,  2, 61, 56, 14
     }
@@ -67,7 +68,7 @@ private fun portable_permutation(a: span<uint64>, rc: span<view uint64>) {
             for (var y: usize = 0; y < 5; y += 1) {
                 val i = x + 5 * y
                 val lane = a[i] ^ delta
-                val r = span<view uint8>(rotation)[i] as int
+                val r = span<view byte>(rotation)[i] as int
                 b[y + 5 * ((2 * x + 3 * y) % 5)] = (lane << r) | (lane >> -r)
             }
         }
@@ -80,7 +81,7 @@ private fun portable_permutation(a: span<uint64>, rc: span<view uint64>) {
     }
 }
 
-private fun sponge<Rate: int>(dst: span<uint8>, data: span<view uint8>, suffix: uint8) {
+private fun sponge<Rate: int>(dst: span<byte>, data: span<view byte>, suffix: byte) {
     val rate = Rate as usize
     var lanes: uint64[25] = {}
     val a = span<uint64>(lanes)
@@ -110,11 +111,11 @@ private fun sponge<Rate: int>(dst: span<uint8>, data: span<view uint8>, suffix: 
         pos = 0
         while (n - pos >= 8) {
             val lane = a[pos >> 3]
-            for (var t: usize = 0; t < 8; t += 1) dst[written + pos + t] = (lane >> (8 * t)) as uint8
+            for (var t: usize = 0; t < 8; t += 1) dst[written + pos + t] = (lane >> (8 * t)) as byte
             pos += 8
         }
         while (pos < n) {
-            dst[written + pos] = (a[pos >> 3] >> ((pos & 7) * 8)) as uint8
+            dst[written + pos] = (a[pos >> 3] >> ((pos & 7) * 8)) as byte
             pos += 1
         }
         written += n
@@ -127,7 +128,7 @@ private fun sponge<Rate: int>(dst: span<uint8>, data: span<view uint8>, suffix: 
  *
  * A shorter destination traps. Bytes beyond the digest are unchanged.
  */
-fun sha3_224(dst: span<uint8>, data: span<view uint8>) {
+fun sha3_224(dst: span<byte>, data: span<view byte>) {
     sponge<144>(dst.subspan(0, 28), data, 6)
 }
 
@@ -136,7 +137,7 @@ fun sha3_224(dst: span<uint8>, data: span<view uint8>) {
  *
  * A shorter destination traps. Bytes beyond the digest are unchanged.
  */
-fun sha3_256(dst: span<uint8>, data: span<view uint8>) {
+fun sha3_256(dst: span<byte>, data: span<view byte>) {
     sponge<136>(dst.subspan(0, 32), data, 6)
 }
 
@@ -145,7 +146,7 @@ fun sha3_256(dst: span<uint8>, data: span<view uint8>) {
  *
  * A shorter destination traps. Bytes beyond the digest are unchanged.
  */
-fun sha3_384(dst: span<uint8>, data: span<view uint8>) {
+fun sha3_384(dst: span<byte>, data: span<view byte>) {
     sponge<104>(dst.subspan(0, 48), data, 6)
 }
 
@@ -154,7 +155,7 @@ fun sha3_384(dst: span<uint8>, data: span<view uint8>) {
  *
  * A shorter destination traps. Bytes beyond the digest are unchanged.
  */
-fun sha3_512(dst: span<uint8>, data: span<view uint8>) {
+fun sha3_512(dst: span<byte>, data: span<view byte>) {
     sponge<72>(dst.subspan(0, 64), data, 6)
 }
 
@@ -162,7 +163,7 @@ fun sha3_512(dst: span<uint8>, data: span<view uint8>) {
  * Fills `dst` with SHAKE128 output for `data`. The destination length selects the number of
  * output bytes.
  */
-fun shake128(dst: span<uint8>, data: span<view uint8>) {
+fun shake128(dst: span<byte>, data: span<view byte>) {
     sponge<168>(dst, data, 31)
 }
 
@@ -170,6 +171,6 @@ fun shake128(dst: span<uint8>, data: span<view uint8>) {
  * Fills `dst` with SHAKE256 output for `data`. The destination length selects the number of
  * output bytes.
  */
-fun shake256(dst: span<uint8>, data: span<view uint8>) {
+fun shake256(dst: span<byte>, data: span<view byte>) {
     sponge<136>(dst, data, 31)
 }

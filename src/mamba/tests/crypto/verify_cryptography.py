@@ -18,7 +18,7 @@ def check_examples(lib):
 def check_vectors(lib):
     heap = "std.memory.resource."
     live = lib[heap + "remaining"]()
-    for name in ("lifetime", "entropy_failure", "interop"):
+    for name in ("borrowed_input", "lifetime", "entropy_failure", "interop"):
         check_group(lib, name)
         assert lib[heap + "remaining"]() == live, name
         assert lib[heap + "dirty_bytes"]() == 0, name
@@ -27,7 +27,7 @@ def check_vectors(lib):
         check(lib)
         assert lib[heap + "remaining"]() == live, check.__name__
         assert lib[heap + "dirty_bytes"]() == 0, check.__name__
-    print("std.cryptography released and wiped all byte allocations")
+    print("std.cryptography released all allocations and wiped secret payloads")
 
 
 if __name__ == "__main__":

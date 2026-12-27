@@ -1,3 +1,4 @@
+[primitive]
 namespace std.cryptography.primitives.hybrid
 
 import std.memory
@@ -74,15 +75,15 @@ fun tls13_hybrid_layout(group: uint16): hybrid_layout {
     return hybrid_layout(0, 0, 0, 0, 0, false)
 }
 
-private fun public_share(group: uint16, dst: span<uint8>, private_key: span<view uint8>): bool {
+private fun public_share(group: uint16, dst: span<byte>, private_key: span<view byte>): bool {
     if (group == secp256r1_mlkem768) return p256_public_key(dst, private_key)
     if (group == secp384r1_mlkem1024) return p384_public_key(dst, private_key)
     x25519_public_key(dst, private_key)
     return true
 }
 
-private fun agree(group: uint16, dst: span<uint8>, private_key: span<view uint8>,
-                  peer: span<view uint8>): bool {
+private fun agree(group: uint16, dst: span<byte>, private_key: span<view byte>,
+                  peer: span<view byte>): bool {
     if (group == secp256r1_mlkem768) return p256_shared_secret(dst, private_key, peer)
     if (group == secp384r1_mlkem1024) return p384_shared_secret(dst, private_key, peer)
     return x25519_shared_secret(dst, private_key, peer)
@@ -94,8 +95,8 @@ private fun agree(group: uint16, dst: span<uint8>, private_key: span<view uint8>
  * Use separate, exactly sized buffers, a fresh ephemeral private key and an independent 64-byte
  * random seed. On success, keep `private_key` and `dk` for `tls13_hybrid_finish`.
  */
-nodiscard fun tls13_hybrid_client_share(group: uint16, dst: span<uint8>, dk: span<uint8>,
-                                       private_key: span<view uint8>, seed: span<view uint8>): bool {
+nodiscard fun tls13_hybrid_client_share(group: uint16, dst: span<byte>, dk: span<byte>,
+                                       private_key: span<view byte>, seed: span<view byte>): bool {
     val l = tls13_hybrid_layout(group)
     if (l.point_size == 0 || private_key.length != l.scalar_size || seed.length != 64) return false
     if (dk.length != l.dk_size || dst.length != l.point_size + l.ek_size) return false
@@ -109,22 +110,22 @@ nodiscard fun tls13_hybrid_client_share(group: uint16, dst: span<uint8>, dk: spa
  * Use a fresh ephemeral key and 32 independent random bytes for `coins`. Errors leave both
  * destinations unchanged.
  */
-nodiscard fun tls13_hybrid_server_share(group: uint16, dst: span<uint8>, secret: span<uint8>,
-                                       private_key: span<view uint8>, client: span<view uint8>,
-                                       coins: span<view uint8>): hybrid_status {
+nodiscard fun tls13_hybrid_server_share(group: uint16, dst: span<byte>, secret: span<byte>,
+                                       private_key: span<view byte>, client: span<view byte>,
+                                       coins: span<view byte>): hybrid_status {
     val l = tls13_hybrid_layout(group)
     if (l.point_size == 0 || private_key.length != l.scalar_size || coins.length != 32 ||
         dst.length != l.point_size + l.ct_size || secret.length != l.scalar_size + 32)
         return hybrid_status.internal_error
     if (client.length != l.point_size + l.ek_size) return hybrid_status.illegal_parameter
 
-    var point: uint8[97] = {}
-    val local = span<uint8>(point).subspan(0, l.point_size)
+    var point: byte[97] = {}
+    val local = span<byte>(point).subspan(0, l.point_size)
     if (!public_share(group, local, private_key)) return hybrid_status.internal_error
     val peer = client.subspan(l.point_offset(l.ek_size), l.point_size)
     val ek = client.subspan(l.kem_offset(), l.ek_size)
-    var combined: uint8[80] = {}
-    val result = span<uint8>(combined)
+    var combined: byte[80] = {}
+    val result = span<byte>(combined)
     val dh = result.subspan(l.point_offset(32), l.scalar_size)
     val kem = result.subspan(l.kem_secret_offset(), 32)
     if (!agree(group, dh, private_key, peer) ||
@@ -146,16 +147,16 @@ nodiscard fun tls13_hybrid_server_share(group: uint16, dst: span<uint8>, secret:
  * Abort on error. Correctly sized ML-KEM ciphertexts use implicit rejection. Authenticate the
  * handshake transcript before trusting the connection.
  */
-nodiscard fun tls13_hybrid_finish(group: uint16, secret: span<uint8>, private_key: span<view uint8>,
-                                 dk: span<view uint8>, server: span<view uint8>): hybrid_status {
+nodiscard fun tls13_hybrid_finish(group: uint16, secret: span<byte>, private_key: span<view byte>,
+                                 dk: span<view byte>, server: span<view byte>): hybrid_status {
     val l = tls13_hybrid_layout(group)
     if (l.point_size == 0 || private_key.length != l.scalar_size ||
         dk.length != l.dk_size || secret.length != l.scalar_size + 32) return hybrid_status.internal_error
     if (server.length != l.point_size + l.ct_size) return hybrid_status.illegal_parameter
     val peer = server.subspan(l.point_offset(l.ct_size), l.point_size)
     val ct = server.subspan(l.kem_offset(), l.ct_size)
-    var combined: uint8[80] = {}
-    val result = span<uint8>(combined)
+    var combined: byte[80] = {}
+    val result = span<byte>(combined)
     if (!agree(group, result.subspan(l.point_offset(32), l.scalar_size), private_key, peer)) {
         secure_zero(result)
         return hybrid_status.illegal_parameter

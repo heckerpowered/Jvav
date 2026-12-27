@@ -50,6 +50,9 @@ def compile_primitives(compiler, directory, portable):
                 assert ir.count("msr DIT, #1") == ir.count("msr DIT, $0") > 0
                 assert '"jvav.poly1305.batch"' in ir and "llvm.aarch64.neon.ld4" in ir
                 assert "llvm.aarch64.neon.umull" in ir
+                # All three public widths retain a checked software fallback.
+                products = [line for line in kernels if "nist.field_product_words" in line and ".dispatch.hw" in line]
+                assert len(products) == 3, products
                 for operation in ("x25519.ladder", "x25519.base_ladder", "ed25519.scale_base",
                                   "ed25519.scale_point", "ed25519.root_power", "poly1305.aead_blocks",
                                   "ed25519.reduce_scalar", "ed25519.multiply_add", "poly1305.full_blocks",
@@ -244,11 +247,10 @@ def check_rejections(compiler, directory):
     for body, reason in (("if (x > 2) return x + 1; return 0", "constant_time permits"),
                          ("return x << x", "shift count"),
                          ("return a[x] as usize", "index is public")):
-        path.write_text("import std.memory\nconstant_time fun f(x: usize, a: span<view uint8>): usize { "
-                        + body + " }\n")
-        result = subprocess.run([*compiler, "--locale", "en", "-c", path, "-o", directory / "bad.o"],
-                                capture_output=True, text=True)
-        assert result.returncode == 1 and reason in result.stderr, result
+        for element in ("byte", "uint8"):
+            path.write_text(f"import std.memory\nconstant_time fun f(x: usize, a: span<view {element}>): usize {{ {body} }}\n")
+            result = subprocess.run([*compiler, "--locale", "en", "-c", path, "-o", directory / "bad.o"], capture_output=True, text=True)
+            assert result.returncode == 1 and reason in result.stderr, result
     print("Constant-time branch, shift and indexing restrictions passed")
 
 
@@ -258,6 +260,9 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
         check_rejections(sys.argv[1:], directory)
+        # UEFI uses ARM64 SEH frame directives too. Run the machine verifier
+        # on a real non-leaf, register-heavy constant_time implementation.
+        subprocess.run([sys.argv[1], "-O3", "-c", "--target", "aarch64_uefi", HERE / "nist.jvav", "-o", directory / "nist-uefi.obj"], check=True)
         check_arithmetic(sys.argv[1:], directory)
         check_field25519(sys.argv[1:], directory)
         compare(compile_primitives(sys.argv[1:], directory, False),

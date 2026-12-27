@@ -1,3 +1,4 @@
+[primitive]
 namespace std.cryptography.primitives.ed25519
 
 import std.memory
@@ -45,7 +46,7 @@ private constant_time fun plus_point(p: edwards_point, q: edwards_point): edward
 
 // The decoded key and the fixed base are affine (Z = 1). All
 // scalars supplied here have bit 255 clear, including the order L.
-private constant_time fun scale_point(scalar: span<view uint8>, p: edwards_point): edwards_point {
+private constant_time fun scale_point(scalar: span<view byte>, p: edwards_point): edwards_point {
     var q = neutral()
     for (var i = 255; i >= 0; i -= 1) {
         val bit = ((scalar[(i >> 3) as usize] >> (i & 7)) & 1) != 0
@@ -61,15 +62,15 @@ private constant_time fun scale_point(scalar: span<view uint8>, p: edwards_point
 }
 
 // Callers supply a clamped expanded key or a canonical scalar below L.
-private constant_time fun scale_base(scalar: span<view uint8>): edwards_point =
+private constant_time fun scale_base(scalar: span<view byte>): edwards_point =
     scale_point(scalar, base_point())
 
-private constant_time fun encode_affine(dst: span<uint8>, x: field_element, y: field_element) {
+private constant_time fun encode_affine(dst: span<byte>, x: field_element, y: field_element) {
     to_bytes(dst, y)
-    dst[31] |= ((x.limb0 & 1) << 7) as uint8
+    dst[31] |= ((x.limb0 & 1) << 7) as byte
 }
 
-private constant_time fun encode_point(dst: span<uint8>, p: edwards_point) {
+private constant_time fun encode_point(dst: span<byte>, p: edwards_point) {
     val inv = invert(p.z)
     encode_affine(dst, mul(p.x, inv), mul(p.y, inv))
 }
@@ -88,7 +89,7 @@ private constant_time fun root_power(x: field_element): field_element {
 
 // Decode a public key. The identity is also the failure sentinel, since
 // verification requires a nonidentity point in the prime-order subgroup.
-private fun decode_key(pk: span<view uint8>): edwards_point {
+private fun decode_key(pk: span<view byte>): edwards_point {
     val y = from_bytes(pk)
     val yy = square(y)
     // RFC 8032 §5.1.3 combines the inversion and candidate square root.
@@ -105,26 +106,26 @@ private fun decode_key(pk: span<view uint8>): edwards_point {
         if (!is_zero(sub(mul(v, square(x)), u))) return neutral()
     }
     if ((x.limb0 & 1) != (pk[31] >> 7) as uint64) x = sub(zero(), x)
-    var encoded: uint8[32] = {}
-    encode_affine(span<uint8>(encoded), x, y)
-    if (!constant_time_equal(span<view uint8>(encoded), pk)) return neutral()
+    var encoded: byte[32] = {}
+    encode_affine(span<byte>(encoded), x, y)
+    if (!constant_time_equal(span<view byte>(encoded), pk)) return neutral()
     return edwards_point(x, y, one(), mul(x, y))
 }
 
 // At each bit the previous residue is below L. Doubling and inserting
 // the new bit needs at most one conditional subtraction of L.
-private constant_time fun reduce_scalar(dst: span<uint8>, src: span<view uint8>, order: span<view uint8>) {
-    var r: uint8[32] = {}
-    var trial: uint8[32] = {}
+private constant_time fun reduce_scalar(dst: span<byte>, src: span<view byte>, order: span<view byte>) {
+    var r: byte[32] = {}
+    var trial: byte[32] = {}
     for (var t = 511; t >= 0; t -= 1) {
         var carry = ((src[(t >> 3) as usize] >> (t & 7)) & 1) as uint32
         var borrow: uint32 = 0
         for (var j: usize = 0; j < 32; j += 1) {
             val v = (r[j] as uint32 << 1) | carry
-            r[j] = v as uint8
+            r[j] = v as byte
             carry = v >> 8
             val diff = r[j] as uint32 - order[j] as uint32 - borrow
-            trial[j] = diff as uint8
+            trial[j] = diff as byte
             borrow = diff >> 31
         }
         for (var j: usize = 0; j < 32; j += 1) {
@@ -134,8 +135,8 @@ private constant_time fun reduce_scalar(dst: span<uint8>, src: span<view uint8>,
     for (var i: usize = 0; i < 32; i += 1) dst[i] = r[i]
 }
 
-private constant_time fun multiply_add(dst: span<uint8>, k: span<view uint8>,
-    a: span<view uint8>, r: span<view uint8>) {
+private constant_time fun multiply_add(dst: span<byte>, k: span<view byte>,
+    a: span<view byte>, r: span<view byte>) {
     var columns: uint32[64] = {}
     for (var i: usize = 0; i < 32; i += 1) {
         columns[i] += r[i] as uint32
@@ -146,12 +147,12 @@ private constant_time fun multiply_add(dst: span<uint8>, k: span<view uint8>,
     var carry: uint32 = 0
     for (var i: usize = 0; i < 64; i += 1) {
         val v = columns[i] + carry
-        dst[i] = v as uint8
+        dst[i] = v as byte
         carry = v >> 8
     }
 }
 
-private fun expand_seed(expanded: span<uint8>, seed: span<view uint8>) {
+private fun expand_seed(expanded: span<byte>, seed: span<view byte>) {
     sha512(expanded, seed)
     expanded[0] &= 248
     expanded[31] = (expanded[31] & 63) | 64
@@ -161,19 +162,19 @@ private fun expand_seed(expanded: span<uint8>, seed: span<view uint8>) {
  * Derives an Ed25519 public key from a 32-byte seed and writes it to the first 32 bytes of `dst`.
  * An invalid seed length or a short destination returns `false`.
  */
-nodiscard fun ed25519_public_key(dst: span<uint8>, seed: span<view uint8>): bool {
+nodiscard fun ed25519_public_key(dst: span<byte>, seed: span<view byte>): bool {
     if (dst.length < 32 || seed.length != 32) return false
-    var expanded: uint8[64] = {}
-    expand_seed(span<uint8>(expanded), seed)
-    encode_point(dst, scale_base(span<view uint8>(expanded)))
-    secure_zero(span<uint8>(expanded))
+    var expanded: byte[64] = {}
+    expand_seed(span<byte>(expanded), seed)
+    encode_point(dst, scale_base(span<view byte>(expanded)))
+    secure_zero(span<byte>(expanded))
     return true
 }
 
 
 // L = 2^252 + 27742317777372353535851937790883648493, little endian.
-private fun group_order(dst: span<uint8>) {
-    val order: uint8[32] = {237, 211, 245, 92, 26, 99, 18, 88, 214, 156, 247, 162, 222, 249, 222, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16}
+private fun group_order(dst: span<byte>) {
+    val order: byte[32] = {237, 211, 245, 92, 26, 99, 18, 88, 214, 156, 247, 162, 222, 249, 222, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16}
     for (var i: usize = 0; i < 32; i += 1) dst[i] = order[i]
 }
 
@@ -184,32 +185,32 @@ private fun group_order(dst: span<uint8>) {
  * **Returns** `false` if the seed is not exactly 32 bytes or the output holds fewer than 64
  * bytes.
  */
-nodiscard fun ed25519_sign(signature: span<uint8>, seed: span<view uint8>, message: span<view uint8>): bool {
+nodiscard fun ed25519_sign(signature: span<byte>, seed: span<view byte>, message: span<view byte>): bool {
     if (signature.length < 64 || seed.length != 32) return false
-    var order: uint8[32] = {}
-    group_order(span<uint8>(order))
-    var expanded: uint8[64] = {}
-    var digest: uint8[64] = {}
-    var prefix: uint8[64] = {}
-    var nonce: uint8[32] = {}
-    var challenge: uint8[32] = {}
-    expand_seed(span<uint8>(expanded), seed)
-    sha512_prefixed(span<uint8>(digest), span<view uint8>(expanded).subspan(32, 32), message)
-    reduce_scalar(span<uint8>(nonce), span<view uint8>(digest), span<view uint8>(order))
-    encode_point(span<uint8>(prefix), scale_base(span<view uint8>(nonce)))
-    encode_point(span<uint8>(prefix).subspan(32, 32), scale_base(span<view uint8>(expanded)))
-    sha512_prefixed(span<uint8>(digest), span<view uint8>(prefix), message)
-    reduce_scalar(span<uint8>(challenge), span<view uint8>(digest), span<view uint8>(order))
-    multiply_add(span<uint8>(digest), span<view uint8>(challenge), span<view uint8>(expanded), span<view uint8>(nonce))
+    var order: byte[32] = {}
+    group_order(span<byte>(order))
+    var expanded: byte[64] = {}
+    var digest: byte[64] = {}
+    var prefix: byte[64] = {}
+    var nonce: byte[32] = {}
+    var challenge: byte[32] = {}
+    expand_seed(span<byte>(expanded), seed)
+    sha512_prefixed(span<byte>(digest), span<view byte>(expanded).subspan(32, 32), message)
+    reduce_scalar(span<byte>(nonce), span<view byte>(digest), span<view byte>(order))
+    encode_point(span<byte>(prefix), scale_base(span<view byte>(nonce)))
+    encode_point(span<byte>(prefix).subspan(32, 32), scale_base(span<view byte>(expanded)))
+    sha512_prefixed(span<byte>(digest), span<view byte>(prefix), message)
+    reduce_scalar(span<byte>(challenge), span<view byte>(digest), span<view byte>(order))
+    multiply_add(span<byte>(digest), span<view byte>(challenge), span<view byte>(expanded), span<view byte>(nonce))
     for (var i: usize = 0; i < 32; i += 1) signature[i] = prefix[i]
-    reduce_scalar(signature.subspan(32, 32), span<view uint8>(digest), span<view uint8>(order))
-    secure_zero(span<uint8>(expanded))
-    secure_zero(span<uint8>(nonce))
-    secure_zero(span<uint8>(digest))
+    reduce_scalar(signature.subspan(32, 32), span<view byte>(digest), span<view byte>(order))
+    secure_zero(span<byte>(expanded))
+    secure_zero(span<byte>(nonce))
+    secure_zero(span<byte>(digest))
     return true
 }
 
-private fun canonical_scalar(s: span<view uint8>, order: span<view uint8>): bool {
+private fun canonical_scalar(s: span<view byte>, order: span<view byte>): bool {
     for (var i = 31; i >= 0; i -= 1) {
         if (s[i as usize] < order[i as usize]) return true
         if (s[i as usize] > order[i as usize]) return false
@@ -223,28 +224,28 @@ private fun canonical_scalar(s: span<view uint8>, order: span<view uint8>): bool
  *
  * Requires canonical encodings, `S < L` and a nonidentity public key in the prime-order subgroup.
  */
-nodiscard fun ed25519_verify(signature: span<view uint8>, pk: span<view uint8>, message: span<view uint8>): bool {
+nodiscard fun ed25519_verify(signature: span<view byte>, pk: span<view byte>, message: span<view byte>): bool {
     if (signature.length != 64 || pk.length != 32) return false
-    var order: uint8[32] = {}
-    group_order(span<uint8>(order))
+    var order: byte[32] = {}
+    group_order(span<byte>(order))
     val s = signature.subspan(32, 32)
-    if (!canonical_scalar(s, span<view uint8>(order))) return false
+    if (!canonical_scalar(s, span<view byte>(order))) return false
     val a = decode_key(pk)
-    if (is_neutral(a) || !is_neutral(scale_point(span<view uint8>(order), a))) return false
+    if (is_neutral(a) || !is_neutral(scale_point(span<view byte>(order), a))) return false
 
-    var digest: uint8[64] = {}
-    var prefix: uint8[64] = {}
-    var challenge: uint8[32] = {}
-    var encoded: uint8[32] = {}
+    var digest: byte[64] = {}
+    var prefix: byte[64] = {}
+    var challenge: byte[32] = {}
+    var encoded: byte[32] = {}
     for (var i: usize = 0; i < 32; i += 1) {
         prefix[i] = signature[i]
         prefix[32 + i] = pk[i]
     }
-    sha512_prefixed(span<uint8>(digest), span<view uint8>(prefix), message)
-    reduce_scalar(span<uint8>(challenge), span<view uint8>(digest), span<view uint8>(order))
-    val ka = scale_point(span<view uint8>(challenge), a)
+    sha512_prefixed(span<byte>(digest), span<view byte>(prefix), message)
+    reduce_scalar(span<byte>(challenge), span<view byte>(digest), span<view byte>(order))
+    val ka = scale_point(span<view byte>(challenge), a)
     val negative = edwards_point(sub(zero(), ka.x), ka.y, ka.z, sub(zero(), ka.t))
     val expected = plus_point(scale_base(s), negative)
-    encode_point(span<uint8>(encoded), expected)
-    return constant_time_equal(span<view uint8>(encoded), signature.subspan(0, 32))
+    encode_point(span<byte>(encoded), expected)
+    return constant_time_equal(span<view byte>(encoded), signature.subspan(0, 32))
 }

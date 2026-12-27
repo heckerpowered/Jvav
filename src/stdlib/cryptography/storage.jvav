@@ -1,7 +1,19 @@
 namespace std.cryptography.storage
 
+import std.memory.allocator
+
 /** Keeps a zero-initialized byte allocation alive and wipes it on the last release. */
 class crypto_storage
 
 /** Transfers ownership of the allocation at *data to the returned handle. */
-extern "C" unsafe fun jvav_crypto_storage(length: usize, data: uint8**): crypto_storage
+extern "C" unsafe fun jvav_crypto_storage(length: usize, data: byte**): crypto_storage
+
+unsafe fun allocate_crypto_storage(length: usize, data: byte**): crypto_storage {
+    unsafe {
+        val owner = jvav_crypto_storage(length, data)
+        if constexpr (propagates_allocation_failure) {
+            if (length != 0 && *data == null) throw allocation_error.out_of_memory
+        }
+        return owner
+    }
+}

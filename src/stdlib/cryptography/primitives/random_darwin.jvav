@@ -1,0 +1,12 @@
+// jvav:target darwin
+[primitive]
+namespace std.cryptography.primitives.random.device
+
+/** Returns zero on success. CommonCrypto accepts a size_t byte count. */
+extern "C" unsafe fun CCRandomGenerateBytes(buffer: byte*, length: usize): int
+
+/** Fills the complete writable region using the system random generator. */
+unsafe fun random_range(dst: byte*, length: usize): bool {
+    unsafe { return CCRandomGenerateBytes(dst, length) == 0 }
+}
+

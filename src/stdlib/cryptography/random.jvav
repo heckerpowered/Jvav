@@ -1,20 +1,30 @@
 // jvav:target hosted
 namespace std.cryptography
 
+import std.memory.buffer
 import std.cryptography.primitives.random
 import std.memory
 
 /** Supplies fresh bytes from the operating system. */
 class random_number_generator {
     /** Returns exactly length bytes. Throws random_failed if the system request fails. */
-    nodiscard static fun get_bytes(length: usize): crypto_bytes {
-        val result = crypto_bytes.create(length)
+    nodiscard static fun get_bytes(length: usize): byte[] {
+        val result = byte[](length)
+        try fill(result.writable)
+        return result
+    }
+
+    /** Returns random key material that is wiped on the last release. */
+    nodiscard static fun get_secret_bytes(length: usize): secret_bytes {
+        val result = secret_bytes.create(length)
         try fill(result.writable)
         return result
     }
 
     /** Fills an existing buffer. A system error wipes the buffer and throws random_failed. */
-    static fun fill(destination: span<uint8>) {
+    static fun fill(destination: byte[]) { try fill(destination.writable) }
+    static fun fill(destination: secret_bytes) { try fill(destination.writable) }
+    static fun fill(destination: span<byte>) {
         if (!secure_random(destination)) throw crypto_error.random_failed
     }
 }

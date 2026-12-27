@@ -1,16 +1,30 @@
 // jvav:target windows
+[primitive]
 namespace std.cryptography.primitives.random.device
 
 extern "system" {
     /** Calls the Windows random number provider to fill `length` bytes. Zero indicates success. */
-    fun BCryptGenRandom(algorithm: uintptr, buffer: uint8*, length: uint32, flags: uint32): int
+    fun BCryptGenRandom(algorithm: uintptr, buffer: byte*, length: uint32, flags: uint32): int
 }
 
 /**
  * Requests one chunk of random bytes from the system and returns `true` on success. Supply
- * writable space for `length` bytes, at most 256 per call.
+ * writable space for `length` bytes, at most `uint32.max_value` per call.
  */
-unsafe fun random_chunk(dst: uint8*, length: usize): bool {
+unsafe fun random_chunk(dst: byte*, length: usize): bool {
     // BCRYPT_USE_SYSTEM_PREFERRED_RNG with a null algorithm handle.
     unsafe { return BCryptGenRandom(0, dst, length as uint32, 2) == 0 }
 }
+
+/** BCrypt accepts a 32-bit byte count. Split larger requests without truncating the size. */
+unsafe fun random_range(dst: byte*, length: usize): bool {
+    var offset: usize = 0
+    while (offset < length) {
+        val remaining = length - offset
+        val n: usize = remaining < uint32.max_value as usize ? remaining : uint32.max_value as usize
+        unsafe { if (!random_chunk(dst + offset, n)) return false }
+        offset += n
+    }
+    return true
+}
+

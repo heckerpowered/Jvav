@@ -324,6 +324,11 @@ def check_nist(lib):
                     peer[:-1] + bytes([peer[-1] ^ 1]), b"\x04" + bytes([255]) * (2 * size)):
             assert not run(out, size, d, size, bad, len(bad), i + 3)
             assert out.raw[:size] == secret
+        # The two valid scalar endpoints give the same x coordinate as
+        # the peer. Include leading zero bytes and the partial top limb.
+        for scalar in (1, int.from_bytes(order, "big") - 1):
+            assert run(out, size, scalar.to_bytes(size, "big"), size, peer, len(peer), i + 3)
+            assert out.raw[:size] == peer[1:1 + size]
         check_ecdsa(lib, case, i)
     print("P-256, P-384 and P-521 ECDH and ECDSA passed")
 

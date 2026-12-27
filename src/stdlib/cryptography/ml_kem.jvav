@@ -1,6 +1,7 @@
 // jvav:target hosted
 namespace std.cryptography
 
+import std.memory.buffer
 import std.cryptography.primitives.mlkem
 
 /** Identifies the FIPS 203 parameter set chosen by the protocol. */
@@ -13,9 +14,9 @@ enum ml_kem_algorithm {
 /** The sender transmits only the ciphertext and keeps the 32-byte shared secret private. */
 class ml_kem_encapsulation {
     /** Encoded ciphertext for the recipient. */
-    val ciphertext: crypto_bytes
+    val ciphertext: byte[]
     /** Shared input to the protocol's key derivation function. */
-    val shared_secret: crypto_bytes
+    val shared_secret: secret_bytes
 }
 
 /** An ML-KEM encapsulation key and the parameter set expected by the sender. */
@@ -23,7 +24,7 @@ class ml_kem_public_key {
     /** The parameter set negotiated by the protocol. */
     val algorithm: ml_kem_algorithm
     /** The recipient's encoded, authenticated encapsulation key. */
-    val encoded: crypto_bytes
+    val encoded: byte[]
 
     /** Returns the required ciphertext length in bytes. */
     fun ciphertext_size(): usize {
@@ -34,9 +35,9 @@ class ml_kem_public_key {
 
     /** Generates a new shared secret and ciphertext. Throws invalid_key on a malformed key. */
     nodiscard fun encapsulate(): ml_kem_encapsulation {
-        val coins = try random_number_generator.get_bytes(32)
-        val ciphertext = crypto_bytes.create(this.ciphertext_size())
-        val secret = crypto_bytes.create(32)
+        val coins = try random_number_generator.get_secret_bytes(32)
+        val ciphertext = byte[](this.ciphertext_size())
+        val secret = secret_bytes.create(32)
         if (!mlkem_encapsulate(ciphertext.writable, secret.writable, this.encoded.bytes, coins.bytes)) throw crypto_error.invalid_key
         return ml_kem_encapsulation(ciphertext, secret)
     }
@@ -47,16 +48,16 @@ class ml_kem {
     /** Share the public key with senders through an authenticated mechanism. */
     val public_key: ml_kem_public_key
     /** Keep this encoded decapsulation key secret. */
-    val private_key: crypto_bytes
+    val private_key: secret_bytes
 
     /** Generates a fresh key pair. The default parameter set is ML-KEM-768. */
     nodiscard static fun create(algorithm: ml_kem_algorithm = ml_kem_algorithm.ml_kem_768): ml_kem {
-        val seed = try random_number_generator.get_bytes(64)
+        val seed = try random_number_generator.get_secret_bytes(64)
         var k: usize = 3
         if (algorithm == ml_kem_algorithm.ml_kem_512) k = 2
         if (algorithm == ml_kem_algorithm.ml_kem_1024) k = 4
-        val ek = crypto_bytes.create(384 * k + 32)
-        val dk = crypto_bytes.create(768 * k + 96)
+        val ek = byte[](384 * k + 32)
+        val dk = secret_bytes.create(768 * k + 96)
         if (!mlkem_keygen(ek.writable, dk.writable, seed.bytes)) throw crypto_error.invalid_length
         return ml_kem(ml_kem_public_key(algorithm, ek), dk)
     }
@@ -65,9 +66,9 @@ class ml_kem {
      * Returns the 32-byte shared secret. A rejected ciphertext of the right length still
      * produces a secret. Authenticate the exchange with the surrounding protocol.
      */
-    nodiscard fun decapsulate(ciphertext: crypto_bytes): crypto_bytes {
+    nodiscard fun decapsulate(ciphertext: view byte[]): secret_bytes {
         if (ciphertext.size() != this.public_key.ciphertext_size()) throw crypto_error.invalid_length
-        val secret = crypto_bytes.create(32)
+        val secret = secret_bytes.create(32)
         if (!mlkem_decapsulate(secret.writable, this.private_key.bytes, ciphertext.bytes)) throw crypto_error.invalid_key
         return secret
     }
