@@ -34,7 +34,7 @@
 
 \pnum The fence function is impure even when called with \code{relaxed}.
 
-\note{A fence does not make ordinary accesses atomic. Synchronization through shared objects remains open (\issue{O20}).}
+\note{A fence does not make ordinary accesses atomic. The proposed memory model specifies how a fence synchronizes through an atomic object (\clause{thread.publish}) and places sequentially consistent fences and atomic operations in one total order (\clause{thread.sc}).}
 \end{draftclause}
 
 \begin{draftclause}{Atomic values and references}{atomics.values}
@@ -46,5 +46,7 @@
 \pnum Each operation accesses one complete word atomically without a lock. \code{load} reads it and \code{store} writes it. \code{exchange} replaces the word and returns its previous value. Strong \code{compare\_exchange} returns the observed value and replaces it exactly when all observed bits match the expected bits. No user equality operator is called. Only integer types support the five fetch operations, which return the previous value.
 
 \pnum The default order is \code{sequentially\_consistent}. A load permits relaxed, acquire or sequentially consistent ordering. A store permits relaxed, release or sequentially consistent ordering. A read-modify-write permits every order in \clause{atomics.order}. A failed comparison uses a load order no stronger than the success order. With one order, failure removes its release component. An invalid constant order is ill-formed. An invalid dynamic order stops execution before access.
+
+\note{For the proposed rules on the values an atomic read can observe and the effects a release publishes, see \clause{thread.atomic} and \clause{thread.publish}.}
 
 \end{draftclause}

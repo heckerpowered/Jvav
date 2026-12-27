@@ -200,9 +200,13 @@ Programs with system imports use the target's glibc loader and `__libc_start_mai
 
 Pure Jvav object files target macOS 11.0 by default, both for native builds and for explicit Darwin targets. When linking these objects with Clang, the final executable can have a higher deployment target.
 
-Mamba links a Mach-O executable for macOS 11 or newer and requests an ad hoc signature from LLD. A temporary text-based stub describes the supported exports of `/usr/lib/libSystem.B.dylib`. The target supplies the actual library. A program using additional frameworks or symbols needs a separate link with the appropriate SDK.
+Mamba links a Mach-O executable for macOS 11 or newer and requests an ad hoc signature from LLD. The target supplies the actual libraries. A build without an Apple SDK uses temporary text-based stubs for the supported system exports, including the [framework symbols used by the macOS UI host](../src/stdlib/system/darwin/frameworks.tsv).
+
+For a framework link, the built-in linker uses the SDK directory specified by `SDKROOT`, or the macOS SDK found at compiler configuration time if it is still available for a macOS target. Additional frameworks and exports require a matching SDK. For a framework outside the SDK, emit an object with `-c` and supply the framework search directory with `-F` at the final link.
 
 ### Windows executables
+
+Choose the [PE subsystem](windows-sysroot.md#choose-the-application-subsystem) with `--subsystem console` (default) or `--subsystem windows` (GUI). Both use the Jvav startup entry and the same source-level `main`.
 
 The [Windows sysroot](windows-sysroot.md) supplies Jvav declarations grouped by their [source headers](../src/stdlib/system/windows/headers/). The original Kernel32, User32 and Ntdll modules remain available. Mamba generates import libraries for the selected architecture from the bundled declarations, so the examples need neither a Windows SDK nor MinGW. Set `MAMBA_LLD_LINK` to an absolute executable path to override the embedded COFF driver.
 
@@ -244,7 +248,16 @@ import C "sqlite3.h"
 link "sqlite3"
 ```
 
-A standalone link directive can appear anywhere among the imports. Place all directives before declarations and statements. The compiler combines these requests with static native imports in first-seen order, keeping each exact library name once. Library names follow the filename rules for static native imports below. Header search paths and linker search paths are independent. When invoking a linker that ignores library metadata, pass the library explicitly, for example `cc main.o -lsqlite3 -o app`. Supply frameworks separately at link time.
+A standalone link directive can appear anywhere among the imports. Place all directives before declarations and statements. The compiler combines these requests with static native imports in first-seen order, keeping each exact library name once. Library names follow the filename rules for static native imports below. Header search paths and linker search paths are independent. When invoking a linker that ignores library metadata, pass the library explicitly, for example `cc main.o -lsqlite3 -o app`.
+
+On Mach-O targets use the `.framework` suffix to request a framework by name.
+
+```jvav
+link "AppKit.framework"
+link "Foundation.framework"
+```
+
+These directives add link dependencies without importing headers. Use [Objective-C imports](#objective-c-header-imports-on-macos) to bind declarations from the SDK. When linking an object yourself, pass `-Wl,-needed_framework,AppKit` to Clang if the program looks up classes by name and has no direct symbol reference to keep the framework loaded.
 
 The driver includes the selected headers in source order in one GNU C17 translation unit, removes repeated paths, and reads Clang's JSON AST and macro definitions. All header imports share the `C` namespace. Names such as `C.getpid` are also available unqualified in an importing source. The driver generates bindings on demand for identifiers present in the program. A cross build needs target headers available to the external driver.
 
@@ -289,6 +302,34 @@ fun main(): int {
 A C function parameter can be a pointer to a nonvariadic function with a prototype, either written directly or named by a typedef. Callback arguments and results must fit the native scalar or pointer ABI. Pass a named function or a closure without captures. For example, with `import C "stdlib.h"`, a writable fixed array `data` and a comparison function `compare`, an unsafe block can call `qsort(&data[0] as void*, data.length, sizeof(data[0])) { a, b -> compare(a, b) }`.
 
 Unsupported declarations are omitted and a reference can produce an undeclared-name diagnostic. These include complex numbers, bit fields, packed or recursive structs, unions, nested function pointers, globals, inline definitions, function-like macros, Objective-C APIs and C++ templates. Headers are parsed as C. The [regression test](../src/mamba/tests/machine/c_headers.py) exercises local and macOS SDK calls.
+
+## Objective-C header imports on macOS
+
+Use `import objc <Foundation/Foundation.h>` for a framework or `import objc "./Model.h"` for a project header. The compiler and language server use the active Apple developer toolchain's libclang and macOS SDK. Building these tools with Objective-C support requires `clang-c/Index.h`. Set `MAMBA_CLANG_C_INCLUDE` to its include root if CMake cannot find it.
+
+```jvav
+import objc <Foundation/Foundation.h>
+
+fun main(): int {
+    try {
+        unsafe {
+            val text = NSString.stringWithUTF8String(c"Hello")
+            val key = NSString.stringWithUTF8String(c"title")
+            val dict = NSMutableDictionary.dictionary()
+            dict.setObject(text.substringFromIndex(2), forKey: key)
+        }
+        return 0
+    } catch {
+        return 1
+    }
+}
+```
+
+Use a host check or pass `-o` with an executable path. Mamba generates a separate ARC translation unit, sends the selected messages through Clang and links the frameworks. No handwritten adapter is needed. Object references share a retained result. A nil object result raises `objc_error.nil_result`. A caught Objective-C exception raises `objc_error.exception`.
+
+Use the first selector component as the method name and subsequent components as argument labels. For example, `forKey:` selects `setObject:forKey:` over `setObject:forKeyedSubscript:`. A class method sharing its first component with an instance method acquires the prefix `class_`. Use the completion list inside `unsafe` and hover over a method to see its original selector.
+
+The binding supports object references, common scalar types and `const char *` input. Generic and protocol constraints remain the caller's responsibility. Use factory methods. Separate `alloc` and `init` calls, variadic methods, blocks, record arguments and raw pointer results are outside this binding.
 
 ## C++ header imports and the STL
 
@@ -403,7 +444,7 @@ The last three rows apply when the C++ translation unit uses only system headers
 
 Use the prefix form for a single expression whose requirements you have checked. In `val result = unsafe gcd(n, 4) + adjustment()`, the prefix covers the call to `gcd` and its arguments. The call to `adjustment` still requires its own safety checks. Parentheses can extend the operand to a whole expression. Use `unsafe { ... }` for a sequence of statements.
 
-Use integral elements such as `int`, `uint32` or `char`, or use `double` or `string`. The bridge excludes `bool` elements and borrowed views. Accessing or popping an element of an empty container raises `cpp_error.out_of_range`. The adapter maps C++ range, allocation and length exceptions to `cpp_error.out_of_range`, `cpp_error.allocation_failed` and `cpp_error.length_error`. Other caught exceptions become `cpp_error.other`.
+Use integral elements such as `byte`, `int`, `uint32` or `char`, or use `double` or `string`. The C++ header adapter represents a Jvav `byte` as `std::uint8_t`. The bridge excludes `bool` elements and borrowed views. Accessing or popping an element of an empty container raises `cpp_error.out_of_range`. The adapter maps C++ range, allocation and length exceptions to `cpp_error.out_of_range`, `cpp_error.allocation_failed` and `cpp_error.length_error`. Other caught exceptions become `cpp_error.other`.
 
 The left operand selects the meaning of `<<`. With an imported output stream, each insertion returns the same stream for chaining. Clang++ resolves the insertion of a scalar or `endl`, which writes a newline and flushes. The adapter writes a Jvav string view as UTF-8 bytes using its length. Integer operands such as `1 << 3` keep their usual shift semantics.
 
@@ -613,7 +654,7 @@ With optimization enabled, Mamba can lower direct calls to the hosted `std.math`
 
 Two optional flags control native Jvav code generation. For example, `build/project -O3 -mtune=native -ffp-contract=fast main.jvav -o app` enables both.
 
-- `-mtune=native` requests instruction scheduling for the host CPU. The target must match the host architecture and operating system. This option does not enable additional instruction set extensions.
+- `-mtune=native` requests instruction scheduling for the host CPU. The macOS ARM64 target defaults to Apple M1 scheduling even when cross-compiling. The target must match the host architecture and operating system. This option does not enable additional instruction set extensions.
 - `-ffp-contract=fast` allows LLVM to fuse a floating-point multiplication with an addition or subtraction, including across statements. A fused operation rounds once and can change the result. This option does not enable general fast math. The default `-ffp-contract=off` keeps the separate roundings. Explicit `std.math.fma` always requests a fused operation.
 
 ## Local array layout
@@ -697,9 +738,9 @@ On Linux and macOS the [page provider](../src/stdlib/memory/pages_posix.jvav) us
 
 For a board, configure the compiler with `-DMAMBA_USE_STREAM_PROVIDER=ON`. The [default arena](../src/stdlib/memory/pages_provider.jvav) has 1 MiB of zero-initialized storage. Select its size at compiler configuration time with `-DMAMBA_FREESTANDING_HEAP_BYTES=1048576`. If you import standard streams, provide the [three getters](../src/stdlib/system/stream.h) and flush explicitly. The board owns each channel and its buffers.
 
-Set `MAMBA_FREESTANDING_HEAP_BYTES=0` to omit the arena entirely. Literal strings, views, slicing and comparisons still work. With the default heap, any request for dynamic object storage stops execution, including a nonempty view copy or a concatenation that needs a new string.
+Set `MAMBA_FREESTANDING_HEAP_BYTES=0` to omit the arena entirely. Literal strings, views, slicing and comparisons still work. With the default heap, `allocator<T>().try_allocate(n)` then returns null. Ordinary requests for dynamic object storage stop execution, including a nonempty view copy or a concatenation that needs a new string.
 
-For an arena, choose a positive multiple of 4096 bytes. The [freestanding provider](../src/stdlib/memory/pages_provider.jvav) assigns contiguous runs of 4 KiB blocks to the [object allocator](../src/stdlib/memory/resource.jvav). Small objects share a block by size class. Empty blocks return to the pool. A large allocation can fail when free blocks are fragmented. Allocation failure, length overflow and invalid array access stop execution. Freestanding LLVM objects include weak [byte operations](../src/stdlib/detail/bytes.jvav) for compiler-emitted calls to `memcpy`, `memmove`, `memset` and `memcmp`.
+For an arena, choose a positive multiple of 4096 bytes. The [freestanding provider](../src/stdlib/memory/pages_provider.jvav) assigns contiguous runs of 4 KiB blocks to the [object allocator](../src/stdlib/memory/resource.jvav). Small objects share a block by size class. Empty blocks return to the pool. A large allocation can fail when free blocks are fragmented. Use `try_allocate` to recover from allocation failure. The default policy stops on allocation failure or length overflow. Invalid array access always stops execution. Freestanding LLVM objects include weak [byte operations](../src/stdlib/detail/bytes.jvav) for compiler-emitted calls to `memcpy`, `memmove`, `memset` and `memcmp`.
 
 The target supplies startup code, zero-initializes static storage and runs any module constructors before invoking Jvav functions. Programs with global references also have module destructors. The target toolchain may require its own arithmetic or other compiler support routines.
 
@@ -707,9 +748,21 @@ The target supplies startup code, zero-initializes static storage and runs any m
 
 The [native atomic API](../src/stdlib/README.md#atomic-operations) lowers directly to LLVM atomic loads, stores, `atomicrmw`, strong `cmpxchg` and `fence`. Booleans occupy a byte in memory. The compiler accepts naturally aligned words of 1, 2, 4 or 8 bytes, including native data pointers. It rejects wider integer cells to avoid implicit runtime calls. A runtime order selects among instructions with fixed orderings. Constant orders allow the optimizer to remove that selection.
 
-On x86-64 a returning integer addition can use `lock xadd`. On AArch64 the default target uses exclusive loads and stores with retry on interference. Enabling LSE allows a single instruction such as `ldadd`. Mamba disables out-of-line atomic helpers on AArch64, so the sequence remains in the object. Lock-free operations can still retry under contention. Use ordinary coherent memory aligned to the width of the atomic word. The library stores the representation of each accepted value in an unsigned word of the same size. Only private snapshots are converted between that word and the declared type. An atomic reference checks the address against the word width before use.
+On x86-64 a returning integer addition can use `lock xadd`. Generic AArch64 targets use exclusive loads and stores with retry on interference. ARM64 macOS has Large System Extensions (LSE) in its baseline, so operations such as fetch-add and compare-exchange can use `ldadd` and `cas`. Use `--cpu-feature lse` on other AArch64 targets only when all intended CPUs support it. Mamba disables out-of-line atomic helpers on AArch64, so the sequence remains in the object. Lock-free operations can still retry under contention. Use ordinary coherent memory aligned to the width of the atomic word. The library stores the representation of each accepted value in an unsigned word of the same size. Only private snapshots are converted between that word and the declared type. An atomic reference checks the address against the word width before use.
 
 ## Native allocation
+
+Mamba defaults to `--allocation-failure terminate`. Choose `--allocation-failure propagate` on a native compilation or set `allocation_failure = propagate_allocation_failure` in [the product settings](kdj.md). A command-line setting takes precedence. The compiler includes allocation failures in exception inference before optimization. Ordinary functions forward the error to callers. A `noexcept` function must handle every possible error.
+
+In propagation mode class construction and dynamic array literals can throw `allocation_error.out_of_memory`. Sized dynamic arrays, copies from string views and runtime string concatenation can also throw `allocation_error.size_overflow` when their storage size is unrepresentable. Import `std.memory.allocator` to catch these errors by name. Fixed arrays and string literals need no such allocation. Empty strings can still use a null handle on success.
+
+Boxing a value too large for an interface or `object` and copying an erased value can run out of memory. Inline values and borrowed descriptors need no separate payload. Taking a pointer through a replaceable object or array can also allocate a record that keeps its former owner alive. A failed request leaves existing borrows valid.
+
+Creating a coroutine, a task, an iterator or a completion can fail at the call site. The runtime releases any partially created task and its captured arguments. Exceptions raised by the body still arrive through `await`, `resume` or iteration. A failed allocation for an async iterator's next completion leaves its cursor in place.
+
+The container alias `default_allocator<T>` follows the product policy. Explicit `allocator<T>` and `throwing_allocator<T>` retain their own behavior. This choice governs element storage. Constructing the container object itself follows the class policy. Explicit calls to `heap.allocate` still terminate on exhaustion.
+
+In propagation mode a shared allocation reserves one extra `usize` for reference count overflow, rounded up to the object's alignment. Field offsets from the handle stay unchanged. Retaining and releasing a live object therefore need no new overflow storage. This mode also skips the native class page pool and deferred ownership logs. Compile source dependencies with the same policy because exception signatures, allocation layouts and default container types can differ.
 
 [`allocator<T>`](../src/stdlib/README.md#typed-allocation) and managed objects share one heap. A program can replace the [bundled provider](../src/stdlib/memory/resource.jvav) by passing a source file declaring `namespace std.memory.resource` to the compiler. Define both public methods on `struct heap` with these signatures and supply their bodies.
 
@@ -720,9 +773,19 @@ static unsafe noexcept fun deallocate(address: void*, bytes: usize, alignment: u
 
 Alignment is a nonzero power of two in bytes. Return `null` for zero bytes. For a positive size, return a distinct writable region of at least that size with the requested alignment or stop execution. The region must stay at the same address until released. Deallocation receives the original pointer, size and alignment. Accept a null pointer with zero bytes as a no-op.
 
-The provider can run during global initialization and cleanup. Keep its backing storage available throughout that interval. Avoid recursively calling the heap through `allocator<T>`, managed allocations or their cleanup. A replacement heap must provide its own synchronization when used by multiple threads. The default heap serializes allocation, deallocation and trimming in [concurrent modules](#concurrent-class-lifetimes).
+To support `allocator<T>().try_allocate(n)`, a replacement heap can also define the following namespace function in `std.memory.resource`.
 
-On desktop POSIX and Windows the pool can keep one idle dedicated mapping of up to 2 MiB including metadata. A request of the same size reuses it. A different dedicated request discards it first. The allocation lifetime still ends at deallocation. Use `heap.trim()` from `std.memory.resource` to release the idle mapping at a phase boundary. Replacement heaps need only the two operations above. Page providers opt into caching by defining `constexpr fun idle_mapping_limit(): usize` in `std.memory.pages`. The fixed arena releases blocks immediately.
+```jvav
+unsafe noexcept fun try_allocate_bytes(bytes: usize, alignment: usize): void*
+```
+
+Return null on exhaustion or size overflow. A successful block must meet the same alignment and lifetime requirements and be releasable by `heap.deallocate`. Without this function, `try_allocate` returns null and implicit allocations in propagation mode report exhaustion without calling `heap.allocate`. For a valid positive count, `throwing_allocator<T>` translates that null result into `allocation_error.out_of_memory`. When replacing only `std.memory.pages`, supply `try_map_pages(bytes)` to let fallible requests obtain new pages. Existing free slots and cached pages remain usable without it.
+
+The provider can run during global initialization and cleanup. Keep its backing storage available throughout that interval. Avoid recursively calling the heap through `allocator<T>`, managed allocations or their cleanup. A replacement heap must provide its own synchronization when used by multiple threads. The default heap serializes both allocation paths, deallocation and trimming in [concurrent modules](#concurrent-class-lifetimes).
+
+On desktop POSIX and Windows the heap retains at most one empty 64 KiB page in each of its eleven small size classes. The dedicated cache holds at most sixteen mappings and 2 MiB in total, including metadata. It prefers an exact match, then the smallest mapping up to a quarter larger than requested. The oldest entries leave first when either bound is reached. Page providers opt into caching by defining `constexpr fun idle_mapping_limit(): usize` in `std.memory.pages`. This limit caps the dedicated cache as a whole and applies separately to each small page. The fixed arena releases blocks immediately.
+
+The native 64-bit class pool keeps up to four empty pages per reference-count layout. Separating the layouts keeps object bytes out of the side counter table. Each page is 256 KiB on desktop POSIX and 64 KiB on Windows. The last release still destroys the object immediately. Call `heap.trim()` from `std.memory.resource` to return all idle pages at a phase boundary. Replacement heaps need only the two operations above.
 
 The compiler resolves both methods by their qualified Jvav names. The generated ownership code uses the same definitions as explicit allocator calls.
 
@@ -883,11 +946,15 @@ See the [draft](draft/J0001R1.pdf) for `[stmt.async]` and `[stmt.yield]`. The li
 
 ## Exception propagation
 
-Mamba infers the enumeration values that can escape each function. An empty set keeps the ordinary signature, whether or not the declaration spells `noexcept`. For a nonempty set the initial IR adds a final pointer to a caller-owned `i32`. The callee clears it on entry. A nonzero value on return identifies an exception and invalidates the ordinary return value. The caller dispatches to the first matching handler or propagates the code after releasing temporary references.
+Mamba infers which enumeration members and runtime failures can escape each function. An empty set keeps the ordinary signature, whether or not the declaration spells `noexcept`. For a nonempty set the initial IR adds a final pointer to a caller-owned `i32`. The callee clears it on entry. A nonzero value on return identifies an exception and invalidates the ordinary return value. The caller dispatches to the first matching handler or propagates the code after releasing temporary references.
 
-After linking, Mamba rewrites eligible direct Jvav calls on x86-64 and AArch64. Functions with a scalar result return a pair of the original value and the `i32` status. A function with a void LLVM return, including one with a separate result buffer, returns just the status. This allows the target ABI to use registers for both results. For example, an integer result and status use EAX and EDX on x86-64, W0 and W1 on AArch64. Indirect calls, virtual dispatch, explicit exports, foreign interfaces, resumable entry points and unsupported result layouts retain the pointer convention.
+After linking, Mamba rewrites eligible direct Jvav calls on x86-64 and AArch64. If exactly one exception value can escape, a pointer-sized result can carry the failure itself. A non-null class or borrowed reference uses null. A raw pointer uses null only if LLVM can prove that every normal return is non-null. Strings, dynamic arrays and optional handles use the marker for the next optional layer. This preserves successful empty strings, empty arrays and absent optionals. The caller recovers the original exception code for handlers and propagation. A borrowed inline block can introduce additional failures, so its enclosing function keeps an explicit status.
 
-Exception codes and signature selection are local to a compilation. Rebuild calling and called modules together. Rebuild callers if a function gains or loses its last escaping exception. Use a checked `noexcept` wrapper at a foreign boundary and translate failures into the host API's own representation.
+Other eligible scalar results return a pair of the original value and the `i32` status. A function with a void LLVM return, including one with a separate result buffer, returns just the status. This allows the target ABI to use registers for both results. For example, an integer result and status use EAX and EDX on x86-64, W0 and W1 on AArch64. Indirect calls, virtual dispatch, explicit exports, foreign interfaces, resumable entry points and unsupported result layouts retain the pointer convention.
+
+The built-in `exception` value holds the original nonzero 32-bit status. `catch (e)` and `catch (e: exception)` bind that status after preceding handlers have run their matching checks. Passing or rethrowing the value requires no allocation, RTTI or external unwinder. A type test checks the enumeration's code range. Name queries select static strings, with lookup code emitted only for properties in use.
+
+Exception codes and signature selection are local to a compilation. Rebuild calling and called modules together. Rebuild callers when the set of escaping exceptions or the result representation changes. Use a checked `noexcept` wrapper at a foreign boundary and translate failures into the host API's own representation.
 
 `try f()` explicitly marks ordinary exception propagation. It adds no handler or runtime overhead. `try!` emits a trap on the failure path. An optional uses a spare representation when available or an inline presence tag and a payload. Nested optionals preserve each empty state. A failed `!!`, ordinary access through an absent optional, or failed runtime type check in `as` propagates a catchable exception. A direct `try? f() ?: fallback` branches to the fallback without allocating an intermediate optional.
 
@@ -940,7 +1007,7 @@ Use the LLVM backend to place a top-level function or global in an object-file s
 
 ```jvav
 [section(".meta"), keep]
-private val signature: uint8[4] = {74, 86, 65, 86}
+private val signature: byte[4] = {74, 86, 65, 86}
 
 [export("boot_entry"), section(".init.text")]
 private fun start(): int = 0
@@ -1051,6 +1118,7 @@ Both a direct call to `read_file` and a use of its function address reference `R
 | --- | --- | --- |
 | COFF | `"kernel32.dll!ReadFile"` | `/DEFAULTLIB:kernel32.lib` in `.drectve`. Mamba supplies this import when [linking an executable directly](#windows-executables). For a separate linker, provide a matching import library. The LLVM backend uses `dllimport` for `.dll`, `.exe` and `.sys` images and requests the corresponding `.lib`. An explicit `.lib` keeps ordinary symbol references. |
 | Mach-O | `"libSystem.dylib!getpid"` | `LC_LINKER_OPTION` with `-lSystem`. Conventional `libNAME.a` and `libNAME.dylib` names both request `-lNAME`. |
+| Mach-O | `link "AppKit.framework"` | One `LC_LINKER_OPTION` containing the two arguments `-framework` and `AppKit`. Static native imports use the same suffix rule. |
 | ELF | `"libm.so.6!cos"` | `.deplibs` with the library name for linkers such as LLD. For a linker that ignores this section, pass `cc main.o -l:libm.so.6 -o main`. For a short name such as `"m!cos"`, pass `-lm`. |
 
 On Linux the VS Code build and mixed Jvav/C++ driver also pass the library arguments explicitly. The standalone `-c` command stops at the object file. The final linker chooses the provider using its usual search order. Where both static and shared libraries are available, use linker options to control the choice. A DLL import can depend on a shared library at process startup. There is no explicit runtime loading or optional symbol lookup in this declaration.
@@ -1084,7 +1152,7 @@ extern "C" dynamic import "plugin.dll!add"
 fun add(a: int, b: int): int else { return a + b }
 ```
 
-The required form evaluates arguments once. Only a missing library or export selects the fallback. A native error return is passed through. Exceptions from argument evaluation and fallback code propagate normally. A required import without `else` raises `dynamic_import_error` on a miss. Use a patternless `catch` or, for a supported value type, `try?`. A file initializer must handle the error. If it escapes `main`, the native entry wrapper reports it and exits with status 1. Raw-pointer calls retain the usual safety requirements.
+The required form evaluates arguments once. Only a missing library or export selects the fallback. A native error return is passed through. Exceptions from argument evaluation and fallback code propagate normally. A required import without `else` raises `dynamic_import_error` on a miss. Use a catch-all handler or, for a supported value type, `try?`. A file initializer must handle the error. If it escapes `main`, the native entry wrapper reports it and exits with status 1. Raw-pointer calls retain the usual safety requirements.
 
 The [LLVM backend](../src/mamba/src/code_generation/llvm/dynamic_imports.cpp) shares a library handle per filename and resolves each export on first use. Concurrent callers share the first published result, including a miss. Successful loads stay resident until exit. Supplying the library later does not retry a cached miss. The requested library and symbol do not generate a static link request.
 
@@ -1131,4 +1199,4 @@ The [lifetime analysis](../src/mamba/src/code_analysis/binding/view_lifetime.cpp
 
 - Each owning string slot owns one reference to the underlying storage. Reading retains a reference. Writing releases the old value and takes ownership of the new one.
 - Jvav functions take ownership of string arguments and transfer one reference to the caller when returning a string. Discarded expression results are released after evaluation.
-- Local string slots are cleaned up on function exit and global slots at module destruction. The [native lifetime policy](#concurrent-class-lifetimes) also applies to the underlying managed storage. The allocator stops execution on allocation failure or length overflow.
+- Local string slots are cleaned up on function exit and global slots at module destruction. The [native lifetime policy](#concurrent-class-lifetimes) also applies to the underlying managed storage. The [native allocation policy](#native-allocation) controls allocation failure and storage size overflow.

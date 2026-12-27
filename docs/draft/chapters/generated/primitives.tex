@@ -2,6 +2,7 @@
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.cryptography.primitives}
 \begin{lstlisting}[style=synopsis]
+[primitive]
 namespace std.cryptography.primitives
 import std.memory
 
@@ -9,12 +10,13 @@ constant_time noalloc fun constant_time_select<T>(condition: bool, when_true: T,
     when_false: T): T
 constant_time noalloc fun constant_time_swap<T>(condition: bool, left: mut T,
     right: mut T)
-noalloc fun constant_time_equal(left: span<view uint8>, right: span<view uint8>): bool
-noalloc fun secure_zero(data: span<uint8>)
+noalloc fun constant_time_equal(left: span<view byte>, right: span<view byte>): bool
+noalloc fun secure_zero(data: span<byte>)
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.cryptography.primitives.field25519}
 \begin{lstlisting}[style=synopsis]
+[primitive]
 namespace std.cryptography.primitives.field25519
 import std.memory
 
@@ -33,11 +35,12 @@ constant_time noalloc fun sub(left: field_element, right: field_element): field_
 constant_time noalloc fun mul(left: field_element, right: field_element): field_element
 constant_time noalloc fun square(value: field_element): field_element
 constant_time noalloc fun invert(value: field_element): field_element
-constant_time noalloc fun from_bytes(src: span<view uint8>): field_element
-constant_time noalloc fun to_bytes(dst: span<uint8>, value: field_element)
+constant_time noalloc fun from_bytes(src: span<view byte>): field_element
+constant_time noalloc fun to_bytes(dst: span<byte>, value: field_element)
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
+[primitive]
 namespace std.cryptography.primitives
 import std.cryptography.primitives.field25519
 
@@ -49,15 +52,15 @@ constant_time noalloc fun constant_time_swap<field_element>(condition: bool,
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.cryptography.primitives.x25519}
 \begin{lstlisting}[style=synopsis]
+[primitive]
 namespace std.cryptography.primitives.x25519
 import std.cryptography.primitives
 import std.cryptography.primitives.field25519
 import std.memory
 
-constant_time noalloc fun x25519(dst: span<uint8>, scalar: span<view uint8>,
-    u: span<view uint8>)
-constant_time noalloc fun x25519_public_key(dst: span<uint8>,
-    private_key: span<view uint8>)
-constant_time noalloc nodiscard fun x25519_shared_secret(dst: span<uint8>,
-    private_key: span<view uint8>, peer_public_key: span<view uint8>): bool
+constant_time noalloc fun x25519(dst: span<byte>, scalar: span<view byte>,
+    u: span<view byte>)
+constant_time noalloc fun x25519_public_key(dst: span<byte>, private_key: span<view byte>)
+constant_time noalloc nodiscard fun x25519_shared_secret(dst: span<byte>,
+    private_key: span<view byte>, peer_public_key: span<view byte>): bool
 \end{lstlisting}

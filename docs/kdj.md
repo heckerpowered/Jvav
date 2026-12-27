@@ -90,6 +90,8 @@ jvav --locale en hello.jvav
 jvav hello.jvav -- first second
 ```
 
+With Node.js on your path, `jvav --wasm hello.jvav` compiles a temporary [WebAssembly module](wasm.md) and runs it in Node.js. This mode accepts a single source file without script arguments.
+
 ## Create an application and a library
 
 Add the KDJ `bin/` directory to your path. Use a build with LLVM and a host C linker for native applications.
@@ -141,7 +143,7 @@ fun build(context: build_context) {
 | `lakers build` | Produce a debug executable or library object in `.lakers/build/<host>/debug/`. |
 | `lakers build --release` | Optimize native code with `-O2` in a separate release directory. |
 | `lakers build --target aarch64_windows` | Build for Windows on ARM64 and write the result under `.lakers/build/aarch64_windows/debug/`. |
-| `lakers build --emit object` | Request a specific output. Other choices are `driver`, `llvm`, `jvm` and `msil`. Mixed C++ roots support only checks and executables. |
+| `lakers build --emit object` | Request a specific output. Other choices are `driver`, `llvm`, `jvm`, `msil` and `wasm`. Mixed C++ roots support only checks and executables. |
 | `lakers build --target x86_64_windows --emit driver --test-sign` | Build a [test-signed kernel driver](windows-sysroot.md#test-sign-a-driver) and export its public certificate. |
 | `lakers run --release -- a b` | Launch the new host executable with two arguments. A failed build never launches an older binary. |
 | `lakers test` | [Run the root project’s tests](#run-tests) in separate host processes. |
@@ -249,10 +251,26 @@ In a build function returning `void`, use `context.executable("kernel")` or `con
 | `red_zone` | Target ABI | `false` disables use of the red zone throughout generated code. |
 | `simd` | Target features | `false` limits generated code to general-purpose registers. Floating-point or vector operations that survive optimization are diagnosed. |
 | `code_model` | LLVM default | `small_model`, `kernel_model` or `large_model`. The kernel model requires x86-64 Linux or standalone ELF. On AArch64 the large model requires standalone ELF. |
+| `allocation_failure` | `terminate_allocation_failure` | Set `propagate_allocation_failure` to [propagate allocation errors](llvm.md#native-allocation) in the product and its source dependencies. |
+| `subsystem` | `console_subsystem` | For [Windows applications](windows-sysroot.md#choose-the-application-subsystem), select `windows_subsystem` to start without a console. Override with `--subsystem windows` or `--subsystem console` on `lakers build` or `lakers run`. |
 
 The standalone targets are `x86_64_freestanding` and `aarch64_freestanding`. With the default layout a standalone executable requires an external `_start` function, for example `[export("_start")]` on the platform entry. The entry is responsible for the stack, global initialization and control transfer. The ELF has no host startup code or default system libraries. The code model controls address generation and does not place the image at a particular address.
 
 `lakers metadata --json` includes the product's explicit settings under `native`. The `build_context` flags describe the incoming request. Source conditions such as `#if target.freestanding` use the resolved product target.
+
+To let callers recover from allocation failure, set the policy on each native product that needs it. Use an ordinary `fun build` for field assignments. Legacy `consteval fun build` scripts use the default unless Mamba receives a command-line override. The build script itself keeps the terminating default.
+
+```jvav
+import std.build
+
+fun build(context: build_context) {
+    context.executable("app") {
+        allocation_failure = propagate_allocation_failure
+    }
+}
+```
+
+The resolved setting is available as `#if target.allocation_failure == "propagate"`. Rebuild source dependencies with the same setting because inferred exception signatures and default container types can change.
 
 ### Custom ELF layouts
 
@@ -428,9 +446,9 @@ An explicit native target writes to `.lakers/build/<target>/<debug-or-release>/`
 
 For Windows x64 and ARM64, the [built-in Windows sysroot](windows-sysroot.md) lets pure Jvav applications call the covered system APIs without installing the Windows SDK or MinGW.
 
-Use `--emit object` or `--emit llvm` with a native target. The managed outputs `--emit jvm` and `--emit msil` select their own targets. Mixed C++ projects retain [Mamba's separate toolchain requirements](llvm.md). `lakers run` and editor launches always build for the host.
+Use `--emit object` or `--emit llvm` with a native target. The options `--emit jvm`, `--emit msil` and `--emit wasm` select their own targets. The Wasm module goes under `.lakers/build/wasm/<debug-or-release>/`. Mixed C++ projects retain [Mamba's separate toolchain requirements](llvm.md). `lakers run` and editor launches always build for the host.
 
-The [build context](../src/stdlib/build/project.jvav) provides the flags `windows`, `linux`, `darwin`, `android`, `ios`, `uefi`, `aarch64`, `x86_64`, `jvm`, `msil` and `release`. Managed outputs leave all native flags false. The release flag follows `--release`, independently of optimization flags. A conditional script can select a different package for each target.
+The [build context](../src/stdlib/build/project.jvav) provides the flags `windows`, `linux`, `darwin`, `android`, `ios`, `uefi`, `aarch64`, `x86_64`, `jvm`, `msil`, `wasm` and `release`. Managed outputs leave all native flags false. The release flag follows `--release`, independently of optimization flags. A conditional script can select a different package for each target.
 
 ```jvav
 import std.build
@@ -545,14 +563,16 @@ Projects that used the earlier `app.bundled("csv")` prototype can replace it wit
 | [csv](../packages/csv/src/csv.jvav) | Parse UTF-8 records, including quoted and multiline fields | Pure Jvav | Pure Jvav | Pure Jvav |
 | [sqlite](../packages/sqlite/src/sqlite.jvav) | Open databases, prepare SQL, bind values and read rows | `sqlite3.dll` | `libsqlite3.so.0` | `libsqlite3.dylib` |
 | [zstd](../packages/zstd/src/zstd.jvav) | Compress and decompress buffers, inspect frame sizes | `libzstd.dll` | `libzstd.so.1` | `libzstd.1.dylib` |
-| [vulkan](../packages/vulkan/src/vulkan.jvav) | Create instances, enumerate devices, select queues and create shader modules | `vulkan-1.dll` | `libvulkan.so.1` | `libvulkan.1.dylib` |
+| [vulkan](../packages/vulkan/) | Vulkan 1.0–1.4, graphics and compute pipelines, swapchains and extension dispatch | `vulkan-1.dll` | `libvulkan.so.1` | `libvulkan.1.dylib` |
 | [glfw](../packages/glfw/src/glfw.jvav) | Create windows, process events, query keys and create Vulkan surfaces | `glfw3.dll` | `libglfw.so.3` | `libglfw.3.dylib` |
 
-The four native packages expose a subset of each C API for desktop LLVM targets. For a library that Lakers does not [install with your application](#runtime-libraries-for-an-explicit-target), make it available to the platform loader on the target machine. The first call to a missing library or export raises [`dynamic_import_error`](llvm.md#dynamic-native-imports). Pointer operations require `unsafe` and follow the native API's ownership rules.
+The four native packages expose C APIs for desktop LLVM targets. For a library that Lakers does not [install with your application](#runtime-libraries-for-an-explicit-target), make it available to the platform loader on the target machine. The first call to a missing library or export raises [`dynamic_import_error`](llvm.md#dynamic-native-imports). Pointer operations require `unsafe` and follow the native API's ownership rules.
 
 Use [SQLite's prepared statement API](https://www.sqlite.org/c3ref/stmt.html) to bind parameters and iterate over query results. For [zstd](https://github.com/meta/zstd/blob/dev/lib/zstd.h), check the result of each compression or decompression call with `ZSTD_isError` before using it as a byte count.
 
-Use `heli add vulkan` and `import vulkan` to call `enumerate_devices()` without raw pointers. The [vulkan-info example](../examples/vulkan-info/) prints device names, API versions and image limits. It requires a Vulkan loader and a compatible driver.
+Use `heli add vulkan` and `import vulkan` to call `enumerate_devices()` without raw pointers. The [vulkan-info example](../examples/vulkan-info/) prints device names, API versions and image limits. It requires a Vulkan loader and a compatible driver. Use [bound instance and device methods](../packages/vulkan/README.md#working-with-a-bound-device) to call core and extension commands with named structure fields and spans.
+
+The [managed compute API](../packages/vulkan/README.md#running-a-compute-shader) accepts `compute_data` or a writable span and needs no caller-side `unsafe` block. Use built-in integer operations or load a [supported elementwise shader](../packages/vulkan/README.md#loading-a-shader). For repeated dispatches, [prepare a task](../packages/vulkan/README.md#reusing-a-device-and-task) once to reuse its GPU resources. For native rendering, [device_resources and the frame operations](../packages/vulkan/README.md#recording-and-presenting) support scoped allocation, command submission and presentation.
 
 For a Vulkan window, also run `heli add glfw`. Use [GLFW's required extensions](https://www.glfw.org/docs/latest/group__vulkan.html) when [creating the instance](https://docs.vulkan.org/refpages/latest/refpages/source/vkCreateInstance.html). The separate [`std.vulkan` shader namespace](llvm.md#vulkan-shaders) is for compiling shaders to SPIR-V.
 

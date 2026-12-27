@@ -14,9 +14,9 @@ inline fun lock_stream(channel: stream)
 unsafe inline fun unlock_stream(channel: stream)
     unsafe requires __exclusive(channel)
     ensures !__exclusive(channel)
-unsafe fun read_nolock(channel: stream, dst: uint8*, count: usize): isize
+unsafe fun read_nolock(channel: stream, dst: byte*, count: usize): isize
     unsafe requires __exclusive(channel) && __writable(dst, count)
-unsafe fun read(channel: stream, dst: uint8*, count: usize): isize
+unsafe fun read(channel: stream, dst: byte*, count: usize): isize
     unsafe requires __writable(dst, count)
 unsafe fun read_byte_nolock(channel: stream): int
     unsafe requires __exclusive(channel)
@@ -24,64 +24,75 @@ fun read_byte(channel: stream): int
 unsafe fun flush_nolock(channel: stream): bool
     unsafe requires __exclusive(channel)
 nodiscard fun flush(channel: stream): bool
-unsafe fun write_nolock(channel: stream, data: view uint8*, count: usize,
+unsafe fun write_nolock(channel: stream, data: view byte*, count: usize,
     accepted: usize*): bool
     unsafe requires __exclusive(channel) && __readable(data, count)
         && __writable(accepted, 1)
-unsafe fun write(channel: stream, data: view uint8*, count: usize, accepted: usize*): bool
+unsafe fun write(channel: stream, data: view byte*, count: usize, accepted: usize*): bool
     unsafe requires __readable(data, count) && __writable(accepted, 1)
-unsafe fun write_byte_nolock(channel: stream, value: uint8): bool
+unsafe fun write_byte_nolock(channel: stream, value: byte): bool
     unsafe requires __exclusive(channel)
-fun write_byte(channel: stream, value: uint8): bool
+fun write_byte(channel: stream, value: byte): bool
 unsafe fun print_unbuffered_nolock(channel: stream, item: integer_format,
     size: usize): bool
     unsafe requires __exclusive(channel)
 unsafe inline fun print_one_nolock<T>(channel: stream, item: T): bool
     unsafe requires __exclusive(channel)
-unsafe fun print_value_nolock<Output, T>(channel: Output, item: T): bool
+unsafe fun print_value_nolock<Output, T>(channel: value Output, item: T): bool
     unsafe requires __exclusive(channel)
 unsafe fun print_value_nolock<stream, integer_format>(channel: stream,
     item: integer_format): bool
     unsafe requires __exclusive(channel)
-unsafe inline fun print_value_nolock<Output, int8>(channel: Output, item: int8): bool
+unsafe inline fun print_value_nolock<Output, int8>(channel: value Output,
+    item: int8): bool
     unsafe requires __exclusive(channel)
-unsafe inline fun print_value_nolock<Output, int16>(channel: Output, item: int16): bool
+unsafe inline fun print_value_nolock<Output, int16>(channel: value Output,
+    item: int16): bool
     unsafe requires __exclusive(channel)
-unsafe inline fun print_value_nolock<Output, int>(channel: Output, item: int): bool
+unsafe inline fun print_value_nolock<Output, int>(channel: value Output, item: int): bool
     unsafe requires __exclusive(channel)
-unsafe inline fun print_value_nolock<Output, int64>(channel: Output, item: int64): bool
+unsafe inline fun print_value_nolock<Output, int64>(channel: value Output,
+    item: int64): bool
     unsafe requires __exclusive(channel)
-unsafe inline fun print_value_nolock<Output, uint8>(channel: Output, item: uint8): bool
+unsafe inline fun print_value_nolock<Output, byte>(channel: value Output,
+    item: byte): bool
     unsafe requires __exclusive(channel)
-unsafe inline fun print_value_nolock<Output, uint16>(channel: Output, item: uint16): bool
+unsafe inline fun print_value_nolock<Output, uint8>(channel: value Output,
+    item: uint8): bool
     unsafe requires __exclusive(channel)
-unsafe inline fun print_value_nolock<Output, uint32>(channel: Output, item: uint32): bool
+unsafe inline fun print_value_nolock<Output, uint16>(channel: value Output,
+    item: uint16): bool
     unsafe requires __exclusive(channel)
-unsafe fun print_value_nolock<Output, uint64>(channel: Output, item: uint64): bool
+unsafe inline fun print_value_nolock<Output, uint32>(channel: value Output,
+    item: uint32): bool
+    unsafe requires __exclusive(channel)
+unsafe fun print_value_nolock<Output, uint64>(channel: value Output, item: uint64): bool
     unsafe requires __exclusive(channel)
 unsafe fun print_value_nolock<stream, char8>(channel: stream, item: char8): bool
     unsafe requires __exclusive(channel)
-unsafe fun print_value_nolock<Output, char32>(channel: Output, item: char32): bool
+unsafe fun print_value_nolock<Output, char32>(channel: value Output, item: char32): bool
     unsafe requires __exclusive(channel)
-unsafe fun print_value_nolock<Output, char16>(channel: Output, item: char16): bool
+unsafe fun print_value_nolock<Output, char16>(channel: value Output, item: char16): bool
     unsafe requires __exclusive(channel)
-fun copy_utf8(dst: span<uint8>, text: string_view, start: usize, lines: bool): usize
+fun copy_utf8(dst: span<byte>, text: string_view, start: usize, lines: bool): usize
 unsafe inline fun print_value_nolock<stream, string_view>(channel: stream,
     item: string_view): bool
     unsafe requires __exclusive(channel)
-unsafe fun print_value_nolock<Output, string>(channel: Output, item: string): bool
+unsafe fun print_value_nolock<Output, string>(channel: value Output, item: string): bool
     unsafe requires __exclusive(channel)
-unsafe fun print_value_nolock<Output, string16_view>(channel: Output,
+unsafe fun print_value_nolock<Output, string16_view>(channel: value Output,
     item: string16_view): bool
     unsafe requires __exclusive(channel)
-unsafe fun print_value_nolock<Output, string16>(channel: Output, item: string16): bool
+unsafe fun print_value_nolock<Output, string16>(channel: value Output,
+    item: string16): bool
     unsafe requires __exclusive(channel)
-unsafe fun print_value_nolock<Output, string32_view>(channel: Output,
+unsafe fun print_value_nolock<Output, string32_view>(channel: value Output,
     item: string32_view): bool
     unsafe requires __exclusive(channel)
-unsafe fun print_value_nolock<Output, string32>(channel: Output, item: string32): bool
+unsafe fun print_value_nolock<Output, string32>(channel: value Output,
+    item: string32): bool
     unsafe requires __exclusive(channel)
-unsafe fun print_value_nolock<Output, bool>(channel: Output, item: bool): bool
+unsafe fun print_value_nolock<Output, bool>(channel: value Output, item: bool): bool
     unsafe requires __exclusive(channel)
 unsafe noexcept inline fun print_nolock<T...>(channel: stream, items: view T...): bool
     unsafe requires __exclusive(channel)
@@ -99,7 +110,7 @@ inline fun println<stream, T...>(channel: stream, items: view T...): bool
 unsafe fun write_int_nolock(channel: stream, value: int): bool
 fun write_int(channel: stream, value: int): bool
 fun stream.read_byte(): int
-fun stream.write_byte(value: uint8): bool
+fun stream.write_byte(value: byte): bool
 fun stream.write_int(value: int): bool
 nodiscard fun stream.flush(): bool
 inline fun stream.print<T...>(items: view T...): bool

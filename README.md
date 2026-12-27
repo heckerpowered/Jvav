@@ -69,15 +69,18 @@ pure fun sum(n: int): int {
 }
 ```
 
-Run the first command to check the source. The next two commands produce libraries for Java and C#.
+Run the first command to check the source. The remaining commands produce a JVM class, a .NET assembly and a WebAssembly module.
 
 ```sh
 bin/mamba MathLib.jvav
 bin/mamba --emit-jvm MathLib.jvav -o MathLib.class
 bin/mamba --emit-msil MathLib.jvav -o MathLib.dll
+bin/mamba --emit-wasm MathLib.jvav -o MathLib.wasm
 ```
 
 With the class on the Java class path or the DLL referenced by a C# project, `MathLib.sum(10)` returns `55`. See the [managed backend guide](docs/managed.md) for calling conventions and examples in both languages.
+
+In JavaScript, call `instance.exports.sum(10)` on the instantiated Wasm module. To run a script directly with Node.js, use `jvav --wasm hello.jvav`. The [WebAssembly guide](docs/wasm.md) also covers building Mamba itself for the browser.
 
 For a native program with a global `main()`, use `-o` to link an executable. Omit `--target` to build for the host, or select a [cross-compilation target](docs/llvm.md#native-executables).
 
@@ -135,7 +138,7 @@ bin/mamba --project MathLib/build.jvav --emit-jvm
 
 Mamba compiles the [build script](docs/kdj.md#build-scripts) for the host and runs it in the package directory. It [reuses the last successful description](docs/kdj.md#incremental-build-scripts) while the script and its inputs are unchanged. Only build projects and dependencies you trust. An existing `consteval fun build` keeps its compile-time behavior.
 
-The [build context](src/stdlib/build/project.jvav) describes the requested output. For example, `context.jvm` selects `--emit-jvm` and `context.msil` selects `--emit-msil`. Both are false for other formats and for checking. The project name supplies the default output stem. Use `-o` to override the output.
+The [build context](src/stdlib/build/project.jvav) describes the requested output. The flags `context.jvm`, `context.msil` and `context.wasm` correspond to `--emit-jvm`, `--emit-msil` and `--emit-wasm`. All three are false for other formats and for checking. The project name supplies the default output stem. Use `-o` to override the output.
 
 Declare a library with `context.library("geometry") { version = "0.1.0" }`. Run `heli pack` to create a [local .jpkg archive](docs/kdj.md#local-jpkg-archives) and `heli add ./geometry-0.1.0.jpkg` in a consumer that has a copy of the archive.
 
@@ -157,6 +160,7 @@ Mamba collects `.jvav` files recursively under `src/` in lexicographic path orde
 | Build a freestanding program | [Freestanding programs](docs/llvm.md#freestanding-programs) |
 | Emit raw program words or AArch64 objects using Jvav target definitions | [Experimental targets](src/stdlib/intrinsic/README.md#experimental-machine-architectures) |
 | Use Jvav functions from Java or C# | [JVM and .NET backends](docs/managed.md) |
+| Run Jvav or Mamba in a browser | [WebAssembly and the playground](docs/wasm.md) |
 | Query types at compile time, fold argument packs or use pairs and cells | [Template utilities](src/stdlib/README.md#template-utilities) |
 | Import integer math, numeric conversions, bit operations, ASCII, formatting, random numbers, native memory, system streams or memory fences | [Standard library](src/stdlib/README.md) |
 | Connect to a TCP server or listen on an IPv4 or IPv6 address | [Blocking TCP](src/stdlib/README.md#blocking-tcp) |

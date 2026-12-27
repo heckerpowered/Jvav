@@ -1,6 +1,25 @@
 # Windows sysroot for Jvav
 
-For a pure Jvav program using the APIs below, KDJ can produce a Windows x64 or ARM64 console executable on a supported host without installing the Windows SDK or MinGW. Mamba embeds the Jvav declarations and builds COFF import libraries for the selected target. The target machine supplies the Windows DLLs at run time.
+For a pure Jvav program using the APIs below, KDJ can produce a Windows x64 or ARM64 executable on a supported host without installing the Windows SDK or MinGW. Mamba embeds the Jvav declarations and builds COFF import libraries for the selected target. The target machine supplies the Windows DLLs at run time.
+
+## Choose the application subsystem
+
+The default is `console`. Use `--subsystem windows` for an application that starts without requesting a console. Both choices call the same Jvav `main`. The application supplies its own windows and event loop.
+
+Set the default for a product in `build.jvav`.
+
+```jvav
+import std.build
+
+fun build(context: build_context) {
+    context.application("desktop") {
+        target = "x86_64_windows"
+        subsystem = windows_subsystem
+    }
+}
+```
+
+Use `lakers build --subsystem console` to override that choice for one build. For a portable product, set `subsystem` only when `context.windows` is true. The option applies to native Windows application executables. Test runners retain their console, and drivers and UEFI images keep their own subsystems.
 
 ## Kernel drivers
 
@@ -65,11 +84,11 @@ fun main(): int {
 ```
 
 ```sh
-mamba --target x86_64_windows hello.jvav -o hello-x64.exe
-mamba --target aarch64_windows hello.jvav -o hello-arm64.exe
+mamba --target x86_64_windows --subsystem windows hello.jvav -o hello-x64.exe
+mamba --target aarch64_windows --subsystem windows hello.jvav -o hello-arm64.exe
 ```
 
-For a [Lakers project](kdj.md), use `lakers build --target x86_64_windows` or `lakers build --target aarch64_windows`. In VS Code, set `jvav.server.target` to the same target to get Windows completions and hover documentation. Run the executable on the chosen Windows architecture.
+For a [Lakers project](kdj.md), use `lakers build --target x86_64_windows --subsystem windows` or select `aarch64_windows`. In VS Code, set `jvav.server.target` to the same target to get Windows completions and hover documentation. Run the executable on the chosen Windows architecture.
 
 `cu"Jvav"` is a static, zero-terminated UTF-16 literal. `RtlInitUnicodeString` borrows that storage. Passing `name.Buffer` to the dialog is valid because this particular buffer has a terminator. An arbitrary [UNICODE_STRING](https://learn.microsoft.com/en-us/windows/win32/api/ntdef/ns-ntdef-_unicode_string) need not have one. For a simple caption, pass the literal directly and omit the NT call.
 

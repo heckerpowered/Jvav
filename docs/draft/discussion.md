@@ -326,7 +326,7 @@ class box<T>(val value: T) : reader<T> {
 
 ### Overrides and variance
 
-Generic types are invariant by default. Initially only ordinary interfaces can specify covariance (`out`) and contravariance (`in`), subject to safe reference conversions. Function types and overrides permit contravariant parameters and covariant results.
+Generic types are invariant by default. Initially only ordinary interfaces can specify covariance (`out`) and contravariance (`in`), subject to safe reference conversions. Function types permit contravariant parameters and covariant results. Overrides permit covariant results and require identical parameter types after substitution of the enclosing types’ template arguments.
 
 Preserve parameter count, order and passing modes. Exclude slicing, numeric and user conversions. A `mut ref` target is invariant. Names can differ. Use the static receiver type for lookup, overload selection, named arguments and defaults. Overrides inherit defaults and cannot redeclare them. Dispatch selects the implementation.
 
@@ -343,17 +343,17 @@ class animal {
 }
 
 class dog : animal() {
-    override fun eat(item: food) {}
+    override fun eat(item: meat) {}
 }
 
 val d = dog()
 val a: animal = d
 a.eat(portion: meat())
 a.eat(greens: vegetable())
-d.eat(item: food())
+d.eat(item: meat())
 ```
 
-One override can satisfy several contracts if it satisfies each independently. All three calls select `dog.eat` without runtime argument overload selection. Compatible dispatch slots can share code.
+The first and third calls select the override for meat. The second selects the inherited overload for vegetables. A method taking food would introduce a separate overload. An override can still satisfy several contracts with identical parameter types if it satisfies each independently.
 
 Interfaces with associated types or `Self` remain usable as constraints. Check runtime calls member by member. Reject calls that require unavailable concrete type information.
 
@@ -483,16 +483,14 @@ fun equal<T, U>(a: view T, b: view U): bool = a == b
 
 #### Pointers and type information
 
-`object*` addresses object storage whose descriptor identifies the payload. `void*` carries only an untyped address. Both fit one pointer. The design discussed here requires explicit `unsafe` conversions in either direction, preserving the address and descriptor without extracting the payload.
+`object*` addresses object storage whose descriptor identifies the payload. `void*` carries only an untyped address. Both fit one pointer. An explicit cast in either direction preserves the address and descriptor without extracting the payload. Forming the pointer requires no unsafe context.
 
 ```jvav
 var value: object = 42
 val p: object* = &value
-unsafe {
-    val raw = p as void*
-    val restored = raw as object*
-    println((*restored) is int)  // true
-}
+val raw = p as void*
+val restored = raw as object*
+unsafe { println((*restored) is int) }  // true
 ```
 
 Casting an integer's address through `void*` cannot manufacture valid `object` storage. Access requires a live, aligned object. Follow the [pointer rules](chapters/storage.tex) for extent, permissions and lifetime.
@@ -778,9 +776,9 @@ val a = read_text() as? int        // Read errors propagate. Conversion errors g
 val b = try? (read_text() as int)  // Either failure gives absence.
 ```
 
-Raw pointer reinterpretation uses `unsafe (p as int*)` or `unsafe (p as? int*)`. Checked conversion can reject misalignment and insufficient known extent. Success cannot establish a live target object or extend permissions or lifetime.
+Raw pointer reinterpretation uses `p as int*` or `p as? int*`. Checked conversion can reject misalignment and insufficient known extent. Success cannot establish a live target object or extend permissions or lifetime.
 
-**Migration.** Replace C-style casts in sources and generated code. Watch for pointer suffixes adjacent to multiplication and optional suffixes adjacent to conditional selection.
+**Migration.** Replace C-style casts in sources and generated code. Horizontal spacing around a cast target no longer selects multiplication or conditional selection. Parenthesize the cast or test when a suffix could be read as an operator.
 
 ## Optionals and symbolic reasoning
 
@@ -1191,11 +1189,11 @@ Keep [structural matching](chapters/templates.tex) available. A third-party type
 
 ```jvav
 concept interface input_stream {
-    fun read_some(dst: span<uint8>): io_result
+    fun read_some(dst: span<byte>): io_result
 }
 
 concept interface output_stream {
-    fun write_some(src: span<view uint8>): io_result
+    fun write_some(src: span<view byte>): io_result
 }
 
 concept interface sized_input_stream : input_stream {
@@ -1222,7 +1220,7 @@ Constrain each operation only by the capabilities it uses. Keep `scan`, `print`,
 ```jvav
 val input = stdin().tie(stdout())
 var age = 0
-if (print("Age? ") && input.scan(age)) {
+if (print("Age? ") && input.try_scan(age)) {
     println(age)
 }
 ```
@@ -1286,27 +1284,27 @@ These dot calls use the destination-first free functions through UFCS. Transferr
 ```jvav
 var address = 0
 var length = 0
-if (scan(input, hex(ref address), length)) {
+if (try_scan(input, hex(ref address), length)) {
     println(output, hex(address), " ", length)
 }
 ```
 
 With input `2a 16`, the variables receive 42 and 16. A plain integer destination still requests decimal input, so `length` and `dec(ref length)` have the same effect here.
 
-Allow [`scan` and `scan_checked`](../../src/stdlib/io/scan.jvav) to mix ordinary writable variables with temporary input manipulators. The referenced destination must remain writable and alive throughout the scan. Reject `hex(value)` as an input destination. Preserve left-to-right assignment and existing error reporting. On failure, earlier assignments stand and the failed field and later destinations keep their previous values.
+Allow [`scan`, `try_scan` and `scan_checked`](../../src/stdlib/io/scan.jvav) to mix ordinary writable variables with temporary input manipulators. The referenced destination must remain writable and alive throughout the scan. Reject `hex(value)` as an input destination. Preserve left-to-right assignment and existing error reporting. On failure, earlier assignments stand and the failed field and later destinations keep their previous values.
 
 ### Output declarations in calls
 
 **Decision.** Allow `val name: T` and `var name: T` in output positions, including inside input manipulators. The former creates an immutable binding and the latter permits reassignment after initialization. Neither requires a default value or a separate `out` keyword. Keep `hex(ref address)` for an existing writable destination.
 
 ```jvav
-if (!scan(input, hex(val address: uint64), var length: int)) return
+scan(input, hex(val address: uint64), var length: int)
 println(hex(address), " ", length)
 ```
 
-An output declaration is readable only where every incoming control-flow path guarantees successful initialization. For example, `scan(input, val n: int) && n > 0` permits the read on the right. Replacing `&&` with `||` makes that read invalid. The early return above leaves only the success path. On failure or exception, destroy any newly initialized outputs that go out of scope. Earlier writes to existing destinations retain the usual scan semantics.
+An output declaration is readable only where every incoming control-flow path guarantees successful initialization. The call above throws on failure, so the next statement can use both names. For conditional input, `if (!try_scan(input, val n: int)) return` makes `n` available after the guard. On failure or exception, destroy any newly initialized outputs that go out of scope. Earlier writes to existing destinations retain the usual scan semantics.
 
-**Direction.** Use a compiler-checked contract that user-defined functions and manipulators can also express. A manipulator forwards the destination and selects a conversion. Constructing it alone gives no initialization guarantee. The consuming operation specifies when its outputs are ready, for example `true` from `scan` or zero from `scan_checked`. An ordinary writable reference alone gives no such guarantee.
+**Direction.** Use a compiler-checked contract that user-defined functions and manipulators can also express. A manipulator forwards the destination and selects a conversion. Constructing it alone gives no initialization guarantee. The consuming operation specifies when its outputs are ready, for example normal return from `scan` or `true` from `try_scan`. Use existing variables with `scan_checked` to inspect its status. An ordinary writable reference alone gives no such guarantee.
 
 **Open.** How should a declaration express a success condition or a guarantee that applies only inside a callback?
 
@@ -1455,9 +1453,9 @@ for await (chunk in chunks(response.body, 65536)) {
 
 `lines` yields a `string_view` for each line. Follow [`read_line`](../../src/stdlib/io/scan.jvav) for line endings. Strip LF or CRLF, preserve empty lines and yield a final unterminated line. A trailing newline adds no extra line. Borrow contiguous lines directly from the input buffer and use reusable scratch storage when a line spans buffers.
 
-`chunks` yields a `span<view uint8>` containing between one and `size` bytes. Require a positive size. As with [`read_some`](../../src/stdlib/io/transfer.jvav), a short read is valid. Yield the available bytes without waiting to fill the chunk. End of input produces no empty chunk. Propagate read failures separately from end of input.
+`chunks` yields a `span<view byte>` containing between one and `size` bytes. Require a positive size. As with [`read_some`](../../src/stdlib/io/transfer.jvav), a short read is valid. Yield the available bytes without waiting to fill the chunk. End of input produces no empty chunk. Propagate read failures separately from end of input.
 
-Each view borrows storage for the current iteration. The iterator keeps that storage stable across an `await` in the loop body and may reuse it when the loop advances. Reject uses that outlive the iteration, including pending operations that could still access the view. To keep an element, explicitly copy it with `string(line)` or `byte_array.copy_from(chunk)`. Leaving the loop keeps the underlying input open.
+Each view borrows storage for the current iteration. The iterator keeps that storage stable across an `await` in the loop body and may reuse it when the loop advances. Reject uses that outlive the iteration, including pending operations that could still access the view. To keep an element, explicitly copy it with `string(line)` or `copy_of(chunk)`. Leaving the loop keeps the underlying input open.
 
 ### I/O timeouts and cancellation
 
@@ -1621,7 +1619,7 @@ Reserve `std.io.terminal.event` for keyboard, mouse and resize events, including
 
 ```jvav
 val scratch = linear_allocator(capacity: 4096)
-var storage: uint8[4096] = {}
+var storage: byte[4096] = {}
 val fixed = fixed_linear_allocator(storage)
 ```
 

@@ -55,4 +55,27 @@
 
 \input{chapters/generated/syscalls}
 
+\begin{draftclause}{Process discovery and observation}{lib.process}
+
+\pnum On macOS, Linux and Windows, \code{std.system.process} represents a launched child and a process obtained by lookup with the same type, \code{process}. The object returned by \code{start} or \code{spawn} owns the child wait and any redirected pipes. An object obtained by lookup observes the process independently. Its three streams are closed. Dropping either kind of object does not terminate the process.
+
+\pnum The static functions \code{get\_current\_process()} and \code{get\_process\_by\_id(id)} return an observer of the caller and of the identified process, respectively. A zero or missing process identifier raises \code{process\_error.not\_found}. A lookup binds the observer to that instance. Reuse of the identifier counts as exit of the original process.
+
+\pnum The function \code{get\_processes()} returns a vector of processes visible to the caller, in unspecified order. Enumeration need not be atomic. It may omit entries that disappear or cannot be identified. The function \code{get\_processes\_by\_name(name)} selects all matches and returns an empty vector if there are none. The short name supplied by the host may be truncated. macOS and Linux compare it exactly. Windows omits a final \code{.exe} from the reported name and ignores case and an optional final \code{.exe} in the query.
+
+\pnum Copies share a snapshot of the name, parent identifier, start timestamp, cumulative user and kernel CPU duration, resident and virtual memory sizes in bytes, and thread count. Lookup takes the initial snapshot. A launch object acquires it on demand. The executable path is queried separately on first access. Successful \code{refresh()} replaces the snapshot and invalidates the cached path. Failure preserves previously acquired data.
+
+\pnum A visible process may restrict individual queries. Insufficient permission raises \code{access\_denied}. A missing instance during refresh raises \code{not\_found}. An unrepresentable text value or other query failure may raise \code{invalid\_encoding} or \code{query\_failed}, respectively.
+
+\pnum The operation \code{has\_exited()} polls for exit. Both \code{wait()} and \code{wait\_async()} return a shared \code{process\_result} on completion. The overloads taking a duration report whether exit was observed. A nonpositive duration polls once. A timeout leaves other waits and the process intact. Awaiting a process awaits \code{wait\_async()}.
+
+\pnum Waiting on an observer never consumes a child exit status. Its result has \code{has\_exit\_code} false. Reading \code{exit\_code} before exit raises \code{still\_running}. After exit, reading an unavailable code or its derived \code{success} raises \code{exit\_code\_unavailable}. A completed launch object retains its child's exit code.
+
+\pnum The operation \code{kill()} requests forced termination of the bound instance. It does nothing if exit has already been observed. The request requires permission and must fail if the target cannot be identified safely. Completion is observed separately by waiting.
+
+\example{After \code{val child = process.start(program)}, the expression \code{process.get\_process\_by\_id(child.id)} can supply a second object for waiting. Only \code{child.wait()} supplies the exit code.}
+\end{draftclause}
+
+\input{chapters/generated/process}
+
 \input{chapters/network}

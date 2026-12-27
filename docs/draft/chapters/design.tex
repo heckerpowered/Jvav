@@ -168,8 +168,7 @@ fun ratio_or_zero(a: int, b: int): int requires true {
 \addtocontents{toc}{\protect\continuedcontents}
 \partnameforpages{Proposals}
 
-\topic{Lock retention}
-\lead{Two calls can each create and destroy a guard while the calling thread holds the mutex continuously.}
+\input{chapters/concurrency}
 
 \begin{draftclause}{Lock retention}{thread.lock.retention}
 
@@ -179,7 +178,7 @@ fun ratio_or_zero(a: int, b: int): int requires true {
 
 \pnum Each execution with retention must have the same observable behavior as some permitted execution without retention. In the latter execution, each paired acquisition must be the first acquisition of that mutex after the corresponding release.
 
-\pnum The comparison includes failures, blocking and termination (\issue{O24}). Retention must preserve synchronization and all fairness and progress guarantees for waiters (\issue{O20}).
+\pnum The comparison includes failures, blocking and termination (\issue{O24}). Retention must preserve synchronization and all fairness and progress guarantees for waiters (\clause{thread.sync}, \clause{thread.progress}).
 
 \pnum Retention must preserve each guard's lifetime (\clause{access.dtor}) and the order of observable side effects from construction, destruction and intervening evaluations.
 
@@ -287,7 +286,7 @@ pure fun swap(value: transition pair): transition pair {
 
 \pnum Computing and immediately applying a transition must give the same result as computing all replacements from the input state and then applying them.
 
-\example{Both reads in \code{swap} use the original pair, even when the caller applies the result immediately. Visibility to other threads is a separate question (\issue{O20}).}
+\example{Both reads in \code{swap} use the original pair, even when the caller applies the result immediately. Other threads can observe the writes under \clause{thread.parallel}.}
 \end{draftclause}
 
 \topic{Transition composition}
@@ -320,7 +319,7 @@ Deferred transition & Establish a deferred computation. & Request the result and
 
 \example{Let $A$ add one and $B$ double its input. From the same input 10, $A$ and $B$ propose conflicting values 11 and 20 for one field. Applying $A$ and then computing $B$ gives $10 \rightarrow 11 \rightarrow 22$. Applying the saved value 20 after 11 cannot produce that sequence.}
 
-\note{\textbf{Terminology.} The terms \emph{merge} and \emph{then} describe composition without specifying library calls. A \emph{commit} means application. Partial failure, rollback, reentry and visibility remain open under \issue{O15} and \issue{O20}.}
+\note{\textbf{Terminology.} The terms \emph{merge} and \emph{then} describe composition without specifying library calls. A \emph{commit} means application. See \clause{thread.parallel} for visibility and \issue{O15} for partial failure, rollback and reentry.}
 \end{draftclause}
 
 \topic{Deferred evaluation}

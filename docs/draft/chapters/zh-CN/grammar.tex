@@ -6,12 +6,14 @@
 \pnum 符号 \code{name} 表示标识符。名字查找见 \clause{basic.import}。
 
 \begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
-unit       = { ";" } [ "namespace" path { ";" } ]
+unit       = { ";" } [ [ primitive ] "namespace" path { ";" } ]
              { ( "import" importSpec | link ) { ";" } }
              { global | action | ";" }
-importSpec = path | "C" string [ link ] | "cpp" ( string | "<" headerName ">" )
+importSpec = path | "C" string [ link ]
+           | ( "cpp" | "objc" ) ( string | "<" headerName ">" )
 link       = "link" string
 path       = name { "." name }
+primitive  = "[" "primitive" [ "(" ")" ] "]"
 global     = { group } [ visibility ] ( function | enum | record
                                       | annotationDecl | interfaceDecl )
            | { group } [ "private" ] binding
@@ -25,8 +27,8 @@ variant    = name [ "(" payload ")" ] [ "{" { method | ";" } "}" ]
 payload    = type | fieldParam { "," fieldParam } [ "," ]
 fieldParam = name typeClause
 visibility = "public" | "private"
-function   = { specifier } ( header | opHeader ) [ constraint ] { contract }
-             definition
+function   = { specifier | "view" | "mut" } ( header | opHeader )
+             [ constraint ] { contract } definition
 definition = block | "=" ( expression | "default" )
 specifier  = inlining | "pure" | "noexcept" | "constexpr" | "consteval"
            | "noalloc" | "isolated" | "noreturn" | "nodiscard" | "unsafe"
@@ -46,7 +48,7 @@ header     = "fun" [ receiver "." ] name [ patterns ]
              "(" [ parameters [ "," "..." ] ] ")" [ resultType ]
 resultType = ":" [ reference ] type
 reference  = [ "mut" ] "ref"
-receiver   = path [ templateArgs ]
+receiver   = path [ templateArgs ] { "[]" }
 patterns   = "<" pattern { "," pattern } ">"
 pattern    = ( name typeClause | type ) [ "..." ] | literal
            | name "<" classParam { "," classParam } ">"
@@ -70,6 +72,7 @@ parameters = parameter { "," parameter } [ "," ]
 parameter  = { group } param
 param      = [ "constexpr" ] name [ typeClause [ "..." | "=" expression ] ]
            | name ":" ( "view" | "mut" ) type [ "..." ]
+           | name ":" "value" type [ "..." | "=" expression ]
            | "view" name typeClause
            | name ":" "view" "(" pointerType ")"
            | reference name typeClause | "inline" name ":" functionType
@@ -82,7 +85,7 @@ alias      = reference name [ typeClause ] "=" expression
 kind       = [ "constexpr" ] "val" | "var"
 \end{lstlisting}
 
-\pnum 位宽见 \clause{types.integer}。说明符与编译期求值见 \clause{expr.constant} 和 \clause{expr.inline}。注解见 \clause{temp.annotation}。\code{async}、\code{await} 和 \code{yield} 的限制见 \clause{stmt.async} 和 \clause{stmt.yield}。
+\pnum 位宽见 \clause{types.integer}。顶层函数只有声明扩展接收者时才可用 \code{view} 或 \code{mut}（\clause{expr.extension}）。说明符与编译期求值见 \clause{expr.constant} 和 \clause{expr.inline}。注解见 \clause{temp.annotation}。\code{async}、\code{await} 和 \code{yield} 的限制见 \clause{stmt.async} 和 \clause{stmt.yield}。
 
 \pnum 可见性遵循 \clause{basic.scope}。外部声明遵循 \clause{platform.ffi}。只有链接时解析的外部函数才可在固定形参后使用 \code{, ...}（\clause{platform.abi}）。
 
@@ -124,7 +127,7 @@ transfer   = "break" [ expression ] | "continue" | "throw" expression
            | "return" [ [ "ref" ] expression ]
 instructionStatement = name "(" [ targetOperands ] ")"
 handler    = catchHead block
-catchHead  = "catch" [ "(" ( name ":" path | path "." name ) ")" ]
+catchHead  = "catch" [ "(" ( name [ ":" path ] | path "." name ) ")" ]
 selection  = "if" [ "constexpr" ] expression body [ [ ";" ] "else" body ]
            | matchHead "{" arm { arm } "}"
 matchHead  = "match" [ "(" expression ")" ]
@@ -265,14 +268,20 @@ contractValue = name | digits | typeLimit | contractCall
 
 \begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
 expression  = assignment
-assignment  = unary assignOp assignment | conditional | transfer
-conditional = fallback [ "?" expression ":" conditional ]
-fallback    = disjunction [ "?" ":" fallback ]
+assignment  = unary assignOp assignment | conditional
+conditional = fallback [ "?" expression ":" expression ]
+fallback    = disjunction [ "?" ":" fallbackRhs ]
+fallbackRhs = unary assignOp assignment | fallback
 assignOp    = "=" | compoundOp
-disjunction = conjunction { ( "|" | "||" | "^" ) conjunction }
-conjunction = comparison { ( "&" | "&&" ) comparison }
-comparison  = shift { ( compareOp | "<=>" ) shift | [ "!" ] "is" type }
-compareOp   = "==" | "!=" | "<" | "<=" | ">" | ">="
+disjunction = conjunction { "||" conjunction }
+conjunction = equality { "&&" equality }
+equality    = comparison { ( "==" | "!=" ) comparison }
+comparison  = bitOr { ( orderOp | "<=>" ) bitOr | [ "!" ] "is" type }
+orderOp     = "<" | "<=" | ">" | ">="
+compareOp   = "==" | "!=" | orderOp
+bitOr       = bitXor { "|" bitXor }
+bitXor      = bitAnd { "^" bitAnd }
+bitAnd      = shift { "&" shift }
 shift       = sum { ( "<<" | ">>" ) sum }
 sum         = product { ( "+" | "-" ) product }
 product     = conversion { ( "*" | "/" | "%" ) conversion }
@@ -290,13 +299,15 @@ indices     = expression { "," expression }
 callSuffix  = "(" [ arguments ] ")" [ trailingBlock ] | trailingBlock
 trailingBlock = closure | block
 primary     = valueMatch | "if" expression branch "else" branch
-            | "do" valueBlock | iteration
+            | "do" valueBlock | iteration | transfer
             | "requires" requirements | path templateArgs
             | literal | query "(" ( type | expression ) ")"
             | "offsetof" "(" type "," path ")"
             | "(" [ expression op ] "..." op name ")"
             | "(" name op "..." [ op expression ] ")"
             | "noexcept" "(" expression ")" | "super" [ "<" interfaceId ">" ]
+            | "::" path [ templateArgs callSuffix ]
+            | path "[]" "(" [ "length" ":" ] expression ")"
             | path | "(" expression ")" | "{" elements "}" | closure
 query       = "sizeof" | "alignof" | "typeof"
 op          = compareOp | "+" | "-" | "*" | "/" | "%" | "<<" | ">>"
@@ -325,16 +336,20 @@ formal      = bindItem [ ":" type ]
 \end{lstlisting}
 
 \pnum \code{->} 的两个字符必须相邻。尾随闭包可省略箭头。变量或函数返回值显式写出函数类型时，直接用作初始化式或返回值的闭包也可省略箭头（\clause{expr.closure}）。在其他表达式位置，\code{\{ x, y \}} 是数组字面量（\clause{expr.array}），\code{\{ x, y -> x + y \}} 是闭包表达式（\clause{expr.closure}）。
+
+\pnum 在 \code{if} 或 \code{while} 语句条件的最外层，紧随的左花括号开始语句体。条件含尾随闭包时，可用圆括号包住条件，如 \code{if (items.any \{ it > 0 \}) \{ start() \}}。
 \end{draftclause}
 
 \begin{draftclause}{分组}{expr}
 
-\pnum 赋值、\code{?:} 和 \code{? :} 向右结合。同级其他二元运算符向左结合（\clause{expr.general}）。重复类型后缀 \code{T??} 构成两层可选类型。求值顺序由其他规则决定（\issue{O07}）。
+\pnum 赋值、\code{?:} 和 \code{? :} 向右结合。同级其他二元运算符向左结合（\clause{expr.general}）。重复类型后缀 \code{T??} 构成两层可选类型。条件运算符的两个分支均允许赋值。\code{?:} 的右操作数也允许赋值，因此 \code{x ?: y = 1} 按 \code{x ?: (y = 1)} 分组。后接条件运算符时仍按 \code{(x ?: y) ? a : b} 分组。
 
 \begin{drafttable}{P{.27\linewidth}Y}
 \textbf{表达式} & \textbf{分组及其影响} \\\midrule
 \code{a - b - c} & \code{(a - b) - c}。第一次减法所得的差是第二次减法的左操作数。 \\
 \code{x = y = 1} & \code{x = (y = 1)}。两个变量都被赋值为 1。 \\
+\code{flags \& mask == 0} & \code{(flags \& mask) == 0}。先按位与，再比较。 \\
+\code{p ? a = 1 : b = 2} & \code{p ? (a = 1) : (b = 2)}。只执行选中分支的赋值。 \\
 \code{p || q \&\& r} & \code{p || (q \&\& r)}。若 \code{p} 为真，则跳过 \code{q} 和 \code{r}。 \\
 \code{a < b < c} & \code{(a < b) < c}。布尔值不能用于大小比较。 \\
 \end{drafttable}

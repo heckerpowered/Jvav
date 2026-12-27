@@ -13,7 +13,7 @@
 
 \question{O05}{Modules and initialization}{How do imports expose public names across modules? What determines the entry point? What happens when a variable is read before its initializer executes?}
 \question{O06}{Declarations}{Which additional value categories are needed? Which converted arguments can retain writable access under \clause{access.param.mut}?}
-\question{O07}{Evaluation order}{Beyond the call order in \clause{expr.args}, in what order are operands and assignment targets evaluated? How are computation and application of a transition sequenced?}
+\question{O07}{Evaluation order}{What evaluation order applies to operands beyond the rules in \clause{expr.args} and \clause{expr.assign}? How are computation and application of a transition sequenced?}
 \question{O08}{Side effects}{How does \code{transition fun} constrain a call? How do allocation, mutable borrows, indirect calls and demand for deferred results affect a function’s purity?}
 \end{draftclause}
 
@@ -44,7 +44,7 @@
 \question{O17}{Capture and demand}{Which calls in \code{defer combine(first(), second())} occur at creation? What triggers demand, how do nested deferred computations interact and which borrows can the result retain?}
 \question{O18}{Deferred transitions}{When are the root, its state and its lineage determined? How do demand, reuse of a cached result, replay and intervening writes affect those choices?}
 \question{O19}{Context resolution}{Which providers are in scope and how do overrides affect priority? How are missing or ambiguous providers and indirect calls handled? Can a context parameter convey write access, and how is that permission declared?}
-\question{O20}{Concurrency}{Under what conditions may loop iterations or transitions execute in parallel? Which operations synchronize threads? How are memory accesses ordered, what constitutes a data race and when does a commit become visible? When must a mutex admit waiting threads, and in what order (\clause{thread.lock.retention})?}
+\question{O20}{Concurrency}{Which inferences must every implementation support for \clause{thread.proof}? How should causality and the order of sequentially consistent operations and fences be constrained when weaker orders are present (\clause{thread.atomic}, \clause{thread.sc})? Which progress and handoff guarantees should specific synchronization operations provide (\clause{thread.progress})?}
 \end{draftclause}
 
 \begin{draftclause}{Language and platform interfaces}{open.platform}
@@ -100,7 +100,9 @@
 
 \pnum Section \ref{topic:25} proposes architecture contracts, instruction encodings, direct instruction calls (\clause{arch.call}) and rules for calls between functions (\clause{arch.abi}, \clause{arch.linkage}).
 
-\pnum Sections \ref{topic:18}–\ref{topic:24} describe lock retention, transitions, deferred evaluation, context parameters and value representation. Sections \ref{topic:28}–\ref{topic:30} retain the issue identifiers from J0001.
+\pnum Sections \ref{topic:18}–\ref{topic:24} describe concurrency, transitions, deferred evaluation, context parameters and value representation. Sections \ref{topic:28}–\ref{topic:30} retain the issue identifiers from J0001.
+
+\pnum The concurrent memory model defines data races and synchronization (\clause{thread.race}, \clause{thread.sync}). Cross-thread access checks distinguish a proved condition, an unknown condition and a proved violation (\clause{thread.proof}).
 
 \pnum The lock retention proposal allows a thread to hold a mutex across adjacent critical sections without extending the lifetime of either guard (\clause{thread.lock.retention}).
 \end{draftclause}

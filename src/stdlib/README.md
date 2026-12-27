@@ -18,6 +18,39 @@ Import [`std.concurrency.thread`](concurrency/thread.jvav) to [start a native th
 
 Import [`std.concurrency.coroutine`](concurrency/coroutine.jvav) for manual `coroutine<T>` handles and reusable `generator<T>` sources. See `[stmt.yield]`, `[lib.coroutine]` and `[lib.generator]` in the [draft](../../docs/draft/J0001R1.pdf) for suspension, iteration and cleanup.
 
+## Describing a user interface
+
+[`std.ui`](ui/ui.jvav) builds a platform-independent description of a window. Construction has no display side effects. In a native macOS or Windows executable, call `run()` on the description to open the window and process events until it closes.
+
+```jvav
+import std.ui
+
+fun main_window(): window_description {
+    return window("Jvav", width: 800, height: 600) {
+        column(spacing: 12) {
+            text("Hello, desktop!")
+            row(spacing: 8) {
+                button("Greet") { message_box("Hello, Jvav!") }
+                button("About") { message_box("A portable window description") }
+            }
+        }
+    }
+}
+
+fun main(): int {
+    main_window().run()
+    return 0
+}
+```
+
+Window dimensions describe the initial client area in logical units. Each layout block runs once. The window and columns stack children vertically. Rows place them horizontally. Spacing defaults to zero and applies only between children. Nonpositive window dimensions and negative gaps fail before the corresponding block runs.
+
+Run one window at a time on the main thread. The [AppKit host](ui/darwin.jvav) uses native stack views, labels, buttons and modal alerts. The [Win32 host](ui/windows.jvav) uses static text, push buttons and an owned message box. It sizes controls at creation using the system DPI and requires Windows 10 version 1607 or later. Use [`--subsystem windows`](../../docs/windows-sysroot.md#choose-the-application-subsystem) to launch without a console.
+
+Handlers execute on the UI thread. A handler exception closes the window and propagates to the caller of `run()`. Native setup or event loop failures throw `ui_error.native_failure`. Other targets can still build a description and pass it to a custom host.
+
+A host reads `children.size()` and `children[index]` in order and matches each `control` case. It chooses the native widgets or drawing operations and maps logical units to the display. On activation, the host calls the button's `action.invoke(actions)` with its implementation of `ui_actions`. The handler runs synchronously and may capture application state. The host implements `message_box` and decides which window owns the message and how to display it.
+
 ## Strings as data
 
 The Jvav standard library generally avoids interfaces that parse a string at run time to decide how an operation should work. It will not support format strings, even when they could be parsed at compile time. The language allows applications and third-party libraries to implement and use them.
@@ -53,6 +86,24 @@ The language server uses the diagnostic language for standard library tooltips. 
 
 The `instructions` object translates notes and templates from the instruction catalogs. Keep placeholders such as `{opcode}` unchanged. For a worked example, add a target and mnemonic to [usage.json](intrinsic/usage.json). Use Jvav syntax in `example` and translate the English `summary` and `remarks` in `instructions`. Optional `parameters` describe the source operands for signature help. Completion shows the example first and hover keeps the encoding details below it. Rebuild the `lsp` target after editing translations.
 
+## Primitive functions and global lookup
+
+Use `import std.cryptography` for high-level operations such as `aes_ccm.create()`. To work with caller-owned buffers, explicitly import `std.cryptography.primitives.aes_ccm` or use `::std.cryptography.primitives.aes_ccm.aes_ccm_open`. The editor offers primitive functions in the imported namespace and when browsing that path after `::`. It omits them from ordinary auto-import suggestions. Existing calls, signature help and navigation keep their usual meaning.
+
+Library authors can put `[primitive]` before a top-level function or a namespace directive. A namespace annotation covers its top-level functions across files. Child namespaces opt in independently. A name with any ordinary overload remains eligible for auto-import. Use `private` for file-local functions.
+
+```jvav
+namespace sample
+
+[primitive]
+fun twice(x: int): int = x + x
+
+fun compute(twice: int): int = ::twice(twice)
+fun divisor(a: int, b: int): int64 = ::std.math.gcd(a, b)
+```
+
+In `compute`, the call selects the top-level function and the argument selects the parameter. In `divisor`, the driver loads `std.math` without adding its names to the file's short-name lookup.
+
 ## Modules
 
 Import each namespace you use. For example, `std.collections` makes containers available. Add `std.collections.sequence` to use lazy traversal.
@@ -78,6 +129,7 @@ Import each namespace you use. For example, `std.collections` makes containers a
 | Exchange datagrams or WebSocket messages | [`std.network.udp`](network/udp/socket.jvav), [`std.network.websocket`](network/websocket/client.jvav) |
 | Compose paths, read and write files, traverse directories | [`std.io.filesystem`](#filesystem) |
 | Start a program, capture output or wait for exit | [`std.system.process`](#child-processes) |
+| List processes or inspect one by PID or name | [`std.system.process`](#inspecting-processes) |
 | Compress streams or read and write ZIP entries | [`std.io.compression`](#compression), [`std.io.archive`](#zip-archives) |
 | Wait for process signals or load a native library | [`std.system.signal`](#system-signals), [`std.system.dynamic_library`](system/dynamic_library/library.jvav) |
 | Work with managed results or caller-provided buffers | [`std.cryptography`](cryptography/README.md), [`std.cryptography.primitives`](cryptography/primitives/README.md) and its algorithm modules |
@@ -307,7 +359,7 @@ fun example(): int {
 
 | Operation | Contract |
 | --- | --- |
-| `sort`, `partial_sort` | In-place ascending heap sort on an indexed range. The partial form sorts the smallest `min(count, size)` elements into the prefix. Ties can change order. |
+| `sort`, `partial_sort` | In-place ascending sort with a worst-case comparison count of O(n log n). Integer vectors use partitioning with a heap fallback. The partial form uses a bounded heap to sort the smallest `min(count, size)` elements into the prefix. Ties can change order. |
 | `stable_sort`, `sort_by` | Stable ascending vector sort with linear scratch space. The key selector runs once per item. |
 | `lower_bound`, `upper_bound`, `binary_search` | Require ascending input. Bounds give the positions before and after equivalent items. The search returns a boolean. |
 | `reverse`, `rotate`, `shuffle` | Reverse in place, rotate left modulo size or shuffle with an explicit xorshift32 seed. `shuffle` returns the updated state and requires a length that fits in uint32. |
@@ -348,22 +400,37 @@ Allocation needs no `unsafe` block. Bind the result directly to a local `val` an
 
 Use the same count for release. A constant or an unchanged count variable lets the compiler check the call even though `deallocate` is declared `unsafe`. Releasing through an untracked pointer requires an explicit `unsafe` block. A known count mismatch, duplicate release or access after release is an error.
 
-The compiler infers receiver access for each specialization of `allocate` and `deallocate`. The default implementation is stateless, so `val pool` works. Generic containers should keep the allocator in a `var` field so a specialization can update its own state.
+The compiler infers receiver access for each specialization of `allocate`, `try_allocate` and `deallocate`. The default implementation is stateless, so `val pool` works. Generic containers should keep the allocator in a `var` field so a specialization can update its own state.
 
 Use `construct_at` to initialize a slot and `destroy_at` to end its lifetime. Assignment to a live element releases its previous value. For a writable pointer `p` into manually managed storage, `unsafe move p[i]` transfers ownership out of a live element. The caller must ensure exclusive access and keep the source out of subsequent reads and destruction until it has been reinitialized. Never do this to an element that will be dropped automatically.
 
 Initialize each element before reading it. Dropping the allocator leaves the storage live. Release each nonempty allocation exactly once with its original pointer and count, after all uses and any element cleanup. A container that reserves four slots and initializes one still passes four to `deallocate`.
 
-`allocate(0)` returns `null` and `deallocate(null, 0)` does nothing. Size overflow, allocation failure and an invalid alignment returned by the provider stop execution. The default implementation uses the [Jvav memory pool](memory/resource.jvav). See [native allocation](../../docs/llvm.md#native-allocation) to supply a program-wide heap.
+Use `try_allocate` when the caller can recover from size overflow or storage exhaustion. It is `noexcept` and returns `null` in either case. Check for a non-null pointer before accessing or releasing the allocation. A failed request needs no cleanup.
 
-The default desktop heap can retain one idle mapping up to 2 MiB for another allocation of the same size. Import `std.memory.resource` and call `heap.trim()` to return it to the page provider. Serialize this call with other heap operations. Live allocations stay valid.
+```jvav
+fun try_buffer(): bool {
+    val pool = allocator<int>()
+    val p = pool.try_allocate(4)
+    if (p == null) return false
+    p[0] = 42
+    pool.deallocate(p, 4)
+    return true
+}
+```
+
+Both operations return `null` for zero elements. `deallocate(null, 0)` does nothing. Size overflow and allocation failure still stop execution for `allocate`. Misaligned storage from a provider stops execution for either operation. The default implementation uses the [Jvav memory pool](memory/resource.jvav). See [native allocation](../../docs/llvm.md#native-allocation) for the optional hook a replacement heap needs to support fallible requests.
+
+Use `throwing_allocator<T>().allocate(n)` to propagate allocation errors through ordinary calls. It returns null for zero, throws `allocation_error.size_overflow` when the element count cannot be converted to bytes, and throws `allocation_error.out_of_memory` when `try_allocate` cannot obtain storage. Release the original pointer and count with `deallocate`.
+
+The default desktop heap can retain one 64 KiB page per small size class and up to sixteen dedicated mappings with a combined limit of 2 MiB. Desktop linear allocators share a separate cache of up to four idle mappings of at most 64 KiB each. They can reuse a block of the same size across threads. Fixed storage bypasses the cache. Dedicated mappings can serve the same size or a slightly smaller request. On 64-bit desktop targets the native class pool can keep up to eight empty pages, at most 2 MiB in total. Import `std.memory.resource` and call `heap.trim()` to return idle pages to the provider. Serialize this call with other heap operations. Live allocations stay valid.
 
 ### Linear allocation
 
 Import [`std.memory.allocator`](memory/linear.jvav). A `linear_allocator` adds blocks on demand without moving earlier allocations. A `fixed_linear_allocator(storage)` borrows a writable byte array or span. Keep the bytes alive and exclusively available until the allocator is destroyed. The limit includes alignment padding and cleanup records.
 
 ```jvav
-var storage: uint8[4096] = {}
+var storage: byte[4096] = {}
 var scratch = fixed_linear_allocator(storage)
 var checkpoint = scratch.checkpoint()
 val slots = scratch.allocate<int>(32)
@@ -381,7 +448,7 @@ Use `for (ref x in items)` to borrow each vector or span element, or `for (mut r
 
 `insert(index, value)` accepts positions through the current size. `remove_at(index)` preserves order and returns the removed element. `swap_remove(index)` fills the gap with the last element in constant time. Both removals require an existing index.
 
-Import [`std.collections`](collections/vector.jvav) for the generic `vector<T, A = allocator<T>>` class. An empty vector has zero capacity. Its first insertion allocates element storage. Copies of a vector refer to the same collection.
+Import [`std.collections`](collections/vector.jvav) for the generic `vector<T, A = default_allocator<T>>` class. An empty vector has zero capacity. Its first insertion allocates element storage. Copies of a vector refer to the same collection.
 
 ```jvav
 import std.collections
@@ -483,6 +550,10 @@ Queries and aggregations consume the sequence immediately. `first`, `last`, `fin
 for multiple elements. `sum` starts at zero. `fold` takes an explicit seed.
 `any`, `all`, `none` and `contains` stop as soon as the answer is known.
 `count()` counts all items and `count { ... }` counts matches.
+Use `if (table.try_get(key, val value)) { println(value) }` to look up a value and infer its type from the map. A missing key returns false and leaves any existing destination unchanged.
+
+Use `groups.get_or_put(key) { vector<int>() }.push_back(value)` to collect values in a `map`, `hash_map` or `flat_map`. An existing key skips the factory. A missing key is inserted only after the factory returns successfully.
+
 `group_by` keeps each group in input order. `associate_by` keeps the last item per key.
 `partition` returns a pair of vectors, matches first. `join_to_string` joins text,
 booleans or integers, using a comma and space by default.
@@ -614,7 +685,35 @@ The [class definition](collections/vector.jvav) owns a pointer `data: T*` to con
 
 A vector stores each element with the same copy semantics as an owning field. Inserting a struct copies its fields. Inserting a class reference keeps the same object alive. Reading a reference keeps it valid even if the vector later replaces or removes that element. Borrowed string views cannot be stored.
 
-To supply a stateful allocator, pass its value to `vector<T, A>(pool)`. The struct `A` must implement nonthrowing instance methods `allocate(count: usize): T*` and `deallocate(address: T*, count: usize)` declared `noexcept`. Existing allocators for managed references can also use `void**` for both addresses. The allocator only manages raw storage. Keep any backing resources alive until the last reference to the vector is released. The vector owns its allocator. It accepts a copy, a temporary or an explicit transfer such as `vector<T, A>(move pool)`. The allocator cannot contain borrowed fields. The same instance allocates new buffers and releases old ones with the original capacity. Its destructor runs after the last buffer is released. A custom allocator must return fresh, writable, suitably aligned storage or stop execution.
+### Container allocation failures
+
+For native builds, `default_allocator<T>` selects `allocator<T>` by default and `throwing_allocator<T>` when the product sets `allocation_failure = propagate_allocation_failure`. [Configure the product](../../docs/kdj.md) once to keep calls such as `items.push_back(42)` unchanged. The compiler infers the exception set for each specialization.
+
+The same setting governs storage for string builders, encoders, byte buffers and sorting scratch space. A failed `string_buffer.reserve` preserves the previous contents and snapshots. An integer `stable_sort` reserves its scratch space before changing the input. With propagation enabled, callers can catch `allocation_error.out_of_memory` and retry either operation. A request whose byte count cannot be represented raises `allocation_error.size_overflow`.
+
+Choose `vector<int, throwing_allocator<int>>` to always propagate element storage failures or `vector<int, allocator<int>>` to always terminate on those failures. Constructing the vector object itself follows the product's [native allocation policy](../../docs/llvm.md#native-allocation).
+
+```jvav
+import std.collections
+import std.memory.allocator
+
+fun collect(): bool {
+    val items = vector<int, throwing_allocator<int>>()
+    try {
+        items.reserve(1024)
+        items.push_back(42)
+    } catch (allocation_error.out_of_memory) {
+        return false
+    }
+    return true
+}
+```
+
+A failed storage request leaves existing elements, order and iterator positions intact. You can free other resources and retry. An argument already passed by `move` stays consumed. These guarantees apply to individual container operations. They do not undo earlier successful calls, external side effects or the initial allocation of a container class. Container capacity overflow with `throwing_allocator` raises `allocation_error.size_overflow`.
+
+Use the allocation unit of each container. For example, `list<int, throwing_allocator<list_node<int>>>` allocates nodes. In `hash_map<int, int, throwing_allocator<map_entry<int, int>>>`, both entries and buckets use the throwing policy. A separate bucket allocator may be passed explicitly. A rehash builds a temporary index and releases it on failure. A priority queue performs comparisons before rearranging elements.
+
+To supply a stateful allocator, pass its value to `vector<T, A>(pool)`. The struct `A` must implement `allocate(count: usize): T*` and a nonthrowing `deallocate(address: T*, count: usize)`. Existing allocators for managed references can also use `void**` for both addresses. The allocator only manages raw storage. Keep any backing resources alive until the last reference to the vector is released. The vector owns its allocator. It accepts a copy, a temporary or an explicit transfer such as `vector<T, A>(move pool)`. The allocator cannot contain borrowed fields. The same instance allocates new buffers and releases old ones with the original capacity. Its destructor runs after the last buffer is released. A custom allocator must return fresh, writable, suitably aligned storage for a positive count, throw or stop execution. Returning null for a positive count violates the container contract.
 
 ## Strings and views
 
@@ -647,7 +746,7 @@ An owning string is immutable. A same-encoding string converts implicitly to a v
 
 ### Operations
 
-- With `std.memory` available, `text.as_bytes()` borrows a read-only `span<view uint8>` of length `text.byte_size()`. The span uses the same storage and lifetime as the text. UTF-16 and UTF-32 expose their native byte order. No transcoding or terminator is added.
+- With `std.memory` available, `text.as_bytes()` borrows a read-only `span<view byte>` of length `text.byte_size()`. The span uses the same storage and lifetime as the text. UTF-16 and UTF-32 expose their native byte order. No transcoding or terminator is added.
 - `size()` returns a `usize` code-unit count. `byte_size()` returns the encoded byte count and `empty()` tests for zero length. All three take constant time. For example, `u"😀".size()` is 2 and `u"😀".byte_size()` is 4.
 - `s[i]` reads one code unit. Use a `usize` index and establish its range, for example with `i < s.size()` in a loop. An index may point inside a multibyte character. A write through a subscript is invalid.
 - `s.slice(first, end)` returns a view of the half-open interval `[first, end)` in code units. Both endpoints must be Unicode scalar boundaries and `first <= end`. Invalid constant slices are diagnosed. An invalid dynamic slice stops execution. For untrusted offsets, check the ordering and call `s.is_boundary(index)` on both endpoints first. It returns false out of range and true at the end.
@@ -681,7 +780,22 @@ for (cluster in graphemes("é👩🏽‍💻")) println(cluster)
 
 The [Unicode 17.0 data](text/unicode/LICENSE) is included in the module. The application does not link ICU. To regenerate the tables, run `python3 tools/unicode/generate.py /path/to/libicuuc` with an ICU 78 shared library that exports versioned symbols.
 
-[`byte_array(length)`](memory/buffer.jvav) initializes all bytes to zero. Copies share the allocation. Keep the owner alive while using its read-only `bytes` or mutable `writable` span. Use `byte_array.copy_from(span)` for independent storage.
+Use `byte[]` for owned binary data. `byte[](length)` creates a zero-filled array, including when `length` is zero. Assignments share the array. A `val` keeps the binding fixed and still permits element writes. A `view byte[]` parameter or a `constexpr val` restricts access to reads.
+
+Import [`std.memory.buffer`](memory/buffer.jvav) for `data.bytes` (read-only), `data.writable`, `data.size()` (the full `usize` length), `data.put(offset, source)` and `copy_of(span)` (an independent array). Keep an owner alive while using a span. The `length` property and direct subscripts use `int`. Use a span for larger native buffers.
+
+```jvav
+import std.memory.buffer
+import std.cryptography
+
+fun digest(): string {
+    val data: byte[] = "hello".to_utf8()
+    if (data.length > 0) data[0] = 72
+    return sha256.hash_data(data).to_hex()
+}
+```
+
+Import `std.text.encoding` for `encode_utf8(text)` and `decode_utf8(data)`. The former copies the UTF-8 bytes into a new `byte[]`. Both `decode_utf8(data)` and `data.as_string()` preserve embedded zeros and reject malformed UTF-8 with `encoding_error.invalid_unicode`. For binary data, pass the array directly between APIs, for example `file.write_bytes(destination, compress(file.read_bytes(source)))`.
 
 [`std.text.encoding`](text/encoding.jvav) provides [RFC 4648](https://www.rfc-editor.org/rfc/rfc4648.html) encodings through `hex_encoding`, `base64` and `base64url`. Each has `encode` and `decode`. Standard Base64 requires canonical padding. The URL form omits padding. Both reject whitespace and nonzero unused bits. Use `decode_utf8(bytes)` for untrusted data. Invalid input raises `encoding_error.invalid_unicode`. UTF-16 and UTF-32 conversions default to little endian. Set `big_endian: true` for big endian. A byte order mark is ordinary content.
 
@@ -690,6 +804,8 @@ The [Unicode 17.0 data](text/unicode/LICENSE) is included in the module. The app
 ## Borrowing contiguous storage
 
 Import `std.memory` for [`span<T>`](memory/span.jvav). A span stores a pointer and an element count. Copying it shares the same storage. It never allocates or frees the elements. Keep the source alive throughout every use, including uses of copies and subspans.
+
+Use `byte` for binary data. It is an unsigned 8-bit integer with values from 0 through 255. Overloads and templates distinguish it from `uint8` and the UTF-8 code unit `char8`. A `span<byte>` permits writes. A `span<view byte>` only permits reads. Both can borrow existing `uint8` storage without copying it, and the reverse conversion works with the same access rules. A read-only span always stays read-only.
 
 ```jvav
 import std.memory
@@ -705,13 +821,13 @@ fun update(): int {
 ```
 
 - `span<int>` and `span<mut int>` both allow element writes. `span<view int>` accepts read-only or writable storage and permits only reads. An outer `view` on a parameter such as `s: view span<int>` protects the descriptor and leaves its element permissions unchanged.
-- `span<T>(array)` covers a fixed array. `span<T>(pointer, count)` covers `count` elements starting at the pointer. The range must be readable and, for mutable elements, writable. A null pointer is valid only for an empty span. The compiler requires proof of the extent or an explicit `unsafe` context where the caller guarantees it.
+- `span<T>(array)` covers a fixed array or a dynamic array of built-in numeric or boolean elements. `span<T>(pointer, count)` covers `count` elements starting at the pointer. The range must be readable and, for mutable elements, writable. A null pointer is valid only for an empty span. The compiler requires proof of the extent or an explicit `unsafe` context where the caller guarantees it.
 - `size()` returns the element count, `size_bytes()` returns the byte count and `empty()` tests for zero elements. The fields `data` and `length` expose the starting pointer and element count.
 - `s[i]` uses a zero-based `usize` index. `s.subspan(offset, count)` keeps the same element permissions and selects `count` elements starting at `offset`. An empty subspan may start at the end. Out-of-range accesses diagnosed during translation are rejected. Dynamic bounds failures trap.
 
 ## Cryptography
 
-Import [`std.cryptography`](cryptography/README.md) for native applications. Pass UTF-8 text or bytes directly and keep the returned `crypto_bytes` object for as long as you need its contents. For caller-supplied buffers, import the specific [primitive module](cryptography/primitives/README.md) you need, such as `std.cryptography.primitives.sha2`.
+Import [`std.cryptography`](cryptography/README.md) for native applications. Pass UTF-8 text or bytes directly. Digests, signatures, public keys and ciphertext use `byte[]`. Use `secret_bytes` for keys, seeds, shared secrets and authenticated plaintext. The last owner wipes the secret allocation. For caller-supplied buffers, import the specific [primitive module](cryptography/primitives/README.md) you need, such as `std.cryptography.primitives.sha2`.
 
 ```jvav
 import std.cryptography
@@ -736,8 +852,8 @@ Import [`std.cryptography.primitives`](cryptography/primitives/primitives.jvav) 
 | --- | --- |
 | `constant_time_select<T>(condition, when_true, when_false)` | Evaluates both candidates and selects the first for true. Both have the same signed or unsigned 8, 16, 32 or 64-bit integer type. |
 | `constant_time_swap<T>(condition, left, right)` | Takes two disjoint mutable borrows of the same integer type. Writes both locations, exchanging the values for true. |
-| `constant_time_equal(left, right)` | Takes two `span<view uint8>` values. Unequal lengths return false immediately. Equal lengths read both spans in full. Two empty spans compare equal. |
-| `secure_zero(data)` | Writes zero to every byte in a `span<uint8>` using volatile stores. Copies in registers, spills, other buffers and saved state may survive. |
+| `constant_time_equal(left, right)` | Takes two `span<view byte>` values. Unequal lengths return false immediately. Equal lengths read both spans in full. Two empty spans compare equal. |
+| `secure_zero(data)` | Writes zero to every byte in a `span<byte>` using volatile stores. Copies in registers, spills, other buffers and saved state may survive. |
 
 Selection and exchange use ordinary Jvav integer operations. The explicit cast `(T)condition` converts a Boolean to zero or one. Negating that value produces an all-zero or all-one mask for the supported widths. The `constant_time` modifier checks the implementation and can also check a caller that combines comparison and selection.
 
@@ -755,8 +871,8 @@ A fixed loop can read a byte span at a public index. For example, the following 
 ```jvav
 import std.memory
 
-constant_time fun first_32_are_zero(data: span<view uint8>): bool {
-    var bits: uint8 = 0
+constant_time fun first_32_are_zero(data: span<view byte>): bool {
+    var bits: byte = 0
     for (var i: usize = 0; i < 32; i += 1) {
         bits |= data[i]
     }
@@ -784,7 +900,7 @@ This restriction targets data-dependent control flow and memory access. Actual t
 
 ### AES and hash functions
 
-Use these native modules with `std.memory`. Destinations are writable `span<uint8>` values and inputs are `span<view uint8>` values. Sizes below are in bytes.
+Use these native modules with `std.memory`. Destinations are writable `span<byte>` values and inputs are `span<view byte>` values. Sizes below are in bytes.
 
 | Import | Operations | Contract |
 | --- | --- | --- |
@@ -836,7 +952,7 @@ The cryptographic implementations are experimental. Only functions marked `const
 
 ### X25519
 
-Import [`std.cryptography.primitives.x25519`](cryptography/primitives/x25519.jvav) for [RFC 7748 X25519](https://www.rfc-editor.org/rfc/rfc7748.html#section-5). Import `std.memory` to construct spans. All three functions take a writable `span<uint8>` destination followed by read-only `span<view uint8>` inputs. Each uses the first 32 bytes of each span. A short span traps and a short destination may have been partially written.
+Import [`std.cryptography.primitives.x25519`](cryptography/primitives/x25519.jvav) for [RFC 7748 X25519](https://www.rfc-editor.org/rfc/rfc7748.html#section-5). Import `std.memory` to construct spans. All three functions take a writable `span<byte>` destination followed by read-only `span<view byte>` inputs. Each uses the first 32 bytes of each span. A short span traps and a short destination may have been partially written.
 
 | Operation | Contract |
 | --- | --- |
@@ -856,8 +972,8 @@ Import [`std.cryptography.primitives.field25519`](cryptography/primitives/field2
 | `reduce(x)` | Carry and reduce a manually constructed value. |
 | `add(a, b)`, `sub(a, b)`, `mul(a, b)`, `square(x)` | Return the sum, difference, product or square in the field. |
 | `invert(x)` | Return the multiplicative inverse of a nonzero value. Zero maps to zero. |
-| `from_bytes(src)` | Read the first 32 bytes of a `span<view uint8>` as a little-endian X25519 u-coordinate. Ignore bit 255 and reduce noncanonical inputs as specified in [RFC 7748 §5](https://www.rfc-editor.org/rfc/rfc7748.html#section-5). |
-| `to_bytes(dst, x)` | Write the canonical little-endian representation to the first 32 bytes of a `span<uint8>`. Bit 255 is clear. |
+| `from_bytes(src)` | Read the first 32 bytes of a `span<view byte>` as a little-endian X25519 u-coordinate. Ignore bit 255 and reduce noncanonical inputs as specified in [RFC 7748 §5](https://www.rfc-editor.org/rfc/rfc7748.html#section-5). |
+| `to_bytes(dst, x)` | Write the canonical little-endian representation to the first 32 bytes of a `span<byte>`. Bit 255 is clear. |
 
 Both span operations require at least 32 bytes. A short span traps and a short destination may have been partially written. Longer spans keep their remaining bytes unchanged. Scalar decoding and key agreement are separate operations.
 
@@ -932,7 +1048,7 @@ Give each worker exclusive access to one row. Within that row, `set` changes a k
 
 [`std.io.compression`](io/compression/codec.jvav) implements [DEFLATE](https://www.rfc-editor.org/rfc/rfc1951.html) in Jvav. Choose `compression_format.zlib` (the default), `gzip` or `raw_deflate`. No system compression library is required. The encoder buffers up to 16 KiB per block. Level `0` stores bytes, levels `1` through `9` increase the match search depth, and `-1` selects level `6`.
 
-[`compress(data)` and `decompress(data)`](io/compression/owned.jvav) return a `byte_array`. The latter limits decoded output to 8 MiB by default. Pass `limit` in bytes to change it. For caller-owned storage, `compress(dst, src, work)` and `decompress(dst, src)` return the number of bytes written and throw `compression_error.limit_exceeded` if the destination is too short. All one-shot decoders require exactly one complete stream or gzip member. They reject trailing bytes, preset dictionaries and invalid checksums.
+[`compress(data)` and `decompress(data)`](io/compression/owned.jvav) return a `byte[]`. The latter limits decoded output to 8 MiB by default. Pass `limit` in bytes to change it. For caller-owned storage, `compress(dst, src, work)` and `decompress(dst, src)` return the number of bytes written and throw `compression_error.limit_exceeded` if the destination is too short. All one-shot decoders require exactly one complete stream or gzip member. They reject trailing bytes, preset dictionaries and invalid checksums.
 
 For a heap-free, nonthrowing decode, use a fresh [`decompressor`](io/compression/inflate.jvav). Its `decode_all` method uses the destination as history.
 
@@ -940,7 +1056,7 @@ For a heap-free, nonthrowing decode, use a fresh [`decompressor`](io/compression
 import std.io.compression
 import std.memory
 
-noalloc noexcept fun unpack(dst: span<uint8>, src: span<view uint8>): compression_progress {
+noalloc noexcept fun unpack(dst: span<byte>, src: span<view byte>): compression_progress {
     var decoder = decompressor(compression_format.gzip, dst.length)
     return decoder.decode_all(dst, src)
 }
@@ -957,6 +1073,16 @@ For streaming, keep one [`compressor`](io/compression/deflate.jvav) or `decompre
 Import `std.io` and `std.io.compression`. Add `std.concurrency.async` for asynchronous devices. The [stream adapters](io/compression/streams.extension.jvav) keep bounded working storage and leave both devices open. Call `finish()` or `await finish_async()` to emit the last block and checksum. Dropping a writer discards any buffered output. Flushing or closing the destination is a separate operation.
 
 Use `gzip_output_stream`, `zlib_output_stream` or `raw_deflate_output_stream` to compress writes. The matching `*_input_stream` functions decompress reads. When the format is chosen at runtime, `compress_to(destination, format)` returns a `compression_output_stream<Output>` and `decompress_from(source, format)` returns a `decompression_input_stream<Input>`. Both default to zlib.
+
+For a single operation, pass a receiver lambda. The adapter finishes the stream after the body succeeds and propagates errors from either step. A failed body can leave an incomplete stream in the destination. The caller retains the destination.
+
+```jvav
+gzip_to(destination) { this.write(data) }
+compress_to(another_destination) { println(42) }
+await gzip_to_async(async_destination) { this.write_async(data) }
+```
+
+The asynchronous body returns an `awaitable<void>`. Both `gzip_to_async` and `compress_to_async` await it before finishing. For explicit control over retries, keep the writer and call `finish` yourself.
 
 ```jvav
 val writer = gzip_output_stream(destination, level: 9)
@@ -1342,6 +1468,32 @@ await running
 
 The native callback only notifies the scheduler. Repeated notifications may coalesce. Use `try_receive()` to poll or `wait_async(token)` for a cancellable wait. A second simultaneous wait raises `signal_error.busy`. Cancellation leaves the subscription installed. Closing or releasing the last listener restores the previous handlers and wakes any outstanding waiter with `signal_error.closed`.
 
+## Inspecting processes
+
+On macOS, Linux and Windows, `std.system.process` uses the same `process` type for a launched child and an observation of an existing process.
+
+```jvav
+import std.system.process
+import std.io
+
+fun main(): int {
+    val current = process.get_current_process()
+    println(current.id, " ", current.executable_path)
+    for (p in process.get_processes()) {
+        println(p.id, " ", p.parent_id, " ", p.name)
+    }
+    return 0
+}
+```
+
+`process.get_process_by_id(id)` throws `process_error.not_found` for a missing PID. `process.get_processes_by_name(name)` returns every matching visible process or an empty vector. Use the short `name` reported by the OS. POSIX names may be truncated and match case-sensitively. Windows ignores case and an optional final `.exe`. Lists have no guaranteed order. Processes that disappear or cannot be identified during enumeration may be omitted.
+
+Properties share a snapshot across copies. Call `p.refresh()` to update it. The first property query on a launched child reads its snapshot on demand. `start_time` is a wall-clock timestamp. `total_processor_time` measures cumulative user and kernel CPU time as a duration. `working_set` and `virtual_memory_size` count bytes. `thread_count` counts threads. The executable path is read separately on demand. An inaccessible property can throw `process_error.access_denied` even when the PID and name are visible. Other query failures can raise `query_failed` or `invalid_encoding`.
+
+Lookup gives an independent observer with closed streams. It never consumes a child exit status. Use `has_exited()`, `wait()`, `wait_async()` or their timed wait overloads to observe exit. An observer's completed result has `has_exit_code == false`. Reading `exit_code` or `success` then throws `process_error.exit_code_unavailable`. Keep the object returned by `start` or `spawn` when the exit code matters.
+
+An observer stays bound to the original process. A reused PID counts as exit. `kill()` requires OS permission and a way to address that particular process. On Linux, observation requires procfs and terminating an observed process requires `pidfd_send_signal`. A failed termination can raise `access_denied` or `kill_failed`. Wait separately for completion.
+
 ## Child processes
 
 [`std.system.process`](system/process/process.jvav) starts a program on macOS, Linux and Windows. Pass each argument separately. Spaces, empty arguments and shell metacharacters stay in the argument. The library never adds a shell. Windows uses C runtime quoting and rejects batch files. Use an absolute executable path when the choice of program matters.
@@ -1418,7 +1570,7 @@ The LLVM backend supports the following modules without a C library or a heap.
 import std.memory
 
 fun read_number(): double {
-    var bytes: uint8[9] = {}
+    var bytes: byte[9] = {}
     val bits = bit_cast<uint64>(3.14)
     unsafe {
         write_unaligned(&bytes[1], bits)
@@ -1458,7 +1610,7 @@ fun main() {
 
 ### Paths and directory handles
 
-- A path owns its spelling in `text`. The string properties `parent`, `name`, `stem` and `extension` inspect components without accessing storage. For `a.tar.gz` the stem is `a.tar` and the extension is `.gz`. Use `with_name` and `with_extension` to derive new paths.
+- A path owns its spelling in `text`. Use `path("logs/today.txt").parent / "yesterday.txt"` to derive a sibling. The `parent` property returns a path. Use `parent_text` for its string spelling. Like `name`, `stem` and `extension`, these properties require no filesystem access. For `a.tar.gz` the stem is `a.tar` and the extension is `.gz`. Use `with_name` and `with_extension` to derive new paths.
 - The `/` operator and `path.join` replace the base when the child has a root. Only `normalize()` and `relative_to(base)` collapse `.` and `..` lexically. A lexical result can point somewhere different when links are present. Invalid components and unrelated bases throw `path_error.invalid_component`.
 - `directory.create` creates missing parents. `directory.open` pins the opened directory across renames. Pass relative names to the handle. Absolute names are rejected. A handle provides no confinement guarantee. Intermediate links or parent components can lead outside the directory. Copies share the handle and closing one closes it for all copies.
 - `enumerate()` yields entries with an owned name, location and metadata snapshot. `enumerate_files()` yields paths to regular files. Paths from a handle are relative to it. Paths from `directory.enumerate` include the supplied base. Each iteration opens a fresh cursor, so keep the handle open until iteration begins.
@@ -1476,7 +1628,7 @@ fun main() {
 
 Import [`std.io.file`](io/file.jvav) on Linux, macOS or Windows with the native LLVM backend. Use `file.open(path)` to open a regular file. The call returns a usable `mapped_file` or throws a `file_error`. Empty files open successfully.
 
-`file` is a class with three static methods. `file.open` and `file.map` return a `mapped_file` that owns the mapping. Its `bytes` field is a `span<uint8>` that you can index and slice without a separate read buffer. Writes use copy-on-write and disappear when the mapping is released. `file.create` returns an `output_file` for writing. The original namespace functions remain available for existing callers.
+`file` is a class with three static methods. `file.open` and `file.map` return a `mapped_file` that owns the mapping. Its `bytes` field is a `span<byte>` that you can index and slice without a separate read buffer. Writes use copy-on-write and disappear when the mapping is released. `file.create` returns an `output_file` for writing. The original namespace functions remain available for existing callers.
 
 ```jvav
 import std.io.file
@@ -1526,7 +1678,7 @@ import std.image.fat
 import std.image.iso
 import std.memory
 
-fun boot_disc(efi: span<uint8>): image_buffer {
+fun boot_disc(efi: span<byte>): image_buffer {
     val volume = fat16()
     try volume.add("EFI/BOOT/BOOTX64.EFI", efi)
     return try uefi_iso9660(volume.image.bytes)
@@ -1548,7 +1700,7 @@ import std.system
 fun add<Input>(input: Input): bool {
     var a = 0
     var b = 0
-    if (!scan(input, a, b)) return false
+    if (!try_scan(input, a, b)) return false
     return println(a + b)
 }
 
@@ -1568,21 +1720,52 @@ fun main(): int {
 
 ### Scanning fields and lines
 
-`scan(input, a, b, ...)` returns a Boolean. `scan_checked` takes the same arguments and returns an integer status. Supply distinct writable variables. Each successful conversion updates its variable immediately. The failed field and later variables retain their original values. A system stream stays locked throughout a scan. Serialize access to other devices yourself.
+Omit the device to read standard input. `scan(a, b)`, `scan(stdin(), a, b)` and `stdin().scan(a, b)` read the same fields. Import `std.system` only if you name `stdin()` explicitly.
+
+```jvav
+import std.io
+import std.format.integer
+
+fun main(): int {
+    scan(hex(val address: uint64), var length: int)
+    println(address, " ", length)
+    while (try_scan(val n: int)) {
+        println(n)
+    }
+    return 0
+}
+```
+
+[Argument declarations](../../docs/lexer.md#declarations-in-call-arguments) bind names only after a successful read. Specify the type of each new field. Existing writable variables can appear in the same call. Use existing variables with `scan_checked` when the error code matters.
+
+Use `scan(val input: string)` to read a required field. It returns `void` on success and throws `scan_error` at the first failure. Use `try_scan` in an `if` or `while` condition to get a Boolean instead. It returns `false` for any failure, including malformed input. Use `scan_checked` to distinguish failures by their integer status.
+
+String and character literals in `scan`, `try_scan` and `scan_checked` match input bytes. Place them before, between or after fields. A writable `string` or `char8` variable still receives a value. The library uses `is_literal` at instantiation time. An ordinary forwarding template preserves that distinction through each argument pack expansion.
+
+```jvav
+scan(val a: int, "+", val b: int)
+println("=", a + b)
+```
+
+Both `12+34` and `12 + 34` supply the same two integers. For a date, use `scan(val year: int, '-', val month: int, '-', val day: int)`. An immediately following literal can terminate a field at its first byte. The scanner then matches the rest exactly, without backtracking. It skips leading ASCII whitespace before a literal unless the literal begins with whitespace. An empty literal consumes nothing. A mismatched byte is consumed and reports invalid input. EOF while matching reports end of input.
+
+Supply distinct writable variables for the fields. Each successful conversion updates its variable immediately. The failed field and later variables retain their original values. A system stream stays locked throughout a scan. Serialize access to other devices yourself.
 
 - Integers accept optional `+` or `-` and default to decimal. Import `std.format.integer` to select a radix. For example, `scan(input, hex(ref address), length)` reads `2a 16` as 42 and 16. Use `bin`, `oct`, `dec` or `hex` with an explicit writable reference. Digits are case-insensitive and take no prefix. Unsigned destinations reject `-`. Range checks cover signed and unsigned 8, 16, 32 and 64-bit types.
+- A `string` reads one UTF-8 token. Embedded zeros are preserved. Invalid UTF-8 reports `-3`. Use `lines(input)` to keep spaces or `scan_token` to bound storage.
+- `float` and `double` accept signed decimal numbers with an optional decimal point and an optional `e` or `E` exponent. For example, `scan(val name: string, val score: float, var weight: double)` accepts `Ada .75 +1.2e3`. At least one mantissa digit is required. An exponent needs at least one digit after its optional sign. Hexadecimal floats, NaN and infinity are rejected. Rounding uses the destination precision with ties to even. Overflow reports `-4`. Underflow can produce a subnormal or signed zero.
 - Booleans accept `true`, `false`, `1` or `0`. A `char8` reads one non-whitespace byte.
-- Scanning skips leading ASCII whitespace. Integer and Boolean scans consume one complete token and its first terminating whitespace byte, including on malformed input or overflow. EOF also terminates a nonempty token. On a live TCP connection send a delimiter or end the write side so the reader can finish the token.
-- `scan_token(input, dst)` stores one token in a writable `span<uint8>`. `read_line(input, dst)` keeps spaces and empty lines, removes LF or CRLF and accepts a final line without a newline. Neither appends a zero byte. An oversized field fills the destination and consumes the rest of the field.
+- Scanning skips leading ASCII whitespace. Without literal separators, scans other than `char8` consume one complete token and its first terminating whitespace byte, including on malformed input or overflow. EOF also terminates a nonempty token. On a live TCP connection send a delimiter or end the write side so the reader can finish the token.
+- `scan_token(input, dst)` stores one token in a writable `span<byte>`. `read_line(input, dst)` keeps spaces and empty lines, removes LF or CRLF and accepts a final line without a newline. Neither appends a zero byte. An oversized field fills the destination and consumes the rest of the field.
 
-| Status | Meaning |
-| --- | --- |
-| 0 | Success |
-| −1 | I/O failure or invalid device state |
-| −2 | EOF before the next field or a required byte count |
-| −3 | Malformed token |
-| −4 | Numeric overflow |
-| −5 | Insufficient destination capacity |
+| Status | Meaning | Exception from `scan` |
+| --- | --- | --- |
+| 0 | Success | None |
+| −1 | I/O failure or invalid device state | `scan_error.read_failed` |
+| −2 | EOF before the next field or a required byte count | `scan_error.end_of_input` |
+| −3 | Malformed token | `scan_error.invalid_input` |
+| −4 | Numeric overflow | `scan_error.overflow` |
+| −5 | Insufficient destination capacity | Only applies to bounded byte reads |
 
 Use [`buffered(input)`](io/buffer.jvav) for repeated scans on a socket. The reader fetches up to 4096 bytes at a time. Keep using that reader for subsequent scans, binary reads and transfers so that unread bytes remain available. It does not close the original input. Direct socket scans request one byte at a time to avoid consuming the next field.
 
@@ -1631,9 +1814,9 @@ If `out.flush()` fails, retry it to send the remaining suffix. A failed `print` 
 
 ### Memory and file streams
 
-`input.tie(output)` flushes only before a device read. A buffered reader shares its existing cache with the adapter. `lines(input)` produces owning UTF-8 strings, strips LF and CRLF and preserves an unterminated last line. `chunks(input, size)` borrows the cursor's reusable byte storage until the next advance. Use `byte_array.copy_from(chunk)` to retain a block.
+`input.tie(output)` flushes only before a device read. A buffered reader shares its existing cache with the adapter. `lines(input)` produces owning UTF-8 strings, strips LF and CRLF and preserves an unterminated last line. `chunks(input, size)` borrows the cursor's reusable byte storage until the next advance. Use `copy_of(chunk)` to retain a block.
 
-`read`, `read_at_least`, `read_exactly` and `write` throw on failure. `write_cursor(bytes)` tracks accepted bytes across retries. Copies share progress. Retry only when the destination protocol permits it. For async operations import `std.concurrency.async` and `std.memory.buffer`. Pass a `byte_array` to `read_async` or `write_async` and keep its contents exclusively available until completion. A write from a borrowed span or cursor copies the requested bytes before returning. Await a cursor write before reusing the cursor.
+`read`, `read_at_least`, `read_exactly` and `write` accept a `byte[]` directly and throw on failure. `write_cursor(bytes)` tracks accepted bytes across retries. Copies share progress. Retry only when the destination protocol permits it. For async operations import `std.concurrency.async` and `std.memory.buffer`. Pass a `byte[]` to `read_async` or `write_async` and keep its contents exclusively available until completion. A write from a borrowed span or cursor copies the requested bytes before returning. Await a cursor write before reusing the cursor.
 
 `memory_buffer(capacity)` allocates a fixed number of bytes. Writes append, reads advance a separate cursor, `rewind()` resets only the cursor and `clear()` resets both positions. Copies share state. Keep the buffer alive while using its `bytes` span. Only the prefix of length `size` holds published data. A failed formatted print leaves `size` unchanged.
 
@@ -1646,7 +1829,7 @@ fun parse_record(): int {
     if (!println(data, 42, " ", true)) return -1
     var id = 0
     var enabled = false
-    if (!scan(data, id, enabled)) return -1
+    if (!try_scan(data, id, enabled)) return -1
     if (enabled) return id
     return 0
 }
@@ -1676,7 +1859,11 @@ The result's `bytes` counts bytes accepted by the destination, including buffere
 
 The default loop uses a 16 KiB stack buffer. If a write fails, the input can have advanced by `pending` more bytes than the destination accepted. For recovery on a nonseekable input, use `transmit_buffered(output, input, scratch)` with a nonempty writable byte span disjoint from both devices. The unsent bytes remain in `scratch.subspan(result.offset, result.pending)`. Send that range before continuing. The default loop's scratch storage expires at return.
 
-For individual operations, `read_some` and `read_exact` take a writable `span<uint8>`. `write_some` and `write_all` take a `span<view uint8>`. Each returns an `io_result` containing `bytes` and `error`. Short transfers are valid. For a nonempty read, zero bytes and zero error mean EOF. Implement `read_some(dst)` or `write_some(src)` on a device class with these signatures to use the generic algorithms. Keep the spans valid only for the call, return at most the requested length and report the accepted prefix even on failure. Scanners require nonthrowing reads.
+Both `transmit_buffered(output, input, scratch)` and `await transmit_buffered_async(output, input, scratch)` accept a nonempty `byte[]` and return a `transmit_result`. On a device error, `bytes` counts the accepted prefix and `scratch.bytes.subspan(result.offset, result.pending)` holds the unsent suffix. Keep the array exclusive through completion and drain the suffix before reusing it. The asynchronous transfers without a scratch argument return a byte count and throw on failure.
+
+For individual operations, `read_some` and `read_exact` take a writable `span<byte>`. `write_some` and `write_all` take a `span<view byte>`. Each returns an `io_result` containing `bytes` and `error`. Short transfers are valid. For a nonempty read, zero bytes and zero error mean EOF. Implement `read_some(dst)` or `write_some(src)` on a device class with these signatures to use the generic algorithms. Keep the spans valid only for the call, return at most the requested length and report the accepted prefix even on failure. Scanners require nonthrowing reads.
+
+When declaring an `input_stream` or `output_stream` implementation, match the interface parameter exactly. Use `read_some(dst: span<byte>)` or `write_some(src: span<view byte>)`. Existing `uint8` spans can still be passed as arguments. The conversion applies to values and leaves the declared signatures distinct.
 
 ### Writing several byte ranges
 
@@ -1725,7 +1912,7 @@ fun print_count(count: int): bool {
 | --- | --- |
 | Signed and unsigned integers, including `bitint(N)` and `ubitint(N)` at every width supported by the target | Decimal digits with a leading minus sign for negative values |
 | `bool` | `true` or `false` |
-| `char` or `char8` | One byte, including zero. Use `uint8` to print its numeric value. |
+| `char` or `char8` | One byte, including zero. Use `byte` or `uint8` to print its numeric value. |
 | `char16` or `char32` | One Unicode scalar encoded as UTF-8. A lone surrogate or an out-of-range value fails. |
 | `string`, `string_view` and their UTF-16 and UTF-32 variants | UTF-8 bytes, preserving embedded zeros. UTF-16 surrogate pairs are decoded together. |
 | `integer_format` | Digits in the requested base |
@@ -1754,7 +1941,7 @@ This example assumes `geometry.point` has printable fields `x` and `y`. Pass [io
 
 `bin`, `oct`, `dec` and `hex` return an `integer_format` value containing an `int64` and a base. Use `integer_format(value, base)` for other bases from 2 to 16. An invalid base fails before writing that item. Output uses lowercase digits, a leading minus sign for negative values and no prefix.
 
-Buffered output reserves a writable `span<uint8>` under the stream lock. If the request fits in an empty buffer but exceeds the remaining space, the writer flushes first and checks the new position before taking the slice. Larger requests use successive slices. The cursor advances only after bytes have been written. A full buffer or a line-buffered newline triggers a flush after that advance.
+Buffered output reserves a writable `span<byte>` under the stream lock. If the request fits in an empty buffer but exceeds the remaining space, the writer flushes first and checks the new position before taking the slice. Larger requests use successive slices. The cursor advances only after bytes have been written. A full buffer or a line-buffered newline triggers a flush after that advance.
 
 The integer printer computes the length and uses `format_into` to fill a slice directly in the stream buffer. UTF-8 text that fits copies directly into the buffer. On a fully buffered stream, text that fills or exceeds the remaining space goes to the device together with the pending prefix. A single UTF-8 argument to `println` includes the LF in that decision. Line-buffered output still flushes at each LF. Unbuffered streams write borrowed UTF-8 bytes directly and use bounded stack storage for integer conversion. The built-in printers allocate no intermediate Jvav strings. `write_int` uses the decimal formatter. The existing `std.format` module still returns strings for callers that need them.
 
@@ -1841,7 +2028,9 @@ Use `[binary_field(endian: endian.big)]` on a record to override inherited byte 
 
 Both decoders accept `limits: decode_limits(...)` from `std.serialization`. Defaults are 16 MiB, 1,048,576 elements and nesting depth 64. Each root has a fresh budget. After a failed stream decode the cursor may be inside a field. End the protocol session.
 
-`json.parse(text)` retains numeric spellings, including fractions and exponents. `json.encode(value)` and `json.decode<T>(text)` support strings, booleans, standard integers up to 64 bits, nullable values and public records. [Record mapping](serialization/record.jvav) uses constructor parameter order and allows trailing defaults. An explicit null requires a nullable destination. Use dynamic nodes for arrays and fractional numbers.
+`json.parse(text)` retains numeric spellings, including fractions and exponents. `json.encode(value)` and `json.decode<T>(text)` support strings, booleans, standard integers up to 64 bits, finite `float` and `double`, nullable values and public records. [Record mapping](serialization/record.jvav) uses constructor parameter order and allows trailing defaults. An explicit null requires a nullable destination. Use dynamic nodes for arrays. Floating-point conversion rounds to the nearest representable value with ties to even. Overflow and attempts to encode infinities or NaNs raise `json_error.overflow`.
+
+Use `root.find_object("options")?.find<int>("retries") ?: 3` for optional fields. `find<T>`, `find_object` and `find_array` return null for a missing key. A wrong type still raises `json_error.wrong_type`. Use `get<T>` for required fields.
 
 Duplicate keys, integer overflow and malformed documents raise errors. For diagnostics, keep a `json_reader(text)` and call its `parse()` or `decode<T>()`. Inspect `position` (a zero-based UTF-8 byte offset) and `path` after a failure.
 
@@ -1903,7 +2092,7 @@ Use [`std.network.tls`](network/tls/README.md) to process TLS records separately
 
 ## Blocking TCP
 
-Import [`std.network.tcp`](network/tcp.jvav) for native, blocking TCP. The API follows the `tcp_connect`, `tcp_listen` and `tcp_accept` naming in `fast_io`. Pass a numeric IPv4 or IPv6 address without brackets, a scope suffix or a port. `tcp_connect` also accepts a `span<view uint8>` containing one packed A or AAAA result from `dns_addresses`. Supply the port separately as an `int` in host order. DNS and TLS are separate modules.
+Import [`std.network.tcp`](network/tcp.jvav) for native, blocking TCP. The API follows the `tcp_connect`, `tcp_listen` and `tcp_accept` naming in `fast_io`. Pass a numeric IPv4 or IPv6 address without brackets, a scope suffix or a port. `tcp_connect` also accepts a `span<view byte>` containing one packed A or AAAA result from `dns_addresses`. Supply the port separately as an `int` in host order. DNS and TLS are separate modules.
 
 Import `std.io` to use [`print` and `println`](io/tcp.extension.jvav) with a connected socket as the first argument. The same calls work with sockets returned by `tcp_accept`. A listener cannot send data.
 
@@ -1934,8 +2123,8 @@ import std.io
 import std.system
 
 fun receive(client: tcp_socket): int {
-    var buffer: uint8[4096] = {}
-    val dst = span<uint8>(buffer)
+    var buffer: byte[4096] = {}
+    val dst = span<byte>(buffer)
     val output = stdout()
     while (true) {
         val part = client.read_some(dst)
@@ -1970,8 +2159,8 @@ Use ports 1–65535 for connections. A listener also accepts port 0 and reports 
 | --- | --- |
 | `tcp_connect(address, port)`, `tcp_accept(listener)` | A `tcp_socket`. Check `.error` for the result of acquiring it. |
 | `tcp_listen(address, port)` | A `tcp_listener`. Check `.error` before accepting connections. |
-| `socket.read_some(dst)` | Fills a prefix of a writable `span<uint8>`. With a nonempty buffer, zero bytes and zero error indicate EOF. |
-| `socket.write_some(src)` | Sends one prefix of a `span<view uint8>`. A successful transfer may be short. |
+| `socket.read_some(dst)` | Fills a prefix of a writable `span<byte>`. With a nonempty buffer, zero bytes and zero error indicate EOF. |
+| `socket.write_some(src)` | Sends one prefix of a `span<view byte>`. A successful transfer may be short. |
 | `socket.write_all(src)`, `socket.write_text(text)` | Send the entire byte span or string view unless an error occurs. |
 | `socket.shutdown_write()` | Ends outgoing data while keeping the read side open. Returns an integer status. |
 | `socket.close()`, `listener.close()` | Release the handle and return an integer status. Repeated close after release succeeds. |
@@ -2001,7 +2190,7 @@ Top-level `constexpr val` declarations are available through namespace imports. 
 
 The command-line driver and language server select platform files before name resolution. A first line such as `// jvav:target linux_x86_64` limits a file to that target. The supported selectors are `arm64` (Darwin and Linux AArch64), `linux_arm64`, `linux_x86_64`, `darwin_arm64`, `darwin_x86_64`, `windows`, `provider`, `linux`, `darwin`, `posix` (the four Linux and Darwin targets) and `hosted` (those four plus Windows). Untagged files are shared. The editor analyzes an open file for another target in a separate snapshot. Duplicate declarations within one target still produce errors.
 
-Before analysis, the command-line driver reads the opening directives and selects bundled sources. An explicit input declaring a bundled namespace supplies that entire namespace in place of the embedded copy. This lets you work on the library without rebuilding the compiler after each source edit. Rebuild to refresh the embedded copies. A qualified call alone does not select a module. Pass project dependencies and experimental machine descriptions explicitly. The C++ `analyze_sources` API continues to use exactly its supplied inputs.
+Before analysis, the command-line driver selects bundled sources from imports and explicit global references starting with `::std.`. An explicit input declaring a bundled namespace supplies that entire namespace in place of the embedded copy. This lets you work on the library without rebuilding the compiler after each source edit. Rebuild to refresh the embedded copies. A qualified call without `::` alone does not select a module. Pass project dependencies and experimental machine descriptions explicitly. The C++ `analyze_sources` API continues to use exactly its supplied inputs.
 
 For example, save this file as `publish.jvav`.
 
@@ -2019,7 +2208,7 @@ From the repository root, the compiler selects both [atomic.jvav](concurrency/at
 build/project --emit-llvm publish.jvav -o publish.ll
 ```
 
-The two files refer to each other's declarations. The first declares the enum and the public wrapper. The second imports the enum and wraps a compiler instruction in an ordinary Jvav function. Neither runs initialization code. Fully qualified references outside directives produce a warning. `memory_order.release` is ordinary member selection.
+The two files refer to each other's declarations. The first declares the enum and the public wrapper. The second imports the enum and wraps a compiler instruction in an ordinary Jvav function. Neither runs initialization code. Fully qualified references outside directives produce a warning unless prefixed with `::`. `memory_order.release` is ordinary member selection.
 
 Both wrappers use `forceinline`. A call expands in the caller even across files. The [instruction catalog](intrinsic/README.md) lists other targets and distinguishes reference entries from callable functions.
 

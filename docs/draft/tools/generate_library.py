@@ -27,6 +27,7 @@ GROUPS = {
     "memory": "memory/span memory/bytes memory/representation memory/indirect runtime/fastfail",
     "fences": "concurrency/atomic concurrency/atomic_word concurrency/cell intrinsic/intrinsic",
     "streams": "system/streams system/provider",
+    "process": "system/process/process system/process/streams system/process/print.extension",
     "io": "io/io",
     "network": "network/tcp network/device",
     "device": "io/device io/provider io/posix io/windows",
@@ -57,7 +58,7 @@ def modules():
         roster.remove("${system_modules}")
     grouped = [name for group in GROUPS.values() for name in group.split()]
     # Internal support modules supply no public declarations.
-    available = {name for name in roster if not name.startswith("detail/")} | SUPPLEMENT
+    available = {name for name in roster if not name.startswith("detail/") and name != "${wasm_runtime}"} | SUPPLEMENT
     if set(grouped) - available or len(grouped) != len(set(grouped)):
         raise ValueError("Remove obsolete or duplicate entries from GROUPS: "
                          + str(set(grouped) - available))
@@ -112,13 +113,15 @@ def synopsis(source, *, show_constants=False):
             if depth == body:
                 body = None
             continue
-        if re.match(r"(?:friend\(.*\) +)?private ", line) or (not show_constants and not scope and re.match(r"(?:constexpr )?(val|var) ", line)):
+        extension_property = not scope and re.match(r"val \w+(?:\[\])*\.\w+\s*:", code)
+        if re.match(r"(?:friend\(.*\) +)?private ", line) or (not show_constants and not scope and not extension_property and re.match(r"(?:constexpr )?(val|var) ", line)):
             if depth > scope:
                 body = scope
             continue
         function = re.search(r"\bfun\s|^instruction\(|^(?:\w+ )*operator[ (]", code)
         special_member = scope and re.match(r"^(?:(?:public|protected|internal|explicit) +)*~?\w+\(", code)
-        if function or special_member:
+        member_getter = scope and re.match(r"val \w+: .+ get\(\)", code)
+        if function or special_member or extension_property or member_getter:
             # A default argument may contain '=' or a nested call. Only a
             # delimiter outside the parameter list starts the function body.
             parentheses = 0
@@ -147,7 +150,7 @@ def synopsis(source, *, show_constants=False):
 
 def builtin_signatures():
     reference = (SRC / "lsp/src/instructions.cpp").read_text(encoding="utf-8")
-    signatures = re.findall(r'builtin\("__\w+",\s*"([^"]+)"', reference)
+    signatures = re.findall(r'builtin\("\w+",\s*"([^"]+)"', reference)
     if not signatures:
         raise ValueError("No built-in signatures in the instruction reference")
     return listing("\n".join(signatures))

@@ -168,8 +168,7 @@ fun ratio_or_zero(a: int, b: int): int requires true {
 \addtocontents{toc}{\protect\continuedcontents}
 \partnameforpages{设计提案}
 
-\topic{锁保留}
-\lead{两次调用各自构造和析构锁凭证，调用线程仍可连续持锁。}
+\input{chapters/zh-CN/concurrency}
 
 \begin{draftclause}{锁保留}{thread.lock.retention}
 
@@ -179,7 +178,7 @@ fun ratio_or_zero(a: int, b: int): int requires true {
 
 \pnum 每次保留锁的执行都必须与程序允许的某次未保留锁的执行具有相同的可观察行为。在后者中，每一对操作之间都不得有其他获取该锁的操作。
 
-\pnum 比较两次执行时，必须考虑失败、阻塞与终止行为（\issue{O24}）。锁保留必须维持同步语义，并遵守互斥锁对等待线程的公平性和进展所作的保证（\issue{O20}）。
+\pnum 比较两次执行时，必须考虑失败、阻塞与终止行为（\issue{O24}）。锁保留必须维持同步语义，并遵守互斥锁对等待线程的公平性和进展所作的保证（\clause{thread.sync}、\clause{thread.progress}）。
 
 \pnum 各个锁凭证的生存期保持不变（\clause{access.dtor}）。构造、析构及其间各次求值的可观察副作用必须按规定的顺序发生。
 
@@ -287,7 +286,7 @@ pure fun swap(value: transition pair): transition pair {
 
 \pnum 计算并立即应用转移，必须与先根据输入状态计算全部替换值、再应用这些替换值产生相同的结果。
 
-\example{即使调用方立即应用结果，\code{swap} 的两次读取也都使用原来的值对。其他线程能观察到哪些更新见 \issue{O20}。}
+\example{即使调用方立即应用结果，\code{swap} 的两次读取也都使用原来的值对。其他线程能观察到哪些更新见 \clause{thread.parallel}。}
 \end{draftclause}
 
 \topic{状态转移的组合}
@@ -320,7 +319,7 @@ pure fun swap(value: transition pair): transition pair {
 
 \example{设 $A$ 将输入加一，$B$ 将输入加倍。从同一输入 10 出发，$A$ 和 $B$ 为同一字段提出了互相冲突的值 11 和 20。先应用 $A$ 再计算 $B$ 得到 $10 \rightarrow 11 \rightarrow 22$。在得到 11 后应用先前保存的值 20，无法产生这一序列。}
 
-\note{\textbf{术语。}\emph{merge} 和 \emph{then} 分别指合并和顺序组合，不指定具体的库调用。\emph{commit} 指应用转移。部分失败、回滚、重入和可见性尚待讨论，见 \issue{O15} 和 \issue{O20}。}
+\note{\textbf{术语。}\emph{merge} 和 \emph{then} 分别指合并和顺序组合，不指定具体的库调用。\emph{commit} 指应用转移。可见性见 \clause{thread.parallel}。部分失败、回滚和重入见 \issue{O15}。}
 \end{draftclause}
 
 \topic{延迟求值}

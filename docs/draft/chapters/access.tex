@@ -48,9 +48,23 @@ fun example(): int {
 
 \begin{draftclause}{Ordinary and borrowed parameters}{access.param}
 
-\pnum An ordinary \code{x: T} parameter grants read-only access. A structure argument supplies a value under \clause{access.copy} and \clause{access.move}. A class argument supplies a reference which the callee may retain subject to the permissions of its source. \code{x: view T} borrows the argument under \clause{access.view}.
+\pnum An ordinary \code{x: T} parameter grants read-only access. A structure argument supplies a value under \clause{access.copy} and \clause{access.move}. A class argument supplies a reference which the callee may retain subject to the permissions of its source. \code{x: view T} borrows the argument under \clause{access.view}. Forwarding parameters of function templates obtain their permissions under \clause{temp.forward}.
 
 \pnum \code{ref x: T} borrows a storage location for reading. The corresponding argument is written \code{ref expression}. A returned reference can be read to obtain a value or used directly to bind an alias. A value obtained by an independent copy no longer depends on the source storage except through references contained in the copy.
+
+\pnum A global variable can be borrowed during its lifetime under the same permission rules as a local variable. Automatic forwarding preserves the identity of the borrowed storage. Borrowing the same location through an alias or a forwarding parameter remains subject to the argument overlap rules (\clause{storage.safety}).
+
+\begin{lstlisting}[language=Jvav]
+var count = 41
+fun equal(x: view int, y: view int): bool = x == y
+fun increment<T>(x: T) { x += 1 }
+fun check(): bool {
+    increment(count)
+    return equal(count, count)
+}
+\end{lstlisting}
+
+\example{Both read-only parameters can borrow \code{count} simultaneously. The call \code{increment(count)} modifies the global variable through forwarding. If the first parameter of \code{equal} were changed to \code{mut int}, the call \code{equal(count, count)} would be ill-formed.}
 \end{draftclause}
 
 \begin{draftclause}{Mutable parameters}{access.param.mut}

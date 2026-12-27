@@ -48,9 +48,23 @@ fun example(): int {
 
 \begin{draftclause}{普通形参与借用形参}{access.param}
 
-\pnum 普通形参 \code{x: T} 授予只读访问权限。结构体实参按 \clause{access.copy} 和 \clause{access.move} 提供一个值。类实参提供对象引用，来源权限允许时被调函数可以保留该引用。\code{x: view T} 按 \clause{access.view} 借用实参。
+\pnum 普通形参 \code{x: T} 授予只读访问权限。结构体实参按 \clause{access.copy} 和 \clause{access.move} 提供一个值。类实参提供对象引用，来源权限允许时被调函数可以保留该引用。\code{x: view T} 按 \clause{access.view} 借用实参。函数模板的自动转发形参按 \clause{temp.forward} 确定权限。
 
 \pnum \code{ref x: T} 以只读方式借用存储位置。对应实参写作 \code{ref 表达式}。返回的引用可以读出值，也可以直接绑定别名。独立复制产生的值仅通过其内部的引用继续依赖来源存储。
+
+\pnum 全局变量在其生存期内可按与局部变量相同的权限规则借用。自动转发保留所借存储的身份。通过别名或转发形参再次借用同一位置时，仍须检查实参借用是否重叠（\clause{storage.safety}）。
+
+\begin{lstlisting}[language=Jvav]
+var count = 41
+fun equal(x: view int, y: view int): bool = x == y
+fun increment<T>(x: T) { x += 1 }
+fun check(): bool {
+    increment(count)
+    return equal(count, count)
+}
+\end{lstlisting}
+
+\example{两个只读形参可以同时借用 \code{count}。\code{increment(count)} 通过转发修改该全局变量。若 \code{equal} 的第一个形参改为 \code{mut int}，则 \code{equal(count, count)} 非良构。}
 \end{draftclause}
 
 \begin{draftclause}{可写形参}{access.param.mut}

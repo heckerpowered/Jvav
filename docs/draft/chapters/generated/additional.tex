@@ -161,38 +161,36 @@ class generator_iterator<T> {
 \begin{lstlisting}[style=synopsis]
 // jvav:target hosted
 namespace std.cryptography
+import std.memory
+import std.memory.buffer
 import std.cryptography.primitives.aes_ccm
 import std.cryptography.primitives.aes_gcm
 import std.cryptography.primitives.chacha20_poly1305
 import std.type_traits
 
 class aes_gcm {
-    val key: crypto_bytes
+    val key: secret_bytes
     nodiscard static fun create(): aes_gcm
-    nodiscard fun encrypt<T>(plaintext: T,
-        aad: crypto_bytes = crypto_bytes.create(0)): crypto_bytes
-    nodiscard fun encrypt_with_nonce<T>(nonce: crypto_bytes, plaintext: T,
-        aad: crypto_bytes = crypto_bytes.create(0)): crypto_bytes
-    nodiscard fun decrypt(packet: crypto_bytes,
-        aad: crypto_bytes = crypto_bytes.create(0)): crypto_bytes
+    nodiscard fun encrypt<T>(plaintext: T, aad: byte[] = byte[](0)): byte[]
+    nodiscard fun encrypt_with_nonce<T>(nonce: view byte[], plaintext: T,
+        aad: byte[] = byte[](0)): byte[]
+    nodiscard fun decrypt(packet: view byte[], aad: byte[] = byte[](0)): secret_bytes
 }
 
 class aes_ccm {
-    val key: crypto_bytes
+    val key: secret_bytes
     nodiscard static fun create(): aes_ccm
-    nodiscard fun encrypt_with_nonce<T>(nonce: crypto_bytes, plaintext: T,
-        aad: crypto_bytes = crypto_bytes.create(0)): crypto_bytes
-    nodiscard fun decrypt(packet: crypto_bytes,
-        aad: crypto_bytes = crypto_bytes.create(0)): crypto_bytes
+    nodiscard fun encrypt_with_nonce<T>(nonce: view byte[], plaintext: T,
+        aad: byte[] = byte[](0)): byte[]
+    nodiscard fun decrypt(packet: view byte[], aad: byte[] = byte[](0)): secret_bytes
 }
 
 class chacha20_poly1305 {
-    val key: crypto_bytes
+    val key: secret_bytes
     nodiscard static fun create(): chacha20_poly1305
-    nodiscard fun encrypt_with_nonce<T>(nonce: crypto_bytes, plaintext: T,
-        aad: crypto_bytes = crypto_bytes.create(0)): crypto_bytes
-    nodiscard fun decrypt(packet: crypto_bytes,
-        aad: crypto_bytes = crypto_bytes.create(0)): crypto_bytes
+    nodiscard fun encrypt_with_nonce<T>(nonce: view byte[], plaintext: T,
+        aad: byte[] = byte[](0)): byte[]
+    nodiscard fun decrypt(packet: view byte[], aad: byte[] = byte[](0)): secret_bytes
 }
 \end{lstlisting}
 \Needspace{6\baselineskip}
@@ -200,10 +198,11 @@ class chacha20_poly1305 {
 namespace std.cryptography
 import std.type_traits
 import std.text.ascii
+import std.text.encoding
 import std.cryptography.primitives
 import std.cryptography.storage
 import std.memory
-import std.runtime
+import std.memory.buffer
 import std.text.utf8
 
 enum crypto_error {
@@ -215,42 +214,50 @@ enum crypto_error {
     authentication_failed
 }
 
-class crypto_bytes {
-    val storage: crypto_storage
-    val writable: span<uint8>
-    val bytes: span<view uint8>
-    nodiscard static fun create(length: usize): crypto_bytes
-    nodiscard static fun from_utf8(text: string_view): crypto_bytes
-    nodiscard static fun from_hex(text: string_view): crypto_bytes
-    nodiscard static fun from_array<T>(data: view T): crypto_bytes
-    nodiscard static fun copy_from(data: span<view uint8>): crypto_bytes
+class secret_bytes {
+    val writable: span<byte>
+    val bytes: span<view byte>
+    nodiscard static fun create(length: usize): secret_bytes
+    nodiscard static fun from_utf8(text: string_view): secret_bytes
+    nodiscard static fun from_hex(text: string_view): secret_bytes
+    nodiscard static fun from_array<T>(data: view T): secret_bytes
+    nodiscard static fun copy_from(data: span<view byte>): secret_bytes
     fun size(): usize
     nodiscard fun to_hex(): string
     nodiscard fun to_utf8(): string
-    nodiscard fun fixed_time_equals(other: crypto_bytes): bool
+    nodiscard fun fixed_time_equals(other: secret_bytes): bool
     fun clear()
 }
-nodiscard fun as_bytes<T>(data: T): crypto_bytes
+nodiscard fun byte[].to_hex(): string
+nodiscard fun byte[].fixed_time_equals(other: view byte[]): bool
+nodiscard fun as_byte_span(data: view byte[]): span<view byte>
+nodiscard fun as_byte_span(data: view uint8[]): span<view byte>
+nodiscard fun as_byte_span(data: view secret_bytes): span<view byte>
+nodiscard fun as_byte_span(data: span<view byte>): span<view byte>
+nodiscard fun as_byte_span(data: string_view): span<view byte>
+nodiscard fun as_bytes<T>(data: T): byte[]
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
 // jvav:target hosted
 namespace std.cryptography
+import std.memory.buffer
 import std.cryptography.primitives.keygen
 import std.cryptography.primitives.nist
 
 class ecdh {
-    val public_key: crypto_bytes
-    val private_key: crypto_bytes
+    val public_key: byte[]
+    val private_key: secret_bytes
     nodiscard static fun create(curve: named_curve = named_curve.p256): ecdh
-    nodiscard static fun from_private_key(private_key: crypto_bytes,
+    nodiscard static fun from_private_key(private_key: secret_bytes,
         curve: named_curve = named_curve.p256): ecdh
-    nodiscard fun derive_raw_secret(peer_public_key: crypto_bytes): crypto_bytes
+    nodiscard fun derive_raw_secret(peer_public_key: view byte[]): secret_bytes
 }
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
 namespace std.cryptography
+import std.memory.buffer
 import std.cryptography.primitives.sha2
 import std.cryptography.primitives.sha3
 
@@ -258,125 +265,126 @@ struct incremental_hash<Word> {
     val initial: sha2_state<Word>
     var state: sha2_state<Word>
     mut fun append_data<T>(data: T)
-    nodiscard view fun get_current_hash(): crypto_bytes
-    nodiscard mut fun get_hash_and_reset(): crypto_bytes
+    nodiscard view fun get_current_hash(): byte[]
+    nodiscard mut fun get_hash_and_reset(): byte[]
     mut fun reset()
 }
 
 class sha224 {
-    nodiscard static fun hash_data<T>(data: T): crypto_bytes
+    nodiscard static fun hash_data<T>(data: T): byte[]
     nodiscard static fun create(): incremental_hash<uint32>
 }
 
 class sha256 {
-    nodiscard static fun hash_data<T>(data: T): crypto_bytes
+    nodiscard static fun hash_data<T>(data: T): byte[]
     nodiscard static fun create(): incremental_hash<uint32>
 }
 
 class sha384 {
-    nodiscard static fun hash_data<T>(data: T): crypto_bytes
+    nodiscard static fun hash_data<T>(data: T): byte[]
     nodiscard static fun create(): incremental_hash<uint64>
 }
 
 class sha512 {
-    nodiscard static fun hash_data<T>(data: T): crypto_bytes
+    nodiscard static fun hash_data<T>(data: T): byte[]
     nodiscard static fun create(): incremental_hash<uint64>
 }
 
 class sha512_224 {
-    nodiscard static fun hash_data<T>(data: T): crypto_bytes
+    nodiscard static fun hash_data<T>(data: T): byte[]
     nodiscard static fun create(): incremental_hash<uint64>
 }
 
 class sha512_256 {
-    nodiscard static fun hash_data<T>(data: T): crypto_bytes
+    nodiscard static fun hash_data<T>(data: T): byte[]
     nodiscard static fun create(): incremental_hash<uint64>
 }
 
 class sha3_224 {
-    nodiscard static fun hash_data<T>(data: T): crypto_bytes
+    nodiscard static fun hash_data<T>(data: T): byte[]
 }
 
 class sha3_256 {
-    nodiscard static fun hash_data<T>(data: T): crypto_bytes
+    nodiscard static fun hash_data<T>(data: T): byte[]
 }
 
 class sha3_384 {
-    nodiscard static fun hash_data<T>(data: T): crypto_bytes
+    nodiscard static fun hash_data<T>(data: T): byte[]
 }
 
 class sha3_512 {
-    nodiscard static fun hash_data<T>(data: T): crypto_bytes
+    nodiscard static fun hash_data<T>(data: T): byte[]
 }
 
 class shake128 {
-    nodiscard static fun hash_data<T>(data: T, length: usize): crypto_bytes
+    nodiscard static fun hash_data<T>(data: T, length: usize): byte[]
 }
 
 class shake256 {
-    nodiscard static fun hash_data<T>(data: T, length: usize): crypto_bytes
+    nodiscard static fun hash_data<T>(data: T, length: usize): byte[]
 }
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
 // jvav:target hosted
 namespace std.cryptography
+import std.memory.buffer
 import std.cryptography.primitives.ed25519
 
 class ed25519 {
-    val seed: crypto_bytes
+    val seed: secret_bytes
     nodiscard static fun create(): ed25519
-    nodiscard fun public_key(): crypto_bytes
-    nodiscard fun sign_data<T>(data: T): crypto_bytes
-    nodiscard static fun verify_data<T>(public_key: crypto_bytes, data: T,
-        signature: crypto_bytes): bool
+    nodiscard fun public_key(): byte[]
+    nodiscard fun sign_data<T>(data: T): byte[]
+    nodiscard static fun verify_data<T>(public_key: view byte[], data: T,
+        signature: view byte[]): bool
 }
 
 class x25519 {
-    val private_key: crypto_bytes
+    val private_key: secret_bytes
     nodiscard static fun create(): x25519
 }
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
 namespace std.cryptography
+import std.memory.buffer
 import std.cryptography.primitives.hmac
 import std.cryptography.primitives.hkdf
 
 class hmac_sha256 {
-    nodiscard static fun hash_data<T>(key: crypto_bytes, data: T): crypto_bytes
-    nodiscard static fun verify_data<T>(key: crypto_bytes, data: T,
-        tag: crypto_bytes): bool
+    nodiscard static fun hash_data<T>(key: secret_bytes, data: T): byte[]
+    nodiscard static fun verify_data<T>(key: secret_bytes, data: T,
+        tag: view byte[]): bool
 }
 
 class hmac_sha384 {
-    nodiscard static fun hash_data<T>(key: crypto_bytes, data: T): crypto_bytes
-    nodiscard static fun verify_data<T>(key: crypto_bytes, data: T,
-        tag: crypto_bytes): bool
+    nodiscard static fun hash_data<T>(key: secret_bytes, data: T): byte[]
+    nodiscard static fun verify_data<T>(key: secret_bytes, data: T,
+        tag: view byte[]): bool
 }
 
 class hmac_sha512 {
-    nodiscard static fun hash_data<T>(key: crypto_bytes, data: T): crypto_bytes
-    nodiscard static fun verify_data<T>(key: crypto_bytes, data: T,
-        tag: crypto_bytes): bool
+    nodiscard static fun hash_data<T>(key: secret_bytes, data: T): byte[]
+    nodiscard static fun verify_data<T>(key: secret_bytes, data: T,
+        tag: view byte[]): bool
 }
 
 class hkdf_sha256 {
-    nodiscard static fun derive_key(ikm: crypto_bytes, length: usize,
-        salt: crypto_bytes = crypto_bytes.create(0),
-        info: crypto_bytes = crypto_bytes.create(0)): crypto_bytes
+    nodiscard static fun derive_key(ikm: secret_bytes, length: usize,
+        salt: byte[] = byte[](0), info: byte[] = byte[](0)): secret_bytes
 }
 
 class hkdf_sha384 {
-    nodiscard static fun derive_key(ikm: crypto_bytes, length: usize,
-        salt: crypto_bytes = crypto_bytes.create(0),
-        info: crypto_bytes = crypto_bytes.create(0)): crypto_bytes
+    nodiscard static fun derive_key(ikm: secret_bytes, length: usize,
+        salt: byte[] = byte[](0), info: byte[] = byte[](0)): secret_bytes
 }
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
 // jvav:target hosted
 namespace std.cryptography
+import std.memory.buffer
 import std.cryptography.primitives.mldsa
 
 enum ml_dsa_algorithm {
@@ -386,21 +394,22 @@ enum ml_dsa_algorithm {
 }
 
 class ml_dsa {
-    val public_key: crypto_bytes
-    val private_key: crypto_bytes
+    val public_key: byte[]
+    val private_key: secret_bytes
     nodiscard static fun create(algorithm: ml_dsa_algorithm =
         ml_dsa_algorithm.ml_dsa_65): ml_dsa
-    nodiscard static fun from_seed(seed: crypto_bytes,
+    nodiscard static fun from_seed(seed: secret_bytes,
         algorithm: ml_dsa_algorithm = ml_dsa_algorithm.ml_dsa_65): ml_dsa
-    nodiscard fun sign_data<T>(data: T, context: string_view = ""): crypto_bytes
-    nodiscard static fun verify_data<T>(public_key: crypto_bytes, data: T,
-        signature: crypto_bytes, context: string_view = ""): bool
+    nodiscard fun sign_data<T>(data: T, context: string_view = ""): byte[]
+    nodiscard static fun verify_data<T>(public_key: view byte[], data: T,
+        signature: view byte[], context: string_view = ""): bool
 }
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
 // jvav:target hosted
 namespace std.cryptography
+import std.memory.buffer
 import std.cryptography.primitives.mlkem
 
 enum ml_kem_algorithm {
@@ -410,61 +419,64 @@ enum ml_kem_algorithm {
 }
 
 class ml_kem_encapsulation {
-    val ciphertext: crypto_bytes
-    val shared_secret: crypto_bytes
+    val ciphertext: byte[]
+    val shared_secret: secret_bytes
 }
 
 class ml_kem_public_key {
     val algorithm: ml_kem_algorithm
-    val encoded: crypto_bytes
+    val encoded: byte[]
     fun ciphertext_size(): usize
     nodiscard fun encapsulate(): ml_kem_encapsulation
 }
 
 class ml_kem {
     val public_key: ml_kem_public_key
-    val private_key: crypto_bytes
+    val private_key: secret_bytes
     nodiscard static fun create(algorithm: ml_kem_algorithm =
         ml_kem_algorithm.ml_kem_768): ml_kem
-    nodiscard fun decapsulate(ciphertext: crypto_bytes): crypto_bytes
+    nodiscard fun decapsulate(ciphertext: view byte[]): secret_bytes
 }
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.cryptography.primitives.aes}
 \begin{lstlisting}[style=synopsis]
+[primitive]
 namespace std.cryptography.primitives.aes
 import std.memory
 import std.cryptography.primitives
 
-nodiscard fun aes_expand_key(schedule: span<uint8>, key: span<view uint8>): bool
-nodiscard fun aes_encrypt_expanded(dst: span<uint8>, schedule: span<view uint8>,
-    src: span<view uint8>): bool
-nodiscard fun aes_encrypt_block(dst: span<uint8>, key: span<view uint8>,
-    src: span<view uint8>): bool
-nodiscard fun aes_decrypt_block(dst: span<uint8>, key: span<view uint8>,
-    src: span<view uint8>): bool
+nodiscard fun aes_expand_key(schedule: span<byte>, key: span<view byte>): bool
+nodiscard fun aes_encrypt_expanded(dst: span<byte>, schedule: span<view byte>,
+    src: span<view byte>): bool
+nodiscard fun aes_encrypt_block(dst: span<byte>, key: span<view byte>,
+    src: span<view byte>): bool
+nodiscard fun aes_decrypt_block(dst: span<byte>, key: span<view byte>,
+    src: span<view byte>): bool
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.cryptography.primitives.aes_ccm}
 \begin{lstlisting}[style=synopsis]
+[primitive]
 namespace std.cryptography.primitives.aes_ccm
 import std.memory
 import std.runtime
 import std.cryptography.primitives
 import std.cryptography.primitives.aes
 
-nodiscard fun aes_ccm_seal(dst: span<uint8>, key: span<view uint8>,
-    nonce: span<view uint8>, aad: span<view uint8>, plaintext: span<view uint8>): bool
-nodiscard fun aes_ccm_open(dst: span<uint8>, key: span<view uint8>,
-    nonce: span<view uint8>, aad: span<view uint8>, sealed: span<view uint8>): bool
-nodiscard fun aes_ccm_8_seal(dst: span<uint8>, key: span<view uint8>,
-    nonce: span<view uint8>, aad: span<view uint8>, plaintext: span<view uint8>): bool
-nodiscard fun aes_ccm_8_open(dst: span<uint8>, key: span<view uint8>,
-    nonce: span<view uint8>, aad: span<view uint8>, sealed: span<view uint8>): bool
+nodiscard fun aes_ccm_seal(dst: span<byte>, key: span<view byte>, nonce: span<view byte>,
+    aad: span<view byte>, plaintext: span<view byte>): bool
+nodiscard fun aes_ccm_open(dst: span<byte>, key: span<view byte>, nonce: span<view byte>,
+    aad: span<view byte>, sealed: span<view byte>): bool
+nodiscard fun aes_ccm_8_seal(dst: span<byte>, key: span<view byte>,
+    nonce: span<view byte>, aad: span<view byte>, plaintext: span<view byte>): bool
+nodiscard fun aes_ccm_8_open(dst: span<byte>, key: span<view byte>,
+    nonce: span<view byte>, aad: span<view byte>, sealed: span<view byte>): bool
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.cryptography.primitives.aes_gcm}
 \begin{lstlisting}[style=synopsis]
+[primitive]
 namespace std.cryptography.primitives.aes_gcm
 import std.memory
 import std.runtime
@@ -475,40 +487,43 @@ struct ghash_block {
     val hi: uint64
     val lo: uint64
 }
-nodiscard fun aes_gcm_seal(dst: span<uint8>, key: span<view uint8>,
-    nonce: span<view uint8>, aad: span<view uint8>, plaintext: span<view uint8>): bool
-nodiscard fun aes_gcm_open(dst: span<uint8>, key: span<view uint8>,
-    nonce: span<view uint8>, aad: span<view uint8>, sealed: span<view uint8>): bool
+nodiscard fun aes_gcm_seal(dst: span<byte>, key: span<view byte>, nonce: span<view byte>,
+    aad: span<view byte>, plaintext: span<view byte>): bool
+nodiscard fun aes_gcm_open(dst: span<byte>, key: span<view byte>, nonce: span<view byte>,
+    aad: span<view byte>, sealed: span<view byte>): bool
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.cryptography.primitives.chacha20}
 \begin{lstlisting}[style=synopsis]
+[primitive]
 namespace std.cryptography.primitives.chacha20
 import std.cryptography.primitives
 import std.memory
 
-nodiscard fun chacha20_block(dst: span<uint8>, key: span<view uint8>,
-    nonce: span<view uint8>, counter: uint32): bool
-nodiscard fun chacha20_xor(dst: span<uint8>, key: span<view uint8>,
-    nonce: span<view uint8>, counter: uint32, src: span<view uint8>): bool
+nodiscard fun chacha20_block(dst: span<byte>, key: span<view byte>,
+    nonce: span<view byte>, counter: uint32): bool
+nodiscard fun chacha20_xor(dst: span<byte>, key: span<view byte>, nonce: span<view byte>,
+    counter: uint32, src: span<view byte>): bool
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.cryptography.primitives.chacha20_poly1305}
 \begin{lstlisting}[style=synopsis]
+[primitive]
 namespace std.cryptography.primitives.chacha20_poly1305
 import std.memory
 import std.cryptography.primitives
 import std.cryptography.primitives.chacha20
 import std.cryptography.primitives.poly1305
 
-nodiscard fun chacha20_poly1305_seal(dst: span<uint8>, key: span<view uint8>,
-    nonce: span<view uint8>, aad: span<view uint8>, plaintext: span<view uint8>): bool
-nodiscard fun chacha20_poly1305_open(dst: span<uint8>, key: span<view uint8>,
-    nonce: span<view uint8>, aad: span<view uint8>, sealed: span<view uint8>): bool
+nodiscard fun chacha20_poly1305_seal(dst: span<byte>, key: span<view byte>,
+    nonce: span<view byte>, aad: span<view byte>, plaintext: span<view byte>): bool
+nodiscard fun chacha20_poly1305_open(dst: span<byte>, key: span<view byte>,
+    nonce: span<view byte>, aad: span<view byte>, sealed: span<view byte>): bool
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.cryptography.primitives.ed25519}
 \begin{lstlisting}[style=synopsis]
+[primitive]
 namespace std.cryptography.primitives.ed25519
 import std.memory
 import std.cryptography.primitives
@@ -521,30 +536,32 @@ struct edwards_point {
     val z: field_element
     val t: field_element
 }
-nodiscard fun ed25519_public_key(dst: span<uint8>, seed: span<view uint8>): bool
-nodiscard fun ed25519_sign(signature: span<uint8>, seed: span<view uint8>,
-    message: span<view uint8>): bool
-nodiscard fun ed25519_verify(signature: span<view uint8>, pk: span<view uint8>,
-    message: span<view uint8>): bool
+nodiscard fun ed25519_public_key(dst: span<byte>, seed: span<view byte>): bool
+nodiscard fun ed25519_sign(signature: span<byte>, seed: span<view byte>,
+    message: span<view byte>): bool
+nodiscard fun ed25519_verify(signature: span<view byte>, pk: span<view byte>,
+    message: span<view byte>): bool
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.cryptography.primitives.hkdf}
 \begin{lstlisting}[style=synopsis]
+[primitive]
 namespace std.cryptography.primitives.hkdf
 import std.memory
 import std.cryptography.primitives
 import std.cryptography.primitives.hmac
 
-fun hkdf_extract_sha256(prk: span<uint8>, salt: span<view uint8>, ikm: span<view uint8>)
-fun hkdf_extract_sha384(prk: span<uint8>, salt: span<view uint8>, ikm: span<view uint8>)
-nodiscard fun hkdf_expand_sha256(dst: span<uint8>, prk: span<view uint8>,
-    info: span<view uint8>): bool
-nodiscard fun hkdf_expand_sha384(dst: span<uint8>, prk: span<view uint8>,
-    info: span<view uint8>): bool
+fun hkdf_extract_sha256(prk: span<byte>, salt: span<view byte>, ikm: span<view byte>)
+fun hkdf_extract_sha384(prk: span<byte>, salt: span<view byte>, ikm: span<view byte>)
+nodiscard fun hkdf_expand_sha256(dst: span<byte>, prk: span<view byte>,
+    info: span<view byte>): bool
+nodiscard fun hkdf_expand_sha384(dst: span<byte>, prk: span<view byte>,
+    info: span<view byte>): bool
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.cryptography.primitives.hmac}
 \begin{lstlisting}[style=synopsis]
+[primitive]
 namespace std.cryptography.primitives.hmac
 import std.cryptography.primitives
 import std.cryptography.primitives.sha2
@@ -553,20 +570,21 @@ import std.memory
 struct hmac_state<T> {
     var inner: sha2_state<T>
     var outer: sha2_state<T>
-    mut fun update(data: span<view uint8>)
-    view fun digest(dst: span<uint8>)
+    mut fun update(data: span<view byte>)
+    view fun digest(dst: span<byte>)
     mut fun clear()
 }
-fun hmac_sha256_init(key: span<view uint8>): hmac_state<uint32>
-fun hmac_sha384_init(key: span<view uint8>): hmac_state<uint64>
-fun hmac_sha512_init(key: span<view uint8>): hmac_state<uint64>
-fun hmac_sha256(dst: span<uint8>, key: span<view uint8>, data: span<view uint8>)
-fun hmac_sha384(dst: span<uint8>, key: span<view uint8>, data: span<view uint8>)
-fun hmac_sha512(dst: span<uint8>, key: span<view uint8>, data: span<view uint8>)
+fun hmac_sha256_init(key: span<view byte>): hmac_state<uint32>
+fun hmac_sha384_init(key: span<view byte>): hmac_state<uint64>
+fun hmac_sha512_init(key: span<view byte>): hmac_state<uint64>
+fun hmac_sha256(dst: span<byte>, key: span<view byte>, data: span<view byte>)
+fun hmac_sha384(dst: span<byte>, key: span<view byte>, data: span<view byte>)
+fun hmac_sha512(dst: span<byte>, key: span<view byte>, data: span<view byte>)
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.cryptography.primitives.hybrid}
 \begin{lstlisting}[style=synopsis]
+[primitive]
 namespace std.cryptography.primitives.hybrid
 import std.memory
 import std.cryptography.primitives
@@ -592,19 +610,20 @@ struct hybrid_layout {
     view fun kem_secret_offset(): usize
 }
 fun tls13_hybrid_layout(group: uint16): hybrid_layout
-nodiscard fun tls13_hybrid_client_share(group: uint16, dst: span<uint8>, dk: span<uint8>,
-    private_key: span<view uint8>, seed: span<view uint8>): bool
-nodiscard fun tls13_hybrid_server_share(group: uint16, dst: span<uint8>,
-    secret: span<uint8>, private_key: span<view uint8>, client: span<view uint8>,
-    coins: span<view uint8>): hybrid_status
-nodiscard fun tls13_hybrid_finish(group: uint16, secret: span<uint8>,
-    private_key: span<view uint8>, dk: span<view uint8>,
-    server: span<view uint8>): hybrid_status
+nodiscard fun tls13_hybrid_client_share(group: uint16, dst: span<byte>, dk: span<byte>,
+    private_key: span<view byte>, seed: span<view byte>): bool
+nodiscard fun tls13_hybrid_server_share(group: uint16, dst: span<byte>,
+    secret: span<byte>, private_key: span<view byte>, client: span<view byte>,
+    coins: span<view byte>): hybrid_status
+nodiscard fun tls13_hybrid_finish(group: uint16, secret: span<byte>,
+    private_key: span<view byte>, dk: span<view byte>,
+    server: span<view byte>): hybrid_status
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.cryptography.primitives.keygen}
 \begin{lstlisting}[style=synopsis]
 // jvav:target hosted
+[primitive]
 namespace std.cryptography.primitives.keygen
 import std.memory
 import std.cryptography.primitives
@@ -612,14 +631,15 @@ import std.cryptography.primitives.random
 import std.cryptography.primitives.nist
 import std.cryptography.primitives.x25519
 
-nodiscard fun x25519_keygen(pk: span<uint8>, private_key: span<uint8>): bool
-nodiscard fun p256_keygen(pk: span<uint8>, private_key: span<uint8>): bool
-nodiscard fun p384_keygen(pk: span<uint8>, private_key: span<uint8>): bool
-nodiscard fun p521_keygen(pk: span<uint8>, private_key: span<uint8>): bool
+nodiscard fun x25519_keygen(pk: span<byte>, private_key: span<byte>): bool
+nodiscard fun p256_keygen(pk: span<byte>, private_key: span<byte>): bool
+nodiscard fun p384_keygen(pk: span<byte>, private_key: span<byte>): bool
+nodiscard fun p521_keygen(pk: span<byte>, private_key: span<byte>): bool
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.cryptography.primitives.mldsa}
 \begin{lstlisting}[style=synopsis]
+[primitive]
 namespace std.cryptography.primitives.mldsa
 import std.memory
 import std.cryptography.primitives
@@ -647,37 +667,38 @@ struct mldsa_xof {
     var lanes: uint64[25]
     val rate: usize
     var pos: usize
-    mut fun absorb_byte(byte: uint8)
-    mut fun absorb(src: span<view uint8>)
+    mut fun absorb_byte(byte: byte)
+    mut fun absorb(src: span<view byte>)
     mut fun finish()
-    mut fun next_byte(): uint8
+    mut fun next_byte(): byte
     mut fun clear()
-    mut fun digest(out: span<uint8>)
+    mut fun digest(out: span<byte>)
 }
-nodiscard fun mldsa_keygen(pk: span<uint8>, sk: span<uint8>, seed: span<view uint8>): bool
-nodiscard fun mldsa_verify(signature: span<view uint8>, pk: span<view uint8>,
-    message: span<view uint8>, context: span<view uint8>): bool
-nodiscard fun mldsa_sign(signature: span<uint8>, sk: span<view uint8>,
-    message: span<view uint8>, context: span<view uint8>,
-    randomness: span<view uint8>): bool
+nodiscard fun mldsa_keygen(pk: span<byte>, sk: span<byte>, seed: span<view byte>): bool
+nodiscard fun mldsa_verify(signature: span<view byte>, pk: span<view byte>,
+    message: span<view byte>, context: span<view byte>): bool
+nodiscard fun mldsa_sign(signature: span<byte>, sk: span<view byte>,
+    message: span<view byte>, context: span<view byte>, randomness: span<view byte>): bool
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.cryptography.primitives.mlkem}
 \begin{lstlisting}[style=synopsis]
+[primitive]
 namespace std.cryptography.primitives.mlkem
 import std.memory
 import std.cryptography.primitives
 import std.cryptography.primitives.sha3
 
-nodiscard fun mlkem_keygen(ek: span<uint8>, dk: span<uint8>, seed: span<view uint8>): bool
-nodiscard fun mlkem_encapsulate(ct: span<uint8>, secret: span<uint8>,
-    ek: span<view uint8>, coins: span<view uint8>): bool
-nodiscard fun mlkem_decapsulate(secret: span<uint8>, dk: span<view uint8>,
-    ct: span<view uint8>): bool
+nodiscard fun mlkem_keygen(ek: span<byte>, dk: span<byte>, seed: span<view byte>): bool
+nodiscard fun mlkem_encapsulate(ct: span<byte>, secret: span<byte>, ek: span<view byte>,
+    coins: span<view byte>): bool
+nodiscard fun mlkem_decapsulate(secret: span<byte>, dk: span<view byte>,
+    ct: span<view byte>): bool
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.cryptography.primitives.nist}
 \begin{lstlisting}[style=synopsis]
+[primitive]
 namespace std.cryptography.primitives.nist
 import std.memory
 import std.cryptography.primitives
@@ -706,27 +727,28 @@ struct ec_curve {
     val b: ec_integer
     val generator: ec_point
 }
-nodiscard fun p256_public_key(dst: span<uint8>, private_key: span<view uint8>): bool
-nodiscard fun p384_public_key(dst: span<uint8>, private_key: span<view uint8>): bool
-nodiscard fun p521_public_key(dst: span<uint8>, private_key: span<view uint8>): bool
-nodiscard fun p256_shared_secret(dst: span<uint8>, private_key: span<view uint8>,
-    peer: span<view uint8>): bool
-nodiscard fun p384_shared_secret(dst: span<uint8>, private_key: span<view uint8>,
-    peer: span<view uint8>): bool
-nodiscard fun p521_shared_secret(dst: span<uint8>, private_key: span<view uint8>,
-    peer: span<view uint8>): bool
-nodiscard fun ecdsa_verify_digest(signature: span<view uint8>, pk: span<view uint8>,
-    digest: span<view uint8>): bool
-nodiscard fun ecdsa_p256_sha256_verify(signature: span<view uint8>, pk: span<view uint8>,
-    message: span<view uint8>): bool
-nodiscard fun ecdsa_p384_sha384_verify(signature: span<view uint8>, pk: span<view uint8>,
-    message: span<view uint8>): bool
-nodiscard fun ecdsa_p521_sha512_verify(signature: span<view uint8>, pk: span<view uint8>,
-    message: span<view uint8>): bool
+nodiscard fun p256_public_key(dst: span<byte>, private_key: span<view byte>): bool
+nodiscard fun p384_public_key(dst: span<byte>, private_key: span<view byte>): bool
+nodiscard fun p521_public_key(dst: span<byte>, private_key: span<view byte>): bool
+nodiscard fun p256_shared_secret(dst: span<byte>, private_key: span<view byte>,
+    peer: span<view byte>): bool
+nodiscard fun p384_shared_secret(dst: span<byte>, private_key: span<view byte>,
+    peer: span<view byte>): bool
+nodiscard fun p521_shared_secret(dst: span<byte>, private_key: span<view byte>,
+    peer: span<view byte>): bool
+nodiscard fun ecdsa_verify_digest(signature: span<view byte>, pk: span<view byte>,
+    digest: span<view byte>): bool
+nodiscard fun ecdsa_p256_sha256_verify(signature: span<view byte>, pk: span<view byte>,
+    message: span<view byte>): bool
+nodiscard fun ecdsa_p384_sha384_verify(signature: span<view byte>, pk: span<view byte>,
+    message: span<view byte>): bool
+nodiscard fun ecdsa_p521_sha512_verify(signature: span<view byte>, pk: span<view byte>,
+    message: span<view byte>): bool
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.cryptography.primitives.poly1305}
 \begin{lstlisting}[style=synopsis]
+[primitive]
 namespace std.cryptography.primitives.poly1305
 import std.memory
 import std.cryptography.primitives
@@ -738,78 +760,84 @@ struct poly1305_number {
     val d: uint64
     val e: uint64
 }
-nodiscard fun poly1305(tag: span<uint8>, key: span<view uint8>,
-    message: span<view uint8>): bool
-nodiscard fun poly1305_aead_tag(tag: span<uint8>, key: span<view uint8>,
-    aad: span<view uint8>, ciphertext: span<view uint8>): bool
+nodiscard fun poly1305(tag: span<byte>, key: span<view byte>,
+    message: span<view byte>): bool
+nodiscard fun poly1305_aead_tag(tag: span<byte>, key: span<view byte>,
+    aad: span<view byte>, ciphertext: span<view byte>): bool
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.cryptography.primitives.random}
 \begin{lstlisting}[style=synopsis]
 // jvav:target hosted
+[primitive]
 namespace std.cryptography.primitives.random
 import std.memory
 import std.cryptography.primitives
 import std.cryptography.primitives.random.device
 
-nodiscard fun secure_random(dst: span<uint8>): bool
+nodiscard fun secure_random(dst: span<byte>): bool
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.cryptography.primitives.random.device}
 \begin{lstlisting}[style=synopsis]
 // jvav:target mobile
+[primitive]
 namespace std.cryptography.primitives.random.device
 import std.system.posix.stdlib
 
-unsafe fun random_chunk(dst: uint8*, length: usize): bool
+unsafe fun random_chunk(dst: byte*, length: usize): bool
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
 // jvav:target desktop_posix
+[primitive]
 namespace std.cryptography.primitives.random.device
 
-extern "C" unsafe fun getentropy(buffer: uint8*, length: usize): int
-unsafe fun random_chunk(dst: uint8*, length: usize): bool
+extern "C" unsafe fun getentropy(buffer: byte*, length: usize): int
+unsafe fun random_chunk(dst: byte*, length: usize): bool
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
 // jvav:target windows
+[primitive]
 namespace std.cryptography.primitives.random.device
 
 extern "system" {
-    fun BCryptGenRandom(algorithm: uintptr, buffer: uint8*, length: uint32,
+    fun BCryptGenRandom(algorithm: uintptr, buffer: byte*, length: uint32,
         flags: uint32): int
 }
-unsafe fun random_chunk(dst: uint8*, length: usize): bool
+unsafe fun random_chunk(dst: byte*, length: usize): bool
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.cryptography.primitives.rsa}
 \begin{lstlisting}[style=synopsis]
+[primitive]
 namespace std.cryptography.primitives.rsa
 import std.memory
 import std.cryptography.primitives
 import std.cryptography.primitives.sha2
 
-nodiscard fun rsa_pss_verify_digest(signature: span<view uint8>,
-    modulus: span<view uint8>, exponent: uint64, digest: span<view uint8>): bool
-nodiscard fun rsa_pkcs1_verify_digest(signature: span<view uint8>,
-    modulus: span<view uint8>, exponent: uint64, digest: span<view uint8>): bool
-nodiscard fun rsa_pss_sha256_verify(signature: span<view uint8>,
-    modulus: span<view uint8>, exponent: uint64, message: span<view uint8>): bool
-nodiscard fun rsa_pss_sha384_verify(signature: span<view uint8>,
-    modulus: span<view uint8>, exponent: uint64, message: span<view uint8>): bool
-nodiscard fun rsa_pss_sha512_verify(signature: span<view uint8>,
-    modulus: span<view uint8>, exponent: uint64, message: span<view uint8>): bool
-nodiscard fun rsa_pkcs1_sha256_verify(signature: span<view uint8>,
-    modulus: span<view uint8>, exponent: uint64, message: span<view uint8>): bool
-nodiscard fun rsa_pkcs1_sha384_verify(signature: span<view uint8>,
-    modulus: span<view uint8>, exponent: uint64, message: span<view uint8>): bool
-nodiscard fun rsa_pkcs1_sha512_verify(signature: span<view uint8>,
-    modulus: span<view uint8>, exponent: uint64, message: span<view uint8>): bool
+nodiscard fun rsa_pss_verify_digest(signature: span<view byte>, modulus: span<view byte>,
+    exponent: uint64, digest: span<view byte>): bool
+nodiscard fun rsa_pkcs1_verify_digest(signature: span<view byte>,
+    modulus: span<view byte>, exponent: uint64, digest: span<view byte>): bool
+nodiscard fun rsa_pss_sha256_verify(signature: span<view byte>, modulus: span<view byte>,
+    exponent: uint64, message: span<view byte>): bool
+nodiscard fun rsa_pss_sha384_verify(signature: span<view byte>, modulus: span<view byte>,
+    exponent: uint64, message: span<view byte>): bool
+nodiscard fun rsa_pss_sha512_verify(signature: span<view byte>, modulus: span<view byte>,
+    exponent: uint64, message: span<view byte>): bool
+nodiscard fun rsa_pkcs1_sha256_verify(signature: span<view byte>,
+    modulus: span<view byte>, exponent: uint64, message: span<view byte>): bool
+nodiscard fun rsa_pkcs1_sha384_verify(signature: span<view byte>,
+    modulus: span<view byte>, exponent: uint64, message: span<view byte>): bool
+nodiscard fun rsa_pkcs1_sha512_verify(signature: span<view byte>,
+    modulus: span<view byte>, exponent: uint64, message: span<view byte>): bool
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.cryptography.primitives.sha2}
 \begin{lstlisting}[style=synopsis]
+[primitive]
 namespace std.cryptography.primitives.sha2
 import std.type_traits
 import std.memory
@@ -821,8 +849,8 @@ struct sha2_state<T> {
     var length: uint64
     var high: uint64
     val digest_size: usize
-    mut fun update(data: span<view uint8>)
-    view fun digest(dst: span<uint8>)
+    mut fun update(data: span<view byte>)
+    view fun digest(dst: span<byte>)
     mut fun clear()
 }
 fun sha224_init(): sha2_state<uint32>
@@ -831,31 +859,33 @@ fun sha384_init(): sha2_state<uint64>
 fun sha512_init(): sha2_state<uint64>
 fun sha512_224_init(): sha2_state<uint64>
 fun sha512_256_init(): sha2_state<uint64>
-fun sha224(dst: span<uint8>, data: span<view uint8>)
-fun sha256(dst: span<uint8>, data: span<view uint8>)
-fun sha384(dst: span<uint8>, data: span<view uint8>)
-fun sha512(dst: span<uint8>, data: span<view uint8>)
-fun sha512_224(dst: span<uint8>, data: span<view uint8>)
-fun sha512_256(dst: span<uint8>, data: span<view uint8>)
-fun sha512_prefixed(dst: span<uint8>, prefix: span<view uint8>, data: span<view uint8>)
+fun sha224(dst: span<byte>, data: span<view byte>)
+fun sha256(dst: span<byte>, data: span<view byte>)
+fun sha384(dst: span<byte>, data: span<view byte>)
+fun sha512(dst: span<byte>, data: span<view byte>)
+fun sha512_224(dst: span<byte>, data: span<view byte>)
+fun sha512_256(dst: span<byte>, data: span<view byte>)
+fun sha512_prefixed(dst: span<byte>, prefix: span<view byte>, data: span<view byte>)
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.cryptography.primitives.sha3}
 \begin{lstlisting}[style=synopsis]
+[primitive]
 namespace std.cryptography.primitives.sha3
 import std.memory
 
 fun keccak_f1600(a: span<uint64>)
-fun sha3_224(dst: span<uint8>, data: span<view uint8>)
-fun sha3_256(dst: span<uint8>, data: span<view uint8>)
-fun sha3_384(dst: span<uint8>, data: span<view uint8>)
-fun sha3_512(dst: span<uint8>, data: span<view uint8>)
-fun shake128(dst: span<uint8>, data: span<view uint8>)
-fun shake256(dst: span<uint8>, data: span<view uint8>)
+fun sha3_224(dst: span<byte>, data: span<view byte>)
+fun sha3_256(dst: span<byte>, data: span<view byte>)
+fun sha3_384(dst: span<byte>, data: span<view byte>)
+fun sha3_512(dst: span<byte>, data: span<view byte>)
+fun shake128(dst: span<byte>, data: span<view byte>)
+fun shake256(dst: span<byte>, data: span<view byte>)
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.cryptography.primitives.tls13}
 \begin{lstlisting}[style=synopsis]
+[primitive]
 namespace std.cryptography.primitives.tls13
 import std.cryptography.primitives.hkdf
 import std.cryptography.primitives
@@ -863,36 +893,36 @@ import std.cryptography.primitives.hmac
 import std.cryptography.primitives.sha2
 import std.memory
 
-nodiscard fun tls13_expand_label_sha256(dst: span<uint8>, secret: span<view uint8>,
-    label: span<view uint8>, context: span<view uint8>): bool
-nodiscard fun tls13_expand_label_sha384(dst: span<uint8>, secret: span<view uint8>,
-    label: span<view uint8>, context: span<view uint8>): bool
-nodiscard fun tls13_derive_secret(dst: span<uint8>, secret: span<view uint8>,
-    label: string_view, transcript_hash: span<view uint8>): bool
-nodiscard fun tls13_update_traffic_secret(dst: span<uint8>,
-    current: span<view uint8>): bool
-nodiscard fun tls13_traffic_keys(key: span<uint8>, iv: span<uint8>,
-    secret: span<view uint8>): bool
-nodiscard fun tls13_record_nonce(dst: span<uint8>, iv: span<view uint8>,
+nodiscard fun tls13_expand_label_sha256(dst: span<byte>, secret: span<view byte>,
+    label: span<view byte>, context: span<view byte>): bool
+nodiscard fun tls13_expand_label_sha384(dst: span<byte>, secret: span<view byte>,
+    label: span<view byte>, context: span<view byte>): bool
+nodiscard fun tls13_derive_secret(dst: span<byte>, secret: span<view byte>,
+    label: string_view, transcript_hash: span<view byte>): bool
+nodiscard fun tls13_update_traffic_secret(dst: span<byte>, current: span<view byte>): bool
+nodiscard fun tls13_traffic_keys(key: span<byte>, iv: span<byte>,
+    secret: span<view byte>): bool
+nodiscard fun tls13_record_nonce(dst: span<byte>, iv: span<view byte>,
     sequence: uint64): bool
-nodiscard fun tls13_early_secret(dst: span<uint8>, psk: span<view uint8>): bool
-nodiscard fun tls13_advance_secret(dst: span<uint8>, previous: span<view uint8>,
-    input: span<view uint8>): bool
+nodiscard fun tls13_early_secret(dst: span<byte>, psk: span<view byte>): bool
+nodiscard fun tls13_advance_secret(dst: span<byte>, previous: span<view byte>,
+    input: span<view byte>): bool
 
 enum tls13_role {
     client,
     server
 }
-nodiscard fun tls13_certificate_verify_input(dst: span<uint8>, signer: tls13_role,
-    transcript_hash: span<view uint8>): bool
-nodiscard fun tls13_finished(dst: span<uint8>, base_key: span<view uint8>,
-    transcript_hash: span<view uint8>): bool
-nodiscard fun tls13_verify_finished(received: span<view uint8>,
-    base_key: span<view uint8>, transcript_hash: span<view uint8>): bool
+nodiscard fun tls13_certificate_verify_input(dst: span<byte>, signer: tls13_role,
+    transcript_hash: span<view byte>): bool
+nodiscard fun tls13_finished(dst: span<byte>, base_key: span<view byte>,
+    transcript_hash: span<view byte>): bool
+nodiscard fun tls13_verify_finished(received: span<view byte>, base_key: span<view byte>,
+    transcript_hash: span<view byte>): bool
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.cryptography.primitives.x509}
 \begin{lstlisting}[style=synopsis]
+[primitive]
 namespace std.cryptography.primitives.x509
 import std.memory
 import std.network.wire
@@ -920,10 +950,11 @@ struct x509_certificate {
     var cert_sign: bool
     var server_auth: bool
 }
-nodiscard fun x509_read(data: span<view uint8>, offset: usize): x509_certificate
+nodiscard fun x509_read(data: span<view byte>, offset: usize): x509_certificate
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
+[primitive]
 namespace std.cryptography.primitives.x509
 import std.memory
 import std.network.wire
@@ -931,12 +962,13 @@ import std.network.hostname
 import std.cryptography.primitives.der
 
 fun x509_read_constraints(cert: mut x509_certificate, value: mut wire_reader): bool
-fun x509_constraints_allow(chain: span<view uint8>, data: span<view uint8>,
+fun x509_constraints_allow(chain: span<view byte>, data: span<view byte>,
     authority: view x509_certificate): bool
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.cryptography.primitives.der}
 \begin{lstlisting}[style=synopsis]
+[primitive]
 namespace std.cryptography.primitives.der
 import std.memory
 import std.network.wire
@@ -952,10 +984,11 @@ fun der_unsigned(reader: mut wire_reader): wire_range
 fun der_number(reader: mut wire_reader): usize
 fun der_bits(reader: mut wire_reader): wire_range
 fun der_oid(reader: mut wire_reader): wire_range
-fun der_equal(data: span<view uint8>, a: wire_range, b: wire_range): bool
+fun der_equal(data: span<view byte>, a: wire_range, b: wire_range): bool
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
+[primitive]
 namespace std.cryptography.primitives.x509
 import std.memory
 import std.network.wire
@@ -966,12 +999,13 @@ import std.cryptography.primitives.ed25519
 import std.cryptography.primitives.mldsa
 import std.cryptography.primitives.sha2
 
-fun x509_signature_scheme(encoded: span<view uint8>): uint16
-nodiscard fun x509_verify_signature(spki: span<view uint8>, scheme: uint16,
-    signature: span<view uint8>, message: span<view uint8>, tls: bool): bool
+fun x509_signature_scheme(encoded: span<view byte>): uint16
+nodiscard fun x509_verify_signature(spki: span<view byte>, scheme: uint16,
+    signature: span<view byte>, message: span<view byte>, tls: bool): bool
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
+[primitive]
 namespace std.cryptography.primitives.x509
 import std.memory
 import std.network.wire
@@ -991,30 +1025,35 @@ enum x509_status {
     short_buffer,
     name_constraint
 }
-nodiscard fun x509_matches(data: span<view uint8>, cert: view x509_certificate,
-    reference: span<view uint8>, ip: bool): bool
-nodiscard fun x509_verify_chain(chain: span<view uint8>, roots: span<view uint8>,
-    reference: span<view uint8>, ip: bool, now: int64): x509_status
+nodiscard fun x509_matches(data: span<view byte>, cert: view x509_certificate,
+    reference: span<view byte>, ip: bool): bool
+nodiscard fun x509_verify_chain(chain: span<view byte>, roots: span<view byte>,
+    reference: span<view byte>, ip: bool, now: int64): x509_status
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
+[primitive]
 namespace std.cryptography.primitives.x509
 import std.memory
 import std.network.wire
 import std.cryptography.primitives.der
 
-nodiscard fun x509_decode_pem(dst: span<uint8>, pem: span<view uint8>): usize
+nodiscard fun x509_decode_pem(dst: span<byte>, pem: span<view byte>): usize
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
 // jvav:target hosted
 namespace std.cryptography
+import std.memory.buffer
 import std.cryptography.primitives.random
 import std.memory
 
 class random_number_generator {
-    nodiscard static fun get_bytes(length: usize): crypto_bytes
-    static fun fill(destination: span<uint8>)
+    nodiscard static fun get_bytes(length: usize): byte[]
+    nodiscard static fun get_secret_bytes(length: usize): secret_bytes
+    static fun fill(destination: byte[])
+    static fun fill(destination: secret_bytes)
+    static fun fill(destination: span<byte>)
 }
 \end{lstlisting}
 \Needspace{6\baselineskip}
@@ -1024,11 +1063,12 @@ namespace std.cryptography.storage
 
 class crypto_storage
 
-extern "C" unsafe fun jvav_crypto_storage(length: usize, data: uint8**): crypto_storage
+extern "C" unsafe fun jvav_crypto_storage(length: usize, data: byte**): crypto_storage
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
 namespace std.cryptography
+import std.memory.buffer
 import std.cryptography.primitives.nist
 import std.cryptography.primitives.rsa
 
@@ -1039,10 +1079,10 @@ enum named_curve {
 }
 
 class ecdsa {
-    nodiscard static fun verify_data<T>(public_key: crypto_bytes, data: T,
-        signature: crypto_bytes, curve: named_curve = named_curve.p256): bool
-    nodiscard static fun verify_hash(public_key: crypto_bytes, digest: crypto_bytes,
-        signature: crypto_bytes): bool
+    nodiscard static fun verify_data<T>(public_key: view byte[], data: T,
+        signature: view byte[], curve: named_curve = named_curve.p256): bool
+    nodiscard static fun verify_hash(public_key: view byte[], digest: view byte[],
+        signature: view byte[]): bool
 }
 
 enum rsa_hash {
@@ -1057,12 +1097,12 @@ enum rsa_signature_padding {
 }
 
 class rsa_public_key {
-    val modulus: crypto_bytes
+    val modulus: byte[]
     val exponent: uint64
-    nodiscard fun verify_data<T>(data: T, signature: crypto_bytes,
+    nodiscard fun verify_data<T>(data: T, signature: view byte[],
         hash: rsa_hash = rsa_hash.sha256,
         padding: rsa_signature_padding = rsa_signature_padding.pss): bool
-    nodiscard fun verify_hash(digest: crypto_bytes, signature: crypto_bytes,
+    nodiscard fun verify_hash(digest: view byte[], signature: view byte[],
         padding: rsa_signature_padding = rsa_signature_padding.pss): bool
 }
 \end{lstlisting}
@@ -1070,10 +1110,11 @@ class rsa_public_key {
 \begin{lstlisting}[style=synopsis]
 // jvav:target hosted
 namespace std.cryptography
+import std.memory.buffer
 import std.cryptography.primitives.x25519
 
-nodiscard fun x25519.public_key(): crypto_bytes
-nodiscard fun x25519.derive_raw_secret(peer_public_key: crypto_bytes): crypto_bytes
+nodiscard fun x25519.public_key(): byte[]
+nodiscard fun x25519.derive_raw_secret(peer_public_key: view byte[]): secret_bytes
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.image}
@@ -1085,13 +1126,13 @@ import std.memory.allocator
 enum image_error { invalid_name, duplicate, invalid_size, full, write_failed }
 
 class image_buffer(val length: usize) {
-    val bytes: span<uint8> = zeroed(this.length)
+    val bytes: span<byte> = zeroed(this.length)
     ~image_buffer()
     fun le16(at_byte: usize, value: usize)
     fun le32(at_byte: usize, value: usize)
     fun ascii(offset: usize, text: string_view)
     fun spaces(offset: usize, count: usize)
-    fun put(offset: usize, source: span<uint8>)
+    fun put(offset: usize, source: span<byte>)
 }
 \end{lstlisting}
 \Needspace{6\baselineskip}
@@ -1103,7 +1144,7 @@ import std.memory
 
 class fat16 {
     val image: image_buffer = new_volume()
-    fun add(path: string_view, data: span<uint8>)
+    fun add(path: string_view, data: span<byte>)
 }
 \end{lstlisting}
 \Needspace{6\baselineskip}
@@ -1113,7 +1154,7 @@ namespace std.image.iso
 import std.image
 import std.memory
 
-fun uefi_iso9660(volume: span<uint8>): image_buffer
+fun uefi_iso9660(volume: span<byte>): image_buffer
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.io.buffer}
@@ -1126,38 +1167,40 @@ import std.system
 
 class byte_storage
 
-extern "C" unsafe fun jvav_io_storage(capacity: usize, data: uint8**): byte_storage
+extern "C" unsafe fun jvav_io_storage(capacity: usize, data: byte**): byte_storage
 
-class byte_buffer {
+class byte_buffer : sized_input_stream, output_stream {
+    fun remaining(): uint64
     val storage: byte_storage
-    val bytes: span<uint8>
-    var cursor: usize
-    var size: usize
+    val bytes: span<byte>
+    mut var cursor: usize
+    mut var size: usize
     fun rewind()
     fun clear()
-    fun read_some(dst: span<uint8>): io_result
-    fun write_some(src: span<view uint8>): io_result
+    fun read_some(dst: span<byte>): io_result
+    fun write_some(src: span<view byte>): io_result
 }
 nodiscard fun memory_buffer(capacity: usize): byte_buffer
 
-class buffered_input<Input> {
+class buffered_input<Input> : input_stream, cached_input_stream {
+    fun needs_refill(): bool
     val source: Input
     val buffer: byte_buffer
-    var pending_error: int
-    fun read_some(dst: span<uint8>): io_result
+    mut var pending_error: int
+    fun read_some(dst: span<byte>): io_result
 }
 nodiscard fun buffered<Input>(input: Input): buffered_input<Input>
 
-class buffered_stream {
+class buffered_stream : output_stream, flushable_stream {
     val channel: stream
     val storage: byte_storage
-    val bytes: span<uint8>
-    var used: usize
+    val bytes: span<byte>
+    mut var used: usize
     nodiscard inline fun flush(): bool
-    fun write_some(src: span<view uint8>): io_result
+    fun write_some(src: span<view byte>): io_result
 }
 nodiscard fun buffered_output(channel: stream, capacity: usize = 131072): buffered_stream
-fun drain_output(channel: stream, data: span<uint8>, size: usize): io_result
+fun drain_output(channel: stream, data: span<byte>, size: usize): io_result
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
@@ -1167,7 +1210,7 @@ import std.memory
 import std.system
 
 struct memory_print_buffer {
-    val data: uint8*
+    val data: byte*
     val capacity: usize
     var used: usize
 }
@@ -1178,7 +1221,7 @@ fun byte_buffer.println<T...>(items: view T...): bool
 
 struct stream_print_buffer {
     val channel: stream
-    val data: uint8*
+    val data: byte*
     val capacity: usize
     var used: usize
 }
@@ -1227,7 +1270,7 @@ enum file_error {
 }
 
 class mapped_file {
-    val bytes: span<uint8>
+    val bytes: span<byte>
     val mapping: file_mapping
 }
 
@@ -1258,22 +1301,22 @@ import std.memory
 class file_input {
     val file: mapped_file
     var position: usize
-    fun read_some(dst: span<uint8>): io_result
+    fun read_some(dst: span<byte>): io_result
 }
 nodiscard fun reader(file: mapped_file): file_input
 nodiscard fun transmit<Output, mapped_file>(output: Output,
     input: mapped_file): transmit_result
 nodiscard fun write_some<output_file>(output: output_file,
-    src: span<view uint8>): io_result
+    src: span<view byte>): io_result
 
 struct file_print_buffer {
     val slot: uintptr*
-    val data: uint8*
+    val data: byte*
     val capacity: usize
     var used: usize
 }
 unsafe fun write_print_chunk<file_print_buffer*>(output: file_print_buffer*,
-    src: span<view uint8>): io_result
+    src: span<view byte>): io_result
     unsafe requires __exclusive(output)
 fun print<output_file, T...>(output: output_file, items: view T...): bool
 fun println<output_file, T...>(output: output_file, items: view T...): bool
@@ -1294,9 +1337,9 @@ extern "C" unsafe fun jvav_open_file_mapping(path: view uint8*, loading: int,
 class file_owner
 
 extern "C" {
-    unsafe fun jvav_create_file(path: view uint8*, slot: uintptr**,
+    unsafe fun jvav_create_file(path: view byte*, slot: uintptr**,
         status: int*): file_owner
-    unsafe fun jvav_write_file(slot: view uintptr*, data: view uint8*, count: usize,
+    unsafe fun jvav_write_file(slot: view uintptr*, data: view byte*, count: usize,
         sent: usize*): int
     unsafe fun jvav_close_output_file(slot: uintptr*): int
 }
@@ -1321,8 +1364,8 @@ import std.system.posix.types
 fun jvav_stream_line_buffered(channel: stream): bool
 fun jvav_stream_readable(channel: stream): bool
 fun jvav_stream_writable(channel: stream): bool
-unsafe fun jvav_stream_read(channel: stream, data: uint8*, count: usize): isize
-unsafe fun jvav_stream_write(channel: stream, data: view uint8*, count: usize): usize
+unsafe fun jvav_stream_read(channel: stream, data: byte*, count: usize): isize
+unsafe fun jvav_stream_write(channel: stream, data: view byte*, count: usize): usize
 unsafe fun jvav_stream_writev(channel: stream, batch: span<view io_vector>): usize
 \end{lstlisting}
 \Needspace{6\baselineskip}
@@ -1331,9 +1374,10 @@ namespace std.io
 import std.memory
 import std.format.integer
 
-unsafe fun write_print_chunk<Buffer>(output: Buffer, src: span<view uint8>): io_result
+unsafe fun write_print_chunk<Buffer>(output: value Buffer,
+    src: span<view byte>): io_result
     unsafe requires __exclusive(output)
-unsafe fun drain_print_buffer<Buffer>(output: Buffer): bool
+unsafe fun drain_print_buffer<Buffer>(output: value Buffer): bool
     unsafe requires __exclusive(output)
 unsafe fun print_value_nolock<Buffer*, char8>(channel: Buffer*, item: char8): bool
     unsafe requires __exclusive(channel)
@@ -1343,8 +1387,8 @@ unsafe inline fun print_value_nolock<Buffer*, string_view>(channel: Buffer*,
 unsafe inline fun print_value_nolock<Buffer*, integer_format>(channel: Buffer*,
     item: integer_format): bool
     unsafe requires __exclusive(channel)
-unsafe noexcept inline fun print_buffered<Buffer, T...>(output: Buffer, newline: bool,
-    items: view T...): bool
+unsafe noexcept inline fun print_buffered<Buffer, T...>(output: value Buffer,
+    newline: bool, items: view T...): bool
     unsafe requires __exclusive(output)
 \end{lstlisting}
 \Needspace{6\baselineskip}
@@ -1353,12 +1397,24 @@ namespace std.io
 import std.type_traits
 import std.system
 import std.memory
+import std.io.device
 import std.text.ascii
+import std.text.decimal
+import std.format.integer
 
-nodiscard fun scan_checked<Input, T...>(input: Input, values: mut T...): int
-nodiscard fun scan<Input, T...>(input: Input, values: mut T...): bool
-nodiscard fun scan_token<Input>(input: Input, dst: span<uint8>): io_result
-nodiscard fun read_line<Input>(input: Input, dst: span<uint8>): io_result
+concept scan_input<T> = is_same<T, stream>() || readable_device<T>
+
+enum scan_error { read_failed, end_of_input, invalid_input, overflow }
+fun scan<Input, T...>(input: value Input, values: T...) where scan_input<Input>
+fun scan<First, T...>(first: First, values: T...)
+nodiscard fun try_scan<Input, T...>(input: value Input,
+    values: T...): bool where scan_input<Input>
+nodiscard fun try_scan<First, T...>(first: First, values: T...): bool
+nodiscard fun scan_checked<Input, T...>(input: value Input,
+    values: T...): int where scan_input<Input>
+nodiscard fun scan_checked<First, T...>(first: First, values: T...): int
+nodiscard fun scan_token<Input>(input: Input, dst: span<byte>): io_result
+nodiscard fun read_line<Input>(input: Input, dst: span<byte>): io_result
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
@@ -1368,7 +1424,7 @@ import std.memory
 import std.system
 
 struct io_scatter {
-    val bytes: span<view uint8>
+    val bytes: span<view byte>
 }
 
 struct io_scatter_status {
@@ -1399,17 +1455,17 @@ import std.network.tcp
 import std.network.tcp.device
 import std.memory
 
-nodiscard fun read_some<tcp_socket>(input: tcp_socket, dst: span<uint8>): io_result
-nodiscard fun write_some<tcp_socket>(output: tcp_socket, src: span<view uint8>): io_result
+nodiscard fun read_some<tcp_socket>(input: tcp_socket, dst: span<byte>): io_result
+nodiscard fun write_some<tcp_socket>(output: tcp_socket, src: span<view byte>): io_result
 
 struct tcp_print_buffer {
     val handle: uintptr
-    val data: uint8*
+    val data: byte*
     val capacity: usize
     var used: usize
 }
 unsafe fun write_print_chunk<tcp_print_buffer*>(output: tcp_print_buffer*,
-    src: span<view uint8>): io_result
+    src: span<view byte>): io_result
     unsafe requires __exclusive(output)
 fun print<tcp_socket, T...>(client: tcp_socket, items: view T...): bool
 fun println<tcp_socket, T...>(client: tcp_socket, items: view T...): bool
@@ -1421,17 +1477,21 @@ fun tcp_socket.println<T...>(items: view T...): bool
 namespace std.io
 import std.system
 import std.memory
+import std.memory.buffer
+import std.io.device
 
 struct io_result {
     val bytes: usize
     val error: int
 }
-nodiscard fun read_some<Input>(input: Input, dst: span<uint8>): io_result
-nodiscard fun read_some<stream>(input: stream, dst: span<uint8>): io_result
-nodiscard fun write_some<Output>(output: Output, src: span<view uint8>): io_result
-nodiscard fun write_some<stream>(output: stream, src: span<view uint8>): io_result
-nodiscard fun read_exact<Input>(input: Input, dst: span<uint8>): io_result
-nodiscard fun write_all<Output>(output: Output, src: span<view uint8>): io_result
+nodiscard fun read_some<Input>(input: Input,
+    dst: span<byte>): io_result where readable_device<Input>
+nodiscard fun read_some<stream>(input: stream, dst: span<byte>): io_result
+nodiscard fun write_some<Output>(output: Output,
+    src: span<view byte>): io_result where writable_device<Output>
+nodiscard fun write_some<stream>(output: stream, src: span<view byte>): io_result
+nodiscard fun read_exact<Input>(input: Input, dst: span<byte>): io_result
+nodiscard fun write_all<Output>(output: Output, src: span<view byte>): io_result
 
 struct transmit_result {
     val bytes: uint64
@@ -1439,9 +1499,16 @@ struct transmit_result {
     val offset: usize
     val pending: usize
 }
-nodiscard fun transmit_buffered<Output, Input>(output: Output, input: Input,
-    buffer: span<uint8>): transmit_result
-nodiscard fun transmit<Output, Input>(output: Output, input: Input): transmit_result
+nodiscard fun transmit_buffered<Output, Input, Buffer>(output: Output, input: Input,
+    buffer: Buffer): transmit_result
+nodiscard fun transmit_to_end<Output, Input>(output: Output,
+    input: Input): transmit_result
+nodiscard fun transmit_exactly<Output, Input>(output: Output, input: Input,
+    count: uint64): transmit_result
+nodiscard fun transmit_at_most<Output, Input>(output: Output, input: Input,
+    count: uint64): transmit_result
+nodiscard fun transmit<Output, Input: sized_input_stream>(output: Output,
+    input: Input): transmit_result
 nodiscard fun transmit_all<Output, Input>(output: Output, input: Input,
     count: uint64): transmit_result
 \end{lstlisting}
@@ -1452,12 +1519,30 @@ import std.memory
 import std.system
 
 struct io_vector {
-    val data: view uint8*
+    val data: view byte*
     val length: usize
 }
-unsafe fun jvav_stream_retain_output(channel: stream, buffer: span<uint8>, used: usize,
+unsafe fun jvav_stream_retain_output(channel: stream, buffer: span<byte>, used: usize,
     sent: usize)
     unsafe requires __exclusive(channel)
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\phantomsection\label{libns:std.memory.buffer}
+\begin{lstlisting}[style=synopsis]
+namespace std.memory.buffer
+import std.memory
+import std.text.encoding
+
+val byte[].bytes: span<view byte>
+val byte[].writable: span<byte>
+fun byte[].size(): usize
+fun byte[].clear()
+fun byte[].put(offset: usize, source: span<view byte>)
+nodiscard fun copy_of(data: span<view byte>): byte[]
+fun byte[].as_string(): string
+fun byte[].to_utf8(): string
+fun string.to_utf8(): byte[]
+fun string_view.to_utf8(): byte[]
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.memory.allocator}
@@ -1466,12 +1551,34 @@ namespace std.memory.allocator
 import std.memory.resource
 import std.runtime
 
+enum allocation_error { out_of_memory, size_overflow, invalid_alignment, checkpoint_active }
+
 struct allocator<T> {
     nodiscard noexcept fun allocate(count: usize): T*
+    nodiscard noexcept fun try_allocate(count: usize): T*
     unsafe noexcept fun construct_at(address: T*, move value: T)
     unsafe noexcept fun destroy_at(address: T*)
     unsafe noexcept fun deallocate(address: T*, count: usize)
 }
+
+struct throwing_allocator<T> {
+    nodiscard fun allocate(count: usize): T*
+    unsafe noexcept fun deallocate(address: T*, count: usize)
+}
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+// jvav:target propagate
+namespace std.memory.allocator
+
+using default_allocator<T> = throwing_allocator<T>
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+// jvav:target terminate
+namespace std.memory.allocator
+
+using default_allocator<T> = allocator<T>
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.memory.pages}
@@ -1537,6 +1644,7 @@ union slot {
     var next: slot*
 }
 
+unsafe noexcept fun try_allocate_bytes(bytes: usize, alignment: usize): void*
 struct heap {
     static unsafe noexcept fun allocate(bytes: usize, alignment: usize): void*
     static unsafe noexcept fun deallocate(address: void*, bytes: usize, alignment: usize)
@@ -1547,6 +1655,8 @@ struct heap {
 \begin{lstlisting}[style=synopsis]
 // jvav:target desktop
 namespace std.network
+import std.memory.buffer
+import std.text.encoding
 import std.cryptography
 import std.network.host
 import std.network.wire
@@ -1561,9 +1671,9 @@ import std.memory
 fun certificate_error(status: x509_status): network_error
 
 class certificates {
-    val der: crypto_bytes
+    val der: byte[]
     nodiscard static fun from_pem<T>(pem: T): certificates
-    nodiscard static fun from_der(data: crypto_bytes): certificates
+    nodiscard static fun from_der(data: byte[]): certificates
     nodiscard static fun load(path: string_view): certificates
     nodiscard static fun system(): certificates
     nodiscard fun verify(host: string_view, roots: certificates): bool
@@ -1583,22 +1693,35 @@ class tls_options {
 \begin{lstlisting}[style=synopsis]
 // jvav:target desktop
 namespace std.network
+import std.memory.buffer
+import std.text.encoding
+import std.concurrency.async
 import std.network.tls
 import std.network.tcp
 import std.network.host
 import std.cryptography.primitives.x509
 import std.cryptography
 
+class client_flight(val ip: byte[], val name: byte[], val client: byte[],
+    val keys: secret_bytes, val size: usize)
 fun finish_connection(io: mut tls_transport, state: mut tls_state, ok: bool): tls_stream
 
 class tls_client {
+    nodiscard static fun connect_async(host: string_view,
+        port: int = 443): awaitable<tls_stream>
+    nodiscard static fun connect_async(host: string_view, port: int,
+        options: tls_options): awaitable<tls_stream>
+    nodiscard static fun authenticate_async(socket: tcp_socket, host: string_view,
+        options: tls_options): awaitable<tls_stream>
+    nodiscard static fun start_async(socket: tcp_socket, host: string,
+        options: tls_options, protocols: byte[]): awaitable<tls_stream>
     nodiscard static fun connect(host: string_view, port: int = 443): tls_stream
     nodiscard static fun connect(host: string_view, port: int,
         options: tls_options): tls_stream
     nodiscard static fun authenticate(socket: tcp_socket, host: string_view,
         options: tls_options): tls_stream
     nodiscard static fun start(socket: tcp_socket, host: string_view,
-        options: tls_options, protocols: crypto_bytes): tls_stream
+        options: tls_options, protocols: byte[]): tls_stream
 }
 \end{lstlisting}
 \Needspace{6\baselineskip}
@@ -1639,10 +1762,10 @@ struct dns_result {
     val ttl: uint32
     val rcode: uint8
 }
-nodiscard fun dns_query(dst: span<uint8>, name: span<view uint8>, id: uint16,
+nodiscard fun dns_query(dst: span<byte>, name: span<view byte>, id: uint16,
     kind: uint16): usize
-nodiscard fun dns_addresses(dst: span<uint8>, packet: span<view uint8>,
-    name: span<view uint8>, id: uint16, kind: uint16): dns_result
+nodiscard fun dns_addresses(dst: span<byte>, packet: span<view byte>,
+    name: span<view byte>, id: uint16, kind: uint16): dns_result
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
@@ -1668,12 +1791,12 @@ struct dns_exchange_result {
     val length: usize
     val error: int
 }
-nodiscard fun dns_random_query(dst: span<uint8>, name: span<view uint8>,
+nodiscard fun dns_random_query(dst: span<byte>, name: span<view byte>,
     kind: uint16): dns_question
-nodiscard fun dns_exchange_udp(address: string_view, port: int, response: span<uint8>,
-    query: span<view uint8>, timeout_ms: int): dns_exchange_result
-nodiscard fun dns_exchange_tcp(socket: tcp_socket, response: span<uint8>,
-    query: span<view uint8>): dns_exchange_result
+nodiscard fun dns_exchange_udp(address: string_view, port: int, response: span<byte>,
+    query: span<view byte>, timeout_ms: int): dns_exchange_result
+nodiscard fun dns_exchange_tcp(socket: tcp_socket, response: span<byte>,
+    query: span<view byte>): dns_exchange_result
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.network.dns.device}
@@ -1686,7 +1809,7 @@ import std.network.tcp.device
 
 fun dns_socket_timeout(error: int): bool
 fun dns_socket_truncated(error: int): bool
-fun dns_datagram(peer: span<uint8>, response: span<uint8>, query: span<view uint8>,
+fun dns_datagram(peer: span<byte>, response: span<byte>, query: span<view byte>,
     timeout_ms: int): isize
 \end{lstlisting}
 \Needspace{6\baselineskip}
@@ -1698,7 +1821,7 @@ import std.network.tcp.device
 
 fun dns_socket_timeout(error: int): bool
 fun dns_socket_truncated(error: int): bool
-fun dns_datagram(peer: span<uint8>, response: span<uint8>, query: span<view uint8>,
+fun dns_datagram(peer: span<byte>, response: span<byte>, query: span<view byte>,
     timeout_ms: int): isize
 \end{lstlisting}
 \Needspace{6\baselineskip}
@@ -1795,20 +1918,30 @@ namespace std.network.hostname
 import std.memory
 import std.text.ascii
 
-fun hostname_valid(name: span<view uint8>): bool
-fun hostname_equal(a: span<view uint8>, b: span<view uint8>): bool
-fun tls_dns_name(name: span<view uint8>): bool
-fun hostname_matches(reference: span<view uint8>, presented: span<view uint8>): bool
+fun hostname_valid(name: span<view byte>): bool
+fun hostname_equal(a: span<view byte>, b: span<view byte>): bool
+fun tls_dns_name(name: span<view byte>): bool
+fun hostname_matches(reference: span<view byte>, presented: span<view byte>): bool
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
 // jvav:target desktop
 namespace std.network
+import std.memory.buffer
+import std.text.encoding
+import std.io
+import std.io.filesystem
+import std.serialization.json
+import std.time
+import std.concurrency.async
 import std.text.ascii
 import std.format.integer
 import std.network.hostname
 import std.network.tcp
+import std.network.worker
 import std.cryptography
+
+fun valid_request_target(target: string_view): bool
 
 class https_url {
     val host: string
@@ -1818,67 +1951,268 @@ class https_url {
     nodiscard static fun parse(url: string_view): https_url
 }
 
-class http_url {
-    val secure: bool
-    val host: string
-    val port: int
-    val authority: string
-    val target: string
+class http_url(val secure: bool, val host: string, val port: int, val authority: string,
+    val target: string) {
+    fun to_string(): string
+    operator /(base: http_url, part: string_view): http_url
+    operator /(base: http_url, part: int): http_url
+    nodiscard fun get_stream(limit: usize = usize.max_value,
+        configure: request_headers.() -> void = empty_headers): http_stream_response
+    nodiscard fun get_stream_async(limit: usize = usize.max_value,
+        configure: request_headers.() -> void = empty_headers):
+        awaitable<http_stream_response>
+    fun download(destination: string_view, limit: usize = usize.max_value,
+        configure: request_headers.() -> void = empty_headers)
+    fun download_async(destination: string_view, limit: usize = usize.max_value,
+        configure: request_headers.() -> void = empty_headers): awaitable<void>
+    nodiscard fun upload(source: string_view,
+        content_type: string_view = "application/octet-stream",
+        configure: request_headers.() -> void = empty_headers): http_response
+    nodiscard fun upload_async(source: string_view,
+        content_type: string_view = "application/octet-stream",
+        configure: request_headers.() -> void = empty_headers): awaitable<http_response>
+    nodiscard fun get(configure: request_headers.() -> void = empty_headers):
+        http_response
+    nodiscard fun get_async(configure: request_headers.() -> void = empty_headers):
+        awaitable<http_response>
+    nodiscard fun get_string(configure: request_headers.() -> void = empty_headers):
+        string
+    nodiscard fun get_string_async(configure: request_headers.() -> void =
+        empty_headers): awaitable<string>
+    nodiscard fun get_bytes(configure: request_headers.() -> void = empty_headers): byte[]
+    nodiscard fun get_bytes_async(configure: request_headers.() -> void = empty_headers):
+        awaitable<byte[]>
+    nodiscard fun get_json(configure: request_headers.() -> void = empty_headers):
+        json_value
+    nodiscard fun get_json_async(configure: request_headers.() -> void = empty_headers):
+        awaitable<json_value>
+    nodiscard fun get_json<T>(configure: request_headers.() -> void = empty_headers): T
+    nodiscard fun get_json_async<T>(configure: request_headers.() -> void =
+        empty_headers): awaitable<T>
+    nodiscard fun post<T>(body: T, content_type: string_view = "application/json",
+        configure: request_headers.() -> void = empty_headers): http_response
+    nodiscard fun post_async<T>(body: T, content_type: string_view = "application/json",
+        configure: request_headers.() -> void = empty_headers): awaitable<http_response>
+    nodiscard fun post_string<T>(body: T, content_type: string_view = "application/json",
+        configure: request_headers.() -> void = empty_headers): string
+    nodiscard fun post_string_async<T>(body: T,
+        content_type: string_view = "application/json",
+        configure: request_headers.() -> void = empty_headers): awaitable<string>
     nodiscard static fun parse(url: string_view): http_url
 }
 fun http_equal(a: string_view, b: string_view): bool
 fun http_token(c: int): bool
+fun valid_http_field(name: string_view, value: string_view): bool
+fun http_crlf(): string
 
 class http_request {
     val method: string
     val url: string
     var headers: string
     var content_type: string
-    var body: crypto_bytes
+    var body: byte[]
     nodiscard static fun create(method: string_view, url: string_view): http_request
+    nodiscard static fun create(method: string_view, target: http_url): http_request
     fun add_header(name: string_view, value: string_view)
     fun set_body<T>(data: T, content_type: string_view)
-    nodiscard fun encode(url: https_url): crypto_bytes
-    nodiscard fun encode(url: http_url): crypto_bytes
-    nodiscard fun encode_target(authority: string_view, target: string_view): crypto_bytes
+    nodiscard fun encode(url: https_url): byte[]
+    nodiscard fun encode(url: http_url): byte[]
+    nodiscard fun encode_target(authority: string_view, target: string_view): byte[]
 }
 
 class http_client {
     val options: tls_options
     var max_response_bytes: usize
+    var timeout: duration?
+    http_client(options: tls_options, max_response_bytes: usize = default_http_limit,
+        timeout: duration? = null, max_idle_connections: usize = 8,
+        idle_timeout: duration = seconds(30),
+        protocol: http_protocol = http_protocol.automatic)
+    http_client(timeout: duration? = null, max_idle_connections: usize = 8,
+        idle_timeout: duration = seconds(30),
+        protocol: http_protocol = http_protocol.automatic)
+    : this(tls_options.create(), default_http_limit, timeout, max_idle_connections,
+        idle_timeout, protocol) {}
+    fun close_idle_connections()
     nodiscard static fun create(): http_client
     nodiscard static fun create(options: tls_options): http_client
     nodiscard static fun with_ca_file(path: string_view): http_client
+    nodiscard fun get_stream(target: http_url,
+        configure: request_headers.() -> void = empty_headers): http_stream_response
+    nodiscard fun get_stream_async(target: http_url,
+        configure: request_headers.() -> void = empty_headers):
+        awaitable<http_stream_response>
     nodiscard fun send(request: http_request): http_response
+    nodiscard fun send_async(request: http_request): awaitable<http_response>
+    nodiscard fun get(target: http_url,
+        configure: request_headers.() -> void = empty_headers): http_response
+    nodiscard fun get_async(target: http_url,
+        configure: request_headers.() -> void = empty_headers): awaitable<http_response>
+    nodiscard fun get_string(target: http_url,
+        configure: request_headers.() -> void = empty_headers): string
+    nodiscard fun get_string_async(target: http_url,
+        configure: request_headers.() -> void = empty_headers): awaitable<string>
+    nodiscard fun get_bytes(target: http_url,
+        configure: request_headers.() -> void = empty_headers): byte[]
+    nodiscard fun get_bytes_async(target: http_url,
+        configure: request_headers.() -> void = empty_headers): awaitable<byte[]>
+    nodiscard fun get_json(target: http_url,
+        configure: request_headers.() -> void = empty_headers): json_value
+    nodiscard fun get_json_async(target: http_url,
+        configure: request_headers.() -> void = empty_headers): awaitable<json_value>
+    nodiscard fun get_json<T>(target: http_url,
+        configure: request_headers.() -> void = empty_headers): T
+    nodiscard fun get_json_async<T>(target: http_url,
+        configure: request_headers.() -> void = empty_headers): awaitable<T>
+    nodiscard fun post<T>(target: http_url, body: T,
+        content_type: string_view = "application/json",
+        configure: request_headers.() -> void = empty_headers): http_response
+    nodiscard fun post_async<T>(target: http_url, body: T,
+        content_type: string_view = "application/json",
+        configure: request_headers.() -> void = empty_headers): awaitable<http_response>
+    nodiscard fun post_string<T>(target: http_url, body: T,
+        content_type: string_view = "application/json",
+        configure: request_headers.() -> void = empty_headers): string
+    nodiscard fun post_string_async<T>(target: http_url, body: T,
+        content_type: string_view = "application/json",
+        configure: request_headers.() -> void = empty_headers): awaitable<string>
     nodiscard fun get(url: string_view): http_response
+    nodiscard fun get_async(url: string_view): awaitable<http_response>
+    nodiscard fun get_bytes(url: string_view): byte[]
+    nodiscard fun get_bytes_async(url: string_view): awaitable<byte[]>
+    nodiscard fun get_string(url: string_view): string
+    nodiscard fun get_string_async(url: string_view): awaitable<string>
+    nodiscard fun get_json(url: string_view): json_value
+    nodiscard fun get_json_async(url: string_view): awaitable<json_value>
+    nodiscard fun get_json<T>(url: string_view): T
+    nodiscard fun get_json_async<T>(url: string_view): awaitable<T>
     nodiscard fun post<T>(url: string_view, body: T,
         content_type: string_view = "application/json"): http_response
+    nodiscard fun post_async<T>(url: string_view, body: T,
+        content_type: string_view = "application/json"): awaitable<http_response>
     nodiscard fun post_string<T>(url: string_view, body: T,
         content_type: string_view = "application/json"): string
-    nodiscard fun get_bytes(url: string_view): crypto_bytes
-    nodiscard fun get_string(url: string_view): string
+    nodiscard fun post_string_async<T>(url: string_view, body: T,
+        content_type: string_view = "application/json"): awaitable<string>
 }
 
-class https {
-    nodiscard static fun get_string(url: string_view): string
-    nodiscard static fun get_bytes(url: string_view): crypto_bytes
-    nodiscard static fun get(url: string_view): http_response
-    nodiscard static fun post_string<T>(url: string_view, body: T,
-        content_type: string_view = "application/json"): string
-    nodiscard static fun post<T>(url: string_view, body: T,
-        content_type: string_view = "application/json"): http_response
+class request_headers(private val request: http_request) {
+    fun header(name: string_view, value: string_view)
+    fun bearer_auth(token: string_view)
 }
+nodiscard fun send(request: http_request): http_response
+nodiscard fun send_async(request: http_request): awaitable<http_response>
 
-class http {
+class https : http_url {
+    static fun listen(port: int, identity: tls_server,
+        max_connections: usize = 128): http_server
+    static fun listen(address: ip_address, port: int, identity: tls_server,
+        max_connections: usize = 128): http_server
+    https(host: string_view, port: int = 443) : super(true, url_host(host), port,
+        url_authority(string(host), port, 443), "/")
+    https(host: string_view, port: int = 443,
+        build: url_builder.() -> void) : super(true, url_host(host), port,
+        url_authority(string(host), port, 443), make_target(build))
+    https(address: ip_address, port: int = 443) : super(true, address.to_string(), port,
+        address_authority(address, port, 443), "/")
+    https(address: ip_address, port: int = 443,
+        build: url_builder.() -> void) : super(true, address.to_string(), port,
+        address_authority(address, port, 443), make_target(build))
+    static fun download(url: string_view, destination: string_view,
+        limit: usize = usize.max_value,
+        configure: request_headers.() -> void = empty_headers)
+    static fun download_async(url: string_view, destination: string_view,
+        limit: usize = usize.max_value,
+        configure: request_headers.() -> void = empty_headers): awaitable<void>
+    nodiscard static fun upload(url: string_view, source: string_view,
+        content_type: string_view = "application/octet-stream",
+        configure: request_headers.() -> void = empty_headers): http_response
+    nodiscard static fun upload_async(url: string_view, source: string_view,
+        content_type: string_view = "application/octet-stream",
+        configure: request_headers.() -> void = empty_headers): awaitable<http_response>
     nodiscard static fun send(request: http_request,
-        max_response_bytes: usize = 8388608): http_response
+        max_response_bytes: usize = default_http_limit): http_response
+    nodiscard static fun send_async(request: http_request,
+        max_response_bytes: usize = default_http_limit): awaitable<http_response>
     nodiscard static fun get(url: string_view): http_response
-    nodiscard static fun get_bytes(url: string_view): crypto_bytes
+    nodiscard static fun get_async(url: string_view): awaitable<http_response>
     nodiscard static fun get_string(url: string_view): string
+    nodiscard static fun get_string_async(url: string_view): awaitable<string>
+    nodiscard static fun get_bytes(url: string_view): byte[]
+    nodiscard static fun get_bytes_async(url: string_view): awaitable<byte[]>
+    nodiscard static fun get_json(url: string_view): json_value
+    nodiscard static fun get_json_async(url: string_view): awaitable<json_value>
+    nodiscard static fun get_json<T>(url: string_view): T
+    nodiscard static fun get_json_async<T>(url: string_view): awaitable<T>
     nodiscard static fun post<T>(url: string_view, body: T,
         content_type: string_view = "application/json"): http_response
+    nodiscard static fun post_async<T>(url: string_view, body: T,
+        content_type: string_view = "application/json"): awaitable<http_response>
     nodiscard static fun post_string<T>(url: string_view, body: T,
         content_type: string_view = "application/json"): string
+    nodiscard static fun post_string_async<T>(url: string_view, body: T,
+        content_type: string_view = "application/json"): awaitable<string>
+}
+
+class http : http_url {
+    static fun listen(port: int, max_connections: usize = 128): http_server
+    static fun listen(address: ip_address, port: int,
+        max_connections: usize = 128): http_server
+    http(host: string_view, port: int = 80) : super(false, url_host(host), port,
+        url_authority(string(host), port, 80), "/")
+    http(host: string_view, port: int = 80, build: url_builder.() -> void) : super(false,
+        url_host(host), port, url_authority(string(host), port, 80), make_target(build))
+    http(address: ip_address, port: int = 80) : super(false, address.to_string(), port,
+        address_authority(address, port, 80), "/")
+    http(address: ip_address, port: int = 80,
+        build: url_builder.() -> void) : super(false, address.to_string(), port,
+        address_authority(address, port, 80), make_target(build))
+    static fun download(url: string_view, destination: string_view,
+        limit: usize = usize.max_value,
+        configure: request_headers.() -> void = empty_headers)
+    static fun download_async(url: string_view, destination: string_view,
+        limit: usize = usize.max_value,
+        configure: request_headers.() -> void = empty_headers): awaitable<void>
+    nodiscard static fun upload(url: string_view, source: string_view,
+        content_type: string_view = "application/octet-stream",
+        configure: request_headers.() -> void = empty_headers): http_response
+    nodiscard static fun upload_async(url: string_view, source: string_view,
+        content_type: string_view = "application/octet-stream",
+        configure: request_headers.() -> void = empty_headers): awaitable<http_response>
+    nodiscard static fun send(request: http_request,
+        max_response_bytes: usize = default_http_limit): http_response
+    nodiscard static fun send_async(request: http_request,
+        max_response_bytes: usize = default_http_limit): awaitable<http_response>
+    nodiscard static fun get(url: string_view): http_response
+    nodiscard static fun get_async(url: string_view): awaitable<http_response>
+    nodiscard static fun get_string(url: string_view): string
+    nodiscard static fun get_string_async(url: string_view): awaitable<string>
+    nodiscard static fun get_bytes(url: string_view): byte[]
+    nodiscard static fun get_bytes_async(url: string_view): awaitable<byte[]>
+    nodiscard static fun get_json(url: string_view): json_value
+    nodiscard static fun get_json_async(url: string_view): awaitable<json_value>
+    nodiscard static fun get_json<T>(url: string_view): T
+    nodiscard static fun get_json_async<T>(url: string_view): awaitable<T>
+    nodiscard static fun post<T>(url: string_view, body: T,
+        content_type: string_view = "application/json"): http_response
+    nodiscard static fun post_async<T>(url: string_view, body: T,
+        content_type: string_view = "application/json"): awaitable<http_response>
+    nodiscard static fun post_string<T>(url: string_view, body: T,
+        content_type: string_view = "application/json"): string
+    nodiscard static fun post_string_async<T>(url: string_view, body: T,
+        content_type: string_view = "application/json"): awaitable<string>
+}
+
+class http_get_job(val client: http_client, val target: http_url,
+    val request: http_request) {
+    fun run(): http_response
+}
+
+class http_job(val target: http_url, val request: http_request,
+    val options: tls_options?, val max_response_bytes: usize,
+    private val pool: http_pool? = null) {
+    fun start(): awaitable<http_response>
+    fun run(): http_response
 }
 \end{lstlisting}
 \Needspace{6\baselineskip}
@@ -1910,6 +2244,8 @@ noexcept fun jvav_tcp_shutdown_write(handle: uintptr): int
 \begin{lstlisting}[style=synopsis]
 // jvav:target desktop
 namespace std.network
+import std.memory.buffer
+import std.text.encoding
 import std.network.host
 import std.network.dns
 import std.network.hostname
@@ -1948,18 +2284,18 @@ enum network_error {
     http_status
 }
 
-class ip_address {
-    val packed: crypto_bytes
+class ip_address(val packed: byte[]) {
+    static fun parse(text: string_view): ip_address
     fun is_ipv6(): bool
     nodiscard fun to_string(): string
 }
 
 class ip_addresses {
-    val storage: crypto_bytes
+    val storage: byte[]
     val count: usize
     nodiscard fun at(index: usize): ip_address
 }
-fun numeric_address(name: string_view): crypto_bytes
+fun numeric_address(name: string_view): byte[]
 
 enum dns_record {
     a,
@@ -1985,45 +2321,59 @@ nodiscard fun connect_tcp(host: string_view, port: int): tcp_socket
 // jvav:target desktop
 namespace std.network
 import std.text.ascii
+import std.text.encoding
 import std.cryptography
 import std.memory
+import std.memory.buffer
 import std.network.wire
 import std.network.tcp
 import std.network.tls
 
 class http_response {
     val status_code: int
-    val headers: crypto_bytes
-    val body: crypto_bytes
+    val headers: byte[]
+    val body: byte[]
     val status_line: string
     fun is_success(): bool
     fun ensure_success()
     nodiscard fun text(): string
     nodiscard fun header(name: string_view): string
 }
+fun http_field(owner: byte[], name: string_view): string
+fun http_field_matches(bytes: span<view uint8>, text: string_view): bool
+
+enum http_phase { request_line, status_line, headers, fixed_body, until_close,
+    chunk_size, chunk_body, chunk_end, trailers, complete }
 
 class http_input {
-    var error: network_error
-    var status_line: crypto_bytes
-    var data: crypto_bytes
-    var cursor: usize
-    var end: usize
-    val line: crypto_bytes
-    var remaining: usize
-    val fields: crypto_bytes
-    var used: usize
-    var status: int
-    var length: usize
-    var chunked: bool
+    mut var error: network_error
+    mut var status_line: byte[]
+    mut var data: byte[]
+    mut var cursor: usize
+    mut var end: usize
+    val line: byte[]
+    mut var remaining: usize
+    val fields: byte[]
+    mut var used: usize
+    mut var status: int
+    mut var length: usize
+    mut var chunked: bool
     val buffer: network_buffer
+    fun start_stream()
+    fun headers_ready(): bool
+    fun has_payload(): bool
+    fun take_payload(dst: span<byte>): usize
+    fun begin_request(head: request_head)
     static fun create(limit: usize): http_input
     fun fail(error: network_error): bool
     fun available(socket: tcp_socket): bool
-    fun available(stream: mut tls_stream): bool
-    fun next_line<Source>(source: mut Source): usize
-    fun read_fields<Source>(source: mut Source, trailer: bool): bool
-    fun append<Source>(source: mut Source, count: usize): bool
-    fun chunks<Source>(source: mut Source): bool
+    fun available(stream: tls_stream): bool
+    fun complete(): bool
+    fun reusable(): bool
+    this.complete() && this.pending == 0 && this.cursor == this.end
+    fun rejection_status(): int
+    fun consume(head: bool): bool
+    fun finish_input(): bool
     fun receive<Source>(source: mut Source, head: bool): bool
     fun response(): http_response
 }
@@ -2032,7 +2382,9 @@ class http_input {
 \begin{lstlisting}[style=synopsis]
 // jvav:target desktop
 namespace std.network
+import std.memory.buffer
 import std.io.file
+import std.concurrency.async
 import std.network.tcp
 import std.network.tls
 import std.cryptography
@@ -2041,7 +2393,7 @@ import std.cryptography.primitives.x509
 
 class tls_server {
     val chain: certificates
-    val key: crypto_bytes
+    val key: secret_bytes
     val scheme: uint16
     var group: uint16
     var suite: uint16
@@ -2053,6 +2405,8 @@ class tls_server {
         seed_path: string_view,
         algorithm: ml_dsa_algorithm = ml_dsa_algorithm.ml_dsa_65): tls_server
     nodiscard fun listen(address: string_view, port: int): tls_listener
+    nodiscard fun accept_async(listener: tcp_listener): awaitable<tls_stream>
+    nodiscard fun authenticate_async(socket: tcp_socket): awaitable<tls_stream>
     nodiscard fun accept(listener: tcp_listener): tls_stream
     nodiscard fun authenticate(socket: tcp_socket): tls_stream
 }
@@ -2062,8 +2416,11 @@ class tls_listener {
     val socket: tcp_listener
     val port: int
     nodiscard fun accept(): tls_stream
+    nodiscard fun accept_async(): awaitable<tls_stream>
     fun close()
 }
+
+class server_identity(val message: byte[], val size: usize, val key: byte[])
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
@@ -2071,53 +2428,70 @@ class tls_listener {
 namespace std.network
 import std.cryptography
 import std.memory
+import std.memory.buffer
 import std.network.tcp
 import std.network.tls
 import std.network.wire
 import std.io
+import std.concurrency.async
 
 class network_buffer {
     val limit: usize
-    var data: crypto_bytes
+    var data: byte[]
     var size: usize
     static fun create(limit: usize): network_buffer
-    fun append(part: span<view uint8>): bool
-    fun bytes(): crypto_bytes
+    fun append(part: span<view byte>): bool
+    fun to_byte_array(): byte[]
+    fun bytes(): byte[]
 }
 
 class tls_transport {
     val socket: tcp_socket
-    val record: crypto_bytes
-    val fragment: crypto_bytes
-    var message: crypto_bytes
-    var offset: usize
-    var end: usize
-    var kind: uint8
-    var error: network_error
+    val record: byte[]
+    val fragment: secret_bytes
+    mut var message: secret_bytes
+    mut var offset: usize
+    mut var end: usize
+    mut var kind: uint8
+    mut var error: network_error
     static fun create(socket: tcp_socket): tls_transport
     fun fail(error: network_error): bool
     fun send(size: usize): bool
-    fun send_message(state: mut tls_state, data: crypto_bytes, size: usize,
-        plain: bool): bool
-    fun receive_bytes(dst: span<uint8>): bool
+    fun send_message(state: mut tls_state, data: byte[], size: usize, plain: bool): bool
+    fun encode_message(state: mut tls_state, data: byte[], offset: usize, n: usize,
+        plain: bool): usize
+    fun receive_bytes(dst: span<byte>): bool
     fun receive_record(state: mut tls_state, used: usize): bool
-    fun next(state: mut tls_state): crypto_bytes
+    fun decode_record(state: mut tls_state, used: usize, size: usize): bool
+    fun next(state: mut tls_state): byte[]
+    fun buffered_size(): usize
+    fun consume_fragment(): byte[]
     fun abort(state: mut tls_state)
-    fun read_data(state: mut tls_state): crypto_bytes
-    fun write_data(state: mut tls_state, data: crypto_bytes): bool
+    fun read_data(state: mut tls_state): byte[]
+    fun write_data(state: mut tls_state, data: byte[]): bool
 }
 
 class tls_stream {
     val transport: tls_transport
-    var state: tls_state
+    mut var state: tls_state
+    fun write_async<T>(data: T): awaitable<void>
+    fun read_async(): awaitable<byte[]>
+    fun close_async(): awaitable<void>
     fun is_open(): bool
     fun write<T>(data: T)
-    nodiscard fun read(): crypto_bytes
-    fun read_block(): crypto_bytes
-    nodiscard fun read_to_end(limit: usize = 8388608): crypto_bytes
+    nodiscard fun read(): byte[]
+    fun read_block(): byte[]
+    nodiscard fun read_to_end(limit: usize = 8388608): byte[]
     nodiscard fun read_text(limit: usize = 8388608): string
     fun close()
 }
+async fun socket_write(socket: tcp_socket, data: byte[], count: usize): awaitable<bool>
+async fun next_tls_fragment(stream: tls_stream): awaitable<byte[]>
+async fun send_tls_record(io: tls_transport, size: usize): awaitable<bool>
+async fun send_tls_message(stream: tls_stream, data: byte[], size: usize,
+    plain: bool): awaitable<bool>
+async fun abort_tls(stream: tls_stream)
+async fun finish_tls_async(stream: tls_stream, ok: bool): awaitable<tls_stream>
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.network.tls}
@@ -2132,17 +2506,17 @@ struct tls_extension_selection {
     var acknowledged_name: bool
     var protocol: wire_range
 }
-nodiscard fun tls_write_extensions(dst: span<uint8>, acknowledge_name: bool,
-    protocol: span<view uint8>): usize
-nodiscard fun tls_read_extensions(message: span<view uint8>, offered_name: bool,
-    protocols: span<view uint8>): tls_extension_selection
-nodiscard fun tls_write_certificate(dst: span<uint8>, chain: span<view uint8>): usize
-nodiscard fun tls_certificate_size(message: span<view uint8>): usize
-nodiscard fun tls_read_certificate(dst: span<uint8>, message: span<view uint8>): usize
+nodiscard fun tls_write_extensions(dst: span<byte>, acknowledge_name: bool,
+    protocol: span<view byte>): usize
+nodiscard fun tls_read_extensions(message: span<view byte>, offered_name: bool,
+    protocols: span<view byte>): tls_extension_selection
+nodiscard fun tls_write_certificate(dst: span<byte>, chain: span<view byte>): usize
+nodiscard fun tls_certificate_size(message: span<view byte>): usize
+nodiscard fun tls_read_certificate(dst: span<byte>, message: span<view byte>): usize
 fun tls_signature_bit(scheme: uint16): uint32
-fun tls_signature_mask(list: span<view uint8>): uint32
-nodiscard fun tls_write_certificate_verify(dst: span<uint8>, scheme: uint16,
-    signature: span<view uint8>): usize
+fun tls_signature_mask(list: span<view byte>): uint32
+nodiscard fun tls_write_certificate_verify(dst: span<byte>, scheme: uint16,
+    signature: span<view byte>): usize
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
@@ -2159,16 +2533,16 @@ import std.cryptography.primitives.ed25519
 import std.cryptography.primitives.mldsa
 
 fun tls_client_private_size(group: uint16): usize
-nodiscard fun tls_begin_client(state: mut tls_state, dst: span<uint8>,
-    storage: span<uint8>, name: span<view uint8>, protocols: span<view uint8>,
+nodiscard fun tls_begin_client(state: mut tls_state, dst: span<byte>,
+    storage: span<byte>, name: span<view byte>, protocols: span<view byte>,
     suite: uint16, group: uint16,
     policy: tls_signature_policy = tls_signature_policy.supported): usize
-nodiscard fun tls_accept_server_hello(state: mut tls_state, client: span<view uint8>,
-    server: span<view uint8>, storage: span<uint8>): bool
-nodiscard fun tls_reply_server_hello(state: mut tls_state, dst: span<uint8>,
-    client: span<view uint8>, suite: uint16, group: uint16): usize
-nodiscard fun tls_sign_server(state: mut tls_state, dst: span<uint8>,
-    spki: span<view uint8>, scheme: uint16, key: span<view uint8>): usize
+nodiscard fun tls_accept_server_hello(state: mut tls_state, client: span<view byte>,
+    server: span<view byte>, storage: span<byte>): bool
+nodiscard fun tls_reply_server_hello(state: mut tls_state, dst: span<byte>,
+    client: span<view byte>, suite: uint16, group: uint16): usize
+nodiscard fun tls_sign_server(state: mut tls_state, dst: span<byte>,
+    spki: span<view byte>, scheme: uint16, key: span<view byte>): usize
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
@@ -2176,8 +2550,8 @@ namespace std.network.tls
 import std.memory
 import std.network.wire
 
-fun tls_message_size(header: span<view uint8>): usize
-fun tls_message_valid(message: span<view uint8>, kind: uint8): bool
+fun tls_message_size(header: span<view byte>): usize
+fun tls_message_valid(message: span<view byte>, kind: uint8): bool
 fun tls_message_begin(writer: mut wire_writer, kind: uint8)
 nodiscard fun tls_message_end(writer: mut wire_writer): usize
 
@@ -2193,12 +2567,12 @@ struct tls_fragment {
     val consumed: usize
     val buffered: usize
 }
-nodiscard fun tls_collect(dst: span<uint8>, used: usize,
-    fragment: span<view uint8>): tls_fragment
-fun tls_extensions_valid(data: span<view uint8>, list: wire_range): bool
+nodiscard fun tls_collect(dst: span<byte>, used: usize,
+    fragment: span<view byte>): tls_fragment
+fun tls_extensions_valid(data: span<view byte>, list: wire_range): bool
 fun tls_extension_begin(writer: mut wire_writer, kind: usize): usize
-nodiscard fun tls_write_key_update(dst: span<uint8>, request: bool): usize
-nodiscard fun tls_ticket_valid(message: span<view uint8>): bool
+nodiscard fun tls_write_key_update(dst: span<byte>, request: bool): usize
+nodiscard fun tls_ticket_valid(message: span<view byte>): bool
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
@@ -2230,18 +2604,17 @@ struct tls_server_selection {
     var group: uint16
     var share: wire_range
 }
-fun tls_protocols_valid(protocols: span<view uint8>): bool
-fun tls_protocol_offered(protocols: span<view uint8>, protocol: span<view uint8>): bool
-nodiscard fun tls_write_client_hello(dst: span<uint8>, random: span<view uint8>,
-    session: span<view uint8>, name: span<view uint8>, protocols: span<view uint8>,
-    suite: uint16, group: uint16, share: span<view uint8>,
+fun tls_protocols_valid(protocols: span<view byte>): bool
+fun tls_protocol_offered(protocols: span<view byte>, protocol: span<view byte>): bool
+nodiscard fun tls_write_client_hello(dst: span<byte>, random: span<view byte>,
+    session: span<view byte>, name: span<view byte>, protocols: span<view byte>,
+    suite: uint16, group: uint16, share: span<view byte>,
     policy: tls_signature_policy = tls_signature_policy.supported): usize
-nodiscard fun tls_read_client_hello(message: span<view uint8>, suite: uint16,
+nodiscard fun tls_read_client_hello(message: span<view byte>, suite: uint16,
     group: uint16): tls_client_offer
-nodiscard fun tls_write_server_hello(dst: span<uint8>, random: span<view uint8>,
-    session: span<view uint8>, suite: uint16, group: uint16,
-    share: span<view uint8>): usize
-nodiscard fun tls_read_server_hello(message: span<view uint8>): tls_server_selection
+nodiscard fun tls_write_server_hello(dst: span<byte>, random: span<view byte>,
+    session: span<view byte>, suite: uint16, group: uint16, share: span<view byte>): usize
+nodiscard fun tls_read_server_hello(message: span<view byte>): tls_server_selection
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
@@ -2255,26 +2628,25 @@ import std.cryptography.primitives.aes_ccm
 import std.cryptography.primitives.chacha20_poly1305
 
 fun tls_hash_size(suite: uint16): usize
-nodiscard fun tls_record_size(header: span<view uint8>): usize
-nodiscard fun tls_plaintext_valid(record: span<view uint8>): bool
-nodiscard fun tls_plaintext(dst: span<uint8>, kind: uint8,
-    content: span<view uint8>): usize
+nodiscard fun tls_record_size(header: span<view byte>): usize
+nodiscard fun tls_plaintext_valid(record: span<view byte>): bool
+nodiscard fun tls_plaintext(dst: span<byte>, kind: uint8, content: span<view byte>): usize
 
 struct tls_traffic {
     var suite: uint16
     var writing: bool
     var sequence: uint64
-    var secret: uint8[48]
-    var key: uint8[32]
-    var iv: uint8[12]
+    var secret: byte[48]
+    var key: byte[32]
+    var iv: byte[12]
     mut fun clear()
 }
 fun tls_empty_traffic(): tls_traffic
 nodiscard fun tls_install_traffic(state: mut tls_traffic, suite: uint16,
-    secret: span<view uint8>, writing: bool): bool
+    secret: span<view byte>, writing: bool): bool
 nodiscard fun tls_update_traffic(state: mut tls_traffic): bool
-nodiscard fun tls_seal(state: mut tls_traffic, dst: span<uint8>, kind: uint8,
-    content: span<view uint8>, padding: usize): usize
+nodiscard fun tls_seal(state: mut tls_traffic, dst: span<byte>, kind: uint8,
+    content: span<view byte>, padding: usize): usize
 
 enum tls_record_status {
     success,
@@ -2290,8 +2662,8 @@ struct tls_record_result {
     val kind: uint8
     val length: usize
 }
-nodiscard fun tls_open(state: mut tls_traffic, dst: span<uint8>,
-    record: span<view uint8>): tls_record_result
+nodiscard fun tls_open(state: mut tls_traffic, dst: span<byte>,
+    record: span<view byte>): tls_record_result
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
@@ -2329,40 +2701,40 @@ struct tls_state {
     var transcript384: sha2_state<uint64>
     var inbound: tls_traffic
     var outbound: tls_traffic
-    var binding: uint8[32]
-    var pending: uint8[48]
+    var binding: byte[32]
+    var pending: byte[48]
     var update_requested: bool
     var read_closed: bool
     var write_closed: bool
     var alert_size: usize
-    var alert_record: uint8[24]
+    var alert_record: byte[24]
     mut fun clear()
     mut fun fail(description: uint8): bool
-    mut fun append_message(message: span<view uint8>)
-    view fun transcript_hash(dst: span<uint8>): bool
-    view fun matches_binding(data: span<view uint8>): bool
+    mut fun append_message(message: span<view byte>)
+    view fun transcript_hash(dst: span<byte>): bool
+    view fun matches_binding(data: span<view byte>): bool
 }
 fun tls_init(): tls_state
-nodiscard fun tls_start_handshake(state: mut tls_state, client: span<view uint8>,
-    server: span<view uint8>, shared: span<view uint8>, serving: bool): bool
-nodiscard fun tls_commit_extensions(state: mut tls_state, client: span<view uint8>,
-    message: span<view uint8>): tls_extension_selection
+nodiscard fun tls_start_handshake(state: mut tls_state, client: span<view byte>,
+    server: span<view byte>, shared: span<view byte>, serving: bool): bool
+nodiscard fun tls_commit_extensions(state: mut tls_state, client: span<view byte>,
+    message: span<view byte>): tls_extension_selection
 
 struct tls_identity {
     val status: x509_status
     val length: usize
     val spki: wire_range
 }
-nodiscard fun tls_accept_certificate(state: mut tls_state, message: span<view uint8>,
-    storage: span<uint8>, roots: span<view uint8>, reference: span<view uint8>, ip: bool,
+nodiscard fun tls_accept_certificate(state: mut tls_state, message: span<view byte>,
+    storage: span<byte>, roots: span<view byte>, reference: span<view byte>, ip: bool,
     now: int64): tls_identity
 nodiscard fun tls_commit_local_certificate(state: mut tls_state,
-    message: span<view uint8>, storage: span<uint8>): tls_identity
-nodiscard fun tls_signature_input(state: view tls_state, dst: span<uint8>): usize
-nodiscard fun tls_commit_certificate_verify(state: mut tls_state, spki: span<view uint8>,
-    message: span<view uint8>): bool
-nodiscard fun tls_send_finished(state: mut tls_state, dst: span<uint8>): usize
-nodiscard fun tls_accept_finished(state: mut tls_state, message: span<view uint8>): bool
+    message: span<view byte>, storage: span<byte>): tls_identity
+nodiscard fun tls_signature_input(state: view tls_state, dst: span<byte>): usize
+nodiscard fun tls_commit_certificate_verify(state: mut tls_state, spki: span<view byte>,
+    message: span<view byte>): bool
+nodiscard fun tls_send_finished(state: mut tls_state, dst: span<byte>): usize
+nodiscard fun tls_accept_finished(state: mut tls_state, message: span<view byte>): bool
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
@@ -2371,17 +2743,17 @@ import std.memory
 import std.network.wire
 import std.cryptography.primitives
 
-nodiscard fun tls_take_alert(state: mut tls_state, dst: span<uint8>): usize
-fun tls_ignore_ccs(state: view tls_state, record: span<view uint8>): bool
-nodiscard fun tls_send_data(state: mut tls_state, dst: span<uint8>,
-    data: span<view uint8>, padding: usize): usize
-nodiscard fun tls_send_key_update(state: mut tls_state, dst: span<uint8>,
+nodiscard fun tls_take_alert(state: mut tls_state, dst: span<byte>): usize
+fun tls_ignore_ccs(state: view tls_state, record: span<view byte>): bool
+nodiscard fun tls_send_data(state: mut tls_state, dst: span<byte>, data: span<view byte>,
+    padding: usize): usize
+nodiscard fun tls_send_key_update(state: mut tls_state, dst: span<byte>,
     request: bool): usize
 nodiscard fun tls_accept_post_handshake(state: mut tls_state,
-    message: span<view uint8>): bool
-nodiscard fun tls_send_close(state: mut tls_state, dst: span<uint8>): usize
-nodiscard fun tls_receive_record(state: mut tls_state, dst: span<uint8>,
-    record: span<view uint8>, buffered: usize): tls_record_result
+    message: span<view byte>): bool
+nodiscard fun tls_send_close(state: mut tls_state, dst: span<byte>): usize
+nodiscard fun tls_receive_record(state: mut tls_state, dst: span<byte>,
+    record: span<view byte>, buffered: usize): tls_record_result
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
@@ -2431,7 +2803,7 @@ struct wire_range {
 }
 
 struct wire_reader {
-    val data: span<view uint8>
+    val data: span<view byte>
     var pos: usize
     val limit: usize
     var ok: bool
@@ -2447,7 +2819,7 @@ struct wire_reader {
 }
 
 struct wire_writer {
-    val data: span<uint8>
+    val data: span<byte>
     var pos: usize
     var ok: bool
     mut fun reserve(n: usize): usize
@@ -2456,12 +2828,12 @@ struct wire_writer {
     mut fun u16(value: usize)
     mut fun u24(value: usize)
     mut fun u32(value: usize)
-    mut fun bytes(src: span<view uint8>)
-    mut fun vector(src: span<view uint8>, width: usize)
+    mut fun bytes(src: span<view byte>)
+    mut fun vector(src: span<view byte>, width: usize)
     mut fun finish(start: usize, width: usize)
 }
-fun wire_equal(a: span<view uint8>, b: span<view uint8>): bool
-nodiscard fun wire_copy(dst: span<uint8>, src: span<view uint8>): bool
+fun wire_equal(a: span<view byte>, b: span<view byte>): bool
+nodiscard fun wire_copy(dst: span<byte>, src: span<view byte>): bool
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
@@ -2701,12 +3073,53 @@ fun assert_equals<T>(expected: T, actual: T)
 fun assert_not_equals<T>(expected: T, actual: T)
 \end{lstlisting}
 \Needspace{6\baselineskip}
+\phantomsection\label{libns:std.text.encoding}
+\begin{lstlisting}[style=synopsis]
+namespace std.text.encoding
+import std.memory
+import std.detail.string_storage
+import std.memory.buffer
+import std.text.utf8
+import std.runtime
+
+enum encoding_error { invalid_hex, invalid_base64, invalid_unicode }
+
+class hex_encoding {
+    static fun encode(data: view byte[]): string
+    static fun encode(data: span<view byte>): string
+    static fun decode(text: string_view): byte[]
+}
+
+class base64 {
+    static fun encode(data: view byte[]): string
+    static fun encode(data: span<view byte>): string
+    static fun encode(text: string_view): string
+    static fun decode(text: string_view): byte[]
+}
+
+class base64url {
+    static fun encode(data: view byte[]): string
+    static fun encode(data: span<view byte>): string
+    static fun encode(text: string_view): string
+    static fun decode(text: string_view): byte[]
+}
+fun decode_utf8(data: span<view byte>): string
+fun decode_utf8(data: view byte[]): string
+fun encode_utf8(text: string_view): byte[]
+fun encode_utf16(text: string_view, big_endian: bool = false): byte[]
+fun encode_utf32(text: string_view, big_endian: bool = false): byte[]
+fun decode_utf16(data: span<view byte>, big_endian: bool = false): string
+fun decode_utf16(data: view byte[], big_endian: bool = false): string
+fun decode_utf32(data: span<view byte>, big_endian: bool = false): string
+fun decode_utf32(data: view byte[], big_endian: bool = false): string
+\end{lstlisting}
+\Needspace{6\baselineskip}
 \phantomsection\label{libns:std.text.utf8}
 \begin{lstlisting}[style=synopsis]
 namespace std.text.utf8
 import std.memory
 
-noalloc noexcept fun is_valid_utf8(data: span<view uint8>): bool
+noalloc noexcept fun is_valid_utf8(data: span<view byte>): bool
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.vulkan}

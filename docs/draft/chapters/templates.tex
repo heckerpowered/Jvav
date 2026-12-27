@@ -30,7 +30,7 @@ fun max<T>(a: T, b: T): T {
 
 \pnum Before deduction, match function arguments using the primary template's parameter names and defaults (\clause{expr.args}). Omitted arguments do not contribute to type deduction. A specialization does not change the names or defaults used at the call site.
 
-\pnum In a call, a \code{<} adjacent to the callee name opens a nonempty template argument list if the next token after the matching \code{>} is \code{(}. Comparisons inside parentheses do not participate in pairing. In a concept application \code{C<T>} the closing angle may end the expression directly. Otherwise the signs are operators. Angle comparisons in value arguments require parentheses.
+\pnum In a call, a \code{<} adjacent to the callee name opens a nonempty template argument list if the next token after the matching \code{>} is \code{(} or a \code{\{} introducing a trailing closure on the same line as the \code{>}. For example, \code{f<int> \{ work() \}} omits the empty argument list. Comparisons inside parentheses do not participate in pairing. In a concept application \code{C<T>} the closing angle may end the expression directly. Otherwise the signs are operators. Angle comparisons in value arguments require parentheses.
 
 \pnum Look up the primary first. Explicit arguments supply a prefix of its parameters in order. Look up types at the call site. Each value argument must yield a constant before instantiation. Convert it to the declared type under \clause{types.general} and match the converted value. Excess arguments, a wrong argument kind or a failed conversion make the program ill-formed.
 
@@ -45,6 +45,25 @@ fun max<T>(a: T, b: T): T {
 \example{Given \code{zero<T>()} returning \code{T} and \code{pass<T>(x: T)} returning \code{T}, both calls in \code{val n: int = pass(zero())} deduce \code{T = int}. Without further constraints, \code{val n = zero()} is ill-formed.}
 
 \example{\code{max(1, 2)} deduces \code{int}. Deductions conflict in \code{max(1, 2.0)}. In \code{max<double>(1, 2.0)}, 1 converts to \code{double} after selection.}
+\end{draftclause}
+
+\begin{draftclause}{Automatic forwarding of template arguments}{temp.forward}
+
+\pnum A function parameter \code{x: T} forwards its argument when \code{T} directly names a type parameter of that function and the declaration specifies no passing mode. This rule applies independently to each parameter with an omitted type and to each element of \code{args: T...}. Concrete types, \code{T*}, \code{box<T>} and parameters whose types depend only on an enclosing type retain ordinary passing rules.
+
+\pnum A direct use of a forwarding parameter preserves the source storage, access permissions and value category of its argument. The argument is evaluated once. Parentheses, iteration over a pack and pack expansion preserve the source. An independent local value, a conversion producing a new value or a default supplied for an omitted argument does not forward the original storage. Forwarding leaves the lifetime unchanged and implies no move (\clause{access.move}).
+
+\pnum For ordinary synchronous calls, determine the access required by each parameter after discarding unselected compile-time branches. Assignment, taking a writable address, returning a mutable reference or supplying a parameter or receiver requiring write access requires writable storage. Requirements propagate through forwarding calls. A recursive cycle with no write requirement needs only read access. Each borrow must satisfy the usual type, permission and disjointness rules. An output declared in a call must correspond to a parameter that ultimately requires write access.
+
+\pnum \code{x: value T} and \code{args: value T...} use ordinary value passing (\clause{access.param}). The word \code{value} is contextual here. Explicit \code{view}, \code{mut}, \code{ref}, \code{mut ref} and \code{move} retain their own passing rules. Restrictions on borrowing in constructors, resumable functions and constant evaluation continue to apply.
+
+\pnum The built-in expression \code{is\_literal(e)} yields a compile-time \code{bool} without evaluating its operand at run time. It yields \code{true} for a literal or a parameter forwarding a literal. A variable initialized from a literal, an ordinary by-value parameter and the result of a foldable computation do not acquire literal origin.
+
+\begin{lstlisting}[language=Jvav]
+fun relay<T...>(args: T...) { scan(args...) }
+fun literal<T>(x: T): bool = is_literal(x)
+\end{lstlisting}
+\example{\code{relay(val a: int, "+", val b: int)} forwards two writable destinations and one literal. \code{literal("+")} returns \code{true}. Given \code{var s = "+"}, \code{literal(s)} returns \code{false}.}
 \end{draftclause}
 
 \clearpage
@@ -202,7 +221,7 @@ fun read_number(r: reader<int>): double = r.read_as<double>()
 
 \pnum Implementation of an interface method and replacement of a virtual method require \code{override}. A \code{final override} admits no further override. A method cannot hide a nonvirtual method of the same signature. Distinct overloads participate in lookup together with inherited overloads. Fields cannot be overridden.
 
-\pnum An override must preserve arity, parameter order and passing modes. Types may vary as specified in \clause{class.variance}. A single override can satisfy several virtual declarations. It must satisfy each of them independently.
+\pnum An override must preserve the number, order and passing modes of the parameters. After substitution of the enclosing types' template arguments, corresponding parameter types must be identical. The result may be covariant (\clause{class.variance}). A single override can satisfy several virtual declarations if it satisfies each independently.
 
 \pnum The receiver's static type determines the overload set, argument names and defaults. The overriding declaration may rename parameters. It inherits defaults and must not redeclare them. Conflicting inherited defaults are tracked by \issue{O21}. Virtual dispatch selects the implementation after binding the arguments. It does not repeat overload resolution.
 
@@ -215,11 +234,11 @@ class animal {
     virtual fun eat(greens: vegetable) {}
 }
 class dog : animal() {
-    override fun eat(item: food) {}
+    override fun eat(item: meat) {}
 }
 \end{lstlisting}
 
-\example{Given \code{val d = dog()} and \code{val a: animal = d}, the calls \code{a.eat(portion: meat())}, \code{a.eat(greens: vegetable())} and \code{d.eat(item: food())} all execute \code{dog.eat}.}
+\example{Given \code{val d = dog()} and \code{val a: animal = d}, both \code{a.eat(portion: meat())} and \code{d.eat(item: meat())} execute \code{dog.eat}. The call \code{a.eat(greens: vegetable())} executes the inherited overload. A declaration of \code{eat(item: food)} would introduce a separate overload. Marking it \code{override} would be ill-formed.}
 
 \clausebreak
 \pnum An override must preserve visibility, \code{pure}, \code{view} and \code{noexcept} guarantees and must not enlarge the escaping exception set. It inherits the contracts of each overridden declaration. Preconditions may be weakened and postconditions strengthened. The implementation must satisfy all inherited guarantees, including restrictions on the sources of returned borrows.
@@ -231,7 +250,7 @@ class dog : animal() {
 
 \pnum A safe reference conversion from \code{D} to \code{B} permits conversion from \code{producer<D>} to \code{producer<B>} for \code{producer<out T>} and from \code{consumer<B>} to \code{consumer<D>} for \code{consumer<in T>}. Each argument must satisfy its own direction. The full type identity of the object is preserved.
 
-\pnum A function used in place of another or an overriding method may accept a wider parameter type and supply a narrower result. Require safe subtype conversions in the corresponding directions. A \code{mut ref} target must have the same type. Slicing, numeric conversions and user-defined conversions cannot establish variance.
+\pnum A function value used in place of another may accept wider parameter types and supply a narrower result. An overriding method may supply a narrower result and must preserve parameter types (\clause{class.override}). Each permitted change requires a safe subtype conversion in the corresponding direction. A \code{mut ref} target must have the same type. Slicing, numeric conversions and user-defined conversions cannot establish variance.
 \end{draftclause}
 
 \begin{draftclause}{Values and borrows of object}{types.object}
@@ -257,7 +276,7 @@ fun read_int(x: view object): int = (x as? int) ?: 0
 
 \pnum The declaring package, module, declaration and complete template arguments, including value arguments, determine type identity. Uses of the same instance across modules must agree for \code{is}, \code{as} and \code{as?}. Equal names or layouts of independent declarations do not make the types identical. Interoperation requires compatible binary interfaces.
 
-\pnum \code{object*} designates \code{object} storage from which the type of the payload can be determined. \code{void*} carries an untyped address. Both have the size of a single pointer. Converting between them requires an explicit cast in \code{unsafe} in either direction. The address, stored type, permissions and lifetime are unchanged.
+\pnum \code{object*} designates \code{object} storage from which the type of the payload can be determined. \code{void*} carries an untyped address. Both have the size of a single pointer. Both directions require an explicit cast. Forming the pointer requires no \code{unsafe}. Access through it follows \clause{storage.safety}. The address, stored type, permissions and lifetime are unchanged.
 
 \pnum An access through the converted \code{object*} requires valid and correctly aligned \code{object} storage. Converting an address by way of \code{void*} does not create that storage or supply missing type information (\clause{storage.access}).
 
@@ -265,11 +284,9 @@ fun read_int(x: view object): int = (x as? int) ?: 0
 fun round_trip(): bool {
     var value: object = 42
     val p: object* = &value
-    unsafe {
-        val raw = p as void*
-        val restored = raw as object*
-        return (*restored) is int
-    }
+    val raw = p as void*
+    val restored = raw as object*
+    unsafe { return (*restored) is int }
 }
 \end{lstlisting}
 \end{draftclause}
@@ -281,7 +298,7 @@ fun round_trip(): bool {
 
 \pnum Check the substituted signature, body and call. Ordinary rules govern operators, conversions, return paths, purity and constant evaluation. Failed substitution or an ill-formed selected definition makes the call ill-formed. Selection must not fall back to another definition. Operations in an uninstantiated body need not be valid for every type.
 
-\pnum The same primary and the same ordered template arguments identify one function instance. Compare types by identity and values after conversion. Explicit or deduced origin, the calling file and run-time arguments do not affect identity.
+\pnum The primary, ordered template arguments and source category of each forwarding parameter (\clause{temp.forward}) identify a function instance. Compare types by identity and value template arguments after conversion. Explicit or deduced origin, the calling file, addresses and run-time data do not affect identity. Different string literals of the same type can share an instance.
 
 \pnum The signature is available before checking the body. Recursion can refer to that instance. A different argument list requires a fresh selection. Implementations must document their instantiation limits and diagnose attempts to exceed them. Constant evaluation has separate limits (\clause{expr.constant}).
 \end{draftclause}
@@ -349,7 +366,7 @@ fun first(p: Pair<int, double>): int = p.first
 \clearpage
 \begin{draftclause}{Parameter packs, expansion and iteration}{temp.pack}
 
-\pnum The last pattern may declare a type pack \code{T...} or a value pack \code{N: int...}. A pack may be empty. A final function parameter \code{args: T...} declares a separate parameter for each type in the pack. Deduce omitted types from the corresponding arguments, preserving order and duplicates. Explicit types constrain only the corresponding prefix.
+\pnum The last pattern may declare a type pack \code{T...} or a value pack \code{N: int...}. A pack may be empty. A final function parameter \code{args: T...} declares a separate parameter for each type in the pack. Deduce omitted types from the corresponding arguments, preserving order and duplicates. Explicit types constrain only the corresponding prefix. Each element independently forwards its source (\clause{temp.forward}).
 
 \pnum Each parameter in \code{args: view T...} borrows under \clause{access.view}. A pointer retains its pointee access permissions. A copy of a borrowed address must not outlive its permitted sources.
 
@@ -447,6 +464,10 @@ fun print_fields<T>(obj: view T) {
 \pnum An annotation attaches a typed constant to a declaration. An \code{annotation struct} has a primary constructor with only public \code{val} fields, no type parameters and no body. An empty parameter list declares a marker.
 
 \pnum Each bracketed group precedes the declaration or parameter it annotates. An annotation names its type, optionally qualified, and supplies constant arguments under \clause{expr.args}. Omitting the argument list supplies no arguments. Occurrences retain source order across groups. A type may occur more than once on a declaration only if its definition carries \code{[repeatable]}.
+
+\pnum The built-in annotation \code{[primitive]} takes no arguments and applies to a top-level function or a namespace directive. On a namespace it covers all top-level functions declared directly in that namespace across the compilation, including declarations in other files. It does not extend to child namespaces. The annotation affects editor suggestions only. It changes neither visibility, overload resolution, calling convention nor code generation and creates no reflected annotation instance.
+
+\note{Editors omit primitive functions from ordinary auto-import suggestions. A direct import or an explicit namespace path after \code{::} makes them discoverable. A name remains eligible for suggestion if any overload is an ordinary function.}
 
 \begin{lstlisting}[language=Jvav]
 annotation struct route(val path: string, val method: string = "GET")

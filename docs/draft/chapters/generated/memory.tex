@@ -16,10 +16,10 @@ struct span<T> {
 \begin{lstlisting}[style=synopsis]
 namespace std.memory
 
-unsafe fun copy_bytes(dst: uint8*, src: view uint8*, count: usize)
-unsafe fun move_bytes(dst: uint8*, src: view uint8*, count: usize)
-unsafe fun fill_bytes(dst: uint8*, value: uint8, count: usize)
-unsafe fun compare_bytes(a: view uint8*, b: view uint8*, count: usize): int
+unsafe fun copy_bytes(dst: byte*, src: view byte*, count: usize)
+unsafe fun move_bytes(dst: byte*, src: view byte*, count: usize)
+unsafe fun fill_bytes(dst: byte*, value: byte, count: usize)
+unsafe fun compare_bytes(a: view byte*, b: view byte*, count: usize): int
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
@@ -30,8 +30,8 @@ concept byte_value<T> = is_bit_castable<T, T>()
 unsafe inline fun bit_cast_unchecked<To, From>(value: From): To where byte_value<From>
     && byte_value<To> && sizeof(From) == sizeof(To)
 inline fun bit_cast<To, From>(value: From): To where is_bit_castable<From, To>()
-unsafe inline fun read_unaligned<T: byte_value<T>>(address: view uint8*): T
-unsafe inline fun write_unaligned<T: byte_value<T>>(address: uint8*, value: T)
+unsafe inline fun read_unaligned<T: byte_value<T>>(address: view byte*): T
+unsafe inline fun write_unaligned<T: byte_value<T>>(address: byte*, value: T)
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]

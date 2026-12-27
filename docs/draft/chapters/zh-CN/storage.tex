@@ -105,6 +105,8 @@ val first = &bytes[0]
 
 \pnum 简单赋值不调用 getter。复合赋值和自增、自减只求值一次接收者，先读取一次，再写入一次。属性访问本身不提供可取址的存储。\code{at} 直接映射已有存储，见 \clause{storage.bits}。
 
+\example{按下列声明，\code{m.reading = -1} 存入零。随后读取 \code{m.reading} 得到零。\code{val x = (m.reading = -1)} 的初始化式非良构（\clause{expr.assign}）。}
+
 \begin{lstlisting}[language=Jvav]
 struct meter {
     var reading: int = 0
@@ -291,5 +293,7 @@ unsafe {
 \pnum \code{size()} 与 \code{byte\_size()} 分别返回 \code{usize} 类型的码元数与字节数。两者和 \code{empty()} 均耗时常数。\code{s[i]} 在已证明有效的 \code{usize} 下标处读取一个码元，位置可以在多码元标量内部。\code{is\_boundary(i)} 接受包括末尾在内的标量边界，越界时返回假。
 
 \pnum \code{slice(first,end)} 借用两个有序标量边界之间的半开区间。无效的常量切片非良构，无效的动态切片触发陷阱。相等比较逐码元进行，包括零。拼接产生拥有型字符串。操作数须采用相同编码，不进行规范化或隐式转码。
+
+\pnum 在可用 \code{std.memory} 时，\code{s.as\_bytes()} 以 \code{span<view byte>} 借用 \code{s} 的编码存储。长度为 \code{s.byte\_size()}，多字节码元按本机字节序排列。该操作不转码，也不附加终止符。源存储须在借用期间保持有效且内容不变。
 
 \end{draftclause}

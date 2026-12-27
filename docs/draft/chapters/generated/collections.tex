@@ -55,7 +55,12 @@ struct span_iterator<T> {
     mut fun next(): T
 }
 
-class vector<T, A = allocator<T>>(private var pool: A) : iterable<T>, sized {
+struct collection_edit {
+    collection_edit(view other: collection_edit) = delete
+    ~collection_edit()
+}
+
+class vector<T, A = default_allocator<T>>(private var pool: A) : iterable<T>, sized {
     vector() : this(A())
     fun size(): usize
     fun capacity(): usize
@@ -85,10 +90,11 @@ namespace std.collections
 import std.utility
 import std.memory.allocator
 import std.runtime
+import std.type_traits
 
 fun collection_less<T>(view a: T, view b: T): bool
 
-class entry_iterator<T, A = allocator<T>>(private val cursor: vector_iterator<T,
+class entry_iterator<T, A = default_allocator<T>>(private val cursor: vector_iterator<T,
     A>) : iterator<T> {
     fun has_next(): bool
     fun next(): T
@@ -102,8 +108,16 @@ class map_iterator<K, V, A>(private val entries: vector<map_entry<K, V>, A>,
     fun next(): pair<K, V>
 }
 
-class hash_map<K, V, A = allocator<map_entry<K, V>>,
-    B = allocator<usize>> : iterable<pair<K, V>>, sized {
+struct bucket_rebuild<B> {
+    bucket_rebuild(view other: bucket_rebuild<B>) = delete
+    ~bucket_rebuild()
+}
+
+using bucket_allocator<Entry, A> = conditional<typeof(A) == typeof(throwing_allocator<Entry>),
+    throwing_allocator<usize>, allocator<usize>>
+
+class hash_map<K, V, A = default_allocator<map_entry<K, V>>,
+    B = bucket_allocator<map_entry<K, V>, A>> : iterable<pair<K, V>>, sized {
     hash_map() : this(A(), B())
     hash_map(pool: A) : this(move pool, B())
     hash_map(pool: A, indices: B)
@@ -120,7 +134,8 @@ class hash_map<K, V, A = allocator<map_entry<K, V>>,
     fun clear()
 }
 
-class flat_map<K, V, A = allocator<map_entry<K, V>>> : iterable<pair<K, V>>, sized {
+class flat_map<K, V, A = default_allocator<map_entry<K, V>>> : iterable<pair<K, V>>,
+    sized {
     flat_map() : this(A())
     flat_map(pool: A)
     fun size(): usize
@@ -138,14 +153,14 @@ class flat_map<K, V, A = allocator<map_entry<K, V>>> : iterable<pair<K, V>>, siz
     fun remove(view key: K): bool
 }
 
-class key_iterator<T, C = map_iterator<T, bool, allocator<map_entry<T,
+class key_iterator<T, C = map_iterator<T, bool, default_allocator<map_entry<T,
     bool>>>>(private val cursor: C) : iterator<T> {
     fun has_next(): bool
     fun next(): T
 }
 
-class hash_set<T, A = allocator<map_entry<T, bool>>, B = allocator<usize>> : iterable<T>,
-    sized {
+class hash_set<T, A = default_allocator<map_entry<T, bool>>,
+    B = bucket_allocator<map_entry<T, bool>, A>> : iterable<T>, sized {
     hash_set() : this(A())
     hash_set(pool: A)
     hash_set(pool: A, indices: B)
@@ -159,7 +174,7 @@ class hash_set<T, A = allocator<map_entry<T, bool>>, B = allocator<usize>> : ite
     fun iterator(): key_iterator<T, map_iterator<T, bool, A>>
 }
 
-class flat_set<T, A = allocator<map_entry<T, bool>>> : iterable<T>, sized {
+class flat_set<T, A = default_allocator<map_entry<T, bool>>> : iterable<T>, sized {
     flat_set() : this(A())
     flat_set(pool: A)
     fun size(): usize
@@ -174,7 +189,7 @@ class flat_set<T, A = allocator<map_entry<T, bool>>> : iterable<T>, sized {
     fun iterator(): key_iterator<T, map_iterator<T, bool, A>>
 }
 
-class set<T, A = allocator<tree_node<T, bool>>> : iterable<T>, sized {
+class set<T, A = default_allocator<tree_node<T, bool>>> : iterable<T>, sized {
     set() : this(A())
     set(pool: A)
     fun size(): usize
@@ -199,7 +214,7 @@ import std.runtime
 struct tree_node<K, V>(val key: K, var value: V, var parent: usize, var left: usize,
     var right: usize, var red: bool, var count: usize)
 
-class map<K, V, A = allocator<tree_node<K, V>>> : iterable<pair<K, V>>, sized {
+class map<K, V, A = default_allocator<tree_node<K, V>>> : iterable<pair<K, V>>, sized {
     map() : this(A())
     map(pool: A)
     fun size(): usize
@@ -230,7 +245,7 @@ import std.memory
 import std.memory.allocator
 import std.runtime
 
-class deque<T, A = allocator<T>>(private var pool: A) : iterable<T>, sized {
+class deque<T, A = default_allocator<T>>(private var pool: A) : iterable<T>, sized {
     deque() : this(A())
     fun size(): usize
     fun empty(): bool
@@ -249,13 +264,13 @@ class deque<T, A = allocator<T>>(private var pool: A) : iterable<T>, sized {
     fun iterator(): deque_iterator<T, A>
 }
 
-class deque_iterator<T, A = allocator<T>>(private val source: deque<T, A>,
+class deque_iterator<T, A = default_allocator<T>>(private val source: deque<T, A>,
     private val revision: usize) : iterator<T> {
     fun has_next(): bool
     fun next(): T
 }
 
-class queue<T, A = allocator<T>> : iterable<T>, sized {
+class queue<T, A = default_allocator<T>> : iterable<T>, sized {
     queue() : this(A())
     queue(pool: A)
     fun size(): usize
@@ -269,7 +284,7 @@ class queue<T, A = allocator<T>> : iterable<T>, sized {
     fun iterator(): deque_iterator<T, A>
 }
 
-class stack<T, A = allocator<T>> : iterable<T>, sized {
+class stack<T, A = default_allocator<T>> : iterable<T>, sized {
     stack() : this(A())
     stack(pool: A)
     fun size(): usize
@@ -288,7 +303,7 @@ class stack_iterator<T, A>(private val source: vector<T, A>,
     fun next(): T
 }
 
-class priority_queue<T, A = allocator<T>> : iterable<T>, sized {
+class priority_queue<T, A = default_allocator<T>> : iterable<T>, sized {
     priority_queue() : this(A())
     priority_queue(pool: A)
     fun size(): usize
@@ -310,7 +325,8 @@ import std.runtime
 struct list_node<T>(var value: T, var previous: list_node<T>*,
     var following: list_node<T>*)
 
-class list<T, A = allocator<list_node<T>>>(private var pool: A) : iterable<T>, sized {
+class list<T, A = default_allocator<list_node<T>>>(private var pool: A) : iterable<T>,
+    sized {
     list() : this(A())
     fun size(): usize
     fun empty(): bool
@@ -331,7 +347,7 @@ class list<T, A = allocator<list_node<T>>>(private var pool: A) : iterable<T>, s
     fun iterator(): list_iterator<T, A>
 }
 
-class list_iterator<T, A = allocator<list_node<T>>> : iterator<T> {
+class list_iterator<T, A = default_allocator<list_node<T>>> : iterator<T> {
     list_iterator(items: list<T, A>)
     fun has_next(): bool
     fun next(): T
@@ -344,10 +360,10 @@ import std.math.bit
 import std.memory.allocator
 import std.runtime
 
-using bit_set = basic_bit_set<allocator<uint32>>
-using bit_iterator = basic_bit_iterator<allocator<uint32>>
+using bit_set = basic_bit_set<default_allocator<uint32>>
+using bit_iterator = basic_bit_iterator<default_allocator<uint32>>
 
-class basic_bit_set<A = allocator<uint32>> : iterable<bool>, sized {
+class basic_bit_set<A = default_allocator<uint32>> : iterable<bool>, sized {
     basic_bit_set(length: usize) : this(length, A())
     basic_bit_set(length: usize, pool: A)
     fun size(): usize
@@ -366,8 +382,8 @@ class basic_bit_set<A = allocator<uint32>> : iterable<bool>, sized {
     fun all(): bool
 }
 
-class basic_bit_iterator<A = allocator<uint32>>(private val source: basic_bit_set<A>) :
-    iterator<bool> {
+class basic_bit_iterator<A = default_allocator<uint32>>(private val source:
+    basic_bit_set<A>) : iterator<bool> {
     fun has_next(): bool
     fun next(): bool
 }

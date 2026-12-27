@@ -99,7 +99,7 @@ fun build(context: build_context) {
 
 \begin{lstlisting}[language=Jvav]
 [section(".meta"), keep]
-private val signature: uint8[4] = {74, 86, 65, 86}
+private val signature: byte[4] = {74, 86, 65, 86}
 
 [export("boot_entry"), section(".init.text")]
 private fun start(): int = 0

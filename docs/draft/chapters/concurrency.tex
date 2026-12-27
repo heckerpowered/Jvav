@@ -1,0 +1,160 @@
+\topic{Concurrent memory model}
+\lead{Synchronization determines which writes another thread can observe. The compiler uses ownership, borrows and synchronization contracts to check whether concurrent accesses are safe.}
+
+\begin{draftclause}{Execution order}{thread.order}
+
+\pnum In this proposal, evaluation $A$ is \emph{sequenced before} evaluation $B$ in the same thread if the language prescribes that order. Source position alone cannot settle an unspecified evaluation order.
+
+\pnum \emph{Synchronizes with} is a directed relation from an event that publishes an effect to an event that receives it. The matching rules appear in \clause{thread.sync} and \clause{thread.publish}. Elapsed time and scheduling order alone establish no synchronization.
+
+\pnum \emph{Happens before} is the transitive closure of the union of sequenced before and synchronizes with. No event may happen before itself.
+\end{draftclause}
+
+\begin{draftclause}{Conflicts and data races}{thread.race}
+
+\pnum Two operations conflict if they involve overlapping storage and at least one writes to that storage or starts or ends the lifetime of an object there. Writing the same bits still counts as a write. Two reads do not conflict.
+
+\pnum Overlap depends on aliases and storage reuse. Fields or array elements occupying disjoint storage can be accessed independently. Bit fields sharing a read-modify-write unit count against the whole unit. An implementation must not widen an access in a way that introduces a data race absent from the source program.
+
+\pnum Two conflicting operations in different threads constitute a \emph{data race} if neither happens before the other, unless both are valid atomic operations on the same atomic object. This rule also covers mixing ordinary and atomic accesses. The qualifier \code{volatile} supplies no synchronization.
+
+\pnum In a race-free execution, a read of live, initialized ordinary storage observes the last write that happens before the read. For each part read, no other write to that part may intervene in happens-before order. Initialization counts as a write.
+
+\pnum Provided unsafe and foreign code meet their contracts, well-formed safe code must be free of data races. An execution with a data race has undefined behavior. The \code{unsafe} context leaves execution ordering unchanged. An implementation must not accept a program lacking the required safety evidence by silently inserting locks or converting ordinary fields to atomics.
+
+\note{A race-free program can still lose an increment. Two threads can each load a counter atomically and then atomically store the same incremented value.}
+\end{draftclause}
+
+\begin{draftclause}{Threads, tasks and synchronization}{thread.sync}
+
+\pnum On successful thread launch or task submission, the handoff after argument and capture initialization synchronizes with the start of the work. Work can begin before the submitting call returns.
+
+\pnum Completion synchronizes with each observation that confirms completion under the operation's contract. Completion includes cleanup on normal and exceptional exits. This relation holds even when \code{join()}, \code{await} or result retrieval rethrows the worker's exception. If suspended execution resumes on another thread, the handoff at suspension synchronizes with that resumption. This relation does not cover unrelated tasks.
+
+\pnum A timeout, cancellation request, abandoned wait or mere release of a handle cannot establish completion. An implicit join on release of the last handle (\clause{lib.thread}) counts as a join. The operation \code{when\_all} confirms completion of every input. The operation \code{when\_any} confirms only the selected input.
+
+\pnum Releasing a mutex synchronizes with each subsequent successful acquisition of the same mutex. A failed attempt establishes no such relation. The handoff on a successful send through a cross-thread channel synchronizes with receipt of that message.
+
+\example{A thread writes an ordinary field under a mutex and releases the mutex. Another thread acquires that mutex and reads the field. In the absence of intervening writes it must read the value written by the first thread.}
+\end{draftclause}
+
+\begin{draftclause}{Atomic objects and coherence}{thread.atomic}
+
+\pnum Each atomic object in \clause{atomics.values} has a total order of its modifications, its \emph{modification order}. Atomic references to the same word share this order. Initialization before sharing supplies the initial value. Only atomic accesses are permitted during an atomic reference's borrow. Atomicity of a pointer does not extend to its target.
+
+\pnum Each atomic read takes its value from a specific modification, which can be the initial write. Equal bits do not identify the source. A successful read-modify-write is one modification and reads the value written by its immediate predecessor in modification order. A failed comparison performs only a read.
+
+\pnum For the same object, if $A$ happens before $B$, the following constraints apply. A read-modify-write is subject to both read and write constraints.
+
+\begin{drafttable}{P{.16\linewidth}P{.16\linewidth}Y}
+\textbf{$A$} & \textbf{$B$} & \textbf{Constraint in modification order} \\\midrule
+Write & Write & $A$ precedes $B$. \\
+Write & Read & $B$ reads from $A$ or a later modification. \\
+Read & Write & The source of $A$ precedes $B$. \\
+Read & Read & The source of $B$ is no earlier than the source of $A$. \\
+\end{drafttable}
+
+\pnum These constraints apply even to relaxed operations. A read value must not depend solely on a circular justification for its own origin. The full causality constraints remain open (\issue{O20}).
+\end{draftclause}
+
+\begin{draftclause}{Publication and acquisition}{thread.publish}
+
+\pnum Orders are selected from \clause{atomics.order}. A release write publishes earlier effects. An acquire read receives the effects of a matching publication. Acquire-release combines both. A sequentially consistent operation acquires on its read and releases on its write. A relaxed operation by itself establishes no synchronization.
+
+\pnum A release write heads a \emph{release sequence} consisting of itself and the contiguous run of zero or more atomic read-modify-writes immediately following it in modification order. An atomic store ends the previous sequence. The head synchronizes with an acquire read that reads from any modification in the sequence.
+
+\pnum Let $X$ be an atomic write and $Y$ an atomic read of the same object that reads from $X$ or from the contiguous run of read-modify-writes immediately following $X$. Each pair below synchronizes through that object. Where a row imposes no order on $X$ or $Y$, that operation can be relaxed (\clause{atomics.fences}).
+
+\begin{drafttable}{P{.47\linewidth}Y}
+\textbf{Publishing event} & \textbf{Event it synchronizes with} \\\midrule
+Release fence sequenced before $X$ & $Y$ with acquire semantics \\
+$X$ with release semantics & Acquire fence sequenced after $Y$ \\
+Release fence sequenced before $X$ & Acquire fence sequenced after $Y$ \\
+\end{drafttable}
+
+\pnum A fence alone neither communicates a value between threads nor makes ordinary accesses atomic.
+
+\example{A producer writes data and then sets a flag from zero to one with release ordering. A consumer reads that one with acquire ordering and then reads the data. Without further writes, it sees the producer's data. Changing both flag accesses to relaxed requires another means of synchronization to read the ordinary data safely.}
+\end{draftclause}
+
+\begin{draftclause}{Sequential consistency}{thread.sc}
+
+\pnum All sequentially consistent atomic operations and fences participate in one total order. It respects sequencing within each thread and agrees with modification order for the sequentially consistent modifications of each object. Further constraints for mixed orders remain open (\issue{O20}).
+
+\pnum For a race-free program using only ordinary accesses, sequentially consistent atomic operations and fences, and operations meeting the synchronization contracts above, each observable outcome must admit an interleaving that respects happens before. Each read takes the value of the last write to its location in that interleaving. Library implementations using weaker orders internally must still meet their public synchronization contracts.
+
+\example{Atomic variables $x$ and $y$ start at zero. One thread sets $x$ to one and reads $y$. The other sets $y$ to one and reads $x$. With the default order, the reads cannot both return zero. Both can return zero with relaxed operations, or with release stores and acquire loads that both read from the initial writes.}
+\end{draftclause}
+
+\begin{draftclause}{Transfer and sharing across threads}{thread.transfer}
+
+\pnum At each cross-thread handoff, check arguments, captures and results, including state reachable through aliases. An object is \emph{sendable} if ownership can pass to the receiving thread and that thread can use and destroy it. It is \emph{shareable} under given permissions if several threads can safely access it concurrently through their permitted paths. Infer the two properties independently.
+
+\pnum The check must account for interior mutation, synchronization contracts and thread affinity. A \code{val} binding, a \code{view} path or thread-safe reference counting alone cannot establish safe sharing. A guard that must unlock on the acquiring thread cannot pass to another thread by ownership.
+
+\pnum For one-shot work, an ordinary capture may implicitly transfer exclusive ownership of a sendable object if no conflicting alias access or outstanding conflicting borrow can survive the handoff. Check this condition at submission. Explicit \code{move} consumes the source binding and is subject to the same condition.
+
+\pnum If invocations of one callback can overlap, captures common to them must support the shared accesses they perform. Moving a mutable object into the callback once cannot give each invocation exclusive access.
+
+\note{The names \code{sendable} and \code{shareable} are provisional. The forms \code{is\_sendable<T>} and \code{is\_shareable<T>} illustrate possible type queries.}
+\end{draftclause}
+
+\begin{draftclause}{Cross-thread borrows}{thread.borrow}
+
+\pnum On every reachable path, storage must remain live and stable from handoff through the worker's last possible use, including cleanup. Shared reads require safe sharing. During an exclusive borrow, the original path and all other aliases must exclude conflicting accesses. Local storage meeting these conditions can be borrowed directly.
+
+\pnum The storage duration of a global variable alone cannot establish safe access across threads. Account for accesses through its global name, aliases and forwarding parameters. When all conflicting accesses occur while holding the same mutex, \clause{thread.sync} establishes their order. If the analysis cannot determine whether an unprotected conflicting access is possible, the obligation is unknown under \clause{thread.proof}.
+
+\pnum Confirmed completion establishes that the worker can no longer access the borrowed object. References escaping through results or other work remain subject to lifetime checks. Scope exit covers only work tracked by the scope and guaranteed to finish by that exit. The guarantee must cover normal and early returns, exceptions and cancellation.
+
+\pnum A synchronous parallel algorithm must confirm completion of all started work, including cleanup, before returning or throwing to the caller. This guarantee imposes no order among the workers.
+
+\pnum Disjoint ranges of the same storage can be borrowed exclusively by separate workers. Each range inherits the source's element permissions. Disjoint element slots do not establish that the objects they reference are disjoint.
+
+\example{In the working notation \code{data.split\_at(i)}, a successful check of $0\leq i\leq n$ divides a range of length $n$ into $[0,i)$ and $[i,n)$. Either side can be empty. Two workers can write one side each. The original container cannot reallocate that storage while it is borrowed.}
+\end{draftclause}
+
+\begin{draftclause}{Three outcomes of a safety check}{thread.proof}
+
+\pnum On each reachable path, check each safety obligation where an operation relies on it, following \clause{storage.safety} and \clause{effect.safety}. Apply the static inference rules to types, contracts, control flow, aliases, borrows and established synchronization. Optimization level must not change the outcome.
+
+\begin{drafttable}{P{.18\linewidth}P{.31\linewidth}Y}
+\textbf{Outcome} & \textbf{Evidence} & \textbf{Consequence} \\\midrule
+Proved & The check establishes the condition. & This obligation is satisfied. \\
+Unknown & The check establishes neither the condition nor its negation. & Safe code must supply further evidence. Otherwise diagnose the missing condition and reject the operation. \\
+Disproved & The check establishes the negation. & The program is ill-formed. Diagnose the contradiction even in \code{unsafe}. \\
+\end{drafttable}
+
+\pnum Every obligation must hold on every path. Diagnostics must distinguish missing evidence from a known violation and identify the relevant access or borrow. Failure to prove a condition does not establish that execution will produce a data race.
+
+\pnum A caller can establish facts by satisfying a precondition, returning early or using a checked operation. A check must succeed before the access that relies on it. The failure path cannot rely on that fact. Facts apply only to the corresponding values, storage and duration. Replacing an index, changing an alias or reallocating storage requires reassessment of affected obligations.
+
+\example{Two workers need exclusive writes to elements $i$ and $j$ of one array. Assume valid indices, separate nonempty storage per element and all other obligations satisfied. Known $i\ne j$ permits parallel writes. Known $i=j$ makes the exclusive borrows conflict. If the relation is unknown, \code{requires i != j} can place the proof on the caller, or \code{if (i == j) return} can exclude the equal case.}
+\end{draftclause}
+
+\begin{draftclause}{Unchecked safety conditions}{thread.assume}
+
+\pnum For a safety condition that remains unknown, the programmer may take responsibility in \code{unsafe} through an explicit assumption or an unsafe operation's contract. The condition must identify the objects, ranges, permissions and duration it covers. Entering \code{unsafe} alone establishes no concurrency facts and discharges no other obligations or ordinary preconditions.
+
+\pnum An assumption cannot contradict known facts, extend a lifetime, grant extra permissions or create synchronization. If an unchecked guarantee on which execution relies is false, behavior is undefined.
+
+\example{Use the provisional notation \code{assume\_disjoint(a,b)} for disjointness of two specified ranges. If $a$ is known to be nonempty, \code{assume\_disjoint(a,a)} must be rejected. Even disjoint ranges still require writable storage valid throughout the borrow.}
+
+\note{The names \code{assume\_exclusive}, \code{assume\_sendable} and \code{assume\_shareable} also illustrate the scope of individual assumptions. A library can take responsibility inside an abstraction. For example, a guard grants exclusive access only while holding a lock and prevents the borrow from escaping past unlock.}
+\end{draftclause}
+
+\begin{draftclause}{Parallel execution and commits}{thread.parallel}
+
+\pnum An implementation may parallelize sequential loop iterations or the computation or application of transitions only if each parallel execution has observable behavior permitted by the source program. It must account for aliases, input and output, atomic operations, floating-point reductions, early exits, exceptions, cleanup order, blocking, termination and progress guarantees. If equivalence is unproved, preserve sequential semantics. Explicit parallel operations follow their own contracts.
+
+\pnum Computing a transition only proposes updates. A commit applies them to the target (\clause{trans.apply}). Each ordinary write becomes visible under \clause{thread.race}. A commit by itself neither synchronizes threads nor makes updates to several fields indivisible.
+
+\example{If a writer holds a mutex throughout both field updates and a reader holds the same mutex while reading both fields, the reader cannot observe an intermediate state of that commit.}
+\end{draftclause}
+
+\begin{draftclause}{Mutual exclusion and progress}{thread.progress}
+
+\pnum Memory ordering alone guarantees neither scheduling nor completion in finite time. Unless its contract specifies otherwise, a mutex promises no queue order, preference for a particular waiter or freedom from starvation.
+
+\pnum An implementation must respect stronger handoff and progress contracts. Lock retention (\clause{thread.lock.retention}) must not introduce a deadlock excluded by the original execution or hold a lock indefinitely in violation of a progress guarantee.
+\end{draftclause}

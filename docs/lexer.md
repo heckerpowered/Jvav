@@ -44,7 +44,7 @@ Conditions must have type `bool`. Expressions support boolean, signed 64-bit int
 | `target.posix` | Linux, macOS, Android or iOS/iPadOS |
 | `target.hosted`, `target.provider` | Native OS services or an external stream provider. UEFI sets neither flag. |
 | `target.aarch64`, `target.x86_64` | Native architecture |
-| `target.jvm`, `target.msil`, `target.vulkan` | Managed or shader output, with native OS and architecture flags cleared |
+| `target.jvm`, `target.msil`, `target.wasm`, `target.vulkan` | Managed, WebAssembly or shader output, with native OS and architecture flags cleared |
 | `target.debug`, `target.release` | Build profile, independent of optimization and debug symbols |
 
 The compiler reserves `target` and `defined`. A bare file check uses the host and debug profile by default. Use `--target` and `--release` to select other conditions. The earlier first-line `// jvav:target` selector remains supported. Use `--define` for Jvav conditions and `-D` for the external C/C++ compiler.
@@ -133,6 +133,10 @@ The scalar and SIMD implementations share the same token rules. Vector operation
 
 The scanner consumes each mask where it is produced. Short tokens can take the scalar path directly. Punctuation can span three bytes, as in `<=>` or `<<=`. The scanner checks the remaining length before looking ahead. For example, `===` yields `==` followed by `=`. This avoids consuming overlapping candidates twice or recognizing operators inside strings as separate tokens.
 
+### Binary data
+
+`byte` is a built-in unsigned 8-bit integer for binary data. It occupies one byte and ranges from 0 through 255. Overloads, template arguments and `typeof` distinguish `byte`, `uint8` and `char8`. A value of any of the three types converts losslessly to the others. Use `byte[16]` for sixteen inline bytes and `span<view byte>` to borrow a read-only range.
+
 ### Character types and literals
 
 `char` is an alias for `char8`. Each character type holds one unsigned code unit. Each has a distinct type identity and follows the arithmetic and conversion rules of the unsigned integer of the same width.
@@ -151,16 +155,19 @@ Character literals accept `\0`, `\a`, `\b`, `\f`, `\n`, `\r`, `\t`, `\v`, `\\`, 
 
 Source text inside double quotes must be valid UTF-8 after escape processing. An unprefixed literal or `u8"…"` has type `string` (`string8`). The parser encodes `u"…"` as `string16` and `U"…"` as `string32`, using the native byte order of the target. Prefixes are adjacent to the opening quote. See [strings and views](../src/stdlib/README.md#strings-and-views) for indexing, slicing and ownership.
 
-A backslash copies the next character literally into the string value and contributes no character of its own. A physical line break always stops the scan. Line continuation and escaping a quote by doubling it are unsupported.
+Ordinary strings and C strings use the character escapes above. Each escape denotes a Unicode scalar encoded at the selected width. In strings, `\x` takes exactly two hexadecimal digits. Unknown and incomplete escapes are errors. Ordinary strings may contain zero. C strings reject embedded zero and add one terminating zero.
+
+A raw UTF-8 literal starts with `r"`. It ends at the next double quote, treating every backslash as ordinary text. A physical line break always stops the scan. Line continuation and escaping a quote by doubling it are unsupported.
 
 | Source | Result |
 | --- | --- |
 | `"a\"b"` | One string with the value `a"b` |
 | `"a\\"` | One string with the value `a\` |
-| `"a\n"` | One string with the value `an`. Mamba treats the escaped `n` as a literal letter. |
+| `"a\n"` | The letter `a` followed by a line feed. |
+| `r"a\n"` | Three bytes spelling `a\n`. |
 | `"a""b"` | Two adjacent string tokens |
 
-Starting after the opening quote, search for the next special byte. At a backslash, check whether another byte follows before a line break. If so, skip both bytes and resume the search. The first unskipped double quote closes the string. An odd run of backslashes before a quote therefore escapes it, while an even run lets it close the string. If a backslash occupies the last byte of a vector, check the next byte within the chunk and reload the vector from the first unconsumed position. Tasks need no shared escape state.
+For a non-raw string, search for the next special byte after the opening quote. At a backslash, check whether another byte follows before a line break. If so, skip both bytes and resume the search. The first unskipped double quote closes the string. An odd run of backslashes before a quote therefore escapes it, while an even run lets it close the string. If a backslash occupies the last byte of a vector, check the next byte within the chunk and reload the vector from the first unconsumed position. Tasks need no shared escape state.
 
 A CR, LF, end of file or lone trailing backslash before the closing quote produces one unterminated string diagnostic. The error token covers every byte from the opening quote up to the line break or end of file, including any trailing backslash. The whitespace scanner consumes the line break. A zero-length diagnostic at the end of the file is valid, but the scanner must never read a byte at that position.
 
@@ -169,8 +176,8 @@ An unescaped UTF-8 string borrows the source range between the quotes. The synta
 ### Other lexical conventions
 
 - Identifiers match `[A-Za-z_][A-Za-z_0-9]*`. Keyword matching is exact and case-sensitive and runs after the full spelling has been consumed. For example, `extern` is a keyword, while `external` and `to` are identifiers.
-- The lexer recognizes decimal, leading-zero octal, `0b` or `0B` binary and `0x` or `0X` hexadecimal notation. A single `0` is valid. An explicit prefix must start with zero and be followed by at least one valid digit. The lexer diagnoses missing digits and digits invalid for the base. A wider magnitude uses a dedicated token whose source span supplies the digits during binding. An invalid value must remain distinguishable from a valid zero.
-- Octal scanning starts only when an octal digit immediately follows `0`. The literal `08` still takes the decimal path. After a digit invalid for the selected base, recovery consumes the remaining consecutive decimal digits so that `0b102` cannot split into two valid integers.
+- The lexer recognizes decimal, `0o` or `0O` octal, `0b` or `0B` binary and `0x` or `0X` hexadecimal notation. A single `0` is valid. An explicit prefix must start with zero and be followed by at least one valid digit. The lexer diagnoses missing digits and digits invalid for the base. A wider magnitude uses a dedicated token whose source span supplies the digits during binding. An invalid value must remain distinguishable from a valid zero.
+- Leading zeroes alone leave the base decimal. For example, `010` is ten and both `008` and `0o10` are eight. After a digit invalid for the selected base, recovery consumes the remaining consecutive decimal digits so that `0b102` cannot split into two valid integers.
 - The [token kinds](../src/mamba/include/code_analysis/lexer/lexer.h) list the supported operators and punctuation. File length determines EOF. An embedded NUL leaves the rest of the file available for scanning. Unrecognized bytes outside strings follow the invalid-byte recovery rule.
 
 ## 5. Output and lifetime
@@ -249,7 +256,7 @@ A [`syntax_tree`](../src/mamba/include/code_analysis/parser/syntax_tree.h) conne
 
 A three-part `for` header requires both semicolons in `for (initializer; condition; update)`. The form `for (item in source)` traverses an iterable or expands a parameter pack. An integer interval can appear directly after `in`. Both `for (i in a..<b)` and `for (i in a..b)` visit integers in ascending order. The first excludes `b` and the second includes it.
 
-Assignment, `?:` and `condition ? a : b` associate to the right. The fallback operator binds more tightly than the conditional. Conversion with `as` or `as?` binds more tightly than multiplication. `is` and `!is` have comparison precedence. Other binary operators associate to the left. A `return` or `break` operand must start on the same line as the keyword. The parser checks the original bytes between the keyword and the next token, including when a line break falls on a chunk boundary.
+Assignment, `?:` and `condition ? a : b` associate to the right. Both conditional branches and the right operand of `?:` accept assignments. The fallback operator binds more tightly than the conditional. Between shifts and logical AND, precedence decreases from `&` through `^`, `|`, ordering and type tests, then equality. In an ungrouped `if` or `while` condition, a following brace starts the statement body. Group the condition to include a trailing closure. Conversion with `as` or `as?` binds more tightly than multiplication. In `x as int*y` and `x is T? a : b`, the following operand identifies multiplication and conditional selection regardless of horizontal spacing. Use `(p as int*) + n` or `(x is T?) ? a : b` to make the target type explicit. `is` and `!is` have comparison precedence. Other binary operators associate to the left. A `return` or `break` operand must start on the same line as the keyword. The parser checks the original bytes between the keyword and the next token, including when a line break falls on a chunk boundary.
 
 In `val p = lookup() ?: return 1`, Mamba calls `lookup()` once and takes the return branch if the result compares equal to `null`. A raw pointer keeps its type and qualifiers. An optional unwraps one layer, so a present `T*?` containing a null pointer yields that pointer. To check both layers, write `val p = (lookup() ?: return 1) ?: return 2`.
 
@@ -265,7 +272,7 @@ A [receiver closure](draft/chapters/profile.tex) takes its implicit receiver fro
 
 An untyped parameter introduces its own template type. For example, `fun first(a, b) = a` accepts `first(42, true)` and returns an `int`. Each instance deduces its result independently. The binder completes a callee's pending result before it types the enclosing expression, including across files.
 
-An expression body such as `fun answer() = 42` follows the return rules of a block containing `return 42`. If the body has type `void`, lowering evaluates it once as a statement. For a block without a result annotation, the binder finds a common type of all returns after `if constexpr` selection and applies the ordinary return conversions. `int` and `uint32` combine to form `bitint(33)`. Incompatible returns produce one diagnostic pointing to both sites.
+An expression body such as `fun answer() = 42` follows the return rules of a block containing `return 42`. An explicit `return work()` in a `void` function evaluates the `void` operand once and exits the function. A bare return and a return of a `void` expression agree during deduction. For a block without a result annotation, the binder finds a common type of all returns after `if constexpr` selection and applies the ordinary return conversions. `int` and `uint32` combine to form `bitint(33)`. Incompatible returns produce one diagnostic pointing to both sites.
 
 Top-level [`extern` declarations](llvm.md#external-functions) follow the same name lookup and call checks as ordinary functions. Each function in a declaration block is a separate top-level member. Its signature becomes available as soon as the parser reads the parameters and return type. Use `context.function_syntax(id).external()` to read the ABI from the declaration. External functions have no body, so `flow_for` returns a null pointer for them.
 
@@ -273,9 +280,32 @@ Top-level variables are local to their file. The binder processes the initialize
 
 The [`compilation_context`](../src/mamba/include/code_analysis/compilation.h) owns each file's syntax tree, symbols and diagnostics. Use `files[i].symbol_for(node)` to get a `symbol_id` from a declaration or reference in the current file, then read the target symbol with `context[id]`. For cross-file references, the ID identifies the target file. The `loop_targets` map associates each valid `break` or `continue` node index with the node ID of its innermost enclosing loop.
 
+### Declarations in call arguments
+
+Use `var` or `val` in place of a writable argument to introduce a local on the successful path. A concrete parameter type, or a generic type fixed by other arguments, supplies the local type. Write `: T` when the call alone cannot determine it.
+
+```jvav
+fun positive(n: int, result: mut int): bool {
+    if (n <= 0) return false
+    result = n
+    return true
+}
+
+fun twice(n: int): int {
+    if (!positive(n, val value)) return 0
+    return value * 2
+}
+```
+
+- A direct Boolean call in `if` introduces the names in the true branch. A negated call introduces them in the `else` branch. For an early-exit guard without an `else`, the failure branch must end in `return`, `throw`, `break` or `continue`. The names then remain available in the enclosing block.
+- A direct call in `while` creates fresh bindings on each successful iteration. Compound conditions such as `a || read(val n)` are rejected. Use a nested condition for additional checks.
+- A standalone `void` call such as `fill(val answer)` introduces the name after normal return. A call returning a status code needs an existing variable and an explicit status check.
+- The destination must be a `mut` or `mut ref` parameter or a forwarding parameter inferred to require write access. A declaration supplies the writable reference implicitly. A reference-carrying adapter such as `hex(val n: int)` can pass it to a scanner. Existing variables still require `hex(ref n)`.
+- The callee may read a `mut` parameter before writing. Each attempt starts with zero for numbers and characters, false for Booleans, an empty string for `string`, or null for nullable and pointer types. Other types require an explicitly initialized variable. The callee decides what success means. A successful call that never writes leaves the initial value. The resulting `val` is read-only and `var` is mutable.
+
 ### Read-only extension properties
 
-A file-scope `val` with a receiver declares a computed property. Each read evaluates its receiver once and calls the getter. The receiver is available as `this`. A getter has no backing field and adds no storage to the receiver.
+A file-scope `val` with a receiver declares a computed property. Each read evaluates its receiver once and calls the getter. The receiver is available as `this`. Structure extensions borrow the receiver for the call and follow the same `view` and `mut` access inference as members. A getter has no backing field and adds no storage to the receiver.
 
 ```jvav
 struct Size { val width: int, val height: int }
@@ -330,7 +360,11 @@ Put a single pack last in each parameter list. [Expansion](../src/mamba/src/code
 
 For `items: view T...`, deduction maps each owning string to the corresponding string view. Other inferred argument types are unchanged. Explicit type arguments still specify their exact types. The normal view lifetime rules apply. The printing functions use this form to borrow text for the duration of a call.
 
-For `items: mut T...`, each element is a mutable borrow. The caller must supply distinct writable locations with the exact types expected after substitution. A loop over the pack or a forwarded expansion can update the original locations. For example, [`scan(input, count, enabled)`](../src/stdlib/README.md#generic-io) can write an integer and a Boolean in one call.
+For `items: mut T...`, each element is a mutable borrow. The caller must supply distinct writable locations with the exact types expected after substitution. A loop over the pack or a forwarded expansion can update the original locations.
+
+A bare function template parameter `x: T`, an omitted parameter type and each element of `items: T...` automatically forward their arguments. A wrapper can pass `items...` directly to another function. A writable argument needs a mutable borrow only if the instantiated body requires write access, including through another call. Explicit `view`, `mut`, `ref`, `mut ref` and `move` keep their existing meanings. Use `x: value T` or `items: value T...` for ordinary value passing. Concrete types and compound types such as `box<T>` retain their usual behavior.
+
+`is_literal(x)` is a compile-time Boolean. A literal keeps its origin across forwarding calls and pack expansions. An independent local variable or a computed constant has no literal origin. The [standard library scanner](../src/stdlib/io/scan.jvav) uses this distinction to match `"+"` in `scan(val a: int, "+", val b: int)` and read a field into a writable `string` argument.
 
 For a binary operator `op`, `(... op args)` folds left and `(args op ...)` folds right. Use `(initial op ... op args)` or `(args op ... op initial)` to supply an initial value. Empty packs produce the initial value. With no initial value, only `&&` and `||` accept an empty pack, yielding `true` and `false` respectively.
 
@@ -416,7 +450,7 @@ After all cross-file calls have been resolved, the analysis starts at global acc
 
 The [exception analysis](../src/mamba/src/code_analysis/binding/exceptions.cpp) runs after name and type binding. It starts each function with an empty set and revisits callers whenever the callee gains an exception. Each incremental revision starts over so removing a throw also updates callers whose source text has stayed the same. Read `function_symbol::exceptions` for the resulting set and `is_noexcept()` for the empty-set check. Use `function_body(file).flow_for(declaration)` to see the graph with unreachable handler edges removed.
 
-`throw` raises an enumeration value. Ordinary calls propagate exceptions automatically. The compiler computes the escaping values across recursive calls and removes those covered by handlers. An empty set implies `noexcept` even without a modifier. Writing `noexcept` checks this property at compile time. The boolean query `noexcept(expression)` checks the operand without running it.
+`throw` raises a payload-free enumeration value or rethrows an `exception` value. Ordinary calls propagate exceptions automatically. The compiler computes the escaping values across recursive calls and removes those covered by handlers. An empty set implies `noexcept` even without a modifier. Writing `noexcept` checks this property at compile time. The boolean query `noexcept(expression)` checks the operand without running it.
 
 ```jvav
 enum input_error { negative }
@@ -431,7 +465,7 @@ fun bounded(n: int): int {
 }
 ```
 
-`bounded` is inferred to be `noexcept`. A handler may also bind all values of one type with `catch (e: input_error)` or handle all remaining exceptions with `catch`. A value-producing block yields its final expression. An earlier `return`, `throw`, `break` or `continue` transfers control and contributes no value.
+`bounded` is inferred to be `noexcept`. A handler may also bind all values of one type with `catch (e: input_error)` or handle all remaining exceptions with `catch`. A final `catch (e)` is short for `catch (e: exception)`. It binds the remaining exception as a read-only value. Rethrowing it preserves the original type and member. A value-producing block yields its final expression. An earlier `return`, `throw`, `break` or `continue` transfers control and contributes no value.
 
 `try? check(n)` yields an `int?`. Use `?:` for a lazy default or `try!` to make failure a trap.
 
@@ -450,7 +484,7 @@ The allocation check is conservative across targets. It accounts for dynamic arr
 A `noreturn` function has a `void` result and no reachable normal exit. Exception handlers still receive thrown values. A standalone `nodiscard` call is an error unless written with `discard`. Ignoring a value from an explicitly `pure` function produces a warning. Both rules apply to loop updates too.
 
 ```jvav
-using byte = uint8
+using octet = byte
 distinct channel_id = uint64
 using percentage = int[0..100]
 
@@ -509,7 +543,7 @@ The language server reads these facts from the bound function symbol. Hover and 
 
 ### Aliases and named scalars
 
-`using byte = uint8` gives `uint8` another name. Values pass between `byte` and `uint8` in both directions without conversion. An alias may refer to a built-in type, a named type or another alias, including a qualified name from a different namespace. Alias chains must resolve to a type without cycling. Aliasing a distinct type preserves its identity. Aliasing a range preserves its bounds.
+`using octet = byte` gives `byte` another name. Values pass between `octet` and `byte` in both directions without conversion. An alias may refer to a built-in type, a named type or another alias, including a qualified name from a different namespace. Alias chains must resolve to a type without cycling. Aliasing a distinct type preserves its identity. Aliasing a range preserves its bounds.
 
 A distinct value has the size, alignment and representation of its underlying type. `channel_id(7)` constructs an ID and `id as uint64` extracts the number. Fields, arrays, optionals, borrows, pointers and function signatures retain the ID's type. In particular, `&id` points to a `channel_id` slot. Passing it to a function expecting `uint64*` would let that function bypass the explicit constructor and is rejected.
 

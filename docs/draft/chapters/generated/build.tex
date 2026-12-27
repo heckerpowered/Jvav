@@ -39,6 +39,7 @@ class project {
     var red_zone: bool
     var simd: bool
     var code_model: string
+    var allocation_failure: string
     var linker_script: string
     fun build_data(): string
     fun dependency(target: library)
@@ -64,6 +65,7 @@ class library {
     var red_zone: bool
     var simd: bool
     var code_model: string
+    var allocation_failure: string
     fun build_data(): string
     fun dependency(target: library)
     fun dependency(path: string)

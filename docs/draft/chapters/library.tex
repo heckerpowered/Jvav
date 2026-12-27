@@ -5,7 +5,7 @@
 
 \pnum Each listing describes declarations in its named namespace. Imports apply to that file. Function bodies and file-local state are omitted. A header without a body in a synopsis does not declare a foreign function unless marked \code{extern}. An extension performs the corresponding operation with its receiver as the first argument and evaluates the receiver once. Lookup uses its static type.
 
-\pnum The driver includes the sources for imported library namespaces and their dependencies before binding. Explicit input for a bundled namespace replaces the whole bundled namespace. Qualification alone does not request a module. The rules of \clause{basic.import} apply within the resulting compilation.
+\pnum The driver includes the sources for imported library namespaces and their dependencies before binding. Explicit input for a bundled namespace replaces the whole bundled namespace. Ordinary qualification alone does not request a module. An explicit global reference such as \code{::std.math.gcd} requests \code{std.math} and its dependencies without importing their short names. The rules of \clause{basic.import} apply within the resulting compilation.
 
 \note{As a general rule, the Jvav standard library excludes interfaces that parse strings at run time to determine how to perform an operation. The standard library will not provide format string interfaces, whether the strings are parsed at compile time or at run time. The Jvav language permits programs and third-party libraries to define and use format strings.}
 
@@ -48,7 +48,7 @@
 
 \pnum \code{min\_of} and \code{max\_of} retain the first extremum. Each subsequent element must support comparison and assignment to the accumulator. \code{sum} and \code{product} fold left. All four require a first argument and return its type. A pack of $n$ values takes $n-1$ comparisons or arithmetic operations. \code{all} and \code{any} combine evaluated arguments in order. Their empty results are true and false respectively.
 
-\pnum In \code{std.algorithm}, \code{sort} orders an indexed range in place with a heap. \code{partial\_sort} orders a prefix of the requested length, capped at the input length, containing the smallest elements. Neither preserves ties. \code{stable\_sort} and \code{sort\_by} on vectors preserve ties and use linear auxiliary storage. Key extraction occurs once per element in input order. Comparisons use \code{collection\_less}.
+\pnum In \code{std.algorithm}, \code{sort} orders an indexed range in place with \(O(n \log n)\) worst-case comparisons. \code{partial\_sort} orders a prefix of the requested length, capped at the input length, containing the smallest elements. Neither preserves ties. \code{stable\_sort} and \code{sort\_by} on vectors preserve ties and use linear auxiliary storage. Key extraction occurs once per element in input order. Comparisons use \code{collection\_less}.
 
 \pnum On ascending input, \code{lower\_bound} and \code{upper\_bound} return the positions before and after equivalent elements. \code{binary\_search} tests membership. \code{find} and \code{find\_if} return the length on failure. \code{unique} removes adjacent repetitions. Both \code{unique} and \code{remove\_if} shorten the vector and return the number removed. The free function \code{partition} puts matches first and returns their count.
 
@@ -99,6 +99,10 @@ struct point(val x: int, val y: int) {
 
 \pnum Each allocator counts elements of its storage type. A list allocates one node at a time. Tree and flat containers allocate arrays of nodes and entries respectively. Hash containers own separate entry and bucket allocators. A \code{bit\_set} uses the default allocator for 32-bit words. A \code{basic\_bit\_set<A>} accepts a word allocator of type \code{A}.
 
+\pnum For a positive request a container allocator shall provide fresh aligned storage, throw or terminate execution. Release shall not throw. If storage allocation fails with an exception, an insertion or reservation preserves the existing elements, their order and valid cursors. It releases any temporary storage. A moved argument stays consumed. These guarantees do not cover allocation of the container object itself.
+
+\pnum With \code{throwing\_allocator}, an unrepresentable capacity raises \code{allocation\_error.size\_overflow}. A hash container with this entry allocator uses \code{throwing\_allocator<usize>} for buckets unless a bucket allocator is specified. Otherwise the default bucket allocator is \code{allocator<usize>}.
+
 \clausebreak
 \pnum In \code{std.collections.sequence}, \code{range(first, end)} visits integers in the half-open interval from \code{first} to \code{end}. A vector's \code{as\_sequence()} retains the vector and records its version. Structural changes invalidate subsequent source access. Each call to \code{iterator()} starts an independent traversal. A filter may buffer one match during \code{has\_next()}. A map transforms an item when \code{next()} requests it. After yielding \code{n} items, \code{take(n)} stops reading its source. A trailing block selects the method on the receiver. For a sequence, \code{filter \{ it > 0 \}} and \code{map \{ it * 2 \}} store closures for traversal. The forms with an empty argument list have the same behavior. Calling \code{to\_vector()} collects the sequence immediately.
 
@@ -115,11 +119,17 @@ struct point(val x: int, val y: int) {
 
 \begin{draftclause}{Awaitable results and timers}{lib.async}
 
+\pnum Each call to \code{async\_iterator()} on an \code{async\_generator<T>} creates an independent traversal from copies of the original arguments. References still designate the same objects. Copies of one iterator share its position. The first call to \code{has\_next\_async()} starts the body. Repeated calls share a pending advance and report true while an element is buffered. Calling \code{next()} takes that element without advancing the body and traps if no element is buffered.
+
+\pnum Normal completion gives false for the current and subsequent checks. An unhandled exception in the producer fails the current and subsequent checks. Awaiting their results raises the same exception. A pending advance retains the iterator until it yields or finishes. Releasing the last iterator copy cleans up live locals, captured arguments and any buffered element, skipping ordinary statements after a suspended \code{yield}. Leaving a \code{for await} loop early releases the loop's copy.
+
 \pnum For an \code{awaitable<T>}, \code{done()} reports completion, including failure. Once complete, \code{result()} returns the stored value or raises the stored exception. A successful \code{awaitable<void>} supplies no value. Neither operation drives the event loop or consumes the result. Calling \code{result()} before completion traps.
 
 \pnum In \code{std.concurrency.async}, \code{sleep(milliseconds: int)} returns an \code{awaitable<void>}. A nonpositive delay completes synchronously. A positive delay uses elapsed milliseconds on a monotonic clock. Timer resolution and work on the same thread can delay resumption.
 
-\pnum Each input of \code{when\_all} and \code{when\_any} and the task argument of \code{wait\_for} and \code{wait\_until} undergo the conversion in \clause{stmt.async} before template deduction. Awaiting a duration awaits the result of \code{sleep} for that duration. Awaiting an event or a child process awaits the result of its \code{wait()} or \code{wait\_async()}, respectively.
+\pnum Each input of \code{when\_all} and \code{when\_any} and the task argument of \code{wait\_for} and \code{wait\_until} undergo the conversion in \clause{stmt.async} before template deduction. Awaiting a duration awaits the result of \code{sleep} for that duration. Awaiting an event or a process (\clause{lib.process}) awaits the result of its \code{wait()} or \code{wait\_async()}, respectively.
+
+\clausebreak
 
 \pnum \code{when\_all} accepts one or more handles of the same type \code{awaitable<T>}. It waits for every input. If any failed, awaiting the join raises the first exception in argument order. Otherwise the result is a \code{vector<T>} in argument order for non-\code{void} \code{T}, or \code{void} for \code{awaitable<void>} inputs.
 
@@ -129,6 +139,8 @@ struct point(val x: int, val y: int) {
 
 \pnum \code{wait\_for} accepts a task and a duration, a cancellation token or both. \code{wait\_until} accepts a monotonic deadline and an optional token. The wait supplies the task's outcome, raises \code{async\_error.timeout} on expiry or raises \code{async\_error.cancelled} on cancellation. Already satisfied conditions take priority in that order. The underlying task continues after timeout or cancellation.
 
+\clausebreak
+
 \pnum An \code{async\_queue<T>} buffers up to \code{capacity} values on one event loop. A capacity of zero raises \code{async\_error.invalid\_capacity}. A \code{push\_async} waits for space and appends one value. A \code{pop\_async} waits for a value and removes the oldest. Waiting producers and waiting consumers each proceed in call order. Pending pushes retain their arguments outside the buffer and do not contribute to \code{size()}.
 
 \pnum The optional token cancels a push or pop if cancellation is observed before transfer, even after wakeup. The operation raises \code{async\_error.cancelled} without transferring a value. Otherwise, after \code{close()}, pending and subsequent pushes raise \code{async\_error.closed}. Pops continue to remove buffered values, then raise \code{async\_error.closed} once the queue is empty. Repeated calls to \code{close()} have no effect.
@@ -136,6 +148,8 @@ struct point(val x: int, val y: int) {
 \pnum A queue contains the endpoints \code{sender} and \code{receiver}, in that order. Releasing the last sender has the effect of \code{close()}. Releasing the last receiver discards unread values and wakes waiting writers.
 
 \pnum An \code{async\_receiver<T>} implements \code{async\_iterable<T>}. Each cursor competes with other cursors and direct readers for the same values. A true result from awaiting \code{has\_next\_async()} reserves one value until \code{next()} takes it or the cursor is released. Checks on one cursor shall not overlap. Repeated checks preserve the reservation. A closed, drained queue yields false, ending the loop naturally.
+
+\clausebreak
 
 \begin{lstlisting}[language=Jvav]
 import std.concurrency.async
@@ -295,20 +309,39 @@ fun main(): int {
 
 \input{chapters/generated/format}
 
+\begin{draftclause}{Reading fields and matching literals}{lib.scan}
+
+\pnum In \code{std.io}, \code{scan}, \code{try\_scan} and \code{scan\_checked} process arguments in order on the given input device or, if omitted, standard input. A writable destination receives a field. A string or character literal of width eight matches its decoded bytes. The literal contributes no output and requires no writable storage (\clause{temp.pack}). The library identifies literals with \code{is\_literal} (\clause{temp.forward}). A writable \code{string} or \code{char8} variable forwarded through a template still receives a field.
+
+\pnum A nonempty literal can delimit the preceding field. The first matching byte after a complete field starts the literal. The scanner matches its remaining bytes exactly without backtracking. Leading ASCII whitespace is skipped before a literal unless its first byte is whitespace. An empty literal consumes nothing.
+
+\example{\code{scan(val a: int, "+", val b: int)} reads 12 and 34 from either \code{12+34} or \code{12 + 34}. The leading sign of an integer and a sign following a decimal exponent marker belong to the number.}
+
+\pnum A mismatch consumes the mismatched byte and reports invalid input. Exhaustion while matching reports end of input. Scanning stops at the first failure and retains earlier assignments. On failure \code{scan} throws a \code{scan\_error}, \code{try\_scan} returns false and \code{scan\_checked} returns a negative status. On success they return normally with no value, true and zero, respectively.
+\end{draftclause}
+
 \topic{Memory, termination and ordering}
 \lead{A span describes borrowed elements. The byte operations specify exactly which ranges they access. Fences order accesses in the calling thread.}
 
 \begin{draftclause}{Contiguous borrows}{lib.span}
 
-\pnum \code{span<T>(array)} covers a fixed array. \code{span<T>(p,n)} borrows \code{n} contiguous readable elements at \code{p}. Mutable elements also require writable storage. A null pointer is valid only for zero elements. The caller must establish the extent or guarantee it in \code{unsafe}. The source must outlive all uses, including copies and subspans.
+\pnum \code{span<T>(array)} covers a fixed array or a dynamic array of built-in numeric or boolean elements. For a dynamic array the span retains the full \code{usize} count. Rebinding the array variable leaves the borrowed range unchanged. \code{span<T>(p,n)} borrows \code{n} contiguous readable elements at \code{p}. Mutable elements also require writable storage. A null pointer is valid only for zero elements. The caller must establish the extent or guarantee it in \code{unsafe}. The source must outlive all uses, including copies and subspans.
 
 \pnum \code{span<T>} and \code{span<mut T>} allow writes. \code{span<view T>} allows reads only. \code{size()} returns \code{length}, \code{size\_bytes()} multiplies it by the element stride and \code{empty()} tests for zero. A \code{usize} subscript selects one element. \code{subspan(offset,count)} preserves permissions and requires $offset\le length$ and $count\le length-offset$. A known violation is ill-formed. Dynamic bounds failure traps. These operations take constant time and neither allocate nor free the elements.
+
+\pnum A span of \code{byte} or \code{uint8} may convert implicitly to a span of either element type. The address, length and lifetime restrictions of the source are preserved. The conversion may add read-only access but shall never remove it. The same access rules apply when constructing either span from a fixed array of either element type.
 
 \end{draftclause}
 
 \begin{draftclause}{Typed allocation}{lib.allocator}
 
-\pnum In \code{std.memory.allocator}, the default \code{allocator<T>} reserves storage for a nonempty type with a writable native pointer. The operation \code{allocate(n)} returns suitably aligned, uninitialized storage for \code{n} elements, or a null pointer for zero. Size overflow and allocation failure terminate execution.
+\pnum In \code{std.memory.allocator}, \code{default\_allocator<T>} denotes \code{allocator<T>} by default. A native product that selects propagation of allocation errors uses \code{throwing\_allocator<T>} instead. The choice applies to omitted container allocator arguments. Explicit allocator types retain their behavior. Allocation of the container object itself follows the product policy for class construction.
+
+\pnum The type \code{allocator<T>} reserves storage for a nonempty type with a writable native pointer. The operation \code{allocate(n)} returns suitably aligned, uninitialized storage for \code{n} elements, or a null pointer for zero. Size overflow and allocation failure terminate execution.
+
+\pnum The non-throwing operation \code{try\_allocate(n)} returns the same storage on success. It returns a null pointer for zero elements, size overflow or unavailable storage. A null result creates no obligation to release storage. For a positive count, establish that the result is non-null before accessing or releasing the storage.
+
+\pnum The operation \code{throwing\_allocator<T>().allocate(n)} returns a null pointer for zero and suitably aligned uninitialized storage on success. It throws \code{allocation\_error.size\_overflow} if the byte count is not representable and \code{allocation\_error.out\_of\_memory} if storage is unavailable. The same release rules apply.
 
 \pnum A read requires prior initialization of the selected element on every path reaching the read. After the last use and any required element destruction, release each nonempty allocation exactly once with \code{deallocate(p,n)} using the original pointer and element count. This operation does not destroy elements. A null pointer with count zero has no effect.
 

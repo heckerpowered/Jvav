@@ -34,7 +34,7 @@
 
 \pnum 即使实参为 \code{relaxed}，屏障函数仍是非纯函数。
 
-\note{屏障不会使普通访问具有原子性。通过共享对象建立线程间同步的规则尚待确定，见 \issue{O20}。}
+\note{屏障不会使普通访问具有原子性。并发内存模型提案规定屏障如何通过原子对象建立同步（\clause{thread.publish}），并将顺序一致的屏障与原子操作纳入同一全序（\clause{thread.sc}）。}
 \end{draftclause}
 
 \begin{draftclause}{原子值与原子引用}{atomics.values}
@@ -46,5 +46,7 @@
 \pnum 每次操作均以无锁方式原子访问整个字。\code{load} 读取，\code{store} 写入。\code{exchange} 替换该字并返回原值。强比较交换 \code{compare\_exchange} 返回观察到的值，当且仅当该值与期望值的每一位均相同时执行替换。比较不调用用户定义的相等运算符。五种读取并运算的操作只适用于整数类型，均返回原值。
 
 \pnum 默认顺序为 \code{sequentially\_consistent}。加载允许宽松、获取或顺序一致，存储允许宽松、释放或顺序一致。读改写允许 \clause{atomics.order} 中的所有顺序。比较失败时采用不强于成功顺序的加载顺序。只给出一个顺序时，失败顺序去除其中的释放语义。无效的常量顺序使程序非良构。无效的动态顺序在访问前终止执行。
+
+\note{原子读取能观察到哪些值，释放操作发布哪些效果，相关提案见 \clause{thread.atomic} 和 \clause{thread.publish}。}
 
 \end{draftclause}

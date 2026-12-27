@@ -5,7 +5,7 @@
 
 \pnum 每份概要描述所列命名空间中的声明。导入只作用于该文件。概要省略函数体及文件局部状态。省去函数体的签名仅在标有 \code{extern} 时表示外部函数。扩展函数以接收者为首个实参执行相应操作，接收者只求值一次，查找采用其静态类型。
 
-\pnum 驱动程序在绑定前纳入所导入的库命名空间及其依赖。显式输入若声明内置库的某个命名空间，就替代该命名空间的全部内置文件。单用限定名不会请求载入模块。所得编译单元集合遵循 \clause{basic.import}。
+\pnum 驱动程序在绑定前纳入所导入的库命名空间及其依赖。显式输入若声明内置库的某个命名空间，就替代该命名空间的全部内置文件。普通限定名不会请求载入模块。显式全局引用 \code{::std.math.gcd} 会请求载入 \code{std.math} 及其依赖，但不导入其中的短名。所得编译单元集合遵循 \clause{basic.import}。
 
 \note{Jvav 标准库原则上不支持在运行时解析字符串来指定操作规则的接口。标准库不会提供格式串接口，无论格式串在编译期还是运行期解析。Jvav 语言本身不禁止用户程序或第三方库定义和使用格式串。}
 
@@ -48,7 +48,7 @@
 
 \pnum \code{min\_of} 和 \code{max\_of} 保留首次出现的极值，后续元素须可比较并可赋给累加变量。\code{sum} 与 \code{product} 从左归约。四者均要求首个实参，返回其类型。对 $n$ 个值执行 $n-1$ 次比较或算术运算。\code{all} 与 \code{any} 按顺序合并已求值的实参，空包结果分别为真和假。
 
-\pnum 在 \code{std.algorithm} 中，\code{sort} 对可索引范围原地进行堆排序。\code{partial\_sort} 将最小的若干元素按升序排列在开头，个数取请求长度与输入长度中的较小者。两者均不保证稳定性。对向量的 \code{stable\_sort} 和 \code{sort\_by} 保持等价元素的相对次序并使用线性辅助空间。按输入次序对每项提取一次键。比较使用 \code{collection\_less}。
+\pnum 在 \code{std.algorithm} 中，\code{sort} 对可索引范围进行原地排序，最坏情况下的比较次数为 \(O(n \log n)\)。\code{partial\_sort} 将最小的若干元素按升序排列在开头，个数取请求长度与输入长度中的较小者。两者均不保证稳定性。对向量的 \code{stable\_sort} 和 \code{sort\_by} 保持等价元素的相对次序并使用线性辅助空间。按输入次序对每项提取一次键。比较使用 \code{collection\_less}。
 
 \pnum 对升序输入，\code{lower\_bound} 和 \code{upper\_bound} 分别返回等价元素之前和之后的位置。\code{binary\_search} 判断是否存在等价元素。\code{find} 和 \code{find\_if} 未找到时返回范围长度。\code{unique} 移除相邻重复项。它与 \code{remove\_if} 均缩短向量并返回移除个数。自由函数 \code{partition} 将匹配项移到前面并返回匹配个数。
 
@@ -99,6 +99,10 @@ struct point(val x: int, val y: int) {
 
 \pnum 每个分配器按其存储类型的元素个数分配空间。链表每次分配一个节点。树和有序数组分别批量分配节点和条目。哈希容器分别持有条目和桶数组的分配器。\code{bit\_set} 使用默认分配器存储 32 位字。\code{basic\_bit\_set<A>} 接受类型为 \code{A} 的字分配器。
 
+\pnum 对正数请求，容器分配器须提供一块满足对齐要求的新存储、抛出异常或终止执行。释放操作不得抛出异常。插入或预留空间时若分配存储抛出异常，原有元素、顺序和有效游标保持不变，临时存储会被释放。已移动的实参仍处于移出后的状态。这些保证不涵盖容器对象自身的分配。
+
+\pnum 使用 \code{throwing\_allocator} 时，容量无法表示会抛出 \code{allocation\_error.size\_overflow}。哈希容器的条目使用此分配器时，若未指定桶分配器，桶数组使用 \code{throwing\_allocator<usize>}。其他情况下桶分配器默认为 \code{allocator<usize>}。
+
 \clausebreak
 \pnum 在 \code{std.collections.sequence} 中，\code{range(first, end)} 从 \code{first} 开始递增遍历整数，不含 \code{end}。向量的 \code{as\_sequence()} 保留向量并记录其版本。结构修改会使后续对源的访问失效。每次调用 \code{iterator()} 都会开始一次独立遍历。筛选游标可在 \code{has\_next()} 中预读并缓存一个匹配项。映射游标在 \code{next()} 请求元素时执行变换。\code{take(n)} 产出 \code{n} 个元素后停止读取源。带尾随块的调用根据接收者类型选择方法。序列的 \code{filter \{ it > 0 \}} 和 \code{map \{ it * 2 \}} 保存闭包，遍历时才执行。保留空实参列表的写法具有相同行为。\code{to\_vector()} 立即遍历序列并收集结果。
 
@@ -115,11 +119,17 @@ struct point(val x: int, val y: int) {
 
 \begin{draftclause}{异步结果与定时器}{lib.async}
 
+\pnum 对 \code{async\_generator<T>} 的每次 \code{async\_iterator()} 调用都用初始实参的副本建立独立的遍历。引用仍指向原对象。同一迭代器的副本共享进度。首次调用 \code{has\_next\_async()} 启动函数体。推进尚未完成时，重复调用共享同一次推进。已有缓冲元素时，检查始终得到真。\code{next()} 要求已有缓冲元素，取走该元素且不推进函数体，否则触发陷阱。
+
+\pnum 正常结束后，当前及后续检查均得到假。生成器中未处理的异常使当前及后续检查失败，等待检查结果时抛出同一异常。尚未完成的推进保留迭代器，直到产生元素或结束。最后一份迭代器释放时，清理仍存活的局部变量、捕获的实参及缓冲元素，跳过挂起的 \code{yield} 之后的普通语句。提前退出 \code{for await} 会释放循环持有的那一份迭代器。
+
 \pnum 对于 \code{awaitable<T>}，\code{done()} 表示任务是否已经完成，包括失败的情形。任务完成后，\code{result()} 返回保存的结果或抛出保存的异常。\code{awaitable<void>} 成功完成时不产生值。两项操作均不驱动事件循环，也不消耗结果。任务完成前调用 \code{result()} 会触发陷阱。
 
 \pnum 在 \code{std.concurrency.async} 中，\code{sleep(milliseconds: int)} 返回 \code{awaitable<void>}。非正延时同步完成。正延时以单调时钟经过的毫秒数计量。定时器分辨率和同一线程上的其他工作可能推迟恢复执行的时间。
 
-\pnum \code{when\_all} 和 \code{when\_any} 的每个输入以及 \code{wait\_for} 和 \code{wait\_until} 的任务实参在模板推导前按 \clause{stmt.async} 转换。等待时长等价于调用 \code{sleep} 并等待结果，等待事件等价于等待其 \code{wait()} 返回的任务，等待子进程等价于等待其 \code{wait\_async()} 返回的任务。
+\pnum \code{when\_all} 和 \code{when\_any} 的每个输入以及 \code{wait\_for} 和 \code{wait\_until} 的任务实参在模板推导前按 \clause{stmt.async} 转换。等待时长等价于调用 \code{sleep} 并等待结果，等待事件等价于等待其 \code{wait()} 返回的任务，等待进程（\clause{lib.process}）等价于等待其 \code{wait\_async()} 返回的任务。
+
+\clausebreak
 
 \pnum \code{when\_all} 接受一个或多个类型相同的 \code{awaitable<T>} 句柄，等待所有输入完成。若有输入失败，等待合并结果时按实参顺序抛出第一个异常。全部成功时，若 \code{T} 非 \code{void}，结果为按实参顺序排列的 \code{vector<T>}。若输入均为 \code{awaitable<void>}，结果为 \code{void}。
 
@@ -129,6 +139,8 @@ struct point(val x: int, val y: int) {
 
 \pnum \code{wait\_for} 接受任务以及时长、取消令牌或两者。\code{wait\_until} 接受任务、单调时钟截止点和可选的取消令牌。等待返回任务的结果或传播其异常，超时时抛出 \code{async\_error.timeout}，收到取消请求时抛出 \code{async\_error.cancelled}。调用时已有多个条件满足的，按上述顺序选择。超时或取消等待后，原任务继续执行。
 
+\clausebreak
+
 \pnum \code{async\_queue<T>} 在同一事件循环中最多缓冲 \code{capacity} 个元素。容量为零时抛出 \code{async\_error.invalid\_capacity}。\code{push\_async} 等待空位并向队尾写入一个元素。\code{pop\_async} 等待并取出最早入队的元素。等待写入的任务之间、等待读取的任务之间各自按调用顺序执行。等待写入的任务保留自己的实参，该值不计入 \code{size()}。
 
 \pnum 写入或读取可接受取消令牌。若在传递元素前观察到取消请求，即使已经被唤醒，操作也抛出 \code{async\_error.cancelled}，不传递元素。未取消的操作遵循以下关闭规则。调用 \code{close()} 后，等待中和后续的写入均抛出 \code{async\_error.closed}。读取仍可取出已入队的元素，队列变空后读取抛出 \code{async\_error.closed}。重复关闭无额外效果。
@@ -136,6 +148,8 @@ struct point(val x: int, val y: int) {
 \pnum 队列按顺序包含 \code{sender} 和 \code{receiver} 两个端点。释放最后一份发送端与调用 \code{close()} 等效。释放最后一份接收端会丢弃未读元素并唤醒等待的写入者。
 
 \pnum \code{async\_receiver<T>} 实现 \code{async\_iterable<T>}。每个迭代器与其他迭代器及直接读取者竞争同一队列的元素。等待 \code{has\_next\_async()} 成功得到真时，为本迭代器保留一个元素，直到 \code{next()} 取走它或迭代器被释放。同一迭代器上的检查不得重叠。重复检查不会多取元素。队列关闭且读空时，检查得到假，循环自然结束。
+
+\clausebreak
 
 \begin{lstlisting}[language=Jvav]
 import std.concurrency.async
@@ -295,20 +309,39 @@ fun main(): int {
 
 \input{chapters/generated/format}
 
+\begin{draftclause}{读取字段与匹配字面量}{lib.scan}
+
+\pnum 在 \code{std.io} 中，\code{scan}、\code{try\_scan} 和 \code{scan\_checked} 按实参顺序处理指定输入设备中的数据。省略设备时使用标准输入。可写目标接收字段。码元宽度为八位的字符串或字符字面量按解码后的字节匹配。字面量不接收输出，无须提供可写存储（\clause{temp.pack}）。标准库通过 \code{is\_literal}（\clause{temp.forward}）识别字面量。通过模板转发的可写 \code{string} 或 \code{char8} 变量仍接收字段。
+
+\pnum 非空字面量可以分隔前一个字段。字段完整后，第一个与字面量首字节相同的字节开始匹配。随后逐字节精确匹配，不回溯。若字面量不以空白开头，则匹配前跳过 ASCII 空白。空字面量不消耗输入。
+
+\example{\code{scan(val a: int, "+", val b: int)} 从 \code{12+34} 和 \code{12 + 34} 中均读出 12 和 34。整数开头的正负号以及十进制浮点数指数标记后的正负号属于数值。}
+
+\pnum 匹配失败时消耗不匹配的字节并报告输入无效。匹配过程中输入耗尽则报告输入结束。扫描在首次失败时停止，保留此前的赋值。失败时，\code{scan} 抛出 \code{scan\_error}，\code{try\_scan} 返回假，\code{scan\_checked} 返回负状态码。成功时三者分别正常返回且不产生值、返回真和返回零。
+\end{draftclause}
+
 \topic{内存、终止与顺序}
 \lead{跨度描述借用的元素。字节操作规定访问的确切范围。屏障约束调用线程中的访问顺序。}
 
 \begin{draftclause}{连续存储借用}{lib.span}
 
-\pnum \code{span<T>(array)} 覆盖定长数组。\code{span<T>(p,n)} 从 \code{p} 起借用连续的 \code{n} 个可读元素。可变元素还要求可写存储。仅当元素数为零时可用空指针。调用方须证明范围或在 \code{unsafe} 中保证其有效。来源须在所有使用期间存活，包括副本及子跨度的使用。
+\pnum \code{span<T>(array)} 覆盖定长数组，或元素为内置数值或布尔类型的动态数组。对动态数组，跨度保留原数组的完整 \code{usize} 元素个数，重新绑定数组变量不会改变已借用的范围。\code{span<T>(p,n)} 从 \code{p} 起借用连续的 \code{n} 个可读元素。可变元素还要求可写存储。仅当元素数为零时可用空指针。调用方须证明范围或在 \code{unsafe} 中保证其有效。来源须在所有使用期间存活，包括副本及子跨度的使用。
 
 \pnum \code{span<T>} 和 \code{span<mut T>} 允许写入，\code{span<view T>} 只允许读取。\code{size()} 返回 \code{length}，\code{size\_bytes()} 将其乘以元素步长，\code{empty()} 判断是否为零。\code{usize} 下标选取单个元素。\code{subspan(offset,count)} 保留权限，要求 $offset\le length$ 且 $count\le length-offset$。已知越界非良构，动态越界触发陷阱。这些操作耗时常数，不分配或释放元素。
+
+\pnum 元素类型为 \code{byte} 或 \code{uint8} 的跨度值可隐式转换为这两种元素类型的跨度，保留地址、长度和源存储的生存期限制。转换可增加只读限制，不得移除。用任一元素类型的定长数组构造跨度时适用相同的访问规则。
 
 \end{draftclause}
 
 \begin{draftclause}{类型化分配}{lib.allocator}
 
-\pnum 在 \code{std.memory.allocator} 中，默认的 \code{allocator<T>} 为支持可写原生指针的非空类型保留存储。\code{allocate(n)} 返回能容纳 \code{n} 个元素、满足对齐要求的未初始化存储。个数为零时返回空指针。大小溢出或分配失败会终止程序。
+\pnum 在 \code{std.memory.allocator} 中，\code{default\_allocator<T>} 默认指代 \code{allocator<T>}。原生产物选择传播分配错误时，该别名指代 \code{throwing\_allocator<T>}。这一选择适用于省略分配器类型实参的容器。显式指定的分配器保持自身的失败行为。容器对象本身的分配遵循该产物的类构造策略。
+
+\pnum \code{allocator<T>} 为支持可写原生指针的非空类型保留存储。\code{allocate(n)} 返回能容纳 \code{n} 个元素、满足对齐要求的未初始化存储。个数为零时返回空指针。大小溢出或分配失败会终止程序。
+
+\pnum \code{try\_allocate(n)} 不抛出异常，成功时返回的存储满足相同要求。个数为零、大小溢出或无法取得存储时返回空指针。返回空指针时无须释放存储。个数为正时，在访问或释放存储前须确认结果非空。
+
+\pnum \code{throwing\_allocator<T>().allocate(n)} 在个数为零时返回空指针，成功时返回满足对齐要求的未初始化存储。字节数无法表示时抛出 \code{allocation\_error.size\_overflow}，无法取得存储时抛出 \code{allocation\_error.out\_of\_memory}。释放规则与 \code{allocator<T>} 相同。
 
 \pnum 读取元素前，每条到达读取处的路径都必须已初始化该元素。最后一次使用并完成必要的元素析构后，每次非空分配都须用原始指针和元素个数调用 \code{deallocate(p,n)}，恰好释放一次。该操作不析构元素。传入空指针且个数为零时无副作用。
 

@@ -105,6 +105,8 @@ val first = &bytes[0]
 
 \pnum Simple assignment skips the getter. Compound assignment, increment and decrement evaluate the receiver once, read once and write once. A property access does not designate addressable storage. For direct storage mappings with \code{at}, see \clause{storage.bits}.
 
+\example{For the following declaration, \code{m.reading = -1} stores zero. A subsequent read of \code{m.reading} yields zero. The initializer in \code{val x = (m.reading = -1)} is ill-formed (\clause{expr.assign}).}
+
 \begin{lstlisting}[language=Jvav]
 struct meter {
     var reading: int = 0
@@ -291,5 +293,7 @@ unsafe {
 \pnum \code{size()} and \code{byte\_size()} return \code{usize} counts of code units and bytes. Both and \code{empty()} take constant time. \code{s[i]} reads one unit at a proven in-range \code{usize} index, even inside a multibyte scalar. \code{is\_boundary(i)} accepts scalar boundaries including the end and rejects out-of-range positions.
 
 \pnum \code{slice(first,end)} borrows the half-open interval between ordered scalar boundaries. An invalid constant slice is ill-formed and an invalid dynamic slice traps. Equality compares exact units, including zero. Concatenation produces an owner. Operands must use the same encoding. No normalization or implicit transcoding occurs.
+
+\pnum With \code{std.memory} available, \code{s.as\_bytes()} borrows the encoded storage of \code{s} as a \code{span<view byte>} of length \code{s.byte\_size()}. Multibyte code units use native byte order. The operation neither transcodes the text nor appends a terminator. The storage shall remain valid and unchanged throughout the borrow.
 
 \end{draftclause}

@@ -30,7 +30,7 @@ fun max<T>(a: T, b: T): T {
 
 \pnum 推导前，按主模板的函数形参名和默认值匹配函数实参（\clause{expr.args}）。省略的函数实参不参与类型推导。专用化不改变调用处使用的形参名和默认值。
 
-\pnum 在调用中，紧接被调用名字的 \code{<} 开始一个非空模板实参列表，条件是与它配对的 \code{>} 后的下一个词法单元是 \code{(}。括号内的比较符不参与配对。在概念应用 \code{C<T>} 中，右尖括号可直接结束表达式。其他情形按运算符解析。值实参中的尖括号比较必须加圆括号。
+\pnum 在调用中，紧接被调用名字的 \code{<} 开始一个非空模板实参列表，条件是与它配对的 \code{>} 后的下一个词法单元是 \code{(}，或是与 \code{>} 同行、引入尾随闭包的 \code{\{}。例如 \code{f<int> \{ work() \}} 省略了空实参列表。括号内的比较符不参与配对。在概念应用 \code{C<T>} 中，右尖括号可直接结束表达式。其他情形按运算符解析。值实参中的尖括号比较必须加圆括号。
 
 \pnum 先查找主模板。显式实参从左到右对应主模板形参的一个前缀。类型实参在调用处查找。值实参必须在实例化前求得常量，并按 \clause{types.general} 转换为所声明的类型。转换后的值参与匹配。实参过多、种类不符或转换失败均使程序非良构。
 
@@ -45,6 +45,25 @@ fun max<T>(a: T, b: T): T {
 \example{若 \code{zero<T>()} 返回 \code{T}，\code{pass<T>(x: T)} 返回 \code{T}，则在 \code{val n: int = pass(zero())} 中，两次调用均推导出 \code{T = int}。若没有其他约束，\code{val n = zero()} 非良构。}
 
 \example{\code{max(1, 2)} 推导出 \code{int}。\code{max(1, 2.0)} 的两次推导冲突。\code{max<double>(1, 2.0)} 已指定类型，选定定义后将 1 转换为 \code{double}。}
+\end{draftclause}
+
+\begin{draftclause}{模板形参的自动转发}{temp.forward}
+
+\pnum 函数模板的形参类型直接写成该函数的类型形参 \code{T}，且未指定传递方式时，\code{x: T} 自动转发实参。省略类型引入的形参和 \code{args: T...} 的每个元素独立适用此规则。具体类型、\code{T*}、\code{box<T>} 及仅由外围类型确定的形参沿用普通传参规则。
+
+\pnum 直接使用转发形参时，保留实参的存储来源、访问权限和值类别。实参只求值一次。括号、逐项遍历和包展开保留来源。独立的局部值、产生新值的转换和省略实参时使用的默认值均不转发原存储。转发不延长生存期，也不隐式移动对象（\clause{access.move}）。
+
+\pnum 对普通同步调用，在丢弃未选中的编译期分支后，按每个形参的用途确定借用权限。赋值、取得可写地址、返回可写引用或传给要求可写访问的形参或接收者，都要求可写存储。要求沿转发调用传递。无写入要求的递归环只需读取权限。每个借用仍须满足类型、权限和不重叠要求。调用中声明的输出变量须对应最终要求可写访问的形参。
+
+\pnum \code{x: value T} 和 \code{args: value T...} 按普通值传递（\clause{access.param}）。\code{value} 在此处为上下文关键字。显式的 \code{view}、\code{mut}、\code{ref}、\code{mut ref} 和 \code{move} 仍按各自的规则传参。构造函数、可挂起函数和常量求值的借用限制仍然适用。
+
+\pnum 内建表达式 \code{is\_literal(e)} 在编译期产生 \code{bool}，不对操作数执行运行时求值。若 \code{e} 是字面量或经自动转发保留了字面量来源，结果为 \code{true}。用字面量初始化的变量、普通按值形参及可折叠的计算结果均不因此成为字面量。
+
+\begin{lstlisting}[language=Jvav]
+fun relay<T...>(args: T...) { scan(args...) }
+fun literal<T>(x: T): bool = is_literal(x)
+\end{lstlisting}
+\example{\code{relay(val a: int, "+", val b: int)} 转发两个可写目标和一个字面量。\code{literal("+")} 返回 \code{true}。若 \code{var s = "+"}，则 \code{literal(s)} 返回 \code{false}。}
 \end{draftclause}
 
 \clearpage
@@ -202,7 +221,7 @@ fun read_number(r: reader<int>): double = r.read_as<double>()
 
 \pnum 实现接口方法和重写虚方法须写 \code{override}。\code{final override} 禁止进一步重写。方法不得隐藏同签名的非虚方法。不同签名的重载与继承的重载共同参与查找。字段不可重写。
 
-\pnum 重写须保留形参数量、顺序和传递方式。类型可按 \clause{class.variance} 变化。同一重写可同时满足多个虚方法声明，须分别满足每一个声明的要求。
+\pnum 重写须保留形参数量、顺序和传递方式。代入所属类型的模板实参后，对应形参的类型须相同。返回类型允许协变（\clause{class.variance}）。同一重写可同时满足多个虚方法声明，须分别满足每一个声明的要求。
 
 \pnum 接收者的静态类型决定重载集、实参名称和默认值。重写声明可更改形参名，继承默认值且不得重新声明默认值。继承的默认值冲突见 \issue{O21}。虚分派在实参绑定后选择实现，不重新进行重载决议。
 
@@ -215,11 +234,11 @@ class animal {
     virtual fun eat(greens: vegetable) {}
 }
 class dog : animal() {
-    override fun eat(item: food) {}
+    override fun eat(item: meat) {}
 }
 \end{lstlisting}
 
-\example{给定 \code{val d = dog()} 和 \code{val a: animal = d}，调用 \code{a.eat(portion: meat())}、\code{a.eat(greens: vegetable())} 和 \code{d.eat(item: food())} 均执行 \code{dog.eat}。}
+\example{给定 \code{val d = dog()} 和 \code{val a: animal = d}，调用 \code{a.eat(portion: meat())} 和 \code{d.eat(item: meat())} 均执行 \code{dog.eat}。\code{a.eat(greens: vegetable())} 执行继承的重载。若另行声明 \code{eat(item: food)}，它将引入独立的重载。给它标注 \code{override} 则非良构。}
 
 \clausebreak
 \pnum 重写须保留可见范围及 \code{pure}、\code{view}、\code{noexcept} 保证，不得扩大逃逸异常集合。重写继承每个被重写声明的契约。可放宽前置条件，加强后置条件。实现须满足全部继承的保证，包括返回借用的来源限制。
@@ -231,7 +250,7 @@ class dog : animal() {
 
 \pnum 若 \code{D} 到 \code{B} 有安全的引用转换，\code{producer<out T>} 允许 \code{producer<D>} 转为 \code{producer<B>}，\code{consumer<in T>} 允许 \code{consumer<B>} 转为 \code{consumer<D>}。每个实参须分别满足其方向要求。对象的完整类型身份保留。
 
-\pnum 函数替代和方法重写允许更宽的形参类型和更窄的结果类型。相应方向上须有安全的子类型转换。\code{mut ref} 目标的类型须一致。切片、数值转换和用户定义转换均不能建立变体关系。
+\pnum 用一个函数值替代另一个函数值时，形参类型可更宽，返回类型可更窄。方法重写时返回类型可更窄，形参类型须保持不变（\clause{class.override}）。每项允许的变化在相应方向上须有安全的子类型转换。\code{mut ref} 目标的类型须一致。切片、数值转换和用户定义转换均不能建立变体关系。
 \end{draftclause}
 
 \begin{draftclause}{object 的值与借用}{types.object}
@@ -257,7 +276,7 @@ fun read_int(x: view object): int = (x as? int) ?: 0
 
 \pnum 类型身份由所属包、模块、声明和包含值实参的完整模板实参决定。同一实例跨模块使用时，\code{is}、\code{as} 和 \code{as?} 的判断须一致。独立声明的名称或布局相同不能使其成为同一类型。互操作须有兼容的二进制接口。
 
-\pnum \code{object*} 指向可取得载荷类型的 \code{object} 存储。\code{void*} 保存无类型地址。两者均占一个指针大小。二者之间的双向转换都须在 \code{unsafe} 中显式进行。地址、所存类型、权限和生存期保持不变。
+\pnum \code{object*} 指向可取得载荷类型的 \code{object} 存储。\code{void*} 保存无类型地址。两者均占一个指针大小。双向转换均须显式进行。仅形成指针值无需 \code{unsafe}，通过指针访问存储遵循 \clause{storage.safety}。地址、所存类型、权限和生存期保持不变。
 
 \pnum 通过转换所得 \code{object*} 访问时须有有效且正确对齐的 \code{object} 存储。经 \code{void*} 转换地址不能创建该存储或补充缺失的类型信息（\clause{storage.access}）。
 
@@ -265,11 +284,9 @@ fun read_int(x: view object): int = (x as? int) ?: 0
 fun round_trip(): bool {
     var value: object = 42
     val p: object* = &value
-    unsafe {
-        val raw = p as void*
-        val restored = raw as object*
-        return (*restored) is int
-    }
+    val raw = p as void*
+    val restored = raw as object*
+    unsafe { return (*restored) is int }
 }
 \end{lstlisting}
 \end{draftclause}
@@ -281,7 +298,7 @@ fun round_trip(): bool {
 
 \pnum 检查替换后的签名、函数体及调用。运算符、转换、返回路径、纯度和常量求值分别遵循普通函数的规则。替换失败或所选定义非良构时，调用非良构。不得退回其他定义。未实例化的函数体不要求其运算对所有类型均有效。
 
-\pnum 同一主模板族与相同的有序模板实参列表确定同一个函数实例。类型按类型身份比较，值按转换后的值比较。显式指定或推导、调用所在的文件及运行时实参均不影响实例身份。
+\pnum 同一主模板族、有序模板实参列表和各转发形参的来源类别（\clause{temp.forward}）共同确定函数实例。类型按类型身份比较，值模板实参按转换后的值比较。显式指定或推导、调用所在的文件、实参地址及运行时数据均不影响实例身份。相同类型的不同字符串字面量可共用一个实例。
 
 \pnum 实例的签名在检查其函数体前可用。递归调用可指称同一实例。需要不同实参列表时，重新进行专用化选择。实现必须说明实例化的资源限制，并在超过限制时给出诊断。编译期求值的限制另见 \clause{expr.constant}。
 \end{draftclause}
@@ -349,7 +366,7 @@ fun first(p: Pair<int, double>): int = p.first
 \clearpage
 \begin{draftclause}{参数包、展开与遍历}{temp.pack}
 
-\pnum 模板模式列表的末项可以用 \code{T...} 声明类型形参包，或用 \code{N: int...} 声明值形参包。包可以为空。函数形参列表的末项 \code{args: T...} 为类型包的每一项声明一个独立形参。省略类型实参时按对应函数实参逐项推导，保留顺序和重复项。显式给出的类型前缀只约束对应位置。
+\pnum 模板模式列表的末项可以用 \code{T...} 声明类型形参包，或用 \code{N: int...} 声明值形参包。包可以为空。函数形参列表的末项 \code{args: T...} 为类型包的每一项声明一个独立形参。省略类型实参时按对应函数实参逐项推导，保留顺序和重复项。显式给出的类型前缀只约束对应位置。每个元素独立转发其来源（\clause{temp.forward}）。
 
 \pnum \code{args: view T...} 中每个形参按 \clause{access.view} 借用。指针保留对所指对象的访问权限。借用地址的副本的生存期不得超出允许的来源。
 
@@ -447,6 +464,10 @@ fun print_fields<T>(obj: view T) {
 \pnum 注解给声明附加一个有类型的常量。\code{annotation struct} 必须有主构造函数，字段只能是公开的 \code{val}，不能有类型参数或结构体主体。空参数列表声明标记注解。
 
 \pnum 每组注解用方括号括起，写在所修饰的声明或参数之前。注解用可带限定的名字指明类型，按 \clause{expr.args} 提供常量实参。省略实参列表等同于传入零个实参。各组内及组间的注解均保留源码顺序。只有定义时标有 \code{[repeatable]} 的注解类型才可在同一声明上重复出现。
+
+\pnum 内置注解 \code{[primitive]} 不接受实参，可用于顶层函数或命名空间指令。标在命名空间上时，它适用于本次编译中直接属于该命名空间的所有顶层函数，包括其他文件中的声明，不传递到子命名空间。该注解只影响编辑器的候选推荐，不改变可见性、重载决议、调用约定或代码生成，也不产生可反射的注解实例。
+
+\note{编辑器默认不为原语函数推荐自动导入。直接导入其命名空间后，或显式输入 \code{::} 和命名空间路径时，编辑器可列出这些函数。若同名重载中有普通函数，仍可推荐该名字。}
 
 \begin{lstlisting}[language=Jvav]
 annotation struct route(val path: string, val method: string = "GET")

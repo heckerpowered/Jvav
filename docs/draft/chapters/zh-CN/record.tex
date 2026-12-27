@@ -13,7 +13,7 @@
 
 \question{O05}{模块与初始化}{导入如何使公开名字跨模块可见？入口点由什么决定？在初始化式执行前读取变量会发生什么？}
 \question{O06}{声明}{还需要哪些值类别？根据 \clause{access.param.mut}，转换后的哪些实参可保留可写权限？}
-\question{O07}{求值顺序}{除 \clause{expr.args} 规定的调用顺序外，操作数和赋值目标按何种顺序求值？转移的计算与应用之间有怎样的先后关系？}
+\question{O07}{求值顺序}{除 \clause{expr.args} 和 \clause{expr.assign} 已有规定外，其他操作数按何种顺序求值？转移的计算与应用之间有怎样的先后关系？}
 \question{O08}{副作用}{\code{transition fun} 如何约束调用？内存分配、可变借用、间接调用和请求延迟计算的结果如何影响所在函数的纯度？}
 \end{draftclause}
 
@@ -44,7 +44,7 @@
 \question{O17}{捕获与请求}{在 \code{defer combine(first(), second())} 中，哪些调用发生在创建时？什么操作触发请求？嵌套的延迟计算如何交互？结果能保留哪些借用？}
 \question{O18}{延迟转移}{何时确定根对象、输入状态及根对象的沿革？请求、复用缓存结果、重放以及期间的写入如何影响这些选择？}
 \question{O19}{上下文解析}{哪些提供方在作用域内？覆盖如何影响优先级？如何处理提供方缺失、歧义和间接调用？上下文形参能否传递写权限？如何声明该权限？}
-\question{O20}{并发}{循环的各次迭代或多个转移在何种条件下可以并行执行？哪些操作使线程同步？内存访问如何排序？什么情形构成数据竞争？提交何时可见？互斥锁何时必须交给等待中的线程？交接顺序有何要求（\clause{thread.lock.retention}）？}
+\question{O20}{并发}{各实现至少须支持哪些推理规则来完成 \clause{thread.proof} 的判定？混用较弱顺序时，如何约束因果关系以及顺序一致操作与屏障的全序（\clause{thread.atomic}、\clause{thread.sc}）？各同步操作应提供哪些进展和交接保证（\clause{thread.progress}）？}
 \end{draftclause}
 
 \begin{draftclause}{语言与平台接口}{open.platform}
@@ -100,7 +100,9 @@
 
 \pnum 第 \ref{topic:25} 节提出目标架构契约、指令编码、直接调用指令（\clause{arch.call}）以及函数间调用的规则（\clause{arch.abi}、\clause{arch.linkage}）。
 
-\pnum 第 \ref{topic:18}–\ref{topic:24} 节讨论锁保留、状态转移、延迟求值、上下文形参和值表示。第 \ref{topic:28}–\ref{topic:30} 节保留 J0001 的问题标识符。
+\pnum 第 \ref{topic:18}–\ref{topic:24} 节讨论并发、状态转移、延迟求值、上下文形参和值表示。第 \ref{topic:28}–\ref{topic:30} 节保留 J0001 的问题标识符。
+
+\pnum 并发内存模型定义了数据竞争和同步（\clause{thread.race}、\clause{thread.sync}）。跨线程访问检查区分已证明合法、未知和已证明违规三种结果（\clause{thread.proof}）。
 
 \pnum 锁保留提案允许线程在两个相邻临界区之间持续持有互斥锁，两个锁凭证的生存期均不延长（\clause{thread.lock.retention}）。
 \end{draftclause}

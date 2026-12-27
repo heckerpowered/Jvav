@@ -6,12 +6,14 @@
 \pnum The symbol \code{name} denotes an identifier. See \clause{basic.import} for lookup.
 
 \begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
-unit       = { ";" } [ "namespace" path { ";" } ]
+unit       = { ";" } [ [ primitive ] "namespace" path { ";" } ]
              { ( "import" importSpec | link ) { ";" } }
              { global | action | ";" }
-importSpec = path | "C" string [ link ] | "cpp" ( string | "<" headerName ">" )
+importSpec = path | "C" string [ link ]
+           | ( "cpp" | "objc" ) ( string | "<" headerName ">" )
 link       = "link" string
 path       = name { "." name }
+primitive  = "[" "primitive" [ "(" ")" ] "]"
 global     = { group } [ visibility ] ( function | enum | record
                                       | annotationDecl | interfaceDecl )
            | { group } [ "private" ] binding
@@ -25,8 +27,8 @@ variant    = name [ "(" payload ")" ] [ "{" { method | ";" } "}" ]
 payload    = type | fieldParam { "," fieldParam } [ "," ]
 fieldParam = name typeClause
 visibility = "public" | "private"
-function   = { specifier } ( header | opHeader ) [ constraint ] { contract }
-             definition
+function   = { specifier | "view" | "mut" } ( header | opHeader )
+             [ constraint ] { contract } definition
 definition = block | "=" ( expression | "default" )
 specifier  = inlining | "pure" | "noexcept" | "constexpr" | "consteval"
            | "noalloc" | "isolated" | "noreturn" | "nodiscard" | "unsafe"
@@ -46,7 +48,7 @@ header     = "fun" [ receiver "." ] name [ patterns ]
              "(" [ parameters [ "," "..." ] ] ")" [ resultType ]
 resultType = ":" [ reference ] type
 reference  = [ "mut" ] "ref"
-receiver   = path [ templateArgs ]
+receiver   = path [ templateArgs ] { "[]" }
 patterns   = "<" pattern { "," pattern } ">"
 pattern    = ( name typeClause | type ) [ "..." ] | literal
            | name "<" classParam { "," classParam } ">"
@@ -70,6 +72,7 @@ parameters = parameter { "," parameter } [ "," ]
 parameter  = { group } param
 param      = [ "constexpr" ] name [ typeClause [ "..." | "=" expression ] ]
            | name ":" ( "view" | "mut" ) type [ "..." ]
+           | name ":" "value" type [ "..." | "=" expression ]
            | "view" name typeClause
            | name ":" "view" "(" pointerType ")"
            | reference name typeClause | "inline" name ":" functionType
@@ -82,7 +85,7 @@ alias      = reference name [ typeClause ] "=" expression
 kind       = [ "constexpr" ] "val" | "var"
 \end{lstlisting}
 
-\pnum Widths follow \clause{types.integer}. Specifiers and constant evaluation follow \clause{expr.constant} and \clause{expr.inline}. Annotations follow \clause{temp.annotation}. For the restrictions on \code{async}, \code{await} and \code{yield}, see \clause{stmt.async} and \clause{stmt.yield}.
+\pnum Widths follow \clause{types.integer}. Only a top-level function with an extension receiver may specify \code{view} or \code{mut} at file scope (\clause{expr.extension}). Specifiers and constant evaluation follow \clause{expr.constant} and \clause{expr.inline}. Annotations follow \clause{temp.annotation}. For the restrictions on \code{async}, \code{await} and \code{yield}, see \clause{stmt.async} and \clause{stmt.yield}.
 
 \pnum Visibility follows \clause{basic.scope}. External declarations follow \clause{platform.ffi}. Only a linked external function may use \code{, ...} after its fixed parameters (\clause{platform.abi}).
 
@@ -124,7 +127,7 @@ transfer   = "break" [ expression ] | "continue" | "throw" expression
            | "return" [ [ "ref" ] expression ]
 instructionStatement = name "(" [ targetOperands ] ")"
 handler    = catchHead block
-catchHead  = "catch" [ "(" ( name ":" path | path "." name ) ")" ]
+catchHead  = "catch" [ "(" ( name [ ":" path ] | path "." name ) ")" ]
 selection  = "if" [ "constexpr" ] expression body [ [ ";" ] "else" body ]
            | matchHead "{" arm { arm } "}"
 matchHead  = "match" [ "(" expression ")" ]
@@ -265,14 +268,20 @@ contractValue = name | digits | typeLimit | contractCall
 
 \begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
 expression  = assignment
-assignment  = unary assignOp assignment | conditional | transfer
-conditional = fallback [ "?" expression ":" conditional ]
-fallback    = disjunction [ "?" ":" fallback ]
+assignment  = unary assignOp assignment | conditional
+conditional = fallback [ "?" expression ":" expression ]
+fallback    = disjunction [ "?" ":" fallbackRhs ]
+fallbackRhs = unary assignOp assignment | fallback
 assignOp    = "=" | compoundOp
-disjunction = conjunction { ( "|" | "||" | "^" ) conjunction }
-conjunction = comparison { ( "&" | "&&" ) comparison }
-comparison  = shift { ( compareOp | "<=>" ) shift | [ "!" ] "is" type }
-compareOp   = "==" | "!=" | "<" | "<=" | ">" | ">="
+disjunction = conjunction { "||" conjunction }
+conjunction = equality { "&&" equality }
+equality    = comparison { ( "==" | "!=" ) comparison }
+comparison  = bitOr { ( orderOp | "<=>" ) bitOr | [ "!" ] "is" type }
+orderOp     = "<" | "<=" | ">" | ">="
+compareOp   = "==" | "!=" | orderOp
+bitOr       = bitXor { "|" bitXor }
+bitXor      = bitAnd { "^" bitAnd }
+bitAnd      = shift { "&" shift }
 shift       = sum { ( "<<" | ">>" ) sum }
 sum         = product { ( "+" | "-" ) product }
 product     = conversion { ( "*" | "/" | "%" ) conversion }
@@ -290,13 +299,15 @@ indices     = expression { "," expression }
 callSuffix  = "(" [ arguments ] ")" [ trailingBlock ] | trailingBlock
 trailingBlock = closure | block
 primary     = valueMatch | "if" expression branch "else" branch
-            | "do" valueBlock | iteration
+            | "do" valueBlock | iteration | transfer
             | "requires" requirements | path templateArgs
             | literal | query "(" ( type | expression ) ")"
             | "offsetof" "(" type "," path ")"
             | "(" [ expression op ] "..." op name ")"
             | "(" name op "..." [ op expression ] ")"
             | "noexcept" "(" expression ")" | "super" [ "<" interfaceId ">" ]
+            | "::" path [ templateArgs callSuffix ]
+            | path "[]" "(" [ "length" ":" ] expression ")"
             | path | "(" expression ")" | "{" elements "}" | closure
 query       = "sizeof" | "alignof" | "typeof"
 op          = compareOp | "+" | "-" | "*" | "/" | "%" | "<<" | ">>"
@@ -325,16 +336,20 @@ formal      = bindItem [ ":" type ]
 \end{lstlisting}
 
 \pnum The characters of \code{->} must be adjacent. The arrow may be omitted in a trailing closure or when the braces directly initialize a variable or supply a return value with an explicitly written function type (\clause{expr.closure}). Elsewhere, \code{\{ x, y \}} is an array literal (\clause{expr.array}) and \code{\{ x, y -> x + y \}} is a closure expression (\clause{expr.closure}).
+
+\pnum At the outer level of an \code{if} or \code{while} statement condition, the following brace begins the body. Enclose a condition containing a trailing closure in parentheses, as in \code{if (items.any \{ it > 0 \}) \{ start() \}}.
 \end{draftclause}
 
 \begin{draftclause}{Grouping}{expr}
 
-\pnum Assignment, \code{?:} and \code{? :} group to the right. Other binary operators at one level group to the left (\clause{expr.general}). A repeated type suffix \code{T??} forms two optional layers. Evaluation order is a separate rule (\issue{O07}).
+\pnum Assignment, \code{?:} and \code{? :} group to the right. Other binary operators at one level group to the left (\clause{expr.general}). A repeated type suffix \code{T??} forms two optional layers. Both conditional branches admit assignments. The right operand of \code{?:} also admits an assignment, so \code{x ?: y = 1} groups as \code{x ?: (y = 1)}. A following conditional still groups as \code{(x ?: y) ? a : b}.
 
 \begin{drafttable}{P{.27\linewidth}Y}
 \textbf{Expression} & \textbf{Grouping and consequences} \\\midrule
 \code{a - b - c} & \code{(a - b) - c}. The first difference is used on the left. \\
 \code{x = y = 1} & \code{x = (y = 1)}. Both variables receive 1. \\
+\code{flags \& mask == 0} & \code{(flags \& mask) == 0}. Bitwise AND precedes equality. \\
+\code{p ? a = 1 : b = 2} & \code{p ? (a = 1) : (b = 2)}. Only the selected assignment runs. \\
 \code{p || q \&\& r} & \code{p || (q \&\& r)}. A true \code{p} skips both \code{q} and \code{r}. \\
 \code{a < b < c} & \code{(a < b) < c}. A Boolean cannot be ordered. \\
 \end{drafttable}
