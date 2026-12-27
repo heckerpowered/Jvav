@@ -1,0 +1,5 @@
+namespace std.detail.binary
+
+// Keep span-only codecs independent of hosted I/O. The matching specialization
+// is included only if the program also uses std.io.buffer.
+consteval fun is_memory_stream<T>(): bool = false

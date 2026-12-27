@@ -1,0 +1,40 @@
+namespace stdlib_tests.image
+
+import std.image
+import std.image.iso
+import std.memory
+import std.testing
+
+private fun dirty_image(length: usize) {
+    val image = image_buffer(length)
+    unsafe { fill_bytes(image.bytes.data, 0xa5, length) }
+}
+
+[test]
+fun image_storage_is_zeroed_on_both_reused_and_new_pages() {
+    val sizes: usize[5] = {1, 4096, 65536, 262144, 2097664}
+    for (n in sizes) {
+        dirty_image(n)
+        val image = image_buffer(n)
+        var seen: byte = 0
+        for (var i: usize = 0; i < n; i += 1) seen |= image.bytes[i]
+        assert_equals(0 as byte, seen)
+    }
+}
+
+[test]
+fun iso_preserves_sparse_extents_and_owns_a_copy_of_the_final_sector() {
+    // Full and partial 16 KiB chunks with an empty chunk between runs.
+    val length: usize = 4 * 16384 + 512
+    val source = image_buffer(length)
+    val offsets: usize[9] = {0, 1, 63, 16383, 32768, 32783, 49151, 65536, 66047}
+    for (i in offsets) source.bytes[i] = 123
+    val iso = uefi_iso9660(source.bytes)
+    val base: usize = 23 * 2048
+    for (var i: usize = 0; i < length; i += 1) {
+        if (iso.bytes[base + i] != source.bytes[i]) fail()
+    }
+    source.bytes[length - 1] = 0
+    assert_equals(123 as byte, iso.bytes[base + length - 1])
+    for (var i = base + length; i < iso.length; i += 1) assert_equals(0 as byte, iso.bytes[i])
+}

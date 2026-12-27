@@ -5,18 +5,20 @@ import std.serialization.binary
 import std.memory
 import std.memory.buffer
 import std.io
+import std.io.buffer
+import std.type_traits
 import std.concurrency.async
 import std.time
 
 enum frame_error { end_of_stream, truncated_frame, invalid_length, failed, busy, deadline, read_failed }
 
 /** Encode a ULEB128 byte count followed by exactly one binary value. */
-fun length_prefixed<T>(view value: T, endian: endian = endian.little): byte_array {
+fun length_prefixed<T>(view value: T, endian: endian = endian.little): byte[] {
     val length = binary.size_of(value)
     val prefix = varint(length)
     val start = binary.size_of(prefix)
     if (length > usize.max_value - start) throw binary_error.byte_limit
-    val data = byte_array(start + length)
+    val data = byte[](start + length)
     discard binary.encode_into(data.writable, prefix)
     discard binary.encode_into(data.writable.subspan(start, length), value, endian)
     return data
@@ -34,8 +36,8 @@ class frame_input<T, Input> {
     mut var busy = false
     mut var deadline: instant? = null
     private mut var message: framed_message<T>? = null
-    private val single = byte_array(1)
-    mut var data: byte_array
+    private val single = byte[](1)
+    mut var data: byte[]
     mut var offset: usize = 0
     private mut var length: uint64 = 0
     private mut var shift = 0
@@ -59,8 +61,9 @@ class frame_input<T, Input> {
         if (this.deadline!!.expired()) throw frame_error.deadline
     }
 
+    friend(message_reader) private inline fun at_boundary(): bool = this.phase == frame_phase.prefix && this.shift == 0
     fun ready(): bool = this.phase == frame_phase.payload && this.offset == this.length as usize
-    fun remaining(): usize = this.data.length - this.offset
+    fun remaining(): usize = this.data.size() - this.offset
 
     fun accept(count: usize, error: int) {
         this.check_time()
@@ -74,7 +77,7 @@ class frame_input<T, Input> {
             this.offset += count
             if (!this.ready() && this.remaining() == 0) {
                 val n = this.length as usize
-                val more = byte_array(this.offset > n / 2 ? n : this.offset * 2)
+                val more = byte[](this.offset > n / 2 ? n : this.offset * 2)
                 more.put(0, this.data.bytes)
                 this.data = more
             }
@@ -90,7 +93,7 @@ class frame_input<T, Input> {
         }
         if (this.shift != 0 && b == 0) throw frame_error.invalid_length
         val n = this.length as usize
-        this.data = byte_array(n < 1048576 ? n : 1048576)
+        this.data = byte[](n < 1048576 ? n : 1048576)
         this.phase = frame_phase.payload
     }
 
@@ -152,6 +155,30 @@ class message_reader<T, Input>(private val input: frame_input<T, Input>, private
     fun read(): T {
         val state = this.input
         var attempt = frame_attempt<T, Input>(state)
+        if constexpr (is_same<Input, byte_buffer>() && is_trivially_copyable<T>()) {
+            // A complete frame with a one-byte prefix cannot suspend. Keep
+            // the normal path for partial reads, interrupts and malformed lengths.
+            val source = state.source
+            val cursor = source.cursor
+            val size = source.size
+            val bytes = source.bytes
+            if (state.at_boundary() && cursor < size && size <= bytes.length) {
+                val n = bytes[cursor] as usize
+                if (n < 128 && n <= state.limits.max_bytes && n < size - cursor) {
+                    state.check_time()
+                    // A record constructor may itself touch the input buffer.
+                    var snapshot: byte[128] = {}
+                    val payload = bytes.subspan(cursor + 1, n)
+                    unsafe { copy_bytes(&snapshot[0], payload.data, n) }
+                    source.cursor = cursor + 1 + n
+                    val value = binary.decode<T>(span<view byte>(snapshot).subspan(0, n), this.order, state.limits)
+                    state.check_time()
+                    state.deadline = null
+                    attempt.failed = false
+                    return value
+                }
+            }
+        }
         while (!state.ready()) {
             state.check_time()
             val part = state.source.read_some(state.data.writable.subspan(state.offset, state.remaining()))
@@ -163,14 +190,23 @@ class message_reader<T, Input>(private val input: frame_input<T, Input>, private
     }
     /** One overall timeout per attempt. Account for any in-flight read before
      * reporting cancellation. Retry on the same reader to retain progress. */
-    fun read_async(timeout: duration? = null, token: cancellation_token? = null): awaitable<framed_message<T>> =
-        receive_message<T, Input>(this.input, this.order, timeout, token)
+    fun read_async(timeout: duration? = null, token: cancellation_token? = null): awaitable<framed_message<T>> {
+        if constexpr (is_same<Input, byte_buffer>() && is_trivially_copyable<T>()) {
+            if (timeout == null && token == null) return receive_buffered<T, Input>(this)
+        }
+        return receive_message<T, Input>(this.input, this.order, timeout, token)
+    }
     /** Both for and for await stop only at a clean boundary. */
     fun messages(): message_range<T, Input> = message_range<T, Input>(this)
 }
 
 fun frame_reader<T, Input>(input: Input, endian: endian = endian.little, limits: decode_limits = decode_limits(), frame_timeout: duration = seconds(30)): message_reader<T, Input> =
     message_reader<T, Input>(frame_input<T, Input>(input, limits, frame_timeout), endian)
+
+// A memory buffer completes immediately. Preserve exception delivery through
+// the returned awaitable without creating a separate wait for each byte.
+private async fun receive_buffered<T, Input>(reader: message_reader<T, Input>): awaitable<framed_message<T>> =
+    framed_message<T>(reader.read())
 
 private async fun receive_message<T, Input>(state: frame_input<T, Input>, order: endian, timeout: duration?, token: cancellation_token?): awaitable<framed_message<T>> {
     var attempt = frame_attempt<T, Input>(state)
@@ -216,25 +252,39 @@ struct message_range<T, Input>(private val reader: message_reader<T, Input>) {
     fun async_iterator(): message_cursor<T, Input> = message_cursor<T, Input>(this.reader)
 }
 
+// Keep a small, trivially copyable lookahead in the cursor. A nullable
+// payload needs its own presence bit, and an in-flight read owns its message.
+using cursor_slot<T, Input> = conditional<typeof(Input) == typeof(byte_buffer) && typeof(T).size <= 128 && typeof(T).kind != "optional" &&
+    typeof(T).copy_constructor.is_trivial && typeof(T).is_trivially_destructible && !typeof(T).contains_reference, T, framed_message<T>>
+
 class message_cursor<T, Input>(private val reader: message_reader<T, Input>) {
-    private mut var item: framed_message<T>? = null
+    private mut var item: cursor_slot<T, Input>? = null
     fun has_next(): bool {
         if (this.item != null) return true
         try {
-            this.item = framed_message<T>(this.reader.read())
+            if constexpr (is_same<cursor_slot<T, Input>, T>()) this.item = this.reader.read()
+            else this.item = framed_message<T>(this.reader.read())
             return true
         } catch (frame_error.end_of_stream) { return false }
     }
-    fun has_next_async(): awaitable<bool> = advance(this, this.reader)
+    fun has_next_async(): awaitable<bool> {
+        if constexpr (is_same<Input, byte_buffer>() && is_trivially_copyable<T>()) return advance_buffered(this)
+        else return advance(this, this.reader)
+    }
     friend(advance) private fun ready(): bool = this.item != null
-    friend(advance) private fun publish(item: framed_message<T>) { this.item = item }
+    friend(advance) private fun publish(item: cursor_slot<T, Input>) { this.item = item }
     fun next(): T {
         if (this.item == null) throw frame_error.end_of_stream
         val message = this.item!!
         this.item = null
-        return message.value
+        if constexpr (is_same<cursor_slot<T, Input>, T>()) return message
+        else return message.value
     }
 }
+
+// The buffer has no outstanding I/O. Use the same lookahead as has_next()
+// and let the async function carry any exception to its caller.
+private async fun advance_buffered<T, Input>(cursor: message_cursor<T, Input>): awaitable<bool> = cursor.has_next()
 
 private async fun advance<T, Input>(cursor: message_cursor<T, Input>, reader: message_reader<T, Input>): awaitable<bool> {
     if (cursor.ready()) return true

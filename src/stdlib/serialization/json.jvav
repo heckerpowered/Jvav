@@ -1,13 +1,167 @@
 namespace std.serialization.json
 
 import std.io
+import std.format.integer
+import std.memory
+import std.text.decimal
 import std.type_traits
 import std.runtime
 import std.collections
 import std.serialization
+import std.utility
 
 enum json_kind { object_value, array_value, number, text, boolean, null_value }
 enum json_error { invalid_syntax, duplicate_key, overflow, missing, wrong_type, depth_limit, byte_limit, element_limit }
+
+private fun json_decimal(digits: uint64, power: int, negative: bool): string {
+    val sign = negative ? "-" : ""
+    val text = format(digits)
+    val length = text.size() as int
+    if (power < -6 || power >= 21) {
+        if (length == 1) return format(sign, text, "e", power)
+        return format(sign, text.slice(0, 1), ".", text.slice(1, text.size()), "e", power)
+    }
+    val zeros = "000000000000000000000"
+    if (power < 0) return format(sign, "0.", zeros.slice(0, (-1 - power) as usize), text)
+    if (power + 1 >= length) return format(sign, text, zeros.slice(0, (power + 1 - length) as usize))
+    val point = (power + 1) as usize
+    return format(sign, text.slice(0, point), ".", text.slice(point, text.size()))
+}
+
+// 5^27 is the largest power of five that fits in one word.
+private val five: uint64[28] = {
+    1, 5, 25, 125,
+    625, 3125, 15625, 78125,
+    390625, 1953125, 9765625, 48828125,
+    244140625, 1220703125, 6103515625, 30517578125,
+    152587890625, 762939453125, 3814697265625, 19073486328125,
+    95367431640625, 476837158203125, 2384185791015625, 11920928955078125,
+    59604644775390625, 298023223876953125, 1490116119384765625, 7450580596923828125
+}
+
+// With k chosen from the width of the rounding interval, scaling by
+// 10^-k leaves at least one and fewer than ten units between midpoints.
+// Thus at most one candidate can be divisible by ten.
+private fun shortest_decimal(first: uint64, last: uint64, nearest: uint64, exponent: int, negative: bool): string {
+    var digits = last
+    var scale = exponent
+    if (last / 10 * 10 >= first) {
+        digits /= 10
+        scale += 1
+        while (digits % 100 == 0) { digits /= 100; scale += 2 }
+        if (digits % 10 == 0) { digits /= 10; scale += 1 }
+    } else digits = nearest < first ? first : (nearest > last ? last : nearest)
+    return json_decimal(digits, scale + formatted_size(dec(digits as int64)) as int - 1, negative)
+}
+
+// The 67 fractional bits cover every residual right shift when 5^-k
+// fits in a word. Two more bits locate both rounding midpoints exactly.
+private fun short_decimal(m: uint64, shift: int, k: int, narrow: bool, negative: bool): string {
+    val unit = (1 as ubitint(128)) << 69
+    val index = (-k) as usize
+    if (index >= five.length) fastfail()
+    val factor = (five[index] as ubitint(128)) << (67 + shift - k)
+    val center = (m as ubitint(128) * 4) * factor
+    val lower = center - (narrow ? factor : factor * 2)
+    val upper = center + factor * 2
+    // Include endpoints only when the original significand is even.
+    val odd = (m & 1) as ubitint(128)
+    val first = (lower + unit - 1 + odd) >> 69
+    val last = (upper - odd) >> 69
+    val nearest = (center + (unit >> 1) - 1 + ((center >> 69) & 1)) >> 69
+    return shortest_decimal(first as uint64, last as uint64, nearest as uint64, k, negative)
+}
+
+// Table entry i is floor(5^h * 2^(127 - floor(log2(5^h)))),
+// h = 27*i - 297. The second factor 5^r fits in one word.
+private val five_blocks: ubitint(128)[24] = {
+    0xa76c582338ed2621af2af2b80af6f24e, 0x873e4f75e2224e685a7744a6e804a291,
+    0xda7f5bf590966848af39a475506a899e, 0xb080392cc4349decbd8d794d96aacfb3,
+    0x8e938662882af53e547eb47b7282ee9c, 0xe65829b3046b0afa0cb4a5a3112a5112,
+    0xba121a4650e4ddeb92f34d62616ce413, 0x964e858c91ba26553a6a07f8d510f86f,
+    0xf2d56790ab41c2a2fae27299423fb9c3, 0xc428d05aa4751e4caa97e14c3c26b886,
+    0x9e74d1b791e07e48775ea264cf55347d, 0x80000000000000000000000000000000,
+    0xcecb8f27f4200f3a0000000000000000, 0xa70c3c40a64e6c51999090b65f67d924,
+    0x86f0ac99b4e8dafd69a028bb3ded71a3, 0xda01ee641a708de9e80e6f4820cc9495,
+    0xb01ae745b101e9e45ec05dcff72e7f8f, 0x8e41ade9fbebc27d14588f13be847307,
+    0xe5d3ef282a242e818f1668c8a86da5fa, 0xb9a74a0637ce2ee16d953e2bd7173692,
+    0x95f83d0a1fb69cd94abdaf101564f98e, 0xf24a01a73cf2dccfbc633b39673c8cec,
+    0xc3b8358109e84f070a862f80ec4700c8, 0x9e19db92b4e31ba96c07a2c26a8346d1
+}
+
+// A bounded approximation can straddle an integer. Compare the original
+// ratio to that integer exactly before deciding which side to round to.
+// The largest product has at most 55 + ceil(324 * log2(5)) bits.
+private fun refine_boundary(value: uint64, integer: uint64, shift: int, k: int): uint64 {
+    var left = value as ubitint(832)
+    var right = integer as ubitint(832)
+    var count = (k < 0 ? -k : k) as usize
+    var power: ubitint(832) = 1
+    while (count >= 27) {
+        power *= five[27] as ubitint(832)
+        count -= 27
+    }
+    power *= five[count] as ubitint(832)
+    if (k < 0) {
+        left *= power
+        right <<= k - shift
+    } else {
+        left <<= shift - k
+        right *= power
+    }
+    // The same sticky-bit encoding as scaled_boundary, on either side.
+    if (left < right) return integer * 2 - 1
+    if (left > right) return integer * 2 + 1
+    return integer * 2
+}
+
+// Twice the integer part, with a sticky low bit for any fraction.
+private inline fun scaled_boundary(value: uint64, factor: ubitint(192), shift: int, k: int): uint64 {
+    val product = value as ubitint(192) * factor
+    val integer = (product >> 110) as uint64
+    val remainder = product & (((1 as ubitint(192)) << 110) - 1)
+    if (remainder > (value * 2) as ubitint(192)) return integer * 2 + 1
+    return refine_boundary(value, integer, shift, k)
+}
+
+private fun wide_decimal(m: uint64, shift: int, k: int, narrow: bool, negative: bool): string {
+    val block = ((297 - k) / 27) as usize
+    if (block >= five_blocks.length) fastfail()
+    val h = (block as int) * 27 - 297
+    val r = (-k - h) as usize
+    if (r >= five.length) fastfail()
+    val product = five_blocks[block] as ubitint(192) * five[r] as ubitint(192)
+    // 110 bits below the point. The 128-bit table loses less than
+    // one unit here and the shift truncates less than one more.
+    val scale = 127 - ((h * 2434718) >> 20) - 110 - (shift - k)
+    val factor = (product >> scale) + 2
+    val lower = scaled_boundary(m * 4 - (narrow ? 1 : 2), factor, shift, k)
+    val center = scaled_boundary(m * 4, factor, shift, k)
+    val upper = scaled_boundary(m * 4 + 2, factor, shift, k)
+    val first = (lower + 7 + (m & 1)) >> 3
+    val last = (upper - (m & 1)) >> 3
+    val nearest = (center + 3 + ((center >> 3) & 1)) >> 3
+    return shortest_decimal(first, last, nearest, k, negative)
+}
+
+// Emit the shortest decimal inside the input's rounding interval. The
+// predecessor is closer at exact powers of two above the first normal bin.
+private fun json_float_text(bits: uint64, fraction_bits: int, bias: int): string {
+    val unit: uint64 = 1
+    val hidden = unit << fraction_bits
+    val exponent = ((bits >> fraction_bits) as int) & (2 * bias + 1)
+    if (exponent == 2 * bias + 1) throw json_error.overflow
+    val negative = (bits >> fraction_bits) > (2 * bias + 1) as uint64
+    val fraction = bits & (hidden - 1)
+    if (exponent == 0 && fraction == 0) return negative ? "-0" : "0"
+    val narrow = fraction == 0 && exponent > 1
+    val m = exponent == 0 ? fraction : fraction + hidden
+    val shift = (exponent == 0 ? 1 : exponent) - bias - fraction_bits
+    // floor(log10(2^shift * (narrow ? 3/4 : 1))) for -1074..971.
+    val k = (shift * 315653 - (narrow ? 131008 : 0)) >> 20
+    if (k >= -27 && k <= 0) return short_decimal(m, shift, k, narrow, negative)
+    return wide_decimal(m, shift, k, narrow, negative)
+}
 
 private fun quote_json(out: string_buffer, text: string) {
     val digits = "0123456789abcdef"
@@ -24,6 +178,13 @@ private fun quote_json(out: string_buffer, text: string) {
     discard out.append(false, text.slice(start, text.size()), '"')
 }
 
+private inline fun key_equal(view left: string, view right: string): bool {
+    val a = left.as_bytes()
+    val b = right.as_bytes()
+    if (a.length != b.length) return false
+    unsafe { return compare_bytes(a.data, b.data, a.length) == 0 }
+}
+
 /** An owning JSON subtree. Offsets are counted in UTF-8 bytes from the start of the source. */
 class json_value {
     val kind: json_kind
@@ -34,6 +195,8 @@ class json_value {
         this.kind = kind
         this.text = text
         this.offset = offset
+        if (kind == json_kind.object_value) this.keys = vector<string>()
+        if (kind == json_kind.object_value || kind == json_kind.array_value) this.items = vector<json_value>()
     }
 
     private var duplicate = false
@@ -41,43 +204,114 @@ class json_value {
         if (duplicate) throw json_error.duplicate_key
         return this
     }
-    private val keys: vector<string> = vector<string>()
-    private val items: vector<json_value> = vector<json_value>()
+    // Scalars have no child storage. Arrays only need the ordered values.
+    private var keys: vector<string>? = null
+    private var items: vector<json_value>? = null
+    // Keep member order in keys. Wide objects also store one-based indices,
+    // reserving zero for an empty slot. No string is owned by the index.
+    private var positions: vector<usize>? = null
 
-    val size: usize get() = items.size()
-    view fun contains(key: string): bool {
-        for (var i: usize = 0; i < keys.size(); i += 1) if (keys[i] == key) return true
-        return false
+    val size: usize get() = items?.size() ?: (0 as usize)
+
+    private view fun key_slot(view names: vector<string>, view slots: vector<usize>, view key: string): usize {
+        val mask = slots.size() - 1
+        // Spread similar names across a power-of-two table. Members
+        // themselves stay in insertion order in the parallel vectors.
+        val hash = key.hash_code() as uint64 * (0x9e3779b97f4a7c15 as uint64)
+        var slot = (hash ^ (hash >> 32)) as usize & mask
+        while (slots[slot] != 0 && !key_equal(names[slots[slot] - 1], key)) slot = (slot + 1) & mask
+        return slot
     }
-    friend(json_object, json_array, json_reader, to_json) private fun insert(key: string, child: json_value) {
-        if (kind == json_kind.object_value) {
-            if (this.contains(key)) duplicate = true
-            keys.push_back(key)
+
+    private view fun member_index(view key: string): usize? {
+        val names = keys ?: return null
+        if (positions != null) {
+            val slots = (positions ?: fastfail())
+            val index = slots[this.key_slot(names, slots, key)]
+            if (index == 0) return null
+            return index - 1
+        }
+        for (var i: usize = 0; i < names.size(); i += 1) if (key_equal(names[i], key)) return i
+        return null
+    }
+
+    view fun contains(key: string): bool = this.member_index(key).has_value
+
+    private fun rebuild_index(names: vector<string>, capacity: usize): vector<usize> {
+        val slots = vector<usize>()
+        slots.reserve(capacity)
+        for (var i: usize = 0; i < capacity; i += 1) slots.push_back(0)
+        for (var i: usize = 0; i < names.size(); i += 1) slots[this.key_slot(names, slots, names[i])] = i + 1
+        positions = slots
+        return slots
+    }
+
+    // A duplicate must be diagnosed before parsing the corresponding value.
+    friend(json_reader) private fun add_key(key: string): bool {
+        val names = (keys ?: fastfail())
+        val count = names.size()
+        if (count < 16) {
+            if (this.contains(key)) return false
+            if (count == 0) names.reserve(4)
+        } else {
+            var slots = positions ?: this.rebuild_index(names, 32)
+            val capacity = slots.size()
+            if (count >= capacity - capacity / 4) {
+                if (capacity > usize.max_value / 2) fastfail()
+                slots = this.rebuild_index(names, capacity * 2)
+            }
+            val slot = this.key_slot(names, slots, key)
+            if (slots[slot] != 0) return false
+            slots[slot] = count + 1
+        }
+        names.push_back(key)
+        return true
+    }
+
+    friend(json_object, json_array, to_json) private fun insert(key: string, child: json_value) {
+        if (keys != null && !this.add_key(key)) {
+            duplicate = true
+            return
         }
         if (child.duplicate) duplicate = true
-        items.push_back(child)
+        this.append_child(child)
     }
 
-    fun at(key: string): json_value {
-        if (kind != json_kind.object_value) throw json_error.wrong_type
-        for (var i: usize = 0; i < keys.size(); i += 1) if (keys[i] == key) return items[i]
-        throw json_error.missing
+    friend(json_reader) private fun append_child(child: json_value) {
+        val values = (items ?: fastfail())
+        if (values.empty()) values.reserve(4)
+        values.push_back(child)
     }
-    fun at(index: usize): json_value {
+
+    /** Missing keys yield null. A non-object or a present value of the wrong type still throws. */
+    inline fun find<T>(key: string): T? {
+        if (kind != json_kind.object_value) throw json_error.wrong_type
+        val index = this.member_index(key) ?: return null
+        return (items ?: fastfail())[index].get<T>()
+    }
+    inline fun find_object(key: string): json_value? = this.find<json_value>(key)?.expect(json_kind.object_value)
+    inline fun find_array(key: string): json_value? = this.find<json_value>(key)?.expect(json_kind.array_value)
+
+    inline fun at(key: string): json_value {
+        if (kind != json_kind.object_value) throw json_error.wrong_type
+        val index = this.member_index(key) ?: throw json_error.missing
+        return (items ?: fastfail())[index]
+    }
+    inline fun at(index: usize): json_value {
         if (kind != json_kind.array_value) throw json_error.wrong_type
         if (index >= size) throw json_error.missing
-        return items[index]
+        return (items ?: fastfail())[index]
     }
-    private fun expect(shape: json_kind): json_value {
+    private inline fun expect(shape: json_kind): json_value {
         if (kind != shape) throw json_error.wrong_type
         return this
     }
-    fun object(key: string): json_value = this.at(key).expect(json_kind.object_value)
-    fun object(index: usize): json_value = this.at(index).expect(json_kind.object_value)
-    fun array(key: string): json_value = this.at(key).expect(json_kind.array_value)
-    fun array(index: usize): json_value = this.at(index).expect(json_kind.array_value)
-    fun get<T>(key: string): T = this.at(key).get<T>()
-    fun get<T>(index: usize): T = this.at(index).get<T>()
+    inline fun object(key: string): json_value = this.at(key).expect(json_kind.object_value)
+    inline fun object(index: usize): json_value = this.at(index).expect(json_kind.object_value)
+    inline fun array(key: string): json_value = this.at(key).expect(json_kind.array_value)
+    inline fun array(index: usize): json_value = this.at(index).expect(json_kind.array_value)
+    inline fun get<T>(key: string): T = this.at(key).get<T>()
+    inline fun get<T>(index: usize): T = this.at(index).get<T>()
     fun get<T>(): T {
         if constexpr (typeof(T) == typeof(json_value)) return this
         else if constexpr (is_optional<T>()) {
@@ -86,6 +320,15 @@ class json_value {
             return this.get<element>()
         } else if constexpr (typeof(T) == typeof(string)) return this.expect(json_kind.text).text
         else if constexpr (typeof(T) == typeof(bool)) return this.expect(json_kind.boolean).text == "true"
+        else if constexpr (typeof(T) == typeof(double) || typeof(T) == typeof(float)) {
+            if (kind != json_kind.number) throw json_error.wrong_type
+            var number = decimal_input()
+            val text = this.text
+            for (var i: usize = 0; i < text.size(); i += 1) number.append(text[i] as int)
+            if (!number.valid()) throw json_error.invalid_syntax
+            if constexpr (typeof(T) == typeof(double)) return number.to_double() ?: throw json_error.overflow
+            else return number.to_float() ?: throw json_error.overflow
+        }
         else if constexpr (is_integer<T>()) {
             val digits = this.text
             if (kind != json_kind.number || digits.size() == 0) throw json_error.wrong_type
@@ -115,18 +358,20 @@ class json_value {
         else if (kind == json_kind.object_value || kind == json_kind.array_value) {
             val named = kind == json_kind.object_value
             discard out.append(false, named ? '{' : '[')
-            for (var i: usize = 0; i < items.size(); i += 1) {
+            val values = (items ?: fastfail())
+            for (var i: usize = 0; i < values.size(); i += 1) {
                 if (i != 0) discard out.append(false, ',')
                 if (named) {
-                    quote_json(out, keys[i])
+                    quote_json(out, (keys ?: fastfail())[i])
                     discard out.append(false, ':')
                 }
-                items[i].emit(out)
+                values[i].emit(out)
             }
             discard out.append(false, named ? '}' : ']')
         } else discard out.append(false, text)
     }
     view fun to_string(): string {
+        if (kind == json_kind.number || kind == json_kind.boolean || kind == json_kind.null_value) return text
         val out = string_buffer()
         this.emit(out)
         return out.take()
@@ -137,6 +382,8 @@ private fun to_json<T>(value: T): json_value {
     if constexpr (typeof(T) == typeof(json_value)) return value
     else if constexpr (typeof(T) == typeof(string) || typeof(T) == typeof(string_view)) return json_value(json_kind.text, string(value), 0)
     else if constexpr (typeof(T) == typeof(bool)) return json_value(json_kind.boolean, value ? "true" : "false", 0)
+    else if constexpr (typeof(T) == typeof(double)) return json_value(json_kind.number, json_float_text(bit_cast<uint64>(value), 52, 1023), 0)
+    else if constexpr (typeof(T) == typeof(float)) return json_value(json_kind.number, json_float_text(bit_cast<uint32>(value) as uint64, 23, 127), 0)
     else if constexpr (is_integer<T>()) return json_value(json_kind.number, format(value), 0)
     else if constexpr (is_optional<T>()) {
         if (value == null) return json_value(json_kind.null_value, "null", 0)
@@ -239,8 +486,25 @@ class json_reader(private val input: string, private val limits: decode_limits =
     }
     private fun quoted(): string {
         this.require_char(34)
+        val text = input
+        val start = cursor
+        var i = start
+        while (i < text.size()) {
+            val c = text[i]
+            if (c == 34) {
+                cursor = i + 1
+                return string(text.slice(start, i))
+            }
+            if (c < 32 || c == 92) break
+            i += 1
+        }
+        cursor = i
+        return this.escaped(start)
+    }
+
+    private fun escaped(start: usize): string {
         val out = string_buffer()
-        var begin = cursor
+        var begin = start
         while (true) {
             val c = this.peek()
             if (c < 32) throw json_error.invalid_syntax
@@ -299,23 +563,37 @@ class json_reader(private val input: string, private val limits: decode_limits =
             val result = json_value(named ? json_kind.object_value : json_kind.array_value, "", begin)
             this.spaces()
             if (this.consume(end)) return result
-            val parent = location
-            while (true) {
-                this.spaces()
-                if (this.elements >= this.limits.max_elements) throw json_error.element_limit
-                this.elements += 1
-                var key = ""
-                if (named) {
-                    key = this.quoted()
-                    location = parent + "." + key
-                    if (result.contains(key)) throw json_error.duplicate_key
+            var key = ""
+            var index: usize = 0
+            var selected = false
+            try {
+                while (true) {
                     this.spaces()
-                    this.require_char(58)
-                } else location = format(parent, "[", result.size, "]")
-                result.insert(key, this.value(depth + 1))
-                this.spaces()
-                if (this.consume(end)) { location = parent; return result }
-                this.require_char(44)
+                    if (this.elements >= this.limits.max_elements) throw json_error.element_limit
+                    this.elements += 1
+                    if (named) {
+                        key = this.quoted()
+                        selected = true
+                        if (!result.add_key(key)) throw json_error.duplicate_key
+                        this.spaces()
+                        this.require_char(58)
+                    } else {
+                        index = result.size
+                        selected = true
+                    }
+                    result.append_child(this.value(depth + 1))
+                    this.spaces()
+                    if (this.consume(end)) return result
+                    this.require_char(44)
+                }
+            } catch (error: json_error) {
+                // The reader's path is observed after a failed parse. Compose
+                // the selected segments only while unwinding that error.
+                if (selected) {
+                    val suffix = location.slice(1, location.size())
+                    location = named ? format("$.", key, suffix) : format("$[", index, "]", suffix)
+                }
+                throw error
             }
         }
         discard this.consume(45)

@@ -1,0 +1,5 @@
+namespace std.detail.binary
+
+import std.io.buffer
+
+consteval fun is_memory_stream<byte_buffer>(): bool = true

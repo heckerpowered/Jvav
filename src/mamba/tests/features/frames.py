@@ -13,16 +13,17 @@ struct point(val x: uint16, val y: uint16)
 async fun main(): awaitable<int> {
     val input = memory_buffer(64)
     val data = length_prefixed(point(2,3))
-    input.write(data.bytes)
-    input.write(data.bytes)
+    input.write(data)
+    input.write(data)
     val reader = frame_reader<point>(input)
     if (reader.read().x != 2) return 1
     val second = await reader.read_async()
     if (second.value.y != 3) return 2
     try { discard reader.read(); return 3 } catch (frame_error.end_of_stream) {}
     val bad = memory_buffer(16)
-    data.writable[0] = 3
-    bad.write(data.bytes)
+    if (data.length == 0) return 6
+    data[0] = 3
+    bad.write(data)
     val failed = frame_reader<point>(bad)
     try { discard await failed.read_async(); return 4 } catch (binary_error.truncated) {}
     try { discard failed.read(); return 5 } catch (frame_error.failed) {}
@@ -40,7 +41,7 @@ import std.memory
 import std.time
 async fun main(): awaitable<int> {
     val data = memory_buffer(64)
-    for (n in 1..3) data.write(length_prefixed(n).bytes)
+    for (n in 1..3) data.write(length_prefixed(n))
     val reader = frame_reader<int>(data)
     var sum = 0
     for (n in reader.messages()) sum += n
@@ -72,16 +73,16 @@ import std.io
 import std.memory.buffer
 import std.concurrency.async
 import std.time
-class slow_input(val bytes: byte_array) {
+class slow_input(val bytes: byte[]) {
     mut var offset: usize = 0
     mut var closed = false
     fun close(): int { this.closed = true; return 0 }
-    fun read_some_async(data: byte_array, offset: usize, count: usize): awaitable<async_io_result> =
+    fun read_some_async(data: byte[], offset: usize, count: usize): awaitable<async_io_result> =
         read_byte(this, data, offset)
 }
-async fun read_byte(source: slow_input, data: byte_array, offset: usize): awaitable<async_io_result> {
+async fun read_byte(source: slow_input, data: byte[], offset: usize): awaitable<async_io_result> {
     if (source.offset == 0 || source.offset == 2) await sleep(40)
-    if (source.offset == source.bytes.length) return async_io_result(0,0)
+    if (source.offset == source.bytes.size()) return async_io_result(0,0)
     data.writable[offset] = source.bytes.bytes[source.offset]
     source.offset += 1
     return async_io_result(1,0)
@@ -104,6 +105,98 @@ async fun main(): awaitable<int> {
     try { discard await short.read_async(); return 7 } catch (frame_error.deadline) {}
     if (!dead.closed) return 8
     try { discard await short.read_async(); return 9 } catch (frame_error.failed) {}
+    return 0
+}
+""")
+
+    run(r"""
+import std.serialization
+import std.serialization.frames
+import std.serialization.binary
+import std.io
+import std.io.buffer
+import std.concurrency.async
+import std.memory
+import std.time
+struct point(val x: uint16, val y: uint16)
+async fun main(): awaitable<int> {
+    val input = memory_buffer(64)
+    input.write(length_prefixed(point(1, 257), endian.big))
+    input.write(length_prefixed(point(2, 258), endian.big))
+    val reader = frame_reader<point>(input, endian.big)
+    val stopped = cancellation_source()
+    stopped.cancel()
+    try { discard await reader.read_async(token: stopped.token); return 1 } catch (async_error.cancelled) {}
+    if (input.cursor != 0) return 2
+    val first = await reader.read_async()
+    if (first.value.x != 1 || first.value.y != 257 || input.cursor != 5) return 3
+    if (reader.read().y != 258 || input.cursor != 10 || first.value.y != 257) return 4
+    input.rewind()
+    val expired = frame_reader<point>(input, frame_timeout: milliseconds(0))
+    try { discard await expired.read_async(); return 5 } catch (frame_error.deadline) {}
+    if (input.cursor != 0) return 6
+    try { discard expired.read(); return 7 } catch (frame_error.failed) {}
+    val limited = frame_reader<point>(input, limits: decode_limits(max_elements: 1))
+    try { discard limited.read(); return 8 } catch (binary_error.element_limit) {}
+    if (input.cursor != 5) return 9
+    try { discard await limited.read_async(); return 10 } catch (frame_error.failed) {}
+    if (input.cursor != 5) return 11
+    input.clear()
+    val trailing: byte[4] = {3, 1, 2, 3}
+    input.write(span<view byte>(trailing))
+    val bad = frame_reader<uint16>(input)
+    val pending = bad.read_async()
+    try { discard await pending; return 12 } catch (binary_error.trailing_data) {}
+    if (input.cursor != 4) return 13
+    try { discard bad.read(); return 14 } catch (frame_error.failed) {}
+    return 0
+}
+""")
+
+    run(r"""
+import std.serialization
+import std.serialization.frames
+import std.serialization.binary
+import std.io
+import std.io.buffer
+import std.concurrency.async
+import std.memory
+struct reading(val code: uint16, val value: uint16)
+async fun main(): awaitable<int> {
+    val data = memory_buffer(64)
+    data.write(length_prefixed(reading(0, 0), endian.big))
+    data.write(length_prefixed(reading(1, 513), endian.big))
+    val reader = frame_reader<reading>(data, endian.big)
+    val cursor = reader.messages().async_iterator()
+    val ready = cursor.has_next_async()
+    if (!await ready || !cursor.has_next() || !await cursor.has_next_async()) return 1
+    if (data.cursor != 5 || cursor.next().value != 0) return 2
+    try { discard cursor.next(); return 3 } catch (frame_error.end_of_stream) {}
+    if (!cursor.has_next() || !await cursor.has_next_async() || cursor.next().value != 513) return 4
+    if (await cursor.has_next_async() || cursor.has_next()) return 5
+
+    data.rewind()
+    for await (first in frame_reader<reading>(data, endian.big).messages()) {
+        if (first.code != 0) return 6
+        break
+    }
+    if (data.cursor != 5) return 7
+    data.clear()
+    val invalid: uint8[2] = {128, 0}
+    data.write(span<view uint8>(invalid))
+    val bad = frame_reader<int>(data).messages().async_iterator()
+    val pending = bad.has_next_async()
+    try { discard await pending; return 8 } catch (frame_error.invalid_length) {}
+    try { discard bad.has_next(); return 9 } catch (frame_error.failed) {}
+
+    data.clear()
+    data.write(length_prefixed("first"))
+    data.write(length_prefixed("second"))
+    val words = frame_reader<string>(data).messages().async_iterator()
+    if (!await words.has_next_async() || !words.has_next()) return 10
+    val first = words.next()
+    if (!words.has_next() || !await words.has_next_async() || words.next() != "second") return 11
+    if (first != "first" || await words.has_next_async()) return 12
     return 0
 }
 """)

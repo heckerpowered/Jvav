@@ -2,7 +2,7 @@ namespace std.io
 
 import std.serialization.json
 
-unsafe fun print_value_nolock<Output, json_value>(channel: Output, item: json_value): bool
+unsafe fun print_value_nolock<Output, json_value>(channel: value Output, item: json_value): bool
     unsafe requires __exclusive(channel) {
     return print_value_nolock(channel, item.to_string())
 }

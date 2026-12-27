@@ -36,13 +36,13 @@ private fun new_volume(): image_buffer {
     return disk
 }
 
-private fun short_name(path: string_view, start: usize, end: usize, name: span<uint8>) {
+private fun short_name(path: string_view, start: usize, end: usize, name: span<byte>) {
     for (var i: usize = 0; i < 11; i += 1) name[i] = 32
     var pos: usize = 0
     var extension = false
     for (var i = start; i < path.size(); i += 1) {
         if (i >= end) break
-        var c = path[i] as uint8
+        var c = path[i] as byte
         if (c == 46 && !extension && pos > 0) {
             extension = true
             pos = 8
@@ -82,7 +82,7 @@ class fat16 {
         this.image.le16(offset + 26, cluster)
     }
 
-    private fun insert(parent: usize, name: span<uint8>, directory: bool, size: usize): usize {
+    private fun insert(parent: usize, name: span<byte>, directory: bool, size: usize): usize {
         val disk = this.image
         var slots: usize = 32
         if (parent == 0) slots = 512
@@ -121,18 +121,18 @@ class fat16 {
 
     /** Copies data into a relative slash-separated 8.3 path. Accepts ASCII letters, digits, '-' and '_'.
      * Throws image_error on collisions, invalid paths or a full volume. Created parent directories remain. */
-    fun add(path: string_view, data: span<uint8>) {
+    fun add(path: string_view, data: span<byte>) {
         if (data.length > this.image.length) throw image_error.full
-        var name: uint8[11] = {}
+        var name: byte[11] = {}
         var start: usize = 0
         var parent: usize = 0
         for (var i: usize = 0; i <= path.size(); i += 1) {
             if (i < path.size() && path[i] != '/') continue
-            try short_name(path, start, i, span<uint8>(name))
+            try short_name(path, start, i, span<byte>(name))
             val directory = i < path.size()
             var size: usize = 0
             if (!directory) size = data.length
-            parent = try this.insert(parent, span<uint8>(name), directory, size)
+            parent = try this.insert(parent, span<byte>(name), directory, size)
             start = i + 1
         }
         if (data.length != 0) this.image.put(cluster_offset(parent), data)
