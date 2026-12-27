@@ -270,7 +270,7 @@ namespace mamba {
                 std::size_t consumer;
                 static constexpr std::size_t limit = 32;
                 static constexpr std::size_t max_variants = 4;
-                std::size_t retained = 0;
+                std::size_t retained;
                 struct variant {
                     symbol_id root;
                     std::vector<symbol_id> instances;
@@ -280,6 +280,8 @@ namespace mamba {
                 std::vector<std::size_t> providers;
                 using arguments = decltype(compilation_unit_result::function_arguments)::node_type;
                 std::vector<std::pair<std::size_t, arguments>> hidden;
+
+                alternatives(std::size_t consumer, std::size_t retained) : consumer(consumer), retained(retained), active{} {}
 
                 void hide_inactive(compilation_context& context) {
                     for (const auto& group : inactive) {
@@ -795,11 +797,7 @@ namespace mamba {
                 if (i == index) continue;
                 if (context.files[i].binding_diagnostics.size() != files[i].local_diagnostics) return false;
             }
-            if (!state.variants) {
-                auto& initial = state.variants.emplace();
-                initial.consumer = index;
-                initial.retained = spare.size();
-            }
+            if (!state.variants) state.variants.emplace(index, spare.size());
             auto& variants = *state.variants;
             // Count even helpers that later become shared. Their storage is
             // still live until the whole compilation session is replaced.
