@@ -35,7 +35,6 @@
 #include <charconv>
 #include <set>
 #include <stdexcept>
-#include <type_traits>
 
 namespace mamba::codegen {
     namespace {
@@ -421,22 +420,15 @@ namespace mamba::codegen {
             }
         };
 
-        // Older LLVM releases return pointers to the target's MC tables.
-        template<class T>
-        const auto& table(const T& value) {
-            if constexpr (std::is_pointer_v<T>) return *value;
-            else return value;
-        }
-
         // Assemble the entire sequence so the target can check addressing,
         // labels and fixups before either an IR file or an object is published.
         void check_encoding(assembly_source& source, const llvm::TargetMachine& machine) {
             const auto& target = machine.getTarget();
             const auto& triple = machine.getTargetTriple();
-            const auto& registers = table(machine.getMCRegisterInfo());
-            const auto& info = table(machine.getMCAsmInfo());
-            const auto& instructions = table(machine.getMCInstrInfo());
-            const auto& processor = table(machine.getMCSubtargetInfo());
+            const auto& registers = mc_table(machine.getMCRegisterInfo());
+            const auto& info = mc_table(machine.getMCAsmInfo());
+            const auto& instructions = mc_table(machine.getMCInstrInfo());
+            const auto& processor = mc_table(machine.getMCSubtargetInfo());
             const auto& options = machine.Options.MCOptions;
             llvm::SourceMgr manager;
             manager.AddNewSourceBuffer(llvm::MemoryBuffer::getMemBuffer(source.text), llvm::SMLoc{});

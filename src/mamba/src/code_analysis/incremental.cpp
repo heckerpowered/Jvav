@@ -16,6 +16,7 @@
 #include "binding/incremental_analysis.h"
 
 #include <algorithm>
+#include <stdexcept>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
