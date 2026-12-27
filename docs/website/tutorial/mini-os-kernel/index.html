@@ -1,0 +1,293 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#ffffff">
+  <title>Take over the display — Programming in Jvav</title>
+  <meta name="description" content="Last time, returning from efi_main gave the display back to the firmware. This time your kernel takes over. Draw a green square on a dark blue background and leave it at the center of the screen.">
+  <meta property="og:title" content="Take over the display — Programming in Jvav">
+  <meta property="og:description" content="Last time, returning from efi_main gave the display back to the firmware. This time your kernel takes over. Draw a green square on a dark blue background and leave it at the center of the screen.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://jvav.heckerpowered.net/tutorial/mini-os-kernel/">
+  <link rel="canonical" href="https://jvav.heckerpowered.net/tutorial/mini-os-kernel/">
+  <link rel="alternate" hreflang="en" href="https://jvav.heckerpowered.net/tutorial/mini-os-kernel/">
+  <link rel="alternate" hreflang="zh-Hans" href="https://jvav.heckerpowered.net/zh/tutorial/mini-os-kernel/">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath d='M16 0H48c7 0 10 0 13 3s3 6 3 13V48c0 7 0 10-3 13s-6 3-13 3H16c-7 0-10 0-13-3S0 55 0 48V16C0 9 0 6 3 3S9 0 16 0Z' fill='%2317191e'/%3E%3Cpath d='M39 15v26c0 8-5 12-13 12-5 0-9-2-12-5l6-6c2 2 3 3 6 3 4 0 5-2 5-5V15z' fill='white'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="../../styles.css">
+  <link rel="stylesheet" href="../../site-header.css">
+  <link rel="stylesheet" href="../../mobile.css">
+  <link rel="stylesheet" href="../../tutorial/tutorial.css">
+  <script defer src="../../tutorial/tutorial.js"></script>
+  <link rel="stylesheet" href="../../corners.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <nav class="navigation container" aria-label="Main navigation">
+      <a class="wordmark" href="../../index.html" aria-label="Jvav home">Jvav</a>
+      <button class="menu-toggle" type="button" aria-expanded="false" aria-controls="navigation-links" aria-label="Open navigation"><span></span><span></span></button>
+      <div class="navigation-links" id="navigation-links">
+        <a href="../../index.html">Home</a>
+        <a href="../../tutorial/index.html" aria-current="page">Language tutorial</a>
+        <a href="../../tutorial/imports/index.html">Standard library</a>
+        <a href="../../reference/index.html">Reference</a>
+        <a href="../../download/index.html">Download</a>
+      </div>
+      <a class="navigation-external" href="https://github.com/heckerpowered/Jvav" target="_blank" rel="noopener noreferrer">GitHub <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg><span class="sr-only"> (opens in a new tab)</span></a>
+    </nav>
+  </header>
+
+  <main class="guide" id="main">
+    <details class="contents" open>
+      <summary>Contents<svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></summary>
+      <nav aria-label="Contents">
+        <strong>Getting set up</strong>
+        <a data-lesson="kdj" href="../index.html">Install and configure KDJ</a>
+        <a data-lesson="project" href="../project/index.html">Create and run a project</a>
+        <strong>Language basics</strong>
+        <a data-lesson="hello" href="../hello/index.html">Your first Jvav program</a>
+        <a data-lesson="bindings" href="../bindings/index.html">Variables and types</a>
+        <a data-lesson="functions" href="../functions/index.html">Functions and arguments</a>
+        <a data-lesson="conditions" href="../conditions/index.html">Conditions and branches</a>
+        <a data-lesson="loops" href="../loops/index.html">Arrays, ranges and loops</a>
+        <a data-lesson="overloads" href="../overloads/index.html">Overloading functions</a>
+        <a data-lesson="namespaces" href="../namespaces/index.html">Files and namespaces</a>
+        <strong>Types and errors</strong>
+        <a data-lesson="ranges" href="../ranges/index.html">Ranges as types</a>
+        <a data-lesson="width" href="../width/index.html">Integer widths</a>
+        <a data-lesson="distinct" href="../distinct/index.html">Aliases and distinct types</a>
+        <a data-lesson="match" href="../match/index.html">Enums and match</a>
+        <a data-lesson="effects" href="../effects/index.html">Purity and exceptions</a>
+        <a data-lesson="contracts" href="../contracts/index.html">Preconditions and postconditions</a>
+        <a data-lesson="optional" href="../optional/index.html">Optional values and defaults</a>
+        <strong>Data and objects</strong>
+        <a data-lesson="access" href="../access/index.html">Structs and borrowing</a>
+        <a data-lesson="constructors" href="../constructors/index.html">Primary constructors</a>
+        <a data-lesson="patterns" href="../patterns/index.html">Destructuring records</a>
+        <a data-lesson="methods" href="../methods/index.html">Receiver access in methods</a>
+        <a data-lesson="generics" href="../generics/index.html">Classes and generics</a>
+        <a data-lesson="shared" href="../shared/index.html">Shared state</a>
+        <a data-lesson="interfaces" href="../interfaces/index.html">Interfaces and dispatch</a>
+        <a data-lesson="casts" href="../casts/index.html">Type checks and safe casts</a>
+        <strong>Storage and lifetime</strong>
+        <a data-lesson="escape" href="../escape/index.html">How long an object lives</a>
+        <a data-lesson="lifetime" href="../lifetime/index.html">Moves and destruction</a>
+        <a data-lesson="layout" href="../layout/index.html">How arrays are laid out</a>
+        <strong>Functions and metaprogramming</strong>
+        <a data-lesson="closures" href="../closures/index.html">Function types and closures</a>
+        <a data-lesson="composition" href="../composition/index.html">Composing functions</a>
+        <a data-lesson="concepts" href="../concepts/index.html">Concepts and constraints</a>
+        <a data-lesson="compile" href="../compile/index.html">Compile-time selection</a>
+        <a data-lesson="evaluation" href="../evaluation/index.html">Constant evaluation</a>
+        <a data-lesson="packs" href="../packs/index.html">Parameter packs and folds</a>
+        <a data-lesson="reflection" href="../reflection/index.html">Compile-time reflection</a>
+        <strong>Views and properties</strong>
+        <a data-lesson="properties" href="../properties/index.html">Extension properties</a>
+        <a data-lesson="views" href="../views/index.html">Strings and views</a>
+        <a data-lesson="span" href="../span/index.html">Borrowing a span</a>
+        <strong>Async functions</strong>
+        <a data-lesson="async" href="../async/index.html">Async functions and await</a>
+        <strong>Projects and targets</strong>
+        <a data-lesson="editor" href="../editor/index.html">Debugging in VS Code</a>
+        <a data-lesson="packages" href="../packages/index.html">Local libraries with Helicopter</a>
+        <a data-lesson="native" href="../native/index.html">Native instructions in a function</a>
+        <a data-lesson="cinterop" href="../cinterop/index.html">Importing C headers</a>
+        <a data-lesson="cppinterop" href="../cppinterop/index.html">Calling C++ function templates</a>
+        <a data-lesson="managed" href="../managed/index.html">JVM and .NET libraries</a>
+        <strong>Build a mini-OS</strong>
+        <a data-lesson="mini-os" href="../mini-os/index.html">Boot your first mini-OS</a>
+        <a data-lesson="mini-os-kernel" href="../mini-os-kernel/index.html" aria-current="page">Take over the display</a>
+        <a data-lesson="mini-os-text" href="../mini-os-text/index.html">Draw Hello Jvav in pixels</a>
+        <strong>Case studies</strong>
+        <a data-lesson="vm-exit" href="../vm-exit/index.html">A VM exit in the driver</a>
+        <strong>Design proposals</strong>
+        <a data-lesson="proposals" href="../proposals/index.html">Transitions and deferred evaluation</a>
+      </nav>
+    </details>
+    <article id="mini-os-kernel">
+      <header>
+        <div class="course">Programming in Jvav <span aria-hidden="true">/</span> Build a mini-OS</div>
+        <h1>Take over the display</h1>
+      </header>
+        <p>Last time, returning from <code>efi_main</code> gave the display back to the firmware. This time your kernel takes over. Draw a green square on a dark blue background and leave it at the center of the screen.</p>
+        <p>Keep <code>build.jvav</code> from the previous lesson. Replace the contents of <code>src/main.jvav</code> with the five blocks below, in order. The first four define the data and functions the kernel needs. The fifth connects them to UEFI.</p>
+        <h2>Reserve space for the handoff</h2>
+        <p>Use target directives to import the right <a href="../native/index.html">processor instructions</a>. The identifier in <code>graphics_guid</code> selects the UEFI Graphics Output Protocol (GOP). Reserve <code>memory_map</code> now so you can reuse the same storage if the firmware asks for a new memory map.</p>
+        <div class="sample">
+          <div class="code-toolbar"><span>src/main.jvav</span><button class="copy-button" type="button" hidden data-copy="os-4" aria-label="Copy code"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">Copy</span></button></div>
+          <pre tabindex="0" aria-label="src/main.jvav"><code id="os-4"><span class="kw">#if</span> !target.uefi
+<span class="kw">#error</span> <span class="str">"Build mini-os with --target x86_64_uefi or --target aarch64_uefi"</span>
+<span class="kw">#endif</span>
+<span class="kw">import</span> std.system.uefi
+<span class="kw">#if</span> target.x86_64
+<span class="kw">import</span> std.intrinsic.x86_64
+<span class="kw">#elif</span> target.aarch64
+<span class="kw">import</span> std.intrinsic.aarch64
+<span class="kw">#else</span>
+<span class="kw">#error</span> <span class="str">"mini-os supports x86-64 and AArch64"</span>
+<span class="kw">#endif</span>
+
+<span class="comment">// Store the graphics output protocol GUID in little-endian order.</span>
+<span class="kw">var</span> graphics_guid: <span class="type">uint32</span>[<span class="num">4</span>] = { <span class="num">0x9042a9de</span>, <span class="num">0x4a3823dc</span>, <span class="num">0xde7afb96</span>, <span class="num">0x6a5180d0</span> }
+<span class="comment">// Reserve space now. Allocating after GetMemoryMap would invalidate its key.</span>
+<span class="kw">var</span> memory_map: <span class="type">EFI_MEMORY_DESCRIPTOR</span>[<span class="num">4096</span>] = {}</code></pre>
+        </div>
+        <h2>Turn a coordinate into an address</h2>
+        <p>Define <code>Screen</code> to hold the framebuffer address, dimensions, row stride and color order. Give it one drawing operation, <code>fill</code>, that paints a rectangle in a single color.</p>
+        <div class="sample">
+          <div class="code-toolbar"><span>src/main.jvav</span><button class="copy-button" type="button" hidden data-copy="os-7" aria-label="Copy code"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">Copy</span></button></div>
+          <pre tabindex="0" aria-label="src/main.jvav"><code id="os-7"><span class="kw">struct</span> <span class="type">Screen</span>(<span class="kw">val</span> base: <span class="type">uintptr</span>, <span class="kw">val</span> width: <span class="type">usize</span>, <span class="kw">val</span> height: <span class="type">usize</span>, <span class="kw">val</span> pitch: <span class="type">usize</span>, <span class="kw">val</span> rgb: <span class="type">bool</span>) {
+    <span class="kw">fun</span> <span class="fn">color</span>(value: <span class="type">uint32</span>): <span class="type">uint32</span> {
+        <span class="comment">// On a little-endian target, the blue byte of 0xRRGGBB comes first in memory.</span>
+        <span class="kw">if</span> (!rgb) <span class="kw">return</span> value
+        <span class="kw">return</span> ((value &amp; <span class="num">0xff</span>) &lt;&lt; <span class="num">16</span>) | (value &amp; <span class="num">0xff00</span>) | (value &gt;&gt; <span class="num">16</span>)
+    }
+
+    <span class="kw">fun</span> <span class="fn">fill</span>(x: <span class="type">usize</span>, y: <span class="type">usize</span>, w: <span class="type">usize</span>, h: <span class="type">usize</span>, pixel: <span class="type">uint32</span>) {
+        <span class="comment">// Check the origin before subtracting to avoid unsigned wraparound.</span>
+        <span class="kw">if</span> (x &gt; width || y &gt; height || w &gt; width - x || h &gt; height - y) <span class="kw">return</span>
+        <span class="kw">for</span> (<span class="kw">var</span> row: <span class="type">usize</span> = y; row &lt; y + h; row += <span class="num">1</span>) {
+            <span class="comment">// The pitch includes padding and counts pixels. Each pixel takes four bytes.</span>
+            <span class="kw">val</span> start = (base + (row * pitch + x) * <span class="num">4</span>) <span class="kw">as</span> <span class="kw">volatile</span> <span class="type">uint32</span>*
+            <span class="kw">for</span> (<span class="kw">var</span> i: <span class="type">usize</span> = <span class="num">0</span>; i &lt; w; i += <span class="num">1</span>) {
+                <span class="kw">unsafe</span> { start[i] = pixel }
+            }
+        }
+    }
+}</code></pre>
+        </div>
+        <p>Suppose the display is 800 pixels wide but each row has space for 832 pixels. Pixel <code>(2, 1)</code> starts <code>(832 + 2) × 4 = 3336</code> bytes from the base. Each pixel occupies four bytes. Stepping by <code>pitch</code> accounts for the padding that would otherwise skew the square.</p>
+        <p>Keep <code>unsafe</code> on the pixel store. Computing <code>start</code> gives you the address of the first pixel in the row. The device write happens at <code>start[i] = pixel</code>, through a <code>volatile</code> pointer. The rectangle check keeps each pixel on screen. At the entry point you’ll also check that the entire display fits in the framebuffer.</p>
+        <h2>What happens after the last pixel?</h2>
+        <p>Append <code>halt</code> and <code>kernel_main</code>. Mask interrupts, paint the background, then draw the square. After drawing, x86-64 waits with <code>hlt</code> and Arm64 with <code>wfi</code>. If the processor wakes up, the loop puts it back to sleep.</p>
+        <div class="sample">
+          <div class="code-toolbar"><span>src/main.jvav</span><button class="copy-button" type="button" hidden data-copy="os-12" aria-label="Copy code"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">Copy</span></button></div>
+          <pre tabindex="0" aria-label="src/main.jvav"><code id="os-12"><span class="kw">private</span> <span class="kw">noreturn</span> <span class="kw">fun</span> <span class="fn">halt</span>() {
+    <span class="comment">// The CPU can wake up. Put it back to sleep if it does.</span>
+    <span class="kw">while</span> (<span class="num">true</span>) {
+<span class="kw">#if</span> target.x86_64
+        <span class="kw">unsafe</span> { <span class="fn">hlt</span>() }
+<span class="kw">#else</span>
+        <span class="kw">unsafe</span> { <span class="fn">wfi</span>() }
+<span class="kw">#endif</span>
+    }
+}
+
+<span class="comment">// Mask interrupts on entry until the kernel has its own handlers.</span>
+<span class="kw">private</span> <span class="kw">noreturn</span> <span class="kw">fun</span> <span class="fn">kernel_main</span>(screen: <span class="type">Screen</span>) {
+<span class="kw">#if</span> target.x86_64
+    <span class="kw">unsafe</span> { <span class="fn">cli</span>() }
+<span class="kw">#else</span>
+    <span class="kw">unsafe</span> { <span class="fn">msr</span>(daifset, <span class="num">15</span>) }
+<span class="kw">#endif</span>
+    screen.<span class="fn">fill</span>(<span class="num">0</span>, <span class="num">0</span>, screen.width, screen.height, screen.<span class="fn">color</span>(<span class="num">0x101827</span>))
+    <span class="kw">var</span> side = screen.height / <span class="num">4</span>
+    <span class="kw">if</span> (side &gt; screen.width) side = screen.width
+    <span class="kw">if</span> (side == <span class="num">0</span>) side = <span class="num">1</span>
+    <span class="comment">// Split the space left over on each axis to center the square.</span>
+    <span class="kw">val</span> left = (screen.width - side) / <span class="num">2</span>
+    <span class="kw">val</span> top = (screen.height - side) / <span class="num">2</span>
+    screen.<span class="fn">fill</span>(left, top, side, side, screen.<span class="fn">color</span>(<span class="num">0x5de4c7</span>))
+    <span class="fn">halt</span>()
+}</code></pre>
+        </div>
+        <p><code>noreturn</code> tells the compiler that control never returns to the caller. Once the handoff succeeds, the kernel stays on this path, using the stack and page tables it inherited.</p>
+        <h2>Exit boot services</h2>
+        <p>Add <code>handoff</code>. The firmware returns a <code>key</code> with the memory map. Pass that key to <code>ExitBootServices</code> so the firmware can tell whether you have the current map.</p>
+        <div class="sample">
+          <div class="code-toolbar"><span>src/main.jvav</span><button class="copy-button" type="button" hidden data-copy="os-16" aria-label="Copy code"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">Copy</span></button></div>
+          <pre tabindex="0" aria-label="src/main.jvav"><code id="os-16"><span class="kw">private</span> <span class="kw">unsafe</span> <span class="kw">fun</span> <span class="fn">handoff</span>(image: <span class="type">EFI_HANDLE</span>, services: <span class="type">EFI_BOOT_SERVICES</span>*, screen: <span class="type">Screen</span>): <span class="type">EFI_STATUS</span> {
+    <span class="kw">val</span> get_map = <span class="kw">unsafe</span> services.GetMemoryMap
+    <span class="kw">val</span> exit_boot = <span class="kw">unsafe</span> services.ExitBootServices
+    <span class="kw">var</span> key: <span class="type">usize</span> = <span class="num">0</span>
+    <span class="kw">var</span> stride: <span class="type">usize</span> = <span class="num">0</span>
+    <span class="kw">var</span> version: <span class="type">uint32</span> = <span class="num">0</span>
+
+    <span class="comment">// Reuse the buffer to get a fresh map and key on each retry.</span>
+    <span class="kw">for</span> (<span class="kw">var</span> attempt = <span class="num">0</span>; attempt &lt; <span class="num">3</span>; attempt += <span class="num">1</span>) {
+        <span class="kw">var</span> bytes: <span class="type">usize</span> = <span class="fn">sizeof</span>(memory_map)
+        <span class="kw">val</span> status = <span class="kw">unsafe</span> <span class="fn">get_map</span>(&amp;bytes, &amp;memory_map[<span class="num">0</span>], &amp;key, &amp;stride, &amp;version)
+        <span class="kw">if</span> (status != EFI_SUCCESS) {
+            <span class="comment">// After an exit attempt, firmware services may already be shutting down.</span>
+            <span class="kw">if</span> (attempt == <span class="num">0</span>) <span class="kw">return</span> status
+            <span class="fn">halt</span>()
+        }
+        <span class="comment">// Another firmware call here could invalidate the map key.</span>
+        <span class="kw">val</span> exit_status = <span class="kw">unsafe</span> <span class="fn">exit_boot</span>(image, key)
+        <span class="kw">if</span> (exit_status == EFI_SUCCESS) <span class="fn">kernel_main</span>(screen)
+        <span class="kw">if</span> (exit_status != EFI_INVALID_PARAMETER) <span class="fn">halt</span>()
+    }
+    <span class="fn">halt</span>()
+}</code></pre>
+        </div>
+        <p>The <code>unsafe fun</code> declaration gives the caller a responsibility. It must pass a live boot services table. Inside <code>handoff</code>, mark the individual table reads and firmware calls with <code>unsafe</code>. The retry loop and error handling stay in ordinary code.</p>
+        <p>A change to the memory map invalidates the key. On <code>EFI_INVALID_PARAMETER</code>, fetch a fresh map and key. The loop allows three attempts in total. Success takes you straight into <code>kernel_main</code>. From this point on, the kernel must leave the firmware console and boot services alone.</p>
+        <h2>Get the display mode from UEFI</h2>
+        <p>Write the entry point last. Find GOP with <code>LocateProtocol</code> and copy the values you need into <code>Screen</code> while boot services are active. The kernel can now draw without referring back to the firmware’s protocol objects.</p>
+        <div class="sample">
+          <div class="code-toolbar"><span>src/main.jvav</span><button class="copy-button" type="button" hidden data-copy="os-21" aria-label="Copy code"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">Copy</span></button></div>
+          <pre tabindex="0" aria-label="src/main.jvav"><code id="os-21"><span class="kw">fun</span> <span class="fn">efi_main</span>(image: <span class="type">EFI_HANDLE</span>, table: <span class="type">EFI_SYSTEM_TABLE</span>*): <span class="type">EFI_STATUS</span> {
+    <span class="kw">if</span> (table == <span class="num">null</span>) <span class="kw">return</span> EFI_INVALID_PARAMETER
+    <span class="comment">// Return early if the boot services pointer is null. Otherwise keep it.</span>
+    <span class="kw">val</span> services = <span class="kw">unsafe</span> table.BootServices ?: <span class="kw">return</span> EFI_INVALID_PARAMETER
+
+    <span class="kw">val</span> locate = <span class="kw">unsafe</span> services.LocateProtocol
+    <span class="kw">val</span> guid = &amp;graphics_guid[<span class="num">0</span>] <span class="kw">as</span> <span class="type">EFI_GUID</span>*
+    <span class="kw">var</span> protocol: <span class="type">void</span>* = <span class="num">null</span>
+    <span class="comment">// Pass the address of the slot where firmware will store the GOP pointer.</span>
+    <span class="kw">val</span> result = <span class="kw">unsafe</span> <span class="fn">locate</span>(guid, <span class="num">null</span>, &amp;protocol)
+    <span class="kw">if</span> (result != EFI_SUCCESS) <span class="kw">return</span> result
+
+    <span class="kw">val</span> gop = protocol <span class="kw">as</span> <span class="type">EFI_GRAPHICS_OUTPUT_PROTOCOL</span>* ?: <span class="kw">return</span> EFI_NOT_READY
+    <span class="kw">val</span> mode_ptr = <span class="kw">unsafe</span> gop.Mode ?: <span class="kw">return</span> EFI_NOT_READY
+    <span class="comment">// Copying the mode leaves Info pointing into firmware. Copy its contents too.</span>
+    <span class="kw">val</span> mode = <span class="kw">unsafe</span> *mode_ptr
+    <span class="kw">val</span> info_ptr = mode.Info ?: <span class="kw">return</span> EFI_NOT_READY
+    <span class="kw">val</span> info = <span class="kw">unsafe</span> *info_ptr
+
+    <span class="kw">val</span> width = info.HorizontalResolution <span class="kw">as</span> <span class="type">usize</span>
+    <span class="kw">val</span> height = info.VerticalResolution <span class="kw">as</span> <span class="type">usize</span>
+    <span class="kw">val</span> pitch = info.PixelsPerScanLine <span class="kw">as</span> <span class="type">usize</span>
+    <span class="comment">// Handle only RGBX and BGRX, both four bytes per pixel.</span>
+    <span class="kw">if</span> (info.PixelFormat != <span class="num">0</span> &amp;&amp; info.PixelFormat != <span class="num">1</span>) <span class="kw">return</span> EFI_UNSUPPORTED
+    <span class="comment">// Hello Jvav needs ten five-column cells and nine gaps.</span>
+    <span class="kw">if</span> (width &lt; <span class="num">59</span> || height &lt; <span class="num">7</span> || pitch &lt; width) <span class="kw">return</span> EFI_UNSUPPORTED
+    <span class="kw">if</span> (mode.FrameBufferBase == <span class="num">0</span> || mode.FrameBufferBase % <span class="num">4</span> != <span class="num">0</span>) <span class="kw">return</span> EFI_UNSUPPORTED
+    <span class="kw">if</span> (pitch * height &gt; mode.FrameBufferSize / <span class="num">4</span>) <span class="kw">return</span> EFI_UNSUPPORTED
+
+    <span class="kw">val</span> screen = <span class="type">Screen</span>(mode.FrameBufferBase <span class="kw">as</span> <span class="type">uintptr</span>, width, height, pitch, info.PixelFormat == <span class="num">0</span>)
+    <span class="kw">return</span> <span class="kw">unsafe</span> <span class="fn">handoff</span>(image, services, screen)
+}</code></pre>
+        </div>
+        <p>Compare <code>mode_ptr</code> with <code>mode</code>. The first points into firmware memory. The expression <code>unsafe *mode_ptr</code> copies the record into a local variable. Its <code>Info</code> field still holds a pointer, so check it for null and copy the record it points to as well. You can now read fields like <code>info.HorizontalResolution</code> directly.</p>
+        <p>Pixel formats 0 and 1 store four bytes in RGBX and BGRX order respectively. <code>color</code> puts red and blue in the right positions. The minimum size check reserves 59 × 7 pixels for the next lesson’s greeting.</p>
+        <h2>Boot again</h2>
+        <div class="sample">
+          <div class="code-toolbar"><span>Terminal</span><button class="copy-button" type="button" hidden data-copy="os-25" aria-label="Copy code"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">Copy</span></button></div>
+          <pre tabindex="0" aria-label="Terminal"><code id="os-25">lakers build --release</code></pre>
+        </div>
+        <p>Power off the VM, reattach the rebuilt ISO and boot. Look for a green square in the center. Change the first argument of the second <code>screen.fill</code> call from <code>left</code> to <code>0</code>. Rebuild and boot again. The square moves to the left edge without changing its vertical position.</p>
+        <p>If the firmware returns to its boot menu, check that the virtual graphics device exposes a linear 32-bit RGBX or BGRX framebuffer. See the UEFI specification for the <a href="https://uefi.org/specs/UEFI/2.10/12_Protocols_Console_Support.html#graphics-output-protocol">graphics output protocol</a> and <a href="https://uefi.org/specs/UEFI/2.10/07_Services_Boot_Services.html#efi-boot-services-exitbootservices">boot services handoff</a>.</p>
+        <p><a href="../../tutorial/mini-os/framebuffer.zip" download>Download this project ↓</a> <span class="edition">ZIP · <code>build.jvav</code> + <code>src/main.jvav</code></span></p>
+      <nav class="lesson-pager" aria-label="Lesson navigation">
+          <a rel="prev" href="../mini-os/index.html">
+            <span><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg>Previous</span>
+            Boot your first mini-OS
+          </a>
+          <a rel="next" href="../mini-os-text/index.html">
+            <span><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg>Next</span>
+            Draw Hello Jvav in pixels
+          </a>
+      </nav>
+    </article>
+  </main>
+  <footer class="site-footer container">
+    <span class="copyright">© 2026 Heckerpowered</span>
+    <details class="language-picker">
+      <summary aria-label="Site language: English"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg><span>English</span><svg class="icon language-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 14 5-5 5 5"/></svg></summary>
+      <nav class="language-options" aria-label="Choose a language"><a href="index.html" hreflang="en" lang="en" aria-current="page">English<span aria-hidden="true">✓</span></a><a href="../../zh/tutorial/mini-os-kernel/index.html" hreflang="zh-Hans" lang="zh-Hans">简体中文</a></nav>
+    </details>
+  </footer>
+</body>
+</html>

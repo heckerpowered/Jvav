@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Jvav Reference</title>
+  <link rel="canonical" href="https://jvav.heckerpowered.net/reference/">
+</head>
+<body>
+  <a href="../reference/index.html?view=library">Jvav Reference →</a>
+  <script>
+    const destination = new URL(document.querySelector('a').href);
+    const params = new URLSearchParams(location.search);
+    if (!['view', 'module', 'symbol', 'q', 'target', 'clause', 'chapter', 'issue'].some(key => params.has(key))) {
+      params.set('view', destination.searchParams.get('view'));
+    }
+    destination.search = params;
+    destination.hash = location.hash;
+    location.replace(destination.href);
+  </script>
+</body>
+</html>

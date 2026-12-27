@@ -1,0 +1,78 @@
+Jvav
+
+Visitor: Is this Java?
+
+Jvav: What did you learn first?
+
+Visitor: Java.
+
+Jvav: Then how’d you spell it wrong?
+
+Visitor: You spelled it wrong.
+
+Jvav: What gave it away?
+
+Visitor: Okay. What’s so special about Jvav?
+
+Jvav: Automatic memory management.
+
+Visitor: Garbage collection?
+
+Jvav: Written any code yet?
+
+Visitor: No.
+
+Jvav: Then there’s no garbage.
+
+Visitor: I meant memory.
+
+Jvav: Remember Hamlet?
+
+Visitor: Sure.
+
+Jvav: “To be, or not to be.”
+
+Visitor: What’s the answer?
+
+Jvav: Undefined behavior.
+
+Visitor: Seriously. Can I write an operating system?
+
+Jvav: Don’t you have one?
+
+Visitor: Yeah.
+
+Jvav: Then why write another one?
+
+Visitor: Can I run it without an OS?
+
+Jvav: Sure. Don’t install one. That’s how dependencies start.
+
+Visitor: Which CPUs do you support?
+
+Jvav: Which one do you want?
+
+Visitor: I get to pick?
+
+Jvav: You can even define your own.
+
+Visitor: Are you building a language or a CPU?
+
+Jvav: Hang on. I just ran escape analysis. On you.
+
+Visitor: On me?
+
+Jvav: You can’t leave this scope.
+
+Visitor: I’m closing this tab.
+
+Jvav: Too late. The destructor ran.
+
+Visitor: Who did you just destroy?
+
+Jvav: Remember.
+
+Program first. Processor second.
+
+Mamba Compiler
+Download    |    Documentation    |    GitHub

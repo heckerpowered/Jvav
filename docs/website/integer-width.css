@@ -1,0 +1,47 @@
+.language-section { padding: 0; }
+.language-feature { border: 0; padding-block: clamp(3.75rem, 7vw, 7rem); }
+.feature-copy .feature-status { font-size: .9rem; margin-bottom: 1rem; }
+.feature-copy h3 { font-size: clamp(1.9rem, 3.6vw, 3.25rem); text-wrap: balance; }
+.feature-copy .feature-lead { color: #373b45; font-size: clamp(1.05rem, 1.3vw, 1.18rem); text-wrap: pretty; }
+.feature-copy .feature-note { font-size: .875rem; margin-top: .85rem; text-wrap: pretty; }
+.feature-copy .clause-link { font-size: 1rem; color: var(--accent); }
+.feature-copy .clause-link:hover { text-decoration: underline; text-underline-offset: .2em; }
+.bit-example {
+  margin: 0;
+  min-width: 0;
+  text-align: center;
+  padding: clamp(2.5rem, 6vw, 5rem) clamp(.75rem, 3vw, 3rem);
+  background: radial-gradient(ellipse 75% 65% at 50% 40%, #d7e7ff, transparent), #f4f7fc;
+  border-radius: 1.35rem;
+  color: #1c2851;
+}
+.bit-row { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: clamp(4px, .6vw, 10px); }
+.bit-row button {
+  display: grid;
+  place-items: center;
+  padding: 0;
+  aspect-ratio: .78;
+  min-height: 44px;
+  background: #fff9;
+  color: #657191;
+  border: 1px solid #cdd8eb;
+  border-radius: clamp(.45rem, .95vw, .85rem);
+  font: 500 clamp(1.35rem, 2.6vw, 2.5rem)/1 var(--mono);
+}
+.bit-row button[aria-pressed=true] {
+  background: linear-gradient(155deg, #588fff, #2241c5);
+  border-color: #3663db;
+  box-shadow: inset 0 1px 1px #ffffff78, 0 6px 14px -5px #204ab14d;
+  color: white;
+}
+.bit-row button:focus-visible { outline-offset: 2px; }
+@media (hover: hover) { .bit-row button:hover { transform: translateY(-3px); } }
+.bit-example figcaption { margin-top: 2rem; }
+.bit-example code { font-size: clamp(.78rem, 1.32vw, 1.125rem); letter-spacing: -.035em; }
+.bit-example output { color: #234abf; font-weight: 600; }
+.bit-example small { display: block; margin-top: .9rem; color: #53627c; line-height: 1.55; }
+@media (max-width: 760px) {
+  .language-feature { gap: 1.75rem; padding-block: 3rem; }
+  .bit-example { padding-block: 2.25rem; }
+  .bit-example figcaption { margin-top: 1.5rem; }
+}

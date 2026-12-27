@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#ffffff">
+  <title>就地清理数据 — Jvav 标准库</title>
+  <meta name="description" content="移除无效项后，合并相邻的重复读数。两次调用都返回本次移除的元素个数。">
+  <meta property="og:title" content="就地清理数据 — Jvav 标准库">
+  <meta property="og:description" content="移除无效项后，合并相邻的重复读数。两次调用都返回本次移除的元素个数。">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://jvav.heckerpowered.net/zh/tutorial/remove/">
+  <link rel="canonical" href="https://jvav.heckerpowered.net/zh/tutorial/remove/">
+  <link rel="alternate" hreflang="en" href="https://jvav.heckerpowered.net/tutorial/remove/">
+  <link rel="alternate" hreflang="zh-Hans" href="https://jvav.heckerpowered.net/zh/tutorial/remove/">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath d='M16 0H48c7 0 10 0 13 3s3 6 3 13V48c0 7 0 10-3 13s-6 3-13 3H16c-7 0-10 0-13-3S0 55 0 48V16C0 9 0 6 3 3S9 0 16 0Z' fill='%2317191e'/%3E%3Cpath d='M39 15v26c0 8-5 12-13 12-5 0-9-2-12-5l6-6c2 2 3 3 6 3 4 0 5-2 5-5V15z' fill='white'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="../../../styles.css">
+  <link rel="stylesheet" href="../../../site-header.css">
+  <link rel="stylesheet" href="../../../mobile.css">
+  <link rel="stylesheet" href="../../../tutorial/tutorial.css">
+  <script defer src="../../../tutorial/tutorial.js"></script>
+  <link rel="stylesheet" href="../../../corners.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">跳至正文</a>
+  <header class="site-header">
+    <nav class="navigation container" aria-label="主导航">
+      <a class="wordmark" href="../../index.html" aria-label="Jvav 首页">Jvav</a>
+      <button class="menu-toggle" type="button" aria-expanded="false" aria-controls="navigation-links" aria-label="打开导航"><span></span><span></span></button>
+      <div class="navigation-links" id="navigation-links">
+        <a href="../../index.html">首页</a>
+        <a href="../../tutorial/index.html">语言教程</a>
+        <a href="../../tutorial/imports/index.html" aria-current="page">标准库教程</a>
+        <a href="../../reference/index.html">参考手册</a>
+        <a href="../../download/index.html">下载</a>
+      </div>
+      <a class="navigation-external" href="https://github.com/heckerpowered/Jvav" target="_blank" rel="noopener noreferrer">GitHub <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg><span class="sr-only">（在新标签页打开）</span></a>
+    </nav>
+  </header>
+
+  <main class="guide" id="main">
+    <details class="contents" open>
+      <summary>教程目录<svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></summary>
+      <nav aria-label="教程目录">
+        <strong>从这里开始</strong>
+        <a data-lesson="imports" href="../imports/index.html">标准库教程</a>
+        <strong>文本与格式化</strong>
+        <a data-lesson="strings" href="../strings/index.html">构建字符串</a>
+        <a data-lesson="format" href="../format/index.html">扩展函数与格式化</a>
+        <a data-lesson="search-text" href="../search-text/index.html">查找和截取字符串</a>
+        <a data-lesson="fields" href="../fields/index.html">拆分与拼接字段</a>
+        <a data-lesson="ascii" href="../ascii/index.html">识别 ASCII 字段</a>
+        <a data-lesson="unicode" href="../unicode/index.html">比较和遍历 Unicode 文本</a>
+        <a data-lesson="utf8" href="../utf8/index.html">检查 UTF-8 字节</a>
+        <a data-lesson="encoding" href="../encoding/index.html">十六进制与 Base64</a>
+        <a data-lesson="wide" href="../wide/index.html">转换 UTF-16 和 UTF-32</a>
+        <a data-lesson="uuid" href="../uuid/index.html">读取与生成 UUID</a>
+        <strong>输入与输出</strong>
+        <a data-lesson="scan" href="../scan/index.html">扫描失败与部分写入</a>
+        <a data-lesson="report" href="../report/index.html">实战：提交一条读数</a>
+        <a data-lesson="buffers" href="../buffers/index.html">处理部分读写</a>
+        <a data-lesson="stream-lines" href="../stream-lines/index.html">逐行读取与分块读取</a>
+        <a data-lesson="flush" href="../flush/index.html">缓冲输出和刷新</a>
+        <a data-lesson="scatter" href="../scatter/index.html">一次提交多段字节</a>
+        <a data-lesson="logging" href="../logging/index.html">按级别记录日志</a>
+        <a data-lesson="terminal" href="../terminal/index.html">给终端输出添加样式</a>
+        <strong>文件与归档</strong>
+        <a data-lesson="paths" href="../paths/index.html">构造路径和替换扩展名</a>
+        <a data-lesson="files" href="../files/index.html">创建和读取文本文件</a>
+        <a data-lesson="directories" href="../directories/index.html">遍历目录里的源文件</a>
+        <a data-lesson="mapped" href="../mapped/index.html">映射文件并读取第一个字节</a>
+        <a data-lesson="compression" href="../compression/index.html">压缩数据和限制解压大小</a>
+        <a data-lesson="stream-gzip" href="../stream-gzip/index.html">完成流式压缩</a>
+        <a data-lesson="zip" href="../zip/index.html">在内存里打包 ZIP</a>
+        <a data-lesson="transfer" href="../transfer/index.html">按约定长度转存字节</a>
+        <strong>集合</strong>
+        <a data-lesson="collections" href="../collections/index.html">向量与遍历</a>
+        <a data-lesson="maps" href="../maps/index.html">按键查找与更新</a>
+        <a data-lesson="ordered" href="../ordered/index.html">按排名查找有序键</a>
+        <a data-lesson="sets" href="../sets/index.html">去重与成员查询</a>
+        <a data-lesson="lists" href="../lists/index.html">插入和移除链表节点</a>
+        <a data-lesson="deque" href="../deque/index.html">用双端队列安排任务</a>
+        <a data-lesson="priority" href="../priority/index.html">按优先级取出任务</a>
+        <a data-lesson="bitset" href="../bitset/index.html">跟踪一组开关</a>
+        <strong>序列与算法</strong>
+        <a data-lesson="sequence" href="../sequence/index.html">惰性序列</a>
+        <a data-lesson="windows" href="../windows/index.html">分批与滑动窗口</a>
+        <a data-lesson="grouping" href="../grouping/index.html">分组、索引与统计</a>
+        <a data-lesson="collect" href="../collect/index.html">把序列收集到不同容器</a>
+        <a data-lesson="fold" href="../fold/index.html">累积值与空序列</a>
+        <a data-lesson="bounds" href="../bounds/index.html">排序与二分查找</a>
+        <a data-lesson="remove" href="../remove/index.html" aria-current="page">就地清理数据</a>
+        <a data-lesson="prefix" href="../prefix/index.html">只排出最小的几项</a>
+        <a data-lesson="merging" href="../merging/index.html">合并两个有序范围</a>
+        <strong>数学与数值</strong>
+        <a data-lesson="numbers" href="../numbers/index.html">取整、限幅与饱和运算</a>
+        <a data-lesson="division" href="../division/index.html">负坐标的分区与取余</a>
+        <a data-lesson="bits" href="../bits/index.html">统计与循环移动位</a>
+        <a data-lesson="random" href="../random/index.html">复现一组随机样本</a>
+        <a data-lesson="complex" href="../complex/index.html">计算复数的模和相位</a>
+        <strong>函数与类型</strong>
+        <a data-lesson="pairs" href="../pairs/index.html">组合两个返回值</a>
+        <a data-lesson="curry" href="../curry/index.html">把参数分两次传入</a>
+        <a data-lesson="traits" href="../traits/index.html">查询类型和底层表示</a>
+        <strong>内存</strong>
+        <a data-lesson="bytes" href="../bytes/index.html">分清字节视图和副本</a>
+        <a data-lesson="allocation" href="../allocation/index.html">申请和归还类型化存储</a>
+        <a data-lesson="arena" href="../arena/index.html">给临时分配设置检查点</a>
+        <a data-lesson="representation" href="../representation/index.html">读写非对齐数据</a>
+        <a data-lesson="pages" href="../pages/index.html">按字节申请内存页</a>
+        <strong>序列化</strong>
+        <a data-lesson="json" href="../json/index.html">读写 JSON 记录</a>
+        <a data-lesson="json-tree" href="../json-tree/index.html">构建和读取 JSON 树</a>
+        <a data-lesson="binary" href="../binary/index.html">编码和解码二进制记录</a>
+        <a data-lesson="frames" href="../frames/index.html">给二进制消息加长度前缀</a>
+        <strong>时间</strong>
+        <a data-lesson="time" href="../time/index.html">换算时长与时间戳</a>
+        <a data-lesson="stopwatch" href="../stopwatch/index.html">测量经过的时间</a>
+        <a data-lesson="dates" href="../dates/index.html">按日历计算日期</a>
+        <a data-lesson="zones" href="../zones/index.html">时间戳和本地时间</a>
+        <strong>异步任务</strong>
+        <a data-lesson="generators" href="../generators/index.html">按需生成一串值</a>
+        <a data-lesson="queue" href="../queue/index.html">在异步任务间传递数据</a>
+        <a data-lesson="timeouts" href="../timeouts/index.html">设置超时与取消等待</a>
+        <a data-lesson="racing" href="../racing/index.html">等待最先完成的任务</a>
+        <a data-lesson="task-group" href="../task-group/index.html">等待一组子任务收尾</a>
+        <a data-lesson="async-sequence" href="../async-sequence/index.html">分批消费异步序列</a>
+        <strong>线程与同步</strong>
+        <a data-lesson="threads" href="../threads/index.html">启动和等待原生线程</a>
+        <a data-lesson="pool" href="../pool/index.html">在线程池和调度器之间传递结果</a>
+        <a data-lesson="parallel" href="../parallel/index.html">并行转换向量</a>
+        <a data-lesson="locks" href="../locks/index.html">保护共享值</a>
+        <a data-lesson="atomic" href="../atomic/index.html">用原子计数器取号</a>
+        <a data-lesson="shared-views" href="../shared-views/index.html">发布共享视图</a>
+        <strong>进程与动态库</strong>
+        <a data-lesson="arguments" href="../arguments/index.html">读取命令行参数和环境变量</a>
+        <a data-lesson="process" href="../process/index.html">运行子进程并捕获输出</a>
+        <a data-lesson="waiting" href="../waiting/index.html">给子进程设置等待期限</a>
+        <a data-lesson="signals" href="../signals/index.html">接收退出请求</a>
+        <a data-lesson="libraries" href="../libraries/index.html">动态库和符号的生命周期</a>
+        <strong>网络</strong>
+        <a data-lesson="urls" href="../urls/index.html">组装 URL 和查询参数</a>
+        <a data-lesson="http-server" href="../http-server/index.html">在本机提供 HTTP 服务</a>
+        <a data-lesson="http-client" href="../http-client/index.html">检查 HTTP 状态和响应正文</a>
+        <a data-lesson="network-json" href="../network-json/index.html">异步收发 JSON</a>
+        <a data-lesson="addresses" href="../addresses/index.html">解析地址和查询 DNS</a>
+        <a data-lesson="dns-packet" href="../dns-packet/index.html">在缓冲区中构造 DNS 问题</a>
+        <a data-lesson="tcp" href="../tcp/index.html">向本地 TCP 服务写入一行</a>
+        <a data-lesson="udp" href="../udp/index.html">在回环地址收发数据报</a>
+        <a data-lesson="websocket" href="../websocket/index.html">接收 WebSocket 消息</a>
+        <strong>密码学</strong>
+        <a data-lesson="digests" href="../digests/index.html">分段计算内容摘要</a>
+        <a data-lesson="auth" href="../auth/index.html">传递需要验证的消息</a>
+        <a data-lesson="signatures" href="../signatures/index.html">生成和验证签名</a>
+        <a data-lesson="selection" href="../selection/index.html">按条件选择整数值</a>
+        <strong>测试与构建</strong>
+        <a data-lesson="testing" href="../testing/index.html">为项目声明测试</a>
+        <a data-lesson="build-images" href="../build-images/index.html">在构建中组装启动镜像</a>
+        <a data-lesson="images" href="../images/index.html">在内存中构造 FAT16 与 ISO</a>
+        <a data-lesson="linking" href="../linking/index.html">链接布局与符号地址</a>
+        <strong>平台与指令</strong>
+        <a data-lesson="platform" href="../platform/index.html">选择平台头文件绑定</a>
+        <a data-lesson="system-status" href="../system-status/index.html">区分固件和驱动程序的状态值</a>
+        <a data-lesson="interrupts" href="../interrupts/index.html">认识内核中断入口</a>
+        <a data-lesson="stack-code" href="../stack-code/index.html">在托管目标中使用指令</a>
+        <a data-lesson="shaders" href="../shaders/index.html">传递顶点颜色</a>
+      </nav>
+    </details>
+    <article id="remove">
+      <header>
+        <div class="course"><a href="../imports/index.html">标准库教程</a> <span aria-hidden="true">/</span> 序列与算法</div>
+        <h1>就地清理数据</h1>
+      </header>
+        <p>移除无效项后，合并相邻的重复读数。两次调用都返回本次移除的元素个数。</p>
+        <div class="sample">
+          <div class="code-toolbar"><span>src/main.jvav</span><button class="copy-button" type="button" hidden data-copy="src-remove-1" aria-label="复制代码"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">复制</span></button></div>
+          <pre tabindex="0" aria-label="src/main.jvav"><code id="src-remove-1"><span class="kw">import</span> std.io
+<span class="kw">import</span> std.collections
+<span class="kw">import</span> std.algorithm
+
+<span class="kw">fun</span> <span class="fn">main</span>(): <span class="type">int</span> {
+    <span class="kw">val</span> values = vector&lt;<span class="type">int</span><span class="fn">&gt;</span>()
+    values.<span class="fn">push_back</span>(<span class="num">2</span>)
+    values.<span class="fn">push_back</span>(-<span class="num">1</span>)
+    values.<span class="fn">push_back</span>(<span class="num">2</span>)
+    values.<span class="fn">push_back</span>(<span class="num">3</span>)
+    values.<span class="fn">push_back</span>(<span class="num">2</span>)
+    <span class="kw">val</span> bad = <span class="fn">remove_if</span>(values) { it &lt; <span class="num">0</span> }
+    <span class="kw">val</span> repeats = <span class="fn">unique</span>(values)
+    <span class="fn">println</span>(bad, <span class="str">" "</span>, repeats, <span class="str">" "</span>, values.<span class="fn">size</span>())
+    <span class="kw">return</span> <span class="num">0</span>
+}</code></pre>
+          <div class="result"><span>预期输出</span><samp>1 1 3</samp></div>
+        </div>
+        <p>移除负数后得到 <code>2, 2, 3, 2</code>。<code>unique</code> 只合并开头两个 2，最后一个 2 仍然保留。全部去重可以改用<a href="../sets/index.html">集合</a>。</p>
+        <h2>接口速查</h2>
+        <dl class="terms">
+          <div><dt><a href="../../reference/index.html?symbol=std.algorithm.find_if"><code>find_if</code></a></dt><dd>返回第一项匹配的位置，未命中则返回 <code>size()</code>。</dd></div>
+          <div><dt><a href="../../reference/index.html?symbol=std.algorithm.count_if"><code>count_if</code></a></dt><dd>需要数量且要保留原数据时使用。</dd></div>
+        </dl>
+        <p class="edition">查阅声明 &nbsp; <a href="../../reference/index.html?module=std.algorithm"><code>std.algorithm</code></a></p>
+      <nav class="lesson-pager" aria-label="章节导航">
+          <a rel="prev" href="../bounds/index.html">
+            <span><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg>上一节</span>
+            排序与二分查找
+          </a>
+          <a rel="next" href="../prefix/index.html">
+            <span><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg>下一节</span>
+            只排出最小的几项
+          </a>
+      </nav>
+    </article>
+  </main>
+  <footer class="site-footer container">
+    <span class="copyright">© 2026 Heckerpowered</span>
+    <details class="language-picker">
+      <summary aria-label="网站语言：简体中文"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg><span>简体中文</span><svg class="icon language-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 14 5-5 5 5"/></svg></summary>
+      <nav class="language-options" aria-label="选择语言"><a href="../../../tutorial/remove/index.html" hreflang="en" lang="en">English</a><a href="index.html" hreflang="zh-Hans" lang="zh-Hans" aria-current="page">简体中文<span aria-hidden="true">✓</span></a></nav>
+    </details>
+  </footer>
+</body>
+</html>

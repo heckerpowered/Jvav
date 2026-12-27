@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#ffffff">
+  <title>Boot your first mini-OS — Programming in Jvav</title>
+  <meta name="description" content="Start with an empty directory and build a small operating system you can boot in a virtual machine. On the first boot, let UEFI print a line. On the next, take control of the display. Then write a tiny font and draw Hello Jvav yourself.">
+  <meta property="og:title" content="Boot your first mini-OS — Programming in Jvav">
+  <meta property="og:description" content="Start with an empty directory and build a small operating system you can boot in a virtual machine. On the first boot, let UEFI print a line. On the next, take control of the display. Then write a tiny font and draw Hello Jvav yourself.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://jvav.heckerpowered.net/tutorial/mini-os/">
+  <link rel="canonical" href="https://jvav.heckerpowered.net/tutorial/mini-os/">
+  <link rel="alternate" hreflang="en" href="https://jvav.heckerpowered.net/tutorial/mini-os/">
+  <link rel="alternate" hreflang="zh-Hans" href="https://jvav.heckerpowered.net/zh/tutorial/mini-os/">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath d='M16 0H48c7 0 10 0 13 3s3 6 3 13V48c0 7 0 10-3 13s-6 3-13 3H16c-7 0-10 0-13-3S0 55 0 48V16C0 9 0 6 3 3S9 0 16 0Z' fill='%2317191e'/%3E%3Cpath d='M39 15v26c0 8-5 12-13 12-5 0-9-2-12-5l6-6c2 2 3 3 6 3 4 0 5-2 5-5V15z' fill='white'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="../../styles.css">
+  <link rel="stylesheet" href="../../site-header.css">
+  <link rel="stylesheet" href="../../mobile.css">
+  <link rel="stylesheet" href="../../tutorial/tutorial.css">
+  <script defer src="../../tutorial/tutorial.js"></script>
+  <link rel="stylesheet" href="../../corners.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <nav class="navigation container" aria-label="Main navigation">
+      <a class="wordmark" href="../../index.html" aria-label="Jvav home">Jvav</a>
+      <button class="menu-toggle" type="button" aria-expanded="false" aria-controls="navigation-links" aria-label="Open navigation"><span></span><span></span></button>
+      <div class="navigation-links" id="navigation-links">
+        <a href="../../index.html">Home</a>
+        <a href="../../tutorial/index.html" aria-current="page">Language tutorial</a>
+        <a href="../../tutorial/imports/index.html">Standard library</a>
+        <a href="../../reference/index.html">Reference</a>
+        <a href="../../download/index.html">Download</a>
+      </div>
+      <a class="navigation-external" href="https://github.com/heckerpowered/Jvav" target="_blank" rel="noopener noreferrer">GitHub <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg><span class="sr-only"> (opens in a new tab)</span></a>
+    </nav>
+  </header>
+
+  <main class="guide" id="main">
+    <details class="contents" open>
+      <summary>Contents<svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></summary>
+      <nav aria-label="Contents">
+        <strong>Getting set up</strong>
+        <a data-lesson="kdj" href="../index.html">Install and configure KDJ</a>
+        <a data-lesson="project" href="../project/index.html">Create and run a project</a>
+        <strong>Language basics</strong>
+        <a data-lesson="hello" href="../hello/index.html">Your first Jvav program</a>
+        <a data-lesson="bindings" href="../bindings/index.html">Variables and types</a>
+        <a data-lesson="functions" href="../functions/index.html">Functions and arguments</a>
+        <a data-lesson="conditions" href="../conditions/index.html">Conditions and branches</a>
+        <a data-lesson="loops" href="../loops/index.html">Arrays, ranges and loops</a>
+        <a data-lesson="overloads" href="../overloads/index.html">Overloading functions</a>
+        <a data-lesson="namespaces" href="../namespaces/index.html">Files and namespaces</a>
+        <strong>Types and errors</strong>
+        <a data-lesson="ranges" href="../ranges/index.html">Ranges as types</a>
+        <a data-lesson="width" href="../width/index.html">Integer widths</a>
+        <a data-lesson="distinct" href="../distinct/index.html">Aliases and distinct types</a>
+        <a data-lesson="match" href="../match/index.html">Enums and match</a>
+        <a data-lesson="effects" href="../effects/index.html">Purity and exceptions</a>
+        <a data-lesson="contracts" href="../contracts/index.html">Preconditions and postconditions</a>
+        <a data-lesson="optional" href="../optional/index.html">Optional values and defaults</a>
+        <strong>Data and objects</strong>
+        <a data-lesson="access" href="../access/index.html">Structs and borrowing</a>
+        <a data-lesson="constructors" href="../constructors/index.html">Primary constructors</a>
+        <a data-lesson="patterns" href="../patterns/index.html">Destructuring records</a>
+        <a data-lesson="methods" href="../methods/index.html">Receiver access in methods</a>
+        <a data-lesson="generics" href="../generics/index.html">Classes and generics</a>
+        <a data-lesson="shared" href="../shared/index.html">Shared state</a>
+        <a data-lesson="interfaces" href="../interfaces/index.html">Interfaces and dispatch</a>
+        <a data-lesson="casts" href="../casts/index.html">Type checks and safe casts</a>
+        <strong>Storage and lifetime</strong>
+        <a data-lesson="escape" href="../escape/index.html">How long an object lives</a>
+        <a data-lesson="lifetime" href="../lifetime/index.html">Moves and destruction</a>
+        <a data-lesson="layout" href="../layout/index.html">How arrays are laid out</a>
+        <strong>Functions and metaprogramming</strong>
+        <a data-lesson="closures" href="../closures/index.html">Function types and closures</a>
+        <a data-lesson="composition" href="../composition/index.html">Composing functions</a>
+        <a data-lesson="concepts" href="../concepts/index.html">Concepts and constraints</a>
+        <a data-lesson="compile" href="../compile/index.html">Compile-time selection</a>
+        <a data-lesson="evaluation" href="../evaluation/index.html">Constant evaluation</a>
+        <a data-lesson="packs" href="../packs/index.html">Parameter packs and folds</a>
+        <a data-lesson="reflection" href="../reflection/index.html">Compile-time reflection</a>
+        <strong>Views and properties</strong>
+        <a data-lesson="properties" href="../properties/index.html">Extension properties</a>
+        <a data-lesson="views" href="../views/index.html">Strings and views</a>
+        <a data-lesson="span" href="../span/index.html">Borrowing a span</a>
+        <strong>Async functions</strong>
+        <a data-lesson="async" href="../async/index.html">Async functions and await</a>
+        <strong>Projects and targets</strong>
+        <a data-lesson="editor" href="../editor/index.html">Debugging in VS Code</a>
+        <a data-lesson="packages" href="../packages/index.html">Local libraries with Helicopter</a>
+        <a data-lesson="native" href="../native/index.html">Native instructions in a function</a>
+        <a data-lesson="cinterop" href="../cinterop/index.html">Importing C headers</a>
+        <a data-lesson="cppinterop" href="../cppinterop/index.html">Calling C++ function templates</a>
+        <a data-lesson="managed" href="../managed/index.html">JVM and .NET libraries</a>
+        <strong>Build a mini-OS</strong>
+        <a data-lesson="mini-os" href="../mini-os/index.html" aria-current="page">Boot your first mini-OS</a>
+        <a data-lesson="mini-os-kernel" href="../mini-os-kernel/index.html">Take over the display</a>
+        <a data-lesson="mini-os-text" href="../mini-os-text/index.html">Draw Hello Jvav in pixels</a>
+        <strong>Case studies</strong>
+        <a data-lesson="vm-exit" href="../vm-exit/index.html">A VM exit in the driver</a>
+        <strong>Design proposals</strong>
+        <a data-lesson="proposals" href="../proposals/index.html">Transitions and deferred evaluation</a>
+      </nav>
+    </details>
+    <article id="mini-os">
+      <header>
+        <div class="course">Programming in Jvav <span aria-hidden="true">/</span> Build a mini-OS</div>
+        <h1>Boot your first mini-OS</h1>
+      </header>
+        <p>Start with an empty directory and build a small operating system you can boot in a virtual machine. On the first boot, let UEFI print a line. On the next, take control of the display. Then write a tiny font and draw <code>Hello Jvav</code> yourself.</p>
+        <p>Install <a href="../index.html">KDJ with the LLVM backend</a> and create a UEFI virtual machine with a graphical display. Use an x86-64 or Arm64 guest. On Apple silicon, choose Arm64. Run the commands below on your host.</p>
+        <h2>Create the project directory</h2>
+        <div class="sample">
+          <div class="code-toolbar"><span>Terminal</span><button class="copy-button" type="button" hidden data-copy="os-3" aria-label="Copy code"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">Copy</span></button></div>
+          <pre tabindex="0" aria-label="Terminal"><code id="os-3">mkdir mini-os
+cd mini-os
+mkdir src</code></pre>
+        </div>
+        <p>You’ll write two files. The VM runs the program in <code>src/main.jvav</code>. On the host, Lakers reads <code>build.jvav</code> to turn that program into a bootable disc image.</p>
+        <h2>Write the function the firmware calls</h2>
+        <p>Define <code>efi_main</code> in <code>src/main.jvav</code>. The firmware passes in the handle of the running image and a pointer to the system table. Use the table’s console to write a line of text.</p>
+        <div class="sample">
+          <div class="code-toolbar"><span>src/main.jvav</span><button class="copy-button" type="button" hidden data-copy="os-7" aria-label="Copy code"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">Copy</span></button></div>
+          <pre tabindex="0" aria-label="src/main.jvav"><code id="os-7"><span class="kw">import</span> std.system.uefi
+
+<span class="kw">fun</span> <span class="fn">efi_main</span>(image: <span class="type">EFI_HANDLE</span>, table: <span class="type">EFI_SYSTEM_TABLE</span>*): <span class="type">EFI_STATUS</span> {
+    <span class="kw">if</span> (table == <span class="num">null</span>) <span class="kw">return</span> EFI_INVALID_PARAMETER
+    <span class="comment">// Return early if the boot services pointer is null. Otherwise keep it.</span>
+    <span class="kw">val</span> services = <span class="kw">unsafe</span> table.BootServices ?: <span class="kw">return</span> EFI_INVALID_PARAMETER
+    <span class="kw">val</span> console = <span class="kw">unsafe</span> table.ConOut ?: <span class="kw">return</span> EFI_UNSUPPORTED
+
+    <span class="kw">val</span> output = <span class="kw">unsafe</span> console.OutputString
+    <span class="comment">// The cu literal supplies the UTF-16 terminator. Use CRLF for a new line.</span>
+    <span class="kw">val</span> status = <span class="kw">unsafe</span> <span class="fn">output</span>(console, <span class="str">cu"Hello, UEFI!\r\n"</span>)
+    <span class="kw">if</span> (status != EFI_SUCCESS) <span class="kw">return</span> status
+
+    <span class="kw">val</span> stall = <span class="kw">unsafe</span> services.Stall
+    <span class="comment">// Stall counts microseconds. Leave the greeting up for five seconds.</span>
+    <span class="kw">return</span> <span class="fn">stall</span>(<span class="num">5000000</span>)
+}</code></pre>
+        </div>
+        <p>Compare the first two null checks. We already have <code>table</code> as a parameter, so we check it with <code>if</code>. When reading <code>table.BootServices</code>, we can check the pointer as we bind it. The left side of <code>?:</code> runs once. A null pointer makes <code>efi_main</code> return immediately. Otherwise, <code>services</code> holds the pointer we just read.</p>
+        <p><code>console.OutputString</code> is a function pointer. The first argument selects the console. The second is a null-terminated UTF-16 string, which Jvav creates with the <code>cu</code> prefix.</p>
+        <p>Compare <code>output</code> and <code>stall</code>. Reading either function pointer through a firmware pointer takes <code>unsafe</code>. Calling <code>output</code> also passes pointers to the console and the string, so put <code>unsafe</code> on that call too. Once you have <code>stall</code>, you can call it directly with a number of microseconds.</p>
+        <p>After the write succeeds, <code>Stall</code> keeps the message visible for at least five seconds. Its argument is in microseconds, hence <code>5000000</code>. Once <code>efi_main</code> returns, the firmware resumes.</p>
+        <h2>Package both architectures in one ISO</h2>
+        <p>Create <code>build.jvav</code> in the project root. UEFI looks for <code>BOOTX64.EFI</code> on x86-64 and <code>BOOTAA64.EFI</code> on Arm64. Put both files in the volume’s <code>EFI/BOOT</code> directory.</p>
+        <div class="sample">
+          <div class="code-toolbar"><span>build.jvav</span><button class="copy-button" type="button" hidden data-copy="os-13" aria-label="Copy code"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">Copy</span></button></div>
+          <pre tabindex="0" aria-label="build.jvav"><code id="os-13"><span class="kw">import</span> std.build
+<span class="kw">import</span> std.build.artifacts
+<span class="kw">import</span> std.build.images
+
+<span class="kw">fun</span> <span class="fn">build</span>(context: build_context): project {
+    <span class="kw">val</span> app = <span class="fn">project</span>(<span class="str">"mini_os"</span>)
+    <span class="comment">// Stop here for each EFI binary. The outer build packages the ISO.</span>
+    <span class="kw">if</span> (context.uefi) <span class="kw">return</span> app
+
+    <span class="comment">// Each architecture looks for its own filename on the same partition.</span>
+    <span class="kw">val</span> esp = <span class="fn">fat16_image</span>()
+    esp.<span class="fn">add</span>(<span class="str">"EFI/BOOT/BOOTX64.EFI"</span>, context.<span class="fn">executable</span>(<span class="str">"BOOTX64.EFI"</span>, target: <span class="str">"x86_64_uefi"</span>))
+    esp.<span class="fn">add</span>(<span class="str">"EFI/BOOT/BOOTAA64.EFI"</span>, context.<span class="fn">executable</span>(<span class="str">"BOOTAA64.EFI"</span>, target: <span class="str">"aarch64_uefi"</span>))
+    <span class="kw">try</span> app.<span class="fn">install</span>(<span class="fn">iso9660</span>(esp), <span class="str">"Hello-Jvav.iso"</span>)
+    <span class="kw">return</span> app
+}</code></pre>
+        </div>
+        <p>The outer build asks Lakers for two executables. Lakers calls <code>build</code> again for each EFI target. At that point <code>context.uefi</code> is true, so the inner call returns <code>app</code> without requesting another pair of builds.</p>
+        <h2>Boot the image</h2>
+        <div class="sample">
+          <div class="code-toolbar"><span>Terminal</span><button class="copy-button" type="button" hidden data-copy="os-16" aria-label="Copy code"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">Copy</span></button></div>
+          <pre tabindex="0" aria-label="Terminal"><code id="os-16">lakers build --release</code></pre>
+        </div>
+        <p>Use the path to <code>Hello-Jvav.iso</code> printed by Lakers. Attach the ISO to the virtual optical drive, connect it at power-on and boot from that drive. For this unsigned image, choose UEFI firmware with Secure Boot off in the guest. You can leave the VM without a hard disk.</p>
+        <p>Look for <code>Hello, UEFI!</code>. Replace the greeting with your initials, rebuild and boot the VM from the new image. Seeing your initials confirms that the VM loaded your latest build.</p>
+        <p>If you land in the firmware menu, check that the virtual drive is connected and contains the <code>.iso</code> file. Omit <code>--target</code> when building so Lakers runs the <a href="../build-images/index.html">packaging step</a>.</p>
+        <p><a href="../../tutorial/mini-os/uefi.zip" download>Download this project ↓</a> <span class="edition">ZIP · <code>build.jvav</code> + <code>src/main.jvav</code></span></p>
+      <nav class="lesson-pager" aria-label="Lesson navigation">
+          <a rel="prev" href="../managed/index.html">
+            <span><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg>Previous</span>
+            JVM and .NET libraries
+          </a>
+          <a rel="next" href="../mini-os-kernel/index.html">
+            <span><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg>Next</span>
+            Take over the display
+          </a>
+      </nav>
+    </article>
+  </main>
+  <footer class="site-footer container">
+    <span class="copyright">© 2026 Heckerpowered</span>
+    <details class="language-picker">
+      <summary aria-label="Site language: English"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg><span>English</span><svg class="icon language-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 14 5-5 5 5"/></svg></summary>
+      <nav class="language-options" aria-label="Choose a language"><a href="index.html" hreflang="en" lang="en" aria-current="page">English<span aria-hidden="true">✓</span></a><a href="../../zh/tutorial/mini-os/index.html" hreflang="zh-Hans" lang="zh-Hans">简体中文</a></nav>
+    </details>
+  </footer>
+</body>
+</html>

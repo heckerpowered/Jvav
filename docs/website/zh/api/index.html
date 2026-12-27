@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Jvav 参考手册</title>
+  <link rel="canonical" href="https://jvav.heckerpowered.net/zh/reference/">
+</head>
+<body>
+  <a href="../reference/index.html?view=library">Jvav 参考手册 →</a>
+  <script>
+    const destination = new URL(document.querySelector('a').href);
+    const params = new URLSearchParams(location.search);
+    if (!['view', 'module', 'symbol', 'q', 'target', 'clause', 'chapter', 'issue'].some(key => params.has(key))) {
+      params.set('view', destination.searchParams.get('view'));
+    }
+    destination.search = params;
+    destination.hash = location.hash;
+    location.replace(destination.href);
+  </script>
+</body>
+</html>

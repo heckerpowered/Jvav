@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#ffffff">
+  <title>Jvav Reference</title>
+  <meta name="description" content="Browse the Jvav language specification and standard library. Look up an operator, a clause, a module or a declaration by name.">
+  <meta property="og:title" content="Jvav Reference">
+  <meta property="og:description" content="Browse the Jvav language specification and standard library. Look up an operator, a clause, a module or a declaration by name.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://jvav.heckerpowered.net/reference/">
+  <link rel="canonical" href="https://jvav.heckerpowered.net/reference/">
+  <link rel="alternate" hreflang="en" href="https://jvav.heckerpowered.net/reference/">
+  <link rel="alternate" hreflang="zh-Hans" href="https://jvav.heckerpowered.net/zh/reference/">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath d='M16 0H48c7 0 10 0 13 3s3 6 3 13V48c0 7 0 10-3 13s-6 3-13 3H16c-7 0-10 0-13-3S0 55 0 48V16C0 9 0 6 3 3S9 0 16 0Z' fill='%2317191e'/%3E%3Cpath d='M39 15v26c0 8-5 12-13 12-5 0-9-2-12-5l6-6c2 2 3 3 6 3 4 0 5-2 5-5V15z' fill='white'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="../styles.css">
+  <link rel="stylesheet" href="../site-header.css">
+  <link rel="stylesheet" href="../mobile.css">
+  <link rel="stylesheet" href="../tutorial/tutorial.css">
+  <script defer src="../tutorial/tutorial.js"></script>
+  <link rel="stylesheet" href="../api/reference.css">
+  <link rel="stylesheet" href="../corners.css">
+  <script defer src="rules.js"></script>
+  <script defer src="../api/reference.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <nav class="navigation container" aria-label="Main navigation">
+      <a class="wordmark" href="../index.html" aria-label="Jvav home">Jvav</a>
+      <button class="menu-toggle" type="button" aria-expanded="false" aria-controls="navigation-links" aria-label="Open navigation"><span></span><span></span></button>
+      <div class="navigation-links" id="navigation-links">
+        <a href="../index.html">Home</a>
+        <a href="../tutorial/index.html">Language tutorial</a>
+        <a href="../tutorial/imports/index.html">Standard library</a>
+        <a href="../reference/index.html" aria-current="page">Reference</a>
+        <a href="../download/index.html">Download</a>
+      </div>
+      <a class="navigation-external" href="https://github.com/heckerpowered/Jvav" target="_blank" rel="noopener noreferrer">GitHub <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg><span class="sr-only"> (opens in a new tab)</span></a>
+    </nav>
+  </header>
+
+  <main class="reference is-home" id="main">
+    <details class="ref-index" open>
+      <summary>Contents<svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></summary>
+      <nav id="outline" aria-label="Reference contents"></nav>
+    </details>
+    <div class="ref-body">
+      <div class="lookup" role="search">
+        <div class="query-bar">
+          <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+          <input id="query" type="search" spellcheck="false" autocomplete="off" autocapitalize="none" aria-label="Search the reference" placeholder="Search rules, modules and symbols" aria-controls="results">
+          <kbd>/</kbd>
+          <button type="button" id="filter-toggle" aria-expanded="false" aria-controls="filters"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7h5m4 0h9M3 17h9m4 0h5"/><circle cx="10" cy="7" r="2"/><circle cx="14" cy="17" r="2"/></svg>Filters</button>
+        </div>
+        <div class="filters" id="filters" hidden>
+          <label>Module
+            <select id="namespace"><option value="">All modules</option></select>
+          </label>
+          <label>Target tag
+            <select id="target"><option value="">All</option><option value="-">Untagged</option></select>
+          </label>
+          <button id="reset-search" type="button">Reset</button>
+        </div>
+      </div>
+      <nav class="ref-tabs" aria-label="Browse reference"></nav>
+      <noscript><p><a href="../documents/J0001R1.pdf">Read the working draft (PDF)</a></p></noscript>
+      <p id="matches" role="status"></p>
+      <article id="results"></article>
+      <details class="source-note">
+        <summary>About this reference</summary>
+      <p class="edition">Search by clause number (5.1), label (stmt.decl) or keyword. Module and target filters limit the search to library declarations. Each declaration lists its file and line in <code>src/stdlib</code>. The target filter uses the tags in those files. Select “Untagged” to find declarations from files without a target tag.</p>
+      </details>
+    </div>
+  </main>
+  <footer class="site-footer container">
+    <span class="copyright">© 2026 Heckerpowered</span>
+    <details class="language-picker">
+      <summary aria-label="Site language: English"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg><span>English</span><svg class="icon language-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 14 5-5 5 5"/></svg></summary>
+      <nav class="language-options" aria-label="Choose a language"><a href="index.html" hreflang="en" lang="en" aria-current="page">English<span aria-hidden="true">✓</span></a><a href="../zh/reference/index.html" hreflang="zh-Hans" lang="zh-Hans">简体中文</a></nav>
+    </details>
+  </footer>
+</body>
+</html>

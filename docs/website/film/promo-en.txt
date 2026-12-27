@@ -1,0 +1,86 @@
+Jvav
+
+Visitor: Is this Java?
+
+Jvav: What did you learn first?
+
+Visitor: Java.
+
+Jvav: Then how’d you misspell it?
+
+Visitor: Aren’t you the ones
+who misspelled it?
+
+Jvav: How did you know?
+
+Visitor: Oh, come on.
+What’s special about this language?
+
+Jvav: Automatic memory management.
+
+Visitor: Garbage collection?
+
+Jvav: Have you written any code?
+
+Visitor: Not yet.
+
+Jvav: Then there’s no garbage.
+Yet.
+
+Visitor: I meant memory.
+
+Jvav: Ever read the Analects?
+
+Visitor: Yes.
+
+Jvav: There’s a line in there.
+Undefined Behavior.
+
+Visitor: Where does Confucius say that?
+
+Jvav: That’s why it’s undefined.
+
+Visitor: Could you be serious for a second?
+Can I write an operating system in it?
+
+Jvav: Do you have one now?
+
+Visitor: Of course.
+
+Jvav: Then why write another one?
+
+Visitor: Can it run without an OS?
+
+Jvav: Yes. Just don’t install one.
+That would add a dependency.
+
+Visitor: Which processors do you support?
+
+Jvav: Which one do you like?
+
+Visitor: What do you mean?
+
+Jvav: If it doesn’t exist, define it.
+
+Visitor: Do you make a programming language
+or do you make CPUs?
+
+Jvav: Easy. I just ran escape analysis.
+On you.
+
+Visitor: You did what?
+
+Jvav: I’m afraid you can’t leave this scope.
+
+Visitor: I’m closing this tab.
+
+Jvav: Sorry. The destructor just ran.
+
+Visitor: Who did you just destroy?
+
+Jvav: Just remember this.
+
+The processor comes after the program.
+
+Mamba Compiler
+Download  |  Documentation  |  GitHub
