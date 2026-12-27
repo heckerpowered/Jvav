@@ -28,7 +28,7 @@ fun make_pair<T, U>(first: T, second: U): pair<T, U> = pair<T, U>(first, second)
  */
 class cell<T> {
     /** Gets or sets the value shared by all references to the cell. */
-    var value: T
+    mut var value: T
 }
 
 /** Creates a new cell initialized with the supplied value. Each call allocates a separate cell. */

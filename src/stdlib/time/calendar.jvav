@@ -53,11 +53,6 @@ private constexpr fun month_length(y: int, m: int): int {
     return m == 4 || m == 6 || m == 9 || m == 11 ? 30 : 31
 }
 
-private constexpr fun before_year(year: int): int {
-    val y = year - 1
-    return y * 365 + y / 4 - y / 100 + y / 400
-}
-
 /** Proleptic Gregorian calendar, years 1 through 9999. Months and days start at one. */
 struct calendar_date {
     val year: int
@@ -71,39 +66,52 @@ struct calendar_date {
         this.day = day
     }
 
+    // Count from March so the leap day ends the year. The five-month
+    // pattern starting in March and August spans exactly 153 days.
     val unix_days: int get {
-        var n = before_year(year) - before_year(1970) + day - 1
-        for (var i = 1; i < month; i += 1) n += month_length(year, i)
-        return n
+        val y = month < 3 ? year - 1 : year
+        val m = month < 3 ? month + 9 : month - 3
+        // For the 12 months starting in March, (979*m + 16)/32
+        // has exactly the same integer part as (153*m + 2)/5.
+        val century = y as uint32 / 100
+        return ((1461 * y) >> 2) - century as int + (century >> 2) as int + ((979 * m + 16) >> 5) + day - 719469
     }
 
-    static fun from_unix_days(days: int64): calendar_date {
+    static forceinline fun from_unix_days(days: int64): calendar_date {
         if (days < -719162 || days > 2932896) throw time_error.overflow
-        var n = days as int + before_year(1970)
-        var y = 1
-        var end = 10000
-        while (y + 1 < end) {
-            val mid = (y + end) / 2
-            if (before_year(mid) <= n) y = mid
-            else end = mid
-        }
-        n -= before_year(y)
-        var m = 1
-        while (n >= month_length(y, m)) {
-            n -= month_length(y, m)
-            m += 1
-        }
-        return calendar_date(y, m, n + 1)
+        return calendar_date(days as int)
+    }
+
+    private calendar_date(days: int) {
+        // A Gregorian 400-year cycle is 146097 days, a four-year cycle
+        // is 1461. Counting in quarter-days puts the short centuries
+        // before the long one and keeps February 29 in its own year.
+        val cycle = (4 * (days + 719468) + 3) as uint32
+        val century = cycle / 146097
+        val within = (cycle % 146097) | 3
+        val y = (100 * century + within / 1461) as int
+        val d = (within % 1461) >> 2
+        // In a March-based year, 0 <= d <= 365. The high bits give
+        // floor((5*d+2)/153), the low bits advance by 535 per day.
+        val part = d * 535 + 332
+        val m = (part >> 14) as int
+        this.year = m >= 10 ? y + 1 : y
+        this.month = m >= 10 ? m - 9 : m + 3
+        this.day = ((part & 16383) / 535) as int + 1
     }
 }
 
-operator +(date: calendar_date, delta: calendar_period): calendar_date {
-    val index = (date.year - 1) * 12 + date.month - 1 + delta.months as bitint(128)
-    if (index < 0 || index >= 9999 * 12) throw time_error.overflow
-    val y = index as int / 12 + 1
-    val m = index as int % 12 + 1
-    val last = month_length(y, m)
-    val shifted = calendar_date(y, m, date.day > last ? last : date.day)
+forceinline operator +(date: calendar_date, delta: calendar_period): calendar_date {
+    var shifted = date
+    if (delta.months != 0) {
+        val index = (date.year - 1) * 12 + date.month - 1 + delta.months as bitint(128)
+        if (index < 0 || index >= 9999 * 12) throw time_error.overflow
+        val y = index as int / 12 + 1
+        val m = index as int % 12 + 1
+        val last = month_length(y, m)
+        shifted = calendar_date(y, m, date.day > last ? last : date.day)
+        if (delta.days == 0) return shifted
+    }
     if (delta.days < -3652058 || delta.days > 3652058) throw time_error.overflow
     return calendar_date.from_unix_days(shifted.unix_days + delta.days)
 }
@@ -140,10 +148,12 @@ struct offset_date_time(val local: date_time, val offset: utc_offset) {
         return timestamp.from_unix_seconds(local.date.unix_days as int64 * 86400 + t.hour * 3600 + t.minute * 60 + t.second - offset.seconds, t.nanosecond)
     }
     static fun from_timestamp(point: timestamp, offset: utc_offset): offset_date_time {
-        val shifted = point + seconds(offset.seconds)
-        var rest = (shifted.unix_seconds % 86400) as int
-        if (rest < 0) rest += 86400
-        val date = calendar_date.from_unix_days((shifted.unix_seconds / 86400) - (shifted.unix_seconds < 0 && rest != 0 ? 1 : 0))
+        // Offsets are whole seconds, so the fractional part never changes.
+        // Shift the origin to year one before division to floor negative dates.
+        val since_start = point.unix_seconds as bitint(128) + offset.seconds + 719162 * (86400 as int64)
+        if (since_start < 0 || since_start >= 3652059 * (86400 as int64)) throw time_error.overflow
+        val rest = (since_start as int64 % 86400) as int
+        val date = calendar_date.from_unix_days(since_start as int64 / 86400 - 719162)
         return offset_date_time(date_time(date, clock_time(rest / 3600, rest / 60 % 60, rest % 60, point.nanosecond)), offset)
     }
 }
@@ -157,26 +167,50 @@ class time_zone(val name: string, private val initial: utc_offset) {
         if (!rules.empty() && rules[rules.size() - 1].at >= at) throw calendar_error.invalid_transition
         rules.push_back(zone_transition(at, offset))
     }
-    view fun offset_at(point: timestamp): utc_offset {
-        var result = initial
-        for (var i: usize = 0; i < rules.size(); i += 1) {
-            val rule = rules[i]
-            if (rule.at > point) break
-            result = rule.offset
+    private forceinline view fun first_after(point: timestamp): usize {
+        var count = rules.size()
+        if (count == 0 || point < rules[0].at) return 0
+        var first: usize = 0
+        // Keep the larger half even for odd counts. The loop length no
+        // longer depends on the timestamp or the result of the comparison.
+        while (count > 1) {
+            val half = count / 2
+            val mid = first + half
+            first = point < rules[mid].at ? first : mid
+            count -= half
         }
-        return result
+        return first + 1
     }
+
+    forceinline view fun offset_at(point: timestamp): utc_offset {
+        val i = this.first_after(point)
+        return i == 0 ? initial : rules[i - 1].offset
+    }
+
     /** Require a unique local time. Use an explicit offset to disambiguate a repeated hour. */
-    view fun resolve(local: date_time): timestamp {
+    forceinline view fun resolve(local: date_time): timestamp {
+        if (rules.empty()) return offset_date_time(local, initial).to_timestamp()
+        return this.resolve_transitions(local)
+    }
+
+    private view fun resolve_transitions(local: date_time): timestamp {
+        // An offset cannot exceed 18 hours. Search only intervals intersecting
+        // that UTC window, even if several transitions are close together.
+        val wall = offset_date_time(local, utc_offset(0)).to_timestamp()
+        val first = timestamp.from_unix_seconds(wall.unix_seconds - 64800, wall.nanosecond)
+        val last = timestamp.from_unix_seconds(wall.unix_seconds + 64800, wall.nanosecond)
         var found: timestamp? = null
-        var offset = initial
-        for (var i: usize = 0; i <= rules.size(); i += 1) {
-            val candidate = offset_date_time(local, offset).to_timestamp()
+        var i = this.first_after(first)
+        var offset = i == 0 ? initial : rules[i - 1].offset
+        while (true) {
+            val candidate = timestamp.from_unix_seconds(wall.unix_seconds - offset.seconds, wall.nanosecond)
             if ((i == 0 || candidate >= rules[i - 1].at) && (i == rules.size() || candidate < rules[i].at)) {
                 if (found != null) throw calendar_error.repeated_time
                 found = candidate
             }
-            if (i < rules.size()) offset = rules[i].offset
+            if (i == rules.size() || rules[i].at > last) break
+            offset = rules[i].offset
+            i += 1
         }
         if (found == null) throw calendar_error.skipped_time
         return found!!

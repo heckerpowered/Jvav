@@ -17,10 +17,15 @@ unsafe noexcept fun string_bytes(value: object_header*): usize {
 }
 
 unsafe noexcept fun join(left: view uint8*, a: usize, right: view uint8*, b: usize): object_header* {
+    unsafe { return try_join(left, a, right, b, null) }
+}
+
+unsafe noexcept fun try_join(left: view uint8*, a: usize, right: view uint8*, b: usize, status: int*): object_header* {
     if (a == 0 && b == 0) return null
-    if (b > ~(0 as usize) - a) fastfail()
     unsafe {
-        val owner = allocate_elements(a + b, 1, 0)
+        if (b > ~(0 as usize) - a) return allocation_overflow(status)
+        val owner = try_allocate_elements(a + b, 1, 0, status)
+        if (owner == null) return null
         val data = payload(owner)
         if (a != 0) copy_bytes(data, left, a)
         if (b != 0) copy_bytes((data as uintptr + a) as uint8*, right, b)
@@ -29,11 +34,21 @@ unsafe noexcept fun join(left: view uint8*, a: usize, right: view uint8*, b: usi
 }
 
 unsafe noexcept fun new_string(data: view uint8*, length: uint64): object_header* {
-    if (length > ~(0 as usize) as uint64) fastfail()
-    unsafe { return join(data, length as usize, null, 0) }
+    unsafe { return try_new_string(data, length, null) }
+}
+
+unsafe noexcept fun try_new_string(data: view uint8*, length: uint64, status: int*): object_header* {
+    unsafe {
+        if (length > ~(0 as usize) as uint64) return allocation_overflow(status)
+        return try_join(data, length as usize, null, 0, status)
+    }
 }
 
 unsafe noexcept fun concat(left: object_header*, right: object_header*): object_header* {
+    unsafe { return try_concat(left, right, null) }
+}
+
+unsafe noexcept fun try_concat(left: object_header*, right: object_header*, status: int*): object_header* {
     unsafe {
         if (left == null) {
             retain(right)
@@ -43,7 +58,7 @@ unsafe noexcept fun concat(left: object_header*, right: object_header*): object_
             retain(left)
             return left
         }
-        return join(payload(left), string_bytes(left), payload(right), string_bytes(right))
+        return try_join(payload(left), string_bytes(left), payload(right), string_bytes(right), status)
     }
 }
 
@@ -148,7 +163,7 @@ unsafe noexcept fun view_bytes(data: view uint8*, count: usize, width: usize): u
     if (count > ~(0 as usize) / width) fastfail()
     unsafe {
         if (width == 1) {
-            if (!is_valid_utf8(span<view uint8>(data, count))) fastfail()
+            if (!is_valid_utf8(span<view byte>(data, count))) fastfail()
         } else if (width == 2) {
             var trailing = false
             for (var i: usize = 0; i < count; i += 1) {

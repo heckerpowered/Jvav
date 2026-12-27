@@ -31,3 +31,89 @@ fun rejects_each_incomplete_prefix_of_a_four_byte_character() {
     }
     assert_true(is_valid_utf8(input))
 }
+
+[test]
+fun validation_checks_each_scalar_crossing_an_ascii_block() {
+    var bytes: byte[194] = {}
+    val data = span<byte>(bytes)
+    val input = span<view byte>(bytes)
+    for (var i: usize = 0; i < 191; i += 1) {
+        data[i] = 0xf0
+        data[i + 1] = 0x9f
+        data[i + 2] = 0x98
+        data[i + 3] = 0x80
+        assert_true(is_valid_utf8(input))
+        assert_false(is_valid_utf8(input.subspan(0, i + 3)))
+        data[i + 2] = 0x41
+        assert_false(is_valid_utf8(input))
+        data[i] = 0
+        data[i + 1] = 0
+        data[i + 2] = 0
+        data[i + 3] = 0
+    }
+}
+
+[test]
+fun mixed_blocks_reject_illegal_leads_and_first_continuations() {
+    var bytes: byte[588] = {}
+    val data = span<byte>(bytes)
+    val input = span<view byte>(bytes)
+    val boundaries: usize[9] = {0, 1, 2, 63, 64, 257, 258, 259, 514}
+    for (pos in boundaries) {
+        data[pos] = 0xe0
+        data[pos + 1] = 0x9f
+        data[pos + 2] = 0x80
+        assert_false(is_valid_utf8(input))
+        data[pos + 1] = 0xa0
+        assert_true(is_valid_utf8(input))
+        data[pos] = 0xed
+        assert_false(is_valid_utf8(input))
+        data[pos + 1] = 0x9f
+        assert_true(is_valid_utf8(input))
+        data[pos] = 0xf0
+        data[pos + 1] = 0x8f
+        data[pos + 3] = 0x80
+        assert_false(is_valid_utf8(input))
+        data[pos + 1] = 0x90
+        assert_true(is_valid_utf8(input))
+        data[pos] = 0xf4
+        assert_false(is_valid_utf8(input))
+        data[pos + 1] = 0x8f
+        assert_true(is_valid_utf8(input))
+        data[pos] = 0xf5
+        assert_false(is_valid_utf8(input))
+        data[pos + 3] = 0
+        data[pos + 2] = 0
+        data[pos] = 0xc1
+        assert_false(is_valid_utf8(input))
+        data[pos] = 0xc2
+        assert_true(is_valid_utf8(input))
+        data[pos] = 0
+        assert_false(is_valid_utf8(input))
+        data[pos + 1] = 0
+    }
+}
+
+[test]
+fun short_utf8_tails_are_checked_after_unaligned_ascii_blocks() {
+    var bytes: byte[264] = {}
+    val data = span<byte>(bytes)
+    val text = span<view byte>(bytes).subspan(1, 263)
+    val lengths: usize[14] = {0, 1, 6, 7, 8, 9, 62, 63, 64, 126, 127, 128, 192, 256}
+    for (var j: usize = 0; j < lengths.length; j += 1) {
+        val n = lengths[j]
+        data[n + 1] = 0xe0
+        data[n + 2] = 0xa0
+        data[n + 3] = 0x80
+        assert_true(is_valid_utf8(text.subspan(0, n + 3)))
+        assert_false(is_valid_utf8(text.subspan(0, n + 2)))
+        data[n + 2] = 0x9f
+        assert_false(is_valid_utf8(text.subspan(0, n + 3)))
+        data[n + 1] = 0xdf
+        assert_true(is_valid_utf8(text.subspan(0, n + 2)))
+        assert_false(is_valid_utf8(text.subspan(0, n + 3)))
+        data[n + 1] = 0
+        data[n + 2] = 0
+        data[n + 3] = 0
+    }
+}

@@ -1,6 +1,7 @@
 namespace std.math
 
 import std.type_traits
+import std.math.bit
 
 private constexpr fun signed_width<N: int>(value: bitint(N)): int = N
 private constexpr fun unsigned_width<N: int>(value: ubitint(N)): int = N
@@ -65,20 +66,50 @@ constexpr fun abs<T: number<T>>(value: T) {
     else return unsigned_magnitude(value)
 }
 
+// Remove common powers of two once. The difference of two odd values
+// is even, so each pass removes at least one bit without a division.
+private constexpr fun binary_gcd<T>(a: T, b: T): T {
+    if (a == 0) return b
+    if (b == 0) return a
+    val common = count_trailing_zeros(a | b)
+    var a = a >> count_trailing_zeros(a)
+    var b = b >> count_trailing_zeros(b)
+    while (a != b) {
+        val difference = a - b
+        val shift = count_trailing_zeros(difference)
+        val distance = a < b ? b - a : difference
+        a = a < b ? a : b
+        b = distance >> shift
+    }
+    return a << common
+}
+
+private constexpr fun magnitude_gcd<T>(a: T, b: T): T {
+    // abs() widened the common input type. Both magnitudes fit in
+    // an unsigned word half as wide as the promised result type.
+    if constexpr (typeof(T).bit_width <= 64) return binary_gcd(a as uint32, b as uint32) as T
+    else if constexpr (typeof(T).bit_width <= 128) return binary_gcd(a as uint64, b as uint64) as T
+    else {
+        var a = a
+        var b = b
+        while (b != 0) {
+            val remainder = a % b
+            a = b
+            b = remainder
+        }
+        return a
+    }
+}
+
 /**
  * Returns the greatest common divisor, ignoring signs. The result has twice the common integer width.
  *
  * **Example** `gcd(-12, 18)` returns `6`. If both integers are zero, the result is zero.
  */
 constexpr fun gcd<T: integer_number<T>, U: integer_number<U>>(left: T, right: U) {
-    var a = abs(select_number(true, left, right))
-    var b = abs(select_number(false, left, right))
-    while (b != 0) {
-        val remainder = a % b
-        a = b
-        b = remainder
-    }
-    return a
+    val a = abs(select_number(true, left, right))
+    val b = abs(select_number(false, left, right))
+    return magnitude_gcd(a, b)
 }
 
 /**
@@ -95,7 +126,7 @@ constexpr fun lcm<T: integer_number<T>, U: integer_number<U>>(left: T, right: U)
 }
 
 /** Raises a number to a nonnegative integer power. Zero exponents yield one. Integer results wrap at the base width. */
-constexpr fun pow<T: number<T>, E: integer_number<E>>(base: T, exponent: E): T requires exponent >= 0 {
+inline constexpr fun pow<T: number<T>, E: integer_number<E>>(base: T, exponent: E): T requires exponent >= 0 {
     var base = base
     var exponent = exponent
     var result = 1 as T

@@ -1,0 +1,166 @@
+namespace std.text
+
+import std.memory
+import std.detail.string_storage
+import std.text.utf8
+import std.text.encoding
+import std.collections
+import std.runtime
+
+private fun checked_sum(a: usize, b: usize): usize {
+    if (b > usize.max_value - a) string_size_overflow()
+    return a + b
+}
+
+private inline fun append_utf8(dst: span<byte>, start: usize, text: string_view): usize = append_bytes(dst, start, text.as_bytes())
+
+private inline fun append_bytes(dst: span<byte>, start: usize, bytes: span<view byte>): usize {
+    if (bytes.length != 0) unsafe {
+        val out = dst.subspan(start, bytes.length)
+        copy_bytes(out.data, bytes.data, bytes.length)
+    }
+    return start + bytes.length
+}
+
+/** Joins fields without adding a trailing separator. */
+fun join<A>(fields: vector<string, A>, separator: string_view): string {
+    val n = fields.size()
+    if (n == 0) return ""
+    var size: usize = 0
+    for (var i: usize = 0; i < n; i += 1) {
+        if (i != 0) size = checked_sum(size, separator.size())
+        size = checked_sum(size, fields[i].size())
+    }
+    if (size == 0) return ""
+    // Owning fields already contain UTF-8. Check the separator only when used.
+    if (n > 1 && !is_valid_utf8(separator.as_bytes())) throw encoding_error.invalid_unicode
+    var result = ""
+    unsafe {
+        val out = span<byte>(allocate_string_storage(size, &result), size)
+        var pos: usize = 0
+        for (var i: usize = 0; i < n; i += 1) {
+            if (i != 0) pos = append_utf8(out, pos, separator)
+            pos = append_utf8(out, pos, fields[i])
+        }
+        if (pos != size) fastfail()
+    }
+    return result
+}
+
+fun vector<string, A>.join<A>(separator: string_view): string = join(this, separator)
+
+// Replacing one ASCII byte in a well-formed string cannot split a scalar.
+private inline fun replace_ascii(text: span<view byte>, needle: byte, replacement: span<view byte>): string {
+    var size = text.length
+    if (replacement.length != 1) {
+        var hits: usize = 0
+        for (var i: usize = 0; i < text.length; i += 1) hits += (text[i] == needle) as usize
+        size -= hits
+        if (replacement.length != 0 && hits > (usize.max_value - size) / replacement.length) string_size_overflow()
+        size += hits * replacement.length
+        if (size == 0) return ""
+    }
+    var result = ""
+    unsafe {
+        val out = span<byte>(allocate_string_storage(size, &result), size)
+        if (replacement.length == 1) {
+            val value = replacement[0]
+            for (var i: usize = 0; i < text.length && i < out.length; i += 1) {
+                val b = text[i]
+                out[i] = b == needle ? value : b
+            }
+        } else {
+            var pos: usize = 0
+            for (var i: usize = 0; i < text.length; i += 1) {
+                val b = text[i]
+                if (b == needle) pos = append_bytes(out, pos, replacement)
+                else {
+                    if (pos >= out.length) fastfail()
+                    out[pos] = b
+                    pos += 1
+                }
+            }
+            if (pos != size) fastfail()
+        }
+    }
+    return result
+}
+
+/** Replaces all non-overlapping occurrences. An empty search string is invalid. */
+inline fun replace(text: string_view, pattern: string_view, replacement: string_view): string {
+    if (pattern.empty()) throw text_error.empty_separator
+    val length = text.size()
+    val first = find(text, pattern)
+    if (first == length) return decode_utf8(text.as_bytes())
+    if (pattern.size() == 1 && pattern[0] < 128 && length >= 32 && is_valid_utf8(text.as_bytes()) && is_valid_utf8(replacement.as_bytes()))
+        return replace_ascii(text.as_bytes(), pattern[0] as byte, replacement.as_bytes())
+    // The sizing pass also supplies offsets for the copy pass. Once the
+    // bounded cache fills or an offset no longer fits, resume searching.
+    var hits: uint16[128] = {}
+    val positions = span<uint16>(hits)
+    var saved: usize = 0
+    var size = length
+    if (pattern.size() != replacement.size()) {
+        var match_at = first
+        while (match_at != length) {
+            size = checked_sum(size - pattern.size(), replacement.size())
+            val next = match_at + pattern.size()
+            match_at = next + find(text.slice(next, length), pattern)
+            val slot = saved
+            if (slot < positions.length && match_at <= uint16.max_value) {
+                positions[slot] = match_at as uint16
+                saved += 1
+            }
+        }
+    }
+    if (size == 0) return ""
+    var result = ""
+    unsafe {
+        val out = span<byte>(allocate_string_storage(size, &result), size)
+        var start: usize = 0
+        var pos: usize = 0
+        val bytes = text.as_bytes()
+        var index: usize = 0
+        var match_at = first
+        while (match_at != length) {
+            pos = append_bytes(out, pos, bytes.subspan(start, match_at - start))
+            pos = append_utf8(out, pos, replacement)
+            start = match_at + pattern.size()
+            val slot = index
+            if (slot < saved && slot < positions.length) {
+                match_at = positions[slot] as usize
+                index += 1
+            } else match_at = start + find(text.slice(start, length), pattern)
+        }
+        pos = append_bytes(out, pos, bytes.subspan(start, length - start))
+        if (pos != size) fastfail()
+        if (!is_valid_utf8(span<view byte>(out.data, size))) throw encoding_error.invalid_unicode
+    }
+    return result
+}
+
+inline fun string.replace(pattern: string_view, replacement: string_view): string = replace(this, pattern, replacement)
+inline fun string_view.replace(pattern: string_view, replacement: string_view): string = replace(this, pattern, replacement)
+
+/** Returns count copies. A size overflow follows the allocation failure policy. */
+fun repeat(text: string_view, count: usize): string {
+    if (text.empty() || count == 0) return ""
+    if (count > usize.max_value / text.size()) string_size_overflow()
+    if (!is_valid_utf8(text.as_bytes())) throw encoding_error.invalid_unicode
+    val size = count * text.size()
+    var result = ""
+    unsafe {
+        val data = allocate_string_storage(size, &result)
+        val out = span<byte>(data, size)
+        var filled = append_utf8(out, 0, text)
+        while (filled < size) {
+            val rest = size - filled
+            val chunk = rest < filled ? rest : filled
+            copy_bytes(&out[filled], data, chunk)
+            filled += chunk
+        }
+    }
+    return result
+}
+fun string.repeat(count: usize): string = repeat(this, count)
+fun string_view.repeat(count: usize): string = repeat(this, count)

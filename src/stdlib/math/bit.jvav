@@ -36,14 +36,9 @@ constexpr fun count_leading_zeros(value: uint32): int {
  * **Example** `count_trailing_zeros(12)` returns `2` because the binary digits end in `00`.
  */
 constexpr fun count_trailing_zeros(value: uint32): int {
-    if (value == 0) return 32
-    var value = value
-    var count = 0
-    while ((value & 1) == 0) {
-        value >>= 1
-        count += 1
-    }
-    return count
+    // Subtraction sets just the trailing zero bits after masking away the
+    // original ones. For zero the mask is the entire unsigned word.
+    return popcount(~value & (value - 1))
 }
 
 /** Returns `true` if exactly one bit is set. This includes `1` and excludes `0`. */
@@ -132,24 +127,18 @@ constexpr fun popcount<T: unsigned_word<T>>(value: T): int {
 
 constexpr fun count_leading_zeros<T: unsigned_word<T>>(value: T): int {
     var count = word_width(value)
+    // The shift count wraps to zero only for a one-bit word.
+    if (count == 1) return value == 0 ? 1 : 0
     var word = value
     while (word != 0) {
         count -= 1
-        if (count == 0) break
         word >>= 1
     }
     return count
 }
 
 constexpr fun count_trailing_zeros<T: unsigned_word<T>>(value: T): int {
-    if (value == 0) return word_width(value)
-    var word = value
-    var count = 0
-    while ((word & 1) == 0) {
-        word >>= 1
-        count += 1
-    }
-    return count
+    return popcount((~value & (value - 1)) as T)
 }
 
 constexpr fun is_power_of_two<T: unsigned_word<T>>(value: T): bool = value != 0 && (value & (value - 1)) == 0

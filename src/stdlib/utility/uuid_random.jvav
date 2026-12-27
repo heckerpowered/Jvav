@@ -6,8 +6,8 @@ import std.cryptography.primitives.random
 
 /** Generates a version 4 UUID. A system entropy failure throws random_failed. */
 fun uuid_v4(): uuid {
-    var data: uint8[16] = {}
-    if (!secure_random(span<uint8>(data))) throw uuid_error.random_failed
+    var data: byte[16] = {}
+    if (!secure_random(span<byte>(data))) throw uuid_error.random_failed
     var a: uint64 = 0
     var b: uint64 = 0
     for (var i = 0; i < 8; i += 1) {

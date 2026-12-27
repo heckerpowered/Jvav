@@ -25,3 +25,45 @@ fun gcd_handles_zero_and_the_minimum_signed_value() {
     assert_true(gcd(0, -12) == 12)
     assert_true(gcd(int.min_value, 0) == 2147483648)
 }
+
+[test]
+fun integer_roots_round_down_at_square_boundaries() {
+    constexpr val root = isqrt(uint64.max_value)
+    assert_true(root == 0xffffffff)
+    assert_equals(-1, isqrt(int.min_value))
+    assert_false(is_square(-1))
+    assert_true(is_square(0))
+    assert_equals(46340, isqrt(int.max_value))
+    assert_true(isqrt(uint32.max_value) == 65535)
+    // The two adjacent integers need not have distinct double representations.
+    for (var i: uint64 = 0; i < 256; i += 1) {
+        val n = root - i
+        val square = n * n
+        assert_true(isqrt(square - 1) == n - 1)
+        assert_true(isqrt(square) == n)
+        assert_true(isqrt(square + 1) == n)
+        assert_true(is_square(square))
+        assert_false(is_square(square - 1))
+        assert_false(is_square(square + 1))
+    }
+    assert_true(isqrt(uint64.max_value) == root)
+    assert_true(isqrt(3 as ubitint(2)) == 1)
+    assert_true(isqrt(1 as ubitint(1)) == 1)
+    val wide = 1 as ubitint(81) << 80
+    assert_true(isqrt(wide) == (1 as ubitint(81) << 40))
+}
+
+[test]
+fun integer_magnitudes_preserve_the_common_width() {
+    constexpr val common = gcd(-24, 36)
+    assert_true(common == 12)
+    assert_true(gcd(0 as uint64, uint64.max_value) == uint64.max_value)
+    assert_true(gcd(int64.min_value, int64.min_value) == (1 as uint64 << 63))
+    assert_true(gcd(35 as uint8, -15 as int16) == 5)
+    assert_true(gcd(0x80000000 as uint32, 0x60000000 as uint32) == 0x20000000)
+    assert_true(gcd(12 as ubitint(73), 18 as ubitint(73)) == 6)
+    assert_true(lcm(-21, 6) == 42)
+    assert_true(lcm(uint32.max_value, uint32.max_value - 1) == 0xfffffffd00000002 as uint64)
+    assert_true(pow(3 as uint8, 8) == 161)
+    assert_true(pow(0, 0) == 1)
+}

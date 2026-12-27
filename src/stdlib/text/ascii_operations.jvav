@@ -259,9 +259,24 @@ constexpr fun is_ascii(text: string_view): bool {
 }
 
 /** Compares bytes after folding ASCII uppercase letters only. */
-constexpr fun equals_ignore_case(left: string_view, right: string_view): bool {
+inline constexpr fun equals_ignore_case(left: string_view, right: string_view): bool {
     if (left.size() != right.size()) return false
-    for (var i: usize = 0; i < left.size(); i += 1) {
+    var offset: usize = 0
+    if (left.size() >= 128 && right.size() >= 128) {
+        if (to_lower(left[0]) != to_lower(right[0])) return false
+        if (left == right) return true
+        val size = left.size()
+        while (size - offset >= 128) {
+            val end = offset + 128
+            var delta: byte = 0
+            for (var i = offset; i < end && i < left.size(); i += 1) {
+                delta |= (to_lower(left[i]) ^ to_lower(right[i])) as byte
+            }
+            if (delta != 0) return false
+            offset = end
+        }
+    }
+    for (var i = offset; i < left.size(); i += 1) {
         if (to_lower(left[i]) != to_lower(right[i])) return false
     }
     return true

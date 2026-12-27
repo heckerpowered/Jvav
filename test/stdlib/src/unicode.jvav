@@ -1,7 +1,9 @@
 namespace stdlib_tests.unicode
 
 import std.testing
+import std.text
 import std.text.unicode
+import std.text.utf8
 
 [test]
 fun normalization_orders_marks_and_composes_hangul() {
@@ -31,4 +33,39 @@ fun extended_graphemes_are_not_code_points() {
         }
         assert_equals(6, count)
     }
+}
+
+[test]
+fun scalar_iteration_observes_every_utf8_width_and_owns_its_snapshot() {
+    var text = "\u0000\u007f\u0080\u07ff\u0800\ud7ff\ue000\uffff\U00010000\U0010ffff"
+    val expected: uint32[10] = {0, 127, 128, 2047, 2048, 0xd7ff, 0xe000, 0xffff, 0x10000, 0x10ffff}
+    val points = code_points(text)
+    var offset: usize = 0
+    for (cp in expected) {
+        assert_equals(cp, code_point_at(text, offset)!!)
+        val width = cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4
+        for (var j = 1; j < width; j += 1) assert_true(code_point_at(text, offset + (j as usize)) == null)
+        offset += width as usize
+    }
+    assert_equals(text.size(), offset)
+    assert_true(code_point_at(text, offset) == null)
+    text = "replaced"
+    var index: usize = 0
+    for (cp in points) {
+        if (index < expected.length) assert_equals(expected[index], cp)
+        index += 1
+    }
+    assert_equals(expected.length, index)
+}
+
+[test]
+fun normalization_keeps_equal_classes_stable_and_handles_long_runs() {
+    val mixed = "\u0315\u0327\u0301\u0300".repeat(17)
+    val ordered = "\u0327".repeat(17) + "\u0301\u0300".repeat(17) + "\u0315".repeat(17)
+    assert_true(normalize(mixed, normalization_form.nfd) == ordered)
+    assert_true(normalize("q" + mixed, normalization_form.nfc) == "q" + ordered)
+    assert_true(normalize("A\u030a\u0301") == "\u01fa")
+    assert_true(normalize("\u01fa", normalization_form.nfd) == "A\u030a\u0301")
+    assert_true(normalize("\U0001d400", normalization_form.nfkc) == "A")
+    assert_true(normalize("\u0000\U0010ffff") == "\u0000\U0010ffff")
 }

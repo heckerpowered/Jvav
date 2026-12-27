@@ -21,3 +21,78 @@ fun main(): int {
     return 0
 }
 """)
+    run(r"""
+import std.time
+
+fun main(): int {
+    val first = calendar_date(1, 1, 1)
+    val last = calendar_date(9999, 12, 31)
+    if (first.unix_days != -719162 || last.unix_days != 2932896) return 1
+    if (calendar_date(1970, 1, 1).unix_days != 0) return 2
+    // Compare a full Gregorian cycle with an independent month-by-month counter.
+    var days = -719162
+    for (var y = 1; y <= 400; y += 1) {
+        val leap = y % 400 == 0 || (y % 4 == 0 && y % 100 != 0)
+        for (var m = 1; m <= 12; m += 1) {
+            val length = m == 2 ? (leap ? 29 : 28) : m == 4 || m == 6 || m == 9 || m == 11 ? 30 : 31
+            for (var d = 1; d <= length; d += 1) {
+                val date = calendar_date.from_unix_days(days)
+                if (date.year != y || date.month != m || date.day != d || date.unix_days != days) return 3
+                days += 1
+            }
+        }
+    }
+    val clipped = calendar_date(2000, 3, 31) + calendar_period(-1, 1)
+    if (clipped.year != 2000 || clipped.month != 3 || clipped.day != 1) return 4
+    try { discard first + calendar_days(-1); return 5 } catch (time_error.overflow) {}
+    try { discard last + calendar_days(1); return 6 } catch (time_error.overflow) {}
+    try { discard last + months(int64.max_value); return 7 } catch (time_error.overflow) {}
+    try { discard first + months(int64.min_value); return 8 } catch (time_error.overflow) {}
+    val west = utc_offset(-64800)
+    val east = utc_offset(64800)
+    val start = timestamp.from_unix_seconds(-62135596800, 1)
+    val end = timestamp.from_unix_seconds(253402300799, 999999999)
+    if (offset_date_time.from_timestamp(start + 18.hours, west).to_timestamp() != start + 18.hours) return 9
+    if (offset_date_time.from_timestamp(end - 18.hours, east).to_timestamp() != end - 18.hours) return 10
+    try { discard offset_date_time.from_timestamp(timestamp.from_unix_seconds(int64.max_value), east); return 11 } catch (time_error.overflow) {}
+    try { discard offset_date_time.from_timestamp(timestamp.from_unix_seconds(int64.min_value), west); return 12 } catch (time_error.overflow) {}
+    val zone = time_zone("edge", east)
+    zone.transition(timestamp.from_unix_seconds(-64800, 5), utc_offset(1))
+    zone.transition(timestamp.from_unix_seconds(0, 1), utc_offset(0))
+    zone.transition(timestamp.from_unix_seconds(64800, 5), west)
+    if (zone.offset_at(timestamp.from_unix_seconds(-64800, 4)).seconds != 64800) return 13
+    if (zone.offset_at(timestamp.from_unix_seconds(-64800, 5)).seconds != 1) return 14
+    if (zone.offset_at(timestamp.from_unix_seconds(64800, 5)).seconds != -64800) return 15
+    try { discard zone.resolve(date_time(calendar_date(1970, 1, 1), clock_time(0, 0, 0, 5))); return 16 } catch (calendar_error.repeated_time) {}
+    val boundary = time_zone("limit", east)
+    boundary.transition(timestamp.from_unix_seconds(-64800, 5), west)
+    val at = date_time(calendar_date(1970, 1, 1), clock_time(0, 0, 0, 5))
+    if (boundary.resolve(at) != timestamp.from_unix_seconds(64800, 5)) return 17
+    val far = time_zone("right", utc_offset(0))
+    far.transition(timestamp.from_unix_seconds(64800, 5), west)
+    try { discard far.resolve(at); return 18 } catch (calendar_error.repeated_time) {}
+    if (far.resolve(date_time(calendar_date(1970, 1, 1), clock_time(0, 0, 0, 4))) != timestamp.from_unix_seconds(0, 4)) return 19
+    return 0
+}
+""")
+
+    run(r"""
+import std.time
+
+fun main(): int {
+    val zone = time_zone("subsecond", utc_offset(-1))
+    for (var n = 0; n <= 67; n += 1) {
+        for (var ns = 0; ns <= 2 * n + 1; ns += 1) {
+            val active = ns < 2 ? -1 : ns / 2 - 1
+            if (zone.offset_at(timestamp.from_unix_seconds(42, ns)).seconds != active) return 1
+        }
+        if (zone.offset_at(timestamp.from_unix_seconds(41, 999999999)).seconds != -1) return 2
+        if (zone.offset_at(timestamp.from_unix_seconds(43)).seconds != n - 1) return 3
+        zone.transition(timestamp.from_unix_seconds(42, 2 * n + 2), utc_offset(n))
+    }
+    val leap = calendar_date(2400, 2, 29) + 0.calendar_days
+    if (leap.year != 2400 || leap.month != 2 || leap.day != 29) return 4
+    if ((calendar_date(9999, 12, 31) + 0.calendar_days).unix_days != 2932896) return 5
+    return 0
+}
+""")

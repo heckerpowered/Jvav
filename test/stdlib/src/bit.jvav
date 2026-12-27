@@ -19,3 +19,33 @@ fun rotations_wrap_across_the_high_bit_and_normalize_distances() {
     assert_equals(ends, rotate_left(3, -1))
     assert_equals(ends, rotate_right(3, 33))
 }
+
+[test]
+fun trailing_zero_counts_include_the_width_of_a_zero_word() {
+    constexpr val zeros = count_trailing_zeros(0 as uint32)
+    assert_equals(32, zeros)
+    assert_equals(8, count_trailing_zeros<uint8>(0))
+    assert_equals(16, count_trailing_zeros<uint16>(0))
+    assert_equals(64, count_trailing_zeros<uint64>(0))
+    for (var i = 0; i < 64; i += 1) {
+        val bit = (1 as uint64) << i
+        assert_equals(i, count_trailing_zeros<uint64>(bit))
+        assert_equals(i, count_trailing_zeros<uint64>(~(bit - 1)))
+        if (i < 32) assert_equals(i, count_trailing_zeros(bit as uint32))
+    }
+}
+
+[test]
+fun leading_zero_counts_work_for_single_bit_and_wide_words() {
+    assert_equals(1, count_leading_zeros<ubitint(1)>(0))
+    assert_equals(0, count_leading_zeros<ubitint(1)>(1))
+    assert_equals(7, count_leading_zeros<ubitint(7)>(0))
+    assert_equals(6, count_leading_zeros<ubitint(7)>(1))
+    assert_equals(0, count_leading_zeros<ubitint(7)>(64))
+    assert_equals(64, count_leading_zeros<uint64>(0))
+    for (var i = 0; i < 64; i += 1) {
+        val high = (1 as uint64) << i
+        assert_equals(63 - i, count_leading_zeros<uint64>(high))
+        assert_equals(63 - i, count_leading_zeros<uint64>(high | (high - 1)))
+    }
+}

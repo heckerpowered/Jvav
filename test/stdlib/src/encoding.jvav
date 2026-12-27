@@ -1,0 +1,66 @@
+namespace stdlib_tests.encoding
+
+import std.memory
+import std.memory.buffer
+import std.testing
+import std.text
+import std.text.encoding
+
+private fun require_bytes(actual: byte[], expected: span<view byte>) {
+    assert_true(actual.size() == expected.length)
+    unsafe { assert_equals(0, compare_bytes(actual.bytes.data, expected.data, expected.length)) }
+}
+
+[test]
+fun hex_and_base64_preserve_binary_data_at_every_group_boundary() {
+    val source = byte[](399)
+    for (var i: usize = 0; i < source.length; i += 1) source.writable[i] = (i * 137) as byte
+    for (var n: usize = 0; n < source.length; n += 1) {
+        val part = source.bytes.subspan(1, n)
+        val hex = hex_encoding.encode(part)
+        val padded = base64.encode(part)
+        val url = base64url.encode(part)
+        assert_true(hex.size() == n * 2 && padded.size() == (n + 2) / 3 * 4 && url.size() == (n * 4 + 2) / 3)
+        require_bytes(hex_encoding.decode(hex), part)
+        require_bytes(base64.decode(padded), part)
+        require_bytes(base64url.decode(url), part)
+    }
+}
+
+[test]
+fun base64_uses_the_selected_alphabet_and_canonical_tail() {
+    val sample = hex_encoding.decode("FbFFfe")
+    assert_equals("fbfffe", hex_encoding.encode(sample.bytes))
+    assert_equals("+//+", base64.encode(sample.bytes))
+    assert_equals("-__-", base64url.encode(sample.bytes))
+    assert_equals("Zg==", base64.encode("f"))
+    assert_equals("Zm8=", base64.encode("fo"))
+    assert_equals("Zm9v", base64.encode("foo"))
+    assert_equals("Zg", base64url.encode("f"))
+    assert_equals("Zm8", base64url.encode("fo"))
+    assert_equals("foo", base64.decode("Zm9v").as_string())
+    try { discard base64.decode("Zg"); fail() } catch (encoding_error.invalid_base64) {}
+    try { discard base64.decode("Zh=="); fail() } catch (encoding_error.invalid_base64) {}
+    try { discard base64.decode("Zm9="); fail() } catch (encoding_error.invalid_base64) {}
+    try { discard base64.decode("Z==="); fail() } catch (encoding_error.invalid_base64) {}
+    try { discard base64.decode("===="); fail() } catch (encoding_error.invalid_base64) {}
+    try { discard base64.decode("AA-_"); fail() } catch (encoding_error.invalid_base64) {}
+    try { discard base64url.decode("AA+/"); fail() } catch (encoding_error.invalid_base64) {}
+    try { discard base64url.decode("Zg=="); fail() } catch (encoding_error.invalid_base64) {}
+    try { discard base64url.decode("Z"); fail() } catch (encoding_error.invalid_base64) {}
+    try { discard base64url.decode("Zh"); fail() } catch (encoding_error.invalid_base64) {}
+    try { discard base64url.decode("Zm9"); fail() } catch (encoding_error.invalid_base64) {}
+}
+
+[test]
+fun invalid_digits_are_rejected_at_any_position_in_a_block() {
+    try { discard hex_encoding.decode("A"); fail() } catch (encoding_error.invalid_hex) {}
+    try { discard hex_encoding.decode("Ｆ0"); fail() } catch (encoding_error.invalid_hex) {}
+    try { discard base64.decode("猫A"); fail() } catch (encoding_error.invalid_base64) {}
+    for (var i: usize = 0; i < 264; i += 1) {
+        val bad = "A".repeat(i) + " " + "A".repeat(263 - i)
+        try { discard hex_encoding.decode(bad); fail() } catch (encoding_error.invalid_hex) {}
+        try { discard base64.decode(bad); fail() } catch (encoding_error.invalid_base64) {}
+        try { discard base64url.decode(bad); fail() } catch (encoding_error.invalid_base64) {}
+    }
+}

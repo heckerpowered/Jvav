@@ -1,0 +1,169 @@
+namespace std.text.decimal
+
+import std.memory
+import std.text.ascii
+
+enum decimal_phase { start, whole, fraction, exponent_mark, exponent_sign, exponent_digits, invalid }
+
+// Up to 10^22 the odd part of each power fits in binary64's 53 bits.
+// The first eleven entries are also exact when narrowed to binary32.
+private val decimal_powers: double[23] = {
+    1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+    1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
+}
+
+/** Incrementally read one signed decimal token. The caller handles delimiters.
+ * A decimal point may have digits on either side. An exponent requires digits. */
+struct decimal_input() {
+    private var phase = decimal_phase.start
+    private var negative = false
+    private var has_digit = false
+    // Nineteen decimal digits always fit in one word. Only longer inputs
+    // need the wide accumulator. 780 decimal digits need at most 2592 bits.
+    private var leading: uint64 = 0
+    private var significand: ubitint(3776) = 0
+    private var digits = 0
+    private var pending_zeros = 0
+    private var scale: int64 = 0
+    private var sticky = false
+    private var negative_exponent = false
+    private var exponent: int64 = 0
+
+    // A binary64 rounding boundary needs at most 768 significant decimal
+    // digits. Remember any nonzero digit beyond our retained prefix.
+    private mut fun append_wide(digit: int) {
+        if (this.digits == 780) {
+            this.scale += 1
+            if (digit != 0) this.sticky = true
+            return
+        }
+        if (this.digits == 19) this.significand = this.leading as ubitint(3776)
+        this.significand = this.significand * 10 + digit as ubitint(3776)
+        this.digits += 1
+    }
+
+    private mut fun materialize_zeros() {
+        while (this.pending_zeros != 0) {
+            if (this.digits < 19) {
+                this.leading *= 10
+                this.digits += 1
+            } else this.append_wide(0)
+            this.pending_zeros -= 1
+        }
+    }
+
+    mut fun append(code: int) {
+        if (this.phase == decimal_phase.start) {
+            this.phase = decimal_phase.whole
+            if (code == '+' || code == '-') {
+                this.negative = code == '-'
+                return
+            }
+        }
+        if (this.phase != decimal_phase.whole && this.phase != decimal_phase.fraction) {
+            if (this.phase == decimal_phase.invalid) return
+            if (this.phase == decimal_phase.exponent_mark && (code == '+' || code == '-')) {
+                this.negative_exponent = code == '-'
+                this.phase = decimal_phase.exponent_sign
+                return
+            }
+            if (!is_digit(code)) { this.phase = decimal_phase.invalid; return }
+            this.phase = decimal_phase.exponent_digits
+            if (this.exponent < 1000000000) this.exponent = this.exponent * 10 + (code - 48)
+            return
+        }
+        if (!is_digit(code)) {
+            if (code == '.' && this.phase == decimal_phase.whole) this.phase = decimal_phase.fraction
+            else if (code == 'e' || code == 'E') this.phase = decimal_phase.exponent_mark
+            else this.phase = decimal_phase.invalid
+            return
+        }
+        this.has_digit = true
+        if (this.phase == decimal_phase.fraction) this.scale -= 1
+        // The first six significant digits are exact even in binary32.
+        if (this.digits < 6) {
+            if (this.digits == 0 && code == '0') return
+            this.leading = this.leading * 10 + (code - 48) as uint64
+            this.digits += 1
+            return
+        }
+        // Trailing zeros only affect the exponent. Keep them there
+        // unless a later digit makes them part of the significand.
+        if (code == '0') {
+            if (this.digits + this.pending_zeros < 780) this.pending_zeros += 1
+            else this.scale += 1
+            return
+        }
+        if (this.pending_zeros != 0) this.materialize_zeros()
+        if (this.digits < 19) {
+            this.leading = this.leading * 10 + (code - 48) as uint64
+            this.digits += 1
+        } else this.append_wide(code - 48)
+    }
+
+    view fun valid(): bool = this.has_digit && (this.phase == decimal_phase.whole || this.phase == decimal_phase.fraction || this.phase == decimal_phase.exponent_digits)
+
+    private view fun decimal_scale(): int64 = this.scale + this.pending_zeros + (this.negative_exponent ? -this.exponent : this.exponent)
+
+    // Round the exact ratio once at the requested precision, including subnormals.
+    private view fun bits(precision: int, bias: int, sign: uint64): uint64? {
+        if (!this.valid()) return null
+        val bits: uint64 = this.negative ? sign : 0
+        if (this.digits == 0) return bits
+        var numerator = this.digits <= 19 ? this.leading as ubitint(3840) : this.significand as ubitint(3840)
+        var denominator: ubitint(3840) = 1
+        var scale = this.decimal_scale()
+        if (scale + this.digits > 309) return null
+        if (scale + this.digits < -323) return bits
+        while (scale > 0) { numerator *= 10; scale -= 1 }
+        while (scale < 0) { denominator *= 10; scale += 1 }
+
+        var power = 0
+        while (numerator >= denominator * 2) { denominator *= 2; power += 1 }
+        while (numerator < denominator && power > 1 - bias) { numerator *= 2; power -= 1 }
+        if (power > bias) return null
+        var mantissa: uint64 = 0
+        for (var j = 0; j < precision; j += 1) {
+            mantissa *= 2
+            if (numerator >= denominator) {
+                numerator -= denominator
+                mantissa += 1
+            }
+            numerator *= 2
+        }
+        if (numerator > denominator || (numerator == denominator && (this.sticky || (mantissa & 1) != 0))) mantissa += 1
+        val unit: uint64 = 1
+        val hidden = unit << (precision - 1)
+        if (power == bias && mantissa == hidden * 2) return null
+        return bits | ((power + bias - 1) as uint64 * hidden + mantissa)
+    }
+
+    /** Return null on malformed input or overflow. Underflow preserves the sign of zero. */
+    view fun to_float(): float? {
+        if (!this.valid()) return null
+        val scale = this.decimal_scale()
+        // Both operands must be exact so there is only one rounding, in
+        // the requested type. In particular do not round via binary64.
+        if (this.digits <= 19 && this.leading <= 16777216 && scale >= -10 && scale <= 10) {
+            val value = this.leading as float
+            val power = decimal_powers[(scale < 0 ? -scale : scale) as usize] as float
+            val result = scale < 0 ? value / power : value * power
+            return this.negative ? -result : result
+        }
+        val bits = this.bits(24, 127, 0x80000000) ?: return null
+        return bit_cast<float>(bits as uint32)
+    }
+
+    view fun to_double(): double? {
+        if (!this.valid()) return null
+        val scale = this.decimal_scale()
+        if (this.digits <= 19 && this.leading <= 9007199254740992 && scale >= -22 && scale <= 22) {
+            val value = this.leading as double
+            val power = decimal_powers[(scale < 0 ? -scale : scale) as usize]
+            val result = scale < 0 ? value / power : value * power
+            return this.negative ? -result : result
+        }
+        val bits = this.bits(53, 1023, 0x8000000000000000) ?: return null
+        return bit_cast<double>(bits)
+    }
+}

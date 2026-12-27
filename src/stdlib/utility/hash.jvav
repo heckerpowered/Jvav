@@ -32,9 +32,31 @@ inline fun double.hash_code(): usize {
 /** Hashes the exact value after widening to double. */
 inline fun float.hash_code(): usize = (this as double).hash_code()
 
-private fun hash_text<Text>(text: Text, seed: usize): usize {
+private inline fun hash_text<Text>(text: value Text, seed: usize): usize {
     var result = seed
-    for (i in 0..<text.size()) result = result * 31 + (text[i] as usize)
+    if constexpr (typeof(Text) == typeof(string_view) || typeof(Text) == typeof(string)) {
+        // Expand the same polynomial eight code units at a time. Independent
+        // pairs shorten the dependency chain without changing word overflow.
+        val data = text.as_bytes()
+        var i: usize = 0
+        while (data.length - i >= 8) {
+            unsafe { __assume(i + 7 < data.length) }
+            val a = (data[i] as usize) * 31 + data[i + 1]
+            val b = (data[i + 2] as usize) * 31 + data[i + 3]
+            val c = (data[i + 4] as usize) * 31 + data[i + 5]
+            val d = (data[i + 6] as usize) * 31 + data[i + 7]
+            val pair: usize = 31 * 31
+            val quad = pair * pair
+            result = result * (quad * quad) + (a * pair + b) * quad + c * pair + d
+            i += 8
+        }
+        while (i < data.length) {
+            result = result * 31 + data[i]
+            i += 1
+        }
+    } else {
+        for (i in 0..<text.size()) result = result * 31 + (text[i] as usize)
+    }
     return result
 }
 
@@ -59,11 +81,11 @@ private unsafe noexcept fun hash_utf32_parts(parts: string32*, count: usize): us
 }
 
 /** Hashes the UTF-8 code units in order. */
-fun string.hash_code(): usize = hash_text(this, 0)
+inline fun string.hash_code(): usize = hash_text<string_view>(this, 0)
 /** Hashes the UTF-16 code units in order. */
-fun string16.hash_code(): usize = hash_text(this, 0)
+inline fun string16.hash_code(): usize = hash_text<string16_view>(this, 0)
 /** Hashes the UTF-32 code units in order. */
-fun string32.hash_code(): usize = hash_text(this, 0)
+inline fun string32.hash_code(): usize = hash_text<string32_view>(this, 0)
 /** Hashes a borrowed sequence of UTF-8 code units. */
 fun string_view.hash_code(): usize = hash_text(this, 0)
 /** Hashes a borrowed sequence of UTF-16 code units. */

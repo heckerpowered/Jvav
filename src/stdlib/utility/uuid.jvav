@@ -1,10 +1,31 @@
 namespace std.utility.uuid
 
 import std.memory
-import std.memory.buffer
+import std.detail.string_storage
 import std.text.ascii
 
 enum uuid_error { invalid_text, random_failed }
+
+// The length and separator positions are fixed. Each group contains at
+// most twelve hexadecimal digits, all of which must be ASCII.
+private inline fun read_group(bytes: span<view byte>): uint64 {
+    var word: uint64 = 0
+    var check = 0
+    for (var i: usize = 0; i < bytes.length; i += 1) {
+        val digit = hex_value(bytes[i] as int)
+        check |= digit
+        word = (word << 4) | digit as uint64
+    }
+    if (check < 0) throw uuid_error.invalid_text
+    return word
+}
+
+private inline fun write_group(out: span<byte>, word: uint64) {
+    for (var i: usize = 0; i < out.length; i += 1) {
+        val digit = ((word >> ((out.length - 1 - i) * 4)) & 15) as int
+        out[i] = (48 + digit + (digit >= 10 ? 39 : 0)) as byte
+    }
+}
 
 /** RFC 9562 UUID in network order, most significant 64 bits first. */
 struct uuid(val high: uint64, val low: uint64) {
@@ -13,36 +34,32 @@ struct uuid(val high: uint64, val low: uint64) {
 
     /** Reads 8-4-4-4-12 hexadecimal digits. Either letter case is accepted. */
     static fun parse(text: string_view): uuid {
-        if (text.size() != 36) throw uuid_error.invalid_text
-        var a: uint64 = 0
-        var b: uint64 = 0
-        for (var i: usize = 0; i < text.size(); i += 1) {
-            if (i == 8 || i == 13 || i == 18 || i == 23) {
-                if (text[i] != 45) throw uuid_error.invalid_text
-                continue
-            }
-            val digit = hex_value(text[i] as int)
-            if (digit < 0) throw uuid_error.invalid_text
-            if (i < 18) a = (a << 4) | digit as uint64
-            else b = (b << 4) | digit as uint64
-        }
-        return uuid(a, b)
+        val bytes = text.as_bytes()
+        if (bytes.length != 36) throw uuid_error.invalid_text
+        if (bytes[8] != 45 || bytes[13] != 45 || bytes[18] != 45 || bytes[23] != 45) throw uuid_error.invalid_text
+        val a = read_group(bytes.subspan(0, 8))
+        val b = read_group(bytes.subspan(9, 4))
+        val c = read_group(bytes.subspan(14, 4))
+        val d = read_group(bytes.subspan(19, 4))
+        val e = read_group(bytes.subspan(24, 12))
+        return uuid((a << 32) | (b << 16) | c, (d << 48) | e)
     }
 
     fun to_string(): string {
-        val out = byte_array(36)
-        val digits: string_view = "0123456789abcdef"
-        var word = this.high
-        for (var i: usize = 0; i < 36; i += 1) {
-            if (i == 8 || i == 13 || i == 18 || i == 23) {
-                out.writable[i] = 45
-                if (i == 18) word = this.low
-            } else {
-                out.writable[i] = digits[(word >> 60) as usize]
-                word <<= 4
-            }
+        var result = ""
+        unsafe {
+            val out = span<byte>(allocate_string_storage(36, &result), 36)
+            write_group(out.subspan(0, 8), this.high >> 32)
+            out[8] = 45
+            write_group(out.subspan(9, 4), this.high >> 16)
+            out[13] = 45
+            write_group(out.subspan(14, 4), this.high)
+            out[18] = 45
+            write_group(out.subspan(19, 4), this.low >> 48)
+            out[23] = 45
+            write_group(out.subspan(24, 12), this.low)
         }
-        return out.as_string()
+        return result
     }
 }
 

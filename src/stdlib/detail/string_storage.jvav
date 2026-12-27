@@ -1,0 +1,26 @@
+namespace std.detail.string_storage
+
+import std.memory.allocator
+import std.runtime
+
+// The caller supplies an empty string slot. Fill every byte of the new
+// payload before publishing it, and do not retain the returned pointer.
+extern "C" unsafe fun jvav_string_storage(capacity: usize, result: string*): byte*
+extern "C" unsafe fun jvav_try_string_storage(capacity: usize, result: string*, status: int*): byte*
+
+unsafe fun allocate_string_storage(capacity: usize, result: string*): byte* {
+    unsafe {
+        if constexpr (propagates_allocation_failure) {
+            var status = 0
+            val data = jvav_try_string_storage(capacity, result, &status)
+            if (status == 2) throw allocation_error.size_overflow
+            if (status != 0) throw allocation_error.out_of_memory
+            return data
+        } else return jvav_string_storage(capacity, result)
+    }
+}
+
+fun string_size_overflow() {
+    if constexpr (propagates_allocation_failure) throw allocation_error.size_overflow
+    else fastfail()
+}

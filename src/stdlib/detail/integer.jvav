@@ -1,0 +1,18 @@
+namespace std.detail.native
+
+import std.format.integer
+import std.memory
+import std.runtime
+
+// The constexpr implementation uses immutable strings. Native execution
+// can fill the payload once, before the first owner sees the result.
+unsafe inline noexcept fun integer_text(value: int64, base: int): object_header* {
+    val item = integer_format(value, base)
+    val size = formatted_size(item)
+    if (size == 0) return null
+    unsafe {
+        val result = allocate_elements(size, 1, 0)
+        if (!format_into(span<byte>(payload(result), size), item, 0, true)) fastfail()
+        return result
+    }
+}

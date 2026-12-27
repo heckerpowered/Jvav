@@ -1,98 +1,111 @@
 namespace std.text.unicode
 
-import std.text.unicode.data
+import std.detail.unicode_index
 import std.text.utf8
 import std.memory
-import std.memory.buffer
 import std.collections
 import std.runtime
+import std.detail.string_storage
 
 enum normalization_form { nfc, nfd, nfkc, nfkd }
 
-// The generated tables use fixed-width hexadecimal records so lookup does
-// not allocate and does not depend on the target's byte order.
-private fun number(table: string_view, start: usize, width: usize): int {
-    var result = 0
-    for (var i = start; i < start + width && i < table.size(); i += 1) {
-        val digit = table[i] as int
-        result = result * 16 + (digit < 97 ? digit - 48 : digit - 87)
-    }
-    return result
+private inline fun unit_at(table: string16_view, i: usize): int {
+    if (i >= table.size()) fastfail()
+    return table[i] as int
 }
 
-private fun locate(table: string_view, width: usize, key: int): usize {
-    var first: usize = 0
-    var end = table.size() / width
-    while (first < end) {
-        val mid = (first + end) / 2
-        if (number(table, mid * width, 6) <= key) first = mid + 1
-        else end = mid
-    }
-    return first == 0 ? 0 : (first - 1) * width
+private inline fun unit_at(table: string32_view, i: usize): int {
+    if (i >= table.size()) fastfail()
+    return table[i] as int
 }
 
-private fun attributes(cp: int): int {
+// tools/unicode/generate.py interns 128-scalar pages. Each entry points
+// to four UTF-16 units holding break properties, canonical combining
+// class, decomposition length/flags, and the offset in mapped_scalars.
+private inline fun record(cp: int): usize {
+    val page = unit_at(character_pages(), (cp >> 7) as usize) as usize
+    return unit_at(character_entries(), page + ((cp & 127) as usize)) as usize
+}
+
+private inline fun attributes(cp: int): int {
     if (cp >= 32 && cp < 127) return 0
-    val table = properties()
-    return number(table, locate(table, 10, cp) + 6, 4)
+    return unit_at(character_details(), record(cp))
 }
 
 private fun combine(left: int, right: int): int {
     // Hangul L + V and LV + T have algorithmic mappings.
     if (left >= 0x1100 && left < 0x1113 && right >= 0x1161 && right < 0x1176) return 0xac00 + ((left - 0x1100) * 21 + right - 0x1161) * 28
     if (left >= 0xac00 && left < 0xd7a4 && (left - 0xac00) % 28 == 0 && right > 0x11a7 && right < 0x11c3) return left + right - 0x11a7
-    if (right < 128) return -1
-    val table = compositions()
-    var first: usize = 0
-    var end = table.size() / 18
-    while (first < end) {
-        val mid = (first + end) / 2
-        val a = number(table, mid * 18, 6)
-        val b = number(table, mid * 18 + 6, 6)
-        if (a == left && b == right) return number(table, mid * 18 + 12, 6)
-        if (a < left || (a == left && b < right)) first = mid + 1
-        else end = mid
+    if (right < 128 || left == 0) return -1
+    val slots = composition_slots()
+    val mask = slots.size() / 3 - 1
+    var slot = ((left * 31 + right) as usize) & mask
+    while (true) {
+        val pos = slot * 3
+        val a = unit_at(slots, pos)
+        if (a == 0) return -1
+        if (a == left && unit_at(slots, pos + 1) == right) return unit_at(slots, pos + 2)
+        slot = (slot + 1) & mask
     }
-    return -1
 }
 
 class normalization_buffer(val compatibility: bool) {
+    // The low 21 bits hold the scalar. Sorting moves its combining class
+    // with it and never needs to look up the original scalar again.
     private val points = vector<int>()
-    private val classes = vector<int>()
+    private var ordered: bool = true
 
-    private fun append(cp: int) {
-        this.points.push_back(cp)
-        this.classes.push_back(attributes(cp) >> 8)
+    private fun append(cp: int, cls: int) {
+        if (cls != 0 && !this.points.empty() && (this.points[this.points.size() - 1] >> 21) > cls) this.ordered = false
+        this.points.push_back(cp | (cls << 21))
     }
 
     fun expand(cp: int) {
+        if (cp < 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+            // Preserve the boundary at a non-scalar supplied directly to expand.
+            this.append(0x110000, 0)
+            return
+        }
         if (cp < 128) {
-            this.append(cp)
+            this.append(cp, 0)
             return
         }
         if (cp >= 0xac00 && cp < 0xd7a4) {
             val syllable = cp - 0xac00
-            this.append(0x1100 + syllable / 588)
-            this.append(0x1161 + (syllable % 588) / 28)
-            if (syllable % 28 != 0) this.append(0x11a7 + syllable % 28)
+            this.append(0x1100 + syllable / 588, 0)
+            this.append(0x1161 + (syllable % 588) / 28, 0)
+            if (syllable % 28 != 0) this.append(0x11a7 + syllable % 28, 0)
             return
         }
-        val table = decompositions()
-        val at = locate(table, 14, cp)
-        val flags = number(table, at + 12, 2)
-        if (number(table, at, 6) != cp || (flags >= 128 && !this.compatibility)) {
-            this.append(cp)
+        val table = character_details()
+        val at = record(cp)
+        val flags = unit_at(table, at + 2)
+        if (flags == 0 || (flags >= 128 && !this.compatibility)) {
+            this.append(cp, unit_at(table, at + 1))
             return
         }
-        val start = number(table, at + 6, 6) as usize
-        for (var i: usize = 0; i < (flags & 127) as usize; i += 1) this.expand(number(scalars(), (start + i) * 6, 6))
+        val start = unit_at(table, at + 3) as usize
+        val scalars = mapped_scalars()
+        for (var i: usize = 0; i < (flags & 127) as usize; i += 1) this.expand(unit_at(scalars, start + i))
     }
 
-    // Stable counting sort only for out-of-order runs of combining marks.
     private fun order(first: usize, end: usize) {
+        if (end - first < 16) {
+            for (var i = first + 1; i < end; i += 1) {
+                val point = this.points[i]
+                var j = i
+                while (j > first && (this.points[j - 1] >> 21) > (point >> 21)) {
+                    this.points[j] = this.points[j - 1]
+                    j -= 1
+                }
+                this.points[j] = point
+            }
+            return
+        }
+        // Long runs use stable counting sort even for adversarial mark order.
         var storage: usize[256] = {}
         val offsets = span<usize>(storage)
-        for (var i = first; i < end; i += 1) offsets[this.classes[i] as usize] += 1
+        for (var i = first; i < end; i += 1) offsets[(this.points[i] >> 21) as usize] += 1
         var index: usize = 0
         for (var i: usize = 0; i < 256; i += 1) {
             val count = offsets[i]
@@ -103,37 +116,41 @@ class normalization_buffer(val compatibility: bool) {
         sorted.reserve(end - first)
         for (var i = first; i < end; i += 1) sorted.push_back(0)
         for (var i = first; i < end; i += 1) {
-            val cls = this.classes[i] as usize
+            val cls = (this.points[i] >> 21) as usize
             sorted[offsets[cls]] = this.points[i]
             offsets[cls] += 1
         }
-        for (var i = first; i < end; i += 1) {
-            this.points[i] = sorted[i - first]
-            this.classes[i] = attributes(this.points[i]) >> 8
-        }
+        for (var i = first; i < end; i += 1) this.points[i] = sorted[i - first]
     }
 
-    fun finish(compose: bool): string {
+    private fun order_marks() {
         var i: usize = 0
         while (i < this.points.size()) {
-            if (this.classes[i] == 0) i += 1
+            if (this.points[i] >> 21 == 0) i += 1
             val first = i
             var previous = 0
-            var ordered = true
-            while (i < this.points.size() && this.classes[i] != 0) {
-                if (this.classes[i] < previous) ordered = false
-                previous = this.classes[i]
+            var in_order = true
+            while (i < this.points.size()) {
+                val cls = this.points[i] >> 21
+                if (cls == 0) break
+                if (cls < previous) in_order = false
+                previous = cls
                 i += 1
             }
-            if (!ordered) this.order(first, i)
+            if (!in_order) this.order(first, i)
         }
+        this.ordered = true
+    }
+
+    private fun recompose(): usize {
         var used: usize = 0
         var starter: usize = usize.max_value
         var last = 0
         for (var j: usize = 0; j < this.points.size(); j += 1) {
-            val cp = this.points[j]
-            val cls = this.classes[j]
-            if (compose && starter != usize.max_value && (last == 0 || last < cls)) {
+            val point = this.points[j]
+            val cp = point & 0x1fffff
+            val cls = point >> 21
+            if (cp >= 128 && starter != usize.max_value && (last == 0 || last < cls)) {
                 val merged = combine(this.points[starter], cp)
                 if (merged >= 0) {
                     this.points[starter] = merged
@@ -142,13 +159,33 @@ class normalization_buffer(val compatibility: bool) {
             }
             if (cls == 0) starter = used
             last = cls
-            this.points[used] = cp
+            if (used != j) this.points[used] = point
             used += 1
         }
-        val bytes = byte_array(used * 4)
+        return used
+    }
+
+    fun finish(compose: bool): string {
+        if (!this.ordered) this.order_marks()
+        val used = compose ? this.recompose() : this.points.size()
+        // At most four bytes per point, already representable by vector<int>.
         var size: usize = 0
-        for (var j: usize = 0; j < used; j += 1) size += encode_scalar(bytes.writable.subspan(size, 4), this.points[j] as uint32)
-        return byte_array.copy_from(bytes.bytes.subspan(0, size)).as_string()
+        for (var i: usize = 0; i < used; i += 1) {
+            val cp = this.points[i] & 0x1fffff
+            if (cp < 0x110000) size += (cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4) as usize
+        }
+        if (size == 0) return ""
+        var result: string = ""
+        unsafe {
+            val bytes = span<byte>(allocate_string_storage(size, &result), size)
+            var written: usize = 0
+            for (var i: usize = 0; i < used; i += 1) {
+                val cp = this.points[i] & 0x1fffff
+                written += encode_scalar(bytes.subspan(written, size - written), cp as uint32)
+            }
+            if (written != size) fastfail()
+        }
+        return result
     }
 }
 
@@ -200,8 +237,7 @@ struct grapheme_iterator(private val text: string) {
             if (indic == 0) conjunct = 0
             else if (indic == 1) conjunct = 1
             else if (indic == 3 && conjunct != 0) conjunct = 2
-            this.offset += 1
-            while (this.offset < this.text.size() && !this.text.is_boundary(this.offset)) this.offset += 1
+            this.offset += (cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4) as usize
         }
         return string(this.text.slice(start, this.offset))
     }

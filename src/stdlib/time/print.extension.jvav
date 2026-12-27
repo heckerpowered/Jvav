@@ -3,7 +3,7 @@ namespace std.io
 import std.time
 
 // Emit fractional digits from the most significant place, stopping at the last nonzero digit.
-private unsafe fun print_fraction<Output>(channel: Output, remainder: uint64, scale: uint64): bool
+private unsafe fun print_fraction<Output>(channel: value Output, remainder: uint64, scale: uint64): bool
     unsafe requires __exclusive(channel) {
     if (remainder == 0) return true
     if (!print_value_nolock(channel, '.' as char8)) return false
@@ -18,7 +18,7 @@ private unsafe fun print_fraction<Output>(channel: Output, remainder: uint64, sc
 }
 
 /** Print a signed interval exactly in seconds, milliseconds, microseconds or nanoseconds. */
-unsafe fun print_value_nolock<Output, duration>(channel: Output, item: duration): bool
+unsafe fun print_value_nolock<Output, duration>(channel: value Output, item: duration): bool
     unsafe requires __exclusive(channel) {
     val ns = item.nanoseconds
     if (ns < 0 && !print_value_nolock(channel, '-' as char8)) return false
@@ -35,13 +35,13 @@ unsafe fun print_value_nolock<Output, duration>(channel: Output, item: duration)
     return print_value_nolock(channel, string_view("ns"))
 }
 
-private unsafe fun print_pair<Output>(channel: Output, number: int): bool
+private unsafe fun print_pair<Output>(channel: value Output, number: int): bool
     unsafe requires __exclusive(channel) {
     return print_value_nolock(channel, ('0' + number / 10) as char8) && print_value_nolock(channel, ('0' + number % 10) as char8)
 }
 
 /** Print UTC with a four-digit year and optional fractional seconds. Outside years 1 to 9999 print the Unix components. */
-unsafe fun print_value_nolock<Output, timestamp>(channel: Output, item: timestamp): bool
+unsafe fun print_value_nolock<Output, timestamp>(channel: value Output, item: timestamp): bool
     unsafe requires __exclusive(channel) {
     val unix = item.unix_seconds
     if (unix < -62135596800 || unix >= 253402300800) {
