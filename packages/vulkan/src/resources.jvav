@@ -1,0 +1,207 @@
+namespace vulkan
+
+import std.memory
+import std.memory.allocator
+
+/**
+ * Return the first nonempty family supporting every requested operation, or null.
+ * Graphics and compute queues also support transfer commands even if the driver
+ * omits VK_QUEUE_TRANSFER_BIT. Check presentation separately for each surface.
+ */
+unsafe fun find_queue_family(physical_device: VkPhysicalDevice, required: VkQueueFlags): uint32? {
+    unsafe {
+        var count: uint32 = 0
+        vkGetPhysicalDeviceQueueFamilyProperties(physical_device, &count, null)
+        if (count == 0) return null
+        val capacity = count as usize
+        val pool = allocator<VkQueueFamilyProperties>()
+        val families = pool.allocate(capacity)
+        try {
+            vkGetPhysicalDeviceQueueFamilyProperties(physical_device, &count, families)
+        } catch {
+            pool.deallocate(families, capacity)
+            throw vulkan_error.missing_entry_point
+        }
+        val available = span<VkQueueFamilyProperties>(families, count as usize)
+        var result: uint32? = null
+        for (var i: usize = 0; i < available.length; i += 1) {
+            var flags = available[i].queueFlags
+            if ((flags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) != 0) flags = flags | VK_QUEUE_TRANSFER_BIT
+            if (available[i].queueCount != 0 && (flags & required) == required) {
+                result = i as uint32
+                break
+            }
+        }
+        pool.deallocate(families, capacity)
+        return result
+    }
+}
+
+/**
+ * Return the first memory type allowed by VkMemoryRequirements.memoryTypeBits
+ * with all required flags and none of the excluded flags, or null. Index zero
+ * is a valid result.
+ */
+unsafe fun find_memory_type(physical_device: VkPhysicalDevice, allowed: uint32, required: VkMemoryPropertyFlags,
+                            excluded: VkMemoryPropertyFlags = 0): uint32? {
+    var storage: VkPhysicalDeviceMemoryProperties[1] = {}
+    unsafe {
+        val properties = &storage[0]
+        vkGetPhysicalDeviceMemoryProperties(physical_device, properties)
+        for (var i: usize = 0; i < 32; i += 1) {
+            if (i >= properties.memoryTypeCount as usize) break
+            if ((allowed & (1 as uint32 << (i as uint32))) == 0) continue
+            val flags = properties.memoryTypes[i].propertyFlags
+            if ((flags & required) == required && (flags & excluded) == 0) return i as uint32
+        }
+        return null
+    }
+}
+
+private unsafe fun allocate_buffer_memory(physical_device: VkPhysicalDevice, device: VkDevice, handle: VkBuffer,
+                                          required: VkMemoryPropertyFlags, memory: VkDeviceMemory*): VkResult {
+    unsafe {
+        var requirements = VkMemoryRequirements()
+        vkGetBufferMemoryRequirements(device, handle, &requirements)
+        val excluded = VK_MEMORY_PROPERTY_PROTECTED_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT | VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD
+        val index = find_memory_type(physical_device, requirements.memoryTypeBits, required, excluded) ?: return VK_ERROR_FEATURE_NOT_PRESENT
+        var request = VkMemoryAllocateInfo(allocationSize: requirements.size, memoryTypeIndex: index)
+        var allocation: VkDeviceMemory = null
+        val status = vkAllocateMemory(device, &request, null, &allocation)
+        // A failing driver call need not leave its output unchanged.
+        if (status == VK_SUCCESS) { *memory = allocation }
+        return status
+    }
+}
+
+/**
+ * Create an exclusive, non-sparse buffer with its own allocation at offset zero.
+ * Use ordinary Vulkan 1.0 usage flags and the physical device that owns device.
+ * Supply distinct writable outputs. On success, after GPU use ends, destroy the
+ * buffer with vkDestroyBuffer and then free the memory with vkFreeMemory, both
+ * with null allocators. Failure leaves both outputs unchanged.
+ *
+ * Returns VK_ERROR_INITIALIZATION_FAILED for zero bytes or usage, and
+ * VK_ERROR_FEATURE_NOT_PRESENT when no memory type satisfies the request.
+ */
+unsafe fun create_buffer(physical_device: VkPhysicalDevice, device: VkDevice, bytes: VkDeviceSize,
+                         usage: VkBufferUsageFlags, required: VkMemoryPropertyFlags,
+                         buffer: VkBuffer*, memory: VkDeviceMemory*): VkResult {
+    if (bytes == 0 || usage == 0) return VK_ERROR_INITIALIZATION_FAILED
+    if ((usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0) return VK_ERROR_FEATURE_NOT_PRESENT
+    unsafe {
+        var info = VkBufferCreateInfo(size: bytes, usage: usage, sharingMode: VK_SHARING_MODE_EXCLUSIVE)
+        var handle: VkBuffer = null
+        var status = vkCreateBuffer(device, &info, null, &handle)
+        if (status != VK_SUCCESS) return status
+
+        var allocation: VkDeviceMemory = null
+        try {
+            status = allocate_buffer_memory(physical_device, device, handle, required, &allocation)
+            if (status == VK_SUCCESS) status = vkBindBufferMemory(device, handle, allocation, 0)
+        } catch {
+            vkDestroyBuffer(device, handle, null)
+            if (allocation != null) vkFreeMemory(device, allocation, null)
+            throw vulkan_error.missing_entry_point
+        }
+        if (status != VK_SUCCESS) {
+            vkDestroyBuffer(device, handle, null)
+            if (allocation != null) vkFreeMemory(device, allocation, null)
+            return status
+        }
+        *buffer = handle
+        *memory = allocation
+        return VK_SUCCESS
+    }
+}
+
+/**
+ * Create a module from native-endian SPIR-V words. A short header or wrong
+ * magic returns VK_ERROR_INITIALIZATION_FAILED. The caller must supply valid
+ * code for the device. On success release the module with vkDestroyShaderModule
+ * and a null allocator. The code may be released immediately after this call.
+ */
+unsafe fun create_shader_module(device: VkDevice, code: span<view uint32>, module: VkShaderModule*): VkResult {
+    if (code.length < 5 || code[0] != 0x07230203) return VK_ERROR_INITIALIZATION_FAILED
+    unsafe {
+        var info = VkShaderModuleCreateInfo(codeSize: code.size_bytes())
+        info.pCode = code.data
+        return vkCreateShaderModule(device, &info, null, module)
+    }
+}
+
+/**
+ * Build a compute pipeline for the main entry emitted by Mamba. Supply a
+ * compatible pipeline layout, including set zero for std.vulkan storage buffers.
+ * The temporary module is released here. On success destroy the pipeline with
+ * vkDestroyPipeline and a null allocator after all submissions using it finish.
+ */
+unsafe fun create_compute_pipeline(device: VkDevice, layout: VkPipelineLayout, code: span<view uint32>,
+                                   pipeline: VkPipeline*): VkResult {
+    unsafe {
+        var module: VkShaderModule = null
+        var status = create_shader_module(device, code, &module)
+        if (status != VK_SUCCESS) return status
+        try {
+            val stage = VkPipelineShaderStageCreateInfo(stage: VK_SHADER_STAGE_COMPUTE_BIT, module: module, pName: c"main")
+            var info = VkComputePipelineCreateInfo(stage: stage, layout: layout, basePipelineIndex: -1)
+            status = vkCreateComputePipelines(device, null, 1, &info, null, pipeline)
+        } catch {
+            vkDestroyShaderModule(device, module, null)
+            throw vulkan_error.missing_entry_point
+        }
+        vkDestroyShaderModule(device, module, null)
+        return status
+    }
+}
+
+/** Both handles belong to the resource scope. Both are null on failure. */
+struct buffer_result(val status: VkResult, val buffer: VkBuffer, val memory: VkDeviceMemory)
+
+/**
+ * Allocate and bind a dedicated buffer. After its last GPU use, release the
+ * scope to destroy the buffer before freeing the backing memory.
+ */
+unsafe fun create_buffer(scope: device_resources, physical: VkPhysicalDevice, bytes: VkDeviceSize,
+                         usage: VkBufferUsageFlags, required: VkMemoryPropertyFlags): buffer_result {
+    unsafe {
+        val table = scope.device.commands()
+        if (table.vkFreeMemory == null || table.vkDestroyBuffer == null) throw vulkan_error.missing_entry_point
+        var buffer: VkBuffer = null
+        var memory: VkDeviceMemory = null
+        val status = create_buffer(physical, scope.device.handle, bytes, usage, required, &buffer, &memory)
+        if (status != VK_SUCCESS) return buffer_result(status, null, null)
+        scope.adopt(memory, table.vkFreeMemory)
+        scope.adopt(buffer, table.vkDestroyBuffer)
+        return buffer_result(status, buffer, memory)
+    }
+}
+
+/** Create one graphics pipeline owned by scope. All referenced inputs must be live through the call. */
+unsafe fun create_graphics_pipeline(scope: device_resources, view info: VkGraphicsPipelineCreateInfo,
+                                    cache: VkPipelineCache = null): handle_result<VkPipeline> {
+    unsafe {
+        val destroy = scope.device.commands().vkDestroyPipeline
+        if (destroy == null) throw vulkan_error.missing_entry_point
+        var pipeline: VkPipeline = null
+        val status = scope.device.vkCreateGraphicsPipelines(cache, span<view VkGraphicsPipelineCreateInfo>(&info, 1),
+                                                            span<VkPipeline>(&pipeline, 1))
+        if (status != VK_SUCCESS) return handle_result<VkPipeline>(status, null)
+        scope.adopt(pipeline, destroy)
+        return handle_result<VkPipeline>(status, pipeline)
+    }
+}
+
+/** Create a main-entry pipeline owned by scope. The caller supplies the matching layout. */
+unsafe fun create_compute_pipeline(scope: device_resources, layout: VkPipelineLayout,
+                                   code: span<view uint32>): handle_result<VkPipeline> {
+    unsafe {
+        val destroy = scope.device.commands().vkDestroyPipeline
+        if (destroy == null) throw vulkan_error.missing_entry_point
+        var pipeline: VkPipeline = null
+        val status = create_compute_pipeline(scope.device.handle, layout, code, &pipeline)
+        if (status != VK_SUCCESS) return handle_result<VkPipeline>(status, null)
+        scope.adopt(pipeline, destroy)
+        return handle_result<VkPipeline>(status, pipeline)
+    }
+}

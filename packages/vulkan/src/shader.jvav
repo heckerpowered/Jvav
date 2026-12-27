@@ -1,0 +1,79 @@
+namespace vulkan
+
+import std.collections
+import std.io.file
+import std.memory
+import std.memory.allocator
+import vulkan.detail
+
+/**
+ * Fixed-size, zero-initialized host storage. Copies share the allocation.
+ * Keep an owner alive while borrowing values. Indices and length count words.
+ */
+class compute_data {
+    val values: span<uint32>
+    val length: usize
+
+    compute_data(length: usize) {
+        val data = allocator<uint32>().allocate(length)
+        this.length = length
+        unsafe {
+            if (length != 0) fill_bytes(data as void* as byte*, 0, length * sizeof(uint32))
+            this.values = span<uint32>(data, length)
+        }
+    }
+
+    operator [](index: usize): uint32 = this.values[index]
+    operator []=(index: usize, value: uint32) { this.values[index] = value }
+
+    ~compute_data() {
+        unsafe { allocator<uint32>().deallocate(this.values.data, this.length) }
+    }
+}
+
+/**
+ * An immutable, single-buffer compute program. The generated module uses only
+ * data[global_id(0)] and 32-bit integer operations. No native objects are
+ * created until preparation or dispatch. Copies share the program.
+ */
+class compute_shader {
+    private val storage: compute_data
+
+    private compute_shader(words: vector<uint32>) {
+        this.storage = compute_data(words.size())
+        for (var i: usize = 0; i < words.size(); i += 1) this.storage[i] = words[i]
+    }
+
+    friend(compute_device) private fun code(): span<view uint32> {
+        unsafe { return span<view uint32>(this.storage.values.data, this.storage.length) }
+    }
+
+    /** Set every element to value. Integer arithmetic wraps modulo 2^32. */
+    static fun fill(value: uint32): compute_shader = compute_shader(constant_operation(0, value))
+    static fun add(value: uint32): compute_shader = compute_shader(constant_operation(128, value))
+    static fun subtract(value: uint32): compute_shader = compute_shader(constant_operation(130, value))
+    static fun multiply(value: uint32): compute_shader = compute_shader(constant_operation(132, value))
+    static fun bit_or(value: uint32): compute_shader = compute_shader(constant_operation(197, value))
+    static fun bit_xor(value: uint32): compute_shader = compute_shader(constant_operation(198, value))
+    static fun bit_and(value: uint32): compute_shader = compute_shader(constant_operation(199, value))
+
+    /**
+     * Translate supported SPIR-V 1.0 elementwise expressions. Returns null
+     * for unsupported input. The source may be released after this call.
+     */
+    static fun from_words(code: span<view uint32>): compute_shader? {
+        val words = translate_elementwise(code) ?: return null
+        return compute_shader(words)
+    }
+
+    /** Read native-endian SPIR-V. File errors propagate as file_error. */
+    static fun from_file(path: string_view): compute_shader? {
+        val input = try file.open(path)
+        val bytes = input.bytes
+        if (bytes.length % sizeof(uint32) != 0 || bytes.length / sizeof(uint32) > 65536) return null
+        unsafe {
+            val words = bytes.data as view void* as view uint32*
+            return compute_shader.from_words(span<view uint32>(words, bytes.length / sizeof(uint32)))
+        }
+    }
+}

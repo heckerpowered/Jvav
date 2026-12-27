@@ -66,9 +66,9 @@ fun enumerate_devices(): device_list {
     var devices = vector<device_info>()
     unsafe {
         var instance: VkInstance = null
-        var info = VkInstanceCreateInfo(VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, null, 0, null, 0, null, 0, null)
+        var info = VkInstanceCreateInfo()
 #if target.darwin
-        var portability: view char* = c"VK_KHR_portability_enumeration"
+        var portability: view char* = VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME
         info.flags = VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR
         info.enabledExtensionCount = 1
         info.ppEnabledExtensionNames = &portability

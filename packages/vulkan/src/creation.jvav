@@ -1,0 +1,129 @@
+namespace vulkan
+
+/** On VK_SUCCESS value holds the bound handle. Otherwise it is null and status is the native error. */
+class creation_result<T>(val status: VkResult, val value: T?)
+
+/**
+ * Create an instance with the default allocator and bind its commands.
+ * Enable the requested layers and extensions in info. After destroying its
+ * children, call vkDestroyInstance() once on the returned dispatch object.
+ */
+unsafe fun create_instance(view info: VkInstanceCreateInfo): creation_result<instance_dispatch> {
+    unsafe {
+        var handle: VkInstance = null
+        val status = vkCreateInstance(&info, null, &handle)
+        if (status != VK_SUCCESS) return creation_result<instance_dispatch>(status, null)
+        try {
+            return creation_result<instance_dispatch>(status, bind_instance(handle))
+        } catch {
+            vkDestroyInstance(handle, null)
+            throw vulkan_error.missing_entry_point
+        }
+    }
+}
+
+/**
+ * Create a device with the default allocator and bind its commands. The physical
+ * device must belong to instance. Keep the instance alive until all work has
+ * finished, the device's children have been released and vkDestroyDevice() has
+ * been called on the returned dispatch object.
+ */
+unsafe fun create_device(instance: instance_dispatch, physical: VkPhysicalDevice,
+                         view info: VkDeviceCreateInfo): creation_result<device_dispatch> {
+    unsafe {
+        var handle: VkDevice = null
+        val status = instance.vkCreateDevice(physical, info, &handle)
+        if (status != VK_SUCCESS) return creation_result<device_dispatch>(status, null)
+        try {
+            return creation_result<device_dispatch>(status, bind_device(handle))
+        } catch {
+            vkDestroyDevice(handle, null)
+            throw vulkan_error.missing_entry_point
+        }
+    }
+}
+
+/** Enumerate extensions available without explicitly enabling a layer. */
+fun enumerate_instance_extensions(): enumeration_result<VkExtensionProperties> {
+    unsafe { return enumerate_instance_extensions(null) }
+}
+
+/** Match the entire extension name. A failed enumeration has no matches. */
+fun has_extension(extensions: enumeration_result<VkExtensionProperties>, wanted: string_view): bool {
+    if (wanted.size() == 0 || wanted.size() >= 256) return false
+    unsafe {
+        for (var i: usize = 0; i < extensions.items.length; i += 1) {
+            val item = &extensions.items[i]
+            var length: usize = 0
+            while (length < 256 && item.extensionName[length] != 0) length += 1
+            if (length == wanted.size() && string_view(&item.extensionName[0], length) == wanted) return true
+        }
+        return false
+    }
+}
+
+/** Exact match against a null-terminated Vulkan extension name. Check status first. */
+unsafe fun has_extension(extensions: enumeration_result<VkExtensionProperties>, wanted: view char*): bool {
+    unsafe {
+        for (var i: usize = 0; i < extensions.items.length; i += 1) {
+            val item = &extensions.items[i]
+            for (var j: usize = 0; j < 256; j += 1) {
+                if (item.extensionName[j] != wanted[j]) break
+                if (wanted[j] == 0) return true
+            }
+        }
+        return false
+    }
+}
+
+using extension_name = view char*
+
+/**
+ * Create a Vulkan 1.0 instance for offscreen work. Enable portability device
+ * enumeration and physical device properties2 when advertised by the loader.
+ * The caller must destroy the instance after its children.
+ */
+unsafe fun create_headless_instance(): creation_result<instance_dispatch> {
+    unsafe {
+        val extensions = enumerate_instance_extensions()
+        if (extensions.status != VK_SUCCESS) return creation_result<instance_dispatch>(extensions.status, null)
+        var names: extension_name[2] = {}
+        var info = VkInstanceCreateInfo()
+        if (has_extension(extensions, VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME)) {
+            names[0] = VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME
+            info.enabledExtensionCount = 1
+        }
+        if (has_extension(extensions, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME)) {
+            if (info.enabledExtensionCount == 0) names[0] = VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME
+            else names[1] = VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME
+            info.enabledExtensionCount += 1
+            info.flags = VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR
+        }
+        if (info.enabledExtensionCount != 0) info.ppEnabledExtensionNames = &names[0]
+        return create_instance(info)
+    }
+}
+
+/**
+ * Request queue zero in a nonempty family with no optional device features.
+ * Use a physical device from create_headless_instance or an equivalent instance
+ * supporting properties2 for portability devices. The caller owns the device.
+ */
+unsafe fun create_queue_device(instance: instance_dispatch, physical: VkPhysicalDevice,
+                               family: uint32): creation_result<device_dispatch> {
+    unsafe {
+        val extensions = instance.vkEnumerateDeviceExtensionProperties(physical)
+        if (extensions.status != VK_SUCCESS) return creation_result<device_dispatch>(extensions.status, null)
+        val priority: float = 1.0f
+        var queue = VkDeviceQueueCreateInfo(queueFamilyIndex: family, queueCount: 1)
+        queue.pQueuePriorities = &priority
+        var info = VkDeviceCreateInfo(queueCreateInfoCount: 1)
+        info.pQueueCreateInfos = &queue
+        var subset: view char* = VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME
+        if (has_extension(extensions, subset)) {
+            info.enabledExtensionCount = 1
+            info.ppEnabledExtensionNames = &subset
+        }
+        return create_device(instance, physical, info)
+    }
+}

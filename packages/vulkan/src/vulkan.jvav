@@ -8,6 +8,9 @@ using VkQueue = void*
 using VkSurfaceKHR = void*
 using VkShaderModule = void*
 
+/** A bound call rejected its arguments before entering Vulkan. */
+enum vulkan_argument_error { null_handle, invalid_count, length_mismatch }
+
 constexpr val VK_SUCCESS: VkResult = 0
 constexpr val VK_INCOMPLETE: VkResult = 5
 constexpr val VK_ERROR_INITIALIZATION_FAILED: VkResult = -3
@@ -21,10 +24,19 @@ constexpr val VK_API_VERSION_1_2: uint32 = 0x00402000
 constexpr val VK_API_VERSION_1_3: uint32 = 0x00403000
 constexpr val VK_API_VERSION_1_4: uint32 = 0x00404000
 
+/** Pack a 3-bit variant, 7-bit major, 10-bit minor and 12-bit patch. */
+constexpr fun VK_MAKE_API_VERSION(variant: uint32, major: uint32, minor: uint32, patch: uint32): uint32 =
+    (variant << 29) | (major << 22) | (minor << 12) | patch
 constexpr fun VK_API_VERSION_VARIANT(version: uint32): uint32 = version >> 29
 constexpr fun VK_API_VERSION_MAJOR(version: uint32): uint32 = (version >> 22) & 0x7f
 constexpr fun VK_API_VERSION_MINOR(version: uint32): uint32 = (version >> 12) & 0x3ff
 constexpr fun VK_API_VERSION_PATCH(version: uint32): uint32 = version & 0xfff
+
+constexpr fun VK_MAKE_VERSION(major: uint32, minor: uint32, patch: uint32): uint32 = VK_MAKE_API_VERSION(0, major, minor, patch)
+constexpr fun VK_VERSION_MAJOR(version: uint32): uint32 = version >> 22
+constexpr fun VK_VERSION_MINOR(version: uint32): uint32 = VK_API_VERSION_MINOR(version)
+constexpr fun VK_VERSION_PATCH(version: uint32): uint32 = VK_API_VERSION_PATCH(version)
+constexpr fun VK_MAKE_VIDEO_STD_VERSION(major: uint32, minor: uint32, patch: uint32): uint32 = VK_MAKE_VERSION(major, minor, patch)
 
 constexpr val VK_STRUCTURE_TYPE_APPLICATION_INFO: int = 0
 constexpr val VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO: int = 1
@@ -37,24 +49,24 @@ constexpr val VK_QUEUE_COMPUTE_BIT: uint32 = 2
 constexpr val VK_QUEUE_TRANSFER_BIT: uint32 = 4
 
 struct VkApplicationInfo {
-    var sType: int
-    var pNext: view void*
-    var pApplicationName: view char*
-    var applicationVersion: uint32
-    var pEngineName: view char*
-    var engineVersion: uint32
-    var apiVersion: uint32
+    var sType: int = VK_STRUCTURE_TYPE_APPLICATION_INFO
+    var pNext: view void* = null
+    var pApplicationName: view char* = null
+    var applicationVersion: uint32 = 0
+    var pEngineName: view char* = null
+    var engineVersion: uint32 = 0
+    var apiVersion: uint32 = 0
 }
 
 struct VkInstanceCreateInfo {
-    var sType: int
-    var pNext: view void*
-    var flags: uint32
-    var pApplicationInfo: view VkApplicationInfo*
-    var enabledLayerCount: uint32
-    var ppEnabledLayerNames: view char**
-    var enabledExtensionCount: uint32
-    var ppEnabledExtensionNames: view char**
+    var sType: int = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO
+    var pNext: view void* = null
+    var flags: uint32 = 0
+    var pApplicationInfo: view VkApplicationInfo* = null
+    var enabledLayerCount: uint32 = 0
+    var ppEnabledLayerNames: view char** = null
+    var enabledExtensionCount: uint32 = 0
+    var ppEnabledExtensionNames: view char** = null
 }
 
 struct VkExtensionProperties {
@@ -70,9 +82,9 @@ struct VkLayerProperties {
 }
 
 struct VkExtent3D {
-    var width: uint32
-    var height: uint32
-    var depth: uint32
+    var width: uint32 = 0
+    var height: uint32 = 0
+    var depth: uint32 = 0
 }
 
 struct VkQueueFamilyProperties {
@@ -83,35 +95,35 @@ struct VkQueueFamilyProperties {
 }
 
 struct VkDeviceQueueCreateInfo {
-    var sType: int
-    var pNext: view void*
-    var flags: uint32
-    var queueFamilyIndex: uint32
-    var queueCount: uint32
-    var pQueuePriorities: view float*
+    var sType: int = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO
+    var pNext: view void* = null
+    var flags: uint32 = 0
+    var queueFamilyIndex: uint32 = 0
+    var queueCount: uint32 = 0
+    var pQueuePriorities: view float* = null
 }
 
 struct VkDeviceCreateInfo {
-    var sType: int
-    var pNext: view void*
-    var flags: uint32
-    var queueCreateInfoCount: uint32
-    var pQueueCreateInfos: view VkDeviceQueueCreateInfo*
-    var enabledLayerCount: uint32
-    var ppEnabledLayerNames: view char**
-    var enabledExtensionCount: uint32
-    var ppEnabledExtensionNames: view char**
+    var sType: int = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO
+    var pNext: view void* = null
+    var flags: uint32 = 0
+    var queueCreateInfoCount: uint32 = 0
+    var pQueueCreateInfos: view VkDeviceQueueCreateInfo* = null
+    var enabledLayerCount: uint32 = 0
+    var ppEnabledLayerNames: view char** = null
+    var enabledExtensionCount: uint32 = 0
+    var ppEnabledExtensionNames: view char** = null
     /** Null or a pointer to a native VkPhysicalDeviceFeatures structure. */
-    var pEnabledFeatures: view void*
+    var pEnabledFeatures: view void* = null
 }
 
 struct VkShaderModuleCreateInfo {
-    var sType: int
-    var pNext: view void*
-    var flags: uint32
+    var sType: int = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO
+    var pNext: view void* = null
+    var flags: uint32 = 0
     /** SPIR-V length in bytes, including all four bytes of each word. */
-    var codeSize: usize
-    var pCode: view uint32*
+    var codeSize: usize = 0
+    var pCode: view uint32* = null
 }
 
 #if target.windows

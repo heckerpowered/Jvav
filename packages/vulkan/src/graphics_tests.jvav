@@ -1,0 +1,169 @@
+namespace vulkan_tests
+
+import std.io.file
+import std.memory
+import std.testing
+import vulkan
+
+private unsafe fun shader_module(scope: device_resources, path: string_view): VkShaderModule {
+    val input = file.open(path)
+    unsafe {
+        var info = VkShaderModuleCreateInfo(codeSize: input.bytes.length)
+        info.pCode = input.bytes.data as view void* as view uint32*
+        val module = scope.vkCreateShaderModule(info)
+        assert_equals(VK_SUCCESS, module.status)
+        return module.handle
+    }
+}
+
+private unsafe fun triangle_pipeline(scope: device_resources, render_pass: VkRenderPass): VkPipeline {
+    unsafe {
+        val layout = scope.vkCreatePipelineLayout(VkPipelineLayoutCreateInfo())
+        assert_equals(VK_SUCCESS, layout.status)
+        val vert = shader_module(scope, "test/triangle.vert.spv")
+        val frag = shader_module(scope, "test/triangle.frag.spv")
+        var stages: VkPipelineShaderStageCreateInfo[2] = {}
+        stages[0] = VkPipelineShaderStageCreateInfo(stage: VK_SHADER_STAGE_VERTEX_BIT, module: vert, pName: c"main")
+        stages[1] = VkPipelineShaderStageCreateInfo(stage: VK_SHADER_STAGE_FRAGMENT_BIT, module: frag, pName: c"main")
+        val vertices = VkPipelineVertexInputStateCreateInfo()
+        val assembly = VkPipelineInputAssemblyStateCreateInfo(topology: VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
+        val viewport = VkViewport(width: 32.0f, height: 32.0f, maxDepth: 1.0f)
+        val scissor = VkRect2D(extent: VkExtent2D(32, 32))
+        var viewports = VkPipelineViewportStateCreateInfo(viewportCount: 1, scissorCount: 1)
+        viewports.pViewports = &viewport
+        viewports.pScissors = &scissor
+        val raster = VkPipelineRasterizationStateCreateInfo(lineWidth: 1.0f)
+        val samples = VkPipelineMultisampleStateCreateInfo(rasterizationSamples: VK_SAMPLE_COUNT_1_BIT)
+        val color = VkPipelineColorBlendAttachmentState(colorWriteMask: 15)
+        var blend = VkPipelineColorBlendStateCreateInfo.calloc()
+        blend.attachmentCount = 1
+        blend.pAttachments = &color
+        var info = VkGraphicsPipelineCreateInfo(stageCount: 2, layout: layout.handle, renderPass: render_pass)
+        info.pStages = &stages[0]
+        info.pVertexInputState = &vertices
+        info.pInputAssemblyState = &assembly
+        info.pViewportState = &viewports
+        info.pRasterizationState = &raster
+        info.pMultisampleState = &samples
+        info.pColorBlendState = &blend
+        val pipeline = create_graphics_pipeline(scope, info)
+        assert_equals(VK_SUCCESS, pipeline.status)
+        return pipeline.handle
+    }
+}
+
+private unsafe fun color_pass(scope: device_resources): VkRenderPass {
+    unsafe {
+        val color = VkAttachmentDescription(format: VK_FORMAT_R8G8B8A8_UNORM, samples: VK_SAMPLE_COUNT_1_BIT,
+                                             loadOp: VK_ATTACHMENT_LOAD_OP_CLEAR, storeOp: VK_ATTACHMENT_STORE_OP_STORE,
+                                             finalLayout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+        val attachment = VkAttachmentReference(layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+        var subpass = VkSubpassDescription(pipelineBindPoint: VK_PIPELINE_BIND_POINT_GRAPHICS, colorAttachmentCount: 1)
+        subpass.pColorAttachments = &attachment
+        var info = VkRenderPassCreateInfo(attachmentCount: 1, subpassCount: 1)
+        info.pAttachments = &color
+        info.pSubpasses = &subpass
+        val result = scope.vkCreateRenderPass(info)
+        assert_equals(VK_SUCCESS, result.status)
+        return result.handle
+    }
+}
+
+private unsafe fun render_target(scope: device_resources, physical: VkPhysicalDevice): VkImage {
+    unsafe {
+        val device = scope.device
+        val info = VkImageCreateInfo(imageType: VK_IMAGE_TYPE_2D, format: VK_FORMAT_R8G8B8A8_UNORM,
+                                       extent: VkExtent3D(32, 32, 1), mipLevels: 1, arrayLayers: 1,
+                                       samples: VK_SAMPLE_COUNT_1_BIT,
+                                       usage: VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
+        val image = device.vkCreateImage(info)
+        assert_equals(VK_SUCCESS, image.status)
+        val requirements = device.vkGetImageMemoryRequirements(image.handle)
+        val index = find_memory_type(physical, requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                     VK_MEMORY_PROPERTY_PROTECTED_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT)
+        val memory = scope.vkAllocateMemory(VkMemoryAllocateInfo(allocationSize: requirements.size, memoryTypeIndex: index!!))
+        scope.adopt(image.handle, device.commands().vkDestroyImage)
+        assert_equals(VK_SUCCESS, memory.status)
+        assert_equals(VK_SUCCESS, device.vkBindImageMemory(image.handle, memory.handle, 0))
+        return image.handle
+    }
+}
+
+private unsafe fun draw_triangle(scope: device_resources, physical: VkPhysicalDevice, family: uint32) {
+    unsafe {
+        val device = scope.device
+        val image = render_target(scope, physical)
+        val range = VkImageSubresourceRange(aspectMask: VK_IMAGE_ASPECT_COLOR_BIT, levelCount: 1, layerCount: 1)
+        val target = scope.vkCreateImageView(VkImageViewCreateInfo(image: image, viewType: VK_IMAGE_VIEW_TYPE_2D,
+                                                                   format: VK_FORMAT_R8G8B8A8_UNORM, subresourceRange: range))
+        assert_equals(VK_SUCCESS, target.status)
+        val render_pass = color_pass(scope)
+        var info = VkFramebufferCreateInfo(renderPass: render_pass, attachmentCount: 1, width: 32, height: 32, layers: 1)
+        info.pAttachments = &target.handle
+        val frame = scope.vkCreateFramebuffer(info)
+        assert_equals(VK_SUCCESS, frame.status)
+        val pipeline = triangle_pipeline(scope, render_pass)
+        val readback = create_buffer(scope, physical, 4096, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
+        assert_equals(VK_SUCCESS, readback.status)
+        val pool = scope.vkCreateCommandPool(VkCommandPoolCreateInfo(queueFamilyIndex: family))
+        assert_equals(VK_SUCCESS, pool.status)
+        val allocation = allocate_command_buffer(device, pool.handle)
+        assert_equals(VK_SUCCESS, allocation.status)
+        val cmd = allocation.handle
+        assert_equals(VK_SUCCESS, device.vkBeginCommandBuffer(cmd, VkCommandBufferBeginInfo()))
+        var clear: VkClearValue[1] = {}
+        var begin = VkRenderPassBeginInfo(renderPass: render_pass, framebuffer: frame.handle,
+                                           renderArea: VkRect2D(extent: VkExtent2D(32, 32)), clearValueCount: 1)
+        begin.pClearValues = &clear[0]
+        device.vkCmdBeginRenderPass(cmd, begin, VK_SUBPASS_CONTENTS_INLINE)
+        device.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline)
+        device.vkCmdDraw(cmd, 3, 1, 0, 0)
+        device.vkCmdEndRenderPass(cmd)
+        val transition = VkImageMemoryBarrier(srcAccessMask: VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                              dstAccessMask: VK_ACCESS_TRANSFER_READ_BIT,
+                                              oldLayout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                              newLayout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                              srcQueueFamilyIndex: VK_QUEUE_FAMILY_IGNORED, dstQueueFamilyIndex: VK_QUEUE_FAMILY_IGNORED,
+                                              image: image, subresourceRange: range)
+        device.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                                    span<view VkMemoryBarrier>(null, 0), span<view VkBufferMemoryBarrier>(null, 0),
+                                    span<view VkImageMemoryBarrier>(&transition, 1))
+        val layers = VkImageSubresourceLayers(aspectMask: VK_IMAGE_ASPECT_COLOR_BIT, layerCount: 1)
+        val copy = VkBufferImageCopy(imageSubresource: layers, imageExtent: VkExtent3D(32, 32, 1))
+        device.vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback.buffer,
+                                      span<view VkBufferImageCopy>(&copy, 1))
+        val barrier = VkMemoryBarrier(srcAccessMask: VK_ACCESS_TRANSFER_WRITE_BIT, dstAccessMask: VK_ACCESS_HOST_READ_BIT)
+        device.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
+                                    span<view VkMemoryBarrier>(&barrier, 1), span<view VkBufferMemoryBarrier>(null, 0),
+                                    span<view VkImageMemoryBarrier>(null, 0))
+        assert_equals(VK_SUCCESS, device.vkEndCommandBuffer(cmd))
+        assert_equals(VK_SUCCESS, submit_and_wait(device, device.vkGetDeviceQueue(family, 0), cmd))
+        var mapped: void* = null
+        assert_equals(VK_SUCCESS, device.vkMapMemory(readback.memory, 0, VK_WHOLE_SIZE, 0, &mapped))
+        val region = VkMappedMemoryRange(memory: readback.memory, size: VK_WHOLE_SIZE)
+        assert_equals(VK_SUCCESS, device.vkInvalidateMappedMemoryRanges(span<view VkMappedMemoryRange>(&region, 1)))
+        val pixels = span<view uint32>(mapped as uint32*, 1024)
+        val center = pixels[16 * 32 + 16]
+        val corner = pixels[0]
+        device.vkUnmapMemory(readback.memory)
+        assert_true(center == 0xff0000ff && corner == 0)
+    }
+}
+
+[test, timeout(60000)]
+private fun gpu_triangle_pixels() {
+    unsafe {
+        val instance = create_headless_instance().value!!
+        val physical = instance.vkEnumeratePhysicalDevices()
+        assert_equals(VK_SUCCESS, physical.status)
+        assert_false(physical.items.empty())
+        val gpu = physical.items[0]
+        val family = find_queue_family(gpu, VK_QUEUE_GRAPHICS_BIT)!!
+        val device = create_queue_device(instance, gpu, family).value!!
+        val scope = device_resources(device)
+        draw_triangle(scope, gpu, family)
+        scope.release()
+        device.vkDestroyDevice()
+        instance.vkDestroyInstance()
+    }
+}

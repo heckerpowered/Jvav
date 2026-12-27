@@ -1,0 +1,142 @@
+namespace vulkan_tests
+
+import std.memory
+import std.testing
+import vulkan
+
+private unsafe fun surface_instance(): instance_dispatch {
+    unsafe {
+        val available = enumerate_instance_extensions()
+        assert_equals(VK_SUCCESS, available.status)
+        assert_true(has_extension(available, "VK_KHR_surface"))
+        assert_true(has_extension(available, "VK_EXT_headless_surface"))
+        var names: extension_name[4] = {}
+        names[0] = VK_KHR_SURFACE_EXTENSION_NAME
+        names[1] = VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME
+        var info = VkInstanceCreateInfo(enabledExtensionCount: 2)
+        if (has_extension(available, "VK_KHR_portability_enumeration")) {
+            names[2] = VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME
+            names[3] = VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME
+            info.enabledExtensionCount = 4
+            info.flags = VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR
+        }
+        info.ppEnabledExtensionNames = &names[0]
+        return create_instance(info).value!!
+    }
+}
+
+private unsafe fun presentation_device(instance: instance_dispatch, gpu: VkPhysicalDevice, family: uint32): device_dispatch {
+    unsafe {
+        val available = instance.vkEnumerateDeviceExtensionProperties(gpu)
+        assert_equals(VK_SUCCESS, available.status)
+        assert_true(has_extension(available, "VK_KHR_swapchain"))
+        var names: extension_name[2] = {}
+        names[0] = VK_KHR_SWAPCHAIN_EXTENSION_NAME
+        names[1] = VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME
+        val priority: float = 1.0f
+        var queue = VkDeviceQueueCreateInfo(queueFamilyIndex: family, queueCount: 1)
+        queue.pQueuePriorities = &priority
+        var info = VkDeviceCreateInfo(queueCreateInfoCount: 1, enabledExtensionCount: 1)
+        if (has_extension(available, "VK_KHR_portability_subset")) info.enabledExtensionCount = 2
+        info.ppEnabledExtensionNames = &names[0]
+        info.pQueueCreateInfos = &queue
+        return create_device(instance, gpu, info).value!!
+    }
+}
+
+private unsafe fun swapchain(scope: device_resources, instance: instance_dispatch, gpu: VkPhysicalDevice,
+                             surface: VkSurfaceKHR): VkSwapchainKHR {
+    unsafe {
+        val formats = instance.vkGetPhysicalDeviceSurfaceFormatsKHR(gpu, surface)
+        val modes = instance.vkGetPhysicalDeviceSurfacePresentModesKHR(gpu, surface)
+        val caps = instance.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu, surface)
+        assert_equals(VK_SUCCESS, formats.status)
+        assert_equals(VK_SUCCESS, modes.status)
+        assert_equals(VK_SUCCESS, caps.status)
+        assert_false(formats.items.empty())
+        assert_false(modes.items.empty())
+        val limits = caps.value
+        var size = limits.currentExtent
+        if (size.width == uint32.max_value) {
+            size = limits.minImageExtent
+            if (size.width < 64 && limits.maxImageExtent.width >= 64) size.width = 64
+            if (size.height < 64 && limits.maxImageExtent.height >= 64) size.height = 64
+        }
+        var alpha: uint32 = 1
+        while (alpha < 8 && (limits.supportedCompositeAlpha & alpha) == 0) alpha = alpha << 1
+        var info = VkSwapchainCreateInfoKHR(surface: surface, minImageCount: limits.minImageCount,
+                                            imageFormat: formats.items[0].format, imageColorSpace: formats.items[0].colorSpace,
+                                            imageExtent: size, imageArrayLayers: 1, imageUsage: VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                                            preTransform: limits.currentTransform, compositeAlpha: alpha,
+                                            presentMode: VK_PRESENT_MODE_FIFO_KHR, clipped: VK_TRUE)
+        if (info.imageFormat == VK_FORMAT_UNDEFINED) info.imageFormat = VK_FORMAT_B8G8R8A8_UNORM
+        val result = scope.vkCreateSwapchainKHR(info)
+        assert_equals(VK_SUCCESS, result.status)
+        return result.handle
+    }
+}
+
+private unsafe fun present_once(scope: device_resources, chain: VkSwapchainKHR, family: uint32) {
+    unsafe {
+        val device = scope.device
+        val queue = device.vkGetDeviceQueue(family, 0)
+        val images = device.vkGetSwapchainImagesKHR(chain)
+        assert_equals(VK_SUCCESS, images.status)
+        assert_false(images.items.empty())
+        val pool = scope.vkCreateCommandPool(VkCommandPoolCreateInfo(queueFamilyIndex: family))
+        val available = scope.vkCreateSemaphore(VkSemaphoreCreateInfo())
+        val rendered = scope.vkCreateSemaphore(VkSemaphoreCreateInfo())
+        val fence = scope.vkCreateFence(VkFenceCreateInfo())
+        assert_equals(VK_SUCCESS, pool.status)
+        assert_equals(VK_SUCCESS, available.status)
+        assert_equals(VK_SUCCESS, rendered.status)
+        assert_equals(VK_SUCCESS, fence.status)
+        val allocation = allocate_command_buffer(device, pool.handle)
+        assert_equals(VK_SUCCESS, allocation.status)
+        val cmd = allocation.handle
+        val acquired = acquire_image(device, chain, available.handle, 1000000000)
+        assert_true(acquired.status == VK_SUCCESS || acquired.status == VK_SUBOPTIMAL_KHR)
+        val index = acquired.index!!
+        assert_true(index as usize < images.items.length)
+        assert_equals(VK_SUCCESS, device.vkBeginCommandBuffer(cmd, VkCommandBufferBeginInfo()))
+        val range = VkImageSubresourceRange(aspectMask: VK_IMAGE_ASPECT_COLOR_BIT, levelCount: 1, layerCount: 1)
+        val barrier = VkImageMemoryBarrier(oldLayout: VK_IMAGE_LAYOUT_UNDEFINED, newLayout: VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                                            srcQueueFamilyIndex: VK_QUEUE_FAMILY_IGNORED, dstQueueFamilyIndex: VK_QUEUE_FAMILY_IGNORED,
+                                            image: images.items[index as usize], subresourceRange: range)
+        device.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0,
+                                    span<view VkMemoryBarrier>(null, 0), span<view VkBufferMemoryBarrier>(null, 0),
+                                    span<view VkImageMemoryBarrier>(&barrier, 1))
+        assert_equals(VK_SUCCESS, device.vkEndCommandBuffer(cmd))
+        assert_equals(VK_SUCCESS, submit_frame(device, queue, cmd, available.handle,
+                                                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, rendered.handle, fence.handle))
+        val status = present_image(device, queue, chain, index, rendered.handle)
+        assert_equals(VK_SUCCESS, device.vkQueueWaitIdle(queue))
+        assert_true(status == VK_SUCCESS || status == VK_SUBOPTIMAL_KHR)
+        assert_equals(VK_SUCCESS, device.vkGetFenceStatus(fence.handle))
+    }
+}
+
+[test, timeout(30000)]
+private fun wsi_headless_swapchain_frame() {
+    unsafe {
+        val instance = surface_instance()
+        val surface = instance.vkCreateHeadlessSurfaceEXT(VkHeadlessSurfaceCreateInfoEXT())
+        assert_equals(VK_SUCCESS, surface.status)
+        val devices = instance.vkEnumeratePhysicalDevices()
+        assert_equals(VK_SUCCESS, devices.status)
+        assert_false(devices.items.empty())
+        val gpu = devices.items[0]
+        val family = find_queue_family(gpu, VK_QUEUE_GRAPHICS_BIT)!!
+        val supported = instance.vkGetPhysicalDeviceSurfaceSupportKHR(gpu, family, surface.handle)
+        assert_equals(VK_SUCCESS, supported.status)
+        assert_equals(VK_TRUE, supported.value)
+        val device = presentation_device(instance, gpu, family)
+        val scope = device_resources(device)
+        val chain = swapchain(scope, instance, gpu, surface.handle)
+        present_once(scope, chain, family)
+        scope.release()
+        device.vkDestroyDevice()
+        instance.vkDestroySurfaceKHR(surface.handle)
+        instance.vkDestroyInstance()
+    }
+}

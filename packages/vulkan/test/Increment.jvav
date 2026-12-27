@@ -1,0 +1,6 @@
+import std.vulkan
+
+fun main() {
+    val i = global_id(0)
+    buffer_write(0, i, buffer_read(0, i) + 1 as uint32)
+}

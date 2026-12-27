@@ -1,0 +1,61 @@
+namespace vulkan
+
+import std.memory
+
+/** An image is acquired on VK_SUCCESS and VK_SUBOPTIMAL_KHR. Otherwise index is null. */
+struct acquired_image(val status: VkResult, val index: uint32?)
+
+/**
+ * Acquire one swapchain image and signal a binary semaphore. Supply an
+ * unsignaled semaphore with no pending operations. The timeout is in
+ * nanoseconds. Use a finite timeout on surfaces without guaranteed progress.
+ * VK_SUBOPTIMAL_KHR still transfers an image to the application.
+ */
+unsafe fun acquire_image(device: device_dispatch, swapchain: VkSwapchainKHR, available: VkSemaphore,
+                         timeout_ns: uint64): acquired_image {
+    if (available == null) throw vulkan_argument_error.null_handle
+    unsafe {
+        var index: uint32 = 0
+        val status = device.vkAcquireNextImageKHR(swapchain, timeout_ns, available, null, &index)
+        if (status == VK_SUCCESS || status == VK_SUBOPTIMAL_KHR) return acquired_image(status, index)
+        return acquired_image(status, null)
+    }
+}
+
+/**
+ * Queue one primary command buffer. Wait on the acquisition semaphore at the
+ * first stage using the image. Signal a separate binary semaphore for present.
+ * Supply a null or unsignaled fence. The caller owns queue synchronization,
+ * image layout transitions and any queue family ownership transfers.
+ */
+unsafe fun submit_frame(device: device_dispatch, queue: VkQueue, command: VkCommandBuffer,
+                        available: VkSemaphore, first_stage: VkPipelineStageFlags,
+                        rendered: VkSemaphore, fence: VkFence = null): VkResult {
+    if (available == null || rendered == null) throw vulkan_argument_error.null_handle
+    unsafe {
+        var submit = VkSubmitInfo(waitSemaphoreCount: 1, commandBufferCount: 1, signalSemaphoreCount: 1)
+        submit.pWaitSemaphores = &available
+        submit.pWaitDstStageMask = &first_stage
+        submit.pCommandBuffers = &command
+        submit.pSignalSemaphores = &rendered
+        return device.vkQueueSubmit(queue, span<view VkSubmitInfo>(&submit, 1), fence)
+    }
+}
+
+/**
+ * Present one image on a synchronized presentation queue. The image must be
+ * ready for presentation when rendered signals. Keep rendered alive until
+ * presentation consumes the wait. A render submission fence alone does not
+ * establish this. Handle VK_ERROR_OUT_OF_DATE_KHR and VK_SUBOPTIMAL_KHR.
+ */
+unsafe fun present_image(device: device_dispatch, queue: VkQueue, swapchain: VkSwapchainKHR,
+                         index: uint32, rendered: VkSemaphore): VkResult {
+    if (rendered == null) throw vulkan_argument_error.null_handle
+    unsafe {
+        var info = VkPresentInfoKHR(waitSemaphoreCount: 1, swapchainCount: 1)
+        info.pWaitSemaphores = &rendered
+        info.pSwapchains = &swapchain
+        info.pImageIndices = &index
+        return device.vkQueuePresentKHR(queue, info)
+    }
+}

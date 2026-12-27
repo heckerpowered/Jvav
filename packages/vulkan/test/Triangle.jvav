@@ -1,0 +1,17 @@
+import std.vulkan
+
+fun vertex() {
+    val index = vertex_index()
+    var x = -0.75
+    var y = -0.75
+    if (index == 1) x = 0.75
+    if (index == 2) {
+        x = 0.0
+        y = 0.75
+    }
+    vertex_position(x, y, 0.0, 1.0)
+}
+
+fun fragment() {
+    shader_output(0, 1.0, 0.0, 0.0, 1.0)
+}

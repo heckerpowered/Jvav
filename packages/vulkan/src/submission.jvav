@@ -1,0 +1,70 @@
+namespace vulkan
+
+/**
+ * Allocate one command buffer. Its pool owns it until explicitly freed or the
+ * pool is destroyed. Resetting the pool resets the buffer's recording state.
+ */
+unsafe fun allocate_command_buffer(device: device_dispatch, pool: VkCommandPool,
+                                   level: VkCommandBufferLevel = VK_COMMAND_BUFFER_LEVEL_PRIMARY): handle_result<VkCommandBuffer> {
+    val info = VkCommandBufferAllocateInfo(commandPool: pool, level: level, commandBufferCount: 1)
+    var command: VkCommandBuffer = null
+    unsafe {
+        val status = device.vkAllocateCommandBuffers(info, &command)
+        if (status != VK_SUCCESS) return handle_result<VkCommandBuffer>(status, null)
+        return handle_result<VkCommandBuffer>(status, command)
+    }
+}
+
+/**
+ * Allocate one set without variable descriptor counts. The pool owns the set
+ * until the pool is reset or destroyed, or the set is explicitly freed.
+ */
+unsafe fun allocate_descriptor_set(device: device_dispatch, pool: VkDescriptorPool,
+                                   layout: VkDescriptorSetLayout): handle_result<VkDescriptorSet> {
+    unsafe {
+        var info = VkDescriptorSetAllocateInfo(descriptorPool: pool, descriptorSetCount: 1)
+        info.pSetLayouts = &layout
+        var descriptors: VkDescriptorSet = null
+        val status = device.vkAllocateDescriptorSets(info, &descriptors)
+        if (status != VK_SUCCESS) return handle_result<VkDescriptorSet>(status, null)
+        return handle_result<VkDescriptorSet>(status, descriptors)
+    }
+}
+
+/**
+ * Submit one executable primary command buffer and wait for its fence. The
+ * caller provides exclusive access to the queue and records all dependencies.
+ * This blocks until completion or device loss, even if a wait reports an
+ * allocation error. Such an error is returned once cleanup is safe.
+ */
+unsafe fun submit_and_wait(device: device_dispatch, queue: VkQueue, command: VkCommandBuffer): VkResult {
+    unsafe {
+        val table = device.commands()
+        val wait = table.vkWaitForFences
+        val poll = table.vkGetFenceStatus
+        val destroy = table.vkDestroyFence
+        val submit = table.vkQueueSubmit
+        if (wait == null || poll == null || destroy == null || submit == null) throw vulkan_error.missing_entry_point
+
+        val result = device.vkCreateFence(VkFenceCreateInfo())
+        if (result.status != VK_SUCCESS) return result.status
+        val fence = result.handle
+        var info = VkSubmitInfo(commandBufferCount: 1)
+        info.pCommandBuffers = &command
+        var status = submit(queue, 1, &info, fence)
+        if (status == VK_SUCCESS) {
+            status = wait(device.handle, 1, &fence, VK_TRUE, uint64.max_value)
+            // An unsuccessful wait alone does not retire a pending submission.
+            if (status != VK_SUCCESS && status != VK_ERROR_DEVICE_LOST) {
+                var state = poll(device.handle, fence)
+                while (state != VK_SUCCESS && state != VK_ERROR_DEVICE_LOST) {
+                    state = wait(device.handle, 1, &fence, VK_TRUE, uint64.max_value)
+                    if (state != VK_SUCCESS && state != VK_ERROR_DEVICE_LOST) state = poll(device.handle, fence)
+                }
+                if (state == VK_ERROR_DEVICE_LOST) status = state
+            }
+        }
+        destroy(device.handle, fence, null)
+        return status
+    }
+}

@@ -1,0 +1,82 @@
+namespace vulkan_tests
+
+import std.memory
+import std.testing
+import vulkan
+
+[test, timeout(30000)]
+private fun gpu_bound_queries_match_raw_commands() {
+    unsafe {
+        val instance = create_headless_instance().value!!
+        val devices = instance.vkEnumeratePhysicalDevices()
+        assert_equals(VK_SUCCESS, devices.status)
+        var count: uint32 = 0
+        assert_equals(VK_SUCCESS, vkEnumeratePhysicalDevices(instance.handle, &count, null))
+        assert_true(count > 0 && count as usize == devices.items.length)
+        val alias = devices
+        val physical = alias.items[0]
+        val props = instance.vkGetPhysicalDeviceProperties(physical)
+        var raw: VkPhysicalDeviceProperties[1] = {}
+        vkGetPhysicalDeviceProperties(physical, &raw[0])
+        assert_equals(raw[0].deviceID, props.deviceID)
+        assert_equals(raw[0].limits.maxStorageBufferRange, props.limits.maxStorageBufferRange)
+        val families = instance.vkGetPhysicalDeviceQueueFamilyProperties(physical)
+        assert_equals(VK_SUCCESS, families.status)
+        vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, null)
+        assert_true(count as usize == families.items.length)
+        val family = find_queue_family(physical, VK_QUEUE_COMPUTE_BIT)!!
+        assert_true((families.items[family as usize].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0)
+        val memory = instance.vkGetPhysicalDeviceMemoryProperties(physical)
+        assert_true(memory.memoryTypeCount > 0 && memory.memoryTypeCount <= 32)
+        assert_true(find_memory_type(physical, 0, 0) == null)
+        val format = instance.vkGetPhysicalDeviceImageFormatProperties(physical, VK_FORMAT_R8G8B8A8_UNORM,
+            VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0)
+        assert_equals(VK_SUCCESS, format.status)
+        assert_true(format.value.maxExtent.width > 0)
+        instance.vkDestroyInstance()
+    }
+}
+
+[test, timeout(30000)]
+private fun gpu_resource_scope_fences_and_borrows() {
+    unsafe {
+        val instance = create_headless_instance().value!!
+        val devices = instance.vkEnumeratePhysicalDevices()
+        assert_equals(VK_SUCCESS, devices.status)
+        val physical = devices.items[0]
+        val family = find_queue_family(physical, VK_QUEUE_COMPUTE_BIT)!!
+        val device = create_queue_device(instance, physical, family).value!!
+        val scope = device_resources(device)
+        val alias = scope
+        val fence = scope.vkCreateFence(VkFenceCreateInfo(flags: VK_FENCE_CREATE_SIGNALED_BIT))
+        assert_equals(VK_SUCCESS, fence.status)
+        assert_equals(VK_SUCCESS, device.vkGetFenceStatus(fence.handle))
+        val fences = span<view VkFence>(&fence.handle, 1)
+        assert_equals(VK_SUCCESS, device.vkResetFences(fences))
+        assert_equals(VK_NOT_READY, device.vkGetFenceStatus(fence.handle))
+        assert_equals(VK_TIMEOUT, device.vkWaitForFences(fences, VK_TRUE, 0))
+        alias.release()
+        scope.release()
+        val buffer = create_buffer(scope, physical, 256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
+        assert_equals(VK_SUCCESS, buffer.status)
+        assert_true(device.vkGetBufferMemoryRequirements(buffer.buffer).size >= 256)
+        val rejected = create_buffer(scope, physical, 4, VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, 0)
+        assert_equals(VK_ERROR_FEATURE_NOT_PRESENT, rejected.status)
+        assert_true(rejected.buffer == null && rejected.memory == null)
+        try {
+            device.vkCmdSetViewport(null, 0, span<view VkViewport>(null, 0))
+            fail()
+        } catch (vulkan_argument_error.invalid_count) {}
+        try {
+            device.vkCmdBindVertexBuffers(null, 0, span<view VkBuffer>(&buffer.buffer, 1), span<view VkDeviceSize>(null, 0))
+            fail()
+        } catch (vulkan_argument_error.length_mismatch) {}
+        try {
+            discard acquire_image(device, null, null, 0)
+            fail()
+        } catch (vulkan_argument_error.null_handle) {}
+        scope.release()
+        device.vkDestroyDevice()
+        instance.vkDestroyInstance()
+    }
+}

@@ -1,0 +1,7 @@
+namespace vulkan.detail
+
+// Copy the value written to a Vulkan output slot. Pointer fields must be null
+// or backed by the driver, never by the caller's temporary output array.
+unsafe inline fun native_output<T>(slot: T*): T {
+    unsafe { return *slot }
+}

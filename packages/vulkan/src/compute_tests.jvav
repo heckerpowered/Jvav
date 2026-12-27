@@ -1,0 +1,190 @@
+namespace vulkan_tests
+
+import std.io.file
+import std.memory
+import std.testing
+import vulkan
+
+[test]
+private fun unit_versions() {
+    val version = VK_MAKE_API_VERSION(2, 1, 4, 363)
+    assert_true(VK_API_VERSION_VARIANT(version) == 2)
+    assert_true(VK_API_VERSION_MAJOR(version) == 1)
+    assert_true(VK_API_VERSION_MINOR(version) == 4)
+    assert_true(VK_API_VERSION_PATCH(version) == 363)
+    assert_true(VK_HEADER_VERSION_COMPLETE == VK_MAKE_VERSION(1, 4, VK_HEADER_VERSION))
+}
+
+[test]
+private fun unit_defaults_and_native_layouts() {
+    val info = VkBufferCreateInfo(size: 4096, usage: VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)
+    assert_equals(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, info.sType)
+    assert_true(info.pNext == null && info.size == 4096)
+    assert_equals(VK_SHARING_MODE_EXCLUSIVE, info.sharingMode)
+    val attachment = VkRenderingAttachmentInfo.calloc()
+    assert_equals(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, attachment.sType)
+    assert_true(attachment.pNext == null && attachment.imageView == null)
+    assert_true(sizeof(VkBufferCreateInfo) == 56)
+    assert_true(sizeof(VkPhysicalDeviceProperties) == 824)
+    assert_true(sizeof(VkPhysicalDeviceMemoryProperties) == 520)
+    assert_true(sizeof(VkClearValue) == 16)
+    assert_true(sizeof(VkSubmitInfo) == 72)
+}
+
+[test]
+private fun unit_host_storage_and_rejected_inputs() {
+    val data = compute_data(3)
+    assert_true(data.length == 3 && data[0] == 0 && data[2] == 0)
+    val alias = data
+    alias[1] = 77
+    assert_true(data[1] == 77)
+    assert_equals(VK_ERROR_INITIALIZATION_FAILED, dispatch_compute(compute_shader.add(1), compute_data(0)))
+    assert_equals(VK_ERROR_INITIALIZATION_FAILED, dispatch_compute_file("test/Increment.jvav", data))
+    assert_true(data[1] == 77)
+    assert_true(compute_shader.from_file("test/increment.spv") != null)
+}
+
+[test, timeout(30000)]
+private fun gpu_increment_file() {
+    val values = compute_data(3)
+    values[1] = 41
+    values[2] = uint32.max_value
+    assert_equals(VK_SUCCESS, dispatch_compute_file("test/increment.spv", values))
+    assert_true(values[0] == 1 && values[1] == 42 && values[2] == 0)
+}
+
+[test]
+private fun unit_missing_file_and_bad_module() {
+    try {
+        discard compute_shader.from_file("test/no-such-file.spv")
+        fail()
+    } catch (file_error.not_found) {}
+    val input = file.open("test/increment.spv")
+    unsafe {
+        val words = span<uint32>(input.bytes.data as void* as uint32*, input.bytes.length / 4)
+        val code = span<view uint32>(words.data, words.length)
+        assert_true(compute_shader.from_words(code) != null)
+        for (var n: usize = 0; n < code.length; n += 1) {
+            assert_true(compute_shader.from_words(code.subspan(0, n)) == null)
+        }
+        val bound = words[3]
+        words[3] = uint32.max_value
+        assert_true(compute_shader.from_words(code) == null)
+        words[3] = bound
+        words[5] = 0
+        assert_true(compute_shader.from_words(code) == null)
+        words[5] = 0xffff0000
+        assert_true(compute_shader.from_words(code) == null)
+    }
+}
+
+[test]
+private fun unit_reject_wrong_layout_and_index() {
+    val input = file.open("test/increment.spv")
+    unsafe {
+        val words = span<uint32>(input.bytes.data as void* as uint32*, input.bytes.length / 4)
+        val code = span<view uint32>(words.data, words.length)
+        var changed = 0
+        var pos: usize = 5
+        while (pos < code.length) {
+            val count = (code[pos] >> 16) as usize
+            val op = code[pos] & 65535
+            assert_true(count > 0 && count <= code.length - pos)
+            if ((op == 71 && count == 4 && (code[pos + 2] == 33 || code[pos + 2] == 34 || code[pos + 2] == 6)) ||
+                (op == 72 && count == 5) || (op == 16 && count == 6) || (op == 65 && count == 6)) {
+                val last = pos + count - 1
+                val old = words[last]
+                words[last] = op == 65 ? words[last - 1] : old + 1
+                assert_true(compute_shader.from_words(code) == null)
+                words[last] = old
+                changed += 1
+            }
+            pos += count
+        }
+        assert_true(changed >= 6)
+        assert_true(compute_shader.from_words(code) != null)
+    }
+}
+
+[test]
+private fun unit_guard_native_arguments() {
+    unsafe {
+        try { discard bind_device(null); fail() } catch (vulkan_argument_error.null_handle) {}
+        try { discard bind_instance(null); fail() } catch (vulkan_argument_error.null_handle) {}
+        var buffer: VkBuffer = null
+        var memory: VkDeviceMemory = null
+        val status = create_buffer(null, null, 0, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0, &buffer, &memory)
+        assert_equals(VK_ERROR_INITIALIZATION_FAILED, status)
+        assert_true(buffer == null && memory == null)
+    }
+}
+
+[test, timeout(30000)]
+private fun gpu_discovery_and_selection() {
+    val layers = enumerate_instance_layers()
+    assert_equals(VK_SUCCESS, layers.status)
+    val extensions = enumerate_instance_extensions()
+    assert_equals(VK_SUCCESS, extensions.status)
+    assert_false(has_extension(extensions, ""))
+    assert_false(has_extension(extensions, "VK_KHR"))
+    assert_false(has_extension(extensions, "VK_nonexistent"))
+    val inventory = enumerate_devices()
+    assert_equals(VK_SUCCESS, inventory.status)
+    assert_true(inventory.devices.size() > 0)
+    val opened = open_compute_device()
+    assert_equals(VK_SUCCESS, opened.status)
+    val device = opened.value!!
+    assert_true(device.name == inventory.devices[device.device_index].name)
+    assert_true(device.max_elements > 0)
+    assert_equals(VK_ERROR_FEATURE_NOT_PRESENT, open_compute_device(device_index: usize.max_value).status)
+    assert_equals(VK_ERROR_FEATURE_NOT_PRESENT, open_compute_device(minimum_elements: usize.max_value).status)
+    assert_equals(VK_ERROR_INITIALIZATION_FAILED, device.prepare(compute_shader.fill(0), 0).status)
+    assert_equals(VK_ERROR_FEATURE_NOT_PRESENT, device.prepare(compute_shader.add(1), device.max_elements + 1).status)
+}
+
+private fun check_operation(device: compute_device, shader: compute_shader, expected: uint32) {
+    val data = compute_data(257)
+    for (var i: usize = 0; i < data.length; i += 1) data[i] = 13
+    assert_equals(VK_SUCCESS, device.dispatch(shader, data))
+    for (var i: usize = 0; i < data.length; i += 1) assert_equals(expected, data[i])
+}
+
+[test, timeout(60000)]
+private fun gpu_integer_operations() {
+    val device = open_compute_device().value!!
+    check_operation(device, compute_shader.fill(0), 0)
+    check_operation(device, compute_shader.add(2), 15)
+    check_operation(device, compute_shader.subtract(14), uint32.max_value)
+    check_operation(device, compute_shader.multiply(7), 91)
+    check_operation(device, compute_shader.bit_and(3), 1)
+    check_operation(device, compute_shader.bit_or(2), 15)
+    check_operation(device, compute_shader.bit_xor(7), 10)
+}
+
+private fun retained_task(): compute_task {
+    val device = open_compute_device().value!!
+    return device.prepare(compute_shader.add(2), 3).value!!
+}
+
+[test, timeout(30000)]
+private fun gpu_task_lifetime_and_staged_execution() {
+    val task = retained_task()
+    val alias = task
+    val data = compute_data(3)
+    val wrong = compute_data(2)
+    data[1] = 40
+    assert_equals(VK_ERROR_INITIALIZATION_FAILED, task.dispatch())
+    assert_equals(VK_ERROR_INITIALIZATION_FAILED, task.download(data))
+    assert_equals(VK_ERROR_INITIALIZATION_FAILED, task.run(wrong))
+    assert_equals(VK_ERROR_INITIALIZATION_FAILED, task.upload(wrong))
+    assert_equals(VK_SUCCESS, task.upload(data))
+    data[1] = 0
+    assert_equals(VK_SUCCESS, alias.dispatch())
+    assert_equals(VK_SUCCESS, task.dispatch())
+    assert_equals(VK_ERROR_INITIALIZATION_FAILED, task.download(wrong))
+    assert_equals(VK_SUCCESS, alias.download(data))
+    assert_true(data[0] == 4 && data[1] == 44 && data[2] == 4)
+    assert_equals(VK_SUCCESS, task.run(data.values))
+    assert_equals(VK_SUCCESS, task.run(data))
+    assert_true(data[0] == 8 && data[1] == 48 && data[2] == 8)
+}

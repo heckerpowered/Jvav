@@ -1,0 +1,39 @@
+namespace vulkan
+
+import std.memory
+import std.memory.allocator
+
+/**
+ * A single native handle. On failure handle is null. On success the owner
+ * is the caller for direct creation, the scope for scoped creation, or the
+ * originating pool for command buffers and descriptor sets.
+ */
+struct handle_result<T>(val status: VkResult, val handle: T)
+
+/** Read value only on VK_SUCCESS. Bound queries zero the result on failure. */
+struct query_result<T>(val status: VkResult, val value: T)
+
+/**
+ * Owns the host array returned by a count-and-fill operation. Copies share
+ * storage. Keep the result alive while borrowing items. Handles in the array
+ * retain their Vulkan lifetime and are never destroyed by this object.
+ * Failure returns an empty span. A changing list gets up to four attempts.
+ */
+class enumeration_result<T> {
+    val status: VkResult
+    val items: span<view T>
+    private val data: T*
+    private val capacity: usize
+
+    friend(instance_dispatch, device_dispatch, enumerate_instance_extensions, enumerate_instance_layers)
+    private enumeration_result(status: VkResult, data: T*, capacity: usize, count: usize) {
+        this.status = status
+        this.data = data
+        this.capacity = capacity
+        unsafe { this.items = span<view T>(data, count) }
+    }
+
+    ~enumeration_result() {
+        unsafe { allocator<T>().deallocate(this.data, this.capacity) }
+    }
+}

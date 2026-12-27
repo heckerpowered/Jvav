@@ -1,0 +1,439 @@
+namespace vulkan
+
+import std.concurrency.sync
+import std.io.file
+import std.memory
+
+// Map the entire dedicated allocation so the cache range also covers the last
+// non-coherent atom, even when the logical buffer ends in the middle of it.
+private unsafe fun transfer_words(device: device_dispatch, memory: VkDeviceMemory,
+                                  data: span<uint32>, upload: bool): VkResult {
+    unsafe {
+        val table = device.commands()
+        val unmap = table.vkUnmapMemory
+        val flush = table.vkFlushMappedMemoryRanges
+        val invalidate = table.vkInvalidateMappedMemoryRanges
+        if (unmap == null || flush == null || invalidate == null) throw vulkan_error.missing_entry_point
+        var mapped: void* = null
+        var status = device.vkMapMemory(memory, 0, VK_WHOLE_SIZE, 0, &mapped)
+        if (status != VK_SUCCESS) return status
+        val region = VkMappedMemoryRange(memory: memory, size: VK_WHOLE_SIZE)
+        val host = data.data as void* as byte*
+        if (upload) {
+            copy_bytes(mapped as byte*, host, data.size_bytes())
+            status = flush(device.handle, 1, &region)
+        } else {
+            status = invalidate(device.handle, 1, &region)
+            if (status == VK_SUCCESS) copy_bytes(host, mapped as byte*, data.size_bytes())
+        }
+        unmap(device.handle, memory)
+        return status
+    }
+}
+
+private unsafe fun storage_descriptors(scope: device_resources, layout: VkDescriptorSetLayout,
+                                       buffer: VkBuffer, bytes: VkDeviceSize): handle_result<VkDescriptorSet> {
+    unsafe {
+        val size = VkDescriptorPoolSize(type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptorCount: 1)
+        var pool_info = VkDescriptorPoolCreateInfo(maxSets: 1, poolSizeCount: 1)
+        pool_info.pPoolSizes = &size
+        val pool = scope.vkCreateDescriptorPool(pool_info)
+        if (pool.status != VK_SUCCESS) return handle_result<VkDescriptorSet>(pool.status, null)
+        val descriptors = allocate_descriptor_set(scope.device, pool.handle, layout)
+        if (descriptors.status != VK_SUCCESS) return descriptors
+
+        val region = VkDescriptorBufferInfo(buffer: buffer, range: bytes)
+        var write = VkWriteDescriptorSet(dstSet: descriptors.handle, descriptorCount: 1, descriptorType: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+        write.pBufferInfo = &region
+        scope.device.vkUpdateDescriptorSets(span<view VkWriteDescriptorSet>(&write, 1), span<view VkCopyDescriptorSet>(null, 0))
+        return descriptors
+    }
+}
+
+private unsafe fun record_compute(scope: device_resources, family: uint32,
+                                  layout: VkPipelineLayout, pipeline: VkPipeline, descriptors: VkDescriptorSet,
+                                  groups: uint32, output: VkCommandBuffer*): VkResult {
+    unsafe {
+        val device = scope.device
+        val pool = scope.vkCreateCommandPool(VkCommandPoolCreateInfo(queueFamilyIndex: family))
+        if (pool.status != VK_SUCCESS) return pool.status
+        val allocation = allocate_command_buffer(device, pool.handle)
+        if (allocation.status != VK_SUCCESS) return allocation.status
+        val command = allocation.handle
+        val begin = VkCommandBufferBeginInfo()
+        var status = device.vkBeginCommandBuffer(command, begin)
+        if (status != VK_SUCCESS) return status
+        device.vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline)
+        device.vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0,
+                                       span<view VkDescriptorSet>(&descriptors, 1), span<view uint32>(null, 0))
+        device.vkCmdDispatch(command, groups, 1, 1)
+        // A prepared task can feed its output directly into the next dispatch.
+        val access = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT
+        val stages = VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+        val barrier = VkMemoryBarrier(srcAccessMask: VK_ACCESS_SHADER_WRITE_BIT, dstAccessMask: access)
+        device.vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, stages, 0,
+                                    span<view VkMemoryBarrier>(&barrier, 1), span<view VkBufferMemoryBarrier>(null, 0),
+                                    span<view VkImageMemoryBarrier>(null, 0))
+        status = device.vkEndCommandBuffer(command)
+        if (status == VK_SUCCESS) { *output = command }
+        return status
+    }
+}
+
+private unsafe fun prepare_compute(scope: device_resources, physical: VkPhysicalDevice, family: uint32,
+                                   code: span<view uint32>, count: usize, memory: VkDeviceMemory*,
+                                   command: VkCommandBuffer*): VkResult {
+    unsafe {
+        val bytes = (count * sizeof(uint32)) as VkDeviceSize
+        val storage = create_buffer(scope, physical, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
+        if (storage.status != VK_SUCCESS) return storage.status
+        *memory = storage.memory
+
+        val binding = VkDescriptorSetLayoutBinding(descriptorType: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                                    descriptorCount: 1, stageFlags: VK_SHADER_STAGE_COMPUTE_BIT)
+        var sets_info = VkDescriptorSetLayoutCreateInfo(bindingCount: 1)
+        sets_info.pBindings = &binding
+        val sets = scope.vkCreateDescriptorSetLayout(sets_info)
+        if (sets.status != VK_SUCCESS) return sets.status
+        var layout_info = VkPipelineLayoutCreateInfo(setLayoutCount: 1)
+        layout_info.pSetLayouts = &sets.handle
+        val layout = scope.vkCreatePipelineLayout(layout_info)
+        if (layout.status != VK_SUCCESS) return layout.status
+        val pipeline = create_compute_pipeline(scope, layout.handle, code)
+        if (pipeline.status != VK_SUCCESS) return pipeline.status
+
+        val descriptors = storage_descriptors(scope, sets.handle, storage.buffer, bytes)
+        if (descriptors.status != VK_SUCCESS) return descriptors.status
+        return record_compute(scope, family, layout.handle, pipeline.handle, descriptors.handle,
+                              count as uint32, command)
+    }
+}
+
+private unsafe fun execute_compute(device: device_dispatch, queue: VkQueue, command: VkCommandBuffer,
+                                   memory: VkDeviceMemory, data: span<uint32>): VkResult {
+    unsafe {
+        var status = transfer_words(device, memory, data, true)
+        if (status != VK_SUCCESS) return status
+        status = submit_and_wait(device, queue, command)
+        if (status != VK_SUCCESS) return status
+        return transfer_words(device, memory, data, false)
+    }
+}
+
+private unsafe fun run_compute(device: device_dispatch, physical: VkPhysicalDevice, family: uint32,
+                               queue: VkQueue, code: span<view uint32>, data: span<uint32>): VkResult {
+    val scope = device_resources(device)
+    var status: VkResult = VK_SUCCESS
+    try {
+        unsafe {
+            var memory: VkDeviceMemory = null
+            var command: VkCommandBuffer = null
+            status = prepare_compute(scope, physical, family, code, data.length, &memory, &command)
+            if (status == VK_SUCCESS) status = execute_compute(device, queue, command, memory, data)
+        }
+    } catch {
+        scope.release()
+        throw vulkan_error.missing_entry_point
+    }
+    scope.release()
+    return status
+}
+
+private fun valid_compute_input(code: span<view uint32>, data: span<uint32>): bool {
+    return !data.empty() && code.length >= 5 && code[0] == 0x07230203
+}
+
+private unsafe fun fits_compute_limits(physical: VkPhysicalDevice, count: usize): bool {
+    var storage: VkPhysicalDeviceProperties[1] = {}
+    unsafe {
+        val props = &storage[0]
+        vkGetPhysicalDeviceProperties(physical, props)
+        return count <= props.limits.maxComputeWorkGroupCount[0] as usize &&
+               count <= (props.limits.maxStorageBufferRange as usize) / sizeof(uint32)
+    }
+}
+
+/**
+ * Run a trusted SPIR-V main entry on a borrowed compute queue from family on
+ * device, created from physical. Externally synchronize queue access. Supply
+ * one read/write uint32 storage buffer at set 0 binding 0 and a shader using
+ * one invocation per workgroup. Dispatches (data.length, 1, 1) synchronously.
+ * Only VK_SUCCESS updates data. Never pass an invalid or incompatible shader.
+ */
+unsafe fun dispatch_compute(device: device_dispatch, physical: VkPhysicalDevice, family: uint32,
+                            queue: VkQueue, code: span<view uint32>, data: span<uint32>): VkResult {
+    if (!valid_compute_input(code, data)) return VK_ERROR_INITIALIZATION_FAILED
+    unsafe {
+        if (!fits_compute_limits(physical, data.length)) return VK_ERROR_FEATURE_NOT_PRESENT
+        return run_compute(device, physical, family, queue, code, data)
+    }
+}
+
+/**
+ * Synchronously run a trusted Vulkan 1.0 SPIR-V main entry on the first compute
+ * device that fits the workgroup and storage range limits. Uses set 0 binding 0
+ * for data, one uint32 per workgroup, and no optional features. All native
+ * resources are temporary. Only VK_SUCCESS changes data. An empty input or
+ * malformed header returns VK_ERROR_INITIALIZATION_FAILED. An unsupported
+ * dispatch size or missing host-visible storage returns VK_ERROR_FEATURE_NOT_PRESENT.
+ */
+unsafe fun dispatch_compute_unchecked(code: span<view uint32>, data: span<uint32>): VkResult {
+    if (!valid_compute_input(code, data)) return VK_ERROR_INITIALIZATION_FAILED
+    unsafe {
+        val opened = open_compute_device(minimum_elements: data.length)
+        val owner = opened.value ?: return opened.status
+        return owner.run_unchecked(code, data)
+    }
+}
+
+/**
+ * Map a trusted, native-endian SPIR-V file for the duration of dispatch_compute_unchecked.
+ * Keep the file stable for this call. File errors propagate as file_error.
+ */
+unsafe fun dispatch_compute_file_unchecked(path: string_view, data: span<uint32>): VkResult {
+    val input = try file.open(path)
+    if (input.bytes.length % sizeof(uint32) != 0) return VK_ERROR_INITIALIZATION_FAILED
+    unsafe {
+        val words = input.bytes.data as void* as uint32*
+        return dispatch_compute_unchecked(span<view uint32>(words, input.bytes.length / sizeof(uint32)), data)
+    }
+}
+
+/**
+ * Owns a headless instance, a logical device and a compute queue. Copies and
+ * prepared tasks keep them alive. The last reference releases the device
+ * before the instance. Queue submissions on the same device are serialized.
+ */
+class compute_device {
+    val device_index: usize
+    val name: string
+    val max_elements: usize
+    private val instance: instance_dispatch
+    friend(compute_task) private val device: device_dispatch
+    private val physical: VkPhysicalDevice
+    private val family: uint32
+    friend(compute_task) private val queue: VkQueue
+    friend(compute_task) private val gate: basic_mutex
+
+    friend(select_compute_device) private compute_device(instance: instance_dispatch, device: device_dispatch,
+                                                        physical: VkPhysicalDevice, family: uint32, queue: VkQueue,
+                                                        index: usize, name: string, limit: usize, gate: basic_mutex) {
+        this.instance = instance
+        this.device = device
+        this.physical = physical
+        this.family = family
+        this.queue = queue
+        this.device_index = index
+        this.name = name
+        this.max_elements = limit
+        this.gate = gate
+    }
+
+    ~compute_device() {
+        unsafe {
+            val destroy_device = this.device.commands().vkDestroyDevice
+            val destroy_instance = this.instance.commands().vkDestroyInstance
+            destroy_device(this.device.handle, null)
+            destroy_instance(this.instance.handle, null)
+        }
+    }
+
+    /** Allocate a fixed-size buffer, create the pipeline and record one reusable command buffer. */
+    fun prepare(shader: compute_shader, count: usize): creation_result<compute_task> {
+        if (count == 0) return creation_result<compute_task>(VK_ERROR_INITIALIZATION_FAILED, null)
+        if (count > this.max_elements) return creation_result<compute_task>(VK_ERROR_FEATURE_NOT_PRESENT, null)
+        val scope = device_resources(this.device)
+        unsafe {
+            var memory: VkDeviceMemory = null
+            var command: VkCommandBuffer = null
+            val status = prepare_compute(scope, this.physical, this.family, shader.code(), count, &memory, &command)
+            if (status != VK_SUCCESS) {
+                scope.release()
+                return creation_result<compute_task>(status, null)
+            }
+            return creation_result<compute_task>(status, compute_task(this, scope, memory, command, count))
+        }
+    }
+
+    /** Run once on this device. Only a successful call replaces data. */
+    fun dispatch(shader: compute_shader, data: span<uint32>): VkResult {
+        val prepared = this.prepare(shader, data.length)
+        val task = prepared.value ?: return prepared.status
+        return task.run(data)
+    }
+
+    fun dispatch(shader: compute_shader, data: compute_data): VkResult = this.dispatch(shader, data.values)
+
+    friend(dispatch_compute_unchecked) private unsafe fun run_unchecked(code: span<view uint32>, data: span<uint32>): VkResult {
+        val guard = this.gate.lock()
+        unsafe { return run_compute(this.device, this.physical, this.family, this.queue, code, data) }
+    }
+}
+
+/**
+ * A reusable synchronous dispatch. Copies share the buffer and pipeline.
+ * The task retains its device and releases all dependent resources first.
+ */
+class compute_task {
+    val length: usize
+    private val owner: compute_device
+    private val resources: device_resources
+    private val memory: VkDeviceMemory
+    private val command: VkCommandBuffer
+    private var initialized = false
+
+    friend(compute_device) private compute_task(owner: compute_device, resources: device_resources,
+                                              memory: VkDeviceMemory, command: VkCommandBuffer, length: usize) {
+        this.owner = owner
+        this.resources = resources
+        this.memory = memory
+        this.command = command
+        this.length = length
+    }
+
+    ~compute_task() { this.resources.release() }
+
+    /** Upload exactly length words. A failed transfer requires a new upload. */
+    fun upload(data: span<uint32>): VkResult {
+        if (data.length != this.length) return VK_ERROR_INITIALIZATION_FAILED
+        val guard = this.owner.gate.lock()
+        return this.replace_input(data)
+    }
+
+    fun upload(data: compute_data): VkResult = this.upload(data.values)
+
+    /** Transform the resident data once, waiting for completion without a host copy. */
+    fun dispatch(): VkResult {
+        val guard = this.owner.gate.lock()
+        return this.transform()
+    }
+
+    /** Copy initialized data back to exactly length words. No copy on failure. */
+    fun download(data: span<uint32>): VkResult {
+        if (data.length != this.length) return VK_ERROR_INITIALIZATION_FAILED
+        val guard = this.owner.gate.lock()
+        if (!this.initialized) return VK_ERROR_INITIALIZATION_FAILED
+        unsafe { return transfer_words(this.owner.device, this.memory, data, false) }
+    }
+
+    fun download(data: compute_data): VkResult = this.download(data.values)
+
+    /** Upload, dispatch and download under one lock. No input is retained by reference. */
+    fun run(data: span<uint32>): VkResult {
+        if (data.length != this.length) return VK_ERROR_INITIALIZATION_FAILED
+        val guard = this.owner.gate.lock()
+        var status = this.replace_input(data)
+        if (status != VK_SUCCESS) return status
+        status = this.transform()
+        if (status != VK_SUCCESS) return status
+        unsafe { return transfer_words(this.owner.device, this.memory, data, false) }
+    }
+
+    fun run(data: compute_data): VkResult = this.run(data.values)
+
+    private fun replace_input(data: span<uint32>): VkResult {
+        this.initialized = false
+        unsafe {
+            val status = transfer_words(this.owner.device, this.memory, data, true)
+            this.initialized = status == VK_SUCCESS
+            return status
+        }
+    }
+
+    private fun transform(): VkResult {
+        if (!this.initialized) return VK_ERROR_INITIALIZATION_FAILED
+        // A failed wait may follow a completed submission. Do not repeat the
+        // transformation on an indeterminate result if the caller retries.
+        this.initialized = false
+        unsafe {
+            val status = submit_and_wait(this.owner.device, this.owner.queue, this.command)
+            this.initialized = status == VK_SUCCESS
+            return status
+        }
+    }
+}
+
+private unsafe fun select_compute_device(instance: instance_dispatch, index: usize?, minimum: usize,
+                                         gate: basic_mutex): creation_result<compute_device> {
+    unsafe {
+        val devices = instance.vkEnumeratePhysicalDevices()
+        if (devices.status != VK_SUCCESS) return creation_result<compute_device>(devices.status, null)
+        for (var i: usize = 0; i < devices.items.length; i += 1) {
+            if (index != null && index!! != i) continue
+            val physical = devices.items[i]
+            val family = find_queue_family(physical, VK_QUEUE_COMPUTE_BIT)
+            if (family == null) continue
+            val properties = instance.vkGetPhysicalDeviceProperties(physical)
+            val groups = properties.limits.maxComputeWorkGroupCount[0] as usize
+            val words = (properties.limits.maxStorageBufferRange as usize) / sizeof(uint32)
+            val limit = groups < words ? groups : words
+            if (minimum > limit) continue
+            var length: usize = 0
+            while (length < 256 && properties.deviceName[length] != 0) length += 1
+            val name = string(string_view(&properties.deviceName[0], length))
+            val created = create_queue_device(instance, physical, family)
+            val device = created.value ?: return creation_result<compute_device>(created.status, null)
+            if (device.commands().vkDestroyDevice == null || device.commands().vkGetDeviceQueue == null) {
+                vkDestroyDevice(device.handle, null)
+                throw vulkan_error.missing_entry_point
+            }
+            val queue = device.vkGetDeviceQueue(family, 0)
+            val owner = compute_device(instance, device, physical, family, queue, i, name, limit, gate)
+            return creation_result<compute_device>(VK_SUCCESS, owner)
+        }
+        return creation_result<compute_device>(VK_ERROR_FEATURE_NOT_PRESENT, null)
+    }
+}
+
+/**
+ * Open a compute device in loader order. An explicit zero-based device_index
+ * selects that entry in the current physical device list. minimum_elements
+ * filters by both the dispatch limit and the storage buffer range.
+ */
+fun open_compute_device(device_index: usize? = null, minimum_elements: usize = 1): creation_result<compute_device> {
+    val gate = basic_mutex()
+    unsafe {
+        val created = create_headless_instance()
+        val instance = created.value ?: return creation_result<compute_device>(created.status, null)
+        val destroy = instance.commands().vkDestroyInstance
+        if (destroy == null) {
+            vkDestroyInstance(instance.handle, null)
+            throw vulkan_error.missing_entry_point
+        }
+        try {
+            val result = select_compute_device(instance, device_index, minimum_elements, gate)
+            if (result.status != VK_SUCCESS) destroy(instance.handle, null)
+            return result
+        } catch {
+            destroy(instance.handle, null)
+            throw vulkan_error.missing_entry_point
+        }
+    }
+}
+
+/** Run a checked elementwise program on a temporary device and wait for readback. */
+fun dispatch_compute(shader: compute_shader, data: span<uint32>): VkResult {
+    if (data.empty()) return VK_ERROR_INITIALIZATION_FAILED
+    val opened = open_compute_device(minimum_elements: data.length)
+    val device = opened.value ?: return opened.status
+    return device.dispatch(shader, data)
+}
+
+fun dispatch_compute(shader: compute_shader, data: compute_data): VkResult = dispatch_compute(shader, data.values)
+
+/** Unsupported SPIR-V is rejected before opening the Vulkan loader. */
+fun dispatch_compute(code: span<view uint32>, data: span<uint32>): VkResult {
+    val shader = compute_shader.from_words(code) ?: return VK_ERROR_INITIALIZATION_FAILED
+    return dispatch_compute(shader, data)
+}
+
+fun dispatch_compute(code: span<view uint32>, data: compute_data): VkResult = dispatch_compute(code, data.values)
+
+/** Run a supported SPIR-V file. File errors propagate, and rejected programs leave data unchanged. */
+fun dispatch_compute_file(path: string_view, data: span<uint32>): VkResult {
+    val shader = try compute_shader.from_file(path) ?: return VK_ERROR_INITIALIZATION_FAILED
+    return dispatch_compute(shader, data)
+}
+
+fun dispatch_compute_file(path: string_view, data: compute_data): VkResult = try dispatch_compute_file(path, data.values)
