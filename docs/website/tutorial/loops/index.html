@@ -118,7 +118,7 @@
 <span class="kw">fun</span> <span class="fn">main</span>(): <span class="type">int</span> {
     <span class="kw">val</span> levels = { <span class="num">42</span>, <span class="num">101</span>, -<span class="num">1</span>, <span class="num">100</span> }
     <span class="kw">var</span> count = <span class="num">0</span>
-    <span class="kw">for</span> (i <span class="kw">in</span> <span class="num">0</span>..&lt;levels.length) {
+    <span class="kw">for</span> (<span class="kw">var</span> i = <span class="num">0</span>; i &gt;= <span class="num">0</span> &amp;&amp; i &lt; levels.length; i += <span class="num">1</span>) {
         <span class="kw">val</span> level = levels[i]
         <span class="kw">if</span> (level &lt; <span class="num">0</span> || level &gt; <span class="num">100</span>) <span class="kw">continue</span>
         <span class="fn">println</span>(i, <span class="str">" -&gt; "</span>, level)
@@ -137,14 +137,14 @@ count=2</samp></div>
           <div><dt><code>0..&lt;4</code></dt><dd>Visits 0, 1, 2 and 3. The upper bound is excluded.</dd></div>
           <div><dt><code>0..4</code></dt><dd>Visits 0, 1, 2, 3 and 4. Both endpoints are included.</dd></div>
         </dl>
-        <p>With <code>0..&lt;levels.length</code>, the loop adapts to the length of the array. Each iteration gets a fresh read-only variable <code>i</code>.</p>
+        <p>Start at index 0. Before reading an element, check that the index is nonnegative and less than the array length. Even after <code>continue</code>, the loop runs <code>i += 1</code> before checking the condition again.</p>
         <h2>Skipping an element or leaving the loop</h2>
         <p>For 101 and −1, <code>continue</code> skips the rest of that iteration. Only the readings at indices 0 and 3 count. Replace <code>continue</code> with <code>break</code> and the loop stops at 101, leaving <code>count</code> at 1.</p>
         <h2>Choosing a step</h2>
         <p>To visit every other element, use a three-part <code>for</code> loop. Keep the body and replace the opening line with the one below.</p>
         <div class="sample">
           <div class="code-toolbar"><span>Snippet</span><button class="copy-button" type="button" hidden data-copy="src-loops-1" aria-label="Copy code"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">Copy</span></button></div>
-          <pre tabindex="0" aria-label="Snippet"><code id="src-loops-1"><span class="kw">for</span> (<span class="kw">var</span> i = <span class="num">0</span>; i &lt; levels.length; i += <span class="num">2</span>) {</code></pre>
+          <pre tabindex="0" aria-label="Snippet"><code id="src-loops-1"><span class="kw">for</span> (<span class="kw">var</span> i = <span class="num">0</span>; i &gt;= <span class="num">0</span> &amp;&amp; i &lt; levels.length; i += <span class="num">2</span>) {</code></pre>
         </div>
         <p>The two semicolons separate initialization, condition and update. Even a <code>continue</code> runs the update. In a <code>while</code> loop you would need to handle that step in the body.</p>
       <nav class="lesson-pager" aria-label="Lesson navigation">

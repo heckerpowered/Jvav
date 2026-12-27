@@ -179,10 +179,10 @@
 <span class="kw">import</span> std.memory
 
 <span class="kw">fun</span> <span class="fn">main</span>(): <span class="type">int</span> {
-    <span class="kw">val</span> data = <span class="fn">byte_array</span>(<span class="num">2</span>)
+    <span class="kw">val</span> data = <span class="type">byte</span>[](<span class="num">2</span>)
     data.writable[<span class="num">0</span>] = <span class="num">7</span>
     <span class="kw">val</span> alias = data
-    <span class="kw">val</span> snapshot = byte_array.<span class="fn">copy_from</span>(data.bytes)
+    <span class="kw">val</span> snapshot = <span class="fn">copy_of</span>(data.bytes)
     alias.writable[<span class="num">0</span>] = <span class="num">9</span>
     <span class="fn">println</span>(data.bytes[<span class="num">0</span>], <span class="str">" "</span>, snapshot.bytes[<span class="num">0</span>])
     <span class="kw">return</span> <span class="num">0</span>
@@ -192,7 +192,7 @@
         <p><code>alias</code> 与 <code>data</code> 共享存储。<code>snapshot</code> 拥有独立存储。只读视图限制通过它写入，但仍可以观察到其他别名所做的修改。</p>
         <h2>接口速查</h2>
         <dl class="terms">
-          <div><dt><a href="../../reference/index.html?symbol=std.memory.buffer.byte_array"><code>byte_array</code></a></dt><dd>长度按字节计，初始内容为零。使用视图期间保留持有该存储的对象。</dd></div>
+          <div><dt><code>byte[]</code></dt><dd>长度按字节计，初始内容为零。使用视图期间保留持有该存储的对象。</dd></div>
           <div><dt><code>put</code></dt><dd>从给定偏移写入一段字节，允许源和目标重叠。目标区间必须放得下。</dd></div>
         </dl>
         <p class="edition">查阅声明 &nbsp; <a href="../../reference/index.html?module=std.memory.buffer"><code>std.memory.buffer</code></a> · <a href="../../reference/index.html?module=std.memory"><code>std.memory</code></a></p>

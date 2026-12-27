@@ -1,3 +1,7 @@
+if (document.querySelector(".guide article")) {
+  import(new URL("../playground.js", document.currentScript.src).href);
+}
+
 (() => {
   const contents = document.querySelector('.contents');
   if (!contents) return;
