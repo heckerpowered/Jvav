@@ -8,20 +8,28 @@ import std.concurrency.completion
 import std.memory.buffer
 import std.time
 
-enum process_error { invalid_argument, start_failed, wait_failed, still_running, kill_failed, pipe_failed, invalid_encoding, output_too_large }
+enum process_error { invalid_argument, start_failed, wait_failed, still_running, kill_failed, pipe_failed, invalid_encoding, output_too_large, not_found, access_denied, query_failed, exit_code_unavailable }
 enum redirect { inherit, pipe, null_device }
 
 /** A signal termination on POSIX has exit_code 128 + signal. */
 class process_result {
-    val exit_code: int
+    private val code: int?
+    process_result(exit_code: int) { this.code = exit_code }
+    friend(process) private process_result() { this.code = null }
+
+    val has_exit_code: bool get() = this.code != null
+    val exit_code: int get() {
+        if (this.code == null) throw process_error.exit_code_unavailable
+        return this.code!!
+    }
     val success: bool get() = this.exit_code == 0
 }
 
 /** Streams are captured independently as bytes. Text access requires valid UTF-8. */
 class process_output {
     val exit_code: int
-    val stdout_bytes: byte_array
-    val stderr_bytes: byte_array
+    val stdout_bytes: byte[]
+    val stderr_bytes: byte[]
 
     val success: bool get() = this.exit_code == 0
     val stdout: string get() = process_text(this.stdout_bytes)
@@ -105,22 +113,86 @@ private fun invocation<T...>(program: string_view, args: T...): command {
     return cmd
 }
 
-/** Copies share the same child and cached exit status. Dropping the last handle never kills the child. */
+/** Copies share cached data and exit status. Only the original launch object owns the child wait and pipes. */
 class process {
-    private val child: native_child
+    private val child: native_child?
+    private mut var sample: process_sample? = null
+    private mut var image: string? = null
+    val id: uint32
     val stdin: process_input
     val stdout: process_reader
     val stderr: process_reader
-    private mut var result: int? = null
+    private mut var result: process_result? = null
 
     friend(command) private process(child: native_child, streams: process_streams) {
         this.child = child
+        this.id = child.id
         this.stdin = streams.input
         this.stdout = streams.output
         this.stderr = streams.error
     }
 
-    val id: uint32 get() = this.child.id
+    private process(info: process_sample) {
+        this.child = null
+        this.id = info.id
+        this.sample = info
+        this.stdin = process_input()
+        this.stdout = process_reader()
+        this.stderr = process_reader()
+    }
+
+    static fun get_current_process(): process = process.get_process_by_id(own_pid())
+    static fun get_process_by_id(id: uint32): process {
+        if (id == 0) throw process_error.not_found
+        return process(read_process(id))
+    }
+
+    /** Enumerate visible processes in unspecified order. A process may exit during enumeration. */
+    static fun get_processes(): vector<process> = process.collect(null)
+    static fun get_processes_by_name(name: string_view): vector<process> = process.collect(checked_text(name))
+
+    private static fun collect(name: string?): vector<process> {
+        val found = vector<process>()
+        val samples = list_processes()
+        for (info in samples) {
+            if (name == null || same_process_name(info.name, name!!)) found.push_back(process(info))
+        }
+        return found
+    }
+
+    /** Replace the shared snapshot only after a successful query of the same process. */
+    view fun refresh() {
+        if (this.result != null) throw process_error.not_found
+        val fresh = read_process(this.id)
+        if (this.sample != null && !this.sample!!.matches(fresh)) throw process_error.not_found
+        this.sample = fresh
+        this.image = null
+    }
+
+    private view fun snapshot(): process_sample {
+        if (this.sample == null) this.refresh()
+        return this.sample!!
+    }
+
+    val name: string get() = this.snapshot().name
+    val parent_id: uint32 get() = this.snapshot().parent
+    val start_time: timestamp get() {
+        val started = this.snapshot().started
+        if (started == null) throw process_error.access_denied
+        return started!!
+    }
+    val total_processor_time: duration get() = this.snapshot().counters().cpu
+    /** Resident and virtual memory sizes are in bytes. */
+    val working_set: uint64 get() = this.snapshot().counters().resident
+    val virtual_memory_size: uint64 get() = this.snapshot().counters().virtual_size
+    val thread_count: uint32 get() = this.snapshot().counters().threads
+    val executable_path: string get() {
+        if (this.image == null) {
+            if (this.result != null) throw process_error.not_found
+            this.image = process_image(this.snapshot())
+        }
+        return this.image!!
+    }
 
     static fun start<T...>(program: string_view, args: T...): process = invocation(program, args...).spawn()
     static fun run<T...>(program: string_view, args: T...): process_result = invocation(program, args...).run()
@@ -136,12 +208,22 @@ class process {
         return cmd.spawn(stdin, stdout, stderr)
     }
 
-    private fun observe(block: bool): bool {
+    private view fun observe(block: bool): bool {
         if (this.result != null) return true
-        val code = this.child.status(block)
+        if (this.child == null) {
+            val info = this.snapshot()
+            while (!info.exited && !observed_exit(info)) {
+                if (!block) return false
+                pause_wait()
+            }
+            this.result = process_result()
+            return true
+        }
+        val child = this.child!!
+        val code = child.status(block)
         if (code == null) return false
-        this.result = code
-        notify_exit(this.child.wait_source)
+        this.result = process_result(code!!)
+        notify_exit(child.wait_source)
         return true
     }
 
@@ -150,12 +232,12 @@ class process {
     /** Raises still_running if the process has not exited yet. */
     val exit_code: int get() {
         if (!this.observe(false)) throw process_error.still_running
-        return this.result!!
+        return this.result!!.exit_code
     }
 
     fun wait(): process_result {
         discard this.observe(true)
-        return process_result(this.result!!)
+        return this.result!!
     }
 
     /** Timeout leaves the child running. Nonpositive intervals poll once. */
@@ -170,15 +252,39 @@ class process {
         return false
     }
 
-    /** Share one OS notification across waits. A timed-out wait leaves the child and other waits intact. */
+    /** Child waits share one OS notification. Observers never reap a child or consume a launch notification. */
     operator await(): awaitable<process_result> = this.wait_async()
-    fun wait_async(): awaitable<process_result> = await_exit(this, this.child.wait_source)
-    fun wait_async(timeout: duration): awaitable<bool> = await_timeout(this, this.child.wait_source, timeout.nanoseconds)
-
-    /** Request forced termination of this child. Use wait to observe completion. */
-    fun kill() {
-        if (!this.has_exited()) this.child.terminate()
+    fun wait_async(): awaitable<process_result> {
+        if (this.child == null) return await_observed_exit(this)
+        return await_exit(this, this.child!!.wait_source)
     }
+    fun wait_async(timeout: duration): awaitable<bool> {
+        if (this.child == null) return await_observed_timeout(this, timeout.nanoseconds)
+        return await_timeout(this, this.child!!.wait_source, timeout.nanoseconds)
+    }
+
+    /** Request forced termination of the same process. Use wait to observe completion. */
+    fun kill() {
+        if (this.has_exited()) return
+        if (this.child == null) terminate_observed(this.snapshot())
+        else this.child!!.terminate()
+    }
+}
+
+private async fun await_observed_exit(target: process): awaitable<process_result> {
+    while (!target.has_exited()) await sleep(10)
+    return target.wait()
+}
+
+private async fun await_observed_timeout(target: process, limit: int64): awaitable<bool> {
+    val start = instant.now()
+    while (!target.has_exited()) {
+        val elapsed = start.elapsed().nanoseconds
+        if (elapsed >= limit) return false
+        val left = limit - elapsed
+        await sleep(nanoseconds(left < 10000000 ? left : 10000000))
+    }
+    return true
 }
 
 // Recheck after notification, including a failed registration. A short-lived
@@ -187,7 +293,12 @@ private async fun await_exit(child: process, source: uintptr): awaitable<process
     if (!child.has_exited()) {
         val watch = subscribe_exit(source)
         await watch.event.wait()
-        if (!child.has_exited()) throw process_error.wait_failed
+        // An exit notification can precede the availability of the status.
+        // Let other tasks run during that gap. Registration errors still fail.
+        while (!child.has_exited()) {
+            if (watch.failed) throw process_error.wait_failed
+            await sleep(1)
+        }
     }
     return child.wait()
 }
@@ -195,6 +306,7 @@ private async fun await_exit(child: process, source: uintptr): awaitable<process
 private async fun await_timeout(child: process, source: uintptr, limit: int64): awaitable<bool> {
     if (child.has_exited()) return true
     if (limit <= 0) return false
+    val start = instant.now()
     val watch = subscribe_exit(source)
     try {
         await wait_for(watch.event.wait(), nanoseconds(limit))
@@ -202,6 +314,12 @@ private async fun await_timeout(child: process, source: uintptr, limit: int64): 
         withdraw_exit(watch)
         return false
     }
-    if (!child.has_exited()) throw process_error.wait_failed
+    while (!child.has_exited()) {
+        if (watch.failed) throw process_error.wait_failed
+        val elapsed = start.elapsed().nanoseconds
+        if (elapsed >= limit) return false
+        val left = limit - elapsed
+        await sleep(nanoseconds(left < 1000000 ? left : 1000000))
+    }
     return true
 }

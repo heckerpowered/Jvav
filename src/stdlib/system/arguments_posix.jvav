@@ -34,7 +34,7 @@ nodiscard fun arguments(): vector<string> {
         for (var i: usize = 1; i < args.length; i += 1) {
             val text = args[i]
             val n = strlen(text)
-            if (!is_valid_utf8(span<view uint8>(text as view void* as view uint8*, n))) throw argument_error.invalid_utf8
+            if (!is_valid_utf8(span<view byte>(text as view void* as view uint8*, n))) throw argument_error.invalid_utf8
             result.push_back(string(string_view(text, n)))
         }
     }

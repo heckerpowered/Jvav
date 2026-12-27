@@ -25,8 +25,8 @@ async fun main(): awaitable<int> {
 
     val output = process.output(python, "probe.py", "bulk")
     if (output.exit_code != 29 || output.stdout_bytes.length != 4194304 || output.stderr_bytes.length != 4194304) return 2
-    for (byte in output.stdout_bytes.bytes) if (byte != 97) return 3
-    for (byte in output.stderr_bytes.bytes) if (byte != 98) return 4
+    for (byte in output.stdout_bytes) if (byte != 97) return 3
+    for (byte in output.stderr_bytes) if (byte != 98) return 4
     val binary = process.output(python, "probe.py", "binary")
     if (binary.stdout_bytes.length != 2) return 5
     try { discard binary.stdout; return 6 } catch (process_error.invalid_encoding) {}
@@ -76,6 +76,12 @@ async fun main(): awaitable<int> {
     if (!(await again) || !(await blocked.wait_async()).success) return 19
     for (var i = 0; i < 64; i += 1) {
         if (!(await process.run_async("true")).success) return 20
+        // A child can enter exit between the initial poll and registration.
+        // Both waits must observe the one cached exit status.
+        val quick = process.start("true")
+        val deadline = quick.wait_async(seconds(5))
+        val plain = quick.wait_async()
+        if (!(await deadline) || !(await plain).success || quick.exit_code != 0) return 21
     }
     return 0
 }

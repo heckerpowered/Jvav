@@ -1,0 +1,7 @@
+// jvav:target darwin
+namespace std.ui
+
+import std.ui.host
+
+/** Shows one AppKit window on the main thread. Returns on close and propagates handler errors after cleanup. */
+fun window_description.run() { present(this) }

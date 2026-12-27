@@ -1,0 +1,288 @@
+// jvav:target darwin
+namespace std.ui.host
+
+import std.ui
+import std.collections
+import std.memory
+import std.system.darwin.objc
+import std.system.posix.pthread
+
+link "AppKit.framework"
+link "Foundation.framework"
+
+// objc_msgSend takes the exact signature of the selected method. In particular,
+// a variadic call would place arguments in the wrong locations on Apple silicon.
+union messages {
+    var get_object: extern "C" (void*, void*) -> void*
+    var make_object: extern "C" (void*, void*, void*) -> void*
+    var get_integer: extern "C" (void*, void*) -> isize
+    var perform: extern "C" (void*, void*) -> void
+    var set_object: extern "C" (void*, void*, void*) -> void
+    var set_integer: extern "C" (void*, void*, isize) -> void
+    var set_flag: extern "C" (void*, void*, bool) -> void
+    var set_spacing: extern "C" (void*, void*, double) -> void
+    var set_policy: extern "C" (void*, void*, isize) -> bool
+    var init_string: extern "C" (void*, void*, view byte*, usize, uintptr) -> uintptr
+    var make_button: extern "C" (void*, void*, void*, void*, void*) -> void*
+    var constraint: extern "C" (void*, void*, void*, double) -> void*
+    var next_event: extern "C" (void*, void*, usize, void*, void*, bool) -> void*
+}
+
+private fun require_object(value: void*): void* {
+    if (value == null) throw ui_error.native_failure
+    return value
+}
+
+private fun selector(name: view char*): void* {
+    unsafe { return sel_registerName(name) }
+}
+
+private fun cocoa_string(send: view messages, text: string_view): void* {
+    unsafe {
+        val get = send.get_object
+        val initialize = send.init_string
+        val bytes = text.as_bytes()
+        val allocated = get(objc_getClass(c"NSString"), selector(c"alloc"))
+        // initWithBytes copies the UTF-8 input. Its handle is independent of the borrowed bytes.
+        val handle = initialize(allocated, selector(c"initWithBytes:length:encoding:"), bytes.data, bytes.length, 4)
+        return get(require_object(handle as void*), selector(c"autorelease"))
+    }
+}
+
+// The target only borrows the sender until sendEvent: returns. Keep Jvav
+// references and exceptions entirely on the calling side of the native loop.
+private noexcept fun remember_click(receiver: void*, command: void*, sender: void*) {
+    unsafe { objc_setAssociatedObject(receiver, command, sender, 0) }
+}
+
+private noexcept fun remember_close(receiver: void*, command: void*, notification: void*) {
+    // Keep a non-owning marker independent of the notification's lifetime.
+    unsafe { objc_setAssociatedObject(receiver, command, receiver, 0) }
+}
+
+private fun target_class(): void* {
+    unsafe {
+        val existing = objc_getClass(c"JvavStandardWindowTarget")
+        if (existing != null) return existing
+        val cls = require_object(objc_allocateClassPair(objc_getClass(c"NSObject"), c"JvavStandardWindowTarget", 0))
+        if (!class_addMethod(cls, selector(c"buttonClicked:"), remember_click, c"v@:@") ||
+            !class_addMethod(cls, selector(c"windowWillClose:"), remember_close, c"v@:@")) {
+            objc_disposeClassPair(cls)
+            throw ui_error.native_failure
+        }
+        objc_registerClassPair(cls)
+        return cls
+    }
+}
+
+class appkit_actions(val send: messages) : ui_actions() {
+    friend(appkit_window, dispatch) private mut var active = false
+
+    override fun message_box(message: string) {
+        unsafe {
+            if (pthread_main_np() == 0 || !this.active) throw ui_error.closed_scope
+            val send = this.send
+            val get = send.get_object
+            val set = send.set_object
+            val modal = send.get_integer
+            val scope = autorelease_scope()
+            val text = cocoa_string(send, message)
+            val alert = require_object(get(objc_getClass(c"NSAlert"), selector(c"new")))
+            set(alert, selector(c"setMessageText:"), text)
+            discard modal(alert, selector(c"runModal"))
+            objc_release(alert)
+        }
+    }
+}
+
+class appkit_window {
+    val actions: appkit_actions
+    val app: void*
+    val target: void*
+    mut var handle: void* = null
+    val buttons = vector<button_action>()
+
+    friend(present) private appkit_window(actions: appkit_actions, app: void*, target: void*) {
+        this.actions = actions
+        this.app = app
+        this.target = target
+    }
+
+    ~appkit_window() {
+        this.actions.active = false
+        unsafe {
+            if (this.handle != null) {
+                val send = this.actions.send
+                val set = send.set_object
+                val perform = send.perform
+                set(this.handle, selector(c"setDelegate:"), null)
+                if (objc_getAssociatedObject(this.target, selector(c"windowWillClose:")) == null)
+                    perform(this.handle, selector(c"close"))
+                objc_release(this.handle)
+            }
+            objc_release(this.target)
+        }
+    }
+}
+
+private fun button_view(host: mut appkit_window, title: string, click: button_action): void* {
+    unsafe {
+        val send = host.actions.send
+        val create = send.make_button
+        val set = send.set_integer
+        val label = cocoa_string(send, title)
+        val button = require_object(create(objc_getClass(c"NSButton"), selector(c"buttonWithTitle:target:action:"), label, host.target, selector(c"buttonClicked:")))
+        set(button, selector(c"setTag:"), host.buttons.size() as isize)
+        host.buttons.push_back(click)
+        return button
+    }
+}
+
+private fun stack_view(host: mut appkit_window, items: control_list, horizontal: bool, gap: int): void* {
+    unsafe {
+        val send = host.actions.send
+        val get = send.get_object
+        val create = send.make_object
+        val set = send.set_integer
+        val space = send.set_spacing
+        val add = send.set_object
+        val empty = get(objc_getClass(c"NSArray"), selector(c"array"))
+        val stack = require_object(create(objc_getClass(c"NSStackView"), selector(c"stackViewWithViews:"), empty))
+        set(stack, selector(c"setOrientation:"), horizontal ? 0 : 1)
+        // NSLayoutAttributeCenterY for rows, NSLayoutAttributeLeading for columns.
+        set(stack, selector(c"setAlignment:"), horizontal ? 10 : 5)
+        space(stack, selector(c"setSpacing:"), gap as double)
+        for (var i: usize = 0; i < items.size(); i += 1) {
+            val child = match (items[i]) {
+                control.text -> create(objc_getClass(c"NSTextField"), selector(c"labelWithString:"), cocoa_string(send, content))
+                control.button -> button_view(host, label, action)
+                control.row -> stack_view(host, children, true, spacing)
+                control.column -> stack_view(host, children, false, spacing)
+            }
+            add(stack, selector(c"addArrangedSubview:"), require_object(child))
+        }
+        return stack
+    }
+}
+
+private fun pin(send: messages, stack: void*, parent: void*, anchor: view char*) {
+    unsafe {
+        val get = send.get_object
+        val constrain = send.constraint
+        val enable = send.set_flag
+        val key = selector(anchor)
+        val constraint = constrain(get(stack, key), selector(c"constraintEqualToAnchor:constant:"), get(parent, key), 12.0)
+        enable(require_object(constraint), selector(c"setActive:"), true)
+    }
+}
+
+private fun show(host: mut appkit_window, description: window_description) {
+    unsafe {
+        val send = host.actions.send
+        val get = send.get_object
+        val set = send.set_object
+        val flag = send.set_flag
+        val perform = send.perform
+        val rect = ns_rect(0.0, 0.0, description.width as double, description.height as double)
+        val allocated = get(objc_getClass(c"NSWindow"), selector(c"alloc"))
+        // Titled, closable, miniaturizable and resizable, with buffered backing.
+        host.handle = require_object(init_window(allocated, selector(c"initWithContentRect:styleMask:backing:defer:"), rect, 15, 2, false))
+        flag(host.handle, selector(c"setReleasedWhenClosed:"), false)
+        set(host.handle, selector(c"setDelegate:"), host.target)
+        set(host.handle, selector(c"setTitle:"), cocoa_string(send, description.title))
+        val content = require_object(get(host.handle, selector(c"contentView")))
+        val stack = stack_view(host, description.children, false, 0)
+        set(content, selector(c"addSubview:"), stack)
+        pin(send, stack, content, c"topAnchor")
+        pin(send, stack, content, c"leadingAnchor")
+        perform(host.handle, selector(c"center"))
+        set(host.handle, selector(c"makeKeyAndOrderFront:"), null)
+        flag(host.app, selector(c"activateIgnoringOtherApps:"), true)
+    }
+}
+
+private fun dispatch(host: appkit_window, mode: void*) {
+    unsafe {
+        val send = host.actions.send
+        val get = send.get_object
+        val deliver = send.set_object
+        val perform = send.perform
+        val next = send.next_event
+        val integer = send.get_integer
+        val deadline = get(objc_getClass(c"NSDate"), selector(c"distantFuture"))
+        val click = selector(c"buttonClicked:")
+        val close = selector(c"windowWillClose:")
+        host.actions.active = true
+        while (objc_getAssociatedObject(host.target, close) == null) {
+            val pool = objc_autoreleasePoolPush()
+            val event = next(host.app, selector(c"nextEventMatchingMask:untilDate:inMode:dequeue:"), usize.max_value, deadline, mode, true)
+            if (event != null) deliver(host.app, selector(c"sendEvent:"), event)
+            perform(host.app, selector(c"updateWindows"))
+            val sender = objc_getAssociatedObject(host.target, click)
+            var index: isize = -1
+            if (sender != null) {
+                index = integer(sender, selector(c"tag"))
+                objc_setAssociatedObject(host.target, click, null, 0)
+            }
+            objc_autoreleasePoolPop(pool)
+            if (index >= 0 && index as usize < host.buttons.size()) host.buttons[index as usize].invoke(host.actions)
+        }
+    }
+}
+
+class autorelease_scope {
+    private val pool: void*
+    friend(appkit_actions) private autorelease_scope() {
+        unsafe { this.pool = objc_autoreleasePoolPush() }
+    }
+
+    ~autorelease_scope() { unsafe { objc_autoreleasePoolPop(this.pool) } }
+}
+
+private var presenting = false
+
+class appkit_session {
+    private val pool: void*
+
+    friend(present) private appkit_session() {
+        unsafe {
+            if (pthread_main_np() == 0 || presenting) throw ui_error.native_failure
+            this.pool = objc_autoreleasePoolPush()
+            presenting = true
+        }
+    }
+
+    ~appkit_session() {
+        unsafe {
+            objc_autoreleasePoolPop(this.pool)
+            presenting = false
+        }
+    }
+}
+
+fun present(description: window_description) {
+    if (description.width <= 0 || description.height <= 0) throw ui_error.invalid_size
+    unsafe {
+        val session = appkit_session()
+        val address = __link_address("objc_msgSend") as uintptr as void*
+        // The class symbol is the class object itself. The mode symbol stores an object pointer.
+        val application = __link_address("OBJC_CLASS_$_NSApplication") as uintptr as void*
+        val mode = __link_address("NSDefaultRunLoopMode") as uintptr as void**
+        val send = *(&address as view void* as view messages*)
+        val get = send.get_object
+        val integer = send.get_integer
+        val policy = send.set_policy
+        val perform = send.perform
+        val app = require_object(get(application, selector(c"sharedApplication")))
+        if (integer(app, selector(c"activationPolicy")) != 0 && !policy(app, selector(c"setActivationPolicy:"), 0)) throw ui_error.native_failure
+        val launched = selector(c"jvavDidFinishLaunching")
+        if (objc_getAssociatedObject(app, launched) == null) {
+            perform(app, selector(c"finishLaunching"))
+            objc_setAssociatedObject(app, launched, app, 0)
+        }
+        val target = require_object(get(target_class(), selector(c"new")))
+        val host = appkit_window(appkit_actions(send), app, target)
+        show(host, description)
+        dispatch(host, require_object(*mode))
+    }
+}

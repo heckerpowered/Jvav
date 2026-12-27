@@ -1,0 +1,21 @@
+// jvav:target darwin
+namespace std.system.darwin.objc
+
+struct ns_rect(val x: double, val y: double, val width: double, val height: double)
+
+extern "C" import "libobjc.dylib" {
+    fun objc_getClass(name: view char*): void*
+    fun objc_allocateClassPair(parent: void*, name: view char*, extra: usize): void*
+    fun objc_registerClassPair(cls: void*)
+    fun objc_disposeClassPair(cls: void*)
+    fun sel_registerName(name: view char*): void*
+    fun class_addMethod(cls: void*, selector: void*, implementation: extern "C" (void*, void*, void*) -> void, encoding: view char*): bool
+    fun objc_setAssociatedObject(receiver: void*, key: void*, value: void*, policy: uintptr)
+    fun objc_getAssociatedObject(receiver: void*, key: void*): void*
+    fun objc_autoreleasePoolPush(): void*
+    fun objc_autoreleasePoolPop(pool: void*)
+    fun objc_release(receiver: void*)
+}
+
+// This selector passes an NSRect by value. Let the target C ABI lower it.
+extern "C" import "libobjc.dylib!objc_msgSend" fun init_window(receiver: void*, selector: void*, rect: ns_rect, style: uintptr, backing: uintptr, defer_creation: bool): void*

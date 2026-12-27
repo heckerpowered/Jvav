@@ -1,0 +1,7 @@
+// jvav:target windows
+namespace std.ui
+
+import std.ui.host
+
+/** Shows one Win32 window on the calling UI thread. Returns on close and propagates handler errors after cleanup. */
+fun window_description.run() { present(this) }

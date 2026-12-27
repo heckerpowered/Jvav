@@ -3,7 +3,6 @@ namespace std.system.command_line
 
 import std.collections
 import std.memory
-import std.memory.allocator
 import std.system.windows.kernel32
 
 enum argument_error {
@@ -25,6 +24,13 @@ unsafe fun WideCharToMultiByte(page: uint32, flags: uint32, wide: view uint16*, 
     unsafe { return kernel32.WideCharToMultiByte(page, flags, wide as view void* as view char16*, length, dest, capacity, replacement, replaced) }
 }
 
+struct argument_list {
+    val raw: uint16**
+    friend(arguments) private argument_list(raw: uint16**) { this.raw = raw }
+    argument_list(view source: argument_list) = delete
+    ~argument_list() { unsafe { discard LocalFree(this.raw as void*) } }
+}
+
 /** Copies the Windows command line as UTF-8 strings, excluding the program name. */
 nodiscard fun arguments(): vector<string> {
     val result = vector<string>()
@@ -32,8 +38,8 @@ nodiscard fun arguments(): vector<string> {
     unsafe {
         val raw = CommandLineToArgvW(GetCommandLineW(), &count)
         if (raw == null) throw argument_error.unavailable
-        val args = span<uint16*>(raw, count as usize)
-        val pool = allocator<uint8>()
+        val owner = argument_list(raw)
+        val args = span<uint16*>(owner.raw, count as usize)
         var ok = true
         for (var i: usize = 1; i < args.length; i += 1) {
             // CP_UTF8 with WC_ERR_INVALID_CHARS. A length of -1 includes the terminator.
@@ -42,13 +48,12 @@ nodiscard fun arguments(): vector<string> {
                 ok = false
                 break
             }
-            val bytes = pool.allocate(n as usize)
+            val storage = uint8[](n as usize)
+            val bytes = &storage[0]
             ok = WideCharToMultiByte(65001, 128, args[i], -1, bytes, n, null, null) == n
             if (ok) result.push_back(string(string_view(bytes as view void* as view char8*, n as usize - 1)))
-            pool.deallocate(bytes, n as usize)
             if (!ok) break
         }
-        discard LocalFree(raw as void*)
         if (!ok) throw argument_error.invalid_utf8
     }
     return result

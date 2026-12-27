@@ -1,0 +1,26 @@
+// jvav:target wasm
+namespace std.system
+
+import std.io.device
+
+// The host transfers bytes. Locking, partial writes and buffering belong to
+// the same stream_layout and device operations used on freestanding targets.
+extern "system" {
+    fun jvav_read(channel: stream, data: byte*, count: usize): isize
+    fun jvav_write(channel: stream, data: view byte*, count: usize): usize
+    fun jvav_write_error(channel: stream, data: view byte*, count: usize): usize
+}
+
+private var input_device = stream_layout(0, null, 0, 0, 0, false, jvav_read, null)
+private var output_device = stream_layout(0, null, 0, 0, 0, false, null, jvav_write)
+private var error_device = stream_layout(0, null, 0, 0, 0, false, null, jvav_write_error)
+
+fun jvav_sys_standard_input(): stream {
+    unsafe { return &input_device as void* as stream }
+}
+fun jvav_sys_standard_output(): stream {
+    unsafe { return &output_device as void* as stream }
+}
+fun jvav_sys_standard_error(): stream {
+    unsafe { return &error_device as void* as stream }
+}

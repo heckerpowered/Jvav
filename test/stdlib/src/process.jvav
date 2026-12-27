@@ -2,6 +2,7 @@ namespace stdlib_tests.process
 
 import std.system.process
 import std.io
+import std.memory.buffer
 import std.time
 import std.testing
 

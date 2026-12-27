@@ -1,0 +1,11 @@
+// jvav:target freestanding
+namespace std.system
+
+extern "system" {
+    /** Borrows the input channel supplied by the host. The host owns its storage. */
+    fun jvav_sys_standard_input(): stream
+    /** Borrows the output channel supplied by the host. The host owns its storage. */
+    fun jvav_sys_standard_output(): stream
+    /** Borrows the error channel supplied by the host. The host owns its storage. */
+    fun jvav_sys_standard_error(): stream
+}

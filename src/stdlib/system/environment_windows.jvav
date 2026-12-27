@@ -12,11 +12,11 @@ import std.memory.buffer
 import std.memory
 import std.format
 
-private fun wide(text: string_view): byte_array {
-    if (text.empty()) return byte_array(2)
+private fun wide(text: string_view): byte[] {
+    if (text.empty()) return byte[](2)
     if (text.size() > 131072) throw environment_error.invalid_value
     val bytes = text.as_bytes()
-    val data = byte_array(bytes.length * 2 + 2)
+    val data = byte[](bytes.length * 2 + 2)
     unsafe {
         if (MultiByteToWideChar(65001, 8, bytes.data, bytes.length as int, data.writable.data as void* as char16*, bytes.length as int) <= 0) throw environment_error.invalid_encoding
     }
@@ -26,9 +26,9 @@ private fun wide(text: string_view): byte_array {
 private unsafe fun utf8(data: view char16*, n: uint32): string {
     if (n == 0) return ""
     if (n >= 32768) throw environment_error.unavailable
-    val bytes = byte_array(n as usize * 3)
+    val bytes = byte[](n as usize * 3)
     unsafe {
-        val size = WideCharToMultiByte(65001, 128, data, n as int, bytes.writable.data, bytes.length as int, null, null)
+        val size = WideCharToMultiByte(65001, 128, data, n as int, bytes.writable.data, bytes.size() as int, null, null)
         if (size <= 0) throw environment_error.invalid_encoding
         return string(string_view(bytes.bytes.data as view void* as view char8*, size as usize))
     }
@@ -36,7 +36,7 @@ private unsafe fun utf8(data: view char16*, n: uint32): string {
 
 fun read_variable(name: string_view): string? {
     val key = wide(name)
-    val data = byte_array(65536)
+    val data = byte[](65536)
     unsafe {
         val p = data.writable.data as void* as char16*
         SetLastError(0)
@@ -63,7 +63,7 @@ fun erase_variable(name: string_view) {
     }
 }
 private fun query_path(program: bool): string {
-    val data = byte_array(65536)
+    val data = byte[](65536)
     unsafe {
         val p = data.writable.data as void* as char16*
         val n = program ? GetModuleFileNameW(0, p, 32768) : GetCurrentDirectoryW(32768, p)
@@ -80,7 +80,7 @@ fun current_process_id(): uint32 { unsafe { return GetCurrentProcessId() } }
 fun processors(): uint32 { unsafe { return GetActiveProcessorCount(65535) } }
 fun host_os(): operating_system = operating_system.windows
 private fun query_name(user: bool): string {
-    val data = byte_array(65536)
+    val data = byte[](65536)
     var n: uint32 = 32768
     unsafe {
         val p = data.writable.data as void* as char16*
@@ -94,10 +94,10 @@ private fun query_name(user: bool): string {
 fun current_user(): string = query_name(true)
 fun machine(): string = query_name(false)
 fun system_release(): string {
-    val data = byte_array(sizeof(RTL_OSVERSIONINFOW))
+    val data = byte[](sizeof(RTL_OSVERSIONINFOW))
     unsafe {
         val info = data.writable.data as void* as RTL_OSVERSIONINFOW*
-        info.dwOSVersionInfoSize = data.length as uint32
+        info.dwOSVersionInfoSize = data.size() as uint32
         if (RtlGetVersion(info) != 0) throw environment_error.unavailable
         return decimal(info.dwMajorVersion as int64) + "." + decimal(info.dwMinorVersion as int64) + "." + decimal(info.dwBuildNumber as int64)
     }

@@ -6,10 +6,10 @@ import std.memory.buffer
 
 enum library_error { invalid_name, load_failed, symbol_not_found, closed, in_use, unload_failed }
 
-private fun terminated(name: string_view): byte_array {
+private fun terminated(name: string_view): byte[] {
     if (name.empty() || name.size() == usize.max_value) throw library_error.invalid_name
     for (var i: usize = 0; i < name.size(); i += 1) if (name[i] == 0) throw library_error.invalid_name
-    val data = byte_array(name.size() + 1)
+    val data = byte[](name.size() + 1)
     data.put(0, name.as_bytes())
     return data
 }
@@ -17,7 +17,7 @@ private fun terminated(name: string_view): byte_array {
 /** Owns one native loader reference. Explicit close fails while a symbol is retained. */
 class dynamic_library {
     private var handle: uintptr
-    private var users: usize = 0
+    private mut var users: usize = 0
 
     private dynamic_library(value: uintptr) { this.handle = value }
 

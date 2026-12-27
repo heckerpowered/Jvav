@@ -41,6 +41,10 @@ constexpr val setsockopt_number: syscall_number = 0x2000069
 constexpr val accept_number: syscall_number = 0x200001e
 /** Identifies the kernel entry for `recvfrom` operations on this target. */
 constexpr val recvfrom_number: syscall_number = 0x200001d
+/** Identifies the kernel entry for receiving datagrams with ancillary data. */
+constexpr val recvmsg_number: syscall_number = 0x200001b
+/** Identifies the kernel entry for sending datagrams with ancillary data. */
+constexpr val sendmsg_number: syscall_number = 0x200001c
 /** Identifies the kernel entry for `sendto` operations on this target. */
 constexpr val sendto_number: syscall_number = 0x2000085
 /** Identifies the kernel entry for `shutdown` operations on this target. */

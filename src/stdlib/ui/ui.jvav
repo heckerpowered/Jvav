@@ -1,0 +1,93 @@
+namespace std.ui
+
+import std.collections
+
+enum ui_error { invalid_size, negative_spacing, closed_scope, native_failure }
+
+/** The host supplies the message presenter for the window receiving the event. */
+abstract class ui_actions {
+    /** Requests a message from the host at the point the handler calls this method. */
+    abstract fun message_box(message: string)
+}
+
+/** A button retains its handler and captures for as long as its description is reachable. */
+class button_action {
+    // A native function-pointer field loses the closure environment and exception dispatcher.
+    private val target: object
+
+    button_action(handler: ui_actions.() -> void) { this.target = handler }
+
+    /** Dispatches one activation synchronously. Handler failures propagate to the caller. */
+    fun invoke(actions: ui_actions) {
+        val handle = this.target as ui_actions.() -> void
+        actions.handle()
+    }
+}
+
+/** Layout spacing is the gap between adjacent children in logical units. */
+enum control {
+    text(content: string),
+    button(label: string, action: button_action),
+    column(spacing: int, children: control_list),
+    row(spacing: int, children: control_list)
+}
+
+/** Children in declaration order. The builder runs once and cannot change the completed list. */
+class control_list {
+    private val items: vector<control>
+
+    control_list(build: ui_scope.() -> void) {
+        val scope = ui_scope()
+        scope.build()
+        this.items = scope.finish()
+    }
+
+    fun size(): usize = this.items.size()
+
+    /** Returns the child at a zero-based index less than size(). */
+    operator [](index: usize): control = this.items[index]
+}
+
+/** Receiver of a window, column or row body. Each call appends one child. */
+class ui_scope {
+    private mut var pending: vector<control>? = vector<control>()
+
+    private fun items(): vector<control> {
+        return this.pending ?: throw ui_error.closed_scope
+    }
+
+    friend(control_list) private fun finish(): vector<control> {
+        val result = this.items()
+        this.pending = null
+        return result
+    }
+
+    /** Adds literal display text in declaration order. */
+    fun text(content: string) { this.items().push_back(control.text(content)) }
+
+    /** The handler runs on activation, never during construction. */
+    fun button(label: string, on_click: ui_actions.() -> void) {
+        this.items().push_back(control.button(label, button_action(on_click)))
+    }
+
+    /** Stacks children vertically. Negative spacing fails before the body runs. */
+    fun column(spacing: int = 0, build: ui_scope.() -> void) {
+        if (spacing < 0) throw ui_error.negative_spacing
+        this.items().push_back(control.column(spacing, control_list(build)))
+    }
+
+    /** Arranges children horizontally. Negative spacing fails before the body runs. */
+    fun row(spacing: int = 0, build: ui_scope.() -> void) {
+        if (spacing < 0) throw ui_error.negative_spacing
+        this.items().push_back(control.row(spacing, control_list(build)))
+    }
+}
+
+/** A window's initial client size and ordered content. No native resources are acquired. */
+class window_description(val title: string, val width: int, val height: int, val children: control_list)
+
+/** Builds a window description without displaying it. Width and height must be positive logical units. Invalid dimensions throw ui_error.invalid_size before the body runs. */
+fun window(title: string, width: int, height: int, build: ui_scope.() -> void): window_description {
+    if (width <= 0 || height <= 0) throw ui_error.invalid_size
+    return window_description(title, width, height, control_list(build))
+}

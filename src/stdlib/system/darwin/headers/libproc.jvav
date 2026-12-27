@@ -1,0 +1,14 @@
+// jvav:target darwin
+namespace std.system.darwin.libproc
+
+import std.system.posix.types
+
+extern "C" import "libSystem.dylib" {
+    fun proc_listallpids(buffer: void*, size: int): int
+    fun proc_pidinfo(pid: int, flavor: int, arg: uint64, buffer: void*, size: int): int
+    fun proc_pidpath(pid: int, buffer: void*, size: uint32): int
+    fun proc_signal_with_audittoken(token: uint32*, signal: int): int
+}
+
+// Convert task CPU counters from Mach ticks using the host timebase.
+extern "C" import "libSystem.dylib!mach_timebase_info" fun process_timebase(info: mach_timebase_info*): int

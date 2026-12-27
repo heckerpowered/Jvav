@@ -13,7 +13,7 @@ fun program_path(): string {
     var length: uint32 = 0
     unsafe {
         discard _NSGetExecutablePath(null, &length)
-        val data = byte_array(length as usize)
+        val data = byte[](length as usize)
         val p = data.writable.data as void* as char*
         if (_NSGetExecutablePath(p, &length) != 0) throw environment_error.unavailable
         return copy_native(p)

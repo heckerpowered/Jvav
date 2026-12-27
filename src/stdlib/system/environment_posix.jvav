@@ -11,8 +11,8 @@ import std.system.posix.sys.utsname
 import std.system.posix.string
 import std.text.utf8
 
-private fun terminated(text: string_view): byte_array {
-    val bytes = byte_array(text.size() + 1)
+private fun terminated(text: string_view): byte[] {
+    val bytes = byte[](text.size() + 1)
     bytes.put(0, text.as_bytes())
     return bytes
 }
@@ -20,7 +20,7 @@ unsafe fun copy_native(p: view char*): string {
     unsafe {
         val data = p as view void* as view char8*
         val count = strlen(data)
-        if (!is_valid_utf8(span<view uint8>(data as view void* as view uint8*, count))) throw environment_error.invalid_encoding
+        if (!is_valid_utf8(span<view byte>(data as view void* as view uint8*, count))) throw environment_error.invalid_encoding
         return string(string_view(data, count))
     }
 }
@@ -43,9 +43,9 @@ fun erase_variable(name: string_view) {
     unsafe { if (unsetenv(key.bytes.data as view void* as view char*) != 0) throw environment_error.unavailable }
 }
 fun working_directory_text(): string {
-    val data = byte_array(65536)
+    val data = byte[](65536)
     unsafe {
-        val p = getcwd(data.writable.data as void* as char*, data.length) ?: throw environment_error.unavailable
+        val p = getcwd(data.writable.data as void* as char*, data.size()) ?: throw environment_error.unavailable
         return copy_native(p)
     }
 }
@@ -61,7 +61,7 @@ fun processors(): uint32 {
     }
 }
 private fun system_field(field: int): string {
-    val bytes = byte_array(sizeof(utsname))
+    val bytes = byte[](sizeof(utsname))
     unsafe {
         val data = bytes.writable.data as void* as utsname*
         if (uname(data) != 0) throw environment_error.unavailable

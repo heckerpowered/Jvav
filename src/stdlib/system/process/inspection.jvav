@@ -1,0 +1,23 @@
+// jvav:target desktop
+namespace std.system.process.device
+
+import std.system.process
+import std.time
+
+struct process_usage(val cpu: duration, val resident: uint64, val virtual_size: uint64, val threads: uint32)
+
+// Keep the native birth identity separate from the projected wall clock. On
+// Linux the latter can change after the system clock is adjusted.
+struct process_sample(val id: uint32, val parent: uint32, val name: string, val started: timestamp?, val birth: uint64, val generation: uint64, val usage: process_usage?, val exited: bool) {
+    view fun matches(other: process_sample): bool = this.id == other.id && this.birth == other.birth && this.generation == other.generation
+
+    view fun counters(): process_usage {
+        if (this.usage == null) throw process_error.access_denied
+        return this.usage!!
+    }
+}
+
+fun observed_exit(info: process_sample): bool {
+    try { return !still_running(info) }
+    catch (process_error.not_found) { return true }
+}

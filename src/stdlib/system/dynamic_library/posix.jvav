@@ -4,11 +4,11 @@ namespace std.system.dynamic_library
 import std.memory.buffer
 import std.system.posix.dlfcn
 
-unsafe fun load_module(path: byte_array): uintptr {
+unsafe fun load_module(path: byte[]): uintptr {
     unsafe { return dlopen(path.bytes.data as view void* as view char*, 2) as uintptr }
 }
 
-unsafe fun lookup_symbol(handle: uintptr, name: byte_array): uintptr {
+unsafe fun lookup_symbol(handle: uintptr, name: byte[]): uintptr {
     unsafe { return dlsym(handle as void*, name.bytes.data as view void* as view char*) as uintptr }
 }
 

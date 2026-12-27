@@ -29,8 +29,8 @@ private fun prepare(fd: int): bool {
 }
 
 class signal_device {
-    private val interrupt = byte_array(256)
-    private val terminate = byte_array(256)
+    private val interrupt = byte[](256)
+    private val terminate = byte[](256)
     private mut var reader = -1
     val source: uintptr get() = this.reader as uintptr
 

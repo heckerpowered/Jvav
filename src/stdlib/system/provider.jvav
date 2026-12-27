@@ -6,15 +6,6 @@ struct stream_state
 /** Represents a borrowed system stream. Copies share the same channel, lock and buffering state. */
 using stream = stream_state*
 
-extern "system" {
-    /** Borrows the input channel supplied by the host. The host owns its storage. */
-    fun jvav_sys_standard_input(): stream
-    /** Borrows the output channel supplied by the host. The host owns its storage. */
-    fun jvav_sys_standard_output(): stream
-    /** Borrows the error channel supplied by the host. The host owns its storage. */
-    fun jvav_sys_standard_error(): stream
-}
-
 /**
  * Returns the standard input stream. Copies share the same lock and buffers. The system owns
  * the stream.
