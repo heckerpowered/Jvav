@@ -33,9 +33,9 @@ class basic_mutex {
 
     /** Run a synchronous block, releasing the lock even when the block throws. */
     fun with_lock<R, F: () -> R>(action: F): R {
-        val guard = this.lock()
-        if constexpr (typeof(R) == typeof(void)) { action() }
-        else return action()
+        this.gate.acquire()
+        val guard = scoped_unlock(ref this.gate)
+        return action()
     }
 
     friend(lock_guard) private fun release() { this.gate.release() }
@@ -46,7 +46,10 @@ struct lock_guard {
     private val owner: basic_mutex
     friend(basic_mutex) private lock_guard(owner: basic_mutex) { this.owner = owner }
     lock_guard(view other: lock_guard) = delete
-    ~lock_guard() { this.owner.release() }
+    ~lock_guard() {
+        ref owner = this.owner
+        owner.release()
+    }
 }
 
 class protected_value<T> {
@@ -69,9 +72,9 @@ class protected_value<T> {
 
     /** The synchronous block borrows the protected slot for this call only. */
     fun with_lock<R, F: (T) -> R>(action: F): R {
-        var guard = this.lock()
-        if constexpr (typeof(R) == typeof(void)) { action(guard.value) }
-        else return action(guard.value)
+        this.gate.acquire()
+        val guard = scoped_unlock(ref this.gate)
+        return action(this.data)
     }
 
     friend(value_guard) private fun release() { this.gate.release() }
@@ -88,5 +91,8 @@ struct value_guard<T> {
     }
 
     value_guard(view other: value_guard<T>) = delete
-    ~value_guard() { this.owner.release() }
+    ~value_guard() {
+        ref owner = this.owner
+        owner.release()
+    }
 }

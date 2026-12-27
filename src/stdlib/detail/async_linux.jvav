@@ -46,26 +46,26 @@ unsafe noexcept fun close_reactor() {
     queue = -1
 }
 
-unsafe noexcept fun register_watch(source: uintptr, key: uintptr, registration: uintptr*, kind: int): bool {
+unsafe noexcept fun register_watch(source: uintptr, key: uintptr, registration: uintptr*, kind: int): watch_status {
     unsafe {
         if (queue < 0) queue = epoll_create1(0x80000) // EPOLL_CLOEXEC
-        if (queue < 0) return false
+        if (queue < 0) return watch_status.failed
         // Separate epoll keys allow a read and write to wait independently on one socket.
         var fd: int64 = -1
         if (kind >= 2) fd = fcntl(source as int, 1030, 0) as int64 // F_DUPFD_CLOEXEC
         else if (kind == 1) fd = eventfd(0, 0x80000) as int64
         else fd = __syscall3(434, source, 0, 0) // pidfd_open on x86-64 and AArch64
-        if (fd < 0) return false
+        if (fd < 0) return watch_status.failed
         var event: uint32[4] = {}
         event[0] = kind == 3 ? 4 : 1 // EPOLLOUT / EPOLLIN
         event[epoll_key_word] = key as uint32
         event[epoll_key_word + 1] = (key >> 32) as uint32
         if (epoll_ctl(queue, 1, fd as int, &event[0]) != 0) {
             discard close(fd as int)
-            return false
+            return watch_status.failed
         }
         *registration = fd as uintptr
-        return true
+        return watch_status.registered
     }
 }
 

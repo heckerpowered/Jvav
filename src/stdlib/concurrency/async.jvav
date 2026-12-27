@@ -17,8 +17,7 @@ class awaitable<T> {
     /** Join outside a running scheduler. Never block a continuation on incomplete work. */
     fun join(): T {
         unsafe { if (jvav_async_join_one(__addressof(this)) == 0) throw scheduler_error.blocking_join }
-        if constexpr (typeof(T) == typeof(void)) { this.result() }
-        else return this.result()
+        return this.result()
     }
 }
 

@@ -29,8 +29,7 @@ class thread_handle<T> {
     /** Block the caller. Repeated joins read the same result or throw the same exception. */
     fun join(): T {
         this.worker.join()
-        if constexpr (typeof(T) == typeof(void)) { this.job.result() }
-        else return this.job.result()
+        return this.job.result()
     }
 
     /** Suspend until the worker finishes, keeping the handle alive while waiting. */
@@ -39,8 +38,7 @@ class thread_handle<T> {
 
 private async fun await_worker<T>(value: thread_handle<T>, completion: awaitable<void>): awaitable<T> {
     await completion
-    if constexpr (typeof(T) == typeof(void)) { value.join() }
-    else return value.join()
+    return value.join()
 }
 
 /** Start a native thread immediately. Captures are copied. Synchronize access

@@ -146,6 +146,41 @@ fun main(): int {
     return 0
 }
 """)
+    run("""
+import std.concurrency.atomic
+import std.concurrency.thread
+
+var slot = atomic<int>(0)
+
+fun publish(base: int): int {
+    var balance = 0
+    for (var i = 1; i <= 4096; i += 1) {
+        val old = slot.compare_exchange(0, base + i, memory_order.acquire_release, memory_order.acquire)
+        if (old < 0 || old > 8192) return -100000
+        if (old == 0) balance += 1
+        if ((i & 3) == 0 && slot.exchange(0) != 0) balance -= 1
+    }
+    return balance
+}
+
+fun main(): int {
+    // Each publication has exactly one matching reset, even when a
+    // different writer wins between a probe and the exchange.
+    val other = thread { publish(4096) }
+    val local = publish(0)
+    if (local + other.join() != 0 || slot.load() != 0) return 1
+
+    for (var i = 1; i <= 256; i += 1) {
+        val old = slot.compare_exchange(0, i, memory_order.relaxed)
+        if (old != (i % 2 == 0 ? i - 1 : 0)) return 2
+        if (i % 2 == 0 && slot.exchange(0) != i - 1) return 3
+    }
+    for (var i = 1; i <= 256; i += 1) {
+        if (slot.compare_exchange(0, i) != (i == 1 ? 0 : 1)) return 4
+    }
+    return slot.load() - 1
+}
+""")
     prefix = "import std.concurrency.atomic\n"
     reject(prefix + "fun f() { var a = atomic<ubitint(24)>(0) }", "atomic_value")
     reject(prefix + "fun f() { var a = atomic<bitint(128)>(0) }", "atomic_value")

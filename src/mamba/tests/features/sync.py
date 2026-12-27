@@ -221,3 +221,54 @@ fun bad(m: mutex<int>): int* {
     }
 }
 """, "address may outlive")
+
+    run("""
+import std.concurrency.sync
+var dropped = 0
+class Item(val id: int) {
+    ~Item() { dropped += id }
+}
+var state = mutex(Item(1))
+fun replace() { state = mutex(Item(2)) }
+fun main(): int {
+    val first = state.with_lock { item ->
+        replace()
+        dropped != 0 ? 7 : item.id
+    }
+    if (first != 1 || dropped != 1) return 1
+    val second = state.with_lock { it.id }
+    if (second != 2) return 2
+    return 0
+}
+""")
+
+
+    run("""
+import std.concurrency.atomic
+import std.concurrency.sync
+import std.concurrency.thread
+import std.time
+var started = atomic<int>(0)
+fun update(m: mutex<int>) {
+    discard started.fetch_add(1)
+    for (var i = 0; i < 256; i += 1) {
+        var guard = m.try_lock(nanoseconds(1)) ?: m.lock()
+        guard.value += 1
+    }
+}
+fun main(): int {
+    val m = mutex(0)
+    val a = thread { update(m) }
+    val b = thread { update(m) }
+    val c = thread { update(m) }
+    while (started.load() != 3) this_thread.yield()
+    update(m)
+    a.join()
+    b.join()
+    c.join()
+    val held = m.try_lock(milliseconds(10)) ?: return 1
+    if (held.value != 1024 || m.try_lock() != null) return 2
+    return 0
+}
+""")
+

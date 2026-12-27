@@ -319,3 +319,117 @@ fun main(): int {
     return 0
 }
 """)
+    run("""
+import std.concurrency.async
+enum Failure { bad }
+var drops = 0
+var calls = 0
+alignas(32) struct ReadyWide { var a: int64 var b: int64 var c: int64 }
+async fun wide(): awaitable<ReadyWide> = ReadyWide(12, 13, 14)
+struct Answer(val x: int, val y: int64, val z: int64) {
+    Answer(view other: Answer) { x = other.x; y = other.y; z = other.z }
+    ~Answer() { drops += 1 }
+}
+async fun make(n: int): awaitable<Answer> {
+    calls += 1
+    if (n < 0) throw Failure.bad
+    return Answer(n, 12, 13)
+}
+async fun text(n: string): awaitable<string> = n + "!"
+async fun notify(fail: bool): awaitable<void> {
+    calls += 1
+    if (fail) throw Failure.bad
+}
+async fun large(x: int): awaitable<int> {
+    var data: int[2048] = {}
+    data[2047] = x
+    return data[2047] + data[0]
+}
+async fun read_twice(): awaitable<int> {
+    val first = make(7)
+    val alias = first
+    if (calls != 1 || !alias.done()) return 1
+    val a = await alias
+    await yield_now()
+    val b = first.result()
+    if (a.x != 7 || b.y != 12 || a.z != b.z || drops != 0) return 2
+    val failed = make(-1)
+    if (!failed.done() || calls != 2) return 3
+    try { discard await failed; return 4 } catch (Failure.bad) {}
+    try { discard failed.result(); return 5 } catch (Failure.bad) {}
+    return 0
+}
+async fun main(): awaitable<int> {
+    val rc = await read_twice()
+    if (rc != 0) return rc
+    if (drops != 3) return 6
+    discard make(3)
+    if (drops != 4) return 7
+    val message = text("ready")
+    if (!message.done() || await message != "ready!" || await message != "ready!") return 8
+    val good = notify(false)
+    val bad = notify(true)
+    if (!good.done() || !bad.done() || calls != 5) return 9
+    await good
+    try { await bad; return 10 } catch (Failure.bad) {}
+    if (await large(99) != 99) return 11
+    val result = await wide()
+    if (result.a + result.b + result.c != 39) return 12
+    return 0
+}
+""")
+
+    run("""
+import std.concurrency.async
+enum Problem { deferred }
+var calls = 0
+async fun value(n: int): awaitable<int> {
+    calls += 1
+    if (n == 0) throw Problem.deferred
+    return 60 / n
+}
+fun sync_reads(): int {
+    val good = value(2)
+    val bad = value(0)
+    if (calls != 2 || !bad.done() || !good.done()) return 1
+    if (good.result() + good.result() != 60) return 2
+    try { discard bad.result(); return 3 } catch (Problem.deferred) {}
+    try { discard bad.result(); return 4 } catch (Problem.deferred) {}
+    return calls == 2 ? 0 : 5
+}
+async fun twice(n: int): awaitable<int> {
+    val task = value(n)
+    if (!task.done()) return -1
+    return await task + await task
+}
+async fun main(): awaitable<int> {
+    val code = sync_reads()
+    if (code != 0) return code
+    for (var n = 0; n < 8; n += 1) {
+        val x = twice(n)
+        if (calls != n + 3) return 6
+        if (n == 0) {
+            try { discard await x; return 7 } catch (Problem.deferred) {}
+        } else if (await x != (60 / n) * 2) return 8
+    }
+    val delayed = value(5)
+    val other = value(5)
+    if (delayed == other) return 9
+    await yield_now()
+    if (await delayed != 12 || other.result() != 12 || calls != 12) return 10
+    return 0
+}
+""")
+    run(["""
+import std.concurrency.async
+async fun number(n: int): awaitable<int> = n + 1
+""", """
+import std.concurrency.async
+fun main(): int {
+    val x = number(8)
+    if (!x.done()) return 1
+    if (x.result() != 9) return 2
+    return 0
+}
+"""])
+

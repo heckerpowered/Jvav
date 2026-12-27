@@ -29,8 +29,7 @@ struct spin_mutex {
 
     mut fun with_lock<R, F: () -> R>(action: F): R {
         val guard = this.lock()
-        if constexpr (typeof(R) == typeof(void)) { action() }
-        else return action()
+        return action()
     }
 }
 

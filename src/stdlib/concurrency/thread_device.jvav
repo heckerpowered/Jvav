@@ -5,8 +5,8 @@ import std.concurrency.async
 import std.concurrency.coroutine
 import std.concurrency.completion
 import std.concurrency.thread
-import std.memory.buffer
 import std.memory.resource
+import std.memory.allocator
 import std.runtime
 
 extern "C" fun jvav_thread_execute(job: view void*): int
@@ -23,16 +23,39 @@ struct worker_state {
     var registration: uintptr
 }
 
+private unsafe fun allocate_worker(size: usize): worker_state* {
+    unsafe {
+        if constexpr (propagates_allocation_failure) {
+            if constexpr (requires { try_allocate_bytes(size, alignof(worker_state)) }) {
+                val data = try_allocate_bytes(size, alignof(worker_state))
+                if (data != null) return data as worker_state*
+            }
+            throw allocation_error.out_of_memory
+        } else return heap.allocate(size, alignof(worker_state)) as worker_state*
+    }
+}
+
 class native_thread {
     private val state: worker_state*
-    // Keep the C string alive until the entry point has read it.
-    private val name: byte_array
+    // The terminating byte of the thread name is part of this allocation.
+    private val allocation_size: usize
     private mut var joined = false
     private mut var signal: awaitable<void>? = null
 
-    friend(launch) private native_thread(state: worker_state*, name: byte_array) {
-        this.state = state
-        this.name = name
+    friend(launch) private native_thread(job: view void*, name: string_view, stack_size: usize, size: usize) {
+        unsafe {
+            val state = allocate_worker(size)
+            val text = (state as uintptr + sizeof(worker_state)) as uint8*
+            for (var i: usize = 0; i < name.size(); i += 1) text[i] = name[i]
+            text[name.size()] = 0
+            *state = worker_state(job, text, 0, 0, 0, 0, 0)
+            if (!start_worker(state, stack_size)) {
+                heap.deallocate(state as void*, size, alignof(worker_state))
+                throw thread_error.start_failed
+            }
+            this.state = state
+            this.allocation_size = size
+        }
     }
 
     val id: uintptr get() { unsafe { return this.state.id } }
@@ -70,23 +93,17 @@ class native_thread {
 
     ~native_thread() {
         this.finish()
-        unsafe { heap.deallocate(this.state as void*, sizeof(worker_state), alignof(worker_state)) }
+        unsafe { heap.deallocate(this.state as void*, this.allocation_size, alignof(worker_state)) }
     }
 }
 
 unsafe fun launch(job: view void*, name: string_view, stack_size: usize): native_thread {
-    val text = byte_array(name.size() + 1)
+    if (name.size() >= usize.max_value - sizeof(worker_state)) throw thread_error.invalid_argument
     for (var i: usize = 0; i < name.size(); i += 1) if (name[i] == 0) throw thread_error.invalid_argument
-    text.put(0, name.as_bytes())
-    unsafe {
-        val state = heap.allocate(sizeof(worker_state), alignof(worker_state)) as worker_state*
-        *state = worker_state(job, text.writable.data, 0, 0, 0, 0, 0)
-        if (!start_worker(state, stack_size)) {
-            heap.deallocate(state as void*, sizeof(worker_state), alignof(worker_state))
-            throw thread_error.start_failed
-        }
-        return native_thread(state, text)
-    }
+    // The native entry point may read the name after launch returns. Store it
+    // directly after the state and release both only after joining the worker.
+    val size = sizeof(worker_state) + name.size() + 1
+    return native_thread(job, name, stack_size, size)
 }
 
 // Take the closure by value before publishing the suspended frame. The worker
@@ -94,6 +111,5 @@ unsafe fun launch(job: view void*, name: string_view, stack_size: usize): native
 fun prepare_worker<T, F>(state: thread_action<F>): coroutine<T> {
     val action = state.action
     yield
-    if constexpr (typeof(T) == typeof(void)) { action() }
-    else return action()
+    return action()
 }

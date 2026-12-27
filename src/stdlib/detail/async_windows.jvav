@@ -42,12 +42,13 @@ unsafe noexcept fun close_reactor() {
     port = 0
 }
 
-unsafe noexcept fun register_watch(source: uintptr, key: uintptr, registration: uintptr*, kind: int): bool {
+unsafe noexcept fun register_watch(source: uintptr, key: uintptr, registration: uintptr*, kind: int): watch_status {
     unsafe {
         if (port == 0) port = CreateIoCompletionPort(uintptr.max_value, 0, 0, 1)
-        if (port == 0) return false
+        if (port == 0) return watch_status.failed
         // WT_EXECUTEONLYONCE, with the generation as an opaque cookie.
-        return RegisterWaitForSingleObject(registration, source, post_exit, key as void*, uint32.max_value, 8) != 0
+        if (RegisterWaitForSingleObject(registration, source, post_exit, key as void*, uint32.max_value, 8) == 0) return watch_status.failed
+        return watch_status.registered
     }
 }
 

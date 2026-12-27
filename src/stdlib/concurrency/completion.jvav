@@ -118,8 +118,10 @@ fun subscribe_exit(source: uintptr, worker: bool = false): exit_watch {
     val watch = exit_watch(source, generation, worker)
     var registration: uintptr = 0
     unsafe {
-        if (jvav_async_watch(source, generation, &registration, worker ? 1 : 0, deliver) == 0) {
-            watch.failed = true
+        val status = jvav_async_watch(source, generation, &registration, worker ? 1 : 0, deliver)
+        if (status <= 0) {
+            // A child already exiting (-1) also needs an immediate recheck.
+            watch.failed = status == 0
             watch.event.set()
             return watch
         }

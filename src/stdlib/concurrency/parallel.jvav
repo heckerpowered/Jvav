@@ -7,10 +7,10 @@ import std.runtime
 
 // The caller owns queue management. Only the element and transform cross
 // the worker boundary, never the cursor or the scheduler.
-private fun dispatch<T, U, F: (T) -> U>(pool: thread_pool, action: F, item: T): awaitable<U> =
+private fun dispatch<T, U, F: (T) -> U>(pool: thread_pool, action: value F, item: value T): awaitable<U> =
     pool.submit { action(item) }
 
-private fun dispatch_pair<T, F: (T, T) -> T>(pool: thread_pool, combine: F, left: T, right: T): awaitable<T> =
+private fun dispatch_pair<T, F: (T, T) -> T>(pool: thread_pool, combine: value F, left: value T, right: value T): awaitable<T> =
     pool.submit { combine(left, right) }
 
 /** Pending results belong to one traversal. Always drain outstanding work

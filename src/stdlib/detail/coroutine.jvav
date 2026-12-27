@@ -80,19 +80,15 @@ private noexcept fun destroy_frame(data: void*, length: usize) {
 private unsafe noexcept fun initialize_coroutine(owner: object_header*, cleanup: result_cleanup, copy_frame: frame_copy): object_header* {
     unsafe {
         val data = manual(owner)
-        data.cleanup = cleanup
-        data.transfers = 0
-        data.error = 0
-        data.phase = frame_ready
-        data.frame = null
-        data.copy_frame = copy_frame
+        *data = coroutine_state(data.value, 0, frame_ready, cleanup, 0, null, copy_frame)
         return owner
     }
 }
 
 unsafe noexcept fun coroutine_create(owned: int, copy_frame: frame_copy): object_header* {
     unsafe {
-        val owner = new_finalizable_array(1, sizeof(coroutine_state) as uint64, destroy_frame)
+        val owner = native_finalizable_array(1, sizeof(coroutine_state) as uint64, destroy_frame)
+        if (owner == null) return null
         manual(owner).value = 0
         return initialize_coroutine(owner, owned != 0 ? result_cleanup.handle : result_cleanup.none, copy_frame)
     }
@@ -101,13 +97,18 @@ unsafe noexcept fun coroutine_create(owned: int, copy_frame: frame_copy): object
 unsafe noexcept fun coroutine_create_record(size: usize, alignment: usize, destroy: destructor, copy_frame: frame_copy): object_header* {
     unsafe {
         val owner = allocate_record(sizeof(coroutine_state), size, alignment, destroy, destroy_frame)
+        if (owner == null) return null
         return initialize_coroutine(owner, destroy != null ? result_cleanup.record : result_cleanup.none, copy_frame)
     }
 }
 
 unsafe noexcept fun coroutine_start(owner: object_header*, resume: async_resume, size: usize, alignment: usize): async_frame* {
     unsafe {
-        val frame = async_start(owner, resume, size, alignment)
+        val frame = allocate_frame(owner, resume, size, alignment)
+        if (frame == null) {
+            release(owner)
+            return null
+        }
         manual(owner).frame = frame
         return frame
     }
@@ -167,6 +168,7 @@ unsafe noexcept fun coroutine_has_next_async(owner: object_header*): object_head
             return pending
         }
         val task = async_create(0)
+        if (task == null) return null
         if (data.phase != frame_ready) {
             finish_advance(task, data.phase == frame_paused, data.error)
             return task

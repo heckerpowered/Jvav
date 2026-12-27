@@ -48,7 +48,7 @@ unsafe noexcept fun close_reactor() {
     queue = -1
 }
 
-private unsafe noexcept fun change_watch(source: uintptr, key: uintptr, flags: uint16, kind: int): bool {
+private unsafe noexcept fun change_watch(source: uintptr, key: uintptr, flags: uint16, kind: int): watch_status {
     unsafe {
         // EVFILT_PROC, NOTE_EXIT
         var change = queue_event(source, -5, flags, 0x80000000, 0, key, 0, 0)
@@ -56,15 +56,19 @@ private unsafe noexcept fun change_watch(source: uintptr, key: uintptr, flags: u
         if (kind == 2 || kind == 3) change = queue_event(source, kind == 2 ? -1 : -2, flags, 0, 0, key, 0, 0) // EVFILT_READ / EVFILT_WRITE
         var status = kevent64(queue, &change, 1, null, 0, 0, null)
         while (status < 0 && *__error() == 4) status = kevent64(queue, &change, 1, null, 0, 0, null)
-        return status == 0
+        if (status == 0) return watch_status.registered
+        // EVFILT_PROC can report ESRCH while an exiting child is no
+        // longer observable by kqueue but not yet reapable by waitpid.
+        if (kind == 0 && flags == 0x11 && *__error() == 3) return watch_status.exiting
+        return watch_status.failed
     }
 }
 
-unsafe noexcept fun register_watch(source: uintptr, key: uintptr, registration: uintptr*, kind: int): bool {
+unsafe noexcept fun register_watch(source: uintptr, key: uintptr, registration: uintptr*, kind: int): watch_status {
     unsafe {
         if (queue < 0) {
             queue = kqueue()
-            if (queue < 0 || fcntl(queue, 2, 1) < 0) return false
+            if (queue < 0 || fcntl(queue, 2, 1) < 0) return watch_status.failed
         }
         *registration = kind == 1 ? key : source
         return change_watch(*registration, key, 0x11, kind) // EV_ADD | EV_ONESHOT

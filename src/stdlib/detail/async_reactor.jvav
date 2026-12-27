@@ -3,15 +3,18 @@ namespace std.detail.native
 
 import std.runtime
 
+enum watch_status { registered, exiting, failed }
 using deliver_event = (uintptr) -> void
 private var deliver: deliver_event = null
 private var registrations: usize = 0
 
 unsafe noexcept fun add_watch(source: uintptr, key: uintptr, registration: uintptr*, kind: int, callback: deliver_event): int {
     unsafe {
-        if (!register_watch(source, key, registration, kind)) {
+        val status = register_watch(source, key, registration, kind)
+        if (status != watch_status.registered) {
             if (registrations == 0) close_reactor()
-            return 0
+            // Only a positive result owns a registration to remove.
+            return status == watch_status.exiting ? -1 : 0
         }
         deliver = callback
         registrations += 1

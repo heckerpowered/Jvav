@@ -35,8 +35,7 @@ private fun work(shared: mutex<pool_state>, permits: uintptr) {
 private async fun collect<T>(job: coroutine<T>, watch: exit_watch, source: uintptr): awaitable<T> {
     await watch.event.wait()
     release_source(source)
-    if constexpr (typeof(T) == typeof(void)) { job.result() }
-    else return job.result()
+    return job.result()
 }
 
 private fun start_pool_worker(name: string, stack_size: usize, state: mutex<pool_state>, signal: uintptr): thread_handle<void> {

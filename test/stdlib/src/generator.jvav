@@ -63,3 +63,100 @@ fun breaking_a_loop_releases_the_frame_without_resuming_it() {
     assert_equals(1, releases)
     assert_equals(0, produced)
 }
+
+private fun count_from(start: int, count: int): generator<int> {
+    for (var i = 0; i < count; i += 1) yield start + i
+}
+
+private fun two_values(n: int): generator<int> {
+    yield n
+    yield n + 1
+}
+
+private fun sum_until(n: int): coroutine<int> {
+    var sum = 0
+    for (var i = 0; i < n; i += 1) {
+        sum += i
+        yield
+    }
+    return sum
+}
+
+[test]
+fun local_cursors_cache_only_their_own_current_element() {
+    val source = count_from(10, 3)
+    val first = source.iterator()
+    val alias = first
+    val second = source.iterator()
+    assert_true(first.has_next())
+    assert_true(alias.has_next())
+    assert_equals(10, alias.next())
+    assert_equals(11, first.next())
+    assert_equals(10, second.next())
+    assert_true(first.has_next())
+    assert_equals(12, first.next())
+    assert_false(alias.has_next())
+    assert_false(first.has_next())
+    assert_equals(11, second.next())
+    assert_false(count_from(0, 0).iterator().has_next())
+}
+
+[test]
+fun local_generators_restart_across_loops_and_early_exits() {
+    var total = 0
+    for (var i = 0; i < 8; i += 1) {
+        for (n in two_values(i)) {
+            for (part in count_from(n, 3)) {
+                if (part > n) break
+                total += part
+            }
+        }
+    }
+    assert_equals(64, total)
+}
+
+[test]
+fun manual_cursors_complete_after_the_last_resume() {
+    for (var n = 0; n <= 10; n += 1) {
+        val work = sum_until(n)
+        assert_false(work.done())
+        var count = 0
+        while (!work.done()) {
+            count += 1
+            work.resume()
+        }
+        assert_equals(n + 1, count)
+        assert_equals(n * (n - 1) / 2, work.result())
+        assert_equals(work.result(), work.result())
+    }
+}
+
+private fun start_cursor(n: int): generator_iterator<int> = count_from(n, 5).iterator()
+
+[test]
+fun returned_cursors_keep_their_shared_position() {
+    val current = start_cursor(8)
+    val alias = current
+    assert_true(current.has_next())
+    assert_equals(8, alias.next())
+    assert_equals(9, current.next())
+    alias.close()
+    assert_false(current.has_next())
+}
+
+[test]
+fun closing_a_local_frame_discards_even_a_buffered_element() {
+    val cursor = two_values(37).iterator()
+    assert_true(cursor.has_next())
+    cursor.close()
+    cursor.close()
+    assert_false(cursor.has_next())
+    val work = sum_until(5)
+    assert_true(work.suspended())
+    work.resume()
+    assert_false(work.running())
+    assert_true(work.suspended())
+    work.close()
+    assert_false(work.suspended())
+    assert_true(work.done())
+}

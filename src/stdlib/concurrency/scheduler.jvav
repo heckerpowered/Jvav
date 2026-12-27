@@ -1,5 +1,7 @@
 namespace std.concurrency.async
 
+import std.memory.allocator
+
 using clock_callback = () -> uint64
 using wait_callback = (uint64) -> void
 
@@ -14,6 +16,14 @@ extern "C" {
 }
 
 enum scheduler_error { blocking_join, invalid_concurrency }
+
+private fun open_scheduler(): uintptr {
+    val loop = unsafe jvav_async_open()
+    if constexpr (propagates_allocation_failure) {
+        if (loop == 0) throw allocation_error.out_of_memory
+    }
+    return loop
+}
 
 struct scheduler_scope {
     private val previous: uintptr
@@ -30,7 +40,7 @@ class scheduler {
     scheduler(default_concurrency: int = 16) {
         if (default_concurrency <= 0) throw scheduler_error.invalid_concurrency
         this.default_concurrency = default_concurrency
-        unsafe { this.id = jvav_async_open() }
+        this.id = open_scheduler()
     }
     ~scheduler() { unsafe { jvav_async_close(id) } }
 
@@ -50,8 +60,7 @@ class scheduler {
     fun run<T>(pending: awaitable<T>): T {
         val scope = scheduler_scope(id)
         unsafe { while (!pending.done()) discard jvav_async_step(1) }
-        if constexpr (typeof(T) == typeof(void)) { pending.result() }
-        else return pending.result()
+        return pending.result()
     }
     /** Install before submitting delays. Clock ticks and wait limits are nanoseconds. */
     fun set_clock(callback: clock_callback) {

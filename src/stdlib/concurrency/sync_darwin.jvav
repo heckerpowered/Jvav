@@ -2,6 +2,7 @@
 namespace std.concurrency.sync.device
 
 import std.concurrency.sync
+import std.concurrency.atomic
 import std.runtime
 
 extern "C" import "libSystem.dylib" {
@@ -12,29 +13,75 @@ extern "C" import "libSystem.dylib" {
     fun dispatch_release(handle: uintptr)
 }
 
-// A single permit provides a nonrecursive gate with monotonic timed waits.
+// The low bits record ownership and a single outstanding wakeup.
+// Each registered sleeper adds four, so acquiring the lock never
+// overwrites a concurrent registration.
+private constexpr fun held(): uint64 = 1
+private constexpr fun notified(): uint64 = 2
+private constexpr fun waiter(): uint64 = 4
+
 class native_mutex {
+    private mut var state: uint64 = 0
     private val handle: uintptr
 
     native_mutex() {
-        unsafe { this.handle = dispatch_semaphore_create(1) }
+        unsafe { this.handle = dispatch_semaphore_create(0) }
     }
 
     ~native_mutex() { unsafe { if (this.handle != 0) dispatch_release(this.handle) } }
 
+    private inline fun take(): bool {
+        unsafe { return (__atomic_fetch_or(&this.state, held(), memory_order.acquire) & held()) == 0 }
+    }
+
     fun acquire() {
         if (this.handle == 0) throw sync_error.creation_failed
-        unsafe { if (dispatch_semaphore_wait(this.handle, uint64.max_value) != 0) throw sync_error.wait_failed }
+        if (!this.take()) this.acquire_contended()
+    }
+
+    private fun acquire_contended() {
+        // A short critical section often ends before a kernel wait can begin.
+        unsafe {
+            for (var i = 0; i < 32; i += 1) {
+                if ((__atomic_load(&this.state, memory_order.relaxed) & held()) == 0 && this.take()) return
+            }
+        }
+        if (!this.park(uint64.max_value)) throw sync_error.wait_failed
     }
 
     fun try_acquire(ns: int64): bool {
         if (this.handle == 0) throw sync_error.creation_failed
+        if (this.take()) return true
+        if (ns <= 0) return false
+        unsafe { return this.park(dispatch_time(0, ns)) }
+    }
+
+    private fun park(deadline: uint64): bool {
         unsafe {
-            var deadline: uint64 = 0
-            if (ns > 0) deadline = dispatch_time(0, ns)
-            return dispatch_semaphore_wait(this.handle, deadline) == 0
+            // Register before rechecking the lock. An unlock racing registration
+            // must either leave the lock free or notify a registered waiter.
+            discard __atomic_fetch_add(&this.state, waiter(), memory_order.relaxed)
+            while (!this.take()) {
+                if (dispatch_semaphore_wait(this.handle, deadline) != 0) {
+                    discard __atomic_fetch_sub(&this.state, waiter(), memory_order.relaxed)
+                    return false
+                }
+                // A wakeup is a hint, never an ownership transfer. If a timed
+                // wait expired during a signal, the next waiter consumes it.
+                discard __atomic_fetch_and(&this.state, ~notified(), memory_order.relaxed)
+            }
+            discard __atomic_fetch_sub(&this.state, waiter(), memory_order.relaxed)
+            return true
         }
     }
 
-    fun release() { unsafe { discard dispatch_semaphore_signal(this.handle) } }
+    fun release() {
+        unsafe {
+            val prior = __atomic_fetch_and(&this.state, ~held(), memory_order.release)
+            if (prior < waiter() || (prior & notified()) != 0) return
+            if ((__atomic_fetch_or(&this.state, notified(), memory_order.relaxed) & notified()) == 0)
+                discard dispatch_semaphore_signal(this.handle)
+        }
+    }
 }
+

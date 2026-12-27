@@ -1,7 +1,7 @@
 // jvav:target linux
 namespace std.concurrency.thread
 
-import std.memory.resource
+import std.memory.allocator
 import std.runtime
 import std.concurrency.thread.device
 
@@ -14,9 +14,9 @@ extern "C" import "libc.so.6" {
 }
 fun open_permits(): uintptr {
     unsafe {
-        val storage = heap.allocate(32, 8)
+        val storage = default_allocator<uint64>().allocate(4) as void*
         if (sem_init(storage, 0, 0) == 0) return storage as uintptr
-        heap.deallocate(storage, 32, 8)
+        default_allocator<uint64>().deallocate(storage as uint64*, 4)
         throw thread_error.start_failed
     }
 }
@@ -27,6 +27,6 @@ fun post_permit(handle: uintptr) { unsafe { if (sem_post(handle as void*) != 0) 
 fun close_permits(handle: uintptr) {
     unsafe {
         if (sem_destroy(handle as void*) != 0) fastfail()
-        heap.deallocate(handle as void*, 32, 8)
+        default_allocator<uint64>().deallocate(handle as uint64*, 4)
     }
 }
