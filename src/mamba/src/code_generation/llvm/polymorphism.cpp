@@ -45,10 +45,9 @@ namespace mamba::codegen {
             else ir.CreateRet(result);
         }
 
-        llvm::Value* allocate_payload(llvm::IRBuilder<>& builder, llvm::Module& module, storage_layout layout) {
+        std::array<llvm::Value*, 3> payload_arguments(llvm::IRBuilder<>& builder, storage_layout layout) {
             auto* word = builder.getIntNTy(integer_width(usize_type));
-            auto allocate = module.getOrInsertFunction("std.detail.native.new_unique_class", builder.getPtrTy(), word, word, word);
-            return builder.CreateCall(allocate, { llvm::ConstantInt::get(word, layout.size), llvm::ConstantInt::get(word, layout.alignment), llvm::ConstantInt::get(word, 0) });
+            return { llvm::ConstantInt::get(word, layout.size), llvm::ConstantInt::get(word, layout.alignment), llvm::ConstantInt::get(word, 0) };
         }
 
         void release_payload(llvm::IRBuilder<>& builder, llvm::Module& module, llvm::Value* data, storage_layout layout) {
@@ -63,9 +62,7 @@ namespace mamba::codegen {
         // Even an empty object has an addressable byte after its prefix.
         const auto bytes = module.getDataLayout().getTypeAllocSize(layout.storage).getFixedValue();
         auto* word = builder.getIntNTy(integer_width(usize_type));
-        auto make = module.getOrInsertFunction(finalizable(type) ? "std.detail.native.new_finalizable_class" : "std.detail.native.new_shared_class",
-                                               builder.getPtrTy(), word, word, word, word);
-        return builder.CreateCall(make, { llvm::ConstantInt::get(word, llvm::alignTo(std::max(bytes, layout.header_bytes + 1), layout.alignment)),
+        return emit_allocation(finalizable(type) ? "new_finalizable_class" : "new_shared_class", { llvm::ConstantInt::get(word, llvm::alignTo(std::max(bytes, layout.header_bytes + 1), layout.alignment)),
             llvm::ConstantInt::get(word, layout.references), llvm::ConstantInt::get(word, layout.header_bytes), llvm::ConstantInt::get(word, layout.alignment) });
     }
 
@@ -96,13 +93,14 @@ namespace mamba::codegen {
             builder.CreateCondBr(builder.CreateIsNull(class_destination), fresh, existing);
             builder.SetInsertPoint(fresh);
             auto* allocated = allocate_class(type);
+            auto* initialized = builder.GetInsertBlock();
             builder.CreateBr(ready);
             builder.SetInsertPoint(existing);
             retain(class_destination);
             builder.CreateBr(ready);
             builder.SetInsertPoint(ready);
             auto* result = builder.CreatePHI(builder.getPtrTy(), 2);
-            result->addIncoming(allocated, fresh);
+            result->addIncoming(allocated, initialized);
             result->addIncoming(class_destination, existing);
             object = result;
         } else object = allocate_class(type);
@@ -242,7 +240,7 @@ namespace mamba::codegen {
     }
 
     llvm::Value* function_emitter::prepare_erased_storage(type_symbol type) {
-        auto* slot = allocate_payload(builder, module, compilation.declarations.layout_of(type));
+        auto* slot = emit_allocation("new_unique_class", payload_arguments(builder, compilation.declarations.layout_of(type)));
         temporary_owners.push_back({ type, slot, nullptr, nullptr, true });
         return slot;
     }
@@ -276,7 +274,7 @@ namespace mamba::codegen {
         }
         auto* descriptor = type_descriptor(type);
         if (!compilation.declarations.inline_erased(type)) {
-            auto* slot = destination ? destination : allocate_payload(builder, module, compilation.declarations.layout_of(type));
+            auto* slot = destination ? destination : emit_allocation("new_unique_class", payload_arguments(builder, compilation.declarations.layout_of(type)));
             builder.CreateAlignedStore(value, slot, llvm::Align(1));
             return build_erased(descriptor, slot);
         }
@@ -306,7 +304,7 @@ namespace mamba::codegen {
             nested.exception_output = action->getArg(2);
             body.CreateStore(body.getInt32(0), nested.exception_output);
             auto* word = body.CreateConstGEP1_64(pointer, out, 1);
-            auto* target = indirect ? allocate_payload(body, module, layout) : word;
+            auto* target = indirect ? nested.emit_allocation("new_unique_class", payload_arguments(body, layout)) : word;
             llvm::BasicBlock* failed = nullptr;
             if (indirect) {
                 failed = llvm::BasicBlock::Create(builder.getContext(), "copy.failed", action);

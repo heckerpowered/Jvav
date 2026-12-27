@@ -54,6 +54,30 @@ namespace mamba::codegen {
             llvm::PromoteMemToReg(slots, tree);
         }
 
+        // After inlining, the entry load and first call argument may
+        // identify the same compiler-created block environment. Its entry
+        // is fixed, even when a capture is mutated by the callback.
+        void resolve_block_entries(llvm::Function& function) {
+            if (!llvm::any_of(function.getEntryBlock(), [](const auto& op) { return op.getMetadata("jvav.block.entry"); })) return;
+            promote_handles(function);
+            for (auto& op : function.getEntryBlock()) {
+                auto* entry = op.getMetadata("jvav.block.entry");
+                if (!entry) continue;
+                auto* target = llvm::mdconst::dyn_extract<llvm::Function>(entry->getOperand(0));
+                op.setMetadata("jvav.block.entry", nullptr);
+                if (!target) continue;
+                for (auto* user : op.users()) {
+                    auto* load = llvm::dyn_cast<llvm::LoadInst>(user);
+                    if (!load || !load->isSimple()) continue;
+                    for (auto* use : llvm::make_early_inc_range(load->users())) {
+                        auto* call = llvm::dyn_cast<llvm::CallInst>(use);
+                        if (!call || call->getCalledOperand() != load || call->getFunctionType() != target->getFunctionType()) continue;
+                        if (call->getArgOperand(0) == &op) call->setCalledFunction(target);
+                    }
+                }
+            }
+        }
+
         bool borrows_object(const llvm::Value* value, const llvm::Argument* receiver) {
             if (value == receiver || class_source(value)) return true;
             // view and ref can receive the address of a handle.
@@ -159,8 +183,20 @@ namespace mamba::codegen {
             const auto* base = llvm::dyn_cast<llvm::ConstantInt>(field.getOperand(1));
             const auto* index = llvm::dyn_cast<llvm::ConstantInt>(field.getOperand(2));
             if (!base || !base->isZero() || !index || index->getZExtValue() < class_header_fields) return false;
-            for (const auto* user : field.users()) {
+            for (const auto& use : field.uses()) {
+                const auto* user = use.getUser();
                 if (llvm::isa<llvm::LoadInst>(user)) continue;
+                // A stateless allocator still receives its empty slot by address.
+                // Only trust a visible body which never uses the parameter.
+                if (const auto* call = llvm::dyn_cast<llvm::CallInst>(user)) {
+                    const auto* callee = call->getCalledFunction();
+                    const auto* type = llvm::dyn_cast<llvm::StructType>(field.getResultElementType());
+                    if (!type || type->getNumElements() || !callee || callee->isDeclaration() || callee->isInterposable() ||
+                        call->hasOperandBundles() || !call->isArgOperand(&use)) return false;
+                    const auto parameter = call->getArgOperandNo(&use);
+                    if (parameter >= callee->arg_size() || !callee->getArg(parameter)->use_empty()) return false;
+                    continue;
+                }
                 const auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
                 if (!store || store->getValueOperand() == &field) return false;
             }
@@ -275,6 +311,10 @@ namespace mamba::codegen {
             promote_handles(function);
             expose_borrows(function, receiver);
             for (const auto* user : receiver->users()) {
+                if (object.preserve_offsets) {
+                    const auto* call = llvm::dyn_cast<llvm::CallInst>(user);
+                    if (call && borrows_locally(*call, *receiver)) continue;
+                }
                 const auto* field = llvm::dyn_cast<llvm::GetElementPtrInst>(user);
                 if (!field || !private_field(*field, object.storage)) return false;
             }
@@ -315,7 +355,7 @@ namespace mamba::codegen {
                 } else return use_kind::escaped;
             }
             if (borrowed) {
-                if (destination || returned || object.destructor || object.hierarchy || !object.children->isZero()) return use_kind::escaped;
+                if (destination || returned || object.hierarchy) return use_kind::escaped;
                 object.preserve_offsets = true;
                 return use_kind::local;
             }
@@ -517,7 +557,7 @@ namespace mamba::codegen {
             // Empty instances still need distinct addresses for identity tests.
             if (!size) type = llvm::Type::getInt8Ty(object.value->getContext());
             auto alignment = layout.getPrefTypeAlign(type);
-            if (object.hierarchy) alignment = std::max(alignment, layout.getPointerABIAlignment(0));
+            if (object.hierarchy || (object.destructor && object.preserve_offsets)) alignment = std::max(alignment, layout.getPointerABIAlignment(0));
             const auto bytes = llvm::alignTo(std::max<std::uint64_t>(1, size), alignment);
             if (bytes > stack_budget - used) return nullptr;
             used += bytes;
@@ -526,6 +566,27 @@ namespace mamba::codegen {
             auto* slot = builder.CreateAlloca(type, nullptr, "local.object");
             slot->setAlignment(alignment);
             return slot;
+        }
+
+        // A local iterator can own the collection it traverses. The stack
+        // slot is reused across loop iterations, so clear the owned prefix
+        // at each construction, including paths with a throwing initializer.
+        void manage_child_slots(object_site object, llvm::Value* slot, llvm::ArrayRef<llvm::CallInst*> drops) {
+            llvm::IRBuilder<> init(object.value);
+            auto* type = object.payload();
+            const auto first = object.preserve_offsets ? class_header_fields : 0u;
+            const auto count = static_cast<unsigned>(object.children->getZExtValue());
+            auto* null = llvm::ConstantPointerNull::get(init.getPtrTy());
+            for (unsigned i = 0; i < count; ++i)
+                init.CreateAlignedStore(null, init.CreateStructGEP(type, slot, first + i), llvm::Align(1));
+            auto release = object.value->getModule()->getOrInsertFunction("std.detail.native.release", init.getVoidTy(), init.getPtrTy());
+            for (auto* drop : drops) {
+                llvm::IRBuilder<> cleanup(drop);
+                for (unsigned i = count; i != 0; --i) {
+                    auto* field = cleanup.CreateStructGEP(type, slot, first + i - 1);
+                    cleanup.CreateCall(release, {cleanup.CreateAlignedLoad(init.getPtrTy(), field, llvm::Align(1))});
+                }
+            }
         }
 
         class class_promotion {
@@ -822,18 +883,29 @@ namespace mamba::codegen {
             }
 
         public:
-            void run(llvm::SmallVectorImpl<object_site>& sites, bool group_arrays) {
+            void run(llvm::SmallVectorImpl<object_site>& sites, bool group_arrays, bool promote_children) {
                 llvm::SmallVector<object_site> locals;
                 follow_returns(sites, locals, group_arrays);
                 llvm::DenseMap<llvm::Function*, std::uint64_t> used;
                 for (auto object : locals) {
                     llvm::SmallVector<llvm::CallInst*> drops;
-                    if ((object.destructor || object.preserve_offsets) && !trace_owner(object, use_kind::local, drops)) continue;
+                    const bool owns_fields = !object.children->isZero();
+                    const bool stack_children = owns_fields && promote_children && !object.destructor && !object.hierarchy && object.children->getZExtValue() <= 8 &&
+                        !(object.storage->isPacked() && object.preserve_offsets);
+                    if (owns_fields && object.preserve_offsets && !stack_children) continue;
+                    // The container borrow pass uses the empty handle-vector
+                    // factory to prove ownership of individual element slots.
+                    if (object.destructor && object.preserve_offsets && (!group_arrays || object.storage->isPacked() ||
+                        object.value->getCalledFunction()->hasFnAttribute("jvav.vector.empty"))) continue;
+                    if ((object.destructor || object.preserve_offsets || stack_children) && !trace_owner(object, use_kind::local, drops)) continue;
                     if (object.destructor && !private_destructor(object)) continue;
-                    if (object.children->isZero()) {
+                    if (!owns_fields || stack_children) {
                         if (auto* slot = allocate_slot(object, used[object.value->getFunction()])) {
+                            if (stack_children) manage_child_slots(object, slot, drops);
                             if (object.destructor) {
-                                auto* destructor = local_destructor(object);
+                                // Forwarded borrows use normal field offsets, so the
+                                // checked destructor can use its original receiver.
+                                auto* destructor = object.preserve_offsets ? object.destructor : local_destructor(object);
                                 for (auto* drop : drops)
                                     llvm::IRBuilder<>(drop).CreateCall(destructor, {slot})->setCallingConv(destructor->getCallingConv());
                             }
@@ -841,12 +913,12 @@ namespace mamba::codegen {
                             continue;
                         }
                     }
-                    if (object.destructor || object.hierarchy) continue;
+                    if (object.destructor || object.hierarchy || (owns_fields && object.preserve_offsets)) continue;
                     // The shared unique-heap factory variant returns a packed
                     // payload. It cannot also serve callers needing ABI offsets.
                     if (object.preserve_offsets) {
                         if (factories.contains(object.value->getCalledFunction())) continue;
-                    } else if (!trace_owner(object, use_kind::local, drops)) continue;
+                    } else if (!stack_children && !trace_owner(object, use_kind::local, drops)) continue;
                     const unique_layout layout(object);
                     for (auto* drop : drops) layout.destroy(*drop);
                     replace_allocation(object, nullptr);
@@ -883,11 +955,14 @@ namespace mamba::codegen {
         target.setMetadata(virtual_method, llvm::MDNode::get(target.getContext(), llvm::ConstantAsMetadata::get(index)));
     }
 
-    void promote_local_classes(llvm::Module& module, bool group_arrays) {
+    void promote_local_classes(llvm::Module& module, bool group_arrays, bool promote_children) {
         llvm::SmallVector<llvm::CallInst*> instances;
         llvm::SmallVector<llvm::LoadInst*> methods;
-        for (auto& function : module)
-            if (!function.isDeclaration()) resolve_virtual_methods(function, instances, methods);
+        for (auto& function : module) {
+            if (function.isDeclaration()) continue;
+            if (group_arrays && enabled(function)) resolve_block_entries(function);
+            resolve_virtual_methods(function, instances, methods);
+        }
         // Keep method markers until all callers have had a chance to inline a
         // small forwarding body, independent of definition order.
         for (auto* load : methods) {
@@ -919,7 +994,7 @@ namespace mamba::codegen {
                 else call->setMetadata(class_layout, nullptr);
             }
         }
-        class_promotion{}.run(sites, group_arrays);
+        class_promotion{}.run(sites, group_arrays, promote_children);
         for (auto name : { "std.detail.native.new_shared_class", "std.detail.native.new_finalizable_class", "std.detail.native.retain", "std.detail.native.release" }) {
             auto* helper = module.getFunction(name);
             if (helper && helper->isDeclaration() && helper->use_empty()) helper->eraseFromParent();

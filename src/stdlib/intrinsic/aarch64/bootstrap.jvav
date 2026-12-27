@@ -1,0 +1,77 @@
+namespace std.intrinsic.aarch64
+
+/** Darwin's scalar calling convention for the single-threaded bootstrap runtime.
+ * Word slots use fixed offsets from SP. x9, x10 and x11 are scratch
+ * registers and no scratch value lives across a call. */
+architecture aarch64_bootstrap : aarch64_darwin {
+    // The file reader has a 16 KiB local buffer. Touch each page as the
+    // stack grows, keeping the frame record and the normal end_frame hook.
+    fun bootstrap_frame(bytes: uint32) {
+        assert(bytes % 16 == 0 && bytes <= 32768)
+        begin_frame(0, 0)
+        for (var i: uint32 = 0; i < bytes / 4096; i += 1) {
+            emit<uint32>(0xd14007ff) // sub sp, sp, #1, lsl #12
+            store_scalar(31, 31, 0, 64, 0)
+        }
+        if (bytes % 4096 != 0) emit<uint32>(0xd10003ff | ((bytes % 4096) << 10))
+    }
+
+    fun stack_address(reg: uint32, offset: uint32) {
+        assert(offset < 32768)
+        emit<uint32>(0x910003e0 | ((offset % 4096) << 10) | reg)
+        if (offset >= 4096) emit<uint32>(0x91400000 | ((offset / 4096) << 10) | (reg << 5) | reg)
+    }
+
+    fun literal_word(reg: uint32, low: uint32, high: uint32) {
+        emit<uint32>(0xd2800000 | ((low & 65535) << 5) | reg)
+        if (low >> 16 != 0) emit<uint32>(0xf2a00000 | ((low >> 16) << 5) | reg)
+        if ((high & 65535) != 0) emit<uint32>(0xf2c00000 | ((high & 65535) << 5) | reg)
+        if (high >> 16 != 0) emit<uint32>(0xf2e00000 | ((high >> 16) << 5) | reg)
+    }
+
+    // x16 selects the operation. On failure Darwin returns errno with
+    // carry set. Jvav exposes a negative result on both POSIX targets.
+    fun darwin_syscall() {
+        emit<uint32>(0xd4001001)
+        emit<uint32>(0xda803400)
+    }
+
+    fun signed_word() { emit<uint32>(0x93407d29) } // sxtw x9, w9
+    fun unsigned_word() { emit<uint32>(0x2a0903e9) } // mov w9, w9
+
+    fun choose_word() {
+        emit<uint32>(0x7100013f) // cmp w9, #0
+        emit<uint32>(0x9a8b1149) // csel x9, x10, x11, ne
+    }
+
+    fun compare_words(wide: uint32, condition: uint32) {
+        assert(wide <= 1 && condition < 14)
+        emit<uint32>((wide << 31) | 0x6b0a013f) // cmp r9, r10
+        emit<uint32>(0x1a9f07e9 | ((condition ^ 1) << 12)) // cset w9, condition
+    }
+
+    fun index_address(scale: uint32) {
+        assert(scale <= 4)
+        emit<uint32>(0x8b0a0129 | (scale << 10)) // add x9, x9, x10, lsl #scale
+    }
+
+    fun word_add(wide: uint32) { emit<uint32>((wide << 31) | 0x0b0a0129) }
+    fun word_sub(wide: uint32) { emit<uint32>((wide << 31) | 0x4b0a0129) }
+    fun word_mul(wide: uint32) { emit<uint32>((wide << 31) | 0x1b0a7d29) }
+    fun word_and(wide: uint32) { emit<uint32>((wide << 31) | 0x0a0a0129) }
+    fun word_or(wide: uint32) { emit<uint32>((wide << 31) | 0x2a0a0129) }
+    fun word_xor(wide: uint32) { emit<uint32>((wide << 31) | 0x4a0a0129) }
+    fun word_shl(wide: uint32) { emit<uint32>((wide << 31) | 0x1aca2129) }
+    fun word_lshr(wide: uint32) { emit<uint32>((wide << 31) | 0x1aca2529) }
+    fun word_ashr(wide: uint32) { emit<uint32>((wide << 31) | 0x1aca2929) }
+    fun word_udiv(wide: uint32) { emit<uint32>((wide << 31) | 0x1aca0929) }
+    fun word_sdiv(wide: uint32) { emit<uint32>((wide << 31) | 0x1aca0d29) }
+    fun word_urem(wide: uint32) {
+        emit<uint32>((wide << 31) | 0x1aca092b) // udiv r11, r9, r10
+        emit<uint32>((wide << 31) | 0x1b0aa569) // msub r9, r11, r10, r9
+    }
+    fun word_srem(wide: uint32) {
+        emit<uint32>((wide << 31) | 0x1aca0d2b)
+        emit<uint32>((wide << 31) | 0x1b0aa569)
+    }
+}

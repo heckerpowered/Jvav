@@ -153,6 +153,12 @@ namespace mamba::detail {
                 auto root = statement;
                 if (const auto* expr = std::get_if<expression_statement>(&value)) root = expr->expression;
                 if (const auto* decl = std::get_if<variable_declaration>(&value)) root = decl->initializer;
+                root = ungroup(root);
+                if (const auto* op = std::get_if<binary_expression>(&nodes[root.index].value); op && op->operation == coalesce) {
+                    const auto* fallback = std::get_if<control_expression>(&nodes[ungroup(op->right).index].value);
+                    if (fallback && fallback->kind == control_kind::transfer)
+                        mark(op->left, root, statement, statement.index + 1, end);
+                }
                 if (const auto* op = std::get_if<unary_expression>(&nodes[root.index].value); op && op->operation == unwrap)
                     mark(op->operand, root, statement, statement.index + 1, end);
             }
@@ -173,7 +179,8 @@ namespace mamba::detail {
                         if (op->operation == ampersand) expose(op->operand);
                         if (op->operation == unwrap) can_narrow = true;
                     }
-                    if (const auto* op = std::get_if<binary_expression>(&value); op && (op->operation == double_ampersand || op->operation == double_pipe))
+                    if (const auto* op = std::get_if<binary_expression>(&value); op &&
+                        (op->operation == double_ampersand || op->operation == double_pipe || op->operation == coalesce))
                         can_narrow = true;
                     if (std::holds_alternative<if_statement>(value) || std::holds_alternative<match_statement>(value)) can_narrow = true;
                     if (const auto* decl = std::get_if<variable_declaration>(&value); decl && decl->explicit_alias) expose(decl->initializer);

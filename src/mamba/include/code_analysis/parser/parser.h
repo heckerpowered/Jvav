@@ -8,10 +8,32 @@
 namespace mamba {
     enum class diagnostic_severity { error, warning };
 
+    // Catalog offsets identify a message within this compiler build. They
+    // are independent of the selected language and never sent over the wire.
+    struct diagnostic_reason {
+        std::size_t offset = std::string_view::npos;
+
+        template<std::size_t N>
+        constexpr bool operator==(message_id<N> id) const { return offset == id.first; }
+    };
+
     struct syntax_diagnostic {
         source_span span;
-        std::string_view message; // Borrows the language pack held by parse_result.
+        std::string_view message; // Borrows the language pack or the formatted message below.
         diagnostic_severity severity = diagnostic_severity::error;
+        // Recovery usually inserts before trivia preceding the underlined token.
+        struct expected_token {
+            token_kind kind;
+            source_span edit;
+            token_kind alternative = token_kind::bad_token;
+            bool accepts_newline = false;
+        };
+        struct misplaced_argument { source_span first_label; };
+        enum class correction { duplicate_modifier, character_unit, character16, character32, arrow, binding_in, empty_match };
+        using repair = std::variant<std::monostate, expected_token, correction, misplaced_argument>;
+        repair fix{};
+        diagnostic_reason reason{};
+        std::shared_ptr<const std::string> formatted{};
     };
 
     struct parse_result {
@@ -25,6 +47,18 @@ namespace mamba {
         // Scalar ranges and contracts store evaluated bounds instead of
         // expression nodes. Keep the source names for editor requests.
         std::vector<qualified_name_expression> integer_bound_names;
+
+        template<std::size_t N, class... Args>
+        [[nodiscard]] syntax_diagnostic diagnostic(source_span span, message_id<N> id, const Args&... args) const {
+            syntax_diagnostic result{span, {}};
+            result.reason = {id.first};
+            if constexpr (!N) result.message = language(id);
+            else {
+                result.formatted = std::make_shared<const std::string>(language(id, args...));
+                result.message = *result.formatted;
+            }
+            return result;
+        }
 
         void warn_reserved_identifier(const token& identifier);
         [[nodiscard]] bool has_errors() const;

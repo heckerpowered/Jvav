@@ -1,4 +1,5 @@
 #include <code_analysis/binding/operators.h>
+#include <code_analysis/binding/namespaces.h>
 
 namespace mamba::detail {
     using enum token_kind;
@@ -11,7 +12,7 @@ namespace mamba::detail {
         if (is_text(from) && text_view(from) == to) return implicit_conversion::borrow_text;
         if (is_pointer(to) && (from == null_pointer ||
             (is_pointer(from) && !(qualifiers(from) & ~qualifiers(to)) &&
-             (pointee(to) == pointee(from) || (pointee(to) == void_type && pointee(from) != object_type))))) return implicit_conversion::identity;
+             (compatible_storage_element(pointee(from), pointee(to)) || (pointee(to) == void_type && pointee(from) != object_type))))) return implicit_conversion::identity;
         if (from == single && to == real) return implicit_conversion::float_to_double;
         if (is_integer(from) && to == single && integer_width(from) <= 24u + !is_unsigned_integer(from)) return implicit_conversion::integer_to_float;
         if (is_integer(from) && to == real && integer_width(from) <= 53u + !is_unsigned_integer(from)) return implicit_conversion::integer_to_double;
@@ -21,6 +22,18 @@ namespace mamba::detail {
             if (integer_width(from) + sign_bit <= integer_width(to)) return implicit_conversion::integer_width_change;
         }
         return std::nullopt;
+    }
+
+    std::optional<implicit_conversion> value_conversion(const declaration_index& types, type_symbol from, type_symbol to) {
+        if (from != to && is_struct_type(from) && is_struct_type(to)) {
+            // Only the compiler-checked span layout can reuse its pointer
+            // and length. Qualifiers follow the ordinary pointer rules.
+            const auto src = types.span_pointer(from);
+            const auto dst = types.span_pointer(to);
+            if (src != error && dst != error && is_byte_storage(pointee(src)) && is_byte_storage(pointee(dst)) && conversion_to(src, dst))
+                return implicit_conversion::byte_span;
+        }
+        return conversion_to(from, to);
     }
 
     std::optional<bound_operator> bind_unary(token_kind operation, type_symbol operand) noexcept {

@@ -5,6 +5,71 @@
 #include <functional>
 
 namespace mamba::detail {
+    // A val fixes the handle, but aliases can change elements after initialization.
+    // Keep length facts separately from the initializer's element values.
+    inline bool mutable_contents(const declaration_index& declarations, type_symbol type) {
+        type = optional_base(type);
+        while (is_array_type(type)) {
+            type = optional_base(element_type(type));
+            if (scalar_array_element(type)) return true;
+        }
+        return declarations.has_mutable_fields(type);
+    }
+
+    // A returned span or record of spans can borrow its input storage.
+    inline bool span_view(const declaration_index& declarations, type_symbol type) {
+        if (!is_struct_type(type) || !declarations.contains_pointer(type)) return false;
+        if (declarations.span_pointer(type) != type_symbol::error) return true;
+        const auto& record = declarations.native_definition(type);
+        if (record.base != type_symbol::error || record.fields.empty()) return false;
+        bool has_span = false;
+        for (std::size_t i = 0; i < record.fields.size(); ++i) {
+            const auto field = record.storage_type(i);
+            if (!declarations.contains_pointer(field)) continue;
+            if (!span_view(declarations, field)) return false;
+            has_span = true;
+        }
+        return has_span;
+    }
+
+    // A val field keeps its original handle as long as the containing object
+    // lives. A writable field or a computed result needs its own retained handle.
+    inline std::optional<symbol_id> span_storage_owner(const compilation_context& context, const function_body& file, node_id node) {
+        for (;;) {
+            const auto& syntax = file.syntax.tree[node].value;
+            if (const auto* group = std::get_if<parenthesized_expression>(&syntax)) {
+                node = group->expression;
+                continue;
+            }
+            if (std::holds_alternative<name_expression>(syntax)) {
+                const auto id = file.symbol_for(node);
+                if (!id) return {};
+                // A view of a materialized constant borrows a temporary, even for a global name.
+                const auto& binding = context[*id].value;
+                if (const auto* param = std::get_if<parameter_symbol>(&binding); param && param->requires_constant) return {};
+                if (const auto* var = std::get_if<variable_symbol>(&binding)) {
+                    const auto& tree = context.files[id->file_index].syntax.tree;
+                    const auto* decl = std::get_if<variable_declaration>(&tree[var->declaration].value);
+                    if (decl && decl->requires_constant) return {};
+                }
+                return id;
+            }
+            const auto* member = std::get_if<unary_expression>(&syntax);
+            if (member && (member->operation == token_kind::unwrap || member->operation == token_kind::safe_unwrap)) {
+                node = member->operand;
+                continue;
+            }
+            const auto* value = file.expression_for(node);
+            if (!value || !value->operation || value->operation->operation != token_kind::dot) return {};
+            const auto& field = *value->operation;
+            if (!is_class_type(field.operand_type) ||
+                context.declarations.native_definition(field.operand_type).access.at(field.field_index) != field_access::val) return {};
+            if (std::holds_alternative<qualified_name_expression>(syntax)) return file.symbol_for(node);
+            if (!member) return {};
+            node = member->operand;
+        }
+    }
+
     // Only a loan or a transfer involving local storage needs to distinguish
     // global variables. Symbol indices are dense and stable during these passes.
     class global_variables {

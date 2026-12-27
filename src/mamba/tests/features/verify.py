@@ -12,7 +12,7 @@ def verify(compiler, directory, suite, optimization):
     count = 0
     failures = 0
 
-    def check(source, status, output, message):
+    def check(source, status, output, message, stdin=None):
         nonlocal count, failures
         count += 1
         files = []
@@ -34,15 +34,15 @@ def verify(compiler, directory, suite, optimization):
                 exe = directory / "program"
                 libraries = ["-ldl"] if sys.platform == "linux" else []
                 subprocess.run(["cc", obj, *libraries, "-o", exe], check=True, timeout=30)
-                result = subprocess.run([exe], capture_output=True, text=True, timeout=15)
+                result = subprocess.run([exe], input=stdin, capture_output=True, text=True, timeout=15)
                 if result.returncode == status and result.stdout == output and not result.stderr:
                     return
         failures += 1
         print(f"{suite} #{count} expected {expected}, got {result.returncode}\n"
               f"{result.stdout}{result.stderr}\n{source}", flush=True)
 
-    def run(source, status=0, output=""):
-        check(source, status, output, None)
+    def run(source, status=0, output="", *, stdin=None):
+        check(source, status, output, None, stdin)
 
     def reject(source, message=""):
         check(source, None, None, message)

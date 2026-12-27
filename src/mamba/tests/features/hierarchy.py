@@ -951,3 +951,40 @@ fun main(): int {
     return Scale.f<int>(true) + Scale.f<bool>(1, false)
 }
 """, status=42)
+
+    run(r"""
+var drops = 0
+class Payload(val n: int) {
+    ~Payload() { drops += 1 }
+}
+class Base {
+    val marker = 87943
+    val child = Payload(41)
+    mut var label: string = "base"
+    mut var extra: Payload? = null
+    virtual fun value(): int = this.child.n
+}
+class Derived<T>(val data: T) : Base() {
+    override fun value(): int = super.value() + 1
+}
+
+fun exercise(): int {
+    val item: Base = Derived<int>(3)
+    if (item.marker != 87943 || item.label != "base" || item.extra != null) return 1
+    item.label = "set"
+    item.extra = Payload(2)
+    if (item.value() != 42 || item.extra!!.n != 2 || item.label != "set") return 2
+    val plain = Base()
+    if (plain.value() != 41 || plain.extra != null || plain.label != "base") return 3
+    return 0
+}
+
+fun main(): int {
+    for (var i = 0; i < 40; i += 1) {
+        val result = exercise()
+        if (result != 0) return result
+        if (drops != (i + 1) * 3) return 4
+    }
+    return 0
+}
+""")

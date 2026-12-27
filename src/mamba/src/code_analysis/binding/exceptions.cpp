@@ -1,5 +1,6 @@
 #include <code_analysis/binding/exceptions.h>
 #include <code_analysis/binding/construction.h>
+#include <code_analysis/binding/value_sources.h>
 #include <code_analysis/flow/closures.h>
 #include <messages.h>
 
@@ -13,7 +14,7 @@
 
 namespace mamba {
     exception_range exception_pattern(const compilation_context& context, const compilation_unit_result& file, std::optional<node_id> pattern) {
-        if (!pattern) return { 1, std::numeric_limits<std::int32_t>::max() };
+        if (catches_all(file, pattern)) return { 1, import_failure_code };
         const auto* expr = file.expression_for(*pattern);
         if (!expr || !is_enum_type(expr->type)) return { 1, 0 };
         const auto& type = context.declarations.definition(expr->type);
@@ -34,6 +35,27 @@ namespace mamba {
         const auto& type = context.declarations.definition(value.type);
         return type.name + "." + type.members.at(value.ordinal);
     }
+
+    std::string exception_text(const compilation_context& context, exception_value value, exception_property property) {
+        if (property == exception_property::name) return exception_name(context, value);
+        if (value.type == type_symbol::void_type)
+            return property == exception_property::type_name ? "exception" : exception_name(context, value);
+        const auto& type = context.declarations.definition(value.type);
+        return property == exception_property::type_name ? type.name : type.members.at(value.ordinal);
+    }
+
+    std::optional<exception_value> decode_exception(const compilation_context& context, std::int32_t code) {
+        for (auto value : { import_failure, empty_optional, bad_cast })
+            if (exception_code(context, value) == code) return value;
+        const auto& enums = context.declarations.enums;
+        for (std::size_t i = 0; i < enums.size(); ++i) {
+            if (code < enums[i].first_exception) break;
+            const auto ordinal = code - enums[i].first_exception;
+            if (static_cast<std::size_t>(ordinal) < enums[i].members.size())
+                return exception_value{ static_cast<type_symbol>(first_enum_type + i), ordinal };
+        }
+        return {};
+    }
 }
 
 namespace mamba::detail {
@@ -42,12 +64,14 @@ namespace mamba::detail {
         // keep growing, so cache only IDs and always read their live effects.
         class coroutine_producers {
             const compilation_context& context;
+            std::optional<std::span<const symbol_id>> indexed;
             std::optional<std::vector<symbol_id>> ids;
 
         public:
-            explicit coroutine_producers(const compilation_context& context) : context(context) {}
+            explicit coroutine_producers(const compilation_context& context, std::optional<std::span<const symbol_id>> indexed = {}) : context(context), indexed(indexed) {}
 
             std::span<const symbol_id> all() {
+                if (indexed) return *indexed;
                 if (!ids) {
                     ids.emplace();
                     for (const auto& [name, id] : context.functions)
@@ -69,6 +93,23 @@ namespace mamba::detail {
             const compilation_unit_result& file;
             coroutine_producers& producers;
             exception_dependencies* dependencies;
+            std::optional<type_symbol> allocation_error;
+
+            // A handler can be reached from several throwing blocks. Remember
+            // only the values left after all preceding handlers have matched.
+            mutable std::unordered_map<std::size_t, exception_set> caught;
+            mutable std::size_t changes = 0;
+
+            bool match(std::optional<node_id> pattern, exception_set& raised) const {
+                const auto range = exception_pattern(context, file, pattern);
+                const auto* input = pattern ? file.expression_for(*pattern) : nullptr;
+                auto* values = input && input->type == type_symbol::exception_type ? &caught[pattern->index] : nullptr;
+                return std::erase_if(raised, [&](auto value) {
+                    if (!range.contains(exception_code(context, value))) return false;
+                    if (values && values->insert(value).second) ++changes;
+                    return true;
+                }) != 0;
+            }
 
             void include_call(symbol_id id, exception_set& result) const {
                 if (dependencies) dependencies->callees.push_back(id);
@@ -77,27 +118,137 @@ namespace mamba::detail {
             }
 
         public:
-            exception_analysis(const compilation_context& context, const compilation_unit_result& file, coroutine_producers& producers, exception_dependencies* dependencies = nullptr)
-                : context(context), file(file), producers(producers), dependencies(dependencies) {}
+            exception_analysis(const compilation_context& context, const compilation_unit_result& file, coroutine_producers& producers, exception_dependencies* dependencies = nullptr, evaluation_policy evaluation = evaluation_policy::ordinary)
+                : context(context), file(file), producers(producers), dependencies(dependencies),
+                  allocation_error(evaluation == evaluation_policy::immediate ? std::nullopt : context.allocation_error) {}
+
+            void include_transfer(const bound_expression& value, const syntax_value& syntax, exception_set& result) const {
+                const auto effects = transfer_operations(context, value, syntax);
+                if (allocation_error && effects.allocates) result.insert({ *allocation_error, 0 });
+                for (const auto id : effects.calls) include_call(id, result);
+            }
 
             void include_result_copy(type_symbol type, exception_set& result) const {
                 const bound_expression copy{ .type = type, .transfer = value_transfer::copy };
-                for (const auto id : transfer_operations(context, copy, name_expression{}).calls) include_call(id, result);
+                include_transfer(copy, name_expression{}, result);
             }
 
             void thrown(node_id node, exception_set& result) const {
                 const auto* exception = file.expression_for(node);
-                if (!exception || !is_enum_type(exception->type)) return;
+                if (!exception) return;
+                if (exception->type == type_symbol::exception_type) {
+                    while (true) {
+                        const auto& syntax = file.syntax.tree[node].value;
+                        if (std::holds_alternative<caught_value>(syntax)) {
+                            const auto& sources = caught.contains(node.index) ? caught : file.evaluated.caught_exceptions;
+                            if (const auto it = sources.find(node.index); it != sources.end()) {
+                                result.insert(it->second.begin(), it->second.end());
+                                return;
+                            }
+                            break;
+                        }
+                        if (const auto* group = std::get_if<parenthesized_expression>(&syntax)) {
+                            node = group->expression;
+                            continue;
+                        }
+                        const auto id = file.symbol_for(node);
+                        if (!id || id->file_index != file.scope.file_index) break;
+                        const auto* local = std::get_if<variable_symbol>(&context[*id].value);
+                        if (!local || !local->read_only || local->reassigned) break;
+                        const auto* decl = std::get_if<variable_declaration>(&file.syntax.tree[local->declaration].value);
+                        if (!decl || decl->initializer.index >= node.index) break;
+                        node = decl->initializer;
+                    }
+                    // A parameter or mutable slot may contain any exception.
+                    for_each_exception(context, [&](auto value) { result.insert(value); });
+                    return;
+                }
+                if (!is_enum_type(exception->type)) return;
                 if (const auto* ordinal = std::get_if<std::int32_t>(&exception->constant)) result.insert({ exception->type, *ordinal });
                 else for (std::size_t i = 0; i < context.declarations.definition(exception->type).members.size(); ++i)
                     result.insert({ exception->type, static_cast<std::int32_t>(i) });
+            }
+
+            // Only a replaceable owner needs a retained borrow-list entry.
+            bool stable_owner(std::optional<symbol_id> id) const {
+                if (!id) return false;
+                const auto& binding = context[*id].value;
+                if (const auto* param = std::get_if<parameter_symbol>(&binding))
+                    return param->borrowed_handle() || (is_array_type(param->type) && !param->by_address());
+                const auto* var = std::get_if<variable_symbol>(&binding);
+                if (!var || var->reassigned) return false;
+                if (var->read_only) return true;
+                const auto& tree = context.files[id->file_index].syntax.tree;
+                return !std::ranges::contains(std::get<compilation_unit>(tree[tree.root].value).members, var->declaration.index, &node_id::index);
+            }
+
+            bool pins_owner(node_id node, bool raw) const {
+                while (const auto* group = std::get_if<parenthesized_expression>(&file.syntax.tree[node].value)) node = group->expression;
+                const auto* value = file.expression_for(node);
+                if (!value) return false;
+                if (raw) return (is_class_type(value->type) || is_array_type(value->type)) &&
+                    (!std::holds_alternative<name_expression>(file.syntax.tree[node].value) || !stable_owner(file.symbol_for(node)));
+                if (const auto* item = std::get_if<subscript_expression>(&file.syntax.tree[node].value))
+                    return pins_owner(item->array, true);
+                if (!value->operation || value->operation->operation != token_kind::dot || !is_class_type(value->operation->operand_type)) return false;
+                if (const auto* field = std::get_if<unary_expression>(&file.syntax.tree[node].value)) return pins_owner(field->operand, true);
+                return !stable_owner(file.symbol_for(node));
+            }
+
+            void include_allocation(node_id node, const syntax_value& value, const bound_expression& bound, exception_set& result) const {
+                const auto error = *allocation_error;
+                const auto* call = std::get_if<call_expression>(&value);
+                if (bound.conversion == implicit_conversion::interface_wrap && !is_class_type(bound.type) &&
+                    (!context.declarations.inline_erased(bound.type) || context.declarations.polymorphic_base(bound.type))) result.insert({ error, 0 });
+                if (const auto* unary = std::get_if<unary_expression>(&value); unary && unary->operation == token_kind::ampersand && pins_owner(unary->operand, false))
+                    result.insert({ error, 0 });
+                if (call && (call->instruction == instruction_kind::object_address || call->instruction == instruction_kind::span_array) &&
+                    call->arguments.size() == 1 && pins_owner(call->arguments.front(), true)) result.insert({ error, 0 });
+                if (call && detail::span_view(context.declarations, bound.type)) {
+                    for (auto arg : call->arguments) {
+                        const auto* input = file.expression_for(arg);
+                        if (input && (is_array_type(input->type) || is_class_type(input->type)) && !stable_owner(detail::span_storage_owner(context, file, arg)))
+                            result.insert({ error, 0 });
+                    }
+                }
+                if (is_class_type(bound.type) && call && !call->base_init) {
+                    // Constructors normally allocate in their synthesized body. An indirect
+                    // primary field needs its final address before argument evaluation.
+                    const auto id = file.symbol_for(node);
+                    if (!id) result.insert({ error, 0 });
+                    else if (std::holds_alternative<function_symbol>(context[*id].value)) {
+                        const auto& ctor = context.function_syntax(*id);
+                        if (ctor.constructor != constructor_kind::none && std::ranges::any_of(ctor.parameters, [&](const auto& parameter) {
+                            return parameter.primary_field && context.declarations.indirect_result(context.declarations.native_definition(bound.type).storage_type(*parameter.primary_field));
+                        })) result.insert({ error, 0 });
+                    }
+                    return;
+                }
+                if (is_array_type(bound.type)) {
+                    // A consteval body uses compiler storage. Returning a dynamic
+                    // array still materializes a fresh owner at the runtime call.
+                    const auto id = call ? file.symbol_for(node) : std::nullopt;
+                    if (std::holds_alternative<array_expression>(value) || std::holds_alternative<constant_array>(bound.constant) ||
+                        (id && std::holds_alternative<function_symbol>(context[*id].value) && context.function_syntax(*id).evaluation == evaluation_policy::immediate)) {
+                        result.insert({ error, 0 });
+                        return;
+                    }
+                }
+                if (!std::holds_alternative<std::monostate>(bound.constant)) return;
+                const bool concatenate = bound.operation && bound.operation->operation == token_kind::plus && is_text(bound.operation->operand_type);
+                const bool copy_view = call && call->instruction == instruction_kind::text_construct && !is_string_view(bound.type) &&
+                    !call->arguments.empty() && file.expression_for(call->arguments.front()) && is_string_view(file.expression_for(call->arguments.front())->type);
+                if (concatenate || copy_view || (call && call->instruction == instruction_kind::array_construct)) {
+                    result.insert({ error, 0 });
+                    result.insert({ error, 1 });
+                }
             }
 
             void operation(node_id node, const syntax_value& value, const bound_expression* bound, exception_set& result) const {
                 const auto* call = std::get_if<call_expression>(&value);
                 if (bound && (bound->transfer == value_transfer::copy || (bound->transfer == value_transfer::copy_payload && call && !call->checked_conversion) || (call && call->base_copy) || (bound->operation && !bound->operation->checked &&
                     bound->operation->dynamic_target != type_symbol::error)))
-                    for (const auto id : transfer_operations(context, *bound, value).calls) include_call(id, result);
+                    include_transfer(*bound, value, result);
                 if (const auto* op = std::get_if<unary_expression>(&value); op && op->operation == token_kind::await_expression) {
                     if (bound && is_struct_type(bound->type)) include_result_copy(bound->type, result);
                     // Direct calls and immutable locals preserve the producer's
@@ -125,6 +276,7 @@ namespace mamba::detail {
                         }
                     }
                 }
+                if (bound && allocation_error) include_allocation(node, value, *bound, result);
                 if (bound && bound->throws_empty) result.insert(empty_optional);
                 if (bound && bound->throws_bad_cast) result.insert(bad_cast);
                 if (call && !call->checked_conversion) {
@@ -143,7 +295,10 @@ namespace mamba::detail {
                             include_call(context.files[record.file_index].closures.at(record.node_index).function, result);
                     }
                     const auto id = file.symbol_for(node);
-                    if (id && std::holds_alternative<function_symbol>(context[*id].value) && !context.function_syntax(*id).resumable()) include_call(*id, result);
+                    if (id && std::holds_alternative<function_symbol>(context[*id].value)) {
+                        if (!context.function_syntax(*id).resumable()) include_call(*id, result);
+                        else if (allocation_error) result.insert({ *allocation_error, 0 });
+                    }
                 }
             }
 
@@ -154,7 +309,10 @@ namespace mamba::detail {
                     pending.pop_back();
                     const auto& value = file.syntax.tree[node].value;
                     const auto* bound = file.expression_for(node);
-                    if (bound && !std::holds_alternative<std::monostate>(bound->constant)) continue;
+                    if (bound && !std::holds_alternative<std::monostate>(bound->constant)) {
+                        if (allocation_error) include_allocation(node, value, *bound, result);
+                        continue;
+                    }
                     operation(node, value, bound, result);
                     if (const auto* control = std::get_if<control_expression>(&value)) {
                         if (const auto* graph = file.flow_for(node)) collect(*graph, result);
@@ -178,13 +336,27 @@ namespace mamba::detail {
                         exception_set nested;
                         collect(attempt->body, nested);
                         for (const auto& handler : attempt->handlers) {
-                            const auto range = exception_pattern(context, file, handler.pattern);
-                            const auto matched = std::erase_if(nested, [&](auto e) { return range.contains(exception_code(context, e)); });
-                            if (matched) pending.push_back(handler.body);
+                            if (match(handler.pattern, nested)) pending.push_back(handler.body);
                         }
                         result.insert(nested.begin(), nested.end());
                     } else if (const auto* op = std::get_if<binary_expression>(&value)) {
                         pending.push_back(op->left);
+                        if (op->operation == token_kind::coalesce) {
+                            const auto* left = file.expression_for(op->left);
+                            if (left && needs_fallback(left->constant) == false) continue;
+                            // A successful try? always supplies the outer tag,
+                            // even if its payload is itself an empty optional.
+                            auto input = op->left;
+                            while (const auto* group = std::get_if<parenthesized_expression>(&file.syntax.tree[input].value))
+                                input = group->expression;
+                            if (const auto* attempt = std::get_if<try_expression>(&file.syntax.tree[input].value);
+                                attempt && attempt->kind == try_kind::optional) {
+                                if (dependencies) dependencies->filtered = true;
+                                exception_set caught;
+                                collect(attempt->body, caught);
+                                if (caught.empty()) continue;
+                            }
+                        }
                         pending.push_back(op->right);
                     } else if (const auto* op = std::get_if<unary_expression>(&value)) {
                         pending.push_back(op->operand);
@@ -203,7 +375,20 @@ namespace mamba::detail {
                 }
             }
 
+            void save_catches(evaluation_result& evaluation) const {
+                for (const auto& [node, values] : caught) evaluation.caught_exceptions.insert_or_assign(node, values);
+            }
+
             void collect(const control_flow_graph& graph, exception_set& result, control_flow_graph* refined = nullptr) const {
+                // A later predecessor can add values to an already visited rethrow.
+                std::size_t before;
+                do {
+                    before = changes;
+                    walk(graph, result, refined);
+                } while (before != changes);
+            }
+
+            void walk(const control_flow_graph& graph, exception_set& result, control_flow_graph* refined) const {
                 std::vector<bool> reached(graph.blocks.size());
                 std::vector<block_id> pending;
                 auto visit = [&](block_id id) {
@@ -240,8 +425,7 @@ namespace mamba::detail {
                     if (refined) refined->blocks[id.index].handlers.clear();
                     if (dependencies && !block.handlers.empty()) dependencies->filtered = true;
                     for (const auto& handler : block.handlers) {
-                        const auto range = exception_pattern(context, file, handler.pattern);
-                        if (!std::erase_if(raised, [&](auto e) { return range.contains(exception_code(context, e)); })) continue;
+                        if (!match(handler.pattern, raised)) continue;
                         visit(handler.target);
                         if (refined) refined->blocks[id.index].handlers.push_back(handler);
                     }
@@ -270,8 +454,8 @@ namespace mamba::detail {
         return raised;
     }
 
-    static void propagate_exceptions(compilation_context& context, std::size_t worker_count, std::vector<exception_work>& work, std::optional<std::size_t> consumer, std::span<const unsigned char> static_imports = {}, const incremental_analysis* cache = nullptr) {
-        const bool active = std::ranges::any_of(context.files, [](const auto& file) { return file.syntax.has_exception_syntax; });
+    static void propagate_exceptions(compilation_context& context, std::size_t worker_count, std::vector<exception_work>& work, std::optional<std::size_t> consumer, std::span<const unsigned char> static_imports = {}, const incremental_analysis* cache = nullptr, std::optional<std::span<const symbol_id>> resumable = {}) {
+        const bool active = context.allocation_error || std::ranges::any_of(context.files, [](const auto& file) { return file.syntax.has_exception_syntax; });
         // An independent, non-resumable consumer has no external callers,
         // including those through erased coroutine handles. Its callees
         // retain their fixed point. Rebuild its own cycles from empty sets.
@@ -299,6 +483,7 @@ namespace mamba::detail {
             auto& file = context.files[i];
             auto& local = work[i];
             if (!prior) {
+                file.evaluated.caught_exceptions.clear();
                 local.bodies.clear();
                 local.contracts.clear();
                 local.queries.clear();
@@ -306,8 +491,15 @@ namespace mamba::detail {
             if (!static_imports.empty() && static_imports[i] && file.control_flow.empty() && !file.syntax.has_exception_syntax) return;
             for (std::size_t j = prior ? prior->symbols : 0; j < file.symbols.size(); ++j) {
                 auto* fn = std::get_if<function_symbol>(&file.symbols[j].value);
-                if (!fn) continue;
+                if (!fn || fn->indexed_effects) continue;
                 fn->exceptions.clear();
+                if (context.allocation_error) {
+                    const auto* syntax = std::get_if<function_declaration>(&file.syntax.tree[fn->declaration].value);
+                    const auto method = fn->coroutine_method;
+                    if ((syntax && syntax->resumable()) || method == "iterator" || method == "async_iterator" ||
+                        method == "has_next_async" || method == "wait_all" || method == "when_any")
+                        fn->exceptions.insert({ *context.allocation_error, 0 });
+                }
                 if (context.has_dynamic_imports) {
                     const auto* declaration = std::get_if<function_declaration>(&file.syntax.tree[fn->declaration].value);
                     const auto* external = declaration ? declaration->external() : nullptr;
@@ -346,7 +538,7 @@ namespace mamba::detail {
         // Traverse the same graph for dependencies and exceptions. Implicit
         // copies, supplied defaults and synthesized operators may have no
         // call node in the original source range.
-        coroutine_producers producers(context);
+        coroutine_producers producers(context, resumable);
         exception_dependencies edges;
         auto analyze = [&](symbol_id id, dependencies& entry, function_symbol& fn) {
             auto& file = context.files[id.file_index];
@@ -375,9 +567,10 @@ namespace mamba::detail {
                     fn.exceptions.insert(producer.exceptions.begin(), producer.exceptions.end());
                 }
             }
-            exception_analysis analysis(context, file, producers, &edges);
+            exception_analysis analysis(context, file, producers, &edges, context.function_syntax(id).evaluation);
             if (fn.coroutine_method == "result" && is_struct_type(fn.return_type)) analysis.include_result_copy(fn.return_type, fn.exceptions);
             analysis.collect(*file.flow_for(fn.declaration), fn.exceptions);
+            analysis.save_catches(file.evaluated);
             entry.forwards_all = !edges.filtered;
             for (const auto callee : edges.callees) {
                 // All bodies in this revision were enqueued before propagation.
@@ -456,8 +649,10 @@ namespace mamba::detail {
                     // diagnosing every unrelated callback as a native boundary.
                     if (!context.closure_layouts || dispatched[i].contains(index)) continue;
                     file.binding_diagnostics.push_back({ symbol.name_span, language(msg::lambda_throw) });
+                    file.binding_diagnostics.back().detail = binding_diagnostic::function_effect{binding_diagnostic::function_effect::lambda_exceptions, fn->declaration};
                 } else if (declaration.declared_noexcept || !declaration.machine_target.empty()) {
                     file.binding_diagnostics.push_back({ symbol.name_span, language(msg::noexcept_violation, symbol.name, exception_name(context, *fn->exceptions.begin())) });
+                    file.binding_diagnostics.back().detail = binding_diagnostic::function_effect{binding_diagnostic::function_effect::exceptions, fn->declaration};
                 }
             }
             // Only keep exceptional edges that can actually reach a handler.
@@ -471,7 +666,10 @@ namespace mamba::detail {
             if (const auto* graph = file.flow_for(tree.root)) {
                 exception_set escaping;
                 analysis.collect(*graph, escaping);
-                if (!escaping.empty()) file.binding_diagnostics.push_back({ tree[tree.root].span, language(msg::uncaught_exception, exception_name(context, *escaping.begin())) });
+                if (!escaping.empty()) {
+                    file.binding_diagnostics.push_back({ tree[tree.root].span, language(msg::uncaught_exception, exception_name(context, *escaping.begin())) });
+                    file.binding_diagnostics.back().detail = binding_diagnostic::function_effect{binding_diagnostic::function_effect::top_level_exceptions, tree.root};
+                }
             }
             for (const auto node : work[i].queries) {
                 const auto* value = file.expression_for(node);
@@ -491,8 +689,8 @@ namespace mamba::detail {
         propagate_exceptions(context, worker_count, work, {});
     }
 
-    void infer_exceptions(compilation_context& context, incremental_analysis& cache, std::optional<std::size_t> changed) {
+    void infer_exceptions(compilation_context& context, incremental_analysis& cache, std::optional<std::size_t> changed, std::span<const symbol_id> resumable) {
         if (cache.extension) changed = cache.extension->consumer;
-        propagate_exceptions(context, changed ? 1 : 0, cache.exceptions, changed, cache.static_imports, &cache);
+        propagate_exceptions(context, changed ? 1 : 0, cache.exceptions, changed, cache.static_imports, &cache, resumable);
     }
 }

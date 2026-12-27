@@ -35,62 +35,6 @@ namespace mamba::detail {
             });
         }
 
-        std::optional<std::uint32_t> decode_character(std::string_view text) {
-            using namespace boost::nowide::utf;
-            if (text.empty()) return std::nullopt;
-            if (text.front() != '\\') {
-                auto cursor = text.begin();
-                const auto value = utf_traits<char>::decode(cursor, text.end());
-                if (cursor != text.end() || !is_valid_codepoint(value)) return std::nullopt;
-                return value;
-            }
-
-            if (text.size() < 2) return std::nullopt;
-            const auto escape = text[1];
-            if (escape == 'x' || escape == 'u' || escape == 'U') {
-                text.remove_prefix(2);
-                if ((escape == 'u' && text.size() != 4) || (escape == 'U' && text.size() != 8)) return std::nullopt;
-                std::uint32_t value{};
-                const auto end = text.data() + text.size();
-                const auto parsed = std::from_chars(text.data(), end, value, 16);
-                if (parsed.ec != std::errc{} || parsed.ptr != end) return std::nullopt;
-                if (escape != 'x' && !is_valid_codepoint(value)) return std::nullopt;
-                return value;
-            }
-            if (text.size() != 2) return std::nullopt;
-            switch (escape) {
-                case '\\': case '\'': case '"': return escape;
-                case '0': return 0;
-                case 'a': return '\a';
-                case 'b': return '\b';
-                case 'f': return '\f';
-                case 'n': return '\n';
-                case 'r': return '\r';
-                case 't': return '\t';
-                case 'v': return '\v';
-                default: return std::nullopt;
-            }
-        }
-
-        // C literals use character escapes. Each escape contributes one
-        // scalar, which is then encoded at the requested code-unit width.
-        bool decode_c_string(std::string_view text, std::string& result) {
-            while (!text.empty()) {
-                const auto slash = text.find('\\');
-                result.append(text.substr(0, slash));
-                if (slash == text.npos) break;
-                text.remove_prefix(slash);
-                if (text.size() < 2) return false;
-                const auto size = text[1] == 'u' ? 6u : text[1] == 'U' ? 10u : text[1] == 'x' ? 4u : 2u;
-                if (text.size() < size) return false;
-                const auto scalar = decode_character(text.substr(0, size));
-                if (!scalar) return false;
-                boost::nowide::utf::utf_traits<char>::encode(*scalar, std::back_inserter(result));
-                text.remove_prefix(size);
-            }
-            return result.find('\0') == result.npos;
-        }
-
         instruction_kind text_method(std::string_view name) {
             if (name == "size") return instruction_kind::text_size;
             if (name == "byte_size") return instruction_kind::text_bytes;
@@ -137,7 +81,11 @@ namespace mamba::detail {
             fallback_precedence,
             disjunction,
             conjunction,
+            equality,
             comparison,
+            bitwise_or,
+            bitwise_xor,
+            bitwise_and,
             shift,
             addition,
             multiplication,
@@ -151,8 +99,8 @@ namespace mamba::detail {
         // between callbacks and require the parser itself to stay in place.
         class parser {
         public:
-            parser(std::size_t file_index, std::string_view source, parse_result& output, const member_consumer& on_member) :
-                file_index(file_index), source(source), output(output), on_member(on_member),
+            parser(std::size_t file_index, std::string_view source, parse_result& output, const member_consumer& on_member, member_bodies bodies) :
+                file_index(file_index), source(source), output(output), on_member(on_member), bodies(bodies),
                 root(parse_compilation_unit()), resume_at(root.initial_handle()) {}
 
             void consume(token_cursor& input) {
@@ -174,6 +122,7 @@ namespace mamba::detail {
             std::string_view source;
             parse_result& output;
             const member_consumer& on_member;
+            member_bodies bodies;
             parse_task root;
             std::coroutine_handle<> resume_at;
             token_cursor* cursor = nullptr;
@@ -272,16 +221,30 @@ namespace mamba::detail {
 
             token_read take() { return { *this, current }; }
 
-            token_read expect(token_kind expected, message_id<0> message) {
+            token_read expect(token_kind expected, message_id<0> message, token_kind alternative = bad_token) {
                 if (current.kind == expected) {
                     if (expected == identifier && current.text(source).starts_with("__")) output.warn_reserved_identifier(current);
                     return take();
                 }
-                report(message);
+                report(message, syntax_diagnostic::expected_token{expected, {previous_end, 0}, alternative});
                 return { *this, { expected, current.offset, 0 } };
             }
 
-            void report(message_id<0> message) {
+            token_read expect_list_end(message_id<0> message, token_kind closing = close_parenthesis) {
+                // Keep the parser's delimiter recovery. Adjacent elements
+                // on the same line may instead be missing their separator.
+                switch (current.kind) {
+                    case identifier: case number: case wide_number: case floating_number:
+                    case string_literal: case character_literal: case true_keyword: case false_keyword:
+                        if (previous_kind != comma && previous_kind != open_parenthesis && previous_kind != open_brace && !line_break_before_current())
+                            return expect(closing, message, comma);
+                        break;
+                    default: break;
+                }
+                return expect(closing, message);
+            }
+
+            void report(message_id<0> message, syntax_diagnostic::repair fix = {}) {
                 if (has_lexical_error(current.kind)) {
                     return;
                 }
@@ -292,7 +255,9 @@ namespace mamba::detail {
                     diagnostics.back().severity == diagnostic_severity::error) {
                     return;
                 }
-                diagnostics.push_back({ span_of(current), output.language(message) });
+                auto issue = output.diagnostic(span_of(current), message);
+                issue.fix = fix;
+                diagnostics.push_back(std::move(issue));
             }
 
             bool line_break_before_current() const {
@@ -305,7 +270,7 @@ namespace mamba::detail {
                 if (current.kind == end_of_file || current.kind == close_brace || current.kind == semicolon) return;
                 // An unbraced if may have consumed its separator while looking for else.
                 if (previous_kind == semicolon || line_break_before_current()) return;
-                report(msg::expected_separator);
+                report(msg::expected_separator, syntax_diagnostic::expected_token{semicolon, {previous_end, 0}, bad_token, true});
             }
 
             node_id add(std::size_t start, syntax_value value) {
@@ -314,6 +279,11 @@ namespace mamba::detail {
                 const node_id id{ nodes.size() };
                 nodes.push_back({ { start, length }, std::move(value), unsafe_depth != 0 });
                 return id;
+            }
+
+            node_id add_literal(std::size_t start, literal_expression literal) {
+                literal.written = true;
+                return add(start, std::move(literal));
             }
 
             void publish_member(compilation_unit& unit, node_id member) {
@@ -328,8 +298,8 @@ namespace mamba::detail {
                     return { { current.offset, 0 }, external_abi::invalid };
                 }
                 std::string scratch;
-                const auto name = current.string_value(source, scratch);
-                if (name.empty() || name == "C") return { span_of(current), external_abi::c };
+                const auto name = current.try_string_value(source, scratch);
+                if (name == "" || name == "C") return { span_of(current), external_abi::c };
                 if (name == "system") return { span_of(current), external_abi::system };
                 report(msg::unsupported_abi);
                 return { span_of(current), external_abi::invalid };
@@ -378,8 +348,8 @@ namespace mamba::detail {
 
             parse_task parse_compilation_unit();
             bool ambiguous_specifier() const {
-                return current.kind == unsafe_keyword || current.kind == noexcept_keyword ||
-                    (current.kind == identifier && (current.text(source) == "constant_time" || current.text(source) == "naked" || current.text(source) == "async" ||
+                return current.kind == mut_keyword || current.kind == unsafe_keyword || current.kind == noexcept_keyword ||
+                    (current.kind == identifier && (current.text(source) == "view" || current.text(source) == "constant_time" || current.text(source) == "naked" || current.text(source) == "async" ||
                                                     current.text(source) == "operator" || current.text(source) == "explicit"));
             }
             parser_task<bool> starts_modified_function();
@@ -397,6 +367,7 @@ namespace mamba::detail {
             using annotation_group = std::vector<std::vector<syntax_node>>;
             std::vector<std::pair<source_span, std::vector<syntax_node>>> pending_annotations;
             parser_task<annotation_group> parse_annotations();
+            bool take_primitive(annotation_group& annotations);
             void attach_annotations(annotation_group& annotations, source_span subject, native_type_declaration* declaration = nullptr);
             parse_task parse_native_type(compilation_unit& unit, bool annotation = false);
             parser_task<bool> parse_accessors(compilation_unit& unit, native_type_declaration& decl, source_span receiver_type, bool initialized);
@@ -468,7 +439,7 @@ namespace mamba::detail {
                     const auto word = current.text(source);
                     auto& flag = word == "virtual" ? modifiers.virtual_ : word == "abstract" ? modifiers.abstract :
                         word == "override" ? modifiers.override_ : modifiers.final_;
-                    if (flag) report(msg::invalid_function_modifier);
+                    if (flag) report(msg::invalid_function_modifier, syntax_diagnostic::correction::duplicate_modifier);
                     flag = true;
                     co_await take();
                 }
@@ -521,11 +492,12 @@ namespace mamba::detail {
             parser_task<bool> starts_binding_list(bool iteration = false);
             parse_task parse_lambda(std::size_t start, bool explicit_parameters = true, bool trailing = false);
             bool in_constraint = false;
+            bool condition_body = false;
             bool trailing_lambda() const {
-                return current.kind == open_brace && !machine_body && machine_tokens.empty() && !in_constraint && !line_break_before_current();
+                return !condition_body && current.kind == open_brace && !machine_body && machine_tokens.empty() && !in_constraint && !line_break_before_current();
             }
             parse_task parse_function(std::optional<external_declaration> external = std::nullopt, bool interface_member = false, source_span constructor_type = {});
-            enum class line_mode { statement, parenthesized, template_argument, alias_argument, match_label };
+            enum class line_mode { statement, condition, parenthesized, template_argument, alias_argument, match_label };
             parser_task<token_kind> next_kind() {
                 if (!machine_tokens.empty()) co_return machine_tokens.front().kind;
                 if (!lookahead.empty()) co_return lookahead.front().kind;
@@ -539,6 +511,13 @@ namespace mamba::detail {
                 co_return lookahead.front().kind;
             }
 
+            // After next_kind(), distinguish the first colon of :: from the
+            // delimiter in a conditional expression.
+            bool next_is_global() const {
+                const auto& next = machine_tokens.empty() ? lookahead.front() : machine_tokens.front();
+                return next.kind == colon && source.substr(next.offset).starts_with("::");
+            }
+
             // A top-level val introduces storage unless the name starts with a receiver.
             parser_task<bool> starts_extension_property() {
                 if (current.kind != val_keyword || (co_await next_kind()) != identifier) co_return false;
@@ -550,7 +529,7 @@ namespace mamba::detail {
                 current = keyword;
                 previous_end = end;
                 previous_kind = kind;
-                co_return next == dot || next == less;
+                co_return next == dot || next == less || next == open_bracket;
             }
 
             parser_task<bool> optional_invocation() {
@@ -566,7 +545,32 @@ namespace mamba::detail {
                 co_return invocation;
             }
 
-            parser_task<bool> starts_template_call(bool allow_concept);
+            enum class angle_context { call, concept_or_call, cast };
+            parser_task<bool> starts_template_arguments(angle_context use);
+            bool starts_cast_operand(const token& next) const {
+                switch (next.kind) {
+                    case identifier: return next.text(source) != "as" && next.text(source) != "is";
+                    case number: case wide_number: case floating_number: case string_literal: case character_literal:
+                    case true_keyword: case false_keyword: case open_parenthesis: case tilde: case unsafe_keyword:
+                    case try_keyword: case noexcept_keyword: case return_keyword: case throw_keyword:
+                    case break_keyword: case continue_keyword: case if_keyword: return true;
+                    default: return false;
+                }
+            }
+
+            parser_task<bool> cast_type_suffix() {
+                if (current.kind != star && current.kind != question) co_return true;
+                const auto kind = co_await next_kind();
+                const auto& next = machine_tokens.empty() ? lookahead.front() : machine_tokens.front();
+                const auto end = current.offset + current.length;
+                if (source.substr(end, next.offset - end).find_first_of("\r\n") != std::string_view::npos) co_return true;
+                if (current.kind == star && kind == identifier && (next.text(source) == "view" || next.text(source) == "volatile"))
+                    co_return true;
+                if (kind == colon) co_return current.kind == star && !next_is_global();
+                if (current.kind == question && (kind == minus || kind == plus || kind == bang || kind == ampersand || kind == star))
+                    co_return false;
+                co_return !starts_cast_operand(next);
+            }
             parser_task<bool> starts_layout_type();
             parser_task<bool> layout_type_only();
             enum class pattern_context { function, record, named_type, variant, other };
@@ -574,13 +578,34 @@ namespace mamba::detail {
             parser_task<template_pattern> parse_record_template_parameter();
             parser_task<template_pattern> parse_pattern();
             parser_task<std::vector<template_pattern>> parse_patterns(pattern_context context);
+            // Resolve writes against the original location so that setters,
+            // subscripts and ordinary variables all see the same target.
+            std::pair<node_id, bool> assignment_target(node_id operand) {
+                auto& nodes = output.tree.nodes;
+                auto unwrap = [&](node_id inner) {
+                    nodes[inner.index].unsafe_prefix |= nodes[operand.index].unsafe_prefix;
+                    if (operand.index + 1 == nodes.size()) nodes.pop_back();
+                    operand = inner;
+                };
+                while (const auto* group = std::get_if<parenthesized_expression>(&nodes[operand.index].value))
+                    unwrap(group->expression);
+                // Keep a conditional write, including its RHS, inside the chain.
+                if (const auto* chain = std::get_if<unary_expression>(&nodes[operand.index].value); chain && chain->operation == safe_chain) {
+                    unwrap(chain->operand);
+                    return { operand, true };
+                }
+                return { operand, false };
+            }
             node_id increment(std::size_t start, token operation, node_id operand, bool postfix) {
+                const auto [location, safe] = assignment_target(operand);
                 const auto one = add(previous_end, literal_expression{ std::uint64_t{1} });
-                assignment_expression update{ operand, operation.kind == plus ? plus_equals : minus_equals, one, { operation.offset, 2 } };
+                assignment_expression update{ location, operation.kind == plus ? plus_equals : minus_equals, one, { operation.offset, 2 } };
                 update.postfix = postfix;
                 update.increment = true;
+                update.conditional_write = safe;
                 update.compound_call = add(start, error_expression{});
-                return add(start, std::move(update));
+                const auto result = add(start, std::move(update));
+                return safe ? add(start, unary_expression{ safe_chain, result }) : result;
             }
             parser_task<bool> doubled_sign() {
                 const auto sign = current.kind;
@@ -602,10 +627,49 @@ namespace mamba::detail {
             parse_task parse_statement(line_mode mode = line_mode::statement, bool in_block = false);
             parser_task<bool> read_instruction(assembly_expression& code);
             parse_task parse_control_body();
+
+            // Prove the complete block lies in this delivery before skipping
+            // anything. A yield changes the signature and a new declaration
+            // may be the parser's recovery point for a missing closing brace.
+            std::size_t indexed_block_tokens() const {
+                if (current.kind != open_brace) return 0;
+                return std::visit([&](const auto& chunk) -> std::size_t {
+                    if (current.offset < chunk.file_offset) return 0;
+                    const auto offset = current.offset - chunk.file_offset;
+                    const auto first = std::ranges::lower_bound(chunk.starts, offset);
+                    if (first == chunk.starts.end() || *first != offset) return 0;
+                    const auto begin = static_cast<std::size_t>(first - chunk.starts.begin());
+                    std::size_t depth = 1;
+                    for (auto i = begin + 1; i < chunk.kinds.size(); ++i) {
+                        const auto kind = chunk.kinds[i];
+                        if (has_lexical_error(kind) || kind == function_keyword || kind == extern_keyword) return 0;
+                        if (kind == identifier && source.substr(chunk.file_offset + chunk.starts[i], chunk.lengths[i]) == "yield") return 0;
+                        if (kind == open_brace) ++depth;
+                        if (kind == close_brace && --depth == 0) {
+                            if (bodies.completion_offset && current.offset <= *bodies.completion_offset &&
+                                *bodies.completion_offset <= chunk.file_offset + chunk.starts[i]) return 0;
+                            return i - begin + 1;
+                        }
+                    }
+                    return 0;
+                }, cursor->input_chunk());
+            }
+
             parse_task parse_block();
             parse_task parse_block_contents(std::size_t start, bool closure = false);
             parse_task parse_unsafe_statement(line_mode mode, bool in_block);
-            parse_task parse_if();
+            struct output_binding {
+                node_id storage;
+                node_id argument;
+                source_span name;
+                token_kind keyword;
+            };
+            using output_bindings = std::vector<output_binding>;
+            output_bindings* pending_outputs = nullptr;
+            parse_task parse_output_argument();
+            void append_output_names(block_statement& body, node_id condition, const output_bindings& outputs);
+            parse_task parse_success_body(node_id condition, const output_bindings& outputs);
+            parse_task parse_if(output_bindings* guard_outputs = nullptr);
             parser_task<bool> starts_match();
             parse_task parse_match(match_form form);
             node_id implicit_reference(source_span subject);
@@ -645,7 +709,8 @@ namespace mamba::detail {
             bool ends_transfer() const {
                 switch (current.kind) {
                     case close_parenthesis: case close_brace: case close_bracket:
-                    case comma: case semicolon: case end_of_file: case colon: case else_keyword: return true;
+                    case comma: case semicolon: case end_of_file: case else_keyword: return true;
+                    case colon: return !source.substr(current.offset).starts_with("::");
                     default: return false;
                 }
             }
@@ -653,11 +718,11 @@ namespace mamba::detail {
             parse_task parse_return();
             parse_task parse_yield();
             parse_task parse_throw();
-            parse_task parse_try(line_mode mode, bool statement, bool allow_fallback = true);
+            parse_task parse_try(line_mode mode, bool statement);
             parse_task parse_value_block();
             parse_task parse_expression_statement(line_mode mode, bool in_block);
 
-            parse_task parse_expression(int minimum_precedence = assignment, line_mode mode = line_mode::statement);
+            parse_task parse_expression(int minimum_precedence = assignment, line_mode mode = line_mode::statement, bool fallback_operand = false);
             parse_task parse_primary(line_mode mode);
             parse_task parse_name_or_call(line_mode mode);
             node_id member_receiver(std::size_t start, const qualified_name_expression& qualified, std::vector<qualified_name_expression>& prefixes);
@@ -768,11 +833,30 @@ namespace mamba::detail {
             co_return entries;
         }
 
+        bool parser::take_primitive(annotation_group& annotations) {
+            bool found = false;
+            std::erase_if(annotations, [&](const auto& fragment) {
+                const auto& call = std::get<call_expression>(fragment.back().value);
+                if (call.name.text(source) != "primitive") return false;
+                if (!call.arguments.empty())
+                    output.syntax_diagnostics.push_back(output.diagnostic(call.name, msg::primitive_annotation));
+                if (found) output.syntax_diagnostics.push_back(output.diagnostic(call.name, msg::annotation_duplicate));
+                output.tree.primitive_annotations.push_back(call.name);
+                found = true;
+                return true;
+            });
+            return found;
+        }
+
         void parser::attach_annotations(annotation_group& annotations, source_span subject, native_type_declaration* declaration) {
             for (auto& fragment : annotations) {
                 const auto& call = std::get<call_expression>(fragment.back().value);
+                if (call.name.text(source) == "primitive") {
+                    output.syntax_diagnostics.push_back(output.diagnostic(call.name, msg::primitive_annotation));
+                    continue;
+                }
                 if (declaration && declaration->is_annotation && call.name.text(source) == "repeatable" && call.arguments.empty()) {
-                    if (declaration->repeatable) output.syntax_diagnostics.push_back({ call.name, output.language(msg::annotation_duplicate) });
+                    if (declaration->repeatable) output.syntax_diagnostics.push_back(output.diagnostic(call.name, msg::annotation_duplicate));
                     declaration->repeatable = true;
                     continue;
                 }
@@ -782,6 +866,15 @@ namespace mamba::detail {
 
         parse_task parser::parse_compilation_unit() {
             compilation_unit unit;
+            auto annotate_function = [&](node_id member, annotation_group& annotations) {
+                auto* fn = std::get_if<function_declaration>(&output.tree.nodes[member.index].value);
+                if (!fn) {
+                    if (!annotations.empty()) report(msg::annotation_subject);
+                    return;
+                }
+                fn->primitive = take_primitive(annotations);
+                attach_annotations(annotations, fn->name);
+            };
             bool allow_namespace = true;
             bool allow_import = true;
             while (current.kind != end_of_file) {
@@ -800,35 +893,41 @@ namespace mamba::detail {
                         continue;
                     }
                 }
+                annotation_group annotations;
+                if (current.kind == open_bracket) annotations = co_await parse_annotations();
                 if (current.kind == namespace_keyword || current.kind == import_keyword) {
+                    const bool primitive = current.kind == namespace_keyword && take_primitive(annotations);
+                    if (!annotations.empty()) report(msg::annotation_subject);
                     const bool is_import = current.kind == import_keyword;
                     if (is_import ? !allow_import : !allow_namespace) report(msg::misplaced_directive);
                     allow_namespace = false;
                     const auto keyword = co_await take();
                     const auto name = co_await parse_path(msg::expected_namespace, false);
                     // The driver supplies the declarations behind header imports.
-                    const bool cpp = is_import && name.text(source) == "cpp";
-                    if (is_import && (cpp || name.text(source) == "C") && current.kind == string_literal) {
+                    const bool objc = is_import && name.text(source) == "objc";
+                    const bool angle_header = objc || (is_import && name.text(source) == "cpp");
+                    const auto header_error = objc ? msg::objc_header_path : msg::cpp_header_path;
+                    if (is_import && (angle_header || name.text(source) == "C") && current.kind == string_literal) {
                         if (current.text(source).front() != '"' || current.length <= 2 || current.has_escapes)
-                            report(cpp ? msg::cpp_header_path : msg::c_header_path);
+                            report(angle_header ? header_error : msg::c_header_path);
                         co_await take();
-                        if (!cpp && current.kind == identifier && current.text(source) == "link" && !line_break_before_current()) {
+                        if (!angle_header && current.kind == identifier && current.text(source) == "link" && !line_break_before_current()) {
                             if (const auto library = co_await parse_link(); !library.empty()) unit.link_libraries.emplace_back(library);
                         }
-                    } else if (cpp && current.kind == less) {
+                    } else if (angle_header && current.kind == less) {
                         const auto start = (co_await take()).offset + 1;
                         const auto end = source.find_first_of(">\r\n", start);
-                        if (end == source.npos || source[end] != '>' || end == start) report(msg::cpp_header_path);
+                        if (end == source.npos || source[end] != '>' || end == start) report(header_error);
                         while (current.kind != end_of_file && current.offset < end) co_await take();
                         if (current.kind == greater) co_await take();
                     }
                     if (const auto target = instruction_namespace(path_name(name.text(source))); target && !std::ranges::contains(instruction_sets, *target))
                         instruction_sets.push_back(*target);
-                    publish_member(unit, add(keyword.offset, namespace_directive{ name, is_import }));
+                    publish_member(unit, add(keyword.offset, namespace_directive{ name, is_import, primitive }));
                     continue;
                 }
                 allow_namespace = allow_import = false;
-                if (current.kind == identifier && machine::starts_declaration(source, current)) {
+                if (annotations.empty() && current.kind == identifier && machine::starts_declaration(source, current)) {
                     // Stop streaming ordinary member bindings across a machine body.
                     // Buffer one declaration across chunk boundaries. A nested hook
                     // has its own braces and never publishes an ordinary function.
@@ -871,15 +970,13 @@ namespace mamba::detail {
                     }
                     continue;
                 }
-                if (current.kind == identifier && current.text(source) == "concept" && (co_await next_kind()) == identifier) {
+                if (annotations.empty() && current.kind == identifier && current.text(source) == "concept" && (co_await next_kind()) == identifier) {
                     if (!lookahead.empty() && lookahead.front().text(source) == "interface") {
                         co_await take();
                         co_await parse_interface(unit, true);
                     } else co_await parse_concept();
                     continue;
                 }
-                annotation_group annotations;
-                if (current.kind == open_bracket) annotations = co_await parse_annotations();
                 if (current.kind == identifier && current.text(source) == "interface" && (co_await next_kind()) == identifier) {
                     const auto name = span_of(lookahead.front());
                     attach_annotations(annotations, name);
@@ -915,11 +1012,7 @@ namespace mamba::detail {
                 const bool function = visibility || ambiguous_specifier() ? co_await starts_modified_function() : starts_function(current.kind) || (co_await starts_extension_property());
                 if (function) {
                     const auto member = co_await parse_function();
-                    if (!annotations.empty()) {
-                        if (const auto* fn = std::get_if<function_declaration>(&output.tree[member].value))
-                            attach_annotations(annotations, fn->name);
-                        else report(msg::annotation_subject);
-                    }
+                    annotate_function(member, annotations);
                     publish_member(unit, member);
                     continue;
                 }
@@ -970,7 +1063,7 @@ namespace mamba::detail {
 
                 if (starts_function(current.kind)) {
                     const auto member = co_await parse_function(external);
-                    attach_annotations(annotations, std::get<function_declaration>(output.tree[member].value).name);
+                    annotate_function(member, annotations);
                     publish_member(unit, member);
                     continue;
                 }
@@ -989,7 +1082,7 @@ namespace mamba::detail {
                     }
                     auto prefix = co_await parse_annotations();
                     const auto member = co_await parse_function(external);
-                    attach_annotations(prefix, std::get<function_declaration>(output.tree[member].value).name);
+                    annotate_function(member, prefix);
                     publish_member(unit, member);
                 }
                 co_await expect(close_brace, msg::expected_external_end);
@@ -1038,10 +1131,12 @@ namespace mamba::detail {
                 pointer_spelling(path_name(type.parameters.front().text(source))))
                 co_return type.parameters.front();
             if (current.kind == minus) {
-                const auto dash = co_await take();
-                if (current.kind != greater || current.offset != dash.offset + dash.length) report(msg::function_type_arrow);
+                co_await take();
+                if (current.kind != greater || current.offset != previous_end)
+                    report(msg::function_type_arrow, syntax_diagnostic::expected_token{greater,
+                        {previous_end, current.kind == greater && current.offset > previous_end ? current.offset - previous_end + 1 : 0}});
                 if (current.kind == greater) co_await take();
-            } else report(msg::function_type_arrow);
+            } else report(msg::function_type_arrow, syntax_diagnostic::correction::arrow);
             type.result = co_await parse_path(msg::expected_result_type);
             const source_span span{ start, previous_end > start ? previous_end - start : 0 };
             type.span = span;
@@ -1089,10 +1184,9 @@ namespace mamba::detail {
                 if (!part.length) break;
             }
             if (compound || (named && !named->patterns.empty())) {
-                // In a cast, adjacent suffixes belong to the target. Spaced
-                // operators begin another expression (x as int * y).
-                auto suffix = [&] { return !cast || current.offset == previous_end; };
-                if (current.kind == less && suffix()) {
+                // A comparison has no matching type argument list. Look ahead
+                // before consuming '<', independently of horizontal spacing.
+                if (current.kind == less && (!cast || (machine_tokens.empty() && (co_await starts_template_arguments(angle_context::cast))))) {
                     unsigned depth = 1;
                     co_await take();
                     while (depth && current.kind != end_of_file && current.kind != open_brace &&
@@ -1134,7 +1228,7 @@ namespace mamba::detail {
                 if (!compound) co_return source_span{ start, previous_end - start };
                 bool extent = false;
                 bool pointer = false;
-                while (suffix()) {
+                while (!cast || (!line_break_before_current() && (co_await cast_type_suffix()))) {
                     if (current.kind == star || (pointer && qualifier() && !line_break_before_current())) {
                         if (!named && current.kind == identifier && current.text(source) == "view" && (co_await next_kind()) == function_keyword) break;
                         pointer = true;
@@ -1151,7 +1245,6 @@ namespace mamba::detail {
                     }
                     pointer = false;
                     if (current.kind == question || current.kind == coalesce) {
-                        if (cast && current.kind == question && (co_await next_kind()) == colon) break;
                         co_await take();
                         continue;
                     }
@@ -1209,7 +1302,7 @@ namespace mamba::detail {
                 output.integer_bound_names.push_back({ span_of(qualifier), separator.offset, span });
                 const auto spelling = qualifier.text(source);
                 if (const auto value = integer_limit(lookup_type(spelling), span.text(source))) co_return *value;
-                if (member.length) output.syntax_diagnostics.push_back({ span, output.language(msg::unknown_member, spelling, span.text(source)) });
+                if (member.length) output.syntax_diagnostics.push_back(output.diagnostic(span, msg::unknown_member, spelling, span.text(source)));
                 co_return decimal_bound{};
             }
             const bool negative = current.kind == minus;
@@ -1683,7 +1776,7 @@ namespace mamba::detail {
                 publish(false, name, add(name.offset, block_statement{ { statement } }), true);
             }
             if (!member.type.length && !initialized && (property.stored || writable))
-                output.syntax_diagnostics.push_back({ name, output.language(msg::invalid_property) });
+                output.syntax_diagnostics.push_back(output.diagnostic(name, msg::invalid_property));
             if (!property.stored) fields.pop_back();
             decl.properties.push_back(std::move(property));
             co_return true;
@@ -1828,9 +1921,9 @@ namespace mamba::detail {
                         if (copy || move) {
                             if (fn.parameters.size() != 1 || (fn.parameters.front().type.text(source) != name.text(source) &&
                                 path_name(fn.parameters.front().type.text(source)) != applied))
-                                output.syntax_diagnostics.push_back({ fn.name, output.language(msg::invalid_special_member) });
+                                output.syntax_diagnostics.push_back(output.diagnostic(fn.name, msg::invalid_special_member));
                             auto& operation = copy ? decl.copy : decl.move;
-                            if (operation != special_member::implicit) output.syntax_diagnostics.push_back({ fn.name, output.language(msg::duplicate_declaration, name.text(source)) });
+                            if (operation != special_member::implicit) output.syntax_diagnostics.push_back(output.diagnostic(fn.name, msg::duplicate_declaration, name.text(source)));
                             operation = custom.implementation;
                             if (visibility != member_visibility::public_)
                                 decl.lifetime_permissions.push_back({ copy ? lifetime_operation::copy : lifetime_operation::move, visibility, permissions.friends });
@@ -1839,7 +1932,7 @@ namespace mamba::detail {
                         } else {
                             if (explicit_copy || custom.implementation != special_member::custom) report(msg::invalid_special_member);
                             if (construction.primary && (!custom.delegation || custom.super))
-                                output.syntax_diagnostics.push_back({ fn.name, output.language(msg::primary_delegate) });
+                                output.syntax_diagnostics.push_back(output.diagnostic(fn.name, msg::primary_delegate));
                             if (custom.delegation && !custom.super) fn.constructor = constructor_kind::secondary;
                         }
                         if (custom.implementation == special_member::custom) constructors.push_back(std::move(custom));
@@ -1866,14 +1959,14 @@ namespace mamba::detail {
                         if (modifiers.dispatch()) {
                             decl.polymorphic |= !modifiers.override_ || modifiers.abstract || decl.interfaces.empty();
                             if (!fn.patterns.empty())
-                                output.syntax_diagnostics.push_back({ fn.name, output.language(msg::virtual_template) });
+                                output.syntax_diagnostics.push_back(output.diagnostic(fn.name, msg::virtual_template));
                             if (fn.destructor || fn.is_static) report(msg::invalid_function_modifier);
                         }
                         if (fn.destructor) {
                             if (fn.name.text(source) != name.text(source) || fn.is_static || !fn.parameters.empty() || !fn.patterns.empty() ||
                                 fn.return_type || fn.deduce_result || fn.evaluation != evaluation_policy::ordinary || fn.unsafe_call || fn.naked ||
                                 fn.contracts.noreturn || fn.contracts.constrains_inputs() || fn.constraint || decl.has_destructor)
-                                output.syntax_diagnostics.push_back({ fn.name, output.language(msg::invalid_destructor) });
+                                output.syntax_diagnostics.push_back(output.diagnostic(fn.name, msg::invalid_destructor));
                             decl.has_destructor = true;
                             if (visibility != member_visibility::public_)
                                 decl.lifetime_permissions.push_back({ lifetime_operation::destroy, visibility, permissions.friends });
@@ -2024,7 +2117,7 @@ namespace mamba::detail {
                     const auto key = property.member.name.text(source);
                     if (!property.stored) {
                         if (!names.insert(key).second)
-                            output.syntax_diagnostics.push_back({ property.member.name, output.language(msg::duplicate_declaration, key) });
+                            output.syntax_diagnostics.push_back(output.diagnostic(property.member.name, msg::duplicate_declaration, key));
                         continue;
                     }
                     const auto field = std::ranges::find_if(*decl.fields, [&](const auto& item) { return item.name.offset == property.member.name.offset; });
@@ -2085,7 +2178,7 @@ namespace mamba::detail {
                         co_await take();
                     }
                     if (fields.size() > 1) for (const auto& field : fields) {
-                        if (!field.name.length) output.syntax_diagnostics.push_back({ field.type, output.language(msg::variant_field_name) });
+                        if (!field.name.length) output.syntax_diagnostics.push_back(output.diagnostic(field.type, msg::variant_field_name));
                     }
                     co_await expect(close_parenthesis, msg::expected_parameters_end);
                 }
@@ -2396,7 +2489,7 @@ namespace mamba::detail {
                 names.push_back(fn->name.text(source));
                 fn->modifiers = modifiers;
                 if (!fn->body()) {
-                    if (!structural && !fn->patterns.empty()) output.syntax_diagnostics.push_back({ fn->name, output.language(msg::virtual_template) });
+                    if (!structural && !fn->patterns.empty()) output.syntax_diagnostics.push_back(output.diagnostic(fn->name, msg::virtual_template));
                     decl.requirements.push_back(std::move(*fn));
                     auto dependent = [&](source_span type) {
                         const auto name = type.text(source);
@@ -2485,7 +2578,7 @@ namespace mamba::detail {
             auto inlining = inline_policy::none;
             auto evaluation = evaluation_policy::ordinary;
             while (current.kind != function_keyword) {
-                if (sibling_calls && (current.kind == mut_keyword || (current.kind == identifier && current.text(source) == "view"))) {
+                if (current.kind == mut_keyword || (current.kind == identifier && current.text(source) == "view")) {
                     if (access != borrow_kind::none || is_static) report(msg::invalid_function_modifier);
                     else access = current.kind == mut_keyword ? borrow_kind::mut : borrow_kind::view;
                     co_await take();
@@ -2515,13 +2608,14 @@ namespace mamba::detail {
                     continue;
                 }
                 if (current.kind == unsafe_keyword) {
-                    if (unsafe_call) report(msg::invalid_function_modifier);
+                    if (unsafe_call) report(msg::invalid_function_modifier, syntax_diagnostic::correction::duplicate_modifier);
                     unsafe_call = true;
                     co_await take();
                     continue;
                 }
                 auto modifier = [&](bool& flag, bool allow_external = false) {
-                    if (flag || (external && !allow_external)) report(msg::invalid_function_modifier);
+                    if (flag) report(msg::invalid_function_modifier, syntax_diagnostic::correction::duplicate_modifier);
+                    else if (external && !allow_external) report(msg::invalid_function_modifier);
                     flag = true;
                 };
                 if (current.kind == static_keyword) {
@@ -2533,10 +2627,11 @@ namespace mamba::detail {
                 else if (current.kind == noreturn_keyword) modifier(contracts.noreturn);
                 else if (current.kind == nodiscard_keyword) modifier(contracts.nodiscard, true);
                 else if (current.kind == noexcept_keyword) {
-                    if (nonthrowing) report(msg::invalid_function_modifier);
+                    if (nonthrowing) report(msg::invalid_function_modifier, syntax_diagnostic::correction::duplicate_modifier);
                     nonthrowing = true;
                 } else if (current.kind == pure_keyword) {
-                    if (pure || external) report(msg::invalid_function_modifier);
+                    if (pure) report(msg::invalid_function_modifier, syntax_diagnostic::correction::duplicate_modifier);
+                    else if (external) report(msg::invalid_function_modifier);
                     pure = true;
                 } else {
                     if (inlining != inline_policy::none) report(msg::invalid_function_modifier);
@@ -2595,6 +2690,10 @@ namespace mamba::detail {
                     if (external) report(msg::invalid_function_modifier);
                     patterns = co_await parse_patterns(pattern_context::function);
                 }
+                while (current.kind == open_bracket && (co_await next_kind()) == close_bracket) {
+                    co_await take();
+                    co_await take();
+                }
                 if (current.kind != dot) break;
                 if (external || sibling_calls) report(msg::invalid_function_modifier);
                 receiver = { first, previous_end - first };
@@ -2603,6 +2702,7 @@ namespace mamba::detail {
                 name = co_await expect(identifier, msg::expected_function_name);
             }
             if (!patterns.empty()) active_patterns = patterns;
+            if (!sibling_calls && !receiver.length && access != borrow_kind::none) report(msg::invalid_function_modifier);
             if (!extension_getter) co_await expect(open_parenthesis, msg::expected_parameters);
 
             std::vector<parameter> parameters;
@@ -2667,8 +2767,14 @@ namespace mamba::detail {
                 }
                 co_await expect(colon, msg::expected_parameter_colon);
                 auto borrow = prefix_borrow;
+                const bool value_parameter = current.kind == identifier && current.text(source) == "value" && (co_await next_kind()) == identifier;
+                if (value_parameter) {
+                    if (prefix_borrow != borrow_kind::none || move_parameter || required || block || external) report(msg::invalid_function_modifier);
+                    co_await take();
+                }
                 const auto type_start = current.offset;
                 if (current.kind == mut_keyword || (current.kind == identifier && current.text(source) == "view")) {
+                    if (value_parameter) report(msg::invalid_function_modifier);
                     borrow = current.kind == mut_keyword ? borrow_kind::mut : borrow_kind::view;
                     co_await take();
                 }
@@ -2693,6 +2799,7 @@ namespace mamba::detail {
                                        view_pack ? borrow_kind::none : borrow, pack, view_pack });
                 if (move_parameter && (pack || borrow != borrow_kind::none)) report(msg::invalid_function_modifier);
                 parameters.back().move_parameter = move_parameter;
+                parameters.back().value_parameter = value_parameter;
                 parameters.back().inline_block = block;
                 parameters.back().reference = reference;
                 if (current.kind == equals) {
@@ -2715,7 +2822,7 @@ namespace mamba::detail {
                 }
                 co_await take();
             }
-            if (!extension_getter) co_await expect(close_parenthesis, msg::expected_parameters_end);
+            if (!extension_getter) co_await expect_list_end(msg::expected_parameters_end);
 
             std::optional<source_span> return_type;
             auto result_reference = borrow_kind::none;
@@ -2755,9 +2862,9 @@ namespace mamba::detail {
             }
             const bool implicit_receiver = sibling_calls && (name.kind == await_expression || name.kind == call_operator || name.kind == index_get || name.kind == index_set);
             if (operator_function && (operator_name(name.kind, parameters.size() + implicit_receiver).empty() ||
-                receiver.length || (!return_type && name.kind != index_set && infix_precedence(name.kind) != assignment) ||
+                receiver.length || (!return_type && name.kind != index_set && name.kind != increment_operator && name.kind != decrement_operator && infix_precedence(name.kind) != assignment) ||
                 std::ranges::any_of(parameters, [](const parameter& p) { return p.default_value || p.pack; }))) {
-                output.syntax_diagnostics.push_back({ span_of(name), output.language(msg::invalid_operator_header) });
+                output.syntax_diagnostics.push_back(output.diagnostic(span_of(name), msg::invalid_operator_header));
             }
             constraint_ptr constraint;
             if (current.kind == identifier && current.text(source) == "where") {
@@ -2775,7 +2882,7 @@ namespace mamba::detail {
                 co_await expect(comma, msg::expected_parameter_type);
                 const auto factory = co_await parse_path(msg::expected_function_name, false);
                 co_await expect(close_parenthesis, msg::expected_parameters_end);
-                contracts.batch = batch_specialization{ operation, factory };
+                contracts.batch = std::make_shared<const batch_specialization>(operation, factory);
             }
             for (;;) {
                 // An unsafe modifier can also start the next declaration in an extern block.
@@ -2799,7 +2906,7 @@ namespace mamba::detail {
                         if (part.text(source) == "this") return std::size_t(-1);
                         for (std::size_t i = 0; i < parameters.size(); ++i)
                             if (parameters[i].name.text(source) == part.text(source)) return i;
-                        output.syntax_diagnostics.push_back({ span_of(part), output.language(msg::invalid_source_contract) });
+                        output.syntax_diagnostics.push_back(output.diagnostic(span_of(part), msg::invalid_source_contract));
                         return 0;
                     };
                     auto& sources = contracts.result_sources;
@@ -2898,7 +3005,7 @@ namespace mamba::detail {
             if (interface_member && current.kind != open_brace && current.kind != equals) {
                 active_patterns = {};
                 function_declaration fn{ span_of(name), std::move(parameters), return_type,
-                    external_declaration{ {}, external_abi::invalid }, pure, inlining, evaluation, {}, false,
+                    std::make_shared<const external_declaration>(source_span{}, external_abi::invalid), pure, inlining, evaluation, {}, false,
                     unsafe_call, nonthrowing, std::move(patterns), {}, std::move(contracts), {}, access, false, is_static };
                 fn.result_reference = result_reference;
                 co_return add(start, std::move(fn));
@@ -2933,7 +3040,7 @@ namespace mamba::detail {
             }
             if (external && current.kind != open_brace && current.kind != equals) {
                 active_patterns = {};
-                function_declaration fn{ span_of(name), std::move(parameters), return_type, *external, false, inlining, evaluation, {}, false, unsafe_call, nonthrowing, {}, {}, std::move(contracts) };
+                function_declaration fn{ span_of(name), std::move(parameters), return_type, std::make_shared<const external_declaration>(std::move(*external)), false, inlining, evaluation, {}, false, unsafe_call, nonthrowing, {}, {}, std::move(contracts) };
                 fn.result_reference = result_reference;
                 co_return add(start, std::move(fn));
             }
@@ -2990,12 +3097,22 @@ namespace mamba::detail {
                 } else result = co_await parse_return_value(marker.offset);
                 body = add(marker.offset, block_statement{ { result } });
             } else {
-                const auto start_locals = local_names.size();
-                if (!instruction_sets.empty()) {
-                    for (const auto& parameter : parameters) local_names.push_back(parameter.name.text(source));
+                const bool simple_provider = (bodies.declarations_only || bodies.completion_offset) && !external && !interface_member && !sibling_calls && return_type &&
+                    patterns.empty() && !asynchronous && evaluation == evaluation_policy::ordinary && inlining == inline_policy::none;
+                if (const auto count = simple_provider ? indexed_block_tokens() : 0) {
+                    // Keep the original definition span and token flags. The
+                    // binder consumes only this provider's signature.
+                    const auto opening = current.offset;
+                    for (std::size_t i = 0; i < count; ++i) co_await take();
+                    body = add(opening, block_statement{});
+                } else {
+                    const auto start_locals = local_names.size();
+                    if (!instruction_sets.empty()) {
+                        for (const auto& parameter : parameters) local_names.push_back(parameter.name.text(source));
+                    }
+                    body = co_await parse_block();
+                    local_names.resize(start_locals);
                 }
-                body = co_await parse_block();
-                local_names.resize(start_locals);
             }
             returns_callback = outer_callback;
             active_parameter_pack = {};
@@ -3011,10 +3128,10 @@ namespace mamba::detail {
             fn.asynchronous = asynchronous;
             fn.yielding = yielding;
             if (yielding && (!return_type || sibling_calls || interface_member || constructor_type.length))
-                output.syntax_diagnostics.push_back({ fn.name, output.language(msg::yield_signature) });
+                output.syntax_diagnostics.push_back(output.diagnostic(fn.name, msg::yield_signature));
             if (fn.resumable() && (naked || pure || receiver.length || operator_function || result_reference != borrow_kind::none ||
                 evaluation != evaluation_policy::ordinary || inlining != inline_policy::none || fn.contracts.constant_time || fn.contracts.noreturn || fn.contracts.isolated))
-                output.syntax_diagnostics.push_back({ fn.name, output.language(yielding ? msg::yield_signature : msg::async_signature) });
+                output.syntax_diagnostics.push_back(output.diagnostic(fn.name, yielding ? msg::yield_signature : msg::async_signature));
             if (operator_function) fn.overloaded_operator = name.kind;
             fn.explicit_conversion = explicit_conversion;
             fn.result_reference = result_reference;
@@ -3147,8 +3264,25 @@ namespace mamba::detail {
                     const auto value = co_await parse_expression();
                     block.statements.push_back(add(start, expression_statement{ value }));
                 } else {
-                    const auto statement = co_await parse_statement(line_mode::statement, true);
+                    output_bindings outputs;
+                    const auto enclosing = std::exchange(pending_outputs, current.kind == identifier ? &outputs : nullptr);
+                    node_id statement;
+                    if (current.kind == if_keyword) statement = co_await parse_if(&outputs);
+                    else statement = co_await parse_statement(line_mode::statement, true);
+                    pending_outputs = enclosing;
+                    for (const auto& binding : outputs) block.statements.push_back(binding.storage);
                     block.statements.push_back(statement);
+                    if (!outputs.empty()) {
+                        auto& syntax = output.tree.mutable_node(statement).value;
+                        if (const auto* guard = std::get_if<if_statement>(&syntax)) {
+                            auto term = guard->condition;
+                            while (const auto* group = std::get_if<parenthesized_expression>(&output.tree[term].value)) term = group->expression;
+                            append_output_names(block, std::get<unary_expression>(output.tree[term].value).operand, outputs);
+                        } else if (auto* effect = std::get_if<expression_statement>(&syntax)) {
+                            effect->declares_arguments = true;
+                            append_output_names(block, effect->expression, outputs);
+                        } else output.syntax_diagnostics.push_back(output.diagnostic(outputs.front().name, msg::argument_scope));
+                    }
                 }
                 if (current.offset == start) {
                     co_await take();
@@ -3173,24 +3307,123 @@ namespace mamba::detail {
             co_return add(opening, std::move(block));
         }
 
-        parse_task parser::parse_if() {
+        parse_task parser::parse_output_argument() {
+            const auto keyword = co_await take();
+            const auto name = span_of(co_await expect(identifier, msg::expected_variable_name));
+            std::optional<source_span> type;
+            if (current.kind == colon) {
+                co_await take();
+                type = co_await parse_path(msg::expected_variable_type);
+            }
+            if (!pending_outputs) {
+                output.syntax_diagnostics.push_back(output.diagnostic(name, msg::argument_scope));
+                co_return implicit_reference(name);
+            }
+            for (const auto& previous : *pending_outputs) {
+                if (previous.name.text(source) == name.text(source))
+                    output.syntax_diagnostics.push_back(output.diagnostic(name, msg::binding_duplicate_name));
+            }
+            // The space between the keyword and identifier makes this storage
+            // unnameable. Only the success branch introduces the source name.
+            const source_span hidden{ keyword.offset, name.offset + name.length - keyword.offset };
+            const auto initial = add(keyword.offset, literal_expression{ std::uint64_t{} });
+            variable_declaration local{ var_keyword, hidden, type, initial };
+            local.argument_storage = true;
+            const auto storage = add(keyword.offset, local);
+            const auto argument = implicit_reference(hidden);
+            std::get<name_expression>(output.tree.nodes[argument.index].value).declared_argument = true;
+            pending_outputs->push_back({ storage, argument, name, keyword.kind });
+            co_return argument;
+        }
+
+        void parser::append_output_names(block_statement& body, node_id condition, const output_bindings& outputs) {
+            // Every declaration must participate in the successful call. A
+            // short-circuit alternative or an unevaluated lambda can skip it.
+            std::vector<node_id> pending{ condition };
+            std::set<std::size_t> arguments;
+            while (!pending.empty()) {
+                const auto id = pending.back();
+                pending.pop_back();
+                const auto& syntax = output.tree[id].value;
+                if (const auto* group = std::get_if<parenthesized_expression>(&syntax)) pending.push_back(group->expression);
+                else if (const auto* call = std::get_if<call_expression>(&syntax)) {
+                    for (const auto arg : call->arguments) {
+                        arguments.insert(arg.index);
+                        pending.push_back(arg);
+                    }
+                }
+            }
+            for (const auto& binding : outputs) {
+                if (!arguments.contains(binding.argument.index))
+                    output.syntax_diagnostics.push_back(output.diagnostic(binding.name, msg::argument_scope));
+                const auto input = implicit_reference(output.tree[binding.argument].span);
+                body.statements.push_back(add(binding.name.offset, variable_declaration{ binding.keyword, binding.name, {}, input }));
+            }
+        }
+
+        parse_task parser::parse_success_body(node_id condition, const output_bindings& outputs) {
+            block_statement body;
+            append_output_names(body, condition, outputs);
+            const auto statement = co_await parse_control_body();
+            body.statements.push_back(statement);
+            co_return add(output.tree[condition].span.offset, std::move(body));
+        }
+
+        // Only a definite transfer proves that a failed guard cannot reach
+        // the next statement. Other failures need an explicit success branch.
+        bool exits_block(const syntax_tree& tree, node_id id) {
+            while (const auto* block = std::get_if<block_statement>(&tree[id].value)) {
+                if (block->statements.empty()) return false;
+                id = block->statements.back();
+            }
+            const auto& value = tree[id].value;
+            return std::holds_alternative<return_statement>(value) || std::holds_alternative<throw_statement>(value) ||
+                   std::holds_alternative<break_statement>(value) || std::holds_alternative<continue_statement>(value);
+        }
+
+        parse_task parser::parse_if(output_bindings* guard_outputs) {
             const auto keyword = co_await take();
             std::optional<node_id> constant_begin;
             if (current.kind == constexpr_keyword) {
                 constant_begin = node_id{ output.tree.nodes.size() };
                 co_await take();
             }
-            const auto condition = co_await parse_expression();
-            const auto then_branch = co_await parse_control_body();
+            output_bindings outputs;
+            const auto enclosing = std::exchange(pending_outputs, constant_begin ? nullptr : &outputs);
+            const auto condition = co_await parse_expression(assignment, line_mode::condition);
+            pending_outputs = enclosing;
+            std::optional<node_id> negated;
+            if (!outputs.empty()) {
+                auto term = condition;
+                while (const auto* group = std::get_if<parenthesized_expression>(&output.tree[term].value)) term = group->expression;
+                if (const auto* op = std::get_if<unary_expression>(&output.tree[term].value); op && op->operation == bang)
+                    negated = op->operand;
+            }
+            node_id then_branch;
+            if (outputs.empty() || negated) then_branch = co_await parse_control_body();
+            else then_branch = co_await parse_success_body(condition, outputs);
             if (previous_kind != semicolon && current.kind == semicolon) co_await take();
             std::optional<node_id> else_branch;
             // An unbraced if can end immediately before a match's 'else ->'.
             if (current.kind == else_keyword && !((co_await next_kind()) == minus && !lookahead.empty() &&
                 source.substr(lookahead.front().offset).starts_with("->"))) {
                 co_await take();
-                else_branch = co_await parse_control_body();
+                if (negated) else_branch = co_await parse_success_body(*negated, outputs);
+                else else_branch = co_await parse_control_body();
             }
-            co_return add(keyword.offset, if_statement{ condition, then_branch, else_branch, constant_begin });
+            const auto branch = add(keyword.offset, if_statement{ condition, then_branch, else_branch, constant_begin });
+            if (outputs.empty()) co_return branch;
+            if (negated && !else_branch) {
+                if (guard_outputs && exits_block(output.tree, then_branch)) {
+                    *guard_outputs = std::move(outputs);
+                    co_return branch;
+                }
+                output.syntax_diagnostics.push_back(output.diagnostic(outputs.front().name, msg::argument_scope));
+            }
+            block_statement scope;
+            for (const auto& binding : outputs) scope.statements.push_back(binding.storage);
+            scope.statements.push_back(branch);
+            co_return add(keyword.offset, std::move(scope));
         }
 
         // Keep ordinary calls to a function named match. A selection must
@@ -3300,7 +3533,7 @@ namespace mamba::detail {
                     if (!field.length) co_return false;
                     item.field = span_of(field);
                     if (!fields.insert(field.text(source)).second)
-                        output.syntax_diagnostics.push_back({ item.field, output.language(msg::binding_duplicate_field) });
+                        output.syntax_diagnostics.push_back(output.diagnostic(item.field, msg::binding_duplicate_field));
                     if (current.kind == colon) co_await take();
                     else item.span = item.field;
                 }
@@ -3311,7 +3544,7 @@ namespace mamba::detail {
                     if (!item.span.length) co_return false;
                     const auto name = item.span.text(source);
                     if (name != "_" && !names.insert(name).second)
-                        output.syntax_diagnostics.push_back({ item.span, output.language(msg::binding_duplicate_name) });
+                        output.syntax_diagnostics.push_back(output.diagnostic(item.span, msg::binding_duplicate_name));
                 }
                 if (current.kind != comma) break;
                 co_await take();
@@ -3443,7 +3676,8 @@ namespace mamba::detail {
                 }
                 const auto dash = co_await expect(minus, msg::match_arrow);
                 const auto tip = co_await expect(greater, msg::match_arrow);
-                if (tip.length && tip.offset != dash.offset + dash.length) report(msg::match_arrow);
+                if (tip.length && tip.offset != dash.offset + dash.length)
+                    report(msg::match_arrow, syntax_diagnostic::expected_token{greater, {dash.offset + dash.length, tip.offset - dash.offset - dash.length + 1}});
                 if (form == match_form::statement) arm.body = co_await parse_control_body();
                 else if (current.kind == open_brace) arm.body = co_await parse_value_block();
                 else arm.body = co_await parse_expression();
@@ -3459,16 +3693,34 @@ namespace mamba::detail {
                 if (current.offset == start) break;
                 require_separator();
             }
-            if (selection.arms.empty() && !selection.fallback) report(msg::match_empty);
+            if (selection.arms.empty() && !selection.fallback) {
+                if (form == match_form::statement) report(msg::match_empty, syntax_diagnostic::correction::empty_match);
+                else report(msg::match_empty);
+            }
             co_await expect(close_brace, msg::expected_block_end);
             co_return add(keyword.offset, std::move(selection));
         }
 
         parse_task parser::parse_while() {
             const auto keyword = co_await take();
-            const auto condition = co_await parse_expression();
-            const auto body = co_await parse_control_body();
-            co_return add(keyword.offset, while_statement{ condition, body });
+            output_bindings outputs;
+            const auto enclosing = std::exchange(pending_outputs, &outputs);
+            const auto condition = co_await parse_expression(assignment, line_mode::condition);
+            pending_outputs = enclosing;
+            if (outputs.empty()) {
+                const auto body = co_await parse_control_body();
+                co_return add(keyword.offset, while_statement{ condition, body });
+            }
+            const auto body = co_await parse_success_body(condition, outputs);
+
+            // Recreate storage before each attempt, including after continue.
+            block_statement iteration;
+            for (const auto& binding : outputs) iteration.statements.push_back(binding.storage);
+            const auto stop = add(previous_end, break_statement{});
+            iteration.statements.push_back(add(keyword.offset, if_statement{ condition, body, stop }));
+            const auto repeat = add(previous_end, literal_expression{ true });
+            const auto block = add(keyword.offset, std::move(iteration));
+            co_return add(keyword.offset, while_statement{ repeat, block });
         }
 
         parse_task parser::parse_do_while() {
@@ -3484,7 +3736,7 @@ namespace mamba::detail {
         parser::token_read parser::for_separator(message_id<0> message) {
             // Recover at a misplaced colon without losing the rest of the header.
             if (current.kind != colon) return expect(semicolon, message);
-            report(message);
+            report(message, syntax_diagnostic::expected_token{semicolon, span_of(current)});
             return take();
         }
 
@@ -3543,7 +3795,7 @@ namespace mamba::detail {
                     if (!(co_await parse_pattern(pattern, names))) co_return add(keyword.offset, block_statement{});
                     element = pattern.span;
                 } else element = span_of(co_await take());
-                if (current.kind != identifier || current.text(source) != "in") report(msg::binding_in);
+                if (current.kind != identifier || current.text(source) != "in") report(msg::binding_in, syntax_diagnostic::correction::binding_in);
                 else co_await take();
                 const auto* fields = structured ? &pattern : nullptr;
                 if (expand) {
@@ -3766,7 +4018,7 @@ namespace mamba::detail {
             co_return add(open.offset, control_expression{ body, control_kind::block });
         }
 
-        parse_task parser::parse_try(line_mode mode, bool statement, bool allow_fallback) {
+        parse_task parser::parse_try(line_mode mode, bool statement) {
             if (statement) {
                 const auto next = co_await next_kind();
                 if (next != open_brace) co_return co_await parse_expression_statement(mode, false);
@@ -3776,16 +4028,7 @@ namespace mamba::detail {
             if (current.kind == bang || current.kind == question) {
                 const auto op = co_await take();
                 const auto operand = co_await parse_expression(prefix, mode);
-                try_expression attempt{ op.kind == bang ? try_kind::forced : try_kind::optional, operand, {} };
-                if (op.kind == question && allow_fallback && current.kind == question &&
-                    (mode != line_mode::statement || !line_break_before_current()) && (co_await next_kind()) == colon) {
-                    co_await take();
-                    co_await take();
-                    attempt.kind = try_kind::fallback;
-                    const auto fallback = co_await parse_expression(fallback_precedence, mode);
-                    attempt.handlers.push_back({ {}, {}, fallback });
-                }
-                co_return add(start, std::move(attempt));
+                co_return add(start, try_expression{ op.kind == bang ? try_kind::forced : try_kind::optional, operand, {} });
             }
 
             // Plain prefix try marks ordinary propagation. Keep the operand
@@ -3796,18 +4039,25 @@ namespace mamba::detail {
             if (statement) attempt.body = co_await parse_block();
             else attempt.body = co_await parse_value_block();
             if (current.kind != catch_keyword) report(msg::expected_catch);
+            bool catch_all = false;
             while (current.kind == catch_keyword) {
-                if (!attempt.handlers.empty() && !attempt.handlers.back().pattern) report(msg::catch_after_all);
+                if (catch_all) report(msg::catch_after_all);
+                catch_all = true;
                 co_await take();
                 exception_handler handler{};
                 const auto start_locals = local_names.size();
                 if (current.kind == open_parenthesis) {
                     co_await take();
                     const auto first = co_await expect(identifier, msg::expected_handler);
-                    if (current.kind == colon) {
-                        co_await take();
-                        const auto type = co_await parse_path(msg::expected_variable_type, false);
-                        handler.pattern = add(type.offset, caught_value{ type });
+                    if (current.kind == colon || current.kind == close_parenthesis) {
+                        std::optional<source_span> type;
+                        if (current.kind == colon) {
+                            co_await take();
+                            type = co_await parse_path(msg::expected_variable_type, false);
+                            catch_all = type->text(source) == "exception";
+                        }
+                        const auto site = type.value_or(source_span{ first.offset, 0 });
+                        handler.pattern = add(site.offset, caught_value{ site });
                         handler.binding = add(first.offset, variable_declaration{ val_keyword, span_of(first), type, *handler.pattern });
                         if (!instruction_sets.empty()) local_names.push_back(first.text(source));
                     } else {
@@ -3821,6 +4071,7 @@ namespace mamba::detail {
                             }
                             qualifier.length = previous_end - first.offset;
                         }
+                        catch_all = false;
                         if (!handler.pattern) report(msg::expected_handler);
                     }
                     co_await expect(close_parenthesis, msg::expected_expression_end);
@@ -3922,7 +4173,7 @@ namespace mamba::detail {
             const auto mnemonic = label ? name : find_instruction_name(*selected, name)->mnemonic;
             assembly_instruction instruction{ { start, previous_end - start }, std::string(mnemonic), {} };
             const auto diagnose = [&](message_id<0> message) {
-                output.syntax_diagnostics.push_back({ instruction.span, output.language(message) });
+                output.syntax_diagnostics.push_back(output.diagnostic(instruction.span, message));
             };
             if (ambiguous) diagnose(msg::instruction_ambiguous);
             if (constant_blocks) diagnose(msg::instruction_context);
@@ -3970,15 +4221,14 @@ namespace mamba::detail {
                 case pipe_equals:
                 case hat_equals: return assignment;
 
-                case token_kind::pipe:
-                case double_pipe:
-                case hat: return disjunction;
-
-                case ampersand:
+                case double_pipe: return disjunction;
                 case double_ampersand: return conjunction;
+                case token_kind::pipe: return bitwise_or;
+                case hat: return bitwise_xor;
+                case ampersand: return bitwise_and;
 
                 case double_equals:
-                case bang_equals:
+                case bang_equals: return equality;
                 case less:
                 case less_equals:
                 case greater:
@@ -4003,16 +4253,23 @@ namespace mamba::detail {
             return kind == ampersand || kind == star || kind == plus || kind == minus || kind == bang || kind == tilde;
         }
 
-        parse_task parser::parse_expression(int minimum_precedence, line_mode mode) {
+        parse_task parser::parse_expression(int minimum_precedence, line_mode mode, bool fallback_operand) {
+            // Only the outer condition reserves a following brace for its body.
+            // Grouped expressions and call arguments can still take closures.
+            struct condition_scope {
+                bool& active;
+                bool saved;
+                ~condition_scope() { active = saved; }
+            } scope{ condition_body, std::exchange(condition_body, mode == line_mode::condition) };
             const auto start = current.offset;
             node_id left;
             if (current.kind == identifier && current.text(source) == "await" &&
-                ((co_await next_kind()) == identifier || (co_await next_kind()) == open_parenthesis || (co_await next_kind()) == for_keyword)) {
+                ((co_await next_kind()) == identifier || (co_await next_kind()) == open_parenthesis || (co_await next_kind()) == for_keyword || next_is_global())) {
                 const auto keyword = co_await take();
                 const auto operand = co_await parse_expression(prefix, mode);
                 left = add(start, unary_expression{ token_kind::await_expression, operand, span_of(keyword) });
             } else if (current.kind == identifier && (current.text(source) == "move" || current.text(source) == "ref") &&
-                (co_await next_kind()) == identifier) {
+                ((co_await next_kind()) == identifier || next_is_global())) {
                 const auto marker = co_await take();
                 left = co_await parse_expression(prefix, mode);
                 auto& input = output.tree.nodes[left.index];
@@ -4027,7 +4284,7 @@ namespace mamba::detail {
                 --unsafe_depth;
                 output.tree.nodes[left.index].unsafe_prefix = true;
             } else if (current.kind == try_keyword) {
-                left = co_await parse_try(mode, false, minimum_precedence <= fallback_precedence);
+                left = co_await parse_try(mode, false);
             } else if (co_await doubled_sign()) {
                 const auto operation = co_await take();
                 co_await take();
@@ -4076,8 +4333,7 @@ namespace mamba::detail {
                             continue;
                         }
                         auto templates = co_await parse_call_templates();
-                        if (!machine_body && (current.kind == open_parenthesis ||
-                            (current.kind == open_brace && !line_break_before_current()))) {
+                        if (!machine_body && (current.kind == open_parenthesis || trailing_lambda())) {
                             left = co_await parse_method(start, left, span, std::move(templates));
                             continue;
                         }
@@ -4107,22 +4363,12 @@ namespace mamba::detail {
                     co_await take();
                     left = increment(start, operation, left, true);
                 }
-                if (safe) {
-                    if (minimum_precedence <= assignment && infix_precedence(current.kind) == assignment) {
-                        const auto op = co_await take();
-                        const auto right = co_await parse_expression(assignment, mode);
-                        output.tree.nodes[left.index].simple_assignment_target = op.kind == equals;
-                        assignment_expression update{ left, op.kind, right, span_of(op) };
-                        if (op.kind != equals) update.compound_call = add(start, error_expression{});
-                        left = add(start, std::move(update));
-                    }
-                    left = add(start, unary_expression{ safe_chain, left });
-                }
+                if (safe) left = add(start, unary_expression{ safe_chain, left });
             }
 
             while (true) {
                 auto level = infix_precedence(current.kind);
-                if (current.kind == question) level = (co_await next_kind()) == colon ? fallback_precedence : conditional;
+                if (current.kind == question) level = (co_await next_kind()) == colon && !next_is_global() ? fallback_precedence : conditional;
                 if (current.kind == identifier && current.text(source) == "as") level = conversion;
                 const bool negated = current.kind == bang && (co_await next_kind()) == identifier && !lookahead.empty() &&
                     lookahead.front().text(source) == "is";
@@ -4132,11 +4378,11 @@ namespace mamba::detail {
                     co_return left;
                 if (mode == line_mode::alias_argument && (current.kind == greater || current.kind == shift_right || current.kind == greater_equals))
                     co_return left;
-                if (level < minimum_precedence || (mode == line_mode::template_argument && current.kind == greater)) {
+                if ((level < minimum_precedence && !(fallback_operand && level == assignment)) || (mode == line_mode::template_argument && current.kind == greater)) {
                     co_return left;
                 }
 
-                if (mode == line_mode::statement && current.kind != double_ampersand && current.kind != double_pipe && line_break_before_current()) {
+                if ((mode == line_mode::statement || mode == line_mode::condition) && current.kind != double_ampersand && current.kind != double_pipe && line_break_before_current()) {
                     co_return left;
                 }
 
@@ -4156,12 +4402,12 @@ namespace mamba::detail {
                     if (level == fallback_precedence) {
                         co_await take();
                         const auto end = previous_end;
-                        const auto right = co_await parse_expression(fallback_precedence, mode);
+                        const auto right = co_await parse_expression(fallback_precedence, mode, true);
                         left = add(start, binary_expression{ left, coalesce, right, { op.offset, end - op.offset } });
                     } else {
                         const auto yes = co_await parse_expression(assignment, mode);
                         co_await expect(colon, msg::expected_ternary_colon);
-                        const auto no = co_await parse_expression(conditional, mode);
+                        const auto no = co_await parse_expression(assignment, mode);
                         left = add(start, match_statement{ match_form::value, {}, { { { left }, {}, {}, yes } }, no });
                     }
                     continue;
@@ -4169,6 +4415,8 @@ namespace mamba::detail {
 
                 // Machine bodies can also assign through a writable record field.
                 if (level == assignment) {
+                    const auto [location, safe] = assignment_target(left);
+                    left = location;
                     const bool field = std::holds_alternative<qualified_name_expression>(output.tree[left].value);
                     const auto& target = output.tree[left].value;
                     const auto* unary = std::get_if<unary_expression>(&target);
@@ -4184,8 +4432,10 @@ namespace mamba::detail {
                             subscript->assignment_target = true;
                     }
                     assignment_expression update{ left, operation.kind, value, span_of(operation) };
+                    update.conditional_write = safe;
                     if (operation.kind != equals) update.compound_call = add(start, error_expression{});
                     left = add(start, std::move(update));
+                    if (safe) left = add(start, unary_expression{ safe_chain, left });
                 } else {
                     const auto operation = co_await take();
                     const auto right = co_await parse_expression(level == fallback_precedence ? level : level + 1, mode);
@@ -4197,6 +4447,25 @@ namespace mamba::detail {
         parse_task parser::parse_primary(line_mode mode) {
             const auto start = current.offset;
             switch (current.kind) {
+                case colon: {
+                    if (!source.substr(start).starts_with("::")) {
+                        report(msg::expected_expression);
+                        co_return add(start, error_expression{});
+                    }
+                    co_await take();
+                    co_await take();
+                    const auto name = co_await parse_path(msg::expected_function_name, false);
+                    if (!name.length) co_return add(start, error_expression{});
+                    // A rooted path is a single lookup, never a chain of receivers.
+                    auto arguments = co_await parse_call_templates(false);
+                    if (!arguments.empty() || trailing_lambda() ||
+                        (current.kind == open_parenthesis && ((mode != line_mode::statement && mode != line_mode::condition) || !line_break_before_current()))) {
+                        call_expression call{ name, {}, instruction_kind::none, 0, std::move(arguments) };
+                        call.global = true;
+                        co_return co_await parse_arguments(start, std::move(call));
+                    }
+                    co_return add(name.offset, name_expression{ .global = true });
+                }
                 case while_keyword:
                 case for_keyword: {
                     const auto loop = current.kind == while_keyword ? co_await parse_while() : co_await parse_for();
@@ -4251,7 +4520,7 @@ namespace mamba::detail {
                         if (current.kind != comma) break;
                         co_await take();
                     }
-                    co_await expect(close_brace, msg::expected_array_end);
+                    co_await expect_list_end(msg::expected_array_end, close_brace);
                     co_return add(start, std::move(array));
                 }
                 case identifier:
@@ -4298,7 +4567,7 @@ namespace mamba::detail {
                 case true_keyword:
                 case false_keyword: {
                     const auto keyword = co_await take();
-                    co_return add(start, literal_expression{ keyword.kind == true_keyword });
+                    co_return add_literal(start, literal_expression{ keyword.kind == true_keyword });
                 }
                 case ellipsis:
                     if (active_patterns.empty() || !active_patterns.back().pack || mode != line_mode::parenthesized)
@@ -4307,16 +4576,16 @@ namespace mamba::detail {
                     co_return add(start, fold_marker{});
                 case wide_number:
                     co_await take();
-                    co_return add(start, literal_expression{ wide_integer_literal{} });
+                    co_return add_literal(start, literal_expression{ wide_integer_literal{} });
                 case number: {
                     const auto literal = co_await take();
-                    co_return add(start, literal_expression{ literal.integer_value });
+                    co_return add_literal(start, literal_expression{ literal.integer_value });
                 }
                 case floating_number: {
                     const auto literal = co_await take();
                     if (literal.text(source).ends_with('f') || literal.text(source).ends_with('F'))
-                        co_return add(start, literal_expression{ static_cast<float>(literal.floating_value) });
-                    co_return add(start, literal_expression{ literal.floating_value });
+                        co_return add_literal(start, literal_expression{ static_cast<float>(literal.floating_value) });
+                    co_return add_literal(start, literal_expression{ literal.floating_value });
                 }
                 case character_literal: {
                     const auto literal = co_await take();
@@ -4326,17 +4595,21 @@ namespace mamba::detail {
                     const auto contents = spelling.substr(quote + 1, spelling.size() - quote - 2);
                     const auto unit = decode_character(contents);
                     if (!unit) {
-                        output.syntax_diagnostics.push_back({ span_of(literal), output.language(msg::character_unit) });
+                        auto issue = output.diagnostic(span_of(literal), msg::character_unit);
+                        issue.fix = syntax_diagnostic::correction::character_unit;
+                        output.syntax_diagnostics.push_back(std::move(issue));
                         co_return add(start, error_expression{});
                     }
                     // A raw hex escape names a code unit. Other spellings must
                     // encode a complete scalar in that single unit.
                     const auto limit = width == 8 && !contents.starts_with("\\x") ? 0x7fu : (std::uint64_t{1} << width) - 1;
                     if (*unit > limit) {
-                        output.syntax_diagnostics.push_back({ span_of(literal), output.language(width == 8 ? msg::character_width8 : msg::character_width16) });
+                        auto issue = output.diagnostic(span_of(literal), width == 8 ? msg::character_width8 : msg::character_width16);
+                        issue.fix = *unit <= 0xffff ? syntax_diagnostic::correction::character16 : syntax_diagnostic::correction::character32;
+                        output.syntax_diagnostics.push_back(std::move(issue));
                         co_return add(start, error_expression{});
                     }
-                    co_return add(start, literal_expression{ character_value{ width, *unit } });
+                    co_return add_literal(start, literal_expression{ character_value{ width, *unit } });
                 }
                 case string_literal: {
                     const auto literal = co_await take();
@@ -4346,25 +4619,26 @@ namespace mamba::detail {
                     const auto prefix = spelling.substr(c_string, quote - c_string);
                     const unsigned width = prefix == "U" ? 32 : prefix == "u" ? 16 : 8;
                     std::string decoded, encoded;
-                    if (c_string && !decode_c_string(spelling.substr(quote + 1, spelling.size() - quote - 2), decoded)) {
-                        output.syntax_diagnostics.push_back({ span_of(literal), output.language(msg::c_string_literal) });
+                    const auto value = literal.try_string_value(source, decoded);
+                    if (!value || (c_string && value->contains('\0'))) {
+                        output.syntax_diagnostics.push_back(output.diagnostic(span_of(literal), c_string ? msg::c_string_literal : msg::string_escape));
                         co_return add(start, error_expression{});
                     }
-                    const auto bytes = c_string ? std::string_view(decoded) : literal.string_value(source, decoded);
+                    const auto bytes = *value;
                     const bool valid = width == 8 ? encode_literal<char>(bytes, encoded) :
                                        width == 16 ? encode_literal<char16_t>(bytes, encoded) : encode_literal<char32_t>(bytes, encoded);
                     if (!valid) {
-                        output.syntax_diagnostics.push_back({ span_of(literal), output.language(msg::text_encoding) });
+                        output.syntax_diagnostics.push_back(output.diagnostic(span_of(literal), msg::text_encoding));
                         co_return add(start, error_expression{});
                     }
                     if (c_string) {
-                        if (width == 8) encoded = std::move(decoded);
+                        if (width == 8) encoded.assign(bytes);
                         encoded.append(width / 8, '\0');
-                        co_return add(start, literal_expression{ std::move(encoded), width, true });
+                        co_return add_literal(start, literal_expression{ std::move(encoded), width, true });
                     }
-                    if (width != 8) co_return add(start, literal_expression{ std::move(encoded), width });
-                    if (literal.has_escapes) co_return add(start, literal_expression{ std::move(decoded) });
-                    co_return add(start, literal_expression{ source_span{ start + quote + 1, bytes.size() } });
+                    if (width != 8) co_return add_literal(start, literal_expression{ std::move(encoded), width });
+                    if (literal.has_escapes) co_return add_literal(start, literal_expression{ std::move(decoded) });
+                    co_return add_literal(start, literal_expression{ source_span{ start + quote + 1, bytes.size() } });
                 }
                 default:
                     if (has_lexical_error(current.kind)) {
@@ -4455,10 +4729,9 @@ namespace mamba::detail {
             co_return type;
         }
 
-        // A call needs '(' after '>'. A concept application can end at '>'
-        // when followed by an expression boundary. Replay a failed lookahead
-        // so ordinary comparisons keep their precedence and diagnostics.
-        parser_task<bool> parser::starts_template_call(bool allow_concept) {
+        // Calls need an argument list or trailing closure. Concepts and cast
+        // targets can end at '>'. Replay failed lookahead as ordinary operators.
+        parser_task<bool> parser::starts_template_arguments(angle_context use) {
             const auto end = previous_end;
             const auto kind = previous_kind;
             std::vector<token> scanned;
@@ -4468,6 +4741,8 @@ namespace mamba::detail {
             bool call = false;
             while (current.kind != end_of_file && current.kind != semicolon &&
                    current.kind != open_brace && current.kind != close_brace) {
+                if (use == angle_context::cast && !parentheses && angles == 1 &&
+                    (current.kind == double_ampersand || current.kind == double_pipe)) break;
                 if (!parentheses && current.kind == less) ++angles;
                 if (!parentheses && current.kind == shift_right && angles > 1) {
                     split_shifts.push_back(scanned.size());
@@ -4483,9 +4758,15 @@ namespace mamba::detail {
                 // The arrow in a function type is two adjacent tokens.
                 const bool arrow = current.kind == greater && !scanned.empty() && scanned.back().kind == minus &&
                     scanned.back().offset + scanned.back().length == current.offset;
+                if (use == angle_context::cast && !parentheses && angles == 1 &&
+                    (current.kind == greater_equals || current.kind == shift_right)) break;
                 if (!parentheses && current.kind == greater && !arrow && --angles == 0) {
                     scanned.push_back(co_await take());
-                    call = current.kind == open_parenthesis || trailing_lambda() || (allow_concept &&
+                    if (use == angle_context::cast) {
+                        call = line_break_before_current() || !starts_cast_operand(current);
+                        break;
+                    }
+                    call = current.kind == open_parenthesis || trailing_lambda() || (use == angle_context::concept_or_call &&
                         (current.kind == double_ampersand || current.kind == double_pipe || current.kind == close_parenthesis ||
                          current.kind == close_brace || current.kind == semicolon || current.kind == end_of_file ||
                          current.kind == comma || current.kind == double_equals || current.kind == bang_equals ||
@@ -4526,7 +4807,7 @@ namespace mamba::detail {
         parser_task<std::vector<node_id>> parser::parse_call_templates(bool allow_concept) {
             std::vector<node_id> template_arguments;
             if (!machine_body && machine_tokens.empty() && current.kind == less && current.offset == previous_end &&
-                (co_await starts_template_call(allow_concept))) {
+                (co_await starts_template_arguments(allow_concept ? angle_context::concept_or_call : angle_context::call))) {
                 co_await take();
                 for (;;) {
                     // A bare name may denote either a type or a constant. The
@@ -4624,7 +4905,7 @@ namespace mamba::detail {
                     } else {
                         name = span_of(co_await take());
                         if (!bound_names.insert(name.text(source)).second && !patterns.empty())
-                            output.syntax_diagnostics.push_back({ name, output.language(msg::binding_duplicate_name) });
+                            output.syntax_diagnostics.push_back(output.diagnostic(name, msg::binding_duplicate_name));
                     }
                     source_span type{ name.offset + name.length, 0 };
                     if (current.kind == colon) {
@@ -4638,14 +4919,13 @@ namespace mamba::detail {
                 }
                 const auto dash = co_await expect(minus, msg::lambda_arrow);
                 const auto tip = co_await expect(greater, msg::lambda_arrow);
-                if (tip.length && tip.offset != dash.offset + dash.length) report(msg::lambda_arrow);
+                if (tip.length && tip.offset != dash.offset + dash.length)
+                    report(msg::lambda_arrow, syntax_diagnostic::expected_token{greater, {dash.offset + dash.length, tip.offset - dash.offset - dash.length + 1}});
                 arrow = { dash.offset, dash.length + tip.length };
             }
             const auto first = output.tree.nodes.size();
-            // A trailing closure shares the explicit unsafe scope of its call.
-            // Its returns always belong to the closure, even during result deduction.
-            const auto saved_depth = unsafe_depth;
-            if (!trailing) unsafe_depth = 0;
+            // A closure can run after its enclosing unsafe scope has ended.
+            const auto saved_depth = std::exchange(unsafe_depth, 0u);
             const auto saved_returns = value_returns;
             const auto saved_callback = std::exchange(returns_callback, false);
             const auto saved_yields = yield_count;
@@ -4676,7 +4956,7 @@ namespace mamba::detail {
             value_returns = saved_returns;
             returns_callback = saved_callback;
             if (yield_count != saved_yields) {
-                output.syntax_diagnostics.push_back({ arrow, output.language(msg::yield_signature) });
+                output.syntax_diagnostics.push_back(output.diagnostic(arrow, msg::yield_signature));
                 yield_count = saved_yields;
             }
             unsafe_depth = saved_depth;
@@ -4709,7 +4989,7 @@ namespace mamba::detail {
                 }
             }
             const auto declaration = add(start, std::move(function));
-            co_return add(start, lambda_expression{ declaration, block, count });
+            co_return add(start, lambda_expression{ declaration, block, count, !explicit_parameters });
         }
 
         void parser::mark_implicit_calls(const std::vector<std::pair<node_id, node_id>>& calls) {
@@ -4728,16 +5008,19 @@ namespace mamba::detail {
                         call.labels.push_back(span_of(co_await take()));
                         co_await take();
                     } else if (!call.labels.empty()) {
-                        report(msg::positional_after_named);
+                        report(msg::positional_after_named, syntax_diagnostic::misplaced_argument{call.labels.front()});
                     }
-                    const auto argument = co_await parse_expression(assignment, line_mode::parenthesized);
+                    node_id argument;
+                    if (current.kind == val_keyword || current.kind == var_keyword) argument = co_await parse_output_argument();
+                    else argument = co_await parse_expression(assignment, line_mode::parenthesized);
                     call.arguments.push_back(argument);
                     const auto* name = std::get_if<name_expression>(&output.tree[argument].value);
-                    if (!call.labels.empty() && name && name->expand) report(msg::named_pack);
+                    if (!call.labels.empty() && name && name->expand)
+                        report(msg::named_pack, syntax_diagnostic::misplaced_argument{call.labels.front()});
                     if (current.kind != comma) break;
                     co_await take();
                 }
-                co_await expect(close_parenthesis, msg::expected_arguments_end);
+                co_await expect_list_end(msg::expected_arguments_end);
             }
             if (allow_trailing && trailing_lambda()) {
                 const auto brace = co_await take();
@@ -4851,6 +5134,15 @@ namespace mamba::detail {
                 if (auto* invocation = std::get_if<call_expression>(&output.tree.nodes[call.index].value)) invocation->super_interface = contract;
                 co_return call;
             }
+            if (!machine_body && current.kind == open_bracket && (co_await next_kind()) == close_bracket) {
+                co_await take();
+                co_await take();
+                if (current.kind != open_parenthesis) {
+                    report(msg::expected_parameters);
+                    co_return add(first.offset, name_expression{});
+                }
+                co_return co_await parse_arguments(first.offset, call_expression{ name, {}, instruction_kind::array_construct }, false);
+            }
             const auto before = output.tree.nodes.size();
             auto template_arguments = co_await parse_call_templates(true);
             if (!template_arguments.empty() && current.kind != open_parenthesis && !trailing_lambda()) {
@@ -4879,7 +5171,7 @@ namespace mamba::detail {
                 }
                 co_return co_await parse_arguments(name.offset, std::move(invocation));
             }
-            const bool call = (current.kind == open_parenthesis && (!template_arguments.empty() || mode != line_mode::statement || !line_break_before_current())) ||
+            const bool call = (current.kind == open_parenthesis && (!template_arguments.empty() || (mode != line_mode::statement && mode != line_mode::condition) || !line_break_before_current())) ||
                 trailing_lambda();
             auto instruction = emit ? instruction_kind::emit : instruction_kind::none;
             if (call && !machine_body) {
@@ -4894,6 +5186,8 @@ namespace mamba::detail {
                 if (qualified.member.text(source) == "supports") instruction = instruction_kind::supports;
                 if (qualified.member.text(source) == "choose") instruction = instruction_kind::choose;
             }
+            if (!machine_body && call && !qualified.qualifier.length && template_arguments.empty() && first.text(source) == "is_literal")
+                instruction = instruction_kind::literal_query;
             if ((constant_blocks || machine_body) && call && !qualified.qualifier.length && first.text(source) == "assert") {
                 instruction = instruction_kind::constant_assertion;
             }
@@ -4995,15 +5289,26 @@ namespace mamba::detail {
         }
     } // namespace
 
-    std::vector<parse_result> parse_members(std::span<const std::string_view> sources, lexer_options options, const member_consumer& on_member, const language_pack& language, const chunk_consumer& on_chunk) {
+    std::vector<parse_result> parse_members(std::span<const std::string_view> sources, lexer_options options, const member_consumer& on_member, const language_pack& language, const chunk_consumer& on_chunk, const std::function<member_bodies(std::size_t)>& bodies) {
         std::vector<parse_result> results(sources.size());
         std::deque<parser> parsers;
         for (std::size_t index = 0; index < sources.size(); ++index) {
             results[index].language = language;
-            parsers.emplace_back(index, sources[index], results[index], on_member);
+            parsers.emplace_back(index, sources[index], results[index], on_member, bodies ? bodies(index) : member_bodies{});
         }
 
         auto consume = [&](std::size_t index, token_cursor& cursor) {
+            // Estimate once from the first chunk. Executable code typically
+            // builds a node for every one or two tokens. Declaration-heavy
+            // headers keep most parameter and field tokens inside one node.
+            auto& nodes = results[index].tree.nodes;
+            if (!nodes.capacity()) {
+                const auto estimate = std::visit([](const auto& chunk) {
+                    const auto count = chunk.kinds.size();
+                    return std::ranges::contains(chunk.kinds, token_kind::return_keyword) ? count * 3 / 5 : count / 10;
+                }, cursor.input_chunk());
+                nodes.reserve(std::min<std::size_t>(estimate, 4096));
+            }
             if (on_chunk) on_chunk(index, cursor.input_chunk());
             parsers[index].consume(cursor);
         };
@@ -5017,7 +5322,9 @@ namespace mamba::detail {
 
 namespace mamba {
     void parse_result::warn_reserved_identifier(const token& identifier) {
-        syntax_diagnostics.push_back({ { identifier.offset, identifier.length }, language(msg::reserved_identifier), diagnostic_severity::warning });
+        auto issue = diagnostic({identifier.offset, identifier.length}, msg::reserved_identifier);
+        issue.severity = diagnostic_severity::warning;
+        syntax_diagnostics.push_back(std::move(issue));
     }
 
     bool parse_result::has_errors() const {

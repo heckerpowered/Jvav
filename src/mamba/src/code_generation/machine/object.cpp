@@ -205,11 +205,13 @@ namespace mamba::machine {
         std::string macho(unsigned cpu, layout& image, std::span<const std::string> libraries) {
             bytes options;
             for (const auto& library : libraries) {
-                const auto option = codegen::macho_library_option(library);
+                const auto arguments = codegen::macho_linker_arguments(library);
+                offset size = 12;
+                for (const auto& arg : arguments) size += arg.size() + 1;
                 options.u4(0x2d); // LC_LINKER_OPTION
-                options.u4(aligned(12 + option.size() + 1, 8));
-                options.u4(1);
-                options.string(option);
+                options.u4(aligned(size, 8));
+                options.u4(arguments.size());
+                for (const auto& arg : arguments) options.string(arg);
                 options.align(8);
             }
             const auto section_count = image.section_count();

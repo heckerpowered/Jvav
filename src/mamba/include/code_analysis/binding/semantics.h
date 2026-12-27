@@ -8,6 +8,8 @@ namespace mamba::detail {
     std::optional<unsigned> storage_qualifiers(const symbol& binding, std::span<const syntax_node> nodes);
     std::optional<unsigned> storage_qualifiers(const compilation_context& context, const compilation_unit_result& file, std::span<const syntax_node> nodes, node_id node, bool writing_bits = false);
 
+    argument_origin forwarding_origin(const compilation_context& context, const compilation_unit_result& file, node_id node);
+
     // Check the extent separately from folding the elements. An initializer
     // can have observable side effects even when its length is known.
     std::optional<std::size_t> known_length(const compilation_context& context, const function_body& file, std::span<const syntax_node> nodes, node_id array);

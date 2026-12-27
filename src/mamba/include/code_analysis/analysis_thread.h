@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <functional>
 #include <thread>
 #ifdef __APPLE__
@@ -45,4 +46,10 @@ namespace mamba {
 #else
     using analysis_thread = std::jthread;
 #endif
+
+    // Visit indices in [0, count) using at most workers threads including
+    // the caller. A limit of zero or one visits in order on the caller.
+    // Callbacks must be independent. On return or exception no callback
+    // still borrows the caller's state.
+    void parallel_for_files(std::size_t count, std::size_t workers, const std::function<void(std::size_t)>& visit);
 } // namespace mamba

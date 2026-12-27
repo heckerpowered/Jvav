@@ -1,6 +1,7 @@
 #include <code_analysis/assembly.h>
 #include <code_analysis/flow/closures.h>
 #include <code_generation/fixed_division.h>
+#include <code_generation/process_entry.h>
 #include <code_generation/machine.h>
 #include <code_generation/machine/calls.h>
 #include <code_generation/machine/instructions.h>
@@ -443,6 +444,7 @@ namespace mamba::machine {
                 if (const auto* pointer = std::get_if<static_address>(&value)) {
                     if (!object) unsupported();
                     if (!pointer->file) return literal(0, storage_width(usize_type));
+                    if (is_function_pointer(type)) return { function_address({ *pointer->file, pointer->symbol }, type) };
                     const auto* data = object->global({ *pointer->file, pointer->symbol });
                     if (!data) unsupported();
                     return { address_of_symbol(data->name) };
@@ -702,13 +704,12 @@ namespace mamba::machine {
                 if (const auto* selection = std::get_if<match_statement>(&syntax))
                     return match_value(file, bindings, *selection, bound->type);
                 if (const auto it = file.source.function_addresses.find(node.index); it != file.source.function_addresses.end()) {
-                    if (!object || !supports_function(context, it->second, machine, true, true)) unsupported();
-                    callback_layout(context.declarations.signature(bound->type));
-                    const bool external = context.function_syntax(it->second).external() != nullptr;
-                    return { address_of_symbol(object->reference(it->second, 0), external) };
+                    return { function_address(it->second, bound->type) };
                 }
                 if (std::holds_alternative<name_expression>(syntax)) {
-                    return read(bindings, *file.symbol_for(node), bound->type);
+                    const auto id = file.symbol_for(node);
+                    if (!id) unsupported();
+                    return read(bindings, *id, bound->type);
                 }
                 if (std::holds_alternative<null_expression>(syntax)) return literal(0, storage_width(usize_type));
                 if (bound->operation && bound->operation->operation == token_kind::dot &&
@@ -718,10 +719,11 @@ namespace mamba::machine {
                     return load(address(file, bindings, node), bound->type);
                 if (std::holds_alternative<qualified_name_expression>(syntax)) {
                     if (!bound->operation || !is_struct_type(bound->operation->operand_type)) unsupported();
-                    const auto receiver = *file.symbol_for(node);
-                    if (in_memory(receiver)) return load(address(file, bindings, node), bound->type);
+                    const auto receiver = file.symbol_for(node);
+                    if (!receiver) unsupported();
+                    if (in_memory(*receiver)) return load(address(file, bindings, node), bound->type);
                     const auto type = bound->operation->operand_type;
-                    return field_value(read(bindings, receiver, type), type, bound->operation->field_index);
+                    return field_value(read(bindings, *receiver, type), type, bound->operation->field_index);
                 }
                 if (const auto* group = std::get_if<parenthesized_expression>(&syntax)) {
                     return expression(file, bindings, group->expression);
@@ -775,19 +777,18 @@ namespace mamba::machine {
                     auto id = file.symbol_for(assign->target);
                     const auto* target = file.expression_for(assign->target);
                     if (target->operation && target->operation->operation == token_kind::dot) id.reset();
+                    auto value = bound->operation ? right_operand(file, bindings, *bound->operation, assign->value)
+                                                  : expression(file, bindings, assign->value);
                     std::optional<value_id> pointer;
                     if (!id) pointer = address(file, bindings, assign->target);
-                    integer value;
+                    integer before;
                     if (bound->operation) {
-                        const auto before = id ? read(bindings, *id, target->type) : load(*pointer, target->type);
-                        const auto right = right_operand(file, bindings, *bound->operation, assign->value);
-                        value = combine(*bound->operation, before, right, target->type);
-                    } else {
-                        value = expression(file, bindings, assign->value);
+                        before = id ? read(bindings, *id, target->type) : load(*pointer, target->type);
+                        value = combine(*bound->operation, before, value, target->type);
                     }
                     if (id) write(bindings, *id, value, target->type);
                     else store(*pointer, value, target->type);
-                    return value;
+                    return assign->postfix ? before : value;
                 }
                 if (const auto* call = std::get_if<call_expression>(&syntax)) {
                     if (const auto it = file.source.indirect_calls.find(node.index); it != file.source.indirect_calls.end())
@@ -798,6 +799,7 @@ namespace mamba::machine {
                     if (!callee && is_struct_type(bound->type)) {
                         if (call->instruction == instruction_kind::span_array) {
                             const auto array = call->arguments.front();
+                            if (!is_fixed_array(file.expression_for(array)->type)) unsupported();
                             const auto count = fixed_length(file.expression_for(array)->type);
                             return { address(file, bindings, array), scalar(literal(count, storage_width(usize_type))) };
                         }
@@ -935,8 +937,18 @@ namespace mamba::machine {
                 return result;
             }
 
+            value_id function_address(symbol_id id, type_symbol type) {
+                if (!object || !supports_function(context, id, machine, true, true)) unsupported();
+                callback_layout(context.declarations.signature(type));
+                const bool external = context.function_syntax(id).external() != nullptr;
+                return address_of_symbol(object->reference(id, 0), external);
+            }
+
             value_id callback_address(const function_body& file, locals& bindings, const call_expression& call, const indirect_call& target) {
-                if (target.binding) return scalar(read(bindings, *target.binding, target.type));
+                if (target.binding) {
+                    if (const auto* value = file.constant_argument(*target.binding)) return scalar(constant(*value, target.type));
+                    return scalar(read(bindings, *target.binding, target.type));
+                }
                 const auto receiver = call.arguments.front();
                 const auto value = expression(file, bindings, receiver);
                 if (!target.field) return scalar(value);
@@ -1372,6 +1384,29 @@ namespace mamba::machine {
                 return { ".jvav.init", std::move(bytes), take_relocations(), false, metadata.property("initializer_relocation") };
             }
 
+            function_image emit_entry(const process_entry& plan) {
+                const encoder metadata(code, machine, language);
+                auto& frame = code.frame.emplace();
+                frame.call_relocation = metadata.property("call_relocation");
+                calls.push_back({ plan.body });
+                if (plan.arguments) {
+                    std::vector<integer> args;
+                    for (const auto& location : layout(*plan.arguments).locations) {
+                        auto slot = reserve(location.bits);
+                        frame.parameters.emplace_back(slot, location);
+                        args.push_back({code.create({location.bits, {}, slot})});
+                    }
+                    emit_call(*plan.arguments, 0, args);
+                }
+                code.output_slot = reserve(32);
+                auto result = emit_call(plan.body, 0, {});
+                for (auto cleanup : plan.cleanup) emit_call(cleanup, 0, {});
+                code.output = plan.returns_void ? literal(0, 32) : std::move(result);
+                for (auto id : code.output) ++code.values[id].uses;
+                auto bytes = allocate(code, machine, std::get<register_file>(machine.storage), language);
+                return { context.runtime_name(plan.body, 0), std::move(bytes), take_relocations() };
+            }
+
             std::string emit(symbol_id entry, std::size_t instance = 0) {
                 const auto& function = std::get<function_symbol>(context[entry].value);
                 code.constant_time = context.function_syntax(entry).contracts.constant_time;
@@ -1440,12 +1475,6 @@ namespace mamba::machine {
                     store(*result_address, code.output, function.return_type);
                     code.output.clear();
                 }
-                // All returning paths join here with the result still live
-                // across the cleanup call. Library entry points own no stdout.
-                if (object && entry == object->pending.front().function && context[entry].name == "main") {
-                    for (const auto& file : context.files)
-                        if (file.main_cleanup) emit_call(*file.main_cleanup, 0, {});
-                }
                 for (const auto id : code.output) ++code.values[id].uses;
                 if (stack) return emit_stack(code, machine, *stack, language);
                 return allocate(code, machine, std::get<register_file>(machine.storage), language);
@@ -1455,7 +1484,7 @@ namespace mamba::machine {
 }
 
 namespace mamba {
-    static std::string emit_target(const compilation_context& source, std::string_view architecture, std::string_view entry, std::span<const std::string_view> cpu_features, bool object) {
+    static std::string emit_target(const compilation_context& source, std::string_view architecture, std::string_view entry, std::span<const std::string_view> cpu_features, bool object, std::span<const std::string_view> sources = {}) {
         const auto lowered = detail::lower_closures(source);
         const auto& context = lowered ? *lowered : source;
         if (!object) context.require_portable_storage();
@@ -1472,6 +1501,10 @@ namespace mamba {
         }
         auto features = machine::resolve_features(context, architecture, cpu_features, language);
         const auto id = context.find_function(entry);
+        if (id && object && architecture == "aarch64_darwin" && !sources.empty()) {
+            if (auto program = lower_hosted_program(context, *id, sources))
+                return assemble_bootstrap(context, *program);
+        }
         if (!id || !context.function_syntax(*id).patterns.empty() || !context.function_syntax(*id).body() || !machine::supports_function(context, *id, found->second, object, true)) throw std::invalid_argument(language(msg::machine_entry, entry));
         if (context.function_syntax(*id).has_constant_parameters()) throw std::invalid_argument(language(msg::machine_entry, entry));
         if (context.function_syntax(*id).evaluation == evaluation_policy::immediate) throw std::invalid_argument(language(msg::constant_immediate_entry));
@@ -1492,6 +1525,11 @@ namespace mamba {
         if (!builder.define_globals()) throw std::invalid_argument(language(msg::machine_unsupported, entry));
         builder.reference(*id, 0);
         std::vector<machine::function_image> functions;
+        if (auto plan = plan_process_entry(context, *id)) {
+            builder.wrapped_body = plan->body;
+            machine::lowering wrapper(context, target, language, features, &builder, false);
+            functions.push_back(wrapper.emit_entry(*plan));
+        }
         if (!builder.initializers.empty()) {
             // Initializers can themselves introduce reachable functions.
             machine::lowering startup(context, target, language, features, &builder, false);
@@ -1502,7 +1540,8 @@ namespace mamba {
             const auto first_reference = builder.pending.size();
             auto generate = [&](machine::lowering& generator) {
                 auto bytes = generator.emit(function, instance);
-                functions.push_back({ context.runtime_name(function, instance), std::move(bytes), generator.take_relocations(), i == 0 });
+                functions.push_back({ builder.reference(function, instance), std::move(bytes), generator.take_relocations(),
+                                      i == 0 && !builder.wrapped_body });
             };
             machine::lowering generator(context, target, language, features, &builder);
             try {
@@ -1522,7 +1561,7 @@ namespace mamba {
         return emit_target(context, architecture, entry, cpu_features, false);
     }
 
-    std::string emit_machine_object(const compilation_context& context, std::string_view architecture, std::string_view entry, std::span<const std::string_view> cpu_features) {
-        return emit_target(context, architecture, entry, cpu_features, true);
+    std::string emit_machine_object(const compilation_context& context, std::string_view architecture, std::string_view entry, std::span<const std::string_view> cpu_features, std::span<const std::string_view> sources) {
+        return emit_target(context, architecture, entry, cpu_features, true, sources);
     }
 }

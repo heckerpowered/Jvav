@@ -108,8 +108,13 @@ namespace mamba {
         std::optional<std::size_t> virtual_slot{};
         std::vector<symbol_id> overrides{};
         std::map<std::size_t, symbol_id> inherited_defaults{};
+        // A checked provider can be a terminal in the editor's effect graph.
+        bool indexed_effects = false;
         [[nodiscard]] bool is_noexcept() const { return exceptions.empty(); }
     };
+
+    // Forwarding is per value parameter, even when several parameters share T.
+    enum class argument_origin { ordinary, literal, temporary, read_only, writable, adapter };
 
     struct parameter_symbol {
         symbol_id function;
@@ -121,6 +126,14 @@ namespace mamba {
         bool inline_block = false;
         bool implicit_borrow = false;
         bool reference = false;
+        argument_origin origin = argument_origin::ordinary;
+        // Only a template declaration needs the pattern position. An instance
+        // carries the origin of this particular argument instead.
+        std::optional<std::size_t> forwarding_pattern{};
+
+        bool infers_access() const {
+            return (origin == argument_origin::writable || origin == argument_origin::adapter) && borrow != borrow_kind::none;
+        }
 
         // A mutable class argument grants access to the object. Only
         // "mut ref" can replace the handle in the caller's storage.

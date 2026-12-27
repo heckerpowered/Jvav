@@ -236,8 +236,11 @@ namespace mamba::detail {
 
         struct counted_region : body_view {
             symbol_id counter;
-            symbol_id count;
+            std::optional<symbol_id> count;
             type_symbol domain;
+            std::uint64_t constant_count = 0;
+
+            bool names_count(node_id node) const { return count && names(node, *count); }
 
             // The induction variable and the captured trip count must stay
             // independent of all writes, including ref arguments and closures.
@@ -247,12 +250,12 @@ namespace mamba::detail {
                 if (opaque(node) || syntax.move_prefix) return false;
                 if (file.symbol_for(node) == object) return allowed && allowed->index == node.index;
                 if (const auto* set = get<assignment_expression>(node)) {
-                    if (names(set->target, counter) || names(set->target, count) || set->overloaded_compound()) return false;
+                    if (names(set->target, counter) || names_count(set->target) || set->overloaded_compound()) return false;
                 }
                 if (const auto* unary = get<unary_expression>(node); unary && unary->operation == ampersand) return false;
                 if (const auto* call = get<call_expression>(node)) {
                     for (auto arg : call->arguments) {
-                        if (names(arg, count) || names(arg, counter)) {
+                        if (names_count(arg) || names(arg, counter)) {
                             const auto* fn = direct(node);
                             if (!fn) return false;
                             for (auto param : fn->parameters)
@@ -313,8 +316,15 @@ namespace mamba::detail {
                 }
                 // Only positive counts enter the loop. Their entire domain
                 // must survive the conversion to the field's integer type.
-                if (!names(value, count) || integer_width(domain) - !is_unsigned_integer(domain) >
-                    integer_width(pair.type) - !is_unsigned_integer(pair.type)) return false;
+                if (count) {
+                    if (!names_count(value) || integer_width(domain) - !is_unsigned_integer(domain) >
+                        integer_width(pair.type) - !is_unsigned_integer(pair.type)) return false;
+                } else {
+                    const auto maximum = integer_limit(pair.type, "max_value");
+                    const auto source = integer_limit(type(value), "max_value");
+                    if (!maximum || !source || constant_count > maximum->magnitude || constant_count > source->magnitude ||
+                        !integer_literal(value, constant_count)) return false;
+                }
                 const auto id = *file.symbol_for(site);
                 const auto& decl = context.function_syntax(id);
                 if (!decl.has_receiver() || decl.extension) return false;
@@ -333,7 +343,7 @@ namespace mamba::detail {
                 if (record.hierarchy() || record.erased() || pair.used >= record.access.size() || pair.limit >= record.access.size() ||
                     reference_field(record.access[pair.used]) || reference_field(record.access[pair.limit])) return false;
                 bool fresh = false, bounded = false;
-                const auto* local_count = std::get_if<variable_symbol>(&context[count].value);
+                const auto* local_count = count ? std::get_if<variable_symbol>(&context[*count].value) : nullptr;
                 if (local_count && std::ranges::none_of(prefix, [&](auto stmt) { return stmt.index == local_count->declaration.index; })) return false;
                 for (auto stmt : prefix) {
                     if (stmt.index == local->declaration.index) {
@@ -395,15 +405,44 @@ namespace mamba::detail {
                 !body.integer_literal(init->initializer, 0) || !body.integer_literal(step->value, 1)) return {};
             const auto counter = body.file.symbol_for(loop.initializer);
             const auto count = body.file.symbol_for(body.ungroup(test->right));
-            if (!counter || !count || !body.names(test->left, *counter) || !body.names(test->right, *count) ||
-                !body.names(step->target, *counter)) return {};
+            if (!counter || !body.names(test->left, *counter) || !body.names(step->target, *counter)) return {};
             const auto domain = body.type(test->left);
             if (!is_integer(domain) || domain != body.type(test->right) || integer_width(domain) > 64) return {};
+            if (!count) {
+                const auto* literal = body.get<literal_expression>(body.ungroup(test->right));
+                const auto* n = literal ? std::get_if<std::uint64_t>(&literal->value) : nullptr;
+                const auto maximum = integer_limit(domain, "max_value");
+                if (!n || !*n || !maximum || *n > maximum->magnitude) return {};
+                return counted_region{body, *counter, {}, domain, *n};
+            }
+            if (!body.names(test->right, *count)) return {};
             const auto& symbol = body.context[*count];
             const auto* param = std::get_if<parameter_symbol>(&symbol.value);
             const auto* local = std::get_if<variable_symbol>(&symbol.value);
             if (!(param && !param->by_address()) && !(local && local->read_only && !local->alias() && !local->reassigned)) return {};
-            return counted_region{body, *counter, *count, domain};
+            return counted_region{body, *counter, count, domain};
+        }
+
+        // Each execution of an inner block must create and reserve its own
+        // receiver. Never include the enclosing loop's prefix in its proof.
+        void inspect_block(const body_view& body, const block_statement& block, std::vector<field_relations>& result, unsigned depth) {
+            if (!body.enter(depth)) return;
+            const std::span statements(block.statements);
+            for (std::size_t i = 0; i < statements.size(); ++i) {
+                const auto* loop = body.get<for_statement>(statements[i]);
+                if (!loop) continue;
+                // Initially used = i = 0. At most one unit advance, possibly
+                // skipped, preserves used <= i on the backedge. Thus at the
+                // call used <= i < count <= limit, also excluding overflow.
+                if (auto region = induction(body, *loop)) {
+                    // In a nested block an outer parameter might already be
+                    // aliased. A local trip count must be declared in this
+                    // prefix (checked in proven), and a literal cannot change.
+                    if (!depth || !region->count || std::holds_alternative<variable_symbol>(body.context[*region->count].value))
+                        region->inspect(statements.first(i), loop->body, loop->body, result);
+                }
+                if (const auto* nested = body.get<block_statement>(loop->body)) inspect_block(body, *nested, result, depth + 1);
+            }
         }
     }
 
@@ -414,18 +453,7 @@ namespace mamba::detail {
             if (!decl.body() || !decl.patterns.empty() || decl.has_constant_parameters() || decl.contracts.constant_time || decl.resumable()) continue;
             unsigned remaining = 16384;
             body_view body{context, context.files[id.file_index], remaining};
-            const auto* block = body.block(id);
-            if (!block) continue;
-            const std::span statements(block->statements);
-            for (std::size_t i = 0; i < statements.size(); ++i) {
-                const auto* loop = body.get<for_statement>(statements[i]);
-                if (!loop) continue;
-                // Initially used = i = 0. At most one unit advance, possibly
-                // skipped, preserves used <= i on the backedge. Thus at the
-                // call used <= i < count <= limit, also excluding overflow.
-                if (auto region = induction(body, *loop))
-                    region->inspect(statements.first(i), loop->body, loop->body, result);
-            }
+            if (const auto* block = body.block(id)) inspect_block(body, *block, result, 0);
         }
         if (std::ranges::none_of(result, [](const auto& file) { return !file.false_at_call.empty(); })) result.clear();
         return result;

@@ -71,7 +71,7 @@ namespace mamba::machine {
             const token& current() const { return tokens[index]; }
 
             [[noreturn]] void fail(message_id<0> message = msg::machine_syntax) const {
-                throw syntax_diagnostic{ { current().offset, current().length }, output.language(message) };
+                throw output.diagnostic({ current().offset, current().length }, message);
             }
 
             bool take(std::string_view spelling) {
@@ -128,7 +128,7 @@ namespace mamba::machine {
 
             unsigned bits(const name& type, unsigned limit = 64) {
                 const auto result = width(type.text);
-                if (!result || result > limit) throw syntax_diagnostic{ type.span, output.language(limit == 32 ? msg::machine_width : msg::machine_data_width) };
+                if (!result || result > limit) throw output.diagnostic(type.span, limit == 32 ? msg::machine_width : msg::machine_data_width);
                 return result;
             }
 
@@ -207,7 +207,7 @@ namespace mamba::machine {
                     } else {
                         const auto type = operand_type();
                         reg.bits = unsigned_width(type.text);
-                        if (!reg.bits) throw syntax_diagnostic{ type.span, output.language(msg::machine_integer_width) };
+                        if (!reg.bits) throw output.diagnostic(type.span, msg::machine_integer_width);
                     }
                 } else {
                     expect("=");

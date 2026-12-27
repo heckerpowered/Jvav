@@ -10,7 +10,7 @@
 
 namespace mamba {
     definitions target_conditions(std::string_view machine, bool release) {
-        const bool managed = machine == "jvm" || machine == "msil";
+        const bool managed = machine == "jvm" || machine == "msil" || machine == "wasm";
         const bool shader = machine == "vulkan";
         const auto native = managed || shader ? project_target{} : native_project_target(machine);
         const bool provider = !managed && !shader && source_target_for(machine) == source_target::provider;
@@ -21,9 +21,9 @@ namespace mamba {
             {"target.android", hosted && native.os == "android"}, {"target.ios", hosted && native.os == "ios"},
             {"target.uefi", !provider && native.os == "uefi"},
             {"target.aarch64", native.arch == "aarch64"}, {"target.x86_64", native.arch == "x86_64"},
-            {"target.jvm", machine == "jvm"}, {"target.msil", machine == "msil"}, {"target.vulkan", shader},
+            {"target.jvm", machine == "jvm"}, {"target.msil", machine == "msil"}, {"target.wasm", machine == "wasm"}, {"target.vulkan", shader},
             {"target.hosted", hosted}, {"target.provider", provider}, {"target.freestanding", provider || native.os == "uefi"},
-            {"target.debug", !release}, {"target.release", release}
+            {"target.debug", !release}, {"target.release", release}, {"target.allocation_failure", std::string("terminate")}
         };
     }
 
@@ -95,7 +95,8 @@ namespace mamba {
                 if (negative) invalid();
                 if (accept(string_literal)) {
                     std::string scratch;
-                    return std::string(item.string_value(source, scratch));
+                    if (const auto value = item.try_string_value(source, scratch)) return std::string(*value);
+                    invalid();
                 }
                 if (!accept(identifier)) invalid();
                 auto name = item.text(source);
@@ -251,8 +252,9 @@ namespace mamba {
                 const auto body = trim(text.substr(1));
                 const auto keyword = body.substr(0, body.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789"));
                 const auto tail = trim(body.substr(keyword.size()));
-                auto report = [&](std::string message, bool warning = false) {
-                    result.issues.push_back({line, offset, text.size(), std::move(message), warning});
+                using kind = condition_issue::kind;
+                auto report = [&](std::string message, kind reason, bool warning = false) {
+                    result.issues.push_back({line, offset, text.size(), std::move(message), warning, reason});
                 };
                 try {
                     if (keyword == "if") {
@@ -262,7 +264,7 @@ namespace mamba {
                         stack.back().taken = active;
                     } else if (keyword == "elif" || keyword == "else") {
                         if (stack.empty() || stack.back().seen_else) {
-                            report(language(msg::condition_nesting, keyword));
+                            report(language(msg::condition_nesting, keyword), kind::nesting);
                         } else {
                             auto& group = stack.back();
                             active = false;
@@ -274,7 +276,7 @@ namespace mamba {
                             }
                         }
                     } else if (keyword == "endif") {
-                        if (stack.empty()) report(language(msg::condition_nesting, keyword));
+                        if (stack.empty()) report(language(msg::condition_nesting, keyword), kind::nesting);
                         else {
                             active = stack.back().parent_active;
                             stack.pop_back();
@@ -284,26 +286,28 @@ namespace mamba {
                         expression input(tail, values, language);
                         auto name = input.name();
                         if (keyword == "define") {
-                            if (!values.emplace(name, input.definition()).second) throw std::invalid_argument(language(msg::condition_duplicate, name));
+                            if (!values.emplace(name, input.definition()).second) {
+                                report(language(msg::condition_duplicate, name), kind::duplicate_definition);
+                            } else result.changes.push_back({line, std::move(name), true});
                         } else {
                             input.require_end();
                             values.erase(name);
+                            result.changes.push_back({line, std::move(name), false});
                         }
-                        result.changes.push_back({line, std::move(name), keyword == "define"});
                     } else if (active && (keyword == "error" || keyword == "warning")) {
-                        if (tail.empty()) report(language(msg::condition_message, keyword));
-                        else if (tail.starts_with('"')) report(expression(tail, values, language).message(), keyword == "warning");
-                        else report(std::string(tail), keyword == "warning");
-                    } else if (active) report(language(msg::condition_directive, keyword));
+                        if (tail.empty()) report(language(msg::condition_message, keyword), kind::missing_message);
+                        else if (tail.starts_with('"')) report(expression(tail, values, language).message(), kind::user_message, keyword == "warning");
+                        else report(std::string(tail), kind::user_message, keyword == "warning");
+                    } else if (active) report(language(msg::condition_directive, keyword), kind::directive);
                 } catch (const std::invalid_argument& error) {
-                    report(error.what());
+                    report(error.what(), kind::expression);
                 }
             }
             start = end;
             if (start < source.size() && source[start] == '\r') ++start;
             if (start < source.size() && source[start] == '\n') ++start;
         }
-        for (const auto& group : stack) result.issues.push_back({group.line, group.offset, 1, language(msg::condition_missing), false});
+        for (const auto& group : stack) result.issues.push_back({group.line, group.offset, 1, language(msg::condition_missing), false, condition_issue::kind::missing_end});
         return result;
     }
 }

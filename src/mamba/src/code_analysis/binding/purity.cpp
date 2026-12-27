@@ -1,4 +1,5 @@
 #include <code_analysis/binding/purity.h>
+#include <code_analysis/binding/allocation.h>
 #include <code_analysis/binding/construction.h>
 #include <code_analysis/binding/evaluation.h>
 #include <messages.h>
@@ -89,6 +90,10 @@ namespace mamba::detail {
                 if (const auto* group = std::get_if<parenthesized_expression>(&syntax)) {
                     node = group->expression;
                 } else if (const auto* item = std::get_if<subscript_expression>(&syntax)) {
+                    if (const auto* base = file.expression_for(item->array); base && is_array_type(base->type)) {
+                        sites.push_back({ *function, {}, span, effect_kind::memory });
+                        return;
+                    }
                     node = item->array;
                 } else if (const auto* unary = std::get_if<unary_expression>(&syntax)) {
                     if (unary->operation == token_kind::star) return; // Recorded on the dereference.
@@ -125,7 +130,7 @@ namespace mamba::detail {
                 if (!member_access) return;
                 if (const auto* access = std::get_if<unary_expression>(&syntax_at(node).value)) node = access->operand;
                 else qualified_receiver = true;
-            } else if (!is_class_type(value->type)) return;
+            } else if (!is_class_type(value->type) && !is_array_type(value->type)) return;
             while (const auto* group = std::get_if<parenthesized_expression>(&syntax_at(node).value))
                 node = group->expression;
             const auto id = file.symbol_for(node);
@@ -230,7 +235,9 @@ namespace mamba::detail {
                 pending.push_back(assignment->value);
                 if (!assignment->overloaded_compound() && !file.symbol_for(assignment->target)) pending.push_back(assignment->target);
             } else if (const auto* call = std::get_if<call_expression>(&syntax)) {
-                if (call->instruction == instruction_kind::object_address && call->arguments.size() == 1)
+                if (call->instruction == instruction_kind::array_construct)
+                    sites.push_back({ *function, std::nullopt, current.span, effect_kind::allocation });
+                if ((call->instruction == instruction_kind::object_address || call->instruction == instruction_kind::span_array) && call->arguments.size() == 1)
                     record_object_borrow(call->arguments.front(), true);
                 if (iteration_instruction(call->instruction))
                     sites.push_back({ *function, std::nullopt, call->name, effect_kind::memory });
@@ -306,6 +313,15 @@ namespace mamba::detail {
                             const auto& fn = context.function_syntax(site.function);
                             if (fn.naked && fn.unsafe_call && fn.contracts.noalloc) continue;
                         }
+                        if (calls_function(site.kind)) {
+                            const auto& callee = std::get<function_symbol>(context[*site.target].value);
+                            if (callee.indexed_effects) {
+                                const bool proven = rule == property::purity ? callee.inferred_pure :
+                                    rule == property::isolated ? callee.inferred_isolated : callee.inferred_noalloc && callee.is_noexcept();
+                                if (!proven) mark_unproven(site);
+                                continue;
+                            }
+                        }
                         if (calls_function(site.kind) && !context.function_syntax(*site.target).external() && context.function_syntax(*site.target).body()) {
                             // In a consteval build the interpreter records this edge without executing the mutating method.
                             if (rule == property::purity && context.function_syntax(site.function).evaluation == evaluation_policy::immediate &&
@@ -362,6 +378,10 @@ namespace mamba::detail {
                                               : rule == property::isolated ? unit.syntax.language(msg::isolated_effect, context[id].name)
                                               : declaration.declared_pure ? explain(*cause) : unit.syntax.language(msg::constant_effect, context[id].name);
                             unit.binding_diagnostics.push_back({ cause->span, reason });
+                            using effect = binding_diagnostic::function_effect;
+                            const auto kind = rule == property::noalloc ? effect::allocation : rule == property::isolated ? effect::isolation :
+                                              declaration.declared_pure ? effect::purity : effect::constant;
+                            unit.binding_diagnostics.back().detail = effect{kind, std::get<function_symbol>(context[id].value).declaration};
                         }
                     }
                 }
@@ -396,7 +416,7 @@ namespace mamba::detail {
                 auto* site = &first;
                 while (calls_function(site->kind)) {
                     const auto& callee = context[*site->target];
-                    if (context.function_syntax(*site->target).external() || !context.function_syntax(*site->target).body()) {
+                    if (std::get<function_symbol>(callee.value).indexed_effects || context.function_syntax(*site->target).external() || !context.function_syntax(*site->target).body()) {
                         return language(msg::pure_external, path, callee.name);
                     }
                     path += " -> " + callee.name;
@@ -427,9 +447,12 @@ namespace mamba::detail {
         // Cached file effects predate overload and lifetime resolution.
         // Re-evaluate implicit transfers against the current constructors.
         std::vector<effect_site> transfers;
-        if (context.heap && (!changed || context.heap->allocate.file_index == *changed)) {
-            const auto id = context.heap->allocate;
-            transfers.push_back({ id, {}, context[id].name_span, effect_kind::allocation });
+        if (context.heap) {
+            const auto mark_allocation = [&](symbol_id id) {
+                if (!changed || id.file_index == *changed) transfers.push_back({ id, {}, context[id].name_span, effect_kind::allocation });
+            };
+            mark_allocation(context.heap->allocate);
+            if (const auto attempt = fallible_heap_allocator(context)) mark_allocation(*attempt);
         }
         // Classify parameters and virtual targets independently. The first
         // failing effect determines the diagnostic, so merge in symbol order.

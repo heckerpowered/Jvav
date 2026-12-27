@@ -151,7 +151,7 @@ namespace mamba {
 
     inline bool native_field_type(type_symbol type) {
         type = inline_element(type);
-        return (owns_handle(type) && !contains_string_view(type)) || has_layout(type) || type == type_symbol::boolean || is_enum_type(type) || is_struct_type(type);
+        return (owns_handle(type) && !contains_string_view(type)) || has_layout(type) || type == type_symbol::boolean || type == type_symbol::exception_type || is_enum_type(type) || is_struct_type(type);
     }
 
     struct enum_variant {
@@ -310,13 +310,17 @@ namespace mamba {
         std::set<token_kind> overloaded_operators;
         std::vector<named_scalar> scalars;
         const named_scalar& distinct_definition(type_symbol type) const { return scalars.at(distinct_index(type)); }
-        type_symbol representation(type_symbol type) const { return is_distinct_type(type) ? distinct_definition(type).base : type; }
+        type_symbol representation(type_symbol type) const {
+            if (type == type_symbol::exception_type) return type_symbol::integer;
+            return is_distinct_type(type) ? distinct_definition(type).base : type;
+        }
         std::map<std::string, std::size_t, std::less<>> scalar_names;
         std::set<std::string, std::less<>> scalar_short_names;
         // Navigation follows the written name. Binding follows its target.
         std::optional<std::size_t> named_type(const namespace_scope& scope, std::string_view name) const;
         std::optional<std::size_t> scalar(const namespace_scope& scope, std::string_view name) const;
         std::set<std::string, std::less<>> namespaces;
+        std::set<std::string, std::less<>> primitive_namespaces;
         std::map<std::string, type_symbol, std::less<>> types;
         std::vector<enumeration> enums;
         std::vector<native_type> native_types;
@@ -375,6 +379,8 @@ namespace mamba {
             return native_types.at(static_cast<std::size_t>(type) - base);
         }
         bool subtype(type_symbol type, type_symbol target) const;
+        // The declared interface instance before any in/out conversion, or error.
+        type_symbol implemented_interface(type_symbol type, type_symbol target) const;
         bool derives(type_symbol type, type_symbol base) const;
         bool reference_conversion(type_symbol from, type_symbol to) const {
             return from == to || (((is_class_type(from) && is_class_type(to)) || (erased(from) && erased(to))) && subtype(from, to));

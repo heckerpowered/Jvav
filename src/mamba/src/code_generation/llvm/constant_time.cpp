@@ -230,10 +230,10 @@ namespace mamba::codegen {
             return x86 ? std::ranges::any_of(x86_ops, matches) : std::ranges::any_of(arm_ops, matches);
         }
 
-        // Windows ARM64 emits unwind directives as target pseudos, not
+        // Windows and UEFI on ARM64 emit unwind directives as target pseudos, not
         // generic CFI instructions. The corresponding executable prologue
         // and epilogue instructions must still pass the ordinary checks.
-        bool windows_arm_unwind(const llvm::MachineInstr& op, llvm::StringRef name) {
+        bool arm64_unwind_directive(const llvm::MachineInstr& op, llvm::StringRef name) {
             if (!op.isPseudo() || !name.starts_with("SEH_")) return false;
             if (!op.getFlag(llvm::MachineInstr::FrameSetup) && !op.getFlag(llvm::MachineInstr::FrameDestroy))
                 return false;
@@ -330,13 +330,13 @@ namespace mamba::codegen {
                 const auto* instructions = machine.getSubtarget().getInstrInfo();
                 const auto& target = machine.getTarget().getTargetTriple();
                 const bool x86 = target.isX86();
-                const bool windows_arm = target.isOSWindows() && target.isAArch64();
+                const bool arm64_seh = target.isAArch64() && (target.isOSWindows() || target.isUEFI());
                 std::set<const llvm::BasicBlock*> used;
                 for (const auto& block : machine) {
                     for (const auto& op : block) {
                         if (op.isMetaInstruction()) continue;
                         const auto name = instructions->getName(op.getOpcode());
-                        if (windows_arm && windows_arm_unwind(op, name)) continue;
+                        if (arm64_seh && arm64_unwind_directive(op, name)) continue;
                         if (op.isInlineAsm()) {
                             // The only accepted inline assembly is the empty
                             // register barrier already checked in linked IR.

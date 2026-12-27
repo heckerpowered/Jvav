@@ -1,3 +1,4 @@
+#include "exception_abi.h"
 #include <code_generation/llvm/assembly.h>
 #include <code_generation/native_libraries.h>
 #include <code_generation/llvm/debug_info.h>
@@ -89,9 +90,11 @@ namespace mamba::codegen {
             return llvm::PointerType::getUnqual(context);
         if (is_enum_type(type)) type = type_symbol::integer;
         switch (type) {
+            case type_symbol::byte_type:
             case type_symbol::char8:     return llvm::Type::getInt8Ty(context);
             case type_symbol::char16:    return llvm::Type::getInt16Ty(context);
             case type_symbol::char32:
+            case type_symbol::exception_type:
             case type_symbol::integer:   return llvm::Type::getInt32Ty(context);
             case type_symbol::boolean:   return llvm::Type::getInt1Ty(context);
             case type_symbol::single:    return llvm::Type::getFloatTy(context);
@@ -153,7 +156,8 @@ namespace mamba::codegen {
         if (indirect || class_constructor) parameters.push_back(llvm::PointerType::getUnqual(context));
         // A borrowed block can throw at any call site, even when the default
         // method itself has no other source of exceptions.
-        if (!signature.is_noexcept() || std::ranges::any_of(compilation.function_syntax(id).parameters, &parameter::inline_block))
+        const bool borrowed_block = std::ranges::any_of(syntax.parameters, &parameter::inline_block);
+        if (!signature.is_noexcept() || borrowed_block)
             parameters.push_back(llvm::PointerType::getUnqual(context));
         const bool reference = compilation.function_syntax(id).result_reference != borrow_kind::none;
         auto* result = reference ? llvm::PointerType::getUnqual(context) :
@@ -166,6 +170,9 @@ namespace mamba::codegen {
         for (std::size_t i = 0; i < runtime_parameters.size(); ++i) {
             const auto& parameter = std::get<parameter_symbol>(compilation[runtime_parameters[i]].value);
             if (parameter.borrowed_handle()) function->addParamAttr(i, llvm::Attribute::get(context, borrowed_class));
+            if (i == 0 && (signature.coroutine_method == "done" || signature.coroutine_method == "result") &&
+                compilation.declarations.awaited_type(parameter.type) != type_symbol::error && !parameter.by_address())
+                function->addFnAttr("jvav.completion", signature.coroutine_method);
         }
         if (indirect) function->addFnAttr("jvav.indirect_result");
         if (class_constructor) function->addFnAttr("jvav.class_destination");
@@ -201,8 +208,11 @@ namespace mamba::codegen {
         });
         // Keep the logical exception parameter through closure and coroutine lowering.
         // Virtual calls and foreign boundaries require their original function type.
-        if (!external && !signature.is_noexcept() && !syntax.resumable() && !signature.virtual_slot && !syntax.modifiers.dispatch())
+        if (!external && !signature.is_noexcept() && !syntax.resumable() && !signature.virtual_slot && !syntax.modifiers.dispatch()) {
             function->addFnAttr("jvav.exception_out");
+            if (!borrowed_block && signature.exceptions.size() == 1 && result->isPointerTy())
+                mark_single_exception(*function, signature.return_type, exception_code(compilation, *signature.exceptions.begin()));
+        }
         if (!syntax.resumable() && (signature.noreturn || signature.inferred_noreturn) && signature.is_noexcept()) function->addFnAttr(llvm::Attribute::NoReturn);
         return *function;
     }
@@ -428,6 +438,34 @@ namespace mamba::codegen {
         return result ? builder.CreateLoad(storage, result) : nullptr;
     }
 
+    llvm::Value* function_emitter::emit_allocation(llvm::StringRef operation, llvm::ArrayRef<llvm::Value*> arguments, llvm::ArrayRef<llvm::Value*> operands) {
+        const bool checked = compilation.allocation_error && (exception_output || !handlers.empty());
+        llvm::SmallVector<llvm::Value*, 5> inputs(arguments);
+        if (checked) {
+            builder.CreateStore(builder.getInt32(0), exception_address());
+            inputs.push_back(exception_address());
+        }
+        llvm::SmallVector<llvm::Type*, 5> types;
+        for (auto* input : inputs) types.push_back(input->getType());
+        auto* signature = llvm::FunctionType::get(builder.getPtrTy(), types, false);
+        const auto name = (llvm::Twine(checked ? "std.detail.native.try_" : "std.detail.native.") + operation).str();
+        auto* result = builder.CreateCall(module.getOrInsertFunction(name, signature), inputs);
+        for (auto* operand : operands) if (operand->getType()->isPointerTy()) release(operand);
+        if (checked) {
+            // Native helpers use one-based allocation_error ordinals. Exception
+            // codes belong to this program, not the separately linked library.
+            auto* status = builder.CreateLoad(builder.getInt32Ty(), exception_address());
+            auto* success = llvm::BasicBlock::Create(builder.getContext(), "allocation.ok", &function);
+            auto* failure = llvm::BasicBlock::Create(builder.getContext(), "allocation.failed", &function);
+            builder.CreateCondBr(builder.CreateIsNull(status), success, failure);
+            builder.SetInsertPoint(failure);
+            const auto first = exception_code(compilation, { *compilation.allocation_error, 0 });
+            propagate(builder.CreateAdd(status, builder.getInt32(first - 1)));
+            builder.SetInsertPoint(success);
+        }
+        return result;
+    }
+
     llvm::Value* function_emitter::exception_address() {
         if (!exception_slot) {
             llvm::IRBuilderBase::InsertPointGuard guard(builder);
@@ -474,7 +512,7 @@ namespace mamba::codegen {
         auto owners_live = temporary_owners.size();
         for (const auto& target : handlers) {
             abandon_operands(live, owners_live, target.keep, target.keep_owners);
-            if (!target.pattern) {
+            if (catches_all(file.source, target.pattern)) {
                 builder.CreateBr(target.destination);
                 return;
             }
@@ -494,7 +532,11 @@ namespace mamba::codegen {
         release_locals();
         builder.CreateStore(status, exception_output);
         if (function.getReturnType()->isVoidTy()) builder.CreateRetVoid();
-        else builder.CreateRet(llvm::Constant::getNullValue(function.getReturnType()));
+        else {
+            auto* exit = builder.CreateRet(llvm::Constant::getNullValue(function.getReturnType()));
+            if (function.getMetadata("jvav.single_exception"))
+                exit->setMetadata("jvav.exception_exit", llvm::MDNode::get(builder.getContext(), {}));
+        }
     }
 
     void function_emitter::allocate_local(symbol_id id, type_symbol type, llvm::Value* incoming) {
@@ -654,6 +696,7 @@ namespace mamba::codegen {
             if (debug) debug->mark(builder, file.syntax.tree[raised->expression].span);
             auto* ordinal = emit_expression(raised->expression);
             const auto type = file.expression_for(raised->expression)->type;
+            if (type == type_symbol::exception_type) return propagate(ordinal);
             const auto& definition = compilation.declarations.definition(type);
             auto* code = builder.CreateAdd(ordinal, builder.getInt32(definition.first_exception));
             if (debug) code = debug->raise(builder, code, file.syntax.tree[raised->expression].span, definition.first_exception, definition.members.size());
@@ -702,7 +745,8 @@ namespace mamba::codegen {
                 const auto id = file.symbol_for(node);
                 // Move a local owner out before unwinding. A borrowed parameter or
                 // global needs a separate owning reference across the return.
-                if (function.hasFnAttribute("jvav.reference_result")) result = emit_reference(node);
+                if (file.expression_for(node)->type == type_symbol::void_type) emit_operation(node);
+                else if (function.hasFnAttribute("jvav.reference_result")) result = emit_reference(node);
                 else if (id && is_class_type(file.expression_for(node)->type) && file.expression_for(node)->conversion == implicit_conversion::identity &&
                     std::holds_alternative<name_expression>(file.syntax.tree[node].value) &&
                     std::ranges::find(local_references, *id) != local_references.end()) {

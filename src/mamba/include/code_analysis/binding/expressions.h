@@ -10,7 +10,7 @@
 
 namespace mamba {
     enum class value_category { lvalue, xvalue, prvalue };
-    enum class implicit_conversion { identity, integer_to_double, integer_to_float, float_to_double, integer_width_change, borrow_text, optional_wrap, variant_wrap, interface_wrap, upcast, borrow_erased };
+    enum class implicit_conversion { identity, integer_to_double, integer_to_float, float_to_double, integer_width_change, borrow_text, byte_span, optional_wrap, variant_wrap, interface_wrap, upcast, borrow_erased };
     enum class operand_property { bit_width, is_signed, is_constant, constant, operation, left, right };
 
     // Each step selects an inline record field or fixed-array element.
@@ -38,6 +38,8 @@ namespace mamba {
         bool variant_test = false;
         bool checked = false;
         type_symbol dynamic_target = type_symbol::error;
+        type_symbol exception_enum = type_symbol::error;
+        bool enum_on_left = false;
     };
 
     // monostate means that evaluation is still required. Strings are owned
@@ -128,7 +130,7 @@ namespace mamba {
         [[nodiscard]] type_symbol converted_type() const noexcept {
             if (noreturn && conversion_target != type_symbol::error) return conversion_target;
             if (conversion == implicit_conversion::borrow_text) return text_view(type);
-            if (conversion == implicit_conversion::upcast || conversion == implicit_conversion::borrow_erased ||
+            if (conversion == implicit_conversion::byte_span || conversion == implicit_conversion::upcast || conversion == implicit_conversion::borrow_erased ||
                 conversion == implicit_conversion::integer_width_change || conversion == implicit_conversion::interface_wrap ||
                 conversion == implicit_conversion::optional_wrap || conversion == implicit_conversion::variant_wrap)
                 return conversion_target;

@@ -55,6 +55,7 @@ namespace mamba::detail {
         }
         std::set<std::string, std::less<>> view_types;
         std::set<std::size_t> view_elements;
+        std::vector<argument_origin> origins;
         std::map<std::string, bound_expression, std::less<>> values;
         std::map<std::string, std::size_t, std::less<>> scalars;
 
@@ -199,7 +200,13 @@ namespace mamba::detail {
             constraint_ptr constraint{};
             bool constrained() const { return constraint || !bounds.empty() || !interfaces.empty(); }
         };
-        using instance_list = std::vector<std::pair<arguments, symbol_id>>;
+        struct function_instance {
+            arguments types;
+            symbol_id id;
+            symbol_id source;
+            std::vector<argument_origin> origins;
+        };
+        using instance_list = std::vector<function_instance>;
         struct family {
             std::optional<candidate> primary;
             std::vector<candidate> specializations;
@@ -315,6 +322,7 @@ namespace mamba::detail {
         std::string inherited_signature(type_symbol receiver, symbol_id method) const;
         static bool same_signature(const candidate& a, const candidate& b);
         std::optional<call_signature> specialized_signature(const definition& origin, const substitutions& values);
+        bool accepts_probe_arguments(const file_semantics& caller, const call_expression& call, symbol_id primary, const call_signature& signature, std::size_t first) const;
         symbol_id create_instance(file_semantics& caller, const call_expression& call, const substitutions* bindings, const definition& origin, arguments actual, substitutions captured, const std::string& key, instance_list& instances, bool record_selection);
         const candidate* select(const family& group, const arguments& actual, constraint_check* failure = nullptr,
                                 std::vector<template_source>* candidates = nullptr, const substitutions* enclosing = nullptr);

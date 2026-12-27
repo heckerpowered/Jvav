@@ -28,6 +28,8 @@ Check(Calc.range_digits() == 345 && Calc.current() == 4);
 Check(Calc.range_count(4, 3) == 0);
 Check(Calc.range_count(int.MaxValue - 1, int.MaxValue) == 2);
 Check(Calc.wrap_byte(255) == 0);
+Check(Calc.invert_byte(0) == 255 && Calc.invert_byte(128) == 127);
+Check(Calc.shared_bytes(0) == 0 && Calc.shared_bytes(8) == 1);
 Check(Calc.extend(-128) == -128L);
 Check(Calc.unsigned_half(ulong.MaxValue) == long.MaxValue);
 Check(Calc.complement(4095) == -4096);

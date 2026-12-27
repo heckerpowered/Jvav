@@ -40,8 +40,8 @@ namespace mamba::managed::vm {
         int radix = 10;
         if (text.starts_with("0x") || text.starts_with("0X")) radix = 16;
         else if (text.starts_with("0b") || text.starts_with("0B")) radix = 2;
-        else if (text.size() >= 2 && text[0] == '0' && text[1] >= '0' && text[1] <= '7') radix = 8;
-        if (radix == 16 || radix == 2) text.remove_prefix(2);
+        else if (text.starts_with("0o") || text.starts_with("0O")) radix = 8;
+        if (radix != 10) text.remove_prefix(2);
         std::uint64_t magnitude = 0;
         const auto end = text.data() + text.size();
         const auto parsed = std::from_chars(text.data(), end, magnitude, radix);
@@ -83,15 +83,18 @@ namespace mamba::managed::vm {
     }
 
     constant_string binder::text(std::string_view spelling) const {
-        if (spelling.size() < 2 || !spelling.starts_with('"') || !spelling.ends_with('"')) reject(msg::managed_operand);
-        for (std::size_t i = 1; i + 1 < spelling.size(); ++i) {
+        const bool raw = spelling.starts_with("r\"");
+        if (spelling.size() < (raw ? 3u : 2u) || (!raw && !spelling.starts_with('"')) || !spelling.ends_with('"')) reject(msg::managed_operand);
+        for (std::size_t i = raw ? 2 : 1; i + 1 < spelling.size(); ++i) {
             if (spelling[i] == '"') reject(msg::managed_operand);
-            if (spelling[i] == '\\' && ++i + 1 == spelling.size()) reject(msg::managed_operand);
+            if (!raw && spelling[i] == '\\' && ++i + 1 == spelling.size()) reject(msg::managed_operand);
         }
         token literal{ token_kind::string_literal, 0, spelling.size() };
         literal.has_escapes = spelling.contains('\\');
         std::string scratch;
-        return std::make_shared<const std::string>(literal.string_value(spelling, scratch));
+        const auto decoded = literal.try_string_value(spelling, scratch);
+        if (!decoded) reject(msg::managed_operand);
+        return std::make_shared<const std::string>(*decoded);
     }
 
     metadata_type binder::type(std::string_view spelling) const {

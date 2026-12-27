@@ -11,10 +11,11 @@
 namespace mamba::managed {
     enum class opcode {
         null_reference, trap, constant, small_integer, load, store, load_static, store_static, call, thread_fence,
-        new_array, load_element, store_element, array_length, double_to_bits, bits_to_double,
+        new_array, load_element, store_element, array_length, load_text_unit, text_boundary, text_slice, double_to_bits, bits_to_double,
         duplicate, discard, to_float, to_double, truncate_i32, truncate_i64, widen, narrow, normalize, negate, complement, logical_not,
         add, subtract, multiply, divide, modulo, left_shift, right_shift, bit_and, bit_or, bit_xor,
         equal, unequal, less, less_equal, greater, greater_equal,
+        allocate_bytes, load_memory, store_memory, copy_memory, element_address, checked_address,
         label, jump, if_true, if_false, ret, explicit_instruction
     };
 
@@ -75,7 +76,7 @@ namespace mamba::managed {
         std::variant<std::monostate, immediate, local_access, pool_literal, branch_target, branch_table, metadata_type, array_shape, member_operand> operand;
     };
 
-    enum class method_kind { function, file_initializer, type_initializer };
+    enum class method_kind { function, file_initializer, type_initializer, host_import, math_import };
 
     struct method {
         std::string name;
@@ -114,4 +115,5 @@ namespace mamba::managed {
     std::u16string utf16(std::string_view value);
     std::string class_file(const module& program);
     std::string assembly(const module& program);
+    std::string wasm(const module& program);
 } // namespace mamba::managed

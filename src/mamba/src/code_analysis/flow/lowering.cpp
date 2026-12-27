@@ -224,6 +224,7 @@ namespace mamba::detail {
                     const auto span = nodes[boundary.statement.index].span;
                     if (span.length == 0) continue;
                     file.binding_diagnostics.push_back({ span, file.syntax.language(msg::unreachable), diagnostic_severity::warning });
+                    file.binding_diagnostics.back().detail = binding_diagnostic::unreachable_code{boundary.statement};
                 }
             }
 
@@ -289,12 +290,10 @@ namespace mamba::detail {
 
                 if (const auto* jump = std::get_if<return_statement>(&statement)) {
                     if (!in_function) return start; // Invalid top-level return cannot end the file.
-                    // An expression body is parsed as a return before the
-                    // callee's type is known. A void expression still executes.
+                    // Even a void operand must exit this path after its effects.
                     if (jump->expression) {
                         expression_exits(start, *jump->expression);
-                        const auto* result = file.expression_for(*jump->expression);
-                        if (result && result->type == type_symbol::void_type) return lower_effect(*jump->expression, start);
+                        if (terminates(*jump->expression)) return lower_effect(*jump->expression, start);
                     }
                     graph.blocks[start.index].terminator = return_terminator{ node };
                     return std::nullopt;
@@ -369,11 +368,16 @@ namespace mamba::detail {
                 return cleanup;
             }
 
+            bool terminates(node_id expression) const {
+                const auto& syntax = expression.index < nodes.size() ? nodes[expression.index] : file.syntax.tree[expression];
+                const auto* code = std::get_if<assembly_expression>(&syntax.value);
+                const auto* bound = file.expression_for(expression);
+                return (code && code->terminates) || (bound && bound->noreturn);
+            }
+
             std::optional<block_id> lower_effect(node_id expression, block_id start) {
                 graph.blocks[start.index].operations.push_back(expression);
-                const auto* code = std::get_if<assembly_expression>(&nodes[expression.index].value);
-                const auto* bound = file.expression_for(expression);
-                if ((code && code->terminates) || (bound && bound->noreturn)) {
+                if (terminates(expression)) {
                     graph.blocks[start.index].terminator = unreachable_terminator{};
                     return std::nullopt;
                 }
@@ -690,7 +694,17 @@ namespace mamba::detail {
                 const auto* loop = std::get_if<for_statement>(&syntax.value);
                 if (loop ? loop->discard_update : !statement || statement->discarded) continue;
                 auto node = loop ? loop->update : statement->expression;
-                while (const auto* group = std::get_if<parenthesized_expression>(&tree[node].value)) node = group->expression;
+                for (;;) {
+                    if (const auto* group = std::get_if<parenthesized_expression>(&tree[node].value)) {
+                        node = group->expression;
+                        continue;
+                    }
+                    const auto* binary = std::get_if<binary_expression>(&tree[node].value);
+                    if (!binary || binary->operation != token_kind::coalesce) break;
+                    const auto* result = file.expression_for(node);
+                    if (!result || result->type != type_symbol::void_type) break;
+                    node = binary->right;
+                }
                 if (!std::holds_alternative<call_expression>(tree[node].value)) continue;
                 const auto id = file.symbol_for(node);
                 if (!id) continue;
@@ -700,6 +714,7 @@ namespace mamba::detail {
                 if (!declaration.contracts.nodiscard && !declaration.declared_pure && !declaration.resumable()) continue;
                 const auto severity = declaration.contracts.nodiscard ? diagnostic_severity::error : diagnostic_severity::warning;
                 file.binding_diagnostics.push_back({ tree[node].span, file.syntax.language(msg::ignored_result, context[*id].name), severity });
+                file.binding_diagnostics.back().detail = binding_diagnostic::ignored_result{loop ? loop->update : statement->expression};
             }
         }
 
@@ -742,8 +757,10 @@ namespace mamba::detail {
             const auto& fn = std::get<function_symbol>(context[closure.function].value);
             if (fn.return_type == type_symbol::error || fn.return_type == type_symbol::void_type || !file.flow_for(fn.declaration)) continue;
             resolve_conditions(context, file, fn.declaration, file.evaluated);
-            if (function_body(file).flow_for(fn.declaration)->can_fall_through())
+            if (function_body(file).flow_for(fn.declaration)->can_fall_through()) {
                 file.binding_diagnostics.push_back({ context.function_syntax(closure.function).name, file.syntax.language(msg::missing_result, context.declarations.spelling(fn.return_type)) });
+                file.binding_diagnostics.back().detail = binding_diagnostic::missing_return{fn.declaration, fn.return_type};
+            }
         }
         const auto& tree = file.syntax.tree;
         for (const auto node : std::get<compilation_unit>(tree[tree.root].value).members) {
@@ -752,14 +769,18 @@ namespace mamba::detail {
             const auto id = *file.symbol_for(node);
             const auto& symbol = file.symbols[id.index];
             const auto* body = instruction_body(context, id);
-            if (declaration->naked && (!declaration->unsafe_call || !body || !native_instructions(body->target)))
+            if (declaration->naked && (!declaration->unsafe_call || !body || !native_instructions(body->target))) {
                 file.binding_diagnostics.push_back({ declaration->name, file.syntax.language(msg::native_naked) });
+                file.binding_diagnostics.back().detail = binding_diagnostic::function_effect{binding_diagnostic::function_effect::naked, node};
+            }
             if (body && native_instructions(body->target)) {
                 const auto span = body->instructions.front().span;
                 if (!native_instruction_signature(context, id))
                     file.binding_diagnostics.push_back({ span, file.syntax.language(msg::llvm_assembly_signature) });
-                if (declaration->inlining == inline_policy::required)
+                if (declaration->inlining == inline_policy::required) {
                     file.binding_diagnostics.push_back({ span, file.syntax.language(msg::forceinline_failed, symbol.name) });
+                    file.binding_diagnostics.back().detail = binding_diagnostic::function_effect{binding_diagnostic::function_effect::inlining, node};
+                }
             }
             auto result = std::get<function_symbol>(symbol.value).return_type;
             if (declaration->resumable()) result = context.declarations.body_result(result);
@@ -776,8 +797,11 @@ namespace mamba::detail {
             }
             if (declaration->contracts.noreturn && (missing || result != type_symbol::void_type)) {
                 file.binding_diagnostics.push_back({ declaration->name, file.syntax.language(msg::contract_return, symbol.name) });
+                file.binding_diagnostics.back().detail = binding_diagnostic::function_effect{binding_diagnostic::function_effect::no_return, node};
             } else if (missing && !declaration->dynamic_dispatch && result != type_symbol::void_type && result != type_symbol::error) {
                 file.binding_diagnostics.push_back({ declaration->name, file.syntax.language(msg::missing_return, symbol.name) });
+                if (!symbol.scalar && declaration->result_reference == borrow_kind::none && !declaration->resumable())
+                    file.binding_diagnostics.back().detail = binding_diagnostic::missing_return{node, result};
             }
         }
     }
@@ -820,6 +844,11 @@ namespace mamba::detail {
             fn.inferred_noreturn = true;
             for (auto caller : callers[id.file_index][id.index]) pending.push_back(caller);
         }
+        std::unordered_set<const assembly_expression*> unsafe_bodies;
+        for (const auto id : functions.unsafe_functions) {
+            if (changed && id.file_index != *changed) continue;
+            if (const auto* code = instruction_body(context, id)) unsafe_bodies.insert(code);
+        }
         // Noreturn inference has settled. Refinement only writes the
         // evaluated graphs and diagnostics of the file being visited.
         auto finish = [&](std::size_t file_index) {
@@ -829,7 +858,7 @@ namespace mamba::detail {
             std::vector<const syntax_node*> instructions;
             check_statements(context, file, instructions);
             if (!file.syntax.has_errors()) check_returns(context, file);
-            for (const auto* node : instructions) check_instruction(file, *node, functions.unsafe_bodies);
+            for (const auto* node : instructions) check_instruction(file, *node, unsafe_bodies);
         };
         if (changed) finish(*changed);
         else for_each_file(context, worker_count, finish);

@@ -373,7 +373,7 @@ fun main(): int = unavailable()""")
 import std.cryptography
 fun main(): int {
     if (!print("before")) return 4
-    val data = try crypto_bytes.from_hex("0z")
+    val data = try secret_bytes.from_hex("0z")
     if (!println(data.to_hex())) return 5
 }""")
     run([flush], 1, "uncaught exception 'std.cryptography.crypto_error.invalid_hex'\n", "before")

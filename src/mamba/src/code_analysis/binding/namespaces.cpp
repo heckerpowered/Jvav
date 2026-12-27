@@ -25,15 +25,19 @@ namespace mamba {
         result.reserve(spelling.size());
         std::size_t argument_start = 0;
         char quote = 0;
+        bool raw = false;
         for (std::size_t i = 0; i < spelling.size(); ++i) {
             const auto ch = spelling[i];
             if (quote) {
                 result += ch;
                 if (ch == quote) quote = 0;
-                else if (ch == '\\' && i + 1 < spelling.size()) result += spelling[++i];
+                else if (!raw && ch == '\\' && i + 1 < spelling.size()) result += spelling[++i];
                 continue;
             }
-            if (ch == '"' || ch == '\'') quote = ch;
+            if (ch == '"' || ch == '\'') {
+                quote = ch;
+                raw = ch == '"' && i && spelling[i - 1] == 'r';
+            }
             if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') {
                 result += ch;
                 if (ch == '<' || ch == ',') argument_start = result.size();
@@ -153,6 +157,7 @@ namespace mamba {
             if (const auto* directive = std::get_if<namespace_directive>(&value)) {
                 space = path_name(directive->name.text(source));
                 if (!space.empty()) namespaces.insert(space);
+                if (directive->primitive && !space.empty()) primitive_namespaces.insert(space);
                 continue;
             }
             if (const auto* decl = std::get_if<scalar_declaration>(&value); decl && decl->name.length) {
@@ -480,15 +485,21 @@ namespace mamba {
         const auto& expected = native_definition(target);
         if (expected.object) return type != type_symbol::null_pointer && !contains_string_view(type);
         if (!expected.is_interface) return derives(type, target);
+        return implemented_interface(type, target) != type_symbol::error;
+    }
+
+    type_symbol declaration_index::implemented_interface(type_symbol type, type_symbol target) const {
+        const auto& expected = native_definition(target);
+        auto compatible = type_symbol::error;
         std::vector<type_symbol> pending{ type };
         std::set<type_symbol> seen;
         while (!pending.empty()) {
             const auto candidate = pending.back();
             pending.pop_back();
-            if (candidate == target) return true;
+            if (candidate == target) return target;
             if (!is_native_type(candidate) || !seen.insert(candidate).second) continue;
             const auto& record = native_definition(candidate);
-            if (record.is_interface && record.file_index == expected.file_index && record.node_index == expected.node_index &&
+            if (compatible == type_symbol::error && record.is_interface && record.file_index == expected.file_index && record.node_index == expected.node_index &&
                 !record.variances.empty() && record.type_arguments.size() == expected.type_arguments.size()) {
                 bool valid = true;
                 for (std::size_t i = 0; i < record.type_arguments.size(); ++i) {
@@ -506,12 +517,13 @@ namespace mamba {
                     if (record.variances[i] == variance::invariant || (!is_class_type(from) && !erased(from)) ||
                         (!is_class_type(to) && !erased(to)) || !subtype(from, to)) { valid = false; break; }
                 }
-                if (valid) return true;
+                // Prefer an exact implementation even when a variant one was seen first.
+                if (valid) compatible = candidate;
             }
             if (record.base != type_symbol::error) pending.push_back(record.base);
             pending.insert(pending.end(), record.implemented_interfaces.begin(), record.implemented_interfaces.end());
         }
-        return false;
+        return compatible;
     }
 
     type_symbol declaration_index::field_owner(type_symbol type, std::string_view member) const {

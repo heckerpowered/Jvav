@@ -11,7 +11,7 @@
 namespace mamba {
     // error propagates a failed type lookup. It is never a source-level type.
     enum class type_symbol : std::size_t { integer, boolean, string, real, void_type, register_value, machine_operand, null_pointer, char8, char16, char32,
-        string16, string32, string_view, string16_view, string32_view, single, reflection, error };
+        string16, string32, string_view, string16_view, string32_view, single, reflection, byte_type, exception_type, error };
 
     constexpr bool is_floating(type_symbol type) {
         return type == type_symbol::single || type == type_symbol::real;
@@ -221,8 +221,16 @@ namespace mamba {
     constexpr bool is_character(type_symbol type) {
         return type == type_symbol::char8 || type == type_symbol::char16 || type == type_symbol::char32;
     }
+    constexpr bool is_byte_storage(type_symbol type) {
+        return type == type_symbol::byte_type || type == integer_type(8, true);
+    }
+    // Only the immediate storage element can change. In particular this
+    // does not make pointer slots or unrelated one-byte types interchangeable.
+    constexpr bool compatible_storage_element(type_symbol from, type_symbol to) {
+        return from == to || (is_byte_storage(from) && is_byte_storage(to));
+    }
     constexpr bool is_integer(type_symbol type) {
-        return type == type_symbol::integer || is_character(type) || (type > type_symbol::error && static_cast<std::size_t>(type) < first_enum_type);
+        return type == type_symbol::integer || type == type_symbol::byte_type || is_character(type) || (type > type_symbol::error && static_cast<std::size_t>(type) < first_enum_type);
     }
     // A fixed array uses one of four consecutive high bits as a tag. Move
     // its index to the low bits and keep the length and element unchanged.
@@ -254,7 +262,7 @@ namespace mamba {
         const auto base = static_cast<type_symbol>(item % optional_unit);
         if (item >= optional_unit && item < optional_tag) return type_symbol::error;
         if (!is_integer(base) && !is_distinct_type(base) && !is_enum_type(base) && !is_floating(base) && !is_native_type(base) &&
-            !is_pointer(base) && !is_function_pointer(base) && !is_text(base) && base != type_symbol::boolean)
+            !is_pointer(base) && !is_function_pointer(base) && !is_text(base) && base != type_symbol::boolean && base != type_symbol::exception_type)
             return type_symbol::error;
         const auto inner = item >= optional_tag ? (item - optional_tag) / optional_unit + 1 : 0;
         constexpr auto capacity = (array_dimension - optional_tag) / optional_unit;
@@ -311,14 +319,17 @@ namespace mamba {
         return is_string_view(type);
     }
     constexpr unsigned integer_width(type_symbol type) {
-        if (type == type_symbol::char8) return 8;
+        if (type == type_symbol::byte_type || type == type_symbol::char8) return 8;
         if (type == type_symbol::char16) return 16;
         if (type == type_symbol::char32 || type == type_symbol::integer) return 32;
         if (!is_integer(type)) return 0;
         return 1 + (static_cast<std::size_t>(type) - integer_base) / 2;
     }
+    constexpr bool scalar_array_element(type_symbol type) {
+        return is_integer(type) || is_floating(type) || type == type_symbol::boolean;
+    }
     constexpr bool is_unsigned_integer(type_symbol type) {
-        if (is_character(type)) return true;
+        if (type == type_symbol::byte_type || is_character(type)) return true;
         return type > type_symbol::error && static_cast<std::size_t>(type) < first_enum_type && (static_cast<std::size_t>(type) - integer_base) % 2;
     }
 
@@ -340,7 +351,7 @@ namespace mamba {
     }
     constexpr bool function_value_type(type_symbol type) {
         type = optional_base(type);
-        return type == type_symbol::boolean || is_class_type(type) || is_distinct_type(type) || has_native_scalar_layout(type);
+        return type == type_symbol::boolean || type == type_symbol::exception_type || is_class_type(type) || is_distinct_type(type) || has_native_scalar_layout(type);
     }
     constexpr bool has_layout(type_symbol type) {
         return is_integer(type) || is_distinct_type(type) || has_native_scalar_layout(type);
@@ -413,7 +424,7 @@ namespace mamba {
         } else if (is_function_pointer(type)) {
             id = compact_function_base + (id - first_function_type);
             if (id >= (1u << compact_base_bits)) return type_symbol::error;
-        } else if (!has_layout(type) && type != type_symbol::void_type && type != type_symbol::boolean &&
+        } else if (!has_layout(type) && type != type_symbol::void_type && type != type_symbol::boolean && type != type_symbol::exception_type &&
                    !owns_handle(type)) return type_symbol::error;
         const bool wide = id >= wide_pointer_tag || integer_width(type) > 64;
         const auto tag = wide ? wide_pointer_tag : pointer_tag;
@@ -444,6 +455,7 @@ namespace mamba {
     };
 
     inline constexpr builtin_type builtin_types[] = {
+        { "exception", type_symbol::exception_type },
         { "int", type_symbol::integer },
         { "int8", integer_type(8) },
         { "int16", integer_type(16) },
@@ -453,6 +465,7 @@ namespace mamba {
         { "uint16", integer_type(16, true) },
         { "uint32", integer_type(32, true) },
         { "uint64", integer_type(64, true) },
+        { "byte", type_symbol::byte_type },
         { "char8", type_symbol::char8 },
         { "char16", type_symbol::char16 },
         { "char32", type_symbol::char32 },

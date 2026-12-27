@@ -516,11 +516,11 @@ namespace mamba::proof {
                 storage = std::get<unary_expression>(fn.file.syntax.tree[storage].value).operand;
                 if (!std::holds_alternative<name_expression>(fn.file.syntax.tree[storage].value)) throw incomplete::unsupported;
             }
+            auto value = read(assign->value);
             const auto slot = local_id(fn, storage);
             const auto old = state.locals.find(slot);
             if (old == state.locals.end()) throw incomplete::unsupported;
             const auto before = bits ? read(assign->target) : old->second;
-            auto value = read(assign->value);
             if (assign->operation != equals) {
                 if (!bound->operation) throw incomplete::invalid;
                 value = operate(scope, node, assign->value, state.active, bound->operation->operation, before, value);

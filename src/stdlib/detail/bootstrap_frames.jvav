@@ -1,0 +1,215 @@
+// The bootstrap ABI keeps scalar results in one word and passes larger
+// values by address. Use the same queues, timers and shared handles as the
+// native runtime. A saved context owns the live locals across suspension.
+namespace std.detail.native
+
+import std.runtime
+import std.memory.resource
+
+using frame_entry = extern "C" (void*) -> uint64
+using copy_arguments = extern "C" (void*) -> void*
+using drop_arguments = extern "C" (void*) -> void
+using drop_result = extern "C" (uint64) -> void
+using context_entry = extern "C" () -> void
+
+extern "C" {
+    fun getcontext(context: void*): int
+    fun makecontext(context: void*, entry: context_entry, count: int, ...)
+    fun swapcontext(previous: void*, next: void*): int
+    fun pthread_key_create(key: uintptr*, destructor: void*): int
+    fun pthread_getspecific(key: uintptr): void*
+    fun pthread_setspecific(key: uintptr, data: void*): int
+}
+
+private constexpr val context_size: usize = 4096
+private constexpr val stack_size: usize = 1048576
+private constexpr val task_kind = 1
+private constexpr val generator_kind = 3
+private constexpr val async_generator_kind = 4
+
+private struct saved_context {
+    var frame: async_frame*
+    var kind: int
+    var body: frame_entry
+    var args: void*
+    var clone: copy_arguments
+    var drop: drop_arguments
+    var cleanup: drop_result
+    var caller: void*
+    var suspended: void*
+    var stack: void*
+    var finished: bool
+    var published: bool
+}
+
+private struct saved_result(var bits: uint64, var cleanup: drop_result)
+
+private noexcept fun new_context_key(): uintptr {
+    var key: uintptr = 0
+    unsafe { if (pthread_key_create(&key, null) != 0) fastfail() }
+    return key
+}
+
+private val context_key = new_context_key()
+
+private unsafe noexcept fun current_context(): saved_context* {
+    unsafe {
+        val state = pthread_getspecific(context_key) as saved_context*
+        if (state == null) fastfail()
+        return state
+    }
+}
+
+private noexcept fun destroy_result(slot: void*, count: usize) {
+    unsafe {
+        val result = slot as saved_result*
+        val cleanup = result.cleanup
+        cleanup(result.bits)
+    }
+}
+
+private unsafe noexcept fun store_result(state: saved_context*, value: uint64) {
+    unsafe {
+        val address = payload(state.frame.output) as void* as uint64*
+        if (state.cleanup == null) { *address = value }
+        else {
+            val slot = *address as uintptr as saved_result*
+            slot.bits = value
+            slot.cleanup = state.cleanup
+        }
+    }
+}
+
+unsafe noexcept fun frame_value(owner: object_header*, managed: bool): uint64 {
+    unsafe {
+        val value = *(payload(owner) as void* as uint64*)
+        if (managed) return (value as uintptr as saved_result*).bits
+        return value
+    }
+}
+
+unsafe noexcept fun frame_fail(error: int) {
+    unsafe {
+        val state = current_context()
+        val owner = state.frame.output
+        if (state.kind == task_kind) { *async_error(owner) = error }
+        else { *coroutine_error(owner) = error }
+    }
+}
+
+unsafe noexcept fun frame_await(input: object_header*) {
+    unsafe {
+        val state = current_context()
+        if (async_wait(state.frame, input) != 0 && swapcontext(state.suspended, state.caller) != 0) fastfail()
+    }
+}
+
+unsafe noexcept fun frame_run(task: object_header*, failure: int*): int {
+    unsafe {
+        async_run(task)
+        async_result(task, failure)
+        val status = *failure == 0 ? frame_value(task, false) as int : 0
+        release(task)
+        return status
+    }
+}
+
+// A close resumes only the cleanup edge at the yield point.
+unsafe noexcept fun frame_yield(value: uint64): int {
+    unsafe {
+        val state = current_context()
+        if (state.kind >= generator_kind) store_result(state, value)
+        state.published = true
+        if (swapcontext(state.suspended, state.caller) != 0) fastfail()
+        return coroutine_closing(state.frame.output)
+    }
+}
+
+private noexcept fun run_context() {
+    unsafe {
+        val state = current_context()
+        val body = state.body
+        val value = body(state.args)
+        if (state.kind < generator_kind) store_result(state, value)
+        state.finished = true
+    }
+}
+
+// makecontext uses the platform's stack_t layout. The rest of ucontext_t
+// is private to libc, including its machine register save area.
+private unsafe noexcept fun prepare_context(state: saved_context*) {
+    unsafe {
+        state.caller = heap.allocate(context_size, 16)
+        state.suspended = heap.allocate(context_size, 16)
+        state.stack = heap.allocate(stack_size, 16)
+        if (state.caller == null || state.suspended == null || state.stack == null) fastfail()
+        if (getcontext(state.suspended) != 0) fastfail()
+        val words = state.suspended as uintptr*
+#if target.darwin
+        words[1] = state.stack as uintptr
+        words[2] = stack_size
+        words[3] = 0
+        words[4] = state.caller as uintptr
+#else
+        words[1] = state.caller as uintptr
+        words[2] = state.stack as uintptr
+        words[3] = 0
+        words[4] = stack_size
+#endif
+        val enter: context_entry = { -> run_context() }
+        makecontext(state.suspended, enter, 0)
+    }
+}
+
+private noexcept fun resume_context(frame: async_frame*) {
+    unsafe {
+        val state = async_storage(frame) as saved_context*
+        val manual = state.kind != task_kind
+        if (state.stack == null && manual && coroutine_closing(frame.output) != 0) {
+            val drop = state.drop
+            drop(state.args)
+            coroutine_finish(frame)
+            return
+        }
+        if (state.stack == null) prepare_context(state)
+        val previous = pthread_getspecific(context_key)
+        if (pthread_setspecific(context_key, state as void*) != 0) fastfail()
+        state.published = false
+        if (swapcontext(state.caller, state.suspended) != 0) fastfail()
+        if (pthread_setspecific(context_key, previous) != 0) fastfail()
+        if (state.finished) {
+            heap.deallocate(state.stack, stack_size, 16)
+            heap.deallocate(state.suspended, context_size, 16)
+            heap.deallocate(state.caller, context_size, 16)
+            if (manual) coroutine_finish(frame)
+            else async_finish(frame)
+        } else if (state.published && state.kind == async_generator_kind) coroutine_publish(frame)
+    }
+}
+
+private noexcept fun copy_context(frame: async_frame*): object_header* {
+    unsafe {
+        val state = async_storage(frame) as saved_context*
+        val clone = state.clone
+        return frame_start(state.kind, state.body, clone(state.args), clone, state.drop, state.cleanup)
+    }
+}
+
+unsafe noexcept fun frame_start(kind: int, body: frame_entry, args: void*, clone: copy_arguments, drop: drop_arguments, cleanup: drop_result): object_header* {
+    unsafe {
+        var owner: object_header* = null
+        var frame: async_frame* = null
+        if (kind == task_kind) {
+            owner = cleanup == null ? async_create(0) : async_create_record(sizeof(saved_result), alignof(saved_result), destroy_result)
+            frame = async_start(owner, resume_context, sizeof(saved_context), alignof(saved_context))
+        } else {
+            val copy: frame_copy = kind >= generator_kind ? copy_context : null
+            owner = cleanup == null ? coroutine_create(0, copy) : coroutine_create_record(sizeof(saved_result), alignof(saved_result), destroy_result, copy)
+            frame = coroutine_start(owner, resume_context, sizeof(saved_context), alignof(saved_context))
+        }
+        val state = async_storage(frame) as saved_context*
+        *state = saved_context(frame, kind, body, args, clone, drop, cleanup, null, null, null, false, false)
+        if (kind == task_kind) resume_context(frame)
+        return owner
+    }
+}

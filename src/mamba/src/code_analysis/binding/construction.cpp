@@ -57,8 +57,10 @@ namespace mamba::detail {
             const transfer_frame<state>* frame = nullptr;
 
             void diagnose(source_span span, std::size_t index, message_id<1> message) {
-                if (!provisional && reported.emplace(span.offset, index).second)
-                    file.binding_diagnostics.push_back({ span, file.syntax.language(message, record.fields[index].first) });
+                if (provisional || !reported.emplace(span.offset, index).second) return;
+                auto issue = binding_diagnostic::at(span, file.syntax.language, message, record.fields[index].first);
+                issue.detail = binding_diagnostic::field_initialization{constructor.name, level, index};
+                file.binding_diagnostics.push_back(std::move(issue));
             }
 
             void require_all(const state& path, source_span site, bool exiting) {
@@ -222,12 +224,13 @@ namespace mamba::detail {
                         std::holds_alternative<layout_expression>(current.value)) continue;
                     pending.push_back({ node, true });
                     if (assignment) {
-                        pending.push_back({ assignment->value });
+                        if (assignment->conditional_write) pending.push_back({ assignment->value });
                         if (const auto index = field(source, assignment->target, at.receiver)) {
                             const auto& op = source.expression_for(assignment->target)->operation;
                             if ((assignment->operation != token_kind::equals || (op && op->mapped_access)) && path.fields[*index] != ready)
                                 diagnose(site, *index, msg::field_read_before_init);
                         } else if (!assignment->overloaded_compound()) pending.push_back({ assignment->target });
+                        if (!assignment->conditional_write) pending.push_back({ assignment->value });
                     } else if (auto index = field(source, node, at.receiver)) {
                         if (path.fields[*index] != ready) diagnose(site, *index, msg::field_read_before_init);
                     } else if (call) {
@@ -333,13 +336,15 @@ namespace mamba::detail {
     void check_construction(compilation_context& context, bool after_inference) {
         std::map<key, key> delegates;
         for (auto& file : context.files) {
-            if (file.syntax.has_errors() || (after_inference && !file.syntax.has_exception_syntax)) continue;
-            const bool provisional = !after_inference && file.syntax.has_exception_syntax;
+            const bool exceptions = context.allocation_error || file.syntax.has_exception_syntax;
+            if (file.syntax.has_errors() || (after_inference && !exceptions)) continue;
+            const bool provisional = !after_inference && exceptions;
             const auto& tree = file.syntax.tree;
             for (const auto& [index, graph] : file.control_flow) {
                 const node_id node{ index };
                 const auto* fn = std::get_if<function_declaration>(&tree[node].value);
                 if (!fn || !fn->body() || fn->constructor == constructor_kind::field_defaults) continue;
+                if (fn->constructor == constructor_kind::none && !fn->destructor) continue;
                 const auto ctor = file.symbol_for(node);
                 if (!ctor) continue;
                 const auto& signature = std::get<function_symbol>(context[*ctor].value);
@@ -367,7 +372,7 @@ namespace mamba::detail {
                 } else if (!after_inference && record.base != type_symbol::error) {
                     const auto* next = statements.size() > 1 ? std::get_if<expression_statement>(&tree[statements[1]].value) : nullptr;
                     const auto* call = next ? std::get_if<call_expression>(&tree[next->expression].value) : nullptr;
-                    if (!call || !call->base_init) file.binding_diagnostics.push_back({ fn->name, file.syntax.language(msg::missing_base_constructor) });
+                    if (!call || !call->base_init) file.binding_diagnostics.push_back(binding_diagnostic::at(fn->name, file.syntax.language, msg::missing_base_constructor));
                 }
                 initialization(context, file, type, *fn, provisional).check(graph, *receiver, delegated);
             }

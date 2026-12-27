@@ -23,6 +23,8 @@ public class Check {
         check(Calc.range_count(4, 3) == 0);
         check(Calc.range_count(Integer.MAX_VALUE - 1, Integer.MAX_VALUE) == 2);
         check(Calc.wrap_byte(255) == 0);
+        check(Calc.invert_byte(0) == 255 && Calc.invert_byte(128) == 127);
+        check(Calc.shared_bytes(0) == 0 && Calc.shared_bytes(8) == 1);
         check(Calc.extend((byte) -128) == -128L);
         check(Calc.unsigned_half(-1L) == Long.MAX_VALUE);
         check(Calc.complement(4095) == -4096);

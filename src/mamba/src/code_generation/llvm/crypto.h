@@ -28,6 +28,8 @@ namespace mamba {
         void emit_chacha_seal(llvm::IRBuilder<>&, llvm::Function&);
         void emit_poly1305_aead(llvm::IRBuilder<>&, llvm::Function&);
         void emit_poly1305_blocks(llvm::IRBuilder<>&, llvm::Function&);
+        void lower_nist_carry(llvm::Function&, llvm::StringRef operation);
+        void emit_nist_words(llvm::IRBuilder<>&, llvm::Function&, unsigned words);
         void emit_nist_product(llvm::IRBuilder<>&, llvm::Function&, bool arm);
 
         void specialize_crypto(llvm::Module&, const compilation_context&, const llvm::Triple&);

@@ -15,7 +15,7 @@ namespace mamba::detail {
 
         bool can_capture(const declaration_index& declarations, type_symbol type, bool retain_handles = false) {
             type = optional_base(type);
-            if (retain_handles && is_text(type) && !is_string_view(type)) return true;
+            if (retain_handles && ((is_text(type) && !is_string_view(type)) || is_array_type(type))) return true;
             if (is_class_type(type)) {
                 const auto& record = declarations.native_definition(type);
                 // A mutex capture retains the same lock and protected storage.
@@ -116,14 +116,35 @@ namespace mamba::detail {
             if (call && file.bindings.contains(use.index)) continue;
             const auto site = call ? call->name : syntax.span;
             file.binding_diagnostics.push_back({ site, file.syntax.language(call ? msg::undeclared_function : msg::undeclared_name, site.text(owner.source)) });
+            file.binding_diagnostics.back().detail = call ? binding_diagnostic::unknown_name::function : binding_diagnostic::unknown_name::value;
         }
     }
 
-    expression_contexts collect_destinations(const file_semantics& owner, std::span<const syntax_node> nodes, std::size_t first, node_id last) {
+    expression_contexts collect_destinations(const file_semantics& owner, std::span<const syntax_node> nodes, std::size_t first, node_id last,
+                                             std::optional<node_id> discarded_return) {
         const auto& file = owner.file;
         expression_contexts result;
         result.first = first;
         std::unordered_map<std::size_t, value_destination> loop_results;
+        std::unordered_set<std::size_t> yielded;
+        auto discard = [&](node_id child) {
+            while (child.index < nodes.size()) {
+                if (const auto* group = std::get_if<parenthesized_expression>(&nodes[child.index].value)) {
+                    child = group->expression;
+                    continue;
+                }
+                if (const auto* chain = std::get_if<unary_expression>(&nodes[child.index].value); chain && chain->operation == token_kind::safe_chain) {
+                    child = chain->operand;
+                    continue;
+                }
+                if (std::holds_alternative<assignment_expression>(nodes[child.index].value))
+                    result.discarded_expressions.insert(child.index);
+                const auto* binary = std::get_if<binary_expression>(&nodes[child.index].value);
+                if (!binary || binary->operation != token_kind::coalesce) break;
+                result.discarded_expressions.insert(child.index);
+                child = binary->right;
+            }
+        };
         const bool addresses = !file.function_addresses.empty() && !owner.context.overloads.empty();
         auto overloaded = [&](node_id node) {
             if (!addresses) return false;
@@ -138,7 +159,8 @@ namespace mamba::detail {
                 while (const auto* group = std::get_if<parenthesized_expression>(&nodes[child.index].value)) child = group->expression;
                 const auto& value = nodes[child.index].value;
                 if (child.index < first || child.index > last.index) return;
-                if (std::holds_alternative<call_expression>(value) || std::holds_alternative<lambda_expression>(value) || overloaded(child) ||
+                const auto* name = std::get_if<name_expression>(&value);
+                if ((name && name->declared_argument) || std::holds_alternative<call_expression>(value) || std::holds_alternative<lambda_expression>(value) || overloaded(child) ||
                     std::holds_alternative<match_statement>(value) || std::holds_alternative<control_expression>(value) ||
                     std::holds_alternative<try_expression>(value) || std::holds_alternative<array_expression>(value)) {
                     // Node IDs are dense within the current body. Allocate only
@@ -159,19 +181,26 @@ namespace mamba::detail {
                 }
                 i = begin;
             } else if (const auto* variable = std::get_if<variable_declaration>(&syntax)) record(variable->initializer, { node });
-            else if (const auto* exit = std::get_if<return_statement>(&syntax); exit && exit->expression) record(*exit->expression, { node });
-            else if (const auto* assign = std::get_if<assignment_expression>(&syntax)) record(assign->value, { node });
+            else if (const auto* statement = std::get_if<expression_statement>(&syntax)) {
+                if (!yielded.contains(statement->expression.index)) discard(statement->expression);
+            } else if (const auto* exit = std::get_if<return_statement>(&syntax); exit && exit->expression) {
+                if (discarded_return && discarded_return->index == i) discard(*exit->expression);
+                record(*exit->expression, { node });
+            } else if (const auto* assign = std::get_if<assignment_expression>(&syntax)) record(assign->value, { node });
             else if (const auto* binary = std::get_if<binary_expression>(&syntax)) {
-                if (binary->operation == token_kind::coalesce) record(binary->right, { node });
-                else {
+                if (binary->operation == token_kind::coalesce) {
+                    if (!result.discarded_expressions.contains(i)) record(binary->right, { node });
+                } else {
                     record(binary->left, { node, 0 });
                     record(binary->right, { node, 1 });
                 }
             } else if (const auto* branch = std::get_if<if_statement>(&syntax)) record(branch->condition, { node });
             else if (const auto* loop = std::get_if<while_statement>(&syntax)) record(loop->condition, { node });
             else if (const auto* loop = std::get_if<do_while_statement>(&syntax)) record(loop->condition, { node });
-            else if (const auto* loop = std::get_if<for_statement>(&syntax)) record(loop->condition, { node });
-            else if (const auto* exit = std::get_if<break_statement>(&syntax); exit && exit->expression) {
+            else if (const auto* loop = std::get_if<for_statement>(&syntax)) {
+                record(loop->condition, { node });
+                discard(loop->update);
+            } else if (const auto* exit = std::get_if<break_statement>(&syntax); exit && exit->expression) {
                 if (const auto loop = file.loop_targets.find(i); loop != file.loop_targets.end()) {
                     const auto destination = loop_results.find(loop->second.index);
                     if (destination != loop_results.end()) record(*exit->expression, destination->second);
@@ -187,13 +216,19 @@ namespace mamba::detail {
             } else if (const auto* choice = std::get_if<match_statement>(&syntax); choice && choice->form == match_form::value) {
                 for (const auto& arm : choice->arms) record(arm.body, { node });
                 if (choice->fallback) record(*choice->fallback, { node });
+            } else if (const auto* block = std::get_if<control_expression>(&syntax); block && block->kind == control_kind::block) {
+                // A block's final expression supplies its value even when
+                // the surrounding expression has no expected type.
+                const auto* destination = result.destination(node);
+                for (auto site : block_results(nodes, block->statement)) {
+                    yielded.insert(site);
+                    if (destination) record({ site }, *destination);
+                }
             } else if (const auto* found = result.destination(node)) {
                 auto destination = *found;
                 if (const auto* attempt = std::get_if<try_expression>(&syntax); attempt && attempt->kind == try_kind::value) {
                     record(attempt->body, destination);
                     for (const auto& arm : attempt->handlers) record(arm.body, destination);
-                } else if (const auto* block = std::get_if<control_expression>(&syntax); block && block->kind == control_kind::block) {
-                    for (auto site : block_results(nodes, block->statement)) record({ site }, destination);
                 } else if (const auto* loop = std::get_if<control_expression>(&syntax); loop && loop->kind == control_kind::loop) {
                     loop_results.emplace(loop->statement.index, destination);
                 } else if (const auto* array = std::get_if<array_expression>(&syntax)) {
@@ -278,10 +313,23 @@ namespace mamba::detail {
         auto& file = owner.file;
         const auto& context = owner.context;
         const auto& declarations = context.declarations;
+        const auto& lambda = std::get<lambda_expression>(file.syntax.tree[node].value);
+        if (lambda.implicit_parameters && expected && expected->parameters.size() == 1 + std::size_t(expected->receiver)) {
+            auto& syntax = std::get<function_declaration>(file.syntax.tree.mutable_node(lambda.declaration).value);
+            if (syntax.parameters.empty()) {
+                // An unused it still occupies the argument slot in the callback ABI.
+                const auto function = file.closures.at(node.index).function;
+                const source_span site{ syntax.name.offset, 0 };
+                file.syntax.tree.remember(lambda.declaration);
+                syntax.parameters.push_back({ site, {} });
+                file.symbols.push_back({ "it", site, parameter_symbol{ function, error } });
+                auto& parameters = std::get<function_symbol>(file.symbols[function.index].value).parameters;
+                parameters.insert(parameters.begin(), symbol_id{ function.file_index, file.symbols.size() - 1 });
+            }
+        }
         // A short method block reserves an implicit "it". A zero-argument
         // destination needs no slot unless the body actually used that name.
         if (expected && expected->parameters.empty()) {
-            const auto& lambda = std::get<lambda_expression>(file.syntax.tree[node].value);
             auto& syntax = std::get<function_declaration>(file.syntax.tree.mutable_node(lambda.declaration).value);
             auto& fn = std::get<function_symbol>(file.symbols[file.closures.at(node.index).function.index].value);
             if (syntax.parameters.size() == 1 && !syntax.parameters.front().name.length && !fn.parameters.empty()) {
@@ -307,8 +355,10 @@ namespace mamba::detail {
         signature.result = error;
         if (expected) {
             signature = std::move(*expected);
-            if (expected_arity != syntax.parameters.size())
+            if (expected_arity != syntax.parameters.size()) {
                 report(syntax.name, msg::lambda_arity, std::to_string(expected_arity), std::to_string(syntax.parameters.size()));
+                file.binding_diagnostics.back().detail = binding_diagnostic::lambda_arity{fn.declaration, expected_arity};
+            }
         }
         signature.parameters.resize(syntax.parameters.size() + offset, error);
         for (std::size_t i = 0; i < syntax.parameters.size(); ++i) {
@@ -319,9 +369,13 @@ namespace mamba::detail {
             auto& required = signature.parameters[i + offset];
             if (!written.type.length) {
                 type = required;
-                if (type == error && i < expected_arity) report(written.name, msg::lambda_context, param.name);
+                if (type == error && i < expected_arity) {
+                    report(written.name, msg::lambda_context, param.name);
+                    file.binding_diagnostics.back().detail = binding_diagnostic::lambda_parameter{written.name, error};
+                }
             } else if (required != error && type != error && type != required) {
                 report(written.type, msg::lambda_parameter, param.name, declarations.spelling(type), declarations.spelling(required));
+                file.binding_diagnostics.back().detail = binding_diagnostic::lambda_parameter{written.name, required};
                 required = error;
                 continue;
             }

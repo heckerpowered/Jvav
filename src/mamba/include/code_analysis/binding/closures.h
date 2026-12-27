@@ -1,6 +1,7 @@
 #pragma once
 
 #include <code_analysis/binding/purity.h>
+#include <unordered_set>
 
 namespace mamba::detail {
     // A lambda or overloaded function address can depend on its destination.
@@ -48,6 +49,7 @@ namespace mamba::detail {
         std::vector<callable_range> callables;
         std::size_t first = 0;
         std::vector<std::optional<value_destination>> values;
+        std::unordered_set<std::size_t> discarded_expressions;
 
         const value_destination* destination(node_id node) const {
             if (node.index < first || node.index - first >= values.size()) return nullptr;
@@ -56,7 +58,8 @@ namespace mamba::detail {
         }
     };
     void diagnose_unresolved_names(file_semantics& owner, const closure_info& closure);
-    expression_contexts collect_destinations(const file_semantics& owner, std::span<const syntax_node> nodes, std::size_t first, node_id last);
+    expression_contexts collect_destinations(const file_semantics& owner, std::span<const syntax_node> nodes, std::size_t first, node_id last,
+                                             std::optional<node_id> discarded_return);
     type_symbol destination_type(const file_semantics& owner, std::span<const syntax_node> nodes, node_id parent, std::size_t argument, type_symbol result);
     bool closure_value_type(const declaration_index& declarations, type_symbol type, bool concrete);
     function_signature bind_lambda_parameters(file_semantics& owner, node_id node, std::optional<function_signature> expected, bool concrete);

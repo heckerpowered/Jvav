@@ -90,6 +90,41 @@ fun check_snapshot(): int {
     return 0
 }
 
+// One writer can publish an edit log and block deltas in the same round.
+// Before publication, get/index include both but count still reads the snapshot.
+fun check_single_writer(): int {
+    val roots = vector<token>()
+    val initial = vector<uint32>()
+    for (var i = 0; i < 130; i += 1) {
+        roots.push_back(common.left)
+        initial.push_back(i as uint32)
+    }
+    val views = shared_views<token>(roots, 1, 130)
+    views.publish()
+    views.reset(initial)
+    for (var edits: usize = 31; edits <= 33; edits += 1) {
+        for (var i: usize = 0; i < edits; i += 1) views.set(0, i, 129)
+        views.swap(0, 0, 128)
+        if (views.index(0, 128) != 129 || views.count(129) != 1) return 15
+        if (views.checkpoint() != 1 || views.count(129) != edits + 1) return 16
+        views.publish()
+        if (views.count(0) != 0 || views.count(128) != 1 || views.count(129) != edits + 1) return 17
+        views.reset(initial)
+    }
+    for (var i: usize = 0; i < 130; i += 1) views.set(0, 5, i)
+    if (views.index(0, 5) != 129 || views.count(5) != 1) return 18
+    views.publish()
+    for (var i: usize = 0; i < 130; i += 1) {
+        val expected: usize = i == 5 ? 0 : (i == 129 ? 2 : 1)
+        if (views.count(i) != expected) return 19
+    }
+    views.set(0, 5, 0)
+    views.reset(initial)
+    views.publish()
+    if (views.count(5) != 1 || views.count(0) != 1 || views.count(129) != 1) return 20
+    return 0
+}
+
 fun main(): int {
     val status = unsafe launch(worker)
     if (status != 0) return status
@@ -100,5 +135,7 @@ fun main(): int {
     for (var key: usize = 0; key < 8192; key += 1) total += table.count(key)
     if (total != 32768 || table.count(0) != 8) return 9
     if (check_escape() != 0 || retired.load() != 2048 + 129) return 10
-    return check_snapshot()
+    val status_views = check_snapshot()
+    if (status_views != 0) return status_views
+    return check_single_writer()
 }

@@ -108,7 +108,10 @@ foreach(platform IN ITEMS linux darwin android ios uefi)
     endforeach()
 endforeach()
 set(library_entries "")
+# Include the same scheduler and cursor implementation as the LLVM support library.
+set(wasm_runtime detail/async detail/coroutine detail/async_executor detail/async_wasm)
 foreach(module IN ITEMS
+    ${wasm_runtime} time/wasm system/wasm
     algorithm/algorithm algorithm/ordering algorithm/ranges build/project functional/functional
     build/artifacts build/images build/link link/symbols image/buffer image/fat image/iso
     cryptography/primitives/primitives cryptography/primitives/field25519 cryptography/primitives/field25519.extension
@@ -121,51 +124,53 @@ foreach(module IN ITEMS
     cryptography/primitives/nist cryptography/primitives/rsa cryptography/primitives/hybrid
     cryptography/primitives/x509/der cryptography/primitives/x509/pem cryptography/primitives/x509/keys
     cryptography/primitives/x509/certificate cryptography/primitives/x509/constraints cryptography/primitives/x509/path
-    cryptography/primitives/random cryptography/primitives/random_posix cryptography/primitives/random_mobile
+    cryptography/primitives/random cryptography/primitives/random_posix cryptography/primitives/random_darwin cryptography/primitives/random_mobile
     cryptography/primitives/random_windows cryptography/primitives/keygen
     cryptography/storage cryptography/bytes cryptography/hash cryptography/mac
     cryptography/random cryptography/aead cryptography/keys cryptography/x25519.extension
     cryptography/ecdh cryptography/verify cryptography/ml_kem cryptography/ml_dsa
-    collections/vector collections/maps collections/tree collections/queues collections/list collections/bit_set collections/sequence
+    collections/iterable collections/vector collections/maps collections/tree collections/queues collections/list collections/bit_set collections/sequence
     format/integer format/print intrinsic/intrinsic
     intrinsic/architecture intrinsic/aarch64/aarch64 intrinsic/aarch64/abi
     intrinsic/aarch64/atomic intrinsic/aarch64/cpu_feature intrinsic/aarch64/floating
     intrinsic/aarch64/integer intrinsic/aarch64/memory intrinsic/aarch64/system intrinsic/aarch64/vector
-    intrinsic/aarch64/branch
+    intrinsic/aarch64/branch intrinsic/aarch64/bootstrap
     intrinsic/x86_64/cpu_feature intrinsic/jvm/instructions intrinsic/msil/instructions
-    memory/pages_posix memory/pages_mobile memory/pages_windows memory/pages_provider
+    memory/pages_posix memory/pages_mobile memory/pages_windows memory/pages_cache memory/pages_provider
     math/integer math/floating math/hosted math/conversion math/bit math/random math/distribution math/complex
-    memory/bytes memory/representation memory/span memory/resource memory/allocator memory/linear memory/indirect memory/buffer detail/type_traits type_traits/type_traits meta/meta
+    memory/bytes memory/representation memory/span memory/resource memory/allocator memory/default_terminate memory/default_propagate memory/linear memory/indirect memory/buffer detail/type_traits type_traits/type_traits meta/meta
     network/tcp network/async_posix network/async_windows network/device network/posix network/darwin network/linux network/windows
     network/wire network/hostname network/dns network/dns_hosted network/dns_posix network/dns_windows
-    network/host_darwin network/host_linux network/host_windows network/resolver network/worker network/address network/url network/certificates
-    network/stream network/client network/server network/http network/response network/http_server network/router
-    network/tls/record network/tls/handshake network/tls/hello network/tls/authentication
+    network/host_darwin network/host_linux network/host_windows network/ip network/numeric network/url_freestanding network/resolver network/worker network/address network/url network/certificates
+    network/stream network/client network/server network/http network/http_pool network/hpack network/http_fields network/http2 network/qpack network/quic_packet network/quic_session network/quic_tls network/quic_stream network/quic_mtu network/quic_ecn network/quic_recovery network/quic_negotiation network/quic_path network/quic network/http3 network/alt_svc network/http_transport network/http_stream network/response network/http_server network/router
+    network/tls/record network/tls/handshake network/tls/hello network/tls/retry network/tls/authentication
     network/tls/state network/tls/exchange network/tls/traffic
     network/udp/socket network/udp/posix network/udp/windows network/websocket/handshake network/websocket/client
-    concurrency/sync concurrency/sync_darwin concurrency/sync_linux concurrency/sync_windows concurrency/spin_mutex
+    concurrency/sync concurrency/sync_scope concurrency/sync_darwin concurrency/sync_linux concurrency/sync_windows concurrency/spin_mutex
     concurrency/thread_pool concurrency/parallel concurrency/pool_posix concurrency/pool_darwin concurrency/pool_linux concurrency/pool_windows
     concurrency/completion concurrency/thread concurrency/thread_device concurrency/thread_posix concurrency/thread_linux concurrency/thread_darwin concurrency/thread_windows
     concurrency/async concurrency/group concurrency/async_sequence concurrency/concurrent concurrency/executor concurrency/scheduler concurrency/coroutine concurrency/atomic concurrency/atomic_word concurrency/cell concurrency/shared testing/testing testing/runner vulkan/shader
     time/duration time/calendar time/instant time/timestamp time/stopwatch time/posix time/windows time/freestanding time/print.extension
-    runtime/fastfail io/io io/stream_device io/transfer io/streams io/async.extension io/async_buffer.extension io/async_tcp.extension io/scatter io/vector io/scan io/buffer io/decimal_arm64 io/file io/file_device
-    serialization/record serialization/binary serialization/frames serialization/json serialization/print.extension
+    ui/ui ui/run_windows ui/run_darwin ui/windows ui/darwin
+    runtime/fastfail io/io io/stdout io/wasm io/wasm_integer.extension io/stream_device io/transfer io/streams io/async.extension io/async_buffer.extension io/async_tcp.extension io/scatter io/vector io/scan io/buffer io/decimal_arm64 io/file io/file_device
+    serialization/record serialization/binary serialization/streams serialization/buffer.extension
+    serialization/frames serialization/json serialization/print.extension
     io/print_buffer io/strings io/terminal io/terminal_posix io/terminal_darwin io/terminal_linux io/terminal_windows io/terminal.extension
-    io/logging io/logging.extension io/buffer.extension io/file.extension io/tcp.extension
+    io/logging io/logging_hosted io/logging.extension io/buffer.extension io/file.extension io/tcp.extension
     io/filesystem/path io/filesystem/path_posix io/filesystem/path_windows io/filesystem/path_freestanding
     io/filesystem/file io/filesystem/device io/filesystem/directory io/filesystem/print.extension
     io/filesystem/posix io/filesystem/darwin io/filesystem/linux io/filesystem/linux_x86_64 io/filesystem/linux_arm64
     io/filesystem/windows io/filesystem/windows_entries
     io/compression/codec io/compression/detail io/compression/deflate io/compression/inflate io/compression/owned io/compression/streams.extension io/compression/async.extension
-    io/archive/zip io/archive/writer io/archive/aes io/archive/entropy io/archive/freestanding io/archive/mobile
+    io/archive/zip io/archive/writer io/archive/aes io/archive/no_encryption io/archive/entropy io/archive/freestanding io/archive/mobile
     io/archive/files io/archive/posix io/archive/darwin io/archive/linux io/archive/windows
-    text/ascii_operations text/view text/utf8 text/unicode/data text/unicode/unicode text/operations text/encoding utility/utility utility/hash
+    detail/string_storage detail/unicode_index text/ascii_operations text/decimal_input text/view text/utf8 text/unicode/data text/unicode/unicode text/operations text/concatenation text/encoding utility/utility utility/hash
     utility/uuid utility/uuid_random
     system/signal/signal system/signal/posix system/signal/linux system/signal/darwin system/signal/windows
     system/dynamic_library/library system/dynamic_library/posix system/dynamic_library/windows
-    system/process/process system/process/streams system/process/print.extension
+    system/process/process system/process/inspection system/process/streams system/process/print.extension
     system/process/posix system/process/darwin system/process/linux system/process/windows
-    io/device io/hosted io/posix io/mobile io/windows io/provider system/streams system/provider
+    io/device io/hosted io/posix io/mobile io/windows io/provider system/streams system/provider system/stream_imports
     system/x86_64/interrupt system/aarch64/interrupt
     system/environment system/environment_posix system/environment_darwin system/environment_linux system/environment_windows
     system/arguments_posix system/arguments_windows system/android/errno system/ios/errno
@@ -180,6 +185,17 @@ foreach(module IN ITEMS
     endif()
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source}")
     file(READ "${source}" contents)
+    if(module IN_LIST wasm_runtime)
+        if(module STREQUAL "detail/async_executor")
+            string(PREPEND contents "namespace std.detail.executor\n")
+        endif()
+        string(PREPEND contents "// jvav:target wasm\n")
+    endif()
+    # Mamba in the browser only compiles for WebAssembly. Don't ship
+    # platform headers and device implementations for other targets.
+    if(EMSCRIPTEN AND NOT module MATCHES "^(time/stopwatch|math/(hosted|complex|distribution)|io/logging([.]extension)?)$" AND contents MATCHES "^// jvav:target " AND NOT contents MATCHES "^// jvav:target (wasm|freestanding|terminate|network_values)[\r\n]")
+        continue()
+    endif()
     if(module STREQUAL "memory/pages_provider" AND MAMBA_FREESTANDING_HEAP_BYTES)
         math(EXPR arena_words "${MAMBA_FREESTANDING_HEAP_BYTES} / 8")
         math(EXPR arena_pages "${MAMBA_FREESTANDING_HEAP_BYTES} / 4096")
@@ -189,6 +205,7 @@ foreach(module IN ITEMS
     string(APPEND library_entries "{ \"stdlib/${module}.jvav\", R\"jvav(${contents})jvav\"sv },\n")
 endforeach()
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/stdlib.inc" CONTENT "@library_entries@" @ONLY)
+
 set_property(SOURCE src/code_analysis/standard_library.cpp APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/stdlib.inc")
 target_include_directories(mamba PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 
@@ -197,14 +214,75 @@ add_library(mamba_managed STATIC
     src/code_generation/managed/jvm_instructions.cpp
     src/code_generation/managed/cil_instructions.cpp
     src/code_generation/managed/lowering.cpp
+    src/code_generation/managed/wasm.cpp
     src/code_generation/managed/jvm.cpp
     src/code_generation/managed/cil.cpp
     src/code_generation/managed/assembly.cpp
 )
 target_link_libraries(mamba_managed PUBLIC mamba PRIVATE mamba_messages Boost::charconv Boost::nowide Boost::uuid)
 
+if(EMSCRIPTEN)
+    # The parser transfers control between coroutines for every grammar
+    # rule. Without tail calls even a flat source file grows the VM stack.
+    set_property(SOURCE src/code_analysis/parser/parser.cpp APPEND PROPERTY COMPILE_OPTIONS -mtail-call)
+    add_executable(mamba_web web/compiler.cpp web/language.cpp)
+    target_link_libraries(mamba_web PRIVATE mamba_managed mamba_messages)
+    set(playground "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/playground")
+    configure_file("${Boost_SOURCE_DIR}/LICENSE_1_0.txt" "${playground}/licenses/boost.txt" COPYONLY)
+    configure_file("${fast_io_SOURCE_DIR}/license.txt" "${playground}/licenses/fast_io.txt" COPYONLY)
+    configure_file("${EMSCRIPTEN_ROOT_PATH}/LICENSE" "${playground}/licenses/emscripten.txt" COPYONLY)
+    set_target_properties(mamba_web PROPERTIES OUTPUT_NAME mamba SUFFIX .mjs RUNTIME_OUTPUT_DIRECTORY "${playground}")
+    target_link_options(mamba_web PRIVATE
+        --no-entry -mtail-call -sMODULARIZE=1 -sEXPORT_ES6=1 -sEXPORT_NAME=createMamba
+        -sENVIRONMENT=web,worker,node -sEXPORTED_RUNTIME_METHODS=HEAPU8
+        -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=268435456 -sSTACK_SIZE=8388608)
+    # Emscripten writes a separate binary alongside the ES module. Track it
+    # so a missing binary causes the build system to relink the compiler.
+    add_custom_command(TARGET mamba_web POST_BUILD
+        BYPRODUCTS "${playground}/mamba.wasm"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${PROJECT_SOURCE_DIR}/LICENSE" "${playground}/LICENSE.txt"
+        VERBATIM)
+    find_program(PLAYGROUND_NODE NAMES node nodejs REQUIRED NO_CMAKE_FIND_ROOT_PATH)
+    set(editor_assets "${playground}/monaco.mjs" "${playground}/monaco.css" "${playground}/editor.worker.mjs")
+    foreach(notice IN ITEMS monaco monaco-notices jetbrains-mono diff dompurify marked)
+        list(APPEND editor_assets "${playground}/licenses/${notice}.txt")
+    endforeach()
+    add_custom_command(OUTPUT ${editor_assets}
+        COMMAND "${PLAYGROUND_NODE}" "${CMAKE_CURRENT_SOURCE_DIR}/web/bundle.mjs" "${playground}"
+        DEPENDS web/bundle.mjs web/monaco.mjs web/package.json web/package-lock.json
+            "${PROJECT_SOURCE_DIR}/src/vscode/language-configuration.json"
+            "${PROJECT_SOURCE_DIR}/src/vscode/syntaxes/jvav.tmLanguage.json"
+        COMMENT "Bundling Monaco, JetBrains Mono and the Jvav language configuration"
+        VERBATIM)
+    add_custom_target(playground_editor DEPENDS ${editor_assets})
+    add_dependencies(mamba_web playground_editor)
+    foreach(asset IN ITEMS index.html style.css editor.mjs compiler.mjs worker.mjs language-worker.mjs runtime.mjs)
+        configure_file("web/${asset}" "${playground}/${asset}" COPYONLY)
+    endforeach()
+    configure_file("${PROJECT_SOURCE_DIR}/examples/webassembly/src/mandelbrot.jvav" "${playground}/mandelbrot.jvav" COPYONLY)
+    configure_file(web/server.mjs "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/server.mjs" COPYONLY)
+    install(DIRECTORY "${playground}/" DESTINATION playground COMPONENT Playground)
+    install(FILES web/server.mjs "${PROJECT_SOURCE_DIR}/LICENSE" DESTINATION . COMPONENT Playground)
+    return()
+endif()
+
+# The seed must provide the same word ABI before any Jvav compiler exists.
+set(word_runtime "${CMAKE_CURRENT_SOURCE_DIR}/../mamba-jvav/src/code_generation/machine/runtime.jvav")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${word_runtime}")
+file(STRINGS "${word_runtime}" runtime_lines REGEX "^[ ]+out[.]println")
+set(runtime_source "")
+foreach(line IN LISTS runtime_lines)
+    if(NOT line MATCHES "^ +out[.]println[(]\"([^\"\\]+)\"[)]$")
+        message(FATAL_ERROR "Expected a literal instruction in ${word_runtime}: ${line}")
+    endif()
+    string(APPEND runtime_source "${CMAKE_MATCH_1}\n")
+endforeach()
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/word_runtime.inc" CONTENT "R\"asm(@runtime_source@)asm\"" @ONLY)
+
 add_library(mamba_machine STATIC
     src/code_generation/machine/lowering.cpp
+    src/code_generation/machine/bootstrap.cpp
+    src/code_generation/hosted.cpp
     src/code_generation/machine/selection.cpp
     src/code_generation/machine/allocation.cpp
     src/code_generation/machine/encoder.cpp
@@ -215,6 +293,7 @@ add_library(mamba_machine STATIC
     src/code_generation/machine/data.cpp
     src/code_generation/machine/liveness.cpp
 )
+target_include_directories(mamba_machine PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(mamba_machine PUBLIC mamba PRIVATE mamba_messages)
 
 add_executable(project src/main.cpp src/test_discovery.cpp src/project.cpp src/diagnostic_printer.cpp src/progress.cpp)
@@ -222,6 +301,7 @@ add_library(mamba_headers STATIC
     src/c_headers.cpp
     src/clang_tools.cpp
     src/cpp_headers.cpp
+    src/objc_headers.cpp
     src/cpp_declarations.cpp
     src/cpp_expressions.cpp
     src/cpp_adapter.cpp
@@ -250,11 +330,13 @@ if(MAMBA_ENABLE_LLVM)
             src/code_generation/llvm/debug_info.cpp
             src/code_generation/llvm/dynamic_imports.cpp
             src/code_generation/llvm/executable.cpp
+            src/code_generation/llvm/local_coroutines.cpp
             src/code_generation/llvm/lock_retention.cpp
             src/code_generation/llvm/record_abi.cpp
             src/code_generation/llvm/exception_abi.cpp
             src/code_generation/llvm/reference_elision.cpp
             src/code_generation/llvm/container_borrows.cpp
+            src/code_generation/llvm/vector_storage.cpp
             src/code_generation/llvm/temporary_storage.cpp
             src/code_generation/llvm/selection.cpp
             src/code_generation/llvm/class_arrays.cpp
@@ -292,7 +374,7 @@ if(MAMBA_ENABLE_LLVM)
         set(system_compiler "${CMAKE_CURRENT_SOURCE_DIR}/tools/compile_system_imports.py")
         add_custom_command(OUTPUT "${system_index}"
             COMMAND Python3::Interpreter "${system_compiler}" "${system_index}" "${system_root}"
-            DEPENDS "${system_compiler}" "${CMAKE_CURRENT_BINARY_DIR}/stdlib.inc" ${system_sources}
+            DEPENDS "${system_compiler}" "${CMAKE_CURRENT_BINARY_DIR}/stdlib.inc" ${system_sources} "${system_root}/darwin/frameworks.tsv"
             VERBATIM)
         set(curve_table "${CMAKE_CURRENT_BINARY_DIR}/curve25519_table.inc")
         set(curve_generator "${CMAKE_CURRENT_SOURCE_DIR}/tools/curve25519_table.py")
@@ -304,7 +386,7 @@ if(MAMBA_ENABLE_LLVM)
         # Native helpers are ordinary Jvav translation units. Keep their raw
         # ownership interfaces out of the application's namespace.
         set(native_sources "")
-        foreach(module IN ITEMS async async_executor async_provider async_process async_reactor async_linux async_linux_arm64 async_linux_x86_64 async_darwin async_windows coroutine thread bytes object settlement object_concurrent object_posix text buffer crypto cpp exception file file_posix file_darwin file_linux file_windows)
+        foreach(module IN ITEMS async async_executor async_provider async_process async_reactor async_linux async_linux_arm64 async_linux_x86_64 async_darwin async_windows coroutine thread bytes object settlement object_concurrent object_posix text integer buffer crypto cpp exception file file_posix file_darwin file_linux file_windows)
             set(source "${CMAKE_CURRENT_SOURCE_DIR}/../stdlib/detail/${module}.jvav")
             set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source}")
             file(READ "${source}" contents)
@@ -350,6 +432,17 @@ if(MAMBA_ENABLE_LLVM)
         target_sources(project PRIVATE src/crash_debugger.cpp src/cpp.cpp src/build_script.cpp src/build_cache.cpp)
         target_include_directories(project SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
         target_compile_definitions(project PRIVATE MAMBA_HAS_LLVM=1)
+        if(APPLE)
+            set(mamba_sdk "${CMAKE_OSX_SYSROOT}")
+            if(NOT IS_DIRECTORY "${mamba_sdk}")
+                execute_process(COMMAND xcrun --sdk macosx --show-sdk-path
+                    OUTPUT_VARIABLE mamba_sdk OUTPUT_STRIP_TRAILING_WHITESPACE)
+            endif()
+            if(IS_DIRECTORY "${mamba_sdk}")
+                target_compile_definitions(project PRIVATE MAMBA_MACOS_SDK="${mamba_sdk}")
+                target_compile_definitions(mamba_llvm PRIVATE MAMBA_MACOS_SDK="${mamba_sdk}")
+            endif()
+        endif()
         if(MAMBA_ENABLE_CLANG)
             # Clang's C++ API must come from the same installation as LLVM.
             find_package(Clang CONFIG QUIET PATHS "${LLVM_DIR}/../clang" "${LLVM_INSTALL_PREFIX}/lib/cmake/clang" NO_DEFAULT_PATH)
@@ -360,16 +453,6 @@ if(MAMBA_ENABLE_LLVM)
                 target_compile_definitions(project PRIVATE MAMBA_HAS_CLANG=1
                     MAMBA_CLANG_VERSION="${LLVM_VERSION_MAJOR}"
                     MAMBA_CLANGXX="${LLVM_TOOLS_BINARY_DIR}/clang++${CMAKE_EXECUTABLE_SUFFIX}")
-                if(APPLE)
-                    set(mamba_sdk "${CMAKE_OSX_SYSROOT}")
-                    if(NOT IS_DIRECTORY "${mamba_sdk}")
-                        execute_process(COMMAND xcrun --sdk macosx --show-sdk-path
-                            OUTPUT_VARIABLE mamba_sdk OUTPUT_STRIP_TRAILING_WHITESPACE)
-                    endif()
-                    if(IS_DIRECTORY "${mamba_sdk}")
-                        target_compile_definitions(project PRIVATE MAMBA_MACOS_SDK="${mamba_sdk}")
-                    endif()
-                endif()
                 if(NOT LLVM_ENABLE_RTTI)
                     if(MSVC)
                         set_source_files_properties(src/clang_declarations.cpp PROPERTIES COMPILE_OPTIONS /GR-)
@@ -411,5 +494,16 @@ if(MAMBA_ENABLE_LLVM)
         endif()
     else()
         message(STATUS "LLVM not found. Set LLVM_DIR to enable -c and --emit-llvm. The machine backend remains available.")
+    endif()
+endif()
+
+# The editor can index Apple headers without linking LLVM into the server.
+if(APPLE)
+    find_path(MAMBA_CLANG_C_INCLUDE clang-c/Index.h HINTS ${LLVM_INCLUDE_DIRS} /opt/homebrew/opt/llvm/include /usr/local/opt/llvm/include)
+    if(MAMBA_CLANG_C_INCLUDE)
+        target_include_directories(mamba_headers SYSTEM PRIVATE "${MAMBA_CLANG_C_INCLUDE}")
+        target_compile_definitions(mamba_headers PRIVATE MAMBA_OBJC_INDEX=1)
+    else()
+        message(STATUS "clang-c/Index.h not found. Objective-C header imports are unavailable.")
     endif()
 endif()

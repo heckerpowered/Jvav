@@ -24,6 +24,8 @@ namespace mamba::codegen {
             const char* x86_features;
         };
 
+        constexpr capability dot_product{"DotProd", 20, 0, 0, "+neon,+dotprod", nullptr};
+        constexpr capability crc32{"CRC32", 7, 0, 0, "+crc", nullptr};
         constexpr capability aes{"AES", 3, 1, 25, "+neon,+aes", "+aes"};
         constexpr capability polynomial{"PMULL", 4, 1, 1, "+neon,+aes", "+pclmul"};
         constexpr capability gcm{nullptr, 0, 0, 0, "+neon,+aes,+sha3", nullptr};
@@ -135,7 +137,7 @@ namespace mamba::codegen {
         // Keep the original checked definition intact. Its callers can use
         // this private primitive only for the bundled library. All branches
         // here depend on CPU support or a public span length.
-        void dispatch_dit(Function& portable, const Triple& target, void (*emit)(Builder&, Function&),
+        void dispatch_dit(Function& portable, const Triple& target, auto emit,
                           unsigned min_length = 0) {
             auto& ctx = portable.getContext();
             auto* gate = Function::Create(portable.getFunctionType(), GlobalValue::InternalLinkage,
@@ -175,6 +177,86 @@ namespace mamba::codegen {
 
         Value* op(Builder& b, Intrinsic::ID id, ArrayRef<Value*> args) {
             return b.CreateIntrinsic(id, ArrayRef<Type*>{}, args);
+        }
+
+        // The two Adler sums are A += sum(x) and B += n*A + sum(x[i]*(n-i)).
+        // Accumulate fixed weights within each 64-byte block. Each preceding
+        // block contributes 64 more times. Four independent dot products keep
+        // the recurrence off the load path. The caller caps n at 4096.
+        void adler_blocks(Builder& b, Function& fn, bool) {
+            fn.addFnAttr("target-features", "+neon,+dotprod");
+            auto* bytes = FixedVectorType::get(b.getInt8Ty(), 16);
+            auto* sums = FixedVectorType::get(b.getInt32Ty(), 4);
+            auto* base = b.CreateExtractValue(fn.getArg(1), 0);
+            auto* length = b.CreateExtractValue(fn.getArg(1), 1);
+            auto* entry = b.GetInsertBlock();
+            auto* loop = BasicBlock::Create(fn.getContext(), "adler", &fn);
+            auto* finish = BasicBlock::Create(fn.getContext(), "finish", &fn);
+            b.CreateBr(loop);
+            b.SetInsertPoint(loop);
+            auto* offset = b.CreatePHI(b.getInt64Ty(), 2);
+            offset->addIncoming(b.getInt64(0), entry);
+            auto sum = [&] {
+                auto* v = b.CreatePHI(sums, 2);
+                v->addIncoming(Constant::getNullValue(sums), entry);
+                return v;
+            };
+            auto* prior = sum();
+            PHINode* a[] = {sum(), sum(), sum(), sum()};
+            PHINode* w[] = {sum(), sum(), sum(), sum()};
+            auto add = [&](auto& v) { return b.CreateAdd(b.CreateAdd(v[0], v[1]), b.CreateAdd(v[2], v[3])); };
+            auto* history = b.CreateAdd(prior, add(a));
+            prior->addIncoming(history, loop);
+            auto* ones = b.CreateVectorSplat(16, b.getInt8(1));
+            Value* totals[4];
+            Value* weighted[4];
+            for (unsigned i = 0; i < 4; ++i) {
+                auto* ptr = b.CreateGEP(b.getInt8Ty(), base, b.CreateAdd(offset, b.getInt64(i * 16)));
+                auto* x = b.CreateAlignedLoad(bytes, ptr, Align(1));
+                std::uint8_t weights[16];
+                for (unsigned j = 0; j < 16; ++j) weights[j] = 64 - 16 * i - j;
+                auto* factors = ConstantDataVector::get(fn.getContext(), ArrayRef<std::uint8_t>(weights));
+                totals[i] = b.CreateIntrinsic(aarch64_neon_udot, {sums, bytes}, {a[i], x, ones});
+                weighted[i] = b.CreateIntrinsic(aarch64_neon_udot, {sums, bytes}, {w[i], x, factors});
+                a[i]->addIncoming(totals[i], loop);
+                w[i]->addIncoming(weighted[i], loop);
+            }
+            auto* next = b.CreateAdd(offset, b.getInt64(64));
+            offset->addIncoming(next, loop);
+            b.CreateCondBr(b.CreateICmpULT(next, length), loop, finish);
+            b.SetInsertPoint(finish);
+            auto* first = b.CreateAnd(fn.getArg(0), 65535);
+            auto* second = b.CreateLShr(fn.getArg(0), 16);
+            auto* low = b.CreateAdd(first, b.CreateAddReduce(add(totals)));
+            auto* contributions = b.CreateAdd(b.CreateShl(history, 6), add(weighted));
+            auto* high = b.CreateAdd(b.CreateAdd(second, b.CreateMul(first, b.CreateTrunc(length, b.getInt32Ty()))), b.CreateAddReduce(contributions));
+            auto* prime = b.getInt32(65521);
+            b.CreateRet(b.CreateOr(b.CreateShl(b.CreateURem(high, prime), 16), b.CreateURem(low, prime)));
+        }
+
+        // IEEE CRC-32 used by gzip and ZIP. The caller passes a non-empty
+        // multiple of eight bytes. The accumulator is not complemented here.
+        void crc_words(Builder& b, Function& fn, bool) {
+            fn.addFnAttr("target-features", "+crc");
+            auto* base = b.CreateExtractValue(fn.getArg(1), 0);
+            auto* length = b.CreateExtractValue(fn.getArg(1), 1);
+            auto* entry = b.GetInsertBlock();
+            auto* loop = BasicBlock::Create(fn.getContext(), "crc", &fn);
+            auto* finish = BasicBlock::Create(fn.getContext(), "finish", &fn);
+            b.CreateBr(loop);
+            b.SetInsertPoint(loop);
+            auto* offset = b.CreatePHI(b.getInt64Ty(), 2);
+            auto* sum = b.CreatePHI(b.getInt32Ty(), 2);
+            offset->addIncoming(b.getInt64(0), entry);
+            sum->addIncoming(fn.getArg(0), entry);
+            auto* word = b.CreateAlignedLoad(b.getInt64Ty(), b.CreateGEP(b.getInt8Ty(), base, offset), Align(1));
+            auto* updated = op(b, aarch64_crc32x, {sum, word});
+            auto* next = b.CreateAdd(offset, b.getInt64(8));
+            sum->addIncoming(updated, loop);
+            offset->addIncoming(next, loop);
+            b.CreateCondBr(b.CreateICmpULT(next, length), loop, finish);
+            b.SetInsertPoint(finish);
+            b.CreateRet(updated);
         }
 
         // Every store remains volatile, including when the caller's
@@ -1110,7 +1192,14 @@ namespace mamba::codegen {
                 if (fn && !fn->isDeclaration() && fn->hasLocalLinkage())
                     dispatch_dit(*fn, target, emit, min_length);
             };
-            if (ns == "std.cryptography.primitives") {
+            if (ns == "std.io.compression.detail" && target.isAArch64() && module.getDataLayout().isLittleEndian()) {
+                // arm64 macOS starts at Apple M1. Linux checks HWCAP_CRC32
+                // and HWCAP_ASIMDDP. x86 CRC32 uses a different polynomial.
+                if (target.isMacOSX() || target.isOSLinux()) {
+                    install("crc_words", target.isMacOSX() ? nullptr : &crc32, crc_words);
+                    install("adler_blocks", target.isMacOSX() ? nullptr : &dot_product, adler_blocks);
+                }
+            } else if (ns == "std.cryptography.primitives") {
                 install("clear_blocks", nullptr, clear_blocks);
             } else if (ns == "std.cryptography.primitives.aes") {
                 if (module.getDataLayout().isLittleEndian()) install("expand", &aes, expand_key);
@@ -1169,6 +1258,29 @@ namespace mamba::codegen {
                 guarded("full_blocks", emit_poly1305_blocks);
                 guarded("aead_blocks", emit_poly1305_aead);
             } else if (ns == "std.cryptography.primitives.nist" && module.getDataLayout().isLittleEndian()) {
+                if (target.isAArch64() && (target.isOSDarwin() || target.isOSLinux())) {
+                    const auto prefix = private_name(qualify(ns, "field_product_words"), index) + "$T";
+                    // The template's instance number is unrelated to the
+                    // curve width. Read the bound public word count.
+                    for (auto it = compilation.functions.lower_bound(prefix); it != compilation.functions.end(); ++it) {
+                        const auto& [name, id] = *it;
+                        if (!name.starts_with(prefix)) break;
+                        const auto suffix = StringRef(name).drop_front(prefix.size());
+                        if (id.file_index != index || suffix.empty() || suffix.find_first_not_of("0123456789") != StringRef::npos) continue;
+                        const auto args = file.function_arguments.find(id.index);
+                        if (args == file.function_arguments.end() || args->second.size() != 1) continue;
+                        const auto* width = std::get_if<std::int32_t>(&args->second[0].value);
+                        if (!width || (*width != 9 && *width != 13 && *width != 17)) continue;
+                        auto* fn = module.getFunction(name);
+                        if (!fn || fn->isDeclaration() || !fn->hasLocalLinkage() || !fn->hasFnAttribute("jvav.constant_time") ||
+                            fn->isVarArg() || !fn->getReturnType()->isVoidTy() || fn->arg_size() != 4 ||
+                            !llvm::all_of(fn->args(), [](const Argument& arg) { return arg.getType()->isPointerTy(); })) continue;
+                        dispatch_dit(*fn, target, [words = *width](Builder& b, Function& f) { emit_nist_words(b, f, words); });
+                    }
+                }
+                for (const auto* name : {"add", "subtract", "reduce_once"}) {
+                    if (auto* fn = module.getFunction(private_name(qualify(ns, name), index))) lower_nist_carry(*fn, name);
+                }
                 // The three field widths instantiate the same private
                 // template. Match only the compiler's numeric instance IDs.
                 for (const auto* name : {"verify_product", "verify_square"}) {

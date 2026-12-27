@@ -211,20 +211,33 @@ namespace mamba::cpp {
 
     void project::finish(const compilation_context& compilation, const fs::path& output,
         llvm_optimization optimization, std::span<const std::string> debug_paths, llvm_runtime_options runtime,
-        const std::string& adapter) {
+        const std::string& adapter, const objc_bindings& objc) {
         auto link = link_command;
-        if (!adapter.empty()) {
-            const auto stem = (directory / "headers").string();
-            write(stem + ".cpp", adapter);
+        auto compile_adapter = [&](const std::string& body, bool objective_c) {
+            if (body.empty()) return;
+            const auto stem = (directory / (objective_c ? "objc_headers" : "headers")).string();
+            const auto path = stem + (objective_c ? ".m" : ".cpp");
+            write(path, body);
             auto args = compile_command;
+            if (objective_c) {
+                std::erase_if(args, [](const auto& arg) { return arg.starts_with("-std="); });
+                args.insert(args.end(), {"-x", "objective-c", "-std=gnu17", "-fblocks", "-fobjc-arc", "-fobjc-arc-exceptions"});
+                link.push_back("-lobjc");
+                for (const auto& framework : objc.frameworks) {
+                    if (!std::ranges::contains(compilation.native_libraries, framework + ".framework"))
+                        link.insert(link.end(), {"-framework", framework});
+                }
+            }
             if (output.empty()) args.push_back("-fsyntax-only");
             else {
                 args.insert(args.end(), { "-c", "-o", stem + ".o" });
                 link.push_back(stem + ".o");
             }
-            args.push_back(stem + ".cpp");
-            run(args, "<import cpp>", language);
-        }
+            args.push_back(path);
+            run(args, objective_c ? "<import objc>" : "<import cpp>", language);
+        };
+        compile_adapter(adapter, false);
+        compile_adapter(objc.adapter, true);
         if (!output.empty()) {
             const auto object = (directory / "jvav.o").string();
             // Clang selects the deployment version from the SDK and build
@@ -245,6 +258,13 @@ namespace mamba::cpp {
             for (const auto& library : compilation.native_libraries)
                 link.push_back(codegen::elf_library_option(library));
             if (compilation.has_dynamic_imports) link.push_back("-ldl");
+        }
+#elif defined(__APPLE__)
+        if (!windows_x64) {
+            for (const auto& library : compilation.native_libraries) {
+                if (const auto framework = codegen::macho_framework_name(library); !framework.empty())
+                    link.push_back("-Wl,-needed_framework," + std::string(framework));
+            }
         }
 #endif
         const auto executable = directory / "program.exe";

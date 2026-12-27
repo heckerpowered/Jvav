@@ -1,0 +1,7 @@
+import std.build
+
+fun build(context: build_context) {
+    context.library("mandelbrot") {
+        version = "0.1.0"
+    }
+}

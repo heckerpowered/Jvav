@@ -26,6 +26,7 @@ namespace mamba::detail {
             amount size;
             index region = absent;
             std::uint64_t alignment = 0;
+            bool requires_nonnull = false;
 
             static value number(std::uint64_t n) { return {kind::number, {std::to_string(n), absent, 1, n}}; }
             static value computed(std::string text) { return {kind::number, {std::move(text)}}; }
@@ -66,6 +67,7 @@ namespace mamba::detail {
             std::vector<std::string> guards;
             std::map<index, std::uint64_t> maxima;
             std::set<index> nulls;
+            std::set<index> nonnull_regions;
             std::optional<release_event> release;
             bool opaque_write = false;
 
@@ -146,6 +148,10 @@ namespace mamba::detail {
                 if (lhs.origin == value::kind::number && rhs.origin == value::kind::number && lhs.size.literal && rhs.size.literal) {
                     return guard{absent, op, *rhs.size.literal}.accepts(*lhs.size.literal);
                 }
+                if (op == bang_equals) {
+                    if (lhs.origin == value::kind::fresh && rhs.origin == value::kind::null) state.nonnull_regions.insert(lhs.region);
+                    if (rhs.origin == value::kind::fresh && lhs.origin == value::kind::null) state.nonnull_regions.insert(rhs.region);
+                }
                 if (lhs.input() != absent) {
                     if (rhs.origin == value::kind::number && rhs.size.literal)
                         state.constraints.push_back({lhs.input(), op, *rhs.size.literal});
@@ -170,8 +176,10 @@ namespace mamba::detail {
 
     struct allocation_summaries {
         bool trusted_heap = false;
+        std::optional<symbol_id> try_allocate;
         bool custom_pages = false;
         std::optional<std::size_t> allocator_source;
+        std::optional<std::size_t> bytes_source;
         std::map<std::pair<std::size_t, std::size_t>, allocation_summary> functions;
         std::map<std::pair<std::size_t, std::size_t>, std::vector<alternative>> conditional;
         std::set<std::pair<type_symbol, type_symbol>> default_storage;
@@ -309,8 +317,8 @@ namespace mamba::detail {
                 return run(*id, *fn, *graph, arguments, f.facts);
             }
 
-            // Forward a conditional allocator only if every zero return is
-            // explained by a zero count. Never pick one arbitrary exit.
+            // All successful exits must describe the same extent. Preserve
+            // the need for a null check even through a forwarding call.
             value join(frame& caller, const std::vector<outcome>& exits) {
                 // A no-op free(null, 0) and a release of the same two
                 // arguments describe one lifetime transition at the caller.
@@ -341,10 +349,11 @@ namespace mamba::detail {
                     } else if (joined.origin != exit.result.origin || joined.size.parameter != exit.result.size.parameter ||
                                joined.size.factor != exit.result.size.factor || joined.size.text != exit.result.size.text ||
                                joined.alignment != exit.result.alignment || joined.size.literal != exit.result.size.literal) throw unsupported{};
+                    joined.requires_nonnull |= exit.result.requires_nonnull;
                 }
                 for (const auto& exit : exits) {
                     if (exit.result.origin != value::kind::null) continue;
-                    if (joined.origin != value::kind::fresh || joined.size.parameter == absent || exit.facts.maximum(joined.size.parameter) != 0)
+                    if (joined.origin != value::kind::fresh || (!joined.requires_nonnull && (joined.size.parameter == absent || exit.facts.maximum(joined.size.parameter) != 0)))
                         throw unsupported{};
                 }
                 return joined;
@@ -386,7 +395,7 @@ namespace mamba::detail {
             }
 
             const control_flow_graph* body_for(symbol_id id, const function_symbol& fn) const {
-                if (fn.virtual_slot || !fn.is_noexcept() || fn.variadic) return nullptr;
+                if (fn.virtual_slot || fn.variadic || (!fn.is_noexcept() && !is_pointer(fn.return_type))) return nullptr;
                 const auto& file = context.files[id.file_index];
                 const auto* graph = file.flow_for(fn.declaration);
                 if (!graph) return nullptr;
@@ -401,7 +410,7 @@ namespace mamba::detail {
 
             std::vector<outcome> run(symbol_id id, const function_symbol& fn, const control_flow_graph& graph, std::span<const value> inputs, path incoming) {
                 if (fn.noreturn || fn.inferred_noreturn) return {};
-                if (context.heap && id == context.heap->allocate && inputs.size() == 2) {
+                if (context.heap && (id == context.heap->allocate || id == roots.try_allocate) && inputs.size() == 2) {
                     if (!roots.trusted_heap) throw unsupported{};
                     const auto& bytes = inputs[0];
                     if (bytes.size.literal == 0) return {{std::move(incoming), {value::kind::null}}};
@@ -418,7 +427,7 @@ namespace mamba::detail {
                         }
                         record(language(msg::allocation_request, std::to_string(region), bytes.text(), allocation.condition()));
                     }
-                    return {{std::move(incoming), {value::kind::fresh, bytes.size, region, inputs[1].size.literal.value_or(0)}}};
+                    return {{std::move(incoming), {value::kind::fresh, bytes.size, region, inputs[1].size.literal.value_or(0), id == roots.try_allocate}}};
                 }
                 if (context.heap && id == context.heap->deallocate && inputs.size() == 3) {
                     if (!roots.trusted_heap || incoming.release || inputs[0].input() == absent) throw unsupported{};
@@ -452,6 +461,9 @@ namespace mamba::detail {
                     const auto& block = graph.blocks.at(current.index);
                     if (std::holds_alternative<unreachable_terminator>(block.terminator) && !reporting) continue;
                     if (!block.handlers.empty() || !block.expression_exits.empty() || block.yielded || block.loop_exit) throw unsupported{};
+                    // An unhandled throw produces no pointer for the caller.
+                    // Handlers and exceptional cleanup above remain conservative.
+                    if (std::holds_alternative<throw_terminator>(block.terminator) && !reporting) continue;
                     try {
                         for (auto op : block.operations) {
                             if (const auto* call = state.get<call_expression>(op); call && call->instruction == instruction_kind::fastfail)
@@ -483,6 +495,8 @@ namespace mamba::detail {
                                 }
                                 result = evaluate(state, *stmt->expression);
                                 if (state.type(*stmt->expression) != fn.return_type && result.origin != value::kind::null) throw unsupported{};
+                                if (result.origin == value::kind::fresh && state.facts.nonnull_regions.contains(result.region))
+                                    result.requires_nonnull = false;
                             }
                             exits.push_back({std::move(state.facts), std::move(result)});
                         } else if (std::holds_alternative<end_of_body>(block.terminator)) {
@@ -570,7 +584,7 @@ namespace mamba::detail {
                 const auto first = exits.front().result.input();
                 if (first != absent && std::ranges::all_of(exits, [&](const auto& e) { return e.result.input() == first && !e.facts.release; })) {
                     const auto& argument = std::get<parameter_symbol>(context[fn.parameters[first]].value);
-                    if (!argument.by_address() && argument.type == fn.return_type) summary.alias = first;
+                    if (fn.is_noexcept() && !argument.by_address() && argument.type == fn.return_type) summary.alias = first;
                     return summary;
                 }
                 for (const auto& exit : exits) {
@@ -578,6 +592,7 @@ namespace mamba::detail {
                     const auto& item = exit.result;
                     if (item.origin == value::kind::null) continue;
                     if (item.origin != value::kind::fresh) return {};
+                    summary.requires_nonnull |= item.requires_nonnull;
                     const auto count = count_for(fn, fn.return_type, item.size, item.alignment);
                     std::optional<std::uint64_t> fixed;
                     if (item.size.literal && is_pointer(fn.return_type)) {
@@ -603,6 +618,7 @@ namespace mamba::detail {
                 }
                 for (const auto& exit : exits) {
                     if (exit.result.origin != value::kind::null) continue;
+                    if (summary.requires_nonnull) continue;
                     summary.fixed_elements.reset();
                     if (summary.elements && exit.facts.maximum(*summary.elements) != 0) summary.elements.reset();
                     if (summary.bytes && exit.facts.maximum(*summary.bytes) != 0) summary.bytes.reset();
@@ -629,6 +645,10 @@ namespace mamba::detail {
         };
     }
 
+    std::optional<symbol_id> fallible_heap_allocator(const compilation_context& context) {
+        return context.find_function("std.memory.resource.try_allocate_bytes");
+    }
+
     void bind_allocation_roots(compilation_context& context, const std::function<std::string_view(std::size_t)>& source) {
         auto roots = std::make_shared<allocation_summaries>();
         for (const auto& unit : context.files) {
@@ -639,7 +659,7 @@ namespace mamba::detail {
                     return std::string_view(item.path).starts_with("stdlib/memory/pages_") && text == item.text;
                 })) roots->custom_pages = true;
             }
-            if (scope.name != "std.memory.resource" && scope.name != "std.memory.allocator") continue;
+            if (scope.name != "std.memory.resource" && scope.name != "std.memory.allocator" && scope.name != "std.memory") continue;
             for (const auto& item : all_library_sources()) {
                 const auto path = std::string_view(item.path);
                 if (path == "stdlib/memory/resource.jvav" && context.heap && context.heap->allocate.file_index == scope.file_index &&
@@ -647,7 +667,13 @@ namespace mamba::detail {
                     roots->trusted_heap = true;
                 if (path == "stdlib/memory/allocator.jvav" && source(scope.file_index) == item.text)
                     roots->allocator_source = scope.file_index;
+                if (path == "stdlib/memory/bytes.jvav" && source(scope.file_index) == item.text)
+                    roots->bytes_source = scope.file_index;
             }
+        }
+        if (roots->trusted_heap) {
+            const auto attempt = fallible_heap_allocator(context);
+            if (attempt && attempt->file_index == context.heap->allocate.file_index) roots->try_allocate = attempt;
         }
         context.allocations = std::move(roots);
     }
@@ -656,8 +682,10 @@ namespace mamba::detail {
         if (!context.allocations) return;
         auto results = std::make_shared<allocation_summaries>();
         results->trusted_heap = context.allocations->trusted_heap;
+        results->try_allocate = context.allocations->try_allocate;
         results->custom_pages = context.allocations->custom_pages;
         results->allocator_source = context.allocations->allocator_source;
+        results->bytes_source = context.allocations->bytes_source;
         std::set<std::pair<type_symbol, type_symbol>> allocated, released;
         for (const auto id : candidates) {
             auto& fn = std::get<function_symbol>(context.files[id.file_index].symbols[id.index].value);
@@ -670,7 +698,7 @@ namespace mamba::detail {
             // arbitrary unsafe function outside an unsafe region.
             if (results->allocator_source == id.file_index && context.function_syntax(id).has_receiver()) {
                 const auto type = [&](index i) { return std::get<parameter_symbol>(context[fn.parameters[i]].value).type; };
-                if (facts.elements) {
+                if (facts.elements && !facts.requires_nonnull && fn.is_noexcept()) {
                     fn.allocation = allocation_effect::allocate;
                     allocated.emplace(type(0), pointee(fn.return_type));
                 }
@@ -692,6 +720,10 @@ namespace mamba::detail {
         const auto& table = context.allocations->functions;
         const auto it = table.find({id.file_index, id.index});
         return it == table.end() ? unknown : it->second;
+    }
+
+    bool is_builtin_byte_source(const compilation_context& context, std::size_t file_index) {
+        return context.allocations && context.allocations->bytes_source == file_index;
     }
 
     bool uses_default_heap(const compilation_context& context) {

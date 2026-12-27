@@ -111,6 +111,18 @@ fun main(): int {{
                 }
                 continue;
             }
+            if (kind == 'M') {
+                if (!result.native.allocation_failure.empty()) throw invalid();
+                result.native.allocation_failure = field();
+                if (result.native.allocation_failure.empty()) throw invalid();
+                continue;
+            }
+            if (kind == 'U') {
+                if (!result.native.subsystem.empty()) throw invalid();
+                result.native.subsystem = field();
+                if (result.native.subsystem.empty()) throw invalid();
+                continue;
+            }
             if (kind == 'H') {
                 result.target = field();
                 result.environment = field();

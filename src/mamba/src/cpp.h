@@ -1,6 +1,7 @@
 #pragma once
 
 #include <code_generation/llvm.h>
+#include "objc_headers.h"
 
 #include <filesystem>
 #include <map>
@@ -76,6 +77,6 @@ namespace mamba::cpp {
         std::string editor_index(std::span<const source> imports, bool exports_available) const;
         void finish(const compilation_context& compilation, const std::filesystem::path& output,
             llvm_optimization optimization, std::span<const std::string> debug_paths, llvm_runtime_options runtime,
-            const std::string& adapter = {});
+            const std::string& adapter, const objc_bindings& objc);
     };
 }

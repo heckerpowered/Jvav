@@ -34,6 +34,10 @@ fun main(): int {
         val xs: vector<int> = vector<int>()
         xs.push_back(42)
         xs.push_back(1 << 3)
+        val bytes = vector<byte>()
+        bytes.push_back(128 as byte)
+        bytes.push_back(255 as byte)
+        if (bytes.at(0) != 128 || bytes.at(1) != 255) return 2
         cout << "value=" << xs[0] << ',' << xs.at(1) << '\n'
         return 0
     } catch { return 1 }

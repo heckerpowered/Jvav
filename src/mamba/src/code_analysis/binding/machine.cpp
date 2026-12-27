@@ -10,17 +10,21 @@ namespace mamba::machine {
     namespace {
         struct invalid_declaration {};
 
-        [[noreturn]] void reject(compilation_unit_result& file, const name& id, message_id<1> message) {
+        using write_error = binding_diagnostic::register_write;
+
+        [[noreturn]] void reject(compilation_unit_result& file, const name& id, message_id<1> message, std::optional<write_error> write = {}) {
             file.binding_diagnostics.push_back({ id.span, file.syntax.language(message, id.text) });
+            if (write) file.binding_diagnostics.back().detail = *write;
             throw invalid_declaration{};
         }
 
-        write_mode resolve_mode(const declaration_index& declarations, compilation_unit_result& file, const write_argument& argument) {
+        write_mode resolve_mode(const declaration_index& declarations, compilation_unit_result& file, const write_argument& argument, bool low_slice = false) {
             const auto* value = file.expression_for(argument.expression);
             if (!value || value->type == type_symbol::error) throw invalid_declaration{};
             const auto span = file.syntax.tree[argument.expression].span;
+            const write_error invalid{low_slice ? write_error::low_slice_mode : write_error::invalid_mode, argument.expression};
             if (!is_enum_type(value->type) || declarations.definition(value->type).name != write_mode_type) {
-                reject(file, { declarations.spelling(value->type), span }, msg::machine_write_mode);
+                reject(file, { declarations.spelling(value->type), span }, msg::machine_write_mode, invalid);
             }
             const auto* ordinal = std::get_if<std::int32_t>(&value->constant);
             if (!ordinal) throw invalid_declaration{}; // Constant evaluation already diagnosed the missing value.
@@ -29,7 +33,7 @@ namespace mamba::machine {
             if (member == "zero_extending") return write_mode::zero_extending;
             if (member == "sign_extending") return write_mode::sign_extending;
             if (member == "undefined_upper") return write_mode::undefined_upper;
-            reject(file, { member, span }, msg::machine_write_mode);
+            reject(file, { member, span }, msg::machine_write_mode, invalid);
         }
 
         struct register_array {
@@ -202,8 +206,9 @@ namespace mamba::machine {
                     if (!slice.begin) physical.parent_end = base.end;
                 }
                 if (reg.mode) {
-                    physical.mode = resolve_mode(declarations, file, *reg.mode);
-                    if (physical.mode != write_mode::preserving && !physical.parent_end) reject(file, reg.id, msg::machine_write_slice);
+                    physical.mode = resolve_mode(declarations, file, *reg.mode, physical.parent_end.has_value());
+                    if (physical.mode != write_mode::preserving && !physical.parent_end)
+                        reject(file, reg.id, msg::machine_write_slice, write_error{write_error::invalid_slice, reg.mode->expression});
                 }
                 if (!registers.emplace(reg.id.text, physical).second) reject(file, reg.id, msg::machine_duplicate);
             }
@@ -356,14 +361,16 @@ namespace mamba::machine {
                     const auto& arg = ins.operands[i];
                     if (!arg.mode) continue;
                     const auto group = groups.find(arg.type.text);
-                    if (arg.direction == access::input || group == groups.end()) reject(file, arg.id, msg::machine_write_operand);
+                    if (arg.direction == access::input || group == groups.end())
+                        reject(file, arg.id, msg::machine_write_operand, write_error{group == groups.end() ? write_error::invalid_operand : write_error::input_register, arg.mode->expression});
                     const auto mode = resolve_mode(declarations, file, *arg.mode);
                     effects.write_overrides.emplace(i, mode);
                     if (mode == write_mode::preserving) continue;
                     for (const auto& reg : group->second.members) {
-                        if (!reg.parent_end) reject(file, arg.id, msg::machine_write_slice);
+                        if (!reg.parent_end) reject(file, arg.id, msg::machine_write_slice, write_error{write_error::invalid_slice, arg.mode->expression});
                         for (const auto& other : group->second.members) {
-                            if (&reg != &other && reg.overlaps_until(other, *reg.parent_end)) reject(file, arg.id, msg::machine_write_overlap);
+                            if (&reg != &other && reg.overlaps_until(other, *reg.parent_end))
+                                reject(file, arg.id, msg::machine_write_overlap, write_error{write_error::overlaps, arg.mode->expression});
                         }
                     }
                     const auto& members = group->second.declarations;

@@ -241,9 +241,12 @@ namespace mamba::detail {
                 }
             }
 
-            void report(node_id node, std::string message) {
-                if (!copies && reported.insert(node.index).second)
-                    file.binding_diagnostics.push_back({ tree[node].span, std::move(message) });
+            using transfer = binding_diagnostic::transfer_error;
+
+            void report(node_id node, std::string message, std::optional<transfer::kind> reason = {}, bool movable = false) {
+                if (copies || !reported.insert(node.index).second) return;
+                file.binding_diagnostics.push_back({ tree[node].span, std::move(message) });
+                if (reason) file.binding_diagnostics.back().detail = transfer{*reason, node, type_symbol::error, movable};
             }
 
             bool owner(symbol_id id) const {
@@ -337,8 +340,10 @@ namespace mamba::detail {
                 const auto& syntax = tree[node];
                 const auto id = file.symbol_for(node);
                 if (id && id->file_index == file.scope.file_index && moved.lost.contains(id->index) &&
-                    (std::holds_alternative<name_expression>(syntax.value) || std::holds_alternative<qualified_name_expression>(syntax.value)))
-                    report(node, file.syntax.language(moved.lost.at(id->index) == loss::moved ? msg::moved_value : msg::invalidated_reference, context[*id].name));
+                    (std::holds_alternative<name_expression>(syntax.value) || std::holds_alternative<qualified_name_expression>(syntax.value))) {
+                    const bool consumed = moved.lost.at(id->index) == loss::moved;
+                    report(node, file.syntax.language(consumed ? msg::moved_value : msg::invalidated_reference, context[*id].name), consumed ? transfer::use_after_move : transfer::expired_reference);
+                }
                 // Moving a raw field consumes the pointee, not the pointer.
                 if (!syntax.move_prefix || !std::holds_alternative<name_expression>(syntax.value)) return;
                 const auto binding = file.binding_for(node);
@@ -369,7 +374,7 @@ namespace mamba::detail {
                 const auto& language = file.syntax.language;
                 const auto binding = file.binding_for(node);
                 const bool name = std::holds_alternative<name_expression>(syntax.value);
-                if (syntax.ref_prefix && kind != use::reference) report(node, language(msg::ref_context));
+                if (syntax.ref_prefix && kind != use::reference) report(node, language(msg::ref_context), transfer::misplaced_ref);
 
                 const auto type = value.type;
                 if (type == type_symbol::error || value.noreturn) return;
@@ -378,15 +383,15 @@ namespace mamba::detail {
                     // further reads or destruction until it is reinitialized.
                     if (kind != use::reference && kind != use::read && value.narrowed_from == type_symbol::error &&
                         raw_storage(node, value)) {
-                        if (!declarations.can_move(type)) report(node, language(msg::move_unavailable, declarations.spelling(type)));
+                        if (!declarations.can_move(type)) report(node, language(msg::move_unavailable, declarations.spelling(type)), transfer::cannot_move);
                         else if (!copies) value.transfer = value_transfer::move;
                         return;
                     }
                     if (!name || !binding || !owner(*binding) || value.operation || kind == use::reference || value.narrowed_from != type_symbol::error) {
-                        report(node, language(msg::move_source));
+                        report(node, language(msg::move_source), transfer::invalid_move);
                         return;
                     }
-                    if (!declarations.can_move(type)) report(node, language(msg::move_unavailable, declarations.spelling(type)));
+                    if (!declarations.can_move(type)) report(node, language(msg::move_unavailable, declarations.spelling(type)), transfer::cannot_move);
                     // Class parameters receive a reference by value. When the ABI
                     // borrows its handle, the caller still owns the original count.
                     const auto* parameter = std::get_if<parameter_symbol>(&context[*binding].value);
@@ -445,7 +450,9 @@ namespace mamba::detail {
                     }
                 }
                 if (!declarations.can_copy(type, kind == use::explicit_copy)) {
-                    report(node, language(msg::copy_unavailable, declarations.spelling(type)));
+                    const bool movable = name && binding && owner(*binding) && !value.operation &&
+                        value.narrowed_from == type_symbol::error && declarations.can_move(type);
+                    report(node, language(msg::copy_unavailable, declarations.spelling(type)), transfer::cannot_copy, movable);
                     return;
                 }
                 if (copies) copies->insert(type);
@@ -501,6 +508,11 @@ namespace mamba::detail {
                 }
             }
 
+            use right_operand_use(node_id node, const binary_expression& op) const {
+                const auto* result = file.expression_for(node);
+                return op.operation == token_kind::coalesce && result && result->type != type_symbol::void_type ? use::value : use::read;
+            }
+
             std::optional<bool> evaluates_right(const binary_expression& op) const {
                 const auto* input = file.expression_for(op.left);
                 if (!input) return {};
@@ -533,7 +545,7 @@ namespace mamba::detail {
                             skipped.push_back(moved);
                             pending.emplace_back(node, use::merge);
                         }
-                        pending.emplace_back(op.right, op.operation == token_kind::coalesce ? use::value : use::read);
+                        pending.emplace_back(op.right, right_operand_use(node, op));
                         continue;
                     }
                     if (mode == use::finish) {
@@ -576,7 +588,7 @@ namespace mamba::detail {
                         if (moved.lost.contains(file.symbols.size() + node.index)) report(node, file.syntax.language(msg::invalidated_argument));
                         else if (const auto id = file.symbol_for(node); id && id->file_index == file.scope.file_index &&
                             moved.lost.contains(id->index) && !std::holds_alternative<function_symbol>(context[*id].value))
-                            report(node, file.syntax.language(msg::invalidated_reference, context[*id].name));
+                            report(node, file.syntax.language(msg::invalidated_reference, context[*id].name), transfer::expired_reference);
                         continue;
                     }
                     const auto& syntax = tree[node].value;
@@ -674,12 +686,13 @@ namespace mamba::detail {
                         if (!indirect_loans.empty() && assignment->operation == token_kind::equals && target && owns_indirect_storage(target->type))
                             pending.emplace_back(node, use::bind_handle);
                         if (!projections.empty() && assignment->operation == token_kind::equals) pending.emplace_back(assignment->target, use::replace);
+                        if (!assignment->conditional_write) pending.emplace_back(assignment->target, use::read);
                         pending.emplace_back(assignment->value, reference ? use::reference : primary ? use::initialize : use::value);
-                        pending.emplace_back(assignment->target, use::read);
+                        if (assignment->conditional_write) pending.emplace_back(assignment->target, use::read);
                     } else if (const auto* binary = std::get_if<binary_expression>(&syntax);
                                binary && (binary->operation == token_kind::coalesce || binary->operation == token_kind::double_ampersand || binary->operation == token_kind::double_pipe)) {
                         if (checking_paths()) pending.emplace_back(node, use::branch);
-                        else pending.emplace_back(binary->right, binary->operation == token_kind::coalesce ? use::value : use::read);
+                        else pending.emplace_back(binary->right, right_operand_use(node, *binary));
                         pending.emplace_back(binary->left, use::read);
                     } else if (const auto* op = std::get_if<unary_expression>(&syntax); op && op->operation == token_kind::yield_value) {
                         pending.emplace_back(op->operand, use::value);

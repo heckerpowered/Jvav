@@ -8,6 +8,7 @@
 #include <llvm/InterfaceStub/IFSStub.h>
 #include <llvm/Object/ObjectFile.h>
 #include <llvm/Support/MemoryBufferRef.h>
+#include <llvm/Support/Process.h>
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/Target/TargetMachine.h>
 
@@ -46,22 +47,26 @@ namespace mamba::codegen {
         struct system_exports {
             std::string_view platform;
             std::string_view library;
-            std::initializer_list<const char*> functions;
+            std::initializer_list<const char*> symbols;
+            std::string_view install_name;
         };
 
-        auto system_functions(std::string_view platform, std::string_view library) {
-            static const system_exports exports[] = {
+        const system_exports exports[] = {
 #include "system_imports.inc"
-            };
+        };
+
+        auto system_symbols(std::string_view platform, std::string_view library) {
             std::set<std::string> names;
             for (const auto& entry : exports) {
                 if (entry.platform == platform && entry.library == library)
-                    names.insert(entry.functions.begin(), entry.functions.end());
+                    names.insert(entry.symbols.begin(), entry.symbols.end());
             }
+            // Other Darwin images export only their own indexed symbols.
+            if ((platform == "darwin" || platform == "ios") && library != "libSystem.dylib") return names;
             // Keep the original desktop ABI available to handwritten extern declarations.
             if (platform == "darwin" || library == "libc.so.6")
                 names.insert(std::begin(libc_functions), std::end(libc_functions));
-            if (platform == "darwin") names.insert("_NSGetEnviron");
+            if (platform == "darwin") names.insert({"_NSGetEnviron", "CCRandomGenerateBytes"});
             if (library == "libSystem.dylib") names.insert("sysctlbyname");
             if (library == "libc.so.6" || library == "libc.so") names.insert("getauxval");
             if (platform == "darwin" || library == "libdl.so.2")
@@ -77,7 +82,7 @@ namespace mamba::codegen {
             return names;
         }
 
-        void write_libsystem(const fs::path& path, const std::string& arch, bool ios) {
+        void write_darwin_stub(const fs::path& path, const std::string& arch, bool ios, std::string_view library, std::string_view install_name) {
             const auto target = arch + (ios ? "-ios" : "-macos");
             std::ofstream file;
             file.exceptions(std::ios::failbit | std::ios::badbit);
@@ -85,15 +90,44 @@ namespace mamba::codegen {
             file << "--- !tapi-tbd\n"
                  << "tbd-version: 4\n"
                  << "targets: [ " << target << " ]\n"
-                 << "install-name: '/usr/lib/libSystem.B.dylib'\n"
+                 << "install-name: '" << install_name << "'\n"
                  << "exports:\n"
                  << "  - targets: [ " << target << " ]\n"
-                 << "    symbols: [ dyld_stub_binder, ___error, ___stack_chk_fail, ___stack_chk_guard, ___chkstk_darwin";
-            // The dispatch primitives used by std.concurrency.sync are outside the POSIX headers.
-            if (!ios) file << ", _dispatch_semaphore_create, _dispatch_semaphore_wait, _dispatch_semaphore_signal, _dispatch_time, _dispatch_release";
-            for (const auto& name : system_functions(ios ? "ios" : "darwin", "libSystem.dylib")) file << ", _" << name;
+                 << "    symbols: [ ";
+            bool first = true;
+            if (library == "libSystem.dylib") {
+                file << "dyld_stub_binder, ___error, ___stack_chk_fail, ___stack_chk_guard, ___chkstk_darwin";
+                // The dispatch primitives used by std.concurrency.sync are outside the POSIX headers.
+                if (!ios) file << ", _dispatch_semaphore_create, _dispatch_semaphore_wait, _dispatch_semaphore_signal, _dispatch_time, _dispatch_release";
+                first = false;
+            }
+            for (const auto& name : system_symbols(ios ? "ios" : "darwin", library)) {
+                if (!first) file << ", ";
+                file << '_' << name;
+                first = false;
+            }
             file << " ]\n...\n";
             file.close();
+        }
+
+        fs::path framework_sdk(bool ios) {
+            if (auto root = llvm::sys::Process::GetEnv("SDKROOT"); root && !root->empty()) return *root;
+            if (ios) return {};
+#ifdef MAMBA_MACOS_SDK
+            if (fs::is_directory(MAMBA_MACOS_SDK)) return MAMBA_MACOS_SDK;
+#endif
+            return {};
+        }
+
+        void write_framework_stub(const fs::path& directory, const std::string& arch, bool ios, const std::string& library, std::string_view framework) {
+            for (const auto& entry : exports) {
+                if (entry.platform != (ios ? "ios" : "darwin") || entry.library != library || entry.install_name.empty()) continue;
+                const auto bundle = directory / library;
+                fs::create_directory(bundle);
+                write_darwin_stub(bundle / (std::string(framework) + ".tbd"), arch, ios, library, entry.install_name);
+                return;
+            }
+            // Leave unknown frameworks unresolved so the linker diagnoses them.
         }
 
         void write_elf_stub(const fs::path& directory, const llvm::Triple& target, const char* library) {
@@ -102,7 +136,7 @@ namespace mamba::codegen {
             stub.Target.BitWidth = llvm::ifs::IFSBitWidthType::IFS64;
             stub.Target.Endianness = llvm::ifs::IFSEndiannessType::Little;
             stub.SoName = library;
-            for (const auto& name : system_functions(target.isAndroid() ? "android" : "linux", library))
+            for (const auto& name : system_symbols(target.isAndroid() ? "android" : "linux", library))
                 stub.Symbols.emplace_back(name).Type = llvm::ifs::IFSSymbolType::Func;
             const auto path = directory / *stub.SoName;
             if (auto error = llvm::ifs::writeBinaryStub(path.string(), stub))
@@ -213,12 +247,29 @@ namespace mamba::codegen {
             const bool ios = triple.isiOS();
             const auto arch = arm ? "arm64" : "x86_64";
             const auto deployment = triple.getOSVersion().getAsString();
-            write_libsystem(directory / "libSystem.tbd", arch, ios);
             command.insert(command.end(), {"-arch", arch, "-platform_version", ios ? "ios" : "macos", deployment, deployment,
-                "-Z", "-L" + directory.string(), "-lSystem", "-dead_strip", "-adhoc_codesign"});
+                "-dead_strip", "-adhoc_codesign"});
+            const bool frameworks = std::ranges::any_of(libraries, [](const auto& library) { return !macho_framework_name(library).empty(); });
+            const auto sdk = frameworks ? framework_sdk(ios) : fs::path{};
+            if (sdk.empty()) {
+                write_darwin_stub(directory / "libSystem.tbd", arch, ios, "libSystem.dylib", "/usr/lib/libSystem.B.dylib");
+                command.insert(command.end(), {"-Z", "-L" + directory.string()});
+                if (frameworks) command.push_back("-F" + directory.string());
+            } else {
+                // Resolve reexported frameworks and their dylibs in the same SDK.
+                command.insert(command.end(), {"-syslibroot", sdk.string()});
+            }
+            command.push_back("-lSystem");
             if (ios) command.insert(command.end(), {"-dylib", "-install_name", "@rpath/" + output_name});
             for (const auto& library : libraries) {
+                if (const auto framework = macho_framework_name(library); !framework.empty()) {
+                    if (sdk.empty()) write_framework_stub(directory, arch, ios, library, framework);
+                    command.insert(command.end(), {"-needed_framework", std::string(framework)});
+                    continue;
+                }
                 const auto option = macho_library_option(library);
+                if (sdk.empty() && !ios && option == "-lobjc")
+                    write_darwin_stub(directory / "libobjc.tbd", arch, false, "libobjc.dylib", "/usr/lib/libobjc.A.dylib");
                 if (option != "-lSystem") command.push_back(option);
             }
             return;

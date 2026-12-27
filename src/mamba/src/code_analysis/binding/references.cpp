@@ -34,9 +34,12 @@ namespace mamba::detail {
             };
             std::vector<result_source> results;
 
-            void report(node_id node, message_id<0> message) {
-                if (reported.insert(node.index).second)
-                    file.binding_diagnostics.push_back({ tree[node].span, file.syntax.language(message) });
+            using transfer = binding_diagnostic::transfer_error;
+
+            void report(node_id node, message_id<0> message, std::optional<transfer::kind> reason = {}, type_symbol base = type_symbol::error) {
+                if (!reported.insert(node.index).second) return;
+                file.binding_diagnostics.push_back({ tree[node].span, file.syntax.language(message) });
+                if (reason) file.binding_diagnostics.back().detail = transfer{*reason, node, base};
             }
 
             bool returns_borrow(const function_symbol& fn, const function_declaration& decl) const {
@@ -302,7 +305,9 @@ namespace mamba::detail {
                         const auto* input = file.expression_for(value);
                         if (input && carries_handle(input->type)) escape(value);
                     };
-                    if (const auto* call = std::get_if<call_expression>(&syntax)) {
+                    // Array spans borrow element storage. No array handle is
+                    // passed by value, and the memory checker tracks the span.
+                    if (const auto* call = std::get_if<call_expression>(&syntax); call && call->instruction != instruction_kind::span_array) {
                         const auto id = file.symbol_for(node);
                         const auto* target = id ? std::get_if<function_symbol>(&context[*id].value) : nullptr;
                         for (std::size_t i = 0; i < call->arguments.size(); ++i) {
@@ -386,7 +391,8 @@ namespace mamba::detail {
                         auto connect = [&](const function_symbol& callee) {
                             for (std::size_t j = 0; j < std::min(call->arguments.size(), callee.parameters.size()); ++j) {
                                 const auto& parameter = std::get<parameter_symbol>(context[callee.parameters[j]].value);
-                                if (parameter.reference || (j == 0 && call->method) || types.erased(parameter.type) ||
+                                if (parameter.reference || (parameter.origin != argument_origin::ordinary && carries_handle(parameter.type)) ||
+                                    (j == 0 && call->method) || types.erased(parameter.type) ||
                                     types.contains_reference(parameter.type) ||
                                     (parameter.by_address() && is_struct_type(parameter.type) && types.native_definition(parameter.type).has_derived))
                                     work.inputs.emplace_back(callee.parameters[j], call->arguments[j]);
@@ -428,11 +434,15 @@ namespace mamba::detail {
                     if (escape) {
                         const auto& decl = context.function_syntax(param->function);
                         const bool receiver = decl.has_receiver() && context[input].name == "this";
-                        if (receiver ? decl.receiver_access == borrow_kind::view : !param->reference && param->borrow == borrow_kind::view) {
+                        // Inferred read access describes the operations in this body.
+                        // Follow a forwarded handle back to its caller to enforce any
+                        // explicit view restriction at the actual source.
+                        const bool forwarded = param->origin != argument_origin::ordinary && !param->view_type;
+                        if (receiver ? decl.receiver_access == borrow_kind::view : !forwarded && !param->reference && param->borrow == borrow_kind::view) {
                             report(root, msg::borrow_escape);
                             return;
                         }
-                        if (!receiver && !param->reference) return;
+                        if (!receiver && !param->reference && !forwarded) return;
                     }
                     if (!work.seen.emplace(param, mode).second) return;
                     const auto sites = work.inputs.find(param);
@@ -451,7 +461,8 @@ namespace mamba::detail {
                         if (!types.derives(value.type, mode.base)) return false;
                         if (value.type != mode.base) {
                             if (mode.operation == requirement::replace) report(node, msg::invalid_borrow);
-                            else if (mode.operation == requirement::whole_value || !types.polymorphic_base(mode.base)) report(node, msg::implicit_slice);
+                            else if (mode.operation == requirement::whole_value || !types.polymorphic_base(mode.base))
+                                report(node, msg::implicit_slice, transfer::slice, mode.base);
                         }
                         if (mode.operation == requirement::copy) require_copy(work, node, value);
                         // An inline member is its own complete value. Only
@@ -540,13 +551,13 @@ namespace mamba::detail {
                     for (const auto& [expression, mask] : paths.results) {
                         bool local = false;
                         const auto sources = origins(*fn, node_id{ expression }, decl.result_reference != borrow_kind::none, local);
-                        if (local && diagnose) report({ expression }, msg::invalid_ref_return);
+                        if (local && diagnose) report({ expression }, msg::invalid_ref_return, transfer::local_return);
                         for (auto index : sources) {
                             if (diagnose && !contract.parameters.empty()) {
                                 const bool allowed = contract.condition && contract.parameters.size() == 2
                                     ? (!(mask & 1) || contract.parameters[1] == index) && (!(mask & 2) || contract.parameters[0] == index)
                                     : std::ranges::contains(contract.parameters, index);
-                                if (!allowed) report({ expression }, msg::ref_source_mismatch);
+                                if (!allowed) report({ expression }, msg::ref_source_mismatch, transfer::wrong_source);
                             }
                             possible.insert(index);
                         }

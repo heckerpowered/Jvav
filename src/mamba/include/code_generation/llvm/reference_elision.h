@@ -12,6 +12,9 @@ namespace mamba::codegen {
     // Opaque LLVM pointers do not distinguish owning class slots from raw
     // pointers, or leaf objects from objects with recursive cleanup.
     inline constexpr char class_handle_load[] = "jvav.class_handle_load";
+    // Nullable handles also own references, but cannot carry the layout
+    // and non-null assumptions used by container optimizations.
+    inline constexpr char optional_class_load[] = "jvav.optional_class_load";
     inline constexpr char nonreentrant_replacement[] = "jvav.nonreentrant_replacement";
     inline constexpr char leaf_field_replacement[] = "jvav.leaf_field_replacement";
 

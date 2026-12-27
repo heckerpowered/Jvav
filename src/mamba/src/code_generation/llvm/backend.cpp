@@ -1,6 +1,7 @@
 #include "class_storage.h"
 #include "crypto.h"
 #include "exception_abi.h"
+#include "vector_storage.h"
 #include <code_generation/llvm.h>
 #include <code_analysis/flow/closures.h>
 #include <code_analysis/standard_library.h>
@@ -29,6 +30,7 @@
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/StringSwitch.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
+#include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Config/llvm-config.h>
 #include <llvm/IR/DiagnosticInfo.h>
 #include <llvm/IR/DiagnosticPrinter.h>
@@ -83,8 +85,11 @@ namespace mamba::codegen {
 
         void configure_arithmetic(llvm::Module& module, const llvm_runtime_options& runtime,
                                   const llvm::Triple& triple, const language_pack& language) {
-            if (!runtime.tune_native && !runtime.contract_fp) return;
-            llvm::StringRef tune;
+            // arm64 macOS targets only Apple Silicon. A scheduling model also
+            // guides loop unrolling. It does not enable additional ISA features.
+            const bool apple_arm = triple.isMacOSX() && triple.getArch() == llvm::Triple::aarch64;
+            if (!apple_arm && !runtime.tune_native && !runtime.contract_fp) return;
+            llvm::StringRef tune = apple_arm ? "apple-m1" : "";
             if (runtime.tune_native) {
                 const llvm::Triple host(llvm::sys::getProcessTriple());
                 // LLVM can spell the host OS "darwin" and the target "macosx".
@@ -269,7 +274,7 @@ namespace mamba::codegen {
         // Only guard the trusted allocator. All entry points share its page
         // lists. A replacement owns its synchronization and reentrancy policy.
         void serialize_heap(llvm::Module& module) {
-            for (auto name : {"std.memory.resource.heap$allocate", "std.memory.resource.heap$deallocate", "std.memory.resource.heap$trim"}) {
+            for (auto name : {"std.memory.resource.heap$allocate", "std.memory.resource.try_allocate_bytes", "std.memory.resource.heap$deallocate", "std.memory.resource.heap$trim"}) {
                 auto* fn = module.getFunction(name);
                 if (!fn || fn->isDeclaration()) continue;
                 llvm::IRBuilder<> builder(&*fn->getEntryBlock().getFirstInsertionPt());
@@ -288,7 +293,8 @@ namespace mamba::codegen {
         // from generated retain/release operations and opaque I/O owners.
         void link_native_library(llvm::Module& module, const llvm::TargetMachine& target,
                                  std::span<const std::string_view> features, source_target platform,
-                                 const language_pack& language, bool standalone_bytes, bool concurrent) {
+                                 const language_pack& language, bool standalone_bytes, bool concurrent, const compilation_context& program) {
+            const bool replacement_heap = !detail::uses_default_heap(program);
             const auto async_entry = [](llvm::StringRef name) {
                 return name == "jvav_async_step" || name == "jvav_async_clock" || name == "jvav_async_wait" ||
                        name == "jvav_async_enter" || name == "jvav_async_open" || name == "jvav_async_close" ||
@@ -298,8 +304,8 @@ namespace mamba::codegen {
             const auto needed = [&](const llvm::Function& fn) {
                 const auto name = fn.getName();
                 return fn.isDeclaration() && !fn.use_empty() &&
-                    (name.starts_with("std.detail.native.") || async_entry(name) || name == "jvav_thread_execute" || name == "jvav_io_storage" || name == "jvav_string_storage" || name == "jvav_crypto_storage" ||
-                     name == "jvav_cpp_region" || name == "jvav_open_file_mapping" || name == "jvav_create_file" ||
+                    (name.starts_with("std.detail.native.") || async_entry(name) || name == "jvav_thread_execute" || name == "jvav_io_storage" || name == "jvav_try_io_storage" || name == "jvav_string_storage" || name == "jvav_try_string_storage" || name == "jvav_crypto_storage" ||
+                     name == "jvav_cpp_region" || name == "jvav_objc_region" || name == "jvav_open_file_mapping" || name == "jvav_create_file" ||
                      name == "jvav_adopt_output" || name == "jvav_map_descriptor" ||
                      name == "jvav_close_output_file" || name == "jvav_write_file");
             };
@@ -322,6 +328,7 @@ namespace mamba::codegen {
                 return fn.getName().starts_with("std.detail.native.async_") || async_entry(fn.getName());
             });
             for (const auto& file : native) {
+                if (std::string_view(file.path) == "stdlib/detail/integer.jvav" && !module.getFunction("std.detail.native.integer_text")) continue;
                 if (!concurrent && std::string_view(file.path) == "stdlib/detail/object_concurrent.jvav") continue;
                 if (!manual_frames && (std::string_view(file.path) == "stdlib/detail/coroutine.jvav" || std::string_view(file.path) == "stdlib/detail/thread.jvav")) continue;
                 if (std::string_view(file.path).starts_with("stdlib/detail/async") && !manual_frames && !async_frames) continue;
@@ -331,7 +338,7 @@ namespace mamba::codegen {
                 if (source_enabled(file.text, platform) ||
                     (standalone_bytes && std::string_view(file.path) == "stdlib/detail/bytes.jvav")) append(file);
             }
-            for (const auto& file : standard_library_for(sources, {}, platform)) append(file);
+            for (const auto& file : standard_library_for(sources, {}, platform, program.allocation_error.has_value())) append(file);
             const auto library = analyze_sources(sources, {}, language);
             for (std::size_t i = 0; i < files.size(); ++i) {
                 for (const auto& error : diagnostics_for(library.files[i])) {
@@ -344,14 +351,37 @@ namespace mamba::codegen {
             part->setDataLayout(module.getDataLayout());
             const native_assembly assembly(library, target, features);
             emit_module(*part, library, assembly);
-            if (concurrent) serialize_heap(*part);
+            // Generic instance numbers are local to a compilation. The
+            // application and native library can both have a $T0 with
+            // different types, even for the same template.
+            for (const auto& [name, id] : library.functions) {
+                const auto& declaration = library.function_syntax(id);
+                if (!declaration.template_origin || declaration.external()) continue;
+                for (const auto instance : library.runtime_instances(id)) {
+                    auto* fn = part->getFunction(library.runtime_name(id, instance));
+                    if (fn && !fn->isDeclaration()) fn->setLinkage(llvm::GlobalValue::InternalLinkage);
+                }
+            }
+            // A replacement without a fallible entry point cannot release
+            // storage obtained from the bundled heap. Treat it as exhausted.
+            if (replacement_heap) {
+                constexpr auto hook = "std.memory.resource.try_allocate_bytes";
+                const auto* supplied = module.getFunction(hook);
+                if (!supplied || supplied->isDeclaration()) {
+                    auto* attempt = part->getFunction(hook);
+                    attempt->deleteBody();
+                    llvm::IRBuilder<> out(llvm::BasicBlock::Create(part->getContext(), "unavailable", attempt));
+                    out.CreateRet(llvm::ConstantPointerNull::get(out.getPtrTy()));
+                }
+            }
+            if (concurrent && !replacement_heap) serialize_heap(*part);
             // Apply only to private runtime definitions before linking. Leave
             // application replacements and general heap calls untouched.
             for (auto& fn : *part) {
                 auto name = fn.getName();
                 if (fn.isDeclaration() || !name.consume_front("std.detail.native.")) continue;
                 name = name.split('$').first;
-                if (name == "record_exchange" || name == "record_indexed" || name == "record_uncached" || name == "find_change" ||
+                if (name == "integer_text" || name == "record_exchange" || name == "record_indexed" || name == "record_uncached" || name == "find_change" ||
                     name == "new_pooled_class" || name == "side_counter" || name == "drop_reference" ||
                     name == "change_shared" || name == "change_count" || name == "retain" || name == "release" || name == "destroy_object") fn.addFnAttr(llvm::Attribute::AlwaysInline);
                 if (name == "destroy_pooled_class" || name == "destroy_other_object" || name == "open_class_page") fn.addFnAttr(llvm::Attribute::NoInline);
@@ -380,8 +410,21 @@ namespace mamba::codegen {
                 if (fn.isDeclaration() || fn.hasLocalLinkage()) continue;
                 auto* existing = module.getFunction(fn.getName());
                 if (!existing) continue;
-                if (existing->getFunctionType() != fn.getFunctionType())
-                    throw std::runtime_error(language(msg::link_failed));
+                if (existing->getFunctionType() != fn.getFunctionType()) {
+                    // Support code is compiled with terminating allocation. Its
+                    // ordinary library dependencies can have a different exception
+                    // ABI in the product. Preserve the private version for those
+                    // calls, but never shadow a heap or platform replacement.
+                    const auto name = fn.getName();
+                    const auto entry = program.functions.find(name.str());
+                    if (program.allocation_error && !existing->isDeclaration() && entry != program.functions.end() &&
+                        program.module(entry->second.file_index) == "$std" && !std::get<function_symbol>(program[entry->second].value).is_noexcept() &&
+                        existing->arg_size() == fn.arg_size() + 1 && existing->getArg(fn.arg_size())->getType()->isPointerTy()) {
+                        fn.setLinkage(llvm::GlobalValue::InternalLinkage);
+                        continue;
+                    }
+                    throw std::runtime_error(std::string(language(msg::link_failed)) + " (" + name.str() + ")");
+                }
                 if (!existing->isDeclaration()) fn.deleteBody();
             }
             if (llvm::Linker::linkModules(module, std::move(part), llvm::Linker::Flags::LinkOnlyNeeded,
@@ -391,7 +434,8 @@ namespace mamba::codegen {
                             fn.setLinkage(freestanding && byte_operation(fn.getName())
                                 ? llvm::GlobalValue::WeakAnyLinkage : llvm::GlobalValue::InternalLinkage);
                 })) throw std::runtime_error(language(msg::link_failed));
-            if (std::ranges::any_of(module, needed)) throw std::runtime_error(language(msg::link_failed));
+            if (const auto unresolved = llvm::find_if(module, needed); unresolved != module.end())
+                throw std::runtime_error(std::string(language(msg::link_failed)) + " (" + unresolved->getName().str() + ")");
         }
 
         bool initialize_targets() {
@@ -476,8 +520,10 @@ namespace mamba::codegen {
             }
             // Keep AArch64 atomic sequences in the object even on platforms
             // where LLVM would select compiler-rt's out-of-line LSE helpers.
-            if (triple.getArch() == llvm::Triple::aarch64)
+            if (triple.getArch() == llvm::Triple::aarch64) {
                 flags += flags.empty() ? "-outline-atomics" : ",-outline-atomics";
+                if (triple.isMacOSX()) flags += ",+lse";
+            }
 
 #if LLVM_VERSION_MAJOR >= 21
             const auto& architecture = triple;
@@ -606,6 +652,61 @@ namespace mamba::codegen {
             }
         }
 
+        // On Apple Silicon a failed LSE compare-exchange can occupy the
+        // cache line longer than a load. This applies to repeated attempts
+        // to publish a changing value into the same sentinel-valued slot.
+        // Leave fixed lock transitions and changing expectations alone.
+        struct probe_compare_exchange : llvm::PassInfoMixin<probe_compare_exchange> {
+            static void probe(llvm::AtomicCmpXchgInst& cas) {
+                auto* before = cas.getParent();
+                llvm::IRBuilder<> b(&cas);
+                auto* expected = cas.getCompareOperand();
+                auto load = [&](llvm::AtomicOrdering order) {
+                    auto* result = b.CreateAlignedLoad(expected->getType(), cas.getPointerOperand(), cas.getAlign());
+                    result->setAtomic(order, cas.getSyncScopeID());
+                    return result;
+                };
+
+                // A relaxed hint avoids a second acquire on a successful
+                // exchange. A failure must report a value actually observed
+                // with the requested failure ordering. Recheck the comparison
+                // after that load, since another writer may have restored it.
+                llvm::Value* observed = load(llvm::AtomicOrdering::Monotonic);
+                if (cas.getFailureOrdering() != llvm::AtomicOrdering::Monotonic) {
+                    auto* mismatch = llvm::SplitBlockAndInsertIfThen(b.CreateICmpNE(observed, expected), &cas, false);
+                    b.SetInsertPoint(mismatch);
+                    auto* confirmed = load(cas.getFailureOrdering());
+                    b.SetInsertPoint(&cas);
+                    auto* current = b.CreatePHI(expected->getType(), 2);
+                    current->addIncoming(confirmed, mismatch->getParent());
+                    current->addIncoming(expected, before);
+                    observed = current;
+                    before = cas.getParent();
+                }
+                auto* failed = b.CreateInsertValue(llvm::Constant::getNullValue(cas.getType()), observed, 0);
+                auto* attempt = llvm::SplitBlockAndInsertIfThen(b.CreateICmpEQ(observed, expected), &cas, false);
+                b.SetInsertPoint(&cas);
+                auto* result = b.CreatePHI(cas.getType(), 2);
+                cas.moveBefore(*attempt->getParent(), attempt->getIterator());
+                cas.replaceAllUsesWith(result);
+                result->addIncoming(failed, before);
+                result->addIncoming(&cas, attempt->getParent());
+            }
+
+            llvm::PreservedAnalyses run(llvm::Function& fn, llvm::FunctionAnalysisManager& analyses) {
+                llvm::SmallVector<llvm::AtomicCmpXchgInst*> sites;
+                for (auto& op : llvm::instructions(fn)) {
+                    auto* cas = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&op);
+                    if (!cas || cas->isVolatile() || cas->isWeak() || !llvm::isa<llvm::ConstantInt>(cas->getCompareOperand())) continue;
+                    auto* loop = analyses.getResult<llvm::LoopAnalysis>(fn).getLoopFor(cas->getParent());
+                    if (loop && loop->isLoopInvariant(cas->getPointerOperand()) && !loop->isLoopInvariant(cas->getNewValOperand()))
+                        sites.push_back(cas);
+                }
+                for (auto* cas : sites) probe(*cas);
+                return sites.empty() ? llvm::PreservedAnalyses::all() : llvm::PreservedAnalyses::none();
+            }
+        };
+
         void prepare_module(llvm::Module& module, llvm::TargetMachine& target, llvm::OptimizationLevel level,
             llvm_optimization optimization, llvm_debug_report* report, bool executable, bool driver, bool simd, const language_pack& language) {
             // WeakVH becomes null when an instruction is erased, even if its
@@ -651,6 +752,14 @@ namespace mamba::codegen {
                 tuning.SLPVectorization = false;
             }
             llvm::PassBuilder builder(&target, tuning, std::nullopt, &callbacks);
+            if (optimization == llvm_optimization::O3) {
+                const auto& triple = target.getTargetTriple();
+                const bool apple_lse = triple.getArch() == llvm::Triple::aarch64 && triple.isMacOSX() && target.getMCSubtargetInfo().checkFeatures("+lse");
+                builder.registerVectorizerStartEPCallback([apple_lse](llvm::FunctionPassManager& passes, llvm::OptimizationLevel) {
+                    passes.addPass(simplify_bound_updates{});
+                    if (apple_lse) passes.addPass(probe_compare_exchange{});
+                });
+            }
             // Jvav allows user-defined functions with C library names. Their
             // spelling alone cannot establish the C library's semantics.
             functions.registerPass([&] {
@@ -666,7 +775,10 @@ namespace mamba::codegen {
             if (level == llvm::OptimizationLevel::O0) {
                 canonicalize_lock_operations(module, functions);
             } else {
-                if (optimization == llvm_optimization::O3) split_local_record_arrays(module, functions);
+                if (optimization == llvm_optimization::O3) {
+                    split_local_record_arrays(module, functions);
+                    mark_vector_storage(module, functions);
+                }
                 elide_local_references(module, functions, optimization == llvm_optimization::O3);
                 if (optimization == llvm_optimization::O2 || optimization == llvm_optimization::O3)
                     optimize_temporary_storage(module, functions, target.getTargetTriple().isX86() && target.getMCSubtargetInfo().checkFeatures("+bmi2"));
@@ -675,7 +787,10 @@ namespace mamba::codegen {
                 functions.clear();
                 auto pipeline = builder.buildPerModuleDefaultPipeline(level);
                 pipeline.run(module, modules);
-                if (simd && optimization == llvm_optimization::O3) vectorize_record_blocks(module, functions);
+                if (simd && optimization == llvm_optimization::O3) {
+                    vectorize_record_blocks(module, functions);
+                    vectorize_integer_searches(module, functions);
+                }
                 if (optimization == llvm_optimization::O3 && !target.getTargetTriple().isOSUnknown())
                     optimize_checked_fills(module, functions);
             }
@@ -791,6 +906,8 @@ namespace mamba {
         const bool executable = windows || format == llvm_output::posix_executable;
         auto target = codegen::native_target(target_name, host_triple, cpu_features, settings.codegen, executable, runtime.native, language);
         const auto& triple = target->getTargetTriple();
+        if (!runtime.native.subsystem.empty() && (format != llvm_output::windows_executable || !triple.isOSWindows() || !valid_windows_subsystem(runtime.native.subsystem)))
+            throw std::invalid_argument(language(msg::windows_subsystem));
         if (runtime.native.custom_layout() && (!triple.isOSUnknown() || !triple.isOSBinFormatELF()))
             throw std::invalid_argument(language(msg::native_setting, "layout"));
         if (executable) {
@@ -816,19 +933,29 @@ namespace mamba {
         const codegen::native_assembly assembly(compilation, *target, cpu_features);
         if (driver) module.addModuleFlag(llvm::Module::Error, "jvav.driver", 1);
         const bool specialize_loops = optimization == llvm_optimization::O3;
-        codegen::emit_module(module, compilation, assembly, { specialize_loops, settings.ir != llvm::OptimizationLevel::O0, debug_sources, report, runtime.crash_dump, runtime.script, runtime.tests, runtime.libraries, runtime.native.custom_layout() });
+        codegen::emit_module(module, compilation, assembly, { specialize_loops, settings.ir != llvm::OptimizationLevel::O0, debug_sources, report, runtime.crash_dump, runtime.script, runtime.tests, runtime.libraries, runtime.native.custom_layout(), !freestanding });
         if (!freestanding && runtime.native.simd) codegen::specialize_crypto(module, compilation, triple);
         const bool group_arrays = optimization == llvm_optimization::unspecified || optimization == llvm_optimization::O2 || optimization == llvm_optimization::O3;
-        codegen::promote_local_classes(module, group_arrays);
-        if (group_arrays) codegen::infer_container_borrows(module);
-        if (codegen::supports_class_pages(compilation, module)) {
+        // Page pools and deferred ownership logs allocate outside a throwing
+        // expression. Keep ordinary ownership operations in recoverable builds.
+        if (!compilation.allocation_error) {
+            codegen::promote_local_classes(module, group_arrays, group_arrays && codegen::supports_class_pages(compilation, module));
+            if (group_arrays) codegen::infer_container_borrows(module);
+        }
+        if (!compilation.allocation_error && codegen::supports_class_pages(compilation, module)) {
             codegen::select_class_pages(module, false);
             codegen::select_class_pages(module, true);
+            // Only the native default provider owns the class page cache.
+            // serialize_heap inserts its lock before this call, when needed.
+            if (auto* trim = module.getFunction("std.memory.resource.heap$trim"); trim && !trim->isDeclaration() && module.getFunction("std.detail.native.new_pooled_class")) {
+                llvm::IRBuilder<> builder(&*trim->getEntryBlock().getFirstInsertionPt());
+                builder.CreateCall(module.getOrInsertFunction("std.detail.native.trim_class_pages", builder.getVoidTy()));
+            }
         }
         const bool shared = triple.isAndroid() || triple.isiOS();
         const bool concurrent = !driver && !shared && (triple.isMacOSX() || triple.isOSLinux() || triple.isOSWindows()) && codegen::concurrent_entries(compilation, module);
         if (concurrent && detail::uses_default_heap(compilation)) codegen::serialize_heap(module);
-        codegen::link_native_library(module, *target, cpu_features, driver ? source_target::provider : platform, language, executable && !shared && !triple.isMacOSX(), concurrent);
+        codegen::link_native_library(module, *target, cpu_features, driver ? source_target::provider : platform, language, executable && !shared && !triple.isMacOSX(), concurrent, compilation);
         if (settings.ir != llvm::OptimizationLevel::O0) codegen::lower_hosted_math(module);
         codegen::configure_arithmetic(module, runtime, triple, language);
         codegen::lower_exception_abi(module);

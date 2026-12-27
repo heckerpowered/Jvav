@@ -77,7 +77,34 @@ fun reuse(): int {
     return 0
 }
 
+var order = 0
+class numbered(val index: int) {
+    ~numbered() { order = order * 10 + index }
+}
+class owner(val first: numbered, val second: numbered)
+
+fun local_pair(): owner = owner(numbered(1), numbered(2))
+fun read_first(item: owner): int = item.first.index
+
+fun visit(exit: int) {
+    for (var i = 0; i < 2; i += 1) {
+        val item = local_pair()
+        if (read_first(item) != 1) order = -1
+        if (exit == 1) break
+        if (exit == 2) throw failure.stop
+    }
+}
+
 fun main(): int {
+    visit(0)
+    if (order != 2121) return 15
+    order = 0
+    visit(1)
+    if (order != 21) return 16
+    order = 0
+    try { visit(2) } catch (failure.stop) {}
+    if (order != 21) return 17
+    heap.trim()
     try { unwind() } catch (failure.stop) {
         if (drops != 3) return 8
     }
@@ -95,7 +122,9 @@ fun main(): int {
         val result = churn(18000)
         if (result != 0) return result
         if (drops != 36002) return 7
-        heap.trim()
+        // Exercise reuse across traversals, then trim twice with holder still live.
+        if (i == 1) { heap.trim(); heap.trim() }
+        if (holder.current.left.value != 4) return 18
     }
     return 0
 }

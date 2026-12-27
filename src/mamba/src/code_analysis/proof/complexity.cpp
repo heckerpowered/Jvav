@@ -302,6 +302,9 @@ namespace mamba::proof {
                 const auto end = read(limit);
                 auto source = name(limit);
                 if (!source) source = length_source(limit);
+                // A file constant can supply a literal bound without a local
+                // slot. Only tracked locals have a write count to recheck.
+                if (source && !locals.contains(*source)) source.reset();
                 if (source == id || (!source && !end.literal)) return {};
                 const auto cap = type_max(t);
                 if (op == less || op == less_equals || (op == bang_equals && is_unsigned_integer(t) && initial.literal == 0)) {
@@ -603,7 +606,8 @@ namespace mamba::proof {
                     }
                     return {};
                 }
-                if (other.syntax.external() || !other.well_formed() || !other.syntax.body() || other.arity() != inputs.size() ||
+                // The editor's effect summary has no body cost or bound expressions.
+                if (other.signature.indexed_effects || other.syntax.external() || !other.well_formed() || !other.syntax.body() || other.arity() != inputs.size() ||
                     std::ranges::contains(work.active, *id)) {
                     result.unknown_call();
                     return {};
@@ -632,13 +636,14 @@ namespace mamba::proof {
             extent assign(const assignment_expression& assignment) {
                 const auto id = name(assignment.target);
                 if (!id || !locals.contains(*id)) {
-                    visit(assignment.target);
+                    if (assignment.conditional_write) visit(assignment.target);
                     visit(assignment.value);
+                    if (!assignment.conditional_write) visit(assignment.target);
                     return {};
                 }
+                const auto value = visit(assignment.value);
                 auto& dest = locals.at(*id);
                 ++dest.writes;
-                const auto value = visit(assignment.value);
                 if (is_text(type(assignment.target)) && assignment.operation == plus_equals) {
                     const auto size = dest.value.size + repetitions(0) * value.size;
                     result.time = result.time + times * size;

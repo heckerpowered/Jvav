@@ -378,6 +378,117 @@ namespace mamba::codegen {
         }
     }
 
+    // Match the checked word loops in the embedded library. Use one
+    // carry chain instead of extending every pair of digits to i64.
+    // The top 32 bits keep the borrow separate from all 544 data bits.
+    // These operations use neither multiplication nor data-dependent
+    // branches. Both the IR and the machine checks still apply.
+    void lower_nist_carry(llvm::Function& fn, llvm::StringRef operation) {
+        if (!fn.hasLocalLinkage() || fn.isDeclaration() || fn.isVarArg() || fn.getSubprogram() ||
+            !fn.hasFnAttribute("jvav.constant_time") || !fn.hasFnAttribute(Attribute::OptimizeNone) ||
+            !fn.hasFnAttribute(Attribute::NoInline) || fn.arg_size() != (operation == "reduce_once" ? 2 : 3) ||
+            !llvm::all_of(fn.args(), [](const Argument& arg) { return arg.getType()->isPointerTy(); })) return;
+        auto* result = dyn_cast<StructType>(fn.getReturnType());
+        if (!result || result->getNumElements() != 1 ||
+            result->getElementType(0) != ArrayType::get(Type::getInt32Ty(fn.getContext()), 17)) return;
+        auto linkage = fn.getLinkage();
+        fn.deleteBody();
+        fn.setLinkage(linkage);
+        Builder b(BasicBlock::Create(fn.getContext(), "entry", &fn));
+        auto* wide = b.getIntNTy(576);
+        auto read = [&](unsigned i) {
+            // Keep the reference ABI. Promoting a single i544 load
+            // would pass each input as nine separate stack arguments.
+            Value* digits = ConstantInt::get(wide, 0);
+            for (unsigned j = 0; j < 9; ++j) {
+                auto* address = b.CreateConstGEP1_64(b.getInt64Ty(), fn.getArg(i), j);
+                auto* part = b.CreateAlignedLoad(j == 8 ? b.getInt32Ty() : b.getInt64Ty(), address, Align(4));
+                digits = b.CreateOr(digits, b.CreateShl(b.CreateZExt(part, wide), 64 * j));
+            }
+            return digits;
+        };
+        auto* n = read(fn.arg_size() - 1);
+        auto* a = read(0);
+        Value* v;
+        if (operation == "subtract") v = b.CreateSub(a, read(1));
+        else v = b.CreateSub(operation == "add" ? b.CreateAdd(a, read(1)) : a, n);
+        // The input to reduce_once is below 2*n. Add n exactly when
+        // subtraction borrowed, then return the original word layout.
+        auto* corrected = b.CreateAdd(v, b.CreateAnd(b.CreateAShr(v, 575), n));
+        Value* out = PoisonValue::get(result);
+        for (unsigned i = 0; i < 17; ++i)
+            out = b.CreateInsertValue(out, b.CreateTrunc(b.CreateLShr(corrected, 32 * i), b.getInt32Ty()), {0, i});
+        b.CreateRet(out);
+    }
+
+    // Same radix 2^544 as nist.field_product_words. Process the first
+    // sixteen 32-bit words in pairs and finish with the remaining word.
+    // The fixed 8-row loop is the only branch. Alignment of ec_integer is 4.
+    void emit_nist_words(llvm::IRBuilder<>& b, llvm::Function& fn, unsigned words) {
+        // Each column holds two words, except the final carry column.
+        const auto last = words / 2;
+        using limbs = std::array<Value*, 9>;
+        auto* word = b.getInt32Ty();
+        auto* wide = b.getInt64Ty();
+        auto* pair = b.getIntNTy(128);
+        auto load = [&](unsigned arg, unsigned i) -> Value* {
+            auto* address = b.CreateConstGEP1_64(wide, fn.getArg(arg), i);
+            if (i == last) return b.CreateZExt(b.CreateAlignedLoad(word, address, Align(4)), wide);
+            return b.CreateAlignedLoad(wide, address, Align(4));
+        };
+        // The high limb of each operand contains at most nine bits. Keep
+        // the extra carry there until both multiply-adds have finished.
+        auto accumulate = [&](limbs& t, unsigned arg, Value* digit) {
+            Value* carry = ConstantInt::get(pair, 0);
+            for (unsigned i = 0; i <= last; ++i) {
+                auto* term = product(b, load(arg, i), digit);
+                auto* v = b.CreateAdd(b.CreateAdd(term, b.CreateZExtOrTrunc(t[i], pair)), carry);
+                t[i] = i == last ? v : low(b, v);
+                carry = b.CreateLShr(v, 64);
+            }
+        };
+        // All three primes p end in 0xffffffff. Since (p + 1)^2 is a
+        // multiple of 2^64, the low word of p + 2 equals -1/p modulo 2^64.
+        auto* factor = b.CreateAdd(load(3, 0), b.getInt64(2));
+        auto* entry = b.GetInsertBlock();
+        auto* loop = BasicBlock::Create(b.getContext(), "row", &fn);
+        auto* done = BasicBlock::Create(b.getContext(), "last", &fn);
+        b.CreateBr(loop);
+        b.SetInsertPoint(loop);
+        auto* index = b.CreatePHI(wide, 2);
+        index->addIncoming(b.getInt64(0), entry);
+        std::array<PHINode*, 9> state;
+        limbs t;
+        for (unsigned i = 0; i <= last; ++i) {
+            state[i] = b.CreatePHI(wide, 2);
+            state[i]->addIncoming(b.getInt64(0), entry);
+            t[i] = state[i];
+        }
+        auto* digit = b.CreateAlignedLoad(wide, b.CreateGEP(wide, fn.getArg(2), index), Align(4));
+        accumulate(t, 1, digit);
+        accumulate(t, 3, b.CreateMul(t[0], factor));
+        for (unsigned i = 0; i < last; ++i) t[i] = low(b, t[i + 1]);
+        t[last] = low(b, b.CreateLShr(t[last], 64));
+        for (unsigned i = 0; i <= last; ++i) state[i]->addIncoming(t[i], loop);
+        auto* advance = b.CreateAdd(index, b.getInt64(1));
+        index->addIncoming(advance, loop);
+        b.CreateCondBr(b.CreateICmpULT(advance, b.getInt64(8)), loop, done)->setMetadata("jvav.public", MDNode::get(b.getContext(), {}));
+
+        b.SetInsertPoint(done);
+        auto* top = b.CreateAlignedLoad(word, b.CreateConstGEP1_64(wide, fn.getArg(2), 8), Align(4));
+        accumulate(t, 1, b.CreateZExt(top, wide));
+        accumulate(t, 3, b.CreateAnd(t[0], 0xffffffffu));
+        for (unsigned i = 0; i < last; ++i) {
+            auto* v = b.CreateOr(b.CreateLShr(t[i], 32), b.CreateShl(low(b, t[i + 1]), 32));
+            b.CreateAlignedStore(v, b.CreateConstGEP1_64(wide, fn.getArg(0), i), Align(4));
+        }
+        auto* high = b.CreateTrunc(b.CreateLShr(t[last], 32), word);
+        b.CreateAlignedStore(high, b.CreateConstGEP1_64(wide, fn.getArg(0), last), Align(4));
+        for (unsigned i = words; i < 17; i += 2)
+            b.CreateAlignedStore(b.getInt64(0), b.CreateConstGEP1_64(word, fn.getArg(0), i), Align(4));
+        b.CreateRetVoid();
+    }
+
     void emit_nist_product(llvm::IRBuilder<>& b, llvm::Function& fn, bool arm) {
         const bool square = fn.arg_size() == 1;
         const auto bits = fn.getReturnType()->getIntegerBitWidth();

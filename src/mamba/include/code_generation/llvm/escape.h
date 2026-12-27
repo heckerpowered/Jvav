@@ -19,5 +19,5 @@ namespace mamba::codegen {
     void mark_class_allocation(llvm::CallInst& allocation, llvm::StructType* storage, llvm::Function* destructor = nullptr);
     void mark_constructed_class(llvm::CallInst& object, llvm::Constant* descriptor, llvm::StructType* storage);
     void mark_virtual_method(llvm::LoadInst& target, unsigned slot);
-    void promote_local_classes(llvm::Module& module, bool group_arrays);
+    void promote_local_classes(llvm::Module& module, bool group_arrays, bool promote_children);
 }

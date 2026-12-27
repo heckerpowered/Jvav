@@ -37,6 +37,7 @@ namespace mamba {
     struct namespace_directive {
         source_span name;
         bool is_import;
+        bool primitive = false;
     };
 
     struct character_value {
@@ -219,6 +220,7 @@ namespace mamba {
         std::string receiver_type{};
         std::optional<std::size_t> primary_field{};
         bool move_parameter = false; // May take over an explicitly moved argument's storage.
+        bool value_parameter = false; // Preserve ordinary value passing during template deduction.
     };
 
     enum class external_abi { c, system, invalid };
@@ -289,9 +291,9 @@ namespace mamba {
     };
     using contract_operand = std::variant<decimal_bound, std::size_t, result_operand, contract_call>;
 
-    enum class instruction_kind { none, fence, assume, assume_bounds, object_address, exclusive, readable, writable, aligned, native_syscall, link_address, entry_address, fastfail, exchange_acquire, store_release, constant_assertion, emit, use_register, supports, choose,
+    enum class instruction_kind { none, fence, assume, assume_bounds, object_address, exclusive, readable, writable, aligned, native_syscall, link_address, entry_address, fastfail, exchange_acquire, store_release, constant_assertion, literal_query, emit, use_register, supports, choose,
         text_construct, text_size, text_bytes, text_empty, text_units, text_as_bytes, text_boundary, text_slice,
-        span_array, span_subspan,
+        array_construct, span_array, span_subspan,
         indexed_iterator, trailing_block,
         atomic_load, atomic_store, atomic_exchange, atomic_compare_exchange,
         atomic_fetch_add, atomic_fetch_sub, atomic_fetch_and, atomic_fetch_or, atomic_fetch_xor };
@@ -368,7 +370,7 @@ namespace mamba {
         std::vector<ownership_contract> ownership;
         bool constant_time = false;
         reference_sources result_sources{};
-        std::optional<batch_specialization> batch;
+        std::shared_ptr<const batch_specialization> batch{};
 
         bool declares_safety() const {
             return !memory.empty() || std::ranges::any_of(conditions, [](const auto& c) { return c.safety; }) ||
@@ -389,7 +391,9 @@ namespace mamba {
         source_span name;
         std::vector<parameter> parameters;
         std::optional<source_span> return_type;
-        std::variant<node_id, external_declaration> implementation;
+        // Function declarations determine the size of every syntax node.
+        // External metadata is immutable once the parser finishes the body.
+        std::variant<node_id, std::shared_ptr<const external_declaration>> implementation;
         // A source-level promise. Inferred purity of helpers does not change their declarations.
         bool declared_pure = false;
         inline_policy inlining = inline_policy::none;
@@ -432,6 +436,7 @@ namespace mamba {
         std::string accessor_name{};
         bool asynchronous = false;
         bool yielding = false;
+        bool primitive = false;
 
         bool resumable() const { return asynchronous || yielding; }
 
@@ -477,7 +482,8 @@ namespace mamba {
             return std::get_if<node_id>(&implementation);
         }
         [[nodiscard]] const external_declaration* external() const {
-            return std::get_if<external_declaration>(&implementation);
+            const auto* entry = std::get_if<std::shared_ptr<const external_declaration>>(&implementation);
+            return entry ? entry->get() : nullptr;
         }
     };
 
@@ -496,6 +502,9 @@ namespace mamba {
         bool binding_source = false;
         bool ignored_binding = false;
         bool ends_binding = false;
+        // Initialized storage for a declaration in a call argument. The following
+        // name expression supplies the parameter context for type inference.
+        bool argument_storage = false;
     };
 
     struct block_statement {
@@ -601,7 +610,7 @@ namespace mamba {
         node_id body;
     };
 
-    enum class try_kind { statement, value, optional, forced, fallback };
+    enum class try_kind { statement, value, optional, forced };
 
     struct try_expression {
         try_kind kind;
@@ -613,6 +622,7 @@ namespace mamba {
         node_id expression;
         bool requires_constant = false;
         bool discarded = false;
+        bool declares_arguments = false;
     };
 
     enum class instruction_set { aarch64, x86_64, jvm, msil };
@@ -636,6 +646,8 @@ namespace mamba {
         bool template_argument = false;
         bool expand = false;
         bool contract_result = false;
+        bool global = false;
+        bool declared_argument = false;
     };
     struct fold_marker {};
     struct invalid_pack {
@@ -677,6 +689,9 @@ namespace mamba {
         std::variant<std::uint64_t, wide_integer_literal, character_value, double, float, bool, source_span, std::string, register_literal> value;
         unsigned string_width = 8;
         bool c_string = false;
+        // Folded queries, pack lengths and other synthesized constants use
+        // the same node representation but have no source literal.
+        bool written = false;
     };
 
     // The closure has its own function scope. body_nodes counts its
@@ -685,6 +700,7 @@ namespace mamba {
         node_id declaration;
         node_id body;
         std::size_t body_nodes;
+        bool implicit_parameters = false;
     };
 
     struct array_expression { std::vector<node_id> elements; };
@@ -727,6 +743,8 @@ namespace mamba {
         // A synthesized getter, operator and setter share the evaluated indices.
         std::optional<node_id> read_modify_write{};
         bool postfix = false;
+        bool increment_result = false;
+        bool conditional_write = false;
         // Labels belong to the trailing explicit arguments, excluding any receiver.
         std::vector<source_span> labels{};
         // After binding, arguments are in parameter order. The permutation
@@ -749,6 +767,7 @@ namespace mamba {
         bool super_call = false;
         bool base_copy = false;
         source_span super_interface{};
+        bool global = false;
 
         std::size_t positional_count() const { return arguments.size() - labels.size() - trailing_lambda; }
         bool is_trailing_lambda(std::size_t i) const { return trailing_lambda && i + 1 == arguments.size(); }
@@ -849,6 +868,7 @@ namespace mamba {
         std::optional<node_id> compound_call{};
         bool postfix = false;
         bool increment = false;
+        bool conditional_write = false;
 
         bool overloaded_compound() const { return compound_call && value.index == compound_call->index; }
     };
@@ -956,6 +976,7 @@ namespace mamba {
 
     struct syntax_tree {
         std::vector<annotation_use> annotations{};
+        std::vector<source_span> primitive_annotations{};
         std::vector<concept_declaration> concepts{};
         std::vector<interface_declaration> interfaces{};
         std::vector<syntax_node> nodes;

@@ -1,0 +1,10 @@
+{
+    "name": "jvav-playground",
+    "private": true,
+    "type": "module",
+    "devDependencies": {
+        "@fontsource/jetbrains-mono": "6.0.0",
+        "esbuild": "0.25.12",
+        "monaco-editor": "0.58.0"
+    }
+}

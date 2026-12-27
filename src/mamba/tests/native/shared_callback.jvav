@@ -1,5 +1,6 @@
 import std.collections
 import std.concurrency.atomic
+import std.memory.resource
 
 // The only entry into concurrent code is a callback passed to an external
 // function. Neither a named thread API nor a shared-view import is required.
@@ -17,6 +18,7 @@ fun work(id: int): int {
         for (var i = 0; i < 1024; i += 1) list.push_back(roots[0])
         if (list[id as usize].b.n != 42) return 1
         list.clear()
+        if (id == 0) heap.trim()
     }
     return 0
 }

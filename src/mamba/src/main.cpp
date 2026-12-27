@@ -14,6 +14,7 @@
 #include "project.h"
 #include "test_discovery.h"
 #include "cpp_headers.h"
+#include "objc_headers.h"
 #ifdef MAMBA_HAS_LLVM
 #include "cpp.h"
 #endif
@@ -46,9 +47,7 @@ namespace {
     using mamba::console::println;
     using fast_io::mnp::os_c_str;
 
-    struct machine_output {
-        bool object = false;
-    };
+    enum class machine_output { program, object, bootstrap };
     struct shader_output {};
 
     struct output_format {
@@ -58,14 +57,16 @@ namespace {
     };
 
     constexpr output_format formats[] = {
-        { "--emit-machine", ".bin", machine_output{} },
-        { "--emit-machine-object", ".o", machine_output{ true } },
+        { "--emit-machine", ".bin", machine_output::program },
+        { "--emit-machine-object", ".o", machine_output::object },
+        { "--assemble-bootstrap", ".o", machine_output::bootstrap },
         { "--emit-spirv", ".spv", shader_output{} },
         { "--driver",    ".sys",   mamba::llvm_output::windows_driver },
         { "--emit-llvm", ".ll",    mamba::llvm_output::ir },
         { "-c",          ".o",     mamba::llvm_output::object },
         { "--emit-jvm",  ".class", mamba::managed_target::jvm },
-        { "--emit-msil", ".dll",   mamba::managed_target::dotnet }
+        { "--emit-msil", ".dll",   mamba::managed_target::dotnet },
+        { "--emit-wasm", ".wasm",  mamba::managed_target::wasm }
     };
 
     struct optimization_option {
@@ -148,7 +149,9 @@ namespace {
             } else if (const auto* format = std::ranges::find(formats, argument, &output_format::option); format != std::end(formats)) {
                 if (result.format) throw std::invalid_argument(language(msg::choose_format));
                 result.format = format;
-                if (std::holds_alternative<machine_output>(format->target)) {
+                if (argument == "--assemble-bootstrap") {
+                    result.machine = "aarch64_bootstrap";
+                } else if (std::holds_alternative<machine_output>(format->target)) {
                     if (++i == argc || !*argv[i] || argv[i][0] == '-') throw std::invalid_argument(language(msg::missing_language, argument));
                     result.machine = argv[i];
                 } else if (std::holds_alternative<shader_output>(format->target)) {
@@ -227,6 +230,10 @@ namespace {
                 if (!result.native_target.empty()) throw std::invalid_argument(language(msg::native_target_option));
                 if (++i == argc || !*argv[i] || argv[i][0] == '-') throw std::invalid_argument(language(msg::missing_language, argument));
                 result.native_target = argv[i];
+            } else if (argument == "--subsystem") {
+                if (!result.native.subsystem.empty() || ++i == argc || !mamba::valid_windows_subsystem(argv[i]))
+                    throw std::invalid_argument(language(msg::windows_subsystem));
+                result.native.subsystem = argv[i];
             } else if (argument == "--no-red-zone") {
                 result.native.red_zone = false;
             } else if (argument == "--no-simd") {
@@ -235,6 +242,10 @@ namespace {
                 if (result.native.custom_layout() || ++i == argc || !*argv[i] || argv[i][0] == '-')
                     throw std::invalid_argument(language(msg::native_setting, argument));
                 result.native.linker_script = argv[i];
+            } else if (argument == "--allocation-failure") {
+                if (!result.native.allocation_failure.empty() || ++i == argc || !*argv[i] || argv[i][0] == '-')
+                    throw std::invalid_argument(language(msg::native_setting, "--allocation-failure"));
+                result.native.allocation_failure = argv[i];
             } else if (argument == "--code-model") {
                 if (!result.native.code_model.empty() || ++i == argc || !*argv[i] || argv[i][0] == '-')
                     throw std::invalid_argument(language(msg::native_setting, argument));
@@ -259,7 +270,7 @@ namespace {
             throw std::invalid_argument(language(msg::proof_usage));
         if (result.script && (result.sources.size() != 1 || !result.build_file.empty() ||
             result.mode != analysis_mode::none || result.output.empty() || result.output == "-" ||
-            (result.format && result.format->option != "-c")))
+            (result.format && result.format->option != "-c" && result.format->option != "--emit-wasm")))
             throw std::invalid_argument(language(msg::jvav_file));
         if (result.describe != result.json || (result.sources_only && !result.describe && result.format && result.output.empty()) ||
             (result.script_only && (!result.describe || result.sources_only || !result.dependency_plan.empty())) ||
@@ -274,6 +285,10 @@ namespace {
             (result.format && !std::holds_alternative<mamba::llvm_output>(result.format->target)) || result.test_manifest == result.output))
             throw std::invalid_argument(language(msg::test_option));
         if (result.build_file.empty() && result.sources.empty()) throw std::invalid_argument(language(msg::no_inputs));
+        if (result.format && result.format->option == "--assemble-bootstrap" &&
+            (result.sources.size() != 1 || !result.entry.empty() || !result.cpu_features.empty() ||
+                !result.defines.empty() || !result.build_file.empty()))
+            throw std::invalid_argument("--assemble-bootstrap expects one bootstrap module");
         if (!result.build_file.empty() && !result.sources.empty()) throw std::invalid_argument(language(msg::project_inputs));
         if (!result.entry.empty() && result.machine.empty() && result.shader_stage.empty()) throw std::invalid_argument(language(msg::machine_option));
         if (result.shader_f32 && result.shader_stage.empty()) throw std::invalid_argument(language(msg::shader_precision));
@@ -399,6 +414,8 @@ namespace {
 
     void configure_native_target(options& arguments, mamba::project_description* project, const mamba::language_pack& language) {
         const auto invalid = [&](std::string_view setting) { throw std::invalid_argument(language(msg::native_setting, setting)); };
+        if (!arguments.native.subsystem.empty() && (arguments.format || arguments.output.empty() || arguments.output == "-" || !arguments.test_manifest.empty()))
+            throw std::invalid_argument(language(msg::windows_subsystem));
         if (project) {
             const auto& configured = project->native;
             if (configured.custom_layout()) {
@@ -408,7 +425,10 @@ namespace {
             }
             arguments.native.red_zone &= configured.red_zone;
             arguments.native.simd &= configured.simd;
+            if (arguments.native.allocation_failure.empty()) arguments.native.allocation_failure = configured.allocation_failure;
             if (arguments.native.code_model.empty()) arguments.native.code_model = configured.code_model;
+            if (arguments.native.subsystem.empty() && !arguments.format && arguments.test_manifest.empty())
+                arguments.native.subsystem = configured.subsystem;
             if (!project->target.empty() || !project->environment.empty()) {
                 const auto requested = mamba::native_project_target(project->target);
                 if (requested.os.empty()) invalid(project->target);
@@ -429,11 +449,16 @@ namespace {
             invalid("target");
         const auto target = mamba::native_project_target(arguments.native_target);
         if (target.os.empty()) invalid(arguments.native_target);
+        if (!arguments.native.subsystem.empty() && (target.os != "windows" || !mamba::valid_windows_subsystem(arguments.native.subsystem) ||
+            (project && project->kind != "application")))
+            throw std::invalid_argument(language(msg::windows_subsystem));
         if (arguments.native.custom_layout() && !(arguments.describe && arguments.sources_only)) {
             if (target.os != "freestanding") invalid("layout");
             if (!arguments.native.linker_script.empty() && !std::filesystem::is_regular_file(arguments.native.linker_script))
                 invalid(arguments.native.linker_script);
         }
+        const auto& policy = arguments.native.allocation_failure;
+        if (!policy.empty() && policy != "terminate" && policy != "propagate") invalid(policy);
         const auto& model = arguments.native.code_model;
         if (!model.empty() && model != "small" && model != "large" && model != "kernel") invalid(model);
         if (model == "kernel" && (target.arch != "x86_64" || (target.os != "linux" && target.os != "freestanding"))) invalid(model);
@@ -446,7 +471,7 @@ namespace {
         if (!arguments.shader_stage.empty()) return "vulkan";
         if (arguments.format) {
             if (const auto* managed = std::get_if<mamba::managed_target>(&arguments.format->target))
-                return *managed == mamba::managed_target::jvm ? "jvm" : "msil";
+                return mamba::target_name(*managed);
         }
         return arguments.native_target.empty() ? arguments.machine : arguments.native_target;
     }
@@ -462,6 +487,8 @@ namespace {
                     {"simd", project->native.simd}, {"codeModel", project->native.code_model}};
                 if (!project->native.layout.empty()) result["native"].as_object()["layout"] = project->native.layout;
                 if (!project->native.linker_script.empty()) result["native"].as_object()["linkerScript"] = project->native.linker_script;
+                if (!project->native.allocation_failure.empty()) result["native"].as_object()["allocationFailure"] = project->native.allocation_failure;
+                if (!project->native.subsystem.empty()) result["native"].as_object()["subsystem"] = project->native.subsystem;
             }
             if (!project->artifacts.empty()) result["artifacts"] = project->artifacts;
             if (!project->artifact_key.empty()) result["artifactKey"] = project->artifact_key;
@@ -491,7 +518,7 @@ namespace {
             if (project->edit) result["edit"] = project->edit->to_json();
         }
         result["sources"] = json::value_from(sources);
-        const auto needs_cpp = [&](const auto& paths, const mamba::definitions& defines) {
+        const auto needs_host_link = [&](const auto& paths, const mamba::definitions& defines) {
             auto local = conditions;
             local.insert(defines.begin(), defines.end());
             return std::ranges::any_of(paths, [&](const std::string& path) {
@@ -501,11 +528,11 @@ namespace {
                 auto text = input.open();
                 const auto selected = mamba::select_branches(text, local, language);
                 if (selected.masked) text = *selected.masked;
-                return mamba::imports_cpp_headers(text);
+                return mamba::imports_host_headers(text);
             });
         };
-        result["mixed"] = needs_cpp(sources, project ? project->defines : mamba::definitions{}) ||
-            std::ranges::any_of(packages, [&](const auto& package) { return needs_cpp(package.files, package.defines); });
+        result["mixed"] = needs_host_link(sources, project ? project->defines : mamba::definitions{}) ||
+            std::ranges::any_of(packages, [&](const auto& package) { return needs_host_link(package.files, package.defines); });
         json::object dependencies;
         for (const auto& package : packages) dependencies[package.name] = json::value_from(package.files);
         result["dependencies"] = std::move(dependencies);
@@ -609,7 +636,7 @@ namespace {
     }
 
 #ifdef MAMBA_HAS_LLVM
-    void print_build_report(const std::optional<mamba::llvm_debug_report>& report, std::span<const std::string> libraries) {
+    void print_build_report(const std::optional<mamba::llvm_debug_report>& report, std::span<const std::string> libraries, std::span<const std::string> frameworks) {
         namespace json = boost::json;
         json::object result;
         if (report) {
@@ -627,6 +654,11 @@ namespace {
             for (const auto& library : libraries) options.emplace_back(mamba::codegen::elf_library_option(library));
             result["jvavElfLibraries"] = std::move(options);
         }
+        if (!frameworks.empty()) {
+            json::array names;
+            for (const auto& framework : frameworks) names.emplace_back(framework);
+            result["jvavMachOFrameworks"] = std::move(names);
+        }
         const auto bytes = json::serialize(result);
         println(fast_io::mnp::strvw(bytes));
     }
@@ -642,6 +674,7 @@ namespace {
         }
         configure_native_target(arguments, project ? &*project : nullptr, language);
         auto conditions = mamba::target_conditions(condition_target(arguments), arguments.release);
+        if (!arguments.native.allocation_failure.empty()) conditions["target.allocation_failure"] = arguments.native.allocation_failure;
         mamba::definitions root_defines;
         if (!arguments.build_file.empty()) {
             if (arguments.script_only) {
@@ -683,15 +716,14 @@ namespace {
         std::vector<input_file> inputs(arguments.sources.size());
         std::vector<std::string_view> sources;
         sources.reserve(inputs.size());
-        const auto target = arguments.shader_stage.empty() ?
-            mamba::source_target_for(arguments.native_target.empty() ? arguments.machine : arguments.native_target) :
-            mamba::source_target::vulkan;
+        const auto target = mamba::source_target_for(condition_target(arguments));
         // Dependency sources precede the root and cannot contain C++ files.
         // Definitions belong to their declaring package and #define is file-local.
         auto local = conditions;
         std::size_t package_index = 0, package_end = 0;
         std::vector<mamba::conditional_source> filtered(inputs.size());
         bool conditions_ok = true;
+        std::string_view bootstrap_module;
         for (std::size_t i = 0; i < inputs.size(); ++i) {
             if (i == package_end) {
                 local = conditions;
@@ -707,6 +739,12 @@ namespace {
             }
             inputs[i].path = arguments.sources[i].c_str();
             const auto text = inputs[i].open();
+            if (arguments.format && arguments.format->option == "--assemble-bootstrap") {
+                // Only the architecture description goes through the Jvav parser.
+                bootstrap_module = text;
+                sources.emplace_back();
+                continue;
+            }
             // Keep source indices stable for read errors and diagnostics.
             if (!mamba::source_enabled(text, target)) {
                 sources.emplace_back();
@@ -723,7 +761,11 @@ namespace {
         if (!cpp_includes.empty() && (arguments.gcc || !arguments.native_target.empty() ||
             !arguments.machine.empty() || (arguments.cpp_index && cpp_sources.empty())))
             throw std::invalid_argument(language(msg::cpp_header_host));
-        const bool mixed = !cpp_sources.empty() || !cpp_includes.empty();
+        const auto objc_includes = mamba::host_headers(arguments.sources, sources, language, "objc");
+        if (!objc_includes.empty() && (arguments.gcc || !arguments.native_target.empty() || !arguments.machine.empty() ||
+            arguments.format || arguments.cpp_index || arguments.mode != analysis_mode::none))
+            throw std::invalid_argument(language(msg::objc_header_host));
+        const bool mixed = !cpp_sources.empty() || !cpp_includes.empty() || !objc_includes.empty();
         // An output path requests a final executable only when no intermediate
         // format was selected. Keep bare source invocations as checks.
         if (!mixed && !arguments.format && arguments.mode == analysis_mode::none &&
@@ -752,6 +794,7 @@ namespace {
 #ifdef MAMBA_HAS_LLVM
         std::optional<mamba::cpp::project> cpp;
         mamba::cpp_header_index bindings;
+        mamba::objc_bindings objc;
         std::shared_ptr<mamba::cpp_header_environment> cpp_environment;
         std::size_t cpp_binding_file = 0;
         if (mixed) {
@@ -761,6 +804,14 @@ namespace {
             if (arguments.debug) arguments.cpp_flags.emplace_back("-g");
             if (arguments.crash_dump) arguments.cpp_flags.emplace_back("-fno-omit-frame-pointer");
             cpp.emplace(language, cpp_sources, arguments.cpp_flags, arguments.output, arguments.gcc, arguments.native_target);
+            if (!objc_includes.empty()) {
+                const auto environment = mamba::read_objc_headers(objc_includes, arguments.cpp_flags, language);
+                objc = mamba::bind_objc_headers(*environment, sources, false);
+                if (!arguments.output.empty() && std::filesystem::exists(arguments.output)) {
+                    for (const auto& path : objc.declarations.dependencies)
+                        if (std::filesystem::equivalent(path, arguments.output)) throw std::invalid_argument(language(msg::overwrite_input));
+                }
+            }
             if (!cpp_includes.empty()) {
                 cpp_environment = mamba::read_cpp_headers(cpp_includes, arguments.cpp_flags, language);
                 bindings = mamba::bind_cpp_headers(*cpp_environment, sources);
@@ -799,6 +850,11 @@ namespace {
             inputs.emplace_back().path = "<import C>";
             sources.push_back(c_imports);
         }
+        if (!objc_includes.empty()) {
+            c_calls.objc_binding_file = sources.size();
+            inputs.emplace_back().path = "<import objc>";
+            sources.push_back(objc.declarations.source);
+        }
         if (!cpp_includes.empty()) {
             cpp_binding_file = sources.size();
             inputs.emplace_back().path = "<import cpp>";
@@ -826,7 +882,8 @@ namespace {
                 inputs.emplace_back().path = "<test runner>";
                 sources.emplace_back("import std.testing.runner\n");
             }
-            for (const auto& file : mamba::standard_library_for(sources, arguments.machine, target)) {
+            const bool propagate = arguments.native.allocation_failure == "propagate";
+            for (const auto& file : mamba::standard_library_for(sources, arguments.machine, target, propagate)) {
                 inputs.emplace_back().path = file.path;
                 sources.push_back(file.text);
             }
@@ -834,13 +891,13 @@ namespace {
             for (const auto& package : packages) modules.insert(modules.end(), package.files.size(), package.name);
             modules.resize(arguments.sources.size(), project ? project->name : std::string{});
             modules.resize(sources.size(), "$std");
-            auto compilation = analyze_with_progress(sources, language, arguments.progress, c_calls, modules);
+            auto compilation = analyze_with_progress(sources, language, arguments.progress, c_calls, modules, propagate);
 #ifdef MAMBA_HAS_LLVM
             if (cpp_environment) {
                 const auto program = std::span(sources).first(arguments.sources.size());
                 while (mamba::resolve_cpp_calls(*cpp_environment, bindings, compilation, program, language)) {
                     sources[cpp_binding_file] = bindings.declarations.source;
-                    compilation = mamba::analyze_sources(sources, {}, language, c_calls, modules);
+                    compilation = mamba::analyze_sources(sources, {}, language, c_calls, modules, propagate);
                 }
                 if (!rebinding && mamba::cpp_call_errors(bindings).empty() &&
                     std::ranges::none_of(compilation.files, [](const auto& file) {
@@ -849,7 +906,7 @@ namespace {
                         });
                     }) && mamba::prune_cpp_headers(*cpp_environment, bindings, compilation, cpp_binding_file)) {
                     sources[cpp_binding_file] = bindings.declarations.source;
-                    compilation = mamba::analyze_sources(sources, {}, language, c_calls, modules);
+                    compilation = mamba::analyze_sources(sources, {}, language, c_calls, modules, propagate);
                 }
                 for (const auto& issue : mamba::cpp_call_errors(bindings)) {
                     auto& diagnostics = compilation.files[issue.file].binding_diagnostics;
@@ -983,7 +1040,8 @@ namespace {
                 mamba::source_enabled("// jvav:target freestanding", target);
             if (arguments.format && (!std::holds_alternative<mamba::llvm_output>(arguments.format->target) || !supports_suspension)) {
                 for (const auto& [name, id] : compilation.functions)
-                    if (compilation.function_syntax(id).resumable())
+                    if ((arguments.machine != "aarch64_darwin" || id.file_index < arguments.sources.size()) &&
+                        compilation.function_syntax(id).resumable())
                         throw mamba::source_error(id.file_index, compilation[id].name_span, language(msg::async_backend));
             }
             mamba::llvm_runtime_options runtime{arguments.crash_dump, arguments.script};
@@ -1003,7 +1061,7 @@ namespace {
 #ifdef MAMBA_HAS_LLVM
             if (cpp) {
                 const auto paths = arguments.debug ? std::span<const std::string>(arguments.sources) : std::span<const std::string>{};
-                cpp->finish(compilation, arguments.output, arguments.optimization, paths, runtime, bindings.adapter);
+                cpp->finish(compilation, arguments.output, arguments.optimization, paths, runtime, bindings.adapter, objc);
                 return EXIT_SUCCESS;
             }
             if (!arguments.shader_stage.empty()) {
@@ -1022,23 +1080,46 @@ namespace {
                     report.emplace();
                 mamba::emit_llvm(compilation, *format, arguments.output.string(), arguments.native_target,
                     arguments.cpu_features, arguments.optimization, paths, report ? &*report : nullptr, runtime);
-                const auto* elf_request = std::getenv("MAMBA_ELF_LIBRARIES");
-                std::vector<std::string> libraries;
-                if (*format == mamba::llvm_output::object && arguments.output != "-" && elf_request && std::string_view(elf_request) == "1") {
-                    libraries = compilation.native_libraries;
-                    if (compilation.has_dynamic_imports) libraries.emplace_back("dl");
+                std::vector<std::string> libraries, frameworks;
+                if (*format == mamba::llvm_output::object && arguments.output != "-") {
+                    if (const auto* elf = std::getenv("MAMBA_ELF_LIBRARIES"); elf && std::string_view(elf) == "1") {
+                        libraries = compilation.native_libraries;
+                        if (compilation.has_dynamic_imports) libraries.emplace_back("dl");
+                    }
+                    if (const auto* macho = std::getenv("MAMBA_MACHO_FRAMEWORKS"); macho && std::string_view(macho) == "1") {
+                        for (const auto& library : compilation.native_libraries) {
+                            const auto name = mamba::codegen::macho_framework_name(library);
+                            if (!name.empty()) frameworks.emplace_back(name);
+                        }
+                    }
                 }
-                if (report || !libraries.empty()) print_build_report(report, libraries);
+                if (report || !libraries.empty() || !frameworks.empty()) print_build_report(report, libraries, frameworks);
                 return EXIT_SUCCESS;
             }
 #endif
             std::string image;
             if (!arguments.machine.empty()) {
                 const auto format = std::get<machine_output>(arguments.format->target);
-                const auto emit = format.object ? mamba::emit_machine_object : mamba::emit_machine;
-                image = emit(compilation, arguments.machine, arguments.entry.empty() ? "main" : arguments.entry, arguments.cpu_features);
+                const auto entry = arguments.entry.empty() ? "main" : arguments.entry;
+                if (format == machine_output::bootstrap) image = mamba::assemble_bootstrap(compilation, bootstrap_module);
+                else if (format == machine_output::object)
+                    image = mamba::emit_machine_object(compilation, arguments.machine, entry, arguments.cpu_features,
+                        std::span(sources).first(arguments.sources.size()));
+                else image = mamba::emit_machine(compilation, arguments.machine, entry, arguments.cpu_features);
             } else {
                 const auto managed = std::get<mamba::managed_target>(arguments.format->target);
+                if (arguments.script && managed == mamba::managed_target::wasm) {
+                    // Wasm's i32 also represents references, bools and narrow
+                    // integers. Check the source signature before erasing it.
+                    if (compilation.overloads.contains("main")) throw std::invalid_argument(language(msg::jvav_entry));
+                    if (const auto entry = compilation.find_function("main")) {
+                        const auto& signature = std::get<mamba::function_symbol>(compilation[*entry].value);
+                        const auto& syntax = compilation.function_syntax(*entry);
+                        if (!syntax.body() || syntax.contracts.file_private || !signature.parameters.empty() || !signature.is_noexcept() ||
+                            (signature.return_type != mamba::type_symbol::integer && signature.return_type != mamba::type_symbol::void_type))
+                            throw mamba::source_error(entry->file_index, compilation[*entry].name_span, language(msg::jvav_entry));
+                    }
+                }
                 const auto& name = arguments.output == "-" ? default_output : arguments.output;
                 image = mamba::emit_managed(compilation, managed, name.stem().string());
             }

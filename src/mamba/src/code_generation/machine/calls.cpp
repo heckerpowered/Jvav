@@ -96,6 +96,7 @@ namespace mamba::machine {
     std::string object_builder::reference(symbol_id function, std::size_t instance) {
         if (context.function_syntax(function).external()) return std::string(context.external_name(function));
         if (requested.emplace(context.linkage_name(function), instance).second) pending.push_back({ function, instance });
+        if (function == wrapped_body && instance == 0) return ".jvav.entry.body";
         return context.runtime_name(function, instance);
     }
 

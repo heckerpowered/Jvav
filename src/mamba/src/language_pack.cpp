@@ -6,7 +6,9 @@
 #include <utility>
 #include <vector>
 
+#ifndef __EMSCRIPTEN__
 #include <fast_io.h>
+#endif
 
 namespace mamba {
     namespace {
@@ -90,6 +92,10 @@ namespace mamba {
     }
 
     language_pack language_pack::load(const char* path) const {
+#ifdef __EMSCRIPTEN__
+        // The web compiler uses the embedded catalogs and has no file system.
+        throw std::runtime_error((*this)(msg::pack_open, path));
+#else
         try {
             fast_io::native_file_loader mapping(fast_io::mnp::os_c_str(path));
             if (mapping.empty()) throw invalid_pack{};
@@ -99,6 +105,7 @@ namespace mamba {
         } catch (fast_io::error) {
             throw std::runtime_error((*this)(msg::pack_open, path));
         }
+#endif
     }
 
     const char* language_pack::operator()(message_id<0> id) const {

@@ -848,21 +848,28 @@ namespace mamba::detail {
         return signature;
     }
 
+    bool template_registry::accepts_probe_arguments(const file_semantics& caller, const call_expression& call, symbol_id primary, const call_signature& signature, std::size_t first) const {
+        const auto& declaration = context.function_syntax(primary);
+        for (std::size_t i = first; i < signature.parameters.size(); ++i) {
+            if (call.uses_default(i)) continue;
+            const auto* value = caller.file.expression_for(call.arguments[i]);
+            if (!value) return false;
+            const auto conversion = value_conversion(context.declarations, value->type, signature.parameters[i].type);
+            if (!conversion) return false;
+            if (declaration.parameters.empty()) continue;
+            const auto& parameter = declaration.parameters[std::min(i, declaration.parameters.size() - 1)];
+            // A converted span is a value. It cannot stand in for a borrowed
+            // descriptor or a reference to the original slot.
+            if (*conversion == implicit_conversion::byte_span && (parameter.borrow != borrow_kind::none || parameter.reference)) return false;
+            if (declaration.overloaded_operator == token_kind::bad_token &&
+                parameter.reference != caller.file.syntax.tree[call.arguments[i]].ref_prefix) return false;
+        }
+        return true;
+    }
+
     bound_expression template_registry::probe_call(file_semantics& caller, const call_expression& call, symbol_id primary, const substitutions* bindings, type_symbol desired) {
         const auto signature = probe_signature(caller, call, primary, bindings, desired);
-        if (!signature || call.arguments.size() < signature->parameters.size()) return {};
-        const auto& declaration = context.function_syntax(primary);
-        for (std::size_t i = 0; i < signature->parameters.size(); ++i) {
-            if (call.uses_default(i)) continue;
-            // A requires expression must distinguish f(value) from f(ref value)
-            // just as overload resolution does for an evaluated call.
-            if (declaration.overloaded_operator == token_kind::bad_token && !declaration.parameters.empty()) {
-                const auto& parameter = declaration.parameters[std::min(i, declaration.parameters.size() - 1)];
-                if (parameter.reference != caller.file.syntax.tree[call.arguments[i]].ref_prefix) return {};
-            }
-            const auto* value = caller.file.expression_for(call.arguments[i]);
-            if (!value || !conversion_to(value->type, signature->parameters[i].type)) return {};
-        }
+        if (!signature || call.arguments.size() < signature->parameters.size() || !accepts_probe_arguments(caller, call, primary, *signature, 0)) return {};
         bound_expression result{ signature->result.type };
         result.scalar = signature->result.scalar;
         return result;

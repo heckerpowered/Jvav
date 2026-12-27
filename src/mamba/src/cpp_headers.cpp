@@ -17,15 +17,15 @@ namespace mamba {
 
     namespace {
         template<class Accept>
-        bool scan_imports(std::string_view source, Accept accept) {
+        bool scan_imports(std::string_view source, std::string_view mode, Accept accept) {
             using enum token_kind;
-            if (!source.contains("cpp")) return false;
+            if (!source.contains(mode)) return false;
             const auto tokens = lex_directives(source);
             const auto text = [&](std::size_t i) { return source.substr(tokens.starts[i], tokens.lengths[i]); };
             bool found = false;
             for (std::size_t i = 2; i < tokens.kinds.size(); ++i) {
                 if (tokens.kinds[i - 2] != import_keyword || tokens.kinds[i - 1] != identifier ||
-                    text(i - 1) != "cpp" || tokens.kinds[i] != string_literal) continue;
+                    text(i - 1) != mode || tokens.kinds[i] != string_literal) continue;
                 accept(text(i));
                 found = true;
             }
@@ -65,28 +65,29 @@ namespace mamba {
         }
     }
 
-    bool imports_cpp_headers(std::string_view source) {
-        return scan_imports(source, [](std::string_view) {});
+    bool imports_host_headers(std::string_view source) {
+        const auto ignore = [](std::string_view) {};
+        return scan_imports(source, "cpp", ignore) || scan_imports(source, "objc", ignore);
     }
 
-    std::vector<std::string> cpp_headers(std::span<const std::string> paths,
-        std::span<const std::string_view> sources, const language_pack& language) {
+    std::vector<std::string> host_headers(std::span<const std::string> paths, std::span<const std::string_view> sources, const language_pack& language, std::string_view mode) {
+        const auto path_error = mode == "objc" ? msg::objc_header_path : msg::cpp_header_path;
         std::vector<std::string> result;
         for (std::size_t file = 0; file < sources.size(); ++file) {
-            scan_imports(sources[file], [&](std::string_view literal) {
+            scan_imports(sources[file], mode, [&](std::string_view literal) {
                 const auto name = literal.substr(1, literal.size() - 2);
                 const bool angle = literal.front() == '<';
                 if (name.empty() || (!angle && literal.front() != '"') ||
                     name.find_first_of("\"\\<>\r\n") != name.npos || name.contains('\0') ||
                     (angle && name.find_first_of(" \t") != name.npos))
-                    throw std::invalid_argument(paths[file] + ": " + language(msg::cpp_header_path));
+                    throw std::invalid_argument(paths[file] + ": " + language(path_error));
                 std::string header(literal);
                 if (!angle) {
                     const auto local = fs::absolute(paths[file]).parent_path() / fs::path(name);
                     if (fs::is_regular_file(local) || name.starts_with('.') || fs::path(name).is_absolute())
                         header = '"' + local.lexically_normal().generic_string() + '"';
                     if (header.find_first_of("\"\r\n", 1) != header.size() - 1)
-                        throw std::invalid_argument(language(msg::cpp_header_path));
+                        throw std::invalid_argument(language(path_error));
                 }
                 if (!std::ranges::contains(result, header)) result.push_back(std::move(header));
             });

@@ -13,6 +13,11 @@ namespace mamba::detail {
             return std::get<parameter_symbol>(context[signature(context, id).parameters.front()].value).type;
         }
 
+        void register_dispatch(function_symbol& base, type_symbol type, symbol_id method) {
+            if (std::ranges::any_of(base.dispatch_targets, [&](const auto& e) { return e.first == type; })) return;
+            base.dispatch_targets.emplace_back(type, method);
+        }
+
         bool covers(member_visibility access, member_visibility inherited) {
             using enum member_visibility;
             return access == inherited || access == public_ || inherited == private_ ||
@@ -25,7 +30,7 @@ namespace mamba::detail {
         auto& types = context.declarations;
         auto& file = owner.file;
         auto report = [&](source_span site, auto key, auto... args) {
-            file.binding_diagnostics.push_back({ site, file.syntax.language(key, args...) });
+            file.binding_diagnostics.push_back(binding_diagnostic::at(site, file.syntax.language, key, args...));
         };
         std::set<std::string> seen;
         for (const auto bound : decl.interfaces) {
@@ -105,9 +110,9 @@ namespace mamba::detail {
             const auto& source = context[base.parameters[i]];
             const auto& p = std::get<parameter_symbol>(target.value);
             const auto& q = std::get<parameter_symbol>(source.value);
-            if (p.borrow != q.borrow || p.reference != q.reference || p.inline_block != q.inline_block ||
-                p.requires_constant != q.requires_constant || target.scalar != source.scalar ||
-                (p.borrow == borrow_kind::mut ? p.type != q.type : !context.declarations.reference_conversion(q.type, p.type))) return false;
+            if (p.type != q.type || target.scalar != source.scalar || p.view_type != q.view_type ||
+                p.borrow != q.borrow || p.reference != q.reference || p.inline_block != q.inline_block ||
+                p.requires_constant != q.requires_constant) return false;
         }
         if (!check_result) return true;
         return context.declarations.reference_conversion(fn.return_type, base.return_type) && context[method].scalar == context[inherited].scalar &&
@@ -130,8 +135,7 @@ namespace mamba::detail {
                     fn.inherited_defaults.emplace(i, it->second);
             }
         }
-        if (std::ranges::any_of(base.dispatch_targets, [&](const auto& e) { return e.first == type; })) return;
-        base.dispatch_targets.emplace_back(type, method);
+        register_dispatch(base, type, method);
     }
 
     void template_registry::bind_hierarchy(type_symbol type) {
@@ -149,7 +153,7 @@ namespace mamba::detail {
         const auto receiver_parameters = syntax->patterns.size();
         resolving_hierarchies.insert(type);
         auto report = [&](source_span span, auto key, auto... args) {
-            file.binding_diagnostics.push_back({ span, file.syntax.language(key, args...) });
+            file.binding_diagnostics.push_back(binding_diagnostic::at(span, file.syntax.language, key, args...));
         };
         auto& groups = context.methods[type];
         auto& templates = context.method_templates[type];
@@ -207,16 +211,17 @@ namespace mamba::detail {
                 for (const auto parent : found->second) {
                     if (!overrides(id, parent, false)) continue;
                     const auto& base = context.function_syntax(parent);
-                    const bool exact = overrides(parent, id, false);
-                    if (!fn.modifiers.override_ && !exact) continue;
                     if (!base.modifiers.dispatch()) {
-                        if (exact) report(fn.name, msg::hidden_method, name);
+                        report(fn.name, msg::hidden_method, name);
                         continue;
                     }
                     matched = true;
                     if (base.modifiers.final_) report(fn.name, msg::final_override, name);
-                    else if (!fn.modifiers.override_) report(fn.name, msg::missing_override, name);
-                    else if (!overrides(id, parent, true) || std::ranges::any_of(fn.parameters, [](const auto& p) { return p.default_value.has_value(); }))
+                    else if (!fn.modifiers.override_) {
+                        report(fn.name, msg::missing_override, name);
+                        if (id.file_index == file.scope.file_index && !fn.modifiers.dispatch())
+                            file.binding_diagnostics.back().detail = binding_diagnostic::missing_override{resolved.declaration};
+                    } else if (!overrides(id, parent, true) || std::ranges::any_of(fn.parameters, [](const auto& p) { return p.default_value.has_value(); }))
                         report(fn.name, msg::incompatible_override, name);
                     else register_override(id, parent, type);
                     std::erase(overloads, parent);
@@ -227,7 +232,11 @@ namespace mamba::detail {
                     }
                 }
             }
-            if (!matched && fn.modifiers.override_) report(fn.name, msg::no_override, name);
+            if (!matched && fn.modifiers.override_) {
+                report(fn.name, msg::no_override, name);
+                if (id.file_index == file.scope.file_index && !fn.modifiers.final_ && !fn.modifiers.abstract)
+                    file.binding_diagnostics.back().detail = binding_diagnostic::source_problem{binding_diagnostic::source_problem::no_override, resolved.declaration};
+            }
             if (fn.modifiers.dispatch() && !record.is_interface && !resolved.virtual_slot) {
                 resolved.virtual_slot = table.size();
                 table.push_back(id);
@@ -254,6 +263,7 @@ namespace mamba::detail {
             for (auto id : methods) {
                 if (context.function_syntax(id).modifiers.abstract) {
                     report(site, msg::missing_abstract, record.name, name);
+                    file.binding_diagnostics.back().detail = binding_diagnostic::unimplemented_method{id};
                     break;
                 }
                 if (!types.erased(receiver_type(context, id))) continue;
@@ -273,15 +283,32 @@ namespace mamba::detail {
 
     void template_registry::bind_witnesses(type_symbol type, type_symbol contract) {
         const auto& types = context.declarations;
-        if (types.erased(type) || types.native_definition(type).abstract || !types.erased(contract) || !types.subtype(type, contract)) return;
+        if (types.erased(type) || types.native_definition(type).abstract || !types.erased(contract)) return;
+        const auto declared = types.implemented_interface(type, contract);
+        if (declared == error) return;
         const auto& groups = context.methods.at(type);
+        const auto& declared_groups = context.methods.at(declared);
         for (const auto& [name, requirements] : context.methods.at(contract)) {
             const auto implementations = groups.find(name);
-            if (implementations == groups.end()) continue;
+            const auto declarations = declared_groups.find(name);
+            if (implementations == groups.end() || declarations == declared_groups.end()) continue;
             for (const auto requirement : requirements) {
+                // Variance changes the interface seen by the caller. Resolve the
+                // same declaration in the implemented instance before matching.
+                auto original = requirement;
+                if (declared != contract) {
+                    const auto& methods = declarations->second;
+                    const auto source = context.function_source(requirement);
+                    const auto found = std::ranges::find_if(methods, [&](symbol_id candidate) {
+                        return context.function_source(candidate) == source;
+                    });
+                    if (found == methods.end()) continue;
+                    original = *found;
+                }
                 for (const auto witness : implementations->second) {
-                    if (context.function_syntax(witness).modifiers.abstract || !overrides(witness, requirement, true)) continue;
-                    register_override(witness, requirement, type);
+                    if (context.function_syntax(witness).modifiers.abstract || !overrides(witness, original, true)) continue;
+                    register_override(witness, original, type);
+                    if (original != requirement) register_dispatch(signature(context, requirement), type, witness);
                     break;
                 }
             }

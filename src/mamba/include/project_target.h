@@ -4,6 +4,10 @@
 #include <string_view>
 
 namespace mamba {
+    inline constexpr bool valid_windows_subsystem(std::string_view name) {
+        return name == "console" || name == "windows";
+    }
+
     struct native_options {
         bool red_zone = true;
         bool simd = true;
@@ -12,9 +16,12 @@ namespace mamba {
         // The std.build generator supplies text. An external script keeps
         // its original location for linker diagnostics and search paths.
         std::string layout, linker_script;
+        // Empty inherits the product setting, then defaults to console.
+        std::string subsystem;
+        std::string allocation_failure;
 
         bool custom_layout() const { return !layout.empty() || !linker_script.empty(); }
-        bool configured() const { return !red_zone || !simd || !code_model.empty() || custom_layout(); }
+        bool configured() const { return !red_zone || !simd || !code_model.empty() || custom_layout() || !subsystem.empty() || !allocation_failure.empty(); }
     };
 
     // Project descriptions are evaluated even when no LLVM back end is loaded.

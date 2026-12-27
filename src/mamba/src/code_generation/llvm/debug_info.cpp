@@ -317,6 +317,8 @@ namespace mamba::codegen {
             result = symbols.createBasicType(name, stride(type) * 8, llvm::dwarf::DW_ATE_float);
         } else if (is_distinct_type(type)) {
             result = symbols.createTypedef(describe(compilation.declarations.representation(type)), name, file, 0, file);
+        } else if (type == type_symbol::exception_type) {
+            result = symbols.createTypedef(describe(type_symbol::integer), name, file, 0, file);
         } else if (is_enum_type(type)) {
             std::vector<llvm::Metadata*> members;
             for (const auto& member : compilation.declarations.definition(type).members)

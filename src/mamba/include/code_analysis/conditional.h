@@ -23,6 +23,8 @@ namespace mamba {
         std::size_t line, offset, length;
         std::string message;
         bool warning;
+        enum class kind { expression, nesting, missing_end, duplicate_definition, missing_message, user_message, directive };
+        kind reason = kind::expression;
     };
 
     struct line_range {

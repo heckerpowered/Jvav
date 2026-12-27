@@ -95,7 +95,7 @@ namespace mamba {
                 const auto field = tree[assignment->target].span.text(source);
                 const auto member = field.substr(field.rfind('.') + 1);
                 return member == "version" || member == "description" || member == "license" ||
-                    member == "target" || member == "environment" || member == "red_zone" || member == "simd" || member == "code_model" || member == "linker_script";
+                    member == "target" || member == "environment" || member == "red_zone" || member == "simd" || member == "code_model" || member == "allocation_failure" || member == "linker_script";
             };
             const auto end = declarations ? statements.size() : statements.size() - 1;
             for (std::size_t i = 0; i < end; ++i) {
@@ -274,9 +274,11 @@ namespace mamba {
             project.native.red_zone = std::get<bool>(fields.at(base + 2));
             project.native.simd = std::get<bool>(fields.at(base + 3));
             project.native.code_model = *std::get<constant_string>(fields.at(base + 4));
+            project.native.allocation_failure = *std::get<constant_string>(fields.at(base + 5));
             if (!is_library) {
-                const auto& script_path = *std::get<constant_string>(fields.at(base + 5));
+                const auto& script_path = *std::get<constant_string>(fields.at(base + 6));
                 if (!script_path.empty()) project.native.linker_script = std::filesystem::absolute(root / script_path).string();
+                project.native.subsystem = *std::get<constant_string>(fields.at(base + 7));
             }
             if (edit && edit->dependencies.size() == project.dependencies.size()) project.edit = std::move(edit);
             if (project.valid_name()) return project;

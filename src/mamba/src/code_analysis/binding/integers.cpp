@@ -77,8 +77,8 @@ namespace mamba {
             unsigned base = 10;
             if (spelling.starts_with("0x") || spelling.starts_with("0X")) base = 16;
             else if (spelling.starts_with("0b") || spelling.starts_with("0B")) base = 2;
-            else if (spelling.size() > 1 && spelling.front() == '0' && spelling[1] <= '7') base = 8;
-            if (base == 2 || base == 16) spelling.remove_prefix(2);
+            else if (spelling.starts_with("0o") || spelling.starts_with("0O")) base = 8;
+            if (base != 10) spelling.remove_prefix(2);
 
             cpp_int value = 0;
             for (char digit : spelling) {

@@ -5,3 +5,8 @@ import std.detail.native
 unsafe noexcept fun jvav_cpp_region(data: void*, destroy: destructor): object_header* {
     unsafe { return own_region(data, 0, destroy) }
 }
+
+// The ARC adapter transfers one retained object to this region.
+unsafe noexcept fun jvav_objc_region(data: void*, destroy: destructor): object_header* {
+    unsafe { return own_region(data, 0, destroy) }
+}

@@ -4,6 +4,7 @@
 #include <code_analysis/binding/exceptions.h>
 #include <code_analysis/binding/operators.h>
 #include <code_analysis/binding/semantics.h>
+#include <code_analysis/binding/value_sources.h>
 #include <code_analysis/flow/lowering.h>
 #include <messages.h>
 
@@ -191,6 +192,10 @@ namespace mamba::detail {
                 }
                 auto target = file.symbol_for(node);
                 if (!target || context.function_syntax(*target).external()) throw failure::dynamic;
+                // A binding probe is read-only and usually visits no other
+                // file. Validate just its callees. The evaluation pass needs
+                // the earlier snapshot because it emits diagnostics itself.
+                if (during_binding && !valid_source(context.files[target->file_index])) throw failure::invalid_source;
                 if (valid && !(*valid)[target->file_index]) throw failure::invalid_source;
                 const auto& declaration = context.function_syntax(*target);
                 if (declaration.modifiers.dispatch() && !call.super_call) throw failure::dynamic;
@@ -285,6 +290,14 @@ namespace mamba::detail {
                 return selection->inspect(std::get<operand_reference>(receiver), *op.property);
             }
 
+            exception_value thrown_value(type_symbol type, const constant_value& payload) const {
+                const auto value = std::get<std::int32_t>(payload);
+                if (type != type_symbol::exception_type) return { type, value };
+                const auto decoded = decode_exception(context, value);
+                if (!decoded) throw failure::operation;
+                return *decoded;
+            }
+
             std::int32_t code(exception_value exception) const {
                 return exception_code(context, exception);
             }
@@ -304,7 +317,8 @@ namespace mamba::detail {
                     }
                     for (const auto& handler : attempt.handlers) {
                         if (!exception_pattern(context, file.source, handler.pattern).contains(code(raised))) continue;
-                        if (handler.binding) locals[file.symbol_for(*handler.binding)->index] = raised.ordinal;
+                        if (handler.binding) locals[file.symbol_for(*handler.binding)->index] =
+                            file.expression_for(*handler.pattern)->type == type_symbol::exception_type ? code(raised) : raised.ordinal;
                         return expression(file, handler.body, locals, depth);
                     }
                     throw;
@@ -344,7 +358,7 @@ namespace mamba::detail {
                         throw returned_value{ exit->expression ? expression(file, *exit->expression, locals, depth + 1) : constant_value{} };
                     if (const auto* raised = std::get_if<throw_statement>(&statement)) {
                         auto payload = expression(file, raised->expression, locals, depth + 1);
-                        throw exception_value{ file.expression_for(raised->expression)->type, std::get<std::int32_t>(payload) };
+                        throw thrown_value(file.expression_for(raised->expression)->type, payload);
                     }
                     const auto* exit = std::get_if<break_statement>(&statement);
                     loop_jump jump{ file.source.loop_targets.at(control->statement.index), exit != nullptr, {} };
@@ -396,7 +410,7 @@ namespace mamba::detail {
                     if (&owner != &file.source) {
                         const auto& variable = std::get<variable_symbol>(context[id].value);
                         const auto& decl = std::get<variable_declaration>(owner.syntax.tree[variable.declaration].value);
-                        if (!decl.requires_constant && variable.type && context.declarations.has_mutable_fields(*variable.type)) throw failure::dynamic;
+                        if (!decl.requires_constant && variable.type && mutable_contents(context.declarations, *variable.type)) throw failure::dynamic;
                         const auto* init = owner.expression_for(decl.initializer);
                         if (!init || !known(init->constant)) throw failure::invalid_source;
                         return select(init->converted_constant());
@@ -406,7 +420,7 @@ namespace mamba::detail {
                     if (!var || !var->read_only) throw failure::dynamic;
                     const auto& decl = std::get<variable_declaration>(file.syntax.tree[var->declaration].value);
                     if (decl.iteration_parameter) throw failure::dynamic;
-                    if (!decl.requires_constant && var->type && context.declarations.has_mutable_fields(*var->type)) throw failure::dynamic;
+                    if (!decl.requires_constant && var->type && mutable_contents(context.declarations, *var->type)) throw failure::dynamic;
                     // A reference can precede evaluation of the defining file.
                     // Never replay a run-time initializer in the caller's frame.
                     const auto& init = *file.expression_for(decl.initializer);
@@ -439,6 +453,13 @@ namespace mamba::detail {
                         return operand;
                     }
                     if (!bound.operation) throw failure::dynamic;
+                    if (bound.operation->operand_type == type_symbol::exception_type) {
+                        const auto value = thrown_value(type_symbol::exception_type, operand);
+                        if (op->operation == token_kind::dot)
+                            return std::make_shared<const std::string>(exception_text(context, value, static_cast<exception_property>(bound.operation->field_index)));
+                        if (is_enum_type(bound.operation->exception_enum))
+                            return (value.type == bound.operation->exception_enum) != (op->cast == cast_kind::negated_test);
+                    }
                     auto result = unary(*bound.operation, operand);
                     if (!known(result)) throw failure::operation;
                     return result;
@@ -454,6 +475,10 @@ namespace mamba::detail {
                     if (op->operation == token_kind::coalesce) {
                         const auto take = needs_fallback(left);
                         if (!take) throw failure::dynamic;
+                        if (bound.type == type_symbol::void_type) {
+                            if (*take) expression(file, op->right, locals, depth + 1);
+                            return {};
+                        }
                         if (*take) return expression(file, op->right, locals, depth + 1);
                         if (bound.operation && bound.operation->operand_type == bound.type) return left;
                         return binary(op->operation, left, {});
@@ -461,6 +486,12 @@ namespace mamba::detail {
                     if (op->operation == token_kind::double_ampersand && !std::get<bool>(left)) return false;
                     if (op->operation == token_kind::double_pipe && std::get<bool>(left)) return true;
                     const auto right = expression(file, op->right, locals, depth + 1);
+                    if (bound.operation && bound.operation->operand_type == type_symbol::exception_type &&
+                        (op->operation == token_kind::double_equals || op->operation == token_kind::bang_equals)) {
+                        const auto a = thrown_value(file.expression_for(op->left)->type, left);
+                        const auto b = thrown_value(file.expression_for(op->right)->type, right);
+                        return (a == b) != (op->operation == token_kind::bang_equals);
+                    }
                     auto result = binary(op->operation, left, right);
                     if (trace && op->expanded_fold && trace->size() < 128)
                         trace->push_back({ fold_step{ file.source.scope.file_index, node, left, right }, result });
@@ -477,10 +508,10 @@ namespace mamba::detail {
                     const auto& access = file.expression_for(storage)->operation;
                     if (access && is_struct_pointer(access->operand_type)) throw failure::dynamic;
                     const bool field = access && (is_machine_record(access->operand_type) || is_struct_type(access->operand_type));
+                    auto next = expression(file, assign->value, locals, depth + 1);
                     auto before = field ? fold_unary(*access, locals.at(id.index)) : locals.at(id.index);
                     if (bits && bits->operation == token_kind::open_bracket)
                         before = fold_integer_cast(before, bits->result_type, bits->bit_offset);
-                    auto next = expression(file, assign->value, locals, depth + 1);
                     if (bound.operation) next = binary(bound.operation->operation, before, next);
                     // Merge after evaluating the RHS, which can change adjacent bits or fields.
                     auto& local = locals.at(id.index);
@@ -545,7 +576,7 @@ namespace mamba::detail {
                                 if (local.type == type_symbol::reflection) continue;
                                 if (local.borrowed_field) throw failure::dynamic;
                                 if (std::holds_alternative<caught_value>(file.syntax.tree[var->initializer].value)) {
-                                    locals[file.symbol_for(node)->index] = caught.value().ordinal;
+                                    locals[file.symbol_for(node)->index] = file.expression_for(var->initializer)->type == type_symbol::exception_type ? code(*caught) : caught.value().ordinal;
                                 } else {
                                     locals[file.symbol_for(node)->index] = expression(file, var->initializer, locals, depth);
                                 }
@@ -567,7 +598,7 @@ namespace mamba::detail {
                             current = std::get<bool>(condition) ? branch->if_true : branch->if_false;
                         } else if (const auto* raised = std::get_if<throw_terminator>(&block.terminator)) {
                             auto payload = expression(file, raised->expression, locals, depth);
-                            throw exception_value{ file.expression_for(raised->expression)->type, std::get<std::int32_t>(payload) };
+                            throw thrown_value(file.expression_for(raised->expression)->type, payload);
                         } else if (const auto* exit = std::get_if<return_terminator>(&block.terminator)) {
                             const auto& ret = std::get<return_statement>(file.syntax.tree[exit->statement].value);
                             auto answer = ret.expression ? expression(file, *ret.expression, locals, depth) : constant_value{};
@@ -598,9 +629,9 @@ namespace mamba::detail {
             }
 
         public:
-            interpreter(const compilation_context& context, const std::vector<bool>& valid, bool during_binding = false,
-                        std::vector<evaluation_step>* trace = nullptr) :
-                context(context), valid(&valid), during_binding(during_binding), trace(trace) {}
+            explicit interpreter(const compilation_context& context) : context(context), during_binding(true) {}
+            interpreter(const compilation_context& context, const std::vector<bool>& valid, std::vector<evaluation_step>* trace) :
+                context(context), valid(&valid), trace(trace) {}
             interpreter(const compilation_context& context, const machine_expansion& expansion) : context(context), expansion(&expansion) {}
             interpreter(const compilation_context& context, type_symbol result_class, dependency_map& dependencies) :
                 context(context), result_class(result_class), dependencies(&dependencies) {}
@@ -656,7 +687,7 @@ namespace mamba::detail {
                 try {
                     std::vector<evaluation_step> steps;
                     const bool trace = context.trace_evaluation && trace_budget && &result == &file.evaluated;
-                    auto value = interpreter(context, valid, false, trace ? &steps : nullptr)
+                    auto value = interpreter(context, valid, trace ? &steps : nullptr)
                         .evaluate(function_body(file, result), node, parameters);
                     if (!steps.empty()) record_steps(file, node, std::move(steps));
                     if (!bound) return; // A constexpr block has no run-time value.
@@ -929,7 +960,7 @@ namespace mamba::detail {
                         const auto* var = std::get_if<variable_symbol>(&context[*id].value);
                         if (!var || !var->read_only || var->borrowed_field) continue;
                         const auto& decl = std::get<variable_declaration>(owner.syntax.tree[var->declaration].value);
-                        if (decl.iteration_parameter || (record && !decl.requires_constant)) continue;
+                        if (decl.iteration_parameter || (!decl.requires_constant && (record || (var->type && mutable_contents(context.declarations, *var->type))))) continue;
                         const auto* init = local ? file.expression_for(decl.initializer) : owner.expression_for(decl.initializer);
                         if (!init || !known(init->constant)) continue;
                         if (!local && init->type != array_of(type_symbol::register_value)) continue;
@@ -1131,10 +1162,8 @@ namespace mamba::detail {
     }
 
     constant_value probe_constant(const compilation_context& context, const compilation_unit_result& file, node_id node) {
-        std::vector<bool> valid;
-        for (const auto& unit : context.files) valid.push_back(valid_source(unit));
         try {
-            return interpreter(context, valid, true).evaluate(file, node, {});
+            return interpreter(context).evaluate(file, node, {});
         } catch (failure) {
             return {};
         } catch (const evaluation_error&) {
@@ -1161,7 +1190,7 @@ namespace mamba::detail {
         check_view_lifetimes(context);
     }
 
-    void evaluate_constants(compilation_context& context, const analysis_functions& functions, incremental_analysis& cache, std::optional<std::size_t>& changed) {
+    void evaluate_constants(compilation_context& context, const analysis_functions& functions, incremental_analysis& cache, std::optional<std::size_t>& changed, bool reuse_allocations) {
         cache.constants.update(context, changed, [&](auto local) {
             if (local) {
                 for (std::size_t i = 0; i < context.files.size(); ++i) {
@@ -1179,7 +1208,7 @@ namespace mamba::detail {
             // Replay evaluation and return diagnostics in their original order.
             finish_control_flow(context, functions, local ? 1 : 0, local);
         });
-        infer_allocations(context, functions.allocations);
+        if (!changed || !reuse_allocations) infer_allocations(context, functions.allocations);
         check_memory(context, cache, changed);
         // Constant evaluation can change the set of flows checked for a
         // view even when the function declaration itself was not rebound.

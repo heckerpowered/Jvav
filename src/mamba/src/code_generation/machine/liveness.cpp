@@ -36,8 +36,9 @@ namespace mamba::machine {
                 } else if (std::holds_alternative<name_expression>(syntax) || std::holds_alternative<qualified_name_expression>(syntax)) {
                     // An immutable array already has a stable home for its entire scope.
                     if (bound && (is_array_type(bound->type) || is_fixed_array(bound->type))) return;
-                    const auto id = file.symbol_for(node).value().index;
-                    if (!written.contains(id)) incoming.insert(id);
+                    // A qualified enum case does not read a local variable.
+                    const auto id = file.symbol_for(node);
+                    if (id && !written.contains(id->index)) incoming.insert(id->index);
                 } else if (const auto* selection = std::get_if<match_statement>(&syntax)) {
                     auto scan = [&](auto& definitions, node_id child) {
                         block_access{ context, file, incoming, definitions, addressed }.visit(child);
@@ -61,9 +62,9 @@ namespace mamba::machine {
                     const auto id = file.symbol_for(assignment->target);
                     const auto& access = file.expression_for(assignment->target)->operation;
                     const bool field = access && access->operation == token_kind::dot;
+                    visit(assignment->value);
                     if (field) address_of(assignment->target);
                     else if (!id || assignment->operation != token_kind::equals) visit(assignment->target);
-                    visit(assignment->value);
                     if (id && !field) written.insert(id->index);
                 } else if (const auto it = file.source.instruction_calls.find(node.index); it != file.source.instruction_calls.end()) {
                     const auto& call = it->second;
@@ -78,7 +79,7 @@ namespace mamba::machine {
                 } else if (const auto* call = std::get_if<call_expression>(&syntax)) {
                     if (const auto it = file.source.indirect_calls.find(node.index); it != file.source.indirect_calls.end()) {
                         const auto binding = it->second.binding;
-                        if (binding && !written.contains(binding->index)) incoming.insert(binding->index);
+                        if (binding && !file.constant_argument(*binding) && !written.contains(binding->index)) incoming.insert(binding->index);
                     }
                     const auto callee = file.symbol_for(node);
                     const auto* signature = callee ? std::get_if<function_symbol>(&context[*callee].value) : nullptr;

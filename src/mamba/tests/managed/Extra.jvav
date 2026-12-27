@@ -20,6 +20,18 @@ fun scale_by(value: int, constexpr bits: int): int {
 }
 
 fun wrap_byte(value: uint8): uint8 { return value + 1 }
+fun invert_byte(value: byte): byte { return ~value }
+
+fun shared_bytes(n: int): int {
+    val data = byte[](n)
+    if (data.length == 0) return 0
+    val alias = data
+    if (alias[0] != 0) return -1
+    alias[0] = 255
+    data[0] += 2
+    return alias[0] as int
+}
+
 fun extend(value: int8): int64 { return value }
 fun unsigned_half(value: uint64): uint64 { return value / 2 }
 fun complement(value: bitint(13)): bitint(13) { return ~value }

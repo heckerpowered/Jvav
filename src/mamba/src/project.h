@@ -58,7 +58,7 @@ namespace mamba {
         std::string product;
 
         std::string machine() const {
-            if (managed) return *managed == managed_target::jvm ? "jvm" : "msil";
+            if (managed) return std::string(target_name(*managed));
             return native.name();
         }
 
@@ -68,6 +68,7 @@ namespace mamba {
             if (managed) {
                 if (*managed == managed_target::jvm) result |= 1u << 0;
                 if (*managed == managed_target::dotnet) result |= 1u << 1;
+                if (*managed == managed_target::wasm) result |= 1u << 12;
                 return result;
             }
             if (native.os == "windows") result |= 1u << 2;

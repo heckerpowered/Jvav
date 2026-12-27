@@ -8,7 +8,7 @@ namespace mamba::cpp {
     // template argument text from a Jvav document into the adapter.
     const std::map<std::string, std::string> scalar_types{
         {"int", "int"}, {"uint32", "std::uint32_t"}, {"int64", "std::int64_t"}, {"uint64", "std::uint64_t"},
-        {"int8", "std::int8_t"}, {"uint8", "std::uint8_t"}, {"int16", "std::int16_t"}, {"uint16", "std::uint16_t"},
+        {"int8", "std::int8_t"}, {"uint8", "std::uint8_t"}, {"byte", "std::uint8_t"}, {"int16", "std::int16_t"}, {"uint16", "std::uint16_t"},
         {"usize", "std::size_t"}, {"char", "char"}, {"float", "float"}, {"double", "double"}, {"bool", "bool"}, {"string", "std::string"}
     };
 
@@ -72,10 +72,10 @@ struct _cpp_type<T> { val marker: int }
 
 )jvav";
 
-        const char* text_output = R"jvav(extern "C" unsafe fun jvav_cpp_text_free(data: uint8*)
-private fun _cpp_string(data: uint8*, length: usize): string {
+        const char* text_output = R"jvav(extern "C" unsafe fun jvav_cpp_text_free(data: byte*)
+private fun _cpp_string(data: byte*, length: usize): string {
     unsafe {
-        if (!is_valid_utf8(span<view uint8>(data, length))) {
+        if (!is_valid_utf8(span<view byte>(data, length))) {
             jvav_cpp_text_free(data)
             throw cpp_error.other
         }
@@ -221,7 +221,7 @@ template<class F> int jvav_cpp_try(F run) noexcept {
                         }
                         const auto buffer = "_bytes" + std::to_string(i);
                         buffers += "    val " + buffer + " = _cpp_bytes(" + param.name + ")\n";
-                        append(extern_args, arg + ": uint8*, " + arg + "_size: usize");
+                        append(extern_args, arg + ": byte*, " + arg + "_size: usize");
                         append(wrapper, "const std::uint8_t* " + arg + ", std::size_t " + arg + "_size");
                         append(call, buffer + ".bytes.data, " + buffer + ".bytes.length");
                         args.push_back("std::string(reinterpret_cast<const char*>(" + arg + "), " + arg + "_size)");
@@ -239,7 +239,7 @@ template<class F> int jvav_cpp_try(F run) noexcept {
                         helpers += text_output;
                         adapter += text_copy;
                     }
-                    append(extern_args, "_out: uint8**, _length: usize*");
+                    append(extern_args, "_out: byte**, _length: usize*");
                     append(wrapper, "std::uint8_t** out, std::size_t* size");
                     append(call, "&_result, &_length");
                 } else if (result != "void") {
@@ -277,7 +277,7 @@ template<class F> int jvav_cpp_try(F run) noexcept {
                 }
                 body += " {\n" + buffers;
                 if (object_result) body += "    var _result: void* = null\n";
-                else if (result == "string") body += "    var _result: uint8* = null\n    var _length: usize = 0\n";
+                else if (result == "string") body += "    var _result: byte* = null\n    var _length: usize = 0\n";
                 else if (result != "void") body += "    var _result: " + storage + " = 0\n";
                 body += "    unsafe {\n        _cpp_check(" + symbol + "(" + call + "))\n";
                 if (object_result) body += "        return " + result + "(jvav_cpp_region(_result, _" + destroy + "), _result)\n";
@@ -366,7 +366,7 @@ extern "C" int jvav_cpp_stream_endl(int channel) noexcept {
     return jvav_cpp_try([&]{ jvav_cpp_stream(channel) << std::endl; });
 }
 )cpp";
-            source += R"jvav(extern "C" unsafe fun jvav_cpp_stream_text(channel: int, data: uint8*, length: usize): int
+            source += R"jvav(extern "C" unsafe fun jvav_cpp_stream_text(channel: int, data: byte*, length: usize): int
 extern "C" unsafe fun jvav_cpp_stream_endl(channel: int): int
 struct stream_endl { val marker: int }
 constexpr val endl: stream_endl = stream_endl(0)
@@ -375,8 +375,8 @@ fun _cpp_insert(stream: ostream, value: stream_endl): ostream {
     return stream
 }
 fun _cpp_insert(stream: ostream, value: string_view): ostream {
-    var buffer: uint8[256] = {}
-    val bytes = span<uint8>(buffer)
+    var buffer: byte[256] = {}
+    val bytes = span<byte>(buffer)
     var index: usize = 0
     while (index < value.size()) {
         var n: usize = 0

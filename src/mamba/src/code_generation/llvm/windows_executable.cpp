@@ -35,7 +35,7 @@ namespace mamba::codegen {
         }
     }
 
-    void append_windows_inputs(std::vector<std::string>& command, const fs::path& directory, const llvm::Triple& target, std::span<const std::string> libraries, bool driver) {
+    void append_windows_inputs(std::vector<std::string>& command, const fs::path& directory, const llvm::Triple& target, std::span<const std::string> libraries, bool driver, std::string_view subsystem) {
         const bool arm = target.isAArch64();
         const auto machine = arm ? llvm::COFF::IMAGE_FILE_MACHINE_ARM64 : llvm::COFF::IMAGE_FILE_MACHINE_AMD64;
         command.insert(command.end(), {arm ? "/machine:arm64" : "/machine:x64", "/nodefaultlib", "/opt:ref", "/opt:icf"});
@@ -44,7 +44,7 @@ namespace mamba::codegen {
             // LLD defaults to /tsaware even for drivers. Windows can reject such images with ERROR_INVALID_ADDRESS.
             command.insert(command.end(), {"/driver", "/subsystem:native", "/entry:DriverEntry", "/tsaware:no", "/fixed:no", "/dynamicbase", "/nxcompat", "/release"});
         } else {
-            command.insert(command.end(), {"/subsystem:console", "/entry:.jvav.entry"});
+            command.insert(command.end(), {subsystem == "windows" ? "/subsystem:windows" : "/subsystem:console", "/entry:.jvav.entry"});
             requested = {"KERNEL32.DLL", "KERNELBASE.DLL", "USER32.DLL", "NTDLL.DLL", "WS2_32.DLL", "BCRYPT.DLL", "SHELL32.DLL"};
         }
         for (const auto& library : libraries)

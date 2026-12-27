@@ -1,6 +1,7 @@
 #pragma once
 
 #include <code_analysis/binding/field_relations.h>
+#include <code_analysis/binding/exceptions.h>
 
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Module.h>
@@ -23,6 +24,7 @@ namespace mamba::codegen {
         std::optional<std::span<const symbol_id>> tests{};
         std::span<const std::string> runtime_libraries{};
         bool preserve_sections = false;
+        bool hosted = false;
         std::span<const detail::field_relations> relations{};
         exception_breakpoints exceptions = exception_breakpoints::none;
     };
@@ -66,7 +68,7 @@ namespace mamba::codegen {
         const detail::field_relations* relations = nullptr;
         addresses locals;
         std::vector<symbol_id> local_references;
-        friend void emit_resumable(llvm::Function&, const compilation_context&, symbol_id, function_body, const control_flow_graph&, const addresses&, const native_assembly&, debug_info*);
+        friend void emit_resumable(llvm::Function&, const compilation_context&, symbol_id, function_body, const control_flow_graph&, const addresses&, const native_assembly&, debug_info*, bool);
         llvm::Value* read_record_result(type_symbol type, llvm::Value* owner, llvm::Value* destination, value_transfer operation);
         llvm::Value* result_slot = nullptr;
         llvm::Value* yield_slot = nullptr;
@@ -77,6 +79,7 @@ namespace mamba::codegen {
         llvm::Constant* type_descriptor(type_symbol type);
         void set_dispatch(type_symbol type, llvm::Value* object);
         llvm::Value* virtual_target(symbol_id method, llvm::Value* receiver);
+        llvm::Value* emit_allocation(llvm::StringRef operation, llvm::ArrayRef<llvm::Value*> arguments, llvm::ArrayRef<llvm::Value*> operands = {});
         llvm::Value* allocate_class(type_symbol type);
         llvm::Value* construct_class(type_symbol type);
         void initialize_base(node_id node, const call_expression& call);
@@ -167,6 +170,18 @@ namespace mamba::codegen {
         void hold_operand(llvm::Value* value);
         void abandon_operands(std::size_t& live, std::size_t& owners, std::size_t keep, std::size_t keep_owners);
         void abandon_operands(std::size_t keep = 0, std::size_t keep_owners = 0);
+        // A compound write can lower to a getter, a binary call and a setter.
+        // Keep its source live while the target is being evaluated.
+        struct assignment_input {
+            node_id node{};
+            llvm::Value* value = nullptr;
+            llvm::Value* guard = nullptr;
+            llvm::Value* active = nullptr;
+        };
+        assignment_input prepare_input(node_id expression, bool compound, bool move = false);
+        llvm::Value* take_input(assignment_input& input);
+        assignment_input* current_input = nullptr;
+
         // Getter operands are the already evaluated prefix of its setter.
         struct index_access {
             node_id getter;
@@ -202,6 +217,7 @@ namespace mamba::codegen {
         llvm::Value* emit_value(node_id node, const bound_expression& bound, llvm::Value* destination = nullptr);
         using array_values = std::unordered_map<const array_value*, llvm::Value*>;
         llvm::Value* emit_constant(const constant_value& value, type_symbol type, array_values& emitted);
+        llvm::Value* emit_exception_text(llvm::Value* status, exception_property property);
         llvm::Value* emit_text_literal(const std::string& bytes, type_symbol type);
         llvm::Value* as_text_view(llvm::Value* value);
         // Only owning temporaries borrowed during the current full expression.
@@ -265,6 +281,7 @@ namespace mamba::codegen {
         llvm::Value* emit_checked_result(type_symbol target, llvm::Value* matches, const std::function<llvm::Value*()>& convert);
         llvm::Value* copy_reference_result(type_symbol type, llvm::Value* source, llvm::Value* destination);
         llvm::Value* emit_fallback(const binary_expression& binary, llvm::Value* left, llvm::Value* destination);
+        void emit_discarded_fallback(const binary_expression& binary);
         llvm::Value* emit_short_circuit(const binary_expression& binary, llvm::Value* left);
         llvm::Value* emit_integer_division(bound_operator operation, llvm::Value* left, llvm::Value* right);
         llvm::Value* emit_shift(bound_operator operation, llvm::Value* left, llvm::Value* right);

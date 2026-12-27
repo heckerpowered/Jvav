@@ -10,6 +10,14 @@ include(FetchContent)
 
 set(BOOST_PROCESS_USE_STD_FS ON)
 set(BOOST_INCLUDE_LIBRARIES beast dll charconv crc hash2 json multiprecision nowide process uuid)
+if(EMSCRIPTEN)
+    # Mamba encodes type identities in a 64-bit word. Keep that layout in
+    # clang, then lower the compiler's linear memory to wasm32 at link time.
+    add_compile_options(-sMEMORY64=2 -fwasm-exceptions)
+    add_link_options(-sMEMORY64=2 -fwasm-exceptions)
+    set(BOOST_INCLUDE_LIBRARIES charconv json multiprecision nowide uuid)
+    set(BOOST_UUID_LINK_LIBATOMIC OFF)
+endif()
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 FetchContent_Declare(
@@ -20,6 +28,10 @@ FetchContent_Declare(
 )
 
 FetchContent_MakeAvailable(Boost)
+if(EMSCRIPTEN)
+    # Boost.Container otherwise selects its Win32 mutex implementation.
+    target_compile_definitions(boost_container PRIVATE BOOST_HAS_THREADS BOOST_HAS_PTHREADS)
+endif()
 if(WIN32)
     # CMake already links the built target. Boost's auto-link names a different archive.
     target_compile_definitions(boost_process INTERFACE BOOST_PROCESS_NO_LIB)
@@ -36,6 +48,10 @@ endif()
 
 add_subdirectory(src/mamba)
 add_subdirectory(src/lsp)
+if(EMSCRIPTEN)
+    target_link_libraries(mamba_web PRIVATE lsp_analysis)
+    return()
+endif()
 add_subdirectory(src/toolchain)
 add_subdirectory(src/helicopter)
 add_subdirectory(src/lakers)

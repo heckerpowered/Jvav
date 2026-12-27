@@ -1094,3 +1094,43 @@ fun main(): int {
     return 42
 }
 """, status=42)
+
+    run(r"""
+var drops = 0
+class payload(val number: int) {
+    ~payload() { drops += 1 }
+}
+struct pair(val left: payload, val right: payload, val level: int)
+class source {
+    mut var item = pair(payload(17), payload(23), 2)
+}
+fun change(input: source) { input.item = pair(payload(28), payload(34), 1) }
+forceinline fun inspect(value: pair, threshold: int, input: source): int {
+    val score = value.level > 1 ? value.level + 1 : value.level
+    if (score < threshold) return 0
+    change(input)
+    return value.left.number + value.right.number
+}
+fun replace(input: source): bool {
+    input.item = pair(payload(4), payload(5), 3)
+    return drops != 2
+}
+forceinline fun guarded(value: pair, input: source): int {
+    if (replace(input)) return -1
+    return value.left.number + value.right.number
+}
+fun exercise(): int {
+    val input = source()
+    for (var i = 0; i < 128; i += 1) {
+        if (inspect(input.item, 4, input) != 0 || drops != 0) return 1
+    }
+    if (inspect(input.item, 3, input) != 40 || drops != 2) return 2
+    if (guarded(input.item, input) != 62 || drops != 4) return 3
+    return 0
+}
+fun main(): int {
+    val status = exercise()
+    if (status != 0) return status
+    return drops == 6 ? 0 : 4
+}
+""")

@@ -2,6 +2,7 @@
 
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace mamba::codegen {
     // An image name identifies an import. An explicit .lib may instead
@@ -25,11 +26,23 @@ namespace mamba::codegen {
         return "/DEFAULTLIB:" + coff_library_name(name);
     }
 
+    inline std::string_view macho_framework_name(std::string_view name) {
+        constexpr std::string_view suffix = ".framework";
+        return name.ends_with(suffix) ? name.substr(0, name.size() - suffix.size()) : std::string_view{};
+    }
+
     inline std::string macho_library_option(std::string_view name) {
         const auto dot = name.rfind('.');
         if (name.starts_with("lib") && dot > 3 && (name.ends_with(".dylib") || name.ends_with(".a")))
             name = name.substr(3, dot - 3);
         return std::string("-l").append(name);
+    }
+
+    // One LC_LINKER_OPTION contains all arguments of a single request.
+    inline std::vector<std::string> macho_linker_arguments(std::string_view name) {
+        if (const auto framework = macho_framework_name(name); !framework.empty())
+            return { "-framework", std::string(framework) };
+        return { macho_library_option(name) };
     }
 
     // GNU linkers that ignore .deplibs need an explicit driver argument.

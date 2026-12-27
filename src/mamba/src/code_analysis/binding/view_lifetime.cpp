@@ -1,4 +1,5 @@
 #include <code_analysis/binding/evaluation.h>
+#include <code_analysis/binding/exceptions.h>
 #include <code_analysis/binding/match.h>
 #include <messages.h>
 
@@ -562,7 +563,7 @@ namespace mamba::detail {
                             result.merge(evaluate(branch, handler.body));
                             merge(values, branch);
                         }
-                        if (attempt->kind == try_kind::value && std::ranges::none_of(attempt->handlers, [](const auto& arm) { return !arm.pattern; }))
+                        if (attempt->kind == try_kind::value && std::ranges::none_of(attempt->handlers, [&](const auto& arm) { return catches_all(file.source, arm.pattern); }))
                             record_exception(*failed);
                     }
                 } else if (const auto* unary = std::get_if<unary_expression>(&syntax)) {
@@ -595,7 +596,7 @@ namespace mamba::detail {
                     const auto& block = scope.graph.blocks[index];
                     auto values = *scope.entries[index];
                     transfer(block, values);
-                    if (exceptional && std::ranges::none_of(block.handlers, [](const auto& arm) { return !arm.pattern; })) {
+                    if (exceptional && std::ranges::none_of(block.handlers, [&](const auto& arm) { return catches_all(file.source, arm.pattern); })) {
                         if (scope.failures) merge(*scope.failures, *exceptional);
                         else scope.failures = *exceptional;
                     }

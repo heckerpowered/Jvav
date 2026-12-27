@@ -111,7 +111,7 @@ namespace mamba::detail {
         // Labels are local to one uninterrupted run of statements. Collect
         // definitions first so both the editor and compiler accept forward jumps.
         auto invalid = [&](const assembly_instruction& op) {
-            output.syntax_diagnostics.push_back({ op.span, output.language(msg::instruction_label) });
+            output.syntax_diagnostics.push_back(output.diagnostic(op.span, msg::instruction_label));
         };
         std::set<std::string_view> labels;
         for (const auto& op : code.instructions) {

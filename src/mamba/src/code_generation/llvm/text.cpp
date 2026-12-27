@@ -1,6 +1,7 @@
 #include <code_generation/llvm/emitter.h>
 
 #include <llvm/IR/Constants.h>
+#include <map>
 
 namespace mamba::codegen {
     llvm::Value* function_emitter::emit_text_literal(const std::string& bytes, type_symbol type) {
@@ -25,6 +26,38 @@ namespace mamba::codegen {
                                                 llvm::GlobalValue::PrivateLinkage, header, ".string");
         object->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
         return object;
+    }
+
+    llvm::Value* function_emitter::emit_exception_text(llvm::Value* status, exception_property property) {
+        // Generate only the requested projection. The linker can merge identical
+        // lookups, and catching or forwarding a status needs no name data.
+        const auto name = ".jvav.exception.text." + std::to_string(static_cast<unsigned>(property));
+        auto* lookup = module.getFunction(name);
+        if (!lookup) {
+            llvm::IRBuilderBase::InsertPointGuard guard(builder);
+            auto& context = module.getContext();
+            auto* signature = llvm::FunctionType::get(builder.getPtrTy(), { builder.getInt32Ty() }, false);
+            lookup = llvm::Function::Create(signature, llvm::GlobalValue::LinkOnceODRLinkage, name, module);
+            lookup->addFnAttr(llvm::Attribute::NoUnwind);
+            builder.SetCurrentDebugLocation({});
+            builder.SetInsertPoint(llvm::BasicBlock::Create(context, "entry", lookup));
+            auto* unknown = llvm::BasicBlock::Create(context, "unknown", lookup);
+            auto* dispatch = builder.CreateSwitch(lookup->getArg(0), unknown);
+            builder.SetInsertPoint(unknown);
+            builder.CreateRet(llvm::ConstantPointerNull::get(builder.getPtrTy()));
+            std::map<std::string, llvm::BasicBlock*> labels;
+            for_each_exception(compilation, [&](exception_value value) {
+                const auto text = exception_text(compilation, value, property);
+                auto& label = labels[text];
+                if (!label) {
+                    label = llvm::BasicBlock::Create(context, "name", lookup);
+                    builder.SetInsertPoint(label);
+                    builder.CreateRet(emit_text_literal(text, type_symbol::string));
+                }
+                dispatch->addCase(builder.getInt32(exception_code(compilation, value)), label);
+            });
+        }
+        return builder.CreateCall(lookup, { status });
     }
 
     llvm::Value* function_emitter::as_text_view(llvm::Value* value) {
@@ -95,8 +128,7 @@ namespace mamba::codegen {
         auto* bytes = builder.CreateExtractValue(view, 1);
         llvm::Value* value;
         if (op == text_construct) {
-            auto copy = module.getOrInsertFunction("std.detail.native.new_string", ptr, ptr, builder.getInt64Ty());
-            value = builder.CreateCall(copy, { data, builder.CreateZExtOrTrunc(bytes, builder.getInt64Ty()) });
+            value = emit_allocation("new_string", { data, builder.CreateZExtOrTrunc(bytes, builder.getInt64Ty()) });
         } else {
             // Slice receivers are converted to views during binding.
             const bool owns_receiver = op == text_boundary && input->getType()->isPointerTy();
@@ -121,24 +153,26 @@ namespace mamba::codegen {
     llvm::Value* function_emitter::emit_string_operation(token_kind operation, llvm::Value* left, llvm::Value* right) {
         auto* ptr = builder.getPtrTy();
         const bool join = operation == token_kind::plus;
-        auto* result_type = join ? static_cast<llvm::Type*>(ptr) : builder.getInt32Ty();
+        auto* result_type = builder.getInt32Ty();
         llvm::Value* result;
         if (left->getType()->isPointerTy() && right->getType()->isPointerTy()) {
-            auto helper = module.getOrInsertFunction(join ? "std.detail.native.concat" : "std.detail.native.equal", result_type, ptr, ptr);
+            if (join) return emit_allocation("concat", { left, right }, { left, right });
+            auto helper = module.getOrInsertFunction("std.detail.native.equal", result_type, ptr, ptr);
             result = builder.CreateCall(helper, { left, right });
         } else {
             auto* word = builder.getIntNTy(integer_width(usize_type));
             auto* a = as_text_view(left);
             auto* b = as_text_view(right);
-            auto helper = module.getOrInsertFunction(join ? "std.detail.native.join" : "std.detail.native.equal_bytes", result_type, ptr, word, ptr, word);
-            result = builder.CreateCall(helper, {
+            llvm::Value* parts[] = {
                 builder.CreateExtractValue(a, 0), builder.CreateExtractValue(a, 1),
                 builder.CreateExtractValue(b, 0), builder.CreateExtractValue(b, 1)
-            });
+            };
+            if (join) return emit_allocation("join", parts, { left, right });
+            auto helper = module.getOrInsertFunction("std.detail.native.equal_bytes", result_type, ptr, word, ptr, word);
+            result = builder.CreateCall(helper, parts);
         }
         if (left->getType()->isPointerTy()) release(left);
         if (right->getType()->isPointerTy()) release(right);
-        if (join) return result;
         return builder.CreateICmpEQ(result, builder.getInt32(operation == token_kind::double_equals));
     }
 } // namespace mamba::codegen

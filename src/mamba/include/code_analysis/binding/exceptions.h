@@ -4,8 +4,7 @@
 #include <limits>
 
 namespace mamba {
-    // Built-in failures have no source enum or payload. Only an untyped
-    // handler (including try?) matches the reserved status.
+    // Built-in failures have no source enum or payload. Catch-all handlers match them.
     inline constexpr exception_value import_failure{ type_symbol::void_type, 0 };
     inline constexpr exception_value empty_optional{ type_symbol::void_type, 1 };
     inline constexpr exception_value bad_cast{ type_symbol::void_type, 2 };
@@ -18,9 +17,30 @@ namespace mamba {
         bool contains(std::int32_t code) const { return first <= code && code <= last; }
     };
 
+    inline bool catches_all(const compilation_unit_result& file, std::optional<node_id> pattern) {
+        if (!pattern) return true;
+        const auto* value = file.expression_for(*pattern);
+        return value && value->type == type_symbol::exception_type;
+    }
+
     exception_range exception_pattern(const compilation_context& context, const compilation_unit_result& file, std::optional<node_id> pattern);
     std::int32_t exception_code(const compilation_context& context, exception_value value);
     std::string exception_name(const compilation_context& context, exception_value value);
+
+    enum class exception_property { name, type_name, member_name };
+    std::string exception_text(const compilation_context& context, exception_value value, exception_property property);
+    std::optional<exception_value> decode_exception(const compilation_context& context, std::int32_t code);
+
+    template<class Visitor>
+    void for_each_exception(const compilation_context& context, Visitor visit) {
+        const auto& enums = context.declarations.enums;
+        for (std::size_t i = 0; i < enums.size(); ++i) {
+            const auto type = static_cast<type_symbol>(first_enum_type + i);
+            for (std::size_t j = 0; j < enums[i].members.size(); ++j)
+                visit(exception_value{ type, static_cast<std::int32_t>(j) });
+        }
+        for (auto value : { import_failure, empty_optional, bad_cast }) visit(value);
+    }
 
     namespace detail {
         // Effects of the operation itself, excluding evaluation of operands.

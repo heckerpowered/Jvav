@@ -5,11 +5,13 @@
 #include <memory>
 
 namespace mamba {
-    // Angle names retain their delimiters until the C++ search paths are
+    // Angle names retain their delimiters until the host search paths are
     // known. Quoted paths first resolve relative to the importing source.
-    bool imports_cpp_headers(std::string_view source);
-    std::vector<std::string> cpp_headers(std::span<const std::string> paths,
-        std::span<const std::string_view> sources, const language_pack& language);
+    bool imports_host_headers(std::string_view source);
+    std::vector<std::string> host_headers(std::span<const std::string> paths, std::span<const std::string_view> sources, const language_pack& language, std::string_view mode);
+    inline std::vector<std::string> cpp_headers(std::span<const std::string> paths, std::span<const std::string_view> sources, const language_pack& language) {
+        return host_headers(paths, sources, language, "cpp");
+    }
 
     std::vector<std::string> cpp_system_include_paths(const language_pack& language);
     struct compilation_context;

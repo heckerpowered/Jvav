@@ -453,7 +453,9 @@ namespace mamba::detail {
         std::vector<scan> scans;
         std::size_t entries = 0;
         for (auto* binding : files) {
-            if (!binding) continue;
+            // Only the requesting file reads this completion index. Calls in
+            // dependency templates resolve defaults directly via find_defaults.
+            if (!binding || binding->signatures_only) continue;
             const auto& file = binding->semantics.file;
             scans.push_back({ &binding->semantics, file.expressions.size(), file.symbols.size(), {} });
             entries += file.expressions.size() + file.symbols.size();
@@ -601,12 +603,7 @@ namespace mamba::detail {
         const auto& call = selected->call;
         if (caller.probing()) {
             const auto& signature = selected->signature;
-            if (!signature || signature->parameters.size() != call.arguments.size()) return {};
-            for (std::size_t i = 1; i < call.arguments.size(); ++i) {
-                if (call.uses_default(i)) continue;
-                const auto* value = caller.file.expression_for(call.arguments[i]);
-                if (!value || !conversion_to(value->type, signature->parameters[i].type)) return {};
-            }
+            if (!signature || signature->parameters.size() != call.arguments.size() || !accepts_probe_arguments(caller, call, origin.id, *signature, 1)) return {};
             lookup.probe.type = signature->result.type;
             lookup.probe.scalar = signature->result.scalar;
             return origin.id;

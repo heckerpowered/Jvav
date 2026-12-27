@@ -2,6 +2,10 @@
 
 #include <code_analysis/binding/expressions.h>
 
+namespace mamba {
+    struct declaration_index;
+}
+
 namespace mamba::detail {
     // Stable linkage names also delimit the overloadable subset of the grammar.
     constexpr std::string_view operator_name(token_kind op, std::size_t arity) {
@@ -61,6 +65,7 @@ namespace mamba::detail {
     }
 
     [[nodiscard]] std::optional<implicit_conversion> conversion_to(type_symbol from, type_symbol to) noexcept;
+    [[nodiscard]] std::optional<implicit_conversion> value_conversion(const declaration_index& types, type_symbol from, type_symbol to);
 
     [[nodiscard]] std::optional<bound_operator> bind_unary(token_kind operation, type_symbol operand) noexcept;
     [[nodiscard]] std::optional<bound_operator> bind_binary(token_kind operation, type_symbol left, type_symbol right) noexcept;

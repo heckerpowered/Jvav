@@ -1,6 +1,7 @@
 #include <code_analysis/binding/allocation.h>
 #include <code_generation/llvm/emitter.h>
 #include "async.h"
+#include "vector_storage.h"
 #include <code_analysis/binding/exceptions.h>
 #include <code_generation/llvm/debug_info.h>
 #include <code_generation/llvm/escape.h>
@@ -10,6 +11,7 @@
 #include <code_generation/source_error.h>
 #include <messages.h>
 
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
 #include <llvm/Config/llvm-config.h>
@@ -85,8 +87,8 @@ namespace mamba::codegen {
                 if (llvm::Triple(module.getTargetTriple()).isOSWindows())
                     object.setDLLStorageClass(llvm::GlobalValue::DLLExportStorageClass);
             }
-            // An address may refer to either an exported definition or a symbol
-            // provided by the script. Only the latter needs an external declaration.
+            // Symbols supplied by a native library or linker script need an
+            // external declaration. Reuse any declaration already in this module.
             for (auto& reference : llvm::make_early_inc_range(module.globals())) {
                 auto name = reference.getName();
                 if (!reference.isDeclaration() || !name.consume_front(".jvav.link_address.")) continue;
@@ -140,15 +142,46 @@ namespace mamba::codegen {
         void register_vector_operation(llvm::Function& function, const compilation_context& compilation, symbol_id id) {
             const auto& fn = std::get<function_symbol>(compilation[id].value);
             const auto& syntax = compilation.function_syntax(id);
+            // Only the bundled private writer is given a fresh, unpublished
+            // destination. Source and callback are allowed to alias each other.
+            if (function.getName().starts_with("std.collections.transform_slots$private") && function.arg_size() == 4 &&
+                function.getReturnType()->isVoidTy() && function.getArg(0)->getType()->isPointerTy() &&
+                function.getArg(1)->getType()->isIntegerTy() && function.getArg(2)->getType()->isPointerTy()) {
+                function.addParamAttr(0, llvm::Attribute::NoAlias);
+                return;
+            }
+            if (syntax.constructor != constructor_kind::none && function.arg_size() == 3 && is_class_type(fn.return_type)) {
+                const auto& cursor = compilation.declarations.native_definition(fn.return_type);
+                if ((cursor.name.starts_with("std.collections.vector_ref_cursor<") || cursor.name.starts_with("std.collections.vector_move_cursor<")) &&
+                    cursor.type_arguments.size() == 2 && !cursor.hierarchy() && is_integer(cursor.type_arguments[0].type) &&
+                    detail::uses_default_storage(compilation, cursor.type_arguments[1].type, cursor.type_arguments[0].type)) {
+                    if (cursor.name.starts_with("std.collections.vector_move_cursor<")) function.addFnAttr(llvm::Attribute::AlwaysInline);
+                    else function.addFnAttr("jvav.vector.cursor");
+                }
+            }
             const bool create = syntax.constructor != constructor_kind::none && fn.parameters.empty();
-            if (!create && (!syntax.has_receiver() || fn.parameters.size() != 2)) return;
+            if (!create && (!syntax.has_receiver() || fn.parameters.empty() || !function.arg_size() || !function.getArg(0)->getType()->isPointerTy())) return;
             auto type = create ? fn.return_type : std::get<parameter_symbol>(compilation[fn.parameters.front()].value).type;
             if (!is_class_type(type)) return;
             const auto& record = compilation.declarations.native_definition(type);
             if (!record.name.starts_with("std.collections.vector<") || record.type_arguments.size() != 2 || record.hierarchy()) return;
             const auto element = record.type_arguments[0].type;
             const auto pool = record.type_arguments[1].type;
-            if (!is_class_type(element) || !is_struct_type(pool)) return;
+            // Only the native allocator guarantees that a live primitive
+            // buffer occupies independent storage from its owning object.
+            if (!create && is_integer(element) && detail::uses_native_heap(compilation) && detail::uses_default_storage(compilation, pool, element)) {
+                for (std::size_t i = 0; i + 1 < record.fields.size(); ++i) {
+                    const auto& [name, field] = record.fields[i + 1];
+                    if (record.fields[i].first != "data" || name != "length" || field != usize_type) continue;
+                    function.addFnAttr(integer_vector_storage, std::to_string(i + class_header_fields));
+                    function.addFnAttr(integer_vector_width, std::to_string(integer_width(element)));
+                    break;
+                }
+                if (function.getName().starts_with("std.collections.vector$push_back$") || function.getName().starts_with("std.collections.vector$reserve$"))
+                    function.addParamAttr(0, llvm::Attribute::NoAlias);
+                return;
+            }
+            if ((!create && fn.parameters.size() != 2) || !is_class_type(element) || !is_struct_type(pool)) return;
             if (!detail::uses_default_storage(compilation, pool, element)) return;
             function.addFnAttr("jvav.vector.pool", std::to_string(static_cast<std::size_t>(pool)));
             if (create) function.addFnAttr("jvav.vector.empty");
@@ -164,6 +197,55 @@ namespace mamba::codegen {
                         function.addFnAttr("jvav.vector.append", std::to_string(i + class_header_fields));
                 }
             }
+        }
+
+        // For the bundled integer square root, leave constant evaluation,
+        // freestanding code and arbitrary-width integers on the integer path.
+        bool emit_integer_sqrt(llvm::Function& function, const compilation_context& compilation, symbol_id id) {
+            if (!function.getName().starts_with("std.math.isqrt$") || function.arg_size() != 1 ||
+                compilation.module(id.file_index) != "$std") return false;
+            const auto type = std::get<function_symbol>(compilation[id].value).return_type;
+            auto* arg = function.getArg(0);
+            if (!is_integer(type) || integer_width(type) > 64 || arg->getType() != function.getReturnType() ||
+                !arg->getType()->isIntegerTy(integer_width(type))) return false;
+
+            llvm::IRBuilder<> ir(llvm::BasicBlock::Create(function.getContext(), "entry", &function));
+            auto* width = integer_width(type) > 32 ? ir.getInt64Ty() : ir.getInt32Ty();
+            auto* zero = llvm::Constant::getNullValue(arg->getType());
+            auto* negative = is_unsigned_integer(type) ? ir.getFalse() : ir.CreateICmpSLT(arg, zero);
+            auto* value = ir.CreateZExtOrTrunc(ir.CreateSelect(negative, zero, arg), width);
+            auto* estimate = ir.CreateUnaryIntrinsic(llvm::Intrinsic::sqrt, ir.CreateUIToFP(value, ir.getDoubleTy()));
+            auto* root = ir.CreateFPToUI(estimate, width);
+            // Up to 32 bits, the distance of a non-square root to an integer
+            // exceeds 2^-17, far more than a binary64 ulp. Wider inputs can
+            // round across a boundary by one. Check both sides with integers
+            // and never interpret the wrapped square of 2^32 as zero.
+            if (width->isIntegerTy(64)) {
+                const auto too_large = [&](llvm::Value* candidate) {
+                    return ir.CreateOr(ir.CreateICmpUGT(candidate, ir.getInt64(UINT32_MAX)),
+                        ir.CreateICmpUGT(ir.CreateMul(candidate, candidate), value));
+                };
+                auto* next = ir.CreateAdd(root, ir.getInt64(1));
+                root = ir.CreateSelect(too_large(root), ir.CreateSub(root, ir.getInt64(1)), ir.CreateSelect(too_large(next), root, next));
+            }
+            ir.CreateRet(ir.CreateSelect(negative, llvm::Constant::getAllOnesValue(arg->getType()), ir.CreateTruncOrBitCast(root, arg->getType())));
+            return true;
+        }
+
+        // The original library source specifies which ranges may overlap.
+        // Only hosted builds may introduce a call to the platform byte routines.
+        bool emit_byte_operation(llvm::Function& function) {
+            const auto name = function.getName();
+            if (name != "std.memory.copy_bytes" && name != "std.memory.move_bytes" && name != "std.memory.fill_bytes") return false;
+            llvm::IRBuilder<> ir(llvm::BasicBlock::Create(function.getContext(), "entry", &function));
+            auto* dst = function.getArg(0);
+            auto* value = function.getArg(1);
+            auto* count = function.getArg(2);
+            if (name == "std.memory.fill_bytes") ir.CreateMemSet(dst, value, count, llvm::Align(1));
+            else if (name == "std.memory.move_bytes") ir.CreateMemMove(dst, llvm::Align(1), value, llvm::Align(1), count);
+            else ir.CreateMemCpy(dst, llvm::Align(1), value, llvm::Align(1), count);
+            ir.CreateRetVoid();
+            return true;
         }
 
         void emit_file(llvm::Module& module, const compilation_context& compilation, const native_assembly& assembly, std::size_t index, module_options options) {
@@ -214,7 +296,25 @@ namespace mamba::codegen {
                                 std::to_string(static_cast<std::size_t>(pool)));
                         }
                     }
-                    if (options.optimized && !debug && !file.text_library_source.empty()) register_text_consumer(function, compilation, id);
+                    if (options.hosted && options.optimized && !debug) {
+                        if (detail::is_builtin_byte_source(compilation, index) && emit_byte_operation(function)) continue;
+                        if (file.scope.name == "std.math" && emit_integer_sqrt(function, compilation, id)) continue;
+                    }
+                    if (options.optimized && !debug && !file.text_library_source.empty()) {
+                        // The native formatter terminates on exhaustion. Keep
+                        // the source implementation when its signature can throw.
+                        if (function.getName() == "std.format.format_int" && std::get<function_symbol>(compilation[id].value).is_noexcept() && !std::ranges::any_of(compilation.files, [&](const auto& unit) {
+                            return unit.scope.name == "std.format.integer" && compilation.module(unit.scope.file_index) != "$std";
+                        })) {
+                            llvm::IRBuilder<> builder(llvm::BasicBlock::Create(module.getContext(), "entry", &function));
+                            // Let constant radices specialize the digit count and writer together.
+                            function.addFnAttr(llvm::Attribute::AlwaysInline);
+                            auto callee = module.getOrInsertFunction("std.detail.native.integer_text", function.getFunctionType());
+                            builder.CreateRet(builder.CreateCall(callee, {function.getArg(0), function.getArg(1)}));
+                            continue;
+                        }
+                        register_text_consumer(function, compilation, id);
+                    }
                     // Keep compiler hooks alive until the per-file modules link.
                     const bool private_test = options.tests && declaration->contracts.file_private && std::ranges::contains(*options.tests, id);
                     if (file.main_cleanup == id || file.main_arguments == id || declaration->contracts.batch || private_test) function.setLinkage(llvm::GlobalValue::ExternalLinkage);
@@ -227,7 +327,7 @@ namespace mamba::codegen {
                         continue;
                     }
                     if (declaration->resumable()) {
-                        emit_resumable(function, compilation, id, body, graph, globals, assembly, debug.get());
+                        emit_resumable(function, compilation, id, body, graph, globals, assembly, debug.get(), options.optimized && options.debug_sources.empty());
                         continue;
                     }
                     if (debug) debug->begin_function(function, id, parameters, graph);
@@ -373,6 +473,14 @@ namespace mamba::codegen {
             auto* error = ir.CreateAlloca(ir.getInt32Ty());
             auto* task = signature.is_noexcept() ? ir.CreateCall(body) : ir.CreateCall(body, {error});
             auto* ptr = ir.getPtrTy();
+            if (compilation.allocation_error) {
+                auto* failed = llvm::BasicBlock::Create(context, "allocation.failed", entry);
+                auto* ready = llvm::BasicBlock::Create(context, "created", entry);
+                ir.CreateCondBr(ir.CreateIsNull(task), failed, ready);
+                ir.SetInsertPoint(failed);
+                emit_exception_exit(ir, compilation, signature.exceptions, error, ir.getInt32(0));
+                ir.SetInsertPoint(ready);
+            }
             ir.CreateCall(module.getOrInsertFunction("std.detail.native.async_run", ir.getVoidTy(), ptr), {task});
             auto* slot = ir.CreateCall(module.getOrInsertFunction("std.detail.native.async_error", ptr, ptr), {task});
             ir.CreateStore(ir.CreateLoad(ir.getInt32Ty(), slot), error);
@@ -539,8 +647,14 @@ namespace mamba::codegen {
             auto& context = module.getContext();
             auto* options = module.getOrInsertNamedMetadata(target.isOSBinFormatELF() ? "llvm.dependent-libraries" : "llvm.linker.options");
             for (const auto& library : libraries) {
-                const auto option = target.isOSBinFormatCOFF() ? coff_library_option(library)
-                    : target.isOSBinFormatMachO() ? macho_library_option(library) : library;
+                if (target.isOSBinFormatMachO()) {
+                    llvm::SmallVector<llvm::Metadata*, 2> arguments;
+                    for (const auto& arg : macho_linker_arguments(library))
+                        arguments.push_back(llvm::MDString::get(context, arg));
+                    options->addOperand(llvm::MDNode::get(context, arguments));
+                    continue;
+                }
+                const auto option = target.isOSBinFormatCOFF() ? coff_library_option(library) : library;
                 options->addOperand(llvm::MDNode::get(context, llvm::MDString::get(context, option)));
             }
         }
@@ -626,6 +740,10 @@ namespace mamba::codegen {
             emit_file(module, compilation, assembly, 0, options);
         } else if (!compilation.files.empty()) {
             emit_files_in_parallel(module, compilation, assembly, options);
+        }
+        if (options.optimized && options.debug_sources.empty()) {
+            fold_ready_results(module);
+            fold_local_coroutines(module);
         }
         // Compiler-generated calls, including private template instances,
         // can cross file boundaries. Internalize them after linking.

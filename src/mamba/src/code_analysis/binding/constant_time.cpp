@@ -93,7 +93,7 @@ namespace mamba::detail {
 
             bool byte_span(type_symbol type) const {
                 const auto pointer = context.declarations.span_pointer(type);
-                return pointer != type_symbol::error && pointee(pointer) == integer_type(8, true);
+                return pointer != type_symbol::error && is_byte_storage(pointee(pointer));
             }
 
             node_id ungroup(node_id node) const {

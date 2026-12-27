@@ -300,6 +300,8 @@ namespace mamba::managed {
                     case new_array:
                     case load_element:
                     case store_element: return array_operation(out, op, type);
+                    case allocate_bytes: case load_memory: case store_memory: case copy_memory: case element_address: case checked_address:
+                    case text_boundary: case text_slice: case load_text_unit: throw std::logic_error("unexpected UTF-8 access in JVM bytecode");
                     case array_length: return out.u1(0xbe);
                     case small_integer:
                         out.u1(0x10); out.u1(index); // bipush

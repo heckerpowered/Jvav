@@ -28,12 +28,19 @@ namespace mamba {
             const auto& item = context[id];
             if (!context.function_syntax(id).patterns.empty()) return context.template_key(id) + "$template";
             std::string name = item.name + "$overload";
+            const auto& declaration = context.function_syntax(id);
+            if (declaration.overloaded_operator == token_kind::index_get && declaration.has_receiver() && declaration.receiver_access != borrow_kind::none)
+                name += declaration.receiver_access == borrow_kind::mut ? "$mut_this" : "$view_this";
             for (const auto param : std::get<function_symbol>(item.value).parameters) {
                 const auto& symbol = context[param];
                 const auto& value = std::get<parameter_symbol>(symbol.value);
                 if (context.function_syntax(id).overloaded_operator != token_kind::bad_token && value.reference)
                     name += value.borrow == borrow_kind::mut ? "$mutref" : "$ref";
                 detail::append_overload_type(name, context.declarations, value.type);
+                // Distinct selectors can have identical erased argument types.
+                // Keep both candidates until the normal label matcher runs.
+                if (context.c_calls.objc_binding_file == id.file_index && context.function_syntax(id).owner.length)
+                    name += "$label$" + symbol.name;
             }
             if (context.function_syntax(id).overloaded_operator == token_kind::conversion_operator)
                 detail::append_overload_type(name, context.declarations, std::get<function_symbol>(item.value).return_type);
@@ -95,7 +102,7 @@ namespace mamba {
             if (diagnose_duplicates && (duplicate || context.declarations.types.contains(declaration.name))) {
                 auto& file = context.files[id.file_index];
                 const auto name = declaration.name.contains('$') ? declaration.name_span.text(source) : std::string_view(declaration.name);
-                binding_diagnostic issue{ declaration.name_span, file.syntax.language(msg::duplicate_declaration, name) };
+                auto issue = binding_diagnostic::at(declaration.name_span, file.syntax.language, msg::duplicate_declaration, name);
                 if (duplicate) issue.candidates.push_back(context.function_source(*duplicate));
                 file.binding_diagnostics.push_back(std::move(issue));
             }

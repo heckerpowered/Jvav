@@ -203,7 +203,7 @@ namespace mamba::codegen {
                 if (!libraries.empty()) throw std::invalid_argument(language(msg::uefi_entry));
                 command.insert(command.end(), {triple.isAArch64() ? "/machine:arm64" : "/machine:x64", "/subsystem:efi_application",
                     "/entry:.jvav.entry", "/nodefaultlib", "/opt:ref", "/opt:icf", "/fixed:no", "/base:0"});
-            } else append_windows_inputs(command, work.path, triple, libraries, driver);
+            } else append_windows_inputs(command, work.path, triple, libraries, driver, options.subsystem);
         } else if (triple.isOSUnknown() && triple.isOSBinFormatELF()) {
             if (!libraries.empty()) throw std::invalid_argument(language(msg::freestanding_entry));
             command = {"ld.lld", "-static", "--gc-sections", "-o", image.string(), input.string()};

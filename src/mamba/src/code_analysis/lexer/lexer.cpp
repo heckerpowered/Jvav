@@ -4,7 +4,10 @@
 
 #include <boost/charconv/from_chars.hpp>
 
+#include <boost/nowide/utf/utf.hpp>
+
 #include <array>
+#include <iterator>
 #include <charconv>
 #include <limits>
 #include <stdexcept>
@@ -23,7 +26,7 @@ namespace mamba {
 
         scanned_token scan_identifier_or_keyword(std::string_view input) noexcept;
         scanned_token scan_number(std::string_view input) noexcept;
-        scanned_token scan_string(std::string_view input) noexcept;
+        scanned_token scan_string(std::string_view input, bool raw = false) noexcept;
         scanned_token scan_punctuation(std::string_view input) noexcept;
 
         scanned_token scan_character(std::string_view input, std::size_t prefix) noexcept {
@@ -39,6 +42,11 @@ namespace mamba {
         scanned_token scan_token(std::string_view input) noexcept {
             const char first = input.front();
             if (first == '\'') return scan_character(input, 0);
+            if (first == 'r' && input.starts_with("r\"")) {
+                auto result = scan_string(input.substr(1), true);
+                ++result.length;
+                return result;
+            }
             if (first == 'c' && (input.starts_with("c\"") || input.starts_with("cu\"") || input.starts_with("cU\""))) {
                 const auto prefix = input[1] == '"' ? 1u : 2u;
                 auto result = scan_string(input.substr(prefix));
@@ -142,7 +150,9 @@ namespace mamba {
                     // ordinary lexer still tokenizes comparisons and templates.
                     const auto n = output.kinds.size();
                     if (input.front() == '<' && n >= 2 && output.kinds[n - 2] == import_keyword &&
-                        output.kinds.back() == identifier && source.bytes.substr(output.starts.back(), output.lengths.back()) == "cpp") {
+                        output.kinds.back() == identifier) {
+                        const auto mode = source.bytes.substr(output.starts.back(), output.lengths.back());
+                        if (mode != "cpp" && mode != "objc") break;
                         const auto end = input.find_first_of(">\r\n");
                         if (end == input.npos || input[end] != '>') break;
                         append_token(output, position, { string_literal, end + 1 });
@@ -155,7 +165,8 @@ namespace mamba {
                 if constexpr (directives_only) {
                     const auto kind = output.kinds.back();
                     if (kind != namespace_keyword && kind != import_keyword && kind != identifier &&
-                        kind != dot && kind != semicolon && kind != string_literal) break;
+                        kind != dot && kind != semicolon && kind != string_literal &&
+                        kind != open_bracket && kind != close_bracket && kind != open_parenthesis && kind != close_parenthesis) break;
                 }
                 position += item.length;
             }
@@ -174,7 +185,9 @@ namespace mamba {
             if (position == bytes.npos) break;
             const auto input = bytes.substr(position);
             if (input.front() == '"') {
-                position += scan_string(input).length;
+                const bool raw = position && bytes[position - 1] == 'r' &&
+                    (position == 1 || !is_identifier_byte(bytes[position - 2]));
+                position += scan_string(input, raw).length;
             } else if (input.front() == '\'') {
                 position += scan_character(input, 0).length;
             } else if (input.starts_with("//")) {
@@ -287,9 +300,8 @@ namespace mamba {
             if (input.starts_with("0b") || input.starts_with("0B")) {
                 return { 2, 2, lexical_error::invalid_binary };
             }
-            // A leading zero selects octal only when followed by an octal digit.
-            if (input.size() >= 2 && input[0] == '0' && input[1] >= '0' && input[1] <= '7') {
-                return { 8, 0, lexical_error::invalid_octal };
+            if (input.starts_with("0o") || input.starts_with("0O")) {
+                return { 8, 2, lexical_error::invalid_octal };
             }
             return { 10, 0, lexical_error::invalid_decimal };
         }
@@ -348,7 +360,7 @@ namespace mamba {
                 ? detail::scan_prefix(digits, detail::is_hexadecimal_digit)
                 : detail::scan_prefix(digits, detail::is_decimal_digit);
             const auto length = format.prefix_length + digit_count;
-            // Only an explicit binary or hexadecimal prefix rules out a decimal float.
+            // Only an explicit base prefix rules out a decimal float.
             const auto suffix = input.substr(length);
             if (!format.prefix_length && (decimal_point(suffix) || starts_exponent(suffix))) {
                 return scan_floating(input, length);
@@ -370,7 +382,7 @@ namespace mamba {
             return { value, length };
         }
 
-        scanned_token scan_string(std::string_view input) noexcept {
+        scanned_token scan_string(std::string_view input, bool raw) noexcept {
             auto kind = string_literal;
             std::size_t position = 1; // After the opening quote.
             while (position < input.size()) {
@@ -382,6 +394,10 @@ namespace mamba {
                     return { kind, position + 1 };
                 }
 
+                if (raw) {
+                    ++position;
+                    continue;
+                }
                 // The backslash belongs to this token even if the escape is incomplete.
                 ++position;
                 if (position == input.size() || detail::is_line_break(input[position])) {
@@ -454,25 +470,73 @@ namespace mamba {
         }
     } // namespace
 
-    std::string_view token::string_value(std::string_view file, std::string& scratch) const {
-        if (kind != token_kind::string_literal || length < 2) {
-            throw std::invalid_argument("Expected a complete string literal");
+    std::optional<std::uint32_t> detail::decode_character(std::string_view text) {
+        using namespace boost::nowide::utf;
+        if (text.empty()) return std::nullopt;
+        if (text.front() != '\\') {
+            auto cursor = text.begin();
+            const auto value = utf_traits<char>::decode(cursor, text.end());
+            if (cursor != text.end() || !is_valid_codepoint(value)) return std::nullopt;
+            return value;
         }
+
+        if (text.size() < 2) return std::nullopt;
+        const auto escape = text[1];
+        if (escape == 'x' || escape == 'u' || escape == 'U') {
+            text.remove_prefix(2);
+            if ((escape == 'u' && text.size() != 4) || (escape == 'U' && text.size() != 8)) return std::nullopt;
+            std::uint32_t value{};
+            const auto end = text.data() + text.size();
+            const auto parsed = std::from_chars(text.data(), end, value, 16);
+            if (parsed.ec != std::errc{} || parsed.ptr != end) return std::nullopt;
+            if (escape != 'x' && !is_valid_codepoint(value)) return std::nullopt;
+            return value;
+        }
+        if (text.size() != 2) return std::nullopt;
+        switch (escape) {
+            case '\\': case '\'': case '"': return escape;
+            case '0': return 0;
+            case 'a': return '\a';
+            case 'b': return '\b';
+            case 'f': return '\f';
+            case 'n': return '\n';
+            case 'r': return '\r';
+            case 't': return '\t';
+            case 'v': return '\v';
+            default: return std::nullopt;
+        }
+    }
+
+    std::optional<std::string_view> token::try_string_value(std::string_view file, std::string& scratch) const {
+        if (kind != token_kind::string_literal || length < 2) return std::nullopt;
         auto contents = text(file);
-        contents.remove_prefix(contents.find('"') + 1);
+        const auto quote = contents.find('"');
+        if (quote == contents.npos || quote + 1 >= contents.size() || contents.back() != '"') return std::nullopt;
+        const bool raw = contents.starts_with("r\"");
+        contents.remove_prefix(quote + 1);
         contents.remove_suffix(1);
-        if (!has_escapes) {
-            return contents;
-        }
+        if (raw || !has_escapes) return contents;
 
         scratch.clear();
         scratch.reserve(contents.size());
-        for (std::size_t i = 0; i < contents.size(); ++i) {
-            if (contents[i] == '\\') {
-                ++i;
-            }
-            scratch.push_back(contents.at(i));
+        while (!contents.empty()) {
+            const auto slash = contents.find('\\');
+            scratch.append(contents.substr(0, slash));
+            if (slash == contents.npos) break;
+            contents.remove_prefix(slash);
+            if (contents.size() < 2) return std::nullopt;
+            const auto size = contents[1] == 'u' ? 6u : contents[1] == 'U' ? 10u : contents[1] == 'x' ? 4u : 2u;
+            if (contents.size() < size) return std::nullopt;
+            const auto scalar = detail::decode_character(contents.substr(0, size));
+            if (!scalar) return std::nullopt;
+            boost::nowide::utf::utf_traits<char>::encode(*scalar, std::back_inserter(scratch));
+            contents.remove_prefix(size);
         }
-        return scratch;
+        return std::string_view(scratch);
+    }
+
+    std::string_view token::string_value(std::string_view file, std::string& scratch) const {
+        if (const auto value = try_string_value(file, scratch)) return *value;
+        throw std::invalid_argument("Expected a valid string literal");
     }
 } // namespace mamba

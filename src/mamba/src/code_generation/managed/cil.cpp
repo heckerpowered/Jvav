@@ -147,6 +147,8 @@ namespace mamba::managed::cil {
                     out.u1(op == new_array ? 0x8d : op == load_element ? 0xa3 : 0xa4);
                     out.u4(tokens.type(type));
                     return;
+                case allocate_bytes: case load_memory: case store_memory: case copy_memory: case element_address: case checked_address:
+                case text_boundary: case text_slice: case load_text_unit: throw std::logic_error("unexpected UTF-8 access in CIL");
                 case array_length:
                     out.u1(0x8e); // ldlen
                     out.u1(0x69); // conv.i4

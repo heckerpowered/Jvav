@@ -77,12 +77,121 @@ namespace mamba {
         bool custom_assertion = false;
         // Set only when an explicit numeric cast at span is a valid fix.
         type_symbol numeric_cast = type_symbol::error;
+        // Retain the source operation so editor fixes never parse translated messages.
+        struct unreachable_code { node_id statement; };
+        struct ignored_result { node_id expression; };
+        struct readonly_assignment { node_id declaration; };
+        struct qualified_name {};
+        enum class unknown_name { value, function, type, member, method, namespace_ };
+        enum class ambiguous_name { value, function, type };
+        struct argument_names { std::vector<std::string> available; };
+        struct argument_list { node_id call; symbol_id function; std::vector<std::size_t> supplied; };
+        struct expected_value { node_id expression; type_symbol type; };
+        struct missing_return { node_id site; type_symbol type; };
+        struct missing_case { node_id selection; std::string label; };
+        struct static_call { node_id call; symbol_id method; };
+        struct restricted_member { source_span declaration; member_visibility visibility; };
+        struct inferred_result { symbol_id function; };
+        struct invalid_operator { type_symbol left; std::optional<type_symbol> right; };
+        struct index_range { node_id index; std::size_t length; };
+        struct array_size { node_id literal; type_symbol type; };
+        struct overload_set { std::vector<symbol_id> functions; bool ambiguous; };
+        struct unimplemented_method { symbol_id method; };
+        struct lambda_parameter { source_span name; type_symbol required; };
+        struct lambda_arity { node_id declaration; std::size_t required; };
+        struct constant_condition { node_id expression; bool result; };
+        struct unreleased_access { symbol_id function; symbol_id resource; node_id exit; bool normal; };
+        struct closed_socket { node_id operation; node_id previous; bool write_side; };
+        struct field_initialization { source_span constructor; type_symbol owner; std::size_t field; };
+        struct function_effect {
+            enum kind { purity, constant, allocation, isolation, exceptions, lambda_exceptions, top_level_exceptions, no_return, naked, inlining } rule;
+            node_id declaration;
+        };
+        struct source_problem {
+            enum kind {
+                void_variable, void_return, discard_void, no_override, duplicate_local,
+                optional_call, ordinary_call, not_template, positional_only, not_callable, redundant_unwrap,
+                integer_negation, boolean_complement, boolean_cast, duplicate_case, reference_return,
+                outside_loop, outside_function, exception_type, integer_range, invalid_optional, non_integer_index
+            } reason;
+            node_id node;
+        };
+        struct integer_to_boolean { node_id expression; };
+        struct logical_operands { node_id left, right; };
+        struct borrow_argument { node_id expression; type_symbol type; bool writable, reference; };
+        struct reference_argument { bool required; std::optional<borrow_argument> alternatives{}; };
+        struct missing_override { node_id declaration; };
+        struct template_deduction {
+            enum kind {
+                excess, missing_type, missing_constant, expected_type, expected_constant, type_conflict, width_conflict,
+                record, receiver, null_argument, constraint_failure
+            } reason;
+            source_span callee;
+            std::size_t position; // Index in the written list, excluding receiver arguments.
+            type_symbol constant_type = type_symbol::error;
+            // Earlier deduced arguments needed to reach this slot in source.
+            std::vector<template_argument> prefix{};
+            std::vector<node_id> inputs{};
+            std::size_t record_arity = 0;
+        };
+        struct atomic_order {
+            instruction_kind operation;
+            node_id success;
+            std::optional<node_id> failure{};
+        };
+        struct suspended_lock { node_id guard, suspension, block; };
+        struct async_result { source_span name; };
+        struct await_operand { node_id expression; };
+        struct yield_operand { node_id expression; type_symbol handle; };
+        struct value_parameter { source_span name; };
+        struct local_reference { node_id declaration; };
+        struct transfer_error {
+            enum kind { invalid_move, cannot_move, cannot_copy, use_after_move, expired_reference, misplaced_ref, slice, local_return, wrong_source } reason;
+            node_id expression;
+            type_symbol base = type_symbol::error;
+            bool movable = false;
+        };
+        struct input_requirement {
+            node_id operation;
+            // Caller-side spelling, before localization. A local can only be
+            // checked at its use, never added to the function signature.
+            std::string condition;
+            std::optional<symbol_id> local{};
+            // When the function promises a result range, only offer fallback
+            // literals that satisfy its postconditions.
+            std::vector<decimal_bound> fallbacks{};
+        };
+        struct integer_operand { node_id operand; std::vector<decimal_bound> values; std::string parameter{}; };
+        using integer_choices = std::vector<integer_operand>;
+        struct register_request { node_id operand; std::string bank{}; };
+        struct native_operands { node_id instruction; };
+        struct feature_argument { node_id operand; type_symbol type; };
+        struct register_write {
+            enum kind { invalid_mode, low_slice_mode, invalid_operand, input_register, invalid_slice, overlaps } reason;
+            node_id mode;
+        };
+        std::variant<std::monostate, unreachable_code, ignored_result, readonly_assignment, qualified_name,
+                     unknown_name, ambiguous_name, argument_names, argument_list, expected_value, missing_return,
+                     missing_case, static_call, source_problem, integer_to_boolean, logical_operands, reference_argument, missing_override,
+                     template_deduction, atomic_order, suspended_lock, async_result, await_operand, yield_operand, transfer_error, input_requirement,
+                     integer_choices, register_request, register_write, native_operands, feature_argument, value_parameter,
+                     borrow_argument, local_reference, invalid_operator, index_range, array_size, overload_set,
+                     unimplemented_method, field_initialization, function_effect, lambda_parameter, lambda_arity, constant_condition,
+                     restricted_member, inferred_result, unreleased_access, closed_socket> detail{};
+        diagnostic_reason reason{};
+        template<std::size_t N, class... Args>
+        static binding_diagnostic at(source_span span, const language_pack& language, message_id<N> id, const Args&... args) {
+            binding_diagnostic result{span, language(id, args...)};
+            result.reason = {id.first};
+            return result;
+        }
         bool has_context() const { return instance || !candidates.empty() || selected || argument || !requirements.empty(); }
     };
 
     // An instance shares the original syntax and bindings. Only graphs
     // whose branches become constant need a separate copy.
     struct evaluation_result {
+        std::unordered_map<std::size_t, exception_set> caught_exceptions;
         std::unordered_map<std::size_t, bound_expression> values;
         std::unordered_map<std::size_t, std::size_t> callees;
         std::unordered_map<std::size_t, control_flow_graph> flows;
@@ -224,7 +333,24 @@ namespace mamba {
             bool read_only;
         };
         std::vector<receiver_call> receiver_calls;
-        std::vector<symbol_id> receiver_writes;
+        // A write requirement flows from the selected parameter to the
+        // enclosing receiver or forwarding parameter supplying its storage.
+        struct forwarded_call {
+            symbol_id parameter;
+            std::optional<symbol_id> source;
+            std::optional<source_span> output;
+        };
+        std::vector<forwarded_call> forwarded_calls;
+        std::vector<symbol_id> access_writes;
+        // Both overloads project the same storage type. A receiver or a
+        // forwarding parameter can require write access only after inference.
+        struct access_overload {
+            symbol_id read;
+            symbol_id write;
+            bool written = false;
+            std::vector<symbol_id> depends_on{};
+        };
+        std::unordered_map<std::size_t, access_overload> access_overloads;
         // Retain successful calls in return order, separately for each source expression.
         std::unordered_map<std::size_t, std::vector<evaluation_step>> evaluation_steps;
         // Keyed by the byte offset of a local declaration or read in this revision.
@@ -262,6 +388,8 @@ namespace mamba {
         // Declaration, name and call nodes map to the same symbol identity.
         // A missing entry denotes an unresolved name or a node without a symbol.
         std::unordered_map<std::size_t, symbol_id> bindings;
+        // Local symbol index to the binding visible immediately before its declaration.
+        std::unordered_map<std::size_t, symbol_id> shadowed;
         // A sequence is one syntax node. Each instruction can name a slot.
         std::map<std::pair<std::size_t, std::size_t>, symbol_id> instruction_slots;
         // Local scalar operands of a single native instruction, by node and operand index.
@@ -347,10 +475,26 @@ namespace mamba {
         const compilation_unit_result& source;
         const parse_result& syntax;
         const evaluation_result& evaluated;
+        std::span<const constant_value> constant_arguments;
 
         function_body(const compilation_unit_result& file) : function_body(file, file.evaluated) {}
-        function_body(const compilation_unit_result& file, const evaluation_result& result) :
-            source(file), syntax(file.syntax), evaluated(result) {}
+        function_body(const compilation_unit_result& file, const evaluation_result& result, std::span<const constant_value> arguments = {}) :
+            source(file), syntax(file.syntax), evaluated(result), constant_arguments(arguments) {}
+
+        // A call written as f(x) can bind f directly, without a separate
+        // name expression. Only constexpr parameters occupy instance slots.
+        [[nodiscard]] const constant_value* constant_argument(symbol_id id) const {
+            if (constant_arguments.empty() || id.file_index != source.scope.file_index) return nullptr;
+            const auto* param = std::get_if<parameter_symbol>(&source.symbols[id.index].value);
+            if (!param || !param->requires_constant) return nullptr;
+            const auto& function = std::get<function_symbol>(source.symbols[param->function.index].value);
+            std::size_t index = 0;
+            for (const auto parameter : function.parameters) {
+                if (parameter == id) return &constant_arguments[index];
+                if (std::get<parameter_symbol>(source.symbols[parameter.index].value).requires_constant) ++index;
+            }
+            return nullptr;
+        }
 
         [[nodiscard]] const bound_expression* expression_for(node_id node) const {
             if (&evaluated != &source.evaluated) {
@@ -436,6 +580,8 @@ namespace mamba {
         std::vector<loop_specialization> loop_specializations;
         // Available only with the bundled collection and allocation semantics.
         std::optional<std::size_t> vector_source;
+        // Present only when native allocations participate in exception inference.
+        std::optional<type_symbol> allocation_error;
         declaration_index declarations;
         std::map<std::string, machine::target, std::less<>> machines;
         std::map<std::string, machine::overload_set, std::less<>> machine_functions;
@@ -485,7 +631,7 @@ namespace mamba {
         }
 
         void require_portable_calls() const;
-        void require_portable_storage() const;
+        void require_portable_storage(bool utf8_storage = false) const;
 
         [[nodiscard]] const machine::record_definition& record(type_symbol type) const {
             return machine_records.at(static_cast<std::size_t>(type) - first_machine_record);
@@ -534,7 +680,8 @@ namespace mamba {
             const auto& file = files[id.file_index];
             if (!function_syntax(id).has_constant_parameters()) return file;
             const auto key = std::get<function_symbol>((*this)[id].value).declaration.index;
-            return { file, file.instances.at(key).at(index).evaluated };
+            const auto& instance = file.instances.at(key).at(index);
+            return { file, instance.evaluated, instance.arguments };
         }
 
         [[nodiscard]] std::span<const symbol_id> function_overloads(symbol_id id) const {
@@ -601,5 +748,5 @@ namespace mamba {
     [[nodiscard]] compilation_context analyze_sources(
         std::span<const std::string_view> sources, lexer_options options = {});
     [[nodiscard]] compilation_context analyze_sources(std::span<const std::string_view> sources, lexer_options options,
-        const language_pack& language, const c_header_calls& c_calls = {}, std::span<const std::string> modules = {});
+        const language_pack& language, const c_header_calls& c_calls = {}, std::span<const std::string> modules = {}, bool propagate_allocation_failure = false);
 } // namespace mamba

@@ -4,9 +4,24 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <set>
 
 namespace mamba {
+    // Type IDs are local to a compilation. An empty name denotes a
+    // built-in exception, otherwise use the declaring enum's qualified name.
+    struct indexed_exception {
+        std::string_view enumeration;
+        std::int32_t ordinal;
+    };
+
+    struct indexed_effects {
+        std::size_t offset;
+        std::string_view name;
+        std::span<const indexed_exception> exceptions;
+        bool pure, noalloc, isolated;
+    };
+
     struct source_revision {
         std::string_view text;
         // Set only for identical bytes in the preceding result. Each previous
@@ -24,6 +39,12 @@ namespace mamba {
         // Supplied only for matching library sources certified to contain
         // exclusively static imports, data declarations and constants.
         bool static_imports_only = false;
+        // Only for completion probes. Reparse when the cursor byte offset
+        // changes, even for identical text. Other sessions ignore this hint.
+        std::optional<std::size_t> completion_offset{};
+        // Editor-only facts for ordinary, declaration-only dependencies. A
+        // change to this table requires a fresh revision, like a role change.
+        std::span<const indexed_effects> effects{};
     };
 
     class incremental_compilation {

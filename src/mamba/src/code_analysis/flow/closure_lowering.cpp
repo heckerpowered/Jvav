@@ -88,7 +88,7 @@ namespace mamba::detail {
                     for (const auto& field : context.declarations.native_definition(type).fields) fields.push_back(zero(field.second));
                     return append(call_expression{ site, std::move(fields) }, bound_expression{ type });
                 }
-                if (is_function_pointer(type) || is_optional(type) || is_class_type(type)) return append(null_expression{}, bound_expression{ type });
+                if (is_function_pointer(type) || has_array_storage(type) || is_class_type(type)) return append(null_expression{}, bound_expression{ type });
                 constant_value value;
                 if (type == boolean) value = false;
                 else if (type == single) value = 0.0f;

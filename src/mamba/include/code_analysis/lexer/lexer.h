@@ -2,12 +2,17 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <variant>
 #include <vector>
 
 namespace mamba {
+    namespace detail {
+        std::optional<std::uint32_t> decode_character(std::string_view text);
+    }
+
     enum class token_kind : std::uint8_t {
         bad_token,
         end_of_file,
@@ -194,6 +199,8 @@ namespace mamba {
 
         // For a valid string_literal. The result borrows file or, for escaped
         // strings, scratch until its next modification. Keep the two disjoint.
+        // Invalid escapes yield nullopt. string_value throws invalid_argument instead.
+        [[nodiscard]] std::optional<std::string_view> try_string_value(std::string_view file, std::string& scratch) const;
         [[nodiscard]] std::string_view string_value(std::string_view file, std::string& scratch) const;
     };
 } // namespace mamba

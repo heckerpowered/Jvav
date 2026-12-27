@@ -101,3 +101,56 @@ fun fill(n: int): int {
 }
 fun main(): int = fill(17)
 """)
+    run(bucket + """
+fun main(): int {
+    val reuse = bucket()
+    reuse.prepare(8)
+    for (var round = 0; round < 4; round += 1) {
+        val fresh = bucket()
+        fresh.prepare(8)
+        for (var i = 0; i < 8; i += 1) fresh.take()
+        if (fresh.faults != 0 || fresh.position != 8) return 1
+        for (var i = 0; i < 8; i += 1) reuse.take()
+        val short = bucket()
+        short.prepare(7)
+        for (var i = 0; i < 8; i += 1) short.take()
+        if (short.faults != 1) return 2
+        val other = bucket()
+        other.prepare(8)
+        val alias = other
+        for (var i = 0; i < 8; i += 1) {
+            if (i == round) reset(alias)
+            other.take()
+        }
+        if (other.faults != 8 - round) return 3
+    }
+    if (reuse.faults != 24 || reuse.position != 32) return 4
+    return 0
+}
+""")
+    run("""
+import std.collections
+fun main(): int {
+    for (var round = 0; round < 6; round += 1) {
+        val a = vector<int>()
+        a.reserve(257)
+        for (var i = 0; i < 257; i += 1) a.push_back(i + round)
+        if (a.version() != 257 || a.capacity() != 257) return 1
+        var count = 0
+        for (move item in a) {
+            if (item != round + count) return 2
+            count += 1
+            if (count == round * 50 + 7) break
+        }
+        if (a.size() != (257 - count) as usize || a.version() != 258) return 3
+        a.push_back(-42)
+        if (a.pop_back() != -42) return 4
+        for (item in a) {
+            if (item != count + round) return 5
+            count += 1
+        }
+        if (count != 257) return 6
+    }
+    return 0
+}
+""")

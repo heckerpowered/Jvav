@@ -35,6 +35,7 @@ namespace mamba::machine {
         std::vector<function_request> pending;
         std::vector<data_image> data;
         std::vector<symbol_id> initializers;
+        std::optional<symbol_id> wrapped_body;
 
         explicit object_builder(const compilation_context& context);
         bool define_globals();
