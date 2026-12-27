@@ -1,8 +1,19 @@
 namespace std.collections
 
 import std.utility
+import std.memory
 import std.memory.allocator
 import std.runtime
+
+// Compare variable-length keys once per node, including the common prefix.
+private inline fun compare_key(view a: string, view b: string): int {
+    val left = a.as_bytes()
+    val right = b.as_bytes()
+    val n = left.length < right.length ? left.length : right.length
+    val cmp = unsafe compare_bytes(left.data, right.data, n)
+    if (cmp != 0) return cmp
+    return left.length == right.length ? 0 : (left.length < right.length ? -1 : 1)
+}
 
 /** Allocation unit of an ordered map. Indices survive vector growth. A missing link is usize.max_value. */
 struct tree_node<K, V>(val key: K, var value: V, var parent: usize, var left: usize,
@@ -13,7 +24,7 @@ struct tree_node<K, V>(val key: K, var value: V, var parent: usize, var left: us
  * its subtree so lookup by rank and lower_bound take logarithmic time. Insertion and
  * removal invalidate iterators. Replacing a value preserves the key and iterator positions.
  */
-class map<K, V, A = allocator<tree_node<K, V>>> : iterable<pair<K, V>>, sized {
+class map<K, V, A = default_allocator<tree_node<K, V>>> : iterable<pair<K, V>>, sized {
     private val nodes: vector<tree_node<K, V>, A>
     private var root: usize = usize.max_value
 
@@ -89,7 +100,11 @@ class map<K, V, A = allocator<tree_node<K, V>>> : iterable<pair<K, V>>, sized {
     private fun find(view key: K): usize {
         var node = this.root
         while (node != usize.max_value) {
-            if (collection_less<K>(key, this.nodes[node].key)) node = this.nodes[node].left
+            if constexpr (typeof(K) == typeof(string)) {
+                val cmp = compare_key(key, this.nodes[node].key)
+                if (cmp == 0) return node
+                node = cmp < 0 ? this.nodes[node].left : this.nodes[node].right
+            } else if (collection_less<K>(key, this.nodes[node].key)) node = this.nodes[node].left
             else if (collection_less<K>(this.nodes[node].key, key)) node = this.nodes[node].right
             else return node
         }
@@ -103,6 +118,23 @@ class map<K, V, A = allocator<tree_node<K, V>>> : iterable<pair<K, V>>, sized {
         val node = this.find(key)
         if (node == usize.max_value) return null
         return this.nodes[node].value
+    }
+
+    /** Copy the value into result on success. A missing key leaves result unchanged. */
+    nodiscard fun try_get(view key: K, result: mut V): bool {
+        val existing = this.get(key)
+        if (!existing.has_value) return false
+        result = existing!!
+        return true
+    }
+
+    /** Evaluate create only for a missing key. A throwing factory inserts nothing. */
+    fun get_or_put(move key: K, create: () -> V): V {
+        val existing = this.get(key)
+        if (existing.has_value) return existing!!
+        val value = create()
+        discard this.put(move key, value)
+        return value
     }
 
     operator [](view key: K): V = this.nodes[this.find(key)].value
@@ -170,8 +202,16 @@ class map<K, V, A = allocator<tree_node<K, V>>> : iterable<pair<K, V>>, sized {
         var right = false
         while (node != usize.max_value) {
             parent = node
-            right = collection_less<K>(this.nodes[node].key, key)
-            if (!right && !collection_less<K>(key, this.nodes[node].key)) {
+            var equal = false
+            if constexpr (typeof(K) == typeof(string)) {
+                val cmp = compare_key(key, this.nodes[node].key)
+                right = cmp > 0
+                equal = cmp == 0
+            } else {
+                right = collection_less<K>(this.nodes[node].key, key)
+                equal = !right && !collection_less<K>(key, this.nodes[node].key)
+            }
+            if (equal) {
                 this.nodes[node].value = move value
                 return false
             }

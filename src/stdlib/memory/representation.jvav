@@ -31,9 +31,9 @@ inline fun bit_cast<To, From>(value: From): To where is_bit_castable<From, To>()
  * requirement on address. The bytes must be a valid representation of T.
  * The read is neither atomic nor suitable for device registers.
  */
-unsafe inline fun read_unaligned<T: byte_value<T>>(address: view uint8*): T {
+unsafe inline fun read_unaligned<T: byte_value<T>>(address: view byte*): T {
     var result: T[1] = {}
-    unsafe { copy_bytes(&result[0] as void* as uint8*, address, sizeof(T)) }
+    unsafe { copy_bytes(&result[0] as void* as byte*, address, sizeof(T)) }
     return result[0]
 }
 
@@ -41,6 +41,6 @@ unsafe inline fun read_unaligned<T: byte_value<T>>(address: view uint8*): T {
  * Writes sizeof(T) bytes in native byte order to writable storage. The caller
  * must preserve the destination's lifetime and invariants. The write is not atomic.
  */
-unsafe inline fun write_unaligned<T: byte_value<T>>(address: uint8*, value: T) {
-    unsafe { copy_bytes(address, &value as view void* as view uint8*, sizeof(T)) }
+unsafe inline fun write_unaligned<T: byte_value<T>>(address: byte*, value: T) {
+    unsafe { copy_bytes(address, &value as view void* as view byte*, sizeof(T)) }
 }

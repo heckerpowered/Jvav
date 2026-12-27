@@ -1,0 +1,366 @@
+namespace std.collections
+
+import std.memory
+import std.memory.allocator
+import std.runtime
+import std.type_traits
+import std.utility
+
+/**
+ * Exposes an element count so callers can check for an empty collection or reserve space before a
+ * traversal.
+ */
+concept interface sized {
+    /** Returns the number of elements in the collection. */
+    fun size(): usize
+    /** Returns `true` when the collection has no elements. */
+    fun empty(): bool = this.size() == 0
+}
+
+/** Provides forward traversal of elements of type `T`. Call `has_next()` before each `next()`. */
+concept interface iterator<T> {
+    /**
+     * Returns `true` if `next()` can read another element without reaching the end. The position
+     * does not change.
+     */
+    fun has_next(): bool
+    /** Returns the next element and advances the iterator. Call only when `has_next()` is true. */
+    fun next(): T
+}
+
+// A short-circuit search already borrows the vector. Check the revision
+// before each read, just like vector_iterator. A predicate may reserve more
+// storage or change an upcoming element, so never cache the buffer here.
+private inline fun search_has_next<T>(items: vector<T>, revision: usize, index: usize): bool {
+    if (items.version() != revision) fastfail()
+    return index < items.size()
+}
+
+/**
+ * Supplies an iterator for each traversal and supports `for` loops, mapping and filtering.
+ *
+ * Each call to `iterator()` must start a new traversal of the collection.
+ */
+concept interface iterable<T> {
+    /** Names the iterator type used to visit elements of type `T`. */
+    type Iterator: iterator<T>
+    /**
+     * Returns a fresh iterator positioned before the first element. Calling this method again
+     * starts an independent traversal.
+     */
+    fun iterator(): Iterator
+
+    /**
+     * Applies `transform` to each element and returns a new vector of the results in traversal
+     * order.
+     *
+     * **Example** `values.map { it * 2 }` doubles each value. If the source provides a size, the
+     * result reserves space in advance.
+     */
+    inline fun map<U>(inline transform: (T) -> U): vector<U> {
+        val result = vector<U>()
+        if constexpr (Self is sized) result.reserve(this.size())
+        if constexpr (is_integer<U>()) {
+            var output = result.integer_slots()
+            var count: usize = 0
+            for (item in this) {
+                output = result.append_integer(output, count, transform(item))
+                count += 1
+            }
+            result.finish_integers(count)
+        } else {
+            for (item in this) result.push_back(transform(item))
+        }
+        return result
+    }
+
+    /**
+     * Returns a new vector containing the elements for which `predicate` returns `true`, in their
+     * original order.
+     *
+     * **Example** `values.filter { it > 0 }` keeps only positive values.
+     */
+    inline fun filter(inline predicate: (T) -> bool): vector<T> {
+        val result = vector<T>()
+        if constexpr (is_integer<T>()) {
+            var output = result.integer_slots()
+            var count: usize = 0
+            for (item in this) {
+                if (!predicate(item)) continue
+                output = result.append_integer(output, count, item)
+                count += 1
+            }
+            result.finish_integers(count)
+        } else {
+            for (item in this) {
+                if (predicate(item)) result.push_back(item)
+            }
+        }
+        return result
+    }
+
+    /**
+     * Calls `action` once per element in traversal order. The action borrows its captures for the
+     * duration of the call.
+     */
+    inline fun for_each(inline action: (T) -> void) {
+        for (item in this) action(item)
+    }
+
+    /** Returns null for an empty traversal. Stops after the first item. */
+    fun first(): T? {
+        for (item in this) return item
+        return null
+    }
+
+    /** Returns null for an empty traversal. */
+    fun last(): T? {
+        var result: T? = null
+        for (item in this) result = item
+        return result
+    }
+
+    /** Returns the sole item or null. Never reads more than two items. */
+    fun single(): T? {
+        var result: T? = null
+        for (item in this) {
+            if (result.has_value) return null
+            result = item
+        }
+        return result
+    }
+
+    /** Stops at the first match, or returns null when there is none. */
+    inline fun find(inline predicate: (T) -> bool): T? {
+        if constexpr (is_integer<T>() && is_same<Self, vector<T>>()) {
+            val revision = this.version()
+            for (var i: usize = 0; search_has_next(this, revision, i); i += 1) {
+                val item = this[i]
+                if (predicate(item)) return item
+            }
+        } else {
+            for (item in this) if (predicate(item)) return item
+        }
+        return null
+    }
+
+    inline fun any(inline predicate: (T) -> bool): bool {
+        if constexpr (is_integer<T>() && is_same<Self, vector<T>>()) {
+            val revision = this.version()
+            for (var i: usize = 0; search_has_next(this, revision, i); i += 1) {
+                val item = this[i]
+                if (predicate(item)) return true
+            }
+        } else {
+            for (item in this) if (predicate(item)) return true
+        }
+        return false
+    }
+
+    inline fun all(inline predicate: (T) -> bool): bool {
+        if constexpr (is_integer<T>() && is_same<Self, vector<T>>()) {
+            val revision = this.version()
+            for (var i: usize = 0; search_has_next(this, revision, i); i += 1) {
+                val item = this[i]
+                if (!predicate(item)) return false
+            }
+        } else {
+            for (item in this) if (!predicate(item)) return false
+        }
+        return true
+    }
+
+    inline fun none(inline predicate: (T) -> bool): bool {
+        if constexpr (is_integer<T>() && is_same<Self, vector<T>>()) {
+            val revision = this.version()
+            for (var i: usize = 0; search_has_next(this, revision, i); i += 1) {
+                val item = this[i]
+                if (predicate(item)) return false
+            }
+        } else {
+            for (item in this) if (predicate(item)) return false
+        }
+        return true
+    }
+
+    fun contains(value: T): bool {
+        if constexpr (is_integer<T>() && is_same<Self, vector<T>>()) {
+            val revision = this.version()
+            for (var i: usize = 0; search_has_next(this, revision, i); i += 1) {
+                val item = this[i]
+                if (item == value) return true
+            }
+        } else {
+            for (item in this) if (item == value) return true
+        }
+        return false
+    }
+
+    fun count(): usize {
+        if constexpr (Self is sized) return this.size()
+        var total: usize = 0
+        for (item in this) total += 1
+        return total
+    }
+
+    inline fun count(inline predicate: (T) -> bool): usize {
+        var total: usize = 0
+        for (item in this) if (predicate(item)) total += 1
+        return total
+    }
+
+    /** Adds numeric items in traversal order with zero as the initial value. */
+    fun sum(): T {
+        var total: T = 0
+        for (item in this) total += item
+        return total
+    }
+
+    /** Accumulates in double precision and returns null for empty input. */
+    fun average(): double? {
+        var total: double = 0.0
+        var n: usize = 0
+        for (item in this) {
+            total += item as double
+            n += 1
+        }
+        if (n == 0) return null
+        return total / (n as double)
+    }
+
+    /** Preserves traversal order within each group. */
+    inline fun group_by<K>(inline key: (T) -> K): hash_map<K, vector<T>> {
+        val groups = hash_map<K, vector<T>>()
+        for (item in this) {
+            val k = key(item)
+            if (!groups.contains(k)) groups[k] = vector<T>()
+            groups[k].push_back(item)
+        }
+        return groups
+    }
+
+    /** The last item for a key wins. */
+    inline fun associate_by<K>(inline key: (T) -> K): hash_map<K, T> {
+        val result = hash_map<K, T>()
+        for (item in this) result[key(item)] = item
+        return result
+    }
+
+    /** Returns the matches first and the other items second, both in input order. */
+    inline fun partition(inline predicate: (T) -> bool): pair<vector<T>, vector<T>> {
+        val yes = vector<T>()
+        val no = vector<T>()
+        for (item in this) {
+            if (predicate(item)) yes.push_back(item)
+            else no.push_back(item)
+        }
+        return make_pair(yes, no)
+    }
+}
+
+/**
+ * Visits the elements of an array in order and keeps the array alive until the iterator is
+ * released.
+ */
+class array_iterator<S, T> {
+    /** Gets the collection being traversed. */
+    val source: S
+    /** Stores the zero-based index of the next element to read. */
+    var position: int
+
+    /**
+     * Returns `true` if `next()` can read another element without reaching the end. The position
+     * does not change.
+     */
+    fun has_next(): bool = this.position < this.source.length
+    /**
+     * Returns the next element and advances the iterator. Calling after the last element stops
+     * execution.
+     */
+    fun next(): T {
+        val items = this.source
+        val index = this.position
+        if (index < 0 || index >= items.length) fastfail()
+        val item = items[index]
+        this.position = index + 1
+        return item
+    }
+}
+
+/**
+ * Visits a borrowed range of elements in order. Keep the underlying storage alive until traversal
+ * ends.
+ */
+struct span_iterator<T> {
+    /** Gets the collection being traversed. */
+    val source: span<view T>
+    /** Stores the zero-based index of the next element to read. */
+    var position: usize
+
+    /**
+     * Returns `true` if `next()` can read another element without reaching the end. The position
+     * does not change.
+     */
+    view fun has_next(): bool = this.position < this.source.length
+    /**
+     * Returns the next element and advances the iterator. Calling after the last element stops
+     * execution.
+     */
+    mut fun next(): T {
+        if (!this.has_next()) fastfail()
+        val item = this.source[this.position]
+        this.position += 1
+        return item
+    }
+}
+
+// Keep the reentrancy check active during allocator callbacks and relocation.
+// A failed allocation unwinds the guard before the caller can retry.
+struct collection_edit {
+    private mut ref flag: bool
+    friend(vector, deque, list, hash_map) private collection_edit(mut ref active: bool) {
+        this.flag = ref active
+        if (active) fastfail()
+        active = true
+    }
+    collection_edit(view other: collection_edit) = delete
+    ~collection_edit() { this.flag = false }
+}
+
+/**
+ * Tracks a position in a vector. Copies share the same position.
+ *
+ * Adding or removing elements invalidates the iterator. Calling `has_next` or `next` after
+ * invalidation stops execution. Use `iterator()` to start again.
+ */
+class vector_iterator<T, A> : iterator<T> {
+    /** Gets the collection being traversed. */
+    val source: vector<T, A>
+    /** Stores the zero-based index of the next element to read. */
+    var position: usize
+    /**
+     * Records the vector version at the start of traversal to detect changes that invalidate the
+     * iterator.
+     */
+    val revision: usize
+
+    /**
+     * Returns `true` if `next()` can read another element without reaching the end. The position
+     * does not change.
+     */
+    fun has_next(): bool {
+        if (this.source.version() != this.revision) fastfail()
+        return this.position < this.source.size()
+    }
+
+    /**
+     * Returns the next element and advances the iterator. Calling after the last element stops
+     * execution.
+     */
+    fun next(): T {
+        if (!this.has_next()) fastfail()
+        val value = this.source[this.position]
+        this.position += 1
+        return value
+    }
+}

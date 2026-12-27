@@ -4,15 +4,13 @@ import std.memory
 import std.memory.pages
 import std.runtime
 
-enum allocation_error { out_of_memory, size_overflow, invalid_alignment, checkpoint_active }
-
 struct linear_block(var next: linear_block*, val bytes: usize)
 struct cleanup_node(val previous: uintptr, val value: void*, val destroy: (void*) -> void)
 struct linear_position(val block: uintptr, val offset: usize, val used: usize, var last: uintptr)
 
 /** Borrow writable storage until destruction. Keep it alive and exclusively available. Exhaustion never falls back to the heap. */
-fun fixed_linear_allocator<T>(storage: mut T): linear_allocator = fixed_linear_allocator(span<uint8>(storage))
-fun fixed_linear_allocator(storage: span<uint8>): linear_allocator { unsafe { return linear_allocator(storage.data as uintptr, storage.length) } }
+fun fixed_linear_allocator<T>(storage: mut T): linear_allocator = fixed_linear_allocator(span<byte>(storage))
+fun fixed_linear_allocator(storage: span<byte>): linear_allocator { unsafe { return linear_allocator(storage.data as uintptr, storage.length) } }
 
 private fun linear_destroyer<T>(): (void*) -> void = { value -> unsafe { allocator<T>().destroy_at(value as T*) } }
 
@@ -44,6 +42,27 @@ struct linear_allocator {
     val used_bytes: usize get() = this.cursor.used
     val capacity: usize get() = this.reserved
 
+    private static unsafe fun allocate_block(bytes: usize): linear_block* {
+        unsafe {
+            if constexpr (requires { take_idle_block(bytes) }) {
+                val cached = take_idle_block(bytes)
+                if (cached != null) return cached as linear_block*
+            }
+            if constexpr (requires { try_map_pages(bytes) }) return try_map_pages(bytes) as linear_block*
+            else return map_pages(bytes) as linear_block*
+        }
+    }
+
+    private static unsafe fun free_block(block: linear_block*) {
+        unsafe {
+            val bytes = block.bytes + sizeof(linear_block)
+            if constexpr (requires { keep_idle_block(block as void*, bytes) }) {
+                if (keep_idle_block(block as void*, bytes)) return
+            }
+            unmap_pages(block as void*, bytes)
+        }
+    }
+
     private mut fun append_block(size: usize, alignment: usize): linear_block* {
         val overhead = sizeof(linear_block) + alignment - 1
         if (size > usize.max_value - overhead) throw allocation_error.size_overflow
@@ -51,9 +70,7 @@ struct linear_allocator {
         if (count < size + alignment - 1) count = size + alignment - 1
         if (count > usize.max_value - sizeof(linear_block) || count > usize.max_value - this.reserved) throw allocation_error.size_overflow
         unsafe {
-            var block: linear_block* = null
-            if constexpr (requires { try_map_pages(count) }) block = try_map_pages(count + sizeof(linear_block)) as linear_block*
-            else block = map_pages(count + sizeof(linear_block)) as linear_block*
+            val block = allocate_block(count + sizeof(linear_block))
             if (block == null) throw allocation_error.out_of_memory
             *block = linear_block(null, count)
             if (this.tail == 0) this.first = block as uintptr
@@ -64,7 +81,7 @@ struct linear_allocator {
         }
     }
 
-    private mut fun reserve_bytes(size: usize, alignment: usize): void* {
+    private inline mut fun reserve_bytes(size: usize, alignment: usize): void* {
         if (this.clearing) fastfail()
         if (size == 0) return null
         if (alignment == 0 || (alignment & (alignment - 1)) != 0) throw allocation_error.invalid_alignment
@@ -74,15 +91,15 @@ struct linear_allocator {
             block = this.cursor.block as linear_block*
             if (block == null) block = this.first as linear_block*
             while (true) {
-                var base = this.external as uint8*
+                var base = this.external as byte*
                 var limit = this.reserved
                 if (!this.fixed) {
                     if (block == null) block = this.append_block(size, alignment)
-                    base = (block + 1) as void* as uint8*
+                    base = (block + 1) as void* as byte*
                     limit = block.bytes
                 }
                 val address = base as uintptr + offset
-                val pad = (alignment - address % alignment) % alignment
+                val pad = (alignment - (address & (alignment - 1))) & (alignment - 1)
                 if (pad <= limit - offset && size <= limit - offset - pad) {
                     this.cursor = linear_position(block as uintptr, offset + pad + size, this.cursor.used + pad + size, this.cursor.last)
                     return (address + pad) as void*
@@ -97,7 +114,7 @@ struct linear_allocator {
     }
 
     /** Uninitialized slots. A reset, rollback or release invalidates affected pointers. */
-    mut fun allocate<T>(count: usize): T* {
+    inline mut fun allocate<T>(count: usize): T* {
         if (sizeof(T) == 0 || count > usize.max_value / sizeof(T)) throw allocation_error.size_overflow
         unsafe { return this.reserve_bytes(sizeof(T) * count, alignof(T)) as T* }
     }
@@ -149,7 +166,7 @@ struct linear_allocator {
                 while (this.first != 0) {
                     val current = this.first as linear_block*
                     this.first = current.next as uintptr
-                    unmap_pages(current as void*, current.bytes + sizeof(linear_block))
+                    free_block(current)
                 }
             }
             this.tail = 0

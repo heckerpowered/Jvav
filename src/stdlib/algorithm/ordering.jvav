@@ -2,12 +2,15 @@ namespace std.algorithm
 
 import std.collections
 import std.math.random
+import std.memory
+import std.memory.allocator
+import std.type_traits
 import std.runtime
 import std.utility
 
 // Indexed algorithms use half-open intervals. Prefer the container's own
 // exchange so a vector can reorder elements that cannot be copied.
-private fun extent<C>(items: view C): usize {
+private inline fun extent<C>(items: view C): usize {
     if constexpr (requires { items.size() }) return items.size()
     else return items.length as usize
 }
@@ -43,14 +46,31 @@ private fun exchange_at<C>(items: mut C, a: usize, b: usize) {
     }
 }
 
+// No element operation can reallocate an integer vector while this span is live.
+private fun reverse_integers<T, A>(items: mut vector<T, A>, first: usize, end: usize) where is_integer<T>() {
+    if (first >= end) return
+    if (end > items.size()) fastfail()
+    val count = end - first
+    val words = unsafe span<T>(&items[first], count)
+    for (var i: usize = 0; i < count / 2; i += 1) {
+        val mirror = count - 1 - i
+        val item = words[i]
+        words[i] = words[mirror]
+        words[mirror] = item
+    }
+}
+
 private fun reverse_range<C>(items: mut C, first: usize, end: usize) {
-    var left = first
-    var right = end
-    while (left < right) {
-        right -= 1
-        if (left == right) break
-        exchange_at(items, left, right)
-        left += 1
+    if constexpr (requires { reverse_integers(items, first, end) }) reverse_integers(items, first, end)
+    else {
+        var left = first
+        var right = end
+        while (left < right) {
+            right -= 1
+            if (left == right) break
+            exchange_at(items, left, right)
+            left += 1
+        }
     }
 }
 
@@ -64,8 +84,13 @@ fun move<T, A, B>(source: mut vector<T, A>, destination: mut vector<T, B>) {
     if (source.size() > usize.max_value - start) fastfail()
     val end = start + source.size()
     destination.reserve(end)
-    while (!source.empty()) destination.push_back(source.pop_back())
-    reverse_range(destination, start, end)
+    if constexpr (is_same<A, B>() && is_trivially_copyable<T>() && is_trivially_relocatable<T>()) {
+        destination.append_copies(source)
+        source.drop_trivial_tail(0)
+    } else {
+        while (!source.empty()) destination.push_back(source.pop_back())
+        reverse_range(destination, start, end)
+    }
 }
 
 /** Reverses the entire indexed range in place. */
@@ -116,6 +141,11 @@ fun partial_sort<C>(items: mut C, count: usize) {
     val n = extent(items)
     val k = count < n ? count : n
     if (k == 0) return
+    if constexpr (requires { sort_integer_prefix(items, k) }) sort_integer_prefix(items, k)
+    else sort_prefix(items, k, n)
+}
+
+private fun sort_prefix<C>(items: mut C, k: usize, n: usize) {
     var parent = k / 2
     while (parent > 0) {
         parent -= 1
@@ -135,46 +165,257 @@ fun partial_sort<C>(items: mut C, count: usize) {
     }
 }
 
-/** In-place ascending heapsort. Equal items may change order. */
-fun sort<C>(items: mut C) { partial_sort(items, extent(items)) }
+// Integer vectors cannot run user code while comparing or moving values.
+// Borrow their contiguous range once and move a single hole down each heap.
+private inline fun sift_integer<T>(items: span<T>, start: usize, end: usize, value: value T) {
+    var root = start
+    while (root < end / 2) {
+        var child = root * 2 + 1
+        if (child + 1 < end && items[child] < items[child + 1]) child += 1
+        if (!(value < items[child])) break
+        items[root] = items[child]
+        root = child
+    }
+    items[root] = value
+}
+
+private fun sort_integer_prefix<T, A>(items: mut vector<T, A>, count: usize) where is_integer<T>() {
+    unsafe { sort_heap(span<T>(&items[0], items.size()), count) }
+}
+
+private fun sort_heap<T>(items: span<T>, count: usize) {
+    var end = count
+    var parent = end / 2
+    while (parent > 0) {
+        parent -= 1
+        sift_integer(items, parent, end, items[parent])
+    }
+    for (var i = count; i < items.length; i += 1) {
+        val value = items[i]
+        if (value < items[0]) {
+            items[i] = items[0]
+            sift_integer(items, 0, end, value)
+        }
+    }
+    while (end > 1) {
+        end -= 1
+        val last = items[end]
+        items[end] = items[0]
+        sift_integer(items, 0, end, last)
+    }
+}
+
+private fun ordered_integers<T>(items: span<T>): bool {
+    val n = items.length
+    if (items[n - 1] < items[0]) {
+        for (var i: usize = 1; i < n; i += 1) if (items[i - 1] < items[i]) return false
+        for (var i: usize = 0; i < n / 2; i += 1) {
+            val first = items[i]
+            items[i] = items[n - 1 - i]
+            items[n - 1 - i] = first
+        }
+    } else {
+        for (var i: usize = 1; i < n; i += 1) if (items[i] < items[i - 1]) return false
+    }
+    return true
+}
+
+private inline fun median_index<T>(items: span<T>, a: usize, b: usize, c: usize): usize {
+    val x = items[a]
+    val y = items[b]
+    val z = items[c]
+    if (x < y) return y < z ? b : (x < z ? c : a)
+    return x < z ? a : (y < z ? c : b)
+}
+
+private fun pivot_index<T>(items: span<T>): usize {
+    val mid = items.length / 2
+    val last = items.length - 1
+    if (items.length < 128) return median_index(items, 0, mid, last)
+    val gap = items.length / 8
+    val a = median_index(items, 0, gap, 2 * gap)
+    val b = median_index(items, mid - gap, mid, mid + gap)
+    val c = median_index(items, last - 2 * gap, last - gap, last)
+    return median_index(items, a, b, c)
+}
+
+private fun insertion_sort<T>(items: span<T>) {
+    for (var i: usize = 1; i < items.length; i += 1) {
+        val value = items[i]
+        var j = i
+        while (j > 0 && value < items[j - 1]) {
+            items[j] = items[j - 1]
+            j -= 1
+        }
+        items[j] = value
+    }
+}
+
+// Recurse into the smaller side only. An unlucky pivot sequence falls
+// back to the heap, bounding the work even on adversarial input.
+private fun sort_range<T>(input: span<T>, depth: int) {
+    var items = input
+    var remaining = depth
+    while (items.length > 20) {
+        if (remaining == 0) {
+            sort_heap(items, items.length)
+            return
+        }
+        remaining -= 1
+        val last = items.length - 1
+        val index = pivot_index(items)
+        val pivot = items[index]
+        items[index] = items[last]
+        var cut: usize = 0
+        // Swapping two values in the upper partition also preserves its
+        // invariant. Only a smaller value advances the partition boundary.
+        for (var i: usize = 0; i < last; i += 1) {
+            val current = items[i]
+            items[i] = items[cut]
+            items[cut] = current
+            if (current < pivot) cut += 1
+        }
+        items[last] = items[cut]
+        items[cut] = pivot
+        var upper = cut + 1
+        if (cut == 0 || (upper < last && items[upper] == pivot && items[last] == pivot)) {
+            for (var i = upper; i <= last; i += 1) {
+                if (items[i] != pivot) continue
+                items[i] = items[upper]
+                items[upper] = pivot
+                upper += 1
+            }
+        }
+        val left = items.subspan(0, cut)
+        val right = items.subspan(upper, items.length - upper)
+        if (left.length < right.length) {
+            if (left.length > 1) sort_range(left, remaining)
+            items = right
+        } else {
+            if (right.length > 1) sort_range(right, remaining)
+            items = left
+        }
+    }
+    insertion_sort(items)
+}
+
+private fun sort_integers<T, A>(items: mut vector<T, A>) where is_integer<T>() {
+    val n = items.size()
+    if (n < 2) return
+    unsafe {
+        val words = span<T>(&items[0], n)
+        if (ordered_integers(words)) return
+        var levels = 0
+        for (var m = n; m > 1; m >>= 1) levels += 2
+        sort_range(words, levels)
+    }
+}
+
+/** In-place ascending sort with a heap fallback. Equal items may change order. */
+fun sort<C>(items: mut C) {
+    if constexpr (requires { sort_integers(items) }) sort_integers(items)
+    else partial_sort(items, extent(items))
+}
+
+// Only raw integers have side-effect-free comparisons. Probe a block
+// together, then resolve the first match in encounter order.
+private fun find_integer<T, A, V>(items: view vector<T, A>, value: V): usize where is_integer<T>() && is_same<T, V>() {
+    val n = items.size()
+    if (n == 0) return 0
+    val words = unsafe span<view T>(&items[0], n)
+    var i: usize = 0
+    while (n - i >= 32) {
+        var hit: int = 0
+        val next = i + 32
+        for (var j = i; j < next && j < words.length; j += 1) hit |= (words[j] == value) as int
+        if (hit != 0) break
+        i = next
+    }
+    for (var j = i; j < words.length; j += 1) if (words[j] == value) return j
+    return n
+}
+
+// On a non-empty range, keep the last element on the left of the
+// partition (or index zero). Round the width up on every iteration, so
+// neither the next width nor the number of steps depends on the comparison.
+private inline fun integer_candidate<T>(words: span<view T>, value: T, upper: bool): usize where is_integer<T>() {
+    var count = words.length
+    var first: usize = 0
+    while (count > 1) {
+        val half = count / 2
+        val mid = first + half
+        val item = words[mid]
+        first = (upper ? item <= value : item < value) ? mid : first
+        count -= half
+    }
+    return first
+}
+
+private inline fun integer_bound<T, A, V>(items: view vector<T, A>, value: V, upper: bool): usize where is_integer<T>() && is_same<T, V>() {
+    val n = items.size()
+    if (n == 0) return 0
+    val words = unsafe span<view T>(&items[0], n)
+    val slot = integer_candidate<T>(words, value, upper)
+    val item = words[slot]
+    return (upper ? item <= value : item < value) ? slot + 1 : slot
+}
+
+private inline fun contains_integer<T, A, V>(items: view vector<T, A>, value: V): bool where is_integer<T>() && is_same<T, V>() {
+    val n = items.size()
+    if (n == 0) return false
+    val words = unsafe span<view T>(&items[0], n)
+    return words[integer_candidate<T>(words, value, true)] == value
+}
 
 /** Returns the first matching index, or the range length if absent. */
 fun find<C, T>(items: view C, value: T): usize {
-    val n = extent(items)
-    for (var i: usize = 0; i < n; i += 1) {
-        if (element_at(items, i) == value) return i
+    if constexpr (requires { find_integer(items, value) }) return find_integer(items, value)
+    else {
+        val n = extent(items)
+        for (var i: usize = 0; i < n; i += 1) {
+            if (element_at(items, i) == value) return i
+        }
+        return n
     }
-    return n
 }
 
 /** Insertion position before equal values in an ascending range. */
 fun lower_bound<C, T>(items: view C, value: T): usize {
-    var lo: usize = 0
-    var hi = extent(items)
-    while (lo < hi) {
-        val mid = lo + (hi - lo) / 2
-        if (collection_less(element_at(items, mid), value)) lo = mid + 1
-        else hi = mid
+    if constexpr (requires { integer_bound(items, value, false) }) return integer_bound(items, value, false)
+    else {
+        var lo: usize = 0
+        var hi = extent(items)
+        while (lo < hi) {
+            val mid = lo + (hi - lo) / 2
+            if (collection_less(element_at(items, mid), value)) lo = mid + 1
+            else hi = mid
+        }
+        return lo
     }
-    return lo
 }
 
 /** Insertion position after equal values in an ascending range. */
 fun upper_bound<C, T>(items: view C, value: T): usize {
-    var lo: usize = 0
-    var hi = extent(items)
-    while (lo < hi) {
-        val mid = lo + (hi - lo) / 2
-        if (collection_less(value, element_at(items, mid))) hi = mid
-        else lo = mid + 1
+    if constexpr (requires { integer_bound(items, value, true) }) return integer_bound(items, value, true)
+    else {
+        var lo: usize = 0
+        var hi = extent(items)
+        while (lo < hi) {
+            val mid = lo + (hi - lo) / 2
+            if (collection_less(value, element_at(items, mid))) hi = mid
+            else lo = mid + 1
+        }
+        return lo
     }
-    return lo
 }
 
 /** Tests membership by ordering equivalence in an ascending range. */
 fun binary_search<C, T>(items: view C, value: T): bool {
-    val i = lower_bound(items, value)
-    return i < extent(items) && !collection_less(value, element_at(items, i))
+    if constexpr (requires { contains_integer(items, value) }) return contains_integer(items, value)
+    else {
+        val i = lower_bound(items, value)
+        return i < extent(items) && !collection_less(value, element_at(items, i))
+    }
 }
 
 private fun permute<C>(items: mut C, forward: bool): bool {
@@ -201,6 +442,67 @@ fun next_permutation<C>(items: mut C): bool = permute(items, true)
 /** Steps backwards. Wraps to the last permutation and returns false at the beginning. */
 fun prev_permutation<C>(items: mut C): bool = permute(items, false)
 
+// Flip the sign bit after widening. Equal integer keys have equal words,
+// and comparing words gives exactly the order of collection_less.
+private inline fun order_word<T>(value: value T): uint64 {
+    if constexpr (is_signed<T>()) return (value as int64 as uint64) ^ 0x8000000000000000
+    else return value as uint64
+}
+
+private inline fun radix_key<Indirect: bool, T, K>(value: value T, keys: span<K>): uint64 {
+    if constexpr (Indirect) return order_word(keys[value as usize])
+    else return order_word(value)
+}
+
+// Stable low-to-high byte passes. For sort_by the records are original
+// indices into the once-evaluated keys. Skip bytes common to every key.
+private fun radix_sort<Indirect: bool, T, K>(items: span<T>, keys: span<K>) {
+    val n = items.length
+    val first = order_word(keys[0])
+    var varying: uint64 = 0
+    for (var i: usize = 1; i < n; i += 1) varying |= first ^ order_word(keys[i])
+    if (varying == 0) return
+    val pool = default_allocator<T>()
+    val storage = pool.allocate(n)
+    unsafe {
+        var input = items
+        var output = span<T>(storage, n)
+        var bins: usize[256] = {}
+        val offsets = span<usize>(bins)
+        var shift = 0
+        while (varying != 0) {
+            if ((varying & 255) != 0) {
+                for (var i: usize = 0; i < offsets.length; i += 1) offsets[i] = 0
+                for (var i: usize = 0; i < n; i += 1) {
+                    val key = radix_key<Indirect>(input[i], keys)
+                    offsets[((key >> shift) & 255) as usize] += 1
+                }
+                var start: usize = 0
+                for (var i: usize = 0; i < offsets.length; i += 1) {
+                    val count = offsets[i]
+                    offsets[i] = start
+                    start += count
+                }
+                for (var i: usize = 0; i < n; i += 1) {
+                    val item = input[i]
+                    val key = radix_key<Indirect>(item, keys)
+                    val bin = ((key >> shift) & 255) as usize
+                    output[offsets[bin]] = item
+                    offsets[bin] += 1
+                }
+                val previous = input
+                input = output
+                output = previous
+            }
+            varying >>= 8
+            shift += 8
+        }
+        if (input.data != items.data) copy_bytes(items.data as void* as byte*, storage as void* as byte*, n * sizeof(T))
+        pool.deallocate(storage, n)
+    }
+}
+
+
 // Bottom-up mergesort. Move indices during comparison so each key is
 // computed once and equal keys retain their original order.
 private fun ordered_indices<K, A>(keys: vector<K, A>): vector<usize> {
@@ -208,8 +510,14 @@ private fun ordered_indices<K, A>(keys: vector<K, A>): vector<usize> {
     var order = vector<usize>()
     var scratch = vector<usize>()
     order.reserve(n)
-    scratch.reserve(n)
     for (var i: usize = 0; i < n; i += 1) order.push_back(i)
+    if constexpr (is_integer<K>() && sizeof(K) <= 8) {
+        if (n >= 48) {
+            unsafe { radix_sort<true>(span<usize>(&order[0], n), span<K>(&keys[0], n)) }
+            return order
+        }
+    }
+    scratch.reserve(n)
     var width: usize = 1
     while (width < n) {
         scratch.clear()
@@ -255,8 +563,15 @@ private fun reorder<C>(items: mut C, order: vector<usize>) {
 
 /** Stable ascending sort. Allocates linear auxiliary storage. */
 fun stable_sort<T, A>(items: mut vector<T, A>) {
-    val order = ordered_indices(items)
-    reorder(items, order)
+    if constexpr (is_integer<T>() && sizeof(T) <= 8) {
+        val n = items.size()
+        if (n < 2) return
+        unsafe {
+            val words = span<T>(&items[0], n)
+            if (n < 48) insertion_sort(words)
+            else radix_sort<false>(words, words)
+        }
+    } else reorder(items, ordered_indices(items))
 }
 
 /** Stable ascending sort by a key computed once per element, in input order. */
@@ -267,11 +582,30 @@ fun sort_by<T, A, K, F: (T) -> K>(items: mut vector<T, A>, key: F) {
     reorder(items, ordered_indices(keys))
 }
 
+private fun first_inversion<T, A>(items: view vector<T, A>): usize where is_integer<T>() {
+    val n = items.size()
+    if (n < 2) return n
+    val words = unsafe span<view T>(&items[0], n)
+    var i: usize = 1
+    while (n - i >= 32) {
+        var inverted: int = 0
+        val next = i + 32
+        for (var j = i; j < next && j < words.length; j += 1) inverted |= (words[j] < words[j - 1]) as int
+        if (inverted != 0) break
+        i = next
+    }
+    for (var j = i; j < words.length; j += 1) if (words[j] < words[j - 1]) return j
+    return n
+}
+
 /** Returns the first inversion, or the size if the entire range is sorted. */
 fun is_sorted_until<C>(items: view C): usize {
-    val n = extent(items)
-    for (var i: usize = 1; i < n; i += 1) if (less_at(items, i, i - 1)) return i
-    return n
+    if constexpr (requires { first_inversion(items) }) return first_inversion(items)
+    else {
+        val n = extent(items)
+        for (var i: usize = 1; i < n; i += 1) if (less_at(items, i, i - 1)) return i
+        return n
+    }
 }
 
 fun is_sorted<C>(items: view C): bool = is_sorted_until(items) == extent(items)
@@ -299,18 +633,31 @@ fun sample<T, A>(items: vector<T, A>, count: usize, seed: uint64): vector<T> {
 }
 
 /** Visits sorted k-element index combinations in lexicographic order. On exhaustion resets to 0..k-1. */
-fun next_combination(indices: mut vector<usize>, size: usize): bool {
+inline fun next_combination(indices: mut vector<usize>, size: usize): bool {
     val k = indices.size()
     if (k > size) fastfail()
-    for (var i: usize = 0; i < k; i += 1) {
-        if (indices[i] >= size || (i != 0 && indices[i - 1] >= indices[i])) fastfail()
+    if (k == 0) return false
+    val last = indices[k - 1]
+    if (last >= size) fastfail()
+    // Strict ordering and the last index bound imply all earlier bounds.
+    for (var i: usize = 1; i < k; i += 1) {
+        if (indices[i - 1] >= indices[i]) fastfail()
     }
-    var end = k
+    if (last + 1 < size) {
+        indices[k - 1] = last + 1
+        return true
+    }
+    var end = k - 1
     while (end != 0 && indices[end - 1] == size - k + end - 1) end -= 1
-    if (end != 0) indices[end - 1] = indices[end - 1] + 1
+    var next: usize = 0
+    if (end != 0) {
+        next = indices[end - 1] + 1
+        indices[end - 1] = next
+        next += 1
+    }
     for (var i = end; i < k; i += 1) {
-        if (end == 0) indices[i] = i
-        else indices[i] = indices[i - 1] + 1
+        indices[i] = next
+        next += 1
     }
     return end != 0
 }

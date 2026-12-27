@@ -41,3 +41,85 @@ fun main(): int {
     return 0
 }
 """)
+    run(r"""
+import std.memory
+import std.memory.allocator
+import std.memory.resource
+
+fun main(): int {
+    var data: byte[80] = {}
+    var fixed = fixed_linear_allocator(span<byte>(data).subspan(1, 71))
+    val values = fixed.allocate<uint64>(8)
+    unsafe { if (values as uintptr % alignof(uint64) != 0) return 1 }
+    if (fixed.try_allocate<uint64>(1) != null) return 2
+    var mem = linear_allocator(capacity: 32)
+    for (var i = 0; i < 3; i += 1) {
+        val head = mem.allocate<uint8>(31)
+        unsafe { *head = 11 }
+        if (true) {
+            val cp = mem.checkpoint()
+            val middle = mem.allocate<uint64>(4)
+            val big = mem.allocate<uint8>(70000)
+            unsafe {
+                *middle = 123
+                big[0] = 44
+                big[69999] = 99
+                heap.trim()
+                if (*head != 11 || *middle != 123 || big[0] != 44 || big[69999] != 99) return 3
+            }
+        }
+        if (mem.used_bytes != 31 || mem.capacity < 70063) return 4
+        val held = mem.capacity
+        mem.reset()
+        if (mem.allocate<uint8>(31) != head || mem.capacity != held) return 5
+        mem.release()
+        if (mem.capacity != 0 || mem.used_bytes != 0) return 6
+    }
+    heap.trim()
+    return 0
+}
+""")
+    run([r"""
+namespace std.memory.resource
+import std.runtime
+
+struct heap {
+    static unsafe noexcept fun allocate(bytes: usize, alignment: usize): void* { fastfail() }
+    static unsafe noexcept fun deallocate(address: void*, bytes: usize, alignment: usize) { fastfail() }
+}
+unsafe noexcept fun try_allocate_bytes(bytes: usize, alignment: usize): void* { fastfail() }
+""", r"""
+import std.memory.allocator
+
+fun main(): int {
+    var mem = linear_allocator()
+    val p = mem.allocate<int>(2048)
+    unsafe { *p = 91 }
+    mem.release()
+    return 0
+}
+"""])
+    run(r"""
+import std.memory.allocator
+import std.concurrency.thread
+
+fun exercise(seed: int): int {
+    for (var i = 0; i < 128; i += 1) {
+        var mem = linear_allocator(capacity: 4096)
+        val p = mem.allocate<int>(1024)
+        val q = mem.allocate<int>(1024)
+        unsafe {
+            p[1023] = seed
+            q[0] = i
+            if (p[1023] != seed || q[0] != i) return 1
+        }
+    }
+    return 0
+}
+fun main(): int {
+    val a = thread { exercise(11) }
+    val b = thread { exercise(22) }
+    val here = exercise(33)
+    return here + a.join() + b.join()
+}
+""")

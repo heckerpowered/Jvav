@@ -11,7 +11,7 @@ struct list_node<T>(var value: T, var previous: list_node<T>*, var following: li
  * constant time. Indexed operations walk from the nearer end. Structural edits invalidate
  * iterators. Invalid indices and empty pops stop execution.
  */
-class list<T, A = allocator<list_node<T>>>(private var pool: A) : iterable<T>, sized {
+class list<T, A = default_allocator<list_node<T>>>(private var pool: A) : iterable<T>, sized {
     list() : this(A())
 
     private var head: list_node<T>* = null
@@ -75,7 +75,7 @@ class list<T, A = allocator<list_node<T>>>(private var pool: A) : iterable<T>, s
             after = this.locate(index)
             before = unsafe after.previous
         }
-        this.begin_edit()
+        val edit = collection_edit(ref this.editing)
         val node = this.pool.allocate(1)
         unsafe {
             if (node == null || node as uintptr % alignof(list_node<T>) != 0) fastfail()
@@ -85,7 +85,6 @@ class list<T, A = allocator<list_node<T>>>(private var pool: A) : iterable<T>, s
         this.connect(node, after)
         this.length += 1
         this.revision += 1
-        this.editing = false
     }
 
     /** Unlinks a node and transfers its element to the caller. */
@@ -137,7 +136,7 @@ class list<T, A = allocator<list_node<T>>>(private var pool: A) : iterable<T>, s
 }
 
 /** Keeps the list alive and checks for invalidation before following a link. */
-class list_iterator<T, A = allocator<list_node<T>>> : iterator<T> {
+class list_iterator<T, A = default_allocator<list_node<T>>> : iterator<T> {
     private val source: list<T, A>
     private var position: list_node<T>*
     private val revision: usize

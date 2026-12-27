@@ -1,0 +1,280 @@
+"""Check byte identity, integer operations and permission-preserving storage conversions."""
+
+
+def verify(run, reject):
+    run("""
+import std.memory
+fun make<T>(length: usize): T[] = T[](length)
+fun borrow(input: byte[]): span<view byte> = span<view byte>(input)
+fun main(): int {
+    val empty = byte[](0)
+    if (empty.length != 0 || !span<byte>(empty).empty()) return 1
+    var data = byte[](length: 3)
+    val alias = data
+    val view_of_data = borrow(data)
+    val dst = span<byte>(data)
+    if (data.length != 3 || data[0] != 0 || data[1] != 0 || data[2] != 0) return 2
+    data[1] = 255
+    alias[1] += 1
+    if (dst[1] != 0) return 3
+    dst[2] = 233
+    data = byte[](1)
+    if (alias[2] != 233 || view_of_data[2] != 233 || data[0] != 0) return 4
+    val words = make<uint32>(2)
+    words[1] = 123456
+    if (words[0] != 0 || span<view uint32>(words)[1] != 123456) return 5
+    val literal: byte[] = { 0, 255 }
+    val changed = literal
+    changed[0] = 42
+    if (literal[0] != 42) return 6
+    return 0
+}
+""")
+    run("""
+import std.memory
+import std.memory.buffer
+fun main(): int {
+    constexpr val data: byte[] = { 0, 128, 255 }
+    val view_of_data = span<view byte>(data)
+    if (data[1] != 128 || view_of_data[2] != 255 || data.bytes[0] != 0) return 1
+    return 0
+}
+""")
+    run("""
+import std.memory
+import std.memory.buffer
+class holder(val data: byte[]) {
+    fun part(): span<view byte> = this.data.bytes.subspan(0, 1)
+}
+fun main(): int {
+    var array = byte[](1)
+    array[0] = 42
+    val first = array.bytes
+    val second = span<byte>(array)
+    array = byte[](2)
+    second[0] += 1
+    if (first[0] != 43 || array[0] != 0) return 1
+    val bytes = "abc".to_utf8()
+    bytes.put(1, bytes.bytes.subspan(0, 2))
+    if (try bytes.to_utf8() != "aab") return 2
+    var owner = holder("A".to_utf8())
+    val part = owner.part()
+    owner = holder("B".to_utf8())
+    if (part[0] != 65 || owner.part()[0] != 66) return 3
+    return 0
+}
+""")
+    run("""
+import std.memory
+import std.memory.buffer
+fun exercise(length: usize, shortened: bool): int {
+    var storage = byte[](length)
+    if (storage.size() != length || storage.writable.length != length) return 1
+    if (length == 0) return storage.bytes.empty() ? 0 : 2
+    val original = storage
+    val before = storage.bytes
+    for (var i: usize = 0; i < length; i += 1) {
+        storage.writable[i] = (i + 3) as byte
+        if (original.bytes[i] != (i + 3) as byte) return 3
+    }
+    if (shortened) storage = byte[](length - 1)
+    if (storage.bytes.length != (shortened ? length - 1 : length)) return 4
+    if (shortened) {
+        storage.clear()
+        if (before[length - 1] != (length + 2) as byte) return 5
+    } else {
+        storage.put(1, before.subspan(0, length - 1))
+        if (length > 1 && before[length - 1] != (length + 1) as byte) return 6
+    }
+    if (original.bytes.length != length) return 7
+    return 0
+}
+fun main(): int {
+    for (var i: usize = 0; i < 39; i += 1) {
+        val first = exercise(i, false)
+        if (first != 0) return first
+        val second = exercise(i, true)
+        if (second != 0) return second + 10
+    }
+    return exercise(8193, false)
+}
+""")
+    reject("fun bad(): byte[] = byte[](-1)", "nonnegative")
+    reject("fun bad(): string[] = string[](2)", "numeric or boolean")
+    reject("fun bad() { constexpr val data: byte[] = {1, 2}; data[0] = 0 }", "read-only")
+    reject("import std.memory.buffer\nfun bad() { constexpr val data: byte[] = {1, 2}; val dst = data.writable }", "writable receiver")
+    reject("import std.memory\nfun bad(): span<view byte> { constexpr val data: byte[] = {1, 2}; return span<view byte>(data) }", "may outlive its local storage")
+    reject("fun bad(data: view byte[]) { if (data.length > 0) data[0] = 1 }", "read-only")
+    reject("fun bad(data: view byte[]) { val alias = data; if (alias.length > 0) alias[0] = 1 }", "read-only")
+    reject("fun change(data: byte[]) { if (data.length > 0) data[0] = 1 }\nfun bad(data: view byte[]) { change(data) }", "view cannot escape")
+    reject("import std.memory.buffer\nfun bad(data: view byte[]) { val dst = data.writable }", "writable receiver")
+    reject("import std.memory.buffer\nfun bad(data: view byte[]) { data.clear() }", "writable receiver")
+    reject("fun byte[].change() { this[0] = 1 }\nfun bad(data: view byte[]) { data.change() }", "writable receiver")
+    reject("import std.cryptography\nfun export(data: secret_bytes): byte[] = data", "expected")
+    reject("import std.cryptography\nfun key(data: byte[]): secret_bytes = data", "expected")
+    reject("import std.memory\nfun bad(data: view byte[]) { val s = span<byte>(data) }", "matching permissions")
+    reject("import std.memory\nfun bad(data: byte[]) { val s = span<uint32>(data) }", "matching permissions")
+    reject("import std.memory\nfun bad(): span<byte> { val a = byte[](1); return span<byte>(a) }", "may outlive its local storage")
+    reject("import std.memory\nimport std.memory.buffer\nfun bad(): span<view byte> { val a = byte[](1); return a.bytes }", "may outlive its local storage")
+    reject("""
+import std.memory
+import std.memory.buffer
+class holder(val data: byte[]) {
+    fun part(): span<view byte> = this.data.bytes.subspan(0, 1)
+}
+fun bad(): span<view byte> {
+    val owner = holder(byte[](1))
+    return owner.part()
+}
+""", "may outlive its local storage")
+    reject("import std.memory\nimport std.cryptography\nfun bad(): span<view byte> { val key = secret_bytes.create(1); return as_byte_span(key) }", "may outlive its local storage")
+    reject("import std.memory\nimport std.cryptography\nfun bad(): span<view byte> = as_byte_span(secret_bytes.create(1))", "may outlive its local storage")
+    reject('import std.memory\nimport std.cryptography\nfun bad(s: string): span<view byte> { val text = s + "x"; return as_byte_span(text) }', "string view may outlive")
+    run("""
+import std.type_traits
+fun pick(x: byte): int = 1
+fun pick(x: uint8): int = 2
+fun pick(x: char8): int = 3
+fun echo<T>(value: T): T = value
+fun main(): int {
+    if (sizeof(byte) != 1 || alignof(byte) != 1 || sizeof(byte[3]) != 3) return 1
+    if (byte.min_value != 0 || byte.max_value != 255) return 2
+    if (typeof(byte).name != "byte" || typeof(byte).bit_width != 8) return 3
+    if (!is_unsigned<byte>() || !is_integer<byte>() || is_character<byte>()) return 4
+    if (is_same<byte, uint8>() || is_same<byte, char8>() || !is_same<uint8, ubitint(8)>()) return 5
+    if (is_same<byte*, uint8*>() || is_same<byte[3], uint8[3]>() || is_same<byte[], uint8[]>() || is_same<byte?, uint8?>()) return 6
+    val high: byte = 0x80
+    val number: uint8 = high
+    val octet: byte = number
+    if (pick(echo(octet)) != 1 || pick(number) != 2 || pick("a"[0]) != 3) return 7
+    if (pick(~high) != 1 || (high >> 7) != 1 || (high as int) != 128) return 8
+    if (pick((0x1ff as byte) ^ high) != 1 || (0x1ff as byte) != byte.max_value) return 9
+    val dynamic: byte[] = {0, 128, 255}
+    if (dynamic.length != 3 || pick(dynamic[1]) != 1 || dynamic[2] != 255) return 10
+    if ((256 as? byte) != null || (-1 as? byte) != null || (255 as? byte) == null) return 11
+    val byte: byte = 7
+    return byte - 7
+}
+""")
+    run("""
+fun main(): int {
+    val high: byte = 128
+    val number: uint8 = high
+    val erased: object = high
+    val other: object = number
+    if (erased !is byte || erased is uint8 || erased is char8 || (erased as byte) != 128) return 1
+    if (other !is uint8 || other is byte || (other as? byte) != null) return 2
+    return 0
+}
+""")
+    run("""
+import std.memory
+import std.type_traits
+fun pick(a: span<byte>): int = 1
+fun pick(a: span<uint8>): int = 2
+fun legacy(data: span<uint8>) { if (data.length > 0) data[0] = 254 }
+fun consume(data: span<view byte>): int = data.length == 0 ? 0 : data[0] as int
+fun main(): int {
+    var raw: byte[3] = { 0, 1, 2 }
+    val bytes = span<byte>(raw)
+    val words: span<uint8> = bytes
+    if (pick(bytes) != 1 || pick(words) != 2 || is_same<span<byte>, span<uint8>>()) return 1
+    legacy(bytes.subspan(1, 1))
+    if (raw[1] != 254 || raw[0] != 0 || raw[2] != 2) return 2
+    if (consume(words.subspan(1, 2)) != 254 || consume(bytes.subspan(3, 0)) != 0) return 3
+    var old: uint8[2] = { 23, 42 }
+    val adapted = span<byte>(old)
+    adapted[1] = 11
+    if (old[1] != 11 || consume(span<view uint8>(raw)) != 0) return 4
+    unsafe {
+        val pointer: byte* = &old[0]
+        val alias: view uint8* = pointer
+        if (*alias != 23) return 5
+    }
+    return 0
+}
+""")
+    run("""
+import std.memory
+fun pick(a: byte*): byte = 1
+fun pick(a: uint8*): uint8 = 2
+fun legacy(x: span<byte>): span<view uint8> = x
+fun choose(flag: bool, a: span<view byte>, b: span<uint8>): span<view byte> = flag ? a : b
+struct packet(val bytes: span<view byte>)
+fun main(): int {
+    var raw: byte[2] = { 0, 128 }
+    var old: uint8[2] = { 255, 42 }
+    val x = span<byte>(raw)
+    val y = span<uint8>(old)
+    constexpr {
+        assert(typeof(pick(null as byte*)) == typeof(byte))
+        assert(typeof(pick(null as uint8*)) == typeof(uint8))
+    }
+    val held = packet(y)
+    y[1] = 200
+    if (held.bytes[1] != 200 || legacy(x)[1] != 128) return 1
+    if (choose(true, x, y)[0] != 0 || choose(false, x, y)[0] != 255) return 2
+    val pos: byte? = x[1]
+    if (pos == null || pos!! != 128) return 3
+    return 0
+}
+""")
+    run("""
+import std.io
+import std.io.buffer
+import std.memory
+struct legacy_input {
+    fun read_some(dst: span<uint8>): io_result {
+        if (dst.length == 0) return io_result(0, 0)
+        dst[0] = 255
+        return io_result(1, 0)
+    }
+}
+fun main(): int {
+    var storage: byte[1] = {}
+    if (read(legacy_input(), span<byte>(storage)) != 1 || storage[0] != 255) return 1
+    val output = memory_buffer(8)
+    if (!output.print(storage[0]) || output.size != 3) return 2
+    var result: byte = 0
+    if (!try_scan(output, result) || result != 255) return 3
+    return 0
+}
+""")
+    for value in ("-1", "256"):
+        reject(f"fun bad(): byte = {value}", "cannot be represented by byte")
+    for source, destination in (("byte", "uint8"), ("uint8", "byte")):
+        reject(f"fun bad(p: view {source}*): {destination}* = p", "expected")
+        reject(f"fun bad(p: volatile {source}*): {destination}* = p", "expected")
+        reject(f"fun bad(p: {source}**): {destination}** = p", "expected")
+        reject(f"import std.memory\nfun bad(p: span<view {source}>): span<{destination}> = p", "expected")
+        reject(f"import std.memory\nfun bad(p: view {source}[2]): span<{destination}> = span<{destination}>(p)", "matching permissions")
+    for element in ("char8", "int8", "uint16"):
+        reject(f"import std.memory\nfun bad(p: span<{element}>): span<view byte> = p", "expected")
+        reject(f"import std.memory\nfun bad(p: view {element}[2]): span<view byte> = span<view byte>(p)", "matching permissions")
+    reject('import std.memory\nfun bad(text: string) { val writable: span<byte> = text.as_bytes() }', "expected")
+    reject("import std.memory\nfun bad(p: span<view byte>) { p[0] = 1 }", "read-only")
+    reject("import std.memory\nfun bad(p: span<view byte>): span<byte> = p", "expected")
+    for access in ("view", "mut"):
+        reject(f"import std.memory\nfun use(dst: {access} span<byte>) {{}}\nfun bad(src: span<uint8>) {{ var dst = src; use(dst) }}", "exactly the parameter type")
+    reject("import std.memory\nfun use(ref dst: span<byte>) {}\nfun bad(src: span<uint8>) { use(ref src) }", "exactly the parameter type")
+    reject("fun use(mut ref p: byte*) {}\nfun bad() { var p: uint8* = null; use(ref p) }", "exactly the parameter type")
+    reject("fun use(mut ref n: byte) {}\nfun bad() { var n: uint8 = 0; use(ref n) }", "exactly the parameter type")
+    reject("struct slice<T>(val data: T*, val length: usize)\nfun bad(x: slice<uint8>): slice<byte> = x", "expected slice<byte>")
+    reject("""
+import std.memory
+fun bad(): span<view byte> {
+    var raw: uint8[1] = {}
+    val old = span<uint8>(raw)
+    return old
+}
+""", "may outlive its local storage")
+    reject("""
+import std.memory
+fun bad(input: string): usize {
+    var owner = input
+    val legacy: span<view uint8> = owner.as_bytes()
+    val view_again: span<view byte> = legacy
+    owner = "reassigned"
+    return view_again.length
+}
+""", "may have been reassigned")

@@ -423,3 +423,68 @@ fun leak(): COLLECTION<Borrowed> {
     return items
 }
 """.replace("COLLECTION", collection), "outlive")
+
+    run("""
+import std.collections
+var drops = 0
+struct Unique {
+    val n: int
+    Unique(n: int) { this.n = n }
+    Unique(view other: Unique) = delete
+    Unique(move other: Unique) { n = other.n }
+    ~Unique() { drops += 1 }
+}
+fun check(): int {
+    val values = vector<Unique>()
+    values.push_back(Unique(2))
+    values.insert(0, Unique(0))
+    values.insert(1, Unique(1))
+    values.insert(3, Unique(3))
+    values.reserve(17)
+    val middle = values.remove_at(1)
+    val first = values.remove_at(0)
+    if (drops != 0 || first.n != 0 || middle.n != 1) return 1
+    if (values.size() != 2 || values[0].n != 2 || values[1].n != 3) return 2
+    return 0
+}
+fun main(): int {
+    val error = check()
+    if (error != 0) return error
+    return drops == 4 ? 0 : 3
+}
+""")
+
+    run("""
+import std.algorithm
+import std.memory.allocator
+import std.collections
+var allocations = 0
+var released = 0
+struct Pool {
+    noexcept fun allocate(n: usize): int* {
+        allocations += 1
+        return allocator<int>().allocate(n)
+    }
+    unsafe noexcept fun deallocate(p: int*, n: usize) {
+        released += 1
+        unsafe { allocator<int>().deallocate(p, n) }
+    }
+}
+fun check(): int {
+    val source = vector<int, Pool>(Pool())
+    val dest = vector<int, Pool>(Pool())
+    source.reserve(31)
+    for (var i = 0; i < 32; i += 1) source.push_back(i)
+    if (allocations != 2 || released != 1) return 1
+    copy(source, dest)
+    // Custom allocators observe the same calls as repeated insertion.
+    if (dest.capacity() != 32 || allocations != 8 || released != 6) return 2
+    for (var i: usize = 0; i < 32; i += 1) if (dest[i] != i as int) return 3
+    return 0
+}
+fun main(): int {
+    val result = check()
+    if (result != 0) return result
+    return released == 8 ? 0 : 4
+}
+""")

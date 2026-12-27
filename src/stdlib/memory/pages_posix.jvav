@@ -8,6 +8,8 @@ import std.system.posix
 constexpr val page_bytes: usize = 65536
 /** Gets the number of size classes for small heap allocations. */
 constexpr val bucket_count: usize = 11
+/** Newly mapped anonymous pages contain only zero bytes until first written. */
+constexpr fun zero_filled_mappings(): bool = true
 /** Maximum bytes the serialized heap may retain in one idle mapping, including its metadata. */
 constexpr fun idle_mapping_limit(): usize = 2097152
 

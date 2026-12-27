@@ -99,7 +99,7 @@ fun main(): int {
     reject('fun bad(): int? = "text"', "expected int?")
     reject("fun work() {} fun bad(): int? = try? work()", "expected int?")
     reject("fun work() {} fun bad() { val result = try? work() }", "a variable cannot have type void")
-    reject("fun work() {} fun bad() { try? work() ?: work() }", "stored in an optional")
+    reject("fun work() {} fun bad() { try? work() ?: work() }", "operator '?:' cannot be applied to void and void")
     run("""
 enum Failure { failed }
 var calls = 0

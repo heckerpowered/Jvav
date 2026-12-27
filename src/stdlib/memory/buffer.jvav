@@ -1,43 +1,40 @@
 namespace std.memory.buffer
 
 import std.memory
-import std.memory.allocator
+import std.text.encoding
 
-/** Fixed-size, zero-filled byte storage. Copies share the allocation. Keep an owner alive while using either span. */
-class byte_array {
-    val length: usize
-    val writable: span<uint8>
-    val bytes: span<view uint8>
+/** Borrows all elements for reading. Retain the array while using the span. */
+inline val byte[].bytes: span<view byte> = span<view byte>(this)
 
-    byte_array(length: usize) {
-        val data = allocator<uint8>().allocate(length)
-        this.length = length
-        unsafe {
-            if (length != 0) fill_bytes(data, 0, length)
-            this.writable = span<uint8>(data, length)
-            this.bytes = span<view uint8>(data, length)
-        }
-    }
+/** Borrows all elements for writing. Aliases of the array observe the writes. */
+inline val byte[].writable: span<byte> = span<byte>(this)
 
-    ~byte_array() {
-        unsafe { allocator<uint8>().deallocate(this.writable.data, this.length) }
-    }
+/** Returns the full byte count as a platform-sized unsigned integer. */
+inline fun byte[].size(): usize = this.bytes.length
 
-    /** Copies a range of bytes into a new allocation. */
-    static fun copy_from(data: span<view uint8>): byte_array {
-        val result = byte_array(data.length)
-        result.put(0, data)
-        return result
-    }
-
-    /** Copies bytes at offset, permitting overlapping ranges. */
-    fun put(offset: usize, source: span<view uint8>) {
-        val dest = this.writable.subspan(offset, source.length)
-        if (source.length != 0) unsafe { move_bytes(dest.data, source.data, source.length) }
-    }
-
-    /** Copies validated UTF-8 text. Invalid text stops execution. */
-    fun as_string(): string {
-        unsafe { return string(string_view(this.bytes.data as view void* as view char8*, this.length)) }
-    }
+/** Fills the shared array with zeros without changing its length. */
+inline fun byte[].clear() {
+    val range = this.writable
+    if (range.length != 0) unsafe { fill_bytes(range.data, 0, range.length) }
 }
+
+/** Copies bytes at offset, permitting overlapping ranges. */
+inline fun byte[].put(offset: usize, source: span<view byte>) {
+    val dest = this.writable.subspan(offset, source.length)
+    if (source.length != 0) unsafe { move_bytes(dest.data, source.data, source.length) }
+}
+
+/** Copies the given range into an independent array. */
+nodiscard fun copy_of(data: span<view byte>): byte[] {
+    val result = byte[](data.length)
+    if (data.length != 0) unsafe { copy_bytes(result.writable.data, data.data, data.length) }
+    return result
+}
+
+/** Decodes strict UTF-8. Malformed input throws encoding_error.invalid_unicode. */
+fun byte[].as_string(): string = decode_utf8(this.bytes)
+fun byte[].to_utf8(): string = this.as_string()
+
+/** Encodes UTF-8 without a terminator, preserving embedded zero bytes. */
+fun string.to_utf8(): byte[] = encode_utf8(this)
+fun string_view.to_utf8(): byte[] = encode_utf8(this)

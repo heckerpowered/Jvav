@@ -3,9 +3,14 @@ import std.memory
 
 // Transfer one owned handle to std.io.buffer. Recycled storage must not
 // expose bytes from an earlier allocation.
-unsafe noexcept fun jvav_io_storage(capacity: usize, data: uint8**): object_header* {
+unsafe noexcept fun jvav_io_storage(capacity: usize, data: byte**): object_header* {
+    unsafe { return jvav_try_io_storage(capacity, data, null) }
+}
+
+unsafe noexcept fun jvav_try_io_storage(capacity: usize, data: byte**, status: int*): object_header* {
     unsafe {
-        val owner = allocate_elements(capacity, 1, 0)
+        val owner = try_allocate_elements(capacity, 1, 0, status)
+        if (owner == null) return null
         val start = payload(owner)
         fill_bytes(start, 0, capacity)
         *data = start
@@ -15,9 +20,14 @@ unsafe noexcept fun jvav_io_storage(capacity: usize, data: uint8**): object_head
 
 // Publish the new handle into an empty string slot. Only the private string
 // builder may write its payload, and only before returning it to the caller.
-unsafe noexcept fun jvav_string_storage(capacity: usize, result: object_header**): uint8* {
+unsafe noexcept fun jvav_string_storage(capacity: usize, result: object_header**): byte* {
+    unsafe { return jvav_try_string_storage(capacity, result, null) }
+}
+
+unsafe noexcept fun jvav_try_string_storage(capacity: usize, result: object_header**, status: int*): byte* {
     unsafe {
-        val owner = allocate_elements(capacity, 1, 0)
+        val owner = try_allocate_elements(capacity, 1, 0, status)
+        if (owner == null) return null
         *result = owner
         return payload(owner)
     }

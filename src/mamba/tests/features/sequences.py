@@ -700,3 +700,70 @@ fun main(): int {
     return 0
 }
 """)
+    run("""
+import std.collections
+import std.collections.sequence
+var visits = 0
+fun observe(x: int): int {
+    visits = visits * 10 + x
+    return x + 1
+}
+fun main(): int {
+    val source = range(1, 6).map(observe).map { it * 2 }
+    val backwards = source.reversed()
+    var it = backwards.iterator()
+    if (visits != 0 || !it.has_next() || visits != 12345) return 1
+    if (!it.has_next() || it.next() != 12) return 2
+    var copy = it
+    if (copy.next() != 10 || it.next() != 10 || visits != 12345) return 3
+    visits = 0
+    val v = source.to_vector()
+    if (visits != 12345 || v.capacity() != 8 || v.size() != 5 || v.version() != 5 || v[4] != 12) return 4
+    visits = 0
+    if (source.take(2).join_to_string("、") != "4、6" || visits != 12) return 5
+    if (range(6, 1).map(observe).to_vector().capacity() != 0 || visits != 12) return 6
+    if (range(0, 5).flat_map { range(1, it) }.sum() != 10) return 7
+    return 0
+}
+""")
+    run("""
+import std.collections
+import std.collections.sequence
+noexcept fun join_fields(fields: vector<string>): string = fields.as_sequence().join_to_string("、")
+noexcept fun list_numbers(): string = range(-1, 3).join_to_string()
+fun main(): int {
+    val fields = vector<string>()
+    if (join_fields(fields) != "") return 1
+    fields.push_back("猫")
+    fields.push_back("")
+    fields.push_back("狗")
+    if (join_fields(fields) != "猫、、狗" || list_numbers() != "-1, 0, 1, 2") return 2
+    val parts = range(1, 4).concat(range(7, 9))
+    if (parts.sum() != 21 || parts.fold(0) { a, b -> a * 10 + b } != 12378) return 3
+    val nested = range(0, 5).flat_map { range(1, it) }
+    if (nested.fold(0) { a, b -> a * 10 + b } != 112123) return 4
+    if (range(0, 5).filter { it % 2 == 0 }.concat(range(1, 4)).sum() != 12) return 5
+    return 0
+}
+""")
+    run("""
+import std.collections
+import std.collections.sequence
+enum Stop { requested }
+var effects = 0
+var drops = 0
+class Item(val id: int) { ~Item() { drops += 1 } }
+fun visit(x: int): int {
+    effects += 1
+    if (x == 4) throw Stop.requested
+    return x
+}
+fun main(): int {
+    try { discard range(1, 12).map { visit(it) }.to_vector(); return 1 } catch (Stop.requested) {}
+    if (effects != 4) return 2
+    effects = 0
+    try { discard range(1, 12).map { Item(visit(it)) }.to_vector(); return 3 } catch (Stop.requested) {}
+    if (effects != 4 || drops != 3) return 4
+    return 0
+}
+""")

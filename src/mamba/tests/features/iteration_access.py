@@ -62,6 +62,15 @@ fun main(): int {
     if (!values.split_at(0).left.empty() || !values.split_at(5).right.empty()) return 3
     val readonly = span<view int>(data)
     for (ref x in readonly) if (x <= 0) return 4
+    val empty = values.subspan(5, 0).chunks(1).iterator()
+    if (empty.has_next() || empty.offset != 0) return 5
+    var halves = readonly.subspan(0, 4).chunks(2).iterator()
+    if (halves.next().length != 2 || halves.offset != 2) return 6
+    if (halves.next().length != 2 || halves.offset != 4 || halves.has_next()) return 7
+    var tail = values.chunks(3).iterator()
+    if (tail.next().length != 3 || tail.next().length != 2 || tail.offset != 5 || tail.has_next()) return 8
+    var wide = values.chunks(usize.max_value).iterator()
+    if (wide.next().length != 5 || wide.offset != 5 || wide.has_next()) return 9
     return 0
 }
 """)
@@ -81,6 +90,63 @@ async fun main(): awaitable<int> {
     return total
 }
 """, status=42)
+    run("""
+import std.collections
+fun overwrite(values: mut vector<int>, mask: int): int {
+    var total = 0
+    for (mut ref cell in values) {
+        cell ^= mask
+        total += cell
+    }
+    return total
+}
+fun main(): int {
+    val a = vector<int>()
+    if (overwrite(a, 123) != 0) return 1
+    for (var i = 0; i < 4099; i += 1) a.push_back(i)
+    var expected = 0
+    for (var i = 0; i < 4099; i += 1) expected += i ^ 37
+    if (overwrite(a, 37) != expected) return 2
+    for (var i: usize = 0; i < a.size(); i += 1) if (a[i] != (i as int ^ 37)) return 3
+    val cap = a.capacity()
+    var taken = 0
+    for (move x in a) {
+        if (x != (taken ^ 37)) return 4
+        taken += 1
+        if (taken == 9) break
+    }
+    if (a.size() != 4090 || a.capacity() != cap) return 5
+    for (var i: usize = 0; i < a.size(); i += 1) if (a[i] != ((i as int + 9) ^ 37)) return 6
+    for (move x in a) {}
+    if (!a.empty() || a.capacity() != cap) return 7
+    return 0
+}
+""")
+    run("""
+import std.collections
+import std.memory.allocator
+fun advance(alias: mut vector_ref_cursor<int, allocator<int>>) {
+    if (alias.has_next()) alias.next_mut() += 10
+}
+fun write_alternately(a: mut vector<int>) {
+    val cursor = a.ref_iterator()
+    val other = cursor
+    while (cursor.has_next()) {
+        cursor.next_mut() += 20
+        advance(other)
+    }
+}
+fun main(): int {
+    val a = vector<int>()
+    for (i in 1..7) a.push_back(i)
+    write_alternately(a)
+    for (var i: usize = 0; i < a.size(); i += 1) {
+        val delta = (i & 1) == 0 ? 20 : 10
+        if (a[i] != i as int + 1 + delta) return 1
+    }
+    return 0
+}
+""")
     reject("import std.collections\nfun bad(v: vector<int>) { for (ref x in v) x = 0 }")
     reject("import std.collections\nfun bad() { val v = vector<int>(); for (move x in move v) {}; v.clear() }", "moved")
     reject("import std.memory\nfun bad(s: span<view int>) { for (mut ref x in s) x = 3 }")

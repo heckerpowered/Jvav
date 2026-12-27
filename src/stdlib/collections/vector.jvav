@@ -3,246 +3,21 @@ namespace std.collections
 import std.memory
 import std.memory.allocator
 import std.runtime
+import std.type_traits
 import std.utility
 
-/**
- * Exposes an element count so callers can check for an empty collection or reserve space before a
- * traversal.
- */
-concept interface sized {
-    /** Returns the number of elements in the collection. */
-    fun size(): usize
-    /** Returns `true` when the collection has no elements. */
-    fun empty(): bool = this.size() == 0
-}
-
-/** Provides forward traversal of elements of type `T`. Call `has_next()` before each `next()`. */
-concept interface iterator<T> {
-    /**
-     * Returns `true` if `next()` can read another element without reaching the end. The position
-     * does not change.
-     */
-    fun has_next(): bool
-    /** Returns the next element and advances the iterator. Call only when `has_next()` is true. */
-    fun next(): T
-}
-
-/**
- * Supplies an iterator for each traversal and supports `for` loops, mapping and filtering.
- *
- * Each call to `iterator()` must start a new traversal of the collection.
- */
-concept interface iterable<T> {
-    /** Names the iterator type used to visit elements of type `T`. */
-    type Iterator: iterator<T>
-    /**
-     * Returns a fresh iterator positioned before the first element. Calling this method again
-     * starts an independent traversal.
-     */
-    fun iterator(): Iterator
-
-    /**
-     * Applies `transform` to each element and returns a new vector of the results in traversal
-     * order.
-     *
-     * **Example** `values.map { it * 2 }` doubles each value. If the source provides a size, the
-     * result reserves space in advance.
-     */
-    fun map<U>(inline transform: (T) -> U): vector<U> {
-        val result = vector<U>()
-        if constexpr (Self is sized) {
-            result.reserve(this.size())
+// Called only with the uninitialized slots of a fresh default vector.
+// A callback can reserve new storage or change upcoming elements. Read
+// through the vector and enforce the same revision check as its iterator.
+private unsafe fun transform_slots<U, T, A, F: (T) -> U>(data: U*, count: usize, source: vector<T, A>, operation: F) where is_integer<T>() && is_integer<U>() {
+    unsafe {
+        val output = span<U>(data, count)
+        val revision = source.version()
+        for (var i: usize = 0; i < count; i += 1) {
+            val item = source[i]
+            allocator<U>().construct_at(&output[i], operation(item))
+            if (source.version() != revision) fastfail()
         }
-        for (item in this) result.push_back(transform(item))
-        return result
-    }
-
-    /**
-     * Returns a new vector containing the elements for which `predicate` returns `true`, in their
-     * original order.
-     *
-     * **Example** `values.filter { it > 0 }` keeps only positive values.
-     */
-    fun filter(inline predicate: (T) -> bool): vector<T> {
-        val result = vector<T>()
-        for (item in this) {
-            if (predicate(item)) result.push_back(item)
-        }
-        return result
-    }
-
-    /**
-     * Calls `action` once per element in traversal order. The action borrows its captures for the
-     * duration of the call.
-     */
-    fun for_each(inline action: (T) -> void) {
-        for (item in this) action(item)
-    }
-
-    /** Returns null for an empty traversal. Stops after the first item. */
-    fun first(): T? {
-        for (item in this) return item
-        return null
-    }
-
-    /** Returns null for an empty traversal. */
-    fun last(): T? {
-        var result: T? = null
-        for (item in this) result = item
-        return result
-    }
-
-    /** Returns the sole item or null. Never reads more than two items. */
-    fun single(): T? {
-        var result: T? = null
-        for (item in this) {
-            if (result.has_value) return null
-            result = item
-        }
-        return result
-    }
-
-    /** Stops at the first match, or returns null when there is none. */
-    fun find(inline predicate: (T) -> bool): T? {
-        for (item in this) if (predicate(item)) return item
-        return null
-    }
-
-    fun any(inline predicate: (T) -> bool): bool {
-        for (item in this) if (predicate(item)) return true
-        return false
-    }
-
-    fun all(inline predicate: (T) -> bool): bool {
-        for (item in this) if (!predicate(item)) return false
-        return true
-    }
-
-    fun none(inline predicate: (T) -> bool): bool {
-        for (item in this) if (predicate(item)) return false
-        return true
-    }
-
-    fun contains(value: T): bool {
-        for (item in this) if (item == value) return true
-        return false
-    }
-
-    fun count(): usize {
-        if constexpr (Self is sized) return this.size()
-        var total: usize = 0
-        for (item in this) total += 1
-        return total
-    }
-
-    fun count(inline predicate: (T) -> bool): usize {
-        var total: usize = 0
-        for (item in this) if (predicate(item)) total += 1
-        return total
-    }
-
-    /** Adds numeric items in traversal order with zero as the initial value. */
-    fun sum(): T {
-        var total: T = 0
-        for (item in this) total += item
-        return total
-    }
-
-    /** Accumulates in double precision and returns null for empty input. */
-    fun average(): double? {
-        var total: double = 0.0
-        var n: usize = 0
-        for (item in this) {
-            total += item as double
-            n += 1
-        }
-        if (n == 0) return null
-        return total / (n as double)
-    }
-
-    /** Preserves traversal order within each group. */
-    fun group_by<K>(inline key: (T) -> K): hash_map<K, vector<T>> {
-        val groups = hash_map<K, vector<T>>()
-        for (item in this) {
-            val k = key(item)
-            if (!groups.contains(k)) groups[k] = vector<T>()
-            groups[k].push_back(item)
-        }
-        return groups
-    }
-
-    /** The last item for a key wins. */
-    fun associate_by<K>(inline key: (T) -> K): hash_map<K, T> {
-        val result = hash_map<K, T>()
-        for (item in this) result[key(item)] = item
-        return result
-    }
-
-    /** Returns the matches first and the other items second, both in input order. */
-    fun partition(inline predicate: (T) -> bool): pair<vector<T>, vector<T>> {
-        val yes = vector<T>()
-        val no = vector<T>()
-        for (item in this) {
-            if (predicate(item)) yes.push_back(item)
-            else no.push_back(item)
-        }
-        return make_pair(yes, no)
-    }
-}
-
-/**
- * Visits the elements of an array in order and keeps the array alive until the iterator is
- * released.
- */
-class array_iterator<S, T> {
-    /** Gets the collection being traversed. */
-    val source: S
-    /** Stores the zero-based index of the next element to read. */
-    var position: int
-
-    /**
-     * Returns `true` if `next()` can read another element without reaching the end. The position
-     * does not change.
-     */
-    fun has_next(): bool = this.position < this.source.length
-    /**
-     * Returns the next element and advances the iterator. Calling after the last element stops
-     * execution.
-     */
-    fun next(): T {
-        val items = this.source
-        val index = this.position
-        if (index < 0 || index >= items.length) fastfail()
-        val item = items[index]
-        this.position = index + 1
-        return item
-    }
-}
-
-/**
- * Visits a borrowed range of elements in order. Keep the underlying storage alive until traversal
- * ends.
- */
-struct span_iterator<T> {
-    /** Gets the collection being traversed. */
-    val source: span<view T>
-    /** Stores the zero-based index of the next element to read. */
-    var position: usize
-
-    /**
-     * Returns `true` if `next()` can read another element without reaching the end. The position
-     * does not change.
-     */
-    view fun has_next(): bool = this.position < this.source.length
-    /**
-     * Returns the next element and advances the iterator. Calling after the last element stops
-     * execution.
-     */
-    mut fun next(): T {
-        if (!this.has_next()) fastfail()
-        val item = this.source[this.position]
-        this.position += 1
-        return item
     }
 }
 
@@ -257,7 +32,7 @@ struct span_iterator<T> {
  * The last reference destroys the elements, releases the buffer through the stored allocator
  * and then destroys that allocator. Adding or removing elements invalidates outstanding iterators.
  */
-class vector<T, A = allocator<T>>(private var pool: A) : iterable<T>, sized {
+class vector<T, A = default_allocator<T>>(private var pool: A) : iterable<T>, sized {
     vector() : this(A())
 
     // Only [0, length) contains live elements. For a class, T is a handle.
@@ -289,7 +64,12 @@ class vector<T, A = allocator<T>>(private var pool: A) : iterable<T>, sized {
         return this.revision
     }
 
-    private noexcept fun allocate_slots(count: usize): T* {
+    friend(hash_map) private fun capacity_overflow() {
+        if constexpr (typeof(A) == typeof(throwing_allocator<T>)) throw allocation_error.size_overflow
+        else fastfail()
+    }
+
+    friend(hash_map) private fun allocate_slots(count: usize): T* {
         // Older handle allocators expose untyped reference slots.
         if constexpr (typeof(this.pool.allocate(count)) == typeof(void**)) {
             if constexpr (sizeof(T) != sizeof(void*)) fastfail()
@@ -299,91 +79,239 @@ class vector<T, A = allocator<T>>(private var pool: A) : iterable<T>, sized {
         }
     }
 
-    private noexcept fun release_slots() {
-        if (this.data == null) return
+    friend(bucket_rebuild) private unsafe noexcept fun release_slots(address: T*, count: usize) {
+        if (address == null) return
         unsafe {
-            if constexpr (typeof(this.pool.allocate(this.reserved)) == typeof(void**)) {
-                this.pool.deallocate(this.data as void* as void**, this.reserved)
+            if constexpr (typeof(this.pool.allocate(count)) == typeof(void**)) {
+                this.pool.deallocate(address as void* as void**, count)
             } else {
-                this.pool.deallocate(this.data, this.reserved)
+                this.pool.deallocate(address, count)
             }
         }
+    }
+
+    // Only the private bucket vector can replace all its initialized words
+    // without running element destructors.
+    friend(bucket_rebuild) private unsafe noexcept fun replace_words(address: usize*, count: usize) {
+        unsafe { this.release_slots(this.data, this.reserved) }
+        this.data = address
+        this.reserved = count
+        this.length = count
+        this.revision += 1
     }
 
     /** Reserves at least count slots without changing the size or iterator positions. */
     fun reserve(count: usize) {
         this.check_access()
         if (count <= this.reserved) return
-        if (count > usize.max_value / sizeof(T)) fastfail()
-        this.resizing = true
+        if (count > usize.max_value / sizeof(T)) this.capacity_overflow()
+        val edit = collection_edit(ref this.resizing)
         val next = this.allocate_slots(count)
         unsafe {
             if (next == null || next as uintptr % alignof(T) != 0) fastfail()
-            val slots = allocator<T>()
-            val source = span<T>(this.data, this.length)
-            val destination = span<T>(next, count)
-            for (var i: usize = 0; i < this.length; i += 1) {
-                val old = &source[i]
-                slots.construct_at(&destination[i], move old[0])
+            if constexpr (is_trivially_relocatable<T>()) {
+                if (this.length != 0) copy_bytes(next as void* as byte*, this.data as void* as byte*, this.length * sizeof(T))
+            } else {
+                val slots = allocator<T>()
+                val source = span<T>(this.data, this.length)
+                val destination = span<T>(next, count)
+                for (var i: usize = 0; i < this.length; i += 1) {
+                    val old = &source[i]
+                    slots.construct_at(&destination[i], move old[0])
+                }
             }
         }
-        this.release_slots()
+        unsafe { this.release_slots(this.data, this.reserved) }
         this.data = next
         this.reserved = count
-        this.resizing = false
+    }
+
+    // Match repeated push_back, including capacity and the revision visible
+    // to iterators. A single reservation suffices for an independent source.
+    friend(std.algorithm.copy_vector, std.algorithm.move) private fun append_copies<B>(source: vector<T, B>) where is_same<A, B>() && is_trivially_copyable<T>() && is_trivially_relocatable<T>() {
+        val count = source.size()
+        if (count == 0) return
+        if (this == source) fastfail()
+        val start = this.size()
+        val limit = usize.max_value / sizeof(T)
+        if (count > limit - start) this.capacity_overflow()
+        val end = start + count
+        var capacity = this.reserved
+        if (capacity == 0) capacity = 1
+        while (capacity < end) capacity = capacity > limit / 2 ? limit : capacity * 2
+        this.reserve(capacity)
+        unsafe {
+            val dst = this.data as void* as byte*
+            val src = &source[0]
+            copy_bytes(dst + start * sizeof(T), src as void* as byte*, count * sizeof(T))
+        }
+        this.length = end
+        this.revision += count
+    }
+
+    // Bulk erasure must invalidate iterators just like one pop per element.
+    friend(std.algorithm.trim_tail, std.algorithm.move) private fun drop_trivial_tail(end: usize) {
+        if constexpr (!is_trivially_relocatable<T>()) fastfail()
+        if (end > this.size()) fastfail()
+        this.revision += this.length - end
+        this.length = end
+    }
+
+    // The destination is not visible to the callback. Only integer
+    // elements can be abandoned without cleanup if the operation fails.
+    friend(std.algorithm.transform) private inline fun map_integers<U, F: (T) -> U>(operation: F): vector<U> where is_integer<T>() && is_integer<U>() {
+        val result = vector<U>()
+        val count = this.size()
+        if (count == 0) return result
+        result.reserve(count)
+        unsafe { transform_slots(result.data, count, this, operation) }
+        result.length = count
+        result.revision = count
+        return result
+    }
+
+    // Populate an unpublished integer result. Its previous slots are needed
+    // only when growing, and a throwing callback leaves no objects to destroy.
+    friend(iterable) private inline fun integer_slots(): span<T> {
+        unsafe { return span<T>(this.data, this.reserved) }
+    }
+
+    friend(iterable) private inline fun append_integer(slots: span<T>, count: usize, value: T): span<T> {
+        var output = slots
+        if (count == output.size()) {
+            this.length = count
+            this.grow()
+            output = this.integer_slots()
+        }
+        unsafe { allocator<T>().construct_at(&output[count], value) }
+        return output
+    }
+
+    friend(iterable) private inline fun finish_integers(count: usize) {
+        if (count > this.reserved) fastfail()
+        this.length = count
+        this.revision = count
+    }
+
+    // Used only on a fresh, private result with a known element count.
+    // A partial write needs no cleanup for integers if next throws.
+    friend(std.collections.sequence.sequence) private inline fun collect_integers<I>(source: mut I, count: usize) where is_integer<T>() {
+        if (this.length != 0 || count > this.reserved) fastfail()
+        unsafe {
+            val output = span<T>(this.data, count)
+            for (var i: usize = 0; i < count; i += 1) {
+                allocator<T>().construct_at(&output[i], source.next())
+            }
+        }
+        this.length = count
+        this.revision = count
+    }
+
+    private fun grow() {
+        val limit = usize.max_value / sizeof(T)
+        if (this.reserved == limit) this.capacity_overflow()
+        if (this.reserved == 0) this.reserve(1)
+        else if (this.reserved > limit / 2) this.reserve(limit)
+        else this.reserve(this.reserved * 2)
     }
 
     /** Appends a value. Growth doubles capacity until the maximum representable size. */
     fun push_back(move value: T) {
-        this.check_access()
-        if (this.length == this.reserved) {
-            val limit = usize.max_value / sizeof(T)
-            if (this.length == limit) fastfail()
-            if (this.reserved == 0) this.reserve(1)
-            else if (this.reserved > limit / 2) this.reserve(limit)
-            else this.reserve(this.reserved * 2)
-        }
-        this.resizing = true
+        // reserve preserves the live range, including across reallocation.
+        val start = this.size()
+        if (start == this.reserved) this.grow()
+        // Only a nontrivial move can reenter the vector during construction.
+        if constexpr (!is_trivially_relocatable<T>()) this.resizing = true
         unsafe {
             val slots = span<T>(this.data, this.reserved)
-            allocator<T>().construct_at(&slots[this.length], move value)
+            allocator<T>().construct_at(&slots[start], move value)
         }
-        this.length += 1
+        this.length = start + 1
         this.revision += 1
-        this.resizing = false
+        if constexpr (!is_trivially_relocatable<T>()) this.resizing = false
     }
 
     /** Inserts before index, including size() for append. Invalidates iterators. */
     fun insert(index: usize, move value: T) {
         if (index > this.size()) fastfail()
         this.push_back(move value)
-        for (var i = this.length - 1; i > index; i -= 1) this.swap_at(i, i - 1)
+        if constexpr (is_trivially_relocatable<T>()) {
+            val last = this.length - 1
+            if (index == last) return
+            this.resizing = true
+            unsafe {
+                // Save the appended element before relocating the suffix over its slot.
+                val slots = span<T>(this.data, this.length)
+                val appended = &slots[last]
+                val inserted = move appended[0]
+                val first = &slots[index]
+                val bytes = first as void* as byte*
+                move_bytes(bytes + sizeof(T), bytes, (last - index) * sizeof(T))
+                allocator<T>().construct_at(first, move inserted)
+            }
+            this.resizing = false
+        } else {
+            for (var i = this.length - 1; i > index; i -= 1) this.swap_at(i, i - 1)
+        }
     }
 
     /** Transfers element index to the caller and preserves the order of the remaining elements. */
     fun remove_at(index: usize): T {
         if (index >= this.size()) fastfail()
-        for (var i = index + 1; i < this.length; i += 1) this.swap_at(i - 1, i)
-        return this.pop_back()
+        if constexpr (is_trivially_relocatable<T>()) {
+            this.resizing = true
+            unsafe {
+                val first = &span<T>(this.data, this.length)[index]
+                val removed = move first[0]
+                // The old last slot ceases to be live; never drop it a second time.
+                this.length -= 1
+                if (index < this.length) {
+                    val bytes = first as void* as byte*
+                    move_bytes(bytes, bytes + sizeof(T), (this.length - index) * sizeof(T))
+                }
+                this.revision += 1
+                this.resizing = false
+                return removed
+            }
+        } else {
+            for (var i = index + 1; i < this.length; i += 1) this.swap_at(i - 1, i)
+            return this.pop_back()
+        }
     }
 
     /** Removes an element in constant time by moving the last element into its place. */
     fun swap_remove(index: usize): T {
-        if (index >= this.size()) fastfail()
-        this.swap_at(index, this.length - 1)
-        return this.pop_back()
+        val count = this.size()
+        if (index >= count || count > this.reserved) fastfail()
+        if constexpr (is_trivially_relocatable<T>()) {
+            unsafe {
+                val data = span<T>(this.data, count)
+                val slot = &data[index]
+                val removed = move slot[0]
+                if (index + 1 != count) {
+                    val last = &data[count - 1]
+                    allocator<T>().construct_at(slot, move last[0])
+                }
+                this.length = count - 1
+                this.revision += 1
+                return removed
+            }
+        } else {
+            this.swap_at(index, count - 1)
+            return this.pop_back()
+        }
     }
 
     /** Transfers the last element to the caller. An empty vector stops execution. */
     fun pop_back(): T {
         this.check_access()
         if (this.length == 0) fastfail()
-        this.resizing = true
+        if constexpr (!is_trivially_relocatable<T>()) this.resizing = true
+        val last = unsafe &span<T>(this.data, this.length)[this.length - 1]
         this.length -= 1
         this.revision += 1
-        val last = unsafe &span<T>(this.data, this.reserved)[this.length]
         val result = unsafe move last[0]
-        this.resizing = false
+        if constexpr (!is_trivially_relocatable<T>()) this.resizing = false
         return result
     }
 
@@ -405,18 +333,27 @@ class vector<T, A = allocator<T>>(private var pool: A) : iterable<T>, sized {
     fun swap_at(first: usize, second: usize) {
         this.check_access()
         if (first >= this.length || second >= this.length) fastfail()
-        if (first == second) return
-        this.resizing = true
-        unsafe {
-            val data = span<T>(this.data, this.length)
-            val a = &data[first]
-            val b = &data[second]
-            val value = move a[0]
-            val slots = allocator<T>()
-            slots.construct_at(a, move b[0])
-            slots.construct_at(b, move value)
+        if constexpr (is_integer<T>()) {
+            unsafe {
+                val data = span<T>(this.data, this.length)
+                val value = data[first]
+                data[first] = data[second]
+                data[second] = value
+            }
+        } else {
+            if (first == second) return
+            this.resizing = true
+            unsafe {
+                val data = span<T>(this.data, this.length)
+                val a = &data[first]
+                val b = &data[second]
+                val value = move a[0]
+                val slots = allocator<T>()
+                slots.construct_at(a, move b[0])
+                slots.construct_at(b, move value)
+            }
+            this.resizing = false
         }
-        this.resizing = false
     }
 
     /** Destroys elements in reverse order and keeps the reserved storage. */
@@ -436,7 +373,7 @@ class vector<T, A = allocator<T>>(private var pool: A) : iterable<T>, sized {
     ~vector() {
         this.clear()
         this.resizing = true
-        this.release_slots()
+        unsafe { this.release_slots(this.data, this.reserved) }
     }
 
     /**
@@ -466,52 +403,22 @@ class vector<T, A = allocator<T>>(private var pool: A) : iterable<T>, sized {
             this.length -= consumed
             this.revision += 1
             unsafe {
-                val slots = allocator<T>()
-                for (var i: usize = 0; i < this.length; i += 1) {
-                    val old = &this.data[i + consumed]
-                    slots.construct_at(&this.data[i], move old[0])
+                if constexpr (is_trivially_relocatable<T>()) {
+                    // The two ranges overlap when a short prefix is consumed.
+                    if (this.length != 0) {
+                        val bytes = this.data as void* as byte*
+                        move_bytes(bytes, bytes + consumed * sizeof(T), this.length * sizeof(T))
+                    }
+                } else {
+                    val slots = allocator<T>()
+                    for (var i: usize = 0; i < this.length; i += 1) {
+                        val old = &this.data[i + consumed]
+                        slots.construct_at(&this.data[i], move old[0])
+                    }
                 }
             }
         }
         this.resizing = false
-    }
-}
-
-/**
- * Tracks a position in a vector. Copies share the same position.
- *
- * Adding or removing elements invalidates the iterator. Calling `has_next` or `next` after
- * invalidation stops execution. Use `iterator()` to start again.
- */
-class vector_iterator<T, A> : iterator<T> {
-    /** Gets the collection being traversed. */
-    val source: vector<T, A>
-    /** Stores the zero-based index of the next element to read. */
-    var position: usize
-    /**
-     * Records the vector version at the start of traversal to detect changes that invalidate the
-     * iterator.
-     */
-    val revision: usize
-
-    /**
-     * Returns `true` if `next()` can read another element without reaching the end. The position
-     * does not change.
-     */
-    fun has_next(): bool {
-        if (this.source.version() != this.revision) fastfail()
-        return this.position < this.source.size()
-    }
-
-    /**
-     * Returns the next element and advances the iterator. Calling after the last element stops
-     * execution.
-     */
-    fun next(): T {
-        if (!this.has_next()) fastfail()
-        val value = this.source[this.position]
-        this.position += 1
-        return value
     }
 }
 

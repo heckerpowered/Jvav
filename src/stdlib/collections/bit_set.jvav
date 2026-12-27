@@ -5,15 +5,15 @@ import std.memory.allocator
 import std.runtime
 
 /** Default bit storage. Use basic_bit_set<A>(length, pool) for a custom word allocator. */
-using bit_set = basic_bit_set<allocator<uint32>>
-using bit_iterator = basic_bit_iterator<allocator<uint32>>
+using bit_set = basic_bit_set<default_allocator<uint32>>
+using bit_iterator = basic_bit_iterator<default_allocator<uint32>>
 
 /**
  * Packs a fixed number of bits into 32-bit words. All bits start clear.
  * Indices run from zero to size() exclusive. Invalid indices stop execution.
  * Iteration visits every bit in ascending index order, including clear bits.
  */
-class basic_bit_set<A = allocator<uint32>> : iterable<bool>, sized {
+class basic_bit_set<A = default_allocator<uint32>> : iterable<bool>, sized {
     private val length: usize
     private val words: vector<uint32, A>
 
@@ -87,7 +87,7 @@ class basic_bit_set<A = allocator<uint32>> : iterable<bool>, sized {
 }
 
 /** Reads the current value of each bit when visited. */
-class basic_bit_iterator<A = allocator<uint32>>(private val source: basic_bit_set<A>) : iterator<bool> {
+class basic_bit_iterator<A = default_allocator<uint32>>(private val source: basic_bit_set<A>) : iterator<bool> {
     private var position: usize = 0
 
     fun has_next(): bool = this.position < this.source.size()

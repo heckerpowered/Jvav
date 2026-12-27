@@ -1,0 +1,8 @@
+// jvav:target propagate
+namespace std.memory.allocator
+
+/** True when native storage exhaustion is recoverable by the caller. */
+constexpr val propagates_allocation_failure: bool = true
+
+/** Container storage follows the native product's allocation failure policy. */
+using default_allocator<T> = throwing_allocator<T>

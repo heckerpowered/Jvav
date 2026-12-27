@@ -1,0 +1,145 @@
+namespace stdlib_tests.bytes
+
+import std.io
+import std.io.buffer
+import std.memory
+import std.memory.buffer
+import std.testing
+import std.text.encoding
+import std.type_traits
+
+[test]
+fun encoded_bytes_borrow_the_original_representation() {
+    val raw: byte[5] = { 65, 0, 0xe7, 0x8c, 0xab }
+    val text = decode_utf8(span<view byte>(raw))
+    val data = text.as_bytes()
+    assert_true(is_same<typeof(data), span<view byte>>())
+    assert_true(is_same<typeof(text[0]), char8>())
+    assert_true(data.length == 5)
+    assert_true(u"猫".as_bytes().length == 2 && U"猫".as_bytes().length == 4)
+    assert_equals("4100e78cab", hex_encoding.encode(data))
+    val copy = copy_of(data)
+    assert_true(is_same<typeof(copy.writable), span<byte>>())
+    assert_true(is_same<typeof(copy.bytes), span<view byte>>())
+    copy.writable[0] = 66
+    val changed = copy.as_string()
+    assert_equals("4200e78cab", hex_encoding.encode(changed.as_bytes()))
+    assert_equals("4100e78cab", hex_encoding.encode(data))
+}
+
+[test]
+fun byte_spans_round_trip_through_streams_and_codecs() {
+    val source: byte[3] = { 0, 128, 255 }
+    val buffer = memory_buffer(3)
+    assert_true(buffer.write_some(span<view byte>(source)).bytes == 3)
+    var result: byte[3] = {}
+    val writable = span<byte>(result)
+    assert_true(buffer.read_some(writable).bytes == 3)
+    assert_equals("0080ff", hex_encoding.encode(writable))
+    assert_equals("0080ff", hex_encoding.encode(span<view uint8>(result)))
+    assert_true(is_same<typeof(buffer.bytes), span<byte>>())
+    assert_true(is_same<typeof(writable[0]), byte>())
+}
+
+[test]
+fun byte_arrays_pass_directly_between_codecs_and_streams() {
+    val data = hex_encoding.decode("0080ff")
+    val output = memory_buffer(6)
+    assert_true(is_same<typeof(data), byte[]>())
+    write(output, data)
+    write(output, data)
+    val first = byte[](3)
+    val second = byte[](3)
+    assert_true(read(output, first) == 3)
+    read_exactly(output, second)
+    first.clear()
+    assert_equals("000000", hex_encoding.encode(first))
+    assert_equals("0080ff", hex_encoding.encode(second))
+    assert_equals("0080ff", hex_encoding.encode(data))
+}
+
+[test]
+fun read_only_arrays_pass_directly_to_encoders() {
+    constexpr val data: byte[] = {65, 66, 67}
+    assert_equals("414243", hex_encoding.encode(data))
+    assert_equals("QUJD", base64.encode(data))
+    assert_equals("ABC", decode_utf8(data))
+}
+
+[test]
+fun byte_comparison_finds_the_first_difference_on_unaligned_ranges() {
+    var a: byte[134] = {}
+    var b: byte[135] = {}
+    val left = span<byte>(a).subspan(1, 131)
+    val right = span<byte>(b).subspan(3, 131)
+    unsafe {
+        assert_equals(0, compare_bytes(null, null, 0))
+        for (var i: usize = 0; i < 130; i += 1) {
+            left[i] = 127
+            right[i] = 128
+            left[i + 1] = 255
+            assert_equals(0, compare_bytes(left.data, right.data, i))
+            assert_equals(-1, compare_bytes(left.data, right.data, i + 1))
+            assert_equals(-1, compare_bytes(left.data, right.data, 131))
+            assert_equals(1, compare_bytes(right.data, left.data, 131))
+            left[i] = 0
+            right[i] = 0
+            left[i + 1] = 0
+        }
+    }
+}
+
+[test]
+fun moving_overlapping_bytes_preserves_the_original_source_in_both_directions() {
+    var storage: byte[136] = {}
+    val data = span<byte>(storage)
+    for (var i: usize = 0; i < data.length; i += 1) data[i] = i as byte
+    unsafe {
+        move_bytes(null, null, 0)
+        move_bytes(&data[5], data.data, 131)
+        for (var i: usize = 0; i < 131; i += 1) assert_true(data[i + 5] == i as byte)
+        move_bytes(data.data, &data[5], 131)
+        move_bytes(data.data, data.data, 131)
+        for (var i: usize = 0; i < 131; i += 1) assert_true(data[i] == i as byte)
+    }
+}
+
+private fun copy_range(length: usize): byte[] {
+    val bytes = byte[](length)
+    for (var i: usize = 0; i < length; i += 1) {
+        assert_true(bytes.bytes[i] == 0)
+        bytes.writable[i] = (i + 1) as byte
+    }
+    val copy = copy_of(bytes.bytes)
+    if (length != 0) bytes.writable[0] = 0
+    return copy
+}
+
+[test]
+fun byte_array_views_travel_with_the_last_owner() {
+    val empty = copy_range(0)
+    assert_true(is_same<typeof(empty), byte[]>())
+    assert_true(empty.length == 0 && empty.bytes.length == 0 && empty.writable.length == 0)
+    for (var n: usize = 1; n <= 65; n += 1) {
+        val bytes = copy_range(n)
+        val shared = bytes
+        assert_true(bytes.bytes[0] == 1 && bytes.bytes[n - 1] == n as byte)
+        shared.writable[n - 1] = 255
+        assert_true(bytes.bytes[n - 1] == 255)
+    }
+}
+
+[test]
+fun new_scalar_arrays_are_zero_even_after_dirty_storage_is_released() {
+    val sizes: usize[5] = {0, 32, 65536, 262144, 2097664}
+    for (n in sizes) {
+        for (var iteration = 0; iteration < 2; iteration += 1) {
+            val data = byte[](n)
+            val bytes = data.writable
+            var seen: byte = 0
+            for (var i: usize = 0; i < bytes.length; i += 1) seen |= bytes[i]
+            assert_equals(0 as byte, seen)
+            if (n != 0) unsafe { fill_bytes(bytes.data, 0x5a, n) }
+        }
+    }
+}

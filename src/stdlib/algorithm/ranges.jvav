@@ -1,10 +1,12 @@
 namespace std.algorithm
 
 import std.collections
+import std.memory
 import std.runtime
+import std.type_traits
 
 /** Stops at the first match. Returns size() if no item matches. */
-fun find_if<T, A, P: (T) -> bool>(items: vector<T, A>, predicate: P): usize {
+inline fun find_if<T, A, P: (T) -> bool>(items: vector<T, A>, predicate: P): usize {
     var i: usize = 0
     for (item in items) {
         if (predicate(item)) return i
@@ -14,32 +16,48 @@ fun find_if<T, A, P: (T) -> bool>(items: vector<T, A>, predicate: P): usize {
 }
 
 /** Counts matching items in one traversal. */
-fun count_if<T, A, P: (T) -> bool>(items: vector<T, A>, predicate: P): usize {
+inline fun count_if<T, A, P: (T) -> bool>(items: vector<T, A>, predicate: P): usize {
     var total: usize = 0
     for (item in items) if (predicate(item)) total += 1
     return total
 }
 
+private fun fill_integers<T, A, V>(items: mut vector<T, A>, value: V) where is_integer<T>() && is_same<T, V>() {
+    val n = items.size()
+    if (n == 0) return
+    val words = unsafe span<T>(&items[0], n)
+    for (var i: usize = 0; i < n; i += 1) words[i] = value
+}
+
 /** Writes the same value to each position in the indexed range. */
 fun fill<C, T>(items: mut C, value: T) {
-    if constexpr (requires { items.size() }) {
+    if constexpr (requires { fill_integers(items, value) }) fill_integers(items, value)
+    else if constexpr (requires { items.size() }) {
         for (var i: usize = 0; i < items.size(); i += 1) items[i] = value
     } else {
         for (var i = 0; i < items.length; i += 1) items[i] = value
     }
 }
 
+private fun copy_vector<T>(source: vector<T>, destination: mut vector<T>) where is_trivially_copyable<T>() && is_trivially_relocatable<T>() {
+    destination.append_copies(source)
+}
+
 /** Appends a copy of each source item. Source and destination must be distinct. */
 fun copy<C, D>(source: C, destination: mut D) {
-    for (item in source) destination.push_back(item)
+    if constexpr (requires { copy_vector(source, destination) }) copy_vector(source, destination)
+    else for (item in source) destination.push_back(item)
 }
 
 /** Applies transform in input order and returns a new vector. */
-fun transform<T, A, U, F: (T) -> U>(items: vector<T, A>, operation: F): vector<U> {
-    val result = vector<U>()
-    result.reserve(items.size())
-    for (item in items) result.push_back(operation(item))
-    return result
+inline fun transform<T, A, U, F: (T) -> U>(items: vector<T, A>, operation: F): vector<U> {
+    if constexpr (is_integer<T>() && is_integer<U>()) return items.map_integers<U, F>(operation)
+    else {
+        val result = vector<U>()
+        result.reserve(items.size())
+        for (item in items) result.push_back(operation(item))
+        return result
+    }
 }
 
 // The prefix contains retained elements in source order. Exchanged items
@@ -61,7 +79,8 @@ fun partition<T, A, P: (T) -> bool>(items: mut vector<T, A>, predicate: P): usiz
 
 private fun trim_tail<T, A>(items: mut vector<T, A>, end: usize): usize {
     val removed = items.size() - end
-    while (items.size() > end) discard items.pop_back()
+    if constexpr (is_trivially_relocatable<T>()) items.drop_trivial_tail(end)
+    else while (items.size() > end) discard items.pop_back()
     return removed
 }
 
@@ -74,14 +93,28 @@ fun remove_if<T, A, P: (T) -> bool>(items: mut vector<T, A>, predicate: P): usiz
 /** Keeps the first element of each adjacent run of equal values. Returns the number removed. */
 fun unique<T, A>(items: mut vector<T, A>): usize {
     if (items.empty()) return 0
-    var out: usize = 1
-    for (var i: usize = 1; i < items.size(); i += 1) {
-        if (!(items[i] == items[out - 1])) {
-            if (i != out) items.swap_at(i, out)
-            out += 1
+    if constexpr (is_integer<T>()) {
+        val count = items.size()
+        val data = unsafe span<T>(&items[0], count)
+        var last = data[0]
+        var out: usize = 0
+        for (var i: usize = 1; i < count; i += 1) {
+            val value = data[i]
+            if (value != last) out += 1
+            data[out] = value
+            last = value
         }
+        return trim_tail(items, out + 1)
+    } else {
+        var out: usize = 1
+        for (var i: usize = 1; i < items.size(); i += 1) {
+            if (!(items[i] == items[out - 1])) {
+                if (i != out) items.swap_at(i, out)
+                out += 1
+            }
+        }
+        return trim_tail(items, out)
     }
-    return trim_tail(items, out)
 }
 
 enum merge_policy { both, either, left_only, common, unmatched }

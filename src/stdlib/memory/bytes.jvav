@@ -1,12 +1,14 @@
 namespace std.memory
 
+import std.math.bit
+
 /**
  * Copies `count` bytes from `src` to `dst`. The two ranges must not overlap.
  *
  * Provide readable source bytes and writable destination bytes for the entire range. Use
  * `move_bytes` if the ranges may overlap.
  */
-unsafe fun copy_bytes(dst: uint8*, src: view uint8*, count: usize) {
+unsafe fun copy_bytes(dst: byte*, src: view byte*, count: usize) {
     for (var i: usize = 0; i < count; i += 1) {
         dst[i] = src[i]
     }
@@ -18,20 +20,19 @@ unsafe fun copy_bytes(dst: uint8*, src: view uint8*, count: usize) {
  *
  * The source must be readable and the destination writable for the full count.
  */
-unsafe fun move_bytes(dst: uint8*, src: view uint8*, count: usize) {
+unsafe fun move_bytes(dst: byte*, src: view byte*, count: usize) {
     if (dst == src || count == 0) return
     unsafe { __assume(__writable(dst, count) && __readable(src, count)) }
-    // Only equality is defined for pointers into unrelated allocations.
-    for (var i: usize = 1; i < count; i += 1) {
-        if (dst == &src[i]) {
-            var remaining = count
-            while (remaining != 0) {
-                remaining -= 1
-                unsafe { __assume(remaining < count) }
-                dst[remaining] = src[remaining]
-            }
-            return
+    // Only a destination starting inside the source requires a backwards
+    // copy. Compare integer byte addresses, even for unrelated allocations.
+    if (dst as uintptr - src as uintptr < count) {
+        var remaining = count
+        while (remaining != 0) {
+            remaining -= 1
+            unsafe { __assume(remaining < count) }
+            dst[remaining] = src[remaining]
         }
+        return
     }
     for (var i: usize = 0; i < count; i += 1) {
         dst[i] = src[i]
@@ -39,10 +40,29 @@ unsafe fun move_bytes(dst: uint8*, src: view uint8*, count: usize) {
 }
 
 /** Sets each of the first `count` bytes at `dst` to `value`. The entire range must be writable. */
-unsafe fun fill_bytes(dst: uint8*, value: uint8, count: usize) {
+unsafe fun fill_bytes(dst: byte*, value: byte, count: usize) {
     for (var i: usize = 0; i < count; i += 1) {
         dst[i] = value
     }
+}
+
+// The native support library uses this module too. Keep the unaligned
+// loads private so its set of generic instances is independent of the caller.
+private unsafe inline fun block_at<N: int>(address: view byte*): ubitint(N) {
+    var result: ubitint(N)[1] = {}
+    unsafe { copy_bytes(&result[0] as void* as byte*, address, sizeof(ubitint(N))) }
+    return result[0]
+}
+
+// Compare one unaligned word in address order. The byte-order test is
+// constant for the target, including in cross-compiled code.
+private inline fun compare_word<N: int>(a: ubitint(N), b: ubitint(N)): int where N % 8 == 0 {
+    if (a == b) return 0
+    val probe: uint16[1] = { 1 }
+    unsafe {
+        if (*(&probe[0] as view void* as view byte*) != 0) return byteswap(a) < byteswap(b) ? -1 : 1
+    }
+    return a < b ? -1 : 1
 }
 
 /**
@@ -51,10 +71,45 @@ unsafe fun fill_bytes(dst: uint8*, value: uint8, count: usize) {
  * **Returns** `-1` if the first differing byte in `a` is smaller, `1` if larger, or `0` if all
  * compared bytes match. A zero count returns `0`.
  */
-unsafe fun compare_bytes(a: view uint8*, b: view uint8*, count: usize): int {
-    for (var i: usize = 0; i < count; i += 1) {
+unsafe fun compare_bytes(a: view byte*, b: view byte*, count: usize): int {
+    if (a == b || count == 0) return 0
+    var i: usize = 0
+    unsafe {
+        __assume(__readable(a, count) && __readable(b, count))
+        // Skip equal blocks in native word order. The scalar path still
+        // compares the first differing byte, independent of endianness.
+        while (count - i >= 64) {
+            val d0 = block_at<128>(&a[i]) ^ block_at<128>(&b[i])
+            val d1 = block_at<128>(&a[i + 16]) ^ block_at<128>(&b[i + 16])
+            val d2 = block_at<128>(&a[i + 32]) ^ block_at<128>(&b[i + 32])
+            val d3 = block_at<128>(&a[i + 48]) ^ block_at<128>(&b[i + 48])
+            if ((d0 | d1 | d2 | d3) != 0) break
+            i += 64
+        }
+        // The final word may overlap the preceding equal prefix, but
+        // never reaches outside the requested range.
+        if (count - i >= 8) {
+            val last = count - 8
+            while (i < last) {
+                val x = block_at<64>(&a[i])
+                val y = block_at<64>(&b[i])
+                if (x != y) return compare_word(x, y)
+                i += 8
+            }
+            return compare_word(block_at<64>(&a[last]), block_at<64>(&b[last]))
+        }
+        if (count - i >= 4) {
+            val last = count - 4
+            val x = block_at<32>(&a[i])
+            val y = block_at<32>(&b[i])
+            if (x != y) return compare_word(x, y)
+            return compare_word(block_at<32>(&a[last]), block_at<32>(&b[last]))
+        }
+    }
+    while (i < count) {
         if (a[i] < b[i]) return -1
         if (a[i] > b[i]) return 1
+        i += 1
     }
     return 0
 }

@@ -16,23 +16,20 @@ struct indirect<T> {
 
     indirect(value: T) {
         val initial = indirect_slot<T>(move value)
-        val pool = allocator<indirect_slot<T>>()
-        slot = pool.allocate(1)
-        unsafe { pool.construct_at(slot, move initial) }
+        slot = default_allocator<indirect_slot<T>>().allocate(1)
+        unsafe { allocator<indirect_slot<T>>().construct_at(slot, move initial) }
     }
 
     indirect(view source: indirect<T>) {
         val initial = unsafe *source.slot
-        val pool = allocator<indirect_slot<T>>()
-        slot = pool.allocate(1)
-        unsafe { pool.construct_at(slot, move initial) }
+        slot = default_allocator<indirect_slot<T>>().allocate(1)
+        unsafe { allocator<indirect_slot<T>>().construct_at(slot, move initial) }
     }
 
     ~indirect() {
-        val pool = allocator<indirect_slot<T>>()
         unsafe {
-            pool.destroy_at(slot)
-            pool.deallocate(slot, 1)
+            allocator<indirect_slot<T>>().destroy_at(slot)
+            default_allocator<indirect_slot<T>>().deallocate(slot, 1)
         }
     }
 

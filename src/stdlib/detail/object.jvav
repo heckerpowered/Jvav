@@ -1,6 +1,7 @@
 namespace std.detail.native
 
 import std.memory.resource
+import std.memory.allocator
 import std.memory.pages
 import std.memory
 import std.runtime
@@ -44,12 +45,96 @@ unsafe noexcept fun payload(owner: object_header*): uint8* {
     unsafe { return (owner as uintptr + sizeof(extended_header)) as uint8* }
 }
 
+// The native helpers are linked from a separate compilation with its own
+// exception numbers. Report zero for success, one for exhaustion and two
+// for overflow. A null status pointer requests the terminating heap.
+unsafe noexcept fun allocation_overflow(status: int*): object_header* {
+    if (status == null) fastfail()
+    unsafe { *status = 2 }
+    return null
+}
+
+private unsafe noexcept fun raw_storage(bytes: usize, alignment: usize, status: int*): void* {
+    unsafe {
+        if (status == null) {
+            val data = heap.allocate(bytes, alignment)
+            if (data == null) fastfail()
+            return data
+        }
+        val data = try_allocate_bytes(bytes, alignment)
+        if (data == null) { *status = 1 }
+        return data
+    }
+}
+
+// Allocate the high count with the object so even a retain during
+// unwinding cannot need another allocation. The owner and all payload
+// offsets keep their original alignment. Pooled classes use a different ABI.
+private unsafe noexcept fun object_storage(bytes: usize, alignment: usize, status: int*): void* {
+    unsafe {
+        if constexpr (propagates_allocation_failure) {
+            val prefix = alignment < sizeof(usize) ? sizeof(usize) : alignment
+            if (bytes > usize.max_value - prefix) return allocation_overflow(status) as void*
+            val base = raw_storage(bytes + prefix, prefix, status)
+            if (base == null) return null
+            if (base as uintptr % prefix != 0) fastfail()
+            val owner = base as uintptr + prefix
+            val high = (owner - sizeof(usize)) as usize*
+            *high = 0
+            return owner as void*
+        } else return raw_storage(bytes, alignment, status)
+    }
+}
+
+private unsafe noexcept fun release_storage(owner: object_header*, bytes: usize, alignment: usize) {
+    unsafe {
+        if constexpr (propagates_allocation_failure) {
+            val prefix = alignment < sizeof(usize) ? sizeof(usize) : alignment
+            heap.deallocate((owner as uintptr - prefix) as void*, bytes + prefix, prefix)
+        } else heap.deallocate(owner as void*, bytes, alignment)
+    }
+}
+
+// Native helpers with a nullable result return null to the calling wrapper.
+// Only wrappers with an exception channel may use this operation.
+unsafe noexcept fun native_storage(bytes: usize, alignment: usize): void* {
+    unsafe {
+        var status = 0
+        if constexpr (propagates_allocation_failure) return raw_storage(bytes, alignment, &status)
+        else return raw_storage(bytes, alignment, null)
+    }
+}
+
+unsafe noexcept fun native_elements(length: usize, stride: usize, children: usize): object_header* {
+    unsafe {
+        var status = 0
+        if constexpr (propagates_allocation_failure) return try_allocate_elements(length, stride, children, &status)
+        else return allocate_elements(length, stride, children)
+    }
+}
+
+unsafe noexcept fun native_finalizable_array(count: int, stride: uint64, destroy: destructor): object_header* {
+    unsafe {
+        var status = 0
+        if constexpr (propagates_allocation_failure) return try_new_finalizable_array(count, stride, destroy, &status)
+        else return new_finalizable_array(count, stride, destroy)
+    }
+}
+
 unsafe noexcept fun allocate_elements(length: usize, stride: usize, child_stride: usize): object_header* {
-    if (stride == 0 || length > (~(0 as usize) - sizeof(extended_header)) / stride) fastfail()
+    unsafe { return try_allocate_elements(length, stride, child_stride, null) }
+}
+
+unsafe noexcept fun try_allocate_elements(length: usize, stride: usize, child_stride: usize, status: int*): object_header* {
+    if (stride == 0) fastfail()
+    if (length > (~(0 as usize) - sizeof(extended_header)) / stride) {
+        unsafe { return allocation_overflow(status) }
+    }
     val bytes = sizeof(extended_header) + length * stride
     unsafe {
-        val p = heap.allocate(bytes, alignof(extended_header)) as extended_header*
-        if (p == null || p as uintptr % alignof(extended_header) != 0) fastfail()
+        val p = object_storage(bytes, alignof(extended_header), status) as extended_header*
+        if (p == null) return null
+        if (p as uintptr % alignof(extended_header) != 0) fastfail()
         p.state = elements_tag
         p.bytes = bytes
         p.length = length
@@ -84,6 +169,13 @@ struct class_page {
     var children: usize
 }
 
+// Only desktop providers opt into page pooling. Avoid retaining the
+// lookup tables in firmware or kernels with fixed or disabled heaps.
+private constexpr fun has_class_pool(): bool {
+    if constexpr (requires { idle_mapping_limit() }) return true
+    else return false
+}
+
 // 18 stride indices (in words), nine child counts and two count layouts.
 private var class_pages: class_page*[324] = {}
 private var recent_slots: uintptr[324] = {}
@@ -107,11 +199,66 @@ private unsafe noexcept fun unlink_class_page(p: class_page*, key: usize) {
     }
 }
 
+// A side counter reaches zero before the slot is recycled. Never let object
+// data from an inline-count page overwrite that table on a later allocation.
+// Only empty pages cross pool keys. The heap lock protects both stacks.
+private var idle_class_pages: class_page*[2] = {}
+private var idle_class_counts: usize[2] = {}
+
+private unsafe noexcept fun take_class_page(side: bool): class_page* {
+    val layout = side as usize
+    if (layout >= idle_class_pages.length || layout >= idle_class_counts.length) fastfail()
+    unsafe {
+        if constexpr (requires { lock_heap() }) lock_heap()
+        val p = idle_class_pages[layout]
+        if (p != null) {
+            idle_class_pages[layout] = p.next
+            idle_class_counts[layout] -= 1
+        }
+        if constexpr (requires { unlock_heap() }) unlock_heap()
+        if (p != null) return p
+        if constexpr (requires { map_aligned_class_page(class_page_size) }) return map_aligned_class_page(class_page_size) as class_page*
+        else return map_pages(class_page_size) as class_page*
+    }
+}
+
+private unsafe noexcept fun recycle_class_page(p: class_page*, side: bool) {
+    val layout = side as usize
+    if (layout >= idle_class_pages.length || layout >= idle_class_counts.length) fastfail()
+    unsafe {
+        if constexpr (requires { lock_heap() }) lock_heap()
+        val keep = idle_class_counts[layout] < 4
+        if (keep) {
+            p.next = idle_class_pages[layout]
+            idle_class_pages[layout] = p
+            idle_class_counts[layout] += 1
+        }
+        if constexpr (requires { unlock_heap() }) unlock_heap()
+        if (!keep) unmap_pages(p as void*, class_page_size)
+    }
+}
+
+// Called from the bundled heap.trim while serialized with heap operations.
+noexcept fun trim_class_pages() {
+    if constexpr (!has_class_pool()) return
+    unsafe {
+        for (var i: usize = 0; i < idle_class_pages.length; i += 1) {
+            if (i >= idle_class_counts.length) fastfail()
+            var p = idle_class_pages[i]
+            idle_class_pages[i] = null
+            idle_class_counts[i] = 0
+            while (p != null) {
+                val next = p.next
+                unmap_pages(p as void*, class_page_size)
+                p = next
+            }
+        }
+    }
+}
+
 private unsafe noexcept fun open_class_page(key: usize, stride: usize, children: usize, side: bool): class_page* {
     unsafe {
-        var p: class_page* = null
-        if constexpr (requires { map_aligned_class_page(class_page_size) }) p = map_aligned_class_page(class_page_size) as class_page*
-        else p = map_pages(class_page_size) as class_page*
+        val p = take_class_page(side)
         if (p == null || (p as uintptr & class_page_mask) != 0) fastfail()
         p.free = 0
         p.live = 0
@@ -134,6 +281,7 @@ unsafe noexcept fun side_counter(owner: object_header*): uint8* {
 // The compiler supplies constants after local and unique promotion. Stride,
 // key, field displacement and the amount to clear fold at the allocation site.
 unsafe noexcept fun new_pooled_class(bytes: usize, children: usize, prefix: usize, alignment: usize, clear: usize, extra: usize): object_header* {
+    if constexpr (!has_class_pool()) fastfail()
     val side = prefix == 1
     if (bytes < 8 || bytes > 136 || children > 8 || alignment > 8 || clear > children || extra > 1) fastfail()
     val stride = side ? bytes - 8 : (bytes + 7) & ~(7 as usize)
@@ -177,6 +325,7 @@ unsafe noexcept fun new_pooled_class(bytes: usize, children: usize, prefix: usiz
 }
 
 private unsafe noexcept fun destroy_pooled_class(owner: object_header*) {
+    if constexpr (!has_class_pool()) fastfail()
     val side = (owner as uintptr & 1) != 0
     val slot = side ? owner as uintptr + 1 : owner as uintptr
     unsafe {
@@ -208,7 +357,7 @@ private unsafe noexcept fun destroy_pooled_class(owner: object_header*) {
         if (p.live == 0) {
             unlink_class_page(p, key)
             if constexpr (requires { unlock_pool(key) }) unlock_pool(key)
-            unmap_pages(p as void*, class_page_size)
+            recycle_class_page(p, side)
             return
         }
         val recycled = slot as uintptr*
@@ -221,10 +370,15 @@ private unsafe noexcept fun destroy_pooled_class(owner: object_header*) {
 // The emitter fixes the displacement for each class, including at -O0.
 // Oversized or over-aligned instances carry full-width layout metadata.
 unsafe noexcept fun new_shared_class(bytes: usize, children: usize, prefix: usize, alignment: usize): object_header* {
+    unsafe { return try_new_shared_class(bytes, children, prefix, alignment, null) }
+}
+
+unsafe noexcept fun try_new_shared_class(bytes: usize, children: usize, prefix: usize, alignment: usize, status: int*): object_header* {
     if (bytes < prefix || children > (bytes - prefix) / sizeof(object_header*)) fastfail()
     unsafe {
-        val owner = heap.allocate(bytes, alignment) as object_header*
-        if (owner == null || owner as uintptr % alignment != 0) fastfail()
+        val owner = object_storage(bytes, alignment, status) as object_header*
+        if (owner == null) return null
+        if (owner as uintptr % alignment != 0) fastfail()
         if (prefix == 4) {
             if (bytes > 255 || children != 0 || alignment != 4) fastfail()
             owner.state = bytes as uint32
@@ -257,9 +411,14 @@ struct finalizer {
 // The low alignment bit marks an extra callback word after the extended
 // header. The emitter fills that word only once initialization succeeds.
 unsafe noexcept fun new_finalizable_class(bytes: usize, children: usize, prefix: usize, alignment: usize): object_header* {
+    unsafe { return try_new_finalizable_class(bytes, children, prefix, alignment, null) }
+}
+
+unsafe noexcept fun try_new_finalizable_class(bytes: usize, children: usize, prefix: usize, alignment: usize, status: int*): object_header* {
     unsafe {
         if (alignment < alignof(extended_header) || prefix < sizeof(extended_header) + sizeof(finalizer)) fastfail()
-        val owner = new_shared_class(bytes, children, prefix, alignment)
+        val owner = try_new_shared_class(bytes, children, prefix, alignment, status)
+        if (owner == null) return null
         extended(owner).child_stride = alignment | 1
         val callback = payload(owner) as void* as finalizer*
         callback.destroy = null
@@ -270,10 +429,15 @@ unsafe noexcept fun new_finalizable_class(bytes: usize, children: usize, prefix:
 // The compiler supplies the same layout at creation and final release. Only
 // the leading owned fields need zeroing for partially initialized objects.
 unsafe noexcept fun new_unique_class(bytes: usize, alignment: usize, children: usize): void* {
+    unsafe { return try_new_unique_class(bytes, alignment, children, null) }
+}
+
+unsafe noexcept fun try_new_unique_class(bytes: usize, alignment: usize, children: usize, status: int*): void* {
     if (alignment == 0 || children > bytes / sizeof(object_header*)) fastfail()
     unsafe {
-        val p = heap.allocate(bytes, alignment)
-        if (p == null || p as uintptr % alignment != 0) fastfail()
+        val p = raw_storage(bytes, alignment, status)
+        if (p == null) return null
+        if (p as uintptr % alignment != 0) fastfail()
         if (children != 0) fill_bytes(p as uint8*, 0, children * sizeof(object_header*))
         return p
     }
@@ -322,14 +486,44 @@ unsafe noexcept fun destroy_unique_class(p: void*, bytes: usize, alignment: usiz
 }
 
 unsafe noexcept fun new_array(count: int, stride: uint64, references: int): object_header* {
+    unsafe { return try_new_array(count, stride, references, null) }
+}
+
+unsafe noexcept fun try_new_array(count: int, stride: uint64, references: int, status: int*): object_header* {
     if (count < 0 || stride >= array_finalizer_tag as uint64) fastfail()
     val child_stride = element_child_stride(stride as usize, references)
-    unsafe { return allocate_elements(count as usize, stride as usize, child_stride) }
+    unsafe { return try_allocate_elements(count as usize, stride as usize, child_stride, status) }
+}
+
+// Only scalar elements with an all-zero default representation use this path.
+unsafe noexcept fun new_zeroed_array(count: usize, stride: usize): object_header* {
+    unsafe { return try_new_zeroed_array(count, stride, null) }
+}
+
+unsafe noexcept fun try_new_zeroed_array(count: usize, stride: usize, status: int*): object_header* {
+    unsafe {
+        val owner = try_allocate_elements(count, stride, 0, status)
+        if (owner == null) return null
+        val bytes = count * stride
+        if constexpr (requires { allocation_starts_zeroed(bytes) }) {
+            if (allocation_starts_zeroed(bytes)) return owner
+        }
+        if (bytes != 0) fill_bytes(payload(owner), 0, bytes)
+        return owner
+    }
+}
+
+unsafe noexcept fun array_size(owner: object_header*): usize {
+    if (owner == null) return 0
+    unsafe { return extended(owner).length }
 }
 
 unsafe noexcept fun array_length(owner: object_header*): int {
-    if (owner == null) return 0
-    unsafe { return extended(owner).length as int }
+    unsafe {
+        val count = array_size(owner)
+        if (count > 2147483647) fastfail()
+        return count as int
+    }
 }
 
 unsafe noexcept fun array_at(owner: object_header*, index: int, stride: uint64): uint8* {
@@ -350,14 +544,22 @@ private unsafe noexcept fun array_cleanup(owner: object_header*): array_finalize
 }
 
 unsafe noexcept fun new_finalizable_array(count: int, stride: uint64, destroy: destructor): object_header* {
+    unsafe { return try_new_finalizable_array(count, stride, destroy, null) }
+}
+
+unsafe noexcept fun try_new_finalizable_array(count: int, stride: uint64, destroy: destructor, status: int*): object_header* {
     val padding = alignof(array_finalizer) - 1
     val limit = ~(0 as usize) - sizeof(extended_header) - sizeof(array_finalizer) - padding
-    if (count < 0 || stride == 0 || stride > limit as uint64 || count as usize > limit / (stride as usize)) fastfail()
+    if (count < 0 || stride == 0) fastfail()
+    if (stride > limit as uint64 || count as usize > limit / (stride as usize)) {
+        unsafe { return allocation_overflow(status) }
+    }
     val size = (count as usize * stride as usize + padding) & ~padding
     unsafe {
-        val owner = allocate_elements(size + sizeof(array_finalizer), 1, array_finalizer_tag)
+        val owner = try_allocate_elements(size + sizeof(array_finalizer), 1, array_finalizer_tag, status)
+        if (owner == null) return null
         extended(owner).length = count as usize
-        array_cleanup(owner).destroy = destroy
+        *array_cleanup(owner) = array_finalizer(destroy)
         return owner
     }
 }
@@ -378,8 +580,20 @@ struct region {
 }
 
 unsafe noexcept fun own_region(data: void*, length: usize, destroy: destructor): object_header* {
+    unsafe { return initialize_region(allocate_elements(1, sizeof(region), region_tag), data, length, destroy) }
+}
+
+// On failure ownership of the resource stays with the caller.
+unsafe noexcept fun native_region(data: void*, length: usize, destroy: destructor): object_header* {
     unsafe {
-        val owner = allocate_elements(1, sizeof(region), region_tag)
+        val owner = native_elements(1, sizeof(region), region_tag)
+        if (owner == null) return null
+        return initialize_region(owner, data, length, destroy)
+    }
+}
+
+private unsafe noexcept fun initialize_region(owner: object_header*, data: void*, length: usize, destroy: destructor): object_header* {
+    unsafe {
         val r = payload(owner) as void* as region*
         r.data = data
         r.length = length
@@ -400,40 +614,54 @@ var overflows: overflow_count* = null
 
 unsafe noexcept fun retain_overflow(owner: object_header*) {
     unsafe {
-        var item = overflows
-        while (item != null) {
-            if (item.owner == owner) {
-                if (item.extra == ~(0 as usize)) fastfail()
-                item.extra += 1
-                return
+        if constexpr (propagates_allocation_failure) {
+            val high = (owner as uintptr - sizeof(usize)) as usize*
+            if (*high == usize.max_value) fastfail()
+            *high += 1
+            return
+        } else {
+            var item = overflows
+            while (item != null) {
+                if (item.owner == owner) {
+                    if (item.extra == ~(0 as usize)) fastfail()
+                    item.extra += 1
+                    return
+                }
+                item = item.next
             }
-            item = item.next
+            item = heap.allocate(sizeof(overflow_count), alignof(overflow_count)) as overflow_count*
+            if (item == null) fastfail()
+            item.owner = owner
+            item.extra = 1
+            item.next = overflows
+            overflows = item
         }
-        item = heap.allocate(sizeof(overflow_count), alignof(overflow_count)) as overflow_count*
-        if (item == null) fastfail()
-        item.owner = owner
-        item.extra = 1
-        item.next = overflows
-        overflows = item
     }
 }
 
 unsafe noexcept fun drop_overflow(owner: object_header*): bool {
     unsafe {
-        var previous: overflow_count* = null
-        var item = overflows
-        while (item != null) {
-            if (item.owner == owner) {
-                item.extra -= 1
-                if (item.extra == 0) {
-                    if (previous == null) overflows = item.next
-                    else previous.next = item.next
-                    heap.deallocate(item as void*, sizeof(overflow_count), alignof(overflow_count))
+        if constexpr (propagates_allocation_failure) {
+            val high = (owner as uintptr - sizeof(usize)) as usize*
+            if (*high == 0) return false
+            *high -= 1
+            return true
+        } else {
+            var previous: overflow_count* = null
+            var item = overflows
+            while (item != null) {
+                if (item.owner == owner) {
+                    item.extra -= 1
+                    if (item.extra == 0) {
+                        if (previous == null) overflows = item.next
+                        else previous.next = item.next
+                        heap.deallocate(item as void*, sizeof(overflow_count), alignof(overflow_count))
+                    }
+                    return true
                 }
-                return true
+                previous = item
+                item = item.next
             }
-            previous = item
-            item = item.next
         }
     }
     return false
@@ -463,14 +691,18 @@ struct object_borrow {
 }
 
 unsafe noexcept fun borrow_object(head: object_borrow*, owner: object_header*): object_borrow* {
+    unsafe { return try_borrow_object(head, owner, null) }
+}
+
+unsafe noexcept fun try_borrow_object(head: object_borrow*, owner: object_header*, status: int*): object_borrow* {
     unsafe {
         var entry = head
         while (entry != null) {
             if (entry.owner == owner) return head
             entry = entry.next
         }
-        entry = heap.allocate(sizeof(object_borrow), alignof(object_borrow)) as object_borrow*
-        if (entry == null) fastfail()
+        entry = raw_storage(sizeof(object_borrow), alignof(object_borrow), status) as object_borrow*
+        if (entry == null) return null
         retain(owner)
         entry.owner = owner
         entry.next = head
@@ -528,7 +760,7 @@ private unsafe noexcept fun destroy_other_object(owner: object_header*) {
         // The last owner has zero additional owners, leaving just the tag.
         val tag = owner.state
         if (tag > wide_class_tag) {
-            heap.deallocate(owner as void*, tag as usize, 4)
+            release_storage(owner, tag as usize, 4)
             return
         }
         if (tag == class_tag) {
@@ -536,7 +768,7 @@ private unsafe noexcept fun destroy_other_object(owner: object_header*) {
             val count = (layout >> 20) as usize
             val alignment = 8 as usize << (layout & 1)
             if (count != 0) release_slots((owner as uintptr + alignment) as void*, count, sizeof(object_header*))
-            heap.deallocate(owner as void*, (layout & 0xffffe) as usize, alignment)
+            release_storage(owner, (layout & 0xffffe) as usize, alignment)
             return
         }
         val p = extended(owner)
@@ -556,7 +788,7 @@ private unsafe noexcept fun destroy_other_object(owner: object_header*) {
             val prefix = (header + alignment - 1) & ~(alignment - 1)
             release_slots((owner as uintptr + prefix) as void*, p.length, sizeof(object_header*))
             if ((step & pooled_finalizer) != 0) destroy_pooled_class(owner)
-            else heap.deallocate(owner as void*, p.bytes, alignment)
+            else release_storage(owner, p.bytes, alignment)
             return
         }
         if (step == region_tag) {
@@ -567,6 +799,6 @@ private unsafe noexcept fun destroy_other_object(owner: object_header*) {
         } else if (step != 0) {
             release_slots(payload(owner) as void*, p.length, step)
         }
-        heap.deallocate(owner as void*, p.bytes, alignof(extended_header))
+        release_storage(owner, p.bytes, alignof(extended_header))
     }
 }

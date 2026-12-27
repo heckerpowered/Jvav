@@ -3,6 +3,8 @@ namespace std.memory.allocator
 import std.memory.resource
 import std.runtime
 
+enum allocation_error { out_of_memory, size_overflow, invalid_alignment, checkpoint_active }
+
 /**
  * Allocates uninitialized native storage for elements of type `T`. Counts are measured in
  * elements.
@@ -28,6 +30,24 @@ struct allocator<T> {
     }
 
     /**
+     * Reserves the same storage as `allocate` without terminating on exhaustion.
+     * Returns `null` for zero elements, size overflow or unavailable storage.
+     * A replacement heap must provide `try_allocate_bytes` to support this operation.
+     * Release a successful allocation with `deallocate` and the original count.
+     */
+    nodiscard noexcept fun try_allocate(count: usize): T* {
+        if (count == 0 || sizeof(T) == 0 || count > ~(0 as usize) / sizeof(T)) return null
+        unsafe {
+            val bytes = count * sizeof(T)
+            if constexpr (requires { try_allocate_bytes(bytes, alignof(T)) }) {
+                val address = try_allocate_bytes(bytes, alignof(T))
+                if (address as uintptr % alignof(T) != 0) fastfail()
+                return address as T*
+            } else return null
+        }
+    }
+
+    /**
      * Starts an element lifetime in uninitialized, aligned storage. The caller
      * must provide writable space for one T with no live element.
      */
@@ -40,7 +60,7 @@ struct allocator<T> {
     unsafe noexcept fun destroy_at(address: T*) {}
 
     /**
-     * Releases storage previously returned by `allocate`. This operation does not destroy the
+     * Releases storage returned by `allocate` or `try_allocate`. This operation does not destroy the
      * elements.
      *
      * Pass the original address and element count exactly once, after all uses end. A null
@@ -51,6 +71,26 @@ struct allocator<T> {
         if (address == null || count == 0) fastfail()
         val bytes = allocation_bytes(count, sizeof(T))
         unsafe { heap.deallocate(address as void*, bytes, alignof(T)) }
+    }
+}
+
+/**
+ * Allocates uninitialized storage like `allocator<T>`. A positive request
+ * either succeeds or throws. Zero elements still return a null pointer.
+ */
+struct throwing_allocator<T> {
+    /** Throws size_overflow for an unrepresentable count and out_of_memory if no storage is available. */
+    nodiscard fun allocate(count: usize): T* {
+        if (count == 0) return null
+        if (sizeof(T) == 0 || count > usize.max_value / sizeof(T)) throw allocation_error.size_overflow
+        val address = allocator<T>().try_allocate(count)
+        if (address == null) throw allocation_error.out_of_memory
+        return address
+    }
+
+    /** Release the original allocation once, after destroying its live elements. */
+    unsafe noexcept fun deallocate(address: T*, count: usize) {
+        unsafe { allocator<T>().deallocate(address, count) }
     }
 }
 

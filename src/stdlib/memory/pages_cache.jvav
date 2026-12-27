@@ -1,0 +1,51 @@
+// jvav:target desktop
+namespace std.memory.pages
+
+import std.concurrency.atomic
+
+// Linear allocators on separate threads can grow and release independently
+// of the serialized heap. Only the thread taking a slot may inspect the
+// mapping, including its extent in the first word.
+private var idle_blocks: uintptr[4] = {}
+
+/** Take an uninitialized mapping for exactly `bytes` bytes or return null on a cache miss. */
+unsafe noexcept fun take_idle_block(bytes: usize): void* {
+    if (bytes < sizeof(usize) || bytes > page_bytes) return null
+    unsafe {
+        for (var i: usize = 0; i < idle_blocks.length; i += 1) {
+            if (__atomic_load(&idle_blocks[i], memory_order.relaxed) == 0) continue
+            val address = __atomic_exchange(&idle_blocks[i], 0 as uintptr, memory_order.acquire)
+            if (address == 0) continue
+            val size = *(address as usize*)
+            if (size == bytes) return address as void*
+            unmap_pages(address as void*, size)
+        }
+        return null
+    }
+}
+
+/**
+ * Offer an exclusively owned mapping from map_pages or try_map_pages
+ * with its original size. May overwrite the first word even on failure.
+ * On failure the caller must still unmap the region.
+ */
+unsafe noexcept fun keep_idle_block(address: void*, bytes: usize): bool {
+    if (bytes < sizeof(usize) || bytes > page_bytes) return false
+    unsafe {
+        *(address as usize*) = bytes
+        for (var i: usize = 0; i < idle_blocks.length; i += 1) {
+            if (__atomic_compare_exchange(&idle_blocks[i], 0 as uintptr, address as uintptr, memory_order.release, memory_order.relaxed) == 0) return true
+        }
+        return false
+    }
+}
+
+/** Return idle linear blocks to the OS. Live allocations remain valid. */
+noexcept fun trim_idle_blocks() {
+    unsafe {
+        for (var i: usize = 0; i < idle_blocks.length; i += 1) {
+            val address = __atomic_exchange(&idle_blocks[i], 0 as uintptr, memory_order.acquire)
+            if (address != 0) unmap_pages(address as void*, *(address as usize*))
+        }
+    }
+}

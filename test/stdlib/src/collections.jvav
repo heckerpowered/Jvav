@@ -1,7 +1,10 @@
 namespace stdlib_tests.collections
 
+import std.algorithm
 import std.collections
 import std.testing
+import std.text
+import std.utility
 
 [test]
 fun vector_reserve_keeps_existing_iterator_position() {
@@ -17,6 +20,42 @@ fun vector_reserve_keeps_existing_iterator_position() {
 }
 
 [test]
+fun adjacent_runs_and_bulk_removal_preserve_order_and_revisions() {
+    val values = vector<int>()
+    values.reserve(35)
+    assert_true(unique(values) == 0)
+    for (var i = 0; i < 35; i += 1) values.push_back((i / 3) % 5)
+    assert_true(unique(values) == 23)
+    assert_true(values.size() == 12 && values.version() == 58 && values.capacity() == 35)
+    for (var i: usize = 0; i < 12; i += 1) assert_equals(i as int % 5, values[i])
+    assert_true(unique(values) == 0 && values.version() == 58)
+    assert_true(remove_if(values) { (it & 1) == 0 } == 7)
+    assert_true(values.size() == 5 && values.version() == 65)
+    for (var i: usize = 0; i < 5; i += 1) assert_equals((i as int % 2) * 2 + 1, values[i])
+}
+
+[test]
+fun move_appends_in_order_and_retains_the_source_allocation() {
+    val source = vector<int>()
+    source.reserve(57)
+    for (var i = 0; i < 31; i += 1) source.push_back(i * 7)
+    val output = vector<int>()
+    output.push_back(-1)
+    output.push_back(-2)
+    move(source, output)
+    assert_true(source.empty() && source.version() == 62 && source.capacity() == 57)
+    assert_true(output.size() == 33 && output.version() == 33 && output.capacity() == 33)
+    assert_true(output[0] == -1 && output[1] == -2)
+    for (var i: usize = 0; i < 31; i += 1) assert_equals(i as int * 7, output[i + 2])
+    move(source, output)
+    assert_true(source.version() == 62 && output.version() == 33)
+    source.push_back(17)
+    output.reserve(68)
+    move(source, output)
+    assert_true(output.capacity() == 68 && output.version() == 34 && output[33] == 17)
+}
+
+[test]
 fun deque_preserves_logical_order_across_wrap_and_growth() {
     val items = deque<int>()
     for (var i = 0; i < 8; i += 1) items.push_back(i)
@@ -26,6 +65,26 @@ fun deque_preserves_logical_order_across_wrap_and_growth() {
     assert_equals(31, items.pop_back())
     for (var i = 4; i < 31; i += 1) assert_equals(i, items.pop_front())
     assert_true(items.empty())
+}
+
+[test]
+fun deque_removes_both_ends_of_a_wrapped_ring() {
+    val items = deque<string>()
+    items.reserve(3)
+    items.push_front("b")
+    items.push_back("c")
+    items.push_front("a")
+    assert_equals("a", items.pop_front())
+    items.push_back("d")
+    val retained = items.pop_back()
+    assert_equals("b", items.pop_front())
+    assert_equals("c", items.pop_back())
+    for (var i = 0; i < 16; i += 1) {
+        items.push_back("again")
+        assert_equals("again", items.pop_back())
+    }
+    assert_true(items.empty() && items.version() == 40)
+    assert_equals("d", retained)
 }
 
 [test]
@@ -43,4 +102,280 @@ fun hash_map_replacement_and_removal_preserve_other_keys() {
     assert_equals("three", entries[3])
     assert_true(entries.put(1, "again"))
     assert_equals("again", entries[1])
+}
+
+enum factory_error { failed }
+
+[test]
+fun map_factories_are_lazy_and_do_not_insert_on_failure() {
+    val table = hash_map<int, vector<int>>()
+    table.get_or_put(1) { vector<int>() }.push_back(42)
+    val saved = table.get_or_put(1) { throw factory_error.failed }
+    assert_true(saved[0] == 42)
+    val sorted = map<int, int>()
+    val flat = flat_map<int, int>()
+    assert_true(sorted.get_or_put(2) { 9 } == 9 && sorted.get_or_put(2) { 10 } == 9)
+    try { discard flat.get_or_put(2) { throw factory_error.failed }; fail() } catch (factory_error.failed) {}
+    assert_true(!flat.contains(2) && flat.get_or_put(2) { 42 } == 42)
+}
+
+private fun count_visit(calls: mut int, item: int, stop: int): bool {
+    calls += 1
+    if (item == stop) throw factory_error.failed
+    return item > 2
+}
+
+[test]
+fun iterable_callbacks_share_mutable_captures_and_stop_on_failure() {
+    val values = vector<int>()
+    for (var i = 1; i <= 6; i += 1) values.push_back(i)
+    var calls = 0
+    val count = values.count { count_visit(calls, it, 0) }
+    assert_true(count == 4 && calls == 6)
+    val selected = values.filter { (it & 1) == 0 }.map { it + calls }
+    assert_true(selected.size() == 3 && selected[0] == 8 && selected[2] == 12)
+    try {
+        discard values.count { count_visit(calls, it, 3) }
+        fail()
+    } catch (factory_error.failed) {}
+    assert_equals(9, calls)
+}
+
+private fun remap_after_reserve(items: mut vector<int>, value: int): int64 {
+    if (value == 0) {
+        items.reserve(items.capacity() + 1)
+        items[1] = 41
+    }
+    return value as int64 + 1
+}
+
+[test]
+fun integer_results_preserve_growth_revisions_and_callback_order() {
+    val source = vector<int>()
+    assert_true(source.map { it + 1 }.empty())
+    for (var i = 0; i < 129; i += 1) source.push_back(i)
+    val none = source.filter { it < 0 }
+    assert_true(none.empty() && none.capacity() == 0 && none.version() == 0)
+    val even = source.filter { (it & 1) == 0 }
+    assert_true(even.size() == 65 && even.capacity() == 128 && even.version() == 65)
+    for (var i: usize = 0; i < even.size(); i += 1) assert_equals(i as int * 2, even[i])
+    var shared = source
+    val mapped = source.map { remap_after_reserve(shared, it) }
+    assert_true(mapped.size() == 129 && mapped.capacity() == 129 && mapped.version() == 129)
+    assert_true(mapped[0] == 1 && mapped[1] == 42 && mapped[128] == 129)
+    assert_true(source.version() == 129)
+    val texts = vector<string>()
+    texts.push_back("a")
+    texts.push_back("abc")
+    val lengths = texts.map { it.size() }
+    assert_true(lengths[0] == 1 && lengths[1] == 3 && lengths.version() == 2)
+    assert_equals("abc", texts.filter { it.size() > 1 }[0])
+}
+
+[test]
+fun failed_integer_collection_stops_at_the_throwing_item() {
+    val values = vector<int>()
+    for (var i = 1; i <= 96; i += 1) values.push_back(i)
+    var calls = 0
+    try {
+        discard values.filter { count_visit(calls, it, 70) }
+        fail()
+    } catch (factory_error.failed) {}
+    assert_equals(70, calls)
+    calls = 0
+    try {
+        discard values.map { count_visit(calls, it, 33) ? 1 : 0 }
+        fail()
+    } catch (factory_error.failed) {}
+    assert_equals(33, calls)
+    assert_true(values.size() == 96 && values[95] == 96)
+    assert_equals(94, values.filter { it > 2 }.map { 1 }.sum())
+}
+
+private fun scalar_hash(text: string_view): usize {
+    var n: usize = 0
+    for (var i: usize = 0; i < text.size(); i += 1) n = n * 31 + text[i]
+    return n
+}
+
+[test]
+fun utf8_ownership_and_chunking_preserve_the_public_hash() {
+    for (var n: usize = 0; n < 80; n += 1) {
+        val sample = "a".repeat(n) + "猫😃"
+        val text: string_view = sample
+        assert_true(scalar_hash(text) == text.hash_code())
+        assert_true(scalar_hash(text) == sample.hash_code())
+        assert_true(scalar_hash(text) == ("a".repeat(n) + "猫😃").hash_code())
+    }
+    assert_true(u"ab".hash_code() == 3105 && U"ab".hash_code() == 3105)
+}
+
+[test]
+fun string_keys_survive_rehash_replacement_and_tombstones() {
+    val entries = hash_map<string, int>()
+    for (var i: usize = 0; i <= 96; i += 1) {
+        assert_true(entries.put("a".repeat(i), i as int))
+        assert_true(entries.put("a".repeat(i) + "猫", 1000 + i as int))
+    }
+    entries.reserve(500)
+    for (var i: usize = 0; i <= 96; i += 2) assert_true(entries.remove("a".repeat(i)))
+    for (var i: usize = 0; i <= 96; i += 1) {
+        val key = "a".repeat(i)
+        assert_true(entries.contains(key) == ((i & 1) == 1))
+        assert_equals(1000 + i as int, entries[key + "猫"])
+        assert_true(entries.put(key, -1) == ((i & 1) == 0))
+        assert_equals(-1, entries[key])
+    }
+    assert_true(entries.size() == 194)
+}
+
+[test]
+fun ordered_text_keys_distinguish_prefixes_and_multibyte_suffixes() {
+    val keys = { "", "a", "aaa", "aaaa", "aaaaaaa", "aaaaaaaa", "aaaaaaaaZ", "aaaaaaaaa", "aaaaaaaa猫", "aaaaaaaa😺", "猫", "😺" }
+    val tree = map<string, int>()
+    val flat = flat_map<string, int>()
+    for (var i = keys.length; i > 0; i -= 1) {
+        assert_true(tree.put(keys[i - 1], i as int))
+        assert_true(flat.put(keys[i - 1], i as int))
+    }
+    var i = 0
+    for (key in keys) {
+        assert_equals(key, tree.entry_at(i as usize).first)
+        assert_equals(key, flat.entry_at(i as usize).first)
+        assert_true(tree.lower_bound(key) == i as usize && flat.lower_bound(key) == i as usize)
+        assert_true(tree[key] == i + 1 && flat[key] == i + 1)
+        i += 1
+    }
+    assert_true(tree.remove("aaaaaaaaa"))
+    assert_false(tree.contains("aaaaaaaaa"))
+    assert_true(tree.lower_bound("aaaaaaaa猫") == 7)
+}
+
+[test]
+fun vector_edits_preserve_the_entire_suffix_and_advance_once() {
+    val values = vector<int>()
+    for (var i = 0; i < 129; i += 1) {
+        val position = i as usize / 2
+        val before = values.version()
+        values.insert(position, -1)
+        assert_true(values.version() == before + 1)
+        for (var j: usize = 0; j < values.size(); j += 1) {
+            val expected = j < position ? j as int : j == position ? -1 : j as int - 1
+            assert_equals(expected, values[j])
+        }
+        assert_equals(-1, values.remove_at(position))
+        assert_true(values.version() == before + 2)
+        values.insert(values.size(), i)
+    }
+    values.reserve(777)
+    for (var i = 0; i < 129; i += 1) assert_equals(i, values.remove_at(0))
+    assert_true(values.empty())
+}
+
+[test]
+fun flat_map_keeps_managed_entries_alive_across_middle_edits() {
+    val values = flat_map<int, string>()
+    for (var i = 0; i < 48; i += 1) values[47 - i] = "猫".repeat((48 - i) as usize)
+    for (var i = 1; i < 48; i += 2) assert_true(values.remove(i))
+    assert_true(values.size() == 24)
+    for (var i: usize = 0; i < 24; i += 1) {
+        val entry = values.entry_at(i)
+        assert_equals((i * 2) as int, entry.first)
+        assert_equals("猫".repeat(i * 2 + 1), entry.second)
+    }
+}
+
+[test]
+fun cell_exchange_shares_the_replacement_and_keeps_the_returned_value_alive() {
+    val slot = make_cell("first")
+    val alias = slot
+    val old = slot.exchange("second")
+    assert_equals("second", alias.value)
+    assert_equals("second", exchange(alias, "third"))
+    assert_equals("third", slot.value)
+    assert_equals("first", old)
+    val separate = make_cell(7)
+    assert_equals(7, separate.exchange(1))
+    assert_equals(1, separate.value)
+}
+
+[test]
+fun integer_edits_keep_shared_views_and_live_positions_consistent() {
+    val a = vector<int>()
+    val b = a
+    for (var i = 0; i < 257; i += 1) a.push_back(i)
+    val revision = b.version()
+    val cursor = a.iterator()
+    for (var i: usize = 0; i <= 128; i += 1) {
+        val j = 256 - i
+        b.swap_at(i, j)
+        assert_equals(j as int, a[i])
+        assert_equals(i as int, a[j])
+        a[j] = -a[j]
+        assert_equals(-(i as int), b[j])
+    }
+    assert_true(a.version() == revision)
+    assert_equals(256, cursor.next())
+    assert_equals(255, cursor.next())
+    b.reserve(1024)
+    assert_equals(254, cursor.next())
+    assert_equals(-128, a.swap_remove(128))
+    assert_equals(0, b[128])
+    assert_equals(-1, b.swap_remove(255))
+    b.push_back(1001)
+    assert_true(a.size() == 256 && b.version() == revision + 3)
+    assert_equals(1001, a[255])
+}
+
+[test]
+fun combinations_visit_each_sorted_selection_and_reset_in_place() {
+    val a = vector<usize>()
+    assert_false(next_combination(a, 0))
+    assert_false(next_combination(a, 7))
+    for (var i: usize = 0; i < 4; i += 1) a.push_back(i)
+    val revision = a.version()
+    var more = true
+    for (var i: usize = 0; i < 6; i += 1) {
+        for (var j = i + 1; j < 7; j += 1) {
+            for (var k = j + 1; k < 8; k += 1) {
+                for (var l = k + 1; l < 9; l += 1) {
+                    assert_true(more)
+                    assert_true(a[0] == i && a[1] == j && a[2] == k && a[3] == l)
+                    more = next_combination(a, 9)
+                }
+            }
+        }
+    }
+    assert_false(more)
+    assert_true(a[0] == 0 && a[1] == 1 && a[2] == 2 && a[3] == 3)
+    assert_false(next_combination(a, 4))
+    assert_true(a.version() == revision)
+    val b = vector<usize>()
+    b.push_back(usize.max_value - 2)
+    assert_true(next_combination(b, usize.max_value))
+    assert_true(b[0] == usize.max_value - 1)
+    assert_false(next_combination(b, usize.max_value))
+    assert_true(b[0] == 0)
+}
+
+[test]
+fun integer_searches_preserve_short_circuit_order_across_block_boundaries() {
+    val items = vector<int>()
+    for (var n = 0; n <= 65; n += 1) {
+        for (var target = -1; target <= n; target += 1) {
+            val present = target >= 0 && target < n
+            assert_true(items.any { it == target } == present)
+            assert_true(items.all { it != target } == !present)
+            assert_true(items.none { it == target } == !present)
+            val expected = target < 0 ? 0 : target
+            val first = items.find { it >= target } ?: -1
+            assert_equals(expected < n ? expected : -1, first)
+        }
+        items.push_back(n)
+    }
+    var visits = 0
+    assert_equals(3, items.find { count_visit(visits, it, 4) } ?: -1)
+    assert_equals(4, visits)
+    var shared = items
+    assert_equals(41, items.find { remap_after_reserve(shared, it) == 42 } ?: -1)
 }
